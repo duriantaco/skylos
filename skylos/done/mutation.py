@@ -659,17 +659,19 @@ def check_changed_lines(ctx: CheckContext) -> CheckResult:
     mutants: list[tuple[Mutant, set[str]]] = []
     for target, covering in candidates:
         if target.path not in sources:
-            sources[target.path] = ctx.comparison.head_text(target.path)
+            text = ctx.comparison.head_text(target.path)
+            sources[target.path] = text if text and _parses(text) else None
         source = sources[target.path]
-        mutant = (
-            make_mutant(target.path, source, target.line, target.changed)
-            if source
-            else None
-        )
-        if mutant is None:
-            tally.covered_only += 1  # runs under test; no mutation applies
+        if source is None:  # unreadable, or a syntax the mutator cannot parse
             tally.not_checked += 1
             tally.unverified.append((target.path, target.shown_line))
+            continue
+        mutant = make_mutant(target.path, source, target.line, target.changed)
+        if mutant is None:
+            # Tests run the line and no mutation applies to it (a `raise`
+            # whose only argument is its message, `return None`): nothing is
+            # left to check, so it is neither unverified nor unfinished.
+            tally.covered_only += 1
         else:
             mutants.append((mutant, covering))
 
@@ -723,12 +725,17 @@ def check_changed_lines(ctx: CheckContext) -> CheckResult:
     summary = (
         f"{unchecked} of {tally.targets} changed lines are not checked by any test"
         if unchecked
-        else f"Tests checked {tally.killed} of {tally.targets} changed lines"
+        else f"Tests checked {tally.killed + tally.covered_only} of {tally.targets} changed lines"
         if tally.not_checked
         else f"Tests check all {tally.targets} changed lines"
     )
+    notes = []
     if tally.not_checked:
-        summary += f" ({tally.not_checked} could not be checked)"
+        notes.append(f"{tally.not_checked} could not be checked")
+    if tally.covered_only:
+        notes.append(f"{tally.covered_only} run by tests, no mutation applies")
+    if notes:
+        summary += f" ({'; '.join(notes)})"
     findings.sort(key=lambda f: (f.file or "", f.line or 0))
     result = CheckResult(
         id="changed_lines_checked",
@@ -749,6 +756,14 @@ def check_changed_lines(ctx: CheckContext) -> CheckResult:
     )
     result.unverified = sorted(set(tally.unverified))
     return result
+
+
+def _parses(source: str) -> bool:
+    try:
+        cst.parse_module(source)
+    except (cst.ParserSyntaxError, RecursionError, ValueError):
+        return False
+    return True
 
 
 def _line_ranges(lines: list[int]) -> str:

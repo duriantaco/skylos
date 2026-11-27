@@ -540,7 +540,7 @@ def test_mutants_never_touch_the_working_tree(shop: Path):
     assert not list(shop.rglob("__pycache__"))
 
 
-def test_strong_tests_leave_only_mutation_inapplicable_lines_unverified(shop: Path):
+def test_strong_tests_check_every_line_even_one_no_mutation_applies_to(shop: Path):
     _write(
         shop,
         "tests/test_billing.py",
@@ -579,10 +579,14 @@ def test_strong_tests_leave_only_mutation_inapplicable_lines_unverified(shop: Pa
     _git(shop, "add", "-A")
     _git(shop, "commit", "-qm", "tests")
     check = _changed_lines_check(run(shop, base_ref="main")).result
-    assert check.status == "incomplete", [f.message for f in check.findings]
+    # `raise ValueError("negative")` runs under test_refund and has nothing
+    # to mutate but its message: it is checked, not "no test checks this".
+    assert check.status == "pass", [f.message for f in check.findings]
     assert check.evidence["missed"] == 0 and check.evidence["not_run_by_tests"] == 0
     assert check.evidence["covered_only"] == 1
-    assert check.unverified == [("shop/billing.py", 27)]
+    assert check.evidence["not_checked"] == 0
+    assert check.unverified == []
+    assert check.summary.endswith("(1 run by tests, no mutation applies)")
 
 
 def test_a_module_the_tests_import_from_elsewhere_is_not_checked(
@@ -735,7 +739,7 @@ def test_lost_real_line_trace_reports_every_target_unverified(shop: Path, monkey
     ]
 
 
-def test_covered_lines_without_applicable_mutants_are_unverified(tmp_path: Path):
+def test_covered_lines_without_applicable_mutants_count_as_checked(tmp_path: Path):
     root = tmp_path / "no-operator"
     root.mkdir()
     _git(root, "init", "-q", "-b", "main")
@@ -753,15 +757,76 @@ def test_covered_lines_without_applicable_mutants_are_unverified(tmp_path: Path)
     result = run(root, base_ref="main")
     assert result.verdict == "pass"
     check = _changed_lines_check(result).result
-    assert check.status == "incomplete"
+    assert check.status == "pass"
     assert check.evidence["covered_only"] == 2
-    assert check.evidence["not_checked"] == 2
+    assert check.evidence["not_checked"] == 0
     assert check.evidence["caught"] == 0
-    assert "Tests check all" not in check.summary
-    assert build_receipt(result)["unverified"] == [
-        {"file": "app.py", "line": 2},
-        {"file": "app.py", "line": 3},
-    ]
+    assert check.summary == (
+        "Tests check all 2 changed lines (2 run by tests, no mutation applies)"
+    )
+    assert build_receipt(result)["unverified"] == []
+
+
+def test_pinned_raise_and_none_return_are_not_reported_as_unchecked(tmp_path: Path):
+    from skylos.cicd.pr_summary import _unverified_lines
+
+    root = tmp_path / "pinned"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    _write(root, "app.py", "def parse(raw):\n    return int(raw)\n")
+    _write(
+        root,
+        "test_app.py",
+        "from app import parse\n\ndef test_parse():\n    assert parse('3') == 3\n",
+    )
+    _write(root, "pyproject.toml", '[tool.pytest.ini_options]\naddopts = "-q"\n')
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "base")
+    _git(root, "switch", "-qc", "feature")
+    _write(
+        root,
+        "app.py",
+        "def parse(raw):\n"
+        "    if not raw:\n"
+        "        return None\n"
+        "    if not raw.isdigit():\n"
+        "        raise ValueError(f'not a number: {raw!r}')\n"
+        "    return int(raw)\n",
+    )
+    _write(
+        root,
+        "test_app.py",
+        "import unittest\n\nimport pytest\n\nfrom app import parse\n\n"
+        "def test_parse():\n    assert parse('3') == 3\n\n"
+        "def test_rejects_text():\n"
+        "    with pytest.raises(ValueError, match='not a number'):\n"
+        "        parse('x')\n\n"
+        "class EmptyTest(unittest.TestCase):\n"
+        "    def test_empty(self):\n"
+        "        self.assertIsNone(parse(''))\n",
+    )
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "validate input")
+    result = run(root, base_ref="main")
+    check = _changed_lines_check(result).result
+    assert check.status == "pass", (check.summary, [f.message for f in check.findings])
+    assert check.evidence["covered_only"] == 2  # the raise and `return None`
+    assert check.evidence["not_checked"] == 0
+    receipt = build_receipt(result)
+    assert receipt["unverified"] == []
+    assert _unverified_lines(receipt) == []
+
+
+def test_a_file_the_mutator_cannot_parse_stays_not_checked(shop: Path, monkeypatch):
+    from skylos.done import mutation
+
+    monkeypatch.setattr(mutation, "_parses", lambda source: False)
+    check = _changed_lines_check(run(shop, base_ref="main")).result
+    assert check.status != "pass"
+    assert check.evidence["covered_only"] == 0
+    assert check.evidence["mutants"] == 0
+    assert check.evidence["not_checked"] > 0
+    assert ("shop/billing.py", 14) in check.unverified
 
 
 @pytest.mark.parametrize("backend", ["settrace", "sys.monitoring", "monitoring-local"])

@@ -692,12 +692,17 @@ Limits, reported and never counted as passing:
 - At most 20 mutants run, within `changed_lines_budget_seconds`; each mutant
   times out at twice its tests' normal time plus 15 seconds. A hung run counts
   as caught. Lines past either limit are "not checked".
-- A line that only runs while modules are imported, a file the tests import
-  from somewhere else (an installed copy), or a line no mutation applies to is
-  not judged.
+- A line that only runs while modules are imported, or a file the tests
+  import from somewhere else (an installed copy), is not judged.
 - Needs pytest. Code run in a subprocess (a CLI started by a test) is not
   traced, so those lines can be reported as not run.
 - Runs only when the test run finished with every test passing.
+
+A line tests run that no mutation applies to counts as checked, such as a
+`raise ValueError(...)` whose only argument is its message, or `return None`.
+The summary counts them ("2 run by tests, no mutation applies"); they are
+not on the receipt's `unverified` list or the pull request comment's "not
+checked" list, and they do not leave the check unfinished.
 
 Some lines are not worth a test, so the check advises by default. Its
 findings are suggestions for the agent, and the receipt's `unverified` list
