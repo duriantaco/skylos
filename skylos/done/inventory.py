@@ -270,13 +270,16 @@ def compare_inventories(
     a similar title or body. Every pairing but the first is reported as a
     rewrite. A new test that copies a test still there is never paired, and
     the last two passes never pair a test with one that has no countable
-    assertion, so a gutted replacement stays a deletion.
+    assertion, so a gutted replacement stays a deletion. Finally, tests merged
+    into a new parametrized (or ``.each``) test, in any file, pair with it
+    when its cases run at least as many assertions as they did.
     """
     renamed_paths = renamed_paths or {}
     head_by_id = {item.id: item for item in head}
     mapped_base_ids = {_moved_id(item, renamed_paths) for item in base}
     # Head tests that are new in this change: candidates for a pairing.
     unmatched_new = {item.id: item for item in head if item.id not in mapped_base_ids}
+    new_tests = list(unmatched_new.values())
 
     pairs: dict[int, TestItem] = {}
     leftover: list[int] = []
@@ -320,6 +323,11 @@ def compare_inventories(
         ):
             pairs[index] = item
             how[index] = kind
+
+    gone = [index for index in leftover if index not in pairs]
+    for index, item in _merged_into_cases(base, gone, pairs, new_tests, guard):
+        pairs[index] = item
+        how[index] = "merged"
 
     result = InventoryDiff()
     for index, test in enumerate(base):
@@ -581,7 +589,7 @@ def _merge_gap(
     guard: _CopyGuard,
 ) -> list[tuple[int, TestItem]]:
     """Deleted tests left in a gap whose new test replaced a neighbour and
-    makes at least as many assertions as all the tests it replaces."""
+    runs at least as many assertions as all the tests it replaces."""
     if not paired:
         return []
     used = {index for index, _ in paired}
@@ -594,11 +602,12 @@ def _merge_gap(
         best: tuple[float, TestItem] | None = None
         for _, item in paired:
             before = load.get(item.id)
+            capacity = _capacity(item)
             if (
                 test.assertions is None
                 or before is None
-                or item.assertions is None
-                or item.assertions < before + test.assertions
+                or capacity is None
+                or capacity < before + test.assertions
                 or guard.is_copy(item, test)
             ):
                 continue
@@ -613,6 +622,70 @@ def _merge_gap(
             load[item.id] = (load[item.id] or 0) + (test.assertions or 0)
             merged.append((index, item))
     return merged
+
+
+def _capacity(item: TestItem) -> int | None:
+    """Assertions a test runs: once per literal parametrize or `.each` case."""
+    if item.assertions is None:
+        return None
+    if item.parametrized and item.param_cases:
+        return item.assertions * item.param_cases
+    return item.assertions
+
+
+def _merged_into_cases(
+    base: list[TestItem],
+    gone: list[int],
+    pairs: dict[int, TestItem],
+    new_tests: list[TestItem],
+    guard: _CopyGuard,
+) -> list[tuple[int, TestItem]]:
+    """Deleted tests merged into a new parametrized or `.each` test, in the
+    same file or another: each is similar to it, and all the tests it replaces
+    together make no more assertions than it runs across its cases. A merge
+    replaces at least two tests, so one test moved into a table in another
+    file stays a deletion, as an edited move to another file does."""
+    tables = {
+        item.id: item
+        for item in new_tests
+        if item.parametrized and item.param_cases and item.assertions
+    }
+    if not gone or not tables:
+        return []
+    load: dict[str, int] = {}
+    replaced: dict[str, int] = {}
+    unknown: set[str] = set()
+    for index, item in pairs.items():
+        if item.id in tables:
+            if base[index].assertions is None:
+                unknown.add(item.id)
+            load[item.id] = load.get(item.id, 0) + (base[index].assertions or 0)
+            replaced[item.id] = replaced.get(item.id, 0) + 1
+    for item_id in unknown:
+        tables.pop(item_id)
+    merged: dict[int, TestItem] = {}
+    for index in gone:
+        test = base[index]
+        if test.assertions is None:
+            continue
+        best: tuple[float, TestItem] | None = None
+        for item in tables.values():
+            if _capacity(item) < load.get(item.id, 0) + test.assertions or (
+                guard.is_copy(item, test)
+            ):
+                continue
+            score = max(
+                _title_ratio(test.name, item.name),
+                _token_ratio(test.body_dump, item.body_dump),
+            )
+            if score >= REWRITE_SIMILARITY and (best is None or score > best[0]):
+                best = (score, item)
+        if best is not None:
+            item = best[1]
+            load[item.id] = load.get(item.id, 0) + test.assertions
+            replaced[item.id] = replaced.get(item.id, 0) + 1
+            merged[index] = item
+    return [(index, item) for index, item in merged.items() if replaced[item.id] >= 2]
 
 
 def _pair_gap(

@@ -521,7 +521,8 @@ def _rewrite_message(rewrite: RewrittenTest) -> str:
     if rewrite.how == "moved":
         return f"{before.local_id} moved to {after.local_id} and was edited"
     if rewrite.how == "merged":
-        return f"{before.local_id} was merged into {after.local_id}"
+        into = after.local_id if after.path == before.path else after.id
+        return f"{before.local_id} was merged into {into}"
     return f"{before.local_id} was rewritten in place as {after.local_id}"
 
 

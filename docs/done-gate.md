@@ -98,7 +98,13 @@ reported as advice ("renamed ... and edited", "moved ... and was edited",
 4. merged: further deleted tests in such a gap, each at least 35% similar
    to a new test written there, when that new test makes at least as many
    countable assertions as all the tests it replaces together ("merged
-   into ...").
+   into ..."). A parametrized test counts its assertions once per literal
+   case (pytest `parametrize`, JS/TS `.each`). A new parametrized test
+   anywhere, in the same file or another, also takes in deleted tests that
+   are each at least 35% similar to it, when it replaces at least two tests
+   and its cases run at least as many assertions as they did together.
+   Dropping a case, so that fewer assertions run, keeps the deletion
+   blocking.
 
 **Overwritten by a test of something else (blocks).** A test rewritten in
 place stops being advice when its subject is gone from the tests but not
