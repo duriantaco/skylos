@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
@@ -2369,6 +2370,152 @@ def test_old_false_assignment_does_not_prove_base_test_exclusion(repo: Path, res
         next(c.result for c in result.checks if c.result.id == "tests_pass").status
         == "incomplete"
     )
+
+
+DISABLED_SOURCE = dedent(
+    """\
+    import os
+
+    __test__ = True
+
+    def test_plain():
+        assert True
+
+    def test_off():
+        assert True
+    test_off.__test__ = False
+
+    def test_off_then_on():
+        assert True
+    test_off_then_on.__test__ = False
+    if os.environ.get("X"):
+        test_off_then_on.__test__ = True
+
+    def test_augmented():
+        assert True
+    test_augmented.__test__ = False
+    test_augmented.__test__ |= True
+
+    class TestOff:
+        __test__ = False
+
+        def test_a(self):
+            assert True
+
+    class TestOn:
+        __test__: bool = False
+        __test__ = True
+
+        def test_b(self):
+            assert True
+
+        def test_c(self):
+            assert True
+        test_c.__test__ = False
+
+    class TestNested:
+        class TestInner:
+            __test__ = False
+
+            def test_d(self):
+                assert True
+
+        def test_e(self):
+            self.__test__ = False
+            assert True
+    TestNested.__test__ = False
+    """
+)
+
+
+def _reference_scope_test_false(body, parts) -> bool:
+    """The per-test walk this cache replaced, kept to prove equal answers."""
+    from skylos.done.inventory import _dotted
+
+    disabled = False
+    for node in body:
+        for assignment in ast.walk(node):
+            if not isinstance(assignment, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                continue
+            targets = (
+                assignment.targets
+                if isinstance(assignment, ast.Assign)
+                else [assignment.target]
+            )
+            if any(_dotted(target) == parts for target in targets):
+                disabled = (
+                    assignment is node
+                    and isinstance(assignment, (ast.Assign, ast.AnnAssign))
+                    and isinstance(assignment.value, ast.Constant)
+                    and assignment.value.value is False
+                )
+    return disabled
+
+
+@pytest.mark.parametrize("module_switch", ["", "__test__ = False\n"])
+def test_cached_test_disabled_lookup_matches_the_per_test_walk(
+    monkeypatch, module_switch
+):
+    from skylos.done import test_config
+
+    source = DISABLED_SOURCE.replace(
+        "__test__ = True\n", module_switch or "x = 1\n", 1
+    )
+    tree = ast.parse(source)
+    tests = collect_tests("tests/test_disabled.py", source)
+    queries = [(t.classes, t.name) for t in tests] + [
+        (("TestNested", "TestInner"), "test_d"),
+        (("Missing",), "test_x"),
+        ((), "test_missing"),
+    ]
+    cached = test_config._DisabledNames()
+    answers = [
+        test_config._base_test_disabled(tree, classes, name, cached)
+        for classes, name in queries * 2  # the second round is served from cache
+    ]
+    monkeypatch.setattr(
+        test_config,
+        "_DisabledNames",
+        lambda: type(
+            "Reference", (), {"disabled": staticmethod(_reference_scope_test_false)}
+        )(),
+    )
+    reference = [
+        test_config._base_test_disabled(tree, classes, name)
+        for classes, name in queries * 2
+    ]
+    assert answers == reference
+    assert any(answers) and not all(answers)
+
+
+def test_base_exclusions_walk_each_scope_once(repo: Path, monkeypatch):
+    from skylos.done import test_config
+
+    # 300 tests in one module took one full walk of the module per test.
+    many = "".join(f"def test_{n}():\n    assert True\n\n\n" for n in range(300))
+    _write(repo, "tests/test_many.py", many)
+    _commit(repo, "many tests")
+    _write(repo, "tests/test_many.py", many.replace("test_0()", "test_zero()"))
+    walks, lookups = [], []
+    original = test_config._final_false_writes
+    monkeypatch.setattr(
+        test_config,
+        "_final_false_writes",
+        lambda body: walks.append(id(body)) or original(body),
+    )
+    disabled = test_config._DisabledNames.disabled
+    monkeypatch.setattr(
+        test_config._DisabledNames,
+        "disabled",
+        lambda self, body, parts: lookups.append(parts) or disabled(self, body, parts),
+    )
+    comparison = open_comparison(repo, "HEAD")
+    tests = collect_tests(
+        "tests/test_many.py", comparison.head_text("tests/test_many.py")
+    )
+    assert test_config.base_excluded_tests(comparison, tests, ("pytest",)) == set()
+    assert len(lookups) >= 600  # module switch and own switch, per test
+    assert len(walks) == 1
 
 
 @pytest.mark.parametrize("computed", [False, True])

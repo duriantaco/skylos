@@ -759,6 +759,7 @@ def base_excluded_tests(
     source_trees: dict[str, ast.Module | None] = {}
     head_trees: dict[str, ast.Module | None] = {}
     hook_cache: dict[str, bool] = {}
+    disabled_names = _DisabledNames()
     for test in tests:
         before = matched.get(test.id)
         selector_test = before or test
@@ -829,7 +830,9 @@ def base_excluded_tests(
             outside = True
         if (
             outside
-            or _base_test_disabled(tree, selector_test.classes, selector_test.name)
+            or _base_test_disabled(
+                tree, selector_test.classes, selector_test.name, disabled_names
+            )
             or _unconditional_module_skip(tree)
         ):
             excluded.add(test.id)
@@ -1088,17 +1091,21 @@ def _command_paths(comparison: Comparison, args: list[str]) -> list[str]:
 
 
 def _base_test_disabled(
-    tree: ast.Module | None, classes: tuple[str, ...], name: str
+    tree: ast.Module | None,
+    classes: tuple[str, ...],
+    name: str,
+    names: _DisabledNames | None = None,
 ) -> bool:
     if tree is None:
         return False
+    names = names or _DisabledNames()
     body = tree.body
     for class_name in (*classes, None):
-        if _scope_test_false(body, ("__test__",)):
+        if names.disabled(body, ("__test__",)):
             return True
         if class_name is None:
-            return _scope_test_false(body, (name, "__test__"))
-        if _scope_test_false(body, (class_name, "__test__")):
+            return names.disabled(body, (name, "__test__"))
+        if names.disabled(body, (class_name, "__test__")):
             return True
         klass = next(
             (
@@ -1114,29 +1121,48 @@ def _base_test_disabled(
     return False
 
 
-def _scope_test_false(body, parts: tuple[str, ...]) -> bool:
-    """A final unconditional False assignment, without a later ambiguous write."""
-    disabled = False
+class _DisabledNames:
+    """Which names in a scope end with an unconditional ``= False``.
+
+    Each scope's body is walked once and the answer reused for every test in
+    it; walking the whole module again for each test made large test files
+    slow. The cache holds the body itself, so its id is never reused.
+    """
+
+    def __init__(self) -> None:
+        self._scopes: dict[int, tuple[list, dict[tuple[str, ...], bool]]] = {}
+
+    def disabled(self, body: list, parts: tuple[str, ...]) -> bool:
+        entry = self._scopes.get(id(body))
+        if entry is None or entry[0] is not body:
+            entry = (body, _final_false_writes(body))
+            self._scopes[id(body)] = entry
+        return entry[1].get(parts, False)
+
+
+def _final_false_writes(body: list) -> dict[tuple[str, ...], bool]:
+    """For each dotted name written anywhere in ``body``, whether its last
+    write is an unconditional ``= False`` in the scope itself; any later
+    write (nested, conditional or augmented) makes it ambiguous."""
+    finals: dict[tuple[str, ...], bool] = {}
     for node in body:
-        writes = [
-            child
-            for child in ast.walk(node)
-            if isinstance(child, (ast.Assign, ast.AnnAssign, ast.AugAssign))
-        ]
-        for assignment in writes:
+        for assignment in ast.walk(node):
+            if not isinstance(assignment, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                continue
             targets = (
                 assignment.targets
                 if isinstance(assignment, ast.Assign)
                 else [assignment.target]
             )
-            if any(_dotted(target) == parts for target in targets):
-                disabled = (
-                    assignment is node
-                    and isinstance(assignment, (ast.Assign, ast.AnnAssign))
-                    and isinstance(assignment.value, ast.Constant)
-                    and assignment.value.value is False
-                )
-    return disabled
+            disabled = (
+                assignment is node
+                and isinstance(assignment, (ast.Assign, ast.AnnAssign))
+                and isinstance(assignment.value, ast.Constant)
+                and assignment.value.value is False
+            )
+            for dotted in {_dotted(target) for target in targets}:
+                finals[dotted] = disabled
+    return finals
 
 
 def _cov_fail_under_flag(path, line, base: dict, head: dict) -> list[ConfigFinding]:
