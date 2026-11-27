@@ -58,7 +58,9 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="REF",
         help=(
             "Compare with the merge base of REF (for a pull request: its target, "
-            "e.g. origin/main). Default: HEAD, so only uncommitted changes count."
+            "e.g. origin/main). Default: HEAD, so only uncommitted changes count; "
+            "with none, the branch's commits are compared with the branch pull "
+            "requests merge into (origin/HEAD, else main or master)."
         ),
     )
     baseline.add_argument(
@@ -228,12 +230,23 @@ def run_done_command(argv: list[str], *, console: Console | None = None) -> int:
         )
         return EXIT_ERROR
 
+    # Without --base, a clean checkout is compared with its target branch.
+    base = args.base or result.comparison.base_ref
     if args.format == "json":
         print(json.dumps(receipt, indent=2))
     elif args.format == "markdown":
         print(render_markdown(receipt))
     else:
         _print_text(out, receipt)
+        if base and not args.base:
+            out.print(
+                Text(
+                    f"Nothing is uncommitted, so this branch's commits were compared with {base}. "
+                    "Use --base REF to compare with another commit.",
+                    style="dim",
+                ),
+                soft_wrap=True,
+            )
         for problem in result.config.problems:
             out.print(Text(f"Setting ignored: {problem}", style="yellow"))
         if written is not None:
@@ -244,13 +257,13 @@ def run_done_command(argv: list[str], *, console: Console | None = None) -> int:
                 )
             )
         if args.map:
-            _print_change_map(out, args.path, args.base, "text")
+            _print_change_map(out, args.path, base, "text")
         elif not args.session:
-            out.print(Text(f"See what to read and what is proven unchanged: {_map_command(args.path, args.base)}", style="dim"))
+            out.print(Text(f"See what to read and what is proven unchanged: {_map_command(args.path, base)}", style="dim"))
         if not args.session:
             out.print(Text("See every run stage by stage: skylos open, then the Pipeline tab", style="dim"))
     if args.map and args.format == "markdown":
-        _print_change_map(out, args.path, args.base, "markdown")
+        _print_change_map(out, args.path, base, "markdown")
 
     _write_step_summary(lambda: render_markdown(receipt))
     return EXIT_PASS if receipt["verdict"] == "pass" else EXIT_BLOCKED

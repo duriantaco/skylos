@@ -311,8 +311,11 @@ def test_allow_preexisting_failures_lets_only_verified_ones_pass(tmp_path: Path)
 
 def test_allow_preexisting_failures_never_applies_against_head(tmp_path: Path):
     root = _make_repo(tmp_path, "allow_preexisting_failures = true\n")
-    # Without --base the base is HEAD, which an agent's own commits can move.
+    # Without --base, uncommitted work is compared with HEAD, which an agent's
+    # own commits can move.
+    _write(root, "NOTES.md", "work in progress\n")
     result = run(root)
+    assert result.comparison.base_source == "head"
     assert _origins(result) == {"tests/test_calc.py::test_mul": "preexisting"}
     assert result.verdict == "fail"
     assert _tests_check(result).failure_origins["allowed"] is False

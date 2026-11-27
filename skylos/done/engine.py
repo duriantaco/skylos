@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from skylos.done.base import Comparison, open_comparison
+from skylos.done.base import Comparison, open_comparison, open_default_comparison
 from skylos.done.checks import CHECKS, RUN_ORDER, CheckContext, CheckResult, run_check
 from skylos.done.config import (
     CHECK_IDS,
@@ -63,6 +63,8 @@ def run(
         from skylos.done.session import open_session_comparison
 
         comparison = open_session_comparison(path, session_id)
+    elif base_ref is None:
+        comparison = open_default_comparison(path)
     else:
         comparison = open_comparison(path, base_ref)
     # The change under review never supplies its own settings: they come

@@ -1,8 +1,9 @@
 """What a change is compared with, and what it changed.
 
 The base is a commit: the merge base of ``--base`` for a pull request, or
-HEAD when no base is given. The head is the working tree, so committed,
-staged, unstaged and untracked (non-ignored) edits all count.
+HEAD when no base is given (the target branch's merge base when nothing is
+uncommitted). The head is the working tree, so committed, staged, unstaged
+and untracked (non-ignored) edits all count.
 
 Every Git call runs with repository-configured helpers disabled (no external
 diff, textconv, filters or hooks): the repository under check is untrusted.
@@ -40,6 +41,10 @@ _SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
 class DoneError(Exception):
     """A problem the user must fix before the gate can run (said plainly)."""
+
+
+class NothingToCompare(DoneError):
+    """No ``--base``, no uncommitted changes, and no committed change to check."""
 
 
 def is_runtime_path(path: str) -> bool:
@@ -356,6 +361,50 @@ def open_comparison(path: str | Path, base_ref: str | None = None) -> Comparison
         _context=context,
         _untracked=untracked,
         base_ref=base_ref or None,
+    )
+
+
+def target_branch(root: Path) -> str | None:
+    """The branch a pull request from here merges into (origin/HEAD, else
+    main or master), or None when there is none or it is checked out here."""
+    from skylos.commands.setup_cmd import current_branch, default_base
+
+    base = default_base(root)
+    if not base or base == current_branch(root):
+        return None
+    return base
+
+
+def open_default_comparison(path: str | Path) -> Comparison:
+    """What ``skylos done`` without ``--base`` checks.
+
+    Uncommitted changes are compared with HEAD. When there are none, the work
+    is in commits: they are compared with the merge base of the branch a pull
+    request would merge into. When that finds nothing either, there is nothing
+    to check, and a pass would vouch for nothing.
+    """
+    comparison = open_comparison(path)
+    if comparison.changed:
+        return comparison
+    target = target_branch(comparison.root)
+    if target is None:
+        from skylos.commands.setup_cmd import default_base
+
+        checked_out = default_base(comparison.root)
+        reason = (
+            f"{checked_out}, the branch pull requests merge into, is checked out"
+            if checked_out
+            else "no branch to compare with (Skylos looks for origin/HEAD, then main or master)"
+        )
+    else:
+        committed = open_comparison(path, target)
+        if committed.changed:
+            return committed
+        reason = f"this branch has no changes from {target}"
+    raise NothingToCompare(
+        f"nothing to compare: there are no uncommitted changes and {reason}. "
+        "To check commits, name the commit to compare with, for example "
+        "skylos done --base HEAD~1"
     )
 
 

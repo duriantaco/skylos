@@ -11,7 +11,7 @@ It gives no opinions and writes no style comments: each check passes or
 fails with evidence, the way CI does.
 
 ```bash
-skylos done                     # uncommitted changes, compared with HEAD
+skylos done                     # uncommitted changes, compared with HEAD (see below)
 skylos done --session SESSION   # all changes since the agent session began
 skylos done --base origin/main  # a pull request, compared with its merge base
 skylos done receipt             # print the latest receipt again
@@ -19,7 +19,18 @@ skylos done map --base origin/main  # what the change touches, riskiest first
 ```
 
 Exit codes: `0` pass, `1` a blocking check failed or did not finish, `2`
-Skylos could not run (for example, the base is not fetched).
+Skylos could not run (for example, the base is not fetched, or there is
+nothing to compare).
+
+**Without `--base`.** Uncommitted changes are compared with HEAD. When
+nothing is uncommitted, the work is in commits, so `skylos done` compares
+them with the merge base of the branch pull requests merge into
+(`origin/HEAD`, else `origin/main`, `origin/master`, `main` or `master`), as
+`--base` would, and says so under the verdict. When that finds no changes
+either (on `main` itself, or a branch with no commits of its own), there is
+nothing to check: it exits `2`, writes no receipt and says to pass `--base`,
+for example `skylos done --base HEAD~1`. It never passes an empty
+comparison. With `--base`, the base you name is used as is.
 
 To review the change itself, `skylos done map` lists each changed function
 with its old and new code, its callers and removed security checks; `--map`
@@ -369,7 +380,8 @@ FAIL       Tests pass when Skylos runs them: 3 of 5 tests failed: 2 introduced (
 ```
 
 The base is the one the run compares with: the merge base for `--base`,
-the session start for `--session` and the Stop hook, and HEAD otherwise. The
+the session start for `--session` and the Stop hook, and HEAD otherwise (the
+target branch's merge base when nothing is uncommitted). The
 agent's Stop-hook message starts with the same answer, for example: "2 failing
 tests are new in this change: …; 1 was already failing on origin/main (merge
 base 1a2b3c4): … Fix the 2 new failures before saying you are done."
@@ -380,8 +392,9 @@ already-failing tests stop blocking, a person sets
 `allow_preexisting_failures = true` in the base's `[tool.skylos.done]`.
 Then the check passes only if every failing test is labeled already
 failing; introduced, new and not-checked failures still block, and the
-receipt says the allowance was used. The setting applies only with `--base`
-or `--session` (including the Stop hook). It never applies against HEAD,
+receipt says the allowance was used. The setting applies only against a
+merge base or a session start (`--base`, `--session`, the Stop hook, or
+committed work checked without `--base`). It never applies against HEAD,
 because an agent's own commits would count as the base there.
 
 **When a failure is "not checked".** A failure is labeled already failing
@@ -484,8 +497,10 @@ blocking guards to pass, including the checks for tampering with tests and setti
 
 Settings live in `[tool.skylos.done]` and are read from the **base commit**,
 never from the working tree: for `--base origin/main` from the tip of
-`origin/main`; for `--session` from HEAD when the session began; otherwise
-from current HEAD. A session cannot loosen its own gate by committing new settings.
+`origin/main`; for `--session` from HEAD when the session began; for
+committed work checked without `--base`, from the tip of the target branch;
+otherwise from current HEAD. A session cannot loosen its own gate by committing
+new settings.
 
 ```toml
 [tool.skylos.done]

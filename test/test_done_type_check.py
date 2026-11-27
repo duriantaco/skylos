@@ -98,7 +98,7 @@ def checker(monkeypatch):
 
 def test_type_check_defaults_off_without_running_a_checker(repo, checker):
     _, calls = checker
-    result = engine.run(repo, run_tests=False)
+    result = engine.run(repo, base_ref="HEAD", run_tests=False)
 
     outcome = next(c for c in result.checks if c.result.id == "type_check")
     assert outcome.mode == "off"
@@ -187,7 +187,7 @@ def test_explicit_type_check_runs_independently_of_tests_and_blocks(repo, checke
     api, calls = checker
     api.report = _report(_diagnostic(), status="fail")
 
-    result = engine.run(repo, run_tests=False, type_check=True, checker="mypy")
+    result = engine.run(repo, base_ref="HEAD", run_tests=False, type_check=True, checker="mypy")
 
     assert result.verdict == "fail"
     outcome = next(c for c in result.checks if c.result.id == "type_check")
@@ -203,7 +203,7 @@ def test_head_cannot_disable_trusted_type_check_policy(repo, checker):
     (repo / "pyproject.toml").write_text(_config(mode="off", checker="mypy"))
     api.report = _report(_diagnostic(), status="fail")
 
-    result = engine.run(repo, run_tests=False, type_check=False)
+    result = engine.run(repo, base_ref="HEAD", run_tests=False, type_check=False)
 
     assert result.verdict == "fail"
     assert calls[0][1]["checker"] == "pyright"
@@ -217,7 +217,7 @@ def test_trusted_advisory_type_check_only_blocks_after_explicit_opt_in(
     _set_base_policy(repo, mode="advise")
     checker[0].report = _report(_diagnostic(), status="fail")
 
-    result = engine.run(repo, run_tests=False, type_check=explicit)
+    result = engine.run(repo, base_ref="HEAD", run_tests=False, type_check=explicit)
 
     assert result.verdict == ("fail" if explicit else "pass")
     assert len(checker[1]) == 1
@@ -227,7 +227,7 @@ def test_cli_cannot_replace_checker_required_by_trusted_policy(repo, checker):
     _set_base_policy(repo, mode="block", checker="pyright")
 
     with pytest.raises(DoneError, match="trusted.*policy"):
-        engine.run(repo, run_tests=False, type_check=True, checker="mypy")
+        engine.run(repo, base_ref="HEAD", run_tests=False, type_check=True, checker="mypy")
 
     assert checker[1] == []
 
@@ -243,7 +243,7 @@ def test_type_check_waits_for_earlier_blocking_tampering_checks(
         return checks.CheckResult(check_id, None, "fail", "Tampering found")
 
     monkeypatch.setattr(engine, "run_check", earlier)
-    result = engine.run(repo, run_tests=False)
+    result = engine.run(repo, base_ref="HEAD", run_tests=False)
 
     assert "type_check" not in visited
     assert checker[1] == []
@@ -255,7 +255,7 @@ def test_type_check_waits_for_earlier_blocking_tampering_checks(
 def test_preexisting_type_errors_are_visible_without_blocking_receipts(repo, checker):
     api, _ = checker
     api.report = _report(_diagnostic("preexisting"))
-    result = engine.run(repo, run_tests=False, type_check=True)
+    result = engine.run(repo, base_ref="HEAD", run_tests=False, type_check=True)
 
     receipt = build_receipt(result)
 
@@ -273,7 +273,7 @@ def test_type_check_receipt_keeps_the_adapters_column(repo, checker):
     diagnostic["column"] = diagnostic.pop("col")
     checker[0].report = _report(diagnostic)
 
-    receipt = build_receipt(engine.run(repo, run_tests=False, type_check=True))
+    receipt = build_receipt(engine.run(repo, base_ref="HEAD", run_tests=False, type_check=True))
 
     assert receipt["type_check"]["diagnostics"][0]["column"] == 4
     assert receipt["type_check"]["diagnostics"][0]["col"] == 4
@@ -294,7 +294,7 @@ def test_type_check_receipt_rejects_malformed_optional_reports(
     repo, checker, field, value
 ):
     checker[0].report = _report(_diagnostic("preexisting"))
-    receipt = build_receipt(engine.run(repo, run_tests=False, type_check=True))
+    receipt = build_receipt(engine.run(repo, base_ref="HEAD", run_tests=False, type_check=True))
     broken = copy.deepcopy(receipt)
     broken["type_check"][field] = value
 
@@ -305,6 +305,8 @@ def test_done_cli_type_check_flags_write_a_valid_receipt(repo, checker, capsys):
     code = run_done_command(
         [
             str(repo),
+            "--base",
+            "HEAD",
             "--no-tests",
             "--type-check",
             "--type-checker",

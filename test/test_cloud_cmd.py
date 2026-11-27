@@ -344,7 +344,14 @@ def repo(tmp_path, monkeypatch):
     return root
 
 
-def _receipt_for(root, *, status="pass"):
+def _branch_commit(root, text="VALUE = 1\n"):
+    """Commit a change on feat/x, so the checkout has work to compare with main."""
+    _git(root, "checkout", "-qB", "feat/x")
+    write_fixture(root, Path("feature.py"), text, overwrite=True)
+    _commit(root, "change")
+
+
+def _receipt_for(root, *, status="pass", base_ref="main"):
     check = CheckResult(
         id="tests_pass",
         rule="SKY-A113",
@@ -353,7 +360,11 @@ def _receipt_for(root, *, status="pass"):
         evidence={"summary": "Test verification result"},
     )
     result = DoneResult(
-        open_comparison(root), DoneConfig(), [CheckOutcome("block", check)], status, 0.0
+        open_comparison(root, base_ref),
+        DoneConfig(),
+        [CheckOutcome("block", check)],
+        status,
+        0.0,
     )
     return build_receipt(result)
 
@@ -391,6 +402,7 @@ def _receipt_flags(root):
 
 
 def test_a_fresh_receipt_for_head_rides_on_the_upload(repo, monkeypatch, capsys):
+    _branch_commit(repo)
     assert write_receipt(repo, _receipt_for(repo)) is not None
     seen = _scan_spy(monkeypatch)
     monkeypatch.setattr(done_cmd, "run_done_command", _no_scan)
@@ -402,45 +414,58 @@ def test_a_fresh_receipt_for_head_rides_on_the_upload(repo, monkeypatch, capsys)
 
 
 def test_without_a_receipt_done_runs_against_the_base_first(repo, monkeypatch, capsys):
-    _git(repo, "checkout", "-qb", "feat/x")
-    write_fixture(
-        repo,
-        (repo / "shop.py").relative_to(repo),
-        "def total(items):\n    return sum(items) + 0\n",
-        overwrite=True,
-    )
-    _commit(repo, "change")
+    _branch_commit(repo)
     seen = _scan_spy(monkeypatch)
     calls = _fake_done(monkeypatch, repo)
 
     assert run_cloud_command([str(repo)], cli_module=cli) == 0
 
     out = capsys.readouterr().out
-    assert calls == [[str(repo), "--base", "main"]]
+    # Plain `skylos done` on a clean checkout compares with main's merge base.
+    assert calls == [[str(repo)]]
     assert seen == [([str(repo), "-a", "--upload", *_receipt_flags(repo)], None)]
     assert cloud_cmd.DONE_RUNNING in out
     assert "Verdict: PASS" in out
     assert read_receipt(repo / ".skylos/receipts/latest.json")["verdict"] == "pass"
 
 
-def test_on_the_base_branch_done_compares_with_head(repo, monkeypatch):
-    _scan_spy(monkeypatch)
+def test_on_the_base_branch_with_nothing_to_compare_done_does_not_run(
+    repo, monkeypatch
+):
+    seen = _scan_spy(monkeypatch)
     calls = _fake_done(monkeypatch, repo)
 
     assert run_cloud_command([str(repo)], cli_module=cli) == 0
 
-    assert calls == [[str(repo)]]
+    assert calls == []
+    assert seen == [([str(repo), "-a", "--upload"], cloud_cmd.NOTHING_TO_COMPARE)]
+
+
+@pytest.mark.parametrize("on_branch", [True, False])
+def test_a_receipt_that_compared_head_with_itself_is_not_uploaded(
+    repo, monkeypatch, on_branch
+):
+    # Plain `skylos done` before this fix compared a clean HEAD with HEAD.
+    if on_branch:
+        _branch_commit(repo)
+    assert write_receipt(repo, _receipt_for(repo, base_ref=None)) is not None
+    seen = _scan_spy(monkeypatch)
+    calls = _fake_done(monkeypatch, repo)
+
+    assert run_cloud_command([str(repo)], cli_module=cli) == 0
+
+    if on_branch:
+        assert calls == [[str(repo)]]
+        assert seen[0][0][-2:] == _receipt_flags(repo)
+    else:
+        assert calls == []
+        assert seen == [([str(repo), "-a", "--upload"], cloud_cmd.NOTHING_TO_COMPARE)]
 
 
 def test_a_receipt_for_another_commit_makes_done_run_again(repo, monkeypatch):
+    _branch_commit(repo)
     assert write_receipt(repo, _receipt_for(repo)) is not None
-    write_fixture(
-        repo,
-        (repo / "shop.py").relative_to(repo),
-        "def total(items):\n    return sum(items) + 0\n",
-        overwrite=True,
-    )
-    _commit(repo, "change")
+    _branch_commit(repo, "VALUE = 2\n")
     seen = _scan_spy(monkeypatch)
     calls = _fake_done(monkeypatch, repo)
 
@@ -528,6 +553,7 @@ def test_a_receipt_passed_by_hand_is_not_run_again(repo, monkeypatch):
 
 
 def test_a_failed_done_still_uploads_with_its_fail_receipt(repo, monkeypatch, capsys):
+    _branch_commit(repo)
     seen = _scan_spy(monkeypatch)
     calls = _fake_done(monkeypatch, repo, status="fail")
 
@@ -542,6 +568,7 @@ def test_a_failed_done_still_uploads_with_its_fail_receipt(repo, monkeypatch, ca
 def test_done_that_could_not_run_leaves_the_upload_without_a_receipt(
     repo, monkeypatch, capsys
 ):
+    _branch_commit(repo)
     seen = _scan_spy(monkeypatch)
     _fake_done(monkeypatch, repo, code=done_cmd.EXIT_ERROR)
 
@@ -689,6 +716,7 @@ def test_cloud_scan_sends_the_receipt_of_this_commit(monkeypatch, capsys, tmp_pa
     )
     _git(tmp_path, "init", "-q", "-b", "main")
     _commit(tmp_path, "start")
+    _branch_commit(tmp_path)
     assert write_receipt(tmp_path, _receipt_for(tmp_path)) is not None
     uploaded = []
     monkeypatch.setattr(

@@ -64,6 +64,7 @@ DONE_NOT_SENT = "Done receipt not sent: {reason}"
 DONE_COULD_NOT_RUN = "skylos done could not run (see above)"
 NO_DONE_TABLE = "no Done table in this repo (skylos setup adds one)"
 DONE_TABLE_UNCOMMITTED = "the Done table in {name} is not committed yet"
+NOTHING_TO_COMPARE = "no Done receipt: no changes from the branch this merges into"
 
 
 CHECK_FLAGS = frozenset(
@@ -213,24 +214,18 @@ def _receipt_flag_given(argv: Sequence[str]) -> bool:
     )
 
 
-def _done_base(root: Path) -> str | None:
-    from skylos.commands.setup_cmd import current_branch, default_base
-
-    base = default_base(root)
-    if not base or base == current_branch(root):
-        return None
-    return base
-
-
 def _run_done(root: Path, console: Console) -> int:
     from skylos.commands.done_cmd import run_done_command
 
-    argv = [str(root)]
-    base = _done_base(root)
-    if base:
-        argv += ["--base", base]
+    # On a clean checkout, plain `skylos done` compares the branch's commits
+    # with the merge base of the branch pull requests merge into.
     console.print(f"[dim]{DONE_RUNNING}[/dim]", soft_wrap=True)
-    return run_done_command(argv, console=Console(file=io.StringIO()))
+    return run_done_command([str(root)], console=Console(file=io.StringIO()))
+
+
+def _checked_nothing(receipt: dict) -> bool:
+    """A clean receipt whose base is HEAD itself compared HEAD with HEAD."""
+    return receipt["base"]["sha"] == receipt["head"]["sha"]
 
 
 def _working_tree_table_file(root: Path) -> str | None:
@@ -249,7 +244,12 @@ def _working_tree_table_file(root: Path) -> str | None:
 def done_receipt_argv(project_root, console: Console) -> tuple[list[str], str | None]:
     """Scan flags carrying this commit's Done receipt, and the note for the Sent line."""
     from skylos.commands.done_cmd import EXIT_ERROR
-    from skylos.done.base import DoneError, open_comparison
+    from skylos.done.base import (
+        DoneError,
+        NothingToCompare,
+        open_comparison,
+        open_default_comparison,
+    )
     from skylos.done.config import base_config_text, parse_done_config
     from skylos.done.receipt import (
         LATEST_NAME,
@@ -272,11 +272,17 @@ def done_receipt_argv(project_root, console: Console) -> tuple[list[str], str | 
     flags = ["--done-receipt", str(receipt_path)]
     if receipt_path.is_file():
         receipt, _error = load_receipt_for_upload(receipt_path, comparison.root)
-        if receipt is not None:
+        if receipt is not None and not _checked_nothing(receipt):
             return flags, None
     if comparison.head_dirty:
         console.print(f"[warn]{DONE_NOT_SENT_DIRTY}[/warn]", soft_wrap=True)
         return [], None
+    try:
+        open_default_comparison(comparison.root)
+    except NothingToCompare:
+        return [], NOTHING_TO_COMPARE
+    except DoneError:
+        pass  # skylos done reports it below
     if _run_done(comparison.root, console) == EXIT_ERROR:
         console.print(
             f"[warn]{DONE_NOT_SENT.format(reason=DONE_COULD_NOT_RUN)}[/warn]",

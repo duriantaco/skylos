@@ -729,12 +729,9 @@ def _session_rules_text(root: Path, configured: bool) -> str:
 
 def _done_base_hint(root: Path) -> str:
     """The base ``skylos open`` would compare with: origin/HEAD, else main/master."""
-    from skylos.commands.setup_cmd import current_branch, default_base
+    from skylos.done.base import target_branch
 
-    base = default_base(root)
-    if not base or base == current_branch(root):
-        return "HEAD"
-    return base
+    return target_branch(root) or "HEAD"
 
 
 def _handle_pre_edit(payload, root, client, deps, record):

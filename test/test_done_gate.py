@@ -13,7 +13,12 @@ import pytest
 
 from skylos.done import checks as done_checks
 from skylos.core.safe_cache_io import write_text_no_symlink
-from skylos.done.base import DoneError, added_lines_from_diff, open_comparison
+from skylos.done.base import (
+    DoneError,
+    NothingToCompare,
+    added_lines_from_diff,
+    open_comparison,
+)
 from skylos.done.checks import CheckContext, check_gate_tampering, check_secrets
 from skylos.done.config import DEFAULT_MODES, DoneConfig, parse_done_config
 from skylos.done.engine import CheckOutcome, decide_verdict, run
@@ -21,6 +26,7 @@ from skylos.done.inventory import collect_tests, compare_inventories
 from skylos.done.receipt import (
     build_receipt,
     load_receipt_for_upload,
+    read_receipt,
     render_markdown,
     render_text,
     validate_receipt,
@@ -1522,6 +1528,62 @@ def test_done_command_exit_codes_and_json(repo: Path, capsys):
     )
     capsys.readouterr()
     assert run_done_command([str(repo), "--base", "nope"]) == 2
+
+
+def test_plain_done_on_committed_work_compares_with_the_target_branch(
+    repo: Path, capsys
+):
+    from skylos.commands.done_cmd import run_done_command
+
+    # Deleting one test and skipping another, then committing, left nothing
+    # uncommitted: HEAD was compared with HEAD and passed.
+    _write(
+        repo,
+        "tests/test_calc.py",
+        TESTS.replace("def test_sub():\n    assert sub(3, 1) == 2\n\n\n", "").replace(
+            "def test_add_negative", "@pytest.mark.skip\ndef test_add_negative"
+        ),
+    )
+    _commit(repo)
+
+    assert run_done_command([str(repo), "--no-tests"]) == 1
+    out = capsys.readouterr().out
+    base = _git(repo, "merge-base", "main", "HEAD").strip()
+    assert f"base {base[:7]} (merge base)" in out
+    assert "test_sub was deleted" in out
+    assert "test_add_negative now skips" in out
+    assert "Verdict: PASS" not in out
+    assert "compared with main" in out
+    assert "skylos done map" in out and "--base main" in out
+
+    result = run(repo, run_tests=False)
+    assert (result.comparison.base_sha, result.comparison.base_source) == (
+        base,
+        "merge_base",
+    )
+    # Uncommitted changes are still compared with HEAD.
+    _write(repo, "app/new.py", "VALUE = 1\n")
+    assert run(repo, run_tests=False).comparison.base_source == "head"
+
+
+@pytest.mark.parametrize("branch", ["main", "feature"])
+def test_plain_done_with_nothing_to_compare_never_passes(
+    repo: Path, capsys, branch: str
+):
+    from skylos.commands.done_cmd import run_done_command
+
+    _git(repo, "switch", "-q", branch)
+
+    assert run_done_command([str(repo), "--no-tests"]) == 2
+    captured = capsys.readouterr()
+    assert "PASS" not in captured.out
+    assert "nothing to compare: there are no uncommitted changes" in captured.err
+    assert "skylos done --base HEAD~1" in captured.err
+    assert read_receipt(repo / ".skylos" / "receipts" / "latest.json") is None
+    with pytest.raises(NothingToCompare):
+        run(repo, run_tests=False)
+    # An explicit base is the caller's choice and keeps its meaning.
+    assert run(repo, base_ref="HEAD", run_tests=False).verdict == "incomplete"
 
 
 def test_done_command_writes_the_github_step_summary(
