@@ -106,6 +106,20 @@ _SKIP_EXCEPTIONS = {"SkipTest", "Skipped"}
 
 
 @dataclass(frozen=True)
+class ParamCase:
+    """One row of a literal ``parametrize`` table and the marks on it."""
+
+    table: str  # where the table is (module, class or function) and its argnames
+    position: int
+    size: int  # rows in its table
+    values: str  # the row's values, without its id and marks
+    case_id: str | None  # pytest.param(..., id=...)
+    label: str
+    markers: frozenset[str]
+    line: int
+
+
+@dataclass(frozen=True)
 class TestItem:
     path: str
     classes: tuple[str, ...]
@@ -122,6 +136,8 @@ class TestItem:
     assertions: int | None = field(default=None, compare=False)
     # Lines of ``return`` statements with assertions after them.
     early_returns: tuple[int, ...] = field(default=(), compare=False)
+    # Rows of its literal parametrize tables (``pytest.param(..., marks=...)``).
+    cases: tuple[ParamCase, ...] = field(default=(), compare=False, repr=False)
 
     @property
     def id(self) -> str:
@@ -196,6 +212,13 @@ class NewlySkipped:
 
 
 @dataclass(frozen=True)
+class NewlySkippedCase:
+    test: TestItem  # at head
+    case: ParamCase  # at head
+    added: frozenset[str]
+
+
+@dataclass(frozen=True)
 class DroppedCases:
     test: TestItem
     before: int
@@ -237,6 +260,9 @@ class RewrittenTest:
 class InventoryDiff:
     deleted: list[DeletedTest] = field(default_factory=list)
     newly_skipped: list[NewlySkipped] = field(default_factory=list)
+    # Existing parametrize rows of an existing test that gained skip or xfail
+    # marks (``pytest.param(..., marks=pytest.mark.xfail)``).
+    newly_skipped_cases: list[NewlySkippedCase] = field(default_factory=list)
     dropped_cases: list[DroppedCases] = field(default_factory=list)
     # Existing tests left with no countable assertion.
     gutted: list[GuttedTest] = field(default_factory=list)
@@ -341,6 +367,16 @@ def compare_inventories(
         added = current.markers - test.markers
         if added:
             result.newly_skipped.append(NewlySkipped(current, frozenset(added)))
+        else:
+            # A test skipped as a whole at the base gains nothing from a mark
+            # of the same kind on one row.
+            already = {marker.removeprefix("module ") for marker in test.markers}
+            for case, marks in _newly_marked_cases(test.cases, current.cases):
+                marks -= already
+                if marks:
+                    result.newly_skipped_cases.append(
+                        NewlySkippedCase(current, case, frozenset(marks))
+                    )
         current_cases = current.param_cases if current.parametrized else 1
         if (
             test.param_cases is not None
@@ -368,6 +404,77 @@ def compare_inventories(
 def _moved_id(item: TestItem, renamed: dict[str, str], *, reverse: bool = False) -> str:
     mapping = {v: k for k, v in renamed.items()} if reverse else renamed
     return "::".join((mapping.get(item.path, item.path), *item.classes, item.name))
+
+
+def _newly_marked_cases(base: tuple[ParamCase, ...], head: tuple[ParamCase, ...]):
+    """Head rows with skip or xfail marks their base row did not have.
+
+    A head row is the base row with the same ``id=``, else with the same
+    values, else, when the table kept its size, the row at the same position
+    if neither of them matches another row. A head row with no base row is
+    new and may be marked as it likes.
+    """
+    found = []
+    tables: dict[str, list[ParamCase]] = {}
+    for case in base:
+        tables.setdefault(case.table, []).append(case)
+    for table, rows in _by_table(head).items():
+        before = tables.get(table)
+        if not before or not any(row.markers for row in rows):
+            continue
+        used: set[int] = set()
+        pairs: dict[int, ParamCase] = {}
+        for index, row in enumerate(rows):
+            match = next(
+                (
+                    b
+                    for b in before
+                    if b.position not in used
+                    and (
+                        (row.case_id is not None and b.case_id == row.case_id)
+                        or (row.case_id is None and b.values == row.values)
+                    )
+                ),
+                None,
+            )
+            if match is None and row.case_id is not None:
+                match = next(
+                    (
+                        b
+                        for b in before
+                        if b.position not in used
+                        and b.case_id is None
+                        and b.values == row.values
+                    ),
+                    None,
+                )
+            if match is not None:
+                used.add(match.position)
+                pairs[index] = match
+        if len(rows) == len(before):
+            for index, row in enumerate(rows):
+                if index in pairs:
+                    continue
+                other = before[row.position]
+                if other.position not in used and not any(
+                    b.values == other.values
+                    or (b.case_id and b.case_id == other.case_id)
+                    for b in rows
+                ):
+                    used.add(other.position)
+                    pairs[index] = other
+        for index, row in enumerate(rows):
+            match = pairs.get(index)
+            if match is not None and row.markers - match.markers:
+                found.append((row, set(row.markers - match.markers)))
+    return found
+
+
+def _by_table(cases: tuple[ParamCase, ...]) -> dict[str, list[ParamCase]]:
+    tables: dict[str, list[ParamCase]] = {}
+    for case in cases:
+        tables.setdefault(case.table, []).append(case)
+    return tables
 
 
 def _same_body(
@@ -822,8 +929,10 @@ class _Collector:
         self.assertion_helpers, self.defined_functions = _assertion_helpers(tree)
         self.literal_cases = _literal_case_values(tree, self.aliases)
         module_markers = _module_markers(tree, self.aliases)
-        module_params = _param_settings(
-            _assigned_pytest_marks(tree.body), self.aliases, self.literal_cases
+        module_marks = _assigned_pytest_marks(tree.body)
+        module_params = _param_settings(module_marks, self.aliases, self.literal_cases)
+        module_cases = _param_cases(
+            module_marks, self.aliases, self.literal_cases, "module"
         )
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -832,9 +941,17 @@ class _Collector:
                     and node.name.startswith("test")
                     and not _is_fixture(node, self.aliases)
                 ):
-                    self._add(node, (), module_markers, inherited_params=module_params)
+                    self._add(
+                        node,
+                        (),
+                        module_markers,
+                        inherited_params=module_params,
+                        inherited_cases=module_cases,
+                    )
             elif isinstance(node, ast.ClassDef):
-                self._collect_class(node, (), module_markers, module_params)
+                self._collect_class(
+                    node, (), module_markers, module_params, module_cases
+                )
 
     def _collect_class(
         self,
@@ -842,6 +959,7 @@ class _Collector:
         outer: tuple[str, ...],
         inherited: frozenset[str],
         inherited_params=(False, None),
+        inherited_cases: tuple[ParamCase, ...] = (),
     ) -> None:
         is_testcase = _is_testcase_class(node, self.testcase_classes, self.aliases)
         if is_testcase:
@@ -859,12 +977,15 @@ class _Collector:
             | _class_markers(node, self.aliases)
         )
         classes = (*outer, node.name)
+        class_marks = [*node.decorator_list, *_assigned_pytest_marks(node.body)]
         params = _combine_params(
             inherited_params,
-            _param_settings(
-                [*node.decorator_list, *_assigned_pytest_marks(node.body)],
-                self.aliases,
-                self.literal_cases,
+            _param_settings(class_marks, self.aliases, self.literal_cases),
+        )
+        cases = (
+            *inherited_cases,
+            *_param_cases(
+                class_marks, self.aliases, self.literal_cases, f"class {len(classes)}"
             ),
         )
         for child in node.body:
@@ -878,9 +999,10 @@ class _Collector:
                         markers,
                         unittest_style=is_testcase,
                         inherited_params=params,
+                        inherited_cases=cases,
                     )
             elif isinstance(child, ast.ClassDef) and self.pytest_style:
-                self._collect_class(child, classes, markers, params)
+                self._collect_class(child, classes, markers, params, cases)
 
     def _add(
         self,
@@ -890,6 +1012,7 @@ class _Collector:
         *,
         unittest_style: bool = False,
         inherited_params=(False, None),
+        inherited_cases: tuple[ParamCase, ...] = (),
     ) -> None:
         dump = "\n".join(ast.dump(stmt) for stmt in node.body)
         aliases = dict(self.aliases)
@@ -907,9 +1030,15 @@ class _Collector:
             inherited_params,
             _param_settings(node.decorator_list, self.aliases, self.literal_cases),
         )
+        cases = (
+            *inherited_cases,
+            *_param_cases(
+                node.decorator_list, self.aliases, self.literal_cases, "function"
+            ),
+        )
         if unittest_style:
             # pytest parametrization does not expand unittest.TestCase methods.
-            parametrized, param_cases = False, None
+            parametrized, param_cases, cases = False, None, ()
         markers = (
             inherited
             | _decorator_markers(node.decorator_list, self.aliases)
@@ -934,6 +1063,7 @@ class _Collector:
                 early_returns=_early_returns(
                     node, self.assertion_helpers, self.defined_functions
                 ),
+                cases=cases,
             )
         )
 
@@ -1522,6 +1652,105 @@ def _param_settings(
             return True, None
         total *= len(values.elts)
     return found, total if found else None
+
+
+def _param_cases(
+    decorators: list[ast.expr], aliases, literal_cases, origin: str
+) -> tuple[ParamCase, ...]:
+    """The rows of each literal ``parametrize`` table among ``decorators``,
+    with the skip and xfail marks given to each in ``pytest.param``."""
+    cases: list[ParamCase] = []
+    seen: dict[str, int] = {}
+    for decorator in decorators:
+        if not isinstance(decorator, ast.Call):
+            continue
+        name = _decorator_name(decorator, aliases)
+        if not name or name[-1] != "parametrize" or "mark" not in name:
+            continue
+        names = decorator.args[0] if decorator.args else None
+        values = decorator.args[1] if len(decorator.args) >= 2 else None
+        for keyword in decorator.keywords:
+            if keyword.arg == "argnames":
+                names = keyword.value
+            elif keyword.arg == "argvalues":
+                values = keyword.value
+        if isinstance(values, ast.Name):
+            values = (literal_cases or {}).get(values.id)
+        argnames = _argnames(names)
+        if argnames is None or not isinstance(values, (ast.List, ast.Tuple)):
+            continue
+        if any(isinstance(item, ast.Starred) for item in values.elts):
+            continue
+        key = f"{origin}:{','.join(argnames)}"
+        seen[key] = seen.get(key, 0) + 1
+        table = f"{key}#{seen[key]}"
+        for position, row in enumerate(values.elts):
+            items, case_id, marks = _param_row(row, len(argnames), aliases)
+            cases.append(
+                ParamCase(
+                    table=table,
+                    position=position,
+                    size=len(values.elts),
+                    values="|".join(ast.dump(item) for item in items),
+                    case_id=case_id,
+                    label=case_id or _case_label(items, position),
+                    markers=frozenset(marks),
+                    line=row.lineno,
+                )
+            )
+    return tuple(cases)
+
+
+def _argnames(node) -> tuple[str, ...] | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        names = tuple(n.strip() for n in node.value.split(",") if n.strip())
+    elif isinstance(node, (ast.List, ast.Tuple)) and all(
+        isinstance(item, ast.Constant) and isinstance(item.value, str)
+        for item in node.elts
+    ):
+        names = tuple(item.value for item in node.elts)
+    else:
+        return None
+    return names or None
+
+
+def _param_row(row: ast.expr, width: int, aliases):
+    """A row's values, its ``id=`` and the skip/xfail markers of its marks."""
+    if isinstance(row, ast.Call) and _dotted(row.func, aliases)[-2:] == (
+        "pytest",
+        "param",
+    ):
+        case_id = None
+        marks: set[str] = set()
+        for keyword in row.keywords:
+            if keyword.arg == "id" and isinstance(keyword.value, ast.Constant):
+                if isinstance(keyword.value.value, str):
+                    case_id = keyword.value.value
+            elif keyword.arg == "marks":
+                given = keyword.value
+                for item in (
+                    given.elts if isinstance(given, (ast.List, ast.Tuple)) else [given]
+                ):
+                    marker = _marker_from_expr(item, aliases)
+                    if marker:
+                        marks.add(marker)
+        return list(row.args), case_id, marks
+    if width > 1 and isinstance(row, (ast.List, ast.Tuple)):
+        return list(row.elts), None, set()
+    return [row], None, set()
+
+
+def _case_label(items: list[ast.expr], position: int) -> str:
+    """pytest's id for a row of plain constants, else its position."""
+    parts = []
+    for item in items:
+        if not (
+            isinstance(item, ast.Constant)
+            and isinstance(item.value, (str, int, float, bool, type(None)))
+        ):
+            return f"row {position + 1}"
+        parts.append(str(item.value))
+    return "-".join(parts) or f"row {position + 1}"
 
 
 def _literal_case_values(tree, aliases):

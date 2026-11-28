@@ -527,6 +527,17 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
                 f"({', '.join(sorted(skipped.added))})",
             )
         )
+    for skipped in diff.newly_skipped_cases:
+        findings.append(
+            Finding(
+                RULE_SKIPPED_TEST,
+                skipped.test.path,
+                skipped.case.line,
+                f"{skipped.test.local_id}[{skipped.case.label}] now skips or "
+                f"expects failure ({', '.join(sorted(skipped.added))} on an "
+                "existing parametrize case)",
+            )
+        )
     focused = newly_focused(js_base.focus, js_head.focus, renamed)
     for site in focused:
         findings.append(
@@ -597,7 +608,7 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
             - overwritten,
             "gutted": len(diff.gutted),
             "overwritten": overwritten,
-            "skipped": len(diff.newly_skipped),
+            "skipped": len(diff.newly_skipped) + len(diff.newly_skipped_cases),
             "focused": len(focused),
             "config_loosened": len(config_findings),
             "rewritten": len(diff.rewritten),
