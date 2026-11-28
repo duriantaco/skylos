@@ -1911,11 +1911,11 @@ def test_receipt_marks_every_advisory_finding(js_repo: Path):
     receipt = build_receipt(run(js_repo, run_tests=False))
     tampering = next(c for c in receipt["checks"] if c["id"] == "test_tampering")
     messages = [f["message"] for f in tampering["findings"]]
+    # The skip is reported once, as SKY-A111, not again as SKY-A101 advice.
     assert messages == [
         "math > subtracts two numbers now skips or expects failure (skip)",
         "(advice) old works was deleted together with the code it tests (feature "
         "removal: uses old from src/legacy.js, which was deleted)",
-        "(advice) Test was skipped or xfailed in this diff",
     ]
 
 

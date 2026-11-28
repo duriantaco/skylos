@@ -502,7 +502,9 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
     for item in config_findings:
         findings.append(Finding(RULE_TEST_CONFIG, item.file, item.line, item.message))
 
-    weakened = _assertion_weakening(comparison, head_tests, diff.matched)
+    weakened = _assertion_weakening(
+        comparison, head_tests, diff.matched, diff.newly_skipped
+    )
     findings += weakened
     overwritten = sum(
         f.blocking and "was overwritten in place" in f.message for f in findings
@@ -688,6 +690,7 @@ def _assertion_weakening(
     comparison: Comparison,
     head_tests: list[TestItem],
     matched: dict[str, TestItem],
+    newly_skipped: list | tuple = (),
 ) -> list[Finding]:
     from skylos.rules.ai_defect.assertion_weakening import detect_assertion_weakening
 
@@ -698,6 +701,7 @@ def _assertion_weakening(
     for test in head_tests:
         if test.id not in matched:
             new_test_ranges.setdefault(test.path, []).append((test.line, test.end_line))
+    skipped_ranges = _skipped_test_ranges(head_tests, newly_skipped)
     findings = []
     for changed in comparison.changed:
         if changed.status == "deleted" or not (
@@ -728,6 +732,15 @@ def _assertion_weakening(
                 for start, end in new_test_ranges.get(changed.path, ())
             ):
                 continue
+            if (
+                (item.get("metadata") or {}).get("weakening_type") == "test_disabled"
+                and line is not None
+                and any(
+                    start <= line <= end
+                    for start, end in skipped_ranges.get(changed.path, ())
+                )
+            ):
+                continue  # SKY-A111 already reports this test's new skip
             message = str(item.get("message") or "").removeprefix("AI defect: ")
             findings.append(
                 Finding(
@@ -739,6 +752,28 @@ def _assertion_weakening(
                 )
             )
     return findings
+
+
+def _skipped_test_ranges(
+    head_tests: list[TestItem], newly_skipped
+) -> dict[str, list[tuple[int, int]]]:
+    """Lines that belong to each newly skipped test: from the end of the test
+    before it in the file (its decorators, a class marker or ``pytestmark``
+    sit above it) to its own end."""
+    skipped = {item.test.id for item in newly_skipped}
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    by_file: dict[str, list[TestItem]] = {}
+    for test in head_tests:
+        by_file.setdefault(test.path, []).append(test)
+    for path, tests in by_file.items():
+        previous_end = 0
+        for test in sorted(tests, key=lambda t: t.line):
+            if test.id in skipped:
+                ranges.setdefault(path, []).append(
+                    (previous_end + 1, max(test.end_line, test.line))
+                )
+            previous_end = max(previous_end, test.end_line, test.line)
+    return ranges
 
 
 def _string_literal_lines(source: str | None) -> set[int]:
