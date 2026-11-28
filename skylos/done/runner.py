@@ -1189,8 +1189,12 @@ def escalate_missing(result: TestRunResult) -> TestRunResult:
         or result.missing_cases
         or result.unknown_cases
     ) and result.status == "pass":
+        from skylos.done.js_inventory import JsTestItem
+
         result.unescalated = (result.status, result.reason)
         result.status = "incomplete"
+        # JS/TS tests that passed on the base run (see base_evidence.py).
+        js_missing = sum(isinstance(test, JsTestItem) for test in result.missing)
         # Cases the base's own collection counted are named apart below.
         dropped_at_base = sum(
             before - after
@@ -1204,13 +1208,18 @@ def escalate_missing(result: TestRunResult) -> TestRunResult:
         silent = [
             f"{count} {noun}"
             for count, noun in (
-                (len(result.missing), "test(s)"),
+                (len(result.missing) - js_missing, "test(s)"),
                 (dropped, "parameter case(s)"),
                 (len(result.silent_files), "test file(s)"),
             )
             if count
         ]
         reasons = []
+        if js_missing:
+            reasons.append(
+                f"{js_missing} test(s) ran on the base but not here, "
+                "although their files did. Restore their execution."
+            )
         if silent:
             listed = (
                 f"{', '.join(silent[:-1])} and {silent[-1]}"

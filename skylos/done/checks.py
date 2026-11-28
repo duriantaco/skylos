@@ -770,9 +770,10 @@ def check_tests_pass(ctx: CheckContext) -> CheckResult:
         strict_evidence=ctx.strict_test_evidence,
     )
     ctx.test_run = result
-    from skylos.done.base_evidence import check_case_totals
+    from skylos.done.base_evidence import check_case_totals, check_js_runs
 
     check_case_totals(ctx, result)
+    check_js_runs(ctx, result)
     origins = _failure_origins(ctx, result)
     findings = []
     for index, case in enumerate(result.failures):

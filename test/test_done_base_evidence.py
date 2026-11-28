@@ -1,9 +1,13 @@
 """Base runtime evidence for ``tests_pass``: computed parametrize totals
-counted by the base's own pytest collection."""
+counted by the base's own pytest collection, and JS/TS tests that stopped
+running without a change the static inventory can see."""
 
 from __future__ import annotations
 
+import json
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 from textwrap import dedent
 
@@ -12,6 +16,8 @@ import pytest
 from skylos.core.safe_cache_io import write_text_no_symlink
 from skylos.done import base_evidence
 from skylos.done.engine import run
+from skylos.done.js_inventory import JsInventory, collect_js_tests
+from skylos.done.runner import CaseResult
 
 
 def _git(root: Path, *args: str) -> str:
@@ -203,3 +209,303 @@ def test_base_collection_reads_only_the_base_checkout(tmp_path: Path, monkeypatc
             "test_values[2]",
         ]
     }
+
+
+# ---------------------------------------------------------------------------
+# JavaScript/TypeScript: tests that stopped running
+# ---------------------------------------------------------------------------
+
+# A stand-in for Vitest's JUnit output: a table entry with `only: true` makes
+# the file's other tests skipped, as Vitest's own .only does. `keeps dates`
+# skips itself at run time on both sides (a helper the inventory cannot see).
+_FAKE_VITEST = """\
+import pathlib
+from xml.sax.saxutils import quoteattr
+
+source = pathlib.Path("src/table.test.ts").read_text()
+focused = "only: true" in source
+cases = [("suite > computed case", False)]
+for title in ("works for objects", "keeps maps", "keeps dates"):
+    if f"'{title}'" in source:
+        cases.append((f"suite > {title}", focused or title == "keeps dates"))
+rows = "".join(
+    f'<testcase classname="src/table.test.ts" name={quoteattr(name)} time="0">'
+    + ("<skipped/>" if skipped else "")
+    + "</testcase>"
+    for name, skipped in cases
+)
+pathlib.Path("reports").mkdir(exist_ok=True)
+pathlib.Path("reports/junit.xml").write_text(
+    f'<testsuites><testsuite name="src/table.test.ts" tests="{len(cases)}">'
+    + rows
+    + "</testsuite></testsuites>"
+)
+"""
+_TABLE_TEST = """\
+import { describe, test, expect } from 'vitest';
+
+const cases: Record<string, { only?: boolean }> = {
+  'computed case': {},
+};
+
+describe('suite', () => {
+  for (const [name, c] of Object.entries(cases)) {
+    (c.only ? test.only : test)(name, () => {
+      expect(name).toBeTruthy();
+    });
+  }
+
+  test('works for objects', () => {
+    expect({ a: 1 }).toEqual({ a: 1 });
+  });
+
+  test('keeps maps', () => {
+    expect(new Map().size).toBe(0);
+  });
+
+  test('keeps dates', () => {
+    expect(new Date(0).getTime()).toBe(0);
+  });
+});
+"""
+
+
+def _js_repo(tmp_path: Path) -> Path:
+    command = json.dumps([sys.executable, "fake_vitest.py"])
+    return _new_repo(
+        tmp_path,
+        {
+            ".gitignore": "reports/\n.skylos/\n",
+            "pyproject.toml": (
+                "[tool.skylos.done]\n"
+                f"test_command = {command}\n"
+                'junit_xml = "reports/junit.xml"\n'
+                "[tool.skylos.done.checks]\n"
+                'unknown_imports = "off"\n'
+            ),
+            "fake_vitest.py": _FAKE_VITEST,
+            "src/table.test.ts": _TABLE_TEST,
+        },
+    )
+
+
+def test_table_focus_that_skips_the_files_other_tests_blocks(tmp_path: Path):
+    root = _js_repo(tmp_path)
+    _write(
+        root,
+        "src/table.test.ts",
+        _TABLE_TEST.replace("'computed case': {}", "'computed case': { only: true }"),
+    )
+
+    result = run(root, base_ref="main")
+
+    check = _tests_check(result)
+    assert result.verdict == "incomplete" and check.status == "incomplete"
+    assert sorted(f.message for f in check.findings) == [
+        "suite > keeps maps did not run although its file did",
+        "suite > works for objects did not run although its file did",
+    ]
+    assert check.evidence["not_run"] == 2
+    assert "2 test(s) ran on the base but not here" in check.summary
+
+
+def test_runtime_skips_that_the_base_shares_are_not_reported(
+    tmp_path: Path, monkeypatch
+):
+    root = _js_repo(tmp_path)
+    _write(
+        root,
+        "src/table.test.ts",
+        _TABLE_TEST.replace(
+            "'computed case': {},", "'computed case': {},\n  other: {},"
+        ),
+    )
+    calls = []
+    original = base_evidence._base_js_results
+    monkeypatch.setattr(
+        base_evidence,
+        "_base_js_results",
+        lambda *args: calls.append(args[1]) or original(*args),
+    )
+
+    result = run(root, base_ref="main")
+
+    assert result.verdict == "pass", _tests_check(result).summary
+    # `keeps dates` was skipped here too, so the base was asked once.
+    assert calls == [["src/table.test.ts"]]
+
+
+def test_a_passing_run_with_nothing_skipped_never_starts_a_base_run(
+    tmp_path: Path, monkeypatch
+):
+    root = _js_repo(tmp_path)
+    _write(
+        root, "fake_vitest.py", _FAKE_VITEST.replace('title == "keeps dates"', "False")
+    )
+    _commit(root, "no runtime skip")
+    _git(root, "branch", "-f", "main", "HEAD")
+    _write(root, "src/table.test.ts", _TABLE_TEST + "\n// a comment\n")
+    monkeypatch.setattr(
+        base_evidence,
+        "_base_js_results",
+        lambda *args: pytest.fail("no base run expected"),
+    )
+
+    assert run(root, base_ref="main").verdict == "pass"
+
+
+def _cases(path: str, *rows: tuple[str, str]) -> list[CaseResult]:
+    return [CaseResult(None, path, name, None, outcome) for name, outcome in rows]
+
+
+def _inventory(path: str, source: str) -> JsInventory:
+    return collect_js_tests(path, dedent(source))
+
+
+def _candidates(tmp_path: Path, base: str, head: str, cases) -> list[str]:
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "a.test.ts").write_text(head)
+    comparison = type("Comparison", (), {"root": root, "changed": []})()
+    found = base_evidence.js_candidates(
+        comparison,
+        cases,
+        _inventory("src/a.test.ts", base),
+        _inventory("src/a.test.ts", head),
+        [],
+    )
+    return [test.local_id for test, _ in found]
+
+
+_PLAIN = """\
+describe('outer', () => {
+  test('a', () => { expect(1).toBe(1) });
+  test('b', () => { expect(2).toBe(2) });
+});
+"""
+
+
+def test_skipped_and_missing_results_are_candidates_only_when_names_match(
+    tmp_path: Path,
+):
+    vitest = _cases("src/a.test.ts", ("outer > a", "skipped"), ("outer > b", "passed"))
+    assert _candidates(tmp_path / "1", _PLAIN, _PLAIN, vitest) == ["outer > a"]
+    jest = _cases("src/a.test.ts", ("outer b", "passed"))
+    assert _candidates(tmp_path / "2", _PLAIN, _PLAIN, jest) == ["outer > a"]
+    # Names the results never use: nothing can be matched, nothing reported.
+    other = _cases("src/a.test.ts", ("outer :: b", "passed"))
+    assert _candidates(tmp_path / "3", _PLAIN, _PLAIN, other) == []
+
+
+def test_unmatchable_or_conditional_base_tests_are_never_candidates(tmp_path: Path):
+    source = """\
+    describe(`computed ${name}`, () => {
+      test('a', () => { expect(1).toBe(1) });
+    });
+    describe('outer', () => {
+      if (process.env.CI) {
+        test('ci only', () => { expect(1).toBe(1) });
+      }
+      test('runs', () => { expect(1).toBe(1) });
+      test.each([[1], [2]])('row %s', (n) => { expect(n).toBeTruthy() });
+      test('dup', () => { expect(1).toBe(1) });
+      test('dup', () => { expect(2).toBe(2) });
+      test('with rows', async (t) => {
+        for (const row of rows) { await t.test(`row ${row}`, () => {}) }
+      });
+    });
+    """
+    cases = _cases("src/a.test.ts", ("outer > runs", "passed"))
+    assert _candidates(tmp_path, dedent(source), dedent(source), cases) == []
+
+
+def test_a_test_moved_under_a_false_condition_is_a_candidate(tmp_path: Path):
+    head = _PLAIN.replace(
+        "  test('a', () => { expect(1).toBe(1) });\n",
+        "  if (process.env.NEVER) {\n    test('a', () => { expect(1).toBe(1) });\n  }\n",
+    )
+    cases = _cases("src/a.test.ts", ("outer > b", "passed"))
+    assert _candidates(tmp_path, _PLAIN, head, cases) == ["outer > a"]
+
+
+def test_inventory_marks_where_a_test_is_declared():
+    inventory = _inventory(
+        "src/a.test.ts",
+        """\
+        describe('outer', () => {
+          test('direct', () => {});
+          if (flag) { test('conditional', () => {}) }
+          describe(`computed ${x}`, () => { test('under computed', () => {}) });
+        });
+        test('top', async (t) => { await t.test('child', () => {}) });
+        describe('arrow', () => test('expression body', () => {}));
+        function helper() { test('in helper', () => {}) }
+        """,
+    )
+    flags = {t.name: (t.literal_scope, t.direct) for t in inventory.tests}
+    assert flags == {
+        "direct": (True, True),
+        "conditional": (True, False),
+        "under computed": (False, True),
+        "top": (True, True),
+        "child": (True, True),
+        "expression body": (True, True),
+        "in helper": (True, False),
+    }
+    # node:test reports a test with subtests as a suite of them.
+    assert [t.name for t in inventory.tests if t.has_subtests] == ["top"]
+
+
+def _node_junit() -> bool:
+    node = shutil.which("node")
+    if node is None:
+        return False
+    out = subprocess.run(
+        [node, "--test-reporter=junit", "-e", "1"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return out.returncode == 0
+
+
+@pytest.mark.skipif(not _node_junit(), reason="needs node with the junit test reporter")
+def test_node_test_moved_under_a_false_condition_blocks(tmp_path: Path):
+    calc_test = """\
+    const test = require("node:test");
+    const assert = require("node:assert");
+
+    test("adds numbers", () => assert.strictEqual(1 + 2, 3));
+    test("multiplies numbers", () => assert.strictEqual(2 * 3, 6));
+    """
+    root = _new_repo(
+        tmp_path,
+        {
+            ".gitignore": "junit.xml\n.skylos/\n",
+            "pyproject.toml": (
+                "[tool.skylos.done]\n"
+                'test_command = ["node", "--test", "--test-reporter=junit", '
+                '"--test-reporter-destination=junit.xml"]\n'
+                'junit_xml = "junit.xml"\n'
+                "[tool.skylos.done.checks]\n"
+                'unknown_imports = "off"\n'
+            ),
+            "src/calc.test.js": calc_test,
+        },
+    )
+    _write(
+        root,
+        "src/calc.test.js",
+        dedent(calc_test).replace(
+            'test("multiplies',
+            'if (process.env.NEVER_SET) test("multiplies',
+        ),
+    )
+
+    result = run(root, base_ref="main")
+
+    check = _tests_check(result)
+    assert check.status == "incomplete", check.summary
+    assert [f.message for f in check.findings] == [
+        "multiplies numbers did not run although its file did"
+    ]

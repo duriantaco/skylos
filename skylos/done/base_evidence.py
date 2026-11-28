@@ -1,26 +1,38 @@
 """What ran on the base, for tests the working tree's own run cannot vouch for.
 
-A computed parametrize case list (``cases()``, a list built from data) whose
-sources this change edits cannot be counted statically. pytest collects those
-tests in the base checkout (collection only, nothing runs) and the base's case
-total is compared with the cases the working tree's run reported. As many or
-more: settled. Fewer: the missing cases are reported.
+Two questions about ``tests_pass`` (SKY-A113) need the base's runtime, not
+its source:
 
-It uses the base checkout, environment checks and probe of the failing-test
+* A computed parametrize case list (``cases()``, a list built from data)
+  whose sources this change edits cannot be counted statically. pytest
+  collects those tests in the base checkout (collection only, nothing runs)
+  and the base's case total is compared with the cases the working tree's run
+  reported. As many or more: settled. Fewer: the missing cases are reported.
+* A JavaScript/TypeScript test that exists unchanged at the base and here,
+  with no skip or focus the inventory can see, reported no result or was
+  reported skipped although its file ran (a table entry the file's own runner
+  turns into ``test.only``, a definition moved under a false condition). Its
+  file runs once more in the base checkout; when the test passed there, it is
+  reported as not run here.
+
+Both use the base checkout, environment checks and probe of the failing-test
 rerun (``preexisting.py``), with the same rules: nothing the change wrote is
 imported or run on the base side, and when the base cannot answer (dependencies
 changed, the base run imported the working tree's code, timed out or wrote no
-results) nothing changes: unknown totals stay unfinished.
+results) nothing changes: unknown totals stay unfinished and no JS/TS test is
+reported.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import signal
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -29,9 +41,12 @@ from skylos.done.base import DoneError
 if TYPE_CHECKING:
     from skylos.done.checks import CheckContext
     from skylos.done.inventory import TestItem
-    from skylos.done.runner import TestRunResult
+    from skylos.done.js_inventory import JsInventory, JsTestItem
+    from skylos.done.runner import CaseResult, TestRunResult
 
 logger = logging.getLogger(__name__)
+
+_DUPLICATE_TITLE_RE = re.compile(r" \[\d+\]$")
 
 
 def check_case_totals(ctx: CheckContext, result: TestRunResult) -> None:
@@ -64,6 +79,44 @@ def check_case_totals(ctx: CheckContext, result: TestRunResult) -> None:
             result.base_case_totals.add(test.id)
     result.unknown_cases = unknown
     reassess_missing(result)
+
+
+def check_js_runs(ctx: CheckContext, result: TestRunResult) -> None:
+    """Add to ``result.missing`` the JS/TS tests that passed on the base but
+    did not run here although their files did."""
+    from skylos.done.runner import escalate_missing
+
+    if result.pytest or not result.cases or result.status not in {"pass", "fail"}:
+        return
+    if not ctx.config.verify_preexisting or not ctx.config.junit_xml:
+        return
+    try:
+        base_inventory, head_inventory, unparsed = ctx.js_tests()
+    except DoneError:
+        return
+    candidates = js_candidates(
+        ctx.comparison, result.cases, base_inventory, head_inventory, unparsed
+    )
+    if not candidates:
+        return
+    files = sorted({base_path for _, base_path in candidates})
+    base_results = _guarded(_base_js_results, ctx, files)
+    if base_results is None:
+        return
+    by_file: dict[str, list] = {}
+    for file, case in base_results:
+        if file:
+            by_file.setdefault(file, []).append(case)
+    indexes = {path: _name_index(cases) for path, cases in by_file.items()}
+    confirmed = []
+    for test, base_path in candidates:
+        matched = _lookup(indexes.get(base_path, {}), _result_names(test))
+        if len(matched) == 1 and matched[0].outcome == "passed":
+            confirmed.append(test)
+    if confirmed:
+        known = {test.id for test in result.missing}
+        result.missing.extend(t for t in confirmed if t.id not in known)
+        escalate_missing(result)
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +213,169 @@ def _base_case_ids(
         if path not in broken and ids:
             totals[test.id] = ids
     return totals
+
+
+# ---------------------------------------------------------------------------
+# JavaScript/TypeScript: tests that stopped running
+# ---------------------------------------------------------------------------
+
+
+def js_candidates(
+    comparison,
+    cases: list[CaseResult],
+    base: JsInventory,
+    head: JsInventory,
+    unparsed: list[str],
+) -> list[tuple[JsTestItem, str]]:
+    """(head test, base path) for tests whose file ran here while they
+    reported no result or were reported skipped, and that the inventories
+    say should have run: unchanged in name on both sides, no skip, todo,
+    condition, focus or ``.each`` the inventory can see, and a result name
+    that only they can have. A test whose name cannot be matched to the
+    results with confidence is left out."""
+    from skylos.done.preexisting import case_file
+
+    root = comparison.root
+    renamed = _renamed(comparison)
+    results: dict[str, list] = {}
+    for case in cases:
+        file = case_file(case, root)
+        if file:
+            results.setdefault(file, []).append(case)
+    skipped_files = set(unparsed) | {site.path for site in head.focus}
+    base_focus = {site.path for site in base.focus}
+    base_tests = {(t.path, t.classes, t.name): t for t in base.tests}
+    by_file: dict[str, list] = {}
+    for test in head.tests:
+        by_file.setdefault(test.path, []).append(test)
+    found = []
+    for path, tests in sorted(by_file.items()):
+        entries = results.get(path)
+        base_path = renamed.get(path, path)
+        if not entries or path in skipped_files or base_path in base_focus:
+            continue
+        names = {test.id: _result_names(test) for test in tests}
+        claims = Counter(name for test in tests for name in names[test.id])
+        # A title used twice in one describe: the results repeat its name.
+        repeated = {
+            (test.classes, _DUPLICATE_TITLE_RE.sub("", test.name))
+            for test in tests
+            if _DUPLICATE_TITLE_RE.search(test.name)
+        }
+        index = _name_index(entries)
+        matched = {test.id: _lookup(index, names[test.id]) for test in tests}
+        unique = [
+            test
+            for test in tests
+            if test.literal_scope and all(claims[n] == 1 for n in names[test.id])
+        ]
+        # The results name this file's tests the way Skylos expects.
+        established = any(len(matched[test.id]) == 1 for test in unique if test.direct)
+        for test in unique:
+            if not _should_run(test) or (test.classes, test.name) in repeated:
+                continue
+            # Declared once and unconditionally at the base; here it may sit
+            # under a condition that never holds.
+            base_test = base_tests.get((base_path, test.classes, test.name))
+            if (
+                base_test is None
+                or not _should_run(base_test)
+                or not base_test.literal_scope
+                or not base_test.direct
+            ):
+                continue
+            hits = matched[test.id]
+            if len(hits) > 1:
+                continue
+            if hits and hits[0].outcome != "skipped":
+                continue
+            if not hits and not established:
+                continue
+            found.append((test, base_path))
+    return found
+
+
+def _should_run(test) -> bool:
+    return (
+        not test.markers
+        and not test.has_subtests
+        and not test.parametrized
+        and getattr(test, "has_body", True)
+        and not _DUPLICATE_TITLE_RE.search(test.name)
+    )
+
+
+def _result_names(test) -> set[tuple[str | None, str]]:
+    """How JUnit reporters name a test: (classname or None for any, name).
+
+    Vitest joins describe titles and the test title with " > ", Playwright
+    with " › ", jest-junit with spaces; node:test names the test alone, with
+    the describe titles joined by "." (or "test") as its class name.
+    """
+    chain = (*test.classes, test.name)
+    return {
+        (None, " > ".join(chain)),
+        (None, " › ".join(chain)),
+        (None, " ".join(chain)),
+        (".".join(test.classes) if test.classes else "test", test.name),
+    }
+
+
+def _name_index(cases: list[CaseResult]) -> dict[tuple[str | None, str], list]:
+    index: dict[tuple[str | None, str], list] = {}
+    for case in cases:
+        index.setdefault((None, case.name), []).append(case)
+        index.setdefault((case.classname, case.name), []).append(case)
+    return index
+
+
+def _lookup(index: dict, names: set[tuple[str | None, str]]) -> list[CaseResult]:
+    """The results that carry one of ``names`` (each result once)."""
+    found: dict[int, CaseResult] = {}
+    for name in names:
+        for case in index.get(name, ()):
+            found[id(case)] = case
+    return list(found.values())
+
+
+def _base_js_results(
+    ctx: CheckContext, files: list[str], budget_end: float
+) -> list[tuple[str | None, CaseResult]] | None:
+    """(base path, case) for one run of ``files`` in the base checkout."""
+    from skylos.done.preexisting import (
+        _outcome_problem,
+        _package_scripts,
+        _rebase_argv,
+        base_checkout,
+        case_file,
+        link_node_modules,
+        narrow_command,
+    )
+    from skylos.done.runner import _Invocation, _run_once
+
+    comparison, config = ctx.comparison, ctx.config
+    invocation = _base_invocation(ctx)
+    if invocation is None or invocation.pytest:
+        return None
+    with base_checkout(comparison, budget_end) as tree:
+        link_node_modules(comparison.root, tree)
+        narrowed = narrow_command(invocation.argv, files, _package_scripts(comparison))
+        argv = _rebase_argv(narrowed or invocation.argv, comparison.root, tree)
+        workdir = Path(tempfile.mkdtemp(prefix="skylos-done-jsbase-")).resolve()
+        try:
+            outcome = _run_once(
+                tree,
+                config,
+                _Invocation(tuple(argv), pytest=False, auto=False),
+                (),
+                workdir / "base.xml",
+                budget_end,
+            )
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+        if _outcome_problem(outcome, config):
+            return None
+        return [(case_file(case, tree), case) for case in outcome.cases]
 
 
 # ---------------------------------------------------------------------------
