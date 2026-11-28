@@ -1,6 +1,7 @@
 """Tests for the AI Defense Engine (Phase 1B, 1C, 2, 3)."""
 
 import json
+import re
 import tempfile
 from pathlib import Path
 
@@ -474,6 +475,62 @@ class TestReport:
         )
         assert "OWASP Agentic Top 10 2026 Coverage" in output
         assert "ASI02" in output
+
+
+    def test_table_shows_one_score_and_penalties_add_up(self):
+        def check(plugin_id, passed, weight, category="defense", loc="a.py:1"):
+            return DefenseResult(
+                plugin_id, passed, loc, loc, "msg", "medium", weight, category
+            )
+
+        results = [
+            check("no-dangerous-sink", False, 8),
+            check("output-validation", False, 5),
+            check("model-pinned", True, 3),
+            check("logging-present", False, 3, "ops"),
+            check("cost-controls", False, 3, "ops"),
+            check("model-pinned", False, 3, loc="b.py:2"),
+        ]
+        score = compute_defense_score(results)
+        ops = compute_ops_score(results)
+        output = format_defense_table(results, score, 2, 4, ops_score=ops)
+
+        assert re.findall(r"\d+%", output) == [f"{score.score_pct}%"]
+        assert output.count("Defense score") == 1
+        assert "Scanned: 4 files | Found: 2 LLM integration(s)" in output
+        assert "Weighted Score" not in output
+        assert "AI Ops Score" not in output
+        assert "Coverage" not in output
+        assert "| 2 not scored" in output
+
+        sections = output.split("Integration ")[1:]
+        assert len(sections) == 2
+        for section in sections:
+            got, total = map(int, re.search(r"Points: (\d+)/(\d+)", section).groups())
+            scored = section.split("Not scored:")[0]
+            penalties = sum(map(int, re.findall(r"\[-(\d+)\]", scored)))
+            gains = sum(map(int, re.findall(r"\[\+(\d+)\]", scored)))
+            assert total - penalties == got
+            assert gains == got
+            unscored = section.split("Not scored:")[1] if "Not scored:" in section else ""
+            assert "[" not in unscored.split("─")[0]
+
+    def test_table_says_when_no_check_is_scored(self):
+        results = [
+            DefenseResult(
+                "logging-present", False, "a.py:1", "a.py:1", "no logging",
+                "medium", 3, "ops",
+            )
+        ]
+        score = compute_defense_score(results)
+        output = format_defense_table(
+            results, score, 1, 1, ops_score=compute_ops_score(results)
+        )
+
+        assert "Defense score: none — no scored check applied" in output
+        assert "100%" not in output
+        assert "SECURE" not in output
+        assert "Points:" not in output
 
 
 # ---------------------------------------------------------------------------
@@ -1441,8 +1498,8 @@ def chat(msg):
             assert integrations[0].model_value == "gpt-4o-2024-08-06"
             assert integrations[0].model_pinned is True
 
-    def test_ops_score_in_report(self):
-        """Ops score should appear in table output when ops checks exist."""
+    def test_ops_checks_listed_as_not_scored_in_report(self):
+        """Ops checks are listed as not scored; the table shows one score."""
         results = [
             DefenseResult(
                 "model-pinned",
@@ -1472,9 +1529,14 @@ def chat(msg):
         score = compute_defense_score(results)
         ops = compute_ops_score(results)
         output = format_defense_table(results, score, 1, 10, ops_score=ops)
-        assert "Defense score" in output
-        assert "AI Ops Score" in output
-        assert "50%" in output  # ops: 1/2 = 50%
+        assert output.count("Defense score") == 1
+        assert "AI Ops Score" not in output
+        assert "50%" not in output  # no separate ops percentage
+        not_scored = output.split("Not scored:")[1].split("─")[0]
+        assert "✗ logging-present" in not_scored
+        assert "✓ cost-controls" in not_scored
+        assert "[" not in not_scored  # no weights on unscored checks
+        assert "| 2 not scored" in output
 
     def test_ops_score_in_json(self):
         """Ops score should appear in JSON output."""
@@ -2630,3 +2692,77 @@ class TestMcpServerApplicability:
         ids = {r.plugin_id for r in results}
         assert "model-pinned" in ids
         assert "tool-schema-present" in ids
+
+
+class TestDefendTerminalOutput:
+    """`skylos defend` terminal output: one score, OWASP only when asked."""
+
+    APP = """
+import openai
+
+client = openai.OpenAI()
+
+def answer(user_input):
+    resp = client.chat.completions.create(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": user_input}],
+    )
+    return eval(resp.choices[0].message.content)
+"""
+
+    def _run(self, root, *extra):
+        from contextlib import nullcontext
+
+        from rich.console import Console
+
+        from skylos.commands.defend_cmd import run_defend_command
+
+        console = Console(record=True, width=160, color_system=None)
+        code = run_defend_command(
+            [str(root), *extra],
+            console_factory=lambda: console,
+            progress_factory=lambda *args, **kwargs: nullcontext(
+                type("P", (), {"add_task": lambda *a, **k: None})()
+            ),
+        )
+        return code, console.export_text()
+
+    def test_default_table_has_one_score_and_no_owasp(self, tmp_path):
+        (tmp_path / "app.py").write_text(self.APP)
+
+        code, output = self._run(tmp_path)
+
+        assert code == 0
+        assert re.findall(r"\d+%", output) == ["0%"]
+        assert "Defense score: 0% (CRITICAL)" in output
+        assert "Not scored:" in output
+        assert "OWASP" not in output
+        assert "AI Ops Score" not in output
+
+    def test_owasp_option_still_shows_coverage(self, tmp_path):
+        (tmp_path / "app.py").write_text(self.APP)
+
+        code, output = self._run(tmp_path, "--owasp-framework", "agentic")
+
+        assert code == 0
+        assert "OWASP Agentic Top 10 2026 Coverage" in output
+
+    def test_json_keeps_owasp_and_ops_score(self, tmp_path, capsys):
+        (tmp_path / "app.py").write_text(self.APP)
+
+        code, _ = self._run(tmp_path, "--json")
+        data = json.loads(capsys.readouterr().out)
+
+        assert code == 0
+        assert data["owasp_framework"] == "llm"
+        assert data["owasp_version"] == "2025"
+        assert "LLM05" in data["owasp_coverage"]
+        assert data["ops_score"]["total"] == 2
+        assert data["summary"]["score_pct"] == 0
+
+    def test_gate_exit_codes_unchanged(self, tmp_path):
+        (tmp_path / "app.py").write_text(self.APP)
+
+        assert self._run(tmp_path, "--min-score", "50")[0] == 1
+        assert self._run(tmp_path, "--fail-on", "critical")[0] == 1
+        assert self._run(tmp_path, "--min-score", "0")[0] == 0

@@ -367,7 +367,7 @@ never presented as clean.
 - an analysis error of a kind Skylos does not recognise (it fails closed).
 
 An LLM command (`skylos agent scan`, `verify`, `remediate`, `audit --deep`,
-`security-quick`, `security-deep`, or `skylos debt --with-agent`) run without
+`security-deep`, or `skylos debt --with-agent`) run without
 the optional LLM extra exits `2` before analysing anything and prints
 `pip install "skylos[llm]"`. `skylos agent remediate --dry-run` only plans
 fixes and does not need the extra.
@@ -1317,6 +1317,14 @@ file is human-written. `unknown_files` replaces the old assumption that every
 unmarked file was human-written. `summary.recorded_count` and `declared_count`
 count the two sources independently; a file can have both. Repeating a commit
 label does not strengthen its evidence or create line ownership.
+
+Commits are read from the merge base with `--diff-base`, else the CI pull
+request base, else `origin/main`. When `origin/main` is missing, Skylos uses the
+branch a pull request would merge into (`origin/HEAD`, else `main` or
+`master`), as `skylos done` does. With no merge base it reads only the last 10
+commits and the terminal says `Partial:`; when it cannot read any, the terminal
+says `Didn't run:` and names the flag to try. `--json` reports both under
+`status`.
 
 Each provenance file includes `evidence_source`, `attribution_level`
 (`recorded`, `declared`, `automation`, or `unknown`), `attribution_scope`

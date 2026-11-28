@@ -269,8 +269,10 @@ control. Local rich scans with findings end with a `Next: skylos cloud` block.
   pick the model. Without a key it prints one skip line. Details:
   `docs/ai-review.md`. Skylos uses three AI names: AI review, Coding agents,
   AI app safety (`docs/ai-review.md`).
-- `skylos agent scan|verify|remediate|audit|watch|pre-commit|triage .`:
-  hybrid static and LLM analysis, requiring `[llm]` extras and provider config.
+- `skylos agent scan|verify|remediate|audit .`: LLM review, requiring `[llm]`
+  extras and provider config. `agent verify` is the LLM review of unused-code
+  findings; `skylos verify` is the separate check for AI-code mistakes and
+  uses no LLM. `skylos agent pre-commit .` is the staged local hook.
   Without the extra, LLM commands exit 2 with `pip install "skylos[llm]"`;
   `skylos doctor` shows `LLM support not installed`.
 - `skylos rules init|validate|list`: local YAML rule packs. `init` writes

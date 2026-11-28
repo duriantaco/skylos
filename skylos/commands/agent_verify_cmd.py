@@ -29,7 +29,7 @@ def add_agent_verify_parser(
 ) -> None:
     parser = agent_sub.add_parser(
         "verify",
-        help="Review dead-code findings with an LLM, Jev, or both",
+        help="LLM review of unused-code findings (AI-code mistakes: skylos verify)",
     )
     parser.add_argument("path", help="File or directory to analyze")
     add_model_arg(parser)

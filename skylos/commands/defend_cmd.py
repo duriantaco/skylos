@@ -103,7 +103,8 @@ def _build_defend_parser() -> argparse.ArgumentParser:
             "Findings are report-only and exit 0 unless --fail-on, --min-score, or "
             "an explicit policy requests a gate. Upload failures and requested gate "
             "failures exit 1. A result with no detected integrations means none were "
-            "found in the supported source scope."
+            "found in the supported source scope. OWASP coverage is in JSON and md "
+            "output; the terminal shows it when an --owasp option is given."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -157,9 +158,9 @@ def _build_defend_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--owasp-framework",
         choices=supported_owasp_frameworks(),
-        default=DEFAULT_OWASP_FRAMEWORK,
+        default=None,
         type=str.lower,
-        help="OWASP framework to report against",
+        help="OWASP framework to report against (default: llm)",
     )
     parser.add_argument(
         "--owasp-version",
@@ -634,12 +635,18 @@ def _format_defend_output(
         )
         return sarif_output, json_output
 
+    # OWASP coverage is in JSON and --format md; the terminal shows it only
+    # when the run names an OWASP option.
+    owasp_requested = any(
+        getattr(args, name, None) is not None
+        for name in ("owasp_filter", "owasp_framework", "owasp_version")
+    )
     table_output = format_defense_table(
         results,
         score,
         len(integrations),
         len(files),
-        owasp_coverage,
+        owasp_coverage if owasp_requested else None,
         ops_score,
         owasp_framework=owasp_framework,
         owasp_version=owasp_version,

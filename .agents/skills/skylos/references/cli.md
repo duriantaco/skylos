@@ -134,8 +134,10 @@ filters every scan output format; analysis errors remain visible.
 - `skylos suite .`: full local analysis bundle.
 - `skylos discover .`: map LLM/AI integrations.
 - `skylos defend .`: OWASP LLM guardrail checks.
-- `skylos agent scan|verify|remediate|audit|watch|pre-commit|triage .`:
-  hybrid static and LLM analysis, requiring `[llm]` extras and provider config.
+- `skylos agent scan|verify|remediate|audit .`: LLM review, requiring `[llm]`
+  extras and provider config. `agent verify` is the LLM review of unused-code
+  findings; `skylos verify` is the separate check for AI-code mistakes and
+  uses no LLM. `skylos agent pre-commit .` is the staged local hook.
 - `skylos rules init|validate|list`: local YAML rule packs. `init` writes
   `.skylos/rules/local.yml`; `--quality`/`-a` scans apply packs in
   `.skylos/rules/` up to the repository root (base-branch copy in PR CI).
