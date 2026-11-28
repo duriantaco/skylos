@@ -3382,3 +3382,36 @@ def test_an_overwritten_test_of_unresolvable_code_stays_advice(repo: Path):
     tampering = next(c.result for c in result.checks if c.result.id == "test_tampering")
     assert tampering.status == "pass"
     assert any("rewritten in place" in f.message for f in tampering.findings)
+
+
+def test_xdist_loadgroup_suffixes_do_not_hide_results(tmp_path: Path):
+    # fastapi-style `-n 4 --dist loadgroup`: tests marked xdist_group report
+    # as "test_x@group"; they still ran.
+    from skylos.done.runner import (
+        TestRunResult,
+        _Invocation,
+        _RunOutcome,
+        _with_missing,
+    )
+
+    report = tmp_path / "report.xml"
+    report.write_text(
+        '<testsuite tests="2"><testcase classname="tests.test_docs" '
+        'file="tests/test_docs.py" name="test_html@workdir_lock" />'
+        '<testcase classname="tests.test_docs" file="tests/test_docs.py" '
+        'name="test_mail[a@b.c]@workdir_lock" /></testsuite>'
+    )
+    cases = parse_junit(report, tmp_path)
+    assert [c.name for c in cases] == ["test_html", "test_mail[a@b.c]"]
+    tests = collect_tests(
+        "tests/test_docs.py",
+        "import pytest\n\n\ndef test_html():\n    assert True\n\n\n"
+        "@pytest.mark.parametrize('to', ['a@b.c'])\ndef test_mail(to):\n    assert to\n",
+    )
+    outcome = _RunOutcome(
+        exit_code=0, seconds=0, cases=cases, junit_found=True, output_tail=""
+    )
+    result = _with_missing(
+        TestRunResult("pass", ""), outcome, tests, _Invocation([], True, False), set()
+    )
+    assert result.status == "pass" and not result.missing

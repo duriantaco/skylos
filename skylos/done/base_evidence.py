@@ -273,7 +273,7 @@ def _collect_base(
         _rebase_argv,
         base_checkout,
     )
-    from skylos.done.runner import _Invocation, _run_once
+    from skylos.done.runner import _Invocation, _run_once, without_xdist_group
 
     comparison, config = ctx.comparison, ctx.config
     invocation = _base_invocation(ctx)
@@ -331,7 +331,7 @@ def _collect_base(
     for node in collected:
         if not isinstance(node, str):
             continue
-        address, bracket, params = node.partition("[")
+        address, bracket, params = without_xdist_group(node).partition("[")
         parts = address.split("::")
         if len(parts) < 2:
             continue

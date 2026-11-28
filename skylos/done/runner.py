@@ -373,7 +373,9 @@ def _read_trace(result: TestRunResult, out: Path, root: Path) -> None:
             if path is None:
                 continue
             if node:
-                line_map.setdefault((path, item[1]), set()).add(prefix + str(node))
+                line_map.setdefault((path, item[1]), set()).add(
+                    prefix + without_xdist_group(str(node))
+                )
             else:
                 # Ran while modules were imported, outside any test.
                 result.import_lines.add((path, item[1]))
@@ -1345,7 +1347,7 @@ def _parse_junit_bytes(
             CaseResult(
                 file=_relative(file_attr, root) if file_attr else None,
                 classname=case.get("classname") or "",
-                name=case.get("name") or "",
+                name=without_xdist_group(case.get("name") or ""),
                 line=_int(case.get("line")),
                 outcome=outcome,
                 message=message,
@@ -1355,6 +1357,16 @@ def _parse_junit_bytes(
             )
         )
     return cases
+
+
+# pytest-xdist's --dist loadgroup appends "@<group>" to node ids of tests
+# marked xdist_group ("test_x[1]@workdir_lock"); the test is still test_x.
+_XDIST_GROUP_RE = re.compile(r"^([^\[@]+(?:\[.*\])?)@[^\[\]@/:]+$")
+
+
+def without_xdist_group(name: str) -> str:
+    match = _XDIST_GROUP_RE.match(name)
+    return match.group(1) if match else name
 
 
 def _consistent_junit_totals(tree: ElementTree.Element) -> bool:
