@@ -35,7 +35,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
 
@@ -760,14 +760,16 @@ def _run_once(
                 cases = parsed
     probe_problem = None
     if probe is not None:
+        evidence = _read_evidence(evidence_path, newer_than=started_wall - 1)
         probe_problem = _probe_problem(
-            _read_evidence(evidence_path, newer_than=started_wall - 1),
+            evidence,
             root=root,
             probe=probe,
             exit_code=exit_code,
             junit_sha256=junit_sha256,
             strict=strict_evidence,
         )
+        cases = _from_run_directory(cases, evidence, root)
     return _RunOutcome(
         exit_code,
         seconds,
@@ -781,6 +783,32 @@ def _run_once(
         argv=tuple(argv),
         probe_problem=probe_problem,
     )
+
+
+def _from_run_directory(
+    cases: list[CaseResult], evidence: dict | None, root: Path
+) -> list[CaseResult]:
+    """pytest names files from its rootdir. When that is a folder inside the
+    repository (a package's own pytest settings, ``pytest pkg/tests``), put
+    the folder first, so results name repository paths like the inventory."""
+    rootdir = evidence.get("rootdir") if isinstance(evidence, dict) else None
+    if not isinstance(rootdir, str) or not cases:
+        return cases
+    try:
+        prefix = Path(rootdir).relative_to(Path(os.path.realpath(root))).as_posix()
+    except ValueError:
+        return cases
+    if prefix in ("", "."):
+        return cases
+    base = root / prefix
+    return [
+        replace(case, file=f"{prefix}/{case.file}")
+        if case.file
+        and not Path(case.file).is_absolute()
+        and (base / case.file).is_file()
+        else case
+        for case in cases
+    ]
 
 
 def _install_probe(directory: Path) -> Path:

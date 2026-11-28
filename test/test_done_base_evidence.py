@@ -211,6 +211,40 @@ def test_base_collection_reads_only_the_base_checkout(tmp_path: Path, monkeypatc
     }
 
 
+def test_a_package_with_its_own_pytest_settings_names_repository_paths(
+    tmp_path: Path,
+):
+    # `pytest pkg/tests` from the root: pytest's rootdir is pkg/, so its
+    # results name tests/test_calc.py.
+    root = _new_repo(
+        tmp_path,
+        {
+            "pyproject.toml": "[tool.skylos.done]\n"
+            f"test_command = {json.dumps([sys.executable, '-m', 'pytest', '-q', 'pkg/tests'])}\n"
+            "[tool.skylos.done.checks]\nchanged_lines_checked = 'off'\n",
+            "pkg/pyproject.toml": "[tool.pytest.ini_options]\ntestpaths = ['tests']\n",
+            "pkg/calc.py": "def add(a, b):\n    return a + b\n",
+            "pkg/tests/test_calc.py": (
+                "import sys, pathlib\n"
+                "sys.path.insert(0, str(pathlib.Path(__file__).parents[1]))\n"
+                "from calc import add\n\n\n"
+                "def test_add():\n    assert add(1, 2) == 3\n\n\n"
+                "def test_zero():\n    assert add(0, 0) == 0\n"
+            ),
+        },
+    )
+    _write(root, "pkg/calc.py", "def add(a, b):\n    return a + b  # same\n")
+    assert run(root, base_ref="main").verdict == "pass"
+
+    _write(root, "pkg/calc.py", "def add(a, b):\n    return a - b\n")
+    result = run(root, base_ref="main")
+
+    check = _tests_check(result)
+    assert result.verdict == "fail"
+    origins = {t["test"]: t["origin"] for t in check.failure_origins["tests"]}
+    assert origins == {"pkg/tests/test_calc.py::test_add": "introduced"}
+
+
 # ---------------------------------------------------------------------------
 # JavaScript/TypeScript: tests that stopped running
 # ---------------------------------------------------------------------------
