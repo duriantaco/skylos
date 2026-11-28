@@ -328,3 +328,43 @@ def test_changed_line_findings_carry_their_own_fix_without_a_repeat():
 
     assert "Add an assertion that would." in text
     assert "Fix:" not in text
+
+
+def _failing_tests(status, reason=""):
+    receipt = _receipt(
+        _check(
+            "tests_pass",
+            "fail",
+            "1 of 9 tests failed: 1 already failing on the base",
+            failed=1,
+            run=9,
+            findings=[_finding("tests/test_a.py::test_b failed (already failing on main (merge base aaaaaaa)): assert 1 == 2", rule="SKY-A113")],
+        ),
+        verdict="fail",
+    )
+    receipt["failure_origins"] = {
+        "base": {"sha": BASE, "label": "main (merge base aaaaaaa)"},
+        "status": status,
+        "reason": reason,
+        "seconds": 1.6,
+        "allowed": False,
+        "counts": {"preexisting": 1 if status == "checked" else 0, "introduced": 0, "new_test": 0, "undetermined": 0 if status == "checked" else 1},
+        "tests": [],
+    }
+    return receipt
+
+
+def test_the_base_rerun_is_not_restated_when_the_failures_already_say_it():
+    text = render_text(_failing_tests("checked"))
+
+    assert "rerun on main" not in text
+    assert text.count("already failing on the base") == 2  # verdict and summary
+
+
+def test_the_base_rerun_says_why_it_could_not_label_the_failures():
+    text = render_text(_failing_tests("not_checked", "the base checkout could not install dependencies"))
+
+    assert (
+        "           Could not tell which failures were already on main (merge base aaaaaaa): "
+        "the base checkout could not install dependencies"
+    ) in text.splitlines()

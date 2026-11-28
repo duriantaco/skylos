@@ -906,24 +906,14 @@ def _origins_counts(receipt: dict[str, Any]) -> str | None:
 
 
 def _origins_line(receipt: dict[str, Any]) -> str | None:
-    """ "Rerun on origin/main (merge base 1a2b3c4): 2 introduced, 1 already
-    failing on the base (3 s)", or why the rerun did not happen."""
+    """Why the base rerun could not label the failures, when it could not.
+    Its counts are already in the check's summary and each failure's line."""
     origins = receipt.get("failure_origins")
-    if not isinstance(origins, dict):
+    if not isinstance(origins, dict) or origins.get("status") != "not_checked":
         return None
     label = (origins.get("base") or {}).get("label") or "the base"
-    counts = _origins_counts(receipt) or "nothing checked"
-    line = f"Failing tests rerun on {label}: {counts}"
-    seconds = origins.get("seconds")
-    if isinstance(seconds, (int, float)) and seconds:
-        line += f" ({seconds:.1f} s)" if seconds < 10 else f" ({seconds:.0f} s)"
-    if origins.get("status") == "not_checked" and origins.get("reason"):
-        line += f". Not checked: {origins['reason']}"
-    elif origins.get("reason"):
-        line += f". {origins['reason'][0].upper()}{origins['reason'][1:]}"
-    if origins.get("allowed"):
-        line += ". Allowed by allow_preexisting_failures"
-    return line
+    reason = origins.get("reason") or "no base result"
+    return f"Could not tell which failures were already on {label}: {reason}"
 
 
 def _is_count(value: Any) -> bool:

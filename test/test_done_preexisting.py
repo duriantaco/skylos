@@ -215,12 +215,14 @@ def test_mixed_failures_are_labeled_and_every_one_still_blocks(repo: Path):
     }
     assert origins["base"]["label"].startswith("main (merge base ")
     text = render_text(receipt)
-    assert "Failing tests rerun on main (merge base" in text
+    assert "already failing on main (merge base" in text
     assert "3 introduced (2 new tests), 1 already failing on the base" in text
+    # Said by the summary and each failure; no extra line repeats the counts.
+    assert text.count("1 already failing on the base") == 2  # verdict, summary
     assert text.splitlines()[0].startswith(
         "Verdict: FAIL: 4 of 6 tests failed when Skylos ran them (3 introduced"
     )
-    assert "Failing tests rerun on main" in render_markdown(receipt)
+    assert "already failing on main (merge base" in render_markdown(receipt)
 
     sentence = preexisting.agent_message(origins)
     assert sentence.startswith("3 failing tests are new in this change: ")
@@ -298,7 +300,7 @@ def test_allow_preexisting_failures_lets_only_verified_ones_pass(tmp_path: Path)
         f for c in receipt["checks"] if c["id"] == "tests_pass" for f in c["findings"]
     )
     assert finding["message"].startswith("(advice) tests/test_calc.py::test_mul failed")
-    assert "Allowed by allow_preexisting_failures" in render_text(receipt)
+    assert "(allow_preexisting_failures)" in render_text(receipt)
 
     # One introduced failure, and the run fails again.
     _write(root, "app/calc.py", CALC.replace("return a - b", "return a + b"))
