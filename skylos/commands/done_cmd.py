@@ -236,7 +236,9 @@ def run_done_command(argv: list[str], *, console: Console | None = None) -> int:
     elif args.format == "markdown":
         print(render_markdown(receipt, **shown))
     else:
-        _print_text(out, receipt, **shown)
+        _print_text(
+            out, receipt, code_changed=_code_changed(result.comparison), **shown
+        )
         for problem in result.config.problems:
             out.print(Text(f"Setting ignored: {problem}", style="yellow"))
         if written is not None:
@@ -377,6 +379,34 @@ def _print_text(console: Console, receipt: dict, **shown) -> None:
         elif line.endswith(" passed") and line[:1].isdigit():
             text.stylize("green")
         console.print(text, soft_wrap=True)
+
+
+# Files that are never code: docs, settings, data and images. Anything else
+# (an unknown suffix, a script without one) counts as code.
+_NOT_CODE_SUFFIXES = frozenset(
+    {
+        ".md", ".markdown", ".rst", ".txt", ".adoc", ".org",
+        ".toml", ".cfg", ".ini", ".yaml", ".yml", ".json", ".lock",
+        ".csv", ".tsv", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".pdf",
+    }
+)
+
+
+def _code_changed(comparison) -> bool:
+    """Whether the change touches anything but docs, settings and data."""
+    for item in comparison.changed:
+        for path in (item.path, item.base_path):
+            if not path:
+                continue
+            name = Path(path).name
+            suffix = Path(path).suffix.lower()
+            if suffix in _NOT_CODE_SUFFIXES:
+                continue
+            # .gitignore, .editorconfig; LICENSE, README, CODEOWNERS.
+            if not suffix and (name.startswith(".") or name == name.upper()):
+                continue
+            return True
+    return False
 
 
 def _display_path(path: Path, root: Path) -> str:

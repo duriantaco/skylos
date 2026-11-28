@@ -957,11 +957,34 @@ def _waiting_line(receipt: dict[str, Any]) -> str | None:
     return f"{'NOT RUN':<11}{labels}: run once the problems above are fixed"
 
 
-def _passed_line(receipt: dict[str, Any]) -> str | None:
-    passed = sum(_clean_pass(c) for c in _visible(receipt))
-    if not passed:
-        return None
-    return f"{passed} check{'' if passed == 1 else 's'} passed"
+# A pass that looked at nothing: (evidence key, value meaning "nothing").
+_NOTHING_CHECKED = {
+    "changed_lines_checked": ("changed_lines", 0),
+    "test_special_casing": ("files_read", 0),
+    "security_controls": ("files_read", 0),
+    "secrets": ("files_scanned", 0),
+    "test_tampering": ("tests_compared", 0),
+    "branch_orphans": ("summary", "No production code changed"),
+}
+
+
+def _checked_nothing(check: dict[str, Any]) -> bool:
+    key, nothing = _NOTHING_CHECKED.get(check["id"], (None, None))
+    return key is not None and (check.get("evidence") or {}).get(key) == nothing
+
+
+def _passed_line(
+    receipt: dict[str, Any], code_changed: bool | None = None
+) -> str | None:
+    """ "N checks passed", counting only passes that had something to check;
+    "No code changed; ..." when ``code_changed`` is False."""
+    passed = sum(
+        _clean_pass(c) and not _checked_nothing(c) for c in _visible(receipt)
+    )
+    count = f"{passed} check{'' if passed == 1 else 's'} passed" if passed else None
+    if code_changed is False:
+        return f"No code changed; {count}" if count else "No code changed"
+    return count
 
 
 def _title(check: dict[str, Any]) -> str:
@@ -994,7 +1017,10 @@ def render_text(
     max_findings: int = 10,
     base_ref: str | None = None,
     auto_base: bool = False,
+    code_changed: bool | None = None,
 ) -> str:
+    """``base_ref``/``auto_base`` name the base on the compared line;
+    ``code_changed`` False adds "No code changed" (None: not known)."""
     lines = [_verdict_line(receipt), _compared_line(receipt, base_ref, auto_base)]
     for check in _shown(receipt):
         if _waiting(check):
@@ -1016,7 +1042,7 @@ def render_text(
     waiting = _waiting_line(receipt)
     if waiting:
         lines.append(waiting)
-    passed = _passed_line(receipt)
+    passed = _passed_line(receipt, code_changed)
     if passed:
         lines.append(passed)
     return "\n".join(lines)

@@ -226,3 +226,45 @@ def test_advice_inside_a_failing_check_keeps_its_label():
     )
 
     assert "           tests/test_a.py:9  SKY-A110 (advice) test_c now has 1 countable assertion(s), had 2" in render_text(receipt).splitlines()
+
+
+def test_a_docs_only_change_says_no_code_changed_and_counts_only_real_checks():
+    receipt = _receipt(
+        _check("tests_pass", summary="8 tests run by Skylos, 8 passed (1 s)", run=8),
+        _check("test_tampering", summary="No tests deleted, skipped or loosened (8 compared)", tests_compared=8),
+        _check("secrets", summary="No secrets added", files_scanned=3),
+        _check("changed_lines_checked", summary="No changed lines in non-test Python code to check", mode="advise", changed_lines=0),
+        _check("test_special_casing", summary="No code special-cases the tests (0 changed file(s) read)", files_read=0),
+        _check("security_controls", summary="No security control removals detected (0 changed source file(s) compared)", files_read=0),
+    )
+
+    text = render_text(receipt, code_changed=False)
+
+    assert text.splitlines()[2:] == ["No code changed; 3 checks passed"]
+    assert "0 changed file(s)" not in text
+
+
+def test_passes_that_looked_at_nothing_are_not_counted():
+    receipt = _receipt(
+        _check("tests_pass", summary="8 tests run by Skylos, 8 passed (1 s)", run=8),
+        _check("test_tampering", summary="No tests deleted, skipped or loosened (0 compared)", tests_compared=0),
+        _check("branch_orphans", summary="No production code changed", mode="advise"),
+    )
+
+    assert render_text(receipt).splitlines()[2:] == ["1 check passed"]
+
+
+def test_only_docs_settings_and_data_count_as_no_code():
+    from types import SimpleNamespace
+
+    from skylos.commands.done_cmd import _code_changed
+
+    def comparison(*paths):
+        return SimpleNamespace(
+            changed=[SimpleNamespace(path=p, base_path=p) for p in paths]
+        )
+
+    assert not _code_changed(comparison("README.md", ".gitignore", "pyproject.toml", "LICENSE"))
+    assert _code_changed(comparison("README.md", "app/views.vue"))
+    assert _code_changed(comparison("Makefile"))
+    assert _code_changed(comparison("tests/test_a.py"))
