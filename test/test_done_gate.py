@@ -3164,3 +3164,50 @@ def test_receipts_name_the_agent_that_ran_skylos_done():
     assert detect_agent({"CODEX_THREAD_ID": "019a"}) == "codex"
     assert detect_agent({"CLAUDECODE": "1", "CODEX_SANDBOX": "seatbelt"}) == "codex"
     assert detect_agent({"CODEX_COMPANION_SESSION_ID": "x", "PATH": "/bin"}) == "unknown"
+
+
+def test_fixtures_named_like_tests_are_not_tests(repo: Path):
+    # pytest never collects a fixture, whatever its name.
+    source = dedent(
+        """\
+        import pytest
+        from pytest import fixture
+
+
+        @pytest.fixture
+        def test_workspace():
+            return {"items": []}
+
+
+        @fixture(name="other")
+        def test_other_fixture():
+            return 1
+
+
+        def test_uses_workspace(test_workspace, other):
+            assert test_workspace["items"] == [] and other == 1
+
+
+        class TestThing:
+            @pytest.fixture
+            def test_value(self):
+                return 2
+
+            def test_reads_value(self, test_value):
+                assert test_value == 2
+        """
+    )
+    tests = collect_tests("tests/test_fixture_names.py", source)
+    assert [t.local_id for t in tests] == [
+        "test_uses_workspace",
+        "TestThing::test_reads_value",
+    ]
+    _write(repo, "tests/test_fixture_names.py", source)
+    _make_current_base(repo)
+    _write(repo, "app/calc.py", CALC + "\n# ordinary edit\n")
+
+    result = run(repo, base_ref="main")
+
+    assert result.verdict == "pass", [
+        c.result.summary for c in result.checks if c.result.id == "tests_pass"
+    ]

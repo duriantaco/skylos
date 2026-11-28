@@ -827,7 +827,11 @@ class _Collector:
         )
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if self.pytest_style and node.name.startswith("test"):
+                if (
+                    self.pytest_style
+                    and node.name.startswith("test")
+                    and not _is_fixture(node, self.aliases)
+                ):
                     self._add(node, (), module_markers, inherited_params=module_params)
             elif isinstance(node, ast.ClassDef):
                 self._collect_class(node, (), module_markers, module_params)
@@ -865,7 +869,9 @@ class _Collector:
         )
         for child in node.body:
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if child.name.startswith("test"):
+                if child.name.startswith("test") and not _is_fixture(
+                    child, self.aliases
+                ):
                     self._add(
                         child,
                         classes,
@@ -1338,6 +1344,25 @@ def _dotted(node: ast.AST, aliases=None) -> tuple[str, ...]:
             return (*root, *parts[1:]) if root else ()
         return tuple(parts)
     return ()
+
+
+_FIXTURE_DECORATORS = frozenset(
+    {
+        ("pytest", "fixture"),
+        ("pytest", "yield_fixture"),
+        ("_pytest", "fixtures", "fixture"),
+        ("pytest_asyncio", "fixture"),
+    }
+)
+
+
+def _is_fixture(node: ast.FunctionDef | ast.AsyncFunctionDef, aliases) -> bool:
+    """``@pytest.fixture`` (or ``@fixture(...)`` imported from pytest): a
+    fixture named ``test_*`` is not collected as a test."""
+    return any(
+        _decorator_name(decorator, aliases) in _FIXTURE_DECORATORS
+        for decorator in node.decorator_list
+    )
 
 
 def _decorator_name(node: ast.expr, aliases=None) -> tuple[str, ...]:
