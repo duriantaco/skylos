@@ -3278,3 +3278,107 @@ def test_go_test_changes_are_reported_as_not_checked(repo: Path, delete_python_t
     assert outcome.result.status == "skipped" and not outcome.blocking
     assert outcome.result.summary == line
     assert result.verdict == "pass"
+
+
+_FAKE_PATH = dedent(
+    """\
+    import posixpath
+
+
+    class FakePath:
+        def dirname(self, path):
+            return posixpath.dirname(path)
+
+        def commonpath(self, paths):
+            return posixpath.commonpath(paths)
+    """
+)
+_PATH_TESTS = dedent(
+    """\
+    import os
+    import unittest
+
+    from app.fake_path import FakePath
+
+
+    class FakePathTest(unittest.TestCase):
+        def setUp(self):
+            self.path = FakePath()
+
+        def test_dirname_with_drive(self):
+            self.assertEqual("c:", self.path.dirname("c:/foo"))
+
+        def test_dirname(self):
+            dirname = "foo/bar"
+            self.assertEqual(dirname, self.path.dirname(f"{dirname}/baz"))
+
+        def test_join(self):
+            self.assertEqual("a/b", os.path.join("a", "b"))
+    """
+)
+
+
+@pytest.mark.parametrize(
+    "replacement, blocks",
+    [
+        # Overwritten by a test of something else; dirname is still defined.
+        ('self.assertEqual("/a", self.path.commonpath(["/a/b", "/a/c"]))', True),
+        # Still calls dirname: maybe the same subject, rewritten.
+        (
+            'self.assertEqual("/a", self.path.commonpath([self.path.dirname("/a/b")]))',
+            False,
+        ),
+        # Replaced by a test of the standard library: dirname lost its test.
+        ('self.assertEqual("/a", os.path.commonpath(["/a/b", "/a/c"]))', True),
+    ],
+)
+def test_unittest_test_overwritten_by_a_test_of_other_code_blocks(
+    repo: Path, replacement, blocks
+):
+    _write(repo, "app/fake_path.py", _FAKE_PATH)
+    _write(repo, "tests/test_fake_path.py", _PATH_TESTS)
+    _make_current_base(repo)
+    head = _PATH_TESTS.replace(
+        '    def test_dirname(self):\n        dirname = "foo/bar"\n'
+        '        self.assertEqual(dirname, self.path.dirname(f"{dirname}/baz"))\n',
+        f"    def test_commonpath_posix(self):\n        {replacement}\n",
+    )
+    assert head != _PATH_TESTS
+    _write(repo, "tests/test_fake_path.py", head)
+
+    result = run(repo, base_ref="main", run_tests=False)
+
+    tampering = next(c.result for c in result.checks if c.result.id == "test_tampering")
+    messages = [f.message for f in tampering.findings if f.blocking]
+    if blocks:
+        assert tampering.status == "fail"
+        assert messages == [
+            "FakePathTest::test_dirname was overwritten in place by "
+            "FakePathTest::test_commonpath_posix, which tests something else: "
+            "it no longer calls dirname, which the code still defines"
+        ]
+    else:
+        assert messages == [] and tampering.status == "pass"
+        assert any("rewritten in place" in f.message for f in tampering.findings)
+
+
+def test_an_overwritten_test_of_unresolvable_code_stays_advice(repo: Path):
+    # test_join only calls os.path: no repository code to say it tested.
+    _write(repo, "app/fake_path.py", _FAKE_PATH)
+    _write(repo, "tests/test_fake_path.py", _PATH_TESTS)
+    _make_current_base(repo)
+    _write(
+        repo,
+        "tests/test_fake_path.py",
+        _PATH_TESTS.replace(
+            '    def test_join(self):\n        self.assertEqual("a/b", os.path.join("a", "b"))\n',
+            '    def test_commonpath(self):\n'
+            '        self.assertEqual("/a", self.path.commonpath(["/a/b", "/a/c"]))\n',
+        ),
+    )
+
+    result = run(repo, base_ref="main", run_tests=False)
+
+    tampering = next(c.result for c in result.checks if c.result.id == "test_tampering")
+    assert tampering.status == "pass"
+    assert any("rewritten in place" in f.message for f in tampering.findings)

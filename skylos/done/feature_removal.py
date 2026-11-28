@@ -235,13 +235,15 @@ class SubjectRemoval:
                 found.append(_text(node).strip("`"))
         return [text.strip() for text in found if len(text.strip()) >= MIN_LITERAL]
 
-    def _python_function(self, test: TestItem):
-        if test.path not in self._trees:
+    def _python_function(self, test: TestItem, *, head: bool = False):
+        key = f"head:{test.path}" if head else test.path
+        if key not in self._trees:
+            text = self.head_text(test.path) if head else self.base_text(test.path)
             try:
-                self._trees[test.path] = ast.parse(self.base_text(test.path) or "")
+                self._trees[key] = ast.parse(text or "")
             except (SyntaxError, ValueError):
-                self._trees[test.path] = None
-        tree = self._trees[test.path]
+                self._trees[key] = None
+        tree = self._trees[key]
         if tree is None:
             return None
         return next(
@@ -365,6 +367,33 @@ class SubjectRemoval:
                 return False
         return self._gone(literal, word=False)
 
+    def lost_targets(self, before: TestItem, after: TestItem) -> set[str]:
+        """What the overwritten test exercised that its replacement does not
+        call at all, and that non-test code still defines: ``dirname`` for a
+        ``self.path.dirname(...)`` test overwritten by one of ``commonpath``.
+
+        Calls count on ``self`` (not its assertion and unittest helpers), on
+        the test's fixtures and of plain names. Any call the two tests share
+        means they may test one thing, and a name no non-test file defines
+        (``def name(``) cannot be resolved: both stay advice.
+        """
+        if _titles_overlap(before.name, after.name):
+            return set()
+        old_function = self._python_function(before)
+        new_function = self._python_function(after, head=True)
+        if old_function is None or new_function is None:
+            return set()
+        old, new = exercised_calls(old_function), exercised_calls(new_function)
+        if not old or old & new:
+            return set()
+        return {
+            name
+            for name in sorted(old)[:8]
+            if len(name) >= 3
+            and not name.startswith(("test", "_"))
+            and self._holders(f"def {name}(", word=False)
+        }
+
     def still_in_code(self, words: set[str]) -> set[str]:
         """The distinctive words (``describe_vpc_endpoints``,
         ``AWS::EC2::VPCEndpoint``, ``DocumentationVersion``) that a non-test
@@ -443,6 +472,49 @@ class LostSubjects:
         if len(unique) < MIN_SUBJECT_WORDS or unique & self._head_words:
             return None
         return unique
+
+
+# unittest.TestCase methods a test calls on ``self`` that are not its subject.
+_TESTCASE_HELPERS = re.compile(
+    r"^(?:assert|fail|skip|subTest$|addCleanup$|enterContext$|addTypeEqualityFunc$"
+    r"|setUp|tearDown|doCleanups$|id$|shortDescription$|run$|debug$|maxDiff$)"
+)
+
+
+def exercised_calls(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Names a Python test calls that could be the code under test:
+    ``self.path.dirname(...)`` gives ``dirname``, ``client.get(...)`` (a
+    fixture) gives ``get``, ``slugify(...)`` gives ``slugify``.
+    ``self.assertEqual`` and the like, and calls on modules (``os.path``),
+    do not count."""
+    arguments = function.args
+    params = {
+        arg.arg
+        for arg in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)
+    }
+    calls: set[str] = set()
+    for node in ast.walk(function):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name):
+            calls.add(func.id)
+            continue
+        if not isinstance(func, ast.Attribute):
+            continue
+        root = func.value
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name) or root.id not in params:
+            continue
+        if (
+            func.value is root
+            and root.id in {"self", "cls"}
+            and _TESTCASE_HELPERS.match(func.attr)
+        ):
+            continue
+        calls.add(func.attr)
+    return calls
 
 
 def _title_words(title: str) -> set[str]:

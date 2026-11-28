@@ -384,6 +384,27 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
     for rewrite in diff.rewritten:
         words = lost.of(rewrite) if rewrite.how == "in place" else None
         words = subjects.still_in_code(words) if words else None
+        targets = (
+            subjects.lost_targets(rewrite.before, rewrite.after)
+            if not words
+            and rewrite.how == "in place"
+            and not isinstance(rewrite.before, JsTestItem)
+            else set()
+        )
+        if targets and not subjects.reason(rewrite.before):
+            findings.append(
+                Finding(
+                    RULE_DELETED_TEST,
+                    rewrite.after.path,
+                    rewrite.after.line,
+                    f"{rewrite.before.local_id} was overwritten in place by "
+                    f"{rewrite.after.local_id}, which tests something else: it "
+                    "no longer calls "
+                    + ", ".join(sorted(targets)[:3])
+                    + ", which the code still defines",
+                )
+            )
+            continue
         if words and not subjects.reason(rewrite.before):
             findings.append(
                 Finding(
