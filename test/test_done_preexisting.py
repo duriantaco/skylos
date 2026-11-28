@@ -217,7 +217,7 @@ def test_mixed_failures_are_labeled_and_every_one_still_blocks(repo: Path):
     text = render_text(receipt)
     assert "Failing tests rerun on main (merge base" in text
     assert "3 introduced (2 new tests), 1 already failing on the base" in text
-    assert text.splitlines()[-1].startswith(
+    assert text.splitlines()[0].startswith(
         "Verdict: FAIL: 4 of 6 tests failed when Skylos ran them (3 introduced"
     )
     assert "Failing tests rerun on main" in render_markdown(receipt)

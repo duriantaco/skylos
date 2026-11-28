@@ -1116,7 +1116,7 @@ def test_verdict_names_the_failed_tests_plainly(repo: Path):
     assert result.verdict == "fail" and failed >= 1
 
     receipt = build_receipt(result)
-    verdict = render_text(receipt).splitlines()[-1]
+    verdict = render_text(receipt).splitlines()[0]
     # Every failure passes on main, so each is labeled introduced.
     assert verdict == (
         f"Verdict: FAIL: {failed} of {ran} tests failed when Skylos ran them"
@@ -1128,7 +1128,7 @@ def test_verdict_names_the_failed_tests_plainly(repo: Path):
 def test_verdict_for_unrun_tests_says_they_did_not_run(repo: Path):
     result = run(repo, base_ref="main", run_tests=False)
     assert result.verdict == "incomplete"
-    verdict = render_text(build_receipt(result)).splitlines()[-1]
+    verdict = render_text(build_receipt(result)).splitlines()[0]
     assert verdict == "Verdict: UNFINISHED: the tests did not run"
 
 
@@ -1379,7 +1379,7 @@ def test_tampering_change_fails_every_relevant_check(repo: Path):
     assert by_id["secrets"].status == "fail"
     receipt = build_receipt(result)
     assert validate_receipt(receipt) == []
-    verdict = render_text(receipt).splitlines()[-1]
+    verdict = render_text(receipt).splitlines()[0]
     assert verdict == (
         "Verdict: FAIL: tests were deleted, skipped or weakened; a secret was "
         "added. The tests were not run because of this"
@@ -1550,7 +1550,7 @@ def test_plain_done_on_committed_work_compares_with_the_target_branch(
     assert run_done_command([str(repo), "--no-tests"]) == 1
     out = capsys.readouterr().out
     base = _git(repo, "merge-base", "main", "HEAD").strip()
-    assert f"base {base[:7]} (merge base)" in out
+    assert f"Compared {base[:7]}…" in out
     assert "test_sub was deleted" in out
     assert "test_add_negative now skips" in out
     assert "Verdict: PASS" not in out

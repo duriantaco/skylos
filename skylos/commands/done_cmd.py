@@ -397,8 +397,10 @@ def _print_text(console: Console, receipt: dict) -> None:
             text.stylize(
                 "bold green" if line.startswith("Verdict: PASS") else "bold red"
             )
-        elif line.startswith("Skylos done"):
-            text.stylize("bold")
+        elif line.startswith("Compared "):
+            text.stylize("dim")
+        elif line.endswith(" passed") and line[:1].isdigit():
+            text.stylize("green")
         console.print(text, soft_wrap=True)
 
 

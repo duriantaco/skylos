@@ -788,15 +788,20 @@ def _status_word(check: dict[str, Any]) -> str:
     return "FAIL" if status == "fail" else "UNFINISHED"
 
 
-def _headline(receipt: dict[str, Any]) -> str:
+def _compared_line(receipt: dict[str, Any]) -> str:
+    """What was compared, e.g. "Compared 1a2b3c4…5d6e7f8 (merge base)"."""
     base, head = receipt["base"], receipt["head"]
+    dirty = " + uncommitted changes" if head.get("dirty") else ""
+    if base["source"] == "head" and base["sha"] == head["sha"]:
+        if dirty:
+            return f"Compared uncommitted changes with HEAD ({head['sha'][:7]})"
+        return f"Compared HEAD ({head['sha'][:7]}) with itself"
     source = {
         "merge_base": "merge base",
         "session": "session start",
         "head": "HEAD",
     }.get(base["source"], base["source"])
-    dirty = " + uncommitted changes" if head.get("dirty") else ""
-    return f"Skylos done · base {base['sha'][:7]} ({source}) · head {head['sha'][:7]}{dirty}"
+    return f"Compared {base['sha'][:7]}…{head['sha'][:7]}{dirty} ({source})"
 
 
 def _verdict_line(receipt: dict[str, Any]) -> str:
@@ -889,41 +894,69 @@ def _is_count(value: Any) -> bool:
 
 
 def _visible(receipt: dict[str, Any]) -> list[dict[str, Any]]:
-    # Shadow checks are measured, never shown.
-    return [c for c in receipt["checks"] if c.get("mode") != "shadow"]
+    # Shadow checks are measured, never shown; checks turned off are not news.
+    return [
+        c for c in receipt["checks"] if c.get("mode") not in {"shadow", "off"}
+    ]
+
+
+def _clean_pass(check: dict[str, Any]) -> bool:
+    return check.get("status") == "pass" and not check.get("findings")
+
+
+def _shown(receipt: dict[str, Any]) -> list[dict[str, Any]]:
+    """The checks that get their own lines: everything but a clean pass."""
+    return [c for c in _visible(receipt) if not _clean_pass(c)]
+
+
+def _passed_line(receipt: dict[str, Any]) -> str | None:
+    passed = sum(_clean_pass(c) for c in _visible(receipt))
+    if not passed:
+        return None
+    return f"{passed} check{'' if passed == 1 else 's'} passed"
+
+
+def _title(check: dict[str, Any]) -> str:
+    """ "Label: summary", or the label alone when the summary repeats it."""
+    label = LABELS.get(check["id"], check["id"])
+    summary = str((check.get("evidence") or {}).get("summary") or "").strip()
+    if not summary or summary.lower() == label.lower():
+        return label
+    return f"{label}: {summary}"
+
+
+def _where(finding: dict[str, Any]) -> str:
+    where = finding.get("file") or ""
+    if where and finding.get("line"):
+        where += f":{finding['line']}"
+    return where
 
 
 def render_text(receipt: dict[str, Any], *, max_findings: int = 10) -> str:
-    lines = [_headline(receipt)]
-    for check in _visible(receipt):
-        summary = check.get("evidence", {}).get("summary", "")
-        lines.append(
-            f"{_status_word(check):<11}{LABELS.get(check['id'], check['id'])}: {summary}"
-        )
+    lines = [_verdict_line(receipt), _compared_line(receipt)]
+    for check in _shown(receipt):
+        lines.append(f"{_status_word(check):<11}{_title(check)}")
         origins_line = _origins_line(receipt) if check["id"] == "tests_pass" else None
         if origins_line:
             lines.append(f"           {origins_line}")
-        if check.get("status") in {"fail", "incomplete"} or check.get("findings"):
-            for finding in check.get("findings", [])[:max_findings]:
-                where = finding.get("file") or ""
-                if where and finding.get("line"):
-                    where += f":{finding['line']}"
-                rule = f"{finding['rule']} " if finding.get("rule") else ""
-                lines.append(f"           {where}  {rule}{finding['message']}".rstrip())
-            hidden = len(check.get("findings", [])) - max_findings
-            if hidden > 0:
-                lines.append(f"           … and {hidden} more")
-            if check.get("status") == "fail" and check["id"] in FIXES:
-                lines.append(f"           Fix: {FIXES[check['id']]}")
-    shadow = len(receipt["checks"]) - len(_visible(receipt))
-    if shadow:
-        lines.append(f"{shadow} check(s) measured silently (shadow mode)")
-    lines.append(_verdict_line(receipt))
+        for finding in check.get("findings", [])[:max_findings]:
+            rule = f"{finding['rule']} " if finding.get("rule") else ""
+            lines.append(
+                f"           {_where(finding)}  {rule}{finding['message']}".rstrip()
+            )
+        hidden = len(check.get("findings", [])) - max_findings
+        if hidden > 0:
+            lines.append(f"           … and {hidden} more")
+        if check.get("status") == "fail" and check["id"] in FIXES:
+            lines.append(f"           Fix: {FIXES[check['id']]}")
+    passed = _passed_line(receipt)
+    if passed:
+        lines.append(passed)
     return "\n".join(lines)
 
 
 def render_markdown(receipt: dict[str, Any], *, max_findings: int = 10) -> str:
-    out = [f"## {_md(_headline(receipt))}", ""]
+    out = [f"## {_md(_compared_line(receipt))}", ""]
     out.append("| Result | Check | Details |")
     out.append("|:--|:--|:--|")
     for check in _visible(receipt):
