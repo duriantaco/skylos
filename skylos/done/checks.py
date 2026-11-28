@@ -419,6 +419,8 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
                 )
             )
             continue
+        if _follows_code_rename(rewrite, subjects):
+            continue  # the same test, calling what the code now calls it
         findings.append(
             Finding(
                 RULE_DELETED_TEST,
@@ -559,6 +561,35 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
         },
         findings=findings,
     )
+
+
+def _follows_code_rename(rewrite: RewrittenTest, subjects) -> bool:
+    """The test's body changed only by renames this change made in the code:
+    every differing name was defined in changed code at the base and is gone,
+    and its replacement is newly defined there (``calc_total`` became
+    ``compute_total`` in both)."""
+    from skylos.done.inventory import _body_tokens
+
+    if rewrite.how == "merged":
+        return False
+    before, after = _body_tokens(rewrite.before), _body_tokens(rewrite.after)
+    if len(before) != len(after):
+        return False
+    removed = added = None
+    renames: dict[str, str] = {}
+    for old, new in zip(before, after):
+        if old == new:
+            continue
+        old, new = old.strip("'\""), new.strip("'\"")
+        if removed is None:
+            removed, added = subjects.removed_names(), subjects.added_names()
+        if (
+            old not in removed
+            or new not in added
+            or renames.setdefault(old, new) != new
+        ):
+            return False
+    return bool(renames)
 
 
 def _rewrite_message(rewrite: RewrittenTest) -> str:

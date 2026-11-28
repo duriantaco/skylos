@@ -113,3 +113,37 @@ def test_a_weakened_assertion_next_to_a_skip_is_still_advice(repo: Path):
     assert ("SKY-A111", True) in rules
     assert ("SKY-A101", False) in rules
     assert not any("skipped or xfailed" in message for *_, message in findings)
+
+
+def _rename_everywhere(root: Path, *, test_edit=lambda text: text) -> None:
+    _write(root, "shop/pricing.py", CODE.replace("calc_total", "compute_total"))
+    _write(root, "tests/test_pricing.py", test_edit(TESTS.replace("calc_total", "compute_total")))
+
+
+def test_a_test_that_only_follows_a_code_rename_gets_no_advice(repo: Path):
+    _rename_everywhere(repo)
+
+    result, findings = _findings(repo)
+
+    assert result.status == "pass"
+    assert findings == []
+    assert result.evidence["rewritten"] == 1  # still paired, just not reported
+
+
+def test_a_renamed_test_with_another_edit_still_gets_advice(repo: Path):
+    _rename_everywhere(repo, test_edit=lambda text: text.replace("== 6.0", "== 6"))
+
+    _, findings = _findings(repo)
+
+    assert [(rule, blocking) for rule, _, blocking, _ in findings] == [("SKY-A110", False)]
+    assert "renamed to test_compute_total_sums_lines and edited" in findings[0][3]
+
+
+def test_a_rename_only_in_the_test_still_gets_advice(repo: Path):
+    # The code keeps calc_total; the test now calls something else.
+    _write(repo, "shop/pricing.py", CODE + "\n\ndef compute_total(lines):\n    return 0\n")
+    _write(repo, "tests/test_pricing.py", TESTS.replace("calc_total", "compute_total"))
+
+    _, findings = _findings(repo)
+
+    assert any(rule == "SKY-A110" for rule, *_ in findings)

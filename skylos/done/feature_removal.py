@@ -319,11 +319,12 @@ class SubjectRemoval:
                 own.setdefault(bound, set()).add(origin)
         return bool(own.get(name)) and own[name] <= origins
 
-    def _renamed(self, name: str) -> bool:
-        """A definition with a similar body was added under another name."""
-        body = self._base_bodies.get(name)
-        if not body or len(body) < 8:
-            return False
+    def added_names(self) -> set[str]:
+        """Names defined in a changed non-test file at head and not in the
+        same file at the base."""
+        return set(self._added())
+
+    def _added(self) -> dict[str, list[str]]:
         if self._added_bodies is None:
             self._added_bodies = {}
             for item in self.changed:
@@ -338,7 +339,14 @@ class SubjectRemoval:
                 for added, tokens in head.items():
                     if added not in base:
                         self._added_bodies[added] = tokens
-        for tokens in self._added_bodies.values():
+        return self._added_bodies
+
+    def _renamed(self, name: str) -> bool:
+        """A definition with a similar body was added under another name."""
+        body = self._base_bodies.get(name)
+        if not body or len(body) < 8:
+            return False
+        for tokens in self._added().values():
             matcher = difflib.SequenceMatcher(None, body, tokens, autojunk=False)
             if (
                 matcher.real_quick_ratio() >= RENAME_SIMILARITY
