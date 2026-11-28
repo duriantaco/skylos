@@ -26,6 +26,7 @@ from skylos.done.inventory import (
     is_pytest_file,
 )
 from skylos.done.js_inventory import (
+    JS_SUFFIXES,
     FeatureRemoval,
     JsInventory,
     JsTestItem,
@@ -91,6 +92,8 @@ class CheckContext:
     _targets: list | None = None
     _paths: tuple[list[str], list[str], set[str]] | None = None
     _js_tests: tuple[JsInventory, JsInventory, list[str]] | None = None
+    # Plainly named JS/TS test files the repository's runner selects.
+    _js_located: frozenset[str] = frozenset()
     test_environment: Mapping[str, str] | None = None
     strict_test_evidence: bool = False
     # The test command's collection on the base, once asked (base_evidence.py).
@@ -217,6 +220,8 @@ class CheckContext:
         grammar lacks), is left out on both sides and reported.
         """
         if self._js_tests is None:
+            from skylos.done.js_test_files import located_test_files
+
             base_paths, head_paths, removed_head_paths = self._repository_paths()
             changed = {
                 path
@@ -224,25 +229,69 @@ class CheckContext:
                 for path in (item.path, item.base_path)
                 if path
             }
-            base_files = sorted({p for p in base_paths if is_js_test_file(p)})
+            live_head = [p for p in head_paths if p and p not in removed_head_paths]
+            # Plainly named files a Mocha, AVA, tap, uvu or node:test setup
+            # selects (on either side, so a narrowed selection deletes no
+            # test), kept when they declare a test at their top level.
+            located = located_test_files(
+                base_paths, self.comparison.base_text
+            ) | located_test_files(live_head, self.comparison.head_text)
+            if len(located) > 10000:
+                raise DoneError(
+                    "the JavaScript/TypeScript test inventory exceeds 10000 files"
+                )
+            head_set, base_set = set(live_head), set(base_paths)
+            located_head = {
+                p: self.comparison.head_text(p) for p in sorted(located & head_set)
+            }
+            located_base = {
+                p: located_head[p]
+                if p in located_head and p not in changed
+                else self.comparison.base_text(p)
+                for p in sorted(located & base_set)
+            }
+            inventories: dict[tuple[str, str], JsInventory] = {}
+
+            def inventory(path: str, source: str) -> JsInventory:
+                key = (path, source)
+                if key not in inventories:
+                    inventories[key] = collect_js_tests(path, source, selected=True)
+                return inventories[key]
+
+            self._js_located = frozenset(
+                path
+                for path in located
+                if any(
+                    source is not None
+                    and inventory(path, source).clean
+                    and inventory(path, source).top_level
+                    for source in (located_head.get(path), located_base.get(path))
+                )
+            )
+            base_files = sorted(
+                {p for p in base_paths if is_js_test_file(p)}
+                | (self._js_located & base_set)
+            )
             head_files = sorted(
-                {
-                    p
-                    for p in head_paths
-                    if is_js_test_file(p) and p not in removed_head_paths
-                }
+                {p for p in live_head if is_js_test_file(p)}
+                | (self._js_located & head_set)
             )
             if max(len(base_files), len(head_files)) > 10000:
                 raise DoneError(
                     "the JavaScript/TypeScript test inventory exceeds 10000 files"
                 )
             head_sources = {
-                path: self.comparison.head_text(path) for path in head_files
+                path: located_head[path]
+                if path in located_head
+                else self.comparison.head_text(path)
+                for path in head_files
             }
             # An unchanged file is the same at the base: read and parse it once.
             base_sources = {
                 path: head_sources[path]
                 if path in head_sources and path not in changed
+                else located_base[path]
+                if path in located_base
                 else self.comparison.base_text(path)
                 for path in base_files
             }
@@ -257,14 +306,14 @@ class CheckContext:
                         "(not UTF-8, or over the source-size limit)"
                     )
             head_files_inv = {
-                path: collect_js_tests(path, source)
+                path: inventory(path, source)
                 for path, source in head_sources.items()
                 if source is not None
             }
             base_files_inv = {
                 path: head_files_inv[path]
                 if path in head_files_inv and path not in changed
-                else collect_js_tests(path, source)
+                else inventory(path, source)
                 for path, source in base_sources.items()
                 if source is not None
             }
@@ -332,7 +381,9 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
         {
             item.base_path
             for item in comparison.changed
-            if item.status == "deleted" and item.base_path
+            if item.status == "deleted"
+            and item.base_path
+            and item.base_path not in ctx._js_located
         },
         ctx._repository_paths()[0],
         unused=subjects.stopped_using,
@@ -716,7 +767,7 @@ def _assertion_weakening(
         head_text = comparison.head_text(changed.path)
         in_strings = (
             js_non_code_lines(changed.path, head_text)
-            if is_js_test_file(changed.path)
+            if changed.path.endswith(JS_SUFFIXES)
             else _string_literal_lines(head_text)
         )
         for item in raw:

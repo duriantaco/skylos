@@ -236,8 +236,22 @@ Jest, Vitest, Mocha, node:test and Playwright Test files are inventoried
 statically with the same tree-sitter grammars Skylos uses for TypeScript, so
 comments and strings never count. Test files are `*.test.*` and `*.spec.*`
 files and files under `__tests__/` (`.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`,
-`.cjs`, `.mts`, `.cts`; not `node_modules/`). A Mocha suite that names its
-files only by living in `test/` is not inventoried.
+`.cjs`, `.mts`, `.cts`; not `node_modules/`). Plainly named files
+(`test/assert.js`) count when the package's runner selects them: a Mocha
+config's `spec` (`.mocharc.*`, the package.json `mocha` key,
+`test/mocha.opts`; `./test` by default), or the paths a package.json test
+script gives mocha, ava, tap, uvu or `node --test` (their defaults when it
+gives none). A package with neither, and no test script running a runner
+that selects by name (Jest, Vitest, Playwright, Jasmine...), uses its
+`test/` and `tests/` folders, as does one whose Mocha settings are computed.
+Either way a file counts only when it declares a test or `describe` at its
+top level, and never when it is a fixture, helper or setup file: under
+`fixtures/`, `helpers/`, `support/`, `setup/`, `bootstrap/`, `utils/`,
+`samples/`, `examples/`, `__mocks__/` and similar folders, named like `setup.js`, `helpers.js` or
+`_util.js`, or loaded first by the runner (`--require`, `--file`). Files
+selected on either side are compared on both, so narrowing the selection
+deletes no test. Repositories without a package.json get no plainly named
+test files.
 
 - **Identity.** A test is its file, the titles of the `describe` blocks
   around it (also `context`, `suite`, `test.describe`) and its own title.

@@ -2,9 +2,10 @@
 
 The Jest, Vitest, Mocha, node:test and Playwright Test counterpart of
 ``inventory.py``. Test files are ``*.test.*`` and ``*.spec.*`` files and files
-under ``__tests__/`` (JS, JSX, TS, TSX, MJS, CJS, MTS, CTS), read with the
-tree-sitter TypeScript grammars Skylos already uses, so comments and strings
-never count as tests.
+under ``__tests__/`` (JS, JSX, TS, TSX, MJS, CJS, MTS, CTS), and the plainly
+named files a Mocha, AVA, tap, uvu or node:test setup runs as tests
+(``js_test_files.py``), read with the tree-sitter TypeScript grammars Skylos
+already uses, so comments and strings never count as tests.
 
 A test is identified by its file, the titles of the describe blocks around
 it and its own title. Only string-literal titles are inventoried: a test
@@ -143,6 +144,9 @@ class JsInventory:
     tests: list[JsTestItem] = field(default_factory=list)
     focus: list[FocusSite] = field(default_factory=list)
     clean: bool = True  # parsed without syntax errors
+    # The file declares a test or describe block at its top level, as a test
+    # file does and a module of shared test helpers does not.
+    top_level: bool = False
 
     def extend(self, other: JsInventory) -> None:
         self.tests.extend(other.tests)
@@ -160,18 +164,44 @@ def is_js_test_file(path: str) -> bool:
     return stem.endswith((".test", ".spec")) or "__tests__" in pure.parts[:-1]
 
 
-def collect_js_tests(path: str, source: str | None) -> JsInventory:
-    """Tests and focus calls in one JS/TS test file (empty when it is not one)."""
-    if source is None or not is_js_test_file(path):
+def collect_js_tests(
+    path: str, source: str | None, *, selected: bool = False
+) -> JsInventory:
+    """Tests and focus calls in one JS/TS test file (empty when it is not one).
+
+    ``selected``: the repository's test runner selects the file by location
+    (see ``js_test_files.py``), whatever its name."""
+    if source is None or not (
+        is_js_test_file(path) or (selected and path.endswith(JS_SUFFIXES))
+    ):
         return JsInventory()
     root = _parse(path, source)
     if root is None:
         return JsInventory(clean=False)
-    collector = _Collector(path, *_assertion_helpers(root), harness=_harness(root))
+    harness = _harness(root)
+    collector = _Collector(path, *_assertion_helpers(root), harness=harness)
     collector.walk(root)
     inventory = collector.finish()
     inventory.clean = not root.has_error
+    inventory.top_level = _declares_top_level(root, harness)
     return inventory
+
+
+def _declares_top_level(root, harness: frozenset[str]) -> bool:
+    """A test or describe call as a statement of the file itself."""
+    for node in root.named_children:
+        if node.type != "expression_statement" or not node.named_children:
+            continue
+        expression = node.named_children[0]
+        while expression.type in {"await_expression", "parenthesized_expression"}:
+            if not expression.named_children:
+                break
+            expression = expression.named_children[0]
+        if expression.type == "call_expression":
+            classified = _classify(expression, harness=harness)
+            if classified is not None and classified[0] == "decl":
+                return True
+    return False
 
 
 def newly_focused(
