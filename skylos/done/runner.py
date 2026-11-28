@@ -232,6 +232,11 @@ def run_tests(
         return TestRunResult(status="skipped", reason=reason)
     from skylos.done.test_config import base_excluded_tests, computed_case_changes
 
+    if not comparison.changed:
+        # Nothing changed (the base checked against itself), so nothing can
+        # have stopped a test from running or dropped a case: there is no
+        # result to account for.
+        changed_tests = []
     excluded = (
         base_excluded_tests(
             comparison, changed_tests, invocation.argv, base_tests=base_tests

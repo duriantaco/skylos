@@ -171,6 +171,90 @@ def test_verify_preexisting_off_keeps_totals_unknown(tmp_path: Path):
     assert _tests_check(result).evidence["unknown_case_totals"] == 1
 
 
+def _evaluate_with_base_run(root: Path, base_run_cases):
+    from skylos.done.base import open_comparison
+    from skylos.done.config import base_config_text, parse_done_config
+    from skylos.done.engine import evaluate
+
+    comparison = open_comparison(root, "main")
+    config = parse_done_config(base_config_text(comparison, sha=comparison.config_sha))
+    return evaluate(comparison, config, base_run_cases=base_run_cases)
+
+
+_VALUES_KEY = ("tests/test_values.py", (), "test_values")
+
+
+@pytest.mark.parametrize("values", ["2, 1, 0", "0, 1, 2, 3"])
+def test_a_callers_base_run_settles_computed_totals(tmp_path: Path, values):
+    # The change compiler runs the base itself and turns Done's own base
+    # collection off; its base run's totals stand in for that collection.
+    root = _cases_repo(tmp_path, extra="verify_preexisting = false\n")
+    _write(root, "tests/helpers.py", _HELPERS.format(values=values))
+
+    result = _evaluate_with_base_run(root, {_VALUES_KEY: 3})
+
+    check = _tests_check(result)
+    assert result.verdict == "pass", check.summary
+    assert check.evidence["unknown_case_totals"] == 0
+
+
+def test_a_callers_base_run_reports_fewer_computed_cases(tmp_path: Path):
+    root = _cases_repo(tmp_path, extra="verify_preexisting = false\n")
+    _write(root, "tests/helpers.py", _HELPERS.format(values="0, 1"))
+
+    result = _evaluate_with_base_run(root, {_VALUES_KEY: 3})
+
+    check = _tests_check(result)
+    assert result.verdict == "incomplete"
+    assert check.evidence["unknown_case_totals"] == 0
+    assert [f.message for f in check.findings] == [
+        (
+            "test_values reported 2 of the 3 parameter cases pytest collects "
+            "for it on the base; restore the missing cases"
+        )
+    ]
+
+
+def test_a_test_missing_from_the_callers_base_run_stays_unknown(tmp_path: Path):
+    root = _cases_repo(tmp_path, extra="verify_preexisting = false\n")
+    _write(root, "tests/helpers.py", _HELPERS.format(values="0, 1, 2, 3"))
+
+    result = _evaluate_with_base_run(root, {})
+
+    check = _tests_check(result)
+    assert result.verdict == "incomplete"
+    assert check.evidence["unknown_case_totals"] == 1
+
+
+def test_an_unchanged_comparison_has_no_unknown_totals(tmp_path: Path, monkeypatch):
+    # A base checked against itself (the compiler's base run): a case source
+    # the static proof gives up on cannot have changed.
+    from skylos.done import test_config
+    from skylos.done.base import DoneError, open_comparison
+    from skylos.done.checks import CheckContext
+    from skylos.done.config import DoneConfig
+
+    def gives_up(*_args):
+        raise DoneError("Parametrize dependencies exceed the static proof limit")
+
+    monkeypatch.setattr(test_config, "_computed_case_change", gives_up)
+    root = _cases_repo(tmp_path)
+
+    def changes() -> dict[str, str]:
+        ctx = CheckContext(open_comparison(root, "main"), DoneConfig())
+        base_tests, head_tests = ctx.tests()
+        return test_config.computed_case_changes(ctx.comparison, head_tests, base_tests)
+
+    assert changes() == {}
+    _write(root, "README.md", "docs\n")
+    assert list(changes().values()) == [
+        (
+            "its case sources could not be inspected (Parametrize dependencies "
+            "exceed the static proof limit)"
+        )
+    ]
+
+
 def test_head_only_files_cannot_lower_the_base_total(tmp_path: Path):
     root = _cases_repo(tmp_path)
     # A package that shadows the helper module exists only in the working tree.
@@ -286,6 +370,51 @@ def test_a_file_the_base_does_not_collect_is_left_out_here_too(tmp_path: Path):
     result = run(root, base_ref="main")
 
     assert result.verdict == "pass", _tests_check(result).summary
+
+
+def _selection_repo_without_base_collection(tmp_path: Path) -> Path:
+    root = _selection_repo(tmp_path)
+    _write(
+        root, "pyproject.toml", _PYPROJECT.format(extra="verify_preexisting = false\n")
+    )
+    _commit(root, "no base collection")
+    _git(root, "branch", "-f", "main", "HEAD")
+    return root
+
+
+def test_an_unchanged_comparison_has_no_results_to_account_for(tmp_path: Path):
+    # The compiler's base run: the base checked against itself. Nothing
+    # changed, so a file its conftest leaves out is not a lost result.
+    root = _selection_repo_without_base_collection(tmp_path)
+
+    result = run(root, base_ref="main")
+
+    assert result.verdict == "pass", _tests_check(result).summary
+
+
+_NOW_KEYS = {
+    ("tests/test_now.py", (), "test_now"): 1,
+    ("tests/test_now.py", (), "test_later"): 1,
+}
+
+
+@pytest.mark.parametrize(
+    ("base_run", "verdict"),
+    [
+        (_NOW_KEYS, "pass"),
+        # The base run reported test_future: here it did not run.
+        ({**_NOW_KEYS, ("tests/test_future.py", (), "test_future"): 1}, "incomplete"),
+    ],
+)
+def test_a_callers_base_run_answers_what_the_base_leaves_out(
+    tmp_path: Path, base_run, verdict
+):
+    root = _selection_repo_without_base_collection(tmp_path)
+    _write(root, "README.md", "docs\n")
+
+    result = _evaluate_with_base_run(root, base_run)
+
+    assert result.verdict == verdict, _tests_check(result).summary
 
 
 def test_a_test_the_base_deselects_is_left_out_here_too(tmp_path: Path):
