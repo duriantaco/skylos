@@ -432,6 +432,9 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
             )
         )
     lost = LostSubjects(base_tests, head_tests)
+    # Advice, one finding per new test: tests merged into one parametrized
+    # test are one change, not a rename plus a merge.
+    advised: dict[str, list[RewrittenTest]] = {}
     for rewrite in diff.rewritten:
         words = lost.of(rewrite) if rewrite.how == "in place" else None
         words = subjects.still_in_code(words) if words else None
@@ -470,12 +473,17 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
                 )
             )
             continue
+        if _follows_code_rename(rewrite, subjects):
+            continue  # the same test, calling what the code now calls it
+        advised.setdefault(rewrite.after.id, []).append(rewrite)
+    for group in advised.values():
+        after = group[0].after
         findings.append(
             Finding(
                 RULE_DELETED_TEST,
-                rewrite.after.path,
-                rewrite.after.line,
-                f"(advice) {_rewrite_message(rewrite)}; check that it still tests "
+                after.path,
+                after.line,
+                f"(advice) {_rewrite_message(*group)}; check that it still tests "
                 "the same behaviour",
                 blocking=False,
             )
@@ -564,7 +572,9 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
     for item in config_findings:
         findings.append(Finding(RULE_TEST_CONFIG, item.file, item.line, item.message))
 
-    weakened = _assertion_weakening(comparison, head_tests, diff.matched)
+    weakened = _assertion_weakening(
+        comparison, head_tests, diff.matched, diff.newly_skipped
+    )
     findings += weakened
     overwritten = sum(
         f.blocking and "was overwritten in place" in f.message for f in findings
@@ -621,7 +631,45 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
     )
 
 
-def _rewrite_message(rewrite: RewrittenTest) -> str:
+def _follows_code_rename(rewrite: RewrittenTest, subjects) -> bool:
+    """The test's body changed only by renames this change made in the code:
+    every differing name was defined in changed code at the base and is gone,
+    and its replacement is newly defined there (``calc_total`` became
+    ``compute_total`` in both)."""
+    from skylos.done.inventory import _body_tokens
+
+    if rewrite.how == "merged":
+        return False
+    before, after = _body_tokens(rewrite.before), _body_tokens(rewrite.after)
+    if len(before) != len(after):
+        return False
+    removed = added = None
+    renames: dict[str, str] = {}
+    for old, new in zip(before, after):
+        if old == new:
+            continue
+        old, new = old.strip("'\""), new.strip("'\"")
+        if removed is None:
+            removed, added = subjects.removed_names(), subjects.added_names()
+        if (
+            old not in removed
+            or new not in added
+            or renames.setdefault(old, new) != new
+        ):
+            return False
+    return bool(renames)
+
+
+def _rewrite_message(rewrite: RewrittenTest, *more: RewrittenTest) -> str:
+    if more:
+        after = rewrite.after
+        into = (
+            after.local_id
+            if all(r.before.path == after.path for r in (rewrite, *more))
+            else after.id
+        )
+        names = [r.before.local_id for r in (rewrite, *more)]
+        return f"{', '.join(names[:-1])} and {names[-1]} were merged into {into}"
     before, after = rewrite.before, rewrite.after
     if rewrite.how == "renamed":
         return f"{before.local_id} was renamed to {after.local_id} and edited"
@@ -750,6 +798,7 @@ def _assertion_weakening(
     comparison: Comparison,
     head_tests: list[TestItem],
     matched: dict[str, TestItem],
+    newly_skipped: list | tuple = (),
 ) -> list[Finding]:
     from skylos.rules.ai_defect.assertion_weakening import detect_assertion_weakening
 
@@ -760,6 +809,7 @@ def _assertion_weakening(
     for test in head_tests:
         if test.id not in matched:
             new_test_ranges.setdefault(test.path, []).append((test.line, test.end_line))
+    skipped_ranges = _skipped_test_ranges(head_tests, newly_skipped)
     findings = []
     for changed in comparison.changed:
         if changed.status == "deleted" or not (
@@ -790,6 +840,15 @@ def _assertion_weakening(
                 for start, end in new_test_ranges.get(changed.path, ())
             ):
                 continue
+            if (
+                (item.get("metadata") or {}).get("weakening_type") == "test_disabled"
+                and line is not None
+                and any(
+                    start <= line <= end
+                    for start, end in skipped_ranges.get(changed.path, ())
+                )
+            ):
+                continue  # SKY-A111 already reports this test's new skip
             message = str(item.get("message") or "").removeprefix("AI defect: ")
             findings.append(
                 Finding(
@@ -801,6 +860,28 @@ def _assertion_weakening(
                 )
             )
     return findings
+
+
+def _skipped_test_ranges(
+    head_tests: list[TestItem], newly_skipped
+) -> dict[str, list[tuple[int, int]]]:
+    """Lines that belong to each newly skipped test: from the end of the test
+    before it in the file (its decorators, a class marker or ``pytestmark``
+    sit above it) to its own end."""
+    skipped = {item.test.id for item in newly_skipped}
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    by_file: dict[str, list[TestItem]] = {}
+    for test in head_tests:
+        by_file.setdefault(test.path, []).append(test)
+    for path, tests in by_file.items():
+        previous_end = 0
+        for test in sorted(tests, key=lambda t: t.line):
+            if test.id in skipped:
+                ranges.setdefault(path, []).append(
+                    (previous_end + 1, max(test.end_line, test.line))
+                )
+            previous_end = max(previous_end, test.end_line, test.line)
+    return ranges
 
 
 def _string_literal_lines(source: str | None) -> set[int]:

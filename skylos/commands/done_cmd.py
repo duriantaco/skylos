@@ -20,12 +20,10 @@ EXIT_BLOCKED = 1
 EXIT_ERROR = 2
 
 _STATUS_STYLES = {
-    "PASS": "green",
     "FAIL": "bold red",
     "UNFINISHED": "bold yellow",
     "WARN": "yellow",
-    "SKIP": "dim",
-    "OFF": "dim",
+    "NOT RUN": "dim",
 }
 
 
@@ -232,52 +230,29 @@ def run_done_command(argv: list[str], *, console: Console | None = None) -> int:
 
     # Without --base, a clean checkout is compared with its target branch.
     base = args.base or result.comparison.base_ref
+    shown = {
+        "base_ref": base,
+        "auto_base": bool(base and not args.base),
+        "rerun": _rerun_command(argv),
+        "runner_setup": _runner_setup(result.comparison.root, receipt),
+        "code_changed": _code_changed(result.comparison),
+    }
     if args.format == "json":
         print(json.dumps(receipt, indent=2))
     elif args.format == "markdown":
-        print(render_markdown(receipt))
+        print(render_markdown(receipt, **shown))
     else:
-        _print_text(out, receipt)
-        if base and not args.base:
-            out.print(
-                Text(
-                    f"Nothing is uncommitted, so this branch's commits were compared with {base}. "
-                    "Use --base REF to compare with another commit.",
-                    style="dim",
-                ),
-                soft_wrap=True,
-            )
-        for problem in result.config.problems:
-            out.print(Text(f"Setting ignored: {problem}", style="yellow"))
+        notes = [f"Setting ignored: {problem}" for problem in result.config.problems]
         if written is not None:
-            out.print(
-                Text(
-                    f"Receipt: {_display_path(written, result.comparison.root)}",
-                    style="dim",
-                )
-            )
+            notes.append(f"Receipt: {_display_path(written, result.comparison.root)}")
+        _print_text(out, receipt, notes=notes, **shown)
         if args.map:
             _print_change_map(out, args.path, base, "text")
-        elif not args.session:
-            out.print(Text(f"See what to read and what is proven unchanged: {_map_command(args.path, base)}", style="dim"))
-        if not args.session:
-            out.print(Text("See every run stage by stage: skylos open, then the Pipeline tab", style="dim"))
     if args.map and args.format == "markdown":
         _print_change_map(out, args.path, base, "markdown")
 
-    _write_step_summary(lambda: render_markdown(receipt))
+    _write_step_summary(lambda: render_markdown(receipt, **shown))
     return EXIT_PASS if receipt["verdict"] == "pass" else EXIT_BLOCKED
-
-
-def _map_command(path: str, base: str | None) -> str:
-    import shlex
-
-    parts = ["skylos", "done", "map"]
-    if path and path != ".":
-        parts.append(shlex.quote(path))
-    if base:
-        parts.extend(["--base", shlex.quote(base)])
-    return " ".join(parts)
 
 
 def _change_map_text(path: str, base: str | None, fmt: str) -> str:
@@ -385,21 +360,129 @@ def _run_receipt_command(argv: list[str], *, console: Console | None) -> int:
     return EXIT_PASS
 
 
-def _print_text(console: Console, receipt: dict) -> None:
+def _runner_setup(root: Path, receipt: dict):
+    """Where Done's settings go in this repository and, when package.json
+    names a runner Skylos can read JUnit from, the lines to add for it.
+    Only looked up when the tests did not run for want of a test command."""
+    from skylos.done.receipt import RunnerSetup, needs_test_command
+
+    if not needs_test_command(receipt):
+        return None
+    try:
+        return _detected_runner_setup(Path(root))
+    except Exception:
+        logger.debug("could not read the test runner settings", exc_info=True)
+        return RunnerSetup()
+
+
+def _detected_runner_setup(root: Path):
+    from skylos.cicd.init_setup import _read_package_json, js_runner_settings
+    from skylos.commands.setup_cmd import _done_header
+    from skylos.done.config import working_tree_config_file
+    from skylos.done.receipt import RunnerSetup
+
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
+        import tomli as tomllib
+
+    path = working_tree_config_file(root)
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        data = {}
+    header = _done_header(path, data)
+    runner = js_runner_settings(root)
+    if runner is not None:
+        _name, lines, install = runner
+        return RunnerSetup(path.name, (header, *lines), install)
+    command = _node_test_command(_read_package_json(root))
+    if command:
+        return RunnerSetup(
+            path.name,
+            (header, f"test_command = {json.dumps(command)}", 'junit_xml = "junit.xml"'),
+        )
+    return RunnerSetup(path.name)
+
+
+def _node_test_command(package: dict) -> str | None:
+    """A package.json "node --test ..." script with node's JUnit reporter."""
+    import shlex
+
+    scripts = package.get("scripts")
+    script = scripts.get("test") if isinstance(scripts, dict) else None
+    if not isinstance(script, str):
+        return None
+    try:
+        parts = shlex.split(script)
+    except ValueError:
+        return None
+    if (
+        parts[:2] != ["node", "--test"]
+        or any(set(part) & set("&|;<>$`") for part in parts)
+        or any(part.startswith("--test-reporter") for part in parts)
+    ):
+        return None  # a shell pipeline, or a reporter already chosen
+    junit = ["--test-reporter=junit", "--test-reporter-destination=junit.xml"]
+    return shlex.join([*parts[:2], *junit, *parts[2:]])
+
+
+def _rerun_command(argv: list[str]) -> str:
+    """The command this run came from, to run again after a fix."""
+    import shlex
+
+    return shlex.join(["skylos", "done", *argv])
+
+
+def _print_text(console: Console, receipt: dict, **shown) -> None:
     from skylos.done.receipt import render_text
 
-    for line in render_text(receipt).splitlines():
-        word = line.split(" ", 1)[0]
+    for line in render_text(receipt, **shown).splitlines():
+        word = next((w for w in _STATUS_STYLES if line.startswith(w + " ")), None)
         text = Text(line)
-        if word in _STATUS_STYLES:
+        if word:
             text.stylize(_STATUS_STYLES[word], 0, len(word))
         elif line.startswith("Verdict:"):
             text.stylize(
                 "bold green" if line.startswith("Verdict: PASS") else "bold red"
             )
-        elif line.startswith("Skylos done"):
-            text.stylize("bold")
+        elif line.startswith(("Compared ", "Receipt: ")):
+            text.stylize("dim")
+        elif line.startswith("Setting ignored: "):
+            text.stylize("yellow")
+        elif line.startswith("Next: "):
+            text.stylize("bold", 0, len("Next:"))
+        elif line.endswith(" passed") or line == "No code changed":
+            text.stylize("green")
         console.print(text, soft_wrap=True)
+
+
+# Files that are never code: docs, settings, data and images. Anything else
+# (an unknown suffix, a script without one) counts as code.
+_NOT_CODE_SUFFIXES = frozenset(
+    {
+        ".md", ".markdown", ".rst", ".txt", ".adoc", ".org",
+        ".toml", ".cfg", ".ini", ".yaml", ".yml", ".json", ".lock",
+        ".csv", ".tsv", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".pdf",
+    }
+)
+
+
+def _code_changed(comparison) -> bool:
+    """Whether the change touches anything but docs, settings and data."""
+    for item in comparison.changed:
+        for path in (item.path, item.base_path):
+            if not path:
+                continue
+            name = Path(path).name
+            suffix = Path(path).suffix.lower()
+            if suffix in _NOT_CODE_SUFFIXES:
+                continue
+            # .gitignore, .editorconfig; LICENSE, README, CODEOWNERS.
+            if not suffix and (name.startswith(".") or name == name.upper()):
+                continue
+            return True
+    return False
 
 
 def _display_path(path: Path, root: Path) -> str:
