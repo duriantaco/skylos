@@ -235,3 +235,69 @@ def test_long_untrusted_messages_are_bounded():
     report = render_verify_report({"status": "incomplete", "summary": "x" * 5000})
     assert "... (truncated)" in report
     assert len(report) < 1100
+
+
+def _finding(rule, severity, line, fix="Remove the unsafe sink.", message=None, file="app/llm.py"):
+    return {
+        "rule_id": rule,
+        "severity": severity,
+        "message": message or f"{rule} message",
+        "suggested_fix": fix,
+        "range": {"file": file, "start_line": line, "end_line": line},
+    }
+
+
+def test_same_line_same_fix_findings_are_shown_once_with_both_rules():
+    report = render_verify_report(
+        {
+            "status": "fail",
+            "summary": "2 issues found: 2 security",
+            "findings": [
+                _finding("SKY-D201", "HIGH", 12, message="Use of eval()"),
+                _finding("SKY-D262", "CRITICAL", 12, message="LLM output flows into code execution."),
+            ],
+        }
+    )
+
+    assert "Code issues (2)" in report
+    assert report.count("app/llm.py:12") == 1
+    assert "app/llm.py:12 — SKY-D262 [CRITICAL], SKY-D201 [HIGH]" in report
+    assert "LLM output flows into code execution." in report
+    assert "Use of eval()" not in report
+    assert report.count("Suggested fix:") == 1
+
+
+def test_findings_with_another_line_file_or_fix_stay_separate():
+    report = render_verify_report(
+        {
+            "status": "fail",
+            "findings": [
+                _finding("SKY-D201", "HIGH", 12),
+                _finding("SKY-D262", "CRITICAL", 13),
+                _finding("SKY-D263", "HIGH", 12, fix="Validate the output."),
+                _finding("SKY-D264", "HIGH", 12, file="app/other.py"),
+                _finding("SKY-L001", "LOW", 12, fix=None),
+                _finding("SKY-L002", "LOW", 12, fix=None),
+                {**_finding("SKY-L003", "LOW", 0), "range": {"file": "app/llm.py"}},
+                {**_finding("SKY-L004", "LOW", 0), "range": {"file": "app/llm.py"}},
+            ],
+        }
+    )
+
+    for rule in ("D201", "D262", "D263", "D264", "L001", "L002", "L003", "L004"):
+        assert report.count(f"SKY-{rule} [") == 1
+    assert ", SKY-" not in report
+    assert report.count("\n  app/") == 8
+
+
+def test_merged_findings_count_toward_the_omitted_total():
+    findings = []
+    for line in range(1, 26):
+        findings.append(_finding("SKY-D201", "HIGH", line))
+        findings.append(_finding("SKY-D262", "CRITICAL", line))
+
+    report = render_verify_report({"status": "fail", "findings": findings})
+
+    assert "Code issues (50)" in report
+    assert report.count("SKY-D262 [CRITICAL], SKY-D201 [HIGH]") == 20
+    assert "10 more code issues omitted." in report
