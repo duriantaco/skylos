@@ -122,7 +122,8 @@ def test_command_map_covers_every_direct_agent_subcommand():
         and parts[:2] == ["skylos", "agent"]
     }
 
-    assert set(subparsers.choices) <= documented
+    assert set(subparsers.choices) - cli.HIDDEN_AGENT_COMMANDS <= documented
+    assert not documented & cli.HIDDEN_AGENT_COMMANDS
 
 
 def test_cli_grade_render_only_shows_scanned_categories():

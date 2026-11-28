@@ -105,7 +105,7 @@ COMMANDS = [
     },
     {
         "name": "skylos verify [path]",
-        "desc": "Check source code and Python working changes for AI-code mistakes",
+        "desc": "Check source code and Python working changes for AI-code mistakes, without an LLM",
         "details": [
             "PATH defaults to the current directory",
             "Scans PATH as a source target; separately compares affected Python functions with Git HEAD",
@@ -259,18 +259,13 @@ COMMANDS = [
         "group": "AI review",
     },
     {
-        "name": "skylos agent security-quick [path]",
-        "desc": "Run a one-shot LLM security audit",
-        "group": "AI review",
-    },
-    {
         "name": "skylos agent security-deep [path]",
         "desc": "Start the staged Deep Mode security workflow",
         "group": "AI review",
     },
     {
         "name": "skylos agent verify <path>",
-        "desc": "Review unused-code findings with an LLM, Jev, or both",
+        "desc": "LLM review of unused-code findings",
         "group": "AI review",
     },
     {
@@ -379,29 +374,9 @@ COMMANDS = [
         "group": "AI app safety",
     },
     {
-        "name": "skylos agent watch [path]",
-        "desc": "Continuous repo monitoring",
-        "group": "Automation",
-    },
-    {
         "name": "skylos agent pre-commit [path]",
         "desc": "Staged local hook for security, secrets, and quality",
         "group": "Coding agents",
-    },
-    {
-        "name": "skylos agent triage <command>",
-        "desc": "Suggest, dismiss, snooze, or restore ranked actions",
-        "group": "Automation",
-    },
-    {
-        "name": "skylos agent status [path]",
-        "desc": "Show the latest active-agent summary",
-        "group": "Automation",
-    },
-    {
-        "name": "skylos agent serve [path]",
-        "desc": "Serve the active-agent state through a local HTTP API",
-        "group": "Automation",
     },
     {
         "name": "skylos cicd init",
@@ -721,7 +696,7 @@ MORE_COMMANDS = (
     ),
     (
         "skylos verify [PATH]",
-        "Scan for AI-code mistakes and model Python working changes.",
+        "Find AI-code mistakes in source and Python working changes; no LLM.",
     ),
     (
         "skylos suite [DIRECTORY]",
@@ -810,7 +785,6 @@ def print_flat_commands(console):
         "AI review",
         "Coding agents",
         "AI app safety",
-        "Automation",
         "Release",
         "Account",
     )

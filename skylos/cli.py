@@ -4612,7 +4612,26 @@ def _build_agent_parser():
         help="Trusted browser origin for the agent API CORS allow-list. Repeatable.",
     )
 
+    _hide_agent_subcommands(agent_sub)
     return agent_parser
+
+
+# Still run for anyone who uses them, but left out of `skylos agent --help`
+# and `skylos commands`. security-quick is `agent scan --security`; the VS Code
+# extension runs status and triage, and suggests watch.
+HIDDEN_AGENT_COMMANDS = frozenset(
+    {"security-quick", "watch", "status", "serve", "triage"}
+)
+
+
+def _hide_agent_subcommands(agent_sub) -> None:
+    agent_sub._choices_actions = [
+        action
+        for action in agent_sub._choices_actions
+        if action.dest not in HIDDEN_AGENT_COMMANDS
+    ]
+    visible = [name for name in agent_sub.choices if name not in HIDDEN_AGENT_COMMANDS]
+    agent_sub.metavar = "{" + ",".join(visible) + "}"
 
 
 def _configure_agent_dead_code_review(
