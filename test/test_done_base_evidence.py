@@ -8,6 +8,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from textwrap import dedent
 
@@ -515,7 +516,7 @@ def _candidates(tmp_path: Path, base: str, head: str, cases) -> list[str]:
         _inventory("src/a.test.ts", head),
         [],
     )
-    return [test.local_id for test, _ in found]
+    return [test.local_id for test, *_ in found]
 
 
 _PLAIN = """\
@@ -829,3 +830,150 @@ def test_renames_are_looked_for_where_they_would_land():
         "set::tests::insert",
         "TestSkip",
     ]
+
+
+# ---------------------------------------------------------------------------
+# pytest: tests skipped here that passed on the base
+# ---------------------------------------------------------------------------
+
+_SKIPIF_TEST = """\
+import sys
+
+import pytest
+
+
+@pytest.mark.skipif(sys.version_info < ({bound}, 0), reason="old Python")
+def test_strings():
+    assert "a" + "b" == "ab"
+
+
+@pytest.mark.skipif(sys.version_info < (99, 0), reason="future Python")
+def test_future():
+    assert True
+
+
+def test_plain():
+    assert True
+"""
+
+
+def _skipif_repo(tmp_path: Path) -> Path:
+    return _new_repo(
+        tmp_path,
+        {
+            "pyproject.toml": _PYPROJECT.format(extra=""),
+            "tests/__init__.py": "",
+            "tests/test_strings.py": _SKIPIF_TEST.format(bound=3),
+        },
+    )
+
+
+def test_a_widened_skipif_that_skips_a_passing_test_is_reported(tmp_path: Path):
+    root = _skipif_repo(tmp_path)
+    # Same body, wider bound: the test passed on the base and is skipped here.
+    _write(root, "tests/test_strings.py", _SKIPIF_TEST.format(bound=99))
+
+    result = run(root, base_ref="main")
+
+    assert _check(result, "test_tampering").result.status == "pass"
+    check = _tests_check(result)
+    assert check.status == "incomplete"
+    # test_future is skipped on both sides: not reported.
+    assert [f.message for f in check.findings] == [
+        "tests/test_strings.py::test_strings did not run although its file did"
+    ]
+
+
+def test_tests_skipped_on_both_sides_never_report(tmp_path: Path, monkeypatch):
+    root = _skipif_repo(tmp_path)
+    _write(root, "tests/test_strings.py", _SKIPIF_TEST.format(bound=3) + "\n# edit\n")
+    asked = []
+    original = base_evidence._base_pytest_outcomes
+    monkeypatch.setattr(
+        base_evidence,
+        "_base_pytest_outcomes",
+        lambda ctx, nodes, end: asked.append(nodes) or original(ctx, nodes, end),
+    )
+
+    result = run(root, base_ref="main")
+
+    assert result.verdict == "pass", _tests_check(result).summary
+    assert asked == [["tests/test_strings.py::test_future"]]
+
+
+def test_a_skipped_test_whose_body_changed_is_not_compared(tmp_path: Path, monkeypatch):
+    root = _skipif_repo(tmp_path)
+    _write(
+        root,
+        "tests/test_strings.py",
+        _SKIPIF_TEST.format(bound=99).replace('"a" + "b" == "ab"', '"ab" == "ab"'),
+    )
+    monkeypatch.setattr(
+        base_evidence,
+        "_base_pytest_outcomes",
+        lambda *args: {"tests/test_strings.py::test_future": []},
+    )
+
+    check = _tests_check(run(root, base_ref="main"))
+
+    assert not any("test_strings did not run" in f.message for f in check.findings)
+
+
+def test_playwright_runs_are_compared_per_project(tmp_path: Path):
+    from skylos.done.base_evidence import _by_suite
+
+    def run_of(name, outcome, project):
+        return CaseResult(None, "src/a.test.ts", name, None, outcome, suite=project)
+
+    head = [
+        run_of("outer › a", "passed", "chromium"),
+        run_of("outer › a", "skipped", "webkit"),
+        run_of("outer › b", "passed", "chromium"),
+        run_of("outer › b", "passed", "webkit"),
+    ]
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "a.test.ts").write_text(_PLAIN)
+    comparison = type("Comparison", (), {"root": root, "changed": []})()
+    inventory = _inventory("src/a.test.ts", _PLAIN)
+    found = base_evidence.js_candidates(comparison, head, inventory, inventory, [])
+    # Two runs of one name are not ambiguous when their projects differ.
+    assert [(t.local_id, sorted(skipped)) for t, _, skipped in found] == [
+        ("outer > a", ["webkit"])
+    ]
+    assert sorted(_by_suite(head[:2])) == ["chromium", "webkit"]
+
+
+def test_results_without_files_are_mapped_only_by_unique_names():
+    from skylos.done.base_evidence import result_files
+
+    tests = [
+        *_inventory("src/a.test.ts", _PLAIN).tests,
+        *_inventory(
+            "src/b.test.ts", "describe('other', () => { test('a', () => {}) });\n"
+        ).tests,
+        *_inventory(
+            "src/c.test.ts", "describe('outer', () => { test('a', () => {}) });\n"
+        ).tests,
+    ]
+    # jest-junit without addFileAttribute: the class name is not a file.
+    cases = [
+        CaseResult(None, "outer b", "outer b", None, "passed"),
+        CaseResult(None, "other a", "other a", None, "passed"),
+        CaseResult(None, "outer a", "outer a", None, "passed"),
+    ]
+    mapped = {
+        case.name: file
+        for file, case in result_files([(None, c) for c in cases], tests)
+    }
+    # "outer a" is in a.test.ts and c.test.ts: left unmapped.
+    assert mapped == {"outer b": "src/a.test.ts", "other a": "src/b.test.ts"}
+
+
+def test_mocha_xunit_names_match_with_their_file():
+    # Mocha's xunit reporter: class name = describe titles, name = title.
+    cases = [
+        CaseResult("src/a.test.ts", "outer", "a", None, "skipped"),
+        CaseResult("src/a.test.ts", "outer", "b", None, "passed"),
+    ]
+    assert _candidates(Path(tempfile.mkdtemp()), _PLAIN, _PLAIN, cases) == ["outer > a"]

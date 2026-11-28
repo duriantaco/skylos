@@ -1116,7 +1116,7 @@ def case_file(case: CaseResult, root: Path) -> str | None:
 
 
 def case_key(case: CaseResult, root: Path) -> tuple:
-    return (case_file(case, root), case.classname, case.name)
+    return (case_file(case, root), case.classname, case.name, case.suite)
 
 
 @dataclass

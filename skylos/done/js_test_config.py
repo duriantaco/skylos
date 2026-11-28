@@ -49,7 +49,12 @@ _VITEST_CONFIGS = tuple(
 _VITE_CONFIGS = tuple(
     f"vite.config.{ext}" for ext in ("ts", "mts", "cts", "js", "mjs", "cjs")
 )
-_CONFIG_NAMES = frozenset((*_JEST_CONFIGS, *_VITEST_CONFIGS, *_VITE_CONFIGS))
+_PLAYWRIGHT_CONFIGS = tuple(
+    f"playwright.config.{ext}" for ext in ("ts", "mts", "cts", "js", "mjs", "cjs")
+)
+_CONFIG_NAMES = frozenset(
+    (*_JEST_CONFIGS, *_VITEST_CONFIGS, *_VITE_CONFIGS, *_PLAYWRIGHT_CONFIGS)
+)
 _IGNORE_KEYS = {
     "testPathIgnorePatterns": "skips test paths matching",
     "modulePathIgnorePatterns": "ignores modules matching",
@@ -126,6 +131,7 @@ def detect_loosened_js_test_config(comparison: Comparison) -> list:
         for path, line, message in (
             *_jest(comparison, directory, files),
             *_vitest(comparison, directory, files),
+            *_playwright(comparison, directory),
             *_scripts(comparison, directory, files),
         ):
             findings.append(ConfigFinding(path, line, message))
@@ -494,6 +500,54 @@ def _vitest(comparison: Comparison, directory: str, files: _Files | None):
             )
         )
     return findings
+
+
+def _playwright(comparison: Comparison, directory: str):
+    """Playwright projects (browsers, devices) named at the base and gone at
+    head: every test stops running in them."""
+    base = _playwright_projects(comparison.base_text, directory)
+    head = _playwright_projects(comparison.head_text, directory)
+    if base is None or head is None:
+        return []
+    path, text, after = head
+    removed = sorted(base[2] - after)
+    if not removed:
+        return []
+    return [
+        (
+            path,
+            _line_of(text, removed[0]) or _line_of(text, "projects"),
+            "Playwright projects no longer include "
+            + ", ".join(repr(name) for name in removed)
+            + ": their test runs stop",
+        )
+    ]
+
+
+def _playwright_projects(read, directory: str):
+    """(path, text, project names) from the one playwright.config.*; None
+    when there is none, or its projects cannot all be named."""
+    found = [
+        (path, text)
+        for path in (posixpath.join(directory, name) for name in _PLAYWRIGHT_CONFIGS)
+        if (text := read(path)) is not None
+    ]
+    if len(found) != 1:
+        return None
+    path, text = found[0]
+    config = _module_config(path, text)
+    if config is UNKNOWN:
+        return None
+    projects = config.get("projects")
+    if not isinstance(projects, list):
+        return None
+    names = [
+        project.get("name") if isinstance(project, dict) else None
+        for project in projects
+    ]
+    if not names or not all(isinstance(name, str) for name in names):
+        return None
+    return path, text, set(names)
 
 
 def _vitest_config(read, directory: str):

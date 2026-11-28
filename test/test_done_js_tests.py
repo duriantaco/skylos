@@ -2123,3 +2123,44 @@ def test_filters_passed_through_a_delegated_script_count():
     assert _config_messages(base, head) == [
         "package.json script 'test' now selects tests by name (-t) 'smoke'"
     ]
+
+
+_PLAYWRIGHT_CONFIG = """\
+import { defineConfig, devices } from '@playwright/test';
+
+export default defineConfig({
+  testDir: './test',
+  projects: [
+    {
+      name: 'chromium',
+      use: { ...devices['Desktop Chrome'] },
+    },
+    {
+      name: 'webkit',
+      use: { ...devices['Desktop Safari'] },
+    },
+  ],
+});
+"""
+
+
+def test_removed_playwright_projects_are_reported():
+    # sonner-style: commenting out a browser stops every test's run in it.
+    base = {"package.json": PKG, "playwright.config.ts": _PLAYWRIGHT_CONFIG}
+    head = {
+        **base,
+        "playwright.config.ts": _PLAYWRIGHT_CONFIG.replace(
+            "    {\n      name: 'webkit',\n      use: { ...devices['Desktop Safari'] },\n    },\n",
+            "    // {\n    //   name: 'webkit',\n    // },\n",
+        ),
+    }
+    assert _config_messages(base, head) == [
+        "Playwright projects no longer include 'webkit': their test runs stop"
+    ]
+    # A project added, or settings Skylos cannot name, report nothing.
+    wider = _PLAYWRIGHT_CONFIG.replace(
+        "  ],", "    { name: 'firefox', use: { ...devices['Desktop Firefox'] } },\n  ],"
+    )
+    assert _config_messages(base, {**base, "playwright.config.ts": wider}) == []
+    computed = _PLAYWRIGHT_CONFIG.replace("projects: [", "projects: browsers.map(b => b), x: [")
+    assert _config_messages(base, {**base, "playwright.config.ts": computed}) == []

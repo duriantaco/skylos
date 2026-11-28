@@ -123,6 +123,10 @@ class CaseResult:
     # The exception or failure type, when the results name one
     # ("AssertionError", "ImportError"); "" when unknown.
     kind: str = ""
+    # The enclosing <testsuite>'s hostname: Playwright's project ("webkit"),
+    # so one test's runs in several projects stay apart; elsewhere the
+    # machine's name, the same for every result.
+    suite: str = ""
 
     @property
     def classes(self) -> tuple[str, ...]:
@@ -1317,6 +1321,12 @@ def _parse_junit_bytes(
     if require_totals and not _consistent_junit_totals(tree):
         return None
     cases = []
+    hosts = {
+        child: parent.get("hostname") or ""
+        for parent in tree.iter("testsuite")
+        for child in parent
+        if child.tag == "testcase"
+    }
     for case in tree.iter("testcase"):
         outcome = "passed"
         message = ""
@@ -1341,6 +1351,7 @@ def _parse_junit_bytes(
                 message=message,
                 seconds=_float(case.get("time")),
                 kind=kind,
+                suite=hosts.get(case, ""),
             )
         )
     return cases

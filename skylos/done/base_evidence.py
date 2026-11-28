@@ -40,7 +40,7 @@ import signal
 import tempfile
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -54,6 +54,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _DUPLICATE_TITLE_RE = re.compile(r" \[\d+\]$")
+# At most this many tests skipped here are rerun on the base.
+_MAX_SKIP_RERUNS = 200
 # Settings files whose pytest sections decide what a directory collects.
 _PYTEST_SETTINGS = ("pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml")
 _SHARED_SETTINGS = ("pyproject.toml", "setup.cfg", "tox.ini")
@@ -159,6 +161,50 @@ def check_base_selection(ctx: CheckContext, result: TestRunResult) -> None:
     reassess_missing(result)
 
 
+def check_pytest_skips(ctx: CheckContext, result: TestRunResult) -> None:
+    """Add to ``result.stopped`` the pytest tests that were reported skipped
+    here, with the same body as on the base, and passed when run there (a
+    ``skipif`` bound widened, a skip condition moved into a fixture)."""
+    from skylos.done.runner import escalate_missing
+
+    if not (result.pytest and result.cases) or result.status not in {"pass", "fail"}:
+        return
+    if not ctx.config.verify_preexisting:
+        return
+    base_tests, head_tests = ctx.tests()
+    renamed = _renamed(ctx.comparison)
+    heads = {(t.path, t.classes, t.name): t for t in head_tests}
+    bases = {(t.path, t.classes, t.name): t for t in base_tests}
+    counts = Counter(case.node_id for case in result.cases if case.node_id)
+    nodes: dict[str, CaseResult] = {}
+    for case in result.cases:
+        if case.outcome != "skipped" or not case.node_id or counts[case.node_id] != 1:
+            continue
+        head = heads.get((case.file, case.classes, case.name.split("[", 1)[0]))
+        if head is None:
+            continue
+        base_path = renamed.get(head.path, head.path)
+        base = bases.get((base_path, head.classes, head.name))
+        if base is None or base.body_hash != head.body_hash:
+            continue
+        if "skip" in base.markers and "skip" in head.markers:
+            continue  # skipped unconditionally on both sides
+        nodes[base_path + case.node_id[len(case.file) :]] = case
+        if len(nodes) >= _MAX_SKIP_RERUNS:
+            break
+    if not nodes:
+        return
+    outcomes = _guarded(_base_pytest_outcomes, ctx, sorted(nodes))
+    if not outcomes:
+        return
+    for node in sorted(nodes):
+        ran = outcomes.get(node, [])
+        if len(ran) == 1 and ran[0].outcome == "passed":
+            result.stopped.append(ran[0])
+    if result.stopped:
+        escalate_missing(result)
+
+
 def check_js_runs(ctx: CheckContext, result: TestRunResult) -> None:
     """Add to ``result.missing`` the JS/TS tests that passed on the base but
     did not run here although their files did."""
@@ -177,20 +223,27 @@ def check_js_runs(ctx: CheckContext, result: TestRunResult) -> None:
     )
     if not candidates:
         return
-    files = sorted({base_path for _, base_path in candidates})
+    files = sorted({base_path for _, base_path, _ in candidates})
     base_results = _guarded(_base_js_results, ctx, files)
     if base_results is None:
         return
     by_file: dict[str, list] = {}
-    for file, case in base_results:
-        if file:
-            by_file.setdefault(file, []).append(case)
+    for file, case in result_files(base_results, base_inventory.tests):
+        by_file.setdefault(file, []).append(case)
     indexes = {path: _name_index(cases) for path, cases in by_file.items()}
     confirmed = []
-    for test, base_path in candidates:
-        matched = _lookup(indexes.get(base_path, {}), _result_names(test))
-        if len(matched) == 1 and matched[0].outcome == "passed":
-            confirmed.append(test)
+    for test, base_path, skipped in candidates:
+        runs = _by_suite(_lookup(indexes.get(base_path, {}), _result_names(test)))
+        for suite, hits in sorted(runs.items()):
+            if skipped is not None and suite not in skipped:
+                continue
+            if len(hits) == 1 and hits[0].outcome == "passed":
+                # Name the project when the test runs in several.
+                confirmed.append(
+                    replace(test, name=f"{test.name} [{suite}]")
+                    if len(runs) > 1 and suite
+                    else test
+                )
     if confirmed:
         known = {test.id for test in result.missing}
         result.missing.extend(t for t in confirmed if t.id not in known)
@@ -287,6 +340,70 @@ def _collect_base(
     return collection
 
 
+def _base_pytest_outcomes(
+    ctx: CheckContext, nodes: list[str], budget_end: float
+) -> dict[str, list[CaseResult]] | None:
+    """Node id -> results when only ``nodes`` run in the base checkout."""
+    from skylos.done.preexisting import (
+        _imported_working_tree,
+        _outcome_problem,
+        _python_path,
+        _read_channel,
+        _rebase_argv,
+        _write_private_json,
+        base_checkout,
+    )
+    from skylos.done.runner import _Invocation, _run_once
+
+    comparison, config = ctx.comparison, ctx.config
+    invocation = _base_invocation(ctx)
+    if invocation is None or not invocation.pytest:
+        return None
+    base_paths = set(ctx._repository_paths()[0])
+    with base_checkout(comparison, budget_end) as tree:
+        workdir = Path(tempfile.mkdtemp(prefix="skylos-done-skips-")).resolve()
+        try:
+            select = workdir / "select.json"
+            _write_private_json(
+                select, {"ids": nodes, "collected": str(workdir / "collected")}
+            )
+            env = {
+                "SKYLOS_DONE_SELECT": str(select),
+                "SKYLOS_DONE_MODULES": str(workdir / "modules"),
+                "PYTHONPATH": _python_path(workdir, tree, comparison.root),
+            }
+            outcome = _run_once(
+                tree,
+                config,
+                _Invocation(
+                    tuple(_rebase_argv(invocation.argv, comparison.root, tree)),
+                    pytest=True,
+                    auto=invocation.auto,
+                ),
+                (
+                    "--continue-on-collection-errors",
+                    *sorted({node.split("::", 1)[0] for node in nodes}),
+                ),
+                workdir / "skips.xml",
+                budget_end,
+                extra_env=env,
+            )
+            if _outcome_problem(outcome, config) or _imported_working_tree(
+                _read_channel(workdir, "modules", dict),
+                comparison.root,
+                tree,
+                base_paths | _changed_paths(comparison),
+            ):
+                return None
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+    by_node: dict[str, list[CaseResult]] = {}
+    for case in outcome.cases:
+        if case.node_id:
+            by_node.setdefault(case.node_id, []).append(case)
+    return by_node
+
+
 def _selection_unchanged(comparison, path: str) -> bool:
     """The change edits no ``conftest.py`` in ``path``'s folders and no
     pytest section of a settings file there (pytest.ini, pytest.toml, the
@@ -358,10 +475,10 @@ def js_candidates(
     root = comparison.root
     renamed = _renamed(comparison)
     results: dict[str, list] = {}
-    for case in cases:
-        file = case_file(case, root)
-        if file:
-            results.setdefault(file, []).append(case)
+    for file, case in result_files(
+        [(case_file(case, root), case) for case in cases], head.tests
+    ):
+        results.setdefault(file, []).append(case)
     skipped_files = set(unparsed) | {site.path for site in head.focus}
     base_focus = {site.path for site in base.focus}
     base_tests = {(t.path, t.classes, t.name): t for t in base.tests}
@@ -404,15 +521,54 @@ def js_candidates(
                 or not base_test.direct
             ):
                 continue
-            hits = matched[test.id]
-            if len(hits) > 1:
+            runs = _by_suite(matched[test.id])
+            if any(len(hits) > 1 for hits in runs.values()):
                 continue
-            if hits and hits[0].outcome != "skipped":
+            # Runs (Playwright: one per project) reported skipped here.
+            skipped = {s for s, hits in runs.items() if hits[0].outcome == "skipped"}
+            if runs and not skipped:
                 continue
-            if not hits and not established:
+            if not runs and not established:
                 continue
-            found.append((test, base_path))
+            found.append((test, base_path, frozenset(skipped) if runs else None))
     return found
+
+
+def _by_suite(cases: list[CaseResult]) -> dict[str, list[CaseResult]]:
+    runs: dict[str, list[CaseResult]] = {}
+    for case in cases:
+        runs.setdefault(case.suite, []).append(case)
+    return runs
+
+
+def result_files(
+    pairs: list[tuple[str | None, CaseResult]], tests: list
+) -> list[tuple[str, CaseResult]]:
+    """(file, result) for results that name their file, and for those that
+    do not (jest-junit without ``addFileAttribute``) when their name belongs
+    to exactly one inventoried test and no other result carries it."""
+    out = [(file, case) for file, case in pairs if file]
+    unfiled = [case for file, case in pairs if not file]
+    if not unfiled:
+        return out
+    owners: dict[tuple, set[str]] = {}
+    for test in tests:
+        for name in _result_names(test):
+            owners.setdefault(name, set()).add(test.path)
+    carried = Counter()
+    for case in unfiled:
+        for name in {(None, case.name), (case.classname, case.name)}:
+            carried[(name, case.suite)] += 1
+    for case in unfiled:
+        paths = set()
+        for name in {(None, case.name), (case.classname, case.name)}:
+            if name in owners and carried[(name, case.suite)] == 1:
+                paths |= owners[name]
+            elif name in owners:
+                paths = {None, *paths}
+        if len(paths) == 1 and None not in paths:
+            out.append((paths.pop(), case))
+    return out
 
 
 def _should_run(test) -> bool:
@@ -434,6 +590,8 @@ def _result_names(test) -> set[tuple[str | None, str]]:
     """
     chain = (*test.classes, test.name)
     return {
+        # Mocha xunit: the describe titles joined by spaces, then the title.
+        (" ".join(test.classes), test.name),
         (None, " > ".join(chain)),
         (None, " › ".join(chain)),
         (None, " ".join(chain)),
@@ -535,43 +693,49 @@ def stopped_tests(base: list[CaseResult], head: list[CaseResult]) -> list[CaseRe
     """Base results (by class name and test name, each exactly once) that
     passed there and here were reported skipped, or were not reported while
     their class ran. A class (or a Go test's subtests) that gained a test
-    name here may have renamed one, so nothing missing from it is reported."""
-    base_count = Counter((c.classname, c.name) for c in base)
-    head_by_key: dict[tuple[str, str], list] = {}
+    name here may have renamed one, so nothing missing from it is reported.
+    A Playwright project counts as part of the class: one test's runs in
+    chromium and webkit are two results."""
+
+    def key(case: CaseResult) -> tuple:
+        return ((case.suite, case.classname), case.name)
+
+    base_count = Counter(key(c) for c in base)
+    head_by_key: dict[tuple, list] = {}
     for case in head:
-        head_by_key.setdefault((case.classname, case.name), []).append(case)
-    ran = {c.classname for c in head if c.outcome in {"passed", "failed", "error"}}
-    renamed_in = {_group(key) for key in head_by_key if key not in base_count}
+        head_by_key.setdefault(key(case), []).append(case)
+    ran = {key(c)[0] for c in head if c.outcome in {"passed", "failed", "error"}}
+    renamed_in = {_group(k) for k in head_by_key if k not in base_count}
     stopped = []
     for case in base:
-        key = (case.classname, case.name)
-        if base_count[key] != 1 or case.outcome != "passed":
+        k = key(case)
+        if base_count[k] != 1 or case.outcome != "passed":
             continue
-        entries = head_by_key.get(key, [])
+        entries = head_by_key.get(k, [])
         skipped_here = len(entries) == 1 and entries[0].outcome == "skipped"
         missing_here = (
             not entries
-            and case.classname in ran
-            and _group(key) not in renamed_in
-            and (case.classname, "") not in renamed_in
+            and k[0] in ran
+            and _group(k) not in renamed_in
+            and (k[0], "") not in renamed_in
         )
         if skipped_here or missing_here:
             stopped.append(case)
     # A Go test that stopped running takes its subtests with it: name it once.
-    parents = {(c.classname, c.name) for c in stopped}
+    parents = {key(c) for c in stopped}
     return [
         c
         for c in stopped
         if "/" not in c.name
         or not any(
-            (c.classname, c.name[:cut]) in parents
+            (key(c)[0], c.name[:cut]) in parents
             for cut in range(len(c.name))
             if c.name[cut] == "/"
         )
     ]
 
 
-def _group(key: tuple[str, str]) -> tuple[str, str]:
+def _group(key: tuple) -> tuple:
     """Where a renamed test would show up: its Go parent test (``TestX`` for
     ``TestX/case``), its Rust module (``map::tests`` for
     ``map::tests::insert``), else its whole class."""

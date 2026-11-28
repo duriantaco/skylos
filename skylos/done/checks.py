@@ -820,10 +820,12 @@ def check_tests_pass(ctx: CheckContext) -> CheckResult:
         check_case_totals,
         check_js_runs,
         check_junit_runs,
+        check_pytest_skips,
     )
 
     check_case_totals(ctx, result)
     check_base_selection(ctx, result)
+    check_pytest_skips(ctx, result)
     check_js_runs(ctx, result)
     check_junit_runs(ctx, result)
     origins = _failure_origins(ctx, result)
