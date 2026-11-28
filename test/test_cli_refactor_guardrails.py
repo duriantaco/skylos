@@ -1219,7 +1219,18 @@ def test_defend_command_json_upload_formats_once(tmp_path):
     mock_print.assert_called_once_with(json_payload)
 
 
-def test_defend_command_table_output_uses_formatter_arguments(tmp_path):
+@pytest.mark.parametrize(
+    ("extra_args", "shows_owasp"),
+    [
+        ([], False),
+        (["--owasp-framework", "llm"], True),
+        (["--owasp-version", "2025"], True),
+        (["--owasp", "LLM01"], True),
+    ],
+)
+def test_defend_command_table_output_uses_formatter_arguments(
+    tmp_path, extra_args, shows_owasp
+):
     target = tmp_path / "repo"
     target.mkdir()
     console = Mock()
@@ -1256,7 +1267,7 @@ def test_defend_command_table_output_uses_formatter_arguments(tmp_path):
         from skylos.commands.defend_cmd import run_defend_command
 
         exit_code = run_defend_command(
-            [str(target)],
+            [str(target), *extra_args],
             console_factory=lambda: console,
             progress_factory=lambda *args, **kwargs: _progress_ctx(),
         )
@@ -1267,7 +1278,7 @@ def test_defend_command_table_output_uses_formatter_arguments(tmp_path):
         score,
         len(integrations),
         1,
-        coverage,
+        coverage if shows_owasp else None,
         ops_score,
         owasp_framework="llm",
         owasp_version="2025",
