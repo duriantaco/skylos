@@ -1029,7 +1029,7 @@ def _fix(
             "so failures already there stop blocking."
         )
     if check_id == "test_tampering":
-        return _tampering_fix(check, branch)
+        return _tampering_fix(check)
     return FIXES.get(check_id)
 
 
@@ -1049,7 +1049,7 @@ def _all_preexisting(receipt: dict[str, Any]) -> bool:
     )
 
 
-def _tampering_fix(check: dict[str, Any], branch: str) -> str:
+def _tampering_fix(check: dict[str, Any]) -> str:
     rules = {
         f.get("rule")
         for f in check.get("findings", [])
@@ -1064,11 +1064,10 @@ def _tampering_fix(check: dict[str, Any], branch: str) -> str:
         )
         if rule in rules
     ] or ["put back the original tests and settings"]
+    # No "turn the check off" hint: the gate exists so a change cannot opt
+    # itself out, and that setting would stop checking every later change.
     first = " and ".join(steps)
-    return (
-        f"{first[0].upper()}{first[1:]}. To make this change on purpose, a person "
-        f'sets test_tampering = "advise" in [tool.skylos.done.checks] on {branch}.'
-    )
+    return f"{first[0].upper()}{first[1:]}."
 
 
 _NO_TESTS_FLAG = "Tests not run (--no-tests)"

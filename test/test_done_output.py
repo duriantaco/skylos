@@ -280,8 +280,7 @@ def test_a_failing_run_ends_with_the_first_fix_and_the_exact_rerun_command():
     ).splitlines()
 
     assert lines[-2] == "Receipt: .skylos/receipts/x.json"
-    assert lines[-1].startswith("Next: Put back the removed tests and assertions. ")
-    assert lines[-1].endswith(" Then rerun skylos done --base origin/main")
+    assert lines[-1] == "Next: Put back the removed tests and assertions, then rerun skylos done --base origin/main"
     # Said once: in the Next line, not also as the check's own Fix line.
     assert not any(line.strip().startswith("Fix:") for line in lines)
 
@@ -394,9 +393,7 @@ def test_the_allowance_is_not_offered_where_it_never_applies():
     assert "allow_preexisting_failures" not in render_text(receipt)
 
 
-def test_a_test_deletion_says_how_a_person_accepts_it_on_purpose():
-    from skylos.done.config import parse_done_config
-
+def test_a_test_deletion_says_to_restore_the_tests_not_to_turn_the_check_off():
     receipt = _receipt(
         _check(
             "test_tampering",
@@ -414,10 +411,8 @@ def test_a_test_deletion_says_how_a_person_accepts_it_on_purpose():
 
     assert next_line == (
         "Next: Put back the removed tests and assertions and remove the added skip "
-        'or focus. To make this change on purpose, a person sets test_tampering = "advise" '
-        "in [tool.skylos.done.checks] on main. Then rerun skylos done --base main"
+        "or focus, then rerun skylos done --base main"
     )
-    assert parse_done_config('[tool.skylos.done.checks]\ntest_tampering = "advise"\n').mode("test_tampering") == "advise"
 
 
 def _no_command(summary):
@@ -520,8 +515,7 @@ def test_markdown_table_holds_only_checks_that_did_not_pass():
     ]
     assert "No secrets added" not in markdown
     assert "**Verdict" not in markdown
-    assert lines[-1].startswith("**Next:** Put back the removed tests and assertions. ")
-    assert lines[-1].endswith(" Then rerun `skylos done --base main`")
+    assert lines[-1] == "**Next:** Put back the removed tests and assertions, then rerun `skylos done --base main`"
 
 
 def test_markdown_does_not_html_escape_inside_code_spans():
