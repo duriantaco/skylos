@@ -367,7 +367,7 @@ never presented as clean.
 - an analysis error of a kind Skylos does not recognise (it fails closed).
 
 An LLM command (`skylos agent scan`, `verify`, `remediate`, `audit --deep`,
-`security-quick`, `security-deep`, or `skylos debt --with-agent`) run without
+`security-deep`, or `skylos debt --with-agent`) run without
 the optional LLM extra exits `2` before analysing anything and prints
 `pip install "skylos[llm]"`. `skylos agent remediate --dry-run` only plans
 fixes and does not need the extra.

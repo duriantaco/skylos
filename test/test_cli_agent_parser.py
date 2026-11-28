@@ -131,3 +131,24 @@ def test_agent_verify_and_skylos_verify_help_lines_differ():
     assert by_name["skylos agent verify <path>"] == "LLM review of unused-code findings"
     assert "AI-code mistakes, without an LLM" in by_name["skylos verify [path]"]
     assert dict(MORE_COMMANDS)["skylos verify [PATH]"].endswith("no LLM.")
+
+
+def test_docs_listings_leave_out_hidden_agent_commands():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    listings = [
+        root / "dictionary.md",
+        root / "docs" / "ai-review.md",
+        root / "docs" / "cli-output.md",
+        root / ".claude" / "skills" / "skylos" / "references" / "cli.md",
+        root / ".agents" / "skills" / "skylos" / "references" / "cli.md",
+    ]
+    for path in listings:
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8")
+        assert "security-quick" not in text, path
+        for name in ("watch", "status", "serve", "triage"):
+            assert f"agent {name}" not in text, (path, name)
+            assert f"|{name}|" not in text and f"|{name} " not in text, (path, name)
