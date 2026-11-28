@@ -73,7 +73,7 @@ def test_markdown_receipt_has_the_same_fix_lines_as_the_text_receipt():
     assert markdown_fixes == expected
     assert text_fixes == expected
     assert text.splitlines()[-1] == f"Next: {first}, then rerun skylos done --base main"
-    assert f"**Next:** {first}, then rerun skylos done --base main" in markdown
+    assert f"**Next:** {first}, then rerun `skylos done --base main`" in markdown
     assert FIXES["tests_pass"] not in text and FIXES["tests_pass"] not in markdown
     assert FIXES["changed_lines_checked"] not in text + markdown
     assert "**Skylos settings and hooks left alone**" in markdown

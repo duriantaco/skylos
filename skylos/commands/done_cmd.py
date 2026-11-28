@@ -235,6 +235,7 @@ def run_done_command(argv: list[str], *, console: Console | None = None) -> int:
         "auto_base": bool(base and not args.base),
         "rerun": _rerun_command(argv),
         "runner_setup": _runner_setup(result.comparison.root),
+        "code_changed": _code_changed(result.comparison),
     }
     if args.format == "json":
         print(json.dumps(receipt, indent=2))
@@ -244,13 +245,7 @@ def run_done_command(argv: list[str], *, console: Console | None = None) -> int:
         notes = [f"Setting ignored: {problem}" for problem in result.config.problems]
         if written is not None:
             notes.append(f"Receipt: {_display_path(written, result.comparison.root)}")
-        _print_text(
-            out,
-            receipt,
-            code_changed=_code_changed(result.comparison),
-            notes=notes,
-            **shown,
-        )
+        _print_text(out, receipt, notes=notes, **shown)
         if args.map:
             _print_change_map(out, args.path, base, "text")
     if args.map and args.format == "markdown":

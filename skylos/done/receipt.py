@@ -1209,41 +1209,61 @@ def render_markdown(
     rerun: str | None = None,
     runner_setup: RunnerSetup | None = None,
 ) -> str:
+    """The step summary and pull request comment: the verdict as the
+    heading, a table of the checks that did not pass, their findings, and
+    the next step. Arguments as for ``render_text``."""
     context = {"base_ref": base_ref, "test_setup": runner_setup}
-    out = [f"## {_md(_compared_line(receipt, base_ref, auto_base))}", ""]
+    verdict = _verdict_line(receipt).removeprefix("Verdict: ")
+    compared = _compared_line(receipt, base_ref, auto_base)
+    passed = _passed_line(receipt, code_changed)
+    out = [
+        f"## Skylos done: {_md(verdict)}",
+        "",
+        _md(f"{compared} · {passed}" if passed else compared),
+    ]
+    rows = [c for c in _shown(receipt) if not _waiting(c)]
+    waiting = [c for c in _visible(receipt) if _waiting(c)]
+    if rows or waiting:
+        out += ["", "| Result | Check | Details |", "|:--|:--|:--|"]
+        for check in rows:
+            label = LABELS.get(check["id"], check["id"])
+            summary = (check.get("evidence") or {}).get("summary", "")
+            details = "" if str(summary).lower() == label.lower() else summary
+            out.append(
+                f"| {_word(check)} | {_md(label, table=True)} | {_md(details, table=True)} |"
+            )
+        if waiting:
+            labels = ", ".join(LABELS.get(c["id"], c["id"]) for c in waiting)
+            out.append(
+                f"| NOT RUN | {_md(labels, table=True)} | run once the problems above are fixed |"
+            )
     first = _first_blocking(receipt)
-    out.append("| Result | Check | Details |")
-    out.append("|:--|:--|:--|")
-    for check in _visible(receipt):
-        summary = check.get("evidence", {}).get("summary", "")
-        out.append(
-            f"| {_word(check)} | {_md(LABELS.get(check['id'], check['id']))} | {_md(summary)} |"
-        )
-    for check in _visible(receipt):
+    for check in rows:
+        word = _word(check)
         findings = check.get("findings", [])
         fix = _fix_line(check, receipt, **context) if check is not first else None
-        if not findings and not fix:
+        origins_line = _origins_line(receipt) if check["id"] == "tests_pass" else None
+        if not findings and not fix and not origins_line:
             continue
         out += ["", f"**{_md(LABELS.get(check['id'], check['id']))}**", ""]
-        origins_line = _origins_line(receipt) if check["id"] == "tests_pass" else None
         if origins_line:
             out += [_md(origins_line), ""]
         for finding in findings[:max_findings]:
-            where = finding.get("file") or ""
-            if where and finding.get("line"):
-                where += f":{finding['line']}"
             rule = f"`{finding['rule']}` " if finding.get("rule") else ""
-            location = f"`{_md(where)}` " if where else ""
-            out.append(f"- {location}{rule}{_md(finding['message'])}")
+            where = _where(finding)
+            location = f"{_code(where)} " if where else ""
+            out.append(f"- {location}{rule}{_md(_message(finding, word))}")
         hidden = len(findings) - max_findings
         if hidden > 0:
             out.append(f"- … and {hidden} more")
         if fix:
             out += _md_fix("- Fix:", fix)
-    out += ["", f"**{_verdict_line(receipt)}**", ""]
-    next_lines = _next_lines(receipt, rerun, **context)
+    next_lines = _next_lines(
+        receipt, _code(rerun) if rerun else None, **context
+    )
     if next_lines:
-        out += _md_fix("**Next:**", "\n".join(next_lines).removeprefix("Next: ")) + [""]
+        out += ["", *_md_fix("**Next:**", "\n".join(next_lines).removeprefix("Next: "))]
+    out.append("")
     return "\n".join(out)
 
 
@@ -1255,11 +1275,34 @@ def _md_fix(lead: str, fix: str) -> list[str]:
     rest = [line.strip() for line in example]
     tail = rest.pop() if rest and rest[-1].startswith("Then ") else None
     block = ["", "```toml", *rest, "```"]
-    return [f"{lead} {_md(head)}", *block] + ([_md(tail)] if tail else [])
+    return [f"{lead} {_md(head)}", *block] + (["", _md(tail)] if tail else [])
 
 
-def _md(text: str) -> str:
-    return str(text).replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;")
+_CODE_SPAN_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.S)
+
+
+def _md(text: str, *, table: bool = False) -> str:
+    """Markdown-safe text. Inside `code spans` nothing is entity-escaped
+    (GitHub would show ``&gt;`` literally); only a table cell's pipes are."""
+    text, out, position = str(text), [], 0
+    for match in _CODE_SPAN_RE.finditer(text):
+        out.append(_md_plain(text[position : match.start()]))
+        span = match.group(0)
+        out.append(span.replace("|", "\\|") if table else span)
+        position = match.end()
+    out.append(_md_plain(text[position:]))
+    return "".join(out)
+
+
+def _md_plain(text: str) -> str:
+    return text.replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _code(text: str) -> str:
+    """``text`` as one code span, whatever backticks it holds."""
+    fence = "``" if "`" in text else "`"
+    pad = " " if fence == "``" else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
 
 
 # ---------------------------------------------------------------------------

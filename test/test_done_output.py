@@ -478,3 +478,77 @@ def test_runner_lines_come_from_package_json(tmp_path):
 
     (tmp_path / "package.json").write_text("not json")
     assert _runner_setup(tmp_path).lines == ()
+
+
+# ---------------------------------------------------------------------------
+# Markdown (step summary and pull request comment)
+# ---------------------------------------------------------------------------
+
+
+def test_markdown_puts_the_verdict_in_the_heading_and_lists_no_passes():
+    from skylos.done.receipt import render_markdown
+
+    markdown = render_markdown(_passing(), base_ref="main")
+
+    assert markdown.splitlines() == [
+        "## Skylos done: PASS",
+        "",
+        "Compared aaaaaaa…bbbbbbb (merge base with main) · 4 checks passed",
+    ]
+
+
+def test_markdown_table_holds_only_checks_that_did_not_pass():
+    from skylos.done.receipt import render_markdown
+
+    receipt = _receipt(_waiting("tests_pass"), _tampered(), _check("secrets", summary="No secrets added"), verdict="fail")
+
+    markdown = render_markdown(receipt, base_ref="main", rerun="skylos done --base main")
+    lines = markdown.splitlines()
+
+    assert lines[0] == "## Skylos done: FAIL: tests were deleted, skipped or weakened. The tests were not run because of this"
+    table = [line for line in lines if line.startswith("| ") and not line.startswith("| Result")]
+    assert table == [
+        "| FAIL | No tests deleted, skipped or weakened | 1 test change(s) weaken what the tests check |",
+        "| NOT RUN | Tests pass when Skylos runs them | run once the problems above are fixed |",
+    ]
+    assert "No secrets added" not in markdown
+    assert "**Verdict" not in markdown
+    assert lines[-1].startswith("**Next:** Put back the removed tests and assertions. ")
+    assert lines[-1].endswith(" Then rerun `skylos done --base main`")
+
+
+def test_markdown_does_not_html_escape_inside_code_spans():
+    from skylos.done.receipt import render_markdown
+
+    receipt = _receipt(
+        _check(
+            "changed_lines_checked",
+            "fail",
+            "1 of 3 changed lines are not checked by any test (a | b)",
+            mode="advise",
+            findings=[_finding("No test fails if shop/parse.py:16 changes `<` to `<=` or `a|b`. Add an assertion that would.", file="shop/parse.py", line=16, rule="SKY-A120")],
+        ),
+        _check("unknown_imports", "fail", "`x|y` and <b>", mode="advise", findings=[_finding("<script> is not `<code>`", rule="SKY-D222")]),
+    )
+
+    markdown = render_markdown(receipt)
+
+    assert "changes `<` to `<=` or `a|b`." in markdown
+    assert "- `tests/test_a.py:3` `SKY-D222` &lt;script&gt; is not `<code>`" in markdown
+    # A table cell escapes pipes, also inside code spans, and HTML outside them.
+    assert "| `x\\|y` and &lt;b&gt; |" in markdown
+    assert "(a \\| b)" in markdown
+
+
+def test_markdown_shows_example_settings_as_a_code_block():
+    from skylos.done.receipt import RunnerSetup, render_markdown
+
+    setup = RunnerSetup("pyproject.toml", ("[tool.skylos.done]", 'test_command = "npm test"'))
+    receipt = _no_command("No test command for the JavaScript/TypeScript tests: set test_command and junit_xml in [tool.skylos.done]")
+
+    lines = render_markdown(receipt, base_ref="main", rerun="skylos done --base main", runner_setup=setup).splitlines()
+
+    start = lines.index("```toml")
+    assert lines[start - 2].startswith("**Next:** Add these lines to pyproject.toml on main")
+    assert lines[start : start + 4] == ["```toml", "[tool.skylos.done]", 'test_command = "npm test"', "```"]
+    assert lines[start + 5] == "Then rerun `skylos done --base main`"

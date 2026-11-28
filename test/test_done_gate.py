@@ -1122,7 +1122,9 @@ def test_verdict_names_the_failed_tests_plainly(repo: Path):
         f"Verdict: FAIL: {failed} of {ran} tests failed when Skylos ran them"
         f" ({failed} introduced)"
     )
-    assert f"**{verdict}**" in render_markdown(receipt)
+    assert render_markdown(receipt).startswith(
+        f"## Skylos done: {verdict.removeprefix('Verdict: ')}\n"
+    )
 
 
 def test_verdict_for_unrun_tests_says_they_did_not_run(repo: Path):
@@ -1344,7 +1346,9 @@ def test_clean_change_passes_with_a_valid_receipt(repo: Path):
     tests = next(c for c in receipt["checks"] if c["id"] == "tests_pass")
     assert tests["evidence"]["run"] == 7 and tests["evidence"]["failed"] == 0
     assert "Verdict: PASS" in render_text(receipt)
-    assert "| PASS |" in render_markdown(receipt)
+    markdown = render_markdown(receipt)
+    assert markdown.startswith("## Skylos done: PASS\n")
+    assert "| PASS |" not in markdown and "checks passed" in markdown
 
 
 def test_tampering_change_fails_every_relevant_check(repo: Path):
