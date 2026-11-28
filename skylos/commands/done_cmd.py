@@ -20,12 +20,10 @@ EXIT_BLOCKED = 1
 EXIT_ERROR = 2
 
 _STATUS_STYLES = {
-    "PASS": "green",
     "FAIL": "bold red",
     "UNFINISHED": "bold yellow",
     "WARN": "yellow",
-    "SKIP": "dim",
-    "OFF": "dim",
+    "NOT RUN": "dim",
 }
 
 
@@ -366,9 +364,9 @@ def _print_text(console: Console, receipt: dict, **shown) -> None:
     from skylos.done.receipt import render_text
 
     for line in render_text(receipt, **shown).splitlines():
-        word = line.split(" ", 1)[0]
+        word = next((w for w in _STATUS_STYLES if line.startswith(w + " ")), None)
         text = Text(line)
-        if word in _STATUS_STYLES:
+        if word:
             text.stylize(_STATUS_STYLES[word], 0, len(word))
         elif line.startswith("Verdict:"):
             text.stylize(

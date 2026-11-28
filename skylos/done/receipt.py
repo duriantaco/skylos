@@ -778,6 +778,7 @@ def read_receipt(path: Path) -> dict[str, Any] | None:
 
 
 def _status_word(check: dict[str, Any]) -> str:
+    """The Pipeline tab's word for a check (see skylos.graph.pipeline)."""
     status, mode = check.get("status"), check.get("mode")
     if status == "pass":
         return "PASS"
@@ -786,6 +787,34 @@ def _status_word(check: dict[str, Any]) -> str:
     if mode != "block":
         return "WARN"
     return "FAIL" if status == "fail" else "UNFINISHED"
+
+
+# The order `skylos done` lists checks in: what blocks first.
+_WORDS = ("FAIL", "UNFINISHED", "WARN", "NOT RUN", "PASS")
+
+
+def _waiting(check: dict[str, Any]) -> bool:
+    """Not run because an earlier required check failed."""
+    return (
+        check.get("status") == "incomplete"
+        and (check.get("evidence") or {}).get("summary") == WAITING_SUMMARY
+    )
+
+
+def _word(check: dict[str, Any]) -> str:
+    """FAIL and UNFINISHED block; WARN is something to act on that does not
+    block; NOT RUN did not run (or could not finish) and has nothing to act
+    on."""
+    status, mode = check.get("status"), check.get("mode")
+    if status == "pass":
+        return "WARN" if check.get("findings") else "PASS"
+    if status == "skipped" or _waiting(check):
+        return "NOT RUN"
+    if mode == "block":
+        return "FAIL" if status == "fail" else "UNFINISHED"
+    if status == "incomplete" and not check.get("findings"):
+        return "NOT RUN"
+    return "WARN"
 
 
 def _compared_line(
@@ -913,8 +942,19 @@ def _clean_pass(check: dict[str, Any]) -> bool:
 
 
 def _shown(receipt: dict[str, Any]) -> list[dict[str, Any]]:
-    """The checks that get their own lines: everything but a clean pass."""
-    return [c for c in _visible(receipt) if not _clean_pass(c)]
+    """The checks that get their own lines, what blocks first: everything
+    but a clean pass."""
+    checks = [c for c in _visible(receipt) if not _clean_pass(c)]
+    return sorted(checks, key=lambda c: _WORDS.index(_word(c)))
+
+
+def _waiting_line(receipt: dict[str, Any]) -> str | None:
+    """One line for every check that waits for the problems above."""
+    waiting = [c for c in _visible(receipt) if _waiting(c)]
+    if not waiting:
+        return None
+    labels = ", ".join(LABELS.get(c["id"], c["id"]) for c in waiting)
+    return f"{'NOT RUN':<11}{labels}: run once the problems above are fixed"
 
 
 def _passed_line(receipt: dict[str, Any]) -> str | None:
@@ -933,6 +973,14 @@ def _title(check: dict[str, Any]) -> str:
     return f"{label}: {summary}"
 
 
+def _message(finding: dict[str, Any], word: str) -> str:
+    """Under WARN or NOT RUN every finding is advice; saying so is noise."""
+    message = str(finding.get("message") or "")
+    if word in {"WARN", "NOT RUN"}:
+        return message.removeprefix("(advice) ")
+    return message
+
+
 def _where(finding: dict[str, Any]) -> str:
     where = finding.get("file") or ""
     if where and finding.get("line"):
@@ -949,20 +997,25 @@ def render_text(
 ) -> str:
     lines = [_verdict_line(receipt), _compared_line(receipt, base_ref, auto_base)]
     for check in _shown(receipt):
-        lines.append(f"{_status_word(check):<11}{_title(check)}")
+        if _waiting(check):
+            continue
+        word = _word(check)
+        lines.append(f"{word:<11}{_title(check)}")
         origins_line = _origins_line(receipt) if check["id"] == "tests_pass" else None
         if origins_line:
             lines.append(f"           {origins_line}")
         for finding in check.get("findings", [])[:max_findings]:
             rule = f"{finding['rule']} " if finding.get("rule") else ""
-            lines.append(
-                f"           {_where(finding)}  {rule}{finding['message']}".rstrip()
-            )
+            message = _message(finding, word)
+            lines.append(f"           {_where(finding)}  {rule}{message}".rstrip())
         hidden = len(check.get("findings", [])) - max_findings
         if hidden > 0:
             lines.append(f"           … and {hidden} more")
         if check.get("status") == "fail" and check["id"] in FIXES:
             lines.append(f"           Fix: {FIXES[check['id']]}")
+    waiting = _waiting_line(receipt)
+    if waiting:
+        lines.append(waiting)
     passed = _passed_line(receipt)
     if passed:
         lines.append(passed)
@@ -982,7 +1035,7 @@ def render_markdown(
     for check in _visible(receipt):
         summary = check.get("evidence", {}).get("summary", "")
         out.append(
-            f"| {_status_word(check)} | {_md(LABELS.get(check['id'], check['id']))} | {_md(summary)} |"
+            f"| {_word(check)} | {_md(LABELS.get(check['id'], check['id']))} | {_md(summary)} |"
         )
     for check in _visible(receipt):
         findings = check.get("findings", [])

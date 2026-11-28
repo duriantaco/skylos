@@ -116,3 +116,113 @@ def test_the_compared_line_names_the_base_branch():
     assert render_text(receipt, base_ref="main", auto_base=True).splitlines()[1] == (
         "Compared aaaaaaa…bbbbbbb (merge base with main, as nothing is uncommitted)"
     )
+
+
+def _waiting(check_id, mode="block"):
+    from skylos.done.engine import WAITING_SUMMARY
+
+    return _check(check_id, "incomplete", WAITING_SUMMARY, mode=mode)
+
+
+def _tampered():
+    return _check(
+        "test_tampering",
+        "fail",
+        "1 test change(s) weaken what the tests check",
+        findings=[_finding("test_b was deleted; no test with the same body exists now")],
+    )
+
+
+def test_checks_waiting_for_a_failure_are_one_not_run_line_never_warn():
+    receipt = _receipt(
+        _waiting("tests_pass"),
+        _tampered(),
+        _waiting("changed_lines_checked", mode="advise"),
+        verdict="fail",
+    )
+
+    lines = render_text(receipt).splitlines()
+
+    assert lines[2].startswith("FAIL       No tests deleted, skipped or weakened")
+    assert [line for line in lines if line.startswith("NOT RUN")] == [
+        "NOT RUN    Tests pass when Skylos runs them, Tests check the changed lines: "
+        "run once the problems above are fixed"
+    ]
+    assert not any(line.startswith(("WARN", "UNFINISHED")) for line in lines)
+    assert "Earlier required checks" not in "\n".join(lines)
+
+
+def test_a_skipped_check_says_not_run_with_its_reason():
+    receipt = _receipt(
+        _check(
+            "test_tampering",
+            "skipped",
+            "Skylos can't read Go tests yet, so deleted or skipped tests weren't checked",
+            not_checked_languages="Go",
+        ),
+        _check("secrets"),
+    )
+
+    assert render_text(receipt).splitlines()[2] == (
+        "NOT RUN    No tests deleted, skipped or weakened: Skylos can't read Go "
+        "tests yet, so deleted or skipped tests weren't checked"
+    )
+
+
+def test_an_advisory_check_that_could_not_finish_is_not_run_not_warn():
+    receipt = _receipt(
+        _check(
+            "changed_lines_checked",
+            "incomplete",
+            "Could not map lines to tests: no trace",
+            mode="advise",
+        )
+    )
+
+    assert render_text(receipt).splitlines()[2].startswith("NOT RUN    Tests check")
+
+
+def test_warn_is_advice_to_act_on_and_drops_the_advice_prefix():
+    receipt = _receipt(
+        _check(
+            "changed_lines_checked",
+            "fail",
+            "1 of 3 changed lines are not checked by any test",
+            mode="advise",
+            findings=[_finding("No test runs app.py:2. Add a test that does.", file="app.py", line=2, rule="SKY-A120")],
+        ),
+        _check(
+            "unknown_imports",
+            "pass",
+            "No missing packages found; 1 import(s) could not be tied to a declared package",
+            mode="advise",
+            findings=[_finding("(advice) Undeclared import 'pytest'", rule="SKY-D223")],
+        ),
+        _check("secrets"),
+    )
+
+    lines = render_text(receipt).splitlines()
+
+    assert [line for line in lines if line.startswith("WARN")] == [
+        "WARN       Tests check the changed lines: 1 of 3 changed lines are not checked by any test",
+        "WARN       Every package and import is real: No missing packages found; 1 import(s) could not be tied to a declared package",
+    ]
+    assert "           tests/test_a.py:3  SKY-D223 Undeclared import 'pytest'" in lines
+    assert lines[-1] == "1 check passed"
+
+
+def test_advice_inside_a_failing_check_keeps_its_label():
+    receipt = _receipt(
+        _check(
+            "test_tampering",
+            "fail",
+            "1 test change(s) weaken what the tests check",
+            findings=[
+                _finding("test_b was deleted; no test with the same body exists now"),
+                _finding("(advice) test_c now has 1 countable assertion(s), had 2", line=9),
+            ],
+        ),
+        verdict="fail",
+    )
+
+    assert "           tests/test_a.py:9  SKY-A110 (advice) test_c now has 1 countable assertion(s), had 2" in render_text(receipt).splitlines()
