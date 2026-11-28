@@ -650,3 +650,182 @@ def test_node_test_moved_under_a_false_condition_blocks(tmp_path: Path):
     assert [f.message for f in check.findings] == [
         "multiplies numbers did not run although its file did"
     ]
+
+
+# ---------------------------------------------------------------------------
+# Languages without a test inventory (Go here): honesty and JUnit evidence
+# ---------------------------------------------------------------------------
+
+# A stand-in for gotestsum's JUnit: one result per `func TestX(t ...)`,
+# skipped when its body calls t.Skip.
+_FAKE_GOTESTSUM = """\
+import pathlib
+import re
+from xml.sax.saxutils import quoteattr
+
+source = pathlib.Path("calc/calc_test.go").read_text()
+rows = []
+for chunk in source.split("\\nfunc ")[1:]:
+    match = re.match(r"(Test\\w+)\\(t", chunk)
+    if match:
+        skipped = "t.Skip(" in chunk
+        rows.append(
+            f'<testcase classname="example.com/calc" name={quoteattr(match.group(1))} time="0">'
+            + ("<skipped/>" if skipped else "")
+            + "</testcase>"
+        )
+pathlib.Path("reports").mkdir(exist_ok=True)
+pathlib.Path("reports/junit.xml").write_text(
+    f'<testsuites><testsuite name="example.com/calc" tests="{len(rows)}">'
+    + "".join(rows)
+    + "</testsuite></testsuites>"
+)
+"""
+_GO_TEST = """\
+package calc
+
+import "testing"
+
+func TestAdd(t *testing.T) {
+	if Add(1, 2) != 3 {
+		t.Fatal("add")
+	}
+}
+
+func TestSub(t *testing.T) {
+	if Sub(3, 1) != 2 {
+		t.Fatal("sub")
+	}
+}
+"""
+
+
+def _go_repo(tmp_path: Path, *, verify: bool = True) -> Path:
+    command = json.dumps([sys.executable, "fake_gotestsum.py"])
+    return _new_repo(
+        tmp_path,
+        {
+            ".gitignore": "reports/\n.skylos/\n",
+            "pyproject.toml": (
+                "[tool.skylos.done]\n"
+                f"test_command = {command}\n"
+                'junit_xml = "reports/junit.xml"\n'
+                + ("" if verify else "verify_preexisting = false\n")
+                + "[tool.skylos.done.checks]\n"
+                'unknown_imports = "off"\n'
+            ),
+            "fake_gotestsum.py": _FAKE_GOTESTSUM,
+            "calc/calc.go": "package calc\n\nfunc Add(a, b int) int { return a + b }\n",
+            "calc/calc_test.go": _GO_TEST,
+        },
+    )
+
+
+def _check(result, check_id: str):
+    return next(c for c in result.checks if c.result.id == check_id)
+
+
+def test_go_test_changes_are_not_called_checked_but_do_not_block(tmp_path: Path):
+    root = _go_repo(tmp_path, verify=False)
+    _write(
+        root, "calc/calc_test.go", _GO_TEST.replace("func TestSub", "func TestSubtract")
+    )
+
+    result = run(root, base_ref="main")
+
+    tampering = _check(result, "test_tampering")
+    assert tampering.result.status == "skipped" and not tampering.blocking
+    assert tampering.result.summary == (
+        "Skylos can't read Go tests yet, so deleted or skipped tests weren't checked"
+    )
+    assert result.verdict == "pass"
+
+
+def test_a_go_test_skipped_here_that_passed_on_the_base_is_reported(tmp_path: Path):
+    root = _go_repo(tmp_path)
+    _write(
+        root,
+        "calc/calc_test.go",
+        _GO_TEST.replace("if Sub(3, 1)", 't.Skip("later")\n\tif Sub(3, 1)'),
+    )
+
+    result = run(root, base_ref="main")
+
+    check = _tests_check(result)
+    assert check.status == "incomplete"
+    assert [f.message for f in check.findings] == [
+        "example.com/calc > TestSub did not run although its file did"
+    ]
+
+
+def test_a_go_test_deleted_here_is_reported_unless_one_could_be_its_rename(
+    tmp_path: Path,
+):
+    root = _go_repo(tmp_path)
+    deleted = _GO_TEST[: _GO_TEST.index("func TestSub")]
+    _write(root, "calc/calc_test.go", deleted)
+
+    check = _tests_check(run(root, base_ref="main"))
+    assert [f.message for f in check.findings] == [
+        "example.com/calc > TestSub did not run although its file did"
+    ]
+
+    # A new name in the same package may be TestSub renamed: stay silent.
+    _write(root, "calc/calc_test.go", _GO_TEST.replace("TestSub", "TestSubtract"))
+    assert run(root, base_ref="main").verdict == "pass"
+
+
+def test_only_names_seen_exactly_once_on_the_base_are_compared():
+    from skylos.done.base_evidence import stopped_tests
+    from skylos.done.runner import CaseResult
+
+    def case(cls, name, outcome="passed"):
+        return CaseResult(None, cls, name, None, outcome)
+
+    base = [
+        case("pkg", "TestA"),
+        case("pkg", "TestB"),
+        case("pkg", "TestDup"),
+        case("pkg", "TestDup"),
+        case("pkg", "TestFlaky", "failed"),
+        case("pkg", "TestTable/one"),
+        case("pkg", "TestTable/two"),
+        case("other", "TestGone"),
+    ]
+    head = [
+        case("pkg", "TestA"),
+        case("pkg", "TestTable/one"),
+        case("pkg", "TestTable/three"),
+    ]
+    # TestB: gone while pkg ran. TestDup: ambiguous. TestFlaky: never passed.
+    # TestTable/two: TestTable gained /three, maybe its rename. TestGone:
+    # its package did not run here at all.
+    assert [c.name for c in stopped_tests(base, head)] == ["TestB"]
+
+
+def test_renames_are_looked_for_where_they_would_land():
+    from skylos.done.base_evidence import stopped_tests
+    from skylos.done.runner import CaseResult
+
+    def case(cls, name, outcome="passed"):
+        return CaseResult(None, cls, name, None, outcome)
+
+    base = [
+        case("crate", "map::tests::insert"),
+        case("crate", "set::tests::insert"),
+        case("pkg", "TestSkip"),
+        case("pkg", "TestSkip/one"),
+        case("pkg", "TestSkip/two"),
+        case("pkg", "TestKeep"),
+    ]
+    head = [
+        case("crate", "map::tests::insert_many"),
+        case("pkg", "TestSkip", "skipped"),
+        case("pkg", "TestKeep"),
+    ]
+    # map::tests gained a name (maybe the rename); set::tests did not. A
+    # skipped Go test is named once, not with each of its subtests.
+    assert [c.name for c in stopped_tests(base, head)] == [
+        "set::tests::insert",
+        "TestSkip",
+    ]

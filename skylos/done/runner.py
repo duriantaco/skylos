@@ -170,6 +170,9 @@ class TestRunResult:
     # Ids of missing_cases tests whose total the base's own collection gave.
     base_case_totals: set[str] = field(default_factory=set)
     silent_files: list[str] = field(default_factory=list)
+    # Base results of tests in languages without an inventory (Go, Rust,
+    # Java...) that passed there and did not run here (base_evidence.py).
+    stopped: list[CaseResult] = field(default_factory=list)
     output_tail: str = ""
     auto_command: bool = False
     pytest: bool = False
@@ -1216,6 +1219,7 @@ def escalate_missing(result: TestRunResult) -> TestRunResult:
         or result.silent_files
         or result.missing_cases
         or result.unknown_cases
+        or result.stopped
     ) and result.status == "pass":
         from skylos.done.js_inventory import JsTestItem
 
@@ -1223,6 +1227,7 @@ def escalate_missing(result: TestRunResult) -> TestRunResult:
         result.status = "incomplete"
         # JS/TS tests that passed on the base run (see base_evidence.py).
         js_missing = sum(isinstance(test, JsTestItem) for test in result.missing)
+        ran_on_base = js_missing + len(result.stopped)
         # Cases the base's own collection counted are named apart below.
         dropped_at_base = sum(
             before - after
@@ -1243,9 +1248,9 @@ def escalate_missing(result: TestRunResult) -> TestRunResult:
             if count
         ]
         reasons = []
-        if js_missing:
+        if ran_on_base:
             reasons.append(
-                f"{js_missing} test(s) ran on the base but not here, "
+                f"{ran_on_base} test(s) ran on the base but not here, "
                 "although their files did. Restore their execution."
             )
         if silent:

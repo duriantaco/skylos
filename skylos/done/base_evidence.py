@@ -461,7 +461,8 @@ def _lookup(index: dict, names: set[tuple[str | None, str]]) -> list[CaseResult]
 def _base_js_results(
     ctx: CheckContext, files: list[str], budget_end: float
 ) -> list[tuple[str | None, CaseResult]] | None:
-    """(base path, case) for one run of ``files`` in the base checkout."""
+    """(base path, case) for one run of ``files`` (the whole command when
+    there are none, or it cannot be narrowed) in the base checkout."""
     from skylos.done.preexisting import (
         _outcome_problem,
         _package_scripts,
@@ -479,9 +480,13 @@ def _base_js_results(
         return None
     with base_checkout(comparison, budget_end) as tree:
         link_node_modules(comparison.root, tree)
-        narrowed = narrow_command(invocation.argv, files, _package_scripts(comparison))
+        narrowed = (
+            narrow_command(invocation.argv, files, _package_scripts(comparison))
+            if files
+            else None
+        )
         argv = _rebase_argv(narrowed or invocation.argv, comparison.root, tree)
-        workdir = Path(tempfile.mkdtemp(prefix="skylos-done-jsbase-")).resolve()
+        workdir = Path(tempfile.mkdtemp(prefix="skylos-done-junit-base-")).resolve()
         try:
             outcome = _run_once(
                 tree,
@@ -496,6 +501,86 @@ def _base_js_results(
         if _outcome_problem(outcome, config):
             return None
         return [(case_file(case, tree), case) for case in outcome.cases]
+
+
+# ---------------------------------------------------------------------------
+# Go, Rust, Java and other JUnit runners: tests that stopped running
+# ---------------------------------------------------------------------------
+
+
+def check_junit_runs(ctx: CheckContext, result: TestRunResult) -> None:
+    """When the change edits test files Skylos has no inventory for, add to
+    ``result.stopped`` the tests that passed on the base and here were
+    reported skipped, or not at all while their class (or Go package) ran."""
+    from skylos.done.other_tests import uninventoried_test_changes
+    from skylos.done.runner import escalate_missing
+
+    if result.pytest or not result.cases or result.status not in {"pass", "fail"}:
+        return
+    if not ctx.config.verify_preexisting or not ctx.config.junit_xml:
+        return
+    if not uninventoried_test_changes(ctx.comparison):
+        return
+    base_results = _guarded(_base_js_results, ctx, [])
+    if base_results is None:
+        return
+    result.stopped.extend(
+        stopped_tests([case for _, case in base_results], result.cases)
+    )
+    if result.stopped:
+        escalate_missing(result)
+
+
+def stopped_tests(base: list[CaseResult], head: list[CaseResult]) -> list[CaseResult]:
+    """Base results (by class name and test name, each exactly once) that
+    passed there and here were reported skipped, or were not reported while
+    their class ran. A class (or a Go test's subtests) that gained a test
+    name here may have renamed one, so nothing missing from it is reported."""
+    base_count = Counter((c.classname, c.name) for c in base)
+    head_by_key: dict[tuple[str, str], list] = {}
+    for case in head:
+        head_by_key.setdefault((case.classname, case.name), []).append(case)
+    ran = {c.classname for c in head if c.outcome in {"passed", "failed", "error"}}
+    renamed_in = {_group(key) for key in head_by_key if key not in base_count}
+    stopped = []
+    for case in base:
+        key = (case.classname, case.name)
+        if base_count[key] != 1 or case.outcome != "passed":
+            continue
+        entries = head_by_key.get(key, [])
+        skipped_here = len(entries) == 1 and entries[0].outcome == "skipped"
+        missing_here = (
+            not entries
+            and case.classname in ran
+            and _group(key) not in renamed_in
+            and (case.classname, "") not in renamed_in
+        )
+        if skipped_here or missing_here:
+            stopped.append(case)
+    # A Go test that stopped running takes its subtests with it: name it once.
+    parents = {(c.classname, c.name) for c in stopped}
+    return [
+        c
+        for c in stopped
+        if "/" not in c.name
+        or not any(
+            (c.classname, c.name[:cut]) in parents
+            for cut in range(len(c.name))
+            if c.name[cut] == "/"
+        )
+    ]
+
+
+def _group(key: tuple[str, str]) -> tuple[str, str]:
+    """Where a renamed test would show up: its Go parent test (``TestX`` for
+    ``TestX/case``), its Rust module (``map::tests`` for
+    ``map::tests::insert``), else its whole class."""
+    classname, name = key
+    if "/" in name:
+        return classname, name.split("/", 1)[0]
+    if "::" in name:
+        return classname, name.rsplit("::", 1)[0]
+    return classname, ""
 
 
 # ---------------------------------------------------------------------------

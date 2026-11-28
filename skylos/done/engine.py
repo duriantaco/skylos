@@ -32,7 +32,19 @@ class CheckOutcome:
 
     @property
     def blocking(self) -> bool:
-        return self.mode == "block" and self.result.status != "pass"
+        return (
+            self.mode == "block"
+            and self.result.status != "pass"
+            and not optional_skip(self.result)
+        )
+
+
+def optional_skip(result: CheckResult) -> bool:
+    """A check that could not look at part of the change (test files in a
+    language Skylos cannot read) says so as "skipped" without blocking."""
+    return result.status == "skipped" and bool(
+        result.evidence.get("not_checked_languages")
+    )
 
 
 @dataclass
@@ -141,7 +153,7 @@ def evaluate(
             )
         else:
             result = run_check(check_id, ctx)
-        if mode == "block" and result.status == "skipped":
+        if mode == "block" and result.status == "skipped" and not optional_skip(result):
             result.status = "incomplete"
         results[check_id] = CheckOutcome(mode, result)
     checks = [results[check_id] for check_id in CHECK_IDS]
@@ -194,7 +206,11 @@ def _has_test_evidence(config: DoneConfig) -> bool:
 
 def decide_verdict(checks: list[CheckOutcome]) -> str:
     """Only blocking checks decide; advise and shadow checks are reported."""
-    statuses = {c.result.status for c in checks if c.mode == "block"}
+    statuses = {
+        c.result.status
+        for c in checks
+        if c.mode == "block" and not optional_skip(c.result)
+    }
     if "fail" in statuses:
         return "fail"
     if statuses - {"pass"}:

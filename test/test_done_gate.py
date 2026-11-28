@@ -3249,3 +3249,32 @@ def test_fixtures_named_like_tests_are_not_tests(repo: Path):
     assert result.verdict == "pass", [
         c.result.summary for c in result.checks if c.result.id == "tests_pass"
     ]
+
+
+@pytest.mark.parametrize("delete_python_test", [False, True])
+def test_go_test_changes_are_reported_as_not_checked(repo: Path, delete_python_test):
+    go_test = "package calc\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {}\n"
+    _write(repo, "calc/calc_test.go", go_test)
+    _make_current_base(repo)
+    _write(repo, "calc/calc_test.go", go_test.replace("TestAdd", "TestPlus"))
+    if delete_python_test:
+        _write(
+            repo,
+            "tests/test_calc.py",
+            TESTS.replace(
+                "def test_add_negative():\n    assert add(-1, -1) == -2\n", ""
+            ),
+        )
+
+    result = run(repo, base_ref="main")
+
+    outcome = next(c for c in result.checks if c.result.id == "test_tampering")
+    line = "Skylos can't read Go tests yet, so deleted or skipped tests weren't checked"
+    if delete_python_test:
+        assert outcome.result.status == "fail"
+        assert f"(advice) {line}" in [f.message for f in outcome.result.findings]
+        return
+    # Not a pass, and not a reason to block on its own.
+    assert outcome.result.status == "skipped" and not outcome.blocking
+    assert outcome.result.summary == line
+    assert result.verdict == "pass"

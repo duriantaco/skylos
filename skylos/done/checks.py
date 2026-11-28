@@ -34,6 +34,8 @@ from skylos.done.js_inventory import (
     js_non_code_lines,
     newly_focused,
 )
+from skylos.done.other_tests import not_checked_line, uninventoried_test_changes
+from skylos.done.preexisting import display_id
 from skylos.done.preexisting import label as preexisting_label
 from skylos.done.preexisting import summary_counts
 
@@ -492,6 +494,25 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
         if blocking
         else f"No tests deleted, skipped or loosened ({len(base_tests)} compared)"
     )
+    # Go, Rust, Java...: no inventory, so their test changes went unchecked.
+    extra: dict[str, str | int | float | bool] = {}
+    unchecked = uninventoried_test_changes(comparison)
+    if unchecked and blocking:
+        findings.append(
+            Finding(
+                RULE_DELETED_TEST,
+                sorted(path for paths in unchecked.values() for path in paths)[0],
+                None,
+                f"(advice) {not_checked_line(list(unchecked))}",
+                blocking=False,
+            )
+        )
+    elif unchecked:
+        # Not a pass: what Skylos cannot read was not checked. It does not
+        # block on its own (see engine.optional_skip).
+        status = "skipped"
+        summary = not_checked_line(list(unchecked))
+        extra["not_checked_languages"] = ", ".join(sorted(unchecked))
     return CheckResult(
         id="test_tampering",
         rule=next((f.rule for f in findings if f.blocking), RULE_DELETED_TEST),
@@ -511,6 +532,7 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
             "thinned": len(diff.fewer_assertions) + len(diff.early_returns),
             "weakened_advice": len(weakened),
             "summary": summary[:120],
+            **extra,
         },
         findings=findings,
     )
@@ -776,11 +798,13 @@ def check_tests_pass(ctx: CheckContext) -> CheckResult:
         check_base_selection,
         check_case_totals,
         check_js_runs,
+        check_junit_runs,
     )
 
     check_case_totals(ctx, result)
     check_base_selection(ctx, result)
     check_js_runs(ctx, result)
+    check_junit_runs(ctx, result)
     origins = _failure_origins(ctx, result)
     findings = []
     for index, case in enumerate(result.failures):
@@ -817,6 +841,15 @@ def check_tests_pass(ctx: CheckContext) -> CheckResult:
             f"{test.local_id} did not run although its file did",
         )
         for test in result.missing
+    ]
+    findings += [
+        Finding(
+            RULE_TESTS_PASS,
+            case.file,
+            case.line,
+            f"{display_id(case)} did not run although its file did",
+        )
+        for case in result.stopped
     ]
     findings += [
         Finding(
@@ -882,6 +915,7 @@ def check_tests_pass(ctx: CheckContext) -> CheckResult:
         "skipped": result.skipped,
         "flaky": len(result.flaky),
         "not_run": len(result.missing)
+        + len(result.stopped)
         + sum(before - after for _, before, after in result.missing_cases),
         "unknown_case_totals": len(result.unknown_cases),
         "seconds": result.seconds,
