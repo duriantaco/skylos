@@ -190,25 +190,132 @@ def test_head_only_files_cannot_lower_the_base_total(tmp_path: Path):
 def test_base_collection_reads_only_the_base_checkout(tmp_path: Path, monkeypatch):
     root = _cases_repo(tmp_path)
     _write(root, "tests/helpers.py", _HELPERS.format(values="0"))
-    seen = {}
-    original = base_evidence._base_case_ids
+    seen = []
+    original = base_evidence._collect_base
 
-    def spy(ctx, tests, budget_end):
-        totals = original(ctx, tests, budget_end)
-        seen.update(totals or {})
-        return totals
+    def spy(ctx, items, budget_end):
+        collection = original(ctx, items, budget_end)
+        seen.append(collection)
+        return collection
 
-    monkeypatch.setattr(base_evidence, "_base_case_ids", spy)
+    monkeypatch.setattr(base_evidence, "_collect_base", spy)
 
     run(root, base_ref="main")
 
-    assert {key: sorted(ids) for key, ids in seen.items()} == {
-        "tests/test_values.py::test_values": [
-            "test_values[0]",
-            "test_values[1]",
-            "test_values[2]",
-        ]
-    }
+    # One collection serves every question about the base.
+    assert len(seen) == 1
+    assert sorted(seen[0].tests[("tests/test_values.py", (), "test_values")]) == [
+        "test_values[0]",
+        "test_values[1]",
+        "test_values[2]",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# pytest: tests the base itself leaves out
+# ---------------------------------------------------------------------------
+
+# A selection no static reading can prove: it depends on the running Python.
+_CONFTEST = """\
+import sys
+
+collect_ignore = []
+if sys.version_info >= (3,):
+    collect_ignore.append("test_future.py")
+"""
+_HOOK_CONFTEST = """\
+import sys
+
+
+def pytest_collection_modifyitems(config, items):
+    if sys.version_info >= (3,):
+        items[:] = [item for item in items if item.name != "test_later"]
+"""
+_FUTURE_TEST = "def test_future():\n    assert True\n"
+
+
+def _selection_repo(tmp_path: Path, conftest: str = _CONFTEST) -> Path:
+    return _new_repo(
+        tmp_path,
+        {
+            "pyproject.toml": _PYPROJECT.format(extra=""),
+            "tests/__init__.py": "",
+            "tests/conftest.py": conftest,
+            "tests/test_future.py": _FUTURE_TEST,
+            "tests/test_now.py": (
+                "def test_now():\n    assert True\n\n\n"
+                "def test_later():\n    assert True\n"
+            ),
+        },
+    )
+
+
+def test_a_file_the_base_does_not_collect_is_left_out_here_too(tmp_path: Path):
+    root = _selection_repo(tmp_path)
+    _write(
+        root,
+        "tests/test_now.py",
+        "def test_now():\n    assert 1 == 1\n\n\ndef test_later():\n    assert True\n",
+    )
+
+    result = run(root, base_ref="main")
+
+    assert result.verdict == "pass", _tests_check(result).summary
+
+
+def test_a_test_the_base_deselects_is_left_out_here_too(tmp_path: Path):
+    root = _selection_repo(tmp_path, conftest=_HOOK_CONFTEST)
+    _write(
+        root,
+        "tests/test_future.py",
+        _FUTURE_TEST + "\n\ndef test_more():\n    assert True\n",
+    )
+
+    result = run(root, base_ref="main")
+
+    assert result.verdict == "pass", _tests_check(result).summary
+
+
+def test_an_edited_conftest_never_excuses_missing_results(tmp_path: Path):
+    root = _selection_repo(tmp_path)
+    # Same selection, but the change touched the conftest that decides it.
+    _write(root, "tests/conftest.py", _CONFTEST + "# reviewed\n")
+
+    result = run(root, base_ref="main")
+
+    check = _tests_check(result)
+    assert check.status == "incomplete"
+    assert [f.file for f in check.findings] == ["tests/test_future.py"]
+
+
+def test_what_the_change_adds_never_excuses_missing_results(tmp_path: Path):
+    root = _selection_repo(tmp_path, conftest="")
+    # The base collects test_future.py; a new hook here drops it at run time.
+    _write(
+        root,
+        "conftest.py",
+        "import sys\n\n\ndef pytest_ignore_collect(collection_path):\n"
+        "    return collection_path.name == 'test_future.py' and sys.version_info >= (3,)\n",
+    )
+
+    result = run(root, base_ref="main")
+
+    assert result.verdict != "pass"
+
+
+def test_a_new_test_in_a_file_the_base_leaves_out_still_counts(tmp_path: Path):
+    root = _selection_repo(tmp_path)
+    _write(
+        root,
+        "tests/test_future.py",
+        _FUTURE_TEST + "\n\ndef test_new():\n    assert True\n",
+    )
+
+    result = run(root, base_ref="main")
+
+    check = _tests_check(result)
+    assert check.status == "incomplete"
+    assert [f.file for f in check.findings] == ["tests/test_future.py"]
 
 
 def test_a_package_with_its_own_pytest_settings_names_repository_paths(

@@ -1,13 +1,20 @@
 """What ran on the base, for tests the working tree's own run cannot vouch for.
 
-Two questions about ``tests_pass`` (SKY-A113) need the base's runtime, not
+Three questions about ``tests_pass`` (SKY-A113) need the base's runtime, not
 its source:
 
 * A computed parametrize case list (``cases()``, a list built from data)
   whose sources this change edits cannot be counted statically. pytest
-  collects those tests in the base checkout (collection only, nothing runs)
-  and the base's case total is compared with the cases the working tree's run
-  reported. As many or more: settled. Fewer: the missing cases are reported.
+  collects the test command's tests in the base checkout (collection only,
+  nothing runs) and the base's case total is compared with the cases the
+  working tree's run reported. As many or more: settled. Fewer: the missing
+  cases are reported.
+* A Python test or test file that reported no result here is excused when
+  the same base collection leaves it out too (a ``collect_ignore`` that
+  depends on the Python version, a conftest hook), provided the change edits
+  none of the pytest settings or ``conftest.py`` files that decide it. What
+  the change itself adds never excuses anything: only the base's own
+  collection counts.
 * A JavaScript/TypeScript test that exists unchanged at the base and here,
   with no skip or focus the inventory can see, reported no result or was
   reported skipped although its file ran (a table entry the file's own runner
@@ -15,12 +22,12 @@ its source:
   file runs once more in the base checkout; when the test passed there, it is
   reported as not run here.
 
-Both use the base checkout, environment checks and probe of the failing-test
+All use the base checkout, environment checks and probe of the failing-test
 rerun (``preexisting.py``), with the same rules: nothing the change wrote is
 imported or run on the base side, and when the base cannot answer (dependencies
 changed, the base run imported the working tree's code, timed out or wrote no
-results) nothing changes: unknown totals stay unfinished and no JS/TS test is
-reported.
+results) nothing changes: unknown totals stay unfinished, tests without
+results stay reported and no JS/TS test is reported.
 """
 
 from __future__ import annotations
@@ -33,6 +40,7 @@ import signal
 import tempfile
 import time
 from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -40,13 +48,25 @@ from skylos.done.base import DoneError
 
 if TYPE_CHECKING:
     from skylos.done.checks import CheckContext
-    from skylos.done.inventory import TestItem
     from skylos.done.js_inventory import JsInventory, JsTestItem
     from skylos.done.runner import CaseResult, TestRunResult
 
 logger = logging.getLogger(__name__)
 
 _DUPLICATE_TITLE_RE = re.compile(r" \[\d+\]$")
+# Settings files whose pytest sections decide what a directory collects.
+_PYTEST_SETTINGS = ("pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml")
+_SHARED_SETTINGS = ("pyproject.toml", "setup.cfg", "tox.ini")
+
+
+@dataclass
+class BaseCollection:
+    """What the test command collects on the base, after its own selection."""
+
+    # (file, classes, name) -> collected case names ("test_x[1]").
+    tests: dict[tuple, set[str]] = field(default_factory=dict)
+    # Files that failed to collect on the base: they prove nothing.
+    broken: set[str] = field(default_factory=set)
 
 
 def check_case_totals(ctx: CheckContext, result: TestRunResult) -> None:
@@ -57,8 +77,16 @@ def check_case_totals(ctx: CheckContext, result: TestRunResult) -> None:
         return
     if not ctx.config.verify_preexisting:
         return
-    tests = [test for test, _ in result.unknown_cases]
-    totals = _guarded(_base_case_ids, ctx, tests)
+    collection = base_collection(ctx)
+    if collection is None:
+        return
+    renamed = _renamed(ctx.comparison)
+    totals = {}
+    for test, _ in result.unknown_cases:
+        path = renamed.get(test.path, test.path)
+        ids = collection.tests.get((path, test.classes, test.name))
+        if path not in collection.broken and ids:
+            totals[test.id] = ids
     if not totals:
         return
     reported: dict[tuple, set[str]] = {}
@@ -78,6 +106,56 @@ def check_case_totals(ctx: CheckContext, result: TestRunResult) -> None:
             result.missing_cases.append((test, len(before), after))
             result.base_case_totals.add(test.id)
     result.unknown_cases = unknown
+    reassess_missing(result)
+
+
+def check_base_selection(ctx: CheckContext, result: TestRunResult) -> None:
+    """Drop from ``result.missing`` and ``result.silent_files`` what the
+    base's own collection leaves out too, when the change edits none of the
+    pytest settings that decide it."""
+    from skylos.done.runner import reassess_missing
+
+    if not (result.pytest and result.cases and (result.missing or result.silent_files)):
+        return
+    if not ctx.config.verify_preexisting:
+        return
+    collection = base_collection(ctx)
+    if collection is None:
+        return
+    comparison = ctx.comparison
+    renamed = _renamed(comparison)
+    base_tests, head_tests = ctx.tests()
+    at_base = {(t.path, t.classes, t.name) for t in base_tests}
+    unchanged: dict[str, bool] = {}
+
+    def left_out(path: str, keys: list[tuple]) -> bool:
+        """Every test is on the base, which collects none of them, and its
+        file collected without errors there under the same settings."""
+        if not keys or path in collection.broken:
+            return False
+        if any(key not in at_base or key in collection.tests for key in keys):
+            return False
+        if path not in unchanged:
+            unchanged[path] = _selection_unchanged(comparison, path)
+        return unchanged[path]
+
+    by_file: dict[str, list] = {}
+    for test in head_tests:
+        by_file.setdefault(test.path, []).append(test)
+    silent = []
+    for path in result.silent_files:
+        base_path = renamed.get(path, path)
+        keys = [(base_path, t.classes, t.name) for t in by_file.get(path, ())]
+        if not left_out(base_path, keys):
+            silent.append(path)
+    missing = []
+    for test in result.missing:
+        base_path = renamed.get(test.path, test.path)
+        if not left_out(base_path, [(base_path, test.classes, test.name)]):
+            missing.append(test)
+    if len(silent) == len(result.silent_files) and len(missing) == len(result.missing):
+        return
+    result.silent_files, result.missing = silent, missing
     reassess_missing(result)
 
 
@@ -124,10 +202,17 @@ def check_js_runs(ctx: CheckContext, result: TestRunResult) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _base_case_ids(
-    ctx: CheckContext, tests: list[TestItem], budget_end: float
-) -> dict[str, set[str]] | None:
-    """Test id -> the case node names pytest collects for it on the base."""
+def base_collection(ctx: CheckContext) -> BaseCollection | None:
+    """The test command's collection on the base, run once per check."""
+    if not ctx._base_collection:
+        ctx._base_collection = (_guarded(_collect_base, ctx, []),)
+    return ctx._base_collection[0]
+
+
+def _collect_base(
+    ctx: CheckContext, _items: list, budget_end: float
+) -> BaseCollection | None:
+    """``--collect-only`` of the test command, as is, in the base checkout."""
     from skylos.done.preexisting import (
         _imported_working_tree,
         _python_path,
@@ -141,15 +226,10 @@ def _base_case_ids(
     invocation = _base_invocation(ctx)
     if invocation is None or not invocation.pytest:
         return None
-    renamed = _renamed(comparison)
     base_paths = set(ctx._repository_paths()[0])
     changed_paths = _changed_paths(comparison)
-    where = {test.id: renamed.get(test.path, test.path) for test in tests}
-    files = sorted({path for path in where.values() if path in base_paths})
-    if not files:
-        return None
     with base_checkout(comparison, budget_end) as tree:
-        workdir = Path(tempfile.mkdtemp(prefix="skylos-done-cases-")).resolve()
+        workdir = Path(tempfile.mkdtemp(prefix="skylos-done-collect-")).resolve()
         try:
             base_invocation = _Invocation(
                 tuple(_rebase_argv(invocation.argv, comparison.root, tree)),
@@ -165,7 +245,7 @@ def _base_case_ids(
                 tree,
                 config,
                 base_invocation,
-                ("--collect-only", "--continue-on-collection-errors", *files),
+                ("--collect-only", "--continue-on-collection-errors"),
                 workdir / "collect.xml",
                 budget_end,
                 extra_env=env,
@@ -184,19 +264,17 @@ def _base_case_ids(
                 base_paths | changed_paths,
             ):
                 return None
-            # Files that did not import on the base give no total.
-            broken = set()
+            collection = BaseCollection()
             for case in outcome.cases:
                 if case.outcome in {"failed", "error"}:
                     if not case.file:
                         return None
-                    broken.add(case.file)
-            if outcome.exit_code == 1 and not broken:
+                    collection.broken.add(case.file)
+            if outcome.exit_code == 1 and not collection.broken:
                 return None
             collected = _read_channel(workdir, "collected", list)
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
-    by_test: dict[tuple, set[str]] = {}
     for node in collected:
         if not isinstance(node, str):
             continue
@@ -205,14 +283,56 @@ def _base_case_ids(
         if len(parts) < 2:
             continue
         key = (parts[0], tuple(parts[1:-1]), parts[-1])
-        by_test.setdefault(key, set()).add(parts[-1] + bracket + params)
-    totals = {}
-    for test in tests:
-        path = where[test.id]
-        ids = by_test.get((path, test.classes, test.name))
-        if path not in broken and ids:
-            totals[test.id] = ids
-    return totals
+        collection.tests.setdefault(key, set()).add(parts[-1] + bracket + params)
+    return collection
+
+
+def _selection_unchanged(comparison, path: str) -> bool:
+    """The change edits no ``conftest.py`` in ``path``'s folders and no
+    pytest section of a settings file there (pytest.ini, pytest.toml, the
+    ``[tool.pytest...]`` tables of pyproject.toml, ``[tool:pytest]`` of
+    setup.cfg, ``[pytest]`` of tox.ini)."""
+    folders = {str(parent) for parent in PurePosixPath(path).parents}
+    for item in comparison.changed:
+        for changed in {item.path, item.base_path} - {None}:
+            pure = PurePosixPath(changed)
+            if str(pure.parent) not in folders:
+                continue
+            name = pure.name
+            if name == "conftest.py" or name in _PYTEST_SETTINGS:
+                return False
+            if name in _SHARED_SETTINGS and _pytest_section(
+                name, comparison.base_text(item.base_path)
+            ) != _pytest_section(name, comparison.head_text(item.head_path)):
+                return False
+    return True
+
+
+def _pytest_section(name: str, text: str | None):
+    """The pytest settings in one shared settings file (None when absent;
+    the whole text when it cannot be read)."""
+    if text is None:
+        return None
+    if name == "pyproject.toml":
+        try:
+            import tomllib
+        except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
+            import tomli as tomllib
+        try:
+            data = tomllib.loads(text)
+        except (tomllib.TOMLDecodeError, ValueError):
+            return ("unreadable", text)
+        tool = data.get("tool") if isinstance(data.get("tool"), dict) else {}
+        return repr(tool.get("pytest"))
+    import configparser
+
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return ("unreadable", text)
+    section = "tool:pytest" if name == "setup.cfg" else "pytest"
+    return dict(parser[section]) if parser.has_section(section) else None
 
 
 # ---------------------------------------------------------------------------

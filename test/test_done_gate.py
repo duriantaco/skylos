@@ -1715,6 +1715,18 @@ def _make_current_base(repo: Path) -> None:
     _git(repo, "branch", "-f", "main", "HEAD")
 
 
+def _without_base_runs(repo: Path) -> None:
+    """Static proof only: no base checkout collects or reruns anything."""
+    _write(
+        repo,
+        "pyproject.toml",
+        PYPROJECT.replace(
+            "test_budget_seconds = 120",
+            "test_budget_seconds = 120\nverify_preexisting = false",
+        ),
+    )
+
+
 def test_required_test_check_cannot_pass_when_tests_are_not_run(repo: Path):
     _write(repo, "app/calc.py", CALC.replace("return a - b", "return a + b"))
     result = run(repo, base_ref="main", run_tests=False)
@@ -2010,16 +2022,24 @@ def test_trusted_selectors_use_base_test_names_and_markers(repo: Path, selector)
     ]
 
 
-def test_unknown_dynamic_base_hook_selection_is_unfinished(repo: Path):
+@pytest.mark.parametrize("base_runs", [True, False])
+def test_unknown_dynamic_base_hook_selection_is_unfinished(repo: Path, base_runs):
     _write(
         repo,
         "conftest.py",
         "def pytest_collection_modifyitems(config, items):\n    excluded = [item for item in items if item.name == 'test_sub']\n    items[:] = [item for item in items if item.name != 'test_sub']\n    config.hook.pytest_deselected(items=excluded)\n",
     )
+    if not base_runs:
+        _without_base_runs(repo)
     _make_current_base(repo)
     _write(repo, "app/calc.py", CALC.replace("return a - b", "return a + b"))
     result = run(repo, base_ref="main")
     tests = next(c.result for c in result.checks if c.result.id == "tests_pass")
+    if base_runs:
+        # The base's own collection leaves test_sub out too, under the same
+        # unchanged conftest.py: it never ran there either.
+        assert tests.status == "pass", tests.summary
+        return
     assert result.verdict == "incomplete"
     assert "configure an explicit selector at the base" in tests.summary
 
@@ -2140,7 +2160,10 @@ def test_noncollected_malformed_python_fixture_is_allowed(repo: Path, candidate)
         "",
     ],
 )
-def test_conditional_skip_markers_do_not_excuse_missing_results(repo: Path, marker):
+@pytest.mark.parametrize("base_runs", [True, False])
+def test_conditional_skip_markers_do_not_excuse_missing_results(
+    repo: Path, marker, base_runs
+):
     body = "    if False:\n        pytest.skip('unreachable')\n" if not marker else ""
     source = (
         "import pytest\n" + marker + "def test_hidden():\n" + body + "    assert True\n"
@@ -2151,10 +2174,16 @@ def test_conditional_skip_markers_do_not_excuse_missing_results(repo: Path, mark
         "conftest.py",
         "def pytest_collection_modifyitems(items):\n    items[:] = [i for i in items if i.name != 'test_hidden']\n",
     )
+    if not base_runs:
+        _without_base_runs(repo)
     _make_current_base(repo)
     _write(repo, "app/calc.py", CALC + "\n# harmless change\n")
     result = run(repo, base_ref="main")
     tests = next(c.result for c in result.checks if c.result.id == "tests_pass")
+    if base_runs:
+        # The markers prove nothing; the base's own collection does.
+        assert tests.status == "pass", tests.summary
+        return
     assert tests.status == "incomplete"
     assert result.verdict == "incomplete"
 
@@ -2351,7 +2380,10 @@ def test_unrelated_fixture_edit_does_not_change_result_hook_dependencies(repo: P
 @pytest.mark.parametrize(
     "restore", ["__test__ = True", "if True:\n    __test__ = True"]
 )
-def test_old_false_assignment_does_not_prove_base_test_exclusion(repo: Path, restore):
+@pytest.mark.parametrize("base_runs", [True, False])
+def test_old_false_assignment_does_not_prove_base_test_exclusion(
+    repo: Path, restore, base_runs
+):
     _write(
         repo,
         "tests/test_restored.py",
@@ -2362,9 +2394,15 @@ def test_old_false_assignment_does_not_prove_base_test_exclusion(repo: Path, res
         "conftest.py",
         "def pytest_collection_modifyitems(items):\n    items[:] = [i for i in items if i.name != 'test_restored']\n",
     )
+    if not base_runs:
+        _without_base_runs(repo)
     _make_current_base(repo)
     _write(repo, "app/calc.py", CALC + "\n# ordinary edit\n")
     result = run(repo, base_ref="main")
+    if base_runs:
+        # Not the stale assignment: the base's own collection leaves it out.
+        assert result.verdict == "pass"
+        return
     assert result.verdict == "incomplete"
     assert (
         next(c.result for c in result.checks if c.result.id == "tests_pass").status

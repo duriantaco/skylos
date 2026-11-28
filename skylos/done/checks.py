@@ -91,6 +91,8 @@ class CheckContext:
     _js_tests: tuple[JsInventory, JsInventory, list[str]] | None = None
     test_environment: Mapping[str, str] | None = None
     strict_test_evidence: bool = False
+    # The test command's collection on the base, once asked (base_evidence.py).
+    _base_collection: tuple = ()
 
     def change_targets(self) -> list:
         """Changed lines in non-test Python code that the tests should check."""
@@ -770,9 +772,14 @@ def check_tests_pass(ctx: CheckContext) -> CheckResult:
         strict_evidence=ctx.strict_test_evidence,
     )
     ctx.test_run = result
-    from skylos.done.base_evidence import check_case_totals, check_js_runs
+    from skylos.done.base_evidence import (
+        check_base_selection,
+        check_case_totals,
+        check_js_runs,
+    )
 
     check_case_totals(ctx, result)
+    check_base_selection(ctx, result)
     check_js_runs(ctx, result)
     origins = _failure_origins(ctx, result)
     findings = []
