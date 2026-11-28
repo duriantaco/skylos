@@ -83,14 +83,6 @@ def check_case_totals(ctx: CheckContext, result: TestRunResult) -> None:
     if collection is None:
         return
     renamed = _renamed(ctx.comparison)
-    totals = {}
-    for test, _ in result.unknown_cases:
-        path = renamed.get(test.path, test.path)
-        ids = collection.tests.get((path, test.classes, test.name))
-        if path not in collection.broken and ids:
-            totals[test.id] = ids
-    if not totals:
-        return
     reported: dict[tuple, set[str]] = {}
     for case in result.cases:
         key = (case.file, case.classes, case.name.split("[", 1)[0])
@@ -98,11 +90,19 @@ def check_case_totals(ctx: CheckContext, result: TestRunResult) -> None:
     counted = {test.id for test, _, _ in result.missing_cases}
     unknown = []
     for test, reason in result.unknown_cases:
-        before = totals.get(test.id)
-        if not before:
+        path = renamed.get(test.path, test.path)
+        before = collection.tests.get((path, test.classes, test.name))
+        after = len(reported.get((test.path, test.classes, test.name), ()))
+        if path in collection.broken:
             unknown.append((test, reason))
             continue
-        after = len(reported.get((test.path, test.classes, test.name), ()))
+        if not before:
+            # Collected on neither side (a module-level importorskip): no
+            # total to compare. It stays reported as a test that did not
+            # run, unless the base's own selection explains that.
+            if after:
+                unknown.append((test, reason))
+            continue
         # No case at all is reported as a test that did not run.
         if after and after < len(before) and test.id not in counted:
             result.missing_cases.append((test, len(before), after))

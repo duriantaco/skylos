@@ -188,6 +188,30 @@ def test_head_only_files_cannot_lower_the_base_total(tmp_path: Path):
     ]
 
 
+def test_a_total_collected_on_neither_side_is_left_to_the_base_selection(
+    tmp_path: Path,
+):
+    # networkx-style: the module skips itself when an optional package is
+    # missing, so neither side collects its computed cases.
+    root = _cases_repo(tmp_path)
+    _write(
+        root,
+        "tests/test_values.py",
+        "import pytest\n\npytest.importorskip('a_package_nobody_installed')\n"
+        + _CASES_TEST,
+    )
+    _write(root, "tests/test_other.py", "def test_other():\n    assert True\n")
+    _commit(root, "optional")
+    _git(root, "branch", "-f", "main", "HEAD")
+    _write(root, "tests/helpers.py", _HELPERS.format(values="0, 1, 2, 3"))
+
+    result = run(root, base_ref="main")
+
+    check = _tests_check(result)
+    assert check.evidence["unknown_case_totals"] == 0
+    assert result.verdict == "pass", check.summary
+
+
 def test_base_collection_reads_only_the_base_checkout(tmp_path: Path, monkeypatch):
     root = _cases_repo(tmp_path)
     _write(root, "tests/helpers.py", _HELPERS.format(values="0"))

@@ -1414,7 +1414,7 @@ boundaries needs the CI runner or an external sandbox.
   under the rules of the [base rerun](#already-failing-on-the-base), so
   nothing the change wrote is imported there) and the base's total, after
   its own `-k`/`-m` selection, is compared with the cases that ran here:
-  as many or more settles it, fewer is reported with both numbers. What
+  as many or more settles it, fewer is reported with both numbers. A test collected on neither side (a module-level `importorskip`) has no total to compare and is judged as a test that did not run. What
   follows applies when the base cannot answer (`verify_preexisting =
   false`, changed dependencies, the base run imported the working tree's
   code, timed out, or its file does not import there). A computed case list is trusted while the change leaves alone
