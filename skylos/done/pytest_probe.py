@@ -16,6 +16,9 @@ names an input or output file.
 * SKYLOS_DONE_SELECT: run only the listed node ids, and record every node id
   pytest collected (the base-commit rerun of failing tests: a test that is not
   collected does not exist there, and asking for it must not abort the run).
+* SKYLOS_DONE_COLLECTED: record the node ids pytest will run once collection
+  and every deselection are done (the base-commit count of a computed
+  parametrize case list).
 * SKYLOS_DONE_MODULES: record which file each imported module came from, so
   a base-commit run that imported the working tree's code is not trusted.
 * SKYLOS_DONE_EVIDENCE: once every other ``pytest_sessionfinish`` has run
@@ -367,6 +370,15 @@ def pytest_collection_modifyitems(session, config, items):
 
 def pytest_deselected(items):
     _deselected.extend(item.nodeid for item in items)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_finish(session):
+    path = os.environ.get("SKYLOS_DONE_COLLECTED")
+    if path:
+        _write_json(
+            _per_process(path), [item.nodeid for item in session.items][:_MAX_IDS]
+        )
 
 
 def _write_modules():

@@ -167,6 +167,8 @@ class TestRunResult:
     missing_cases: list[tuple[TestItem, int, int]] = field(default_factory=list)
     # Computed parametrized tests whose case sources this change edits.
     unknown_cases: list[tuple[TestItem, str]] = field(default_factory=list)
+    # Ids of missing_cases tests whose total the base's own collection gave.
+    base_case_totals: set[str] = field(default_factory=set)
     silent_files: list[str] = field(default_factory=list)
     output_tail: str = ""
     auto_command: bool = False
@@ -184,6 +186,8 @@ class TestRunResult:
     error: str | None = None
     junit_sha256: str | None = None
     argv: tuple[str, ...] = ()
+    # Status and reason before escalate_missing made a pass unfinished.
+    unescalated: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -1185,8 +1189,18 @@ def escalate_missing(result: TestRunResult) -> TestRunResult:
         or result.missing_cases
         or result.unknown_cases
     ) and result.status == "pass":
+        result.unescalated = (result.status, result.reason)
         result.status = "incomplete"
-        dropped = sum(before - after for _, before, after in result.missing_cases)
+        # Cases the base's own collection counted are named apart below.
+        dropped_at_base = sum(
+            before - after
+            for test, before, after in result.missing_cases
+            if test.id in result.base_case_totals
+        )
+        dropped = (
+            sum(before - after for _, before, after in result.missing_cases)
+            - dropped_at_base
+        )
         silent = [
             f"{count} {noun}"
             for count, noun in (
@@ -1207,6 +1221,11 @@ def escalate_missing(result: TestRunResult) -> TestRunResult:
                 f"{listed} reported no results without a proven base selection exclusion. "
                 "Restore their execution or configure an explicit selector at the base."
             )
+        if dropped_at_base:
+            reasons.append(
+                f"{dropped_at_base} parameter case(s) that pytest collects on the "
+                "base did not run. Restore them."
+            )
         if result.unknown_cases:
             reasons.append(
                 f"Expected case totals for {len(result.unknown_cases)} test(s) "
@@ -1215,6 +1234,14 @@ def escalate_missing(result: TestRunResult) -> TestRunResult:
             )
         result.reason = " ".join(reasons)
     return result
+
+
+def reassess_missing(result: TestRunResult) -> TestRunResult:
+    """Judge the run again after its missing or unknown lists changed."""
+    if result.unescalated is not None:
+        result.status, result.reason = result.unescalated
+        result.unescalated = None
+    return escalate_missing(result)
 
 
 def _last_line_hint(tail: str) -> str:

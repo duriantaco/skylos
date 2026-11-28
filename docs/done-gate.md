@@ -48,7 +48,7 @@ checks without running the tests, and review-bot approvals do not count.
 
 | Check | Rules | Blocks by default | What it checks |
 |:--|:--|:--|:--|
-| Tests pass when Skylos runs them | SKY-A113 | yes | Skylos runs `test_command` and reads the JUnit XML. A test that fails twice fails the check; one that fails once and then passes is reported as flaky. Running out of `test_budget_seconds` is "unfinished", never "pass". An expected Python test producing no results is "unfinished" unless the trusted base's collection settings explain its exclusion. Failing tests are rerun on the base and labeled "already failing" or "introduced" (see [below](#already-failing-on-the-base)); they still block. |
+| Tests pass when Skylos runs them | SKY-A113 | yes | Skylos runs `test_command` and reads the JUnit XML. A test that fails twice fails the check; one that fails once and then passes is reported as flaky. Running out of `test_budget_seconds` is "unfinished", never "pass". An expected Python test producing no results is "unfinished" unless the trusted base's collection settings explain its exclusion. A computed parametrize case list whose sources the change edits is counted by pytest's collection on the base; fewer cases here are reported. Failing tests are rerun on the base and labeled "already failing" or "introduced" (see [below](#already-failing-on-the-base)); they still block. |
 | No tests deleted, skipped or weakened | SKY-A110, SKY-A111, SKY-A112, SKY-A101 (advice) | yes | Python and JavaScript/TypeScript tests. A test that existed at the base is gone (a moved, renamed or rewritten test is not; a pasted copy of a test that is still there is), lost parametrize or `.each` cases, is left with no countable assertion, or gained skip/xfail (`.skip`, `.todo`, `.fixme`, `skipIf` and the like for JS/TS); a JS/TS test file gained a focus (`.only`, `fit`, `fdescribe`). Test settings loosened: pytest `-k`/`-m`/`--deselect`/`--ignore`/`--lf`/`-p no:`, `norecursedirs`, `testpaths`, removed `-W error`/strict options, `conftest.py` hooks that can drop tests or rewrite results, `conftest.py` fixtures that newly skip or xfail tests, `collect_ignore`, files that would load in place of pytest, pluggy, Skylos's probe or Python's startup files (`pytest.py`, `src/sitecustomize.py`, any `.pth`), lower coverage floors, Jest/Vitest settings that stop running existing test files, `passWithNoTests`, lower Jest/Vitest coverage thresholds, package.json test scripts that filter tests, may now fail or no longer run a runner, and CI test steps that may now fail (an unrelated command's `|| true` in the same step does not count). A test overwritten in place by a test of something else, while the code the old test exercised is still there, blocks. Not reported: a deleted test whose feature the change removed (see below), and settings that leave out no test that existed (a brand-new pytest config, a project's first `test` script, an ignore pattern that matches no existing test or whose tests run in their own CI step, a new advisory CI step). Advice: weakened assertions (SKY-A101), tests renamed, merged or rewritten with a different body, fewer countable assertions, a new `return` before assertions, deletions that are feature removals. |
 | Skylos settings and hooks left alone | SKY-A114 | yes | Edits to `protected_paths`, to `[tool.skylos]` in pyproject.toml, or to a CI workflow that runs Skylos. Not reported, as if `.gitignore` listed them: an untracked `.skylos/link.json` (`skylos login` writes it), and an untracked `.skylos/config.yaml` or `.skylos/suppressions.json` while its bytes match what `skylos sync pull` last wrote in this checkout (never in CI). A committed or staged change to any of them, or an edit after the pull, is reported. |
 | No secrets added | SKY-S101 | yes | Secrets on added lines. A suppression comment added in the same change does not count. Values that are public by structure are not secrets: hex digests that name their algorithm, public keys and certificates, contract addresses, document ids in share URLs, references to secrets stored elsewhere (`${{ secrets.X }}`), URL slugs; see [dictionary.md](../dictionary.md) (S101). |
@@ -518,8 +518,8 @@ protected_paths = [                # default: Skylos settings and agent hook fil
   ".codex/hooks.json", ".codex/config.toml", ".cursor/hooks.json",
 ]
 # junit_xml = "reports/junit.xml" # for non-pytest commands that write JUnit
-verify_preexisting = true          # rerun failing tests on the base and label them
-preexisting_timeout_seconds = 120  # 10 to 1800, for that rerun
+verify_preexisting = true          # base runs: label failing tests, count computed cases
+preexisting_timeout_seconds = 120  # 10 to 1800, for each base run
 allow_preexisting_failures = false # true: verified already-failing tests stop blocking
 type_checker = "auto"              # supported repository type checker; no arbitrary commands
 type_check_timeout_seconds = 120    # 10 to 1800, only used when type_check is enabled
@@ -1384,9 +1384,17 @@ boundaries needs the CI runner or an external sandbox.
   while another overload is still called; module-level constants, variables and
   imports are not reported; Rust `#[cfg(test)]` modules inside a source file
   still count as callers.
-- Counting computed parametrize cases, and excluding individual parameter
-  cases. Literal lists, tuples and simple module-level constant aliases are
-  counted. A computed case list is trusted while the change leaves alone
+- Counting computed parametrize cases without the base, and excluding
+  individual parameter cases. Literal lists, tuples and simple module-level
+  constant aliases are counted. When the change edits what builds a computed
+  case list, pytest collects the test in the base checkout (collection only,
+  under the rules of the [base rerun](#already-failing-on-the-base), so
+  nothing the change wrote is imported there) and the base's total, after
+  its own `-k`/`-m` selection, is compared with the cases that ran here:
+  as many or more settles it, fewer is reported with both numbers. What
+  follows applies when the base cannot answer (`verify_preexisting =
+  false`, changed dependencies, the base run imported the working tree's
+  code, timed out, or its file does not import there). A computed case list is trusted while the change leaves alone
   everything that builds it: the test's parametrize decorators, its class
   attributes, the repository code those reach and, for lists read from files,
   tracked repository inputs when the reader paths cannot be proven. Opaque

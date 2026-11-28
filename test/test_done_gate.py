@@ -2546,20 +2546,43 @@ def test_unrelated_changes_keep_parameter_case_totals_trusted(repo: Path, comput
     assert tests.evidence["unknown_case_totals"] == 0
 
 
-def test_edited_computed_case_source_leaves_tests_unfinished(repo: Path):
+@pytest.mark.parametrize("verify_on_base", [True, False])
+def test_edited_computed_case_source_leaves_tests_unfinished(
+    repo: Path, verify_on_base: bool
+):
     source = (
         "import pytest\nVALUES = list(range({n}))\n"
         "@pytest.mark.parametrize('value', VALUES)\n"
         "def test_values(value):\n    assert value >= 0\n"
     )
     _write(repo, "tests/test_values.py", source.format(n=3))
+    if not verify_on_base:
+        _write(
+            repo,
+            "pyproject.toml",
+            PYPROJECT.replace(
+                "test_budget_seconds = 120",
+                "test_budget_seconds = 120\nverify_preexisting = false",
+            ),
+        )
     _make_current_base(repo)
     _write(repo, "tests/test_values.py", source.format(n=2))
     result = run(repo, base_ref="main")
     tests = next(c.result for c in result.checks if c.result.id == "tests_pass")
     assert result.verdict == "incomplete" and tests.status == "incomplete"
-    assert tests.evidence["unknown_case_totals"] == 1
     assert "0 test(s)" not in tests.summary
+    if verify_on_base:
+        # The base's own collection counts the computed cases.
+        assert tests.evidence["unknown_case_totals"] == 0
+        assert tests.evidence["not_run"] == 1
+        assert [f.message for f in tests.findings] == [
+            (
+                "test_values reported 2 of the 3 parameter cases pytest "
+                "collects for it on the base; restore the missing cases"
+            )
+        ]
+        return
+    assert tests.evidence["unknown_case_totals"] == 1
     assert "use literal case lists or simple local constants" in tests.summary.lower()
     assert any(
         "edits VALUES (tests/test_values.py:2)" in f.message for f in tests.findings
@@ -2966,7 +2989,8 @@ def test_qa_added_sentinel_cannot_narrow_computed_cases(repo):
     result = run(repo, base_ref="main")
     assert result.verdict == "incomplete"
     check = next(c.result for c in result.checks if c.result.id == "tests_pass")
-    assert check.status == "incomplete" and check.evidence["unknown_case_totals"] == 1
+    # The base checkout has no sentinel: it collects all 3 cases, 1 ran here.
+    assert check.status == "incomplete" and check.evidence["not_run"] == 2
 
 
 def test_qa_added_data_file_total_cannot_be_independently_proven(repo):
@@ -3002,7 +3026,7 @@ def test_qa_opaque_reader_aliases_cannot_hide_changed_input(repo, reader):
     result = run(repo, base_ref="main")
     assert result.verdict == "incomplete"
     check = next(c.result for c in result.checks if c.result.id == "tests_pass")
-    assert check.evidence["unknown_case_totals"] == 1
+    assert check.evidence["not_run"] == 2
 
 
 @pytest.mark.parametrize(
@@ -3045,7 +3069,7 @@ def test_qa_added_package_cannot_shadow_unchanged_case_module(repo, import_line)
     result = run(repo, base_ref="main")
     assert result.verdict == "incomplete"
     check = next(c.result for c in result.checks if c.result.id == "tests_pass")
-    assert check.evidence["run"] == 7 and check.evidence["unknown_case_totals"] == 1
+    assert check.evidence["run"] == 7 and check.evidence["not_run"] == 2
 
 
 def test_qa_unrelated_pure_assignment_keeps_opaque_cases_trusted(repo):
@@ -3130,7 +3154,7 @@ def test_qa_head_import_initializer_cannot_silently_narrow_imported_cases(repo):
     result = run(repo, base_ref="main")
     assert result.verdict == "incomplete"
     check = next(c.result for c in result.checks if c.result.id == "tests_pass")
-    assert check.evidence["run"] == 7 and check.evidence["unknown_case_totals"] == 1
+    assert check.evidence["run"] == 7 and check.evidence["not_run"] == 2
 
 
 def test_receipts_name_the_agent_that_ran_skylos_done():

@@ -770,6 +770,9 @@ def check_tests_pass(ctx: CheckContext) -> CheckResult:
         strict_evidence=ctx.strict_test_evidence,
     )
     ctx.test_run = result
+    from skylos.done.base_evidence import check_case_totals
+
+    check_case_totals(ctx, result)
     origins = _failure_origins(ctx, result)
     findings = []
     for index, case in enumerate(result.failures):
@@ -835,7 +838,11 @@ def check_tests_pass(ctx: CheckContext) -> CheckResult:
             RULE_TESTS_PASS,
             test.path,
             test.line,
-            f"{test.local_id} reported {after} of {before} literal parameter cases; remaining cases lack proven base exclusions",
+            (
+                f"{test.local_id} reported {after} of the {before} parameter cases pytest collects for it on the base; restore the missing cases"
+                if test.id in result.base_case_totals
+                else f"{test.local_id} reported {after} of {before} literal parameter cases; remaining cases lack proven base exclusions"
+            ),
         )
         for test, before, after in result.missing_cases
     ]
