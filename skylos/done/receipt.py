@@ -1019,6 +1019,17 @@ def _fix(check: dict[str, Any], receipt: dict[str, Any]) -> str | None:
     return None
 
 
+# Checks whose findings each end with their own fix ("Add an assertion that
+# would."): a Fix line under them only repeats it.
+_FIX_IN_FINDINGS = {"changed_lines_checked"}
+
+
+def _fix_line(check: dict[str, Any], receipt: dict[str, Any]) -> str | None:
+    if check["id"] in _FIX_IN_FINDINGS and check.get("findings"):
+        return None
+    return _fix(check, receipt)
+
+
 def _first_blocking(receipt: dict[str, Any]) -> dict[str, Any] | None:
     return next(
         (c for c in _shown(receipt) if _word(c) in {"FAIL", "UNFINISHED"}), None
@@ -1075,7 +1086,7 @@ def render_text(
         hidden = len(check.get("findings", [])) - max_findings
         if hidden > 0:
             lines.append(f"           … and {hidden} more")
-        fix = _fix(check, receipt) if check is not first else None  # in "Next:"
+        fix = _fix_line(check, receipt) if check is not first else None  # in "Next:"
         if fix:
             head, *example = fix.split("\n")
             lines.append(f"           Fix: {head}")
@@ -1111,7 +1122,7 @@ def render_markdown(
         )
     for check in _visible(receipt):
         findings = check.get("findings", [])
-        fix = _fix(check, receipt) if check is not first else None  # in "Next:"
+        fix = _fix_line(check, receipt) if check is not first else None  # in "Next:"
         if not findings and not fix:
             continue
         out += ["", f"**{_md(LABELS.get(check['id'], check['id']))}**", ""]

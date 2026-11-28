@@ -54,8 +54,9 @@ def test_markdown_receipt_has_the_same_fix_lines_as_the_text_receipt():
         _check("secrets", "pass", "no secrets added"),
         _check("unknown_imports", "incomplete", "imports were not checked"),
     )
-    # The first blocking check's fix is the closing "Next:" line instead.
-    expected = [FIXES["gate_tampering"], FIXES["changed_lines_checked"]]
+    # The first blocking check's fix is the closing "Next:" line instead, and
+    # each changed-lines finding already ends with its own fix.
+    expected = [FIXES["gate_tampering"]]
     first = FIXES["tests_pass"].rstrip(".")
 
     markdown = render_markdown(receipt, rerun="skylos done --base main")
@@ -74,6 +75,7 @@ def test_markdown_receipt_has_the_same_fix_lines_as_the_text_receipt():
     assert text.splitlines()[-1] == f"Next: {first}, then rerun skylos done --base main"
     assert f"**Next:** {first}, then rerun skylos done --base main" in markdown
     assert FIXES["tests_pass"] not in text and FIXES["tests_pass"] not in markdown
+    assert FIXES["changed_lines_checked"] not in text + markdown
     assert "**Skylos settings and hooks left alone**" in markdown
     assert FIXES["secrets"] not in markdown
     assert FIXES["unknown_imports"] not in markdown

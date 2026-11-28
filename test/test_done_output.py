@@ -309,3 +309,22 @@ def test_the_rerun_command_is_the_command_that_was_run():
     assert _rerun_command(["--base", "origin/main"]) == "skylos done --base origin/main"
     assert _rerun_command(["my repo", "--session", "s1"]) == "skylos done 'my repo' --session s1"
     assert _rerun_command([]) == "skylos done"
+
+
+def test_changed_line_findings_carry_their_own_fix_without_a_repeat():
+    receipt = _receipt(
+        _check(
+            "changed_lines_checked",
+            "fail",
+            "2 of 14 changed lines are not checked by any test",
+            mode="advise",
+            findings=[
+                _finding("No test fails if shop/parse.py:16 changes `<` to `<=`. Add an assertion that would.", file="shop/parse.py", line=16, rule="SKY-A120"),
+            ],
+        )
+    )
+
+    text = render_text(receipt)
+
+    assert "Add an assertion that would." in text
+    assert "Fix:" not in text
