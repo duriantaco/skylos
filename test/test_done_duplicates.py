@@ -170,8 +170,10 @@ def test_tests_merged_into_one_parametrized_test_are_one_message(repo: Path):
 
     assert result.status == "pass"
     assert [message for *_, message in findings] == [
-        "(advice) test_discount_none and test_discount_half were merged into "
-        "test_discount; check that it still tests the same behaviour"
+        (
+            "(advice) test_discount_none and test_discount_half were merged into "
+            "test_discount; check that it still tests the same behaviour"
+        )
     ]
 
 
@@ -182,6 +184,8 @@ def test_tests_merged_into_a_new_file_name_that_file_once(repo: Path):
     _, findings = _findings(repo)
 
     assert [message for *_, message in findings] == [
-        "(advice) test_discount_none and test_discount_half were merged into "
-        "tests/test_discount.py::test_discount; check that it still tests the same behaviour"
+        (
+            "(advice) test_discount_none and test_discount_half were merged into "
+            "tests/test_discount.py::test_discount; check that it still tests the same behaviour"
+        )
     ]

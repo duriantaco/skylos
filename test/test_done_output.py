@@ -145,8 +145,10 @@ def test_checks_waiting_for_a_failure_are_one_not_run_line_never_warn():
 
     assert lines[2].startswith("FAIL       No tests deleted, skipped or weakened")
     assert [line for line in lines if line.startswith("NOT RUN")] == [
-        "NOT RUN    Tests pass when Skylos runs them, Tests check the changed lines: "
-        "run once the problems above are fixed"
+        (
+            "NOT RUN    Tests pass when Skylos runs them, Tests check the changed lines: "
+            "run once the problems above are fixed"
+        )
     ]
     assert not any(line.startswith(("WARN", "UNFINISHED")) for line in lines)
     assert "Earlier required checks" not in "\n".join(lines)
@@ -436,8 +438,10 @@ def test_a_missing_js_test_command_shows_the_lines_for_the_detected_runner():
     lines = render_text(receipt, base_ref="main", rerun="skylos done --base main", runner_setup=setup).splitlines()
 
     assert lines[-5:] == [
-        "Next: Add these lines to pyproject.toml on main and commit them there first "
-        "(Skylos reads its settings from the base branch, never from this change):",
+        (
+            "Next: Add these lines to pyproject.toml on main and commit them there first "
+            "(Skylos reads its settings from the base branch, never from this change):"
+        ),
         "    [tool.skylos.done]",
         '    test_command = "node --test --test-reporter=junit --test-reporter-destination=junit.xml"',
         '    junit_xml = "junit.xml"',

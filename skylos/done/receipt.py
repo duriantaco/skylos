@@ -1093,14 +1093,12 @@ def _test_command_fix(
         return None
     if setup.lines:
         install = f"Run {setup.install}, then add" if setup.install else "Add"
-        return "\n".join(
-            (
-                f"{install} these lines to {setup.config_file} on {branch} and commit "
-                "them there first (Skylos reads its settings from the base branch, "
-                "never from this change):",
-                *setup.lines,
-            )
+        lead = (
+            f"{install} these lines to {setup.config_file} on {branch} and commit "
+            "them there first (Skylos reads its settings from the base branch, "
+            "never from this change):"
         )
+        return "\n".join((lead, *setup.lines))
     if summary.startswith(_NO_JS_TEST_COMMAND):
         return (
             f"Set test_command to a command that writes JUnit XML, and junit_xml "
@@ -1305,7 +1303,7 @@ def _md_fix(lead: str, fix: str) -> list[str]:
     return [f"{lead} {_md(head)}", *block] + (["", _md(tail)] if tail else [])
 
 
-_CODE_SPAN_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.S)
+_CODE_SPAN_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
 
 
 def _md(text: str, *, table: bool = False) -> str:
