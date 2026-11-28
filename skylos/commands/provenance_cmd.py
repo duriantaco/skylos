@@ -2,6 +2,7 @@ import argparse
 import json
 from pathlib import Path
 
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import SpinnerColumn, TextColumn
 from rich.table import Table
@@ -25,7 +26,10 @@ def run_provenance_command(
     prov_parser.add_argument(
         "--diff-base",
         default=None,
-        help="Base ref to diff against (default: auto-detect from CI or origin/main)",
+        help=(
+            "Base ref to diff against (default: the CI base, else origin/main, "
+            "else the branch a pull request would merge into)"
+        ),
     )
     prov_parser.add_argument(
         "-o", "--output", dest="output_file", help="Write output to file"
@@ -42,7 +46,8 @@ def run_provenance_command(
     from skylos.reporting.provenance import analyze_provenance
 
     target = Path(prov_args.path).resolve()
-    git_root = get_git_root_func() or str(target)
+    found_git_root = get_git_root_func()
+    git_root = found_git_root or str(target)
 
     with progress_factory(
         SpinnerColumn(),
@@ -81,6 +86,15 @@ def run_provenance_command(
         return 0
 
     summary = report.summary
+    if not report.status.get("ran", True) and not summary.get("total_files"):
+        # No table of zeros when nothing was read.
+        _print_run_status(
+            console, report.status, has_files=False, in_git_repo=bool(found_git_root)
+        )
+        _write_report_file(console, prov_args.output_file, report, risk_data)
+        console.print()
+        return 0
+
     console.print()
     console.print(
         Panel(
@@ -172,13 +186,43 @@ def run_provenance_command(
             f"(of {risk_data.summary['total_ai_files']} AI files)"
         )
 
-    if prov_args.output_file:
-        out_dict = report.to_dict()
-        if risk_data:
-            out_dict["risk_intersection"] = risk_data.to_dict()
-        output = json.dumps(out_dict, indent=2)
-        Path(prov_args.output_file).write_text(output)
-        console.print(f"\n[green]Written to {prov_args.output_file}[/green]")
+    _print_run_status(
+        console, report.status, has_files=True, in_git_repo=bool(found_git_root)
+    )
+    _write_report_file(console, prov_args.output_file, report, risk_data)
 
     console.print()
     return 0
+
+
+def _print_run_status(console, status, *, has_files, in_git_repo):
+    """Say when the commit history was not read, or only partly read."""
+    reason = status.get("reason")
+    ran = status.get("ran", True)
+    if ran and not reason:
+        return
+    reason = reason or "unknown reason"
+    if not ran and status.get("fallback_range") and status.get("base_ref"):
+        reason += f" (no merge base with {status['base_ref']})"
+    if ran:
+        label = "Partial"
+    else:
+        label = "Commit history not read" if has_files else "Didn't run"
+    gap = "\n" if has_files else ""
+    console.print(f"{gap}[yellow]{label}:[/yellow] {escape(reason)}")
+    if not ran or status.get("fallback_range"):
+        console.print(
+            "Try: skylos provenance --diff-base <branch or commit>"
+            if in_git_repo
+            else "Run it inside a Git repository."
+        )
+
+
+def _write_report_file(console, output_file, report, risk_data):
+    if not output_file:
+        return
+    out_dict = report.to_dict()
+    if risk_data:
+        out_dict["risk_intersection"] = risk_data.to_dict()
+    Path(output_file).write_text(json.dumps(out_dict, indent=2))
+    console.print(f"\n[green]Written to {output_file}[/green]")

@@ -1318,6 +1318,14 @@ unmarked file was human-written. `summary.recorded_count` and `declared_count`
 count the two sources independently; a file can have both. Repeating a commit
 label does not strengthen its evidence or create line ownership.
 
+Commits are read from the merge base with `--diff-base`, else the CI pull
+request base, else `origin/main`. When `origin/main` is missing, Skylos uses the
+branch a pull request would merge into (`origin/HEAD`, else `main` or
+`master`), as `skylos done` does. With no merge base it reads only the last 10
+commits and the terminal says `Partial:`; when it cannot read any, the terminal
+says `Didn't run:` and names the flag to try. `--json` reports both under
+`status`.
+
 Each provenance file includes `evidence_source`, `attribution_level`
 (`recorded`, `declared`, `automation`, or `unknown`), `attribution_scope`
 (`line`, `file`, or `none`), `contributors`, `commit_contributors`,

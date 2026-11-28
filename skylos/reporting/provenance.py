@@ -499,6 +499,16 @@ def _resolve_base_ref(explicit_base=None):
     return "origin/main"
 
 
+def _target_branch_base(git_root):
+    """The base ``skylos done`` picks: the branch a pull request from here
+    merges into (origin/HEAD, else main or master) and its merge base."""
+    from skylos.done.base import target_branch
+
+    target = target_branch(Path(git_root))
+    merge_base = _git_merge_base(git_root, target) if target else None
+    return (target, merge_base) if merge_base else (None, None)
+
+
 def _git_merge_base(git_root, base_ref):
     try:
         return (
@@ -670,9 +680,15 @@ def _analyze_commit_provenance(git_root, base_ref=None):
     if not git_root:
         return ProvenanceReport(status={"ran": False, "reason": "not a git repository"})
 
+    default_base = not base_ref and not github_or_ci_base_ref()
     base_ref = _resolve_base_ref(base_ref)
     shallow = _git_is_shallow(git_root)
     merge_base = _git_merge_base(git_root, base_ref)
+    if not merge_base and default_base:
+        # origin/main is missing (no remote, or another default branch).
+        target, target_merge_base = _target_branch_base(git_root)
+        if target_merge_base:
+            base_ref, merge_base = target, target_merge_base
     status = {
         "ran": True,
         "reason": None,
