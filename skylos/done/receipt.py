@@ -1071,6 +1071,7 @@ def _tampering_fix(check: dict[str, Any], branch: str) -> str:
     )
 
 
+_NO_TESTS_FLAG = "Tests not run (--no-tests)"
 _NO_TEST_COMMAND = "No test command"
 _NO_JS_TEST_COMMAND = "No test command for the JavaScript/TypeScript tests"
 _NO_JUNIT = "Configure JUnit results for this test command"
@@ -1080,6 +1081,8 @@ def _test_command_fix(
     check: dict[str, Any], branch: str, test_setup: RunnerSetup | None
 ) -> str | None:
     summary = str((check.get("evidence") or {}).get("summary") or "")
+    if summary == _NO_TESTS_FLAG:
+        return "Run the tests: a receipt only passes when Skylos runs them."
     setup = test_setup or RunnerSetup()
     where = f"[tool.skylos.done] in {setup.config_file} on {branch}"
     # Settings come from the base, never from the change under review.
@@ -1141,8 +1144,10 @@ def _next_lines(receipt: dict[str, Any], rerun: str | None, **context) -> list[s
     blocks."""
     if receipt["verdict"] == "pass":
         return []
-    again = f"rerun {rerun}" if rerun else "run skylos done again"
     first = _first_blocking(receipt)
+    if rerun and first is not None and _skipped_by_flag(first):
+        rerun = rerun.replace(" --no-tests", "")  # the fix is to run them
+    again = f"rerun {rerun}" if rerun else "run skylos done again"
     fix = _fix(first, receipt, **context) if first else None
     if not fix:
         word = _word(first) if first else "FAIL"
@@ -1153,6 +1158,10 @@ def _next_lines(receipt: dict[str, Any], rerun: str | None, **context) -> list[s
     if ". " not in head.rstrip("."):
         return [f"Next: {head.rstrip('.')}, then {again}"]
     return [f"Next: {head} Then {again}"]
+
+
+def _skipped_by_flag(check: dict[str, Any]) -> bool:
+    return (check.get("evidence") or {}).get("summary") == _NO_TESTS_FLAG
 
 
 def render_text(

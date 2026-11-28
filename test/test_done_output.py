@@ -569,3 +569,12 @@ def test_a_summary_that_restates_its_label_is_dropped():
 
     assert "WARN       No tests deleted, skipped or weakened" in lines
     assert "WARN       Every package and import is real: No missing packages found; 1 import(s) could not be tied to a declared package" in lines
+
+
+def test_tests_skipped_by_the_flag_say_to_rerun_without_it():
+    receipt = _receipt(_check("tests_pass", "incomplete", "Tests not run (--no-tests)"), verdict="incomplete")
+
+    assert render_text(receipt, rerun="skylos done --base main --no-tests").splitlines()[-1] == (
+        "Next: Run the tests: a receipt only passes when Skylos runs them, "
+        "then rerun skylos done --base main"
+    )
