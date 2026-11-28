@@ -1160,6 +1160,18 @@ def _next_lines(receipt: dict[str, Any], rerun: str | None, **context) -> list[s
     return [f"Next: {head} Then {again}"]
 
 
+def needs_test_command(receipt: dict[str, Any]) -> bool:
+    """The tests did not run because no usable test command is set."""
+    return any(
+        c.get("id") == "tests_pass"
+        and c.get("status") == "incomplete"
+        and str((c.get("evidence") or {}).get("summary") or "").startswith(
+            (_NO_TEST_COMMAND, _NO_JUNIT)
+        )
+        for c in receipt.get("checks", ())
+    )
+
+
 def _skipped_by_flag(check: dict[str, Any]) -> bool:
     return (check.get("evidence") or {}).get("summary") == _NO_TESTS_FLAG
 

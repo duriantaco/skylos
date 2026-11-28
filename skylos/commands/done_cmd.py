@@ -234,7 +234,7 @@ def run_done_command(argv: list[str], *, console: Console | None = None) -> int:
         "base_ref": base,
         "auto_base": bool(base and not args.base),
         "rerun": _rerun_command(argv),
-        "runner_setup": _runner_setup(result.comparison.root),
+        "runner_setup": _runner_setup(result.comparison.root, receipt),
         "code_changed": _code_changed(result.comparison),
     }
     if args.format == "json":
@@ -360,11 +360,14 @@ def _run_receipt_command(argv: list[str], *, console: Console | None) -> int:
     return EXIT_PASS
 
 
-def _runner_setup(root: Path):
+def _runner_setup(root: Path, receipt: dict):
     """Where Done's settings go in this repository and, when package.json
-    names a runner Skylos can read JUnit from, the lines to add for it."""
-    from skylos.done.receipt import RunnerSetup
+    names a runner Skylos can read JUnit from, the lines to add for it.
+    Only looked up when the tests did not run for want of a test command."""
+    from skylos.done.receipt import RunnerSetup, needs_test_command
 
+    if not needs_test_command(receipt):
+        return None
     try:
         return _detected_runner_setup(Path(root))
     except Exception:

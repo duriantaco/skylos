@@ -470,14 +470,17 @@ def test_runner_lines_come_from_package_json(tmp_path):
     assert _node_test_command({"scripts": {"test": "node --test && eslint ."}}) is None
     assert _node_test_command({"scripts": {"test": "jest"}}) is None
 
+    needed = _no_command("No test command for the JavaScript/TypeScript tests: set test_command")
+    assert _runner_setup(tmp_path, _passing()) is None  # not looked up on a normal run
+
     (tmp_path / "package.json").write_text(json.dumps({"devDependencies": {"vitest": "^2"}}))
-    setup = _runner_setup(tmp_path)
+    setup = _runner_setup(tmp_path, needed)
     assert setup.config_file == "pyproject.toml"
     assert setup.lines[0] == "[tool.skylos.done]"
     assert setup.lines[1].startswith('test_command = "npx vitest run ')
 
     (tmp_path / "package.json").write_text("not json")
-    assert _runner_setup(tmp_path).lines == ()
+    assert _runner_setup(tmp_path, needed).lines == ()
 
 
 # ---------------------------------------------------------------------------
