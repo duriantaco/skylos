@@ -1011,6 +1011,39 @@ def _where(finding: dict[str, Any]) -> str:
     return where
 
 
+def _fix(check: dict[str, Any], receipt: dict[str, Any]) -> str | None:
+    """What to do about a check that did not pass. Extra lines after the
+    first are an example to copy."""
+    if check.get("status") == "fail":
+        return FIXES.get(check["id"])
+    return None
+
+
+def _first_blocking(receipt: dict[str, Any]) -> dict[str, Any] | None:
+    return next(
+        (c for c in _shown(receipt) if _word(c) in {"FAIL", "UNFINISHED"}), None
+    )
+
+
+def _next_lines(receipt: dict[str, Any], rerun: str | None) -> list[str]:
+    """ "Next: <the first fix>, then rerun <the command>", when something
+    blocks."""
+    if receipt["verdict"] == "pass":
+        return []
+    again = f"rerun {rerun}" if rerun else "run skylos done again"
+    first = _first_blocking(receipt)
+    fix = _fix(first, receipt) if first else None
+    if not fix:
+        word = _word(first) if first else "FAIL"
+        return [f"Next: fix what the {word} line above names, then {again}"]
+    head, *example = fix.split("\n")
+    if example:
+        return [f"Next: {head}", *(f"    {line}" for line in example), f"Then {again}"]
+    if ". " not in head.rstrip("."):
+        return [f"Next: {head.rstrip('.')}, then {again}"]
+    return [f"Next: {head} Then {again}"]
+
+
 def render_text(
     receipt: dict[str, Any],
     *,
@@ -1018,10 +1051,15 @@ def render_text(
     base_ref: str | None = None,
     auto_base: bool = False,
     code_changed: bool | None = None,
+    rerun: str | None = None,
+    notes: list[str] | tuple[str, ...] = (),
 ) -> str:
     """``base_ref``/``auto_base`` name the base on the compared line;
-    ``code_changed`` False adds "No code changed" (None: not known)."""
+    ``code_changed`` False adds "No code changed" (None: not known);
+    ``rerun`` is the command to run again after a fix; ``notes`` go just
+    before the closing "Next:" line."""
     lines = [_verdict_line(receipt), _compared_line(receipt, base_ref, auto_base)]
+    first = _first_blocking(receipt)
     for check in _shown(receipt):
         if _waiting(check):
             continue
@@ -1037,14 +1075,19 @@ def render_text(
         hidden = len(check.get("findings", [])) - max_findings
         if hidden > 0:
             lines.append(f"           … and {hidden} more")
-        if check.get("status") == "fail" and check["id"] in FIXES:
-            lines.append(f"           Fix: {FIXES[check['id']]}")
+        fix = _fix(check, receipt) if check is not first else None  # in "Next:"
+        if fix:
+            head, *example = fix.split("\n")
+            lines.append(f"           Fix: {head}")
+            lines += [f"               {line}" for line in example]
     waiting = _waiting_line(receipt)
     if waiting:
         lines.append(waiting)
     passed = _passed_line(receipt, code_changed)
     if passed:
         lines.append(passed)
+    lines += notes
+    lines += _next_lines(receipt, rerun)
     return "\n".join(lines)
 
 
@@ -1054,8 +1097,11 @@ def render_markdown(
     max_findings: int = 10,
     base_ref: str | None = None,
     auto_base: bool = False,
+    code_changed: bool | None = None,
+    rerun: str | None = None,
 ) -> str:
     out = [f"## {_md(_compared_line(receipt, base_ref, auto_base))}", ""]
+    first = _first_blocking(receipt)
     out.append("| Result | Check | Details |")
     out.append("|:--|:--|:--|")
     for check in _visible(receipt):
@@ -1065,9 +1111,7 @@ def render_markdown(
         )
     for check in _visible(receipt):
         findings = check.get("findings", [])
-        fix = None
-        if check.get("status") == "fail":
-            fix = FIXES.get(check["id"])
+        fix = _fix(check, receipt) if check is not first else None  # in "Next:"
         if not findings and not fix:
             continue
         out += ["", f"**{_md(LABELS.get(check['id'], check['id']))}**", ""]
@@ -1085,9 +1129,23 @@ def render_markdown(
         if hidden > 0:
             out.append(f"- … and {hidden} more")
         if fix:
-            out.append(f"- Fix: {_md(fix)}")
+            out += _md_fix("- Fix:", fix)
     out += ["", f"**{_verdict_line(receipt)}**", ""]
+    next_lines = _next_lines(receipt, rerun)
+    if next_lines:
+        out += _md_fix("**Next:**", "\n".join(next_lines).removeprefix("Next: ")) + [""]
     return "\n".join(out)
+
+
+def _md_fix(lead: str, fix: str) -> list[str]:
+    """A fix as markdown; its example lines become a code block."""
+    head, *example = fix.split("\n")
+    if not example:
+        return [f"{lead} {_md(head)}"]
+    rest = [line.strip() for line in example]
+    tail = rest.pop() if rest and rest[-1].startswith("Then ") else None
+    block = ["", "```toml", *rest, "```"]
+    return [f"{lead} {_md(head)}", *block] + ([_md(tail)] if tail else [])
 
 
 def _md(text: str) -> str:

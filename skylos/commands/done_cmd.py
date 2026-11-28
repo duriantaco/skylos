@@ -230,24 +230,26 @@ def run_done_command(argv: list[str], *, console: Console | None = None) -> int:
 
     # Without --base, a clean checkout is compared with its target branch.
     base = args.base or result.comparison.base_ref
-    shown = {"base_ref": base, "auto_base": bool(base and not args.base)}
+    shown = {
+        "base_ref": base,
+        "auto_base": bool(base and not args.base),
+        "rerun": _rerun_command(argv),
+    }
     if args.format == "json":
         print(json.dumps(receipt, indent=2))
     elif args.format == "markdown":
         print(render_markdown(receipt, **shown))
     else:
-        _print_text(
-            out, receipt, code_changed=_code_changed(result.comparison), **shown
-        )
-        for problem in result.config.problems:
-            out.print(Text(f"Setting ignored: {problem}", style="yellow"))
+        notes = [f"Setting ignored: {problem}" for problem in result.config.problems]
         if written is not None:
-            out.print(
-                Text(
-                    f"Receipt: {_display_path(written, result.comparison.root)}",
-                    style="dim",
-                )
-            )
+            notes.append(f"Receipt: {_display_path(written, result.comparison.root)}")
+        _print_text(
+            out,
+            receipt,
+            code_changed=_code_changed(result.comparison),
+            notes=notes,
+            **shown,
+        )
         if args.map:
             _print_change_map(out, args.path, base, "text")
     if args.map and args.format == "markdown":
@@ -362,6 +364,13 @@ def _run_receipt_command(argv: list[str], *, console: Console | None) -> int:
     return EXIT_PASS
 
 
+def _rerun_command(argv: list[str]) -> str:
+    """The command this run came from, to run again after a fix."""
+    import shlex
+
+    return shlex.join(["skylos", "done", *argv])
+
+
 def _print_text(console: Console, receipt: dict, **shown) -> None:
     from skylos.done.receipt import render_text
 
@@ -374,9 +383,13 @@ def _print_text(console: Console, receipt: dict, **shown) -> None:
             text.stylize(
                 "bold green" if line.startswith("Verdict: PASS") else "bold red"
             )
-        elif line.startswith("Compared "):
+        elif line.startswith(("Compared ", "Receipt: ")):
             text.stylize("dim")
-        elif line.endswith(" passed") and line[:1].isdigit():
+        elif line.startswith("Setting ignored: "):
+            text.stylize("yellow")
+        elif line.startswith("Next: "):
+            text.stylize("bold", 0, len("Next:"))
+        elif line.endswith(" passed") or line == "No code changed":
             text.stylize("green")
         console.print(text, soft_wrap=True)
 

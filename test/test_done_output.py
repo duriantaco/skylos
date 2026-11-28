@@ -78,7 +78,7 @@ def test_a_failing_run_starts_with_the_verdict_and_lists_only_what_did_not_pass(
     assert lines[0] == "Verdict: FAIL: tests were deleted, skipped or weakened"
     assert lines[1] == "Compared aaaaaaa…bbbbbbb (merge base)"
     assert not any("No secrets added" in line for line in lines)
-    assert lines[-1] == "1 check passed"
+    assert "1 check passed" in lines
 
 
 def test_a_summary_that_repeats_its_label_is_said_once():
@@ -268,3 +268,44 @@ def test_only_docs_settings_and_data_count_as_no_code():
     assert _code_changed(comparison("README.md", "app/views.vue"))
     assert _code_changed(comparison("Makefile"))
     assert _code_changed(comparison("tests/test_a.py"))
+
+
+def test_a_failing_run_ends_with_the_first_fix_and_the_exact_rerun_command():
+    receipt = _receipt(_waiting("tests_pass"), _tampered(), _check("secrets"), verdict="fail")
+
+    lines = render_text(
+        receipt, rerun="skylos done --base origin/main", notes=["Receipt: .skylos/receipts/x.json"]
+    ).splitlines()
+
+    assert lines[-2] == "Receipt: .skylos/receipts/x.json"
+    assert lines[-1].startswith("Next: Put back the ")
+    assert lines[-1].endswith(", then rerun skylos done --base origin/main")
+    # Said once: in the Next line, not also as the check's own Fix line.
+    assert not any(line.strip().startswith("Fix:") for line in lines)
+
+
+def test_each_later_blocking_check_keeps_its_own_fix():
+    receipt = _receipt(
+        _tampered(),
+        _check("secrets", "fail", "1 secret(s) added", findings=[_finding("Hard-coded github token secret added", file="app/settings.py", line=1, rule="SKY-S105")]),
+        verdict="fail",
+    )
+
+    lines = render_text(receipt, rerun="skylos done").splitlines()
+
+    assert "           Fix: Remove the secret, rotate it, and load it from the environment or a secret store." in lines
+    assert lines[-1].startswith("Next: Put back the ")
+
+
+def test_a_passing_run_has_no_next_line_and_a_rerendered_receipt_says_run_again():
+    assert not any(line.startswith("Next:") for line in render_text(_passing()).splitlines())
+    receipt = _receipt(_tampered(), verdict="fail")
+    assert render_text(receipt).splitlines()[-1].endswith(", then run skylos done again")
+
+
+def test_the_rerun_command_is_the_command_that_was_run():
+    from skylos.commands.done_cmd import _rerun_command
+
+    assert _rerun_command(["--base", "origin/main"]) == "skylos done --base origin/main"
+    assert _rerun_command(["my repo", "--session", "s1"]) == "skylos done 'my repo' --session s1"
+    assert _rerun_command([]) == "skylos done"
