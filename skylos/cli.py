@@ -4630,8 +4630,8 @@ def _hide_agent_subcommands(agent_sub) -> None:
         for action in agent_sub._choices_actions
         if action.dest not in HIDDEN_AGENT_COMMANDS
     ]
-    visible = [name for name in agent_sub.choices if name not in HIDDEN_AGENT_COMMANDS]
-    agent_sub.metavar = "{" + ",".join(visible) + "}"
+    # Without a metavar, usage would list every choice, hidden ones included.
+    agent_sub.metavar = "COMMAND"
 
 
 def _configure_agent_dead_code_review(

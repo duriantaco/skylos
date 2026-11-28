@@ -78,14 +78,14 @@ def test_agent_help_lists_fewer_commands_but_hidden_ones_still_parse():
     parser = cli._build_agent_parser()
     help_text = parser.format_help()
     listed = re.findall(r"^    ([a-z-]+)\b", help_text, flags=re.MULTILINE)
-    usage = re.search(r"\{([a-z,-]+)\}", help_text).group(1).split(",")
+    usage = help_text.split("positional arguments:")[0]
 
+    assert "usage: skylos agent [-h] COMMAND ..." in usage
     for name in HIDDEN:
         assert name not in listed
         assert name not in usage
     for name in ("scan", "audit", "security-deep", "verify", "pre-commit", "recap"):
         assert name in listed
-        assert name in usage
 
     assert parser.parse_args(["security-quick", "."]).agent_cmd == "security-quick"
     assert parser.parse_args(["watch", ".", "--once"]).once is True
