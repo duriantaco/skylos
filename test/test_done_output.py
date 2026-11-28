@@ -552,3 +552,20 @@ def test_markdown_shows_example_settings_as_a_code_block():
     assert lines[start - 2].startswith("**Next:** Add these lines to pyproject.toml on main")
     assert lines[start : start + 4] == ["```toml", "[tool.skylos.done]", 'test_command = "npm test"', "```"]
     assert lines[start + 5] == "Then rerun `skylos done --base main`"
+
+
+def test_a_summary_that_restates_its_label_is_dropped():
+    receipt = _receipt(
+        _check(
+            "test_tampering",
+            "pass",
+            "No tests deleted, skipped or loosened (8 compared)",
+            findings=[_finding("(advice) test_a and test_b were merged into test_c; check that it still tests the same behaviour")],
+        ),
+        _check("unknown_imports", "pass", "No missing packages found; 1 import(s) could not be tied to a declared package", mode="advise", findings=[_finding("(advice) Undeclared import 'pytest'", rule="SKY-D223")]),
+    )
+
+    lines = render_text(receipt).splitlines()
+
+    assert "WARN       No tests deleted, skipped or weakened" in lines
+    assert "WARN       Every package and import is real: No missing packages found; 1 import(s) could not be tied to a declared package" in lines

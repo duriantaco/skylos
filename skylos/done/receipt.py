@@ -979,12 +979,18 @@ def _passed_line(
 
 
 def _title(check: dict[str, Any]) -> str:
-    """ "Label: summary", or the label alone when the summary repeats it."""
+    """ "Label: summary", or the label alone when the summary repeats it
+    ("No tests deleted, skipped or weakened: No tests deleted, skipped or
+    loosened")."""
     label = LABELS.get(check["id"], check["id"])
     summary = str((check.get("evidence") or {}).get("summary") or "").strip()
-    if not summary or summary.lower() == label.lower():
+    if not summary or _opening(summary) == _opening(label):
         return label
     return f"{label}: {summary}"
+
+
+def _opening(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())[:3]
 
 
 def _message(finding: dict[str, Any], word: str) -> str:
@@ -1228,7 +1234,7 @@ def render_markdown(
         for check in rows:
             label = LABELS.get(check["id"], check["id"])
             summary = (check.get("evidence") or {}).get("summary", "")
-            details = "" if str(summary).lower() == label.lower() else summary
+            details = "" if _opening(str(summary)) == _opening(label) else summary
             out.append(
                 f"| {_word(check)} | {_md(label, table=True)} | {_md(details, table=True)} |"
             )
