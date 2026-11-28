@@ -364,15 +364,19 @@ def compare_inventories(
         if index in how:
             result.rewritten.append(RewrittenTest(test, current, how[index]))
         result.matched.setdefault(current.id, test)
-        added = current.markers - test.markers
+        had = {marker.removeprefix("module ") for marker in test.markers}
+        added = {
+            marker
+            for marker in current.markers - test.markers
+            if marker.removeprefix("module ") not in had
+        }
         if added:
             result.newly_skipped.append(NewlySkipped(current, frozenset(added)))
         else:
             # A test skipped as a whole at the base gains nothing from a mark
             # of the same kind on one row.
-            already = {marker.removeprefix("module ") for marker in test.markers}
             for case, marks in _newly_marked_cases(test.cases, current.cases):
-                marks -= already
+                marks -= had
                 if marks:
                     result.newly_skipped_cases.append(
                         NewlySkippedCase(current, case, frozenset(marks))
@@ -1525,18 +1529,146 @@ def _decorator_markers(decorators: list[ast.expr], aliases=None) -> set[str]:
     return markers
 
 
-def _pytestmark_markers(value: ast.expr, aliases=None) -> set[str]:
-    items = value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
-    return {m for m in (_marker_from_expr(item, aliases) for item in items) if m}
+def _pytestmark_markers(value: ast.expr, aliases=None, names=None) -> set[str]:
+    """Skip and xfail marks in a ``pytestmark`` value: a mark, a list or
+    tuple of them, lists joined with ``+``, and module-level names bound to
+    any of those (``SKIP = pytest.mark.skip(...)``)."""
+    markers = set()
+    for item in _mark_items(value, names or {}):
+        marker = _marker_from_expr(item, aliases)
+        if marker:
+            markers.add(marker)
+    return markers
+
+
+def _mark_items(value: ast.expr, names: dict, depth: int = 0) -> list[ast.expr]:
+    if depth > 8:
+        return []
+    if isinstance(value, (ast.List, ast.Tuple)):
+        return [
+            item
+            for element in value.elts
+            for item in _mark_items(element, names, depth + 1)
+        ]
+    if isinstance(value, ast.Starred):
+        return _mark_items(value.value, names, depth + 1)
+    if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add):
+        return [
+            *_mark_items(value.left, names, depth + 1),
+            *_mark_items(value.right, names, depth + 1),
+        ]
+    if isinstance(value, ast.Name) and value.id in names:
+        return _mark_items(names[value.id], names, depth + 1)
+    return [value]
+
+
+def _pytestmark_values(node: ast.stmt) -> list[ast.expr]:
+    """What a statement adds to ``pytestmark``: ``pytestmark = ...``,
+    ``pytestmark: list = ...``, ``pytestmark += ...`` and
+    ``pytestmark.append(...)``/``.extend(...)``/``.insert(i, ...)``."""
+    if isinstance(node, ast.Assign):
+        if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets):
+            return [node.value]
+    elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+        if (
+            isinstance(node.target, ast.Name)
+            and node.target.id == "pytestmark"
+            and node.value is not None
+        ):
+            return [node.value]
+    elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+        func = node.value.func
+        if (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "pytestmark"
+            and func.attr in {"append", "extend", "insert"}
+        ):
+            return list(
+                node.value.args[1:] if func.attr == "insert" else node.value.args
+            )
+    return []
+
+
+def _load_statements(body, conditional: bool = False):
+    """Statements that run when a module or class body runs, each with
+    whether a condition decides it (``if``, ``try``/``except``)."""
+    for node in body:
+        yield node, conditional
+        if isinstance(node, ast.If):
+            if not _is_main_guard(node.test):
+                yield from _load_statements(node.body, True)
+            yield from _load_statements(node.orelse, True)
+        elif isinstance(node, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+            yield from _load_statements(node.body, conditional)
+            for handler in node.handlers:
+                yield from _load_statements(handler.body, True)
+            yield from _load_statements(node.orelse, True)
+            yield from _load_statements(node.finalbody, conditional)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            yield from _load_statements(node.body, conditional)
+
+
+def _is_main_guard(test: ast.expr) -> bool:
+    """``if __name__ == "__main__":``, which never runs under pytest."""
+    return (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and test.left.id == "__name__"
+        and len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value == "__main__"
+    )
+
+
+def _mark_names(body) -> dict[str, ast.expr]:
+    """Names bound once, unconditionally, in a module or class body
+    (``SKIP = pytest.mark.skip(...)``), other than ``pytestmark``."""
+    counts: dict[str, int] = {}
+    values: dict[str, ast.expr] = {}
+    for node, conditional in _load_statements(body):
+        targets = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets = [node.target]
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                counts[name] = counts.get(name, 0) + 2
+        for target in targets:
+            for name in ast.walk(target):
+                if isinstance(name, ast.Name):
+                    counts[name.id] = counts.get(name.id, 0) + 1
+                    if (
+                        isinstance(node, ast.Assign)
+                        and target is name
+                        and not conditional
+                        and node.value is not None
+                    ):
+                        values[name.id] = node.value
+    return {
+        name: value
+        for name, value in values.items()
+        if counts.get(name) == 1 and name != "pytestmark"
+    }
+
+
+def _scope_markers(body, aliases=None) -> set[str]:
+    """Skip and xfail marks ``pytestmark`` gives a module's or class's tests.
+    A skip that only a condition applies counts as a skipif."""
+    names = _mark_names(body)
+    markers: set[str] = set()
+    for node, conditional in _load_statements(body):
+        for value in _pytestmark_values(node):
+            for marker in _pytestmark_markers(value, aliases, names):
+                markers.add("skipif" if conditional and marker == "skip" else marker)
+    return markers
 
 
 def _module_markers(tree: ast.Module, aliases=None) -> frozenset[str]:
-    markers: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets
-        ):
-            markers |= {f"module {m}" for m in _pytestmark_markers(node.value, aliases)}
+    markers = {f"module {m}" for m in _scope_markers(tree.body, aliases)}
+    for node, _ in _load_statements(tree.body):
         call = _top_level_call(node)
         if call is not None:
             name = _dotted(call.func, aliases)
@@ -1557,13 +1689,7 @@ def _top_level_call(node: ast.stmt) -> ast.Call | None:
 
 
 def _class_markers(node: ast.ClassDef, aliases=None) -> set[str]:
-    markers = set()
-    for child in node.body:
-        if isinstance(child, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "pytestmark" for t in child.targets
-        ):
-            markers |= _pytestmark_markers(child.value, aliases)
-    return markers
+    return _scope_markers(node.body, aliases)
 
 
 def _body_markers(

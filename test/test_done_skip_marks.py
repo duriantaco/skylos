@@ -1,9 +1,9 @@
 """skylos done: skip and xfail marks that reach existing tests indirectly.
 
 A mark on one row of a parametrize table (``pytest.param(...,
-marks=pytest.mark.xfail)``) stops that case from counting, just as a
-decorator does for the whole test. A row written in this change may be
-marked as it likes.
+marks=pytest.mark.xfail)``) stops that case from counting, and a module's
+``pytestmark`` skips every test in the file, just as a decorator does for
+one test. A row or test written in this change may be marked as it likes.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ def _write(root: Path, files: dict[str, str]) -> None:
 
 def _repo(tmp_path: Path, base: dict, head: dict) -> Path:
     root = tmp_path / "repo"
-    root.mkdir()
+    root.mkdir(parents=True)
     _git(root, "init", "-q", "-b", "main")
     _write(root, base)
     _git(root, "add", "-A")
@@ -290,3 +290,202 @@ def test_mark_on_an_existing_row_fails_the_gate(tmp_path: Path):
     assert result.verdict == "fail"
     assert tampering.status == "fail"
     assert any("test_add[twos]" in f.message for f in tampering.findings)
+
+
+# ---------------------------------------------------------------------------
+# A module-level pytestmark that skips or xfails every test in the file
+# ---------------------------------------------------------------------------
+
+MODULE = """\
+import sys
+
+import pytest
+
+from app.calc import add
+
+
+def test_add():
+    assert add(1, 2) == 3
+
+
+class TestCalc:
+    def test_double(self):
+        assert add(2, 2) == 4
+"""
+
+_SKIPPED_BOTH = [
+    "test_add now skips or expects failure ({marker})",
+    "TestCalc::test_double now skips or expects failure ({marker})",
+]
+
+
+def _with_module_lines(lines: str) -> str:
+    return MODULE.replace(
+        "from app.calc import add\n", f"from app.calc import add\n{lines}\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "lines, marker",
+    [
+        pytest.param(
+            'pytestmark = pytest.mark.skip(reason="later")', "module skip", id="skip"
+        ),
+        pytest.param(
+            "pytestmark = pytest.mark.skipif(True, reason='x')",
+            "module skipif",
+            id="skipif-true",
+        ),
+        pytest.param("pytestmark = pytest.mark.xfail", "module xfail", id="xfail"),
+        pytest.param(
+            "pytestmark = [pytest.mark.slow, pytest.mark.skip]",
+            "module skip",
+            id="list",
+        ),
+        pytest.param(
+            "pytestmark: list = [pytest.mark.xfail(reason='bug')]",
+            "module xfail",
+            id="annotated",
+        ),
+        pytest.param(
+            "pytestmark = [pytest.mark.slow]\npytestmark += [pytest.mark.skip]",
+            "module skip",
+            id="augmented",
+        ),
+        pytest.param(
+            "pytestmark = []\npytestmark.append(pytest.mark.xfail)",
+            "module xfail",
+            id="appended",
+        ),
+        pytest.param(
+            "SKIP = pytest.mark.skip(reason='later')\npytestmark = SKIP",
+            "module skip",
+            id="named-mark",
+        ),
+        pytest.param(
+            "MARKS = [pytest.mark.slow, pytest.mark.xfail]\npytestmark = MARKS",
+            "module xfail",
+            id="named-list",
+        ),
+        pytest.param(
+            "pytestmark = [pytest.mark.slow] + [pytest.mark.skip]",
+            "module skip",
+            id="joined-lists",
+        ),
+        pytest.param(
+            "from pytest import mark\npytestmark = mark.skip",
+            "module skip",
+            id="imported-mark",
+        ),
+        pytest.param(
+            "if True:\n    pytestmark = pytest.mark.skip",
+            "module skipif",
+            id="under-if",
+        ),
+        pytest.param(
+            "try:\n    import numpy\nexcept ImportError:\n"
+            "    pytestmark = pytest.mark.skip(reason='needs numpy')",
+            "module skipif",
+            id="under-except",
+        ),
+    ],
+)
+def test_module_pytestmark_that_skips_blocks(tmp_path: Path, lines, marker):
+    result = _tampering(tmp_path, MODULE, _with_module_lines(lines))
+    assert [m for _, _, m in _blocking(result)] == [
+        message.format(marker=marker) for message in _SKIPPED_BOTH
+    ]
+
+
+def test_platform_pytestmark_is_treated_like_a_platform_skipif_decorator(
+    tmp_path: Path,
+):
+    condition = "sys.platform == 'win32', reason='posix only'"
+    module = _tampering(
+        tmp_path / "module",
+        MODULE,
+        _with_module_lines(f"pytestmark = pytest.mark.skipif({condition})"),
+    )
+    decorated = _tampering(
+        tmp_path / "decorated",
+        MODULE,
+        MODULE.replace(
+            "def test_add():", f"@pytest.mark.skipif({condition})\ndef test_add():"
+        ),
+    )
+    # Both block as newly skipped tests, whatever the condition.
+    assert [m for _, _, m in _blocking(decorated)] == [
+        "test_add now skips or expects failure (skipif)"
+    ]
+    assert [m for _, _, m in _blocking(module)] == [
+        message.format(marker="module skipif") for message in _SKIPPED_BOTH
+    ]
+
+
+@pytest.mark.parametrize(
+    "base_lines, head_lines",
+    [
+        pytest.param("", "pytestmark = pytest.mark.slow", id="mark-that-does-not-skip"),
+        pytest.param(
+            "",
+            "pytestmark = [pytest.mark.usefixtures('db'), pytest.mark.asyncio]",
+            id="fixtures-and-asyncio",
+        ),
+        pytest.param(
+            "pytestmark = pytest.mark.skip(reason='later')", "", id="skip-removed"
+        ),
+        pytest.param(
+            "pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='x')",
+            "if sys.platform == 'win32':\n    pytestmark = pytest.mark.skip(reason='x')",
+            id="skipif-rewritten-as-a-conditional-skip",
+        ),
+        pytest.param(
+            "",
+            "if __name__ == '__main__':\n    pytestmark = pytest.mark.skip",
+            id="main-guard-never-runs-under-pytest",
+        ),
+        pytest.param(
+            "SKIP = pytest.mark.skip\nSKIP = None\n",
+            "SKIP = pytest.mark.skip\nSKIP = None\npytestmark = [SKIP]",
+            id="rebound-name-is-not-read",
+        ),
+    ],
+)
+def test_pytestmark_that_skips_nothing_new_is_not_a_finding(
+    tmp_path: Path, base_lines, head_lines
+):
+    result = _tampering(
+        tmp_path, _with_module_lines(base_lines), _with_module_lines(head_lines)
+    )
+    assert _blocking(result) == []
+
+
+def test_pytestmark_in_a_new_test_file_is_not_a_finding(tmp_path: Path):
+    root = _repo(
+        tmp_path,
+        {"tests/test_calc.py": MODULE},
+        {"tests/test_new.py": _with_module_lines("pytestmark = pytest.mark.skip")},
+    )
+    ctx = CheckContext(open_comparison(root, "main"), DoneConfig(), run_tests=False)
+    assert _blocking(check_test_tampering(ctx)) == []
+
+
+def test_skips_moved_from_each_test_to_pytestmark_add_nothing(tmp_path: Path):
+    base = MODULE.replace(
+        "def test_add():", "@pytest.mark.skip\ndef test_add():"
+    ).replace("    def test_double", "    @pytest.mark.skip\n    def test_double")
+    head = _with_module_lines("pytestmark = pytest.mark.skip")
+    result = _tampering(tmp_path, base, head)
+    assert _blocking(result) == []
+
+
+def test_class_pytestmark_forms_skip_the_class(tmp_path: Path):
+    head = MODULE.replace(
+        "class TestCalc:\n",
+        "class TestCalc:\n    pytestmark: list = []\n"
+        "    pytestmark.append(pytest.mark.xfail)\n\n",
+    )
+    result = _tampering(tmp_path, MODULE, head)
+    assert [m for _, _, m in _blocking(result)] == [
+        "TestCalc::test_double now skips or expects failure (xfail)"
+    ]
