@@ -381,6 +381,9 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
             )
         )
     lost = LostSubjects(base_tests, head_tests)
+    # Advice, one finding per new test: tests merged into one parametrized
+    # test are one change, not a rename plus a merge.
+    advised: dict[str, list[RewrittenTest]] = {}
     for rewrite in diff.rewritten:
         words = lost.of(rewrite) if rewrite.how == "in place" else None
         words = subjects.still_in_code(words) if words else None
@@ -421,12 +424,15 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
             continue
         if _follows_code_rename(rewrite, subjects):
             continue  # the same test, calling what the code now calls it
+        advised.setdefault(rewrite.after.id, []).append(rewrite)
+    for group in advised.values():
+        after = group[0].after
         findings.append(
             Finding(
                 RULE_DELETED_TEST,
-                rewrite.after.path,
-                rewrite.after.line,
-                f"(advice) {_rewrite_message(rewrite)}; check that it still tests "
+                after.path,
+                after.line,
+                f"(advice) {_rewrite_message(*group)}; check that it still tests "
                 "the same behaviour",
                 blocking=False,
             )
@@ -592,7 +598,16 @@ def _follows_code_rename(rewrite: RewrittenTest, subjects) -> bool:
     return bool(renames)
 
 
-def _rewrite_message(rewrite: RewrittenTest) -> str:
+def _rewrite_message(rewrite: RewrittenTest, *more: RewrittenTest) -> str:
+    if more:
+        after = rewrite.after
+        into = (
+            after.local_id
+            if all(r.before.path == after.path for r in (rewrite, *more))
+            else after.id
+        )
+        names = [r.before.local_id for r in (rewrite, *more)]
+        return f"{', '.join(names[:-1])} and {names[-1]} were merged into {into}"
     before, after = rewrite.before, rewrite.after
     if rewrite.how == "renamed":
         return f"{before.local_id} was renamed to {after.local_id} and edited"

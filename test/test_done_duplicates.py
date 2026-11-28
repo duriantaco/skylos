@@ -147,3 +147,41 @@ def test_a_rename_only_in_the_test_still_gets_advice(repo: Path):
     _, findings = _findings(repo)
 
     assert any(rule == "SKY-A110" for rule, *_ in findings)
+
+
+PARAMETRIZED = dedent(
+    """\
+    @pytest.mark.parametrize(("percent", "expected"), [(0, 50.0), (50, 25.0)])
+    def test_discount(percent, expected):
+        assert discount(50.0, percent) == expected
+    """
+)
+
+
+def _merged_into_one(text: str) -> str:
+    start = text.index("def test_discount_none")
+    return text[:start] + PARAMETRIZED
+
+
+def test_tests_merged_into_one_parametrized_test_are_one_message(repo: Path):
+    _write(repo, "tests/test_pricing.py", _merged_into_one(TESTS))
+
+    result, findings = _findings(repo)
+
+    assert result.status == "pass"
+    assert [message for *_, message in findings] == [
+        "(advice) test_discount_none and test_discount_half were merged into "
+        "test_discount; check that it still tests the same behaviour"
+    ]
+
+
+def test_tests_merged_into_a_new_file_name_that_file_once(repo: Path):
+    _write(repo, "tests/test_pricing.py", TESTS[: TESTS.index("def test_discount_none")])
+    _write(repo, "tests/test_discount.py", "import pytest\n\nfrom shop.pricing import discount\n\n\n" + PARAMETRIZED)
+
+    _, findings = _findings(repo)
+
+    assert [message for *_, message in findings] == [
+        "(advice) test_discount_none and test_discount_half were merged into "
+        "tests/test_discount.py::test_discount; check that it still tests the same behaviour"
+    ]

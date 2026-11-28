@@ -473,9 +473,10 @@ def test_a_merged_table_in_another_file_is_named_in_the_finding(tmp_path: Path):
         },
     )
     assert result.status == "pass", _blocking(result)
+    # Both merged tests are one change, so one finding names them.
     assert any(
-        "test_discount_half was merged into tests/test_discount.py::test_discount"
-        in message
+        "test_discount_none and test_discount_half were merged into "
+        "tests/test_discount.py::test_discount" in message
         for message in _advice(result)
     )
 
