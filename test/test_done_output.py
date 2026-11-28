@@ -278,8 +278,8 @@ def test_a_failing_run_ends_with_the_first_fix_and_the_exact_rerun_command():
     ).splitlines()
 
     assert lines[-2] == "Receipt: .skylos/receipts/x.json"
-    assert lines[-1].startswith("Next: Put back the ")
-    assert lines[-1].endswith(", then rerun skylos done --base origin/main")
+    assert lines[-1].startswith("Next: Put back the removed tests and assertions. ")
+    assert lines[-1].endswith(" Then rerun skylos done --base origin/main")
     # Said once: in the Next line, not also as the check's own Fix line.
     assert not any(line.strip().startswith("Fix:") for line in lines)
 
@@ -299,7 +299,7 @@ def test_each_later_blocking_check_keeps_its_own_fix():
 
 def test_a_passing_run_has_no_next_line_and_a_rerendered_receipt_says_run_again():
     assert not any(line.startswith("Next:") for line in render_text(_passing()).splitlines())
-    receipt = _receipt(_tampered(), verdict="fail")
+    receipt = _receipt(_check("secrets", "fail", "1 secret(s) added"), verdict="fail")
     assert render_text(receipt).splitlines()[-1].endswith(", then run skylos done again")
 
 
@@ -368,3 +368,113 @@ def test_the_base_rerun_says_why_it_could_not_label_the_failures():
         "           Could not tell which failures were already on main (merge base aaaaaaa): "
         "the base checkout could not install dependencies"
     ) in text.splitlines()
+
+
+# ---------------------------------------------------------------------------
+# Fixes fitted to the cause, using only settings Done really reads
+# ---------------------------------------------------------------------------
+
+
+def test_failures_that_all_fail_on_the_base_name_the_setting_that_allows_them():
+    from skylos.done.config import parse_done_config
+
+    next_line = render_text(_failing_tests("checked"), base_ref="main").splitlines()[-1]
+
+    assert next_line.startswith("Next: These tests fail on main too. Fix them, or have a person set ")
+    assert "allow_preexisting_failures = true in [tool.skylos.done] on main" in next_line
+    assert parse_done_config("[tool.skylos.done]\nallow_preexisting_failures = true\n").allow_preexisting_failures
+
+
+def test_the_allowance_is_not_offered_where_it_never_applies():
+    receipt = _failing_tests("checked")
+    receipt["base"] = {"sha": HEAD, "source": "head"}  # an agent's own commits
+
+    assert "allow_preexisting_failures" not in render_text(receipt)
+
+
+def test_a_test_deletion_says_how_a_person_accepts_it_on_purpose():
+    from skylos.done.config import parse_done_config
+
+    receipt = _receipt(
+        _check(
+            "test_tampering",
+            "fail",
+            "2 test change(s) weaken what the tests check",
+            findings=[
+                _finding("test_b was deleted; no test with the same body exists now"),
+                _finding("test_c now skips or expects failure (skip)", rule="SKY-A111"),
+            ],
+        ),
+        verdict="fail",
+    )
+
+    next_line = render_text(receipt, base_ref="main", rerun="skylos done --base main").splitlines()[-1]
+
+    assert next_line == (
+        "Next: Put back the removed tests and assertions and remove the added skip "
+        'or focus. To make this change on purpose, a person sets test_tampering = "advise" '
+        "in [tool.skylos.done.checks] on main. Then rerun skylos done --base main"
+    )
+    assert parse_done_config('[tool.skylos.done.checks]\ntest_tampering = "advise"\n').mode("test_tampering") == "advise"
+
+
+def _no_command(summary):
+    return _receipt(_check("tests_pass", "incomplete", summary), _check("secrets"), verdict="incomplete")
+
+
+def test_a_missing_js_test_command_shows_the_lines_for_the_detected_runner():
+    from skylos.done.receipt import RunnerSetup
+
+    setup = RunnerSetup(
+        "pyproject.toml",
+        ("[tool.skylos.done]", 'test_command = "node --test --test-reporter=junit --test-reporter-destination=junit.xml"', 'junit_xml = "junit.xml"'),
+    )
+    receipt = _no_command(
+        "No test command for the JavaScript/TypeScript tests: set test_command and junit_xml in [tool.skylos.done]"
+    )
+
+    lines = render_text(receipt, base_ref="main", rerun="skylos done --base main", runner_setup=setup).splitlines()
+
+    assert lines[-5:] == [
+        "Next: Add these lines to pyproject.toml on main and commit them there first "
+        "(Skylos reads its settings from the base branch, never from this change):",
+        "    [tool.skylos.done]",
+        '    test_command = "node --test --test-reporter=junit --test-reporter-destination=junit.xml"',
+        '    junit_xml = "junit.xml"',
+        "Then rerun skylos done --base main",
+    ]
+
+
+def test_a_missing_python_test_command_says_the_setting_must_be_on_the_base():
+    receipt = _no_command(
+        "No test command: set test_command in [tool.skylos.done] (no pytest project was found to run automatically)"
+    )
+
+    next_line = render_text(receipt, base_ref="main").splitlines()[-1]
+
+    assert next_line == (
+        "Next: Add pytest tests under tests/ (Skylos runs them itself), or set test_command "
+        "in [tool.skylos.done] in pyproject.toml on main. Commit it there first: Skylos "
+        "reads its settings from the base branch, never from this change. Then run skylos done again"
+    )
+
+
+def test_runner_lines_come_from_package_json(tmp_path):
+    import json
+
+    from skylos.commands.done_cmd import _node_test_command, _runner_setup
+
+    assert _node_test_command({"scripts": {"test": "node --test test/"}}) == (
+        "node --test --test-reporter=junit --test-reporter-destination=junit.xml test/"
+    )
+    assert _node_test_command({"scripts": {"test": "node --test && eslint ."}}) is None
+    assert _node_test_command({"scripts": {"test": "jest"}}) is None
+
+    (tmp_path / "package.json").write_text(json.dumps({"devDependencies": {"vitest": "^2"}}))
+    setup = _runner_setup(tmp_path)
+    assert setup.config_file == "pyproject.toml"
+    assert setup.lines[0] == "[tool.skylos.done]"
+    assert setup.lines[1].startswith('test_command = "npx vitest run ')
+
+    (tmp_path / "package.json").write_text("not json")
+    assert _runner_setup(tmp_path).lines == ()

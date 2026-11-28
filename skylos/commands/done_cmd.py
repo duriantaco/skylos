@@ -234,6 +234,7 @@ def run_done_command(argv: list[str], *, console: Console | None = None) -> int:
         "base_ref": base,
         "auto_base": bool(base and not args.base),
         "rerun": _rerun_command(argv),
+        "runner_setup": _runner_setup(result.comparison.root),
     }
     if args.format == "json":
         print(json.dumps(receipt, indent=2))
@@ -362,6 +363,70 @@ def _run_receipt_command(argv: list[str], *, console: Console | None) -> int:
     else:
         _print_text(out, receipt)
     return EXIT_PASS
+
+
+def _runner_setup(root: Path):
+    """Where Done's settings go in this repository and, when package.json
+    names a runner Skylos can read JUnit from, the lines to add for it."""
+    from skylos.done.receipt import RunnerSetup
+
+    try:
+        return _detected_runner_setup(Path(root))
+    except Exception:
+        logger.debug("could not read the test runner settings", exc_info=True)
+        return RunnerSetup()
+
+
+def _detected_runner_setup(root: Path):
+    from skylos.cicd.init_setup import _read_package_json, js_runner_settings
+    from skylos.commands.setup_cmd import _done_header
+    from skylos.done.config import working_tree_config_file
+    from skylos.done.receipt import RunnerSetup
+
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
+        import tomli as tomllib
+
+    path = working_tree_config_file(root)
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        data = {}
+    header = _done_header(path, data)
+    runner = js_runner_settings(root)
+    if runner is not None:
+        _name, lines, install = runner
+        return RunnerSetup(path.name, (header, *lines), install)
+    command = _node_test_command(_read_package_json(root))
+    if command:
+        return RunnerSetup(
+            path.name,
+            (header, f"test_command = {json.dumps(command)}", 'junit_xml = "junit.xml"'),
+        )
+    return RunnerSetup(path.name)
+
+
+def _node_test_command(package: dict) -> str | None:
+    """A package.json "node --test ..." script with node's JUnit reporter."""
+    import shlex
+
+    scripts = package.get("scripts")
+    script = scripts.get("test") if isinstance(scripts, dict) else None
+    if not isinstance(script, str):
+        return None
+    try:
+        parts = shlex.split(script)
+    except ValueError:
+        return None
+    if (
+        parts[:2] != ["node", "--test"]
+        or any(set(part) & set("&|;<>$`") for part in parts)
+        or any(part.startswith("--test-reporter") for part in parts)
+    ):
+        return None  # a shell pipeline, or a reporter already chosen
+    junit = ["--test-reporter=junit", "--test-reporter-destination=junit.xml"]
+    return shlex.join([*parts[:2], *junit, *parts[2:]])
 
 
 def _rerun_command(argv: list[str]) -> str:

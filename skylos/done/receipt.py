@@ -13,6 +13,7 @@ import math
 import os
 import re
 import stat
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -1001,12 +1002,115 @@ def _where(finding: dict[str, Any]) -> str:
     return where
 
 
-def _fix(check: dict[str, Any], receipt: dict[str, Any]) -> str | None:
-    """What to do about a check that did not pass. Extra lines after the
-    first are an example to copy."""
-    if check.get("status") == "fail":
-        return FIXES.get(check["id"])
-    return None
+def _fix(
+    check: dict[str, Any],
+    receipt: dict[str, Any],
+    base_ref: str | None = None,
+    test_setup: RunnerSetup | None = None,
+) -> str | None:
+    """What to do about a check that did not pass, fitted to the cause.
+    Extra lines after the first are an example to copy."""
+    status, check_id = check.get("status"), check["id"]
+    branch = base_ref or "the base branch"
+    if check_id == "tests_pass" and status == "incomplete":
+        return _test_command_fix(check, branch, test_setup)
+    if status != "fail":
+        return None
+    if check_id == "tests_pass" and _all_preexisting(receipt):
+        return (
+            f"These tests fail on {branch} too. Fix them, or have a person set "
+            f"allow_preexisting_failures = true in [tool.skylos.done] on {branch} "
+            "so failures already there stop blocking."
+        )
+    if check_id == "test_tampering":
+        return _tampering_fix(check, branch)
+    return FIXES.get(check_id)
+
+
+def _all_preexisting(receipt: dict[str, Any]) -> bool:
+    """Every failing test was verified failing on a base the setting trusts."""
+    from skylos.done.preexisting import TRUSTED_BASES
+
+    origins = receipt.get("failure_origins")
+    if not isinstance(origins, dict) or origins.get("allowed"):
+        return False
+    counts = origins.get("counts") or {}
+    return (
+        origins.get("status") == "checked"
+        and receipt["base"]["source"] in TRUSTED_BASES
+        and counts.get("preexisting", 0) > 0
+        and not any(counts.get(key) for key in ("introduced", "new_test", "undetermined"))
+    )
+
+
+def _tampering_fix(check: dict[str, Any], branch: str) -> str:
+    rules = {
+        f.get("rule")
+        for f in check.get("findings", [])
+        if not str(f.get("message", "")).startswith("(advice)")
+    }
+    steps = [
+        step
+        for rule, step in (
+            ("SKY-A110", "put back the removed tests and assertions"),
+            ("SKY-A111", "remove the added skip or focus"),
+            ("SKY-A112", "restore the test settings"),
+        )
+        if rule in rules
+    ] or ["put back the original tests and settings"]
+    first = " and ".join(steps)
+    return (
+        f"{first[0].upper()}{first[1:]}. To make this change on purpose, a person "
+        f'sets test_tampering = "advise" in [tool.skylos.done.checks] on {branch}.'
+    )
+
+
+_NO_TEST_COMMAND = "No test command"
+_NO_JS_TEST_COMMAND = "No test command for the JavaScript/TypeScript tests"
+_NO_JUNIT = "Configure JUnit results for this test command"
+
+
+def _test_command_fix(
+    check: dict[str, Any], branch: str, test_setup: RunnerSetup | None
+) -> str | None:
+    summary = str((check.get("evidence") or {}).get("summary") or "")
+    setup = test_setup or RunnerSetup()
+    where = f"[tool.skylos.done] in {setup.config_file} on {branch}"
+    # Settings come from the base, never from the change under review.
+    first = "Commit it there first: Skylos reads its settings from the base branch, never from this change."
+    if summary == _NO_JUNIT:
+        return f"Set junit_xml in {where} to the JUnit XML file the test command writes. {first}"
+    if not summary.startswith(_NO_TEST_COMMAND):
+        return None
+    if setup.lines:
+        install = f"Run {setup.install}, then add" if setup.install else "Add"
+        return "\n".join(
+            (
+                f"{install} these lines to {setup.config_file} on {branch} and commit "
+                "them there first (Skylos reads its settings from the base branch, "
+                "never from this change):",
+                *setup.lines,
+            )
+        )
+    if summary.startswith(_NO_JS_TEST_COMMAND):
+        return (
+            f"Set test_command to a command that writes JUnit XML, and junit_xml "
+            f"to that file, in {where}. {first}"
+        )
+    return (
+        "Add pytest tests under tests/ (Skylos runs them itself), or set "
+        f"test_command in {where}. {first}"
+    )
+
+
+@dataclass(frozen=True)
+class RunnerSetup:
+    """How this repository could give Done a test command: where the
+    settings go and the lines for the runner it uses (none when unknown)."""
+
+    config_file: str = "pyproject.toml"
+    lines: tuple[str, ...] = ()
+    install: str = ""
 
 
 # Checks whose findings each end with their own fix ("Add an assertion that
@@ -1014,10 +1118,10 @@ def _fix(check: dict[str, Any], receipt: dict[str, Any]) -> str | None:
 _FIX_IN_FINDINGS = {"changed_lines_checked"}
 
 
-def _fix_line(check: dict[str, Any], receipt: dict[str, Any]) -> str | None:
+def _fix_line(check: dict[str, Any], receipt: dict[str, Any], **context) -> str | None:
     if check["id"] in _FIX_IN_FINDINGS and check.get("findings"):
         return None
-    return _fix(check, receipt)
+    return _fix(check, receipt, **context)
 
 
 def _first_blocking(receipt: dict[str, Any]) -> dict[str, Any] | None:
@@ -1026,14 +1130,14 @@ def _first_blocking(receipt: dict[str, Any]) -> dict[str, Any] | None:
     )
 
 
-def _next_lines(receipt: dict[str, Any], rerun: str | None) -> list[str]:
+def _next_lines(receipt: dict[str, Any], rerun: str | None, **context) -> list[str]:
     """ "Next: <the first fix>, then rerun <the command>", when something
     blocks."""
     if receipt["verdict"] == "pass":
         return []
     again = f"rerun {rerun}" if rerun else "run skylos done again"
     first = _first_blocking(receipt)
-    fix = _fix(first, receipt) if first else None
+    fix = _fix(first, receipt, **context) if first else None
     if not fix:
         word = _word(first) if first else "FAIL"
         return [f"Next: fix what the {word} line above names, then {again}"]
@@ -1054,11 +1158,14 @@ def render_text(
     code_changed: bool | None = None,
     rerun: str | None = None,
     notes: list[str] | tuple[str, ...] = (),
+    runner_setup: RunnerSetup | None = None,
 ) -> str:
     """``base_ref``/``auto_base`` name the base on the compared line;
     ``code_changed`` False adds "No code changed" (None: not known);
     ``rerun`` is the command to run again after a fix; ``notes`` go just
-    before the closing "Next:" line."""
+    before the closing "Next:" line; ``runner_setup`` fills in the fix for a
+    missing test command."""
+    context = {"base_ref": base_ref, "test_setup": runner_setup}
     lines = [_verdict_line(receipt), _compared_line(receipt, base_ref, auto_base)]
     first = _first_blocking(receipt)
     for check in _shown(receipt):
@@ -1076,8 +1183,8 @@ def render_text(
         hidden = len(check.get("findings", [])) - max_findings
         if hidden > 0:
             lines.append(f"           … and {hidden} more")
-        fix = _fix_line(check, receipt) if check is not first else None  # in "Next:"
-        if fix:
+        fix = _fix_line(check, receipt, **context) if check is not first else None
+        if fix:  # the first blocking check's fix is the "Next:" line
             head, *example = fix.split("\n")
             lines.append(f"           Fix: {head}")
             lines += [f"               {line}" for line in example]
@@ -1088,7 +1195,7 @@ def render_text(
     if passed:
         lines.append(passed)
     lines += notes
-    lines += _next_lines(receipt, rerun)
+    lines += _next_lines(receipt, rerun, **context)
     return "\n".join(lines)
 
 
@@ -1100,7 +1207,9 @@ def render_markdown(
     auto_base: bool = False,
     code_changed: bool | None = None,
     rerun: str | None = None,
+    runner_setup: RunnerSetup | None = None,
 ) -> str:
+    context = {"base_ref": base_ref, "test_setup": runner_setup}
     out = [f"## {_md(_compared_line(receipt, base_ref, auto_base))}", ""]
     first = _first_blocking(receipt)
     out.append("| Result | Check | Details |")
@@ -1112,7 +1221,7 @@ def render_markdown(
         )
     for check in _visible(receipt):
         findings = check.get("findings", [])
-        fix = _fix_line(check, receipt) if check is not first else None  # in "Next:"
+        fix = _fix_line(check, receipt, **context) if check is not first else None
         if not findings and not fix:
             continue
         out += ["", f"**{_md(LABELS.get(check['id'], check['id']))}**", ""]
@@ -1132,7 +1241,7 @@ def render_markdown(
         if fix:
             out += _md_fix("- Fix:", fix)
     out += ["", f"**{_verdict_line(receipt)}**", ""]
-    next_lines = _next_lines(receipt, rerun)
+    next_lines = _next_lines(receipt, rerun, **context)
     if next_lines:
         out += _md_fix("**Next:**", "\n".join(next_lines).removeprefix("Next: ")) + [""]
     return "\n".join(out)
