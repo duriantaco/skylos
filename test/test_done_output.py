@@ -105,3 +105,14 @@ def test_uncommitted_changes_against_head_say_so():
     assert render_text(receipt).splitlines()[1] == (
         "Compared uncommitted changes with HEAD (bbbbbbb)"
     )
+
+
+def test_the_compared_line_names_the_base_branch():
+    receipt = _passing()
+
+    assert render_text(receipt, base_ref="origin/main").splitlines()[1] == (
+        "Compared aaaaaaa…bbbbbbb (merge base with origin/main)"
+    )
+    assert render_text(receipt, base_ref="main", auto_base=True).splitlines()[1] == (
+        "Compared aaaaaaa…bbbbbbb (merge base with main, as nothing is uncommitted)"
+    )

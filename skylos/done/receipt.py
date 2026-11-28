@@ -788,8 +788,12 @@ def _status_word(check: dict[str, Any]) -> str:
     return "FAIL" if status == "fail" else "UNFINISHED"
 
 
-def _compared_line(receipt: dict[str, Any]) -> str:
-    """What was compared, e.g. "Compared 1a2b3c4…5d6e7f8 (merge base)"."""
+def _compared_line(
+    receipt: dict[str, Any], base_ref: str | None = None, auto_base: bool = False
+) -> str:
+    """What was compared, e.g. "Compared 1a2b3c4…5d6e7f8 (merge base with
+    main)". ``auto_base``: no --base was given and nothing was uncommitted,
+    so Skylos picked the branch pull requests merge into."""
     base, head = receipt["base"], receipt["head"]
     dirty = " + uncommitted changes" if head.get("dirty") else ""
     if base["source"] == "head" and base["sha"] == head["sha"]:
@@ -801,6 +805,10 @@ def _compared_line(receipt: dict[str, Any]) -> str:
         "session": "session start",
         "head": "HEAD",
     }.get(base["source"], base["source"])
+    if base["source"] == "merge_base" and base_ref:
+        source += f" with {base_ref}"
+        if auto_base:
+            source += ", as nothing is uncommitted"
     return f"Compared {base['sha'][:7]}…{head['sha'][:7]}{dirty} ({source})"
 
 
@@ -932,8 +940,14 @@ def _where(finding: dict[str, Any]) -> str:
     return where
 
 
-def render_text(receipt: dict[str, Any], *, max_findings: int = 10) -> str:
-    lines = [_verdict_line(receipt), _compared_line(receipt)]
+def render_text(
+    receipt: dict[str, Any],
+    *,
+    max_findings: int = 10,
+    base_ref: str | None = None,
+    auto_base: bool = False,
+) -> str:
+    lines = [_verdict_line(receipt), _compared_line(receipt, base_ref, auto_base)]
     for check in _shown(receipt):
         lines.append(f"{_status_word(check):<11}{_title(check)}")
         origins_line = _origins_line(receipt) if check["id"] == "tests_pass" else None
@@ -955,8 +969,14 @@ def render_text(receipt: dict[str, Any], *, max_findings: int = 10) -> str:
     return "\n".join(lines)
 
 
-def render_markdown(receipt: dict[str, Any], *, max_findings: int = 10) -> str:
-    out = [f"## {_md(_compared_line(receipt))}", ""]
+def render_markdown(
+    receipt: dict[str, Any],
+    *,
+    max_findings: int = 10,
+    base_ref: str | None = None,
+    auto_base: bool = False,
+) -> str:
+    out = [f"## {_md(_compared_line(receipt, base_ref, auto_base))}", ""]
     out.append("| Result | Check | Details |")
     out.append("|:--|:--|:--|")
     for check in _visible(receipt):

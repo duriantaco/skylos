@@ -1554,8 +1554,8 @@ def test_plain_done_on_committed_work_compares_with_the_target_branch(
     assert "test_sub was deleted" in out
     assert "test_add_negative now skips" in out
     assert "Verdict: PASS" not in out
-    assert "compared with main" in out
-    assert "skylos done map" in out and "--base main" in out
+    assert "(merge base with main, as nothing is uncommitted)" in out
+    assert "skylos done map" not in out and "skylos open" not in out
 
     result = run(repo, run_tests=False)
     assert (result.comparison.base_sha, result.comparison.base_source) == (

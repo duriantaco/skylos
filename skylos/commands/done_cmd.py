@@ -232,21 +232,13 @@ def run_done_command(argv: list[str], *, console: Console | None = None) -> int:
 
     # Without --base, a clean checkout is compared with its target branch.
     base = args.base or result.comparison.base_ref
+    shown = {"base_ref": base, "auto_base": bool(base and not args.base)}
     if args.format == "json":
         print(json.dumps(receipt, indent=2))
     elif args.format == "markdown":
-        print(render_markdown(receipt))
+        print(render_markdown(receipt, **shown))
     else:
-        _print_text(out, receipt)
-        if base and not args.base:
-            out.print(
-                Text(
-                    f"Nothing is uncommitted, so this branch's commits were compared with {base}. "
-                    "Use --base REF to compare with another commit.",
-                    style="dim",
-                ),
-                soft_wrap=True,
-            )
+        _print_text(out, receipt, **shown)
         for problem in result.config.problems:
             out.print(Text(f"Setting ignored: {problem}", style="yellow"))
         if written is not None:
@@ -258,26 +250,11 @@ def run_done_command(argv: list[str], *, console: Console | None = None) -> int:
             )
         if args.map:
             _print_change_map(out, args.path, base, "text")
-        elif not args.session:
-            out.print(Text(f"See what to read and what is proven unchanged: {_map_command(args.path, base)}", style="dim"))
-        if not args.session:
-            out.print(Text("See every run stage by stage: skylos open, then the Pipeline tab", style="dim"))
     if args.map and args.format == "markdown":
         _print_change_map(out, args.path, base, "markdown")
 
-    _write_step_summary(lambda: render_markdown(receipt))
+    _write_step_summary(lambda: render_markdown(receipt, **shown))
     return EXIT_PASS if receipt["verdict"] == "pass" else EXIT_BLOCKED
-
-
-def _map_command(path: str, base: str | None) -> str:
-    import shlex
-
-    parts = ["skylos", "done", "map"]
-    if path and path != ".":
-        parts.append(shlex.quote(path))
-    if base:
-        parts.extend(["--base", shlex.quote(base)])
-    return " ".join(parts)
 
 
 def _change_map_text(path: str, base: str | None, fmt: str) -> str:
@@ -385,10 +362,10 @@ def _run_receipt_command(argv: list[str], *, console: Console | None) -> int:
     return EXIT_PASS
 
 
-def _print_text(console: Console, receipt: dict) -> None:
+def _print_text(console: Console, receipt: dict, **shown) -> None:
     from skylos.done.receipt import render_text
 
-    for line in render_text(receipt).splitlines():
+    for line in render_text(receipt, **shown).splitlines():
         word = line.split(" ", 1)[0]
         text = Text(line)
         if word in _STATUS_STYLES:
