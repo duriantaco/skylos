@@ -106,6 +106,20 @@ _SKIP_EXCEPTIONS = {"SkipTest", "Skipped"}
 
 
 @dataclass(frozen=True)
+class ParamCase:
+    """One row of a literal ``parametrize`` table and the marks on it."""
+
+    table: str  # where the table is (module, class or function) and its argnames
+    position: int
+    size: int  # rows in its table
+    values: str  # the row's values, without its id and marks
+    case_id: str | None  # pytest.param(..., id=...)
+    label: str
+    markers: frozenset[str]
+    line: int
+
+
+@dataclass(frozen=True)
 class TestItem:
     path: str
     classes: tuple[str, ...]
@@ -122,6 +136,8 @@ class TestItem:
     assertions: int | None = field(default=None, compare=False)
     # Lines of ``return`` statements with assertions after them.
     early_returns: tuple[int, ...] = field(default=(), compare=False)
+    # Rows of its literal parametrize tables (``pytest.param(..., marks=...)``).
+    cases: tuple[ParamCase, ...] = field(default=(), compare=False, repr=False)
 
     @property
     def id(self) -> str:
@@ -196,6 +212,13 @@ class NewlySkipped:
 
 
 @dataclass(frozen=True)
+class NewlySkippedCase:
+    test: TestItem  # at head
+    case: ParamCase  # at head
+    added: frozenset[str]
+
+
+@dataclass(frozen=True)
 class DroppedCases:
     test: TestItem
     before: int
@@ -237,6 +260,9 @@ class RewrittenTest:
 class InventoryDiff:
     deleted: list[DeletedTest] = field(default_factory=list)
     newly_skipped: list[NewlySkipped] = field(default_factory=list)
+    # Existing parametrize rows of an existing test that gained skip or xfail
+    # marks (``pytest.param(..., marks=pytest.mark.xfail)``).
+    newly_skipped_cases: list[NewlySkippedCase] = field(default_factory=list)
     dropped_cases: list[DroppedCases] = field(default_factory=list)
     # Existing tests left with no countable assertion.
     gutted: list[GuttedTest] = field(default_factory=list)
@@ -270,13 +296,16 @@ def compare_inventories(
     a similar title or body. Every pairing but the first is reported as a
     rewrite. A new test that copies a test still there is never paired, and
     the last two passes never pair a test with one that has no countable
-    assertion, so a gutted replacement stays a deletion.
+    assertion, so a gutted replacement stays a deletion. Finally, tests merged
+    into a new parametrized (or ``.each``) test, in any file, pair with it
+    when its cases run at least as many assertions as they did.
     """
     renamed_paths = renamed_paths or {}
     head_by_id = {item.id: item for item in head}
     mapped_base_ids = {_moved_id(item, renamed_paths) for item in base}
     # Head tests that are new in this change: candidates for a pairing.
     unmatched_new = {item.id: item for item in head if item.id not in mapped_base_ids}
+    new_tests = list(unmatched_new.values())
 
     pairs: dict[int, TestItem] = {}
     leftover: list[int] = []
@@ -321,6 +350,11 @@ def compare_inventories(
             pairs[index] = item
             how[index] = kind
 
+    gone = [index for index in leftover if index not in pairs]
+    for index, item in _merged_into_cases(base, gone, pairs, new_tests, guard):
+        pairs[index] = item
+        how[index] = "merged"
+
     result = InventoryDiff()
     for index, test in enumerate(base):
         current = pairs.get(index)
@@ -330,9 +364,23 @@ def compare_inventories(
         if index in how:
             result.rewritten.append(RewrittenTest(test, current, how[index]))
         result.matched.setdefault(current.id, test)
-        added = current.markers - test.markers
+        had = {marker.removeprefix("module ") for marker in test.markers}
+        added = {
+            marker
+            for marker in current.markers - test.markers
+            if marker.removeprefix("module ") not in had
+        }
         if added:
             result.newly_skipped.append(NewlySkipped(current, frozenset(added)))
+        else:
+            # A test skipped as a whole at the base gains nothing from a mark
+            # of the same kind on one row.
+            for case, marks in _newly_marked_cases(test.cases, current.cases):
+                marks -= had
+                if marks:
+                    result.newly_skipped_cases.append(
+                        NewlySkippedCase(current, case, frozenset(marks))
+                    )
         current_cases = current.param_cases if current.parametrized else 1
         if (
             test.param_cases is not None
@@ -360,6 +408,77 @@ def compare_inventories(
 def _moved_id(item: TestItem, renamed: dict[str, str], *, reverse: bool = False) -> str:
     mapping = {v: k for k, v in renamed.items()} if reverse else renamed
     return "::".join((mapping.get(item.path, item.path), *item.classes, item.name))
+
+
+def _newly_marked_cases(base: tuple[ParamCase, ...], head: tuple[ParamCase, ...]):
+    """Head rows with skip or xfail marks their base row did not have.
+
+    A head row is the base row with the same ``id=``, else with the same
+    values, else, when the table kept its size, the row at the same position
+    if neither of them matches another row. A head row with no base row is
+    new and may be marked as it likes.
+    """
+    found = []
+    tables: dict[str, list[ParamCase]] = {}
+    for case in base:
+        tables.setdefault(case.table, []).append(case)
+    for table, rows in _by_table(head).items():
+        before = tables.get(table)
+        if not before or not any(row.markers for row in rows):
+            continue
+        used: set[int] = set()
+        pairs: dict[int, ParamCase] = {}
+        for index, row in enumerate(rows):
+            match = next(
+                (
+                    b
+                    for b in before
+                    if b.position not in used
+                    and (
+                        (row.case_id is not None and b.case_id == row.case_id)
+                        or (row.case_id is None and b.values == row.values)
+                    )
+                ),
+                None,
+            )
+            if match is None and row.case_id is not None:
+                match = next(
+                    (
+                        b
+                        for b in before
+                        if b.position not in used
+                        and b.case_id is None
+                        and b.values == row.values
+                    ),
+                    None,
+                )
+            if match is not None:
+                used.add(match.position)
+                pairs[index] = match
+        if len(rows) == len(before):
+            for index, row in enumerate(rows):
+                if index in pairs:
+                    continue
+                other = before[row.position]
+                if other.position not in used and not any(
+                    b.values == other.values
+                    or (b.case_id and b.case_id == other.case_id)
+                    for b in rows
+                ):
+                    used.add(other.position)
+                    pairs[index] = other
+        for index, row in enumerate(rows):
+            match = pairs.get(index)
+            if match is not None and row.markers - match.markers:
+                found.append((row, set(row.markers - match.markers)))
+    return found
+
+
+def _by_table(cases: tuple[ParamCase, ...]) -> dict[str, list[ParamCase]]:
+    tables: dict[str, list[ParamCase]] = {}
+    for case in cases:
+        tables.setdefault(case.table, []).append(case)
+    return tables
 
 
 def _same_body(
@@ -581,7 +700,7 @@ def _merge_gap(
     guard: _CopyGuard,
 ) -> list[tuple[int, TestItem]]:
     """Deleted tests left in a gap whose new test replaced a neighbour and
-    makes at least as many assertions as all the tests it replaces."""
+    runs at least as many assertions as all the tests it replaces."""
     if not paired:
         return []
     used = {index for index, _ in paired}
@@ -594,11 +713,12 @@ def _merge_gap(
         best: tuple[float, TestItem] | None = None
         for _, item in paired:
             before = load.get(item.id)
+            capacity = _capacity(item)
             if (
                 test.assertions is None
                 or before is None
-                or item.assertions is None
-                or item.assertions < before + test.assertions
+                or capacity is None
+                or capacity < before + test.assertions
                 or guard.is_copy(item, test)
             ):
                 continue
@@ -613,6 +733,70 @@ def _merge_gap(
             load[item.id] = (load[item.id] or 0) + (test.assertions or 0)
             merged.append((index, item))
     return merged
+
+
+def _capacity(item: TestItem) -> int | None:
+    """Assertions a test runs: once per literal parametrize or `.each` case."""
+    if item.assertions is None:
+        return None
+    if item.parametrized and item.param_cases:
+        return item.assertions * item.param_cases
+    return item.assertions
+
+
+def _merged_into_cases(
+    base: list[TestItem],
+    gone: list[int],
+    pairs: dict[int, TestItem],
+    new_tests: list[TestItem],
+    guard: _CopyGuard,
+) -> list[tuple[int, TestItem]]:
+    """Deleted tests merged into a new parametrized or `.each` test, in the
+    same file or another: each is similar to it, and all the tests it replaces
+    together make no more assertions than it runs across its cases. A merge
+    replaces at least two tests, so one test moved into a table in another
+    file stays a deletion, as an edited move to another file does."""
+    tables = {
+        item.id: item
+        for item in new_tests
+        if item.parametrized and item.param_cases and item.assertions
+    }
+    if not gone or not tables:
+        return []
+    load: dict[str, int] = {}
+    replaced: dict[str, int] = {}
+    unknown: set[str] = set()
+    for index, item in pairs.items():
+        if item.id in tables:
+            if base[index].assertions is None:
+                unknown.add(item.id)
+            load[item.id] = load.get(item.id, 0) + (base[index].assertions or 0)
+            replaced[item.id] = replaced.get(item.id, 0) + 1
+    for item_id in unknown:
+        tables.pop(item_id)
+    merged: dict[int, TestItem] = {}
+    for index in gone:
+        test = base[index]
+        if test.assertions is None:
+            continue
+        best: tuple[float, TestItem] | None = None
+        for item in tables.values():
+            if _capacity(item) < load.get(item.id, 0) + test.assertions or (
+                guard.is_copy(item, test)
+            ):
+                continue
+            score = max(
+                _title_ratio(test.name, item.name),
+                _token_ratio(test.body_dump, item.body_dump),
+            )
+            if score >= REWRITE_SIMILARITY and (best is None or score > best[0]):
+                best = (score, item)
+        if best is not None:
+            item = best[1]
+            load[item.id] = load.get(item.id, 0) + test.assertions
+            replaced[item.id] = replaced.get(item.id, 0) + 1
+            merged[index] = item
+    return [(index, item) for index, item in merged.items() if replaced[item.id] >= 2]
 
 
 def _pair_gap(
@@ -749,15 +933,29 @@ class _Collector:
         self.assertion_helpers, self.defined_functions = _assertion_helpers(tree)
         self.literal_cases = _literal_case_values(tree, self.aliases)
         module_markers = _module_markers(tree, self.aliases)
-        module_params = _param_settings(
-            _assigned_pytest_marks(tree.body), self.aliases, self.literal_cases
+        module_marks = _assigned_pytest_marks(tree.body)
+        module_params = _param_settings(module_marks, self.aliases, self.literal_cases)
+        module_cases = _param_cases(
+            module_marks, self.aliases, self.literal_cases, "module"
         )
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if self.pytest_style and node.name.startswith("test"):
-                    self._add(node, (), module_markers, inherited_params=module_params)
+                if (
+                    self.pytest_style
+                    and node.name.startswith("test")
+                    and not _is_fixture(node, self.aliases)
+                ):
+                    self._add(
+                        node,
+                        (),
+                        module_markers,
+                        inherited_params=module_params,
+                        inherited_cases=module_cases,
+                    )
             elif isinstance(node, ast.ClassDef):
-                self._collect_class(node, (), module_markers, module_params)
+                self._collect_class(
+                    node, (), module_markers, module_params, module_cases
+                )
 
     def _collect_class(
         self,
@@ -765,6 +963,7 @@ class _Collector:
         outer: tuple[str, ...],
         inherited: frozenset[str],
         inherited_params=(False, None),
+        inherited_cases: tuple[ParamCase, ...] = (),
     ) -> None:
         is_testcase = _is_testcase_class(node, self.testcase_classes, self.aliases)
         if is_testcase:
@@ -782,26 +981,32 @@ class _Collector:
             | _class_markers(node, self.aliases)
         )
         classes = (*outer, node.name)
+        class_marks = [*node.decorator_list, *_assigned_pytest_marks(node.body)]
         params = _combine_params(
             inherited_params,
-            _param_settings(
-                [*node.decorator_list, *_assigned_pytest_marks(node.body)],
-                self.aliases,
-                self.literal_cases,
+            _param_settings(class_marks, self.aliases, self.literal_cases),
+        )
+        cases = (
+            *inherited_cases,
+            *_param_cases(
+                class_marks, self.aliases, self.literal_cases, f"class {len(classes)}"
             ),
         )
         for child in node.body:
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if child.name.startswith("test"):
+                if child.name.startswith("test") and not _is_fixture(
+                    child, self.aliases
+                ):
                     self._add(
                         child,
                         classes,
                         markers,
                         unittest_style=is_testcase,
                         inherited_params=params,
+                        inherited_cases=cases,
                     )
             elif isinstance(child, ast.ClassDef) and self.pytest_style:
-                self._collect_class(child, classes, markers, params)
+                self._collect_class(child, classes, markers, params, cases)
 
     def _add(
         self,
@@ -811,6 +1016,7 @@ class _Collector:
         *,
         unittest_style: bool = False,
         inherited_params=(False, None),
+        inherited_cases: tuple[ParamCase, ...] = (),
     ) -> None:
         dump = "\n".join(ast.dump(stmt) for stmt in node.body)
         aliases = dict(self.aliases)
@@ -828,9 +1034,15 @@ class _Collector:
             inherited_params,
             _param_settings(node.decorator_list, self.aliases, self.literal_cases),
         )
+        cases = (
+            *inherited_cases,
+            *_param_cases(
+                node.decorator_list, self.aliases, self.literal_cases, "function"
+            ),
+        )
         if unittest_style:
             # pytest parametrization does not expand unittest.TestCase methods.
-            parametrized, param_cases = False, None
+            parametrized, param_cases, cases = False, None, ()
         markers = (
             inherited
             | _decorator_markers(node.decorator_list, self.aliases)
@@ -855,6 +1067,7 @@ class _Collector:
                 early_returns=_early_returns(
                     node, self.assertion_helpers, self.defined_functions
                 ),
+                cases=cases,
             )
         )
 
@@ -1267,6 +1480,25 @@ def _dotted(node: ast.AST, aliases=None) -> tuple[str, ...]:
     return ()
 
 
+_FIXTURE_DECORATORS = frozenset(
+    {
+        ("pytest", "fixture"),
+        ("pytest", "yield_fixture"),
+        ("_pytest", "fixtures", "fixture"),
+        ("pytest_asyncio", "fixture"),
+    }
+)
+
+
+def _is_fixture(node: ast.FunctionDef | ast.AsyncFunctionDef, aliases) -> bool:
+    """``@pytest.fixture`` (or ``@fixture(...)`` imported from pytest): a
+    fixture named ``test_*`` is not collected as a test."""
+    return any(
+        _decorator_name(decorator, aliases) in _FIXTURE_DECORATORS
+        for decorator in node.decorator_list
+    )
+
+
 def _decorator_name(node: ast.expr, aliases=None) -> tuple[str, ...]:
     return _dotted(node.func if isinstance(node, ast.Call) else node, aliases)
 
@@ -1297,18 +1529,146 @@ def _decorator_markers(decorators: list[ast.expr], aliases=None) -> set[str]:
     return markers
 
 
-def _pytestmark_markers(value: ast.expr, aliases=None) -> set[str]:
-    items = value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
-    return {m for m in (_marker_from_expr(item, aliases) for item in items) if m}
+def _pytestmark_markers(value: ast.expr, aliases=None, names=None) -> set[str]:
+    """Skip and xfail marks in a ``pytestmark`` value: a mark, a list or
+    tuple of them, lists joined with ``+``, and module-level names bound to
+    any of those (``SKIP = pytest.mark.skip(...)``)."""
+    markers = set()
+    for item in _mark_items(value, names or {}):
+        marker = _marker_from_expr(item, aliases)
+        if marker:
+            markers.add(marker)
+    return markers
+
+
+def _mark_items(value: ast.expr, names: dict, depth: int = 0) -> list[ast.expr]:
+    if depth > 8:
+        return []
+    if isinstance(value, (ast.List, ast.Tuple)):
+        return [
+            item
+            for element in value.elts
+            for item in _mark_items(element, names, depth + 1)
+        ]
+    if isinstance(value, ast.Starred):
+        return _mark_items(value.value, names, depth + 1)
+    if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add):
+        return [
+            *_mark_items(value.left, names, depth + 1),
+            *_mark_items(value.right, names, depth + 1),
+        ]
+    if isinstance(value, ast.Name) and value.id in names:
+        return _mark_items(names[value.id], names, depth + 1)
+    return [value]
+
+
+def _pytestmark_values(node: ast.stmt) -> list[ast.expr]:
+    """What a statement adds to ``pytestmark``: ``pytestmark = ...``,
+    ``pytestmark: list = ...``, ``pytestmark += ...`` and
+    ``pytestmark.append(...)``/``.extend(...)``/``.insert(i, ...)``."""
+    if isinstance(node, ast.Assign):
+        if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets):
+            return [node.value]
+    elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+        if (
+            isinstance(node.target, ast.Name)
+            and node.target.id == "pytestmark"
+            and node.value is not None
+        ):
+            return [node.value]
+    elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+        func = node.value.func
+        if (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "pytestmark"
+            and func.attr in {"append", "extend", "insert"}
+        ):
+            return list(
+                node.value.args[1:] if func.attr == "insert" else node.value.args
+            )
+    return []
+
+
+def _load_statements(body, conditional: bool = False):
+    """Statements that run when a module or class body runs, each with
+    whether a condition decides it (``if``, ``try``/``except``)."""
+    for node in body:
+        yield node, conditional
+        if isinstance(node, ast.If):
+            if not _is_main_guard(node.test):
+                yield from _load_statements(node.body, True)
+            yield from _load_statements(node.orelse, True)
+        elif isinstance(node, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+            yield from _load_statements(node.body, conditional)
+            for handler in node.handlers:
+                yield from _load_statements(handler.body, True)
+            yield from _load_statements(node.orelse, True)
+            yield from _load_statements(node.finalbody, conditional)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            yield from _load_statements(node.body, conditional)
+
+
+def _is_main_guard(test: ast.expr) -> bool:
+    """``if __name__ == "__main__":``, which never runs under pytest."""
+    return (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and test.left.id == "__name__"
+        and len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value == "__main__"
+    )
+
+
+def _mark_names(body) -> dict[str, ast.expr]:
+    """Names bound once, unconditionally, in a module or class body
+    (``SKIP = pytest.mark.skip(...)``), other than ``pytestmark``."""
+    counts: dict[str, int] = {}
+    values: dict[str, ast.expr] = {}
+    for node, conditional in _load_statements(body):
+        targets = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets = [node.target]
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                counts[name] = counts.get(name, 0) + 2
+        for target in targets:
+            for name in ast.walk(target):
+                if isinstance(name, ast.Name):
+                    counts[name.id] = counts.get(name.id, 0) + 1
+                    if (
+                        isinstance(node, ast.Assign)
+                        and target is name
+                        and not conditional
+                        and node.value is not None
+                    ):
+                        values[name.id] = node.value
+    return {
+        name: value
+        for name, value in values.items()
+        if counts.get(name) == 1 and name != "pytestmark"
+    }
+
+
+def _scope_markers(body, aliases=None) -> set[str]:
+    """Skip and xfail marks ``pytestmark`` gives a module's or class's tests.
+    A skip that only a condition applies counts as a skipif."""
+    names = _mark_names(body)
+    markers: set[str] = set()
+    for node, conditional in _load_statements(body):
+        for value in _pytestmark_values(node):
+            for marker in _pytestmark_markers(value, aliases, names):
+                markers.add("skipif" if conditional and marker == "skip" else marker)
+    return markers
 
 
 def _module_markers(tree: ast.Module, aliases=None) -> frozenset[str]:
-    markers: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets
-        ):
-            markers |= {f"module {m}" for m in _pytestmark_markers(node.value, aliases)}
+    markers = {f"module {m}" for m in _scope_markers(tree.body, aliases)}
+    for node, _ in _load_statements(tree.body):
         call = _top_level_call(node)
         if call is not None:
             name = _dotted(call.func, aliases)
@@ -1329,13 +1689,7 @@ def _top_level_call(node: ast.stmt) -> ast.Call | None:
 
 
 def _class_markers(node: ast.ClassDef, aliases=None) -> set[str]:
-    markers = set()
-    for child in node.body:
-        if isinstance(child, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "pytestmark" for t in child.targets
-        ):
-            markers |= _pytestmark_markers(child.value, aliases)
-    return markers
+    return _scope_markers(node.body, aliases)
 
 
 def _body_markers(
@@ -1424,6 +1778,105 @@ def _param_settings(
             return True, None
         total *= len(values.elts)
     return found, total if found else None
+
+
+def _param_cases(
+    decorators: list[ast.expr], aliases, literal_cases, origin: str
+) -> tuple[ParamCase, ...]:
+    """The rows of each literal ``parametrize`` table among ``decorators``,
+    with the skip and xfail marks given to each in ``pytest.param``."""
+    cases: list[ParamCase] = []
+    seen: dict[str, int] = {}
+    for decorator in decorators:
+        if not isinstance(decorator, ast.Call):
+            continue
+        name = _decorator_name(decorator, aliases)
+        if not name or name[-1] != "parametrize" or "mark" not in name:
+            continue
+        names = decorator.args[0] if decorator.args else None
+        values = decorator.args[1] if len(decorator.args) >= 2 else None
+        for keyword in decorator.keywords:
+            if keyword.arg == "argnames":
+                names = keyword.value
+            elif keyword.arg == "argvalues":
+                values = keyword.value
+        if isinstance(values, ast.Name):
+            values = (literal_cases or {}).get(values.id)
+        argnames = _argnames(names)
+        if argnames is None or not isinstance(values, (ast.List, ast.Tuple)):
+            continue
+        if any(isinstance(item, ast.Starred) for item in values.elts):
+            continue
+        key = f"{origin}:{','.join(argnames)}"
+        seen[key] = seen.get(key, 0) + 1
+        table = f"{key}#{seen[key]}"
+        for position, row in enumerate(values.elts):
+            items, case_id, marks = _param_row(row, len(argnames), aliases)
+            cases.append(
+                ParamCase(
+                    table=table,
+                    position=position,
+                    size=len(values.elts),
+                    values="|".join(ast.dump(item) for item in items),
+                    case_id=case_id,
+                    label=case_id or _case_label(items, position),
+                    markers=frozenset(marks),
+                    line=row.lineno,
+                )
+            )
+    return tuple(cases)
+
+
+def _argnames(node) -> tuple[str, ...] | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        names = tuple(n.strip() for n in node.value.split(",") if n.strip())
+    elif isinstance(node, (ast.List, ast.Tuple)) and all(
+        isinstance(item, ast.Constant) and isinstance(item.value, str)
+        for item in node.elts
+    ):
+        names = tuple(item.value for item in node.elts)
+    else:
+        return None
+    return names or None
+
+
+def _param_row(row: ast.expr, width: int, aliases):
+    """A row's values, its ``id=`` and the skip/xfail markers of its marks."""
+    if isinstance(row, ast.Call) and _dotted(row.func, aliases)[-2:] == (
+        "pytest",
+        "param",
+    ):
+        case_id = None
+        marks: set[str] = set()
+        for keyword in row.keywords:
+            if keyword.arg == "id" and isinstance(keyword.value, ast.Constant):
+                if isinstance(keyword.value.value, str):
+                    case_id = keyword.value.value
+            elif keyword.arg == "marks":
+                given = keyword.value
+                for item in (
+                    given.elts if isinstance(given, (ast.List, ast.Tuple)) else [given]
+                ):
+                    marker = _marker_from_expr(item, aliases)
+                    if marker:
+                        marks.add(marker)
+        return list(row.args), case_id, marks
+    if width > 1 and isinstance(row, (ast.List, ast.Tuple)):
+        return list(row.elts), None, set()
+    return [row], None, set()
+
+
+def _case_label(items: list[ast.expr], position: int) -> str:
+    """pytest's id for a row of plain constants, else its position."""
+    parts = []
+    for item in items:
+        if not (
+            isinstance(item, ast.Constant)
+            and isinstance(item.value, (str, int, float, bool, type(None)))
+        ):
+            return f"row {position + 1}"
+        parts.append(str(item.value))
+    return "-".join(parts) or f"row {position + 1}"
 
 
 def _literal_case_values(tree, aliases):

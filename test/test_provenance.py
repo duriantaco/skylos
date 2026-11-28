@@ -837,3 +837,168 @@ def test_compute_risk_mixed(mock_detect, mock_defense):
     assert result.summary["high"] == 1
     assert result.summary["medium"] == 1
     assert result.summary["total_ai_files"] == 3
+
+
+# --- base pick and terminal output when the default base is missing ---------
+
+
+def _git(root, *args):
+    return subprocess.check_output(
+        ["git", "-c", "core.hooksPath=/dev/null", *args],
+        cwd=root,
+        stderr=subprocess.DEVNULL,
+    ).decode().strip()
+
+
+def _repo_without_remote(root, *, feature_commits=1, main_commits=1):
+    """main plus a feature branch whose commits credit an agent; no origin."""
+    _git(root, "init", "-b", "main")
+    _git(root, "config", "user.name", "Dev")
+    _git(root, "config", "user.email", "dev@example.com")
+    for index in range(main_commits):
+        (root / "base.py").write_text(f"x = {index}\n")
+        _git(root, "add", "base.py")
+        _git(root, "commit", "-m", f"base {index}")
+    _git(root, "checkout", "-b", "feature")
+    for index in range(feature_commits):
+        (root / f"calc{index}.py").write_text("def add(a, b):\n    return a + b\n")
+        _git(root, "add", f"calc{index}.py")
+        _git(
+            root,
+            "commit",
+            "-m",
+            f"feat {index}\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+        )
+    return root
+
+
+def _no_ci_base(monkeypatch):
+    monkeypatch.setattr(
+        "skylos.reporting.provenance.github_or_ci_base_ref", lambda: None
+    )
+
+
+def test_missing_origin_main_falls_back_to_the_base_done_picks(tmp_path, monkeypatch):
+    _no_ci_base(monkeypatch)
+    repo = _repo_without_remote(tmp_path)
+
+    report = analyze_provenance(str(repo))
+
+    assert report.status["ran"] is True
+    assert report.status["base_ref"] == "main"
+    assert report.status["base_sha"] == _git(repo, "rev-parse", "main")
+    assert report.status["fallback_range"] is False
+    assert report.status["reason"] is None
+    assert report.status["commits_analyzed"] == 1
+    assert report.agent_files == ["calc0.py"]
+
+
+def test_explicit_or_ci_base_is_never_replaced(tmp_path, monkeypatch):
+    repo = _repo_without_remote(tmp_path)
+
+    _no_ci_base(monkeypatch)
+    explicit = analyze_provenance(str(repo), base_ref="origin/develop")
+    assert explicit.status["base_ref"] == "origin/develop"
+    assert explicit.status["fallback_range"] is True
+
+    monkeypatch.setattr(
+        "skylos.reporting.provenance.github_or_ci_base_ref", lambda: "develop"
+    )
+    ci = analyze_provenance(str(repo))
+    assert ci.status["base_ref"] == "origin/develop"
+    assert ci.status["fallback_range"] is True
+
+
+def test_on_the_target_branch_itself_nothing_changes(tmp_path, monkeypatch):
+    _no_ci_base(monkeypatch)
+    repo = _repo_without_remote(tmp_path)
+    _git(repo, "checkout", "main")
+
+    report = analyze_provenance(str(repo))
+
+    assert report.status["ran"] is False
+    assert report.status["base_ref"] == "origin/main"
+    assert report.status["reason"] == "git log HEAD~10..HEAD failed"
+
+
+def _run_cli(repo, *args, in_repo=True):
+    from contextlib import nullcontext
+
+    from rich.console import Console
+
+    from skylos.commands.provenance_cmd import run_provenance_command
+
+    console = Console(record=True, width=160, color_system=None)
+    code = run_provenance_command(
+        [str(repo), *args],
+        console_factory=lambda: console,
+        progress_factory=lambda *a, **k: nullcontext(
+            type("P", (), {"add_task": lambda *a, **k: None})()
+        ),
+        get_git_root_func=lambda: str(repo) if in_repo else None,
+    )
+    return code, console.export_text()
+
+
+def test_terminal_says_didnt_run_instead_of_zeros(tmp_path, monkeypatch):
+    _no_ci_base(monkeypatch)
+    repo = _repo_without_remote(tmp_path)
+    _git(repo, "checkout", "main")
+
+    code, output = _run_cli(repo)
+
+    assert code == 0
+    assert (
+        "Didn't run: git log HEAD~10..HEAD failed (no merge base with origin/main)"
+        in output
+    )
+    assert "Try: skylos provenance --diff-base <branch or commit>" in output
+    assert "Total files changed" not in output
+    assert " 0 " not in output
+
+
+def test_terminal_outside_a_repository_says_where_to_run(tmp_path, monkeypatch):
+    _no_ci_base(monkeypatch)
+
+    code, output = _run_cli(tmp_path, in_repo=False)
+
+    assert code == 0
+    assert "Didn't run:" in output
+    assert "Run it inside a Git repository." in output
+    assert "Total files changed" not in output
+
+
+def test_terminal_flags_a_partial_read_and_still_shows_the_table(tmp_path, monkeypatch):
+    _no_ci_base(monkeypatch)
+    repo = _repo_without_remote(tmp_path, feature_commits=11)
+    _git(repo, "checkout", "-q", "--orphan", "lonely")
+    _git(repo, "commit", "-q", "-m", "unrelated")
+    _git(repo, "checkout", "-q", "feature")
+    _git(repo, "branch", "-D", "main")
+    _git(repo, "branch", "-m", "lonely", "main")
+
+    code, output = _run_cli(repo)
+
+    assert code == 0
+    assert "Total files changed" in output
+    assert (
+        "Partial: no merge base with origin/main; only the last 10 commits were read"
+        in output
+    )
+    assert "Try: skylos provenance --diff-base <branch or commit>" in output
+
+
+def test_terminal_json_flag_is_unchanged_when_it_did_not_run(tmp_path, monkeypatch, capsys):
+    import json
+
+    _no_ci_base(monkeypatch)
+    repo = _repo_without_remote(tmp_path)
+    _git(repo, "checkout", "main")
+
+    code, _ = _run_cli(repo, "--json")
+    data = json.loads(capsys.readouterr().out)
+
+    assert code == 0
+    assert data["status"]["ran"] is False
+    assert data["status"]["reason"] == "git log HEAD~10..HEAD failed"
+    assert data["summary"]["total_files"] == 0

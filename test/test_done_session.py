@@ -271,7 +271,7 @@ def test_required_static_failure_skips_expensive_checks(repo, monkeypatch):
         return CheckResult(check_id, None, status, "checked")
 
     monkeypatch.setattr(engine, "run_check", check)
-    result = engine.run(repo)
+    result = engine.run(repo, base_ref="HEAD")
     assert result.verdict == "fail"
     assert "tests_pass" not in calls
     assert "changed_lines_checked" not in calls
@@ -292,7 +292,7 @@ def test_non_pytest_command_without_junit_cannot_claim_tests_ran(repo, monkeypat
         return CheckResult(check_id, None, "pass", "checked")
 
     monkeypatch.setattr(engine, "run_check", check)
-    result = engine.run(repo)
+    result = engine.run(repo, base_ref="HEAD")
     assert result.verdict == "incomplete"
     assert "tests_pass" not in calls
     assert "junit_xml" in next(
@@ -303,14 +303,14 @@ def test_non_pytest_command_without_junit_cannot_claim_tests_ran(repo, monkeypat
 
 
 def test_receipt_requires_latest_publication(repo, monkeypatch):
-    value = receipt.build_receipt(engine.run(repo, run_tests=False))
+    value = receipt.build_receipt(engine.run(repo, base_ref="HEAD", run_tests=False))
     monkeypatch.setattr(receipt, "save_project_json_cache", lambda *args: False)
     assert receipt.write_receipt(repo, value) is None
     assert not (repo / ".skylos/receipts/latest.json").exists()
 
 
 def test_unavailable_verification_invalidates_read_only_latest_keeps_history(repo):
-    value = receipt.build_receipt(engine.run(repo, run_tests=False))
+    value = receipt.build_receipt(engine.run(repo, base_ref="HEAD", run_tests=False))
     named = receipt.write_receipt(repo, value)
     assert named is not None
     latest = repo / ".skylos/receipts/latest.json"

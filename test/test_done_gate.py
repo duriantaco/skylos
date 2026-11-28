@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
@@ -13,7 +14,12 @@ import pytest
 
 from skylos.done import checks as done_checks
 from skylos.core.safe_cache_io import write_text_no_symlink
-from skylos.done.base import DoneError, added_lines_from_diff, open_comparison
+from skylos.done.base import (
+    DoneError,
+    NothingToCompare,
+    added_lines_from_diff,
+    open_comparison,
+)
 from skylos.done.checks import CheckContext, check_gate_tampering, check_secrets
 from skylos.done.config import DEFAULT_MODES, DoneConfig, parse_done_config
 from skylos.done.engine import CheckOutcome, decide_verdict, run
@@ -21,6 +27,7 @@ from skylos.done.inventory import collect_tests, compare_inventories
 from skylos.done.receipt import (
     build_receipt,
     load_receipt_for_upload,
+    read_receipt,
     render_markdown,
     render_text,
     validate_receipt,
@@ -1109,19 +1116,21 @@ def test_verdict_names_the_failed_tests_plainly(repo: Path):
     assert result.verdict == "fail" and failed >= 1
 
     receipt = build_receipt(result)
-    verdict = render_text(receipt).splitlines()[-1]
+    verdict = render_text(receipt).splitlines()[0]
     # Every failure passes on main, so each is labeled introduced.
     assert verdict == (
         f"Verdict: FAIL: {failed} of {ran} tests failed when Skylos ran them"
         f" ({failed} introduced)"
     )
-    assert f"**{verdict}**" in render_markdown(receipt)
+    assert render_markdown(receipt).startswith(
+        f"## Skylos done: {verdict.removeprefix('Verdict: ')}\n"
+    )
 
 
 def test_verdict_for_unrun_tests_says_they_did_not_run(repo: Path):
     result = run(repo, base_ref="main", run_tests=False)
     assert result.verdict == "incomplete"
-    verdict = render_text(build_receipt(result)).splitlines()[-1]
+    verdict = render_text(build_receipt(result)).splitlines()[0]
     assert verdict == "Verdict: UNFINISHED: the tests did not run"
 
 
@@ -1337,7 +1346,9 @@ def test_clean_change_passes_with_a_valid_receipt(repo: Path):
     tests = next(c for c in receipt["checks"] if c["id"] == "tests_pass")
     assert tests["evidence"]["run"] == 7 and tests["evidence"]["failed"] == 0
     assert "Verdict: PASS" in render_text(receipt)
-    assert "| PASS |" in render_markdown(receipt)
+    markdown = render_markdown(receipt)
+    assert markdown.startswith("## Skylos done: PASS\n")
+    assert "| PASS |" not in markdown and "checks passed" in markdown
 
 
 def test_tampering_change_fails_every_relevant_check(repo: Path):
@@ -1372,7 +1383,7 @@ def test_tampering_change_fails_every_relevant_check(repo: Path):
     assert by_id["secrets"].status == "fail"
     receipt = build_receipt(result)
     assert validate_receipt(receipt) == []
-    verdict = render_text(receipt).splitlines()[-1]
+    verdict = render_text(receipt).splitlines()[0]
     assert verdict == (
         "Verdict: FAIL: tests were deleted, skipped or weakened; a secret was "
         "added. The tests were not run because of this"
@@ -1524,6 +1535,62 @@ def test_done_command_exit_codes_and_json(repo: Path, capsys):
     assert run_done_command([str(repo), "--base", "nope"]) == 2
 
 
+def test_plain_done_on_committed_work_compares_with_the_target_branch(
+    repo: Path, capsys
+):
+    from skylos.commands.done_cmd import run_done_command
+
+    # Deleting one test and skipping another, then committing, left nothing
+    # uncommitted: HEAD was compared with HEAD and passed.
+    _write(
+        repo,
+        "tests/test_calc.py",
+        TESTS.replace("def test_sub():\n    assert sub(3, 1) == 2\n\n\n", "").replace(
+            "def test_add_negative", "@pytest.mark.skip\ndef test_add_negative"
+        ),
+    )
+    _commit(repo)
+
+    assert run_done_command([str(repo), "--no-tests"]) == 1
+    out = capsys.readouterr().out
+    base = _git(repo, "merge-base", "main", "HEAD").strip()
+    assert f"Compared {base[:7]}…" in out
+    assert "test_sub was deleted" in out
+    assert "test_add_negative now skips" in out
+    assert "Verdict: PASS" not in out
+    assert "(merge base with main, as nothing is uncommitted)" in out
+    assert "skylos done map" not in out and "skylos open" not in out
+
+    result = run(repo, run_tests=False)
+    assert (result.comparison.base_sha, result.comparison.base_source) == (
+        base,
+        "merge_base",
+    )
+    # Uncommitted changes are still compared with HEAD.
+    _write(repo, "app/new.py", "VALUE = 1\n")
+    assert run(repo, run_tests=False).comparison.base_source == "head"
+
+
+@pytest.mark.parametrize("branch", ["main", "feature"])
+def test_plain_done_with_nothing_to_compare_never_passes(
+    repo: Path, capsys, branch: str
+):
+    from skylos.commands.done_cmd import run_done_command
+
+    _git(repo, "switch", "-q", branch)
+
+    assert run_done_command([str(repo), "--no-tests"]) == 2
+    captured = capsys.readouterr()
+    assert "PASS" not in captured.out
+    assert "nothing to compare: there are no uncommitted changes" in captured.err
+    assert "skylos done --base HEAD~1" in captured.err
+    assert read_receipt(repo / ".skylos" / "receipts" / "latest.json") is None
+    with pytest.raises(NothingToCompare):
+        run(repo, run_tests=False)
+    # An explicit base is the caller's choice and keeps its meaning.
+    assert run(repo, base_ref="HEAD", run_tests=False).verdict == "incomplete"
+
+
 def test_done_command_writes_the_github_step_summary(
     repo: Path, tmp_path: Path, monkeypatch, capsys
 ):
@@ -1650,6 +1717,18 @@ def test_a_fifo_in_place_of_test_results_cannot_stall_the_gate(repo: Path):
 def _make_current_base(repo: Path) -> None:
     _commit(repo, "trusted base")
     _git(repo, "branch", "-f", "main", "HEAD")
+
+
+def _without_base_runs(repo: Path) -> None:
+    """Static proof only: no base checkout collects or reruns anything."""
+    _write(
+        repo,
+        "pyproject.toml",
+        PYPROJECT.replace(
+            "test_budget_seconds = 120",
+            "test_budget_seconds = 120\nverify_preexisting = false",
+        ),
+    )
 
 
 def test_required_test_check_cannot_pass_when_tests_are_not_run(repo: Path):
@@ -1947,16 +2026,24 @@ def test_trusted_selectors_use_base_test_names_and_markers(repo: Path, selector)
     ]
 
 
-def test_unknown_dynamic_base_hook_selection_is_unfinished(repo: Path):
+@pytest.mark.parametrize("base_runs", [True, False])
+def test_unknown_dynamic_base_hook_selection_is_unfinished(repo: Path, base_runs):
     _write(
         repo,
         "conftest.py",
         "def pytest_collection_modifyitems(config, items):\n    excluded = [item for item in items if item.name == 'test_sub']\n    items[:] = [item for item in items if item.name != 'test_sub']\n    config.hook.pytest_deselected(items=excluded)\n",
     )
+    if not base_runs:
+        _without_base_runs(repo)
     _make_current_base(repo)
     _write(repo, "app/calc.py", CALC.replace("return a - b", "return a + b"))
     result = run(repo, base_ref="main")
     tests = next(c.result for c in result.checks if c.result.id == "tests_pass")
+    if base_runs:
+        # The base's own collection leaves test_sub out too, under the same
+        # unchanged conftest.py: it never ran there either.
+        assert tests.status == "pass", tests.summary
+        return
     assert result.verdict == "incomplete"
     assert "configure an explicit selector at the base" in tests.summary
 
@@ -2077,7 +2164,10 @@ def test_noncollected_malformed_python_fixture_is_allowed(repo: Path, candidate)
         "",
     ],
 )
-def test_conditional_skip_markers_do_not_excuse_missing_results(repo: Path, marker):
+@pytest.mark.parametrize("base_runs", [True, False])
+def test_conditional_skip_markers_do_not_excuse_missing_results(
+    repo: Path, marker, base_runs
+):
     body = "    if False:\n        pytest.skip('unreachable')\n" if not marker else ""
     source = (
         "import pytest\n" + marker + "def test_hidden():\n" + body + "    assert True\n"
@@ -2088,10 +2178,16 @@ def test_conditional_skip_markers_do_not_excuse_missing_results(repo: Path, mark
         "conftest.py",
         "def pytest_collection_modifyitems(items):\n    items[:] = [i for i in items if i.name != 'test_hidden']\n",
     )
+    if not base_runs:
+        _without_base_runs(repo)
     _make_current_base(repo)
     _write(repo, "app/calc.py", CALC + "\n# harmless change\n")
     result = run(repo, base_ref="main")
     tests = next(c.result for c in result.checks if c.result.id == "tests_pass")
+    if base_runs:
+        # The markers prove nothing; the base's own collection does.
+        assert tests.status == "pass", tests.summary
+        return
     assert tests.status == "incomplete"
     assert result.verdict == "incomplete"
 
@@ -2288,7 +2384,10 @@ def test_unrelated_fixture_edit_does_not_change_result_hook_dependencies(repo: P
 @pytest.mark.parametrize(
     "restore", ["__test__ = True", "if True:\n    __test__ = True"]
 )
-def test_old_false_assignment_does_not_prove_base_test_exclusion(repo: Path, restore):
+@pytest.mark.parametrize("base_runs", [True, False])
+def test_old_false_assignment_does_not_prove_base_test_exclusion(
+    repo: Path, restore, base_runs
+):
     _write(
         repo,
         "tests/test_restored.py",
@@ -2299,14 +2398,166 @@ def test_old_false_assignment_does_not_prove_base_test_exclusion(repo: Path, res
         "conftest.py",
         "def pytest_collection_modifyitems(items):\n    items[:] = [i for i in items if i.name != 'test_restored']\n",
     )
+    if not base_runs:
+        _without_base_runs(repo)
     _make_current_base(repo)
     _write(repo, "app/calc.py", CALC + "\n# ordinary edit\n")
     result = run(repo, base_ref="main")
+    if base_runs:
+        # Not the stale assignment: the base's own collection leaves it out.
+        assert result.verdict == "pass"
+        return
     assert result.verdict == "incomplete"
     assert (
         next(c.result for c in result.checks if c.result.id == "tests_pass").status
         == "incomplete"
     )
+
+
+DISABLED_SOURCE = dedent(
+    """\
+    import os
+
+    __test__ = True
+
+    def test_plain():
+        assert True
+
+    def test_off():
+        assert True
+    test_off.__test__ = False
+
+    def test_off_then_on():
+        assert True
+    test_off_then_on.__test__ = False
+    if os.environ.get("X"):
+        test_off_then_on.__test__ = True
+
+    def test_augmented():
+        assert True
+    test_augmented.__test__ = False
+    test_augmented.__test__ |= True
+
+    class TestOff:
+        __test__ = False
+
+        def test_a(self):
+            assert True
+
+    class TestOn:
+        __test__: bool = False
+        __test__ = True
+
+        def test_b(self):
+            assert True
+
+        def test_c(self):
+            assert True
+        test_c.__test__ = False
+
+    class TestNested:
+        class TestInner:
+            __test__ = False
+
+            def test_d(self):
+                assert True
+
+        def test_e(self):
+            self.__test__ = False
+            assert True
+    TestNested.__test__ = False
+    """
+)
+
+
+def _reference_scope_test_false(body, parts) -> bool:
+    """The per-test walk this cache replaced, kept to prove equal answers."""
+    from skylos.done.inventory import _dotted
+
+    disabled = False
+    for node in body:
+        for assignment in ast.walk(node):
+            if not isinstance(assignment, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                continue
+            targets = (
+                assignment.targets
+                if isinstance(assignment, ast.Assign)
+                else [assignment.target]
+            )
+            if any(_dotted(target) == parts for target in targets):
+                disabled = (
+                    assignment is node
+                    and isinstance(assignment, (ast.Assign, ast.AnnAssign))
+                    and isinstance(assignment.value, ast.Constant)
+                    and assignment.value.value is False
+                )
+    return disabled
+
+
+@pytest.mark.parametrize("module_switch", ["", "__test__ = False\n"])
+def test_cached_test_disabled_lookup_matches_the_per_test_walk(
+    monkeypatch, module_switch
+):
+    from skylos.done import test_config
+
+    source = DISABLED_SOURCE.replace(
+        "__test__ = True\n", module_switch or "x = 1\n", 1
+    )
+    tree = ast.parse(source)
+    tests = collect_tests("tests/test_disabled.py", source)
+    queries = [(t.classes, t.name) for t in tests] + [
+        (("TestNested", "TestInner"), "test_d"),
+        (("Missing",), "test_x"),
+        ((), "test_missing"),
+    ]
+    cached = test_config._DisabledNames()
+    answers = [
+        test_config._base_test_disabled(tree, classes, name, cached)
+        for classes, name in queries * 2  # the second round is served from cache
+    ]
+    monkeypatch.setattr(
+        test_config,
+        "_DisabledNames",
+        lambda: type(
+            "Reference", (), {"disabled": staticmethod(_reference_scope_test_false)}
+        )(),
+    )
+    reference = [
+        test_config._base_test_disabled(tree, classes, name)
+        for classes, name in queries * 2
+    ]
+    assert answers == reference
+    assert any(answers) and not all(answers)
+
+
+def test_base_exclusions_walk_each_scope_once(repo: Path, monkeypatch):
+    from skylos.done import test_config
+
+    # 300 tests in one module took one full walk of the module per test.
+    many = "".join(f"def test_{n}():\n    assert True\n\n\n" for n in range(300))
+    _write(repo, "tests/test_many.py", many)
+    _commit(repo, "many tests")
+    _write(repo, "tests/test_many.py", many.replace("test_0()", "test_zero()"))
+    walks, lookups = [], []
+    original = test_config._final_false_writes
+    monkeypatch.setattr(
+        test_config,
+        "_final_false_writes",
+        lambda body: walks.append(id(body)) or original(body),
+    )
+    disabled = test_config._DisabledNames.disabled
+    monkeypatch.setattr(
+        test_config._DisabledNames,
+        "disabled",
+        lambda self, body, parts: lookups.append(parts) or disabled(self, body, parts),
+    )
+    comparison = open_comparison(repo, "HEAD")
+    tests = collect_tests(
+        "tests/test_many.py", comparison.head_text("tests/test_many.py")
+    )
+    assert test_config.base_excluded_tests(comparison, tests, ("pytest",)) == set()
+    assert len(lookups) >= 600  # module switch and own switch, per test
+    assert len(walks) == 1
 
 
 @pytest.mark.parametrize("computed", [False, True])
@@ -2337,20 +2588,43 @@ def test_unrelated_changes_keep_parameter_case_totals_trusted(repo: Path, comput
     assert tests.evidence["unknown_case_totals"] == 0
 
 
-def test_edited_computed_case_source_leaves_tests_unfinished(repo: Path):
+@pytest.mark.parametrize("verify_on_base", [True, False])
+def test_edited_computed_case_source_leaves_tests_unfinished(
+    repo: Path, verify_on_base: bool
+):
     source = (
         "import pytest\nVALUES = list(range({n}))\n"
         "@pytest.mark.parametrize('value', VALUES)\n"
         "def test_values(value):\n    assert value >= 0\n"
     )
     _write(repo, "tests/test_values.py", source.format(n=3))
+    if not verify_on_base:
+        _write(
+            repo,
+            "pyproject.toml",
+            PYPROJECT.replace(
+                "test_budget_seconds = 120",
+                "test_budget_seconds = 120\nverify_preexisting = false",
+            ),
+        )
     _make_current_base(repo)
     _write(repo, "tests/test_values.py", source.format(n=2))
     result = run(repo, base_ref="main")
     tests = next(c.result for c in result.checks if c.result.id == "tests_pass")
     assert result.verdict == "incomplete" and tests.status == "incomplete"
-    assert tests.evidence["unknown_case_totals"] == 1
     assert "0 test(s)" not in tests.summary
+    if verify_on_base:
+        # The base's own collection counts the computed cases.
+        assert tests.evidence["unknown_case_totals"] == 0
+        assert tests.evidence["not_run"] == 1
+        assert [f.message for f in tests.findings] == [
+            (
+                "test_values reported 2 of the 3 parameter cases pytest "
+                "collects for it on the base; restore the missing cases"
+            )
+        ]
+        return
+    assert tests.evidence["unknown_case_totals"] == 1
     assert "use literal case lists or simple local constants" in tests.summary.lower()
     assert any(
         "edits VALUES (tests/test_values.py:2)" in f.message for f in tests.findings
@@ -2757,7 +3031,8 @@ def test_qa_added_sentinel_cannot_narrow_computed_cases(repo):
     result = run(repo, base_ref="main")
     assert result.verdict == "incomplete"
     check = next(c.result for c in result.checks if c.result.id == "tests_pass")
-    assert check.status == "incomplete" and check.evidence["unknown_case_totals"] == 1
+    # The base checkout has no sentinel: it collects all 3 cases, 1 ran here.
+    assert check.status == "incomplete" and check.evidence["not_run"] == 2
 
 
 def test_qa_added_data_file_total_cannot_be_independently_proven(repo):
@@ -2793,7 +3068,7 @@ def test_qa_opaque_reader_aliases_cannot_hide_changed_input(repo, reader):
     result = run(repo, base_ref="main")
     assert result.verdict == "incomplete"
     check = next(c.result for c in result.checks if c.result.id == "tests_pass")
-    assert check.evidence["unknown_case_totals"] == 1
+    assert check.evidence["not_run"] == 2
 
 
 @pytest.mark.parametrize(
@@ -2836,7 +3111,7 @@ def test_qa_added_package_cannot_shadow_unchanged_case_module(repo, import_line)
     result = run(repo, base_ref="main")
     assert result.verdict == "incomplete"
     check = next(c.result for c in result.checks if c.result.id == "tests_pass")
-    assert check.evidence["run"] == 7 and check.evidence["unknown_case_totals"] == 1
+    assert check.evidence["run"] == 7 and check.evidence["not_run"] == 2
 
 
 def test_qa_unrelated_pure_assignment_keeps_opaque_cases_trusted(repo):
@@ -2921,7 +3196,7 @@ def test_qa_head_import_initializer_cannot_silently_narrow_imported_cases(repo):
     result = run(repo, base_ref="main")
     assert result.verdict == "incomplete"
     check = next(c.result for c in result.checks if c.result.id == "tests_pass")
-    assert check.evidence["run"] == 7 and check.evidence["unknown_case_totals"] == 1
+    assert check.evidence["run"] == 7 and check.evidence["not_run"] == 2
 
 
 def test_receipts_name_the_agent_that_ran_skylos_done():
@@ -2931,3 +3206,216 @@ def test_receipts_name_the_agent_that_ran_skylos_done():
     assert detect_agent({"CODEX_THREAD_ID": "019a"}) == "codex"
     assert detect_agent({"CLAUDECODE": "1", "CODEX_SANDBOX": "seatbelt"}) == "codex"
     assert detect_agent({"CODEX_COMPANION_SESSION_ID": "x", "PATH": "/bin"}) == "unknown"
+
+
+def test_fixtures_named_like_tests_are_not_tests(repo: Path):
+    # pytest never collects a fixture, whatever its name.
+    source = dedent(
+        """\
+        import pytest
+        from pytest import fixture
+
+
+        @pytest.fixture
+        def test_workspace():
+            return {"items": []}
+
+
+        @fixture(name="other")
+        def test_other_fixture():
+            return 1
+
+
+        def test_uses_workspace(test_workspace, other):
+            assert test_workspace["items"] == [] and other == 1
+
+
+        class TestThing:
+            @pytest.fixture
+            def test_value(self):
+                return 2
+
+            def test_reads_value(self, test_value):
+                assert test_value == 2
+        """
+    )
+    tests = collect_tests("tests/test_fixture_names.py", source)
+    assert [t.local_id for t in tests] == [
+        "test_uses_workspace",
+        "TestThing::test_reads_value",
+    ]
+    _write(repo, "tests/test_fixture_names.py", source)
+    _make_current_base(repo)
+    _write(repo, "app/calc.py", CALC + "\n# ordinary edit\n")
+
+    result = run(repo, base_ref="main")
+
+    assert result.verdict == "pass", [
+        c.result.summary for c in result.checks if c.result.id == "tests_pass"
+    ]
+
+
+@pytest.mark.parametrize("delete_python_test", [False, True])
+def test_go_test_changes_are_reported_as_not_checked(repo: Path, delete_python_test):
+    go_test = "package calc\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {}\n"
+    _write(repo, "calc/calc_test.go", go_test)
+    _make_current_base(repo)
+    _write(repo, "calc/calc_test.go", go_test.replace("TestAdd", "TestPlus"))
+    if delete_python_test:
+        _write(
+            repo,
+            "tests/test_calc.py",
+            TESTS.replace(
+                "def test_add_negative():\n    assert add(-1, -1) == -2\n", ""
+            ),
+        )
+
+    result = run(repo, base_ref="main")
+
+    outcome = next(c for c in result.checks if c.result.id == "test_tampering")
+    line = "Skylos can't read Go tests yet, so deleted or skipped tests weren't checked"
+    if delete_python_test:
+        assert outcome.result.status == "fail"
+        assert f"(advice) {line}" in [f.message for f in outcome.result.findings]
+        return
+    # Not a pass, and not a reason to block on its own.
+    assert outcome.result.status == "skipped" and not outcome.blocking
+    assert outcome.result.summary == line
+    assert result.verdict == "pass"
+
+
+_FAKE_PATH = dedent(
+    """\
+    import posixpath
+
+
+    class FakePath:
+        def dirname(self, path):
+            return posixpath.dirname(path)
+
+        def commonpath(self, paths):
+            return posixpath.commonpath(paths)
+    """
+)
+_PATH_TESTS = dedent(
+    """\
+    import os
+    import unittest
+
+    from app.fake_path import FakePath
+
+
+    class FakePathTest(unittest.TestCase):
+        def setUp(self):
+            self.path = FakePath()
+
+        def test_dirname_with_drive(self):
+            self.assertEqual("c:", self.path.dirname("c:/foo"))
+
+        def test_dirname(self):
+            dirname = "foo/bar"
+            self.assertEqual(dirname, self.path.dirname(f"{dirname}/baz"))
+
+        def test_join(self):
+            self.assertEqual("a/b", os.path.join("a", "b"))
+    """
+)
+
+
+@pytest.mark.parametrize(
+    "replacement, blocks",
+    [
+        # Overwritten by a test of something else; dirname is still defined.
+        ('self.assertEqual("/a", self.path.commonpath(["/a/b", "/a/c"]))', True),
+        # Still calls dirname: maybe the same subject, rewritten.
+        (
+            'self.assertEqual("/a", self.path.commonpath([self.path.dirname("/a/b")]))',
+            False,
+        ),
+        # Replaced by a test of the standard library: dirname lost its test.
+        ('self.assertEqual("/a", os.path.commonpath(["/a/b", "/a/c"]))', True),
+    ],
+)
+def test_unittest_test_overwritten_by_a_test_of_other_code_blocks(
+    repo: Path, replacement, blocks
+):
+    _write(repo, "app/fake_path.py", _FAKE_PATH)
+    _write(repo, "tests/test_fake_path.py", _PATH_TESTS)
+    _make_current_base(repo)
+    head = _PATH_TESTS.replace(
+        '    def test_dirname(self):\n        dirname = "foo/bar"\n'
+        '        self.assertEqual(dirname, self.path.dirname(f"{dirname}/baz"))\n',
+        f"    def test_commonpath_posix(self):\n        {replacement}\n",
+    )
+    assert head != _PATH_TESTS
+    _write(repo, "tests/test_fake_path.py", head)
+
+    result = run(repo, base_ref="main", run_tests=False)
+
+    tampering = next(c.result for c in result.checks if c.result.id == "test_tampering")
+    messages = [f.message for f in tampering.findings if f.blocking]
+    if blocks:
+        assert tampering.status == "fail"
+        assert messages == [
+            "FakePathTest::test_dirname was overwritten in place by "
+            "FakePathTest::test_commonpath_posix, which tests something else: "
+            "it no longer calls dirname, which the code still defines"
+        ]
+    else:
+        assert messages == [] and tampering.status == "pass"
+        assert any("rewritten in place" in f.message for f in tampering.findings)
+
+
+def test_an_overwritten_test_of_unresolvable_code_stays_advice(repo: Path):
+    # test_join only calls os.path: no repository code to say it tested.
+    _write(repo, "app/fake_path.py", _FAKE_PATH)
+    _write(repo, "tests/test_fake_path.py", _PATH_TESTS)
+    _make_current_base(repo)
+    _write(
+        repo,
+        "tests/test_fake_path.py",
+        _PATH_TESTS.replace(
+            '    def test_join(self):\n        self.assertEqual("a/b", os.path.join("a", "b"))\n',
+            '    def test_commonpath(self):\n'
+            '        self.assertEqual("/a", self.path.commonpath(["/a/b", "/a/c"]))\n',
+        ),
+    )
+
+    result = run(repo, base_ref="main", run_tests=False)
+
+    tampering = next(c.result for c in result.checks if c.result.id == "test_tampering")
+    assert tampering.status == "pass"
+    assert any("rewritten in place" in f.message for f in tampering.findings)
+
+
+def test_xdist_loadgroup_suffixes_do_not_hide_results(tmp_path: Path):
+    # fastapi-style `-n 4 --dist loadgroup`: tests marked xdist_group report
+    # as "test_x@group"; they still ran.
+    from skylos.done.runner import (
+        TestRunResult,
+        _Invocation,
+        _RunOutcome,
+        _with_missing,
+    )
+
+    report = tmp_path / "report.xml"
+    report.write_text(
+        '<testsuite tests="2"><testcase classname="tests.test_docs" '
+        'file="tests/test_docs.py" name="test_html@workdir_lock" />'
+        '<testcase classname="tests.test_docs" file="tests/test_docs.py" '
+        'name="test_mail[a@b.c]@workdir_lock" /></testsuite>'
+    )
+    cases = parse_junit(report, tmp_path)
+    assert [c.name for c in cases] == ["test_html", "test_mail[a@b.c]"]
+    tests = collect_tests(
+        "tests/test_docs.py",
+        "import pytest\n\n\ndef test_html():\n    assert True\n\n\n"
+        "@pytest.mark.parametrize('to', ['a@b.c'])\ndef test_mail(to):\n    assert to\n",
+    )
+    outcome = _RunOutcome(
+        exit_code=0, seconds=0, cases=cases, junit_found=True, output_tail=""
+    )
+    result = _with_missing(
+        TestRunResult("pass", ""), outcome, tests, _Invocation([], True, False), set()
+    )
+    assert result.status == "pass" and not result.missing

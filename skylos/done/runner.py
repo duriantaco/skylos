@@ -35,7 +35,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
 
@@ -123,6 +123,10 @@ class CaseResult:
     # The exception or failure type, when the results name one
     # ("AssertionError", "ImportError"); "" when unknown.
     kind: str = ""
+    # The enclosing <testsuite>'s hostname: Playwright's project ("webkit"),
+    # so one test's runs in several projects stay apart; elsewhere the
+    # machine's name, the same for every result.
+    suite: str = ""
 
     @property
     def classes(self) -> tuple[str, ...]:
@@ -167,7 +171,12 @@ class TestRunResult:
     missing_cases: list[tuple[TestItem, int, int]] = field(default_factory=list)
     # Computed parametrized tests whose case sources this change edits.
     unknown_cases: list[tuple[TestItem, str]] = field(default_factory=list)
+    # Ids of missing_cases tests whose total the base's own collection gave.
+    base_case_totals: set[str] = field(default_factory=set)
     silent_files: list[str] = field(default_factory=list)
+    # Base results of tests in languages without an inventory (Go, Rust,
+    # Java...) that passed there and did not run here (base_evidence.py).
+    stopped: list[CaseResult] = field(default_factory=list)
     output_tail: str = ""
     auto_command: bool = False
     pytest: bool = False
@@ -184,6 +193,8 @@ class TestRunResult:
     error: str | None = None
     junit_sha256: str | None = None
     argv: tuple[str, ...] = ()
+    # Status and reason before escalate_missing made a pass unfinished.
+    unescalated: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -362,7 +373,9 @@ def _read_trace(result: TestRunResult, out: Path, root: Path) -> None:
             if path is None:
                 continue
             if node:
-                line_map.setdefault((path, item[1]), set()).add(prefix + str(node))
+                line_map.setdefault((path, item[1]), set()).add(
+                    prefix + without_xdist_group(str(node))
+                )
             else:
                 # Ran while modules were imported, outside any test.
                 result.import_lines.add((path, item[1]))
@@ -756,14 +769,16 @@ def _run_once(
                 cases = parsed
     probe_problem = None
     if probe is not None:
+        evidence = _read_evidence(evidence_path, newer_than=started_wall - 1)
         probe_problem = _probe_problem(
-            _read_evidence(evidence_path, newer_than=started_wall - 1),
+            evidence,
             root=root,
             probe=probe,
             exit_code=exit_code,
             junit_sha256=junit_sha256,
             strict=strict_evidence,
         )
+        cases = _from_run_directory(cases, evidence, root)
     return _RunOutcome(
         exit_code,
         seconds,
@@ -777,6 +792,32 @@ def _run_once(
         argv=tuple(argv),
         probe_problem=probe_problem,
     )
+
+
+def _from_run_directory(
+    cases: list[CaseResult], evidence: dict | None, root: Path
+) -> list[CaseResult]:
+    """pytest names files from its rootdir. When that is a folder inside the
+    repository (a package's own pytest settings, ``pytest pkg/tests``), put
+    the folder first, so results name repository paths like the inventory."""
+    rootdir = evidence.get("rootdir") if isinstance(evidence, dict) else None
+    if not isinstance(rootdir, str) or not cases:
+        return cases
+    try:
+        prefix = Path(rootdir).relative_to(Path(os.path.realpath(root))).as_posix()
+    except ValueError:
+        return cases
+    if prefix in ("", "."):
+        return cases
+    base = root / prefix
+    return [
+        replace(case, file=f"{prefix}/{case.file}")
+        if case.file
+        and not Path(case.file).is_absolute()
+        and (base / case.file).is_file()
+        else case
+        for case in cases
+    ]
 
 
 def _install_probe(directory: Path) -> Path:
@@ -1184,19 +1225,40 @@ def escalate_missing(result: TestRunResult) -> TestRunResult:
         or result.silent_files
         or result.missing_cases
         or result.unknown_cases
+        or result.stopped
     ) and result.status == "pass":
+        from skylos.done.js_inventory import JsTestItem
+
+        result.unescalated = (result.status, result.reason)
         result.status = "incomplete"
-        dropped = sum(before - after for _, before, after in result.missing_cases)
+        # JS/TS tests that passed on the base run (see base_evidence.py).
+        js_missing = sum(isinstance(test, JsTestItem) for test in result.missing)
+        ran_on_base = js_missing + len(result.stopped)
+        # Cases the base's own collection counted are named apart below.
+        dropped_at_base = sum(
+            before - after
+            for test, before, after in result.missing_cases
+            if test.id in result.base_case_totals
+        )
+        dropped = (
+            sum(before - after for _, before, after in result.missing_cases)
+            - dropped_at_base
+        )
         silent = [
             f"{count} {noun}"
             for count, noun in (
-                (len(result.missing), "test(s)"),
+                (len(result.missing) - js_missing, "test(s)"),
                 (dropped, "parameter case(s)"),
                 (len(result.silent_files), "test file(s)"),
             )
             if count
         ]
         reasons = []
+        if ran_on_base:
+            reasons.append(
+                f"{ran_on_base} test(s) ran on the base but not here, "
+                "although their files did. Restore their execution."
+            )
         if silent:
             listed = (
                 f"{', '.join(silent[:-1])} and {silent[-1]}"
@@ -1207,6 +1269,11 @@ def escalate_missing(result: TestRunResult) -> TestRunResult:
                 f"{listed} reported no results without a proven base selection exclusion. "
                 "Restore their execution or configure an explicit selector at the base."
             )
+        if dropped_at_base:
+            reasons.append(
+                f"{dropped_at_base} parameter case(s) that pytest collects on the "
+                "base did not run. Restore them."
+            )
         if result.unknown_cases:
             reasons.append(
                 f"Expected case totals for {len(result.unknown_cases)} test(s) "
@@ -1215,6 +1282,14 @@ def escalate_missing(result: TestRunResult) -> TestRunResult:
             )
         result.reason = " ".join(reasons)
     return result
+
+
+def reassess_missing(result: TestRunResult) -> TestRunResult:
+    """Judge the run again after its missing or unknown lists changed."""
+    if result.unescalated is not None:
+        result.status, result.reason = result.unescalated
+        result.unescalated = None
+    return escalate_missing(result)
 
 
 def _last_line_hint(tail: str) -> str:
@@ -1248,6 +1323,12 @@ def _parse_junit_bytes(
     if require_totals and not _consistent_junit_totals(tree):
         return None
     cases = []
+    hosts = {
+        child: parent.get("hostname") or ""
+        for parent in tree.iter("testsuite")
+        for child in parent
+        if child.tag == "testcase"
+    }
     for case in tree.iter("testcase"):
         outcome = "passed"
         message = ""
@@ -1266,15 +1347,26 @@ def _parse_junit_bytes(
             CaseResult(
                 file=_relative(file_attr, root) if file_attr else None,
                 classname=case.get("classname") or "",
-                name=case.get("name") or "",
+                name=without_xdist_group(case.get("name") or ""),
                 line=_int(case.get("line")),
                 outcome=outcome,
                 message=message,
                 seconds=_float(case.get("time")),
                 kind=kind,
+                suite=hosts.get(case, ""),
             )
         )
     return cases
+
+
+# pytest-xdist's --dist loadgroup appends "@<group>" to node ids of tests
+# marked xdist_group ("test_x[1]@workdir_lock"); the test is still test_x.
+_XDIST_GROUP_RE = re.compile(r"^([^\[@]+(?:\[.*\])?)@[^\[\]@/:]+$")
+
+
+def without_xdist_group(name: str) -> str:
+    match = _XDIST_GROUP_RE.match(name)
+    return match.group(1) if match else name
 
 
 def _consistent_junit_totals(tree: ElementTree.Element) -> bool:

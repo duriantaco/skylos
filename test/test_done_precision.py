@@ -365,6 +365,151 @@ def test_two_tests_merged_into_one_with_more_assertions_are_not_deleted():
     assert len(diff.deleted) == 1  # 2 assertions cannot replace 4
 
 
+PRICING_BASE = """\
+from shop.pricing import discount, total
+
+
+def test_total():
+    assert total([1, 2]) == 3
+
+
+def test_discount_none():
+    assert discount(50.0, 0) == 50.0
+
+
+def test_discount_half():
+    assert discount(50.0, 50) == 25.0
+
+
+def test_discount_too_large():
+    assert discount(10.0, 101) == 0.0
+"""
+
+DISCOUNT_TABLE = """\
+import pytest
+
+from shop.pricing import discount
+
+
+@pytest.mark.parametrize(
+    ("percent", "expected"),
+    [{cases}],
+)
+def test_discount(percent, expected):
+    assert discount(50.0, percent) == expected
+"""
+
+TWO_CASES = "(0, 50.0), (50, 25.0)"
+
+
+def _py_diff(base: dict[str, str], head: dict[str, str]):
+    return compare_inventories(
+        [t for path, text in base.items() for t in collect_tests(path, text)],
+        [t for path, text in head.items() for t in collect_tests(path, text)],
+    )
+
+
+def _without_discount_tests(text: str) -> str:
+    return text.replace(
+        "def test_discount_none():\n    assert discount(50.0, 0) == 50.0\n\n\n", ""
+    ).replace(
+        "def test_discount_half():\n    assert discount(50.0, 50) == 25.0\n\n\n", ""
+    )
+
+
+@pytest.mark.parametrize("other_file", [False, True])
+def test_tests_merged_into_one_parametrized_test_are_not_deleted(other_file: bool):
+    base = {"tests/test_pricing.py": PRICING_BASE}
+    table = DISCOUNT_TABLE.format(cases=TWO_CASES)
+    pricing = _without_discount_tests(PRICING_BASE)
+    if other_file:
+        head = {"tests/test_pricing.py": pricing, "tests/test_discount.py": table}
+    else:
+        head = {
+            "tests/test_pricing.py": pricing.replace(
+                "def test_discount_too_large",
+                table.split("\n\n\n", 1)[1] + "\n\ndef test_discount_too_large",
+            ).replace("from shop", "import pytest\n\nfrom shop", 1)
+        }
+    diff = _py_diff(base, head)
+    assert not diff.deleted
+    assert {r.before.name for r in diff.rewritten} == {
+        "test_discount_none",
+        "test_discount_half",
+    }
+    assert "merged" in {r.how for r in diff.rewritten}
+
+    # One case left: the table runs one assertion where two ran before.
+    head = {
+        path: text.replace(TWO_CASES, "(0, 50.0)") for path, text in head.items()
+    }
+    diff = _py_diff(base, head)
+    assert [d.test.name for d in diff.deleted] == (
+        ["test_discount_none", "test_discount_half"] if other_file
+        else ["test_discount_half"]
+    )
+
+
+def test_one_test_moved_into_a_table_in_another_file_stays_a_deletion():
+    base = {"tests/test_pricing.py": PRICING_BASE}
+    head = {
+        "tests/test_pricing.py": PRICING_BASE.replace(
+            "def test_discount_half():\n    assert discount(50.0, 50) == 25.0\n\n\n",
+            "",
+        ),
+        "tests/test_discount.py": DISCOUNT_TABLE.format(cases="(50, 25.0), (100, 0.0)"),
+    }
+    diff = _py_diff(base, head)
+    assert [d.test.name for d in diff.deleted] == ["test_discount_half"]
+
+
+def test_a_merged_table_in_another_file_is_named_in_the_finding(tmp_path: Path):
+    result = _tampering(
+        tmp_path,
+        {"tests/test_pricing.py": PRICING_BASE},
+        {
+            "tests/test_pricing.py": _without_discount_tests(PRICING_BASE),
+            "tests/test_discount.py": DISCOUNT_TABLE.format(cases=TWO_CASES),
+        },
+    )
+    assert result.status == "pass", _blocking(result)
+    # Both merged tests are one change, so one finding names them.
+    assert any(
+        "test_discount_none and test_discount_half were merged into "
+        "tests/test_discount.py::test_discount" in message
+        for message in _advice(result)
+    )
+
+
+@pytest.mark.parametrize("cases", ["[[0, 50], [50, 25]]", "[[0, 50]]"])
+def test_js_tests_merged_into_one_each_test_count_their_cases(cases: str):
+    base = """\
+    describe("discount", () => {
+      it("keeps the total with no discount", () => {
+        expect(discount(50, 0)).toBe(50);
+      });
+      it("halves the total at fifty percent", () => {
+        expect(discount(50, 50)).toBe(25);
+      });
+    });
+    """
+    head = (
+        """\
+    describe("discount", () => {
+      it.each(CASES)("discount %i percent", (percent, expected) => {
+        expect(discount(50, percent)).toBe(expected);
+      });
+    });
+    """
+    ).replace("CASES", cases)
+    diff = _js_diff("src/discount.test.ts", base, head)
+    if cases == "[[0, 50]]":
+        assert len(diff.deleted) == 1  # one case cannot replace two tests
+    else:
+        assert not diff.deleted
+        assert sorted(r.how for r in diff.rewritten) == ["in place", "merged"]
+
+
 HARNESS = """\
 const assert = require("node:assert");
 const { classify } = require("./privacy-check");

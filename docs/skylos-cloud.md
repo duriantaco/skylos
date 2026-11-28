@@ -50,7 +50,11 @@ and versions.
    Done receipt along: the one `skylos done` already wrote for this commit,
    or it runs `skylos done` first, against the branch pull requests merge
    into, and prints its `Verdict:` line. A failed Done does not stop the
-   upload; Skylos Cloud gets the receipt with its verdict. With uncommitted
+   upload; Skylos Cloud gets the receipt with its verdict. A receipt that
+   compared the commit with itself checked nothing and is never sent. When
+   the commit has no changes from that branch (on `main` itself, for
+   example), Done does not run and the `Sent:` line says `no Done receipt: no
+   changes from the branch this merges into`. With uncommitted
    changes the receipt could not name a clean commit, so it prints
    `Done receipt not sent: commit your changes first (the receipt must name a
    clean commit)` and sends the findings alone. `--done-receipt FILE` sends a

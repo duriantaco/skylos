@@ -62,9 +62,8 @@ update pull request first) and in one from `skylos cicd init` (run it again).
 Only the default-branch scan reads the key. Pull request jobs never receive it,
 and a key secret on its own does nothing without the variable.
 
-`skylos agent verify`, `agent scan`, `agent security-quick`,
-`agent security-deep` and `agent remediate` stay available when you want to
-run one AI pass on its own.
+`skylos agent verify`, `agent scan`, `agent security-deep` and
+`agent remediate` stay available when you want to run one AI pass on its own.
 
 ## What is sent where
 

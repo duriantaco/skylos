@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from skylos.done.base import Comparison, open_comparison
+from skylos.done.base import Comparison, open_comparison, open_default_comparison
 from skylos.done.checks import CHECKS, RUN_ORDER, CheckContext, CheckResult, run_check
 from skylos.done.config import (
     CHECK_IDS,
@@ -32,7 +32,19 @@ class CheckOutcome:
 
     @property
     def blocking(self) -> bool:
-        return self.mode == "block" and self.result.status != "pass"
+        return (
+            self.mode == "block"
+            and self.result.status != "pass"
+            and not optional_skip(self.result)
+        )
+
+
+def optional_skip(result: CheckResult) -> bool:
+    """A check that could not look at part of the change (test files in a
+    language Skylos cannot read) says so as "skipped" without blocking."""
+    return result.status == "skipped" and bool(
+        result.evidence.get("not_checked_languages")
+    )
 
 
 @dataclass
@@ -63,6 +75,8 @@ def run(
         from skylos.done.session import open_session_comparison
 
         comparison = open_session_comparison(path, session_id)
+    elif base_ref is None:
+        comparison = open_default_comparison(path)
     else:
         comparison = open_comparison(path, base_ref)
     # The change under review never supplies its own settings: they come
@@ -139,7 +153,7 @@ def evaluate(
             )
         else:
             result = run_check(check_id, ctx)
-        if mode == "block" and result.status == "skipped":
+        if mode == "block" and result.status == "skipped" and not optional_skip(result):
             result.status = "incomplete"
         results[check_id] = CheckOutcome(mode, result)
     checks = [results[check_id] for check_id in CHECK_IDS]
@@ -192,7 +206,11 @@ def _has_test_evidence(config: DoneConfig) -> bool:
 
 def decide_verdict(checks: list[CheckOutcome]) -> str:
     """Only blocking checks decide; advise and shadow checks are reported."""
-    statuses = {c.result.status for c in checks if c.mode == "block"}
+    statuses = {
+        c.result.status
+        for c in checks
+        if c.mode == "block" and not optional_skip(c.result)
+    }
     if "fail" in statuses:
         return "fail"
     if statuses - {"pass"}:

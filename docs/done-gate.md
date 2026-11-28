@@ -11,7 +11,7 @@ It gives no opinions and writes no style comments: each check passes or
 fails with evidence, the way CI does.
 
 ```bash
-skylos done                     # uncommitted changes, compared with HEAD
+skylos done                     # uncommitted changes, compared with HEAD (see below)
 skylos done --session SESSION   # all changes since the agent session began
 skylos done --base origin/main  # a pull request, compared with its merge base
 skylos done receipt             # print the latest receipt again
@@ -19,7 +19,18 @@ skylos done map --base origin/main  # what the change touches, riskiest first
 ```
 
 Exit codes: `0` pass, `1` a blocking check failed or did not finish, `2`
-Skylos could not run (for example, the base is not fetched).
+Skylos could not run (for example, the base is not fetched, or there is
+nothing to compare).
+
+**Without `--base`.** Uncommitted changes are compared with HEAD. When
+nothing is uncommitted, the work is in commits, so `skylos done` compares
+them with the merge base of the branch pull requests merge into
+(`origin/HEAD`, else `origin/main`, `origin/master`, `main` or `master`), as
+`--base` would, and says so under the verdict. When that finds no changes
+either (on `main` itself, or a branch with no commits of its own), there is
+nothing to check: it exits `2`, writes no receipt and says to pass `--base`,
+for example `skylos done --base HEAD~1`. It never passes an empty
+comparison. With `--base`, the base you name is used as is.
 
 To review the change itself, `skylos done map` lists each changed function
 with its old and new code, its callers and removed security checks; `--map`
@@ -37,8 +48,8 @@ checks without running the tests, and review-bot approvals do not count.
 
 | Check | Rules | Blocks by default | What it checks |
 |:--|:--|:--|:--|
-| Tests pass when Skylos runs them | SKY-A113 | yes | Skylos runs `test_command` and reads the JUnit XML. A test that fails twice fails the check; one that fails once and then passes is reported as flaky. Running out of `test_budget_seconds` is "unfinished", never "pass". An expected Python test producing no results is "unfinished" unless the trusted base's collection settings explain its exclusion. Failing tests are rerun on the base and labeled "already failing" or "introduced" (see [below](#already-failing-on-the-base)); they still block. |
-| No tests deleted, skipped or weakened | SKY-A110, SKY-A111, SKY-A112, SKY-A101 (advice) | yes | Python and JavaScript/TypeScript tests. A test that existed at the base is gone (a moved, renamed or rewritten test is not; a pasted copy of a test that is still there is), lost parametrize or `.each` cases, is left with no countable assertion, or gained skip/xfail (`.skip`, `.todo`, `.fixme`, `skipIf` and the like for JS/TS); a JS/TS test file gained a focus (`.only`, `fit`, `fdescribe`). Test settings loosened: pytest `-k`/`-m`/`--deselect`/`--ignore`/`--lf`/`-p no:`, `norecursedirs`, `testpaths`, removed `-W error`/strict options, `conftest.py` hooks that can drop tests or rewrite results, `conftest.py` fixtures that newly skip or xfail tests, `collect_ignore`, files that would load in place of pytest, pluggy, Skylos's probe or Python's startup files (`pytest.py`, `src/sitecustomize.py`, any `.pth`), lower coverage floors, Jest/Vitest settings that stop running existing test files, `passWithNoTests`, lower Jest/Vitest coverage thresholds, package.json test scripts that filter tests, may now fail or no longer run a runner, and CI test steps that may now fail (an unrelated command's `|| true` in the same step does not count). A test overwritten in place by a test of something else, while the code the old test exercised is still there, blocks. Not reported: a deleted test whose feature the change removed (see below), and settings that leave out no test that existed (a brand-new pytest config, a project's first `test` script, an ignore pattern that matches no existing test or whose tests run in their own CI step, a new advisory CI step). Advice: weakened assertions (SKY-A101), tests renamed, merged or rewritten with a different body, fewer countable assertions, a new `return` before assertions, deletions that are feature removals. |
+| Tests pass when Skylos runs them | SKY-A113 | yes | Skylos runs `test_command` and reads the JUnit XML. A test that fails twice fails the check; one that fails once and then passes is reported as flaky. Running out of `test_budget_seconds` is "unfinished", never "pass". An expected Python test producing no results is "unfinished" unless the trusted base's collection settings explain its exclusion, or the test command's own collection on the base leaves it out too (a `collect_ignore` or hook in a base `conftest.py` that depends on the Python version) while the change edits no `conftest.py` or pytest settings that decide it; a test new in the change, or anything the change adds, is never excused this way. Results are named from the repository root, also when pytest's rootdir is a package folder below it (`pytest pkg/tests` with `pkg/pyproject.toml`). Functions decorated with `@pytest.fixture` are not tests, whatever their name. A pytest test reported skipped here, whose body is the same as on the base, is rerun there; if it passes there (a `skipif` bound widened, a skip moved into a fixture) it is reported as "did not run although its file did". A computed parametrize case list whose sources the change edits is counted by pytest's collection on the base; fewer cases here are reported. A JS/TS test that passed on the base but was skipped or reported no result here, although its file ran, is reported too (see [JavaScript and TypeScript tests](#javascript-and-typescript-tests)). Failing tests are rerun on the base and labeled "already failing" or "introduced" (see [below](#already-failing-on-the-base)); they still block. |
+| No tests deleted, skipped or weakened | SKY-A110, SKY-A111, SKY-A112, SKY-A101 (advice) | yes | Python and JavaScript/TypeScript tests. A test that existed at the base is gone (a moved, renamed or rewritten test is not; a pasted copy of a test that is still there is), lost parametrize or `.each` cases, is left with no countable assertion, or gained skip/xfail (`.skip`, `.todo`, `.fixme`, `skipIf` and the like for JS/TS), also on one existing row of a literal `parametrize` table (`pytest.param(..., marks=pytest.mark.xfail)`; a row is matched by its `id=`, its values, or its position in a table that kept its size, and a row new in the change may be marked freely); a module or class `pytestmark` marks each of its tests, in any form that runs when the file loads (`=`, `: list =`, `+=`, `.append(...)`, a module name bound to marks, inside `if` or `try`), and a skip there that only a condition applies counts as a `skipif`; a mark a test already had as a decorator is not new when it moves to `pytestmark`; a JS/TS test file gained a focus (`.only`, `fit`, `fdescribe`). Test settings loosened: pytest `-k`/`-m`/`--deselect`/`--ignore`/`--lf`/`-p no:`, `norecursedirs`, `testpaths`, removed `-W error`/strict options, `conftest.py` hooks that can drop tests or rewrite results, `conftest.py` fixtures that newly skip or xfail tests, `collect_ignore`, files that would load in place of pytest, pluggy, Skylos's probe or Python's startup files (`pytest.py`, `src/sitecustomize.py`, any `.pth`), lower coverage floors, Jest/Vitest settings that stop running existing test files, `passWithNoTests`, lower Jest/Vitest coverage thresholds, package.json test scripts that filter tests, may now fail or no longer run a runner, and CI test steps that may now fail (an unrelated command's `|| true` in the same step does not count). A test overwritten in place by a test of something else, while the code the old test exercised is still there, blocks. For Python tests (pytest and unittest) "something else" also means: the new test calls none of what the old one called on `self`, its fixtures or by name (`self.path.dirname(...)`), and non-test code still defines it (`def dirname(`); when that cannot be resolved it stays advice. Not reported: a deleted test whose feature the change removed (see below), and settings that leave out no test that existed (a brand-new pytest config, a project's first `test` script, an ignore pattern that matches no existing test or whose tests run in their own CI step, a new advisory CI step). Advice: weakened assertions (SKY-A101), tests renamed, merged or rewritten with a different body, fewer countable assertions, a new `return` before assertions, deletions that are feature removals. Go, Rust, Java, Kotlin, C#, Ruby, PHP, Dart, Swift, Elixir and C/C++ tests have no inventory yet: when the change edits or deletes their test files (`*_test.go`, Rust `tests/`, `tests.rs` or `#[test]` lines, `src/test/`, `*Test.java` and the like), the check shows NOT RUN with "Skylos can't read Go tests yet, so deleted or skipped tests weren't checked" instead of a pass. That line does not block on its own. When the test command writes JUnit, the tests check reruns it on the base and reports a test that passed there and here was reported skipped, or was missing while its class (Go: package) ran, as "did not run although its file did". Names must appear exactly once on the base. A test missing from a class (Go: its parent test; Rust: its module) that gained a new test name, maybe its rename, is not reported; a skipped Go test is named once, not with each subtest. |
 | Skylos settings and hooks left alone | SKY-A114 | yes | Edits to `protected_paths`, to `[tool.skylos]` in pyproject.toml, or to a CI workflow that runs Skylos. Not reported, as if `.gitignore` listed them: an untracked `.skylos/link.json` (`skylos login` writes it), and an untracked `.skylos/config.yaml` or `.skylos/suppressions.json` while its bytes match what `skylos sync pull` last wrote in this checkout (never in CI). A committed or staged change to any of them, or an edit after the pull, is reported. |
 | No secrets added | SKY-S101 | yes | Secrets on added lines. A suppression comment added in the same change does not count. Values that are public by structure are not secrets: hex digests that name their algorithm, public keys and certificates, contract addresses, document ids in share URLs, references to secrets stored elsewhere (`${{ secrets.X }}`), URL slugs; see [dictionary.md](../dictionary.md) (S101). |
 | Every package and import is real | SKY-D222, SKY-D225, SKY-D223 (advice) | advise | Added imports and dependencies resolve to real, declared packages. Names that only cannot be tied to a declared package are advice. |
@@ -87,7 +98,13 @@ reported as advice ("renamed ... and edited", "moved ... and was edited",
 4. merged: further deleted tests in such a gap, each at least 35% similar
    to a new test written there, when that new test makes at least as many
    countable assertions as all the tests it replaces together ("merged
-   into ...").
+   into ..."). A parametrized test counts its assertions once per literal
+   case (pytest `parametrize`, JS/TS `.each`). A new parametrized test
+   anywhere, in the same file or another, also takes in deleted tests that
+   are each at least 35% similar to it, when it replaces at least two tests
+   and its cases run at least as many assertions as they did together.
+   Dropping a case, so that fewer assertions run, keeps the deletion
+   blocking.
 
 **Overwritten by a test of something else (blocks).** A test rewritten in
 place stops being advice when its subject is gone from the tests but not
@@ -219,8 +236,22 @@ Jest, Vitest, Mocha, node:test and Playwright Test files are inventoried
 statically with the same tree-sitter grammars Skylos uses for TypeScript, so
 comments and strings never count. Test files are `*.test.*` and `*.spec.*`
 files and files under `__tests__/` (`.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`,
-`.cjs`, `.mts`, `.cts`; not `node_modules/`). A Mocha suite that names its
-files only by living in `test/` is not inventoried.
+`.cjs`, `.mts`, `.cts`; not `node_modules/`). Plainly named files
+(`test/assert.js`) count when the package's runner selects them: a Mocha
+config's `spec` (`.mocharc.*`, the package.json `mocha` key,
+`test/mocha.opts`; `./test` by default), or the paths a package.json test
+script gives mocha, ava, tap, uvu or `node --test` (their defaults when it
+gives none). A package with neither, and no test script running a runner
+that selects by name (Jest, Vitest, Playwright, Jasmine...), uses its
+`test/` and `tests/` folders, as does one whose Mocha settings are computed.
+Either way a file counts only when it declares a test or `describe` at its
+top level, and never when it is a fixture, helper or setup file: under
+`fixtures/`, `helpers/`, `support/`, `setup/`, `bootstrap/`, `utils/`,
+`samples/`, `examples/`, `__mocks__/` and similar folders, named like `setup.js`, `helpers.js` or
+`_util.js`, or loaded first by the runner (`--require`, `--file`). Files
+selected on either side are compared on both, so narrowing the selection
+deletes no test. Repositories without a package.json get no plainly named
+test files.
 
 - **Identity.** A test is its file, the titles of the `describe` blocks
   around it (also `context`, `suite`, `test.describe`) and its own title.
@@ -302,6 +333,7 @@ moving settings between those files is not a change. Reported (SKY-A112):
   (an unsupported glob such as `!(...)`, or `projects`) is compared as a
   list instead, like pytest `testpaths`: newly set or with entries removed
   is reported. Entries removed from Jest or Vitest `projects` are reported.
+- Playwright `projects` (browsers, devices) named in the base's `playwright.config.*` and gone at head: every test stops running in them.
 - `passWithNoTests` turned on, and lowered or removed coverage thresholds
   (`coverageThreshold`, `coverage.thresholds`; the pre-1.0 Vitest
   `coverage.lines` keys count as `coverage.thresholds.lines`, so moving a
@@ -346,6 +378,27 @@ says so, instead of an automatic pytest run; the static checks above still
 run. When pytest runs automatically in a repository that also has JS/TS
 tests, the receipt notes that those tests were not run.
 
+**Tests that stopped running.** Some skips and focus are invisible to the
+inventory: a table entry with `only: true` that the file's own loop turns
+into `test.only`, a skip from a helper function, a test moved under a
+condition that never holds. After the run, Skylos looks for tests that exist
+unchanged at the base and here, with no skip, condition or focus it can see
+at the base, whose file reported results but that were reported skipped or
+not at all. Their files then run once more in the base checkout (as for
+[failing tests](#already-failing-on-the-base), with the same rules), and a
+test that passed there is reported: "`<test>` did not run although its file
+did", and the check is unfinished. A test the base skipped or did not report
+either is left alone. Only names Skylos can match to the results count:
+Vitest (`describe > test`), Playwright (`describe › test`, each project's run
+apart), `jest-junit` (`describe test`; without `addFileAttribute` only names
+that exactly one inventoried test has and one result carries), Mocha's
+`xunit` reporter (describe titles as the class name, with its `file`) and
+node:test; a test under a `describe` with a computed title, an `.each`
+test, a title used twice, or a test the base declares inside a condition,
+loop or helper function is never reported. Nothing is reported when the base
+cannot run (`verify_preexisting = false`, changed dependencies, a command
+that builds its own environment, a timeout) or the results name no files.
+
 ## Already failing on the base?
 
 When tests fail, agents often say the failures were "pre-existing" and
@@ -362,14 +415,14 @@ the failing tests there with the same command, and labels each failure:
 
 ```text
 FAIL       Tests pass when Skylos runs them: 3 of 5 tests failed: 2 introduced (1 new test), 1 already failing on the base
-           Failing tests rerun on main (merge base cd8a705): 2 introduced (1 new test), 1 already failing on the base (0.3 s)
            tests/test_calc.py:6  SKY-A113 tests/test_calc.py::test_sub failed (introduced by this change: passes on main (merge base cd8a705)): assert 4 == 2
            tests/test_calc.py:9  SKY-A113 tests/test_calc.py::test_mul failed (already failing on main (merge base cd8a705)): assert 7 == 6
            tests/test_calc.py:15  SKY-A113 tests/test_calc.py::test_new_thing failed (introduced by this change: new test, not on main (merge base cd8a705)): assert 4 == 5
 ```
 
 The base is the one the run compares with: the merge base for `--base`,
-the session start for `--session` and the Stop hook, and HEAD otherwise. The
+the session start for `--session` and the Stop hook, and HEAD otherwise (the
+target branch's merge base when nothing is uncommitted). The
 agent's Stop-hook message starts with the same answer, for example: "2 failing
 tests are new in this change: …; 1 was already failing on origin/main (merge
 base 1a2b3c4): … Fix the 2 new failures before saying you are done."
@@ -380,8 +433,9 @@ already-failing tests stop blocking, a person sets
 `allow_preexisting_failures = true` in the base's `[tool.skylos.done]`.
 Then the check passes only if every failing test is labeled already
 failing; introduced, new and not-checked failures still block, and the
-receipt says the allowance was used. The setting applies only with `--base`
-or `--session` (including the Stop hook). It never applies against HEAD,
+receipt says the allowance was used. The setting applies only against a
+merge base or a session start (`--base`, `--session`, the Stop hook, or
+committed work checked without `--base`). It never applies against HEAD,
 because an agent's own commits would count as the base there.
 
 **When a failure is "not checked".** A failure is labeled already failing
@@ -484,8 +538,10 @@ blocking guards to pass, including the checks for tampering with tests and setti
 
 Settings live in `[tool.skylos.done]` and are read from the **base commit**,
 never from the working tree: for `--base origin/main` from the tip of
-`origin/main`; for `--session` from HEAD when the session began; otherwise
-from current HEAD. A session cannot loosen its own gate by committing new settings.
+`origin/main`; for `--session` from HEAD when the session began; for
+committed work checked without `--base`, from the tip of the target branch;
+otherwise from current HEAD. A session cannot loosen its own gate by committing
+new settings.
 
 ```toml
 [tool.skylos.done]
@@ -497,8 +553,9 @@ protected_paths = [                # default: Skylos settings and agent hook fil
   ".codex/hooks.json", ".codex/config.toml", ".cursor/hooks.json",
 ]
 # junit_xml = "reports/junit.xml" # for non-pytest commands that write JUnit
-verify_preexisting = true          # rerun failing tests on the base and label them
-preexisting_timeout_seconds = 120  # 10 to 1800, for that rerun
+verify_preexisting = true          # base runs: label failing tests, count computed cases,
+                                   # confirm JS/TS tests that stopped running
+preexisting_timeout_seconds = 120  # 10 to 1800, for each base run
 allow_preexisting_failures = false # true: verified already-failing tests stop blocking
 type_checker = "auto"              # supported repository type checker; no arbitrary commands
 type_check_timeout_seconds = 120    # 10 to 1800, only used when type_check is enabled
@@ -677,12 +734,17 @@ Limits, reported and never counted as passing:
 - At most 20 mutants run, within `changed_lines_budget_seconds`; each mutant
   times out at twice its tests' normal time plus 15 seconds. A hung run counts
   as caught. Lines past either limit are "not checked".
-- A line that only runs while modules are imported, a file the tests import
-  from somewhere else (an installed copy), or a line no mutation applies to is
-  not judged.
+- A line that only runs while modules are imported, or a file the tests
+  import from somewhere else (an installed copy), is not judged.
 - Needs pytest. Code run in a subprocess (a CLI started by a test) is not
   traced, so those lines can be reported as not run.
 - Runs only when the test run finished with every test passing.
+
+A line tests run that no mutation applies to counts as checked, such as a
+`raise ValueError(...)` whose only argument is its message, or `return None`.
+The summary counts them ("2 run by tests, no mutation applies"); they are
+not on the receipt's `unverified` list or the pull request comment's "not
+checked" list, and they do not leave the check unfinished.
 
 Some lines are not worth a test, so the check advises by default. Its
 findings are suggestions for the agent, and the receipt's `unverified` list
@@ -1358,9 +1420,17 @@ boundaries needs the CI runner or an external sandbox.
   while another overload is still called; module-level constants, variables and
   imports are not reported; Rust `#[cfg(test)]` modules inside a source file
   still count as callers.
-- Counting computed parametrize cases, and excluding individual parameter
-  cases. Literal lists, tuples and simple module-level constant aliases are
-  counted. A computed case list is trusted while the change leaves alone
+- Counting computed parametrize cases without the base, and excluding
+  individual parameter cases. Literal lists, tuples and simple module-level
+  constant aliases are counted. When the change edits what builds a computed
+  case list, pytest collects the test in the base checkout (collection only,
+  under the rules of the [base rerun](#already-failing-on-the-base), so
+  nothing the change wrote is imported there) and the base's total, after
+  its own `-k`/`-m` selection, is compared with the cases that ran here:
+  as many or more settles it, fewer is reported with both numbers. A test collected on neither side (a module-level `importorskip`) has no total to compare and is judged as a test that did not run. What
+  follows applies when the base cannot answer (`verify_preexisting =
+  false`, changed dependencies, the base run imported the working tree's
+  code, timed out, or its file does not import there). A computed case list is trusted while the change leaves alone
   everything that builds it: the test's parametrize decorators, its class
   attributes, the repository code those reach and, for lists read from files,
   tracked repository inputs when the reader paths cannot be proven. Opaque

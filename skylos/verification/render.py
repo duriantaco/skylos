@@ -65,22 +65,52 @@ def _reasons(value: Any, *, indent: str = "  ") -> list[str]:
     return lines
 
 
+_SEVERITY_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+
+
+def _same_defect_groups(findings: list[dict]) -> list[list[dict]]:
+    """Group findings on one file line that share a fix, most severe first.
+
+    Two rules often flag one defect (eval of model output is both SKY-D201
+    and SKY-D262). Findings without a line or a fix are never merged.
+    """
+    groups: dict[object, list[dict]] = {}
+    for index, finding in enumerate(findings):
+        location = _location(finding)
+        fix = _text(finding.get("suggested_fix"))
+        has_line = location.rpartition(":")[2].isdigit()
+        key = (location, fix) if fix and has_line else index
+        groups.setdefault(key, []).append(finding)
+    return [
+        sorted(
+            group,
+            key=lambda row: _SEVERITY_RANK.get(_text(row.get("severity")).upper(), 5),
+        )
+        for group in groups.values()
+    ]
+
+
 def _findings(payload: dict) -> list[str]:
     findings = _rows(payload.get("findings"))
     if not findings:
         return []
     lines = ["", f"Code issues ({len(findings)})"]
-    for finding in findings[:_DISPLAY_LIMIT]:
-        rule = _text(finding.get("rule_id"), "Finding")
-        severity = _text(finding.get("severity"))
-        label = f"{rule} [{severity}]" if severity else rule
-        lines.append(f"  {_location(finding)} — {label}")
-        lines.append(f"    {_text(finding.get('message'), 'Review this finding.')}")
-        fix = _text(finding.get("suggested_fix"))
+    groups = _same_defect_groups(findings)
+    for group in groups[:_DISPLAY_LIMIT]:
+        labels = []
+        for finding in group:
+            rule = _text(finding.get("rule_id"), "Finding")
+            severity = _text(finding.get("severity"))
+            labels.append(f"{rule} [{severity}]" if severity else rule)
+        first = group[0]
+        lines.append(f"  {_location(first)} — {', '.join(labels)}")
+        lines.append(f"    {_text(first.get('message'), 'Review this finding.')}")
+        fix = _text(first.get("suggested_fix"))
         if fix:
             lines.append(f"    Suggested fix: {fix}")
-    if len(findings) > _DISPLAY_LIMIT:
-        lines.append(f"  {len(findings) - _DISPLAY_LIMIT} more code issues omitted.")
+    omitted = sum(len(group) for group in groups[_DISPLAY_LIMIT:])
+    if omitted:
+        lines.append(f"  {omitted} more code issues omitted.")
     return lines
 
 

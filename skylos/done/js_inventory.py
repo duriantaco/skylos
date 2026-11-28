@@ -2,9 +2,10 @@
 
 The Jest, Vitest, Mocha, node:test and Playwright Test counterpart of
 ``inventory.py``. Test files are ``*.test.*`` and ``*.spec.*`` files and files
-under ``__tests__/`` (JS, JSX, TS, TSX, MJS, CJS, MTS, CTS), read with the
-tree-sitter TypeScript grammars Skylos already uses, so comments and strings
-never count as tests.
+under ``__tests__/`` (JS, JSX, TS, TSX, MJS, CJS, MTS, CTS), and the plainly
+named files a Mocha, AVA, tap, uvu or node:test setup runs as tests
+(``js_test_files.py``), read with the tree-sitter TypeScript grammars Skylos
+already uses, so comments and strings never count as tests.
 
 A test is identified by its file, the titles of the describe blocks around
 it and its own title. Only string-literal titles are inventoried: a test
@@ -80,6 +81,11 @@ _HOOKS = {
     "suiteTeardown",
 }
 _FUNCTIONS = {"arrow_function", "function_expression", "function", "generator_function"}
+# What may stand between a test call and the callback body that declares it
+# for the test to be declared exactly once, unconditionally.
+_DIRECT_PARENTS = frozenset(
+    {"expression_statement", "await_expression", "parenthesized_expression"}
+)
 # Functions that bind their own ``this`` (arrow functions do not).
 _THIS_BINDERS = {
     "function_expression",
@@ -106,6 +112,16 @@ class JsTestItem(TestItem):
     # False for it.todo(title) and for a test declared without a callback:
     # a test that never ran, so removing it deletes nothing.
     has_body: bool = True
+    # Every describe around it has a literal title, so its name in the test
+    # results is known.
+    literal_scope: bool = field(default=True, compare=False)
+    # It and the describes around it are declared straight in their parent's
+    # callback (no condition, loop, block or helper function around them), so
+    # it is declared exactly once, unconditionally.
+    direct: bool = field(default=True, compare=False)
+    # node:test: it declares subtests (``t.test(...)``), so its results come
+    # as a suite of them rather than a result of its own.
+    has_subtests: bool = field(default=False, compare=False)
 
     @property
     def local_id(self) -> str:
@@ -128,6 +144,9 @@ class JsInventory:
     tests: list[JsTestItem] = field(default_factory=list)
     focus: list[FocusSite] = field(default_factory=list)
     clean: bool = True  # parsed without syntax errors
+    # The file declares a test or describe block at its top level, as a test
+    # file does and a module of shared test helpers does not.
+    top_level: bool = False
 
     def extend(self, other: JsInventory) -> None:
         self.tests.extend(other.tests)
@@ -145,18 +164,44 @@ def is_js_test_file(path: str) -> bool:
     return stem.endswith((".test", ".spec")) or "__tests__" in pure.parts[:-1]
 
 
-def collect_js_tests(path: str, source: str | None) -> JsInventory:
-    """Tests and focus calls in one JS/TS test file (empty when it is not one)."""
-    if source is None or not is_js_test_file(path):
+def collect_js_tests(
+    path: str, source: str | None, *, selected: bool = False
+) -> JsInventory:
+    """Tests and focus calls in one JS/TS test file (empty when it is not one).
+
+    ``selected``: the repository's test runner selects the file by location
+    (see ``js_test_files.py``), whatever its name."""
+    if source is None or not (
+        is_js_test_file(path) or (selected and path.endswith(JS_SUFFIXES))
+    ):
         return JsInventory()
     root = _parse(path, source)
     if root is None:
         return JsInventory(clean=False)
-    collector = _Collector(path, *_assertion_helpers(root), harness=_harness(root))
+    harness = _harness(root)
+    collector = _Collector(path, *_assertion_helpers(root), harness=harness)
     collector.walk(root)
     inventory = collector.finish()
     inventory.clean = not root.has_error
+    inventory.top_level = _declares_top_level(root, harness)
     return inventory
+
+
+def _declares_top_level(root, harness: frozenset[str]) -> bool:
+    """A test or describe call as a statement of the file itself."""
+    for node in root.named_children:
+        if node.type != "expression_statement" or not node.named_children:
+            continue
+        expression = node.named_children[0]
+        while expression.type in {"await_expression", "parenthesized_expression"}:
+            if not expression.named_children:
+                break
+            expression = expression.named_children[0]
+        if expression.type == "call_expression":
+            classified = _classify(expression, harness=harness)
+            if classified is not None and classified[0] == "decl":
+                return True
+    return False
 
 
 def newly_focused(
@@ -1455,6 +1500,10 @@ class _Scope:
         "context",
         "skip_names",
         "title",
+        "body",
+        "literal",
+        "direct",
+        "has_subtests",
     )
 
     def __init__(
@@ -1467,8 +1516,15 @@ class _Scope:
         context: dict[str, frozenset[str]] | None = None,
         skip_names: frozenset[str] = frozenset(),
         title: str = "",
+        body=None,
+        literal: bool = True,
+        direct: bool = True,
     ) -> None:
         self.title = title
+        self.body = body
+        self.literal = literal
+        self.direct = direct
+        self.has_subtests = False
         self.kind = kind
         self.parent = parent
         self.titles = titles
@@ -1495,7 +1551,7 @@ class _Collector:
         self.focus: list[FocusSite] = []
 
     def walk(self, root) -> None:
-        file_scope = _Scope("file", None, (), set(), (False, None))
+        file_scope = _Scope("file", None, (), set(), (False, None), body=root)
         # (node, scope, the scope whose callback owns ``this`` here)
         stack: list[tuple[object, _Scope, _Scope | None]] = [(root, file_scope, None)]
         while stack:
@@ -1542,12 +1598,14 @@ class _Collector:
             titles = (*scope.titles, own_title)
         elif subtest:
             titles = (*scope.titles, scope.title)
+            scope.has_subtests = True
             decl.focus = None  # only with --test-only; never recorded
         else:
             titles = scope.titles
         context, skip_names = (
             _context_names(decl.callback) if decl.kind == "test" else ({}, frozenset())
         )
+        body = _callback_body(decl.callback)
         child = _Scope(
             decl.kind,
             scope,
@@ -1557,10 +1615,12 @@ class _Collector:
             context,
             skip_names,
             own_title,
+            body=body,
+            literal=scope.literal and decl.title is not None,
+            direct=scope.direct and _declared_directly(node, scope.body),
         )
         if decl.kind == "test":
             self.records.append((child, decl, node))
-        body = _callback_body(decl.callback)
         if decl.focus:
             self.focus.append(
                 FocusSite(
@@ -1666,6 +1726,9 @@ class _Collector:
                     end_line=node.end_point[0] + 1,
                     parametrized=params[0],
                     has_body=body is not None,
+                    literal_scope=scope.literal,
+                    direct=scope.direct,
+                    has_subtests=scope.has_subtests,
                     assertions=_test_assertions(
                         decl.callback, self.helpers, self.defined
                     ),
@@ -2389,6 +2452,29 @@ def _constant(node) -> float | str | None:
             sign = _text(node.child_by_field_name("operator"))
             return -inner if sign == "-" else inner
     return None
+
+
+def _declared_directly(node, body) -> bool:
+    """``node`` is a statement of ``body`` itself (or an arrow function's
+    expression body), not inside a condition, loop, block or nested function."""
+    if body is None:
+        return False
+    current = node
+    while current is not None:
+        if _same_node(current, body):
+            return True
+        if current is not node and current.type not in _DIRECT_PARENTS:
+            return False
+        current = current.parent
+    return False
+
+
+def _same_node(first, second) -> bool:
+    return (first.start_byte, first.end_byte, first.type) == (
+        second.start_byte,
+        second.end_byte,
+        second.type,
+    )
 
 
 def _callback_body(callback):

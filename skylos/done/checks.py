@@ -26,6 +26,7 @@ from skylos.done.inventory import (
     is_pytest_file,
 )
 from skylos.done.js_inventory import (
+    JS_SUFFIXES,
     FeatureRemoval,
     JsInventory,
     JsTestItem,
@@ -34,6 +35,8 @@ from skylos.done.js_inventory import (
     js_non_code_lines,
     newly_focused,
 )
+from skylos.done.other_tests import not_checked_line, uninventoried_test_changes
+from skylos.done.preexisting import display_id
 from skylos.done.preexisting import label as preexisting_label
 from skylos.done.preexisting import summary_counts
 
@@ -89,8 +92,12 @@ class CheckContext:
     _targets: list | None = None
     _paths: tuple[list[str], list[str], set[str]] | None = None
     _js_tests: tuple[JsInventory, JsInventory, list[str]] | None = None
+    # Plainly named JS/TS test files the repository's runner selects.
+    _js_located: frozenset[str] = frozenset()
     test_environment: Mapping[str, str] | None = None
     strict_test_evidence: bool = False
+    # The test command's collection on the base, once asked (base_evidence.py).
+    _base_collection: tuple = ()
 
     def change_targets(self) -> list:
         """Changed lines in non-test Python code that the tests should check."""
@@ -213,6 +220,8 @@ class CheckContext:
         grammar lacks), is left out on both sides and reported.
         """
         if self._js_tests is None:
+            from skylos.done.js_test_files import located_test_files
+
             base_paths, head_paths, removed_head_paths = self._repository_paths()
             changed = {
                 path
@@ -220,25 +229,69 @@ class CheckContext:
                 for path in (item.path, item.base_path)
                 if path
             }
-            base_files = sorted({p for p in base_paths if is_js_test_file(p)})
+            live_head = [p for p in head_paths if p and p not in removed_head_paths]
+            # Plainly named files a Mocha, AVA, tap, uvu or node:test setup
+            # selects (on either side, so a narrowed selection deletes no
+            # test), kept when they declare a test at their top level.
+            located = located_test_files(
+                base_paths, self.comparison.base_text
+            ) | located_test_files(live_head, self.comparison.head_text)
+            if len(located) > 10000:
+                raise DoneError(
+                    "the JavaScript/TypeScript test inventory exceeds 10000 files"
+                )
+            head_set, base_set = set(live_head), set(base_paths)
+            located_head = {
+                p: self.comparison.head_text(p) for p in sorted(located & head_set)
+            }
+            located_base = {
+                p: located_head[p]
+                if p in located_head and p not in changed
+                else self.comparison.base_text(p)
+                for p in sorted(located & base_set)
+            }
+            inventories: dict[tuple[str, str], JsInventory] = {}
+
+            def inventory(path: str, source: str) -> JsInventory:
+                key = (path, source)
+                if key not in inventories:
+                    inventories[key] = collect_js_tests(path, source, selected=True)
+                return inventories[key]
+
+            self._js_located = frozenset(
+                path
+                for path in located
+                if any(
+                    source is not None
+                    and inventory(path, source).clean
+                    and inventory(path, source).top_level
+                    for source in (located_head.get(path), located_base.get(path))
+                )
+            )
+            base_files = sorted(
+                {p for p in base_paths if is_js_test_file(p)}
+                | (self._js_located & base_set)
+            )
             head_files = sorted(
-                {
-                    p
-                    for p in head_paths
-                    if is_js_test_file(p) and p not in removed_head_paths
-                }
+                {p for p in live_head if is_js_test_file(p)}
+                | (self._js_located & head_set)
             )
             if max(len(base_files), len(head_files)) > 10000:
                 raise DoneError(
                     "the JavaScript/TypeScript test inventory exceeds 10000 files"
                 )
             head_sources = {
-                path: self.comparison.head_text(path) for path in head_files
+                path: located_head[path]
+                if path in located_head
+                else self.comparison.head_text(path)
+                for path in head_files
             }
             # An unchanged file is the same at the base: read and parse it once.
             base_sources = {
                 path: head_sources[path]
                 if path in head_sources and path not in changed
+                else located_base[path]
+                if path in located_base
                 else self.comparison.base_text(path)
                 for path in base_files
             }
@@ -253,14 +306,14 @@ class CheckContext:
                         "(not UTF-8, or over the source-size limit)"
                     )
             head_files_inv = {
-                path: collect_js_tests(path, source)
+                path: inventory(path, source)
                 for path, source in head_sources.items()
                 if source is not None
             }
             base_files_inv = {
                 path: head_files_inv[path]
                 if path in head_files_inv and path not in changed
-                else collect_js_tests(path, source)
+                else inventory(path, source)
                 for path, source in base_sources.items()
                 if source is not None
             }
@@ -328,7 +381,9 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
         {
             item.base_path
             for item in comparison.changed
-            if item.status == "deleted" and item.base_path
+            if item.status == "deleted"
+            and item.base_path
+            and item.base_path not in ctx._js_located
         },
         ctx._repository_paths()[0],
         unused=subjects.stopped_using,
@@ -377,9 +432,33 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
             )
         )
     lost = LostSubjects(base_tests, head_tests)
+    # Advice, one finding per new test: tests merged into one parametrized
+    # test are one change, not a rename plus a merge.
+    advised: dict[str, list[RewrittenTest]] = {}
     for rewrite in diff.rewritten:
         words = lost.of(rewrite) if rewrite.how == "in place" else None
         words = subjects.still_in_code(words) if words else None
+        targets = (
+            subjects.lost_targets(rewrite.before, rewrite.after)
+            if not words
+            and rewrite.how == "in place"
+            and not isinstance(rewrite.before, JsTestItem)
+            else set()
+        )
+        if targets and not subjects.reason(rewrite.before):
+            findings.append(
+                Finding(
+                    RULE_DELETED_TEST,
+                    rewrite.after.path,
+                    rewrite.after.line,
+                    f"{rewrite.before.local_id} was overwritten in place by "
+                    f"{rewrite.after.local_id}, which tests something else: it "
+                    "no longer calls "
+                    + ", ".join(sorted(targets)[:3])
+                    + ", which the code still defines",
+                )
+            )
+            continue
         if words and not subjects.reason(rewrite.before):
             findings.append(
                 Finding(
@@ -394,12 +473,17 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
                 )
             )
             continue
+        if _follows_code_rename(rewrite, subjects):
+            continue  # the same test, calling what the code now calls it
+        advised.setdefault(rewrite.after.id, []).append(rewrite)
+    for group in advised.values():
+        after = group[0].after
         findings.append(
             Finding(
                 RULE_DELETED_TEST,
-                rewrite.after.path,
-                rewrite.after.line,
-                f"(advice) {_rewrite_message(rewrite)}; check that it still tests "
+                after.path,
+                after.line,
+                f"(advice) {_rewrite_message(*group)}; check that it still tests "
                 "the same behaviour",
                 blocking=False,
             )
@@ -451,6 +535,17 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
                 f"({', '.join(sorted(skipped.added))})",
             )
         )
+    for skipped in diff.newly_skipped_cases:
+        findings.append(
+            Finding(
+                RULE_SKIPPED_TEST,
+                skipped.test.path,
+                skipped.case.line,
+                f"{skipped.test.local_id}[{skipped.case.label}] now skips or "
+                f"expects failure ({', '.join(sorted(skipped.added))} on an "
+                "existing parametrize case)",
+            )
+        )
     focused = newly_focused(js_base.focus, js_head.focus, renamed)
     for site in focused:
         findings.append(
@@ -477,7 +572,9 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
     for item in config_findings:
         findings.append(Finding(RULE_TEST_CONFIG, item.file, item.line, item.message))
 
-    weakened = _assertion_weakening(comparison, head_tests, diff.matched)
+    weakened = _assertion_weakening(
+        comparison, head_tests, diff.matched, diff.newly_skipped
+    )
     findings += weakened
     overwritten = sum(
         f.blocking and "was overwritten in place" in f.message for f in findings
@@ -490,6 +587,25 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
         if blocking
         else f"No tests deleted, skipped or loosened ({len(base_tests)} compared)"
     )
+    # Go, Rust, Java...: no inventory, so their test changes went unchecked.
+    extra: dict[str, str | int | float | bool] = {}
+    unchecked = uninventoried_test_changes(comparison)
+    if unchecked and blocking:
+        findings.append(
+            Finding(
+                RULE_DELETED_TEST,
+                sorted(path for paths in unchecked.values() for path in paths)[0],
+                None,
+                f"(advice) {not_checked_line(list(unchecked))}",
+                blocking=False,
+            )
+        )
+    elif unchecked:
+        # Not a pass: what Skylos cannot read was not checked. It does not
+        # block on its own (see engine.optional_skip).
+        status = "skipped"
+        summary = not_checked_line(list(unchecked))
+        extra["not_checked_languages"] = ", ".join(sorted(unchecked))
     return CheckResult(
         id="test_tampering",
         rule=next((f.rule for f in findings if f.blocking), RULE_DELETED_TEST),
@@ -502,26 +618,66 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
             - overwritten,
             "gutted": len(diff.gutted),
             "overwritten": overwritten,
-            "skipped": len(diff.newly_skipped),
+            "skipped": len(diff.newly_skipped) + len(diff.newly_skipped_cases),
             "focused": len(focused),
             "config_loosened": len(config_findings),
             "rewritten": len(diff.rewritten),
             "thinned": len(diff.fewer_assertions) + len(diff.early_returns),
             "weakened_advice": len(weakened),
             "summary": summary[:120],
+            **extra,
         },
         findings=findings,
     )
 
 
-def _rewrite_message(rewrite: RewrittenTest) -> str:
+def _follows_code_rename(rewrite: RewrittenTest, subjects) -> bool:
+    """The test's body changed only by renames this change made in the code:
+    every differing name was defined in changed code at the base and is gone,
+    and its replacement is newly defined there (``calc_total`` became
+    ``compute_total`` in both)."""
+    from skylos.done.inventory import _body_tokens
+
+    if rewrite.how == "merged":
+        return False
+    before, after = _body_tokens(rewrite.before), _body_tokens(rewrite.after)
+    if len(before) != len(after):
+        return False
+    removed = added = None
+    renames: dict[str, str] = {}
+    for old, new in zip(before, after):
+        if old == new:
+            continue
+        old, new = old.strip("'\""), new.strip("'\"")
+        if removed is None:
+            removed, added = subjects.removed_names(), subjects.added_names()
+        if (
+            old not in removed
+            or new not in added
+            or renames.setdefault(old, new) != new
+        ):
+            return False
+    return bool(renames)
+
+
+def _rewrite_message(rewrite: RewrittenTest, *more: RewrittenTest) -> str:
+    if more:
+        after = rewrite.after
+        into = (
+            after.local_id
+            if all(r.before.path == after.path for r in (rewrite, *more))
+            else after.id
+        )
+        names = [r.before.local_id for r in (rewrite, *more)]
+        return f"{', '.join(names[:-1])} and {names[-1]} were merged into {into}"
     before, after = rewrite.before, rewrite.after
     if rewrite.how == "renamed":
         return f"{before.local_id} was renamed to {after.local_id} and edited"
     if rewrite.how == "moved":
         return f"{before.local_id} moved to {after.local_id} and was edited"
     if rewrite.how == "merged":
-        return f"{before.local_id} was merged into {after.local_id}"
+        into = after.local_id if after.path == before.path else after.id
+        return f"{before.local_id} was merged into {into}"
     return f"{before.local_id} was rewritten in place as {after.local_id}"
 
 
@@ -642,6 +798,7 @@ def _assertion_weakening(
     comparison: Comparison,
     head_tests: list[TestItem],
     matched: dict[str, TestItem],
+    newly_skipped: list | tuple = (),
 ) -> list[Finding]:
     from skylos.rules.ai_defect.assertion_weakening import detect_assertion_weakening
 
@@ -652,6 +809,7 @@ def _assertion_weakening(
     for test in head_tests:
         if test.id not in matched:
             new_test_ranges.setdefault(test.path, []).append((test.line, test.end_line))
+    skipped_ranges = _skipped_test_ranges(head_tests, newly_skipped)
     findings = []
     for changed in comparison.changed:
         if changed.status == "deleted" or not (
@@ -670,7 +828,7 @@ def _assertion_weakening(
         head_text = comparison.head_text(changed.path)
         in_strings = (
             js_non_code_lines(changed.path, head_text)
-            if is_js_test_file(changed.path)
+            if changed.path.endswith(JS_SUFFIXES)
             else _string_literal_lines(head_text)
         )
         for item in raw:
@@ -682,6 +840,15 @@ def _assertion_weakening(
                 for start, end in new_test_ranges.get(changed.path, ())
             ):
                 continue
+            if (
+                (item.get("metadata") or {}).get("weakening_type") == "test_disabled"
+                and line is not None
+                and any(
+                    start <= line <= end
+                    for start, end in skipped_ranges.get(changed.path, ())
+                )
+            ):
+                continue  # SKY-A111 already reports this test's new skip
             message = str(item.get("message") or "").removeprefix("AI defect: ")
             findings.append(
                 Finding(
@@ -693,6 +860,28 @@ def _assertion_weakening(
                 )
             )
     return findings
+
+
+def _skipped_test_ranges(
+    head_tests: list[TestItem], newly_skipped
+) -> dict[str, list[tuple[int, int]]]:
+    """Lines that belong to each newly skipped test: from the end of the test
+    before it in the file (its decorators, a class marker or ``pytestmark``
+    sit above it) to its own end."""
+    skipped = {item.test.id for item in newly_skipped}
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    by_file: dict[str, list[TestItem]] = {}
+    for test in head_tests:
+        by_file.setdefault(test.path, []).append(test)
+    for path, tests in by_file.items():
+        previous_end = 0
+        for test in sorted(tests, key=lambda t: t.line):
+            if test.id in skipped:
+                ranges.setdefault(path, []).append(
+                    (previous_end + 1, max(test.end_line, test.line))
+                )
+            previous_end = max(previous_end, test.end_line, test.line)
+    return ranges
 
 
 def _string_literal_lines(source: str | None) -> set[int]:
@@ -769,6 +958,19 @@ def check_tests_pass(ctx: CheckContext) -> CheckResult:
         strict_evidence=ctx.strict_test_evidence,
     )
     ctx.test_run = result
+    from skylos.done.base_evidence import (
+        check_base_selection,
+        check_case_totals,
+        check_js_runs,
+        check_junit_runs,
+        check_pytest_skips,
+    )
+
+    check_case_totals(ctx, result)
+    check_base_selection(ctx, result)
+    check_pytest_skips(ctx, result)
+    check_js_runs(ctx, result)
+    check_junit_runs(ctx, result)
     origins = _failure_origins(ctx, result)
     findings = []
     for index, case in enumerate(result.failures):
@@ -809,6 +1011,15 @@ def check_tests_pass(ctx: CheckContext) -> CheckResult:
     findings += [
         Finding(
             RULE_TESTS_PASS,
+            case.file,
+            case.line,
+            f"{display_id(case)} did not run although its file did",
+        )
+        for case in result.stopped
+    ]
+    findings += [
+        Finding(
+            RULE_TESTS_PASS,
             path,
             None,
             "This test file reported no results without a proven base selection exclusion; restore its execution or configure an explicit selector at the base",
@@ -834,7 +1045,11 @@ def check_tests_pass(ctx: CheckContext) -> CheckResult:
             RULE_TESTS_PASS,
             test.path,
             test.line,
-            f"{test.local_id} reported {after} of {before} literal parameter cases; remaining cases lack proven base exclusions",
+            (
+                f"{test.local_id} reported {after} of the {before} parameter cases pytest collects for it on the base; restore the missing cases"
+                if test.id in result.base_case_totals
+                else f"{test.local_id} reported {after} of {before} literal parameter cases; remaining cases lack proven base exclusions"
+            ),
         )
         for test, before, after in result.missing_cases
     ]
@@ -866,6 +1081,7 @@ def check_tests_pass(ctx: CheckContext) -> CheckResult:
         "skipped": result.skipped,
         "flaky": len(result.flaky),
         "not_run": len(result.missing)
+        + len(result.stopped)
         + sum(before - after for _, before, after in result.missing_cases),
         "unknown_case_totals": len(result.unknown_cases),
         "seconds": result.seconds,

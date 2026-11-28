@@ -16,6 +16,11 @@ names an input or output file.
 * SKYLOS_DONE_SELECT: run only the listed node ids, and record every node id
   pytest collected (the base-commit rerun of failing tests: a test that is not
   collected does not exist there, and asking for it must not abort the run).
+* SKYLOS_DONE_COLLECTED: record the node ids pytest will run once collection
+  and every deselection are done (the base commit's own selection: computed
+  parametrize case totals, and tests the base itself leaves out).
+  Both name node ids from the directory pytest runs in, also when its
+  rootdir is a folder below it.
 * SKYLOS_DONE_MODULES: record which file each imported module came from, so
   a base-commit run that imported the working tree's code is not trusted.
 * SKYLOS_DONE_EVIDENCE: once every other ``pytest_sessionfinish`` has run
@@ -350,16 +355,34 @@ def _per_process(path):
     return f"{path}.{os.getpid()}"
 
 
+def _node_prefix(config):
+    """Node ids are relative to pytest's rootdir. When that is a folder below
+    the directory pytest runs in (a package's own pytest settings), Skylos
+    names tests from the run directory: this is the folder to put first."""
+    try:
+        rootdir = str(getattr(config, "rootpath", None) or config.rootdir)
+        start = str(config.invocation_params.dir)
+        relative = os.path.relpath(_real(rootdir), _real(start))
+    except (AttributeError, OSError, TypeError, ValueError):
+        return ""
+    if relative == "." or relative.startswith(".."):
+        return ""
+    return relative.replace(os.sep, "/") + "/"
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(session, config, items):
     if _SELECT is None:
         return
+    prefix = _node_prefix(config)
     out = _SELECT.get("collected")
     if isinstance(out, str) and out:
-        _write_json(_per_process(out), [item.nodeid for item in items][:_MAX_IDS])
+        _write_json(
+            _per_process(out), [prefix + item.nodeid for item in items][:_MAX_IDS]
+        )
     wanted = {node for node in _SELECT["ids"] if isinstance(node, str)}
-    kept = [item for item in items if item.nodeid in wanted]
-    removed = [item for item in items if item.nodeid not in wanted]
+    kept = [item for item in items if prefix + item.nodeid in wanted]
+    removed = [item for item in items if prefix + item.nodeid not in wanted]
     if removed:
         config.hook.pytest_deselected(items=removed)
     items[:] = kept
@@ -367,6 +390,17 @@ def pytest_collection_modifyitems(session, config, items):
 
 def pytest_deselected(items):
     _deselected.extend(item.nodeid for item in items)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_finish(session):
+    path = os.environ.get("SKYLOS_DONE_COLLECTED")
+    if path:
+        prefix = _node_prefix(session.config)
+        _write_json(
+            _per_process(path),
+            [prefix + item.nodeid for item in session.items][:_MAX_IDS],
+        )
 
 
 def _write_modules():

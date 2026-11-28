@@ -310,6 +310,28 @@ def test_no_canary_fires_for_entry_point(hostile_repo, argv):
     )
 
 
+def test_provenance_base_fallback_fires_no_canary(hostile_repo):
+    """Without origin/main, provenance picks the branch a pull request would
+    merge into, as ``skylos done`` does, and reads its merge base."""
+    import json
+
+    repo, canary = hostile_repo
+    git_dir = repo / ".git"
+    target_ref = (git_dir / "HEAD").read_text().split(" ", 1)[1].strip()
+    sha = (git_dir / target_ref).read_text().strip()
+    # Move to a feature branch by writing the refs, so Git runs no hook.
+    (git_dir / "refs" / "heads" / "feature").write_text(sha + "\n")
+    (git_dir / "HEAD").write_text("ref: refs/heads/feature\n")
+
+    result = _run_cli(repo, "provenance", ".", "--json")
+
+    assert _fired(canary) == []
+    status = json.loads(result.stdout)["status"]
+    assert status["base_ref"] == target_ref.rsplit("/", 1)[1]
+    assert status["base_sha"] == sha
+    assert status["fallback_range"] is False
+
+
 def test_scan_still_produces_results_on_hostile_repo(hostile_repo):
     """The guard degrades coverage at most; it must not blind the scan."""
     repo, canary = hostile_repo

@@ -24,6 +24,11 @@ def format_defense_table(
     owasp_framework: str | None = DEFAULT_OWASP_FRAMEWORK,
     owasp_version: str | int | None = None,
 ) -> str:
+    """One score: each integration's points, then the defense score once.
+
+    Operations checks are listed as not scored, so the listed penalties add up
+    to the points shown. OWASP coverage is drawn only when passed in.
+    """
     lines = []
 
     width = 74
@@ -32,8 +37,7 @@ def format_defense_table(
     lines.append(f"│ {'Skylos AI app safety report':<{width - 1}}│")
     summary = (
         f"Scanned: {files_scanned} files | "
-        f"Found: {integrations_count} LLM integration(s) | "
-        f"Score: {score.score_pct}% ({score.risk_rating})"
+        f"Found: {integrations_count} LLM integration(s)"
     )
     lines.append(f"│ {summary:<{width - 1}}│")
     lines.append("├" + "─" * width + "┤")
@@ -49,31 +53,41 @@ def format_defense_table(
 
         lines.append("")
         lines.append(f"Integration {idx}: {integ_loc}")
-        lines.append(
-            f"  Weighted Score: {integ_score.weighted_score}/{integ_score.weighted_max} "
-            f"({integ_score.score_pct}%) — {integ_score.risk_rating} RISK"
-        )
+        if integ_score.total:
+            lines.append(
+                f"  Points: {integ_score.weighted_score}/{integ_score.weighted_max}"
+            )
 
         sorted_results = sorted(integ_results, key=lambda r: (r.passed, -r.weight))
+        scored = [r for r in sorted_results if r.category == "defense"]
+        not_scored = [r for r in sorted_results if r.category != "defense"]
 
-        for r in sorted_results:
+        for r in scored:
             mark = "✓" if r.passed else "✗"
             weight_str = f"[+{r.weight}]" if r.passed else f"[-{r.weight}]"
             lines.append(f"  {mark} {r.plugin_id:<24} {r.message:<40} {weight_str}")
+        if not_scored:
+            lines.append("  Not scored:")
+            for r in not_scored:
+                mark = "✓" if r.passed else "✗"
+                lines.append(f"  {mark} {r.plugin_id:<24} {r.message}")
 
     lines.append("")
     lines.append("─" * 74)
     lines.append("")
-    lines.append(f"Defense score: {score.score_pct}% ({score.risk_rating})")
-    lines.append(
-        f"  {score.weighted_score}/{score.weighted_max} weighted points | "
-        f"{score.passed}/{score.total} checks passing"
-    )
-
-    if ops_score and ops_score.total > 0:
-        lines.append("")
-        lines.append(f"AI Ops Score: {ops_score.score_pct}% ({ops_score.rating})")
-        lines.append(f"  {ops_score.passed}/{ops_score.total} ops checks passing")
+    if score.total:
+        lines.append(f"Defense score: {score.score_pct}% ({score.risk_rating})")
+        detail = (
+            f"  {score.weighted_score}/{score.weighted_max} points | "
+            f"{score.passed}/{score.total} scored checks pass"
+        )
+        if ops_score and ops_score.total > 0:
+            detail += f" | {ops_score.total} not scored"
+        lines.append(detail)
+    else:
+        lines.append(
+            "Defense score: none — no scored check applied to these integrations"
+        )
 
     if owasp_coverage:
         lines.append("")

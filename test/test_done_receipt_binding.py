@@ -49,7 +49,7 @@ def clean_receipt(tmp_path: Path):
     (root / "app.py").write_text("def total(a, b):\n    return a + b\n")
     _git(root, "add", "app.py")
     _git(root, "commit", "-qm", "initial")
-    receipt = build_receipt(run(root, run_tests=False))
+    receipt = build_receipt(run(root, base_ref="HEAD", run_tests=False))
     path = write_receipt(root, receipt)
     assert path is not None
     return root, receipt, path
@@ -227,7 +227,7 @@ def test_index_hidden_crlf_uses_builtin_normalization(clean_receipt, flag, chang
     _git(root, "commit", "-qm", "configure text normalization")
     (root / "app.py").write_bytes(b"def total(a, b):\r\n    return a + b\r\n")
     _git(root, "add", "app.py")
-    receipt = build_receipt(run(root, run_tests=False))
+    receipt = build_receipt(run(root, base_ref="HEAD", run_tests=False))
     assert receipt["head"]["dirty"] is False
     _git(root, "update-index", flag, "app.py")
     if changed:
@@ -248,7 +248,7 @@ def test_index_hidden_symlink_compares_link_target(clean_receipt, flag):
     target.symlink_to("app.py")
     _git(root, "add", "link.py")
     _git(root, "commit", "-qm", "add tracked symlink")
-    receipt = build_receipt(run(root, run_tests=False))
+    receipt = build_receipt(run(root, base_ref="HEAD", run_tests=False))
     _git(root, "update-index", flag, "link.py")
     index = (root / ".git/index").read_bytes()
     assert receipt_upload_error(receipt, root) is None
@@ -301,7 +301,7 @@ def test_hidden_checkout_transform_is_not_executed_or_approximated(
     # Avoid invoking the configured transform while constructing the fixture.
     _git(root, "add", ".gitattributes")
     _git(root, "commit", "-qm", "set checkout transform")
-    receipt = build_receipt(run(root, run_tests=False))
+    receipt = build_receipt(run(root, base_ref="HEAD", run_tests=False))
     marker = root.parent / "filter-executed"
     code = f"from pathlib import Path; Path({str(marker)!r}).touch()"
     command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
