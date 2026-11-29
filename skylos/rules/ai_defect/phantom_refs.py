@@ -1983,8 +1983,14 @@ def _uses_future_annotations(tree):
     )
 
 
-_SCOPE_NODE_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
-_FUNCTION_SCOPE_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+_COMPREHENSION_SCOPES = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_SCOPE_NODE_TYPES = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.Lambda,
+    ast.ClassDef,
+    *_COMPREHENSION_SCOPES,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1994,8 +2000,8 @@ class _ModuleAstIndex:
     ``scope_chains`` stores, for each Name/Attribute/Call node, the tuple
     of scopes enclosing it ([module, outer, ..., inner]) with the same
     semantics as a parent-map climb: class scopes are invisible from
-    nested functions, and a function's decorator expressions see the
-    function's own enclosing scopes rather than the function scope.
+    nested functions and comprehensions. Function decorators and the first
+    iterable of a comprehension are evaluated in their enclosing scopes.
     ``parent_map`` only holds parents of Attribute/Call nodes — the only
     nodes whose parents the scans query directly. The node lists are in
     ``ast.walk`` (breadth-first) order so consumers that used to walk the
@@ -2035,9 +2041,15 @@ def _build_ast_index(tree):
     import_nodes = []
     scan_nodes = []
 
+    outer_iterable_chains = {}
     todo = deque([(tree, (tree,))])
     while todo:
         node, chain = todo.popleft()
+        if outer_iterable_chains:
+            chain = outer_iterable_chains.pop(node, chain)
+        child_chain = chain
+        decorators = None
+
         if isinstance(node, (ast.Attribute, ast.Call)):
             scope_chains[node] = chain
             scan_nodes.append(node)
@@ -2047,22 +2059,19 @@ def _build_ast_index(tree):
             import_nodes.append(node)
         elif isinstance(node, _SCOPE_NODE_TYPES):
             scope_nodes.append(node)
-            if not isinstance(node, ast.Lambda):
+            if isinstance(node, ast.ClassDef):
+                child_chain = chain + (node,)
                 scan_nodes.append(node)
+            else:
+                child_chain = tuple(
+                    scope for scope in chain if not isinstance(scope, ast.ClassDef)
+                ) + (node,)
+                if isinstance(node, _COMPREHENSION_SCOPES):
+                    outer_iterable_chains[node.generators[0].iter] = chain
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    scan_nodes.append(node)
+                    decorators = node.decorator_list
 
-        is_function_scope = isinstance(node, _FUNCTION_SCOPE_TYPES)
-        if is_function_scope:
-            child_chain = tuple(
-                scope for scope in chain if not isinstance(scope, ast.ClassDef)
-            ) + (node,)
-        elif isinstance(node, ast.ClassDef):
-            child_chain = chain + (node,)
-        else:
-            child_chain = chain
-
-        decorators = (
-            getattr(node, "decorator_list", None) if is_function_scope else None
-        )
         # Inlined ast.iter_child_nodes: this runs once per node of every
         # module in the repo, and the two generator frames it saves are a
         # measurable share of the index build.
@@ -2134,6 +2143,19 @@ def _build_scope_infos(tree, current_module, local_modules, is_package=False):
 
 
 def _collect_scope_info(scope_node, current_module, local_modules, is_package=False):
+    if isinstance(scope_node, _COMPREHENSION_SCOPES):
+        names = {
+            name
+            for generator in scope_node.generators
+            for name in _extract_target_names(generator.target)
+        }
+        return _ScopeInfo(
+            shadowed_names=names,
+            bound_names=names,
+            local_imports={},
+            imported_module_paths={},
+        )
+
     shadowed = set()
     bound = set()
     local_imports = defaultdict(list)

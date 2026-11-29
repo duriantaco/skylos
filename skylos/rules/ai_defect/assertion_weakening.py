@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from itertools import chain, islice
 from pathlib import Path
@@ -217,21 +218,89 @@ class _AssertionEvidence:
     added_broad_expected: list[_ExpectedEvidence]
 
 
-def detect_assertion_weakening(diff_text: str, file_path: str) -> list[dict]:
+def detect_assertion_weakening(
+    diff_text: str,
+    file_path: str,
+    *,
+    read_head_source: Callable[[], str | None] | None = None,
+) -> list[dict]:
     """Return findings when a test diff replaces specific assertions with weak ones."""
     if not _is_test_file(file_path):
         return []
 
     findings: list[dict] = []
     hunks = _parse_hunks(diff_text)
+    non_code_skips: set[int] = set()
+    if read_head_source is not None and Path(file_path).suffix == ".py":
+        candidates = {
+            line.line_no: line.text
+            for hunk in hunks
+            for line in hunk.added
+            if _is_skip_or_xfail(line.text)
+        }
+        if candidates:
+            source = read_head_source()
+            if source is not None:
+                non_code_skips = _python_non_code_skips(source, candidates)
     for hunk, later in zip(hunks, hunks[1:] + [None]):
         hunk.following = later.rows if later else ()
-        findings.extend(_findings_for_hunk(hunk, file_path))
+        findings.extend(_findings_for_hunk(hunk, file_path, non_code_skips))
 
     return findings
 
 
-def _findings_for_hunk(hunk: _Hunk, file_path: str) -> list[dict]:
+def _python_non_code_skips(source: str, candidates: dict[int, str]) -> set[int]:
+    """Find added skip text outside an actual Python call or decorator."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return set()
+
+    code_lines: set[int] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and node.func.lineno in candidates
+            and _is_skip_or_xfail(_python_reference(node.func) + "(")
+        ):
+            code_lines.add(node.func.lineno)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for decorator in node.decorator_list:
+                target = (
+                    decorator.func if isinstance(decorator, ast.Call) else decorator
+                )
+                if target.lineno in candidates and _is_skip_or_xfail(
+                    "@" + _python_reference(target)
+                ):
+                    code_lines.add(target.lineno)
+
+    # Only filter a line when the supplied source agrees with the diff.
+    lines = source.splitlines()
+    return {
+        number
+        for number, text in candidates.items()
+        if number not in code_lines
+        and 1 <= number <= len(lines)
+        and lines[number - 1] == text
+    }
+
+
+def _python_reference(node: ast.expr) -> str:
+    parts = []
+    while isinstance(node, (ast.Attribute, ast.Call)):
+        if isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        else:
+            node = node.func
+    if not isinstance(node, ast.Name):
+        return ""
+    return ".".join((node.id, *reversed(parts)))
+
+
+def _findings_for_hunk(
+    hunk: _Hunk, file_path: str, non_code_skips: set[int]
+) -> list[dict]:
     """One finding per weakened test in the hunk.
 
     The detectors below report the strongest signal of a hunk. A hunk can
@@ -239,11 +308,11 @@ def _findings_for_hunk(hunk: _Hunk, file_path: str) -> list[dict]:
     a weakened assertion in the test before it. The whole-hunk finding is
     kept unchanged; each test's own part then adds what it alone reports.
     """
-    whole = _finding_for_hunk(hunk, file_path)
+    whole = _finding_for_hunk(hunk, file_path, non_code_skips)
     findings: list[dict] = []
     seen: set[tuple[int, str]] = set()
     for part in _split_by_test(hunk):
-        finding = _finding_for_hunk(part, file_path)
+        finding = _finding_for_hunk(part, file_path, non_code_skips)
         if finding is None:
             continue
         key = (finding["line"], finding["metadata"]["weakening_type"])
@@ -325,8 +394,10 @@ def _same_weakening(finding: dict, other: dict) -> bool:
     )
 
 
-def _finding_for_hunk(hunk: _Hunk, file_path: str) -> dict | None:
-    evidence = _collect_assertion_evidence(hunk)
+def _finding_for_hunk(
+    hunk: _Hunk, file_path: str, non_code_skips: set[int]
+) -> dict | None:
+    evidence = _collect_assertion_evidence(hunk, non_code_skips)
     return (
         _skip_finding(evidence, file_path)
         or _snapshot_churn_finding(hunk, file_path)
@@ -339,7 +410,7 @@ def _finding_for_hunk(hunk: _Hunk, file_path: str) -> dict | None:
         or _widened_membership_finding(hunk, file_path)
         or _length_only_finding(hunk, file_path)
         or _behavior_to_existence_finding(hunk, file_path)
-        or _specific_to_broad_finding(evidence, file_path)
+        or _specific_to_broad_finding(hunk, evidence, file_path)
     )
 
 
@@ -607,7 +678,9 @@ def _bracket_depth(text: str) -> int:
     return sum(code.count(c) for c in "([{") - sum(code.count(c) for c in ")]}")
 
 
-def _collect_assertion_evidence(hunk: _Hunk) -> _AssertionEvidence:
+def _collect_assertion_evidence(
+    hunk: _Hunk, non_code_skips: set[int]
+) -> _AssertionEvidence:
     removed_statements = _joined_statements(hunk.removed)
     added_statements = _joined_statements(hunk.added)
     removed_mock_statements = _mock_statements(
@@ -620,7 +693,9 @@ def _collect_assertion_evidence(hunk: _Hunk) -> _AssertionEvidence:
     )
     return _AssertionEvidence(
         removed_strong=[
-            line for line in removed_statements if _is_strong_assertion(line.text)
+            line
+            for line in removed_statements
+            if _is_strong_assertion(line.text) or _checks_specific_text(line.text)
         ],
         added_strong=[
             line for line in added_statements if _is_strong_assertion(line.text)
@@ -632,7 +707,11 @@ def _collect_assertion_evidence(hunk: _Hunk) -> _AssertionEvidence:
         added_exception=[
             line for line in hunk.added if _is_exception_assertion(line.text)
         ],
-        added_skip=[line for line in hunk.added if _is_skip_or_xfail(line.text)],
+        added_skip=[
+            line
+            for line in hunk.added
+            if line.line_no not in non_code_skips and _is_skip_or_xfail(line.text)
+        ],
         removed_negative_test=[
             line for line in hunk.removed if _is_negative_test_declaration(line.text)
         ],
@@ -818,12 +897,18 @@ def _snapshot_churn_finding(hunk: _Hunk, file_path: str) -> dict | None:
 
 
 def _specific_to_broad_finding(
-    evidence: _AssertionEvidence, file_path: str
+    hunk: _Hunk, evidence: _AssertionEvidence, file_path: str
 ) -> dict | None:
     if not evidence.removed_strong or not evidence.added_weak or evidence.added_strong:
         return None
 
     line = evidence.added_weak[0]
+    if (
+        Path(file_path).suffix == ".py"
+        and len(evidence.removed_strong) == len(evidence.added_weak) == 1
+        and _preserves_expected_text(hunk, evidence.removed_strong[0], line)
+    ):
+        return None
     return _make_finding(
         file_path,
         line.line_no,
@@ -832,6 +917,177 @@ def _specific_to_broad_finding(
         evidence_added=line.text,
         weakening_type="specific_to_broad_assertion",
         severity="MEDIUM",
+    )
+
+
+def _assertion_test(text: str) -> ast.expr | None:
+    try:
+        statements = ast.parse(text.strip()).body
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    if len(statements) == 1 and isinstance(statements[0], ast.Assert):
+        return statements[0].test
+    return None
+
+
+def _text_match_parts(text: str) -> tuple[ast.expr, str, ast.expr] | None:
+    if ".startswith" not in text and ".endswith" not in text:
+        return None
+    condition = _assertion_test(text)
+    if (
+        isinstance(condition, ast.Call)
+        and isinstance(condition.func, ast.Attribute)
+        and condition.func.attr in {"startswith", "endswith"}
+        and len(condition.args) == 1
+        and not condition.keywords
+    ):
+        return condition.func.value, condition.func.attr, condition.args[0]
+    return None
+
+
+def _nonempty_fixed_text(node: ast.expr) -> bool:
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, str) and bool(node.value)
+    return False
+
+
+def _checks_specific_text(text: str) -> bool:
+    match = _text_match_parts(text)
+    if match is None:
+        return False
+    _, _, expected = match
+    if isinstance(expected, ast.JoinedStr):
+        return any(_nonempty_fixed_text(part) for part in expected.values)
+    return _nonempty_fixed_text(expected)
+
+
+def _same_expression(left: ast.expr, right: ast.expr) -> bool:
+    try:
+        return ast.dump(left) == ast.dump(right)
+    except RecursionError:
+        return False
+
+
+def _preserves_expected_text(hunk: _Hunk, old: _DiffLine, new: _DiffLine) -> bool:
+    """Check whether a text assertion keeps the expected value and checks its position."""
+    previous = _assertion_test(old.text)
+    current = _text_match_parts(new.text)
+    if (
+        not isinstance(previous, ast.Compare)
+        or len(previous.ops) != 1
+        or not isinstance(previous.ops[0], ast.In)
+        or current is None
+    ):
+        return False
+
+    subject, method, anchored = current
+    if not _same_expression(previous.comparators[0], subject):
+        return False
+    expected = previous.left
+    if (
+        isinstance(expected, ast.JoinedStr) or _nonempty_fixed_text(expected)
+    ) and _same_expression(expected, anchored):
+        return True
+    if method != "startswith":
+        return False
+    return _preserves_formatted_line(hunk, new.line_no, expected, anchored)
+
+
+def _formatted_text_parts(node: ast.expr) -> tuple[str, ast.expr, str] | None:
+    if not isinstance(node, ast.JoinedStr) or len(node.values) != 3:
+        return None
+    leading, field, trailing = node.values
+    if (
+        isinstance(leading, ast.Constant)
+        and isinstance(leading.value, str)
+        and isinstance(trailing, ast.Constant)
+        and isinstance(trailing.value, str)
+        and isinstance(field, ast.FormattedValue)
+        and field.conversion == -1
+        and field.format_spec is None
+    ):
+        return leading.value, field.value, trailing.value
+    return None
+
+
+def _preserves_formatted_line(
+    hunk: _Hunk, line: int, expected: ast.expr, anchored: ast.expr
+) -> bool:
+    previous = _formatted_text_parts(expected)
+    current = _formatted_text_parts(anchored)
+    if previous is None or current is None:
+        return False
+    old_leading, old_value, old_trailing = previous
+    heading, value, ending = current
+    if (
+        not re.fullmatch(r"[ \t*_\x60]*", old_leading + old_trailing)
+        or not heading.strip()
+        or "\n" in heading
+        or "\r" in heading
+        or ending != "\n"
+    ):
+        return False
+    if _same_expression(old_value, value):
+        return True
+    if (
+        not isinstance(old_value, ast.Name)
+        or not isinstance(value, ast.Call)
+        or not isinstance(value.func, ast.Attribute)
+        or value.func.attr != "removeprefix"
+        or not _same_expression(value.func.value, old_value)
+        or len(value.args) != 1
+        or value.keywords
+    ):
+        return False
+    label = value.args[0]
+    if (
+        not isinstance(label, ast.Constant)
+        or not isinstance(label.value, str)
+        or not re.fullmatch(r"[A-Za-z][A-Za-z0-9 _-]*: ", label.value)
+    ):
+        return False
+    return _preceding_assertion_checks_label(hunk, line, old_value.id, label.value)
+
+
+def _preceding_assertion_checks_label(
+    hunk: _Hunk, line: int, name: str, label: str
+) -> bool:
+    # Check the adjacent statement in the same block. It asserts the label
+    # removed from the expected value when rendering the complete heading.
+    preceding = [row for row in hunk.new_side if row.line_no < line]
+    guard = next(
+        (
+            row
+            for row in reversed(_joined_statements(preceding))
+            if row.text.strip() and not row.text.lstrip().startswith("#")
+        ),
+        None,
+    )
+    if guard is None:
+        return False
+    indents = [
+        len(row.text) - len(row.text.lstrip())
+        for row in hunk.new_side
+        if row.line_no in {guard.line_no, line}
+    ]
+    if len(indents) != 2 or indents[0] != indents[1]:
+        return False
+    check = _assertion_test(guard.text)
+    if (
+        not isinstance(check, ast.Compare)
+        or not isinstance(check.left, ast.Name)
+        or check.left.id != name
+        or len(check.ops) != 1
+        or not isinstance(check.ops[0], ast.Eq)
+    ):
+        return False
+    expected = check.comparators[0]
+    if isinstance(expected, ast.JoinedStr):
+        expected = next(iter(expected.values), None)
+    return (
+        isinstance(expected, ast.Constant)
+        and isinstance(expected.value, str)
+        and expected.value.startswith(label)
     )
 
 
@@ -914,9 +1170,17 @@ def _is_strong_assertion(line: str) -> bool:
     stripped = line.strip()
     if _is_exception_assertion(stripped):
         return True
+    if _PY_STRONG_ASSERT_RE.search(stripped):
+        condition = _assertion_test(stripped)
+        if condition is None:
+            return True
+        return any(
+            isinstance(node, ast.Compare)
+            and any(not isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops)
+            for node in ast.walk(condition)
+        )
     return bool(
-        _PY_STRONG_ASSERT_RE.search(stripped)
-        or _JS_STRONG_EXPECT_RE.search(stripped)
+        _JS_STRONG_EXPECT_RE.search(stripped)
         or _NODE_STRONG_ASSERT_RE.search(stripped)
         or _UNITTEST_STRONG_RE.search(stripped)
     )
