@@ -1188,6 +1188,62 @@ class TestPhantomCall:
         assert l012[0]["name"] == "totals.compute_total"
         assert l012[0]["simple_name"] == "compute_total"
 
+    @pytest.mark.parametrize(
+        "expression",
+        [
+            "any(match(value) for match in matchers)",
+            "[match(value) for match in matchers]",
+            "{match(value) for match in matchers}",
+            "{match(value): flag for _, *unused, match, flag in matchers}",
+            "any(True for match in matchers if match(value))",
+            "any(item for match in matchers for item in match(value))",
+            "any(any(item for item in match(value)) for match in matchers)",
+        ],
+    )
+    def test_repo_comprehension_callable_is_bound(self, expression):
+        findings = scan_repo_code(
+            {
+                "helpers.py": "def _match(value): return value",
+                "app.py": f"def select(value, matchers):\n    return {expression}\n",
+            }
+        )
+
+        assert [f for f in findings if f["rule_id"] == "SKY-L012"] == []
+
+    def test_repo_comprehension_target_does_not_bind_the_outer_scope(self):
+        findings = scan_repo_code(
+            {
+                "helpers.py": "def _match(value): return value",
+                "app.py": (
+                    "def select(value, matchers):\n"
+                    "    selected = any(match(value) for match in matchers)\n"
+                    "    outside = match(value)\n"
+                    "    return selected, outside, [match for match in match(value)]\n"
+                ),
+            }
+        )
+
+        assert [
+            (f["name"], f["line"]) for f in findings if f["rule_id"] == "SKY-L012"
+        ] == [("match", 3), ("match", 4)]
+
+    def test_repo_comprehension_sees_class_names_only_in_the_first_iterable(self):
+        findings = scan_repo_code(
+            {
+                "helpers.py": "def _match(value): return value",
+                "app.py": (
+                    "class Matcher:\n"
+                    "    match = tuple\n"
+                    "    outer = [entry for entry in match(())]\n"
+                    "    inner = [match(()) for entry in (0,)]\n"
+                ),
+            }
+        )
+
+        assert [
+            (f["name"], f["line"]) for f in findings if f["rule_id"] == "SKY-L012"
+        ] == [("match", 4)]
+
     def test_repo_pep695_type_alias_import_not_flagged(self):
         if not hasattr(ast, "TypeAlias"):
             return

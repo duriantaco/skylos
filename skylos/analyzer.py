@@ -13,6 +13,7 @@ import traceback
 from pathlib import Path
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from functools import partial
 from typing import TypeVar
 
 try:
@@ -751,6 +752,7 @@ def _dependency_bump_findings(
 
 
 MAX_SECRET_CONFIG_BYTES = 8_000_000
+MAX_DIFF_TEST_SOURCE_BYTES = 2 * 1024 * 1024
 _GENERATED_GREP_CACHE_RELATIVE = Path(".skylos/cache/grep_results.json")
 _GIT_TRACKING_TIMEOUT_SECONDS = 5
 
@@ -6747,6 +6749,12 @@ class Skylos:
                             assertion_findings = detect_assertion_weakening(
                                 diff_text,
                                 cf,
+                                read_head_source=partial(
+                                    read_project_text_no_symlink,
+                                    root,
+                                    rel_cf,
+                                    max_bytes=MAX_DIFF_TEST_SOURCE_BYTES,
+                                ),
                             )
                             _extend_unsuppressed_ai_defect_findings(
                                 assertion_findings,

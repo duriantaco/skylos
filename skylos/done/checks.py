@@ -816,16 +816,18 @@ def _assertion_weakening(
             changed.path in test_files or is_js_test_file(changed.path)
         ):
             continue
+        head_text = comparison.head_text(changed.path)
         try:
             raw = detect_assertion_weakening(
-                comparison.file_diff(changed), changed.path
+                comparison.file_diff(changed),
+                changed.path,
+                read_head_source=lambda head_text=head_text: head_text,
             )
         except Exception:  # an advisory detector must never break the gate
             logger.debug(
                 "assertion weakening failed for %s", changed.path, exc_info=True
             )
             continue
-        head_text = comparison.head_text(changed.path)
         in_strings = (
             js_non_code_lines(changed.path, head_text)
             if changed.path.endswith(JS_SUFFIXES)

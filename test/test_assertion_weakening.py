@@ -1,3 +1,5 @@
+from difflib import unified_diff
+
 import pytest
 
 from skylos.rules.ai_defect.assertion_weakening import detect_assertion_weakening
@@ -709,3 +711,276 @@ def test_reports_negative_test_changes_that_are_not_renames(path, diff, line):
     assert [(f["line"], f["metadata"]["weakening_type"]) for f in findings] == [
         (line, "negative_test_removed")
     ]
+
+
+@pytest.mark.parametrize(
+    ("head", "expected_lines"),
+    [
+        ("def test_report():\n    sample = '@pytest.mark.skip'\n", []),
+        ('def test_report():\n    sample = """\n    pytest.xfail()\n    """\n', []),
+        ("def test_report():\n    sample = \"describe.skip('example')\"\n", []),
+        ("def test_report():\n    pass  # pytest.skip('later')\n", []),
+        ("def test_report():\n    sample = f'pytest.xfail({reason})'\n", []),
+        ("@pytest.mark.skip\ndef test_report():\n    pass\n", [1]),
+        (
+            "@pytest.mark.skipif(True, reason='example')\ndef test_report():\n    pass\n",
+            [1],
+        ),
+        ("@unittest.skip('example')\ndef test_report():\n    pass\n", [1]),
+        ("def test_report():\n    pytest.skip('example')\n", [2]),
+        ("def test_report():\n    note = f\"{pytest.xfail('example')}\"\n", [2]),
+        (
+            "def test_report():\n    sample = 'pytest.xfail()'\n    pytest.skip()\n",
+            [3],
+        ),
+    ],
+)
+def test_added_skip_must_be_python_code_when_head_is_available(head, expected_lines):
+    path = "tests/test_report.py"
+    diff = "".join(unified_diff([], head.splitlines(keepends=True)))
+
+    findings = detect_assertion_weakening(diff, path, read_head_source=lambda: head)
+
+    assert [
+        finding["line"]
+        for finding in findings
+        if finding["metadata"]["weakening_type"] == "test_disabled"
+    ] == expected_lines
+
+
+def test_fixture_skip_does_not_mask_a_changed_assertion():
+    before = "def test_report():\n    assert status == 'ready'\n"
+    head = "def test_report():\n    sample = 'pytest.skip()'\n    assert status is not None\n"
+    diff = "".join(
+        unified_diff(before.splitlines(keepends=True), head.splitlines(keepends=True))
+    )
+
+    findings = detect_assertion_weakening(
+        diff, "tests/test_report.py", read_head_source=lambda: head
+    )
+
+    assert [item["metadata"]["weakening_type"] for item in findings] == [
+        "specific_to_broad_assertion"
+    ]
+
+
+def test_added_javascript_skip_needs_no_python_source_check():
+    diff = "@@ -0,0 +1 @@\n+test.skip('example', () => {});\n"
+    findings = detect_assertion_weakening(
+        diff,
+        "tests/report.test.ts",
+        read_head_source=lambda: pytest.fail("JavaScript requires no Python source"),
+    )
+
+    assert [item["metadata"]["weakening_type"] for item in findings] == [
+        "test_disabled"
+    ]
+
+
+def test_added_skip_keeps_diff_evidence_when_head_source_has_changed():
+    diff = "@@ -0,0 +1 @@\n+@pytest.mark.skip\n"
+    findings = detect_assertion_weakening(
+        diff,
+        "tests/test_report.py",
+        read_head_source=lambda: "sample = '@pytest.mark.skip'\n",
+    )
+
+    assert [item["metadata"]["weakening_type"] for item in findings] == [
+        "test_disabled"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "warn"),
+    [
+        pytest.param(
+            'assert "ready" in output',
+            'assert output.startswith("ready")',
+            False,
+            id="same-prefix",
+        ),
+        pytest.param(
+            'assert "ready" in output',
+            'assert output.startswith ("ready")',
+            False,
+            id="same-prefix-with-whitespace",
+        ),
+        pytest.param(
+            'assert output.startswith("ready in 4ms")',
+            "assert output",
+            True,
+            id="specific-prefix-dropped",
+        ),
+        pytest.param(
+            'assert output.endswith("ready")',
+            "assert output",
+            True,
+            id="specific-suffix-dropped",
+        ),
+        pytest.param(
+            'assert output.startswith("")',
+            "assert output",
+            False,
+            id="empty-prefix-is-not-specific",
+        ),
+        pytest.param(
+            "assert expected in output",
+            "assert output.startswith(expected)",
+            True,
+            id="dynamic-expected-value",
+        ),
+        pytest.param(
+            'assert "ready" in output',
+            'assert output.endswith("ready")',
+            False,
+            id="same-suffix",
+        ),
+        pytest.param(
+            'assert "ready in 4ms" in output',
+            'assert output.startswith("ready in ")',
+            True,
+            id="comparison-word-in-truncated-expectation",
+        ),
+        pytest.param(
+            'assert "ready" in output',
+            'assert other.startswith("ready")',
+            True,
+            id="different-output",
+        ),
+        pytest.param(
+            'assert "ready" in output',
+            'assert output.startswith("r")',
+            True,
+            id="truncated-value",
+        ),
+        pytest.param(
+            'assert output == "ready"',
+            'assert output.startswith("ready")',
+            True,
+            id="exact-equality-reduced",
+        ),
+        pytest.param(
+            'assert "ready" in output',
+            "assert output",
+            True,
+            id="truthiness",
+        ),
+    ],
+)
+def test_text_match_checks_preserve_the_expected_value(before, after, warn):
+    start = "def test_report():\n    output = render()\n    other = render_other()\n"
+    diff = "".join(
+        unified_diff(
+            (start + "    " + before + "\n").splitlines(keepends=True),
+            (start + "    " + after + "\n").splitlines(keepends=True),
+        )
+    )
+
+    findings = detect_assertion_weakening(diff, "tests/test_report.py")
+
+    assert bool(findings) is warn
+    if warn:
+        assert (
+            findings[0]["metadata"]["weakening_type"] == "specific_to_broad_assertion"
+        )
+
+
+@pytest.mark.parametrize(
+    ("guard", "body", "warn"),
+    [
+        pytest.param(
+            'assert status == f"Status: ready in {elapsed}ms"',
+            r'''f"## Result: {status.removeprefix('Status: ')}\n"''',
+            False,
+            id="complete-expected-heading",
+        ),
+        pytest.param(
+            'assert status == f"Status: ready in {elapsed}ms"',
+            '''"## Result: "''',
+            True,
+            id="heading-without-status",
+        ),
+        pytest.param(
+            'assert status == f"Status: ready in {elapsed}ms"',
+            r'''f"## Result: {other.removeprefix('Status: ')}\n"''',
+            True,
+            id="heading-with-unrelated-status",
+        ),
+        pytest.param(
+            'assert status == f"Status: ready in {elapsed}ms"',
+            r'''f"## Result: {status.removeprefix('Status: ready in ')}\n"''',
+            True,
+            id="drops-expected-status",
+        ),
+        pytest.param(
+            "assert status",
+            r'''f"## Result: {status.removeprefix('Status: ')}\n"''',
+            True,
+            id="no-proof-of-fixed-label",
+        ),
+        pytest.param(
+            'assert status == f"Status: ready in {elapsed}ms"',
+            r'''f"## Result: {status.removeprefix('Status: ')}"''',
+            True,
+            id="no-line-boundary",
+        ),
+    ],
+)
+def test_formatted_line_keeps_checked_status(guard, body, warn):
+    start = (
+        "def test_report():\n"
+        "    status = render_status()\n"
+        "    output = render_report()\n"
+        f"    {guard}\n"
+    )
+    diff = "".join(
+        unified_diff(
+            (start + '    assert f"**{status}**" in output\n').splitlines(
+                keepends=True
+            ),
+            (start + f"    assert output.startswith({body})\n").splitlines(
+                keepends=True
+            ),
+        )
+    )
+
+    findings = detect_assertion_weakening(diff, "tests/test_report.py")
+
+    assert bool(findings) is warn
+    if warn:
+        assert (
+            findings[0]["metadata"]["weakening_type"] == "specific_to_broad_assertion"
+        )
+
+
+def test_formatted_rewrite_that_drops_line_boundaries_still_reports():
+    diff = "\n".join(
+        (
+            "@@ -1,3 +1,3 @@",
+            " def test_report():",
+            "     output = render_report()",
+            r'-    assert f"\n**{status}**\n" in output',
+            r'+    assert output.startswith(f"Result: {status}\n")',
+        )
+    )
+
+    findings = detect_assertion_weakening(diff, "tests/test_report.py")
+
+    assert [item["metadata"]["weakening_type"] for item in findings] == [
+        "specific_to_broad_assertion"
+    ]
+
+
+def test_chained_skip_decorator_counts_as_python_code():
+    source = (
+        '@pytest.mark.skip(reason="later").with_args()\ndef test_example():\n    pass\n'
+    )
+    diff = "".join(unified_diff([], source.splitlines(keepends=True)))
+
+    findings = detect_assertion_weakening(
+        diff, "tests/test_report.py", read_head_source=lambda: source
+    )
+
+    assert [
+        (item["line"], item["metadata"]["weakening_type"]) for item in findings
+    ] == [(1, "test_disabled")]
