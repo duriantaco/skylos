@@ -383,3 +383,78 @@ def test_evidence_must_match_the_run(tmp_path: Path):
         "prefix": [str(tmp_path / ".venv")],
     }
     assert problem(venv) is None
+
+
+SUBTESTS = """\
+import unittest
+
+
+class TestTable(unittest.TestCase):
+    def test_rows(self):
+        for value in range(4):
+            with self.subTest(value=value):
+                self.assertGreaterEqual(value, 0)
+
+
+def test_cases(subtests):
+    for value in range(3):
+        with subtests.test(value=value):
+            assert value >= 0
+"""
+SKIPPED_SUBTEST = """\
+import pytest
+
+
+def test_cases(subtests):
+    with subtests.test(msg="kept"):
+        assert True
+    with subtests.test(msg="later"):
+        pytest.skip("not on this platform")
+"""
+needs_subtests = pytest.mark.skipif(
+    int(pytest.__version__.split(".", 1)[0]) < 9, reason="built-in subtests: pytest 9"
+)
+
+
+@posix_only
+@needs_subtests
+@pytest.mark.parametrize("tests", [SUBTESTS, SKIPPED_SUBTEST])
+def test_a_strict_run_with_subtests_is_readable(repo: Path, tests: str):
+    # pytest 9 counts every subtest in the suite totals but writes it into
+    # its parent's testcase; the probe's count makes up the difference.
+    _apply(repo, {"tests/test_table.py": tests})
+    env = dict(os.environ, PYTHONPATH=str(repo / "src"))
+    result = run_tests(
+        open_comparison(repo, "main"),
+        DoneConfig(test_command=(sys.executable, "-m", "pytest")),
+        changed_tests=[],
+        environment=env,
+        strict_evidence=True,
+    )
+    assert result.error is None and result.status == "pass", result.reason
+
+
+@pytest.mark.parametrize(
+    ("tests", "skipped", "subtests", "consistent"),
+    [
+        (149, 0, 12, True),
+        (149, 0, 11, False),  # one subtest more than the probe saw
+        (149, 0, 0, False),  # no probe count: exact match, as before
+        (137, 0, 0, True),
+        (139, 1, 2, True),  # one skipped subtest inside a passing test
+    ],
+)
+def test_junit_totals_count_subtests_only_as_the_probe_saw_them(
+    tests, skipped, subtests, consistent
+):
+    from xml.etree import ElementTree
+
+    from skylos.done.runner import _consistent_junit_totals
+
+    cases = "".join(f'<testcase name="t{i}"/>' for i in range(136))
+    cases += '<testcase name="last">' + "<skipped/>" * skipped + "</testcase>"
+    tree = ElementTree.fromstring(
+        f'<testsuites><testsuite tests="{tests}" errors="0" failures="0" '
+        f'skipped="{skipped}">{cases}</testsuite></testsuites>'
+    )
+    assert _consistent_junit_totals(tree, subtests=subtests) is consistent
