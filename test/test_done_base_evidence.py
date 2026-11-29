@@ -186,7 +186,7 @@ _VALUES_KEY = ("tests/test_values.py", (), "test_values")
 
 @pytest.mark.parametrize("values", ["2, 1, 0", "0, 1, 2, 3"])
 def test_a_callers_base_run_settles_computed_totals(tmp_path: Path, values):
-    # The change compiler runs the base itself and turns Done's own base
+    # A caller that runs the base itself can turn Done's own base
     # collection off; its base run's totals stand in for that collection.
     root = _cases_repo(tmp_path, extra="verify_preexisting = false\n")
     _write(root, "tests/helpers.py", _HELPERS.format(values=values))
@@ -227,8 +227,8 @@ def test_a_test_missing_from_the_callers_base_run_stays_unknown(tmp_path: Path):
 
 
 def test_an_unchanged_comparison_has_no_unknown_totals(tmp_path: Path, monkeypatch):
-    # A base checked against itself (the compiler's base run): a case source
-    # the static proof gives up on cannot have changed.
+    # A base checked against itself: a case source the static proof gives
+    # up on cannot have changed.
     from skylos.done import test_config
     from skylos.done.base import DoneError, open_comparison
     from skylos.done.checks import CheckContext
@@ -383,8 +383,8 @@ def _selection_repo_without_base_collection(tmp_path: Path) -> Path:
 
 
 def test_an_unchanged_comparison_has_no_results_to_account_for(tmp_path: Path):
-    # The compiler's base run: the base checked against itself. Nothing
-    # changed, so a file its conftest leaves out is not a lost result.
+    # The base checked against itself. Nothing changed, so a file its
+    # conftest leaves out is not a lost result.
     root = _selection_repo_without_base_collection(tmp_path)
 
     result = run(root, base_ref="main")
