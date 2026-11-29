@@ -96,6 +96,11 @@ class CheckContext:
     _js_located: frozenset[str] = frozenset()
     test_environment: Mapping[str, str] | None = None
     strict_test_evidence: bool = False
+    # Case totals per (file, classes, name) that the caller's own run of the
+    # same test command reported at the same base. They stand in for the
+    # base collection when settling computed case totals and tests the base
+    # leaves out too (base_evidence.py).
+    base_run_cases: Mapping[tuple, int] | None = None
     # The test command's collection on the base, once asked (base_evidence.py).
     _base_collection: tuple = ()
 

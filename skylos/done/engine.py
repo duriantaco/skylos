@@ -100,8 +100,15 @@ def evaluate(
     deadline: float | None = None,
     test_environment: Mapping[str, str] | None = None,
     strict_test_evidence: bool = False,
+    base_run_cases: Mapping[tuple, int] | None = None,
 ) -> DoneResult:
-    """Run Done against an already opened comparison and its approved policy."""
+    """Run Done against an already opened comparison and its approved policy.
+
+    ``base_run_cases`` maps ``(file, classes, test name)`` to the number of
+    cases the caller's own run of the same test command reported at the
+    comparison's base commit. Only a caller that ran that base itself, in a
+    checkout and environment it controls, may pass them.
+    """
     started = time.monotonic()
     test_deadline = None
     if deadline is not None:
@@ -113,6 +120,7 @@ def evaluate(
         deadline=test_deadline,
         test_environment=test_environment,
         strict_test_evidence=strict_test_evidence,
+        base_run_cases=base_run_cases,
     )
     results: dict[str, CheckOutcome] = {}
     for check_id in RUN_ORDER:

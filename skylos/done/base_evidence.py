@@ -71,17 +71,37 @@ class BaseCollection:
     broken: set[str] = field(default_factory=set)
 
 
+def _base_answer(ctx: CheckContext) -> tuple[dict[tuple, int], set[str]] | None:
+    """Case totals per test the base collects, and the files that failed to
+    collect there.
+
+    From the caller's own run of the same test command on this base when it
+    gave one (``base_run_cases``), else from the base's collection, which
+    needs ``verify_preexisting``. None when the base cannot answer.
+    """
+    if ctx.base_run_cases is not None:
+        # A file that failed to collect there failed that whole run, which
+        # the caller never hands on: none is broken.
+        return {key: n for key, n in ctx.base_run_cases.items() if n > 0}, set()
+    if not ctx.config.verify_preexisting:
+        return None
+    collection = base_collection(ctx)
+    if collection is None:
+        return None
+    totals = {key: len(names) for key, names in collection.tests.items() if names}
+    return totals, collection.broken
+
+
 def check_case_totals(ctx: CheckContext, result: TestRunResult) -> None:
-    """Settle ``result.unknown_cases`` with the base's own collection."""
+    """Settle ``result.unknown_cases`` with what the base collects."""
     from skylos.done.runner import reassess_missing
 
     if not (result.pytest and result.unknown_cases and result.cases):
         return
-    if not ctx.config.verify_preexisting:
+    answer = _base_answer(ctx)
+    if answer is None:
         return
-    collection = base_collection(ctx)
-    if collection is None:
-        return
+    totals, broken = answer
     renamed = _renamed(ctx.comparison)
     reported: dict[tuple, set[str]] = {}
     for case in result.cases:
@@ -91,9 +111,9 @@ def check_case_totals(ctx: CheckContext, result: TestRunResult) -> None:
     unknown = []
     for test, reason in result.unknown_cases:
         path = renamed.get(test.path, test.path)
-        before = collection.tests.get((path, test.classes, test.name))
+        before = totals.get((path, test.classes, test.name), 0)
         after = len(reported.get((test.path, test.classes, test.name), ()))
-        if path in collection.broken:
+        if path in broken:
             unknown.append((test, reason))
             continue
         if not before:
@@ -104,8 +124,8 @@ def check_case_totals(ctx: CheckContext, result: TestRunResult) -> None:
                 unknown.append((test, reason))
             continue
         # No case at all is reported as a test that did not run.
-        if after and after < len(before) and test.id not in counted:
-            result.missing_cases.append((test, len(before), after))
+        if after and after < before and test.id not in counted:
+            result.missing_cases.append((test, before, after))
             result.base_case_totals.add(test.id)
     result.unknown_cases = unknown
     reassess_missing(result)
@@ -119,11 +139,10 @@ def check_base_selection(ctx: CheckContext, result: TestRunResult) -> None:
 
     if not (result.pytest and result.cases and (result.missing or result.silent_files)):
         return
-    if not ctx.config.verify_preexisting:
+    answer = _base_answer(ctx)
+    if answer is None:
         return
-    collection = base_collection(ctx)
-    if collection is None:
-        return
+    collected, broken = answer
     comparison = ctx.comparison
     renamed = _renamed(comparison)
     base_tests, head_tests = ctx.tests()
@@ -133,9 +152,9 @@ def check_base_selection(ctx: CheckContext, result: TestRunResult) -> None:
     def left_out(path: str, keys: list[tuple]) -> bool:
         """Every test is on the base, which collects none of them, and its
         file collected without errors there under the same settings."""
-        if not keys or path in collection.broken:
+        if not keys or path in broken:
             return False
-        if any(key not in at_base or key in collection.tests for key in keys):
+        if any(key not in at_base or key in collected for key in keys):
             return False
         if path not in unchanged:
             unchanged[path] = _selection_unchanged(comparison, path)

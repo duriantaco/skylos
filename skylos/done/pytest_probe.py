@@ -42,6 +42,9 @@ from pathlib import Path
 import pytest
 
 _deselected = []
+# Subtest reports (pytest >= 9) the JUnit report counts in its suite totals
+# but writes into the parent test's testcase, counted the same way.
+_subtests = [0]
 _CURRENT = [None]  # node id of the running test, or None between tests
 # The runner removes these; set again inside the test process (by a
 # sitecustomize or .pth file), they changed how pytest was configured.
@@ -392,6 +395,21 @@ def pytest_deselected(items):
     _deselected.extend(item.nodeid for item in items)
 
 
+try:
+    from _pytest.subtests import SubtestReport as _SubtestReport
+except ImportError:  # pytest < 9 has no built-in subtests
+    _SubtestReport = None
+
+
+def pytest_runtest_logreport(report):
+    # junitxml adds one to its totals for a passed or failed call report and
+    # for every skipped report; a subtest's lands in its parent's testcase.
+    if _SubtestReport is None or not isinstance(report, _SubtestReport):
+        return
+    if report.skipped or (report.when == "call" and (report.passed or report.failed)):
+        _subtests[0] += 1
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_finish(session):
     path = os.environ.get("SKYLOS_DONE_COLLECTED")
@@ -462,6 +480,7 @@ def _write_evidence(session):
             "inifile": _real(str(inifile)) if inifile else None,
             "plugins": sorted(plugins)[:_MAX_IDS],
             "injected": _INJECTED,
+            "subtests": _subtests[0],
         },
     )
 

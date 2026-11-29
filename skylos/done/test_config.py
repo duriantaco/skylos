@@ -1779,6 +1779,10 @@ def computed_case_changes(
 
     Maps head test ids to why their total cannot be checked.
     """
+    if not comparison.changed:
+        # Nothing changed (tracked, staged or untracked), so nothing that
+        # builds a case list did either: the base checked against itself.
+        return {}
     if base_tests is None:
         return {
             test.id: "its base inventory is unavailable"

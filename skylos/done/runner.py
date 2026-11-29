@@ -50,6 +50,8 @@ from skylos.done.inventory import TestItem
 RULE_ID = "SKY-A113"
 
 MAX_JUNIT_BYTES = 64 * 1024 * 1024
+# More subtest reports than this in one run is not credible evidence.
+_MAX_SUBTESTS = 10_000_000
 MAX_RERUN_TESTS = 50
 OUTPUT_TAIL_CHARS = 4000
 _MIN_RERUN_SECONDS = 5.0
@@ -232,6 +234,11 @@ def run_tests(
         return TestRunResult(status="skipped", reason=reason)
     from skylos.done.test_config import base_excluded_tests, computed_case_changes
 
+    if not comparison.changed:
+        # Nothing changed (the base checked against itself), so nothing can
+        # have stopped a test from running or dropped a case: there is no
+        # result to account for.
+        changed_tests = []
     excluded = (
         base_excluded_tests(
             comparison, changed_tests, invocation.argv, base_tests=base_tests
@@ -755,13 +762,19 @@ def _run_once(
     found = False
     error = None
     junit_sha256 = None
+    evidence = None
+    if probe is not None:
+        evidence = _read_evidence(evidence_path, newer_than=started_wall - 1)
     if junit is not None:
         data = _read_regular(junit, MAX_JUNIT_BYTES, newer_than=started_wall - 1)
         if data is not None:
             found = True
             junit_sha256 = hashlib.sha256(data).hexdigest()
             parsed = _parse_junit_bytes(
-                data, root, require_totals=strict_evidence and exit_code == 0
+                data,
+                root,
+                require_totals=strict_evidence and exit_code == 0,
+                subtests=_probe_subtests(evidence),
             )
             if parsed is None:
                 error = "junit_unreadable"
@@ -769,7 +782,6 @@ def _run_once(
                 cases = parsed
     probe_problem = None
     if probe is not None:
-        evidence = _read_evidence(evidence_path, newer_than=started_wall - 1)
         probe_problem = _probe_problem(
             evidence,
             root=root,
@@ -1312,6 +1324,7 @@ def _parse_junit_bytes(
     root: Path,
     *,
     require_totals: bool = False,
+    subtests: int = 0,
 ) -> list[CaseResult] | None:
     # Test runners never emit DTDs; refusing them rules out entity expansion.
     if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
@@ -1320,7 +1333,7 @@ def _parse_junit_bytes(
         tree = ElementTree.fromstring(data)
     except ElementTree.ParseError:
         return None
-    if require_totals and not _consistent_junit_totals(tree):
+    if require_totals and not _consistent_junit_totals(tree, subtests=subtests):
         return None
     cases = []
     hosts = {
@@ -1369,7 +1382,14 @@ def without_xdist_group(name: str) -> str:
     return match.group(1) if match else name
 
 
-def _consistent_junit_totals(tree: ElementTree.Element) -> bool:
+def _consistent_junit_totals(tree: ElementTree.Element, *, subtests: int = 0) -> bool:
+    """The suites' totals match their testcases.
+
+    pytest >= 9 counts each subtest report in ``tests`` (and a skipped one
+    in ``skipped``) but writes it into its parent test's testcase, so the
+    probe's own count of subtest reports (``subtests``) must make up the
+    difference in ``tests`` exactly, and skips are counted per element.
+    """
     if tree.tag == "testsuite":
         suites = [tree]
     elif tree.tag == "testsuites":
@@ -1378,17 +1398,33 @@ def _consistent_junit_totals(tree: ElementTree.Element) -> bool:
         return False
     if not suites:
         return False
+    declared = counted = 0
     for suite in suites:
         cases = suite.findall("testcase")
         counts = {
-            "tests": len(cases),
             "errors": sum(case.find("error") is not None for case in cases),
             "failures": sum(case.find("failure") is not None for case in cases),
-            "skipped": sum(case.find("skipped") is not None for case in cases),
+            "skipped": sum(len(case.findall("skipped")) for case in cases),
         }
         if any(suite.get(key) != str(count) for key, count in counts.items()):
             return False
-    return True
+        try:
+            declared += int(suite.get("tests") or "")
+        except ValueError:
+            return False
+        counted += len(cases)
+        if not subtests and suite.get("tests") != str(len(cases)):
+            return False
+    return declared == counted + subtests
+
+
+def _probe_subtests(evidence: dict | None) -> int:
+    """The subtest reports the probe counted, or 0 without valid evidence
+    (the totals check then needs an exact match, as before)."""
+    value = (evidence or {}).get("subtests", 0)
+    if type(value) is not int or not 0 <= value <= _MAX_SUBTESTS:
+        return 0
+    return value
 
 
 _KIND_RE = re.compile(r"^\s*(?:E\s+)?([A-Za-z_][\w.]*?)(?::|$)")
