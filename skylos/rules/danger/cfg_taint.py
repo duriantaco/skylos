@@ -217,6 +217,8 @@ def evict_cfg_taint_engine(tree: ast.AST | None) -> None:
         cached = _ENGINE_CACHE.get(key)
         if cached is not None and cached.tree is tree:
             _ENGINE_CACHE.pop(key, None)
+            cached._func_results.clear()
+            cached._function_cfgs.clear()
 
 
 register_dependent_clear(_clear_engine_cache)
@@ -544,11 +546,10 @@ class FunctionTaintResult:
 
     cfg: FunctionCFG
     block_in: list[dict[str, VarFact] | None]
-    block_out: list[dict[str, VarFact] | None]
     engine: ModuleCFGTaintEngine
     func_node: ast.AST
     aborted_budget: bool = False
-    _stmt_pre_envs: dict[int, list[dict[str, VarFact]]] | None = None
+    _stmt_cursor: tuple[int, int, dict[str, VarFact]] | None = None
 
     def is_block_reachable(self, block_id: int) -> bool:
         """Treat every valid block as potentially reachable after a budget stop."""
@@ -563,56 +564,44 @@ class FunctionTaintResult:
             return False
         return not self.is_block_reachable(bid)
 
-    def _pre_envs_for_block(self, bid: int) -> list[dict[str, VarFact]] | None:
-        cache = self._stmt_pre_envs
-        if cache is None:
-            cache = {}
-            self._stmt_pre_envs = cache
-        cached = cache.get(bid)
-        if cached is not None:
-            return cached
-        state = self.block_in[bid]
-        if state is None:
-            return None
-        blk = self.cfg.blocks[bid]
-        # Index 0 = header pre-env (state_in); index k+1 = pre-env before stmts[k];
-        # last index = post-stmts env (for outgoing branch conditions).
-        envs: list[dict[str, VarFact]] = [dict(state)]
-        env = dict(state)
-        prev_active = self.engine._active_func
-        self.engine._active_func = self.func_node
-        try:
-            if blk.header_node is not None:
-                self.engine._apply_header(blk.header_node, env)
-            for stmt in blk.stmts:
-                envs.append(dict(env))
-                self.engine._apply_stmt(stmt, env)
-            envs.append(dict(env))
-        finally:
-            self.engine._active_func = prev_active
-        cache[bid] = envs
-        return envs
-
     def env_before_node(self, node: ast.AST) -> dict[str, VarFact] | None:
-        """Return exact abstract environment immediately before ``node`` in O(1)."""
+        """Return an isolated abstract environment immediately before ``node``."""
         if self.aborted_budget:
             return None
         loc = self.cfg.block_and_stmt_index(node)
         if loc is None:
             return None
         bid, sidx = loc
-        try:
-            envs = self._pre_envs_for_block(bid)
-        except _CFGBudgetExceeded:
-            return None
-        if envs is None:
+        state = self.block_in[bid]
+        if state is None:
             return None
         if sidx < 0:
-            return envs[0]
-        pos = sidx + 1
-        if pos < len(envs):
-            return envs[pos]
-        return envs[-1]
+            return dict(state)
+
+        block = self.cfg.blocks[bid]
+        end = min(sidx, len(block.stmts))
+        cursor = self._stmt_cursor
+        # A query during replay must start from block entry. The cursor is
+        # temporarily borrowed and may be between statements.
+        self._stmt_cursor = None
+        prev_active = self.engine._active_func
+        self.engine._active_func = self.func_node
+        try:
+            if cursor is not None and cursor[0] == bid and cursor[1] <= end:
+                _, start, env = cursor
+            else:
+                start = 0
+                env = dict(state)
+                if block.header_node is not None:
+                    self.engine._apply_header(block.header_node, env)
+            for index in range(start, end):
+                self.engine._apply_stmt(block.stmts[index], env)
+        except _CFGBudgetExceeded:
+            return None
+        finally:
+            self.engine._active_func = prev_active
+        self._stmt_cursor = (bid, end, env)
+        return dict(env)
 
     def expr_fact_at(self, expr: ast.AST, context_node: ast.AST) -> VarFact | None:
         """Evaluate ``expr`` at ``context_node``'s exact flow-sensitive point."""
@@ -767,6 +756,7 @@ class ModuleCFGTaintEngine:
         self._cross_file_constants: dict[tuple[int, str, str], object] = {}
         self._cross_file_used: bool = False
         self._func_results: dict[int, FunctionTaintResult] = {}
+        self._function_cfgs: dict[int, FunctionCFG] = {}
         self._func_local_bindings: dict[int, frozenset[str]] = {}
         self._module_import_counts: dict[str, int] = {}
         self._stable_builtin_nodes: frozenset[int] = builtin_references(
@@ -1640,17 +1630,24 @@ class ModuleCFGTaintEngine:
         try:
             res = self._solve_cfg(func_or_module, init_env)
         except _CFGBudgetExceeded:
-            cfg = build_function_cfg(func_or_module)
+            cfg = self._function_cfg(func_or_module)
             res = FunctionTaintResult(
                 cfg=cfg,
                 block_in=[None] * len(cfg.blocks),
-                block_out=[None] * len(cfg.blocks),
                 engine=self,
                 func_node=func_or_module,
                 aborted_budget=True,
             )
         self._func_results[key] = res
         return res
+
+    def _function_cfg(self, node: ast.AST) -> FunctionCFG:
+        key = id(node)
+        cfg = self._function_cfgs.get(key)
+        if cfg is None:
+            cfg = build_function_cfg(node, use_cache=False)
+            self._function_cfgs[key] = cfg
+        return cfg
 
     # -----------------------------------------------------------------------
     # RPO Worklist Fixpoint Solver
@@ -1668,10 +1665,9 @@ class ModuleCFGTaintEngine:
     def _solve_cfg_impl(
         self, func_or_module: ast.AST, init_env: dict[str, VarFact]
     ) -> FunctionTaintResult:
-        cfg = build_function_cfg(func_or_module)
+        cfg = self._function_cfg(func_or_module)
         n_blocks = len(cfg.blocks)
         block_in: list[dict[str, VarFact] | None] = [None] * n_blocks
-        block_out: list[dict[str, VarFact] | None] = [None] * n_blocks
         visits = [0] * n_blocks
 
         block_in[cfg.entry_id] = dict(init_env)
@@ -1699,7 +1695,6 @@ class ModuleCFGTaintEngine:
                 self._apply_header(blk.header_node, env)
             for stmt in blk.stmts:
                 self._apply_stmt(stmt, env)
-            block_out[bid] = env
 
             # Propagate along outgoing edges with constant pruning & narrowing
             for edge in blk.succs:
@@ -1737,7 +1732,6 @@ class ModuleCFGTaintEngine:
         return FunctionTaintResult(
             cfg=cfg,
             block_in=block_in,
-            block_out=block_out,
             engine=self,
             func_node=func_or_module,
         )

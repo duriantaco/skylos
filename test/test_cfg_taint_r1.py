@@ -14,6 +14,7 @@ from skylos.analysis.cfg import build_function_cfg
 from skylos.rules.danger.cfg_taint import (
     TAINT_SQL,
     cfg_taint_enabled,
+    evict_cfg_taint_engine,
     get_module_cfg_taint_engine,
 )
 from skylos.rules.danger.danger import scan_ctx
@@ -30,6 +31,76 @@ def _rule_ids(findings: list[dict]) -> set[str]:
 
 
 class TestCFGAndDominators:
+    def test_file_eviction_releases_the_engines_graphs(self):
+        tree = ast.parse("def choose():\n    return 1\n")
+        function = tree.body[0]
+        engine = get_module_cfg_taint_engine(tree)
+        engine.analyze_function(function)
+
+        evict_cfg_taint_engine(tree)
+
+        assert not engine._function_cfgs
+        assert not engine._func_results
+        assert get_module_cfg_taint_engine(tree) is not engine
+
+    def test_statement_queries_retain_one_isolated_replay_cursor(self, monkeypatch):
+        source = "def inventory():\n" + "".join(
+            f"    item_{index} = {index}\n" for index in range(512)
+        )
+        tree = ast.parse(source + "    return item_511\n")
+        function = tree.body[0]
+        first, *_, last = function.body
+        engine = get_module_cfg_taint_engine(tree)
+        result = engine.analyze_function(function)
+        apply_stmt = engine._apply_stmt
+        replayed = []
+
+        def tracking_apply(stmt, env):
+            replayed.append(stmt)
+            apply_stmt(stmt, env)
+            if stmt is first:
+                # A nested query must see the state before this write.
+                assert result.env_before_node(first) == {}
+
+        monkeypatch.setattr(engine, "_apply_stmt", tracking_apply)
+        for index in (0, 64, 128, 256, 512):
+            assert len(result.env_before_node(function.body[index])) == index
+        assert replayed == function.body[:-1]
+        assert result._stmt_cursor is not None
+        assert len(result._stmt_cursor[2]) == 512
+
+        snapshot = result.env_before_node(last)
+        assert snapshot["item_511"].val == 511
+        snapshot.clear()
+        assert result.env_before_node(last)["item_511"].val == 511
+
+        earlier = result.env_before_node(function.body[3])
+        assert set(earlier) == {"item_0", "item_1", "item_2"}
+        assert result.env_before_node(last)["item_511"].val == 511
+        assert set(earlier) == {"item_0", "item_1", "item_2"}
+
+    def test_statement_queries_preserve_header_and_branch_states(self):
+        tree = ast.parse(
+            "def inventory(rows):\n"
+            '    label = "outside"\n'
+            "    with rows as label:\n"
+            '        item = "inside"\n'
+            "        if label:\n"
+            "            return item\n"
+            "    return label\n"
+        )
+        function = tree.body[0]
+        with_stmt = function.body[1]
+        assignment, branch = with_stmt.body
+        result = get_module_cfg_taint_engine(tree).analyze_function(function)
+
+        assert result.env_before_node(branch.test)["item"].val == "inside"
+        assert result.env_before_node(with_stmt)["label"].val == "outside"
+        before_assignment = result.env_before_node(assignment)
+        assert before_assignment["label"].is_tainted_for(TAINT_SQL)
+        assert "item" not in before_assignment
+        assert result.env_before_node(branch.test)["item"].val == "inside"
+
     @pytest.mark.parametrize(
         ("imports", "parameter", "condition"),
         [
