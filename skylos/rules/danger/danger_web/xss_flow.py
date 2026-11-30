@@ -350,6 +350,7 @@ class _HelperEnv:
 
 
 class _XSSFlowChecker(TaintVisitor):
+    cfg_sink_mask = 16  # TAINT_XSS
     SAFE_MARK_FUNCS = {"Markup", "mark_safe"}
 
     def __init__(self, tree, file_path, findings, sanitizers=None, project_root=None):
@@ -801,6 +802,17 @@ class _XSSFlowChecker(TaintVisitor):
             return RAW
         helper_level = self._helper_call_level(node, arg_levels, kw_levels)
         if helper_level is None:
+            if not scope.strict:
+                result = self._current_cfg_result()
+                if result is not None and not result.aborted_budget:
+                    fact = result.expr_fact_at(node, node)
+                    if fact is not None:
+                        from skylos.rules.danger.cfg_taint import SAFE_HTML_ESCAPED
+
+                        if fact.is_tainted_for(self.cfg_sink_mask):
+                            return RAW
+                        if fact.safe_flags & SAFE_HTML_ESCAPED:
+                            return TEXT_SAFE
             return lowest
         if helper_level > lowest and not self._import_names_are_stable(func.id):
             return lowest
@@ -1361,9 +1373,33 @@ class _XSSFlowChecker(TaintVisitor):
 
         self.generic_visit(node)
 
+    def _returned_html(self, value: ast.AST, scope: _Scope) -> ast.AST:
+        if not isinstance(value, ast.Call) or len(value.args) != 1:
+            return value
+        if self._has_api_patching or isinstance(value.args[0], ast.Starred):
+            return value
+        name = _qualified_name_from_call(value)
+        if not name or name.rsplit(".", 1)[-1] not in {"Response", "HttpResponse"}:
+            return value
+        resolved = self.untrusted_sources.resolved_import(scope.func, name)
+        if resolved not in {"flask.Response", "django.http.HttpResponse"}:
+            return value
+        if not self._import_names_are_stable(name) or not self._sanitizer_is_unpatched(resolved):
+            return value
+        for keyword in value.keywords:
+            if keyword.arg is None:
+                return value
+            if keyword.arg in {"content_type", "mimetype"}:
+                media_type = _const_str_value(keyword.value)
+                if media_type is None or media_type.split(";", 1)[0].strip().lower() != "text/html":
+                    return value
+        return value.args[0]
+
     def visit_Return(self, node: ast.Return):
         if node.value is not None:
-            failure = self._html_failure(node.value, self._scope())
+            scope = self._scope()
+            html = self._returned_html(node.value, scope)
+            failure = self._html_failure(html, scope)
             if failure is not None:
                 self.findings.append(
                     {

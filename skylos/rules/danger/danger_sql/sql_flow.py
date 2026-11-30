@@ -498,6 +498,7 @@ def is_parameterized_query(call: ast.Call, query_expr: ast.AST):
 
 
 class _SQLFlowChecker(TaintVisitor):
+    cfg_sink_mask = 1  # TAINT_SQL
     RULE_ID_SQLI = "SKY-D211"
     SEVERITY_CRITICAL = "CRITICAL"
     SEVERITY_HIGH = "HIGH"
@@ -881,7 +882,9 @@ class _SQLFlowChecker(TaintVisitor):
         """A query whose text cannot carry data: safe text, text whose only
         values are quoted identifiers outside any quoted literal, or a
         psycopg ``sql.SQL`` composition."""
-        return self._sql_text_kind(node) is not None
+        return self._sql_text_kind(node) is not None or self._cfg_expr_proven_safe(
+            node, universal_only=True
+        )
 
     def _sql_text_kind(self, node: ast.AST) -> str | None:
         if isinstance(node, ast.Constant):

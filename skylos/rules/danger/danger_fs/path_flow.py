@@ -597,6 +597,7 @@ def _is_pytest_fixture_function(fn: ast.AST):
 
 
 class _PathFlowChecker(TaintVisitor):
+    cfg_sink_mask = 4  # TAINT_PATH
     resolve_sanitizer_imports = True
     PATHLIB_SINK_METHODS = {
         "open",
@@ -1139,12 +1140,12 @@ class _PathFlowChecker(TaintVisitor):
             # A remote key can select a path from a mutable mapping. Even a
             # literal module dictionary may be changed through another module
             # or an indirect method call before this lookup.
-            return super().is_tainted(node) or self.is_tainted(node.slice)
+            return self._ast_is_tainted(node) or self.is_tainted(node.slice)
         if isinstance(node, ast.Call):
             qn = _qualified_name(node)
             if qn in {"os.getenv", "os.environ.get", "os.environ.__getitem__"}:
                 return True
-        return super().is_tainted(node)
+        return self._ast_is_tainted(node)
 
     def visit_Assign(self, node):
         self._record_safety_tokens(node)
@@ -1897,6 +1898,8 @@ class _PathFlowChecker(TaintVisitor):
         self.findings.append(finding)
 
     def _flag_if_tainted_path(self, node, path_expr):
+        if self._cfg_expr_proven_safe(path_expr, node):
+            return
         is_interp = _is_interpolated_string(path_expr)
         is_tainted = self.is_tainted(path_expr)
 

@@ -219,6 +219,7 @@ def _module_factory_facts(parsed):
 
 
 class _CmdFlowChecker(TaintVisitor):
+    cfg_sink_mask = 2  # TAINT_CMD
     resolve_sanitizer_imports = True
     OS_SYSTEM = "os.system"
     SUBPROC_PREFIX = "subprocess."
@@ -774,8 +775,13 @@ class _CmdFlowChecker(TaintVisitor):
     visit_While = _visit_loop
 
     def _shell_is_tainted(self, node):
+        if self._cfg_expr_proven_safe(node, universal_only=True):
+            return False
         parts = self._bounded_parts(self._shell_parts(node))
-        return self._sensitive_parts(parts) and self._unsafe_shell_parts(parts)
+        if self._sensitive_parts(parts):
+            # Only the shell model knows whether quoting is valid at this position.
+            return self._unsafe_shell_parts(parts)
+        return self._cfg_expr_is_tainted(node) is True
 
     def _unsafe_shell_parts(self, parts):
         if self._contains_kind(parts, {"safe-command"}):

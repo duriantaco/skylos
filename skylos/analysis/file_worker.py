@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import logging
 import os
+import sys
 import traceback
 import warnings
 from collections.abc import Iterable
@@ -257,6 +258,10 @@ def _danger_findings(
             error,
             kind="security_scan_error",
         )
+    finally:
+        cfg_taint = sys.modules.get("skylos.rules.danger.cfg_taint")
+        if cfg_taint is not None:
+            cfg_taint.evict_cfg_taint_engine(prepared.tree)
     findings.extend(taint_findings)
     findings = drop_unreachable_sinks(findings, prepared.tree)
     return dedupe_findings(findings), analysis_error

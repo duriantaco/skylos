@@ -91,9 +91,19 @@ _EXTRA_SQL_ARGUMENTS = frozenset(_EXTRA_POSITIONS.values())
 
 
 class _SQLRawFlowChecker(TaintVisitor):
-    def __init__(self, tree: ast.AST, file_path, findings):
+    cfg_sink_mask = 1  # TAINT_SQL
+
+    def __init__(self, tree: ast.AST, file_path, findings, project_root=None):
         super().__init__(file_path, findings)
+        self.project_root = project_root
         self.untrusted_sources = UntrustedSourceIndex(tree)
+
+    def _is_unsafe_sql(self, sql: ast.AST, node: ast.Call) -> bool:
+        return (
+            _is_interpolated_string(sql)
+            or self.is_tainted(sql)
+            or self._cfg_expr_is_tainted(sql, node) is True
+        ) and not self._cfg_expr_proven_safe(sql, node, universal_only=True)
 
     def _raw_sql_finding(self, node: ast.Call, sql: ast.AST, message: str, sink: str):
         finding = {
@@ -141,7 +151,7 @@ class _SQLRawFlowChecker(TaintVisitor):
 
         if qn.endswith(".objects.raw") and node.args:
             sql = node.args[0]
-            if _is_interpolated_string(sql) or self.is_tainted(sql):
+            if self._is_unsafe_sql(sql, node):
                 self._raw_sql_finding(
                     node,
                     sql,
@@ -150,7 +160,7 @@ class _SQLRawFlowChecker(TaintVisitor):
                 )
         elif qn.endswith(".raw") and node.args and self._imports("peewee"):
             sql = node.args[0]
-            if _is_interpolated_string(sql) or self.is_tainted(sql):
+            if self._is_unsafe_sql(sql, node):
                 self._raw_sql_finding(
                     node,
                     sql,
@@ -160,7 +170,7 @@ class _SQLRawFlowChecker(TaintVisitor):
 
         if self._is_django_raw_sql(qn) and node.args:
             sql = node.args[0]
-            if _is_interpolated_string(sql) or self.is_tainted(sql):
+            if self._is_unsafe_sql(sql, node):
                 self._raw_sql_finding(
                     node,
                     sql,
@@ -215,14 +225,14 @@ class _SQLRawFlowChecker(TaintVisitor):
             else:
                 continue
             for part in parts:
-                if _is_interpolated_string(part) or self.is_tainted(part):
+                if self._is_unsafe_sql(part, node):
                     return part
         return None
 
 
-def scan(tree: ast.AST, file_path, findings):
+def scan(tree: ast.AST, file_path, findings, *, project_root=None):
     try:
-        checker = _SQLRawFlowChecker(tree, file_path, findings)
+        checker = _SQLRawFlowChecker(tree, file_path, findings, project_root)
         checker.visit(tree)
     except Exception as e:
         print(f"Raw SQL flow analysis failed for {file_path}: {e}", file=sys.stderr)

@@ -5,6 +5,7 @@ from collections import Counter
 import sys
 from skylos.rules.danger.taint import TaintVisitor
 from skylos.rules.danger import import_proof
+from skylos.rules.danger.danger_redirect import NATIVE_URL_BUILDERS
 from skylos.rules.danger.untrusted_sources import (
     REQUEST_NAMES,
     UntrustedSourceIndex,
@@ -90,21 +91,6 @@ _PROPAGATING_FUNCTIONS = frozenset(
 _MAX_REQUEST_DATA_DEPTH = 16
 
 REQUEST_ARGS_ATTRS = {"args", "params", "query", "GET"}
-
-# Native route builders keep user values in path/query parameters. A matching
-# method or local function spelling alone says nothing about the target host.
-_NATIVE_URL_BUILDERS = frozenset(
-    {
-        "flask.url_for",
-        "flask.helpers.url_for",
-        "quart.url_for",
-        "django.urls.reverse",
-        "django.urls.reverse_lazy",
-        "django.core.urlresolvers.reverse",
-        "django.core.urlresolvers.reverse_lazy",
-    }
-)
-
 
 def _is_request_args_get(node):
     if not isinstance(node, ast.Call):
@@ -214,6 +200,8 @@ def _stable_module_classes(tree):
 
 
 class _RedirectFlowChecker(TaintVisitor):
+    cfg_sink_mask = 32  # TAINT_REDIRECT
+
     def __init__(self, file_path, findings, tree):
         super().__init__(file_path, findings)
         self.tree = tree
@@ -525,7 +513,9 @@ class _RedirectFlowChecker(TaintVisitor):
             return self.is_tainted(node.body) or self.is_tainted(node.orelse)
         if isinstance(node, ast.BoolOp):
             return any(self.is_tainted(value) for value in node.values)
-        return super().is_tainted(node)
+        # The CFG starts with hypothetical inputs for all function parameters.
+        # Redirect finding admission still needs the source checks below.
+        return self._ast_is_tainted(node)
 
     def _starts_with_internal_url(self, node):
         if isinstance(node, ast.Call):
@@ -538,7 +528,7 @@ class _RedirectFlowChecker(TaintVisitor):
                 self._current_function(), dotted
             )
             return bool(
-                imported in _NATIVE_URL_BUILDERS
+                imported in NATIVE_URL_BUILDERS
                 and self._sanitizer_is_unpatched(imported)
                 and import_proof.provider_binding_is_stable(
                     imported,
@@ -1320,6 +1310,8 @@ class _RedirectFlowChecker(TaintVisitor):
         return False
 
     def _report_redirect(self, node, message, operand, *, native_source=False):
+        if self._cfg_expr_proven_safe(operand, node):
+            return
         evidence = self.redirect_evidence_sources.evidence(
             self._current_function(),
             operand,
