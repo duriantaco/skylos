@@ -19,7 +19,9 @@ from skylos.core.js_ast import (
     is_type_only,
     iter_import_clause_bindings,
 )
+from skylos.core.source_encoding import read_ecmascript_source_no_symlink
 
+from .core import ecmascript_parser_bytes
 from .esbuild_static import EsbuildStaticOptions, esbuild_entry_values
 from .bundler_entries import built_output_source
 from .text_fixtures import is_text_fixture
@@ -338,7 +340,7 @@ def discover_ts_reexport_context(
             path = Path(file)
             if path.is_symlink() or path.stat().st_size > 1_000_000:
                 return None
-            source = path.read_bytes()
+            source = ecmascript_parser_bytes(path.read_bytes())
             total_bytes += len(source)
             if total_bytes > 8_000_000:
                 return None
@@ -904,8 +906,8 @@ def _load_entry_config_ast(path: str) -> tuple[bytes, object] | tuple[None, None
         return None, None
 
     try:
-        source = Path(path).read_bytes()
-    except OSError:
+        source = ecmascript_parser_bytes(Path(path).read_bytes())
+    except (OSError, UnicodeError):
         return None, None
 
     tree = _parse_entry_source(parser, source, path)
@@ -3032,11 +3034,12 @@ _MAX_TYPE_SCAN_BYTES = 2_000_000
 
 def _declares_type_export(path: str) -> bool:
     try:
-        if os.path.getsize(path) > _MAX_TYPE_SCAN_BYTES:
-            return True
-        text = Path(path).read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        text = read_ecmascript_source_no_symlink(path, max_bytes=_MAX_TYPE_SCAN_BYTES)
+    except UnicodeError:
         return True
+    if text is None:
+        return True
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     return _TYPE_EXPORT_RE.search(_COMMENT_RE.sub("", text)) is not None
 
 

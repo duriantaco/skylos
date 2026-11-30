@@ -5,7 +5,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from skylos.discover.integration import LLMIntegration
-from skylos.visitors.languages.typescript.core import TypeScriptCore
+from skylos.visitors.languages.typescript.core import (
+    TypeScriptCore,
+    ecmascript_parser_bytes,
+)
 
 TS_AI_EXTENSIONS = {
     ".ts",
@@ -203,11 +206,11 @@ def scan_typescript_file(
     root: Path, ts_file: Path
 ) -> tuple[str, list[LLMIntegration]] | None:
     try:
-        source_bytes = ts_file.read_bytes()
-    except OSError:
+        source_bytes = ecmascript_parser_bytes(ts_file.read_bytes())
+    except (OSError, UnicodeError):
         return None
 
-    source_text = source_bytes.decode("utf-8", errors="ignore")
+    source_text = source_bytes.decode("utf-8")
     rel = str(ts_file.relative_to(root))
 
     core = TypeScriptCore(rel, source_bytes)

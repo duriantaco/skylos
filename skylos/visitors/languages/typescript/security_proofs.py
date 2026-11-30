@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from skylos.constants import get_non_library_dir_kind
-from skylos.core.safe_cache_io import read_project_text_no_symlink
+from skylos.core.source_encoding import read_ecmascript_source_no_symlink
 from skylos.visitors.languages.typescript.security_flow import (
     FlowEvent,
     EventKind,
@@ -1916,16 +1916,12 @@ def _authjs_adapter_exports_auth(
     target: str,
 ) -> bool:
     try:
-        source_text = read_project_text_no_symlink(
-            project_root,
-            target,
-            max_bytes=_MAX_LOCAL_AUTH_MODULE_BYTES,
-            errors="surrogateescape",
-            newline="",
+        source_text = read_ecmascript_source_no_symlink(
+            target, max_bytes=_MAX_LOCAL_AUTH_MODULE_BYTES, project_root=project_root
         )
         if source_text is None:
             return False
-        source = source_text.encode("utf-8", errors="surrogateescape")
+        source = source_text.encode("utf-8")
     except (OSError, UnicodeError):
         return False
     from skylos.visitors.languages.typescript.core import TypeScriptCore

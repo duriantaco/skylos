@@ -34,7 +34,7 @@ import os
 import re
 from collections import OrderedDict
 
-from skylos.core.safe_cache_io import read_project_text_no_symlink
+from skylos.core.source_encoding import read_ecmascript_source_no_symlink
 
 _MAX_DEPTH = 4
 _MAX_FUNCTIONS = 32
@@ -280,17 +280,13 @@ def _load_facts(project_root: str, path: str) -> _ModuleFacts | None:
         return _facts_cache[key]
     facts = None
     try:
-        text = read_project_text_no_symlink(
-            project_root,
-            path,
-            max_bytes=_MAX_FILE_BYTES,
-            errors="surrogateescape",
-            newline="",
+        text = read_ecmascript_source_no_symlink(
+            path, max_bytes=_MAX_FILE_BYTES, project_root=project_root
         )
     except (OSError, UnicodeError, ValueError):
         text = None
     if text is not None:
-        source = text.encode("utf-8", errors="surrogateescape")
+        source = text.encode("utf-8")
         from skylos.visitors.languages.typescript.core import TypeScriptCore
 
         core = TypeScriptCore(path, source)

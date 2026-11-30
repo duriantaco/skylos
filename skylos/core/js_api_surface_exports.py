@@ -31,7 +31,7 @@ from skylos.core.js_api_surface_utils import (
     safe_name as _safe_name,
 )
 from skylos.core.js_ast import member_chain as _member_chain
-from skylos.core.safe_cache_io import read_text_no_symlink
+from skylos.core.source_encoding import read_ecmascript_source_no_symlink
 from skylos.visitors.languages.typescript import is_minified_js_source
 from skylos.visitors.languages.typescript.core import TypeScriptCore
 
@@ -53,16 +53,16 @@ def collect_js_exports_from_file(
         return
     visited.add(file_path)
 
-    source_text = read_text_no_symlink(
-        file_path,
-        max_bytes=MAX_JS_API_SURFACE_SOURCE_BYTES,
-        encoding="utf-8",
-        errors="ignore",
-    )
+    try:
+        source_text = read_ecmascript_source_no_symlink(
+            file_path, max_bytes=MAX_JS_API_SURFACE_SOURCE_BYTES
+        )
+    except UnicodeError:
+        source_text = None
     if source_text is None:
         _add_diagnostic(diagnostics, "source_unreadable")
         return
-    source = source_text.encode("utf-8", "ignore")
+    source = source_text.encode("utf-8")
     if is_minified_js_source(str(file_path), source):
         _add_diagnostic(diagnostics, "minified_source")
         return

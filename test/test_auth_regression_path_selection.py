@@ -9,6 +9,7 @@ import pytest
 
 from skylos.analyzer import analyze
 from skylos.config import ConfigError
+from skylos.core.git_context import GitContext
 from skylos.core.safe_cache_io import write_text_no_symlink
 from skylos.security import regression_diff
 from skylos.security.regression_gate import collect_control_regressions
@@ -356,3 +357,155 @@ def test_genuine_source_deletion_remains_a_complete_comparison(
     assert not [
         item for item in report.get("quality", []) if item["rule_id"] == "SKY-L021"
     ]
+
+
+def _encoded_source_repo(tmp_path, filename, data):
+    root = tmp_path / "source"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "source-encoding-fixture")
+    _git(root, "config", "core.autocrlf", "false")
+    target = root / filename
+    target.write_bytes(data)
+    _git(root, "add", "--", filename)
+    _git(root, "commit", "-qm", "legacy source base")
+    return root, target
+
+
+@pytest.mark.parametrize(
+    ("suffix", "base_encoding", "head_encoding"),
+    [
+        (".ts", "cp1252", "cp1252"),
+        (".mjs", "cp1252", "utf-8"),
+        (".mjs", "utf-8", "cp1252"),
+        (".js", "utf-16", "utf-8"),
+    ],
+)
+@pytest.mark.parametrize("removed", [False, True])
+def test_security_control_comparison_keeps_legacy_javascript_source(
+    tmp_path, suffix, base_encoding, head_encoding, removed
+):
+    base_text = "// legacy — dash\napp.use(helmet());\n"
+    root, target = _encoded_source_repo(
+        tmp_path, f"app-😁{suffix}", base_text.encode(base_encoding)
+    )
+    head_text = (
+        base_text.replace("app.use(helmet());", "void 0;") if removed else base_text
+    )
+    target.write_bytes(head_text.replace("\n", "\r\n").encode(head_encoding))
+
+    findings = collect_control_regressions(
+        str(root), {}, "HEAD", changed_files={str(target)}
+    )
+
+    assert len(findings) == int(removed)
+    if findings:
+        [finding] = findings
+        assert finding["rule_id"] == "SKY-L021"
+        assert finding["control_type"] == "headers"
+        assert Path(finding["file"]) == target
+
+
+def test_missing_git_blob_stdout_is_a_typed_security_error(tmp_path, monkeypatch):
+    root = _repo(tmp_path)
+    context = GitContext.from_path(root)
+    original = GitContext.run_bytes
+
+    def read_blob(self, *args):
+        if args[:2] == ("cat-file", "blob"):
+            return subprocess.CompletedProcess(args, 0, stdout=None, stderr=b"")
+        return original(self, *args)
+
+    monkeypatch.setattr(GitContext, "run_bytes", read_blob)
+
+    change = regression_diff.SourceChange("views.py", "views.py")
+    with pytest.raises(ConfigError, match="Could not read base security source"):
+        regression_diff.compare_source_controls(context, "HEAD", change)
+
+
+def test_unreadable_current_legacy_javascript_stays_incomplete(tmp_path):
+    root, target = _encoded_source_repo(tmp_path, "app.mjs", b"// readable source\n")
+    target.write_bytes(b"// undefined cp1252 byte \x81\n")
+
+    with pytest.raises(ConfigError, match="Could not decode current security source"):
+        collect_control_regressions(str(root), {}, "HEAD", changed_files={str(target)})
+
+
+def test_current_javascript_disappearing_after_path_selection_stays_incomplete(
+    tmp_path,
+):
+    root, target = _encoded_source_repo(tmp_path, "app.mjs", b"// source\n")
+    context = GitContext.from_path(root)
+    change = regression_diff.SourceChange(target.name, target.name)
+    target.unlink()
+
+    with pytest.raises(ConfigError, match="Compared current security source"):
+        regression_diff.compare_source_controls(context, "HEAD", change)
+
+
+@pytest.mark.parametrize("oversized_side", ["base", "current"])
+def test_javascript_comparison_budgets_count_original_bytes(
+    tmp_path, monkeypatch, oversized_side
+):
+    monkeypatch.setattr(regression_diff, "MAX_SOURCE_BYTES", 16)
+    short = b"// minimal\n"
+    large = "// long text\n".encode("utf-16")
+    root, target = _encoded_source_repo(
+        tmp_path, "app.mjs", large if oversized_side == "base" else short
+    )
+    target.write_bytes(large if oversized_side == "current" else short)
+    context = GitContext.from_path(root)
+    change = regression_diff.SourceChange(target.name, target.name)
+    message = (
+        "Base security source is unavailable or too large"
+        if oversized_side == "base"
+        else "Compared current security source"
+    )
+
+    with pytest.raises(ConfigError, match=message):
+        regression_diff.compare_source_controls(context, "HEAD", change)
+
+
+@pytest.mark.parametrize("discoverable_source", [False, True])
+def test_full_scan_detects_unicode_changes_without_text_mode_git(
+    tmp_path, monkeypatch, discoverable_source
+):
+    before = (
+        "// The app sends security headers for every response.\n"
+        "// Make shared behavior explicit in frontend settings.\n"
+        "app.use(helmet());\n"
+        "export const label = 'Reference — settings';\n"
+    )
+    root, target = _encoded_source_repo(
+        tmp_path, "app-😁.mjs", before.encode("cp1252")
+    )
+    if not discoverable_source:
+        renamed = target.with_suffix(".vue")
+        _git(root, "mv", "--", target.name, renamed.name)
+        target = renamed
+
+    _write(target, before.replace("app.use(helmet());\n", ""))
+    original = GitContext.run
+
+    def text_without_path_output(self, *args):
+        if args[0] == "diff" and "--name-only" in args and "-z" in args:
+            # Windows subprocess text decoding can lose this NUL path list.
+            return subprocess.CompletedProcess(args, 0, stdout=None, stderr="")
+        return original(self, *args)
+
+    monkeypatch.setattr(GitContext, "run", text_without_path_output)
+
+    report = json.loads(
+        analyze(
+            str(root),
+            enable_quality=True,
+            enable_danger=True,
+            grep_verify=False,
+            grep_cache=False,
+            trace_file=False,
+        )
+    )
+    assert report["analysis_summary"]["total_files"] == int(discoverable_source)
+    assert report["analysis_errors"] == []
+    [finding] = [item for item in report["quality"] if item["rule_id"] == "SKY-L021"]
+    assert finding["control_type"] == "headers"
+    assert Path(finding["file"]) == target

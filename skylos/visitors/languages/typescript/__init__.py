@@ -6,7 +6,7 @@ from skylos.analysis.errors import analysis_error_payload
 from skylos.analysis.finding_filter import partition_inline_ignored_findings
 from skylos.core.inline_directives import directive_ignores
 
-from .core import TypeScriptCore
+from .core import TypeScriptCore, ecmascript_parser_bytes
 from .danger import scan_danger
 from .framework import TSFrameworkVisitor
 from .quality import scan_quality
@@ -185,11 +185,26 @@ def scan_typescript_file(
     if config is None:
         config = {}
 
+    # Artifacts named as minified source are excluded regardless of encoding.
+    if is_minified_js_source(str(file_path), b""):
+        return _empty_typescript_scan_result(config)
+
     try:
         with open(file_path, "rb") as f:
-            source = f.read()
-    except Exception:
-        return _empty_typescript_scan_result(config)
+            source = ecmascript_parser_bytes(f.read())
+    except (OSError, UnicodeError) as error:
+        if not _include_analysis_metadata:
+            if isinstance(error, OSError):
+                return _empty_typescript_scan_result(config)
+            raise
+        return _analysis_scan_result(
+            _empty_typescript_scan_result(config),
+            b"",
+            set(),
+            {},
+            [],
+            analysis_error_payload(file_path, error, kind="source_read_error"),
+        )
 
     if is_minified_js_source(str(file_path), source):
         return _empty_typescript_scan_result(config)

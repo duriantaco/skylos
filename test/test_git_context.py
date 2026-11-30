@@ -92,6 +92,20 @@ def test_real_modification_survives_hook_context(repo, monkeypatch):
     assert result.stdout == "package/tracked.py\0"
 
 
+def test_binary_git_blob_retains_legacy_bytes(repo):
+    source = repo / "package" / "tracked.py"
+    data = b"# legacy \x97 dash\r\n"
+    source.write_bytes(data)
+    object_id = _git(
+        repo, "hash-object", "-w", "--no-filters", "--", "package/tracked.py"
+    ).strip()
+
+    output = GitContext.from_path(source).run_bytes("cat-file", "blob", object_id)
+
+    assert output.returncode == 0
+    assert output.stdout == data
+
+
 def test_relative_alternate_index_follows_original_git_context(repo, monkeypatch):
     alternate = repo / ".git" / "alternate index"
     _git(repo, "read-tree", "HEAD", index_file=alternate)

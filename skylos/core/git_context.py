@@ -127,6 +127,13 @@ class GitContext:
         )
 
     def run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return self._run(args, text=True)
+
+    def run_bytes(self, *args: str) -> subprocess.CompletedProcess[bytes]:
+        """Run the same guarded Git command and capture its original bytes."""
+        return self._run(args, text=False)
+
+    def _run(self, args: tuple[str, ...], *, text: bool):
         # Every subcommand carries the filter/diff-driver neutralization; only
         # content-free plumbing may still run when the repository's filters
         # cannot be inspected (status, diff, add, stash, checkout-index, log,
@@ -135,11 +142,12 @@ class GitContext:
         config_overrides = self.filter_config_overrides
         if config_overrides is None:
             if needs_content_guard(safe_args):
+                error = "Could not safely inspect repository Git filters"
                 return subprocess.CompletedProcess(
                     args=list(args),
                     returncode=2,
-                    stdout="",
-                    stderr="Could not safely inspect repository Git filters",
+                    stdout="" if text else b"",
+                    stderr=error if text else error.encode("ascii"),
                 )
             config_overrides = ()
         return subprocess.run(
@@ -148,7 +156,8 @@ class GitContext:
                 config_overrides=config_overrides,
             ),
             capture_output=True,
-            text=True,
+            text=text,
+            check=False,
             timeout=10,
             cwd=str(self.root),
             env=self.env,

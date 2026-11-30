@@ -5,22 +5,20 @@ import difflib
 import os
 from pathlib import Path, PurePosixPath
 
-from skylos.cicd.policy import _base_text
+from skylos.cicd.policy import read_base_blob
 from skylos.config import ConfigError
 from skylos.core.safe_cache_io import read_project_text_no_symlink
+from skylos.core.source_encoding import (
+    ECMASCRIPT_SOURCE_SUFFIXES,
+    decode_ecmascript_source,
+    read_ecmascript_source_no_symlink,
+)
 from skylos.rules.quality.regression import detect_security_regressions
 
 
-SOURCE_SUFFIXES = {
+MAX_SOURCE_BYTES = 2 * 1024 * 1024
+SOURCE_SUFFIXES = ECMASCRIPT_SOURCE_SUFFIXES | {
     ".py",
-    ".ts",
-    ".tsx",
-    ".js",
-    ".jsx",
-    ".mjs",
-    ".cjs",
-    ".mts",
-    ".cts",
     ".go",
     ".java",
     ".php",
@@ -83,7 +81,7 @@ def _parse_changes(output):
 
 
 def changed_sources(context, base, *, head=None):
-    result = context.run(
+    result = context.run_bytes(
         "diff",
         "--name-status",
         "--no-relative",
@@ -95,9 +93,12 @@ def changed_sources(context, base, *, head=None):
         *([head] if head else []),
         "--",
     )
-    if result.returncode:
+    if result.returncode or not isinstance(result.stdout, bytes):
         raise ConfigError("Could not inspect compared security controls")
-    return _parse_changes(result.stdout)
+    try:
+        return _parse_changes(os.fsdecode(result.stdout))
+    except UnicodeError as exc:
+        raise ConfigError("Could not decode compared security paths") from exc
 
 
 def compare_source_controls(context, base, change):
@@ -115,14 +116,45 @@ def compare_source_controls(context, base, change):
         return []
     if change.base_path is None:
         return []
-    before = _base_text(context, base, change.base_path)
-    current = read_project_text_no_symlink(
-        context.root, change.path, max_bytes=2 * 1024 * 1024
+    before_bytes = read_base_blob(
+        context,
+        base,
+        change.base_path,
+        max_bytes=MAX_SOURCE_BYTES,
+        label="security source",
     )
-    if before is None or current is None:
-        raise ConfigError(
-            "Compared security source must be readable, bounded and symlink-free"
+    if before_bytes is None:
+        raise ConfigError("Compared base security source is unavailable")
+    try:
+        before = (
+            decode_ecmascript_source(before_bytes)
+            if PurePosixPath(change.base_path).suffix.lower()
+            in ECMASCRIPT_SOURCE_SUFFIXES
+            else before_bytes.decode("utf-8")
         )
+    except UnicodeError as exc:
+        raise ConfigError(
+            f"Could not decode base security source {change.base_path!r}"
+        ) from exc
+    try:
+        if PurePosixPath(change.path).suffix.lower() in ECMASCRIPT_SOURCE_SUFFIXES:
+            current = read_ecmascript_source_no_symlink(
+                change.path, max_bytes=MAX_SOURCE_BYTES, project_root=context.root
+            )
+        else:
+            current = read_project_text_no_symlink(
+                context.root, change.path, max_bytes=MAX_SOURCE_BYTES
+            )
+    except UnicodeError as exc:
+        raise ConfigError(
+            f"Could not decode current security source {change.path!r}"
+        ) from exc
+    if current is None:
+        raise ConfigError(
+            "Compared current security source must be readable, bounded and symlink-free"
+        )
+    before = before.replace("\r\n", "\n").replace("\r", "\n")
+    current = current.replace("\r\n", "\n").replace("\r", "\n")
     # Build the text comparison ourselves: repository attributes can otherwise
     # label source as binary or hide text through a custom diff driver.
     diff = "".join(

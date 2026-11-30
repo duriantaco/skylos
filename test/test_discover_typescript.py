@@ -1,6 +1,8 @@
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from skylos.discover.detector import _collect_ai_files, detect_integrations
 
 
@@ -17,12 +19,13 @@ def test_collect_ai_files_includes_python_and_typescript(tmp_path):
     assert rel_paths == {"app.py", "route.ts"}
 
 
-def test_detects_openai_typescript_route_with_guardrail_signals():
+@pytest.mark.parametrize("encoding", ["utf-8", "cp1252", "utf-16"])
+def test_detects_openai_typescript_route_with_guardrail_signals(encoding):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         route_file = root / "app" / "api" / "chat" / "route.ts"
         route_file.parent.mkdir(parents=True)
-        route_file.write_text(
+        route_file.write_bytes(
             """
 import OpenAI from "openai";
 
@@ -35,15 +38,14 @@ export async function POST(request: Request) {
   const response = await client.responses.create({
     model: "gpt-4o-2024-08-06",
     max_output_tokens: 300,
-    input: `Answer briefly.\\n<user_input>${message}</user_input>`,
+    input: `Answer briefly — thanks.\\n<user_input>${message}</user_input>`,
   });
 
   console.info("llm call complete");
   const parsed = JSON.parse(response.output_text);
   return Response.json(parsed);
 }
-""",
-            encoding="utf-8",
+""".encode(encoding),
         )
 
         integrations, _graph = detect_integrations(root)

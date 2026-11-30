@@ -13,7 +13,10 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Iterable, Mapping
 
-from skylos.visitors.languages.typescript.core import TypeScriptCore
+from skylos.visitors.languages.typescript.core import (
+    TypeScriptCore,
+    ecmascript_parser_bytes,
+)
 
 
 _TS_JS_SUFFIXES = frozenset(
@@ -109,8 +112,10 @@ def _read_source(path: Path, root: Path) -> bytes | None:
         with os.fdopen(file_fd, "rb") as source:
             file_fd = None
             data = source.read(_MAX_SOURCE_BYTES + 1)
-        return data if len(data) <= _MAX_SOURCE_BYTES else None
-    except (OSError, TypeError, NotImplementedError):
+        if len(data) > _MAX_SOURCE_BYTES:
+            return None
+        return ecmascript_parser_bytes(data)
+    except (OSError, TypeError, NotImplementedError, UnicodeError):
         return None
     finally:
         for fd in (file_fd, directory_fd):
