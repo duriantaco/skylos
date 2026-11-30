@@ -30,6 +30,9 @@ from typing import cast
 from urllib.parse import urlencode
 
 FEEDBACK_URL = "https://skylos.dev/feedback"
+# Printed once under a scan's findings, like nmap's "Please report any
+# incorrect results" line; 77 characters, so it fits 80 columns indented.
+WRONG_RESULT_LINE = f"Wrong result? skylos feedback --rule <RULE-ID> or {FEEDBACK_URL}"
 GITHUB_NEW_ISSUE_URL = "https://github.com/duriantaco/skylos/issues/new"
 
 DISABLE_ENV = "SKYLOS_FEEDBACK_CONTEXT"
@@ -418,10 +421,13 @@ def build_feedback_url(
     failure: Mapping[str, object] | None = None,
     *,
     kind: str | None = None,
+    rule: str | None = None,
 ) -> str:
     params: list[tuple[str, str]] = [("src", "cli")]
     if kind and kind != "bug":
         params.append(("type", _KIND_PARAM.get(kind, "bug")))
+    if rule:
+        params.append(("rule", rule))
     params += [
         ("v", str(env.get("version", ""))),
         ("os", str(env.get("os", ""))),
@@ -452,6 +458,7 @@ def build_github_issue_url(
     failure: Mapping[str, object] | None = None,
     *,
     kind: str | None = None,
+    rule: str | None = None,
 ) -> str:
     """A prefilled GitHub issue form. Never ``labels=`` or ``assignees=``:
     GitHub answers 404 to non-collaborators who send them (the forms set
@@ -462,6 +469,8 @@ def build_github_issue_url(
     params: list[tuple[str, str]] = [("template", template)]
     if template == "feature_request.yml":
         return _fit_url(GITHUB_NEW_ISSUE_URL, params, "")
+    if rule and template == "false_positive.yml":
+        params.append(("rule-id", rule))
     params.append(("version", str(env.get("version", ""))))
     if template == "bug_report.yml":
         params += [

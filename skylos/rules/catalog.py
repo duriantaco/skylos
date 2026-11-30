@@ -2278,6 +2278,13 @@ def get_rule_name(rule_id: str, default: str = "Security issue") -> str:
         return default
 
 
+def known_rule_id(rule_id) -> str | None:
+    """The catalog's spelling of ``rule_id`` (any case), or None when the
+    catalog has no such rule."""
+    entry = _BY_ID.get(str(rule_id or "").strip().upper())
+    return entry.id if entry is not None else None
+
+
 def get_rule_cwes(rule_id) -> tuple[str, ...]:
     entry = _BY_ID.get(str(rule_id or "").strip().upper())
     if entry is None:

@@ -10,6 +10,7 @@ from rich.table import Table
 from rich.text import Text
 
 from skylos.api._snippets import _resolve_snippet_path
+from skylos.core.report_context import WRONG_RESULT_LINE
 from skylos.deadcode.confidence import confidence_detail
 from skylos.reporting.advice_display import (
     ADVICE_PRIORITY_NOTE,
@@ -250,6 +251,7 @@ def render_pretty_results(
                 _print_finding(console, finding, short_path)
             console.print()
 
+    console.print(Text(f"  {WRONG_RESULT_LINE}", style="dim"), soft_wrap=True)
     _print_footer(console, findings)
 
 

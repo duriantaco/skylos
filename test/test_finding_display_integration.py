@@ -123,7 +123,9 @@ def test_expansion_and_terminal_width_do_not_change_records_grade_or_gate():
                     assert "1 defect · 2 review · 2 advice in 1 group" in normalized
                     assert "Advice priority" not in normalized
                     if expand:
-                        assert output.count("SKY-C304") == 3
+                        # Not counting the rule page link.
+                        rule_page = "/rules/SKY-C304"
+                        assert output.count("SKY-C304") - output.count(rule_page) == 3
                         assert re.search(r"\bapp\.py:1\b", output)
                         assert "app.py:90" in output
                         assert "Name: first" in normalized

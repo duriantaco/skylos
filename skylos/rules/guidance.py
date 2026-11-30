@@ -11,9 +11,13 @@ import re
 from collections.abc import Mapping
 from pathlib import PurePath
 
+from skylos.rules.catalog import known_rule_id
 from skylos.rules.docs_anchors import RULE_DOCS_ANCHORS
 
 DOCS_PAGE = "https://docs.skylos.dev/rules-reference"
+# One page per catalog rule: what it finds, examples, how to fix or silence
+# it, and a form to report a wrong result.
+RULES_PAGE = "https://skylos.dev/rules"
 
 _SUFFIX_LANGUAGES = {
     ".py": "python",
@@ -1032,6 +1036,9 @@ def finding_language(finding: Mapping) -> str:
 
 
 def rule_docs_url(rule_id) -> str:
+    known = known_rule_id(rule_id)
+    if known:
+        return f"{RULES_PAGE}/{known}"
     anchor = RULE_DOCS_ANCHORS.get(str(rule_id or "").strip().upper())
     if anchor:
         return f"{DOCS_PAGE}#{anchor}"

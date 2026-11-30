@@ -10,6 +10,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.tree import Tree
 
+from skylos.core.report_context import WRONG_RESULT_LINE
 from skylos.core.test_paths import is_test_code_path
 from skylos.deadcode.confidence import confidence_detail
 from skylos.reporting.advice_display import (
@@ -580,10 +581,11 @@ def _render_finding_table(
     console.print()
 
 
-def _render_advice_groups(console, result, *, root_path=None, limit=None):
+def _render_advice_groups(console, result, *, root_path=None, limit=None) -> bool:
+    """Show the advice groups; whether there were any."""
     groups = group_advice_for_display(result)
     if not groups:
-        return
+        return False
     console.rule("[bold]Maintainability advice")
     table = Table(expand=True)
     table.add_column("Severity", width=15, overflow="fold")
@@ -622,6 +624,7 @@ def _render_advice_groups(console, result, *, root_path=None, limit=None):
         "[muted]Use --expand-advice for every location and message, or --format json for full records.[/muted]"
     )
     console.print()
+    return True
 
 
 def _analysis_error_affected_file_count(error):
@@ -1379,13 +1382,18 @@ def render_results(
         console, result, root_path=root_path, limit=limit, verbose=verbose
     )
 
+    listed = False
     for finding_type in ("defect", "review", "advice"):
         if finding_type == "advice" and not expand_advice:
-            _render_advice_groups(console, result, root_path=root_path, limit=limit)
+            listed = (
+                _render_advice_groups(console, result, root_path=root_path, limit=limit)
+                or listed
+            )
             continue
         view = _finding_view(result, finding_type)
         if not any(view.values()):
             continue
+        listed = True
         label = _SECTION_LABELS.get(finding_type, "Maintainability advice")
         console.rule(f"[bold]{label}")
         if tree:
@@ -1410,3 +1418,6 @@ def render_results(
             console.print(
                 "[muted]Review publisher and release provenance; this signal does not establish compromise or fail the quality gate.[/muted]"
             )
+    if listed:
+        # One unbroken line, so the command copies cleanly.
+        console.print(f"[muted]{escape(WRONG_RESULT_LINE)}[/muted]", soft_wrap=True)
