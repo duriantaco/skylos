@@ -4917,13 +4917,15 @@ class Skylos:
                     diff_base = resolve_diff_base_ref(root)
                     signals = changed_files
                     if signals is None and not diff_base:
-                        detected = context.run(
+                        detected = context.run_bytes(
                             "diff", "--name-only", "--no-relative", "-z", "HEAD"
                         )
-                        if detected.returncode == 0:
+                        if detected.returncode == 0 and isinstance(
+                            detected.stdout, bytes
+                        ):
                             signals = {
-                                str(context.root / name)
-                                for name in detected.stdout.split("\0")
+                                str(context.root / os.fsdecode(name))
+                                for name in detected.stdout.split(b"\0")
                                 if name
                             }
                         elif _requires_security_control_history(context, None, ()):
@@ -5877,13 +5879,15 @@ class Skylos:
                 signal_base = resolve_diff_base_ref(root)
                 merge_base = _working_tree_diff_start(git_context, signal_base)
                 for revision in (merge_base or "HEAD", "--cached"):
-                    diff_result = git_context.run(
+                    diff_result = git_context.run_bytes(
                         "diff", "--name-only", "--no-relative", "-z", revision
                     )
-                    if diff_result.returncode == 0:
+                    if diff_result.returncode == 0 and isinstance(
+                        diff_result.stdout, bytes
+                    ):
                         detected_changes.update(
-                            str(git_context.root / name)
-                            for name in diff_result.stdout.split("\0")
+                            str(git_context.root / os.fsdecode(name))
+                            for name in diff_result.stdout.split(b"\0")
                             if name
                         )
                 if detected_changes:

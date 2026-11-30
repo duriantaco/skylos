@@ -10,6 +10,7 @@ import tree_sitter_typescript as tsts
 from tree_sitter import Language, Parser, Query, QueryCursor
 
 from skylos.core.js_ast import first_call_argument
+from skylos.core.source_encoding import decode_ecmascript_source
 from skylos.visitors.base import Definition
 from skylos.visitors.languages.typescript.grammar_gaps import (
     is_typescript_path,
@@ -462,10 +463,17 @@ def _parse_tsx_masking_raw_ampersands(parser: Parser, source: bytes):
     return tree, bytes(parsed)
 
 
+def ecmascript_parser_bytes(data: bytes) -> bytes:
+    """Return the UTF-8 buffer used for both parsing and node text."""
+    if data.isascii() and b"\0" not in data:
+        return data
+    return decode_ecmascript_source(data).encode("utf-8")
+
+
 def parse_typescript_source(
     parser: Parser, source: bytes, *, file_path: str, jsx: bool
 ):
-    """Parse JS/TS source, repairing known grammar gaps without moving offsets."""
+    """Parse UTF-8 JS/TS, repairing known grammar gaps without moving offsets."""
     if jsx:
         tree, parsed = _parse_tsx_masking_raw_ampersands(parser, source)
     else:

@@ -37,6 +37,7 @@ from pathlib import Path
 from skylos.core.file_discovery import should_exclude_path
 from skylos.core.safe_cache_io import read_project_text_no_symlink
 
+from .core import ecmascript_parser_bytes
 from .module_requests import CachedModuleResolver, ModuleRequest
 from .platform_extensions import PLATFORM_SUFFIXES
 from .resolve import (
@@ -296,8 +297,8 @@ class _Checker:
                 try:
                     if os.path.getsize(file) > _MAX_AMBIENT_BYTES:
                         continue
-                    data = Path(file).read_bytes()
-                except OSError:
+                    data = ecmascript_parser_bytes(Path(file).read_bytes())
+                except (OSError, UnicodeError):
                     continue
                 if b"declare" not in data:
                     continue
@@ -656,8 +657,11 @@ def _scan_js_config(path: str, scope: _AliasScope) -> None:
         if os.path.getsize(path) > _MAX_CONFIG_BYTES:
             scope.opaque = True
             return
-        source = Path(path).read_bytes()
+        source = ecmascript_parser_bytes(Path(path).read_bytes())
     except OSError:
+        return
+    except UnicodeError:
+        scope.opaque = True
         return
     if b"alias" not in source and b"extraNodeModules" not in source:
         return

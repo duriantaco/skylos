@@ -18,6 +18,7 @@ from pathlib import Path
 
 from skylos.core.js_ast import first_call_argument
 from skylos.core.safe_cache_io import read_project_text_no_symlink
+from skylos.core.source_encoding import read_ecmascript_source_no_symlink
 
 from .core import TypeScriptCore
 from .jsdoc_tags import has_public_api_tag, leading_comment_tags
@@ -39,6 +40,16 @@ _LITERAL_INITIALIZERS = {
     "binary_expression", "parenthesized_expression", "identifier",
     "property_identifier", "string_fragment", "escape_sequence",
 }
+
+
+def _read_source(path, project_root) -> bytes | None:
+    try:
+        text = read_ecmascript_source_no_symlink(
+            path, max_bytes=MAX_SOURCE_BYTES, project_root=project_root
+        )
+    except UnicodeError:
+        return None
+    return text.encode("utf-8") if text is not None else None
 
 
 def _walk(root):
@@ -147,11 +158,11 @@ def _closed_source_graph(files, root, cores, resolver):
     total_bytes = 0
     for path in sorted(selected):
         if path not in cores:
-            text = read_project_text_no_symlink(root, path, max_bytes=MAX_SOURCE_BYTES)
-            if text is None:
+            source = _read_source(path, root)
+            if source is None:
                 issues.append({"kind": "unreadable_source", "file": str(path)})
                 continue
-            cores[path] = TypeScriptCore(str(path), text.encode("utf-8"))
+            cores[path] = TypeScriptCore(str(path), source)
         core = cores[path]
         total_bytes += len(core.source)
         if total_bytes > MAX_TOTAL_BYTES:
@@ -337,10 +348,10 @@ def _source_surface(files, project_root, resolver, workspace_inventory, exclude_
             continue
         core = cores.get(path)
         if core is None:
-            text = read_project_text_no_symlink(project_root, path, max_bytes=MAX_SOURCE_BYTES)
-            if text is None:
+            source = _read_source(path, project_root)
+            if source is None:
                 continue
-            core = TypeScriptCore(str(path), text.encode("utf-8"))
+            core = TypeScriptCore(str(path), source)
         core.scan()
         raw_imports[str(path)] = core.raw_imports
     return build_ts_export_surface(
@@ -382,11 +393,10 @@ def find_unused_ts_enum_members(files, *, project_root, analysis_errors=(), reso
         if str(path) in errors:
             receipt["reasons"].append({"kind": "source_analysis_error", "file": str(path)})
             continue
-        text = read_project_text_no_symlink(project_root, path, max_bytes=MAX_SOURCE_BYTES)
-        if text is None:
+        source = _read_source(path, project_root)
+        if source is None:
             receipt["reasons"].append({"kind": "unreadable_source", "file": str(path)})
             continue
-        source = text.encode("utf-8")
         total_bytes += len(source)
         if total_bytes > MAX_TOTAL_BYTES:
             receipt["reasons"].append({"kind": "source_byte_budget"})

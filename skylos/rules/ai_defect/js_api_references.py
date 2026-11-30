@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from skylos.core.js_api_surface_utils import MAX_JS_API_SURFACE_SOURCE_BYTES
-from skylos.core.safe_cache_io import read_text_no_symlink
+from skylos.core.source_encoding import read_ecmascript_source_no_symlink
 from skylos.rules.ai_defect.js_api_namespace_references import (
     collect_namespace_member_references as _collect_namespace_member_references,
 )
@@ -28,15 +28,15 @@ from skylos.visitors.languages.typescript.core import TypeScriptCore
 def extract_js_api_references(
     path: Path,
 ) -> tuple[list[JsApiReference], Counter[str]]:
-    source_text = read_text_no_symlink(
-        path,
-        max_bytes=MAX_JS_API_SURFACE_SOURCE_BYTES,
-        encoding="utf-8",
-        errors="ignore",
-    )
+    try:
+        source_text = read_ecmascript_source_no_symlink(
+            path, max_bytes=MAX_JS_API_SURFACE_SOURCE_BYTES
+        )
+    except UnicodeError:
+        source_text = None
     if source_text is None:
         return [], Counter({"source_unreadable": 1})
-    source = source_text.encode("utf-8", "ignore")
+    source = source_text.encode("utf-8")
     if is_minified_js_source(str(path), source):
         return [], Counter({"minified_source": 1})
 

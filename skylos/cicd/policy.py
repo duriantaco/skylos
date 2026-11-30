@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -44,32 +45,63 @@ def base_policy_context(path, ref):
             os.environ[POLICY_BASE_ENV_VAR] = previous
 
 
+def read_base_blob(
+    context: GitContext, commit: str, relative: str, *, max_bytes: int, label: str
+) -> bytes | None:
+    """Read a bounded regular file from a base commit without decoding it."""
+    from skylos.config import ConfigError
+
+    try:
+        listing = context.run_bytes(
+            "ls-tree", "-z", commit, "--", f":(literal){relative}"
+        )
+        if listing.returncode or not isinstance(listing.stdout, bytes):
+            raise ConfigError(f"Could not inspect base {label}")
+        if not listing.stdout:
+            return None
+        records = listing.stdout.rstrip(b"\0").split(b"\0")
+        if len(records) != 1:
+            raise ConfigError(f"Ambiguous base {label} path")
+        header, _, name = records[0].partition(b"\t")
+        parts = header.split()
+        if (
+            len(parts) != 3
+            or parts[0] not in {b"100644", b"100755"}
+            or parts[1] != b"blob"
+            or name != os.fsencode(relative)
+        ):
+            raise ConfigError(f"Base {label} must be a regular tracked file")
+        object_id = parts[2].decode("ascii")
+        size = context.run_bytes("cat-file", "-s", object_id)
+        if size.returncode or not isinstance(size.stdout, bytes):
+            raise ConfigError(f"Base {label} is unavailable")
+        digits = size.stdout.strip()
+        if not digits.isdigit() or (length := int(digits)) > max_bytes:
+            raise ConfigError(f"Base {label} is unavailable or too large")
+        content = context.run_bytes("cat-file", "blob", object_id)
+        if (
+            content.returncode
+            or not isinstance(content.stdout, bytes)
+            or len(content.stdout) != length
+        ):
+            raise ConfigError(f"Could not read base {label}")
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        raise ConfigError(f"Could not read base {label}") from exc
+    return content.stdout
+
+
 def _base_text(context, commit, relative):
     from skylos.config import ConfigError
 
-    listing = context.run("ls-tree", "-z", commit, "--", relative)
-    if listing.returncode:
-        raise ConfigError("Could not inspect base policy")
-    if not listing.stdout:
+    data = read_base_blob(
+        context, commit, relative, max_bytes=_MAX_POLICY_BYTES, label="policy"
+    )
+    if data is None:
         return None
-    records = listing.stdout.rstrip("\0").split("\0")
-    if len(records) != 1:
-        raise ConfigError("Ambiguous base policy path")
-    header, _, name = records[0].partition("\t")
-    parts = header.split()
-    if len(parts) != 3 or parts[0] not in {"100644", "100755"} or name != relative:
-        raise ConfigError("Base policy must be a regular tracked file")
-    size = context.run("cat-file", "-s", parts[2])
-    if (
-        size.returncode
-        or not size.stdout.strip().isdigit()
-        or int(size.stdout) > _MAX_POLICY_BYTES
-    ):
-        raise ConfigError("Base policy is unavailable or too large")
-    content = context.run("cat-file", "blob", parts[2])
-    if content.returncode or len(content.stdout.encode("utf-8")) > _MAX_POLICY_BYTES:
-        raise ConfigError("Could not read base policy")
-    return content.stdout
+    try:
+        return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError as exc:
+        raise ConfigError("Base policy is not valid UTF-8") from exc
 
 
 def is_untracked_worktree_file(start_path, path):

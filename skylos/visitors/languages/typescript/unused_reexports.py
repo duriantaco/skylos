@@ -33,6 +33,7 @@ from .analysis import (
     resolve_ts_module,
 )
 from .bundler_entries import built_output_source
+from .core import ecmascript_parser_bytes
 from .export_facts import ModuleFacts, collect_module_facts
 from .framework import is_framework_loaded_file
 from .jsdoc_tags import has_public_api_tag, leading_comment_tags
@@ -880,10 +881,12 @@ def _parse_modules(analysed, error_files):
         size = os.path.getsize(path)
         if size > _MAX_FILE_BYTES:
             raise _Declined
-        total += size
-        if total > _MAX_TOTAL_BYTES:
+        if total + size > _MAX_TOTAL_BYTES:
             raise _Declined
-        source = Path(path).read_bytes()
+        source = ecmascript_parser_bytes(Path(path).read_bytes())
+        total += max(size, len(source))
+        if len(source) > _MAX_FILE_BYTES or total > _MAX_TOTAL_BYTES:
+            raise _Declined
         parser = _entry_parser_for_path(path)
         if parser is None:
             raise _Declined

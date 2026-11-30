@@ -3053,7 +3053,7 @@ export const { auth } = NextAuth({ providers: [] });
 
     monkeypatch.setattr(
         security_proofs,
-        "read_project_text_no_symlink",
+        "read_ecmascript_source_no_symlink",
         reject_safe_read,
     )
     findings = _scan_typescript(
@@ -3073,13 +3073,11 @@ export async function POST() {
 
     finding = _one_rule_finding(findings, "SKY-D280")
     assert len(safe_read_calls) == 1
-    (project_root, target), read_options = safe_read_calls[0]
-    assert project_root == str(tmp_path)
+    (target,), read_options = safe_read_calls[0]
     assert target == str(tmp_path / "auth.ts")
     assert read_options == {
         "max_bytes": security_proofs._MAX_LOCAL_AUTH_MODULE_BYTES,
-        "errors": "surrogateescape",
-        "newline": "",
+        "project_root": str(tmp_path),
     }
     assert _security_evidence(finding)["guards_missing"] == [AUTH_GUARD_PROOF]
 

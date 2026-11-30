@@ -204,12 +204,14 @@ def test_base_policy_follows_nearest_base_manifest_not_new_head_manifest(
         assert load_config(selected)["gate"]["max_high"] == 0
 
 
-@pytest.mark.parametrize("kind", ["invalid-toml", "symlink"])
+@pytest.mark.parametrize("kind", ["invalid-toml", "invalid-utf8", "symlink"])
 def test_unreadable_base_policy_fails_closed(tmp_path, monkeypatch, kind):
     root = tmp_path / "repo"
     root.mkdir()
     if kind == "symlink":
         (root / "pyproject.toml").symlink_to("elsewhere.toml")
+    elif kind == "invalid-utf8":
+        (root / "pyproject.toml").write_bytes(b"# legacy \x97 dash\n[tool.skylos]\n")
     else:
         _write(root / "pyproject.toml", "[invalid\n")
     _git(root, "init", "-q")

@@ -842,3 +842,29 @@ def test_js_api_surface_does_not_fallback_when_exports_map_is_unsupported(tmp_pa
     )
 
     assert build_js_api_surfaces(repo) == []
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "cp1252", "utf-16"])
+def test_js_api_preserves_reexport_source_and_symbol_in_legacy_encodings(
+    tmp_path, encoding
+):
+    from skylos.rules.ai_defect.js_api_references import extract_js_api_references
+
+    (tmp_path / "package.json").write_text(
+        json.dumps({"name": "encoding-fixture", "exports": "./index.mjs"}),
+        encoding="utf-8",
+    )
+    entry = tmp_path / "index.mjs"
+    entry.write_bytes('export { café } from "./café.mjs";\n'.encode(encoding))
+    (tmp_path / "café.mjs").write_bytes(
+        "export const café = 1;\n".encode(encoding)
+    )
+
+    references, reasons = extract_js_api_references(entry)
+    assert [(reference.source, reference.symbol) for reference in references] == [
+        ("./café.mjs", "café")
+    ]
+    assert not reasons
+
+    [surface] = build_js_api_surfaces(tmp_path)
+    assert surface["exports"] == ["café"]
