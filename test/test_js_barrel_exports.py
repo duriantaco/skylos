@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from skylos.core import js_api_surface_exports
+from skylos.core import source_encoding
 from skylos.core.js_api_surface import inspect_js_file_api_surface
 from skylos.rules.ai_defect.js_api_hallucination import (
     JS_SOURCE_SUFFIXES,
@@ -383,7 +383,7 @@ def test_many_local_exports_read_their_shared_source_only_once(tmp_path, monkeyp
             f"export {{ {clause} }};\n",
         },
     )
-    original_read = js_api_surface_exports.read_text_no_symlink
+    original_read = source_encoding.read_text_no_symlink
     source_path = (tmp_path / "mod.ts").resolve()
     source_reads = 0
 
@@ -393,7 +393,7 @@ def test_many_local_exports_read_their_shared_source_only_once(tmp_path, monkeyp
             source_reads += 1
         return original_read(path, *args, **kwargs)
 
-    monkeypatch.setattr(js_api_surface_exports, "read_text_no_symlink", counted_read)
+    monkeypatch.setattr(source_encoding, "read_text_no_symlink", counted_read)
 
     surface = inspect_js_file_api_surface(tmp_path, "index.ts")
 
