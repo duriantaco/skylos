@@ -65,6 +65,7 @@ _SAME_START_METHODS = frozenset(
 )
 _EXITS = (ast.Return, ast.Raise, ast.Continue, ast.Break)
 _NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+_HTML_RESPONSE_NAMES = frozenset({"Response", "HttpResponse"})
 _TYPE_PARAMETERS = frozenset({"TypeVar", "ParamSpec", "TypeVarTuple"})
 _MAX_HELPER_DEPTH = 8
 _NAME_FIELDS = {
@@ -156,6 +157,15 @@ def _const_contains_html(node: ast.AST):
 
 def _parts_have_html(parts) -> bool:
     return any(part[0] == "text" and _text_contains_html(part[1]) for part in parts)
+
+
+def _has_html_value_parts(node: ast.AST) -> bool:
+    parts = split_parts(node)
+    return bool(
+        parts
+        and _parts_have_html(parts)
+        and any(part[0] == "value" and not part[2] for part in parts)
+    )
 
 
 def _own_nodes(func: ast.AST):
@@ -371,6 +381,53 @@ class _XSSFlowChecker(TaintVisitor):
         self._checking_urls: set = set()
         self._has_api_patching = has_mock_api_patching(tree)
         self._project_root = project_root
+        self._cfg_scopes: set[ast.AST | None] | None = None
+
+    def _may_use_html_taint(self, node: ast.AST) -> bool:
+        """Conservative syntax screen for the HTML checks in visit_Call and visit_Return."""
+        if isinstance(node, ast.Call):
+            name = _qualified_name_from_call(node)
+            return bool(
+                name
+                and name.rsplit(".", 1)[-1] in self.SAFE_MARK_FUNCS
+                and node.args
+                and not isinstance(node.args[0], ast.Constant)
+            )
+        if not isinstance(node, ast.Return) or node.value is None:
+            return False
+        value = node.value
+        if _has_html_value_parts(value):
+            return True
+        if isinstance(value, ast.Call) and len(value.args) == 1:
+            name = _qualified_name_from_call(value)
+            return bool(
+                name
+                and name.rsplit(".", 1)[-1] in _HTML_RESPONSE_NAMES
+                and _has_html_value_parts(value.args[0])
+            )
+        return False
+
+    def _cfg_scope_can_reach_sink(self, function: ast.AST | None) -> bool:
+        if self._cfg_scopes is None:
+            scopes: set[ast.AST | None] = set()
+            parents: dict[ast.AST, ast.AST | None] = {}
+            pending: list[tuple[ast.AST, ast.AST | None]] = [(self._tree, None)]
+            while pending:
+                node, scope = pending.pop()
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    parents[node] = scope
+                    scope = node
+                if self._may_use_html_taint(node):
+                    # A sink can use bindings from any enclosing scope.
+                    owner = scope
+                    while owner not in scopes:
+                        scopes.add(owner)
+                        if owner is None:
+                            break
+                        owner = parents[owner]
+                pending.extend((child, scope) for child in ast.iter_child_nodes(node))
+            self._cfg_scopes = scopes
+        return function in self._cfg_scopes
 
     def _namespace_effects(self):
         cached = getattr(self, "_namespace_effects_cache", None)
@@ -802,7 +859,7 @@ class _XSSFlowChecker(TaintVisitor):
             return RAW
         helper_level = self._helper_call_level(node, arg_levels, kw_levels)
         if helper_level is None:
-            if not scope.strict:
+            if not scope.strict and self._cfg_scope_can_reach_sink(scope.func):
                 result = self._current_cfg_result()
                 if result is not None and not result.aborted_budget:
                     fact = result.expr_fact_at(node, node)
@@ -1379,7 +1436,7 @@ class _XSSFlowChecker(TaintVisitor):
         if self._has_api_patching or isinstance(value.args[0], ast.Starred):
             return value
         name = _qualified_name_from_call(value)
-        if not name or name.rsplit(".", 1)[-1] not in {"Response", "HttpResponse"}:
+        if not name or name.rsplit(".", 1)[-1] not in _HTML_RESPONSE_NAMES:
             return value
         resolved = self.untrusted_sources.resolved_import(scope.func, name)
         if resolved not in {"flask.Response", "django.http.HttpResponse"}:

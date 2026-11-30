@@ -121,6 +121,58 @@ def test_rule_sky_d228_html_plus_local_clean_is_not_flagged():
     assert _find_rule(findings, "SKY-D228") is False
 
 
+def test_cfg_is_lazy_outside_xss_sink_scopes(tmp_path, monkeypatch):
+    (tmp_path / "inputs.py").write_text(
+        "from flask import request\n"
+        "def read_label():\n"
+        "    return request.args.get('label')\n",
+        encoding="utf-8",
+    )
+    source = textwrap.dedent(
+        """\
+        from inputs import read_label
+
+        module_label = read_label()
+        mark_safe(module_label)
+
+        @register(mark_safe(module_label))
+        def registered():
+            pass
+
+        def compute(values):
+            labels = normalize(values)
+            return labels
+
+        def outer():
+            label = read_label()
+
+            async def page():
+                return f"<p>{label}</p>"
+
+            return page()
+        """
+    )
+    path = tmp_path / "views.py"
+    path.write_text(source, encoding="utf-8")
+    cfg_scopes = set()
+    current_cfg_result = xss._XSSFlowChecker._current_cfg_result
+
+    def track_cfg(checker):
+        cfg_scopes.add(getattr(checker._current_function(), "name", None))
+        return current_cfg_result(checker)
+
+    monkeypatch.setattr(xss._XSSFlowChecker, "_current_cfg_result", track_cfg)
+    findings = []
+    xss.scan(ast.parse(source), path, findings, project_root=tmp_path)
+
+    assert {(f["rule_id"], f["symbol"]) for f in findings} == {
+        ("SKY-D226", "<module>"),
+        ("SKY-D226", "registered"),
+        ("SKY-D228", "page"),
+    }
+    assert cfg_scopes == {None, "outer"}
+
+
 def test_scan_does_not_raise_on_exception(monkeypatch, capsys):
     class Boom(xss._XSSFlowChecker):
         def visit(self, node):
