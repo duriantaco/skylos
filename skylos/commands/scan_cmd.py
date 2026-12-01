@@ -1006,7 +1006,7 @@ def _run_scan_command(
         )
         if receipt_error:
             parser.error(receipt_error)
-    elif args.upload:
+    elif args.upload and not _is_ci():
         from skylos.done.receipt import find_auto_receipt_for_upload
 
         _auto_path, done_receipt = find_auto_receipt_for_upload(args.path[0])
@@ -2766,7 +2766,7 @@ def _run_scan_command(
             nudge = pick_nudge(result, args, project_root)
             if nudge:
                 console.print(f"\n  {nudge}")
-            if _has_verifiable_git_changes(project_root):
+            if not (receipt_line and receipt_line.endswith(": pass")) and _has_verifiable_git_changes(project_root):
                 tip = done_tip("HEAD", project_root)
                 if tip:
                     console.print(f"\n  [dim]{escape(tip)}[/dim]", soft_wrap=True)

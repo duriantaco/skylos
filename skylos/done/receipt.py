@@ -1353,28 +1353,43 @@ def load_receipt_for_upload(
     return (None, error) if error else (receipt, None)
 
 
+def _candidate_latest_receipt_path(repo_path: str | Path) -> Path | None:
+    """Fast pre-check before opening a full Git comparison."""
+    from skylos.core.git_context import find_git_root
+
+    root = find_git_root(Path(repo_path))
+    if root is None:
+        return None
+    candidate = root / RECEIPTS_DIR / LATEST_NAME
+    return candidate if candidate.is_file() else None
+
+
 def find_auto_receipt_for_upload(
     repo_path: str | Path,
 ) -> tuple[Path | None, dict[str, Any] | None]:
     """Return the latest saved Done receipt if it validly vouches for clean HEAD.
 
-    Used by ``skylos . --upload`` and ``skylos cloud`` so a receipt already
+    Used by local ``skylos . --upload`` (never in CI) so a receipt already
     produced by ``skylos done`` reaches Skylos Cloud without requiring an
     explicit ``--done-receipt`` flag.
     """
     from skylos.done.base import DoneError, open_comparison
+    from skylos.done.config import base_config_text, parse_done_config
 
+    receipt_path = _candidate_latest_receipt_path(repo_path)
+    if receipt_path is None:
+        return None, None
     try:
         comparison = open_comparison(repo_path)
     except DoneError:
-        return None, None
-    receipt_path = comparison.root / RECEIPTS_DIR / LATEST_NAME
-    if not receipt_path.is_file():
         return None, None
     receipt, error = load_receipt_for_upload(receipt_path, comparison.root)
     if receipt is None or error is not None:
         return None, None
     if receipt["base"]["sha"] == receipt["head"]["sha"]:
+        return None, None
+    committed = parse_done_config(base_config_text(comparison, sha=comparison.head_sha))
+    if committed.configured and receipt.get("config_digest") != committed.digest():
         return None, None
     return receipt_path, receipt
 
@@ -1383,17 +1398,20 @@ def latest_receipt_status_line(repo_path: str | Path) -> str | None:
     """Short status line for an up-to-date local Done receipt, or None."""
     from skylos.done.base import DoneError, open_comparison
 
-    try:
-        comparison = open_comparison(repo_path)
-    except DoneError:
-        return None
-    receipt_path = comparison.root / RECEIPTS_DIR / LATEST_NAME
-    if not receipt_path.is_file():
+    receipt_path = _candidate_latest_receipt_path(repo_path)
+    if receipt_path is None:
         return None
     receipt = read_receipt(receipt_path)
     if receipt is None or validate_receipt(receipt):
         return None
+    try:
+        comparison = open_comparison(repo_path)
+    except DoneError:
+        return None
     if receipt["head"]["sha"] != comparison.head_sha:
+        return None
+    # A clean receipt cannot vouch for a working tree that now has edits.
+    if comparison.head_dirty and not receipt["head"].get("dirty"):
         return None
     verdict = receipt.get("verdict")
     word = {"pass": "pass", "fail": "fail", "incomplete": "unfinished"}.get(

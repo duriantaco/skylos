@@ -38,57 +38,79 @@ def local_next_steps(
     return steps
 
 
-def has_verifiable_git_changes(project_root) -> bool:
-    """Fast read-only check for uncommitted edits or branch commits worth verifying with ``skylos done``."""
-    import subprocess
-    from pathlib import Path
+_LOCAL_CACHE_PREFIXES = (
+    ".pytest_cache/",
+    ".mypy_cache/",
+    ".ruff_cache/",
+    "__pycache__/",
+    "htmlcov/",
+)
 
-    from skylos.core.git_safety import read_only_git_command, read_only_git_environment
 
-    try:
-        root = Path(project_root)
-        if not (root / ".git").exists():
-            return False
-    except OSError:
+def _is_local_cache_change(changed) -> bool:
+    if changed.status != "added":
         return False
+    path = changed.path or ""
+    if path == ".coverage" or path.endswith(".egg-info") or ".egg-info/" in path:
+        return True
+    return path.startswith(_LOCAL_CACHE_PREFIXES) or "/__pycache__/" in path
 
-    env = read_only_git_environment()
-    try:
-        status = subprocess.run(
-            read_only_git_command(["status", "--porcelain", "--untracked-files=normal"]),
-            cwd=str(root),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
+
+def _detect_target_branch(context) -> str | None:
+    from skylos.done.base import _git_text
+
+    current = (_git_text(context, "branch", "--show-current") or "").strip()
+    head = (
+        _git_text(
+            context, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"
         )
-    except (subprocess.SubprocessError, OSError):
+        or ""
+    ).strip()
+    base = None
+    if head.startswith("origin/"):
+        base = head
+    else:
+        for ref in ("origin/main", "origin/master"):
+            if _git_text(
+                context, "rev-parse", "--verify", "--quiet", f"refs/remotes/{ref}"
+            ):
+                base = ref
+                break
+        if base is None:
+            for branch in ("main", "master"):
+                if _git_text(
+                    context, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"
+                ):
+                    base = branch
+                    break
+    if not base or base == current:
+        return None
+    return base
+
+
+def has_verifiable_git_changes(project_root) -> bool:
+    """True when ``skylos done`` has uncommitted or branch changes to verify.
+
+    Uses ``open_comparison`` and ``GitContext`` so repository clean filters are
+    neutralized, subdirectories work, runtime/cache folders are ignored, and
+    ``skylos done`` is only suggested when there are actual changes to check.
+    """
+    from skylos.done.base import DoneError, open_comparison
+
+    try:
+        comparison = open_comparison(project_root)
+    except (DoneError, OSError):
         return False
-    if status.returncode == 0:
-        for line in status.stdout.splitlines():
-            path = line[3:].strip() if len(line) > 3 else ""
-            if path and not path.startswith(".skylos/"):
-                return True
-    for ref in ("origin/main", "origin/master", "main", "master"):
-        try:
-            ahead = subprocess.run(
-                read_only_git_command(["rev-list", "--count", f"{ref}..HEAD"]),
-                cwd=str(root),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-        except (subprocess.SubprocessError, OSError):
-            return False
-        if ahead.returncode == 0:
-            try:
-                return int(ahead.stdout.strip()) > 0
-            except ValueError:
-                return False
-    return False
+    if any(not _is_local_cache_change(item) for item in comparison.changed):
+        return True
+    target = _detect_target_branch(comparison._context)
+    if not target:
+        return False
+    try:
+        committed = open_comparison(project_root, target)
+    except (DoneError, OSError):
+        return False
+    return any(not _is_local_cache_change(item) for item in committed.changed)
 
 
 def _gate_reasons(upload_resp: dict) -> list[str]:

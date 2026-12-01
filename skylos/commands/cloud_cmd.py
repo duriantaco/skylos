@@ -262,18 +262,18 @@ def done_receipt_argv(project_root, console: Console) -> tuple[list[str], str | 
         comparison = open_comparison(project_root)
     except DoneError:
         return [], NO_DONE_TABLE
-    receipt_path = comparison.root / RECEIPTS_DIR / LATEST_NAME
-    flags = ["--done-receipt", str(receipt_path)]
-    if receipt_path.is_file():
-        receipt, _error = load_receipt_for_upload(receipt_path, comparison.root)
-        if receipt is not None and not _checked_nothing(receipt):
-            return flags, None
     committed = parse_done_config(base_config_text(comparison, sha=comparison.head_sha))
     if not committed.configured:
         pending = _working_tree_table_file(comparison.root)
         if pending:
             return [], DONE_TABLE_UNCOMMITTED.format(name=pending)
         return [], NO_DONE_TABLE
+    receipt_path = comparison.root / RECEIPTS_DIR / LATEST_NAME
+    flags = ["--done-receipt", str(receipt_path)]
+    if receipt_path.is_file():
+        receipt, _error = load_receipt_for_upload(receipt_path, comparison.root)
+        if receipt is not None and not _checked_nothing(receipt):
+            return flags, None
     if comparison.head_dirty:
         console.print(f"[warn]{DONE_NOT_SENT_DIRTY}[/warn]", soft_wrap=True)
         return [], None
