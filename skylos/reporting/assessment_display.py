@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from skylos.reporting.listing import is_informational_quality_finding
+
 
 def _mapping(value):
     return value if isinstance(value, Mapping) else {}
@@ -107,7 +109,11 @@ def maintainability_rows(assessment) -> list[tuple[str, str, str]]:
     rows = []
     maintenance = _mapping(_mapping(assessment).get("maintainability"))
     for check in maintenance.get("checks", []) or []:
-        if not isinstance(check, Mapping) or is_repository_policy_finding(check):
+        if (
+            not isinstance(check, Mapping)
+            or is_repository_policy_finding(check)
+            or is_informational_quality_finding(check)
+        ):
             continue
         affected = check.get("affected_units", 0)
         total = check.get("analyzed_units")

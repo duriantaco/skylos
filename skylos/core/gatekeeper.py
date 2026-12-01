@@ -249,6 +249,7 @@ def _gate_quality_findings(quality, *, explicit_rules=(), use_listing_policy=Fal
     from skylos.reporting.finding_types import get_finding_type
     from skylos.reporting.listing import (
         POSTGRESQL_QUALITY_ADVISORIES,
+        is_informational_quality_finding,
         is_listed,
         listing_decision,
     )
@@ -259,7 +260,10 @@ def _gate_quality_findings(quality, *, explicit_rules=(), use_listing_policy=Fal
             if isinstance(finding, dict)
             else ""
         )
-        if rule in POSTGRESQL_QUALITY_ADVISORIES:
+        if (
+            rule in POSTGRESQL_QUALITY_ADVISORIES
+            or is_informational_quality_finding(finding)
+        ):
             return False
         if rule in explicit_rules:
             return True

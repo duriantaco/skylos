@@ -112,6 +112,10 @@ from skylos.deadcode.same_name_definitions import (
 from skylos.deadcode.django_converter_liveness import find_django_converter_classes
 
 from skylos.rules.quality.policy import analyze_repo_policy
+from skylos.rules.quality.comment_density import (
+    RULE_ID as COMMENT_DENSITY_RULE_ID,
+    repository_comment_density,
+)
 from skylos.rules.vibe_dictionary import build_vibe_dictionary
 from skylos.rules.quality.clones import (
     CloneConfig,
@@ -4687,11 +4691,14 @@ class Skylos:
             project_root = project_root.parent
         if project_root.exists():
             project_root = _resolve_analysis_root(project_root)
-        scope_is_full_root = (
+        scans_repository_root = (
             not isinstance(path, (list, tuple))
             and not first_is_symlink
             and _first.is_dir()
             and _first.resolve(strict=False) == project_root.resolve(strict=False)
+        )
+        scope_is_full_root = (
+            scans_repository_root
             and not exclude_folders
             and changed_files is None
         )
@@ -6838,6 +6845,15 @@ class Skylos:
         unused_dependency_analysis = None
         npm_dependency_analysis = None
         if enable_quality:
+            if (
+                scans_repository_root
+                and requested_changed_files is None
+                and not os.environ.get("SKYLOS_DIFF_BASE")
+                and COMMENT_DENSITY_RULE_ID not in project_ignore
+            ):
+                density = repository_comment_density(files, project_root)
+                if density is not None:
+                    all_quality.append(density)
             if progress_callback:
                 progress_callback(0, 1, Path("PHASE: dependency quality scan"))
             unused_dependency_analysis = {

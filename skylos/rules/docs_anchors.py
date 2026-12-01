@@ -302,6 +302,7 @@ RULE_DOCS_ANCHORS = {
     "SKY-Q412": "quality-rules-sky-q",
     "SKY-Q413": "quality-rules-sky-q",
     "SKY-Q414": "quality-rules-sky-q",
+    "SKY-Q415": "quality-rules-sky-q",
     "SKY-Q501": "sky-q501--god-class",
     "SKY-Q502": "sky-q502--class-too-large",
     "SKY-Q503": "sky-q503--unused-postgresql-select-cte",
