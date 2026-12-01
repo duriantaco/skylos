@@ -143,6 +143,119 @@ python scripts/agent_review_benchmark.py
 Only run benchmark scripts that are relevant to your change. If a benchmark
 result changes, explain why in the PR.
 
+### Release smoke tests and differential fuzzing
+
+Run these commands from the repository root in the development environment
+described above.
+
+#### Smoke-test the installed release wheel
+
+Use a fresh output directory such as `dist-smoke` and the Go toolchain pinned
+for releases. Smoke supports the x86-64 and arm64 wheels on Linux, macOS, and
+Windows. It installs runtime dependencies from your Python package index.
+[Release Go version](tools/release/go-version.txt)
+
+```bash
+python -m pip install "build>=1.2.2" "packaging>=24.2"
+python tools/release/build_dist.py build --out dist-smoke
+unset SKYLOS_GO_BIN
+python tools/release/build_dist.py smoke --dist dist-smoke
+```
+
+`build` produces and verifies the source distribution, pure wheel, and platform
+wheels. To verify an existing release directory, run
+`python tools/release/build_dist.py verify --dist dist-smoke`.
+
+`smoke` installs the wheel for your machine into a temporary venv, confirms the
+Go engine comes from that wheel, and scans outside the checkout. It expects
+dead-code findings in Python, Go, and TypeScript, the Python `SKY-D211` finding,
+and parsed definitions from Java, PHP, and Rust. The scan must complete with
+zero analysis errors. The inner `skylos --gate` command must return `1` and
+report a failed gate verdict. The outer `smoke` command returns `0` when all
+checks pass and fails if a check breaks. The CI workflow runs the smoke check
+on Linux, macOS, and Windows for packaging changes. [dist-check workflow](.github/workflows/dist-check.yml)
+
+#### Check dead-code findings against generated call graphs
+
+The oracle uses the selected Skylos CLI to scan small generated projects in
+Python, TypeScript, JavaScript, Go, Java, Rust, PHP, and Ruby. Use an installed
+CLI with the project dependencies and, for Go, a working `skylos-go` engine.
+Run `skylos doctor --format json` to check the engine. Use `--skylos` to select
+another installed Skylos executable by path.
+
+```bash
+python scripts/diff_fuzz_languages.py --language all --mode fp --trials 25 --seed 42
+```
+
+`--mode fp` finds reachable functions reported as unused. `--mode fn` finds
+unreachable functions missing from the unused-function report. `--mode both`
+checks both directions. Use a language name in place of `all` to focus a run.
+The scanner confidence defaults to `40` and can be set with `--confidence`.
+Exit `0` means the selected trials agreed with the oracle, `1` means at least
+one mismatch, and `2` means a scan failed or returned incomplete or unusable
+output.
+
+On a mismatch the script prints a reduced project and the expected and actual
+unused functions. The shrinker tries individual deletions within a fixed
+evaluation budget while keeping an original mismatch. Save the printed files
+and record the scanner revision, language, mode, seed, trial count, and
+confidence to investigate or add a regression test. The oracle measures
+reachability in these generated projects.
+
+#### Compare two Skylos builds
+
+Install the base and candidate in separate venvs. From the checkout containing
+the harness, pass the absolute path to each Skylos executable. Clear
+`PYTHONPATH` and `PYTHONHOME` so each executable loads its own installation.
+The example uses the script's CLI adapter for both builds at confidence `40`.
+
+```bash
+unset PYTHONPATH PYTHONHOME
+python - /path/to/base/bin/skylos /path/to/candidate/bin/skylos <<'PY'
+import sys
+
+from scripts.diff_fuzz_languages import (
+    ScanError,
+    _cli_scan_unused_functions,
+    fuzz_language_differential,
+)
+
+base = _cli_scan_unused_functions([sys.argv[1]], 40)
+candidate = _cli_scan_unused_functions([sys.argv[2]], 40)
+try:
+    failure = fuzz_language_differential("python", base, candidate, trials=25, seed=42)
+except ScanError as error:
+    print(error, file=sys.stderr)
+    raise SystemExit(2)
+if failure is None:
+    print("The builds agreed on the generated projects.")
+else:
+    print(failure.summary)
+    for path, source in sorted(failure.rendered_files.items()):
+        print(f"--- {path} ---\n{source}")
+    raise SystemExit(1)
+PY
+```
+
+The comparison reports where the builds disagree. Inspect the reduced source
+and both reports to decide which result is correct.
+
+#### Compare the native extension and Python fallback
+
+Install a Rust toolchain to build `skylos_fast`, then run the native parity
+fuzzer. It compares cycle detection, coupling metrics, and file discovery.
+
+```bash
+python -m pip install ./rust
+python scripts/diff_fuzz_rust_vs_python.py --trials 200 --seed 42
+python -m pytest -q test/test_fast_parity.py test/test_rust_python_differential.py
+```
+
+The fuzzer exits `0` when both implementations agree, `1` on a mismatch, and
+`2` when the native extension cannot be imported. With `--allow-missing-rust`
+it prints `SKIP` and exits `0` if the extension is unavailable. The parity
+workflow builds the extension before running those tests. [Parity workflow](.github/workflows/parity.yml)
+
 ### Maintainer merge checks
 
 In GitHub branch protection for `main`, require the GitHub Actions checks

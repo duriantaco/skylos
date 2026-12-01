@@ -5,6 +5,7 @@ This repository keeps lightweight local docs for features that need examples clo
 | Topic | Page |
 |:---|:---|
 | Official real-project regression testing and PR comparison reports | [liveness_primer](./liveness-primer.md) |
+| Installed-wheel smoke tests and generated dead-code comparisons | [Contributor guide](../CONTRIBUTING.md#release-smoke-tests-and-differential-fuzzing) |
 | Generated codebase navigator for contributors | [Skylos Repo Map](./repo-map/index.html) |
 | CLI output modes, pretty reports, and TUI controls | [CLI Output Modes](./cli-output.md) |
 | Required dependency coverage and Actions input failures | [Required Scan Coverage](./required-scan-coverage.md) |
