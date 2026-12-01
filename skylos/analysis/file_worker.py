@@ -596,6 +596,10 @@ def _process_python_file(file, mod, cfg, source, options: _WorkerOptions) -> tup
             for rule in ("SKY-Q301", "SKY-Q306", "SKY-Q302", "SKY-C303", "SKY-C304")
             if rule not in cfg.get("ignore", [])
         }
+    # Definition parent links carry this module into the worker result.
+    # These rebuildable proof caches can contain the entire project snapshot.
+    prepared.tree.__dict__.pop("_skylos_project_import_context", None)
+    prepared.tree.__dict__.pop("_skylos_native_effects", None)
     return _success_result(
         cfg,
         prepared,

@@ -1,4 +1,5 @@
 import ast
+import pickle
 
 import skylos.scale.parallel_static as ps
 from skylos.rules.danger.callable_bindings import callable_names
@@ -471,9 +472,10 @@ def test_python_danger_worker_results_do_not_need_parent_retry(monkeypatch, tmp_
     source = (
         "import os\n"
         "import random\n"
+        "from snapshot_only import keep\n"
         "\n"
         "def run(cmd):\n"
-        "    os.system(cmd)\n"
+        "    os.system(keep(cmd))\n"
         "\n"
         "def weak():\n"
         "    return random.random()\n"
@@ -487,6 +489,13 @@ def test_python_danger_worker_results_do_not_need_parent_retry(monkeypatch, tmp_
         "    weak()\n"
         "\n"
         "main()\n"
+    )
+    snapshot_only_marker = "sibling source absent from worker results"
+    (tmp_path / "snapshot_only.py").write_text(
+        f"label = {snapshot_only_marker!r}\n"
+        "def keep(value):\n"
+        "    return value\n",
+        encoding="utf-8",
     )
     files = []
     for name in ("one.py", "two.py"):
@@ -523,6 +532,10 @@ def test_python_danger_worker_results_do_not_need_parent_retry(monkeypatch, tmp_
         )
         module = definition.node.parent
         assert isinstance(module, ast.Module)
+        assert definition.node in module.body
+        assert snapshot_only_marker.encode("utf-8") not in pickle.dumps(result)
+        assert not hasattr(module, "_skylos_project_import_context")
+        assert not hasattr(module, "_skylos_native_effects")
         call = next(
             node for node in ast.walk(definition.node) if isinstance(node, ast.Call)
         )
