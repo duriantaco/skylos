@@ -80,7 +80,7 @@ Top risks (fix these first)
    scripts/activate_patch.sh:243
    Fix: Quote every expansion ("$var"), allowlist the input, and never pass it
    to eval, source or sh -c.
-   https://docs.skylos.dev/rules-reference#sky-d212--command-injection
+   https://skylos.dev/rules/SKY-D212
 2. HIGH Path traversal SKY-D215 · +16 more like this
    ...
 ```
@@ -98,11 +98,15 @@ test-code findings of one rule share one row with a count (`--verbose` lists
 each). `SKY-D223` undeclared imports show one row per package with the number
 of import sites. Dead-code rows keep the confidence and short reason tags on
 one line (`--verbose` shows every evidence sentence). Each table ends with
-**How to fix**: per rule, the one-line fix and its docs link. `--verbose` also
+**How to fix**: per rule, the one-line fix and a link to the rule's page
+(`https://skylos.dev/rules/<RULE-ID>`). `--verbose` also
 puts the fix on every row and adds the finding Type column. JSON adds `fix` and
 `docs_url` to every finding, plus top-level `top_risks` and `issue_summary`
 (the total, counts by category with `null` for a check that did not run,
 hidden advice, suppressed and dismissed counts, and the verdict).
+
+When a scan lists findings, one line after them says where to report a wrong
+result: `skylos feedback --rule <RULE-ID>` or https://skylos.dev/feedback.
 
 The total is the same number everywhere: the closing line, the gate summary,
 `skylos suite`, `skylos report` and Skylos Cloud's listed count. A check that

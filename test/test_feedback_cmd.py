@@ -406,6 +406,39 @@ def test_private_form_type_parameter(home):
     assert "type" not in _query(output.strip())
 
 
+def test_rule_names_the_wrong_result_on_either_form(home):
+    _code, output, _opened = _run(["--rule", "sky-d210", "--print"])
+    query = _query(output.strip())
+    assert query["rule"] == ["SKY-D210"]
+    assert query["type"] == ["wrong_finding"]
+
+    _code, output, _opened = _run(["--github", "--rule", "SKY-D210", "--print"])
+    query = _query(output.strip())
+    assert query["template"] == ["false_positive.yml"]
+    assert query["rule-id"] == ["SKY-D210"]
+
+    # An explicit type stays; the rule still goes along.
+    _code, output, _opened = _run(
+        ["--type", "question", "--rule", "SKY-D210", "--print"]
+    )
+    query = _query(output.strip())
+    assert query["type"] == ["question"] and query["rule"] == ["SKY-D210"]
+
+
+def test_rule_shows_in_the_summary_before_the_form_opens(home):
+    code, output, opened = _run(["--rule", "SKY-D210"])
+    assert code == 0 and len(opened) == 1
+    assert "  Rule        SKY-D210 (" in output
+    assert _query(opened[0])["rule"] == ["SKY-D210"]
+
+
+def test_an_unknown_rule_is_refused_before_anything_opens(home, capsys):
+    with pytest.raises(SystemExit) as stopped:
+        _run(["--rule", "SKY-NOPE"])
+    assert stopped.value.code == 2
+    assert "unknown rule 'SKY-NOPE'" in capsys.readouterr().err
+
+
 def test_issue_form_ids_match_the_prefill_keys():
     yaml = pytest.importorskip("yaml")
     forms = REPO_ROOT / ".github" / "ISSUE_TEMPLATE"
@@ -415,7 +448,7 @@ def test_issue_form_ids_match_the_prefill_keys():
         return {item["id"] for item in data["body"] if "id" in item}
 
     assert {"version", "os", "python", "command"} <= ids("bug_report.yml")
-    assert {"version"} <= ids("false_positive.yml")
+    assert {"version", "rule-id"} <= ids("false_positive.yml")
     for name in ("bug_report.yml", "false_positive.yml", "feature_request.yml"):
         assert yaml.safe_load((forms / name).read_text())["labels"]
     config = yaml.safe_load((forms / "config.yml").read_text())

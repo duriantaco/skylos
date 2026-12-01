@@ -107,7 +107,9 @@ def test_grouping_keeps_complete_counts_types_severity_and_result(
     if expanded:
         for message in ("ADVICE-FIRST", "ADVICE-SECOND", "ADVICE-THIRD"):
             assert message in output
-        assert output.count("SKY-C303") == 3 + int(renderer is render_results)
+        # Not counting the rule page link.
+        links = output.count("/rules/SKY-C303")
+        assert output.count("SKY-C303") - links == 3 + int(renderer is render_results)
         for location in ("a.py:5", "a.py:7", "b.py:9"):
             assert location in output
     else:

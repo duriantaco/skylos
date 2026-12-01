@@ -3487,7 +3487,8 @@ def test_main_circular_dependency_reporting_and_exit_codes(
             assert "Circular Dependencies" in report
             assert "pkg.left → pkg.right → pkg.left" in report
         elif output_format == "pretty":
-            assert report.count("SKY-CIRC") == 2
+            # Not counting the rule page link.
+            assert report.count("SKY-CIRC") - report.count("/rules/SKY-CIRC") == 2
             assert "Top risks" in report.split("SKY-CIRC")[0]
             assert "pkg/left.py:4" in report
             assert cycle["message"] in report

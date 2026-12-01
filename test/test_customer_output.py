@@ -241,7 +241,13 @@ def test_dead_code_fix_uses_the_language_comment_and_every_rule_has_a_docs_link(
 
     assert "# skylos: ignore[SKY-U001]" in python_fix
     assert "// skylos: ignore[SKY-U003]" in ts_fix
-    assert rule_docs_url("SKY-D212").endswith("#sky-d212--command-injection")
+    # Every catalog rule has its own page on skylos.dev, in any case.
+    assert rule_docs_url("SKY-D212") == "https://skylos.dev/rules/SKY-D212"
+    assert rule_docs_url("sky-d212") == "https://skylos.dev/rules/SKY-D212"
+    # Outside the catalog: the docs anchor, else the docs page.
+    assert rule_docs_url("SKY-SCA-MAL000").startswith(
+        "https://docs.skylos.dev/rules-reference#"
+    )
     assert rule_docs_url("SKY-NOPE") == "https://docs.skylos.dev/rules-reference"
 
 
@@ -257,7 +263,7 @@ def test_enum_member_keeps_its_explicit_rule_in_variable_output(tmp_path):
     row = result["unused_variables"][0]
     assert row["rule_id"] == "SKY-U007"
     assert "// skylos: ignore[SKY-U007]" in finding_fix(row, "unused_variables")
-    assert rule_docs_url(row["rule_id"]).endswith("#dead-code-rules-sky-u")
+    assert rule_docs_url(row["rule_id"]) == "https://skylos.dev/rules/SKY-U007"
 
 
 def test_json_guidance_adds_fix_docs_and_the_same_top_risks(tmp_path):

@@ -252,7 +252,8 @@ def test_pretty_renderer_shows_circular_dependencies(with_location):
     output = console.export_text()
 
     assert "circular dependencies: 1" in output
-    assert output.count("SKY-CIRC") == 2
+    # Not counting the rule page link.
+    assert output.count("SKY-CIRC") - output.count("/rules/SKY-CIRC") == 2
     assert "Top risks" in output.split("SKY-CIRC")[0]
     assert ("pkg/left.py:4" if with_location else "?:1") in output
     assert cycle["message"] in output

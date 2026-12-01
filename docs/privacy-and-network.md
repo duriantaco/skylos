@@ -81,7 +81,7 @@ server uses `SKYLOS_CLOUD_URL`).
 | Command or flag | Requests | Sends |
 |:---|:---|:---|
 | `skylos login` | opens skylos.dev in your browser, receives the token on a `127.0.0.1` callback, then `GET /api/sync/whoami` | your token |
-| `skylos feedback` | none from the CLI. It opens `https://skylos.dev/feedback` in your browser (with `--github`, GitHub's new-issue form); `--print` only prints the address | the page address carries the Skylos version, OS, Python version and, if a command failed in the last 24 hours, that command with paths and secrets masked and its exit code, so loading the page sends them to skylos.dev (or GitHub). Your message is sent only when you press Send. `SKYLOS_FEEDBACK_CONTEXT=0` stops recording failed commands |
+| `skylos feedback` | none from the CLI. It opens `https://skylos.dev/feedback` in your browser (with `--github`, GitHub's new-issue form); `--print` only prints the address | the page address carries the Skylos version, OS, Python version, the rule ID given with `--rule` and, if a command failed in the last 24 hours, that command with paths and secrets masked and its exit code, so loading the page sends them to skylos.dev (or GitHub). Your message is sent only when you press Send. `SKYLOS_FEEDBACK_CONTEXT=0` stops recording failed commands |
 | `skylos whoami`, `skylos project use`, `skylos project status` | `GET /api/sync/whoami` | your token |
 | `skylos sync connect`, `status`, `pull`, `setup`, `upgrade` | `GET /api/sync/whoami`, `/api/sync/config`, `/api/sync/suppressions` | your token |
 | `skylos credits` | `GET /api/credits/balance` | your token |

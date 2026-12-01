@@ -529,13 +529,14 @@ COMMANDS = [
         "group": "Utility",
     },
     {
-        "name": "skylos feedback [--github] [--print] [--type bug|wrong-finding|idea|question]",
+        "name": "skylos feedback [--github] [--print] [--type bug|wrong-finding|idea|question] [--rule RULE_ID]",
         "desc": "Open a prefilled form to report a problem or send feedback (you review it before sending)",
         "details": [
             "Attaches the Skylos version, OS, Python version and the last failed command, with paths and secrets masked",
             "Never attaches code, file paths, repository names or environment variables; the CLI makes no network request",
             "--github  Open the public GitHub issue form instead of the private form",
             "--print   Print the URL without opening a browser",
+            "--rule    Report a wrong result from one rule, for example SKY-D210",
             "Set SKYLOS_FEEDBACK_CONTEXT=0 to stop recording failed commands in ~/.skylos/last_error.json",
         ],
         "group": "Utility",

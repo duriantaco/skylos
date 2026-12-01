@@ -246,7 +246,8 @@ plan, `--apply` edits files. Output modes and exit codes:
 | CI/CD and deployment | risky GitHub Actions and GitLab CI, Dockerfiles, Docker Compose, systemd, Kubernetes |
 | LLM apps | unsafe tool use, prompt-injection exposure, missing output validation |
 
-Every rule: [Rules Reference](https://docs.skylos.dev/rules-reference) and
+Every rule has its own page at [skylos.dev/rules](https://skylos.dev/rules).
+See also the [Rules Reference](https://docs.skylos.dev/rules-reference) and the
 [rule dictionary](./dictionary.md).
 
 ## Verify the AI apps you build
@@ -450,7 +451,8 @@ More: [FAQ](https://docs.skylos.dev/faq).
 
 - Read [CONTRIBUTING.md](./CONTRIBUTING.md) before sending a pull request.
 - Report a bug with `skylos feedback` (no account needed), or open an issue
-  with a minimal repro.
+  with a minimal repro. For a wrong finding, run
+  `skylos feedback --rule <RULE-ID>`.
 - Report security issues through [SECURITY.md](./SECURITY.md).
 - Analyzer changes are tested on real projects with
   [liveness_primer](https://github.com/mcdigman/liveness_primer), built by

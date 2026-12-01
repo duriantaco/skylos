@@ -30,6 +30,7 @@ from skylos.core.report_context import (
     load_last_failure,
     recording_disabled,
 )
+from skylos.rules.catalog import get_rule_name, known_rule_id
 
 NOT_ATTACHED = (
     "Not attached: your code, file paths, repository names, environment variables."
@@ -61,8 +62,13 @@ def _parser() -> argparse.ArgumentParser:
         "--type",
         dest="kind",
         choices=KINDS,
-        default="bug",
-        help="What you're reporting (default: bug).",
+        default=None,
+        help="What you're reporting (default: bug, or wrong-finding with --rule).",
+    )
+    parser.add_argument(
+        "--rule",
+        metavar="RULE_ID",
+        help="The rule that gave a wrong result, for example SKY-D210.",
     )
     return parser
 
@@ -97,6 +103,7 @@ def _print_summary(
     summary: Mapping[str, str],
     last_error: str,
     url: str,
+    rule: str | None = None,
 ) -> None:
     if github:
         opening = (
@@ -121,6 +128,7 @@ def _print_summary(
         f"  OS          {summary['os']}",
         f"  Python      {summary['python']}",
         f"  Last error  {last_error}",
+        *([f"  Rule        {rule} ({get_rule_name(rule)})"] if rule else []),
         "",
         NOT_ATTACHED,
         "",
@@ -147,15 +155,25 @@ def run_feedback_command(
     environ: Mapping[str, str] | None = None,
     interactive: bool | None = None,
 ) -> int:
-    args = _parser().parse_args(list(argv))
+    parser = _parser()
+    args = parser.parse_args(list(argv))
     out = stdout or sys.stdout
     env_vars = os.environ if environ is None else environ
+
+    rule = None
+    if args.rule is not None:
+        rule = known_rule_id(args.rule)
+        if rule is None:
+            parser.error(
+                f"unknown rule {args.rule!r}. See every rule with: skylos rules"
+            )
+    kind = args.kind or ("wrong-finding" if rule else "bug")
 
     summary = environment_summary()
     disabled = recording_disabled(env_vars)
     failure = None if disabled else load_last_failure()
     builder = build_github_issue_url if args.github else build_feedback_url
-    url = builder(summary, failure, kind=args.kind)
+    url = builder(summary, failure, kind=kind, rule=rule)
 
     if args.print_only or is_ci(env_vars) or not _is_interactive(out, interactive):
         print(url, file=out)
@@ -167,6 +185,7 @@ def run_feedback_command(
         summary=summary,
         last_error=_last_error_line(failure, disabled=disabled),
         url=url,
+        rule=rule,
     )
     if not _open_browser(opener or webbrowser.open, url):
         print("Couldn't open a browser. Open the URL above.", file=out)
