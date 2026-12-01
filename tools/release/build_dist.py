@@ -6,7 +6,7 @@ run this script, so the PR check builds exactly what a release publishes.
 
     python tools/release/build_dist.py build --out dist   # sdist, pure wheel, platform wheels, then verify
     python tools/release/build_dist.py verify --dist dist  # check what is in dist/
-    python tools/release/build_dist.py smoke --dist dist   # install the best wheel for this machine, run doctor
+    python tools/release/build_dist.py smoke --dist dist   # install the best wheel for this machine and scan
 
 ``build`` needs a Go toolchain on PATH and the ``build`` package. ``smoke``
 needs network access for the runtime dependencies; it never uploads anything.
@@ -253,8 +253,222 @@ def _version(pure_wheel: Path) -> str:
     return pure_wheel.name.split("-")[1]
 
 
+# Reuse the SKY-D211 handbook example so the scan sees a proven input source.
+_SMOKE_PY_SOURCE = """\
+import sqlite3
+
+from flask import Flask, request
+
+app = Flask(__name__)
+
+
+@app.get("/users")
+def find_user():
+    name = request.args.get("name", "")
+    conn = sqlite3.connect("app.db")
+    cur = conn.cursor()
+    cur.execute(f"SELECT id, email FROM users WHERE name = '{name}'")
+    return {"rows": cur.fetchall()}
+
+
+def unused_release_smoke_helper():
+    return 42
+"""
+
+_SMOKE_GO_MOD = "module smoke.example/app\n\ngo 1.22\n"
+
+_SMOKE_GO_SOURCE = """\
+package main
+
+func unusedGoSmokeHelper() int {
+\treturn 7
+}
+
+func main() {}
+"""
+
+_SMOKE_TS_SOURCE = """\
+function unusedTsSmokeHelper(): number {
+  return 9;
+}
+
+export function usedTsEntry(): number {
+  return 1;
+}
+"""
+
+_SMOKE_JAVA_SOURCE = """\
+public class SmokeApp {
+    public static void main(String[] args) {
+        System.out.println("ok");
+    }
+}
+"""
+
+_SMOKE_PHP_SOURCE = """\
+<?php
+function smokePhpEntry() {
+    return 1;
+}
+echo smokePhpEntry();
+"""
+
+_SMOKE_RUST_SOURCE = """\
+pub fn smoke_rust_entry() -> i32 {
+    1
+}
+"""
+
+_SMOKE_VISITOR_SYMBOLS = {
+    ("SmokeApp.java", "SmokeApp"),
+    ("smoke.php", "smokePhpEntry"),
+    ("lib.rs", "smoke_rust_entry"),
+}
+_SMOKE_UNUSED_FUNCTIONS = (
+    ("Python", "app.py", "unused_release_smoke_helper"),
+    ("Go", "main.go", "unusedGoSmokeHelper"),
+    ("TypeScript", "app.ts", "unusedTsSmokeHelper"),
+)
+
+
+def _smoke_env(scratch: str) -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"PYTHONPATH", "PYTHONHOME"}
+    }
+    env.update(
+        {
+            "SKYLOS_NO_UPDATE_CHECK": "1",
+            "HOME": scratch,
+            "USERPROFILE": scratch,
+        }
+    )
+    return env
+
+
+def _write_smoke_fixture(scratch: Path) -> Path:
+    fixture = scratch / "smoke-fixture"
+    fixture.mkdir(parents=True, exist_ok=True)
+    (fixture / "app.py").write_text(_SMOKE_PY_SOURCE, encoding="utf-8")
+    (fixture / "go.mod").write_text(_SMOKE_GO_MOD, encoding="utf-8")
+    (fixture / "main.go").write_text(_SMOKE_GO_SOURCE, encoding="utf-8")
+    (fixture / "app.ts").write_text(_SMOKE_TS_SOURCE, encoding="utf-8")
+    (fixture / "SmokeApp.java").write_text(_SMOKE_JAVA_SOURCE, encoding="utf-8")
+    (fixture / "smoke.php").write_text(_SMOKE_PHP_SOURCE, encoding="utf-8")
+    (fixture / "lib.rs").write_text(_SMOKE_RUST_SOURCE, encoding="utf-8")
+    return fixture
+
+
+def smoke_cli_scan(skylos_bin: Path, scratch: Path, *, env: dict[str, str]) -> dict:
+    """Run the installed ``skylos`` CLI outside the checkout on a multi-language fixture.
+
+    Verifies that Python dead-code + security rules, the bundled Go engine,
+    TypeScript dead-code analysis, and the bundled tree-sitter parsers
+    (Java, PHP, Rust) all load and run cleanly from the installed wheel, and
+    that ``--gate`` returns exit code 1 on blocking findings.
+    """
+    fixture = _write_smoke_fixture(scratch)
+    scan_cmd = [
+        str(skylos_bin),
+        str(fixture),
+        "--danger",
+        "--no-grep-verify",
+        "--format",
+        "json",
+    ]
+    scan = subprocess.run(
+        scan_cmd,
+        cwd=str(scratch),
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    if scan.returncode != 0:
+        raise DistError(
+            f"installed skylos CLI scan failed (exit {scan.returncode}): "
+            f"{(scan.stderr or scan.stdout).strip()[:400]}"
+        )
+    try:
+        payload = json.loads(scan.stdout)
+    except json.JSONDecodeError as exc:
+        raise DistError(f"installed skylos CLI emitted invalid JSON: {exc}") from exc
+
+    errors = payload.get("analysis_errors") or []
+    if errors:
+        raise DistError(f"installed skylos CLI reported analysis errors: {errors[:3]}")
+
+    unused_functions = {
+        (Path(item["file"]).name, item["name"])
+        for item in (payload.get("unused_functions") or [])
+        if isinstance(item, dict) and item.get("file") and item.get("name")
+    }
+    symbols = {(file, name.rsplit(".", 1)[-1]) for file, name in unused_functions}
+    for language, file, name in _SMOKE_UNUSED_FUNCTIONS:
+        if (file, name) not in symbols:
+            raise DistError(
+                f"installed wheel missed expected {language} dead-code finding "
+                f"{file}: {name} (got: {sorted(unused_functions)})"
+            )
+
+    # A file skipped by discovery or a parser can leave analysis_errors empty.
+    parsed_symbols = {
+        (Path(item["file"]).name, item["name"])
+        for item in (payload.get("definitions") or {}).values()
+        if item.get("file") and item.get("name")
+    }
+    missing_symbols = _SMOKE_VISITOR_SYMBOLS - parsed_symbols
+    if missing_symbols:
+        missing = ", ".join(
+            f"{file}: {name}" for file, name in sorted(missing_symbols)
+        )
+        raise DistError(
+            f"installed wheel missed expected parser definitions: {missing}"
+        )
+
+    danger_rules = {
+        str(item.get("rule_id", ""))
+        for item in (payload.get("danger") or [])
+        if isinstance(item, dict) and Path(item.get("file") or "").name == "app.py"
+    }
+    if "SKY-D211" not in danger_rules:
+        raise DistError(
+            "installed wheel missed expected Python security finding SKY-D211 "
+            f"(got: {sorted(danger_rules)})"
+        )
+
+    gate = subprocess.run(
+        [*scan_cmd, "--gate"],
+        cwd=str(scratch),
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    if gate.returncode != 1:
+        raise DistError(
+            f"installed skylos --gate expected exit code 1 on blocking findings, "
+            f"got {gate.returncode}"
+        )
+    try:
+        verdict = json.loads(gate.stdout).get("gate") or {}
+    except json.JSONDecodeError as exc:
+        raise DistError(f"installed skylos --gate emitted invalid JSON: {exc}") from exc
+    if verdict.get("verdict") != "failed" or verdict.get("exit_code") != 1:
+        raise DistError(
+            f"installed skylos --gate did not report a blocking verdict: {verdict}"
+        )
+
+    return {
+        "unused_functions": sorted({name for _, name in unused_functions}),
+        "danger_rules": sorted(danger_rules),
+        "gate_exit_code": gate.returncode,
+    }
+
+
 def smoke(dist: Path) -> dict:
-    """Install the wheel pip picks for this machine and check its Go engine."""
+    """Install the wheel pip picks for this machine and smoke-test CLI + Go engine."""
     pure = sorted(dist.glob("*" + PURE_SUFFIX))
     if len(pure) != 1:
         raise DistError(f"expected one pure wheel in {dist}")
@@ -263,7 +477,8 @@ def smoke(dist: Path) -> dict:
     with tempfile.TemporaryDirectory(
         prefix="skylos-dist-smoke-", ignore_cleanup_errors=True
     ) as scratch:
-        venv = Path(scratch) / "venv"
+        scratch_path = Path(scratch)
+        venv = scratch_path / "venv"
         subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
         python = _venv_bin(venv, "python")
         # Runtime dependencies come from the index with the pure wheel; then
@@ -285,17 +500,21 @@ def smoke(dist: Path) -> dict:
             ],
             check=True,
         )
+        env = _smoke_env(scratch)
+        skylos_bin = _venv_bin(venv, "skylos")
         report = subprocess.run(
-            [str(_venv_bin(venv, "skylos")), "doctor", "--format", "json"],
+            [str(skylos_bin), "doctor", "--format", "json"],
+            cwd=str(scratch_path),
             check=True,
             capture_output=True,
             text=True,
-            env={**os.environ, "SKYLOS_NO_UPDATE_CHECK": "1", "HOME": scratch, "USERPROFILE": scratch},
+            env=env,
         )
         engine = json.loads(report.stdout)["checks"]["go_engine"]
         if engine.get("status") != "available" or engine.get("configured_by") != "bundled":
             raise DistError(f"installed wheel has no working bundled Go engine: {engine}")
-        return engine
+        scan_summary = smoke_cli_scan(skylos_bin, scratch_path, env=env)
+        return {**engine, "smoke_scan": scan_summary}
 
 
 def main(argv: list[str] | None = None) -> int:

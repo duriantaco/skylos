@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import struct
+import subprocess
 import sys
 import tarfile
 import zipfile
@@ -273,3 +275,160 @@ def test_dist_check_passes_the_skylos_actions_audit():
 
     path = REPO / ".github" / "workflows" / "dist-check.yml"
     assert scan_github_actions_file(str(path), root=str(REPO)) == []
+
+
+def test_smoke_env_strips_pythonpath_and_pythonhome(monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", "/some/source/checkout")
+    monkeypatch.setenv("PYTHONHOME", "/some/python")
+    env = bd._smoke_env("/tmp/smoke-scratch")
+    assert "PYTHONPATH" not in env
+    assert "PYTHONHOME" not in env
+    assert env["SKYLOS_NO_UPDATE_CHECK"] == "1"
+    assert env["HOME"] == "/tmp/smoke-scratch"
+
+
+@pytest.fixture
+def smoke_payload():
+    return {
+        "analysis_errors": [],
+        "definitions": {
+            "SmokeApp": {"name": "SmokeApp", "file": "SmokeApp.java"},
+            "smokePhpEntry": {"name": "smokePhpEntry", "file": "smoke.php"},
+            "smoke_rust_entry": {"name": "smoke_rust_entry", "file": "lib.rs"},
+        },
+        "unused_functions": [
+            {"name": "app.unused_release_smoke_helper", "file": "app.py"},
+            {"name": "unusedGoSmokeHelper", "file": "main.go"},
+            {"name": "unusedTsSmokeHelper", "file": "app.ts"},
+        ],
+        "danger": [{"rule_id": "SKY-D211", "file": "app.py"}],
+    }
+
+
+def _mock_smoke_cli(monkeypatch, payload, *, gate_exit=1, gate_verdict="failed"):
+    def run(command, **kwargs):
+        if "--gate" not in command:
+            return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+        report = {"gate": {"verdict": gate_verdict, "exit_code": gate_exit}}
+        return subprocess.CompletedProcess(command, gate_exit, json.dumps(report), "")
+
+    monkeypatch.setattr(bd.subprocess, "run", run)
+
+
+def test_smoke_cli_scan_verifies_languages_security_and_gate_exit(
+    tmp_path, monkeypatch, smoke_payload
+):
+    _mock_smoke_cli(monkeypatch, smoke_payload)
+    summary = bd.smoke_cli_scan(
+        tmp_path / "skylos", tmp_path, env=bd._smoke_env(str(tmp_path))
+    )
+    fixture = tmp_path / "smoke-fixture"
+    assert {file.name for file in fixture.iterdir()} == {
+        "app.py",
+        "go.mod",
+        "main.go",
+        "app.ts",
+        "SmokeApp.java",
+        "smoke.php",
+        "lib.rs",
+    }
+    assert set(summary["unused_functions"]) == {
+        "app.unused_release_smoke_helper",
+        "unusedGoSmokeHelper",
+        "unusedTsSmokeHelper",
+    }
+    assert summary["danger_rules"] == ["SKY-D211"]
+    assert summary["gate_exit_code"] == 1
+
+
+@pytest.mark.parametrize(
+    ("symbol", "filename"),
+    [
+        ("SmokeApp", "SmokeApp.java"),
+        ("smokePhpEntry", "smoke.php"),
+        ("smoke_rust_entry", "lib.rs"),
+    ],
+)
+def test_smoke_cli_scan_rejects_missing_parser_definitions(
+    tmp_path, monkeypatch, smoke_payload, symbol, filename
+):
+    del smoke_payload["definitions"][symbol]
+    _mock_smoke_cli(monkeypatch, smoke_payload)
+    with pytest.raises(bd.DistError, match=f"{filename}: {symbol}"):
+        bd.smoke_cli_scan(tmp_path / "skylos", tmp_path, env={})
+
+
+@pytest.mark.parametrize(
+    "symbol",
+    ("app.unused_release_smoke_helper", "unusedGoSmokeHelper", "unusedTsSmokeHelper"),
+)
+def test_smoke_cli_scan_rejects_missing_unused_functions(
+    tmp_path, monkeypatch, smoke_payload, symbol
+):
+    smoke_payload["unused_functions"] = [
+        finding
+        for finding in smoke_payload["unused_functions"]
+        if finding["name"] != symbol
+    ]
+    _mock_smoke_cli(monkeypatch, smoke_payload)
+    with pytest.raises(bd.DistError, match=symbol.rsplit(".", 1)[-1]):
+        bd.smoke_cli_scan(tmp_path / "skylos", tmp_path, env={})
+
+
+@pytest.mark.parametrize(
+    ("bucket", "findings", "expected_error"),
+    [
+        ("analysis_errors", [{"kind": "import_error"}], "analysis errors"),
+        ("danger", [], "SKY-D211"),
+        ("danger", [{"rule_id": "SKY-D211", "file": "main.go"}], "SKY-D211"),
+    ],
+)
+def test_smoke_cli_scan_rejects_invalid_scan_findings(
+    tmp_path, monkeypatch, smoke_payload, bucket, findings, expected_error
+):
+    smoke_payload[bucket] = findings
+    _mock_smoke_cli(monkeypatch, smoke_payload)
+    with pytest.raises(bd.DistError, match=expected_error):
+        bd.smoke_cli_scan(tmp_path / "skylos", tmp_path, env={})
+
+
+@pytest.mark.parametrize(
+    ("gate_exit", "verdict", "expected_error"),
+    [(0, "passed", "expected exit code 1"), (1, "incomplete", "blocking verdict")],
+)
+def test_smoke_cli_scan_requires_gate_failure(
+    tmp_path, monkeypatch, smoke_payload, gate_exit, verdict, expected_error
+):
+    _mock_smoke_cli(monkeypatch, smoke_payload, gate_exit=gate_exit, gate_verdict=verdict)
+    with pytest.raises(bd.DistError, match=expected_error):
+        bd.smoke_cli_scan(tmp_path / "skylos", tmp_path, env={})
+
+
+def test_smoke_python_fixture_reports_a_blocking_security_finding(tmp_path):
+    (tmp_path / "app.py").write_text(bd._SMOKE_PY_SOURCE, encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from skylos.entry import main; raise SystemExit(main())",
+            str(tmp_path),
+            "--danger",
+            "--no-grep-verify",
+            "--format",
+            "json",
+            "--gate",
+        ],
+        cwd=REPO,
+        env=bd._smoke_env(str(tmp_path)),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1, result.stderr
+    payload = json.loads(result.stdout)
+    assert not payload["analysis_errors"]
+    assert any(
+        finding["rule_id"] == "SKY-D211" and Path(finding["file"]).name == "app.py"
+        for finding in payload["danger"]
+    )
+    assert payload["gate"]["verdict"] == "failed"
