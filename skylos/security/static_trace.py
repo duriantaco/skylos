@@ -128,13 +128,13 @@ def _secret_lines(secrets, index):
     return lines
 
 
-def _sink_call(unit, finding):
-    line = finding.get("line")
-    if type(line) is not int or line < 1:
-        return None
-    rule = finding.get("rule_id")
-    if rule in {"SKY-D211", "SKY-D217"}:
-        names = {
+_CMD_SINK_RULES = frozenset({"SKY-D203", "SKY-D209", "SKY-D212"})
+_SSRF_SINK_RULES = frozenset({"SKY-D216"})
+_XSS_SINK_RULES = frozenset({"SKY-D226", "SKY-D227", "SKY-D228"})
+
+_RULE_SINK_NAMES = {
+    "sql": frozenset(
+        {
             "execute",
             "executemany",
             "executescript",
@@ -144,8 +144,9 @@ def _sink_call(unit, finding):
             "raw",
             "RawSQL",
         }
-    elif rule in {"SKY-D215", "SKY-D324", "SKY-D325"}:
-        names = {
+    ),
+    "path": frozenset(
+        {
             "open",
             "read_text",
             "write_text",
@@ -154,7 +155,71 @@ def _sink_call(unit, finding):
             "FileResponse",
             "send_file",
         }
-    else:
+    ),
+    "cmd": frozenset(
+        {
+            "system",
+            "popen",
+            "run",
+            "call",
+            "Popen",
+            "check_output",
+            "check_call",
+            "getoutput",
+            "getstatusoutput",
+            "create_subprocess_shell",
+            "create_subprocess_exec",
+        }
+    ),
+    "ssrf": frozenset(
+        {
+            "get",
+            "post",
+            "put",
+            "delete",
+            "head",
+            "options",
+            "patch",
+            "request",
+            "urlopen",
+            "urlretrieve",
+            "fetch",
+        }
+    ),
+    "xss": frozenset(
+        {
+            "render_template_string",
+            "Markup",
+            "mark_safe",
+            "make_response",
+            "HttpResponse",
+            "HTMLResponse",
+        }
+    ),
+}
+
+
+def _sink_names_for_rule(rule):
+    if rule in {"SKY-D211", "SKY-D217"}:
+        return _RULE_SINK_NAMES["sql"]
+    if rule in {"SKY-D215", "SKY-D324", "SKY-D325"}:
+        return _RULE_SINK_NAMES["path"]
+    if rule in _CMD_SINK_RULES:
+        return _RULE_SINK_NAMES["cmd"]
+    if rule in _SSRF_SINK_RULES:
+        return _RULE_SINK_NAMES["ssrf"]
+    if rule in _XSS_SINK_RULES:
+        return _RULE_SINK_NAMES["xss"]
+    return None
+
+
+def _sink_call(unit, finding):
+    line = finding.get("line")
+    if type(line) is not int or line < 1:
+        return None
+    rule = finding.get("rule_id")
+    names = _sink_names_for_rule(rule)
+    if names is None:
         return None
     source_calls = unit.calls_by_line.get(line, [])
     column = finding.get("col", finding.get("column"))
@@ -188,7 +253,69 @@ def _sink_call(unit, finding):
     return None
 
 
-def _receiver(index, unit, call, graph):
+_KNOWN_IMPORTED_SINKS = {
+    "cmd": frozenset(
+        {
+            "os.system",
+            "os.popen",
+            "subprocess.run",
+            "subprocess.call",
+            "subprocess.Popen",
+            "subprocess.check_output",
+            "subprocess.check_call",
+            "subprocess.getoutput",
+            "subprocess.getstatusoutput",
+            "asyncio.create_subprocess_shell",
+            "asyncio.create_subprocess_exec",
+        }
+    ),
+    "ssrf": frozenset(
+        {
+            "requests.get",
+            "requests.post",
+            "requests.put",
+            "requests.delete",
+            "requests.head",
+            "requests.options",
+            "requests.patch",
+            "requests.request",
+            "httpx.get",
+            "httpx.post",
+            "httpx.put",
+            "httpx.delete",
+            "httpx.request",
+            "urllib.request.urlopen",
+            "urllib.request.urlretrieve",
+        }
+    ),
+    "xss": frozenset(
+        {
+            "flask.render_template_string",
+            "markupsafe.Markup",
+            "django.utils.safestring.mark_safe",
+            "django.http.HttpResponse",
+            "fastapi.responses.HTMLResponse",
+            "starlette.responses.HTMLResponse",
+        }
+    ),
+}
+
+
+def _known_imported_sink(index, unit, call, rule):
+    scope = unit.scope_for(call)
+    qualified = unit.imported_name(scope, call.func)
+    if not qualified or index.project_provider(qualified, unit):
+        return None
+    if rule in _CMD_SINK_RULES and qualified in _KNOWN_IMPORTED_SINKS["cmd"]:
+        return qualified
+    if rule in _SSRF_SINK_RULES and qualified in _KNOWN_IMPORTED_SINKS["ssrf"]:
+        return qualified
+    if rule in _XSS_SINK_RULES and qualified in _KNOWN_IMPORTED_SINKS["xss"]:
+        return qualified
+    return None
+
+
+def _receiver(index, unit, call, graph, rule=None):
     proof = index.receiver_proof(unit, call)
     output = {}
     for key in (
@@ -209,6 +336,19 @@ def _receiver(index, unit, call, graph):
     output.setdefault("status", "unknown")
     output["limitations"] = list(proof.get("limitations") or [])
     output["steps"] = []
+    if output["status"] != "resolved" and rule is not None:
+        imported_sink = _known_imported_sink(index, unit, call, rule)
+        if imported_sink is not None:
+            output["status"] = "resolved"
+            output["qualified_name"] = imported_sink
+            output["limitations"] = []
+            step = graph.add(
+                "receiver",
+                unit,
+                call,
+                "Callee resolves statically to unshadowed import " + imported_sink + ".",
+            )
+            graph.connect(step, graph.sink_id, "receiver")
     if proof.get("file"):
         output["file"] = index.relative_path(proof["file"])
         if output["file"] not in index.units:
@@ -320,7 +460,7 @@ def trace_finding(finding, index):
             "No unambiguous Python call at the reported location; the original finding is retained."
         )
     else:
-        receiver = _receiver(index, unit, call, graph)
+        receiver = _receiver(index, unit, call, graph, rule=finding.get("rule_id"))
         observed_guards(unit, call, graph, graph.sink_id)
         walker = PredecessorWalker(index, graph)
         scope = unit.scope_for(call)
