@@ -115,7 +115,10 @@ def test_grouping_keeps_complete_counts_types_severity_and_result(
         assert "ADVICE-FIRST" not in output
         assert "a.py (2)" in output and "b.py (1)" in output
         assert "--expand-advice" in output and "--format json" in output
-        assert "Count" in output and "Top files" in output
+        details_heading = "Details" if renderer is render_results else "Top files"
+        assert any(
+            "Count" in line and details_heading in line for line in output.splitlines()
+        )
     assert max(map(len, output.splitlines())) <= width
     assert json.dumps(result, sort_keys=True) == original
 
