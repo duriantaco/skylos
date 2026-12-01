@@ -3912,7 +3912,6 @@ def scan_danger(
 
     # --- JWT decode without verify (SKY-D246) ---
     for node in complex_captures.get("jwt_decode_prop", []):
-        # Check if the object is jwt-related
         member_expr = node.parent
         if member_expr is None:
             continue

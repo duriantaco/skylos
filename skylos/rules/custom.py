@@ -159,11 +159,9 @@ class YAMLRule(SkylosRule):
         if isinstance(node, ast.Call):
             call_name = self._get_call_name(node)
             if call_name and any(s in call_name for s in sinks):
-                # Check if any argument is tainted
                 for arg in node.args:
                     if self._arg_is_tainted(arg, sources):
                         return [self._make_finding(node, context)]
-                # Check keyword arguments too
                 for kw in node.keywords:
                     if kw.value and self._arg_is_tainted(kw.value, sources):
                         return [self._make_finding(node, context)]

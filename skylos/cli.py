@@ -4708,7 +4708,6 @@ def main() -> None:
         sys.exit(dispatch_result)
 
     if len(sys.argv) > 1 and sys.argv[1] == "agent":
-        # from skylos.llm.merger import merge_findings
         agent_parser = _build_agent_parser()
         agent_args = agent_parser.parse_args(sys.argv[2:])
         console = Console()
