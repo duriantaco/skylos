@@ -1,4 +1,4 @@
-"""Bridge between Skylos SCA findings and ca9 reachability analysis."""
+"""Bridge between Skylos SCA findings and ca9 / polyglot reachability analysis."""
 
 from __future__ import annotations
 
@@ -6,25 +6,36 @@ import logging
 import re
 from pathlib import Path
 
-from ca9.engine import analyze as ca9_analyze
-from ca9.models import Verdict, VersionRange, Vulnerability
+try:
+    from ca9.engine import analyze as ca9_analyze
+    from ca9.models import Verdict, VersionRange, Vulnerability
+except ImportError:
+    ca9_analyze = None
+    Verdict = None
+    VersionRange = None
+    Vulnerability = None
+
+from skylos.rules.sca.polyglot_reachability import (
+    MAX_CALL_SITES,
+    TIER_IMPORTED,
+    TIER_NOT_IMPORTED,
+    TIER_UNKNOWN,
+    TIER_UNREACHABLE,
+    TIER_USED,
+    enrich_polyglot_reachability,
+)
 
 logger = logging.getLogger(__name__)
 
-TIER_USED = "used"
-TIER_IMPORTED = "imported"
-TIER_NOT_IMPORTED = "not_imported"
-TIER_UNREACHABLE = "unreachable"
-TIER_UNKNOWN = "unknown"
-MAX_CALL_SITES = 5
 
-
-def finding_to_vulnerability(finding: dict) -> Vulnerability | None:
+def finding_to_vulnerability(finding: dict):
     """Convert a Skylos SCA finding dict to a ca9 Vulnerability.
 
     Malicious packages are never converted: their install scripts run whether
     or not the code is imported, so a reachability verdict must not attach.
     """
+    if Vulnerability is None:
+        return None
     meta = finding.get("metadata") or {}
     if meta.get("malicious") is True:
         return None
@@ -48,9 +59,9 @@ def finding_to_vulnerability(finding: dict) -> Vulnerability | None:
     )
 
 
-def _parse_affected_range(range_str: str) -> tuple[VersionRange, ...]:
+def _parse_affected_range(range_str: str) -> tuple:
     """Parse '>=1.0, <1.5; >=2.0' into ca9 VersionRange objects."""
-    if not range_str or range_str == "unknown":
+    if VersionRange is None or not range_str or range_str == "unknown":
         return ()
 
     ranges = []
@@ -138,36 +149,18 @@ def _discover_coverage(root: Path) -> Path | None:
     return None
 
 
-def enrich_with_reachability(findings: list[dict], repo_path: Path) -> list[dict]:
-    """Enrich SCA findings with ca9 reachability verdicts.
-
-    Only PyPI findings are analyzed. Non-PyPI findings pass through unchanged.
-    """
-    if not findings:
-        return findings
-
-    pypi_findings = []
-    other_findings = []
-    for f in findings:
-        eco = (f.get("metadata") or {}).get("ecosystem", "")
-        if eco == "PyPI":
-            pypi_findings.append(f)
-        else:
-            other_findings.append(f)
-
-    if not pypi_findings:
-        return findings
-
+def _enrich_pypi_with_ca9(pypi_findings: list[dict], repo_path: Path) -> None:
+    if not pypi_findings or ca9_analyze is None or Verdict is None:
+        return
     vulns = []
     vuln_id_to_indices: dict[str, list[int]] = {}
-    for idx, f in enumerate(pypi_findings):
-        v = finding_to_vulnerability(f)
-        if v is not None:
-            vulns.append(v)
-            vuln_id_to_indices.setdefault(v.id, []).append(idx)
-
+    for idx, finding in enumerate(pypi_findings):
+        vuln = finding_to_vulnerability(finding)
+        if vuln is not None:
+            vulns.append(vuln)
+            vuln_id_to_indices.setdefault(vuln.id, []).append(idx)
     if not vulns:
-        return findings
+        return
 
     coverage_path = _discover_coverage(repo_path)
     report = ca9_analyze(vulns, repo_path, coverage_path)
@@ -194,4 +187,19 @@ def enrich_with_reachability(findings: list[dict], repo_path: Path) -> list[dict
             if vr.executed_files:
                 meta["reachability_executed_files"] = vr.executed_files
 
-    return pypi_findings + other_findings
+
+def enrich_with_reachability(findings: list[dict], repo_path: Path) -> list[dict]:
+    """Enrich SCA findings with static reachability verdicts across ecosystems.
+
+    PyPI findings use ``ca9``; npm, Go, and Rust (crates.io) findings use
+    bounded static import and call-site reachability.
+    """
+    if not findings:
+        return findings
+
+    pypi_findings = [
+        f for f in findings if (f.get("metadata") or {}).get("ecosystem", "") == "PyPI"
+    ]
+    _enrich_pypi_with_ca9(pypi_findings, repo_path)
+    enrich_polyglot_reachability(findings, repo_path)
+    return findings
