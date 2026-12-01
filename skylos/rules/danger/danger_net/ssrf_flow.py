@@ -979,6 +979,7 @@ def _import_names_project_definition(
 
 
 class _SSRFFlowChecker(TaintVisitor):
+    cfg_sink_mask = 8  # TAINT_SSRF
     HTTP_METHODS = {"get", "post", "put", "delete", "head", "options", "request"}
 
     def __init__(self, file_path, findings, sanitizers=None, tree=None):
@@ -2606,6 +2607,8 @@ class _SSRFFlowChecker(TaintVisitor):
     def _append_finding(self, node: ast.Call, url_arg: ast.AST, sink: str) -> None:
         if self._host_allowlist_guard_dominates(node, url_arg):
             return
+        if self._cfg_expr_proven_safe(url_arg, node):
+            return
         source_evidence = self._untrusted_evidence(url_arg, sink)
         if source_evidence is None:
             return
@@ -2687,11 +2690,12 @@ class _SSRFFlowChecker(TaintVisitor):
         self.generic_visit(node)
 
 
-def scan(tree, file_path, findings):
+def scan(tree, file_path, findings, *, project_root=None):
     try:
         checker = _SSRFFlowChecker(
             file_path, findings, sanitizers=URL_SANITIZERS, tree=tree
         )
+        checker.project_root = project_root
         checker.visit(tree)
     except Exception as e:
         print(f"SSRF flow analysis failed for {file_path}: {e}", file=sys.stderr)

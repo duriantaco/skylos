@@ -123,7 +123,7 @@ def _revision(repo):
 def _fault(repo):
     path = repo / "skylos/rules/danger/danger_net/ssrf_flow.py"
     original = path.read_bytes()
-    needle = b"def scan(tree, file_path, findings):\n"
+    needle = b"def scan(tree, file_path, findings, *, project_root=None):\n"
     assert original.count(needle) == 1
     path.write_bytes(
         original.replace(

@@ -727,8 +727,8 @@ def scan_file_with_tree(
     if source is None:
         scan_sql(tree, file_path, findings, project_root=project_root)
         scan_cmd(tree, file_path, findings, project_root=project_root)
-        scan_sql_raw(tree, file_path, findings)
-        scan_ssrf(tree, file_path, findings)
+        scan_sql_raw(tree, file_path, findings, project_root=project_root)
+        scan_ssrf(tree, file_path, findings, project_root=project_root)
         scan_path(tree, file_path, findings, project_root=project_root)
         scan_xss(tree, file_path, findings, project_root=project_root)
         scan_redirect(tree, file_path, findings, project_root=project_root)
@@ -753,9 +753,9 @@ def scan_file_with_tree(
     if _has_any(source_lower, _CMD_TOKENS):
         scan_cmd(tree, file_path, findings, project_root=project_root)
     if _has_any(source_lower, _SQL_RAW_TOKENS):
-        scan_sql_raw(tree, file_path, findings)
+        scan_sql_raw(tree, file_path, findings, project_root=project_root)
     if _has_any(source_lower, _SSRF_TOKENS):
-        scan_ssrf(tree, file_path, findings)
+        scan_ssrf(tree, file_path, findings, project_root=project_root)
     if _has_any(source_lower, _PATH_TOKENS):
         scan_path(tree, file_path, findings, project_root=project_root)
     if _has_any(source_lower, _XSS_TOKENS):

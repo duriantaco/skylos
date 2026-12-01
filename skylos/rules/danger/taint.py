@@ -1,5 +1,7 @@
 import ast
+from pathlib import Path
 
+from skylos.rules.danger.constant_refutation import refutation_enabled
 from skylos.rules.danger.module_namespace import (
     attribute_write_names,
     module_name_for,
@@ -105,6 +107,8 @@ class TaintVisitor(ast.NodeVisitor):
     # traversal opts in: elsewhere a sanitizer is not proof without the
     # context checks a checker may lack (an escaped value in an ``href``).
     resolve_sanitizer_imports = False
+    # Only checkers that opt in consult CFG facts for a particular sink.
+    cfg_sink_mask = 0
 
     def __init__(self, file_path, findings, sanitizers=None):
         self.file_path = file_path
@@ -115,6 +119,105 @@ class TaintVisitor(ast.NodeVisitor):
         self._symbol_stack = ["<module>"]
         self._function_stack: list[ast.AST] = []
         self.sanitizers = sanitizers or set()
+        self._root_tree: ast.Module | None = None
+        self._cfg_engine = None
+        self._defer_cfg_queries = False
+
+    def visit(self, node):
+        if isinstance(node, ast.Module):
+            self._root_tree = node
+        return super().visit(node)
+
+    def _current_cfg_result(self):
+        if not self.cfg_sink_mask:
+            return None
+        from skylos.rules.danger.cfg_taint import (
+            cfg_taint_enabled,
+            get_module_cfg_taint_engine,
+        )
+
+        if not cfg_taint_enabled():
+            return None
+        tree = self._root_tree
+        if tree is None:
+            tree = getattr(self, "_tree", None)
+        if tree is None:
+            tree = getattr(self.untrusted_sources, "module", None)
+        if tree is None:
+            return None
+        if self._cfg_engine is None or self._cfg_engine.tree is not tree:
+            project_root = getattr(self, "project_root", None) or getattr(
+                self, "_project_root", None
+            )
+            if project_root is not None:
+                try:
+                    project_root = Path(project_root)
+                except (TypeError, ValueError):
+                    project_root = None
+            self._cfg_engine = get_module_cfg_taint_engine(
+                tree, self.file_path, project_root=project_root
+            )
+        return self._cfg_engine.analyze_function(self._current_function() or tree)
+
+    def _is_cfg_unreachable(self, node: ast.AST, *, result=None) -> bool:
+        if result is None:
+            result = self._current_cfg_result()
+        return (
+            result is not None
+            and result.is_node_unreachable(node)
+            and refutation_enabled()
+        )
+
+    @staticmethod
+    def _cfg_defer_constant_argument(fact, mask) -> bool:
+        # The existing refuter owns constant SQL and command certificates,
+        # including retaining findings when the refutation pass is disabled.
+        from skylos.rules.danger.cfg_taint import TAINT_CMD, TAINT_SQL
+
+        return mask in (TAINT_SQL, TAINT_CMD) and fact.is_constant_argument()
+
+    def _cfg_expr_proven_safe(
+        self,
+        expr: ast.AST,
+        context_node: ast.AST | None = None,
+        sink_mask: int | None = None,
+        *,
+        universal_only: bool = False,
+    ) -> bool:
+        result = self._current_cfg_result()
+        if result is None or result.aborted_budget:
+            return False
+        context = context_node if context_node is not None else expr
+        if self._is_cfg_unreachable(context, result=result):
+            return True
+        mask = self.cfg_sink_mask if sink_mask is None else sink_mask
+        fact = result.expr_fact_at(expr, context)
+        if (
+            fact is None
+            or fact.is_tainted_for(mask)
+            or self._cfg_defer_constant_argument(fact, mask)
+        ):
+            return False
+        if universal_only:
+            from skylos.rules.danger.cfg_taint import _UNIVERSAL_SAFE
+
+            return bool(fact.safe_flags & _UNIVERSAL_SAFE)
+        return fact.is_proven_safe_for(mask)
+
+    def _cfg_expr_is_tainted(
+        self,
+        expr: ast.AST,
+        context_node: ast.AST | None = None,
+        sink_mask: int | None = None,
+    ) -> bool | None:
+        result = self._current_cfg_result()
+        if result is None:
+            return None
+        context = context_node if context_node is not None else expr
+        if self._is_cfg_unreachable(context, result=result):
+            return False
+        mask = self.cfg_sink_mask if sink_mask is None else sink_mask
+        return result.expr_is_tainted_for(expr, context, mask)
 
     def _current_symbol(self):
         if self._symbol_stack:
@@ -247,7 +350,41 @@ class TaintVisitor(ast.NodeVisitor):
             current = inner
         return False
 
+    def _env_taint(self, node):
+        """Use the checker's AST rules without starting a CFG solve."""
+        if not self.cfg_sink_mask or self._defer_cfg_queries:
+            return self.is_tainted(node)
+        self._defer_cfg_queries = True
+        try:
+            return self.is_tainted(node)
+        finally:
+            self._defer_cfg_queries = False
+
     def is_tainted(self, node):
+        if not self.cfg_sink_mask or self._defer_cfg_queries:
+            return self._ast_is_tainted(node)
+        if node is None:
+            return False
+        result = self._current_cfg_result()
+        if result is not None and not result.aborted_budget:
+            if self._is_cfg_unreachable(node, result=result):
+                return False
+            fact = result.expr_fact_at(node, node)
+            if fact is not None:
+                if fact.is_proven_safe_for(
+                    self.cfg_sink_mask
+                ) and not self._cfg_defer_constant_argument(fact, self.cfg_sink_mask):
+                    return False
+                if fact.is_tainted_for(self.cfg_sink_mask):
+                    return True
+        # Preserve sink overrides when the AST walk recurses on subexpressions.
+        self._defer_cfg_queries = True
+        try:
+            return self._ast_is_tainted(node)
+        finally:
+            self._defer_cfg_queries = False
+
+    def _ast_is_tainted(self, node):
         if node is None:
             return False
 
@@ -343,7 +480,7 @@ class TaintVisitor(ast.NodeVisitor):
         self._symbol_stack.pop()
 
     def visit_Assign(self, node):
-        t = self.is_tainted(node.value)
+        t = self._env_taint(node.value)
         for tgt in node.targets:
             if isinstance(tgt, ast.Name):
                 self._set(tgt.id, t)
@@ -351,7 +488,7 @@ class TaintVisitor(ast.NodeVisitor):
 
     def visit_AnnAssign(self, node):
         if node.value:
-            t = self.is_tainted(node.value)
+            t = self._env_taint(node.value)
             if isinstance(node.target, ast.Name):
                 self._set(node.target.id, t)
         self.generic_visit(node)

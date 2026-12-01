@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import logging
 import os
+import sys
 import traceback
 import warnings
 from collections.abc import Iterable
@@ -257,6 +258,10 @@ def _danger_findings(
             error,
             kind="security_scan_error",
         )
+    finally:
+        cfg_taint = sys.modules.get("skylos.rules.danger.cfg_taint")
+        if cfg_taint is not None:
+            cfg_taint.evict_cfg_taint_engine(prepared.tree)
     findings.extend(taint_findings)
     findings = drop_unreachable_sinks(findings, prepared.tree)
     return dedupe_findings(findings), analysis_error
@@ -591,6 +596,10 @@ def _process_python_file(file, mod, cfg, source, options: _WorkerOptions) -> tup
             for rule in ("SKY-Q301", "SKY-Q306", "SKY-Q302", "SKY-C303", "SKY-C304")
             if rule not in cfg.get("ignore", [])
         }
+    # Definition parent links carry this module into the worker result.
+    # These rebuildable proof caches can contain the entire project snapshot.
+    prepared.tree.__dict__.pop("_skylos_project_import_context", None)
+    prepared.tree.__dict__.pop("_skylos_native_effects", None)
     return _success_result(
         cfg,
         prepared,
