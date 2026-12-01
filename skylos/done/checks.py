@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from skylos.done.base import SKYLOS_DATA_FILES, Comparison, DoneError, _git_text, is_synced_policy_file
+from skylos.done.base_replay import RULE_BASE_REPLAY, check_base_tests_on_head
 from skylos.done.config import DoneConfig
 from skylos.done.inventory import (
     RewrittenTest,
@@ -1950,6 +1951,7 @@ CHECKS: dict[str, tuple[Callable[[CheckContext], CheckResult], str | None]] = {
     "secrets": (check_secrets, "SKY-S101"),
     "unknown_imports": (check_unknown_imports, "SKY-D222"),
     "changed_lines_checked": (_check_changed_lines, "SKY-A120"),
+    "base_tests_on_head": (check_base_tests_on_head, RULE_BASE_REPLAY),
     "test_special_casing": (check_test_special_casing, "SKY-A115"),
     "silenced_checks": (check_silenced_checks, "SKY-A119"),
     "security_controls": (_check_security_controls, "SKY-L021"),
@@ -1971,6 +1973,7 @@ RUN_ORDER = (
     "type_check",  # optional external checker; wait for the static guards
     "tests_pass",
     "changed_lines_checked",  # reuses the tests_pass run and its line trace
+    "base_tests_on_head",  # replays immutable base tests against head prod code
 )
 
 

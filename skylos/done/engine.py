@@ -137,7 +137,12 @@ def evaluate(
                 ),
             )
             continue
-        if check_id in {"tests_pass", "changed_lines_checked", "type_check"} and any(
+        if check_id in {
+            "tests_pass",
+            "changed_lines_checked",
+            "base_tests_on_head",
+            "type_check",
+        } and any(
             outcome.blocking for outcome in results.values()
         ):
             result = CheckResult(

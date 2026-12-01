@@ -23,6 +23,7 @@ CHECK_IDS = (
     "secrets",
     "unknown_imports",
     "changed_lines_checked",
+    "base_tests_on_head",
     "test_special_casing",
     "silenced_checks",
     "security_controls",
@@ -44,6 +45,9 @@ DEFAULT_MODES = {
     # Some lines are not worth a test; the plan keeps this advisory until
     # partner reviews measure how often a missed line matters.
     "changed_lines_checked": "advise",
+    # Behavioral replay of immutable base tests + base test config against
+    # head production code when both tests/config and production code changed.
+    "base_tests_on_head": "advise",
     # Code that answers the tests' exact inputs, detects the test run or
     # rigs its comparisons. Weaker signals inside it are advice.
     "test_special_casing": "block",

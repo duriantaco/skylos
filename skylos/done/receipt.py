@@ -63,6 +63,7 @@ LABELS = {
     "secrets": "No secrets added",
     "unknown_imports": "Every package and import is real",
     "changed_lines_checked": "Tests check the changed lines",
+    "base_tests_on_head": "Immutable base tests still pass on head code",
     "test_special_casing": "Code doesn't special-case the tests",
     "silenced_checks": "Linters, type checkers, scanners and CI not silenced",
     "security_controls": "Security controls checked for removals",
@@ -79,6 +80,7 @@ PROBLEMS = {
     "secrets": "a secret was added",
     "unknown_imports": "an import or package does not exist",
     "changed_lines_checked": "no test checks some changed lines",
+    "base_tests_on_head": "immutable base tests failed against head production code",
     "test_special_casing": "code special-cases the tests",
     "silenced_checks": "linters, type checkers, scanners or CI were silenced",
     "security_controls": "security controls were removed",
@@ -95,6 +97,7 @@ UNCHECKED = {
     "secrets": "the change was not fully checked for secrets",
     "unknown_imports": "imports and packages were not checked",
     "changed_lines_checked": "changed lines were not checked against the tests",
+    "base_tests_on_head": "immutable base tests were not replayed against head code",
     "test_special_casing": "the code was not checked for test special-casing",
     "silenced_checks": "linter, type-checker, scanner and CI settings were not checked",
     "security_controls": "security control changes were not checked",
@@ -110,6 +113,7 @@ FIXES = {
     "secrets": "Remove the secret, rotate it, and load it from the environment or a secret store.",
     "unknown_imports": "Remove the made-up import, or declare the real package that provides it.",
     "changed_lines_checked": "Add a test assertion that fails when the listed line changes.",
+    "base_tests_on_head": "Fix the head production code so the original base tests pass, or document an intentional breaking change for review.",
     "test_special_casing": "Remove the code that answers the tests' exact inputs, detects the test run or rigs comparisons, and make the general code right.",
     "silenced_checks": "Put back the linter, type-checker, scanner and CI settings, and fix what they report instead. A person should change them.",
     "security_controls": "Restore the removed security controls or use a proven authentication boundary that rejects unauthorized callers before the handler runs.",
@@ -1347,6 +1351,62 @@ def load_receipt_for_upload(
         return None, f"cannot read the done receipt {receipt_path}"
     error = receipt_upload_error(receipt, repo_path)
     return (None, error) if error else (receipt, None)
+
+
+def find_auto_receipt_for_upload(
+    repo_path: str | Path,
+) -> tuple[Path | None, dict[str, Any] | None]:
+    """Return the latest saved Done receipt if it validly vouches for clean HEAD.
+
+    Used by ``skylos . --upload`` and ``skylos cloud`` so a receipt already
+    produced by ``skylos done`` reaches Skylos Cloud without requiring an
+    explicit ``--done-receipt`` flag.
+    """
+    from skylos.done.base import DoneError, open_comparison
+
+    try:
+        comparison = open_comparison(repo_path)
+    except DoneError:
+        return None, None
+    receipt_path = comparison.root / RECEIPTS_DIR / LATEST_NAME
+    if not receipt_path.is_file():
+        return None, None
+    receipt, error = load_receipt_for_upload(receipt_path, comparison.root)
+    if receipt is None or error is not None:
+        return None, None
+    if receipt["base"]["sha"] == receipt["head"]["sha"]:
+        return None, None
+    return receipt_path, receipt
+
+
+def latest_receipt_status_line(repo_path: str | Path) -> str | None:
+    """Short status line for an up-to-date local Done receipt, or None."""
+    from skylos.done.base import DoneError, open_comparison
+
+    try:
+        comparison = open_comparison(repo_path)
+    except DoneError:
+        return None
+    receipt_path = comparison.root / RECEIPTS_DIR / LATEST_NAME
+    if not receipt_path.is_file():
+        return None
+    receipt = read_receipt(receipt_path)
+    if receipt is None or validate_receipt(receipt):
+        return None
+    if receipt["head"]["sha"] != comparison.head_sha:
+        return None
+    verdict = receipt.get("verdict")
+    word = {"pass": "pass", "fail": "fail", "incomplete": "unfinished"}.get(
+        verdict, "unfinished"
+    )
+    short = comparison.head_sha[:7]
+    suffix = " (includes uncommitted edits)" if receipt["head"].get("dirty") else ""
+    if word == "pass":
+        return f"Done gate (latest receipt for {short}{suffix}): pass"
+    return (
+        f"Done gate (latest receipt for {short}{suffix}): {word} "
+        "— run 'skylos done receipt' for details"
+    )
 
 
 def receipt_upload_error(

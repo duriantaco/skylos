@@ -150,13 +150,30 @@ def _ci_workflow_exists(project_root) -> bool:
     return (project_root / ".github" / "workflows" / "skylos.yml").exists()
 
 
-def _print_local_next_steps(console, project_root, *, first_fix=None) -> None:
-    from skylos.cloud.cloud_receipt import local_next_steps
+def _has_verifiable_git_changes(project_root: Path) -> bool:
+    from skylos.cloud.cloud_receipt import has_verifiable_git_changes
 
-    steps = local_next_steps(ci_configured=_ci_workflow_exists(project_root))
+    return has_verifiable_git_changes(project_root)
+
+
+def _print_local_next_steps(
+    console, project_root, *, first_fix=None, has_changes: bool | None = None
+) -> None:
+    from skylos.cloud.cloud_receipt import local_next_steps
+    from skylos.done.receipt import latest_receipt_status_line
+
+    if has_changes is None:
+        has_changes = _has_verifiable_git_changes(project_root)
+    steps = local_next_steps(
+        ci_configured=_ci_workflow_exists(project_root),
+        has_changes=has_changes,
+    )
     width = max(len(command) for command, _ in steps)
     label = "Next:"
     console.print()
+    receipt_line = latest_receipt_status_line(project_root)
+    if receipt_line:
+        console.print(f"[dim]{escape(receipt_line)}[/dim]", soft_wrap=True)
     if first_fix:
         console.print(f"[bold]{label:<5}[/bold] {escape(first_fix)}", soft_wrap=True)
         label = ""
@@ -989,6 +1006,10 @@ def _run_scan_command(
         )
         if receipt_error:
             parser.error(receipt_error)
+    elif args.upload:
+        from skylos.done.receipt import find_auto_receipt_for_upload
+
+        _auto_path, done_receipt = find_auto_receipt_for_upload(args.path[0])
     gitlab_output = getattr(args, "format", "rich") == "gitlab"
     if getattr(args, "baseline_ref", None) is not None:
         args.baseline = True
@@ -2736,11 +2757,19 @@ def _run_scan_command(
                 console.print(
                     "[dim]Add an Analyzed with Skylos badge: [/dim][bold cyan]skylos badge[/bold cyan]"
                 )
-            from skylos.ui.nudge import pick_nudge
+            from skylos.done.receipt import latest_receipt_status_line
+            from skylos.ui.nudge import done_tip, pick_nudge
 
+            receipt_line = latest_receipt_status_line(project_root)
+            if receipt_line:
+                console.print(f"[dim]{escape(receipt_line)}[/dim]", soft_wrap=True)
             nudge = pick_nudge(result, args, project_root)
             if nudge:
                 console.print(f"\n  {nudge}")
+            if _has_verifiable_git_changes(project_root):
+                tip = done_tip("HEAD", project_root)
+                if tip:
+                    console.print(f"\n  [dim]{escape(tip)}[/dim]", soft_wrap=True)
 
     elif first_fix:
         console.print(f"[bold]Next:[/bold] {escape(first_fix)}", soft_wrap=True)

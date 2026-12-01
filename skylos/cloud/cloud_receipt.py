@@ -8,6 +8,11 @@ from skylos.cloud.upload_destination import (
     with_cloud_destination,
 )
 
+DONE_NEXT_STEP = (
+    "skylos done",
+    "verify tests pass and catch weakened checks or reward hacking",
+)
+
 LOCAL_NEXT_STEPS = (
     (
         "skylos cloud",
@@ -24,10 +29,66 @@ VERIFIED_STANDING = "verified CI upload"
 RECEIPT_VERDICTS = {"pass": "pass", "fail": "fail", "incomplete": "unfinished"}
 
 
-def local_next_steps(*, ci_configured: bool) -> list[tuple[str, str]]:
-    if ci_configured:
-        return [LOCAL_NEXT_STEPS[0]]
-    return list(LOCAL_NEXT_STEPS)
+def local_next_steps(
+    *, ci_configured: bool, has_changes: bool = False
+) -> list[tuple[str, str]]:
+    steps = [LOCAL_NEXT_STEPS[0]] if ci_configured else list(LOCAL_NEXT_STEPS)
+    if has_changes:
+        return [DONE_NEXT_STEP, *steps]
+    return steps
+
+
+def has_verifiable_git_changes(project_root) -> bool:
+    """Fast read-only check for uncommitted edits or branch commits worth verifying with ``skylos done``."""
+    import subprocess
+    from pathlib import Path
+
+    from skylos.core.git_safety import read_only_git_command, read_only_git_environment
+
+    try:
+        root = Path(project_root)
+        if not (root / ".git").exists():
+            return False
+    except OSError:
+        return False
+
+    env = read_only_git_environment()
+    try:
+        status = subprocess.run(
+            read_only_git_command(["status", "--porcelain", "--untracked-files=normal"]),
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return False
+    if status.returncode == 0:
+        for line in status.stdout.splitlines():
+            path = line[3:].strip() if len(line) > 3 else ""
+            if path and not path.startswith(".skylos/"):
+                return True
+    for ref in ("origin/main", "origin/master", "main", "master"):
+        try:
+            ahead = subprocess.run(
+                read_only_git_command(["rev-list", "--count", f"{ref}..HEAD"]),
+                cwd=str(root),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+        except (subprocess.SubprocessError, OSError):
+            return False
+        if ahead.returncode == 0:
+            try:
+                return int(ahead.stdout.strip()) > 0
+            except ValueError:
+                return False
+    return False
 
 
 def _gate_reasons(upload_resp: dict) -> list[str]:
