@@ -653,7 +653,7 @@ def process_file(
         test_aware_visitor_class=test_aware_visitor_class,
         framework_aware_visitor_class=framework_aware_visitor_class,
     )
-    if str(file).endswith((".py", ".pyi", ".pyw")):
+    if str(file).lower().endswith((".py", ".pyi", ".pyw")):
         return _process_python_entry(file, mod, config_file, options)
 
     cfg = load_config(file, config_file=config_file)

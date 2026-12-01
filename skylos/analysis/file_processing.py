@@ -720,9 +720,7 @@ def scan_non_python_file(
     go_scan_scope=None,
     csharp_route_facts=None,
 ):
-    file_name = str(file)
-    if Path(file).suffix.lower() == ".sql":
-        file_name = file_name.lower()
+    file_name = str(file).lower()
     for suffixes, scanner in NON_PYTHON_SCANNERS:
         if file_name.endswith(suffixes):
             scope_options = (

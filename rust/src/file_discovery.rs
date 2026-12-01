@@ -25,10 +25,12 @@ pub fn discover_files(
     let ext_set: std::collections::HashSet<String> =
         extensions.into_iter().map(|ext| ext.to_lowercase()).collect();
 
-    let walker = WalkBuilder::new(root)
+    let root_path = PathBuf::from(root);
+    let walker = WalkBuilder::new(&root_path)
         .hidden(false)
         .git_ignore(true)
         .git_global(false)
+        .parents(false)
         .build();
 
     let mut files = Vec::new();
@@ -57,8 +59,9 @@ pub fn discover_files(
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let can_change_case = ext.bytes().any(|b| b.is_ascii_uppercase() || !b.is_ascii());
             if ext_set.contains(ext) || (can_change_case && ext_set.contains(&ext.to_lowercase())) {
-                // Skip excluded dir components
-                let dominated = path.components().any(|c| {
+                // Skip excluded dir components relative to root (never ancestor dirs above root)
+                let rel_path = path.strip_prefix(&root_path).unwrap_or(&path);
+                let dominated = rel_path.components().any(|c| {
                     if let std::path::Component::Normal(seg) = c {
                         seg.to_str()
                             .map_or(false, |s| exclude.iter().any(|ex| ex == s))

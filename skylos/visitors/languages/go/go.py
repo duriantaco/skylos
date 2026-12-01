@@ -106,6 +106,10 @@ def _convert_symbols(symbols_data, file_path):
         return [], []
 
     file_str = str(file_path)
+    try:
+        resolved_target = Path(file_str).resolve()
+    except OSError:
+        resolved_target = None
     defs = []
     refs = []
 
@@ -116,8 +120,15 @@ def _convert_symbols(symbols_data, file_path):
     }
 
     for d in symbols_data.get("defs", []):
-        if d.get("file") != file_str:
-            continue
+        raw_file = d.get("file")
+        if raw_file != file_str:
+            if not raw_file or resolved_target is None:
+                continue
+            try:
+                if Path(raw_file).resolve() != resolved_target:
+                    continue
+            except OSError:
+                continue
         defn = Definition(
             name=d["name"],
             t=d["type"],

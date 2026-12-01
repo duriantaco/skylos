@@ -331,15 +331,26 @@ _SMOKE_UNUSED_FUNCTIONS = (
 )
 
 
+_SMOKE_TIMEOUT_SECONDS = 120
+
+
 def _smoke_env(scratch: str) -> dict[str, str]:
+    stripped = {
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "XDG_CONFIG_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+    }
     env = {
         k: v
         for k, v in os.environ.items()
-        if k not in {"PYTHONPATH", "PYTHONHOME"}
+        if k not in stripped and not k.startswith("SKYLOS_")
     }
     env.update(
         {
             "SKYLOS_NO_UPDATE_CHECK": "1",
+            "PYTHONUTF8": "1",
             "HOME": scratch,
             "USERPROFILE": scratch,
         }
@@ -382,6 +393,9 @@ def smoke_cli_scan(skylos_bin: Path, scratch: Path, *, env: dict[str, str]) -> d
         cwd=str(scratch),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=_SMOKE_TIMEOUT_SECONDS,
         env=env,
         check=False,
     )
@@ -398,6 +412,15 @@ def smoke_cli_scan(skylos_bin: Path, scratch: Path, *, env: dict[str, str]) -> d
     errors = payload.get("analysis_errors") or []
     if errors:
         raise DistError(f"installed skylos CLI reported analysis errors: {errors[:3]}")
+    summary = payload.get("analysis_summary")
+    if isinstance(summary, dict):
+        coverage = summary.get("analysis_coverage")
+        if isinstance(coverage, dict):
+            incomplete_langs = coverage.get("incomplete_languages") or []
+            if incomplete_langs or coverage.get("status") == "incomplete":
+                raise DistError(
+                    f"installed skylos CLI reported incomplete coverage: {coverage}"
+                )
 
     unused_functions = {
         (Path(item["file"]).name, item["name"])
@@ -414,7 +437,7 @@ def smoke_cli_scan(skylos_bin: Path, scratch: Path, *, env: dict[str, str]) -> d
 
     # A file skipped by discovery or a parser can leave analysis_errors empty.
     parsed_symbols = {
-        (Path(item["file"]).name, item["name"])
+        (Path(item["file"]).name, item["name"].rsplit(".", 1)[-1])
         for item in (payload.get("definitions") or {}).values()
         if item.get("file") and item.get("name")
     }
@@ -443,6 +466,9 @@ def smoke_cli_scan(skylos_bin: Path, scratch: Path, *, env: dict[str, str]) -> d
         cwd=str(scratch),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=_SMOKE_TIMEOUT_SECONDS,
         env=env,
         check=False,
     )
@@ -508,6 +534,9 @@ def smoke(dist: Path) -> dict:
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_SMOKE_TIMEOUT_SECONDS,
             env=env,
         )
         engine = json.loads(report.stdout)["checks"]["go_engine"]

@@ -432,3 +432,49 @@ def test_smoke_python_fixture_reports_a_blocking_security_finding(tmp_path):
         for finding in payload["danger"]
     )
     assert payload["gate"]["verdict"] == "failed"
+
+
+def test_smoke_env_strips_skylos_overrides_and_sets_utf8(monkeypatch):
+    monkeypatch.setenv("SKYLOS_GO_BIN", "/custom/go")
+    monkeypatch.setenv("SKYLOS_DIFF_BASE", "origin/main")
+    monkeypatch.setenv("XDG_CONFIG_HOME", "/tmp/xdg")
+    env = bd._smoke_env("/tmp/scratch")
+    assert "SKYLOS_GO_BIN" not in env
+    assert "SKYLOS_DIFF_BASE" not in env
+    assert "XDG_CONFIG_HOME" not in env
+    assert env["SKYLOS_NO_UPDATE_CHECK"] == "1"
+    assert env["PYTHONUTF8"] == "1"
+
+
+def test_smoke_cli_scan_accepts_namespaced_rust_definition_and_rejects_incomplete_coverage(
+    tmp_path, monkeypatch, smoke_payload
+):
+    # Rust namespaces lib.rs under TMPDIR segments containing `/src/`.
+    smoke_payload["definitions"]["smoke_rust_entry"]["name"] = "nested.smoke_rust_entry"
+    _mock_smoke_cli(monkeypatch, smoke_payload)
+    summary = bd.smoke_cli_scan(tmp_path / "skylos", tmp_path, env={})
+    assert summary["gate_exit_code"] == 1
+
+    smoke_payload["analysis_summary"] = {
+        "analysis_coverage": {"status": "incomplete", "incomplete_languages": ["go"]}
+    }
+    _mock_smoke_cli(monkeypatch, smoke_payload)
+    with pytest.raises(bd.DistError, match="incomplete coverage"):
+        bd.smoke_cli_scan(tmp_path / "skylos", tmp_path, env={})
+
+
+def test_file_worker_accepts_uppercase_python_suffix(tmp_path):
+    from skylos.analysis.file_worker import _process_file_worker
+
+    upper = tmp_path / "APP.PY"
+    upper.write_text("def unused_upper():\n    return 1\n", encoding="utf-8")
+    out = _process_file_worker(
+        upper,
+        "APP",
+        enable_quality_rules=False,
+        enable_danger_rules=False,
+        project_root=tmp_path,
+    )
+    assert out is not None
+    defs = out[0]
+    assert any(getattr(d, "name", "").endswith("unused_upper") for d in defs)
