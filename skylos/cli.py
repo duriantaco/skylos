@@ -3077,15 +3077,19 @@ CONCISE_FINDING_CATEGORIES = (
 
 def _has_concise_findings(result: dict) -> bool:
     from skylos.reporting.assessment_display import is_repository_policy_finding
+    from skylos.reporting.listing import is_informational_quality_finding
 
     for category, _label in CONCISE_FINDING_CATEGORIES:
         if category == "publisher_change_findings":
             continue
         items = result.get(category)
         if category == "quality" and isinstance(items, list):
-            # Repository-policy advice alone (no mypy/Ruff/gate/pre-commit
-            # config) is not a finding in the code; it does not fail the scan.
-            items = [item for item in items if not is_repository_policy_finding(item)]
+            items = [
+                item
+                for item in items
+                if not is_repository_policy_finding(item)
+                and not is_informational_quality_finding(item)
+            ]
         if items:
             return True
     return False
@@ -3105,7 +3109,11 @@ def _concise_line(
     except (TypeError, ValueError):
         line = 1
     rule_id = _finding_rule_id(item, category)
-    prefix = f"{_shorten_path(file_path, root_path)}:{line}"
+    prefix = (
+        "Repository"
+        if item.get("scope") == "repository"
+        else f"{_shorten_path(file_path, root_path)}:{line}"
+    )
     if rule_id:
         return f"{prefix}  {rule_id}  {label}"
     return f"{prefix}  {label}"

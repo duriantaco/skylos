@@ -1,0 +1,71 @@
+id: SKY-Q415
+title: Repository comment and docstring density
+family: quality
+severity: LOW
+languages: [Supported source files]
+gate:
+  full: listed
+  diff: not_run
+run_with: '`skylos . --quality`'
+
+what_it_is: >-
+  Skylos reports one repository-wide finding when comments and Python
+  docstrings occupy at least 20% of the nonblank source lines in the scan.
+  The finding shows the percentage and both line counts.
+
+why_it_matters: >-
+  A high share can prompt a review for stale or repeated explanations.
+  Projects that rely on detailed API documentation may expect a high share.
+
+flagged_example:
+  language: python
+  files:
+    - filename: prices.py
+      code: |
+        """Price calculations."""
+        def price(cents):
+            return cents / 100
+    - filename: sales.py
+      code: |
+        def total(prices):
+            return sum(prices)  # Prices are already in dollars.
+
+not_flagged_example:
+  language: python
+  files:
+    - filename: prices.py
+      code: |
+        """Price calculations."""
+        def price(cents):
+            dollars = cents / 100
+            return dollars
+    - filename: sales.py
+      code: |
+        def total(prices):
+            return sum(prices)
+  why: One of six nonblank lines contains a docstring, which is below 20%.
+
+how_skylos_decides:
+  - Runs on quality scans of the repository root and uses the scan's source file exclusions.
+  - Counts each nonblank source line once. The numerator counts lines containing a comment or a Python docstring, including lines with inline comments.
+  - Counts a line with both a comment and a docstring once.
+  - Uses known documentation lines as a lower bound when some readable source cannot be classified. Skips the finding if a source file is unreadable.
+  - Emits one LOW finding for the repository at 20% or higher.
+
+source_refs:
+  - path: skylos/rules/catalog.py
+    symbol: '"SKY-Q415",'
+  - path: skylos/rules/quality/comment_density.py
+    symbol: 'def repository_comment_density('
+
+fix:
+  explanation: Review comments and docstrings for outdated or repeated material. Keep the documentation readers need.
+
+false_alarms_and_suppression:
+  misfires:
+    - A project with substantial public API documentation can naturally cross the threshold.
+  suppress:
+    - check: config
+      text: Set `ignore = ["SKY-Q415"]` under `[tool.skylos]` to turn off this rule for the project.
+
+related: [SKY-Q502, SKY-C304]

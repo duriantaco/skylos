@@ -19,6 +19,7 @@ from skylos.reporting.advice_evidence import (
     is_gated_function_metric,
 )
 from skylos.reporting.finding_types import get_finding_type, iter_result_findings
+from skylos.reporting.listing import is_informational_quality_finding
 from skylos.reporting.rollups import FINDING_SECTIONS
 
 
@@ -210,6 +211,8 @@ def optional_advice_reason(finding, category=None, *, project_root=None):
     if get_finding_type(finding, category) != "advice":
         return None
     rule_id = str(finding.get("rule_id") or finding.get("id") or "").strip().upper()
+    if is_informational_quality_finding(finding):
+        return None
     annotation = finding.get("annotation_evidence")
     if (
         rule_id in {"SKY-T101", "SKY-T102"}

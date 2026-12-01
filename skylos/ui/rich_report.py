@@ -373,7 +373,11 @@ def _finding_table_cells(item, category, root_path=None, *, verbose=True):
             details.append(f"Proof: {proof}")
     file_path = item.get("file") or item.get("file_path") or item.get("basename")
     line = item.get("line") or item.get("line_number") or item.get("lineno") or 1
-    location = f"{_shorten_path(file_path, root_path)}:{line}"
+    location = (
+        "Repository"
+        if item.get("scope") == "repository"
+        else f"{_shorten_path(file_path, root_path)}:{line}"
+    )
     rule_name = (
         complexity.name
         if complexity is not None
@@ -589,7 +593,7 @@ def _render_advice_groups(console, result, *, root_path=None, limit=None):
     table.add_column("Severity", width=15, overflow="fold")
     table.add_column("Rule", width=20, overflow="fold")
     table.add_column("Count", width=5, justify="right")
-    table.add_column("Top files", overflow="fold")
+    table.add_column("Details", overflow="fold")
     show, overflow = _display_cap(groups, limit)
     for group in show:
         counts = Counter(
@@ -597,21 +601,25 @@ def _render_advice_groups(console, result, *, root_path=None, limit=None):
             for finding in group["findings"]
         )
         severities = ", ".join(sorted(counts))
-        files = Counter(
-            str(finding.get("file") or finding.get("file_path") or "?")
-            for finding in group["findings"]
-        )
-        top = sorted(files, key=lambda file: (-files[file], file))[:3]
-        file_labels = [
-            f"{_shorten_path(file, root_path)} ({files[file]})" for file in top
-        ]
-        if len(files) > len(top):
-            file_labels.append(f"+{len(files) - len(top)} more files")
+        first = group["findings"][0]
+        if group["count"] == 1 and first.get("scope") == "repository":
+            labels = [str(first.get("message") or "Repository")]
+        else:
+            files = Counter(
+                str(finding.get("file") or finding.get("file_path") or "?")
+                for finding in group["findings"]
+            )
+            top = sorted(files, key=lambda file: (-files[file], file))[:3]
+            labels = [
+                f"{_shorten_path(file, root_path)} ({files[file]})" for file in top
+            ]
+            if len(files) > len(top):
+                labels.append(f"+{len(files) - len(top)} more files")
         table.add_row(
             escape(severities),
             escape(f"{group['name']}\n{group['rule_id']}"),
             str(group["count"]),
-            escape("\n".join(file_labels)),
+            escape("\n".join(labels)),
         )
     console.print(table)
     if overflow:

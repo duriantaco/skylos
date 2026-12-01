@@ -329,7 +329,8 @@ def _maintainability(result, advice, assessed):
             {
                 str(finding.get("file") or finding.get("file_path") or "")
                 for finding in advice
-                if finding.get("file") or finding.get("file_path")
+                if finding.get("scope") != "repository"
+                and (finding.get("file") or finding.get("file_path"))
             }
         ),
         "affected_functions": len(function_locations)

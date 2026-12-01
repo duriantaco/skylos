@@ -354,6 +354,13 @@ _RULES = (
         "SKY-Q414", "Unresolved import", "quality", "MEDIUM",
         finding_type="defect",
     ),
+    RuleCatalogEntry(
+        "SKY-Q415",
+        "Repository comment and docstring density",
+        "quality",
+        "LOW",
+        finding_type="advice",
+    ),
     RuleCatalogEntry("SKY-Q501", "God class", "quality", finding_type="advice"),
     RuleCatalogEntry("SKY-Q502", "File too large", "quality", finding_type="advice"),
     RuleCatalogEntry("SKY-Q503", "Unused PostgreSQL SELECT CTE", "quality", "LOW", finding_type="review"),

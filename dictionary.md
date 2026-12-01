@@ -2169,6 +2169,7 @@ provided. See [cleanup test-quality checks](docs/cleanup.md#python-test-quality-
 | Q412 | MEDIUM | Unresolved pnpm catalog reference | package.json | A workspace member declares `catalog:`, `catalog:default` or `catalog:<name>` for a package the referenced catalog does not define |
 | Q413 | LOW | Referenced optional peer dependency | TS/JS, components, MDX | A peer marked optional in `peerDependenciesMeta` (and not also a dependency/devDependency) is imported by a static runtime import; type-only, dynamic and guarded loads stay quiet, and packages with subpath exports are skipped |
 | Q414 | MEDIUM | Unresolved import | TS/JS, Vue/Svelte/Astro scripts | A literal relative or path-alias module request (`import`, `export ... from`, `require()`, `import()`) names no file; bare packages are Q408 |
+| Q415 | LOW | Repository comment and docstring density | Repository | One quality finding when at least 20% of nonblank source lines contain a comment or a Python docstring |
 | Q501 | MEDIUM | God class | Python | excessive methods or attributes |
 | Q502 | MEDIUM-HIGH | God file | Python | excessive file size / definitions |
 | Q701 | MEDIUM | High coupling | Python | resolved dependency edges; sharing an abstract base does not create sibling dependencies |
@@ -2234,6 +2235,13 @@ names a generated config that is not on disk (`./.svelte-kit/tsconfig.json`,
 `./.nuxt/tsconfig.json`). Config files are parsed, never executed.
 `analysis_summary.unresolved_import_analysis` counts checked and held-back
 requests.
+
+SKY-Q415 counts nonblank source lines across a quality scan of the repository
+root, honoring the scan's file exclusions. It counts a line once when it
+contains a comment, including an inline comment, or belongs to a Python
+docstring. It reports one repository-level advisory at 20% or higher. The
+advisory stays outside quality gate limits. Set
+`ignore = ["SKY-Q415"]` under `[tool.skylos]` to turn off the rule.
 
 SKY-CIRC also covers JS/TS: an edge is a literal `import`, `export ... from`
 or top-level `require()` that resolves to another scanned JS/TS file or a

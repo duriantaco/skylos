@@ -249,6 +249,14 @@ POSTGRESQL_SECURITY_REVIEWS = {
 }
 
 
+def is_informational_quality_finding(finding) -> bool:
+    return (
+        isinstance(finding, Mapping)
+        and str(finding.get("rule_id") or finding.get("id") or "").upper() == "SKY-Q415"
+        and not is_custom_finding(finding)
+    )
+
+
 def github_feedback_result(result):
     """Keep the full SQL quality inventory in the report, outside automatic feedback."""
     quality = result.get("quality") or []
