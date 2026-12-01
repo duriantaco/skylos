@@ -109,6 +109,31 @@ def test_ruby_native_analyzer_with_default_grep(tmp_path, fixture, expected):
     assert result["unused_classes"] == []
 
 
+@pytest.mark.parametrize("call_from_module", [False, True])
+def test_ruby_module_call_survives_dead_caller(tmp_path, call_from_module):
+    from skylos.analyzer import analyze
+
+    source = """\
+def prepare
+  1
+end
+
+def unused_workflow
+  prepare()
+end
+"""
+    if call_from_module:
+        source += "\nprepare()\n"
+    (tmp_path / "workflow.rb").write_text(source, encoding="utf-8")
+
+    result = json.loads(analyze(str(tmp_path), conf=0, grep_verify=False))
+    assert not result["analysis_errors"]
+    expected = {"unused_workflow"}
+    if not call_from_module:
+        expected.add("prepare")
+    assert {f["full_name"] for f in result["unused_functions"]} == expected
+
+
 @pytest.mark.parametrize(
     "source",
     [
