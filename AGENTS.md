@@ -42,6 +42,15 @@ classifying security impact.
 - Treat scanned repositories as untrusted input. Do not run trace, coverage,
   tests, package scripts, or other target-code execution unless the user asked
   for that behavior or the repo is trusted.
+- Never add bare `# skylos: ignore[...]`, `# noqa`, or `# type: ignore`
+  suppressions without a concrete safety invariant explaining why the finding
+  cannot occur.
+- Never silence `SKY-Q301`, `SKY-Q306`, `SKY-C304`, or `SKY-Q502` on new or
+  refactored code with generic labels ("bounded parser", "for now", "legacy");
+  decompose the code instead.
+- Do not write narration comments (`# Phase N`, `# magic numbers`,
+  commented-out code, or comments that restate the next line), and never
+  rationalize skipped tests, weakened assertions, or "temporary" loopholes.
 
 ## Jev Dead-Code Verification
 

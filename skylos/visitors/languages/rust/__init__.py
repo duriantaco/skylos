@@ -108,7 +108,7 @@ def scan_rust_file(
         path = Path(file_path)
         if path.suffix.lower() != ".rs":
             raise ValueError("unsupported Rust path")
-        source = path.read_bytes()  # skylos: ignore[SKY-D215]
+        source = path.read_bytes()  # skylos: ignore[SKY-D215] reads analyzer-discovered .rs source file after suffix check
     except Exception as error:
         result = _empty_result(config)
         if not _include_analysis_metadata:

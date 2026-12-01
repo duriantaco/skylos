@@ -228,7 +228,7 @@ def scan(tree: ast.AST, file_path, findings, *, source: str | None = None) -> No
         if _is_test_path(file_path):
             return
         if source is None:
-            source = Path(file_path).read_text(  # skylos: ignore[SKY-D215]
+            source = Path(file_path).read_text(  # skylos: ignore[SKY-D215] reads analyzer-discovered Python source file when caller omitted source text
                 encoding="utf-8", errors="ignore"
             )
         checker = _WebhookSignatureChecker(file_path, findings, source)

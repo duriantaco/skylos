@@ -732,10 +732,14 @@ def _analysis_path(case_path: Path, manifest_root: Path):
     with tempfile.TemporaryDirectory(prefix="skylos_dead_code_bench_") as tmp_dir:
         staged = Path(tmp_dir) / case_path.name
         if case_path.is_dir():
-            shutil.copytree(case_path, staged)  # skylos: ignore[SKY-D215]
+            shutil.copytree(
+                case_path, staged
+            )  # skylos: ignore[SKY-D215] manifest-contained benchmark fixture copied into private TemporaryDirectory
         else:
             staged.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(case_path, staged)  # skylos: ignore[SKY-D215]
+            shutil.copy2(
+                case_path, staged
+            )  # skylos: ignore[SKY-D215] manifest-contained benchmark fixture copied into private TemporaryDirectory
         yield staged
 
 

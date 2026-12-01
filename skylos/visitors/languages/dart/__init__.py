@@ -55,7 +55,7 @@ def scan_dart_file(
         path = Path(file_path)
         if path.suffix.lower() != ".dart":
             raise ValueError("unsupported Dart path")
-        source = path.read_bytes()  # skylos: ignore[SKY-D215]
+        source = path.read_bytes()  # skylos: ignore[SKY-D215] reads analyzer-discovered .dart source file after suffix check
     except Exception:
         return _empty_result(config)
 
