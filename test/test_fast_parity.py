@@ -270,6 +270,18 @@ class TestFileDiscoveryParity:
         py = _py_discover(str(tmp_path), ["py"], [])
         assert rs == py
 
+    @pytest.mark.parametrize("extensions", [["py", "ts"], ["PY", "Ts"]])
+    def test_matches_extensions_case_insensitively(self, tmp_path, extensions):
+        python_file = tmp_path / "hello.PY"
+        typescript_file = tmp_path / "hello.tS"
+        python_file.write_text("x = 1", encoding="utf-8")
+        typescript_file.write_text("const x = 1;", encoding="utf-8")
+        (tmp_path / "readme.MD").write_text("# hi", encoding="utf-8")
+
+        files = discover_files(str(tmp_path), extensions, [])
+
+        assert set(files) == {str(python_file), str(typescript_file)}
+
     def test_nested_excludes(self, tmp_path):
         (tmp_path / "src").mkdir()
         (tmp_path / "src" / "app.py").write_text("x = 1")
