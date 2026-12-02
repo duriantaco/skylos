@@ -591,12 +591,24 @@ def _scoped_changed_paths(root, scan_paths, changed_files, *, resolve_symlinks=T
     return selected
 
 
-def _diff_result_has_text(diff_result):
-    if diff_result.returncode != 0:
-        return False
-    if not diff_result.stdout.strip():
-        return False
-    return True
+def _decode_git_diff_line(line: bytes) -> str:
+    try:
+        return line.decode("utf-8")
+    except UnicodeDecodeError:
+        return line.decode("cp1252", errors="replace")
+
+
+def _read_git_diff(context: GitContext, *args: str) -> str:
+    result = context.run_bytes(*args)
+    if result.returncode != 0 or not result.stdout.strip():
+        return ""
+    try:
+        return result.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        # Old and new source can have different encodings in the same patch.
+        return "\n".join(
+            _decode_git_diff_line(line) for line in result.stdout.split(b"\n")
+        )
 
 
 def _git_diff_for_changed_file(root, rel_file, diff_base):
@@ -655,18 +667,10 @@ def _compute_git_diff_for_changed_file(root, rel_file, diff_base):
     else:
         diff_cmd = ["diff", "HEAD", "--", pathspec]
 
-    diff_result = context.run(*diff_cmd)
-    if _diff_result_has_text(diff_result):
-        return diff_result.stdout
-
-    if not diff_base:
-        return ""
-
-    fallback_result = context.run("diff", "HEAD", "--", pathspec)
-    if _diff_result_has_text(fallback_result):
-        return fallback_result.stdout
-
-    return ""
+    diff_text = _read_git_diff(context, *diff_cmd)
+    if diff_text or not diff_base:
+        return diff_text
+    return _read_git_diff(context, "diff", "HEAD", "--", pathspec)
 
 
 def _scan_ai_defect_diff_signals(

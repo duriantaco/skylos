@@ -238,19 +238,29 @@ def discover_source_files(*args, **kwargs):
 
 
 def _read_staged_text(project_root: Path, relpath: str) -> str | None:
+    from skylos.core.source_encoding import (
+        ECMASCRIPT_SOURCE_SUFFIXES,
+        decode_ecmascript_source,
+    )
+
     command = worktree_safe_git_command(["show", f":{relpath}"], project_root)
     if command is None:
         return None
     result = subprocess.run(
         command,
         capture_output=True,
-        text=True,
         cwd=project_root,
         env=read_only_git_environment(),
     )
-    if result.returncode == 0:
-        return result.stdout
-    return None
+    if result.returncode != 0:
+        return None
+    if Path(relpath).suffix.lower() in ECMASCRIPT_SOURCE_SUFFIXES:
+        try:
+            return decode_ecmascript_source(result.stdout)
+        except UnicodeError:
+            # Keep scanning the staged bytes for secrets in unrecognized encodings.
+            pass
+    return result.stdout.decode("utf-8", errors="replace")
 
 
 def _scan_staged_secret_files(
@@ -296,39 +306,32 @@ def _list_dirty_relevant_paths(
     # filters: neutralize every configured filter/diff driver, or report
     # "cannot tell" (None) so the caller falls back to a staged snapshot.
     command = worktree_safe_git_command(
-        ["status", "--porcelain", "--untracked-files=all"], project_root
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all"], project_root
     )
     if command is None:
         return None
     result = subprocess.run(
         command,
         capture_output=True,
-        text=True,
         cwd=project_root,
         env=read_only_git_environment(),
     )
     if result.returncode != 0:
         return None
-    if not result.stdout:
-        return []
     relevant = []
-    # Porcelain's leading column distinguishes an unstaged worktree change
-    # (`` M``) from a staged one (``M ``); do not strip it before parsing.
-    for line in result.stdout.splitlines():
-        if not line:
+    records = iter(os.fsdecode(result.stdout).split("\0"))
+    for record in records:
+        if len(record) <= 3:
             continue
-        status = line[:2]
-        if status == "??":
-            relpath = line[3:]
-        elif len(status) == 2 and status[1] != " ":
-            relpath = line[3:]
-        else:
-            continue
-        if " -> " in relpath:
-            relpath = relpath.rsplit(" -> ", 1)[-1]
-        relpath = relpath.strip()
-        if relpath and is_relevant_path(Path(relpath)):
-            relevant.append(relpath)
+        status, relpath = record[:2], record[3:]
+        # Porcelain -z lists the destination first, then the original path.
+        original = next(records, None) if "R" in status or "C" in status else None
+        if status[1] != " ":
+            relevant.extend(
+                path
+                for path in (relpath, original)
+                if path and is_relevant_path(Path(path))
+            )
     return relevant
 
 
@@ -504,7 +507,6 @@ def _create_precommit_snapshot(project_root: Path):
     result = subprocess.run(
         command,
         capture_output=True,
-        text=True,
         cwd=project_root,
         env=read_only_git_environment(),
     )
@@ -749,34 +751,6 @@ def _precommit_finding_targets_report_file(
     return False
 
 
-_PRECOMMIT_HUNK_RE = re.compile(r"^@@ .+ \+(\d+)(?:,(\d+))? @@")
-
-
-def _parse_unified_diff_ranges(diff_output: str) -> list[dict]:
-    entries = []
-    current_file = None
-
-    for line in diff_output.splitlines():
-        if line.startswith("+++ b/"):
-            current_file = line[6:]
-            continue
-
-        match = _PRECOMMIT_HUNK_RE.match(line)
-        if match and current_file:
-            start = int(match.group(1))
-            count = int(match.group(2) or 1)
-            anchor = max(1, start)
-            entries.append(
-                {
-                    "file": current_file,
-                    "start": anchor,
-                    "end": anchor if count == 0 else start + count - 1,
-                }
-            )
-
-    return entries
-
-
 def _normalize_precommit_path(path: str) -> str:
     return str(path).replace("\\", "/").lstrip("./")
 
@@ -849,24 +823,32 @@ def _finding_is_in_changed_lines(
 def _get_cached_changed_line_ranges(
     project_root: Path, staged_paths: list[str] | None = None
 ) -> list[dict] | None:
-    args = ["diff", "--cached", "--unified=0"]
+    from skylos.cicd.review import _parse_unified_diff
+
+    args = [
+        "diff",
+        "--cached",
+        "--unified=0",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ]
     if staged_paths:
         args.extend(["--", *staged_paths])
     # A rendered diff runs configured textconv and diff drivers: neutralize
     # them, or report "cannot tell" (None).
-    command = worktree_safe_git_command(args, project_root)
+    command = worktree_safe_git_command(args, project_root, literal_pathspecs=True)
     if command is None:
         return None
     result = subprocess.run(
         command,
         capture_output=True,
-        text=True,
         cwd=project_root,
         env=read_only_git_environment(),
     )
     if result.returncode != 0:
         return None
-    return _parse_unified_diff_ranges(result.stdout)
+    return _parse_unified_diff(result.stdout.decode("utf-8", errors="replace"))
 
 
 def _filter_precommit_findings_to_changed_lines(
@@ -4916,7 +4898,7 @@ def main() -> None:
 
                 project_root = find_project_root(agent_args.path)
                 staged_command = worktree_safe_git_command(
-                    ["diff", "--cached", "--name-only"], project_root
+                    ["diff", "--cached", "--name-only", "-z"], project_root
                 )
                 if staged_command is None:
                     console.print(
@@ -4928,14 +4910,16 @@ def main() -> None:
                 staged_result = _sp.run(
                     staged_command,
                     capture_output=True,
-                    text=True,
                     cwd=project_root,
                     env=read_only_git_environment(),
                 )
+                if staged_result.returncode != 0:
+                    console.print("[bad]Cannot list staged files: git diff failed[/bad]")
+                    sys.exit(2)
                 staged_candidates = [
-                    f.strip()
-                    for f in staged_result.stdout.strip().splitlines()
-                    if f.strip()
+                    path
+                    for path in os.fsdecode(staged_result.stdout).split("\0")
+                    if path
                 ]
                 if not staged_candidates:
                     console.print("[good]No staged files to analyze[/good]")

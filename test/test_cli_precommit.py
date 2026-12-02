@@ -176,14 +176,14 @@ def test_agent_pre_commit_scans_only_staged_source_files(tmp_path):
     (repo / "notes.txt").write_text("hello\n", encoding="utf-8")
 
     console = Mock()
-    staged = Mock(stdout="app.py\nnotes.txt\n", returncode=0)
+    staged = Mock(stdout=b"app.py\0notes.txt\0", returncode=0)
     cached_diff = Mock(
         stdout=(
-            "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -3 +3 @@\n"
+            b"diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -3 +3 @@\n"
         ),
         returncode=0,
     )
-    unstaged = Mock(stdout="", returncode=0)
+    unstaged = Mock(stdout=b"", returncode=0)
     result = {
         "unused_functions": [],
         "unused_imports": [],
@@ -210,11 +210,11 @@ def test_agent_pre_commit_scans_only_staged_source_files(tmp_path):
     }
 
     def fake_run(cmd, **kwargs):
-        if _git_args(cmd) == ["diff", "--cached", "--name-only"]:
+        if _git_args(cmd) == ["diff", "--cached", "--name-only", "-z"]:
             return staged
         if _git_args(cmd)[:3] == ["diff", "--cached", "--unified=0"]:
             return cached_diff
-        if _git_args(cmd) == ["status", "--porcelain", "--untracked-files=all"]:
+        if _git_args(cmd) == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]:
             return unstaged
         raise AssertionError(f"Unexpected command: {cmd}")
 
@@ -272,14 +272,14 @@ def test_agent_pre_commit_reports_ai_defects(tmp_path):
     )
 
     console = Mock()
-    staged = Mock(stdout="app.py\n", returncode=0)
+    staged = Mock(stdout=b"app.py\0", returncode=0)
     cached_diff = Mock(
         stdout=(
-            "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -2 +2 @@\n"
+            b"diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -2 +2 @@\n"
         ),
         returncode=0,
     )
-    unstaged = Mock(stdout="", returncode=0)
+    unstaged = Mock(stdout=b"", returncode=0)
     result = {
         "unused_functions": [],
         "unused_imports": [],
@@ -300,11 +300,11 @@ def test_agent_pre_commit_reports_ai_defects(tmp_path):
     }
 
     def fake_run(cmd, **kwargs):
-        if _git_args(cmd) == ["diff", "--cached", "--name-only"]:
+        if _git_args(cmd) == ["diff", "--cached", "--name-only", "-z"]:
             return staged
         if _git_args(cmd)[:3] == ["diff", "--cached", "--unified=0"]:
             return cached_diff
-        if _git_args(cmd) == ["status", "--porcelain", "--untracked-files=all"]:
+        if _git_args(cmd) == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]:
             return unstaged
         raise AssertionError(f"Unexpected command: {cmd}")
 
@@ -342,12 +342,12 @@ def test_agent_pre_commit_includes_staged_config_files(tmp_path):
     (repo / ".env").write_text("SAFE_VALUE=1\n", encoding="utf-8")
 
     console = Mock()
-    staged = Mock(stdout=".env\n", returncode=0)
+    staged = Mock(stdout=b".env\0", returncode=0)
     cached_diff = Mock(
-        stdout=("diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n"),
+        stdout=(b"diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n"),
         returncode=0,
     )
-    staged_blob = Mock(stdout="API_KEY=test\n", returncode=0)
+    staged_blob = Mock(stdout=b"API_KEY=test\n", returncode=0)
     seen_ctx = {}
     seen_review_context = {}
 
@@ -356,12 +356,12 @@ def test_agent_pre_commit_includes_staged_config_files(tmp_path):
         return []
 
     def fake_run(cmd, **kwargs):
-        if _git_args(cmd) == ["diff", "--cached", "--name-only"]:
+        if _git_args(cmd) == ["diff", "--cached", "--name-only", "-z"]:
             return staged
         if _git_args(cmd)[:3] == ["diff", "--cached", "--unified=0"]:
             return cached_diff
-        if _git_args(cmd) == ["status", "--porcelain", "--untracked-files=all"]:
-            return Mock(stdout="", returncode=0)
+        if _git_args(cmd) == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]:
+            return Mock(stdout=b"", returncode=0)
         if _git_args(cmd) == ["show", ":.env"]:
             return staged_blob
         raise AssertionError(f"Unexpected command: {cmd}")
@@ -414,7 +414,7 @@ def test_agent_pre_commit_includes_staged_config_files(tmp_path):
 
 @pytest.mark.parametrize(
     ("status_stdout", "status_returncode"),
-    [(" M .env\n", 0), ("", 1)],
+    [(b" M .env\0", 0), (b"", 1)],
 )
 def test_agent_pre_commit_manual_review_context_fails_open_without_staged_snapshot(
     tmp_path, status_stdout, status_returncode
@@ -426,22 +426,22 @@ def test_agent_pre_commit_manual_review_context_fails_open_without_staged_snapsh
     (repo / ".env").write_text("WORKTREE_VALUE=1\n", encoding="utf-8")
 
     console = Mock()
-    staged = Mock(stdout=".env\n", returncode=0)
+    staged = Mock(stdout=b".env\0", returncode=0)
     cached_diff = Mock(
-        stdout="diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n",
+        stdout=b"diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n",
         returncode=0,
     )
     dirty_status = Mock(stdout=status_stdout, returncode=status_returncode)
-    staged_blob = Mock(stdout="API_KEY=staged\n", returncode=0)
+    staged_blob = Mock(stdout=b"API_KEY=staged\n", returncode=0)
     failed_checkout = Mock(stdout="", stderr="checkout failed", returncode=1)
     seen_review_context = {}
 
     def fake_run(cmd, **kwargs):
-        if _git_args(cmd) == ["diff", "--cached", "--name-only"]:
+        if _git_args(cmd) == ["diff", "--cached", "--name-only", "-z"]:
             return staged
         if _git_args(cmd)[:3] == ["diff", "--cached", "--unified=0"]:
             return cached_diff
-        if _git_args(cmd) == ["status", "--porcelain", "--untracked-files=all"]:
+        if _git_args(cmd) == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]:
             return dirty_status
         if _git_args(cmd)[:3] == ["checkout-index", "--all", "--force"]:
             return failed_checkout
@@ -498,14 +498,14 @@ def test_agent_pre_commit_static_review_context_fails_open_without_staged_snapsh
     source.write_text("print('worktree')\n", encoding="utf-8")
 
     console = Mock()
-    staged = Mock(stdout="app.py\n", returncode=0)
+    staged = Mock(stdout=b"app.py\0", returncode=0)
     cached_diff = Mock(
         stdout=(
-            "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n"
+            b"diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n"
         ),
         returncode=0,
     )
-    dirty_status = Mock(stdout=" M app.py\n", returncode=0)
+    dirty_status = Mock(stdout=b" M app.py\0", returncode=0)
     failed_checkout = Mock(stdout="", stderr="checkout failed", returncode=1)
     result = {
         "unused_functions": [],
@@ -530,11 +530,11 @@ def test_agent_pre_commit_static_review_context_fails_open_without_staged_snapsh
     seen_review_context = {}
 
     def fake_run(cmd, **kwargs):
-        if _git_args(cmd) == ["diff", "--cached", "--name-only"]:
+        if _git_args(cmd) == ["diff", "--cached", "--name-only", "-z"]:
             return staged
         if _git_args(cmd)[:3] == ["diff", "--cached", "--unified=0"]:
             return cached_diff
-        if _git_args(cmd) == ["status", "--porcelain", "--untracked-files=all"]:
+        if _git_args(cmd) == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]:
             return dirty_status
         if _git_args(cmd)[:3] == ["checkout-index", "--all", "--force"]:
             return failed_checkout
@@ -584,17 +584,17 @@ def test_agent_pre_commit_scans_staged_cross_layer_manifest(tmp_path):
     manifest.write_text("kind: Ingress\n", encoding="utf-8")
 
     console = Mock()
-    staged = Mock(stdout="deploy/rendered.yaml\n", returncode=0)
+    staged = Mock(stdout=b"deploy/rendered.yaml\0", returncode=0)
     cached_diff = Mock(
         stdout=(
-            "diff --git a/deploy/rendered.yaml b/deploy/rendered.yaml\n"
-            "--- a/deploy/rendered.yaml\n"
-            "+++ b/deploy/rendered.yaml\n"
-            "@@ -1 +1 @@\n"
+            b"diff --git a/deploy/rendered.yaml b/deploy/rendered.yaml\n"
+            b"--- a/deploy/rendered.yaml\n"
+            b"+++ b/deploy/rendered.yaml\n"
+            b"@@ -1 +1 @@\n"
         ),
         returncode=0,
     )
-    unstaged = Mock(stdout="", returncode=0)
+    unstaged = Mock(stdout=b"", returncode=0)
     result = {
         "unused_functions": [],
         "unused_imports": [],
@@ -623,11 +623,11 @@ def test_agent_pre_commit_scans_staged_cross_layer_manifest(tmp_path):
     }
 
     def fake_run(cmd, **kwargs):
-        if _git_args(cmd) == ["diff", "--cached", "--name-only"]:
+        if _git_args(cmd) == ["diff", "--cached", "--name-only", "-z"]:
             return staged
         if _git_args(cmd)[:3] == ["diff", "--cached", "--unified=0"]:
             return cached_diff
-        if _git_args(cmd) == ["status", "--porcelain", "--untracked-files=all"]:
+        if _git_args(cmd) == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]:
             return unstaged
         raise AssertionError(f"Unexpected command: {cmd}")
 
@@ -663,14 +663,14 @@ def test_agent_pre_commit_uses_staged_snapshot_for_untracked_source_changes(tmp_
 
     snapshot_root = tmp_path / "snapshot"
     console = Mock()
-    staged = Mock(stdout="app.py\n", returncode=0)
+    staged = Mock(stdout=b"app.py\0", returncode=0)
     cached_diff = Mock(
         stdout=(
-            "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -3 +3 @@\n"
+            b"diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -3 +3 @@\n"
         ),
         returncode=0,
     )
-    dirty_status = Mock(stdout="?? other.py\n", returncode=0)
+    dirty_status = Mock(stdout=b"?? other.py\0", returncode=0)
     checkout = Mock(stdout="", returncode=0)
     result = {
         "unused_functions": [],
@@ -698,11 +698,11 @@ def test_agent_pre_commit_uses_staged_snapshot_for_untracked_source_changes(tmp_
             pass
 
     def fake_run(cmd, **kwargs):
-        if _git_args(cmd) == ["diff", "--cached", "--name-only"]:
+        if _git_args(cmd) == ["diff", "--cached", "--name-only", "-z"]:
             return staged
         if _git_args(cmd)[:3] == ["diff", "--cached", "--unified=0"]:
             return cached_diff
-        if _git_args(cmd) == ["status", "--porcelain", "--untracked-files=all"]:
+        if _git_args(cmd) == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]:
             return dirty_status
         if _git_args(cmd)[:3] == ["checkout-index", "--all", "--force"]:
             snapshot_root.mkdir()
@@ -756,14 +756,14 @@ def test_agent_pre_commit_reports_skipped_unsupported_staged_files(tmp_path):
     (repo / "logo.png").write_bytes(b"png")
 
     console = Mock()
-    staged = Mock(stdout="app.py\nlogo.png\n", returncode=0)
+    staged = Mock(stdout=b"app.py\0logo.png\0", returncode=0)
     cached_diff = Mock(
         stdout=(
-            "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n"
+            b"diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n"
         ),
         returncode=0,
     )
-    unstaged = Mock(stdout="", returncode=0)
+    unstaged = Mock(stdout=b"", returncode=0)
     result = {
         "unused_functions": [],
         "unused_imports": [],
@@ -775,11 +775,11 @@ def test_agent_pre_commit_reports_skipped_unsupported_staged_files(tmp_path):
     }
 
     def fake_run(cmd, **kwargs):
-        if _git_args(cmd) == ["diff", "--cached", "--name-only"]:
+        if _git_args(cmd) == ["diff", "--cached", "--name-only", "-z"]:
             return staged
         if _git_args(cmd)[:3] == ["diff", "--cached", "--unified=0"]:
             return cached_diff
-        if _git_args(cmd) == ["status", "--porcelain", "--untracked-files=all"]:
+        if _git_args(cmd) == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]:
             return unstaged
         raise AssertionError(f"Unexpected command: {cmd}")
 
@@ -810,7 +810,7 @@ def test_agent_pre_commit_handles_only_unsupported_staged_files(tmp_path):
     (repo / "notes.md").write_text("# hi\n", encoding="utf-8")
 
     console = Mock()
-    staged = Mock(stdout="notes.md\n", returncode=0)
+    staged = Mock(stdout=b"notes.md\0", returncode=0)
 
     with (
         patch("sys.argv", ["skylos", "agent", "pre-commit", str(repo)]),
@@ -838,17 +838,17 @@ def test_agent_pre_commit_scans_staged_test_files_for_secrets_only(tmp_path):
     )
 
     console = Mock()
-    staged = Mock(stdout="test/test_rules.py\n", returncode=0)
+    staged = Mock(stdout=b"test/test_rules.py\0", returncode=0)
     cached_diff = Mock(
         stdout=(
-            "diff --git a/test/test_rules.py b/test/test_rules.py\n"
-            "--- a/test/test_rules.py\n"
-            "+++ b/test/test_rules.py\n"
-            "@@ -1 +1 @@\n"
+            b"diff --git a/test/test_rules.py b/test/test_rules.py\n"
+            b"--- a/test/test_rules.py\n"
+            b"+++ b/test/test_rules.py\n"
+            b"@@ -1 +1 @@\n"
         ),
         returncode=0,
     )
-    staged_blob = Mock(stdout="def test_ok():\n    pass\n", returncode=0)
+    staged_blob = Mock(stdout=b"def test_ok():\n    pass\n", returncode=0)
     seen_ignore_tests = []
 
     def fake_scan_ctx(ctx, *, ignore_tests=True, **kwargs):
@@ -856,12 +856,12 @@ def test_agent_pre_commit_scans_staged_test_files_for_secrets_only(tmp_path):
         return []
 
     def fake_run(cmd, **kwargs):
-        if _git_args(cmd) == ["diff", "--cached", "--name-only"]:
+        if _git_args(cmd) == ["diff", "--cached", "--name-only", "-z"]:
             return staged
         if _git_args(cmd)[:3] == ["diff", "--cached", "--unified=0"]:
             return cached_diff
-        if _git_args(cmd) == ["status", "--porcelain", "--untracked-files=all"]:
-            return Mock(stdout="", returncode=0)
+        if _git_args(cmd) == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]:
+            return Mock(stdout=b"", returncode=0)
         if _git_args(cmd) == ["show", ":test/test_rules.py"]:
             return staged_blob
         raise AssertionError(f"Unexpected command: {cmd}")
@@ -903,20 +903,20 @@ def test_agent_pre_commit_scans_staged_benchmark_files_for_secrets_only(tmp_path
 
     console = Mock()
     staged = Mock(
-        stdout="benchmarks/agent_review/fixtures/demo/app.py\n",
+        stdout=b"benchmarks/agent_review/fixtures/demo/app.py\0",
         returncode=0,
     )
     cached_diff = Mock(
         stdout=(
-            "diff --git a/benchmarks/agent_review/fixtures/demo/app.py "
-            "b/benchmarks/agent_review/fixtures/demo/app.py\n"
-            "--- a/benchmarks/agent_review/fixtures/demo/app.py\n"
-            "+++ b/benchmarks/agent_review/fixtures/demo/app.py\n"
-            "@@ -1 +1 @@\n"
+            b"diff --git a/benchmarks/agent_review/fixtures/demo/app.py "
+            b"b/benchmarks/agent_review/fixtures/demo/app.py\n"
+            b"--- a/benchmarks/agent_review/fixtures/demo/app.py\n"
+            b"+++ b/benchmarks/agent_review/fixtures/demo/app.py\n"
+            b"@@ -1 +1 @@\n"
         ),
         returncode=0,
     )
-    staged_blob = Mock(stdout="def demo():\n    pass\n", returncode=0)
+    staged_blob = Mock(stdout=b"def demo():\n    pass\n", returncode=0)
     seen_ignore_tests = []
 
     def fake_scan_ctx(ctx, *, ignore_tests=True, **kwargs):
@@ -924,12 +924,12 @@ def test_agent_pre_commit_scans_staged_benchmark_files_for_secrets_only(tmp_path
         return []
 
     def fake_run(cmd, **kwargs):
-        if _git_args(cmd) == ["diff", "--cached", "--name-only"]:
+        if _git_args(cmd) == ["diff", "--cached", "--name-only", "-z"]:
             return staged
         if _git_args(cmd)[:3] == ["diff", "--cached", "--unified=0"]:
             return cached_diff
-        if _git_args(cmd) == ["status", "--porcelain", "--untracked-files=all"]:
-            return Mock(stdout="", returncode=0)
+        if _git_args(cmd) == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]:
+            return Mock(stdout=b"", returncode=0)
         if _git_args(cmd) == ["show", ":benchmarks/agent_review/fixtures/demo/app.py"]:
             return staged_blob
         raise AssertionError(f"Unexpected command: {cmd}")
@@ -975,22 +975,22 @@ def test_agent_pre_commit_scans_staged_test_files_for_secrets_alongside_source(
     )
 
     console = Mock()
-    staged = Mock(stdout="app.py\ntest/test_rules.py\n", returncode=0)
+    staged = Mock(stdout=b"app.py\0test/test_rules.py\0", returncode=0)
     cached_diff = Mock(
         stdout=(
-            "diff --git a/app.py b/app.py\n"
-            "--- a/app.py\n"
-            "+++ b/app.py\n"
-            "@@ -1 +1 @@\n"
-            "diff --git a/test/test_rules.py b/test/test_rules.py\n"
-            "--- a/test/test_rules.py\n"
-            "+++ b/test/test_rules.py\n"
-            "@@ -1 +1 @@\n"
+            b"diff --git a/app.py b/app.py\n"
+            b"--- a/app.py\n"
+            b"+++ b/app.py\n"
+            b"@@ -1 +1 @@\n"
+            b"diff --git a/test/test_rules.py b/test/test_rules.py\n"
+            b"--- a/test/test_rules.py\n"
+            b"+++ b/test/test_rules.py\n"
+            b"@@ -1 +1 @@\n"
         ),
         returncode=0,
     )
-    unstaged = Mock(stdout="", returncode=0)
-    staged_blob = Mock(stdout="API_KEY='real-secret'\n", returncode=0)
+    unstaged = Mock(stdout=b"", returncode=0)
+    staged_blob = Mock(stdout=b"API_KEY='real-secret'\n", returncode=0)
     result = {
         "unused_functions": [],
         "unused_imports": [],
@@ -1015,11 +1015,11 @@ def test_agent_pre_commit_scans_staged_test_files_for_secrets_alongside_source(
         ]
 
     def fake_run(cmd, **kwargs):
-        if _git_args(cmd) == ["diff", "--cached", "--name-only"]:
+        if _git_args(cmd) == ["diff", "--cached", "--name-only", "-z"]:
             return staged
         if _git_args(cmd)[:3] == ["diff", "--cached", "--unified=0"]:
             return cached_diff
-        if _git_args(cmd) == ["status", "--porcelain", "--untracked-files=all"]:
+        if _git_args(cmd) == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]:
             return unstaged
         if _git_args(cmd) == ["show", ":test/test_rules.py"]:
             return staged_blob
@@ -1062,14 +1062,14 @@ def test_agent_pre_commit_filters_non_regression_findings_to_changed_lines(tmp_p
     (repo / "app.py").write_text("print('hi')\n", encoding="utf-8")
 
     console = Mock()
-    staged = Mock(stdout="app.py\n", returncode=0)
+    staged = Mock(stdout=b"app.py\0", returncode=0)
     cached_diff = Mock(
         stdout=(
-            "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -3 +3 @@\n"
+            b"diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -3 +3 @@\n"
         ),
         returncode=0,
     )
-    unstaged = Mock(stdout="", returncode=0)
+    unstaged = Mock(stdout=b"", returncode=0)
     result = {
         "unused_functions": [],
         "unused_imports": [],
@@ -1104,11 +1104,11 @@ def test_agent_pre_commit_filters_non_regression_findings_to_changed_lines(tmp_p
     }
 
     def fake_run(cmd, **kwargs):
-        if _git_args(cmd) == ["diff", "--cached", "--name-only"]:
+        if _git_args(cmd) == ["diff", "--cached", "--name-only", "-z"]:
             return staged
         if _git_args(cmd)[:3] == ["diff", "--cached", "--unified=0"]:
             return cached_diff
-        if _git_args(cmd) == ["status", "--porcelain", "--untracked-files=all"]:
+        if _git_args(cmd) == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]:
             return unstaged
         raise AssertionError(f"Unexpected command: {cmd}")
 
@@ -1141,18 +1141,18 @@ def test_agent_pre_commit_deletion_only_diffs_drop_whole_file_noise(tmp_path):
     (repo / "app.py").write_text("print('hi')\n", encoding="utf-8")
 
     console = Mock()
-    staged = Mock(stdout="app.py\n", returncode=0)
+    staged = Mock(stdout=b"app.py\0", returncode=0)
     cached_diff = Mock(
         stdout=(
-            "diff --git a/app.py b/app.py\n"
-            "--- a/app.py\n"
-            "+++ b/app.py\n"
-            "@@ -3,1 +3,0 @@\n"
-            "-dangerous_call()\n"
+            b"diff --git a/app.py b/app.py\n"
+            b"--- a/app.py\n"
+            b"+++ b/app.py\n"
+            b"@@ -3,1 +3,0 @@\n"
+            b"-dangerous_call()\n"
         ),
         returncode=0,
     )
-    unstaged = Mock(stdout="", returncode=0)
+    unstaged = Mock(stdout=b"", returncode=0)
     result = {
         "unused_functions": [],
         "unused_imports": [],
@@ -1179,11 +1179,11 @@ def test_agent_pre_commit_deletion_only_diffs_drop_whole_file_noise(tmp_path):
     }
 
     def fake_run(cmd, **kwargs):
-        if _git_args(cmd) == ["diff", "--cached", "--name-only"]:
+        if _git_args(cmd) == ["diff", "--cached", "--name-only", "-z"]:
             return staged
         if _git_args(cmd)[:3] == ["diff", "--cached", "--unified=0"]:
             return cached_diff
-        if _git_args(cmd) == ["status", "--porcelain", "--untracked-files=all"]:
+        if _git_args(cmd) == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]:
             return unstaged
         raise AssertionError(f"Unexpected command: {cmd}")
 
@@ -1215,17 +1215,17 @@ def test_agent_pre_commit_suppresses_structural_quality_noise_locally(tmp_path):
     (repo / "taskflow.py").write_text("def f():\n    return 1\n", encoding="utf-8")
 
     console = Mock()
-    staged = Mock(stdout="taskflow.py\n", returncode=0)
+    staged = Mock(stdout=b"taskflow.py\0", returncode=0)
     cached_diff = Mock(
         stdout=(
-            "diff --git a/taskflow.py b/taskflow.py\n"
-            "--- a/taskflow.py\n"
-            "+++ b/taskflow.py\n"
-            "@@ -1 +1 @@\n"
+            b"diff --git a/taskflow.py b/taskflow.py\n"
+            b"--- a/taskflow.py\n"
+            b"+++ b/taskflow.py\n"
+            b"@@ -1 +1 @@\n"
         ),
         returncode=0,
     )
-    unstaged = Mock(stdout="", returncode=0)
+    unstaged = Mock(stdout=b"", returncode=0)
     result = {
         "unused_functions": [],
         "unused_imports": [],
@@ -1252,11 +1252,11 @@ def test_agent_pre_commit_suppresses_structural_quality_noise_locally(tmp_path):
     }
 
     def fake_run(cmd, **kwargs):
-        if _git_args(cmd) == ["diff", "--cached", "--name-only"]:
+        if _git_args(cmd) == ["diff", "--cached", "--name-only", "-z"]:
             return staged
         if _git_args(cmd)[:3] == ["diff", "--cached", "--unified=0"]:
             return cached_diff
-        if _git_args(cmd) == ["status", "--porcelain", "--untracked-files=all"]:
+        if _git_args(cmd) == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]:
             return unstaged
         raise AssertionError(f"Unexpected command: {cmd}")
 
@@ -1292,14 +1292,14 @@ def test_agent_pre_commit_blocks_high_severity_quality_findings(tmp_path):
     (repo / "app.py").write_text("password = 'secret'\n", encoding="utf-8")
 
     console = Mock()
-    staged = Mock(stdout="app.py\n", returncode=0)
+    staged = Mock(stdout=b"app.py\0", returncode=0)
     cached_diff = Mock(
         stdout=(
-            "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n"
+            b"diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n"
         ),
         returncode=0,
     )
-    unstaged = Mock(stdout="", returncode=0)
+    unstaged = Mock(stdout=b"", returncode=0)
     result = {
         "unused_functions": [],
         "unused_imports": [],
@@ -1326,11 +1326,11 @@ def test_agent_pre_commit_blocks_high_severity_quality_findings(tmp_path):
     }
 
     def fake_run(cmd, **kwargs):
-        if _git_args(cmd) == ["diff", "--cached", "--name-only"]:
+        if _git_args(cmd) == ["diff", "--cached", "--name-only", "-z"]:
             return staged
         if _git_args(cmd)[:3] == ["diff", "--cached", "--unified=0"]:
             return cached_diff
-        if _git_args(cmd) == ["status", "--porcelain", "--untracked-files=all"]:
+        if _git_args(cmd) == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]:
             return unstaged
         raise AssertionError(f"Unexpected command: {cmd}")
 
@@ -1364,17 +1364,17 @@ def test_agent_pre_commit_suppresses_advisory_architecture_findings(tmp_path):
     (repo / "module.py").write_text("def run():\n    return 1\n", encoding="utf-8")
 
     console = Mock()
-    staged = Mock(stdout="module.py\n", returncode=0)
+    staged = Mock(stdout=b"module.py\0", returncode=0)
     cached_diff = Mock(
         stdout=(
-            "diff --git a/module.py b/module.py\n"
-            "--- a/module.py\n"
-            "+++ b/module.py\n"
-            "@@ -1 +1 @@\n"
+            b"diff --git a/module.py b/module.py\n"
+            b"--- a/module.py\n"
+            b"+++ b/module.py\n"
+            b"@@ -1 +1 @@\n"
         ),
         returncode=0,
     )
-    unstaged = Mock(stdout="", returncode=0)
+    unstaged = Mock(stdout=b"", returncode=0)
     result = {
         "unused_functions": [],
         "unused_imports": [],
@@ -1395,11 +1395,11 @@ def test_agent_pre_commit_suppresses_advisory_architecture_findings(tmp_path):
     }
 
     def fake_run(cmd, **kwargs):
-        if _git_args(cmd) == ["diff", "--cached", "--name-only"]:
+        if _git_args(cmd) == ["diff", "--cached", "--name-only", "-z"]:
             return staged
         if _git_args(cmd)[:3] == ["diff", "--cached", "--unified=0"]:
             return cached_diff
-        if _git_args(cmd) == ["status", "--porcelain", "--untracked-files=all"]:
+        if _git_args(cmd) == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]:
             return unstaged
         raise AssertionError(f"Unexpected command: {cmd}")
 

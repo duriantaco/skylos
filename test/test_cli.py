@@ -986,6 +986,8 @@ def test_precommit_recognizes_release_contract_evidence(path):
 
 
 def test_precommit_diff_parser_keeps_deletion_only_hunk_anchor():
+    from skylos.cicd.review import _parse_unified_diff
+
     diff = """diff --git a/app/main.py b/app/main.py
 --- a/app/main.py
 +++ b/app/main.py
@@ -993,7 +995,7 @@ def test_precommit_diff_parser_keeps_deletion_only_hunk_anchor():
 -def require_admin(): ...
 """
 
-    assert cli._parse_unified_diff_ranges(diff) == [
+    assert _parse_unified_diff(diff) == [
         {"file": "app/main.py", "start": 6, "end": 6}
     ]
 
