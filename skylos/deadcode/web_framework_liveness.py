@@ -17,6 +17,7 @@ from skylos.deadcode.framework_liveness import (
     _FrameworkScanner,
     _bound_names,
     _eager_nodes,
+    _literal_loop,
     _qualified,
 )
 from skylos.deadcode.python_ast import ParsedPythonFile, parse_python_files
@@ -152,6 +153,7 @@ _HANDLERS = {
     ast.Assign: "_scan_assignment",
     ast.AnnAssign: "_scan_assignment",
     ast.Expr: "_scan_expression",
+    ast.For: "_scan_for",
 }
 
 
@@ -732,6 +734,35 @@ class _WebScanner:
         if owner is None:
             self._collect_module_function_calls(statement.value, bindings)
         self._calls(statement.value, bindings)
+
+    def _scan_for(self, statement, bindings, owner):
+        """``for name in (a, b):`` runs its body once per item, as written out.
+
+        If the body can break, continue, return or raise, an item only
+        possibly reaches it. Any other loop is invalidated as before.
+        """
+        loop = _literal_loop(statement)
+        if loop is None:
+            self._invalidate(statement, bindings, owner)
+            return
+        name, items, exits = loop
+        self._class_member_overrides(statement.iter, bindings)
+        if owner is None:
+            self._collect_module_function_calls(statement.iter, bindings)
+        self._calls(statement.iter, bindings)
+        values = [_qualified(item, bindings) for item in items]
+        if exits:
+            for value in values:
+                local = {**bindings, name: value}
+                for child in statement.body:
+                    self._record_blueprint_uses(child, local)
+            self._invalidate(statement, bindings, owner)
+            return
+        for value in values:
+            bindings[name] = value
+            self.suite(statement.body, bindings, owner=owner)
+        for child in statement.orelse:
+            self._invalidate(child, bindings, owner)
 
     def _collect_module_function_calls(self, expression, bindings):
         for call in _eager_nodes(expression):

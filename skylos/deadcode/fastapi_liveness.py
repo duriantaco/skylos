@@ -9,7 +9,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from skylos.deadcode.framework_liveness import _bound_names, _eager_nodes, _module_name
+from skylos.deadcode.framework_liveness import (
+    _bound_names,
+    _eager_nodes,
+    _literal_loop,
+    _module_name,
+)
 from skylos.deadcode.python_import_roots import ModuleAliases
 from skylos.deadcode.signature_contracts import _merge_c3_mro
 from skylos.deadcode.web_framework_liveness import _resolve_from_module
@@ -81,8 +86,6 @@ Key = tuple[str, int]
 _MAX_ANALYSIS_STEPS = 200_000
 _MAX_CALL_EVENTS = 20_000
 _MAX_BINDING_ENTRIES = 1_000_000
-_MAX_LOOP_ITEMS = 64
-_LOOP_EXITS = (ast.Break, ast.Continue, ast.Return, ast.Raise)
 
 
 class FastAPIAnalysisLimit(RuntimeError):
@@ -797,7 +800,7 @@ class FastAPIProject:
                             if left.get(name) == right.get(name)
                             else None
                         )
-            elif isinstance(statement, ast.For) and self._literal_loop(
+            elif isinstance(statement, ast.For) and self._run_literal_loop(
                 statement, bindings, module, executed, owner, uncertain
             ):
                 continue
@@ -851,31 +854,23 @@ class FastAPIProject:
                     )
         return None
 
-    def _literal_loop(self, statement, bindings, module, executed, owner, uncertain):
+    def _run_literal_loop(
+        self, statement, bindings, module, executed, owner, uncertain
+    ):
         """Run ``for name in (a, b):`` once per element, as if written out.
 
         The body runs for every element unless it can break, continue,
         return or raise; then each element only possibly reaches it.
         Returns False for any other loop, which stays a possible body.
         """
-        items = statement.iter
-        if (
-            not isinstance(statement.target, ast.Name)
-            or not isinstance(items, (ast.Tuple, ast.List))
-            or len(items.elts) > _MAX_LOOP_ITEMS
-            or any(isinstance(item, ast.Starred) for item in items.elts)
-        ):
+        loop = _literal_loop(statement)
+        if loop is None:
             return False
+        name, items, exits = loop
         values = [
             self._eval(item, bindings, module, executed, owner, uncertain)
-            for item in items.elts
+            for item in items
         ]
-        name = statement.target.id
-        exits = any(
-            isinstance(node, _LOOP_EXITS)
-            for child in statement.body
-            for node in _eager_nodes(child)
-        )
         for value in values:
             if exits:
                 local = dict(bindings)
