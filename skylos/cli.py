@@ -245,6 +245,7 @@ def _read_staged_text(project_root: Path, relpath: str) -> str | None:
         command,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         cwd=project_root,
         env=read_only_git_environment(),
     )
@@ -854,13 +855,16 @@ def _get_cached_changed_line_ranges(
         args.extend(["--", *staged_paths])
     # A rendered diff runs configured textconv and diff drivers: neutralize
     # them, or report "cannot tell" (None).
-    command = worktree_safe_git_command(args, project_root)
+    command = worktree_safe_git_command(
+        args, project_root, extra_overrides=("core.quotePath=false",)
+    )
     if command is None:
         return None
     result = subprocess.run(
         command,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         cwd=project_root,
         env=read_only_git_environment(),
     )
@@ -4916,7 +4920,9 @@ def main() -> None:
 
                 project_root = find_project_root(agent_args.path)
                 staged_command = worktree_safe_git_command(
-                    ["diff", "--cached", "--name-only"], project_root
+                    ["diff", "--cached", "--name-only"],
+                    project_root,
+                    extra_overrides=("core.quotePath=false",),
                 )
                 if staged_command is None:
                     console.print(
@@ -4929,6 +4935,7 @@ def main() -> None:
                     staged_command,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
                     cwd=project_root,
                     env=read_only_git_environment(),
                 )

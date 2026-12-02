@@ -157,6 +157,9 @@ class GitContext:
             ),
             capture_output=True,
             text=text,
+            # Git writes paths and file contents as UTF-8; do not decode them
+            # with the locale's code page (cp950, cp1252, ...) on Windows.
+            encoding="utf-8" if text else None,
             check=False,
             timeout=10,
             cwd=str(self.root),
