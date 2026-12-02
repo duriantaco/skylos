@@ -81,6 +81,8 @@ Key = tuple[str, int]
 _MAX_ANALYSIS_STEPS = 200_000
 _MAX_CALL_EVENTS = 20_000
 _MAX_BINDING_ENTRIES = 1_000_000
+_MAX_LOOP_ITEMS = 64
+_LOOP_EXITS = (ast.Break, ast.Continue, ast.Return, ast.Raise)
 
 
 class FastAPIAnalysisLimit(RuntimeError):
@@ -795,6 +797,10 @@ class FastAPIProject:
                             if left.get(name) == right.get(name)
                             else None
                         )
+            elif isinstance(statement, ast.For) and self._literal_loop(
+                statement, bindings, module, executed, owner, uncertain
+            ):
+                continue
             elif isinstance(statement, ast.Delete):
                 for target in statement.targets:
                     if isinstance(target, ast.Name):
@@ -844,6 +850,48 @@ class FastAPIProject:
                         handler.body, dict(bindings), module, False, owner, True
                     )
         return None
+
+    def _literal_loop(self, statement, bindings, module, executed, owner, uncertain):
+        """Run ``for name in (a, b):`` once per element, as if written out.
+
+        The body runs for every element unless it can break, continue,
+        return or raise; then each element only possibly reaches it.
+        Returns False for any other loop, which stays a possible body.
+        """
+        items = statement.iter
+        if (
+            not isinstance(statement.target, ast.Name)
+            or not isinstance(items, (ast.Tuple, ast.List))
+            or len(items.elts) > _MAX_LOOP_ITEMS
+            or any(isinstance(item, ast.Starred) for item in items.elts)
+        ):
+            return False
+        values = [
+            self._eval(item, bindings, module, executed, owner, uncertain)
+            for item in items.elts
+        ]
+        name = statement.target.id
+        exits = any(
+            isinstance(node, _LOOP_EXITS)
+            for child in statement.body
+            for node in _eager_nodes(child)
+        )
+        for value in values:
+            if exits:
+                local = dict(bindings)
+                local[name] = value
+                self._suite(statement.body, local, module, False, owner, True)
+            else:
+                bindings[name] = value
+                self._suite(
+                    statement.body, bindings, module, executed, owner, uncertain
+                )
+        if exits and values:
+            bindings[name] = (
+                values[0] if all(value == values[0] for value in values) else None
+            )
+        self._suite(statement.orelse, dict(bindings), module, False, owner, True)
+        return True
 
     def _invoke(self, value, call, bindings, module, executed, owner, uncertain):
         self._step()
