@@ -114,6 +114,7 @@ class PredecessorWalker:
                 "import", unit, binding.node, "Import binding: " + str(binding.value)
             )
             self.graph.connect(step, destination)
+            self._follow_imported_value(str(binding.value), step, depth, trail)
         else:
             self.graph.unknown(
                 unit,
@@ -253,7 +254,81 @@ class PredecessorWalker:
                 "No modeled return expression in the source-resolved call.",
             )
 
+    def _follow_imported_value(self, qualified, destination, depth, trail):
+        if not qualified or "." not in qualified or depth >= self.index.limits.max_depth:
+            return
+        module_name, symbol = qualified.rsplit(".", 1)
+        units = self.index.modules.get(module_name, [])
+        if len(units) != 1:
+            return
+        target_unit = units[0]
+        target_binding = target_unit.strict_binding(target_unit.module, symbol)
+        if target_binding is None or target_binding.kind != "assignment":
+            return
+        identity = (target_unit.path, id(target_binding.value), id(target_unit.module.node))
+        if identity in trail:
+            return
+        assign_step = self.graph.add(
+            "assignment",
+            target_unit,
+            target_binding.node,
+            "Imported assignment provides: " + symbol,
+        )
+        self.graph.connect(assign_step, destination)
+        self.walk(
+            target_unit,
+            target_unit.module,
+            target_binding.value,
+            assign_step,
+            depth + 1,
+            trail,
+        )
+
+    def _typed_request_source(self, unit, scope, node):
+        root = node.func if isinstance(node, ast.Call) else node
+        while isinstance(root, ast.Subscript):
+            root = root.value
+        attrs = []
+        while isinstance(root, ast.Attribute):
+            attrs.append(root.attr)
+            root = root.value
+        if not isinstance(root, ast.Name) or not attrs:
+            return None
+        attrs.reverse()
+        binding = unit.strict_binding(scope, root.id)
+        if binding is None or binding.kind != "parameter":
+            return None
+        annotation = getattr(binding.node, "annotation", None)
+        if annotation is None:
+            return None
+        ann_scope = binding.owner.parent or binding.owner
+        req_type = unit.imported_name(ann_scope, annotation)
+        if not req_type or self.index.project_provider(req_type, unit):
+            return None
+        first = attrs[0]
+        if req_type in {"django.http.HttpRequest", "django.http.request.HttpRequest"}:
+            if first in {"GET", "POST", "COOKIES", "META", "headers", "body", "FILES"}:
+                return f"Typed Django request input ({req_type}.{first})."
+        if req_type in {"fastapi.Request", "starlette.requests.Request"}:
+            if first in {
+                "query_params",
+                "path_params",
+                "headers",
+                "cookies",
+                "json",
+                "form",
+                "body",
+            }:
+                return f"Typed FastAPI/Starlette request input ({req_type}.{first})."
+        if req_type in {"aiohttp.web.Request", "aiohttp.web_request.Request"}:
+            if first in {"query", "match_info", "headers", "cookies", "json", "post", "text"}:
+                return f"Typed aiohttp request input ({req_type}.{first})."
+        return None
+
     def _source(self, unit, scope, node):
+        typed_req = self._typed_request_source(unit, scope, node)
+        if typed_req:
+            return typed_req
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id == "input":
                 if (
