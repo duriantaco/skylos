@@ -42,6 +42,10 @@ jobs:
           test/test_windows_sync.py
           test/test_sync_state_paths.py
 
+      - name: Verify pre-commit Git encoding on Windows
+        shell: bash
+        run: .venv/Scripts/python.exe -m pytest -q test/test_precommit_non_ascii.py
+
   test_matrix:
     name: test-matrix (${{ matrix.install_target }}, shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
