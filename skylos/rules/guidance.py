@@ -18,6 +18,10 @@ DOCS_PAGE = "https://docs.skylos.dev/rules-reference"
 # One page per catalog rule: what it finds, examples, how to fix or silence
 # it, and a form to report a wrong result.
 RULES_PAGE = "https://skylos.dev/rules"
+# Dependency advisories come from OSV, which has a page for each one.
+OSV_ADVISORY_PAGE = "https://osv.dev/vulnerability"
+_SCA_PREFIX = "SKY-SCA-"
+_ADVISORY_ID = re.compile(r"[A-Za-z][A-Za-z0-9]*-[A-Za-z0-9][A-Za-z0-9._:-]{0,120}")
 
 _SUFFIX_LANGUAGES = {
     ".py": "python",
@@ -1017,11 +1021,27 @@ _IMPERATIVE = re.compile(
 )
 
 
+def advisory_id(rule_id) -> str | None:
+    """``GHSA-6q48-6c7w-9gw2`` from ``SKY-SCA-GHSA-6q48-6c7w-9gw2``.
+
+    None for catalog rules (``SKY-SCA-LIC001``) and anything else.
+    """
+    text = str(rule_id or "").strip()
+    if text[: len(_SCA_PREFIX)].upper() != _SCA_PREFIX or known_rule_id(text):
+        return None
+    advisory = text[len(_SCA_PREFIX) :]
+    return advisory if _ADVISORY_ID.fullmatch(advisory) else None
+
+
 def finding_rule_id(finding: Mapping, category=None) -> str:
-    rule_id = str(finding.get("rule_id") or finding.get("id") or "").strip().upper()
-    if rule_id:
-        return rule_id
-    return _CATEGORY_RULES.get(str(category or ""), "")
+    rule_id = str(finding.get("rule_id") or finding.get("id") or "").strip()
+    if not rule_id:
+        return _CATEGORY_RULES.get(str(category or ""), "")
+    advisory = advisory_id(rule_id)
+    if advisory:
+        # Advisory IDs are case-sensitive: GHSA-6q48-6c7w-9gw2 stays lowercase.
+        return _SCA_PREFIX + advisory
+    return rule_id.upper()
 
 
 def finding_language(finding: Mapping) -> str:
@@ -1039,6 +1059,9 @@ def rule_docs_url(rule_id) -> str:
     known = known_rule_id(rule_id)
     if known:
         return f"{RULES_PAGE}/{known}"
+    advisory = advisory_id(rule_id)
+    if advisory:
+        return f"{OSV_ADVISORY_PAGE}/{advisory}"
     anchor = RULE_DOCS_ANCHORS.get(str(rule_id or "").strip().upper())
     if anchor:
         return f"{DOCS_PAGE}#{anchor}"

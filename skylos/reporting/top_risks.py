@@ -17,7 +17,8 @@ from skylos.core.test_paths import is_test_code_path
 from skylos.reporting.advice_display import SEVERITY_RANK, default_display_severity
 from skylos.reporting.finding_types import get_finding_type, iter_result_findings
 from skylos.reporting.listing import is_listed
-from skylos.rules.catalog import get_rule_name
+from skylos.reporting.sca_summary import is_advisory
+from skylos.rules.catalog import get_rule_name, known_rule_id
 from skylos.rules.guidance import finding_fix, finding_rule_id, rule_docs_url
 
 TOP_RISK_LIMIT = 5
@@ -80,6 +81,21 @@ def _identity(finding: Mapping) -> tuple:
         str(finding.get("col") or finding.get("column") or ""),
         str(finding.get("message") or ""),
     )
+
+
+def _title(finding: Mapping, rule_id: str) -> str:
+    """The catalog rule name; a dependency advisory names its package."""
+    if known_rule_id(rule_id) is None and is_advisory(finding):
+        metadata = finding["metadata"]
+        package = " ".join(
+            str(part)
+            for part in (metadata["package_name"], metadata.get("package_version"))
+            if part
+        )
+        if metadata.get("malicious"):
+            return f"Malicious package: {package}"
+        return f"Vulnerable dependency: {package}"
+    return get_rule_name(rule_id, "Finding")
 
 
 def _number(value):
@@ -169,7 +185,7 @@ def rank_risks(result, *, project_root=None, config=None) -> list[RiskRow]:
                 finding=finding,
                 rule_id=rule_id,
                 severity=finding_severity(finding, category),
-                title=get_rule_name(rule_id, "Finding"),
+                title=_title(finding, rule_id),
                 file=_display_path(file_value, project_root),
                 line=_line(finding),
                 fix=finding_fix(finding, category),
