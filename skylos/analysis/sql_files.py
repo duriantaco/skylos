@@ -58,7 +58,13 @@ def analyze_sql_file(file, cfg, project_root):
     if configured and provider and configured != provider:
         return [], {**coverage, "status": "conflicting_dialect"}
     if dialect == "unknown":
-        return [], {**coverage, "status": "unknown_dialect"}
+        # A lock file without a readable provider conflicts with any setting.
+        reason = (
+            'set provider = "postgresql" in migration_lock.toml'
+            if provider == "unknown"
+            else 'set dialect = "postgresql" under [tool.skylos.sql]'
+        )
+        return [], {**coverage, "status": "unknown_dialect", "reason": reason}
     if dialect != "postgresql":
         return [], {**coverage, "status": "unsupported_dialect"}
 
