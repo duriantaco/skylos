@@ -384,7 +384,10 @@ def _finding_count_label(findings: list[PrettyFinding]) -> str:
 
 def _print_top_risks(console, result, *, root_path=None, config=None):
     """The verdict and up to five risks with fixes, before any finding list."""
+    from rich.padding import Padding
+
     from skylos.reporting.top_risks import rank_risks, scan_verdict, top_risks
+    from skylos.ui.risk_view import NumberedHeading
 
     rows = rank_risks(result, project_root=root_path, config=config)
     verdict = scan_verdict(result, config=config, rows=rows)
@@ -406,12 +409,15 @@ def _print_top_risks(console, result, *, root_path=None, config=None):
             tags.append("test code")
         if row.more:
             tags.append(f"+{row.more} more like this")
-        head = f"  {index}. {row.severity} {row.rule_id} {row.title}  {row.location}"
+        head = f"{row.severity} {row.rule_id} {row.title}  {row.location}"
         if tags:
             head += " (" + ", ".join(tags) + ")"
-        console.print(Text(_sanitize_terminal_text(head)))
-        console.print(Text(_sanitize_terminal_text(f"     Fix: {row.fix}"), style="dim"))
-        console.print(Text(f"     {row.docs_url}", style="dim"))
+        heading = NumberedHeading(f"{index}.", Text(_sanitize_terminal_text(head)))
+        fix = Text(_sanitize_terminal_text(f"Fix: {row.fix}"), style="dim")
+        console.print(Padding(heading, (0, 0, 0, 2), expand=False))
+        console.print(Padding(fix, (0, 0, 0, 5), expand=False))
+        # Printed whole: a link split across lines no longer opens.
+        console.print(Text(f"     {row.docs_url}", style="dim"), soft_wrap=True)
 
 
 def _finding_type_headline(result):

@@ -108,6 +108,34 @@ def _eager_nodes(node: ast.AST):
         yield from _eager_nodes(child)
 
 
+_MAX_LOOP_ITEMS = 64
+
+
+def _literal_loop(statement):
+    """``for name in (a, b):`` as ``(name, items, exits)``, else None.
+
+    Such a loop runs its body once per item, as if written out. ``exits``
+    means the body can break, continue, return or raise, so an item only
+    possibly reaches it.
+    """
+    if not isinstance(statement, ast.For):
+        return None
+    items = statement.iter
+    if (
+        not isinstance(statement.target, ast.Name)
+        or not isinstance(items, (ast.Tuple, ast.List))
+        or len(items.elts) > _MAX_LOOP_ITEMS
+        or any(isinstance(item, ast.Starred) for item in items.elts)
+    ):
+        return None
+    exits = any(
+        isinstance(node, (ast.Break, ast.Continue, ast.Return, ast.Raise))
+        for child in statement.body
+        for node in _eager_nodes(child)
+    )
+    return statement.target.id, items.elts, exits
+
+
 def _literal_nonempty(node):
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
         if any(not isinstance(item, ast.Starred) for item in node.elts):

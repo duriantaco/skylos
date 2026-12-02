@@ -272,7 +272,7 @@ def test_possible_route_registration_keeps_only_possible_dependency_contracts(
     source += "def dependency(): return 1\n"
     source += "def endpoint(\n    value=Depends(dependency),\n):\n    return 1\n"
     if called_owner:
-        source += "for path in ('/a', '/b'):\n    app.add_api_route(path, endpoint)\n"
+        source += "import sys\nfor path in sys.argv[1:]:\n    app.add_api_route(path, endpoint)\n"
     else:
         source += "def unused_setup():\n    for path in ('/a', '/b'):\n        app.add_api_route(path, endpoint)\n"
     result = _scan(tmp_path, {"main.py": source})

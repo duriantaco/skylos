@@ -68,9 +68,30 @@ def test_local_prisma_provider_respects_project_boundary_and_conflicts(tmp_path)
         analyze_sql_file(path, {"sql": {"dialect": "postgresql"}}, root)[1]["status"]
         == "conflicting_dialect"
     )
-    assert analyze_sql_file(path, {}, path.parent)[1]["status"] == "unknown_dialect"
+    unset = analyze_sql_file(path, {}, path.parent)[1]
+    assert unset["status"] == "unknown_dialect"
+    assert unset["reason"] == 'set dialect = "postgresql" under [tool.skylos.sql]'
     lock.write_text("not valid toml!", encoding="utf-8")
-    assert analyze_sql_file(path, {}, root)[1]["status"] == "unknown_dialect"
+    unreadable = analyze_sql_file(path, {}, root)[1]
+    assert unreadable["status"] == "unknown_dialect"
+    assert unreadable["reason"] == 'set provider = "postgresql" in migration_lock.toml'
+    assert (
+        analyze_sql_file(path, {"sql": {"dialect": "postgresql"}}, root)[1]["status"]
+        == "conflicting_dialect"
+    )
+
+
+def test_unknown_dialect_warning_says_how_to_set_it(tmp_path):
+    from skylos.core.gate_outcome import coverage_gap_reasons, coverage_warning_lines
+
+    write(tmp_path / "app.py", "def main():\n    return 1\n")
+    write(tmp_path / "deploy/migrations/0001_initial.sql", "SELECT 1;\n")
+    report = json.loads(analyze(str(tmp_path), enable_quality=True))
+    lines = coverage_warning_lines(coverage_gap_reasons(report))
+    line = next(line for line in lines if "0001_initial.sql" in line)
+    assert line.endswith(
+        'sql unknown dialect: set dialect = "postgresql" under [tool.skylos.sql]'
+    )
 
 
 def test_sql_file_read_does_not_follow_symlinks(tmp_path):

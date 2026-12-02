@@ -12,7 +12,7 @@ from skylos.core.suite import _static_summary, format_suite_table
 from skylos.reporting.assessment_display import closing_summary
 from skylos.reporting.report_page import render_report
 from skylos.reporting.top_risks import add_report_guidance, top_risks
-from skylos.rules.guidance import finding_fix, rule_docs_url
+from skylos.rules.guidance import finding_fix, finding_rule_id, rule_docs_url
 from skylos.ui.rich_report import render_results
 
 LISTED = {"version": 1, "listed": True, "reason": "finding"}
@@ -249,6 +249,110 @@ def test_dead_code_fix_uses_the_language_comment_and_every_rule_has_a_docs_link(
         "https://docs.skylos.dev/rules-reference#"
     )
     assert rule_docs_url("SKY-NOPE") == "https://docs.skylos.dev/rules-reference"
+
+
+def _advisory(**metadata):
+    return {
+        "rule_id": "SKY-SCA-GHSA-6q48-6c7w-9gw2",
+        "category": "DEPENDENCY",
+        "severity": "CRITICAL",
+        "message": "certifi@2026.7.22: certifi bundles compromised root CAs.",
+        "file": "uv.lock",
+        "line": 139,
+        "listing": dict(LISTED),
+        "metadata": {
+            "vuln_id": "GHSA-6q48-6c7w-9gw2",
+            "package_name": "certifi",
+            "package_version": "2026.7.22",
+            "fixed_version": "2026.10.18",
+            **metadata,
+        },
+    }
+
+
+def test_dependency_advisory_ids_keep_their_case_and_link_to_osv():
+    osv = "https://osv.dev/vulnerability/"
+    advisory = "SKY-SCA-GHSA-6q48-6c7w-9gw2"
+
+    assert finding_rule_id({"rule_id": advisory}) == advisory
+    assert rule_docs_url(advisory) == osv + "GHSA-6q48-6c7w-9gw2"
+    assert rule_docs_url("SKY-SCA-PYSEC-2026-4320") == osv + "PYSEC-2026-4320"
+    # Catalog rules, SCA ones included, keep their own pages and spelling.
+    assert finding_rule_id({"rule_id": "sky-d212"}) == "SKY-D212"
+    assert finding_rule_id({"rule_id": "sky-sca-lic001"}) == "SKY-SCA-LIC001"
+    assert rule_docs_url("SKY-SCA-LIC001") == "https://skylos.dev/rules/SKY-SCA-LIC001"
+
+
+@pytest.mark.parametrize(
+    "metadata,title",
+    [
+        ({}, "Vulnerable dependency: certifi 2026.7.22"),
+        ({"malicious": True}, "Malicious package: certifi 2026.7.22"),
+    ],
+)
+def test_dependency_advisory_top_risk_names_the_package_and_its_advisory(
+    tmp_path, metadata, title
+):
+    from skylos.reporting.sarif import SarifExporter
+
+    link = "https://osv.dev/vulnerability/GHSA-6q48-6c7w-9gw2"
+    source = _result(
+        danger=[],
+        ai_defects=[],
+        quality=[],
+        dependency_vulnerabilities=[_advisory(**metadata)],
+    )
+    result = add_report_guidance(
+        copy.deepcopy(source), project_root=tmp_path, config={}
+    )
+
+    risk = result["top_risks"][0]
+    assert risk["title"] == title
+    assert risk["rule_id"] == "SKY-SCA-GHSA-6q48-6c7w-9gw2"
+    assert risk["docs_url"] == link
+    assert result["dependency_vulnerabilities"][0]["docs_url"] == link
+    output = _rich(source, tmp_path, width=80)
+    top = output[output.index("Top risks") : output.index("Dependency Vulnerabilities")]
+    assert title in top and "SKY-SCA-GHSA-6q48-6c7w-9gw2" in top and link in top
+    assert "rules-reference" not in output
+    assert all(len(line) <= 80 for line in output.splitlines())
+    sarif = SarifExporter(source["dependency_vulnerabilities"]).generate()
+    assert sarif["runs"][0]["tool"]["driver"]["rules"][0]["helpUri"] == link
+
+
+def _pretty(result, tmp_path, width):
+    from skylos.ui.terminal_report import render_pretty_results
+
+    buffer = StringIO()
+    console = Console(file=buffer, width=width, color_system=None)
+    render_pretty_results(console, result, root_path=tmp_path, config={})
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("width", [80, 40])
+@pytest.mark.parametrize("renderer,indent", [(_rich, 3), (_pretty, 5)])
+def test_wrapped_top_risk_lines_start_under_the_heading_text(
+    tmp_path, renderer, indent, width
+):
+    link = "https://osv.dev/vulnerability/GHSA-6q48-6c7w-9gw2"
+    source = _result(
+        danger=[],
+        ai_defects=[],
+        quality=[],
+        dependency_vulnerabilities=[_advisory()],
+    )
+    lines = [line.rstrip() for line in renderer(source, tmp_path, width).splitlines()]
+    start = next(index for index, line in enumerate(lines) if "Top risks" in line)
+    end = lines.index(" " * indent + link, start)
+    heading, *rest = lines[start + 1 : end + 1]
+
+    assert re.match(r" *1\. CRITICAL\b", heading)
+    assert heading.index("CRITICAL") == indent
+    # The heading wraps, every later line sits under its text, the link whole.
+    assert "gate" not in heading and any("gate" in line for line in rest)
+    for line in rest:
+        assert line[:indent] == " " * indent and line[indent] != " "
+    assert all(len(line) <= width for line in [heading, *rest[:-1]])
 
 
 def test_enum_member_keeps_its_explicit_rule_in_variable_output(tmp_path):

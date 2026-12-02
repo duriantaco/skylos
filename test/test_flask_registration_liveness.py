@@ -316,3 +316,130 @@ def test_flask_imported_setup_helper_keeps_possible_blueprint(tmp_path):
         },
     )
     assert not _unused(result) & {"views.show_catalog", "views.get_current_items"}
+
+
+_LOOP_VIEWS = {
+    "shop/__init__.py": "",
+    "shop/views/__init__.py": "",
+    "shop/views/customers.py": """
+        from flask import Blueprint
+        bp = Blueprint("customers", __name__)
+        def customer_helper():
+            return 1
+        @bp.post("/customers")
+        def create_customer():
+            return customer_helper()
+    """,
+    "shop/views/invoices.py": """
+        from flask import Blueprint
+        bp = Blueprint("invoices", __name__)
+        @bp.get("/invoices/<int:invoice_id>")
+        def get_invoice(invoice_id):
+            return invoice_id
+    """,
+    "shop/views/admin.py": """
+        from flask import Blueprint
+        bp = Blueprint("admin", __name__)
+        def admin_helper():
+            return 1
+        @bp.get("/admin")
+        def admin_panel():
+            return admin_helper()
+    """,
+}
+_LOOP_REGISTRATIONS = {
+    "module_tuple": (
+        "for module in (customers, invoices):\n"
+        "    app.register_blueprint(module.bp)\n"
+    ),
+    "module_list": (
+        "for module in [customers, invoices]:\n"
+        "    app.register_blueprint(blueprint=module.bp, url_prefix='/v1')\n"
+    ),
+    "blueprint_tuple": (
+        "for blueprint in (customers.bp, invoices.bp):\n"
+        "    app.register_blueprint(blueprint)\n"
+    ),
+    "direct": (
+        "app.register_blueprint(customers.bp)\n"
+        "app.register_blueprint(invoices.bp)\n"
+    ),
+}
+_LOOP_LIVE = ("shop.views.customers.create_customer", "shop.views.invoices.get_invoice")
+
+
+def _loop_project(registration, factory=True):
+    header = (
+        "from flask import Flask\n"
+        "from shop.views import admin, customers, invoices\n"
+        "def load_modules():\n"
+        "    return ()\n"
+    )
+    if factory:
+        body = "".join("    " + line + "\n" for line in registration.splitlines())
+        app = "def create_app():\n    app = Flask(__name__)\n" + body
+        app += "    return app\n"
+    else:
+        app = "app = Flask(__name__)\n" + registration
+    return {**_LOOP_VIEWS, "shop/app.py": header + app}
+
+
+def _registered(result, name):
+    """A proven blueprint registration, not only the kept decorator hint."""
+    evidence = result["definitions"][name]["dead_code_evidence"]
+    return any(item["reason"] == "flask_web_callback" for item in evidence)
+
+
+@pytest.mark.parametrize("factory", [True, False])
+@pytest.mark.parametrize("registration", sorted(_LOOP_REGISTRATIONS))
+def test_flask_blueprints_registered_from_a_literal_loop_are_live(
+    tmp_path, registration, factory
+):
+    result = _scan(
+        tmp_path, _loop_project(_LOOP_REGISTRATIONS[registration], factory)
+    )
+    unused = _unused(result)
+    for name in _LOOP_LIVE:
+        assert name not in unused
+        assert _registered(result, name)
+    assert "shop.views.customers.customer_helper" not in unused
+    assert {
+        "shop.views.admin.admin_panel",
+        "shop.views.admin.admin_helper",
+    } <= unused
+
+
+def test_flask_blueprint_left_out_of_the_loop_stays_unused(tmp_path):
+    registration = (
+        "for module in (customers,):\n    app.register_blueprint(module.bp)\n"
+    )
+    unused = _unused(_scan(tmp_path, _loop_project(registration)))
+    assert "shop.views.customers.create_customer" not in unused
+    assert "shop.views.invoices.get_invoice" in unused
+    assert "shop.views.admin.admin_panel" in unused
+
+
+def test_flask_loop_that_can_skip_a_blueprint_only_possibly_registers_it(
+    tmp_path,
+):
+    registration = (
+        "for module in (customers, invoices):\n"
+        "    if module is admin:\n"
+        "        continue\n"
+        "    app.register_blueprint(module.bp)\n"
+    )
+    result = _scan(tmp_path, _loop_project(registration))
+    unused = _unused(result)
+    for name in _LOOP_LIVE:
+        assert name not in unused
+        assert not _registered(result, name)
+    assert "shop.views.admin.admin_panel" in unused
+
+
+def test_flask_loop_over_an_unknown_iterable_is_unchanged(tmp_path):
+    registration = (
+        "for module in load_modules():\n    app.register_blueprint(module.bp)\n"
+    )
+    unused = _unused(_scan(tmp_path, _loop_project(registration)))
+    for name in _LOOP_LIVE:
+        assert name in unused
