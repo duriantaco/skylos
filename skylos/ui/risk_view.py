@@ -5,6 +5,7 @@ from __future__ import annotations
 from rich.markup import escape
 from rich.padding import Padding
 from rich.panel import Panel
+from rich.table import Table
 
 from skylos.reporting.issue_summary import category_label, issue_summary, total_text
 from skylos.reporting.top_risks import TOP_RISK_LIMIT, rank_risks, scan_verdict
@@ -68,6 +69,28 @@ def render_scan_overview(
     return verdict
 
 
+class NumberedHeading:
+    """``1. heading`` whose wrapped lines start under the heading text.
+
+    Like a rich ``Text``, its ``str`` is the text itself.
+    """
+
+    def __init__(self, label, heading):
+        self.label = label
+        self.heading = heading
+
+    def __str__(self):
+        return f"{self.label} {self.heading}"
+
+    def __rich_console__(self, console, options):
+        grid = Table.grid(padding=(0, 1))
+        grid.add_column(no_wrap=True)
+        # Fold a word wider than the line rather than cut it short.
+        grid.add_column(overflow="fold")
+        grid.add_row(self.label, self.heading)
+        yield grid
+
+
 def render_top_risks(console, result, *, root_path=None, config=None, rows=None):
     from skylos.reporting.top_risks import top_risks
 
@@ -79,10 +102,11 @@ def render_top_risks(console, result, *, root_path=None, config=None, rows=None)
     console.print("[bold]Top risks[/bold] [muted](fix these first)[/muted]")
     for index, row in enumerate(top, 1):
         style = severity_style(row.severity)
+        url = escape(row.docs_url)
         head = (
-            f"{index}. [{style}]{escape(row.severity)}[/{style}] "
+            f"[{style}]{escape(row.severity)}[/{style}] "
             f"[bold]{escape(row.title)}[/bold] "
-            f"[muted][link={escape(row.docs_url)}]{escape(row.rule_id)}[/link][/muted]"
+            f"[muted][link={url}]{escape(row.rule_id)}[/link][/muted]"
         )
         tags = []
         if row.blocking:
@@ -93,15 +117,11 @@ def render_top_risks(console, result, *, root_path=None, config=None, rows=None)
             tags.append(f"[muted]+{row.more} more like this[/muted]")
         if tags:
             head = f"{head} · " + " · ".join(tags)
-        console.print(head)
-        body = "\n".join(
-            [
-                f"[brand]{escape(row.location)}[/brand]",
-                f"Fix: {escape(row.fix)}",
-                f"[muted][link={escape(row.docs_url)}]{escape(row.docs_url)}[/link][/muted]",
-            ]
-        )
+        console.print(NumberedHeading(f"{index}.", head))
+        body = f"[brand]{escape(row.location)}[/brand]\nFix: {escape(row.fix)}"
         console.print(Padding(body, (0, 0, 0, 3)))
+        # Printed whole: a link split across lines no longer opens.
+        console.print(f"   [muted][link={url}]{url}[/link][/muted]", soft_wrap=True)
     remaining = len(rows) - sum(1 + row.more for row in top)
     if remaining > 0:
         noun = _plural(remaining, "risk finding", "risk findings")

@@ -320,6 +320,41 @@ def test_dependency_advisory_top_risk_names_the_package_and_its_advisory(
     assert sarif["runs"][0]["tool"]["driver"]["rules"][0]["helpUri"] == link
 
 
+def _pretty(result, tmp_path, width):
+    from skylos.ui.terminal_report import render_pretty_results
+
+    buffer = StringIO()
+    console = Console(file=buffer, width=width, color_system=None)
+    render_pretty_results(console, result, root_path=tmp_path, config={})
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("width", [80, 40])
+@pytest.mark.parametrize("renderer,indent", [(_rich, 3), (_pretty, 5)])
+def test_wrapped_top_risk_lines_start_under_the_heading_text(
+    tmp_path, renderer, indent, width
+):
+    link = "https://osv.dev/vulnerability/GHSA-6q48-6c7w-9gw2"
+    source = _result(
+        danger=[],
+        ai_defects=[],
+        quality=[],
+        dependency_vulnerabilities=[_advisory()],
+    )
+    lines = [line.rstrip() for line in renderer(source, tmp_path, width).splitlines()]
+    start = next(index for index, line in enumerate(lines) if "Top risks" in line)
+    end = lines.index(" " * indent + link, start)
+    heading, *rest = lines[start + 1 : end + 1]
+
+    assert re.match(r" *1\. CRITICAL\b", heading)
+    assert heading.index("CRITICAL") == indent
+    # The heading wraps, every later line sits under its text, the link whole.
+    assert "gate" not in heading and any("gate" in line for line in rest)
+    for line in rest:
+        assert line[:indent] == " " * indent and line[indent] != " "
+    assert all(len(line) <= width for line in [heading, *rest[:-1]])
+
+
 def test_enum_member_keeps_its_explicit_rule_in_variable_output(tmp_path):
     finding = {
         "rule_id": "SKY-U007", "type": "enum_member", "name": "Status.Spare",
