@@ -70,6 +70,17 @@ def build_main_parser(*, version: str) -> argparse.ArgumentParser:
     from skylos.typecheck.cli import add_type_check_args
 
     add_type_check_args(parser)
+    from skylos.coverage.cli import add_coverage_args
+
+    add_coverage_args(parser)
+    from skylos.duplication.cli import add_duplication_args
+
+    add_duplication_args(parser)
+    parser.add_argument(
+        "--code-health-base",
+        metavar="REF",
+        help="Compare new-code coverage and duplication with REF while keeping a full findings scan.",
+    )
     parser.add_argument(
         "--gate",
         action="store_true",

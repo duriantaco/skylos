@@ -102,6 +102,13 @@ digests, attempt outcomes and assertion line numbers to the PR scan. Cloud
 keeps that bounded summary. Running `skylos done replay` locally prints its
 report to your terminal.
 
+When an explicit upload (`--upload` or `skylos cloud`) runs with
+`--coverage-report` or `--duplication`, it also attaches bounded, source-code-free
+`test_coverage` and `duplication` summaries (line counts, percentages, base
+commit when `--code-health-base` or `--diff` is set, refactor-exemption counts,
+and at most 10 uncovered file line lists or duplicate block ranges). Nothing is
+sent without an explicit upload.
+
 ## Other hosts
 
 Explicit scan uploads can also include up to 20 valid cleanup outcome receipts

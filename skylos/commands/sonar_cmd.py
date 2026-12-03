@@ -40,12 +40,29 @@ def run_sonar_command(argv: list[str], *, console_factory) -> int:
         default=None,
         help="Write the new .toml file here instead (used with --write-config).",
     )
+    import_parser.add_argument(
+        "--quality-gate",
+        default=None,
+        help="Path to a SonarQube/SonarCloud /api/qualitygates/show JSON export.",
+    )
+    import_parser.add_argument(
+        "--issues",
+        default=None,
+        help="Path to a SonarQube/SonarCloud /api/issues/search JSON export for reviewed triage decisions.",
+    )
 
     args = parser.parse_args(argv)
     if args.command != "import":
         parser.print_help()
         return 2
 
+    from rich.markup import escape
+
+    from skylos.integrations._sonar_migration import (
+        MAX_SONAR_GATE_BYTES,
+        MAX_SONAR_ISSUES_BYTES,
+        load_sonar_json_file,
+    )
     from skylos.integrations.sonar import (
         build_sonar_migration_plan,
         format_migration_plan_json,
@@ -55,11 +72,29 @@ def run_sonar_command(argv: list[str], *, console_factory) -> int:
     console = console_factory()
     properties_path = Path(args.properties_file).resolve()
     if not properties_path.exists() or not properties_path.is_file():
-        console.print(f"[red]Sonar properties file not found: {properties_path}[/red]")
+        console.print(f"[red]Sonar properties file not found: {escape(str(properties_path))}[/red]")
         return 1
 
-    properties = parse_sonar_properties(properties_path)
-    plan = build_sonar_migration_plan(properties)
+    try:
+        quality_gate = (
+            load_sonar_json_file(args.quality_gate, max_bytes=MAX_SONAR_GATE_BYTES)
+            if args.quality_gate
+            else None
+        )
+        issues = (
+            load_sonar_json_file(args.issues, max_bytes=MAX_SONAR_ISSUES_BYTES)
+            if args.issues
+            else None
+        )
+        properties = parse_sonar_properties(properties_path)
+        plan = build_sonar_migration_plan(
+            properties,
+            quality_gate=quality_gate,
+            issues=issues,
+        )
+    except (OSError, ValueError, TypeError) as exc:
+        console.print(f"[red]Sonar import failed: {escape(str(exc))}[/red]")
+        return 2
     report_json = format_migration_plan_json(plan)
 
     if args.output:

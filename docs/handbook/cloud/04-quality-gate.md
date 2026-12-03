@@ -23,7 +23,8 @@ Cloud checks an uploaded scan in this order:
 4. With one of the "Allow a set number" rules, the scan fails when new issues
    go over a limit you set per category, per severity, or both.
 5. Extra conditions you turned on in Policy can also fail it: exposed
-   secrets, required scan coverage, and AI-code issues.
+   secrets, required scan coverage, AI-code issues, and test coverage or code
+   duplication limits (Workspace plan).
 
 A pass means the scan is within your policy. It does not mean the code has
 no issues.
@@ -104,7 +105,8 @@ and the Pull requests page say "Turn on merge blocking".
 On the Workspace plan, a scan uploaded with GitHub OIDC also gets:
 
 - one summary comment, updated on each upload: the result, the conditions
-  table, up to three blocking issues and a link to the scan;
+  table, up to three blocking issues, uncovered files or duplicate blocks when
+  coverage or duplication fails, and a link to the scan;
 - up to ten review comments on changed lines that have a new issue.
 
 A scan uploaded with a CI project token gets the check but no comments.

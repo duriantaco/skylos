@@ -115,6 +115,23 @@ DEFAULTS = {
     "dead_code": {
         "entrypoints": [],
     },
+    "test_coverage": {
+        "reports": [],
+        "exclude": [],
+        "refactor_aware": True,
+        "min_new_lines": 20,
+    },
+    "duplication": {
+        "enabled": False,
+        "min_lines": 10,
+        "min_tokens": 50,
+        "min_new_lines": 20,
+        "exclude": [],
+        "include_tests": False,
+        "ignore_identifiers": False,
+        "ignore_literals": False,
+        "refactor_aware": True,
+    },
     "templates": {
         "security": None,
         "quality": None,
@@ -691,6 +708,8 @@ def _merge_user_config(base_cfg: dict, user_cfg: dict | None) -> dict:
             "architecture",
             "contribution",
             "dead_code",
+            "test_coverage",
+            "duplication",
         ) and isinstance(value, dict):
             merged_section = {}
             current_section = final_cfg.get(key)
@@ -761,6 +780,8 @@ def _sanitize_config(cfg: dict) -> dict:
     safe["masking"] = _sanitize_masking_section(safe.get("masking"))
     safe["templates"] = _sanitize_templates_section(safe.get("templates"))
     safe["dead_code"] = _sanitize_dead_code_section(safe.get("dead_code"))
+    safe["test_coverage"] = _sanitize_test_coverage_section(safe.get("test_coverage"))
+    safe["duplication"] = _sanitize_duplication_section(safe.get("duplication"))
     safe["contribution"] = _sanitize_contribution_section(safe.get("contribution"))
     safe["vibe"] = _sanitize_vibe_section(safe.get("vibe"))
     safe["architecture"] = _sanitize_architecture_section(safe.get("architecture"))
@@ -890,6 +911,43 @@ def _sanitize_dead_code_section(value):
     return {
         "entrypoints": _safe_dead_code_entrypoints(raw.get("entrypoints")),
     }
+
+
+def _sanitize_test_coverage_section(value):
+    raw = value if isinstance(value, dict) else {}
+    safe = copy.deepcopy(DEFAULTS["test_coverage"])
+    safe["reports"] = _safe_string_list(raw.get("reports"), safe["reports"])
+    safe["exclude"] = _safe_string_list(raw.get("exclude"), safe["exclude"])
+    safe["refactor_aware"] = _safe_bool(
+        raw.get("refactor_aware"), safe["refactor_aware"]
+    )
+    safe["min_new_lines"] = _safe_int(
+        raw.get("min_new_lines"), safe["min_new_lines"], minimum=0
+    )
+    return safe
+
+
+def _sanitize_duplication_section(value):
+    raw = value if isinstance(value, dict) else {}
+    safe = copy.deepcopy(DEFAULTS["duplication"])
+    safe["enabled"] = _safe_bool(raw.get("enabled"), safe["enabled"])
+    safe["min_lines"] = _safe_int(raw.get("min_lines"), safe["min_lines"], minimum=1)
+    safe["min_tokens"] = _safe_int(raw.get("min_tokens"), safe["min_tokens"], minimum=1)
+    safe["min_new_lines"] = _safe_int(
+        raw.get("min_new_lines"), safe["min_new_lines"], minimum=0
+    )
+    safe["exclude"] = _safe_string_list(raw.get("exclude"), safe["exclude"])
+    safe["include_tests"] = _safe_bool(raw.get("include_tests"), safe["include_tests"])
+    safe["ignore_identifiers"] = _safe_bool(
+        raw.get("ignore_identifiers"), safe["ignore_identifiers"]
+    )
+    safe["ignore_literals"] = _safe_bool(
+        raw.get("ignore_literals"), safe["ignore_literals"]
+    )
+    safe["refactor_aware"] = _safe_bool(
+        raw.get("refactor_aware"), safe["refactor_aware"]
+    )
+    return safe
 
 
 def _safe_string_or_list(value):

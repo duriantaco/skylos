@@ -1132,6 +1132,102 @@ def _type_check_gate_reasons(results):
     return [], []
 
 
+def _uncovered_coverage_line_details(block):
+    if not isinstance(block, dict):
+        return []
+    details = []
+    for entry in (block.get("uncovered_files") or ())[:5]:
+        sample = ", ".join(
+            str(number) for number in (entry.get("uncovered_lines") or ())[:10]
+        )
+        if sample:
+            details.append(f"{entry['file']}: uncovered lines {sample}")
+    return details
+
+
+def _test_coverage_gate_reasons(results):
+    """Only an explicitly attached test coverage report can affect the gate."""
+    report = results.get("test_coverage") if isinstance(results, dict) else None
+    if not isinstance(report, dict):
+        return [], []
+    status = report.get("status")
+    summary = report.get("summary") or "Test coverage evaluation did not finish"
+    if (
+        report.get("complete") is not True
+        or not isinstance(status, str)
+        or status not in {"pass", "fail"}
+    ):
+        return [], [GateReason(f"Test coverage incomplete: {summary}")]
+    if status == "fail":
+        failures = report.get("gate_failures")
+        if isinstance(failures, dict):
+            coverage_reasons = [
+                GateReason(
+                    reason, details=_uncovered_coverage_line_details(report.get(key))
+                )
+                for key in ("overall", "new_code")
+                if isinstance(reason := failures.get(key), str) and reason
+            ]
+            if coverage_reasons:
+                return coverage_reasons, []
+        reasons = [str(r) for r in (report.get("gate_reasons") or ()) if r]
+        if not reasons:
+            reasons = [f"Test coverage gate failed: {summary}"]
+        details = _uncovered_coverage_line_details(report.get("new_code"))
+        return [GateReason(reason, details=details) for reason in reasons], []
+    return [], []
+
+
+def _duplicated_block_details(report, key):
+    blocks = (
+        (report.get("new_code") or {}).get("blocks")
+        if key == "new_code"
+        else report.get("blocks")
+    )
+    details = []
+    for block in (blocks or ())[:5]:
+        if isinstance(block, dict):
+            details.append(
+                f"{block['file_a']}:{block['start_a']}-{block['end_a']} <-> "
+                f"{block['file_b']}:{block['start_b']}-{block['end_b']} "
+                f"({block['lines']} lines)"
+            )
+    return details
+
+
+def _duplication_gate_reasons(results):
+    """Only an explicitly attached duplication report can affect the gate."""
+    report = results.get("duplication") if isinstance(results, dict) else None
+    if not isinstance(report, dict):
+        return [], []
+    status = report.get("status")
+    summary = report.get("summary") or "Code duplication analysis did not finish"
+    if (
+        report.get("complete") is not True
+        or not isinstance(status, str)
+        or status not in {"pass", "fail"}
+    ):
+        return [], [GateReason(f"Code duplication incomplete: {summary}")]
+    if status == "fail":
+        failures = report.get("gate_failures")
+        if isinstance(failures, dict):
+            dup_reasons = [
+                GateReason(reason, details=_duplicated_block_details(report, key))
+                for key in ("overall", "new_code")
+                if isinstance(reason := failures.get(key), str) and reason
+            ]
+            if dup_reasons:
+                return dup_reasons, []
+        reasons = [str(r) for r in (report.get("gate_reasons") or ()) if r]
+        if not reasons:
+            reasons = [f"Code duplication gate failed: {summary}"]
+        details = _duplicated_block_details(report, "new_code") or _duplicated_block_details(
+            report, "overall"
+        )
+        return [GateReason(reason, details=details) for reason in reasons], []
+    return [], []
+
+
 def _analysis_blocking_reasons(results, *, strict=False, config=None):
     """Why the analysis cannot be decided (exit 2); coverage gaps excluded.
 
@@ -1142,9 +1238,13 @@ def _analysis_blocking_reasons(results, *, strict=False, config=None):
     """
     coverage = gate_analysis_coverage(results, strict=strict, config=config)
     _, type_check_incomplete = _type_check_gate_reasons(results)
+    _, test_coverage_incomplete = _test_coverage_gate_reasons(results)
+    _, duplication_incomplete = _duplication_gate_reasons(results)
     return [
         *[_gate_reason(reason) for reason in coverage.blocking],
         *type_check_incomplete,
+        *test_coverage_incomplete,
+        *duplication_incomplete,
     ]
 
 
@@ -1473,6 +1573,10 @@ def check_gate(results, config, strict=False, provenance=None):
     gate_config = _effective_gate_config(config)
     type_check_failures, _ = _type_check_gate_reasons(results)
     reasons.extend(type_check_failures)
+    test_coverage_failures, _ = _test_coverage_gate_reasons(results)
+    reasons.extend(test_coverage_failures)
+    duplication_failures, _ = _duplication_gate_reasons(results)
+    reasons.extend(duplication_failures)
     reasons.extend(_required_coverage_reasons(results, gate_config))
 
     if strict:

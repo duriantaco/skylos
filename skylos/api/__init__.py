@@ -60,6 +60,10 @@ from skylos.api._snippets import (
     extract_snippet as extract_snippet,
 )
 from skylos.api._source_revision import source_revision_state
+from skylos.api._code_health_receipts import (
+    duplication_upload_receipt,
+    test_coverage_upload_receipt,
+)
 from skylos.api._scan_coverage import (
     architecture_advisory_summary,
     quality_rule_classification,
@@ -1026,6 +1030,8 @@ def _prepare_report_upload(
             result_json, commit_hash=commit, repo_root=git_root
         ),
         cleanup_receipts=_cleanup_receipts_for_upload(base_dir, scan_root),
+        test_coverage=test_coverage_upload_receipt(result_json),
+        duplication=duplication_upload_receipt(result_json),
     )
     from skylos.api._scan_analysis import scan_analysis_metadata
 
@@ -1370,6 +1376,8 @@ def _build_report_metadata(
     architecture_advisories=None,
     done_receipt=None,
     cleanup_receipts=None,
+    test_coverage=None,
+    duplication=None,
 ) -> dict[str, Any]:
     metadata = {
         "commit_hash": commit_hash,
@@ -1405,6 +1413,10 @@ def _build_report_metadata(
         metadata["architecture_advisories"] = architecture_advisories
     if isinstance(done_receipt, dict):
         metadata["done_receipt"] = done_receipt
+    if isinstance(test_coverage, dict):
+        metadata["test_coverage"] = test_coverage
+    if isinstance(duplication, dict):
+        metadata["duplication"] = duplication
     if isinstance(cleanup_receipts, list) and cleanup_receipts:
         from skylos.cleanup_receipts import cleanup_receipt_batch
 
