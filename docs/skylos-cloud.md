@@ -76,6 +76,7 @@ flowchart TD
 ### 3. Reading Scans, Issues & Decisions
 
 - Open a project and select **Overview**, **Issues**, **Pull requests**, or **Scans**.
+- When a scan includes `--coverage-report` or `--duplication`, the scan page shows a **Code health** panel with overall and new-code percentages, refactor exemptions, uncovered lines, and duplicated blocks.
 - Click any finding to see **why it was flagged**, the **code snippet and trace steps** (for security flows), and a ready-to-copy **Fix brief** you can paste into your coding agent.
 - **Mark "Not fixing":** If a finding is a false positive or accepted risk, select **Not fixing this**, pick a reason, and set an expiry date. On the Workspace plan, requests go to an Admin/Owner for approval and are tracked in **Not fixing**.
 - **Report a wrong finding:** Select **This looks wrong** on any issue to flag a false positive directly.
@@ -91,7 +92,8 @@ flowchart TD
 
 - Open **Policy** to configure rules once for your whole workspace (or override per project under **Project → Settings**):
   - Choose what **always blocks** (for example, critical security issues, secrets, or critical AI-code mistakes).
-  - Set rules for **new issues**, code-quality limits, coding-agent checks, and supply-chain checks.
+  - Set rules for **new issues**, **test coverage and code duplication limits** (`min_coverage`, `min_new_coverage`, `max_duplication`, `max_new_duplication`), code-quality limits, coding-agent checks, and supply-chain checks.
+  - Use **Import from SonarQube** (Workspace plan) to fill in exclusions and gate limits from `sonar-project.properties`, a Sonar quality gate JSON export, or `skylos sonar import` output before previewing impact and saving.
   - Add **custom rules** and **fix-by deadlines**.
 - Every policy change is saved with full version history.
 - To pull your Cloud policy into your local repo config, run `skylos sync pull` (see [Cloud Sync](./cloud-sync.md)).
@@ -145,5 +147,6 @@ You only need `skylos cloud` day to day. The rest give you finer control:
 - **Nothing is uploaded** unless you run `skylos cloud` or pass `--upload`. A saved `skylos login` never uploads in the background.
 - **What an upload sends:** Findings (file paths, rule IDs, and code snippets up to 7 lines — **no snippets for secrets**), branch and commit info, git author email for flagged lines, and a lightweight symbol map (function/class names, lines, and call edges) — **not your full repository**.
 - **Done receipts:** If your repo has a committed `[tool.skylos.done]` config and a clean git working tree, `skylos cloud` includes the commit's Done receipt verdict alongside your findings.
+- **Test coverage and duplication summaries:** When you pass `--coverage-report` or `--duplication`, uploads include bounded line counts, percentages, refactor-exemption counts, and up to 10 uncovered file paths/line numbers or duplicated block ranges — never source code.
 
 For every network request Skylos can make and how to disable each one, see [Privacy and network](./privacy-and-network.md). For step-by-step CI setup, see [Your first gated PR](./first-gated-pr.md).

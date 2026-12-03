@@ -11,7 +11,7 @@ and enforces overall and **New Code** duplication gates.
 # Report multi-language duplication across a repository
 skylos . --duplication
 
-# Gate pull requests at <= 3% duplicated lines on new code (SonarQube default)
+# Gate pull requests at <= 3% duplicated lines on new code
 skylos . -a --diff origin/main --gate --max-new-duplication 3
 
 # Enforce both overall and new-code duplication limits
@@ -65,3 +65,10 @@ max_duplication = 5.0
   before rounding for display. Unreadable in-scope source, a discovery error,
   or a scan or matching limit makes the result incomplete and the gate exits
   `2`. The Rust and Python matchers use the same limits and matching rules.
+
+## Skylos Cloud
+
+When you upload a scan with `--duplication` (and `--code-health-base` on full PR scans), Skylos sends a small summary without source code (counts, percentages, refactor exemptions, and up to 10 duplicated block ranges):
+
+- **Every plan** sees the **Code health** panel on the scan page.
+- **Workspace plans** can enforce `max_duplication` and `max_new_duplication` under **Policy**, sync those limits to CI (`skylos sync pull`), list duplicated blocks in GitHub checks and PR comments, and approve logged **Merge anyway** overrides.

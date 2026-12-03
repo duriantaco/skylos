@@ -37,6 +37,8 @@ Everything in Skylos is organized into **8 groups** so you can jump straight to 
 | [Dependency Scanning](./dependency-scanning.md) | Checking vulnerable packages, reachability, malicious packages, and exporting SBOMs (`skylos sbom`) |
 | [License Compliance](./license-compliance.md) | Checking dependency licenses and SBOM license lookup |
 | [Linting with Skylos](./python-linting.md) | Checking local import cycles and architecture layers (`skylos lint`) |
+| [Test Coverage](./test-coverage.md) | Checking overall and refactor-aware new-code test coverage from LCOV, Cobertura, JaCoCo, Go, and OpenCover (`--coverage-report`) |
+| [Code Duplication](./code-duplication.md) | Detecting copy-pasted code across languages with overall and refactor-aware new-code limits (`--duplication`) |
 | [Cleanup Queue](./cleanup.md) | Turning findings into a prioritized fix queue (`skylos cleanup`) and removing dead code (`skylos clean`) |
 | [Type Checking](./type-checking.md) | Running your project's installed type checker alongside Skylos (`--type-check`) |
 | [Profiling](./profiling.md) | Timing slow scanner phases and functions (`--profile`) |

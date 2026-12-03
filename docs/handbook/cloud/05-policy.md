@@ -29,7 +29,14 @@ the policy, not a scan result.
    **Require a completed dependency scan**, **Require resolved dependency
    versions**, **Require workspace custom-rule checks**. All are off by
    default.
-4. Select **Save policy** at the bottom of the page.
+4. Under **Test coverage & code duplication** (Workspace plan), set optional
+   percentage limits for overall or new-code test coverage (`min_coverage`,
+   `min_new_coverage`) and overall or new-code duplication (`max_duplication`,
+   `max_new_duplication`). Leave a field blank to keep it off.
+5. Optional: open **Import from SonarQube** (Workspace plan) to fill in
+   exclusions and gate limits from `sonar-project.properties`, a Sonar quality
+   gate JSON export, or `skylos sonar import` output without saving yet.
+6. Select **Save policy** at the bottom of the page.
 
 | Setting | Default | What it does |
 |:--|:--|:--|

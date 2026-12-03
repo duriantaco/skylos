@@ -33,6 +33,12 @@ Every scan page starts with the gate result: **PASS**, **FAIL**,
 project, branch, commit and time, then the **Quality gate conditions**
 table. The next chapter explains the result.
 
+When a scan includes test coverage (`--coverage-report`) or code duplication
+(`--duplication`), the scan page also shows a **Code health** panel with
+overall and new-code percentages, refactor-exemption counts, uncovered lines,
+and duplicated blocks. Every plan can view it; enforcing coverage and
+duplication thresholds requires the Workspace plan.
+
 ## The issue list
 
 Below the result, **All issues** lists what the scan found, grouped by

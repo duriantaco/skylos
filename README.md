@@ -87,6 +87,8 @@ No account or LLM required. Everything runs locally:
 skylos .                         # dead code (fast, default)
 skylos . -a                      # every check: security, secrets, dependencies, quality, AI-code mistakes
 skylos . -a --diff origin/main   # only findings on changed lines
+skylos . --coverage-report coverage.xml --min-new-coverage 80 --diff origin/main --gate
+skylos . --duplication --max-new-duplication 3 --diff origin/main --gate
 skylos . --gate                  # fail the build when local gate limits are exceeded
 skylos . --format pretty         # grouped report with code snippets (also: concise, json, sarif)
 skylos . --tui                   # keyboard-driven terminal triage
@@ -110,6 +112,8 @@ Step through saved security traces with `skylos explain REPORT.json --interactiv
 | Secrets | API keys, tokens, private credentials, high-entropy strings, leaked secrets in git history |
 | Dependencies | Known CVEs, static reachability (Python, JS/TS, Go, Rust), malicious packages, license policy, offline SBOM |
 | Quality | Complexity, deep nesting, duplicate branches, long functions, inconsistent returns, import cycles |
+| Test coverage | Overall and refactor-aware new-code line coverage from LCOV, Cobertura, JaCoCo, Go `coverprofile`, and OpenCover ([guide](./docs/test-coverage.md)) |
+| Code duplication | Multi-language copy-paste detection with overall and refactor-aware new-code limits ([guide](./docs/code-duplication.md)) |
 | Dead code | Unused functions, classes, imports, files, and dependencies (framework-aware: FastAPI, Django, Flask, Next.js, React, Laravel, ...) |
 | CI/CD & deployment | Risky GitHub Actions and GitLab CI, Dockerfiles, Docker Compose, systemd, Kubernetes |
 | LLM apps | Unsafe tool use, prompt-injection exposure, missing output validation |
@@ -249,7 +253,7 @@ test_command = "npm test"
 
 - **Silence one line with a reason:** `query = build_query(user_id)  # skylos: ignore[SKY-D211] user_id is an int from the router`
 - **Freeze existing findings:** `skylos baseline .` then scan with `--baseline` so only new issues fail.
-- **Other utilities:** `skylos whitelist`, `skylos rules`, `skylos cache stats|clear`, `skylos badge`, `skylos sonar import`, and `skylos feedback`.
+- **Other utilities:** `skylos whitelist`, `skylos rules`, `skylos cache stats|clear`, `skylos badge`, `skylos sonar import` (exclusions, coverage paths, `--quality-gate`, `--issues`), and `skylos feedback`.
 
 ---
 
@@ -276,11 +280,11 @@ test_command = "npm test"
 | Component | What it is for | How to use it |
 |---|---|---|
 | **Home & Projects** | One overview of every repository's gate status, branches, and scan history. | Sign in at [skylos.dev](https://skylos.dev), add repos or run `skylos cloud`, then open any project tab (**Overview**, **Issues**, **Pull requests**, **Scans**). |
-| **Pull Requests & Quality Gate** | Block failing PRs automatically and see exactly what caused a failure. | Connect CI with `skylos cicd init`. On paid plans, Admins/Owners can approve a logged **Merge anyway** override when needed. |
+| **Pull Requests & Quality Gate** | Block failing PRs automatically and see exactly what caused a failure, including uncovered lines and duplicate blocks. | Connect CI with `skylos cicd init`. On paid plans, Admins/Owners can approve a logged **Merge anyway** override when needed. |
 | **Issues & "Not Fixing"** | Track open issues across branches, assign owners, and manage approved exceptions with expiry dates. | Open any issue to inspect its trace and copy a **Fix brief**, or click **Not fixing this** to record a reason and expiry date. |
 | **Supply Chain** | Monitor vulnerable dependencies, reachability, license rules, and install risks across repos. | Upload scans via CI or `skylos cloud` and review flagged packages under **Supply chain**. |
 | **AI Oversight** (`Coding agents`, `AI app safety`, `Deep scans`) | Review coding-agent check runs, track LLM app guardrails, and run on-demand AI deep security scans. | Upload `skylos done` / `skylos defend` runs from CI or launch a Deep scan from the dashboard (uses credits). |
-| **Policy & Governance** | Set workspace-wide or per-project blocking rules, new-issue limits, custom rules, and fix-by deadlines. | Configure under **Policy** (Admins/Owners) and optionally pull rules into your repo with `skylos sync pull`. |
+| **Policy & Governance** | Set workspace-wide or per-project blocking rules, new-issue limits, coverage and duplication limits, custom rules, and fix-by deadlines. | Configure under **Policy** (Admins/Owners), import existing Sonar quality gates, and pull rules into your repo with `skylos sync pull`. |
 | **Fixes & Cleanup** | Turn findings into ready-to-paste agent fix briefs, automatic fix PRs, or weekly cleanup PRs. | Copy a **Fix brief** from an issue, or enable automatic fix / weekly cleanup PRs in project settings. |
 | **Audit Evidence & Compliance Reports** | Keep an audit log of gate runs, overrides, and policy changes, and export compliance packets (e.g. SOC 2). | View logs in **Audit evidence**, generate packets in **Compliance reports** (uses credits), or verify signed verdicts with `skylos verify-verdict`. |
 | **Settings, Integrations & Billing** | Manage team roles (Viewer/Member/Admin/Owner), SSO/2FA, tokens, alerts, plans, and credits. | Connect GitHub, Slack, Discord, Jira, or webhooks under **Settings**; manage plans and credits under **Billing** (or check balance with `skylos credits`). |
@@ -397,6 +401,7 @@ Browse every guide grouped by topic in **[Docs & Guides](./docs/README.md)**, or
 - **[Skylos Cloud Guide](./docs/skylos-cloud.md)** — every Cloud component and how to use it
 - **[Agent Hooks](./docs/agent-hooks.md)** & **[Done Gate](./docs/done-gate.md)** — coding-agent guardrails
 - **[First Gated PR](./docs/first-gated-pr.md)** & **[CI Platforms](./docs/ci-platforms.md)** — pull-request gates
+- **[Test Coverage](./docs/test-coverage.md)** & **[Code Duplication](./docs/code-duplication.md)** — refactor-aware coverage and copy-paste gates
 - **[CLI Output Modes](./docs/cli-output.md)** — formats, TUI, and exit codes
 - **[Rule Dictionary](./dictionary.md)** & **[Rules Reference](https://docs.skylos.dev/rules-reference)** — all `SKY-*` rules
 - **[Privacy & Network](./docs/privacy-and-network.md)** — what leaves your machine

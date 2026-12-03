@@ -55,7 +55,7 @@ A few commands have similar names. Keep these straight:
 
 | Command | What it does |
 |---|---|
-| `skylos PATH [PATH ...]` | Main scanner. Finds dead code by default; add `-a` to run all main checks (security, secrets, dependencies, quality, AI-code mistakes). Useful flags: `--diff origin/main`, `--gate`, `--type-check`, `--ai-review`, `--profile`, `--format pretty\|concise\|json\|sarif`, `--tui`. |
+| `skylos PATH [PATH ...]` | Main scanner. Finds dead code by default; add `-a` to run all main checks (security, secrets, dependencies, quality, AI-code mistakes). Useful flags: `--diff origin/main`, `--gate`, `--coverage-report`, `--min-coverage`, `--min-new-coverage`, `--duplication`, `--max-duplication`, `--max-new-duplication`, `--code-health-base`, `--type-check`, `--ai-review`, `--profile`, `--format pretty\|concise\|json\|sarif`, `--tui`. |
 | `skylos lint [PATH]` | Checks local Python and JS/TS import cycles and configured architecture layers. |
 | `skylos debt [path]` | Calculates a technical-debt score and ranks hotspot files and trends. |
 | `skylos report [PATH \| REPORT.json]` | Generates a shareable one-page HTML or Markdown report (runs `-a` locally or reuses a saved JSON scan). |
@@ -68,7 +68,7 @@ A few commands have similar names. Keep these straight:
 | `skylos clean [path] [--dry-run\|--apply]` | Previews or removes unused Python imports and functions. |
 | `skylos cleanup [path] [--from-report REPORT]` | Turns static findings into a prioritized cleanup queue for you or a coding agent. |
 
-**Guides:** [CLI Output Modes](./cli-output.md) · [Security Traces](./security-traces.md) · [Secret Scanning](./secret-scanning.md) · [Dependency Scanning](./dependency-scanning.md) · [License Compliance](./license-compliance.md) · [Linting](./python-linting.md) · [Cleanup Queue](./cleanup.md) · [Type Checking](./type-checking.md) · [Profiling](./profiling.md)
+**Guides:** [CLI Output Modes](./cli-output.md) · [Security Traces](./security-traces.md) · [Secret Scanning](./secret-scanning.md) · [Dependency Scanning](./dependency-scanning.md) · [License Compliance](./license-compliance.md) · [Linting](./python-linting.md) · [Test Coverage](./test-coverage.md) · [Code Duplication](./code-duplication.md) · [Cleanup Queue](./cleanup.md) · [Type Checking](./type-checking.md) · [Profiling](./profiling.md)
 
 ---
 
@@ -172,7 +172,7 @@ A few commands have similar names. Keep these straight:
 | `skylos cache stats [path]` | Shows local cache size. |
 | `skylos cache clear [path]` | Clears cached run data. |
 | `skylos badge [--plain]` | Generates a Skylos status badge snippet for your README. |
-| `skylos sonar import [properties_file]` | Creates a Skylos migration plan (and optional `skylos.toml`) from `sonar-project.properties`. |
+| `skylos sonar import [properties_file] [--quality-gate FILE] [--issues FILE] [--write-config]` | Builds a Skylos migration plan (and optional `skylos.toml` plus Cloud policy JSON) from `sonar-project.properties`, Sonar quality gate exports, and reviewed issues. |
 | `skylos feedback [--github] [--print] [--type bug\|wrong-finding\|idea\|question]` | Opens a prefilled bug/feedback form you review before sending (never attaches code or secrets). |
 
 **Guides:** [Rule Dictionary](../dictionary.md) · [Privacy & Network](./privacy-and-network.md) · [VulnHunter Rules](./vulnhunter-rules.md)

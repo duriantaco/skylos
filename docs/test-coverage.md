@@ -100,3 +100,10 @@ exemptions and use strict raw diff lines, set `refactor_aware = false` or pass
   gate compares the underlying counts before rounding percentages for display.
   Set `min_new_coverage` for scans that use `--diff`, `--diff-base`, or
   `--code-health-base`.
+
+## Skylos Cloud
+
+When you upload a scan with `--coverage-report` (and `--code-health-base` on full PR scans), Skylos sends a small summary without source code (counts, percentages, refactor exemptions, and up to 10 uncovered files with line numbers):
+
+- **Every plan** sees the **Code health** panel on the scan page.
+- **Workspace plans** can enforce `min_coverage` and `min_new_coverage` under **Policy**, sync those limits to CI (`skylos sync pull`), list uncovered files in GitHub checks and PR comments, and approve logged **Merge anyway** overrides.
