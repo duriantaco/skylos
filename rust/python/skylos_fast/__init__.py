@@ -10,17 +10,24 @@
 #       ...
 
 from skylos_fast.skylos_fast import (
-    discover_files,
-    detect_clone_pairs,
-    compute_similarity,
     analyze_coupling,
+    compute_similarity,
+    detect_clone_pairs,
+    discover_files,
     find_cycles,
 )
 
 __all__ = [
-    "discover_files",
-    "detect_clone_pairs",
-    "compute_similarity",
     "analyze_coupling",
+    "compute_similarity",
+    "detect_clone_pairs",
+    "discover_files",
     "find_cycles",
 ]
+
+try:
+    from skylos_fast.skylos_fast import DuplicationLimitExceeded, find_duplicated_blocks
+except ImportError:
+    pass
+else:
+    __all__ += ["DuplicationLimitExceeded", "find_duplicated_blocks"]

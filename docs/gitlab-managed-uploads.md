@@ -71,6 +71,13 @@ as a missing pre-commit policy, which do not have a source-file location.
 Cloud stores these findings without inventing inline MR comment positions.
 No pre-commit or type-checker setup is required merely to upload a report.
 
+When enforcing new-code coverage or duplication for a merge request, add
+`--code-health-base "$CI_MERGE_REQUEST_DIFF_BASE_SHA"` to the full upload and
+make the comparison commit available in the checkout. Provide a coverage
+report through `--coverage-report` and enable duplication with `--duplication`
+as required by your policy. Cloud checks the comparison commit against the
+verified merge request.
+
 Use the separate native Code Quality job when you also need GitLab's native
 artifact UI. `--format gitlab` alone does not auto-upload and rejects findings
 without representable file locations. It can be combined with `--upload` when

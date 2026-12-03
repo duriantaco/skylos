@@ -21,14 +21,10 @@ except ImportError:
 def test_parse_sonar_properties_handles_comments_and_lists(tmp_path: Path):
     props = tmp_path / "sonar-project.properties"
     props.write_text(
-        "\n".join(
-            [
-                "# comment",
-                "sonar.projectKey = acme-api",
-                "sonar.sources=src,apps/api",
-                "sonar.exclusions=**/generated/**, dist/**",
-            ]
-        ),
+        "# comment\n"
+        "sonar.projectKey = acme-api\n"
+        "sonar.sources=src,apps/api\n"
+        "sonar.exclusions=**/generated/**, dist/**\n",
         encoding="utf-8",
     )
 
@@ -60,10 +56,37 @@ def test_build_sonar_migration_plan_maps_sources_and_exclusions():
         == "skylos apps/api --danger --quality --ai-defects --upload"
     )
     assert plan["skylos"]["suite_command"] == "skylos suite apps/api --upload"
-    assert plan["skylos"]["config"]["exclude"] == [
-        "**/generated/**",
-        "**/migrations/**",
-    ]
+    assert plan["skylos"]["config"]["exclude"] == ["**/generated/**"]
+    assert plan["skylos"]["config"]["test_coverage"] == {
+        "exclude": ["**/migrations/**"]
+    }
+    assert plan["sonar"]["exclusions"] == ["**/generated/**"]
+    assert plan["sonar"]["coverage_exclusions"] == ["**/migrations/**"]
+    assert any(
+        "sonar.coverage.exclusions" in note for note in plan["manual_review"]
+    )
+
+
+def test_build_sonar_migration_plan_preserves_multiple_sources_and_scoped_exclusions():
+    plan = build_sonar_migration_plan(
+        {
+            "sonar.sources": "src,apps/api",
+            "sonar.exclusions": "**/generated/**",
+            "sonar.coverage.exclusions": "**/migrations/**",
+            "sonar.cpd.exclusions": "**/proto/**",
+            "sonar.test.exclusions": "**/fixtures/**",
+        }
+    )
+
+    assert (
+        plan["skylos"]["recommended_command"]
+        == "skylos src apps/api --danger --quality --ai-defects --upload"
+    )
+    assert plan["skylos"]["suite_command"] == "skylos suite . --upload"
+    assert plan["skylos"]["config"]["exclude"] == ["**/generated/**"]
+    assert plan["sonar"]["coverage_exclusions"] == ["**/migrations/**"]
+    assert plan["sonar"]["cpd_exclusions"] == ["**/proto/**"]
+    assert plan["sonar"]["test_exclusions"] == ["**/fixtures/**"]
 
 
 PROPERTIES = (
@@ -112,7 +135,7 @@ def test_write_config_never_replaces_local_gate_or_excludes(tmp_path, capsys):
     assert after["exclude"] == ["legacy"]
     assert dependency_baseline_policy_locked(after) is False
     assert "Not written: Skylos settings already apply here" in out
-    assert 'exclude = ["**/generated/**", "**/migrations/**"]' in out
+    assert 'exclude = ["**/generated/**"]' in out
 
 
 def test_parent_settings_also_block_a_nearer_file(tmp_path, capsys):
@@ -137,16 +160,20 @@ def test_write_config_creates_a_local_skylos_toml_when_none_applies(tmp_path, ca
 
     assert code == 0
     assert (root / "skylos.toml").read_text(encoding="utf-8") == (
-        'exclude = ["**/generated/**", "**/migrations/**"]\n'
+        'exclude = ["**/generated/**"]\n\n'
+        "[test_coverage]\n"
+        'exclude = ["**/migrations/**"]\n'
     )
     assert not (root / ".skylos").exists()
-    assert config["exclude"] == ["**/generated/**", "**/migrations/**"]
+    assert config["exclude"] == ["**/generated/**"]
+    assert config["test_coverage"]["exclude"] == ["**/migrations/**"]
     assert dependency_baseline_policy_locked(config) is False
     report = json.loads(out[: out.rindex("}") + 1])
     assert report["skylos"]["config"] == {
-        "exclude": ["**/generated/**", "**/migrations/**"]
+        "exclude": ["**/generated/**"],
+        "test_coverage": {"exclude": ["**/migrations/**"]},
     }
-    assert any("[tool.skylos.gate]" in note for note in report["manual_review"])
+    assert any("--quality-gate" in note for note in report["manual_review"])
 
 
 def test_config_output_must_be_a_new_toml_file(tmp_path, capsys):
@@ -186,3 +213,133 @@ def test_toml_text_round_trips_awkward_patterns():
     text = skylos_toml_text({"exclude": patterns})
 
     assert tomllib.loads(text) == {"exclude": patterns}
+
+
+def test_sonar_import_maps_quality_gate_coverage_reports_and_triage(tmp_path, capsys):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".git").mkdir()
+    (root / "sonar-project.properties").write_text(
+        "sonar.projectKey=acme-core\n"
+        "sonar.projectName=Acme Core\n"
+        "sonar.sources=src\n"
+        "sonar.exclusions=**/generated/**\n"
+        "sonar.coverage.exclusions=**/migrations/**\n"
+        "sonar.cpd.exclusions=**/proto/**\n"
+        "sonar.python.coverage.reportPaths=coverage.xml\n"
+        "sonar.javascript.lcov.reportPaths=web/lcov.info\n",
+        encoding="utf-8",
+    )
+    gate_file = root / "sonar-gate.json"
+    gate_file.write_text(
+        json.dumps(
+            {
+                "name": "Acme Strict",
+                "conditions": [
+                    {"metric": "new_coverage", "op": "LT", "error": "85"},
+                    {"metric": "coverage", "op": "LT", "error": "70.5"},
+                    {"metric": "new_duplicated_lines_density", "op": "GT", "error": "3"},
+                    {"metric": "duplicated_lines_density", "op": "GT", "error": "5"},
+                    {"metric": "new_vulnerabilities", "op": "GT", "error": "0"},
+                    {"metric": "new_blocker_violations", "op": "GT", "error": "0"},
+                    {"metric": "new_maintainability_rating", "op": "GT", "error": "1"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    issues_file = root / "sonar-issues.json"
+    issues_file.write_text(
+        json.dumps(
+            {
+                "issues": [
+                    {
+                        "key": "AX1",
+                        "rule": "python:S1234",
+                        "component": "acme-core:src/auth.py",
+                        "line": 42,
+                        "status": "RESOLVED",
+                        "resolution": "FALSE-POSITIVE",
+                        "message": "Checked safe input",
+                        "comments": [{"markdown": "Validated upstream"}],
+                        "updateDate": "2026-10-01T12:00:00+0000",
+                    },
+                    {
+                        "key": "AX2",
+                        "rule": "python:S5678",
+                        "component": "acme-core:src/legacy.py",
+                        "textRange": {"startLine": 19},
+                        "issueStatus": "ACCEPTED",
+                        "message": "Legacy code scheduled for removal",
+                    },
+                    {
+                        "key": "AX3",
+                        "rule": "python:S9999",
+                        "component": "acme-core:src/open.py",
+                        "line": 7,
+                        "status": "OPEN",
+                        "message": "Still open",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    code, out = _run(
+        root,
+        "--quality-gate",
+        str(gate_file),
+        "--issues",
+        str(issues_file),
+        "--write-config",
+        capsys=capsys,
+    )
+
+    assert code == 0
+    report = json.loads(out[: out.rindex("}") + 1])
+    assert report["schema_version"] == 1
+    assert report["sonar"]["coverage_reports"] == ["coverage.xml", "web/lcov.info"]
+    assert "--coverage-report coverage.xml" in report["skylos"]["recommended_command"]
+    assert "--duplication" in report["skylos"]["recommended_command"]
+
+    cloud_gate = report["skylos"]["cloud_policy"]["gate"]
+    assert cloud_gate["min_new_coverage"] == 85.0
+    assert cloud_gate["min_coverage"] == 70.5
+    assert cloud_gate["max_new_duplication"] == 3.0
+    assert cloud_gate["max_duplication"] == 5.0
+    assert cloud_gate["mode"] == "both"
+    assert cloud_gate["by_category"] == {"SECURITY": 0}
+    assert cloud_gate["by_severity"] == {"CRITICAL": 0}
+
+    assert report["quality_gate"]["name"] == "Acme Strict"
+    assert [item["metric"] for item in report["quality_gate"]["unmapped_conditions"]] == [
+        "new_maintainability_rating"
+    ]
+
+    triage = report["triage_decisions"]
+    assert triage["total_issues_scanned"] == 3
+    assert triage["total_reviewed_decisions"] == 2
+    assert triage["by_disposition"] == {"false_positive": 1, "risk_accepted": 1}
+    assert triage["decisions"][0]["file"] == "src/auth.py"
+    assert triage["decisions"][0]["comment"] == "Validated upstream"
+    assert triage["decisions"][1]["line"] == 19
+
+    loaded = load_config(root)
+    assert loaded["exclude"] == ["**/generated/**"]
+    assert loaded["test_coverage"]["reports"] == ["coverage.xml", "web/lcov.info"]
+    assert loaded["test_coverage"]["exclude"] == ["**/migrations/**"]
+    assert loaded["duplication"]["exclude"] == ["**/proto/**"]
+    assert loaded["gate"]["min_new_coverage"] == 85.0
+    assert loaded["gate"]["max_new_duplication"] == 3.0
+
+
+def test_sonar_import_rejects_invalid_quality_gate_json(tmp_path, capsys):
+    root = _repo(tmp_path)
+    bad_gate = root / "bad-gate.json"
+    bad_gate.write_text('{"name":"Broken"}', encoding="utf-8")
+
+    code, out = _run(root, "--quality-gate", str(bad_gate), capsys=capsys)
+
+    assert code == 2
+    assert "Sonar import failed" in out
