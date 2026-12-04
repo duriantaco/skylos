@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import ast
 from typing import Any
+from weakref import WeakKeyDictionary
+
+_MODULE_SHARED_CACHE: WeakKeyDictionary[ast.AST, dict[str, Any]] = WeakKeyDictionary()
 
 ROUTE_DECORATOR_NAMES = frozenset(
     {
@@ -941,6 +944,52 @@ class UntrustedSourceIndex:
         self._module_parser_factory_cache = frozenset(factories)
         return self._module_parser_factory_cache
 
+    def _shared_module_state(self) -> dict[str, Any]:
+        state = _MODULE_SHARED_CACHE.get(self.module)
+        if state is None:
+            state = {}
+            _MODULE_SHARED_CACHE[self.module] = state
+        return state
+
+    def _module_parents(self) -> dict[int, ast.AST]:
+        if self._parents is not None:
+            return self._parents
+        state = self._shared_module_state()
+        parents = state.get("parents")
+        if parents is None:
+            parents = {
+                id(child): parent
+                for parent in ast.walk(self.module)
+                for child in ast.iter_child_nodes(parent)
+            }
+            state["parents"] = parents
+        self._parents = parents
+        return parents
+
+    def _module_unsafe_roots(self) -> tuple[frozenset[str], bool]:
+        if self._unsafe_import_roots is not None:
+            return self._unsafe_import_roots
+        state = self._shared_module_state()
+        unsafe = state.get("unsafe_import_roots")
+        if unsafe is None:
+            unsafe = _unsafe_import_roots(self.module)
+            state["unsafe_import_roots"] = unsafe
+        self._unsafe_import_roots = unsafe
+        return unsafe
+
+    def _sanitized_module_bindings(self) -> dict[str, str | None]:
+        state = self._shared_module_state()
+        base = state.get("sanitized_module_bindings")
+        if base is None:
+            raw = _scope_bindings(self.module)
+            unsafe, unknown_global_write = self._module_unsafe_roots()
+            base = {
+                name: (None if (name in unsafe or unknown_global_write) else val)
+                for name, val in raw.items()
+            }
+            state["sanitized_module_bindings"] = base
+        return base
+
     def _import_bindings_for(self, func: ast.AST | None) -> dict[str, str | None]:
         if self.module is None:
             return {}
@@ -948,34 +997,33 @@ class UntrustedSourceIndex:
         cached = self._import_bindings_cache.get(key)
         if cached is not None:
             return cached
-        scopes = [self.module]
-        if func is not None:
-            if self._parents is None:
-                self._parents = {
-                    id(child): parent
-                    for parent in ast.walk(self.module)
-                    for child in ast.iter_child_nodes(parent)
-                }
-            chain: list[ast.AST] = []
-            current: ast.AST | None = func
-            while current is not None and current is not self.module:
-                if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    chain.append(current)
-                current = self._parents.get(id(current))
-            scopes.extend(reversed(chain))
-        bindings: dict[str, str | None] = {}
-        for scope in scopes:
+        base = self._sanitized_module_bindings()
+        if func is None:
+            self._import_bindings_cache[key] = base
+            return base
+        parents = self._module_parents()
+        chain: list[ast.AST] = []
+        current: ast.AST | None = func
+        while current is not None and current is not self.module:
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                chain.append(current)
+            current = parents.get(id(current))
+        local_layers: list[dict[str, str | None]] = []
+        for scope in reversed(chain):
             scope_bindings = self._scope_bindings_cache.get(id(scope))
             if scope_bindings is None:
                 scope_bindings = _scope_bindings(scope)
                 self._scope_bindings_cache[id(scope)] = scope_bindings
-            bindings.update(scope_bindings)
-        if self._unsafe_import_roots is None:
-            self._unsafe_import_roots = _unsafe_import_roots(self.module)
-        unsafe, unknown_global_write = self._unsafe_import_roots
-        for name in bindings:
-            if name in unsafe or unknown_global_write:
-                bindings[name] = None
+            if scope_bindings:
+                local_layers.append(scope_bindings)
+        if not local_layers:
+            self._import_bindings_cache[key] = base
+            return base
+        bindings = dict(base)
+        unsafe, unknown_global_write = self._module_unsafe_roots()
+        for layer in local_layers:
+            for name, val in layer.items():
+                bindings[name] = None if (name in unsafe or unknown_global_write) else val
         self._import_bindings_cache[key] = bindings
         return bindings
 
