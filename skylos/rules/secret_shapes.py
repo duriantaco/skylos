@@ -1348,14 +1348,476 @@ def _secret_parameter_at(uri: str, query_start: int, token_start) -> bool:
     return False
 
 
-def _in_file_path(line: str, start: int, end: int) -> bool:
+_MAX_ANCHOR_CHUNK_LEN = 512
+_MAX_ANCHOR_CONTEXT_LEN = 128
+_RELATIVE_URL_PATH_SEGMENT_RE = re.compile(
+    r"(?:(?P<ns>[A-Za-z][A-Za-z0-9_-]{0,15}):)?[\w.~-]+"
+)
+_FRAGMENT_NAMESPACE_RE = re.compile(r"^(?P<ns>[A-Za-z][A-Za-z0-9_-]{0,15}):(?P<rest>.+)$")
+_RELATIVE_ANCHOR_FRAGMENT_RE = re.compile(r"[A-Za-z0-9._/-]+")
+_DOCUMENTATION_HREF_PREFIX_RE = re.compile(
+    r"<a[ \t]+href[ \t]*=[ \t]*\Z", re.IGNORECASE
+)
+_DOCUMENTATION_HREF_SUFFIX_RE = re.compile(r"[ \t]*>[^<\r\n]*</a[ \t]*>", re.IGNORECASE)
+_DOCUMENTATION_REF_PREFIX_RE = re.compile(
+    r"""[ \t]*(?:-[ \t]+|\{[ \t]*)?(?:\$ref|"\$ref"|'\$ref')[ \t]*:[ \t]*"""
+)
+_ANCHOR_CAMEL_WORD_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
+_CONSONANT_RUN_RE = re.compile(r"[^aeiouyAEIOUY]{6,}")
+_VOWEL_RE = re.compile(r"[aeiouyAEIOUY]")
+_SHORT_INDEX_PART_RE = re.compile(
+    r"[0-9]{1,8}|[A-Za-z]{1,3}[0-9]{1,4}|[0-9]{1,4}[A-Za-z]{1,3}"
+)
+_ALPHA_WITH_OPTIONAL_SUFFIX_RE = re.compile(
+    r"^(?:[0-9]{1,4}(?:st|nd|rd|th)?)?(?P<alpha>[A-Za-z]+)(?:[vV][0-9]{1,2}|[0-9]{1,4})?$"
+)
+
+
+def _is_readable_alpha_word(word: str) -> bool:
+    if len(word) < 4:
+        return True
+    sub_words = _ANCHOR_CAMEL_WORD_RE.findall(word)
+    if len(sub_words) >= 3 and len(word) / len(sub_words) < 3.5:
+        return False
+    if len(word) >= 8 and len(_VOWEL_RE.findall(word)) / len(word) < 0.22:
+        return False
+    return all(
+        len(sub) < 4 or (_VOWEL_RE.search(sub) and not _CONSONANT_RUN_RE.search(sub))
+        for sub in sub_words
+    )
+
+
+def _is_readable_anchor_part(part: str) -> bool:
+    if _SHORT_INDEX_PART_RE.fullmatch(part):
+        return True
+    match = _ALPHA_WITH_OPTIONAL_SUFFIX_RE.fullmatch(part)
+    return bool(match and _is_readable_alpha_word(match.group("alpha")))
+
+
+def _valid_relative_url_segment(segment: str) -> bool:
+    if segment in (".", ".."):
+        return True
+    match = _RELATIVE_URL_PATH_SEGMENT_RE.fullmatch(segment)
+    if match is None or _CREDENTIAL_PATH_MARKER_RE.search(segment):
+        return False
+    ns = match.group("ns")
+    return not (ns and _SECRET_PARAM_NAME_RE.search(ns))
+
+
+def _has_relative_path_anchor(path_part: str) -> bool:
+    return path_part.startswith(("/", "./", "../")) or bool(
+        _FILE_EXTENSION_RE.search(path_part)
+    )
+
+
+def _is_public_relative_path(path_part: str, fragment: str) -> bool:
+    if "\\" in path_part or path_part.startswith("//"):
+        return False
+    if not path_part:
+        return fragment.startswith("/")
+    if not _has_relative_path_anchor(path_part):
+        return False
+    segments = [part for part in path_part.split("/") if part]
+    return bool(segments) and all(
+        _valid_relative_url_segment(segment) for segment in segments
+    )
+
+
+def _strip_safe_fragment_namespace(fragment: str) -> str | None:
+    normalized = fragment.replace("%20", "-")
+    ns_match = _FRAGMENT_NAMESPACE_RE.match(normalized)
+    if ns_match is None:
+        return normalized
+    if _SECRET_PARAM_NAME_RE.search(ns_match.group("ns")):
+        return None
+    return ns_match.group("rest")
+
+
+def _fragment_has_credential_prefix(normalized: str) -> bool:
+    slash_segments = [seg for seg in normalized.split("/") if seg]
+    if not slash_segments:
+        return True
+    return any(_CREDENTIAL_PATH_MARKER_RE.search(seg) for seg in slash_segments[:-1])
+
+
+def _is_readable_anchor_fragment(fragment: str) -> bool:
+    if not fragment:
+        return False
+    normalized = _strip_safe_fragment_namespace(fragment)
+    if (
+        not normalized
+        or _RELATIVE_ANCHOR_FRAGMENT_RE.fullmatch(normalized) is None
+        or _fragment_has_credential_prefix(normalized)
+    ):
+        return False
+    parts = [part for part in re.split(r"[-_./]", normalized) if part]
+    return bool(parts) and all(_is_readable_anchor_part(part) for part in parts)
+
+
+def _is_public_relative_url_anchor(chunk: str, token_offset: int) -> bool:
+    """``/api-docs/buy/search#section-1`` or ``./guide.html#section-1``: a
+    relative URL path with a readable anchor fragment, where the candidate
+    token lies strictly inside the fragment (never in the path), with no query
+    string, no backslashes, no credential path markers, and no ``=`` params."""
+    if len(chunk) > _MAX_ANCHOR_CHUNK_LEN or "#" not in chunk or "?" in chunk:
+        return False
+    hash_pos = chunk.find("#")
+    if token_offset <= hash_pos:
+        return False
+    path_part = chunk[:hash_pos]
+    fragment = chunk[hash_pos + 1 :]
+    return _is_public_relative_path(
+        path_part, fragment
+    ) and _is_readable_anchor_fragment(fragment)
+
+
+def _is_quoted_anchor_span(line: str, start: int, end: int) -> bool:
+    if start == 0 or end >= len(line):
+        return False
+    quote = line[start - 1]
+    return quote in ("'", '"') and line[end] == quote
+
+
+def _is_documentation_href(line: str, quote_start: int, quote_end: int) -> bool:
+    prefix = line[max(0, quote_start - _MAX_ANCHOR_CONTEXT_LEN) : quote_start]
+    suffix = line[quote_end + 1 : quote_end + 1 + _MAX_ANCHOR_CONTEXT_LEN]
+    return bool(
+        _DOCUMENTATION_HREF_PREFIX_RE.search(prefix)
+        and _DOCUMENTATION_HREF_SUFFIX_RE.match(suffix)
+    )
+
+
+def _is_documentation_ref(line: str, quote_start: int, quote_end: int) -> bool:
+    if (
+        quote_start > _MAX_ANCHOR_CONTEXT_LEN
+        or len(line) - quote_end > _MAX_ANCHOR_CONTEXT_LEN
+    ):
+        return False
+    key = line[:quote_start]
+    suffix = line[quote_end + 1 :].strip()
+    return _DOCUMENTATION_REF_PREFIX_RE.fullmatch(key) is not None and suffix in {
+        "",
+        ",",
+        "}",
+        "},",
+    }
+
+
+def _has_documentation_anchor_context(line: str, start: int, end: int) -> bool:
+    if not _is_quoted_anchor_span(line, start, end):
+        return False
+    return _is_documentation_href(line, start - 1, end) or _is_documentation_ref(
+        line, start - 1, end
+    )
+
+
+_TEXTMATE_SCOPE_ROOTS = frozenset(
+    {
+        "annotation",
+        "attribute",
+        "beginning",
+        "brackethighlighter",
+        "comment",
+        "constant",
+        "delimiter",
+        "entity",
+        "fenced_code",
+        "heading",
+        "identifier",
+        "invalid",
+        "keyword",
+        "markup",
+        "meta",
+        "metatag",
+        "namespace",
+        "number",
+        "operator",
+        "predefined",
+        "punctuation",
+        "regexp",
+        "source",
+        "storage",
+        "string",
+        "sublimelinter",
+        "support",
+        "tag",
+        "text",
+        "type",
+        "variable",
+    }
+)
+_TEXTMATE_SUBSEGMENT_RE = re.compile(
+    r"(?:c|objc)\+\+|[a-z]{1,20}(?:[-_][a-z]{1,20}){0,2}[0-9]{0,2}"
+)
+_MONACO_COLOR_RE = re.compile(rb"#?(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})")
+_MONACO_FONT_STYLE_RE = re.compile(
+    rb"|normal|none|(?:bold|italic|underline|strikethrough)"
+    rb"(?:[ \t]+(?:bold|italic|underline|strikethrough))*"
+)
+_MONACO_STYLE_FIELDS = {
+    b"foreground": _MONACO_COLOR_RE,
+    b"background": _MONACO_COLOR_RE,
+    b"fontStyle": _MONACO_FONT_STYLE_RE,
+}
+_MONACO_JSX_SUFFIXES = frozenset({".js", ".jsx", ".tsx"})
+_MAX_MONACO_SOURCE_BYTES = 1_000_000
+
+
+def _is_textmate_scope_subsegment(sub: str, *, is_root: bool) -> bool:
+    if is_root:
+        return sub in _TEXTMATE_SCOPE_ROOTS
+    if re.fullmatch(r"[0-9]{1,2}", sub):
+        return True
+    if len(sub) > 28 or _TEXTMATE_SUBSEGMENT_RE.fullmatch(sub) is None:
+        return False
+    alpha = re.sub(r"[^a-z]", "", sub)
+    return len(alpha) < 5 or bool(
+        _VOWEL_RE.search(alpha) and not _CONSONANT_RUN_RE.search(alpha)
+    )
+
+
+def _is_vowelless_quad(seg: str) -> bool:
+    alpha = re.sub(r"[^a-z]", "", seg)
+    return len(alpha) >= 4 and not _VOWEL_RE.search(alpha)
+
+
+def _is_textmate_scope_part(part: str) -> bool:
+    segments = part.split(".")
+    if (
+        not segments
+        or sum(1 for seg in segments if any(ch.isdigit() for ch in seg)) > 1
+        or sum(1 for seg in segments[1:] if _is_vowelless_quad(seg)) > 1
+    ):
+        return False
+    return all(
+        _is_textmate_scope_subsegment(seg, is_root=(index == 0))
+        for index, seg in enumerate(segments)
+    )
+
+
+def _is_textmate_selector(value: str) -> bool:
+    if len(value) > 192:
+        return False
+    parts = [part for part in re.split(r"[\s,]+", value.strip()) if part]
+    if not parts or not any("." in part for part in parts):
+        return False
+    return all(_is_textmate_scope_part(part) for part in parts)
+
+
+def _theme_property_name(node) -> bytes | None:
+    if node is None:
+        return None
+    if node.type == "property_identifier":
+        return node.text
+    if node.type == "string" and node.text is not None:
+        return node.text[1:-1]
+    return None
+
+
+def _theme_string_property(pair) -> tuple[bytes, bytes] | None:
+    if pair.type != "pair":
+        return None
+    name = _theme_property_name(pair.child_by_field_name("key"))
+    value = pair.child_by_field_name("value")
+    if name is None or value is None or value.type != "string" or value.text is None:
+        return None
+    return name, value.text[1:-1]
+
+
+def _theme_object_has_style(obj) -> bool:
+    seen = set()
+    for member in obj.named_children:
+        if member.type == "comment":
+            continue
+        parsed = _theme_string_property(member)
+        if parsed is None:
+            return False
+        name, value = parsed
+        if name in seen:
+            return False
+        seen.add(name)
+        if name == b"token":
+            continue
+        style = _MONACO_STYLE_FIELDS.get(name)
+        if style is None or style.fullmatch(value) is None:
+            return False
+    return len(seen) > 1
+
+
+def _exact_theme_string(root, start: int, end: int):
+    literal = root.descendant_for_byte_range(start, end)
+    if (
+        literal is None
+        or literal.type != "string"
+        or literal.start_byte != start
+        or literal.end_byte != end
+    ):
+        return None
+    return literal
+
+
+def _theme_token_object(root, start: int, value: bytes):
+    literal = _exact_theme_string(root, start - 1, start + len(value) + 1)
+    if literal is None:
+        return None
+    pair = literal.parent
+    if (
+        pair is None
+        or pair.type != "pair"
+        or pair.child_by_field_name("value") != literal
+    ):
+        return None
+    if _theme_string_property(pair) != (b"token", value):
+        return None
+    obj = pair.parent
+    return obj if obj is not None and obj.type == "object" else None
+
+
+def _is_json_theme_rule(obj) -> bool:
+    array = obj.parent
+    if array is None or array.type != "array":
+        return False
+    pair = array.parent
+    if (
+        pair is None
+        or pair.type != "pair"
+        or pair.child_by_field_name("value") != array
+    ):
+        return False
+    if _theme_property_name(pair.child_by_field_name("key")) != b"rules":
+        return False
+    container = pair.parent
+    return (
+        container is not None
+        and container.type == "object"
+        and container.parent is not None
+        and container.parent.type == "parenthesized_expression"
+    )
+
+
+def _unique_theme_json_properties(pairs) -> dict:
+    properties = dict(pairs)
+    if len(properties) != len(pairs):
+        raise ValueError("duplicate JSON property")
+    return properties
+
+
+def _reject_theme_json_constant(value: str):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _parse_theme_root(source: bytes, suffix: str):
+    from tree_sitter import Parser
+
+    from skylos.visitors.languages.typescript.core import TS_LANG, TSX_LANG
+
+    if suffix == ".json":
+        import json
+
+        json.loads(
+            source,
+            object_pairs_hook=_unique_theme_json_properties,
+            parse_constant=_reject_theme_json_constant,
+        )
+        # The TypeScript grammar treats unwrapped JSON object braces as a block.
+        source = b"(" + source + b"\n)"
+    language = TSX_LANG if suffix in _MONACO_JSX_SUFFIXES else TS_LANG
+    if language is None:
+        return None
+    root = Parser(language).parse(source).root_node
+    return None if root.has_error else root
+
+
+def _load_theme_context(rel_path: str, file_lines):
+    from pathlib import PurePosixPath
+
+    from skylos.core.source_encoding import ECMASCRIPT_SOURCE_SUFFIXES
+
+    suffix = PurePosixPath(rel_path).suffix.lower()
+    is_json = suffix == ".json"
+    if not is_json and suffix not in ECMASCRIPT_SOURCE_SUFFIXES:
+        return None
+    if sum(map(len, file_lines)) > _MAX_MONACO_SOURCE_BYTES:
+        return None
+    try:
+        lines = [line.encode("utf-8") for line in file_lines]
+        source = b"".join(lines)
+        if len(source) > _MAX_MONACO_SOURCE_BYTES:
+            return None
+        root = _parse_theme_root(source, suffix)
+    except (ImportError, RuntimeError, TypeError, ValueError):
+        return None
+    if root is None:
+        return None
+    # The scanner supplies character columns and may split lines at boundaries
+    # that tree-sitter does not count as newlines. Anchor to absolute bytes.
+    line_starts = [int(is_json)]
+    for line in lines:
+        line_starts.append(line_starts[-1] + len(line))
+    return root, line_starts, is_json
+
+
+class MonacoThemeContext:
+    """Prove an exact candidate is a string literal in a Monaco theme rule."""
+
+    def __init__(self, rel_path: str, file_lines) -> None:
+        self._rel_path = rel_path
+        self._lines = file_lines
+        self._parsed = None
+        self._loaded = False
+
+    def _candidate_line(self, value: str, line_number: int, col_pos: int) -> str | None:
+        if not self._lines or not 1 <= line_number <= len(self._lines) or col_pos < 1:
+            return None
+        line = self._lines[line_number - 1]
+        return line if line[col_pos : col_pos + len(value)] == value else None
+
+    def matches(self, key: str, value: str, line_number: int, col_pos: int) -> bool:
+        if key != "token" or not _is_textmate_selector(value):
+            return False
+        line = self._candidate_line(value, line_number, col_pos)
+        if line is None:
+            return False
+        if not self._loaded:
+            self._parsed = _load_theme_context(self._rel_path, self._lines)
+            self._loaded = True
+        if self._parsed is None:
+            return False
+        root, line_starts, is_json = self._parsed
+        start = line_starts[line_number - 1] + len(line[:col_pos].encode("utf-8"))
+        obj = _theme_token_object(root, start, value.encode("utf-8"))
+        return (
+            obj is not None
+            and (not is_json or _is_json_theme_rule(obj))
+            and _theme_object_has_style(obj)
+        )
+
+
+def _bounded_path_chunk(line: str, start: int, end: int) -> tuple[int, str] | None:
+    low_limit = max(0, start - _MAX_ANCHOR_CHUNK_LEN)
     low = start
-    while low > 0 and line[low - 1] not in _PATH_CHUNK_DELIMITERS:
+    while low > low_limit and line[low - 1] not in _PATH_CHUNK_DELIMITERS:
         low -= 1
+    if low > 0 and line[low - 1] not in _PATH_CHUNK_DELIMITERS:
+        return None
+    high_limit = min(len(line), end + _MAX_ANCHOR_CHUNK_LEN)
     high = end
-    while high < len(line) and line[high] not in _PATH_CHUNK_DELIMITERS:
+    while high < high_limit and line[high] not in _PATH_CHUNK_DELIMITERS:
         high += 1
-    return _is_file_path(line[low:high])
+    if high < len(line) and line[high] not in _PATH_CHUNK_DELIMITERS:
+        return None
+    return low, line[low:high]
+
+
+def _in_file_path(line: str, start: int, end: int) -> bool:
+    found = _bounded_path_chunk(line, start, end)
+    if found is None:
+        return False
+    low, chunk = found
+    return _is_file_path(chunk) or (
+        _is_public_relative_url_anchor(chunk, start - low)
+        and _has_documentation_anchor_context(line, low, low + len(chunk))
+    )
 
 
 def _is_file_path(chunk: str) -> bool:
