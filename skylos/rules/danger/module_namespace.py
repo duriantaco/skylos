@@ -10,6 +10,11 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from weakref import WeakKeyDictionary
+
+_MODULE_REBINDING_CACHE: WeakKeyDictionary[ast.AST, dict[str | None, tuple[bool, frozenset[str]]]] = WeakKeyDictionary()
+_ATTR_WRITE_CACHE: WeakKeyDictionary[ast.AST, tuple[frozenset[str], bool]] = WeakKeyDictionary()
+_MOCK_PATCHING_CACHE: WeakKeyDictionary[ast.AST, bool] = WeakKeyDictionary()
 
 # Reads of a namespace mapping that cannot rebind a global.
 _NAMESPACE_READ_METHODS = frozenset(
@@ -504,7 +509,17 @@ def module_rebinding(
     callable identity and effects without changing this helper's defaults."""
     if tree is None:
         return False, frozenset()
-    return _Analysis(
+    cacheable = (
+        not isolated_code_calls
+        and not isolated_namespace_reads
+        and rebound_events is None
+        and module_reads is None
+    )
+    if cacheable:
+        per_tree = _MODULE_REBINDING_CACHE.get(tree)
+        if per_tree is not None and module_name in per_tree:
+            return per_tree[module_name]
+    result = _Analysis(
         tree,
         module_name,
         parents,
@@ -513,6 +528,9 @@ def module_rebinding(
         rebound_events,
         module_reads,
     ).run()
+    if cacheable:
+        _MODULE_REBINDING_CACHE.setdefault(tree, {})[module_name] = result
+    return result
 
 
 def attribute_write_names(
@@ -528,9 +546,14 @@ def attribute_write_names(
     own if the module may have replaced it on the library module first.
     ``resolved_attribute_names`` optionally supplies source-proven literal keys,
     keyed by the key expression's AST identity; names alone prove nothing."""
+    if tree is None:
+        return frozenset(), False
+    cacheable = not isolated_writes and resolved_attribute_names is None
+    if cacheable and tree in _ATTR_WRITE_CACHE:
+        return _ATTR_WRITE_CACHE[tree]
     names: set[str] = set()
     computed = False
-    for node in ast.walk(tree) if tree is not None else ():
+    for node in ast.walk(tree):
         if id(node) in isolated_writes:
             continue
         if isinstance(node, ast.Attribute) and isinstance(
@@ -552,7 +575,10 @@ def attribute_write_names(
                 and node.args[0].id in {"self", "cls"}
             ):
                 computed = True
-    return frozenset(names), computed
+    result = (frozenset(names), computed)
+    if cacheable:
+        _ATTR_WRITE_CACHE[tree] = result
+    return result
 
 
 def has_mock_api_patching(tree: ast.AST | None) -> bool:
@@ -564,6 +590,8 @@ def has_mock_api_patching(tree: ast.AST | None) -> bool:
     """
     if tree is None:
         return False
+    if tree in _MOCK_PATCHING_CACHE:
+        return _MOCK_PATCHING_CACHE[tree]
     nodes = list(ast.walk(tree))
     bindings: dict[str, set[str]] = {}
     for node in nodes:
@@ -590,6 +618,7 @@ def has_mock_api_patching(tree: ast.AST | None) -> bool:
         if values & patch_paths
     }
     if not bindings:
+        _MOCK_PATCHING_CACHE[tree] = False
         return False
 
     def qualified(expr):
@@ -623,5 +652,7 @@ def has_mock_api_patching(tree: ast.AST | None) -> bool:
                 for name in qualified(node.func)
                 for prefix in ("unittest.mock.patch", "mock.patch")
             ):
+                _MOCK_PATCHING_CACHE[tree] = True
                 return True
+    _MOCK_PATCHING_CACHE[tree] = False
     return False

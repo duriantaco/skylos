@@ -606,10 +606,15 @@ class _Facts:
 
     def add(self, other):
         max_chains, distinct_origins = _CHAIN_POLICY.get()
+        select = None
         for kind in self.KINDS:
+            incoming = other.chains[kind]
+            if not incoming:
+                continue
             mine = self.chains[kind]
-            if kind == PARAMETER and other.chains[kind]:
-                select = _SELECT_UNTRUSTED_CHAINS.get()
+            if kind == PARAMETER:
+                if select is None:
+                    select = _SELECT_UNTRUSTED_CHAINS.get()
                 if select is not None:
                     # Only this call's actual arguments can tell which formal
                     # supplies an untrusted value. Keep bounded paths per formal.
@@ -617,23 +622,29 @@ class _Facts:
                         groups = _ParameterChains()
                         groups.add(mine, select, max_chains)
                         self.chains[kind] = mine = groups
-                    mine.add(other.chains[kind], select, max_chains)
+                    mine.add(incoming, select, max_chains)
                     continue
-            if kind == UNTRUSTED and other.chains[kind]:
-                select = _SELECT_UNTRUSTED_CHAINS.get()
+            if kind == UNTRUSTED:
+                if select is None:
+                    select = _SELECT_UNTRUSTED_CHAINS.get()
                 if select is not None:
-                    if not mine and len(other.chains[kind]) == 1:
-                        mine.extend(other.chains[kind])
+                    if not mine and len(incoming) == 1:
+                        mine.extend(incoming)
                     else:
-                        mine[:] = select(set(mine).union(other.chains[kind]), max_chains)
+                        mine[:] = select(set(mine).union(incoming), max_chains)
                     continue
-            for chain in other.chains[kind]:
-                if distinct_origins and _origin_kept(mine, chain):
+            if len(mine) >= max_chains:
+                continue
+            seen_origins = {c[0] for c in mine if c} if distinct_origins else None
+            for chain in incoming:
+                if distinct_origins and chain and chain[0] in seen_origins:
                     continue
-                if len(mine) >= max_chains:
-                    break
                 if chain not in mine:
                     mine.append(chain)
+                    if seen_origins is not None and chain:
+                        seen_origins.add(chain[0])
+                    if len(mine) >= max_chains:
+                        break
         return self
 
     def then(self, step):
@@ -1249,6 +1260,8 @@ class _Project:
         self._module_cache = {}
         self._global_refs = {}
         self.subscript_stores_by_name = {}
+        self.attr_mutations_by_name = {}
+        self.attr_escapes_by_name = {}
         self._sites_active = set()
         self._config_index = None
         self._django_views = {}
@@ -1469,6 +1482,14 @@ class _Project:
                     key = base.attr
                 if key is not None:
                     self.subscript_stores_by_name.setdefault(key, []).append((unit, target, value, statement, scope))
+            for attr_name, entries in unit.attr_mutations.items():
+                bucket = self.attr_mutations_by_name.setdefault(attr_name, [])
+                for call, scope in entries:
+                    bucket.append((unit, call, scope))
+            for attr_name, entries in unit.attr_escapes.items():
+                bucket = self.attr_escapes_by_name.setdefault(attr_name, [])
+                for call, scope in entries:
+                    bucket.append((unit, call, scope))
 
     def import_map(self, unit):
         cached = self._import_maps.get(id(unit))
@@ -3528,6 +3549,9 @@ class _Tracer:
         self.import_cyclic = set()
         self.local_memo = {}
         self.limited = 0
+        self.work_limited = 0
+        self.depth_limited = 0
+        self.depth_memo = {}
         self.trace_memo = {}
         self.summary_memo = {}
         self.string_constructor_memo = {}
@@ -3537,6 +3561,7 @@ class _Tracer:
         self.unit_runtime_stable = {}
         self.process_members = {}
         self.plain_model_memo = {}
+        self._mutable_attr_memo = {}
         self._django_uuid_paths = None
         self._stdin_sink_scope = None
 
@@ -3544,12 +3569,56 @@ class _Tracer:
         self.limited += 1
         return _Facts.leaf(INCOMPLETE, _step(unit, node, text))
 
+    def _limit_work(self, unit, node, text):
+        self.work_limited += 1
+        return self._limit(unit, node, text)
+
+    def _limit_depth(self, unit, node, text):
+        self.depth_limited += 1
+        return self._limit(unit, node, text)
+
+    def _lookup_depth_memo(self, memo, key):
+        entry = self.depth_memo.get((id(memo), key))
+        if entry is None:
+            return None
+        cached_depth, cached_facts = entry
+        if len(self.active_params) < cached_depth:
+            return None
+        self.limited += 1
+        self.depth_limited += 1
+        return cached_facts
+
+    def _store_depth_memo(self, memo, key, entry_depth, value):
+        cache_key = (id(memo), key)
+        existing = self.depth_memo.get(cache_key)
+        if existing is None or entry_depth < existing[0]:
+            self.depth_memo[cache_key] = (entry_depth, value)
+
+    def _commit_memo_entries(
+        self, memo, key, entry_depth, merged, members, work_limited, depth_limited
+    ):
+        if self.work_limited != work_limited:
+            return
+        depth_hit = self.depth_limited != depth_limited
+        for member_memo, member_key, member_depth in members:
+            value = self.provisional.get(member_key)
+            if value is None:
+                continue
+            if depth_hit:
+                self._store_depth_memo(member_memo, member_key, member_depth, value)
+            else:
+                member_memo[member_key] = value
+        if depth_hit:
+            self._store_depth_memo(memo, key, entry_depth, merged)
+        else:
+            memo[key] = merged
+
     def trace(self, unit, scope, expr, env=None):
         if expr is None:
             return _Facts()
         self.work += 1
         if self.work > _MAX_WORK:
-            return self._limit(unit, expr, "analysis budget reached")
+            return self._limit_work(unit, expr, "analysis budget reached")
         key = ("expr", id(expr), id(scope), _env_key(env))
         return self._memoized(self.trace_memo, key, lambda: self._trace_guarded(unit, scope, expr, env))
 
@@ -3557,14 +3626,15 @@ class _Tracer:
         try:
             return self._trace(unit, scope, expr, env)
         except RecursionError:
-            return self._limit(unit, expr, "expression too deep to follow")
+            return self._limit_depth(unit, expr, "expression too deep to follow")
 
     def _memoized(self, memo, key, compute):
         """``compute()`` once per key, also inside cycles. A key already being
         computed is a cycle: it reads the latest provisional value of that key.
         The cycle's head recomputes the cycle until no provisional value grows
-        (a least fixpoint), then stores every member's value. Nothing is stored
-        when an analysis limit was hit."""
+        (a least fixpoint), then stores every member's value. Work-exhausted
+        results are never cached; caller-depth-limited results are cached only
+        for visits at the same or deeper caller depth."""
         cached = memo.get(key)
         if cached is not None:
             return cached
@@ -3574,10 +3644,15 @@ class _Tracer:
                 self.lows[-1] = min(self.lows[-1], depth)
             self.cut_targets.add(depth)
             return self.provisional.get(key) or _Facts()
+        depth_cached = self._lookup_depth_memo(memo, key)
+        if depth_cached is not None:
+            return depth_cached
         if self.fresh.get(key) == self.epoch and key in self.provisional:
             return self.provisional[key]
         own = len(self.lows)
-        limited = self.limited
+        work_limited = self.work_limited
+        depth_limited = self.depth_limited
+        entry_depth = len(self.active_params)
         outer_dirty = self.dirty
         rounds = 0
         seen = []
@@ -3606,31 +3681,28 @@ class _Tracer:
             self.provisional[key] = merged
             self.fresh[key] = self.epoch
             if low < own:
-                self.pending.append((memo, key))
+                self.pending.append((memo, key, entry_depth))
                 self.dirty = self.dirty or outer_dirty
                 return merged
             cycle = own in self.cut_targets
             self.cut_targets.discard(own)
-            if cycle and self.dirty and rounds < _MAX_FIXPOINT_ROUNDS:
+            if cycle and self.dirty and rounds < _MAX_FIXPOINT_ROUNDS and self.work <= _MAX_WORK:
                 seen.extend(self.pending[mark:])
                 del self.pending[mark:]
                 rounds += 1
                 continue
-            if cycle and self.dirty:
+            if cycle and self.dirty and self.work <= _MAX_WORK:
                 merged.add(self._limit_text("a cyclic data dependency did not settle"))
             members = self.pending[mark:]
             del self.pending[mark:]
-            for member_memo, member_key in members:
-                value = self.provisional.get(member_key)
-                if value is not None and self.limited == limited:
-                    member_memo[member_key] = value
-            for _, member_key in [*seen, *members]:
+            self._commit_memo_entries(
+                memo, key, entry_depth, merged, members, work_limited, depth_limited
+            )
+            for _, member_key, _ in [*seen, *members]:
                 self.provisional.pop(member_key, None)
                 self.fresh.pop(member_key, None)
             self.provisional.pop(key, None)
             self.fresh.pop(key, None)
-            if self.limited == limited:
-                memo[key] = merged
             self.dirty = outer_dirty
             return merged
 
@@ -3641,6 +3713,9 @@ class _Tracer:
     def _union(self, unit, scope, nodes, env):
         facts = _Facts()
         for node in nodes:
+            if self.work > _MAX_WORK:
+                facts.add(self._limit_work(unit, node, "analysis budget reached"))
+                break
             facts.add(self.trace(unit, scope, node, env))
         return facts
 
@@ -4013,7 +4088,7 @@ class _Tracer:
     def _callers(self, unit, fn, name):
         key = ("param", id(fn), name)
         if key not in self.param_memo and key not in self.depth_of and len(self.active_params) >= _MAX_CALLER_DEPTH:
-            return self._limit(unit, fn, f"caller depth limit ({_MAX_CALLER_DEPTH}) reached")
+            return self._limit_depth(unit, fn, f"caller depth limit ({_MAX_CALLER_DEPTH}) reached")
         self.active_params.append(key)
         try:
             return self._memoized(self.param_memo, key, lambda: self._callers_uncached(unit, fn, name))
@@ -4033,11 +4108,17 @@ class _Tracer:
         if len(sites.resolved) > _MAX_SITES:
             facts.add(self._limit(unit, fn, f"`{_function_label(fn)}` has more than {_MAX_SITES} resolved callers"))
         for site in sites.resolved[:_MAX_SITES]:
+            if self.work > _MAX_WORK:
+                facts.add(self._limit_work(site.unit, site.call, "analysis budget reached"))
+                return facts
             facts.add(self._site_facts(fn, site, name))
         if len(sites.possible) > _MAX_SITES:
             facts.add(_Facts.leaf(UNKNOWN, _step(unit, fn, f"`{_function_label(fn)}` has more than {_MAX_SITES} unresolved possible callers")))
         family = self.project.method_family(fn)
         for site in sites.possible[:_MAX_SITES]:
+            if self.work > _MAX_WORK:
+                facts.add(self._limit_work(site.unit, site.call, "analysis budget reached"))
+                return facts
             unresolved = _step(site.unit, site.call, f"the receiver of `{_describe(site.call)}` is not resolved")
             traced = self._site_facts(fn, site, name)
             if family and isinstance(site.call.func, ast.Attribute):
@@ -4684,19 +4765,23 @@ class _Tracer:
             if matches is None:
                 stored = stored.moved(UNTRUSTED, UNKNOWN, _step(store_unit, statement, "receiver not resolved"))
             facts.add(stored)
-        for unit in project.units:
-            for call, scope in unit.attr_mutations.get(attr, ()):
-                matches = owner_matches(unit, scope, call.func.value.value)
-                if matches is False:
-                    continue
-                arguments = [*call.args, *[keyword.value for keyword in call.keywords]]
-                added = self._union(unit, scope, arguments, None).then(
-                    _step(unit, call, f"`.{attr}.{call.func.attr}(...)` adds to it")
-                )
-                if matches is None:
-                    added = added.moved(UNTRUSTED, UNKNOWN, _step(unit, call, "receiver not resolved"))
-                facts.add(added)
-            for call, scope in unit.attr_escapes.get(attr, ()):
+        for unit, call, scope in project.attr_mutations_by_name.get(attr, ()):
+            if self.work > _MAX_WORK:
+                facts.add(self._limit_work(unit, call, "analysis budget reached"))
+                return facts
+            matches = owner_matches(unit, scope, call.func.value.value)
+            if matches is False:
+                continue
+            arguments = [*call.args, *[keyword.value for keyword in call.keywords]]
+            added = self._union(unit, scope, arguments, None).then(
+                _step(unit, call, f"`.{attr}.{call.func.attr}(...)` adds to it")
+            )
+            if matches is None:
+                added = added.moved(UNTRUSTED, UNKNOWN, _step(unit, call, "receiver not resolved"))
+            facts.add(added)
+        escapes = project.attr_escapes_by_name.get(attr, ())
+        if escapes and self._mutable_attribute(cls_node, attr):
+            for unit, call, scope in escapes:
                 arguments = [*call.args, *[keyword.value for keyword in call.keywords]]
                 for argument in arguments:
                     if isinstance(argument, ast.Starred):
@@ -4708,24 +4793,33 @@ class _Tracer:
                     values = project.values(unit, scope, call.func)
                     if values and all(item.kind == "ext" and item.name in _READ_ONLY_FUNCTIONS for item in values):
                         continue
-                    if not self._mutable_attribute(cls_node, attr):
-                        continue
                     facts.add(_Facts.leaf(UNKNOWN, _step(unit, call, f"`.{attr}` is passed to `{_describe(call)}`, which may change it")))
         return facts
 
     def _mutable_attribute(self, cls_node, attr):
+        key = (id(cls_node), attr)
+        cached = self._mutable_attr_memo.get(key)
+        if cached is not None:
+            return cached
+        result = False
         for _, _, value in self.project.instance_stores(cls_node, attr):
             if _mutable_literal(value):
-                return True
-        order, _ = self.project.mro(cls_node)
-        for _, cls in order:
-            for statement in cls.body:
-                if isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
-                    targets = getattr(statement, "targets", None) or [statement.target]
-                    if any(isinstance(target, ast.Name) and target.id == attr for target in targets):
-                        if _mutable_literal(statement.value):
-                            return True
-        return False
+                result = True
+                break
+        if not result:
+            order, _ = self.project.mro(cls_node)
+            for _, cls in order:
+                for statement in cls.body:
+                    if isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
+                        targets = getattr(statement, "targets", None) or [statement.target]
+                        if any(isinstance(target, ast.Name) and target.id == attr for target in targets):
+                            if _mutable_literal(statement.value):
+                                result = True
+                                break
+                if result:
+                    break
+        self._mutable_attr_memo[key] = result
+        return result
 
     @staticmethod
     def _dataclass_field(cls, attr):
