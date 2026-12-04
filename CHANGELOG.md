@@ -23,6 +23,27 @@
 * **cicd:** only treat a real YAML comment as an inline ignore for D340 and for shell-command findings on a one-line `run:`, so a marker inside a quoted step value no longer hides a publish or exfiltration finding.
 * **cicd:** locate each shell-command finding inside its own `run:` value, so repeating the command next to an ignore marker elsewhere in the workflow no longer hides it and identical steps are each reported.
 
+## [5.10.0](https://github.com/duriantaco/skylos/compare/v5.9.0...v5.10.0) (2026-12-04)
+
+
+### Features
+
+* **gate:** add refactor-aware test coverage, multi-language duplication, and config import ([#1328](https://github.com/duriantaco/skylos/issues/1328)) ([8ce660e](https://github.com/duriantaco/skylos/commit/8ce660edc3db220f198f7f59d1c71b374d2fd1bf))
+* **sca,security:** add polyglot SCA reachability and cross-file security proof traces ([#1323](https://github.com/duriantaco/skylos/issues/1323)) ([91cc14e](https://github.com/duriantaco/skylos/commit/91cc14e29de16d60c2320f611407bdf948e7a460))
+
+
+### Bug Fixes
+
+* **deadcode:** keep FastAPI and Flask routes live when registered in a loop ([#1327](https://github.com/duriantaco/skylos/issues/1327)) ([1721d2b](https://github.com/duriantaco/skylos/commit/1721d2b44af60b22aa85a0b6bbb4cd4ed459c800))
+* **git:** decode Git output as UTF-8 instead of the locale code page ([#1325](https://github.com/duriantaco/skylos/issues/1325)) ([aefd609](https://github.com/duriantaco/skylos/commit/aefd609044ae59a8d5f91a57f2b18cf09094f8a4))
+* **secrets:** require context for generic secret exemptions ([#1329](https://github.com/duriantaco/skylos/issues/1329)) ([f9a15dd](https://github.com/duriantaco/skylos/commit/f9a15ddffd7bc94e0271f5d634ffd6c38f3e8bf4))
+* **security:** eliminate exponential path provenance re-traversal  ([#1330](https://github.com/duriantaco/skylos/issues/1330)) ([2ddebdc](https://github.com/duriantaco/skylos/commit/2ddebdc90880f49701729eb7fc0cf25da9a3e41a))
+
+
+### Documentation
+
+* **cli:** group commands and update the Skylos Cloud guide ([#1324](https://github.com/duriantaco/skylos/issues/1324)) ([4d088bd](https://github.com/duriantaco/skylos/commit/4d088bd0f95dab36a46eb60e8f21b287123a46ec))
+
 ## [5.9.0](https://github.com/duriantaco/skylos/compare/v5.8.0...v5.9.0) (2026-12-01)
 
 
