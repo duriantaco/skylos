@@ -11,14 +11,7 @@ from skylos.rules.danger.danger import scan_ctx
 
 
 def _entry(path, relative):
-    metadata = path.stat()
-    return (
-        relative,
-        metadata.st_mtime_ns,
-        metadata.st_ctime_ns,
-        metadata.st_size,
-        metadata.st_ino,
-    )
+    return relative, project_source._stat_stamp(path.stat(follow_symlinks=False))
 
 
 def _parse(root, entry, maximum=4096):

@@ -277,7 +277,10 @@ def public_identifier_evidence(lines: list[str], line: str, token: str, start: i
     path_segment = re.compile(
         r"https?://[^\s'\"`?#]*/" + re.escape(token) + r"(?=$|[/?#'\"`\s])"
     )
-    if any(token in other and path_segment.search(other) for other in lines):
+    if any(
+        "://" in other and token in other and path_segment.search(other)
+        for other in lines
+    ):
         return "a path segment of a URL in this file"
     return None
 
@@ -1056,26 +1059,43 @@ def is_evm_address(token: str) -> bool:
     return bool(_EVM_ADDRESS_RE.fullmatch(token))
 
 
-def in_public_document_url(line: str, start: int, end: int) -> bool:
-    """A Google Forms/Docs/Drive, YouTube, Figma or Notion id in the path of
-    its share URL."""
+@lru_cache(maxsize=64)
+def _public_document_url_spans(line: str) -> tuple[tuple[int, int], ...]:
+    if "://" not in line:
+        return ()
+    spans = []
     for match in _URL_RE.finditer(line):
         if match.group("host").lower() not in _PUBLIC_DOCUMENT_HOSTS:
             continue
-        if (
-            match.group("path")
-            and match.start("path") <= start
-            and end <= match.end("path")
-        ):
-            return True
-    return False
+        if match.group("path"):
+            spans.append((match.start("path"), match.end("path")))
+    return tuple(spans)
+
+
+def in_public_document_url(line: str, start: int, end: int) -> bool:
+    """A Google Forms/Docs/Drive, YouTube, Figma or Notion id in the path of
+    its share URL."""
+    return any(
+        span_start <= start and end <= span_end
+        for span_start, span_end in _public_document_url_spans(line)
+    )
+
+
+@lru_cache(maxsize=64)
+def _ssh_public_key_spans(line: str) -> tuple[tuple[int, int], ...]:
+    if "ssh-" not in line and "ecdsa-sha2-" not in line and "sk-" not in line:
+        return ()
+    return tuple(
+        (match.start("blob"), match.end("blob"))
+        for match in _SSH_PUBLIC_KEY_RE.finditer(line)
+    )
 
 
 def in_ssh_public_key(line: str, start: int, end: int) -> bool:
     """Part of the base64 blob of an ``ssh-ed25519 AAAA...`` public key."""
     return any(
-        match.start("blob") <= start and end <= match.end("blob")
-        for match in _SSH_PUBLIC_KEY_RE.finditer(line)
+        span_start <= start and end <= span_end
+        for span_start, span_end in _ssh_public_key_spans(line)
     )
 
 
@@ -1209,12 +1229,22 @@ _CLASS_ATTRIBUTE_RE = re.compile(
 )
 
 
+@lru_cache(maxsize=64)
+def _class_attribute_spans(line: str) -> tuple[tuple[int, int], ...]:
+    if "class" not in line:
+        return ()
+    return tuple(
+        (match.start("names"), match.end("names"))
+        for match in _CLASS_ATTRIBUTE_RE.finditer(line)
+    )
+
+
 def in_class_attribute(line: str, start: int, end: int) -> bool:
     """One of the names in an HTML/JSX ``class="..."`` attribute: a CSS
     class, whose hash suffix is a build artifact."""
     return any(
-        match.start("names") <= start and end <= match.end("names")
-        for match in _CLASS_ATTRIBUTE_RE.finditer(line)
+        span_start <= start and end <= span_end
+        for span_start, span_end in _class_attribute_spans(line)
     )
 
 

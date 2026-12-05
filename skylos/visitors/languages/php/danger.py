@@ -293,7 +293,7 @@ _REPEATED_EVAL = frozenset({"node", "nodejs", "perl", "ruby"})
 _DYNAMIC = "dynamic"
 _NON_HTML = "$#non-html-response"
 _VARIABLE = re.compile(r"\$\w+")
-_SAFE_ATOM = r"(?:\\d|\\w|\[(?:[A-Za-z0-9_]-[A-Za-z0-9_]|[A-Za-z0-9_]|\\d|\\w|\\-|-)+\]|[A-Za-z0-9_])"
+_SAFE_ATOM = r"(?:\\d|\\w|\[(?:\\[dw-]|[A-Za-z0-9_-])+\]|[A-Za-z0-9_])"
 _SAFE_PATTERN_BODY = re.compile(
     r"(?:\^|\\A)(?:" + _SAFE_ATOM + r"(?:[+*?]|\{\d+(?:,\d*)?\})?)+(?:\$|\\z|\\Z)"
 )

@@ -344,3 +344,121 @@ def test_independent_outer_trait_use_survives_inner_reimport(
     """,
     )
     assert not unused_imports(result)
+
+
+def test_cyclic_glob_reexports_terminate_fast_and_preserve_liveness(tmp_path):
+    import time
+    from skylos.visitors.languages.rust.project_model import build_project
+
+    (tmp_path / "Cargo.toml").write_text(
+        '[package]\nname = "globcycle"\nversion = "0.1.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    src = tmp_path / "src"
+    src.mkdir()
+    mod_count = 12
+    lib_lines = []
+    files = []
+    for index in range(mod_count):
+        lib_lines.append(f"mod m{index};")
+        lib_lines.append(f"pub use m{index}::*;")
+        mod_file = src / f"m{index}.rs"
+        if index == 0:
+            body = (
+                "use crate::*;\n"
+                "pub struct Shared;\n"
+                "impl Shared { pub fn build() {} }\n"
+                "pub fn check() { UnknownExt::run(); Missing::go(); }\n"
+            )
+        else:
+            body = (
+                "use crate::*;\n"
+                f"pub fn work_{index}() {{\n"
+                "    Shared::build();\n"
+                "    UnknownExt::run();\n"
+                f"    Unresolved{index}::call();\n"
+                "}\n"
+            )
+        mod_file.write_text(body, encoding="utf-8")
+        files.append(mod_file)
+    lib_file = src / "lib.rs"
+    lib_file.write_text("\n".join(lib_lines) + "\n", encoding="utf-8")
+    files.insert(0, lib_file)
+
+    project = build_project(tmp_path, files)
+    m1 = project.modules_of(src / "m1.rs")[0]
+
+    started = time.perf_counter()
+    used = set()
+    targets = project.resolve(m1, ("Shared", "build"), used=used)
+    missing = project.resolve(m1, ("NoSuchType", "go"), used=set())
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 2.0
+    assert any(target[0] == "item" and target[1].name == "Shared" for target in targets)
+    assert any(item.kind == "glob" for item in used)
+    assert missing == [("unknown",)]
+
+    result = json.loads(analyze(str(tmp_path), conf=40, grep_verify=False))
+    unused_fns = {item["simple_name"] for item in result.get("unused_functions", ())}
+    assert "build" not in unused_fns
+
+
+def test_diamond_glob_reexports_credit_both_paths(tmp_path):
+    from skylos.visitors.languages.rust.project_model import build_project
+
+    (tmp_path / "Cargo.toml").write_text(
+        '[package]\nname = "globdiamond"\nversion = "0.1.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    src = tmp_path / "src"
+    src.mkdir()
+    lib_file = src / "lib.rs"
+    lib_file.write_text(
+        """
+        mod d { pub struct Target; }
+        mod b { pub use super::d::*; }
+        mod c { pub use super::d::*; }
+        use b::*;
+        use c::*;
+        pub fn run() { let _ = Target::new(); }
+        """,
+        encoding="utf-8",
+    )
+    project = build_project(tmp_path, [lib_file])
+    root = project.modules_of(lib_file)[0]
+    used = set()
+    targets = project.resolve(root, ("Target",), used=used)
+    assert any(target[0] == "item" and target[1].name == "Target" for target in targets)
+    glob_paths = {item.path for item in used if item.kind == "glob"}
+    assert ("b",) in glob_paths
+    assert ("c",) in glob_paths
+
+def test_glob_reexports_credit_cycle_edges_with_a_shared_target(tmp_path):
+    from skylos.visitors.languages.rust.project_model import build_project
+
+    (tmp_path / "Cargo.toml").write_text(
+        '[package]\nname = "globcycle"\nversion = "0.1.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    src = tmp_path / "src"
+    src.mkdir()
+    lib_file = src / "lib.rs"
+    lib_file.write_text(
+        """
+        mod leaf { pub struct Target; }
+        mod a { pub use super::b::*; pub use super::leaf::*; }
+        mod b { pub use super::a::*; }
+        use a::*;
+        use b::*;
+        """,
+        encoding="utf-8",
+    )
+    project = build_project(tmp_path, [lib_file])
+    root = project.modules_of(lib_file)[0]
+    used = set()
+    targets = project.resolve(root, ("Target",), used=used)
+    assert len(targets) == 1 and targets[0][1].name == "Target"
+    assert {item.path for item in used if item.kind == "glob"} == {
+        ("a",), ("b",), ("super", "a"), ("super", "b"), ("super", "leaf"),
+    }

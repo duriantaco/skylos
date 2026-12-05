@@ -45,6 +45,23 @@ def test_concrete_memory_writer_has_source_and_effect_proof(tmp_path):
     assert proof["steps"][0]["kind"] == "source_binding"
 
 
+def test_shared_receivers_preserve_the_resolved_import_name(tmp_path):
+    write_fixture(
+        tmp_path,
+        "src/pkg/labels.py",
+        "class Writer:\n    def write_text(self, text):\n        return text\n",
+    )
+    shared = {}
+    for index, module in enumerate(("src.pkg.labels", "pkg.labels", "src.pkg.labels")):
+        source = f"from {module} import Writer\nwriter = Writer()\nwriter.write_text(text)\n"
+        tree = ast.parse(source)
+        path = write_fixture(tmp_path, f"consumer_{index}.py", source)
+        resolver = ReceiverResolver(tree, path, tmp_path, shared_modules=shared)
+        proof = resolver.resolve_call(tree.body[-1].value)
+        assert proof["status"] == "resolved"
+        assert proof["qualified_name"] == f"{module}.Writer.write_text"
+
+
 def test_imported_alias_constructor_resolves_without_importing_target(tmp_path):
     write_fixture(
         tmp_path,

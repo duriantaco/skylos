@@ -87,6 +87,7 @@ def build_analysis_result(
     analysis_errors=None,
     include_review_proofs=False,
     review_config=None,
+    enable_dead_code=True,
 ):
     """Assemble the final result dict from analysis outputs."""
     architecture_main_guard_modules = _normal_set(architecture_main_guard_modules)
@@ -105,37 +106,47 @@ def build_analysis_result(
         mark_direct_call_parameters,
     )
 
-    mark_direct_call_parameters(
-        analyzer.defs, getattr(analyzer, "_python_reachability_report", None)
-    )
-    # Before the threshold and the evidence ledger read ``confidence``.
-    calibrate_dead_code_confidence(
-        analyzer.defs, getattr(analyzer, "_ts_demoted_exports", ())
-    )
-    search = dead_code_search_facts(analyzer, path, files_searched=len(files or ()))
-    ledger, evidence = dead_code_evidence(
-        analyzer,
-        path,
-        pyproject_entrypoint_qnames,
-        threshold=thr,
-        search=search,
-    )
-    unused, rescued, abstained = dead_code_candidate_decisions(
-        analyzer,
-        thr,
-        evidence,
-        review_config=project_cfg,
-        include_review_proofs=include_review_proofs,
-        search=search,
-    )
-    unused = _without_config_ignored_dead_code(unused, project_cfg)
-    # Definitions in generated files (Django migrations) are already outside
-    # the dead-code scope; empty generated files are not reported either.
-    empty_files = without_report_only_files(
-        empty_files, report_only_file_keys(analyzer)
-    )
-    context_map = definition_context(analyzer, thr, evidence)
-    whitelisted = whitelisted_definitions(analyzer, all_suppressed)
+    if enable_dead_code:
+        mark_direct_call_parameters(
+            analyzer.defs, getattr(analyzer, "_python_reachability_report", None)
+        )
+        # Before the threshold and the evidence ledger read ``confidence``.
+        calibrate_dead_code_confidence(
+            analyzer.defs, getattr(analyzer, "_ts_demoted_exports", ())
+        )
+        search = dead_code_search_facts(analyzer, path, files_searched=len(files or ()))
+        ledger, evidence = dead_code_evidence(
+            analyzer,
+            path,
+            pyproject_entrypoint_qnames,
+            threshold=thr,
+            search=search,
+        )
+        unused, rescued, abstained = dead_code_candidate_decisions(
+            analyzer,
+            thr,
+            evidence,
+            review_config=project_cfg,
+            include_review_proofs=include_review_proofs,
+            search=search,
+        )
+        unused = _without_config_ignored_dead_code(unused, project_cfg)
+        # Definitions in generated files (Django migrations) are already outside
+        # the dead-code scope; empty generated files are not reported either.
+        empty_files = without_report_only_files(
+            empty_files, report_only_file_keys(analyzer)
+        )
+        context_map = definition_context(analyzer, thr, evidence)
+        whitelisted = whitelisted_definitions(analyzer, all_suppressed)
+    else:
+        from skylos.deadcode.evidence import EvidenceLedger
+
+        ledger = EvidenceLedger()
+        evidence = ledger.to_dict(None, threshold=thr)
+        unused, rescued, abstained = [], [], []
+        empty_files = []
+        context_map = {}
+        whitelisted = []
 
     result = _base_result(
         analyzer,
@@ -174,26 +185,29 @@ def build_analysis_result(
     )
     _attach_unused_ts_exports(result, unused_ts_exports, project_cfg)
     fold_findings_into_unused_files(result)
-    hidden_parameters = _hidden_parameter_count(analyzer, thr, evidence, project_cfg)
-    if hidden_parameters:
-        # Unused parameters are below the default threshold (callback and
-        # override signatures); say how many and how to list them.
-        result["analysis_summary"]["dead_code_below_threshold"] = {
-            "unused_parameters": {
-                "count": hidden_parameters,
-                "show_with": BELOW_THRESHOLD_SHOW_WITH["signature_parameter"],
+    if enable_dead_code:
+        hidden_parameters = _hidden_parameter_count(
+            analyzer, thr, evidence, project_cfg
+        )
+        if hidden_parameters:
+            # Unused parameters are below the default threshold (callback and
+            # override signatures); say how many and how to list them.
+            result["analysis_summary"]["dead_code_below_threshold"] = {
+                "unused_parameters": {
+                    "count": hidden_parameters,
+                    "show_with": BELOW_THRESHOLD_SHOW_WITH["signature_parameter"],
+                }
             }
-        }
-    hidden = experimental_hidden_counts(analyzer.defs, thr)
-    if getattr(analyzer, "_rust_variants_below_threshold", False):
-        hidden.setdefault("rust", 1)
-    if hidden:
-        # Never silent: say that experimental-language candidates exist below
-        # the threshold and how to list them.
-        result["analysis_summary"]["dead_code_experimental"] = {
-            language: {"listed": False, "show_with": "--confidence 40"}
-            for language in sorted(hidden)
-        }
+        hidden = experimental_hidden_counts(analyzer.defs, thr)
+        if getattr(analyzer, "_rust_variants_below_threshold", False):
+            hidden.setdefault("rust", 1)
+        if hidden:
+            # Never silent: say that experimental-language candidates exist below
+            # the threshold and how to list them.
+            result["analysis_summary"]["dead_code_experimental"] = {
+                language: {"listed": False, "show_with": "--confidence 40"}
+                for language in sorted(hidden)
+            }
 
     attach_circular_and_architecture(
         result,
@@ -239,6 +253,7 @@ def build_analysis_result(
         enable_ai_defects,
         enable_sca,
         enable_secrets,
+        enable_dead_code=enable_dead_code,
     )
     attach_directory_rollups(result, getattr(analyzer, "_project_root", None))
     from skylos.reporting.finding_types import (
@@ -738,6 +753,8 @@ def _attach_grade(
     enable_ai_defects,
     enable_sca,
     enable_secrets,
+    *,
+    enable_dead_code=True,
 ):
     try:
         from skylos.reporting.grader import count_lines_of_code
@@ -750,6 +767,7 @@ def _attach_grade(
             enable_ai_defects,
             enable_sca,
             enable_secrets,
+            enable_dead_code=enable_dead_code,
         )
         # A supplemental finding is evidence of risk, not evidence that an
         # entire scanner phase ran. Assessment counts every finding separately.
@@ -772,6 +790,8 @@ def _grade_categories(
     enable_ai_defects,
     enable_sca,
     enable_secrets,
+    *,
+    enable_dead_code=True,
 ):
     categories = []
     if enable_danger:
@@ -780,7 +800,8 @@ def _grade_categories(
         categories.append("quality")
     if enable_ai_defects:
         categories.append("ai_defects")
-    categories.append("dead_code")
+    if enable_dead_code:
+        categories.append("dead_code")
     if enable_sca:
         categories.append("dependencies")
     if enable_secrets:

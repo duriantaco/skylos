@@ -29,7 +29,7 @@ class ReceiverResolver:
     MAX_FILE_BYTES = 2_000_000
     MAX_DEPTH = 16
 
-    def __init__(self, module, file_path, project_root=None):
+    def __init__(self, module, file_path, project_root=None, *, shared_modules=None):
         self.path = Path(file_path).absolute()
         if project_root is None:
             project_root = self.path.parent
@@ -47,11 +47,15 @@ class ReceiverResolver:
         if (self.root / "src").is_dir():
             self.search_roots.append(self.root / "src")
         self.modules = {}
+        self._shared_modules = shared_modules
         self._unavailable_modules = set()
-        self.main = _Module(module, self.path, self._module_name(self.path))
-        self.modules[str(self.path)] = self.main
+        module_name = self._module_name(self.path)
+        self.main = _Module(module, self.path, module_name)
+        self.modules[self.path, module_name] = self.main
+        self._module_paths = {self.path}
         self._effect_cache = {}
         self._bound_receiver_context = {}
+        self._class_safe_cache = {}
 
     def _module_name(self, path):
         for root in reversed(self.search_roots):
@@ -72,7 +76,7 @@ class ReceiverResolver:
         for part in parts:
             if not part.isidentifier():
                 return None
-        candidates = []
+        candidates = {}
         for root in self.search_roots:
             base = root.joinpath(*parts)
             for path in [base.with_suffix(".py"), base / "__init__.py"]:
@@ -83,32 +87,51 @@ class ReceiverResolver:
                         continue
                     if not path.resolve().is_relative_to(self.root.resolve()):
                         continue
-                    if path.stat().st_size > self.MAX_FILE_BYTES:
+                    stamp = self._module_stamp(path)
+                    if stamp[-1] > self.MAX_FILE_BYTES:
                         continue
                 except (OSError, ValueError):
                     continue
-                candidates.append(path.absolute())
-        if len(set(candidates)) != 1:
+                candidates[path.absolute()] = stamp
+        if len(candidates) != 1:
             return None
-        path = candidates[0]
-        key = str(path)
+        path, stamp = next(iter(candidates.items()))
+        key = (path, name)
         if key in self.modules:
+            self._unavailable_modules.discard(name)
             return self.modules[key]
-        if len(self.modules) >= self.MAX_FILES:
+        if path not in self._module_paths and len(self._module_paths) >= self.MAX_FILES:
             return None
+        shared = self._shared_modules
+        shared_key = (path, name, stamp)
+        module = shared.get(shared_key) if shared is not None else None
+        if module is None:
+            module = self._parse_module(path, name, stamp)
+            if module is None:
+                return None
+            if shared is not None:
+                shared[shared_key] = module
+        self.modules[key] = module
+        self._module_paths.add(path)
+        self._unavailable_modules.discard(name)
+        return module
+
+    @staticmethod
+    def _module_stamp(path):
+        stat = path.stat(follow_symlinks=False)
+        return (stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
+
+    def _parse_module(self, path, name, stamp):
         try:
             text = read_project_text_no_symlink(
                 self.root, path, max_bytes=self.MAX_FILE_BYTES, newline=""
             )
-            if text is None:
+            if text is None or self._module_stamp(path) != stamp:
                 return None
-            tree = ast.parse(text, filename=key)
+            tree = ast.parse(text, filename=str(path))
         except (OSError, UnicodeError, SyntaxError, ValueError, RecursionError):
             return None
-        module = _Module(tree, path, name)
-        self.modules[key] = module
-        self._unavailable_modules.discard(name)
-        return module
+        return _Module(tree, path, name)
 
     def _relative_import(self, module, node):
         if not node.level:
@@ -125,6 +148,16 @@ class ReceiverResolver:
         return ".".join(parts)
 
     def _class_safe(self, ref):
+        node = ref.node
+        node_id = id(node)
+        cached = self._class_safe_cache.get(node_id)
+        if cached is not None:
+            return cached
+        result = self._compute_class_safe(ref)
+        self._class_safe_cache[node_id] = result
+        return result
+
+    def _compute_class_safe(self, ref):
         node = ref.node
         if not isinstance(node, ast.ClassDef) or node.decorator_list or node.keywords:
             return False

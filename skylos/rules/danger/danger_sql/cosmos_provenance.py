@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from skylos.security.receiver_resolution import ReceiverResolver
-from ..untrusted_sources import UntrustedSourceIndex
 
 from ..import_proof import (
     _provider_effects,
     provider_is_unshadowed,
 )
-from ..project_imports import ProjectImports, project_import_context
 from ..module_namespace import attribute_write_names, module_name_for, module_rebinding
+from ..project_imports import ProjectImports, project_import_context
+from ..untrusted_sources import UntrustedSourceIndex
 
 _MODULES = {"azure", "azure.cosmos", "azure.cosmos.aio"}
 _TYPES = {"CosmosClient", "DatabaseProxy", "ContainerProxy"}
+_FACTORY_TARGETS = {
+    ("CosmosClient", "get_database_client"): "DatabaseProxy",
+    ("DatabaseProxy", "get_container_client"): "ContainerProxy",
+}
 _CONTRACT_NAMES = _TYPES | {
     "from_connection_string",
     "get_database_client",
@@ -149,6 +153,7 @@ class _Value:
     target: str = ""
     owner: _Scope | None = None
     steps: frozenset = field(default_factory=frozenset, compare=False)
+    references: frozenset = field(default_factory=frozenset, compare=False)
 
 
 class CosmosQueryProvenance:
@@ -173,6 +178,8 @@ class CosmosQueryProvenance:
         except (OSError, RuntimeError, ValueError, RecursionError):
             pass
         self._plain_classes = {}
+        self._name_cache = {}
+        self._field_cache = {}
         self.scopes = {}
         self.attribute_writes = []
         self.unknown_fields = set()
@@ -361,77 +368,97 @@ class CosmosQueryProvenance:
         return None
 
     def _join(self, values):
-        if not values or any(value is None for value in values):
+        first = next(values, None)
+        if first is None:
             return None
-        first = values[0]
-        if any(value != first for value in values[1:]):
-            return None
-        return _Value(
-            first.kind,
-            first.target,
-            first.owner,
-            frozenset().union(*(v.steps for v in values)),
-        )
+        steps = set(first.steps)
+        references = set(first.references)
+        for value in values:
+            if value != first:
+                return None
+            steps.update(value.steps)
+            references.update(value.references)
+        return replace(first, steps=frozenset(steps), references=frozenset(references))
+
+    def _memoized_join(self, cache, marker, active, depth, values):
+        """Reuse a completed lookup within an equivalent depth and path."""
+        key = (marker, depth)
+        result = cache.get(key)
+        if result is not None and result.references.isdisjoint(active):
+            return result
+        result = self._join(values)
+        if result is not None:
+            result = replace(result, references=result.references | {marker})
+            cache[key] = result
+        return result
 
     def _name(self, scope, name, active, depth):
         while scope is not None:
             if name in scope.blocked or "*" in scope.blocked:
                 return None
             if name in scope.bindings:
-                owner = self._self_owner(scope, ast.Name(id=name))
-                if owner is not None:
-                    return _Value("self", owner=owner)
-                marker = (id(scope), name)
-                if marker in active or name in self.rebound:
-                    return None
-                values = [
-                    value
-                    if isinstance(value, _Value)
-                    else self._value(value, scope, active | {marker}, depth + 1)
-                    for value in scope.bindings[name]
-                ]
-                return self._join(values)
+                return self._bound_name(scope, name, active, depth)
             scope = scope.parent
         return None
+
+    def _bound_name(self, scope, name, active, depth):
+        owner = self._self_owner(scope, ast.Name(id=name))
+        if owner is not None:
+            return _Value("self", owner=owner)
+        marker = (id(scope), name)
+        if marker in active or name in self.rebound:
+            return None
+        ancestors = active | {marker}
+        values = (
+            value
+            if isinstance(value, _Value)
+            else self._value(value, scope, ancestors, depth + 1)
+            for value in scope.bindings[name]
+        )
+        return self._memoized_join(self._name_cache, marker, active, depth, values)
 
     def _attribute(self, base, name, active, depth):
         if base is None:
             return None
+        if base.kind == "self":
+            value = self._self_attribute(base.owner, name, active, depth)
+            if value is None:
+                return None
+            return replace(value, references=value.references | base.references)
+        return self._sdk_attribute(base, name)
+
+    def _sdk_attribute(self, base, name):
         if base.kind == "module":
             target = f"{base.target}.{name}"
             if target in _MODULES:
-                return _Value("module", target)
+                return replace(base, target=target)
             if base.target in {"azure.cosmos", "azure.cosmos.aio"} and name in _TYPES:
-                return _Value("constructor", target)
-        if base.kind == "constructor" and base.target.endswith(".CosmosClient"):
-            if name == "from_connection_string":
-                return base
+                return replace(base, kind="constructor", target=target)
+        if (
+            base.kind == "constructor"
+            and base.target.endswith(".CosmosClient")
+            and name == "from_connection_string"
+        ):
+            return base
         if base.kind == "instance":
             namespace, _, class_name = base.target.rpartition(".")
-            factories = {
-                ("CosmosClient", "get_database_client"): "DatabaseProxy",
-                ("DatabaseProxy", "get_container_client"): "ContainerProxy",
-            }
-            result = factories.get((class_name, name))
+            result = _FACTORY_TARGETS.get((class_name, name))
             if result:
-                return _Value("factory", f"{namespace}.{result}", steps=base.steps)
-        if base.kind == "self":
-            owner = base.owner
-            marker = (id(owner), name)
-            if (
-                marker in active
-                or name in self.unknown_fields
-                or "self" in owner.blocked
-            ):
-                return None
-            if not self._plain_storage(owner) or name in owner.bindings:
-                return None
-            values = [
-                self._value(value, scope, active | {marker}, depth + 1)
-                for scope, value in owner.fields.get(name, ())
-            ]
-            return self._join(values)
+                return replace(base, kind="factory", target=f"{namespace}.{result}")
         return None
+
+    def _self_attribute(self, owner, name, active, depth):
+        marker = (id(owner), name)
+        if marker in active or name in self.unknown_fields or "self" in owner.blocked:
+            return None
+        if not self._plain_storage(owner) or name in owner.bindings:
+            return None
+        ancestors = active | {marker}
+        values = (
+            self._value(value, scope, ancestors, depth + 1)
+            for scope, value in owner.fields.get(name, ())
+        )
+        return self._memoized_join(self._field_cache, marker, active, depth, values)
 
     def _plain_storage(self, owner):
         cached = self._plain_classes.get(id(owner))
@@ -543,9 +570,9 @@ class CosmosQueryProvenance:
         if isinstance(node, ast.Call):
             callee = self._value(node.func, scope, active, depth + 1)
             if callee is not None and callee.kind in {"constructor", "factory"}:
-                return _Value(
-                    "instance",
-                    callee.target,
+                return replace(
+                    callee,
+                    kind="instance",
                     steps=callee.steps | {(node.lineno, callee.target)},
                 )
         return None

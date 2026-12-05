@@ -1,6 +1,8 @@
 import ast
 import pickle
 
+import pytest
+
 import skylos.scale.parallel_static as ps
 from skylos.rules.danger.callable_bindings import callable_names
 
@@ -66,7 +68,7 @@ class ShouldNotRunExecutor:
         raise AssertionError("parallel executor should not be used")
 
 
-def fake_as_completed(futs):
+def _fake_completed_futures(futs):
     fs = list(futs)
     fs.reverse()
     for f in fs:
@@ -75,7 +77,7 @@ def fake_as_completed(futs):
 
 def test_parallel_path_preserves_order(monkeypatch, tmp_path):
     monkeypatch.setattr(ps, "ProcessPoolExecutor", DummyExecutor)
-    monkeypatch.setattr(ps, "as_completed", fake_as_completed)
+    monkeypatch.setattr(ps, "_completed_futures", _fake_completed_futures)
 
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
@@ -231,7 +233,7 @@ def test_unavailable_shared_activity_keeps_parallel_completion_counts(monkeypatc
 
     monkeypatch.setattr(multiprocessing, "RawArray", unavailable)
     monkeypatch.setattr(ps, "ProcessPoolExecutor", DummyExecutor)
-    monkeypatch.setattr(ps, "as_completed", fake_as_completed)
+    monkeypatch.setattr(ps, "_completed_futures", _fake_completed_futures)
     files = [tmp_path / "a.py", tmp_path / "b.py"]
     completed = []
     providers = []
@@ -254,7 +256,7 @@ def test_unavailable_shared_activity_keeps_parallel_completion_counts(monkeypatc
 
 def test_mixed_files_keep_non_go_parallel_and_preserve_order(monkeypatch, tmp_path):
     monkeypatch.setattr(ps, "ProcessPoolExecutor", DummyExecutor)
-    monkeypatch.setattr(ps, "as_completed", fake_as_completed)
+    monkeypatch.setattr(ps, "_completed_futures", _fake_completed_futures)
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
     def fake_proc_file(file_path, mod, extra_visitors=None, full_scan=True, **kwargs):
@@ -287,7 +289,7 @@ def test_parallel_path_retries_parent_process_when_worker_result_fails(
     monkeypatch, tmp_path
 ):
     monkeypatch.setattr(ps, "ProcessPoolExecutor", ExplodingExecutor)
-    monkeypatch.setattr(ps, "as_completed", fake_as_completed)
+    monkeypatch.setattr(ps, "_completed_futures", _fake_completed_futures)
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
     def fake_proc_file(file_path, mod, extra_visitors=None, full_scan=True, **kwargs):
@@ -356,7 +358,37 @@ def test_worker_segfault_is_isolated_and_never_retried_in_parent(
     assert all(provider() == () for provider in providers if provider is not None)
 
 
-def test_analyzer_reports_worker_crash_as_analysis_error(monkeypatch, tmp_path):
+def _stalled_worker(file_path, *_args, **_kwargs):
+    from threading import Event
+
+    if file_path.name == "slow.py":
+        Event().wait(20)
+    return str(file_path), ("ok", file_path.stem)
+
+
+def test_worker_idle_timeout_preserves_other_file_results(monkeypatch, tmp_path):
+    monkeypatch.setenv("SKYLOS_WORKER_IDLE_TIMEOUT", "1.5")
+    slow, quick = tmp_path / "slow.py", tmp_path / "quick.py"
+    out = ps.run_proc_file_parallel(
+        [slow, quick],
+        {slow: "slow", quick: "quick"},
+        jobs=2,
+        _worker_fn=_stalled_worker,
+    )
+    assert isinstance(out[0], ps.WorkerTimeout)
+    assert out[1] == ("ok", "quick")
+
+
+@pytest.mark.parametrize(
+    ("marker", "kind", "message"),
+    [
+        (ps.WorkerCrash, "worker_crash", ps.WORKER_CRASH_MESSAGE),
+        (ps.WorkerTimeout, "worker_timeout", ps.WORKER_TIMEOUT_MESSAGE),
+    ],
+)
+def test_analyzer_reports_stopped_worker_as_analysis_error(
+    monkeypatch, tmp_path, marker, kind, message
+):
     import skylos.analyzer as analyzer_mod
 
     good = tmp_path / "good.py"
@@ -371,7 +403,7 @@ def test_analyzer_reports_worker_crash_as_analysis_error(monkeypatch, tmp_path):
         )
         by_name = dict(zip([f for f in files if f.name != "crash_me.py"], outs))
         return [
-            ps.WorkerCrash(str(f)) if f.name == "crash_me.py" else by_name[f]
+            marker(str(f)) if f.name == "crash_me.py" else by_name[f]
             for f in files
         ]
 
@@ -379,10 +411,10 @@ def test_analyzer_reports_worker_crash_as_analysis_error(monkeypatch, tmp_path):
     import json
 
     result = json.loads(analyzer_mod.analyze(str(tmp_path)))
-    errors = [e for e in result["analysis_errors"] if e["kind"] == "worker_crash"]
+    errors = [e for e in result["analysis_errors"] if e["kind"] == kind]
     assert len(errors) == 1
     assert errors[0]["file"].endswith("crash_me.py")
-    assert errors[0]["message"] == ps.WORKER_CRASH_MESSAGE
+    assert errors[0]["message"] == message
     assert errors[0]["rule_id"] == "SKY-ANALYSIS-INCOMPLETE"
 
 
@@ -422,7 +454,7 @@ def test_ctrl_c_stops_workers_without_waiting_for_queued_files(monkeypatch, tmp_
 
     InterruptingExecutor.instances.clear()
     monkeypatch.setattr(ps, "ProcessPoolExecutor", InterruptingExecutor)
-    monkeypatch.setattr(ps, "as_completed", fake_as_completed)
+    monkeypatch.setattr(ps, "_completed_futures", _fake_completed_futures)
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
     files = [tmp_path / "x.py", tmp_path / "y.py"]
@@ -448,7 +480,7 @@ def test_pool_shuts_down_and_waits_after_normal_completion(monkeypatch, tmp_path
             created.append(self)
 
     monkeypatch.setattr(ps, "ProcessPoolExecutor", RecordingExecutor)
-    monkeypatch.setattr(ps, "as_completed", fake_as_completed)
+    monkeypatch.setattr(ps, "_completed_futures", _fake_completed_futures)
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
     import skylos.analyzer

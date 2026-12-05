@@ -4243,7 +4243,7 @@ def _archive_normalizing_call(source_text: str) -> re.Pattern:
 
 
 _QUOTED_STRING = re.compile(r"'(?:\\.|[^'\\\n])*'" + r'|"(?:\\.|[^"\\\n])*"')
-_TEMPLATE_TEXT = re.compile(r"`((?:\\.|\$\{[^}]*\}|[^`\\])*)`", re.S)
+_TEMPLATE_TEXT = re.compile(r"`((?:\\.|[^`\\$]|\$(?!\{)|\$\{[^}]*\})*)`", re.S)
 
 
 def _archive_code(text: str) -> str:

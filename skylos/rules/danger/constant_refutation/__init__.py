@@ -112,9 +112,10 @@ def refute_constant_argument_findings(findings, *, project_root, suppressed):
         if not candidates:
             return findings
         root = Path(project_root)
-        if _project_inspects_frames(E.Project(root, E.Config())):
+        project = E.Project(root, E.Config())
+        if _project_inspects_frames(project):
             return findings
-        kept, log = E.refute(candidates, root)
+        kept, log = E.refute(candidates, root, project=project)
     except Exception:
         logger.debug("constant-argument refutation failed", exc_info=True)
         return findings

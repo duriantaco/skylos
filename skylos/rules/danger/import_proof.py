@@ -94,32 +94,68 @@ _YAML_DATA_ONLY_LOADERS = frozenset(
 )
 
 
+def _enqueue_scoped_children(queue, parents, node, current_scope):
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        body_ids = {id(stmt) for stmt in node.body}
+        for child in ast.iter_child_nodes(node):
+            parents[id(child)] = node
+            queue.append((child, node if id(child) in body_ids else current_scope))
+        return
+    if isinstance(node, ast.Lambda):
+        for child in ast.iter_child_nodes(node):
+            parents[id(child)] = node
+            queue.append((child, node if child is node.body else current_scope))
+        return
+    child_scope = (
+        node
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp))
+        else current_scope
+    )
+    for child in ast.iter_child_nodes(node):
+        parents[id(child)] = node
+        queue.append((child, child_scope))
+
+
+def _collect_nodes_and_scopes(tree):
+    """Collect AST nodes, parent links and enclosing scopes in one BFS pass."""
+    from collections import deque
+
+    nodes = []
+    parents = {}
+    scopes = {}
+    queue = deque([(tree, None)])
+    while queue:
+        node, current_scope = queue.popleft()
+        nodes.append(node)
+        if len(nodes) > 50000:
+            return [], {}, {}, False
+        scopes[id(node)] = current_scope
+        _enqueue_scoped_children(queue, parents, node, current_scope)
+    return nodes, parents, scopes, True
+
+
 class _Effects:
     def __init__(self, tree):
-        self.complete = isinstance(tree, ast.Module)
-        self.nodes = []
-        if self.complete:
-            for node in ast.walk(tree):
-                self.nodes.append(node)
-                if len(self.nodes) > 50000:
-                    self.complete = False
-                    self.nodes = []
-                    break
+        if isinstance(tree, ast.Module):
+            self.nodes, self.parents, self._scopes, self.complete = (
+                _collect_nodes_and_scopes(tree)
+            )
+        else:
+            self.nodes = []
+            self.parents = {}
+            self._scopes = {}
+            self.complete = False
         self.aliases = {}
         self.alias_work = 0
         self.ref_work = 0
         self.stable_results = {}
+        self._canonical_cache = {}
         self.yaml_builtin_attribute_reads = None
         self.value_bindings = {}
         self.iteration_bindings = {}
         self.parameter_bindings = set()
         self.origin_bindings = set()
         self.class_nodes = {}
-        self.parents = {
-            id(child): parent
-            for parent in self.nodes
-            for child in ast.iter_child_nodes(parent)
-        }
         self.bindings = {}
         self.globals = {}
         self.nonlocals = {}
@@ -183,100 +219,134 @@ class _Effects:
                         continue
                     self.add_alias((scope, local), {imported})
                     self.origin_bindings.add((scope, local))
+        class_bases, func_defaults, assign_stmts, for_stmts = (
+            self._prepare_propagation_nodes()
+        )
+        self._propagate_aliases(class_bases, func_defaults, assign_stmts, for_stmts)
+
+    def _collect_assign_stmt(self, node, assign_stmts):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        keys = []
+        for target in targets:
+            for name in ast.walk(target):
+                if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store):
+                    key = (self.binding_scope(self.scope(name), name.id), name.id)
+                    self.value_bindings.setdefault(key, []).append(node.value)
+                    keys.append(key)
+        if keys and node.value is not None and not isinstance(node.value, ast.Constant):
+            assign_stmts.append((node.value, tuple(keys)))
+
+    def _collect_for_stmt(self, node, for_stmts):
+        if isinstance(node, (ast.For, ast.comprehension)) and isinstance(
+            node.target, ast.Name
+        ):
+            key = (
+                self.binding_scope(self.scope(node.target), node.target.id),
+                node.target.id,
+            )
+            self.iteration_bindings.setdefault(key, []).append(node.iter)
+        keys = tuple(
+            (self.binding_scope(self.scope(name), name.id), name.id)
+            for name in ast.walk(node.target)
+            if isinstance(name, ast.Name)
+        )
+        if keys and not isinstance(node.iter, ast.Constant):
+            for_stmts.append((node.iter, keys))
+
+    def _prepare_propagation_nodes(self):
+        class_bases = []
+        func_defaults = []
+        assign_stmts = []
+        for_stmts = []
         for node in self.nodes:
-            if isinstance(node, (ast.For, ast.comprehension)) and isinstance(
-                node.target, ast.Name
-            ):
-                key = (
-                    self.binding_scope(self.scope(node.target), node.target.id),
-                    node.target.id,
-                )
-                self.iteration_bindings.setdefault(key, []).append(node.iter)
-            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
-                targets = (
-                    node.targets if isinstance(node, ast.Assign) else [node.target]
-                )
-                for target in targets:
-                    for name in ast.walk(target):
-                        if isinstance(name, ast.Name) and isinstance(
-                            name.ctx, ast.Store
-                        ):
-                            key = (
-                                self.binding_scope(self.scope(name), name.id),
-                                name.id,
-                            )
-                            self.value_bindings.setdefault(key, []).append(node.value)
-        for _ in range(32):
-            changed = False
-            for node in self.nodes:
-                if isinstance(node, ast.ClassDef):
-                    bases = set().union(*(self.refs(base) for base in node.bases))
-                    if bases:
-                        key = (
-                            self.binding_scope(self.scope(node), node.name),
-                            node.name,
-                        )
-                        changed |= self.add_alias(key, bases)
-                if isinstance(
-                    node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
-                ):
-                    positional = [*node.args.posonlyargs, *node.args.args]
-                    defaults = (
-                        list(
-                            zip(
-                                positional[-len(node.args.defaults) :],
-                                node.args.defaults,
-                            )
-                        )
-                        if node.args.defaults
-                        else []
-                    )
-                    defaults.extend(
-                        (arg, value)
-                        for arg, value in zip(
-                            node.args.kwonlyargs, node.args.kw_defaults
-                        )
-                        if value is not None
-                    )
-                    for argument, value in defaults:
-                        refs = self.refs(value)
-                        if refs:
-                            changed |= self.add_alias((node, argument.arg), refs)
-                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
-                    value = self.refs(node.value)
-                    targets = (
-                        node.targets if isinstance(node, ast.Assign) else [node.target]
-                    )
-                    for target in targets:
-                        for name in ast.walk(target):
-                            if (
-                                isinstance(name, ast.Name)
-                                and isinstance(name.ctx, ast.Store)
-                                and value
-                            ):
-                                key = (
-                                    self.binding_scope(self.scope(name), name.id),
-                                    name.id,
-                                )
-                                changed |= self.add_alias(key, value)
-                elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
-                    value = self.refs(node.iter)
-                    if value != {"sys.path"}:
-                        for name in ast.walk(node.target):
-                            if isinstance(name, ast.Name):
-                                key = (
-                                    self.binding_scope(self.scope(name), name.id),
-                                    name.id,
-                                )
-                                changed |= self.add_alias(key, value)
-                if not self.complete:
-                    break
+            if isinstance(node, ast.ClassDef) and node.bases:
+                key = (self.binding_scope(self.scope(node), node.name), node.name)
+                class_bases.append((key, node.bases))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                defaults = self._default_arg_pairs(node)
+                if defaults:
+                    func_defaults.append((node, defaults))
+            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                self._collect_assign_stmt(node, assign_stmts)
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                self._collect_for_stmt(node, for_stmts)
+        return class_bases, func_defaults, assign_stmts, for_stmts
+
+    @staticmethod
+    def _default_arg_pairs(node):
+        positional = [*node.args.posonlyargs, *node.args.args]
+        defaults = (
+            list(zip(positional[-len(node.args.defaults) :], node.args.defaults))
+            if node.args.defaults
+            else []
+        )
+        defaults.extend(
+            (arg, value)
+            for arg, value in zip(node.args.kwonlyargs, node.args.kw_defaults)
+            if value is not None
+        )
+        return tuple(
+            (arg.arg, value)
+            for arg, value in defaults
+            if not isinstance(value, ast.Constant)
+        )
+
+    def _propagate_class_bases(self, class_bases):
+        changed = False
+        for key, bases in class_bases:
+            resolved = set().union(*(self.refs(base) for base in bases))
+            if resolved:
+                changed |= self.add_alias(key, resolved)
             if not self.complete:
-                break
-            if not changed:
-                break
-        else:
-            self.complete = False
+                return changed
+        return changed
+
+    def _propagate_func_defaults(self, func_defaults):
+        changed = False
+        for fn_node, defaults in func_defaults:
+            for arg_name, value in defaults:
+                refs = self.refs(value)
+                if refs:
+                    changed |= self.add_alias((fn_node, arg_name), refs)
+            if not self.complete:
+                return changed
+        return changed
+
+    def _propagate_assign_stmts(self, assign_stmts):
+        changed = False
+        for value_node, keys in assign_stmts:
+            value = self.refs(value_node)
+            for key in keys if value else ():
+                changed |= self.add_alias(key, value)
+            if not self.complete:
+                return changed
+        return changed
+
+    def _propagate_for_stmts(self, for_stmts):
+        changed = False
+        for iter_node, keys in for_stmts:
+            value = self.refs(iter_node)
+            for key in keys if (value and value != {"sys.path"}) else ():
+                changed |= self.add_alias(key, value)
+            if not self.complete:
+                return changed
+        return changed
+
+    def _propagate_aliases(self, class_bases, func_defaults, assign_stmts, for_stmts):
+        for _ in range(32):
+            changed = self._propagate_class_bases(class_bases)
+            if not self.complete:
+                return
+            changed |= self._propagate_func_defaults(func_defaults)
+            if not self.complete:
+                return
+            changed |= self._propagate_assign_stmts(assign_stmts)
+            if not self.complete:
+                return
+            changed |= self._propagate_for_stmts(for_stmts)
+            if not self.complete or not changed:
+                return
+        self.complete = False
 
     def add_alias(self, key, values):
         self.alias_work += len(values)
@@ -293,8 +363,13 @@ class _Effects:
         return changed
 
     def scope(self, node):
+        if node is None:
+            return None
+        node_id = id(node)
+        if node_id in self._scopes:
+            return self._scopes[node_id]
         child = node
-        parent = self.parents.get(id(child))
+        parent = self.parents.get(node_id)
         while parent is not None:
             if (
                 isinstance(
@@ -302,14 +377,18 @@ class _Effects:
                 )
                 and child in parent.body
             ):
+                self._scopes[node_id] = parent
                 return parent
             if isinstance(parent, ast.Lambda) and child is parent.body:
+                self._scopes[node_id] = parent
                 return parent
             if isinstance(
                 parent, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
             ):
+                self._scopes[node_id] = parent
                 return parent
             child, parent = parent, self.parents.get(id(parent))
+        self._scopes[node_id] = None
         return None
 
     def lookup(self, node):
@@ -527,56 +606,80 @@ class _Effects:
             return node
         return None
 
-    def canonical_reference(self, node, seen=None, depth=0):
+    def canonical_reference(self, node, seen=frozenset(), depth=0, _references=None):
+        """Prove reference identity within the current lookup's depth and path."""
         if depth > 32:
             self.complete = False
             return False
         if isinstance(node, ast.Attribute):
-            return self.canonical_reference(node.value, seen, depth + 1)
+            return self.canonical_reference(node.value, seen, depth + 1, _references)
         if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
-            container = self.native_container(node.value)
-            if not isinstance(container, (ast.List, ast.Tuple)) or any(
-                isinstance(value, ast.Starred) for value in container.elts
-            ):
-                return False
-            index = node.slice
-            sign = 1
-            if isinstance(index, ast.UnaryOp) and isinstance(index.op, ast.USub):
-                sign, index = -1, index.operand
-            if not isinstance(index, ast.Constant) or type(index.value) is not int:
-                return False
-            position = sign * index.value
-            if not -len(container.elts) <= position < len(container.elts):
-                return False
-            return self.canonical_reference(container.elts[position], seen, depth + 1)
+            item = self._canonical_container_item(node)
+            return item is not None and self.canonical_reference(
+                item, seen, depth + 1, _references
+            )
         if not isinstance(node, ast.Name):
             return False
-        key = self.lookup_key(node)
-        seen = set() if seen is None else seen
+        return self._canonical_name_reference(
+            self.lookup_key(node), seen, depth, _references
+        )
+
+    def _canonical_container_item(self, node):
+        container = self.native_container(node.value)
+        if not isinstance(container, (ast.List, ast.Tuple)) or any(
+            isinstance(value, ast.Starred) for value in container.elts
+        ):
+            return None
+        index = node.slice
+        sign = 1
+        if isinstance(index, ast.UnaryOp) and isinstance(index.op, ast.USub):
+            sign, index = -1, index.operand
+        if not isinstance(index, ast.Constant) or type(index.value) is not int:
+            return None
+        position = sign * index.value
+        if -len(container.elts) <= position < len(container.elts):
+            return container.elts[position]
+        return None
+
+    def _canonical_name_reference(self, key, seen, depth, references):
         if key in seen:
             return False
+        cache_key = (key, depth)
+        cached = self._canonical_cache.get(cache_key)
+        if cached is None or not cached.isdisjoint(seen):
+            local_references = {key}
+            if not self._canonical_key_reference(key, seen, depth, local_references):
+                return False
+            cached = self._canonical_cache[cache_key] = frozenset(local_references)
+        if references is not None:
+            references.update(cached)
+        return True
+
+    def _canonical_key_reference(self, key, seen, depth, references):
         values = self.value_bindings.get(key, ())
         iterations = self.iteration_bindings.get(key, ())
         if iterations and key in self.parameter_bindings:
             return False
-        if values or iterations:
-            assigned = all(
-                self.canonical_reference(value, seen | {key}, depth + 1)
-                for value in values
-            )
-            for iterable in iterations:
-                container = self.native_container(iterable)
-                if not isinstance(container, (ast.List, ast.Tuple)) or any(
-                    isinstance(value, ast.Starred) for value in container.elts
-                ):
-                    return False
-                if not all(
-                    self.canonical_reference(value, seen | {key}, depth + 1)
-                    for value in container.elts
-                ):
-                    return False
-            return assigned
-        return key in self.origin_bindings
+        if not values and not iterations:
+            return key in self.origin_bindings
+        next_seen = seen | {key}
+        if not all(
+            self.canonical_reference(value, next_seen, depth + 1, references)
+            for value in values
+        ):
+            return False
+        for iterable in iterations:
+            container = self.native_container(iterable)
+            if not isinstance(container, (ast.List, ast.Tuple)) or any(
+                isinstance(value, ast.Starred) for value in container.elts
+            ):
+                return False
+            if not all(
+                self.canonical_reference(value, next_seen, depth + 1, references)
+                for value in container.elts
+            ):
+                return False
+        return True
 
     def safe_yaml_loader_attribute_read(self, node, depth=0):
         """A builtin read of a native data-only loader does not expose YAML."""
@@ -2762,10 +2865,11 @@ def _sources_mention_provider(project_root, sources, root, leaf):
             for resolved in (_resolved(path) for path in members)
             if resolved is not None
         )
-        extra = [tree for path, tree in pending if path in inventory[4]]
+        extra_paths = frozenset(inventory[4])
+        extra = [tree for path, tree in pending if path in extra_paths]
         sources_with_paths = [
             *snapshot.items(),
-            *((path, tree) for path, tree in pending if path in inventory[4]),
+            *((path, tree) for path, tree in pending if path in extra_paths),
         ]
         spellings = (
             *_module_spellings([*snapshot.values(), *extra], root),

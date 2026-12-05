@@ -348,6 +348,11 @@ def build_main_parser(*, version: str) -> argparse.ArgumentParser:
         help="Scan for security issues. Off by default.",
     )
     parser.add_argument(
+        "--no-dead-code",
+        action="store_true",
+        help="Skip dead-code analysis for faster security, secrets, or quality scans.",
+    )
+    parser.add_argument(
         "--ai-review",
         action="store_true",
         dest="ai_review",

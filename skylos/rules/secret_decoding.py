@@ -405,10 +405,15 @@ def _base64_text_encoding(data: bytes) -> tuple[str, str | None]:
     return "utf-8", None
 
 
+_URLSAFE_B64_TRANS = str.maketrans("-_", "+/")
+
+
 def _decode(candidate: _Candidate) -> _DecodedText | None:
     if candidate.encoding in {"base64", "base64url"}:
         encoded = candidate.text
-        normalized = encoded.translate(str.maketrans("-_", "+/"))
+        if len(encoded) % 4 == 1:
+            return None
+        normalized = encoded.translate(_URLSAFE_B64_TRANS)
         normalized += "=" * (-len(normalized) % 4)
         try:
             data = base64.b64decode(normalized, validate=True)

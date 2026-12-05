@@ -97,6 +97,12 @@ _CLASS_DECLARATION_TYPES = frozenset(
     {"class_declaration", "abstract_class_declaration", "class"}
 )
 
+_IMPORT_SOURCES_PATTERN = """
+(import_statement source: (string) @import_src)
+(export_statement source: (string) @export_src)
+"""
+_EXPORT_SPECIFIER_REFS_PATTERN = "(export_specifier name: (identifier) @ref)"
+
 _DEFS_PATTERN = """
 (function_declaration name: (identifier) @func_def)
 (class_declaration name: (type_identifier) @class_def)
@@ -107,9 +113,7 @@ _DEFS_PATTERN = """
 (decorator (call_expression function: (identifier) @dec_call))
 (method_definition name: (property_identifier) @method_prop_def)
 (variable_declarator name: (identifier) @var_def)
-(import_statement source: (string) @import_src)
-(export_statement source: (string) @export_src)
-"""
+""" + _IMPORT_SOURCES_PATTERN
 
 _DEFS_TS_ONLY_PATTERN = "(method_definition name: (identifier) @method_ident_def)"
 
@@ -147,7 +151,7 @@ _REFS_PATTERN = """
 (shorthand_property_identifier) @ref
 (decorator (identifier) @ref)
 (decorator (call_expression function: (identifier) @ref))
-(export_specifier name: (identifier) @ref)
+""" + _EXPORT_SPECIFIER_REFS_PATTERN + """
 (extends_clause (identifier) @ref)
 (ternary_expression consequence: (identifier) @ref)
 (ternary_expression alternative: (identifier) @ref)
@@ -607,9 +611,16 @@ class TypeScriptCore:
     def _add_ref_forced(self, node) -> None:
         self.refs.append((self._get_text(node), self.file_path))
 
-    def scan(self) -> None:
+    def scan(self, *, enable_dead_code: bool = True) -> None:
         if not self.root_node:
             self.raw_imports: list[dict] = []
+            return
+        if not enable_dead_code:
+            sources = self._run_batch("import_sources", _IMPORT_SOURCES_PATTERN)
+            for sites in sources.values():
+                sites.sort(key=lambda node: node.start_byte)
+            refs = self._run_batch("export_specifier_refs", _EXPORT_SPECIFIER_REFS_PATTERN)
+            self._scan_raw_imports(sources, refs.get("ref", ()))
             return
 
         self._defs_captures = self._run_batch("defs", _DEFS_PATTERN)
@@ -635,7 +646,7 @@ class TypeScriptCore:
         self._scan_refs()
         self._scan_jsx_factory_refs()
         self._scan_imports()
-        self._scan_raw_imports()
+        self._scan_raw_imports(self._defs_captures, self._refs_captures.get("ref", ()))
         self._build_call_graph()
         self._mark_default_export_defs()
 
@@ -1297,12 +1308,11 @@ class TypeScriptCore:
                 {"name": name, "file": str(self.file_path), "line": line}
             )
 
-    def _scan_raw_imports(self) -> None:
+    def _scan_raw_imports(self, sources, references) -> None:
         self.raw_imports: list[dict] = []
         self._raw_import_seen: set[tuple] = set()
         from .namespace_references import namespace_member_reads
 
-        c = self._defs_captures
         import_reads = (
             namespace_member_reads(
                 self.root_node,
@@ -1310,12 +1320,12 @@ class TypeScriptCore:
                 include_named_imports=True,
                 member_paths=True,
             )
-            if c.get("import_src")
+            if sources.get("import_src")
             else {}
         )
-        reexport_refs: dict[int, list[str]] = {}
+        reexport_refs: dict[int, list[tuple[int, str]]] = {}
         import_bindings = self._import_binding_names()
-        for node in self._refs_captures.get("ref", ()):
+        for node in references:
             parent = node.parent
             if parent is not None and parent.type == "export_specifier":
                 clause = parent.parent
@@ -1327,10 +1337,10 @@ class TypeScriptCore:
                     ):
                         continue
                     reexport_refs.setdefault(statement.id, []).append(
-                        self._get_text(node)
+                        (node.start_byte, self._get_text(node))
                     )
 
-        for src_node in c.get("import_src", []):
+        for src_node in sources.get("import_src", []):
             source_path = self._get_text(src_node).strip("'\"")
             import_stmt = src_node.parent
             if import_stmt:
@@ -1419,7 +1429,7 @@ class TypeScriptCore:
                     raw_import["export_paths"] = paths
                 self.raw_imports.append(raw_import)
 
-        for src_node in c.get("export_src", []):
+        for src_node in sources.get("export_src", []):
             source_path = self._get_text(src_node).strip("'\"")
             export_stmt = src_node.parent
             if export_stmt:
@@ -1429,9 +1439,9 @@ class TypeScriptCore:
                     "names": names,
                     "line": src_node.start_point[0] + 1,
                     "is_reexport": True,
-                    "reexport_reference_names": reexport_refs.get(
-                        export_stmt.id, []
-                    ),
+                    "reexport_reference_names": [
+                        name for _, name in sorted(reexport_refs.get(export_stmt.id, ()))
+                    ],
                     "import_kind": "reexport",
                 }
                 if _statement_is_type_only(export_stmt):

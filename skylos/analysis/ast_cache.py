@@ -168,19 +168,25 @@ def load_python_module(path: Path, mode: str) -> tuple[str | None, ast.Module | 
     return source, tree
 
 
-def run_memo(key: tuple, compute: Callable[[], object]) -> object:
+def run_memo(
+    key: tuple,
+    compute: Callable[[], object],
+    *,
+    is_current: Callable[[object], bool] | None = None,
+) -> object:
     """Compute ``compute()`` once per cache session for ``key``.
 
     For results that are fixed for the duration of one analyzer run but
     expensive to recompute (``git ls-files``, ``git diff`` of a file),
     which several passes of the same run ask for. Outside a session this
     just calls ``compute`` -- there is no run to scope the value to.
-    Callers must not mutate the returned value.
+    Callers must not mutate the returned value. A consumer can revalidate
+    metadata with ``is_current`` before reusing a snapshot.
     """
     if _session_depth == 0:
         return compute()
     value = _run_memo.get(key, _MISSING)
-    if value is _MISSING:
+    if value is _MISSING or (is_current is not None and not is_current(value)):
         value = compute()
         _run_memo[key] = value
     return value

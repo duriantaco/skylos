@@ -19,6 +19,16 @@ def _unused_function_names(result):
     return {item["full_name"] for item in result.get("unused_functions", [])}
 
 
+def test_fallback_liveness_inventory_keeps_in_scope_build_files(tmp_path):
+    source = tmp_path / "build" / "reporter.py"
+    _write(source, "def reporter():\n    return True\n")
+    _write(tmp_path / "build" / "README.md", "Call reporter for a build report.")
+    _write(tmp_path / ".venv" / "README.md", "Dependency documentation.")
+
+    assert liveness._python_files(tmp_path, None) == [source]
+    assert liveness._read_public_docs(tmp_path) == "Call reporter for a build report."
+
+
 def _plugin_registry_lookup_fixture(tmp_path):
     sources = {
         "registry.py": 'HANDLERS = {"pay": "plugins:charge"}\n',

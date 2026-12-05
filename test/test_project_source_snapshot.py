@@ -6,7 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from skylos.analysis.ast_cache import python_ast_cache_session
 from skylos.rules.danger import project_source
+from skylos.rules.danger.project_imports import project_import_context
 from skylos.rules.danger.source_owned_code import source_owned_code_calls
 
 
@@ -54,6 +56,93 @@ def test_same_size_rewrite_with_restored_mtime_invalidates_cached_ast(tmp_path):
     assert complete
     assert before[path].body[0].value.id == "safe"
     assert after[path].body[0].value.id == "evil"
+
+
+def test_snapshot_reuses_inventory_in_session_and_detects_source_changes(
+    tmp_path, monkeypatch
+):
+    path = _source(tmp_path, "package/labels.py", "label = 'one'\n")
+    walk = project_source.os.walk
+    walks = []
+
+    def track_walk(*args, **kwargs):
+        walks.append(args[0])
+        return walk(*args, **kwargs)
+
+    monkeypatch.setattr(project_source.os, "walk", track_walk)
+    with python_ast_cache_session():
+        before, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete
+        again, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete and again is before
+        assert walks == [tmp_path]
+
+        original = path.stat()
+        path.write_text("label = 'two'\n")
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        after, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete
+        assert after[path].body[0].value.value == "two"
+
+        added = _source(tmp_path, "package/extra.py", "label = 'extra'\n")
+        added_snapshot, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete and added in added_snapshot
+        assert walks == [tmp_path] * 3
+
+
+def test_import_contexts_share_read_only_project_indexes(tmp_path):
+    paths = [
+        _source(tmp_path, module, "name = 'sample'\n")
+        for module in ("pkg/first.py", "pkg/second.py")
+    ]
+    with python_ast_cache_session():
+        trees, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete
+        first, second = (
+            project_import_context(trees[path], path, tmp_path) for path in paths
+        )
+        assert first.trees is second.trees is trees
+        assert first.paths is second.paths
+        assert first.modules.maps[0] is second.modules.maps[0]
+        assert first.modules["second"] == {paths[1]}
+        assert first.modules["pkg.second"] == {paths[1]}
+
+
+def test_import_context_refreshes_search_roots_without_source_changes(tmp_path):
+    path = _source(tmp_path, "app.py", "label = 'one'\n")
+    src = tmp_path / "src"
+    with python_ast_cache_session():
+        trees, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete
+        before = project_import_context(trees[path], path, tmp_path)
+        assert src not in before.search
+
+        src.mkdir()
+        after = project_import_context(trees[path], path, tmp_path)
+        assert src in after.search
+
+
+def test_rejected_snapshot_reuses_inventory_until_the_input_changes(tmp_path, monkeypatch):
+    _source(tmp_path, "one.py", "name = 'one'\n")
+    extra = _source(tmp_path, "two.py", "name = 'two'\n")
+    monkeypatch.setattr(project_source, "_MAX_FILES", 1)
+    walk = project_source.os.walk
+    walks = []
+
+    def track_walk(*args, **kwargs):
+        walks.append(args[0])
+        return walk(*args, **kwargs)
+
+    monkeypatch.setattr(project_source.os, "walk", track_walk)
+    with python_ast_cache_session():
+        for _ in range(2):
+            assert project_source.project_source_snapshot(tmp_path) == ({}, False)
+        assert walks == [tmp_path]
+
+        extra.unlink()
+        trees, complete = project_source.project_source_snapshot(tmp_path)
+        assert complete and len(trees) == 1
+        assert walks == [tmp_path] * 2
 
 
 def test_invalid_new_module_does_not_reuse_an_earlier_complete_snapshot(tmp_path):

@@ -51,6 +51,7 @@ class _WorkerOptions:
     collect_architecture_metrics: bool
     enable_quality_rules: bool
     enable_danger_rules: bool
+    enable_dead_code: bool
     project_root: str | Path | None
     credential_source_locations: tuple | list
     visitor_class: type
@@ -432,6 +433,67 @@ def _clone_fragments(
         return []
 
 
+def _empty_success_result(
+    cfg,
+    prepared: _PreparedPython,
+    findings: _FindingResults,
+    artifacts: _Artifacts,
+    *,
+    analysis_error: dict | list[dict] | None = None,
+    annotation_coverage=None,
+) -> tuple:
+    return (
+        [],
+        [],
+        set(),
+        set(),
+        None,
+        None,
+        findings.quality,
+        findings.danger,
+        findings.custom,
+        None,
+        None,
+        cfg,
+        prepared.raw_imports,
+        prepared.ignore_lines,
+        findings.suppressed,
+        {},
+        {},
+        set(),
+        set(),
+        prepared.source.splitlines(True),
+        {},
+        {},
+        artifacts.clone_fragments,
+        artifacts.architecture_metrics,
+        set(),
+        analysis_error,
+        prepared.ignore_rules_by_line,
+        False,
+        annotation_coverage or {},
+        {
+            "receivers": set(),
+            "module_objects": set(),
+            "star_sources": set(),
+            "module_strings": set(),
+            "dynamic": False,
+            "nested_classes": set(),
+        },
+    )
+
+
+def _receiver_facts(visitor) -> dict:
+    return {
+        "receivers": getattr(visitor, "_attr_receivers", set()),
+        "module_objects": getattr(visitor, "_module_object_refs", set()),
+        "star_sources": getattr(visitor, "_star_import_sources", set()),
+        "module_strings": getattr(visitor, "_module_name_strings", set()),
+        "dynamic": bool(getattr(visitor, "_dynamic_module_access", False)),
+        "nested_classes": getattr(visitor, "_nested_class_names", set()),
+    }
+
+
 def _success_result(
     cfg,
     prepared: _PreparedPython,
@@ -473,14 +535,7 @@ def _success_result(
         prepared.ignore_rules_by_line,
         bool(getattr(visitor, "has_explicit_all", False)),
         annotation_coverage or {},
-        {
-            "receivers": getattr(visitor, "_attr_receivers", set()),
-            "module_objects": getattr(visitor, "_module_object_refs", set()),
-            "star_sources": getattr(visitor, "_star_import_sources", set()),
-            "module_strings": getattr(visitor, "_module_name_strings", set()),
-            "dynamic": bool(getattr(visitor, "_dynamic_module_access", False)),
-            "nested_classes": getattr(visitor, "_nested_class_names", set()),
-        },
+        _receiver_facts(visitor),
     )
 
 
@@ -531,17 +586,25 @@ def _error_result(file, cfg, error, options: _WorkerOptions) -> tuple:
     )
 
 
-def _prepare_python(file, mod, cfg, source: str) -> _PreparedPython:
+def _prepare_python(
+    file, mod, cfg, source: str, *, enable_dead_code: bool = True
+) -> _PreparedPython:
     ignore_lines = get_skylos_ignore_lines(source)
     ignore_rules_by_line = get_skylos_ignore_rules_by_line(source)
     noqa_codes_by_line = get_noqa_codes_by_line(source)
     tree = _parse_python_source(source, file)
     raw_imports = collect_python_raw_imports(tree, file, mod)
-    empty_file_finding = _empty_file_finding(tree, file, cfg)
-    framework_imports = tuple(
-        node
-        for node in ast.iter_child_nodes(tree)
-        if isinstance(node, (ast.Import, ast.ImportFrom))
+    empty_file_finding = (
+        _empty_file_finding(tree, file, cfg) if enable_dead_code else None
+    )
+    framework_imports = (
+        tuple(
+            node
+            for node in ast.iter_child_nodes(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+        )
+        if enable_dead_code
+        else ()
     )
     tree, masked = _masked_tree(tree, file, cfg)
     return _PreparedPython(
@@ -558,7 +621,9 @@ def _prepare_python(file, mod, cfg, source: str) -> _PreparedPython:
 
 
 def _process_python_file(file, mod, cfg, source, options: _WorkerOptions) -> tuple:
-    prepared = _prepare_python(file, mod, cfg, source)
+    prepared = _prepare_python(
+        file, mod, cfg, source, enable_dead_code=options.enable_dead_code
+    )
     annotation_coverage = {}
     quality, quality_error = _quality_findings(
         file, prepared, cfg, options, annotation_coverage=annotation_coverage
@@ -576,7 +641,11 @@ def _process_python_file(file, mod, cfg, source, options: _WorkerOptions) -> tup
         prepared.ignore_rules_by_line,
     )
     findings = _FindingResults(quality, danger, custom, suppressed)
-    visitors = _run_visitors(file, mod, prepared, options)
+    visitors = (
+        _run_visitors(file, mod, prepared, options)
+        if options.enable_dead_code
+        else _VisitorResults(None, None, None)
+    )
     artifacts = _Artifacts(
         _clone_fragments(file, prepared, cfg, options),
         _architecture_metrics(
@@ -600,6 +669,15 @@ def _process_python_file(file, mod, cfg, source, options: _WorkerOptions) -> tup
     # These rebuildable proof caches can contain the entire project snapshot.
     prepared.tree.__dict__.pop("_skylos_project_import_context", None)
     prepared.tree.__dict__.pop("_skylos_native_effects", None)
+    if visitors.visitor is None:
+        return _empty_success_result(
+            cfg,
+            prepared,
+            findings,
+            artifacts,
+            analysis_error=analysis_error,
+            annotation_coverage=annotation_coverage,
+        )
     return _success_result(
         cfg,
         prepared,
@@ -638,6 +716,7 @@ def process_file(
     enable_danger_rules: bool = True,
     config_file: str | Path | None = None,
     *,
+    enable_dead_code: bool = True,
     project_root: str | Path | None = None,
     credential_source_locations: tuple | list = (),
     go_scan_scope: tuple | None = None,
@@ -656,6 +735,7 @@ def process_file(
         collect_architecture_metrics=collect_architecture_metrics,
         enable_quality_rules=enable_quality_rules,
         enable_danger_rules=enable_danger_rules,
+        enable_dead_code=enable_dead_code,
         project_root=project_root,
         credential_source_locations=credential_source_locations,
         visitor_class=visitor_class,
@@ -671,6 +751,7 @@ def process_file(
         cfg,
         enable_quality_rules=enable_quality_rules,
         enable_danger_rules=enable_danger_rules,
+        enable_dead_code=enable_dead_code,
         project_root=project_root,
         go_scan_scope=go_scan_scope,
         csharp_route_facts=csharp_route_facts,

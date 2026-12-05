@@ -178,6 +178,68 @@ def _command_argument(node: ast.Call, keywords=("args", "cmd", "command")):
     return None
 
 
+_NO_REF_RETURN_NODES = (
+    ast.Constant,
+    ast.JoinedStr,
+    ast.FormattedValue,
+    ast.UnaryOp,
+)
+_PROJECT_FACTORIES_CACHE: dict[int, tuple[object, frozenset[str], tuple]] = {}
+_ROOT_MODULES_CACHE: dict[str, tuple[frozenset[str], bool]] = {}
+
+
+def _scan_root_entries(base):
+    import os
+
+    names = set()
+    has_root_init = False
+    with os.scandir(base) as entries:
+        for entry in entries:
+            name = entry.name
+            if name == "__init__.py":
+                has_root_init = True
+            elif name.endswith(".py"):
+                names.add(name[:-3])
+            elif entry.is_dir(follow_symlinks=False):
+                names.add(name)
+    return frozenset(names), has_root_init
+
+
+def _root_module_entries(root) -> tuple[frozenset[str], bool]:
+    key = str(root)
+    cached = _ROOT_MODULES_CACHE.get(key)
+    if cached is not None:
+        return cached
+    from pathlib import Path
+
+    try:
+        result = _scan_root_entries(Path(root))
+    except OSError:
+        return frozenset(), True
+    if len(_ROOT_MODULES_CACHE) >= 64:
+        _ROOT_MODULES_CACHE.clear()
+    _ROOT_MODULES_CACHE[key] = result
+    return result
+
+
+def _candidate_may_match_project(root, imported, resolved_objects) -> bool:
+    top_names, has_root_init = _root_module_entries(root)
+    candidates = []
+    if imported:
+        candidates.append(imported)
+    for ref in resolved_objects:
+        if not ref.startswith("@"):
+            candidates.append(ref)
+    for name in candidates:
+        head, sep, _ = name.partition(".")
+        if not sep:
+            if has_root_init or head in top_names:
+                return True
+        elif head in top_names:
+            return True
+    return False
+
+
 def _return_facts(imports, function):
     facts = []
     for node in ast.walk(function):
@@ -191,9 +253,65 @@ def _return_facts(imports, function):
         resolved = None
         if called:
             resolved = imports.resolved_import(function, called)
-        refs = _effects(imports.module).refs(target)
-        facts.append((called, resolved, frozenset(refs)))
+        if target is None or isinstance(target, _NO_REF_RETURN_NODES):
+            refs = frozenset()
+        else:
+            refs = frozenset(_effects(imports.module).refs(target))
+        facts.append((called, resolved, refs))
     return tuple(facts)
+
+
+def _helper_returns_factory(returns, factories) -> bool:
+    return any(
+        resolved in factories
+        or refs & factories
+        or called == "type"
+        or resolved == "types.new_class"
+        for called, resolved, refs in returns
+    )
+
+
+def _propagate_factories(factories, helpers):
+    for _ in range(32):
+        before = len(factories)
+        for name, identity, returns in helpers:
+            if _helper_returns_factory(returns, factories):
+                factories.add(name)
+                factories.add(f"@function:{identity}")
+        if len(factories) == before:
+            break
+    return factories
+
+
+def _cached_project_factories(root, trees):
+    cache_key = id(trees)
+    cached = _PROJECT_FACTORIES_CACHE.get(cache_key)
+    if cached is not None and cached[0] is trees:
+        return cached[1], cached[2]
+    from pathlib import Path
+
+    base = Path(root)
+    factories = set()
+    helpers = []
+    for path, parsed in trees.items():
+        name_parts = list(Path(path).relative_to(base).with_suffix("").parts)
+        if name_parts and name_parts[-1] == "__init__":
+            name_parts.pop()
+        module = ".".join(name_parts)
+        prefix = f"{module}." if module else ""
+        classes, functions = _module_factory_facts(parsed)
+        for name, identity in classes:
+            factories.add(prefix + name)
+            factories.add(f"@class:{identity}")
+        for name, identity, returns in functions:
+            helpers.append((prefix + name, identity, returns))
+    _propagate_factories(factories, helpers)
+    frozen = frozenset(factories)
+    helper_tuple = tuple(helpers)
+    if len(_PROJECT_FACTORIES_CACHE) >= 8:
+        _PROJECT_FACTORIES_CACHE.clear()
+    _PROJECT_FACTORIES_CACHE[cache_key] = (trees, frozen, helper_tuple)
+    return frozen, helper_tuple
 
 
 def _module_factory_facts(parsed):
@@ -342,7 +460,9 @@ class _CmdFlowChecker(TaintVisitor):
 
     def visit_Module(self, node):
         self.untrusted_sources = UntrustedSourceIndex(node)
-        self._object_factories = self._source_object_factories(node)
+        self._module_tree = node
+        self._local_factories = None
+        self._project_factories = None
         self.generic_visit(node)
 
     def is_tainted(self, node):
@@ -447,8 +567,7 @@ class _CmdFlowChecker(TaintVisitor):
             arguments = [*node.args, *[kw.value for kw in node.keywords]]
             resolved_objects = _effects(self.untrusted_sources.module).refs(node.func)
             if (
-                imported in self._object_factories
-                or bool(resolved_objects & self._object_factories)
+                self._is_object_factory_call(imported, resolved_objects)
                 or name == "type"
                 or imported == "types.new_class"
                 or self._contains_kind(self._shell_parts(node.func), {"object"})
@@ -623,51 +742,97 @@ class _CmdFlowChecker(TaintVisitor):
             for a, b in zip(left, right)
         )
 
+    def _ensure_local_factories(self):
+        if self._local_factories is None:
+            factories = set()
+            classes, functions = _module_factory_facts(self._module_tree)
+            for name, identity in classes:
+                factories.add(name)
+                factories.add(f"@class:{identity}")
+            helpers = list(functions)
+            _propagate_factories(factories, helpers)
+            self._local_factories = factories
+            root = getattr(self, "project_root", None)
+            self._local_may_return_project_factory = bool(root) and any(
+                _candidate_may_match_project(root, resolved, refs)
+                for _, _, returns in functions
+                for _, resolved, refs in returns
+            )
+        return self._local_factories
+
+    def _needs_project_factories(self, root, imported, resolved_objects) -> bool:
+        if _candidate_may_match_project(root, imported, resolved_objects):
+            return True
+        return self._local_may_return_project_factory and any(
+            ref.startswith("@function:") for ref in resolved_objects
+        )
+
+    def _is_object_factory_call(self, imported, resolved_objects) -> bool:
+        if not imported and not resolved_objects:
+            return False
+        local = self._ensure_local_factories()
+        if imported in local or bool(resolved_objects & local):
+            return True
+        root = getattr(self, "project_root", None)
+        if not root or not self._needs_project_factories(
+            root, imported, resolved_objects
+        ):
+            return False
+        if self._project_factories is None:
+            self._project_factories = self._source_object_factories(self._module_tree)
+        return imported in self._project_factories or bool(
+            resolved_objects & self._project_factories
+        )
+
+    @staticmethod
+    def _current_module_prefix(base, current) -> str:
+        try:
+            parts = list(current.relative_to(base).with_suffix("").parts)
+        except ValueError:
+            return ""
+        if parts and parts[-1] == "__init__":
+            parts.pop()
+        return f"{'.'.join(parts)}." if parts else ""
+
+    def _merge_current_module_factories(
+        self, factories, tree, current_prefix, trees, current, project_helpers
+    ):
+        base_size = len(factories)
+        classes, functions = _module_factory_facts(tree)
+        local_helpers = []
+        for name, identity in classes:
+            factories.add(name)
+            factories.add(f"@class:{identity}")
+            if current_prefix:
+                factories.add(current_prefix + name)
+        for name, identity, returns in functions:
+            local_helpers.append((name, identity, returns))
+            if current_prefix:
+                local_helpers.append((current_prefix + name, identity, returns))
+        if not local_helpers:
+            return
+        _propagate_factories(factories, local_helpers)
+        if trees.get(current) is not tree and len(factories) > base_size:
+            _propagate_factories(factories, project_helpers)
+
     def _source_object_factories(self, tree):
         """Follow source-visible constructor/helper origins, not class names elsewhere."""
         from pathlib import Path
 
-        modules = [("", tree)]
         root = getattr(self, "project_root", None)
-        if root:
-            trees, complete = project_source_snapshot(root)
-            if complete:
-                base = Path(root)
-                current = Path(self.file_path).resolve()
-                for path, parsed in trees.items():
-                    name = list(Path(path).relative_to(base).with_suffix("").parts)
-                    if name[-1] == "__init__":
-                        name.pop()
-                    member = parsed
-                    if Path(path) == current:
-                        member = tree
-                    modules.append((".".join(name), member))
-        factories = set()
-        helpers = []
-        for module, parsed in modules:
-            classes, functions = _module_factory_facts(parsed)
-            prefix = ""
-            if module:
-                prefix = module + "."
-            for name, identity in classes:
-                factories.add(prefix + name)
-                factories.add(f"@class:{identity}")
-            for name, identity, returns in functions:
-                helpers.append((prefix + name, identity, returns))
-        for _ in range(32):
-            before = len(factories)
-            for name, identity, returns in helpers:
-                for called, resolved, refs in returns:
-                    if (
-                        resolved in factories
-                        or refs & factories
-                        or called == "type"
-                        or resolved == "types.new_class"
-                    ):
-                        factories.add(name)
-                        factories.add(f"@function:{identity}")
-            if len(factories) == before:
-                break
+        if not root:
+            return set(self._ensure_local_factories())
+        trees, complete = project_source_snapshot(root)
+        if not complete:
+            return set(self._ensure_local_factories())
+        base_factories, project_helpers = _cached_project_factories(root, trees)
+        factories = set(base_factories)
+        base = Path(root)
+        current = Path(self.file_path).resolve()
+        current_prefix = self._current_module_prefix(base, current)
+        self._merge_current_module_factories(
+            factories, tree, current_prefix, trees, current, project_helpers
+        )
         return factories
 
     def visit_Assign(self, node):

@@ -1,18 +1,20 @@
 from __future__ import annotations
 
 import fnmatch
-import glob
 import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from skylos.core.safe_cache_io import UTF8_BOM
+from skylos.visitors.languages.typescript.safe_glob import iter_bounded_glob
 
 try:
     import yaml
 except ImportError:  # pragma: no cover - pyyaml is a runtime dependency.
     yaml = None
+
+_IGNORED_WORKSPACE_DIRECTORIES = frozenset({"node_modules", "build", "dist"})
 
 
 # A manifest owns files when it can declare something about them: a package
@@ -416,7 +418,7 @@ def _should_skip_dir(path: Path, root: Path) -> bool:
     for part in parts:
         if part.startswith("."):
             return True
-        if part in {"node_modules", "build", "dist"}:
+        if part in _IGNORED_WORKSPACE_DIRECTORIES:
             return True
     return False
 
@@ -432,11 +434,13 @@ def _expand_workspace_patterns(
         if pattern.endswith("/"):
             pattern = pattern + "*"
 
-        full_pattern = str(root / pattern)
-        for matched in glob.glob(full_pattern, recursive=True):
-            candidate = Path(matched).resolve()
-            if not candidate.is_dir():
+        for matched in iter_bounded_glob(
+            str(root), pattern, pruned_dirs=_IGNORED_WORKSPACE_DIRECTORIES
+        ):
+            path = Path(matched)
+            if not path.is_dir():
                 continue
+            candidate = path.resolve()
             if _should_skip_dir(candidate, root):
                 continue
 

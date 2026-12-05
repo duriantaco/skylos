@@ -109,6 +109,7 @@ class ProjectTraceIndex:
         self.callers = {}
         self.function_names = set()
         self.resolvers = {}
+        self._shared_receiver_modules = {}
         self.call_targets = {}
         self.receiver_proofs = {}
         self._snapshot_id = None
@@ -327,7 +328,10 @@ class ProjectTraceIndex:
             from skylos.security.static_trace_receivers import TraceReceiverResolver
 
             self.resolvers[unit.path] = TraceReceiverResolver(
-                unit.tree, self.root / unit.path, self.root
+                unit.tree,
+                self.root / unit.path,
+                self.root,
+                shared_modules=self._shared_receiver_modules,
             )
         return self.resolvers[unit.path]
 

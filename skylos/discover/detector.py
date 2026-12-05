@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Optional
 
 from skylos.discover.integration import LLMIntegration, ToolDef
+from skylos.discover.source_files import iter_discovery_files
 from skylos.discover.detector_typescript import (
     collect_typescript_files,
     scan_typescript_file as scan_typescript_ai_file,
@@ -1513,23 +1514,10 @@ def _link_prompt_inputs(scanned_files: list[tuple[str, _LLMDetectorVisitor]]) ->
 
 
 def _collect_python_files(root: Path, exclude_folders: set[str]) -> list[Path]:
-    files = []
-    for py_file in root.rglob("*.py"):
-        if _should_skip_python_file(root, py_file, exclude_folders):
-            continue
-        files.append(py_file)
-    return sorted(files)
-
-
-def _should_skip_python_file(
-    root: Path, py_file: Path, exclude_folders: set[str]
-) -> bool:
-    parts = py_file.relative_to(root).parts
-    if any(part in exclude_folders for part in parts):
-        return True
-    if any(part.endswith(".egg-info") for part in parts):
-        return True
-    return False
+    return sorted(
+        path for path in iter_discovery_files(root, exclude_folders)
+        if path.match("*.py")
+    )
 
 
 def _build_graph_from_visitor(

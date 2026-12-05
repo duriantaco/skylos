@@ -1,9 +1,71 @@
 """Metadata-bound static import context for optional provider safety proofs."""
 
 import ast
+from bisect import bisect_left
+from collections import ChainMap
 from pathlib import Path
 
+from skylos.analysis.ast_cache import run_memo
+
 from .project_source import project_source_snapshot
+
+
+def _base_snapshot_index(root: Path, snapshot: dict, base_roots):
+    names_by_path = {}
+    packages_by_path = {}
+    modules = {}
+    for raw_path, _parsed in snapshot.items():
+        path = Path(raw_path)
+        parts = list(path.relative_to(root).with_suffix("").parts)
+        package = parts[-1] == "__init__"
+        if package:
+            parts.pop()
+        names = {".".join(parts)}
+        for import_root in base_roots:
+            if path.is_relative_to(import_root):
+                relative = list(path.relative_to(import_root).with_suffix("").parts)
+                if package:
+                    relative.pop()
+                names.add(".".join(relative))
+        if root.name.isidentifier():
+            names.add(".".join([root.name, *parts]))
+        if not parts:
+            names.add("")
+        frozen = frozenset(names)
+        names_by_path[path] = frozen
+        packages_by_path[path] = package
+        for name in frozen:
+            modules.setdefault(name, []).append(path)
+    return (
+        frozenset(base_roots),
+        names_by_path,
+        packages_by_path,
+        {name: frozenset(paths) for name, paths in modules.items()},
+        sorted(packages_by_path),
+    )
+
+
+def _import_root_overlay(root, sorted_paths, packages, names, modules):
+    extra_names = {}
+    extra_modules = {}
+    start = bisect_left(sorted_paths, root)
+    for index in range(start, len(sorted_paths)):
+        path = sorted_paths[index]
+        if not path.is_relative_to(root):
+            break
+        parts = path.relative_to(root).with_suffix("").parts
+        name = ".".join(parts[:-1] if packages[path] else parts)
+        if name not in names[path]:
+            extra_names[path] = names[path] | {name}
+            extra_modules.setdefault(name, set(modules.get(name, ()))).add(path)
+    return extra_names, {name: frozenset(paths) for name, paths in extra_modules.items()}
+
+
+def _import_nodes(tree):
+    return tuple(
+        node for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+    )
 
 
 class ProjectImports:
@@ -21,38 +83,34 @@ class ProjectImports:
         self.provider_results = {}
         try:
             parsed = snapshot.get(source)
-            if parsed is None or ast.dump(parsed, include_attributes=False) != ast.dump(
-                tree, include_attributes=False
+            if parsed is None or (
+                parsed is not tree
+                and ast.dump(parsed, include_attributes=False)
+                != ast.dump(tree, include_attributes=False)
             ):
                 self.complete = False
                 return
-            search = {root, source.parent}
-            if (root / "src").is_dir():
-                search.add(root / "src")
-            for path, parsed in snapshot.items():
-                path = Path(path)
-                parts = list(path.relative_to(root).with_suffix("").parts)
-                package = parts[-1] == "__init__"
-                if package:
-                    parts.pop()
-                names = {".".join(parts)}
-                for import_root in search:
-                    if path.is_relative_to(import_root):
-                        relative = list(
-                            path.relative_to(import_root).with_suffix("").parts
-                        )
-                        if package:
-                            relative.pop()
-                        names.add(".".join(relative))
-                if root.name.isidentifier():
-                    names.add(".".join([root.name, *parts]))
-                if not parts:
-                    names.add("")
-                self.names[path] = names
-                self.paths[path] = package
-                self.trees[path] = tree if path == source else parsed
-                for name in names:
-                    self.modules.setdefault(name, set()).add(path)
+            src = root / "src"
+            base_roots = (root, src) if src.is_dir() else (root,)
+            layout_key = (id(snapshot), base_roots)
+            _snapshot, base = run_memo(
+                ("project_imports_base", layout_key),
+                lambda: (snapshot, _base_snapshot_index(root, snapshot, base_roots)),
+            )
+            base_roots, base_names, self.paths, base_modules, sorted_paths = base
+            self.trees = snapshot if parsed is tree else ChainMap({source: tree}, snapshot)
+            self.names, self.modules = base_names, base_modules
+            search = set(base_roots)
+            if source.parent not in search:
+                search.add(source.parent)
+                names, modules = run_memo(
+                    ("project_imports_overlay", layout_key, source.parent),
+                    lambda: _import_root_overlay(
+                        source.parent, sorted_paths, self.paths, base_names, base_modules
+                    ),
+                )
+                self.names = ChainMap(names, base_names)
+                self.modules = ChainMap(modules, base_modules)
             if len(search) > 256:
                 self.complete = False
                 return
@@ -86,7 +144,8 @@ class ProjectImports:
 
     def import_names(self, path, tree):
         result = set()
-        for node in ast.walk(tree):
+        nodes = run_memo(("project_import_nodes", tree), lambda: _import_nodes(tree))
+        for node in nodes:
             if isinstance(node, ast.Import):
                 result.update(alias.name for alias in node.names)
             elif isinstance(node, ast.ImportFrom):

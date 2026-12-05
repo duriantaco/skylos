@@ -30,6 +30,24 @@ def findings(root, files=None):
     return sibling_http_findings(build_project(root, files), set(map(str, files)))
 
 
+def test_child_module_words_include_ordinary_target_directory(tmp_path):
+    from skylos.visitors.languages.rust.core import RUST_LANG, _get_parser
+    from skylos.visitors.languages.rust.danger import _SecurityFlow
+
+    if RUST_LANG is None:
+        pytest.skip("Rust parser unavailable")
+    source = b"mod component;\n"
+    parent = tmp_path / "lib.rs"
+    parent.write_bytes(source)
+    child = tmp_path / "component" / "target" / "mod.rs"
+    child.parent.mkdir(parents=True)
+    child.write_text("fn report_name() {}\n", encoding="utf-8")
+    tree = _get_parser(RUST_LANG).parse(source)
+    flow = _SecurityFlow(tree.root_node, parent, source)
+
+    assert flow.names_used_by_child_modules({"report_name"}) == {"report_name"}
+
+
 @pytest.mark.parametrize(
     ("imports", "callee"),
     [
