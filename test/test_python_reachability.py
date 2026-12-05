@@ -2,14 +2,18 @@
 
 import ast
 import json
-from pathlib import Path
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from skylos.analysis.ast_cache import python_ast_cache_session
 from skylos.core.safe_cache_io import write_text_no_symlink
+from skylos.deadcode import review_proof
+from skylos.deadcode._reachability_graph import ReferenceGraph
 from skylos.deadcode.reachability import analyze_python_reachability
 from skylos.visitors.base import Definition
 
@@ -50,6 +54,77 @@ def _project(tmp_path, sources):
 def _report(tmp_path, sources):
     definitions, files = _project(tmp_path, sources)
     return _analyze(definitions, files, tmp_path)
+
+
+@pytest.mark.parametrize("overlapping_names", [False, True])
+def test_review_proof_hubs_preserve_digest_and_edge_limit(
+    tmp_path, monkeypatch, overlapping_names
+):
+    report = _report(
+        tmp_path,
+        {
+            "a.py": "def run(): return 1\n",
+            "b.py": "def run(): return 2\n",
+            "owner.py": "def report(): return 3\n",
+        },
+    )
+    graph = report.graph
+    graph.protect_name("run", {"a.run", "b.run"}, "owner.report")
+    if overlapping_names:
+        graph.protect_name("alias", {"b.run"}, "owner.report")
+    graph.protect({"b.run"}, "owner.report")
+    graph.edges["owner.report"].add("b.run")
+    graph.edges["b.run"].add("a.run")
+    analyzer = SimpleNamespace(_python_reachability_report=report)
+    definition = report.index.candidates["a.run"]
+
+    monkeypatch.setattr(review_proof, "_MAX_INDEX_ITEMS", 4)
+    packed = review_proof.build_dead_code_review_proof(
+        analyzer, "a.run", definition, {}, threshold=0
+    )
+    assert packed["complete"] is True
+
+    monkeypatch.setattr(review_proof, "_MAX_INDEX_ITEMS", 3)
+    context = review_proof.prepare_dead_code_review_proofs(analyzer)
+    assert context.incomplete_reason == "proof_graph_limit_exceeded"
+
+    nodes = {"a.run", "b.run", "owner.report"}
+    monkeypatch.setattr(review_proof, "_MAX_SLICE_EDGES", 2)
+    assert review_proof._uncertain_edge_records(graph, nodes) == [
+        ["owner.report", "a.run"],
+        ["owner.report", "b.run"],
+    ]
+    monkeypatch.setattr(review_proof, "_MAX_SLICE_EDGES", 1)
+    assert review_proof._uncertain_edge_records(graph, nodes) is None
+
+    monkeypatch.setattr(review_proof, "_MAX_INDEX_ITEMS", 4)
+    monkeypatch.setattr(review_proof, "_MAX_SLICE_EDGES", 2)
+    graph.uncertain_name_edges.clear()
+    graph.protect({"a.run", "b.run"}, "owner.report")
+    expanded = review_proof.build_dead_code_review_proof(
+        analyzer, "a.run", definition, {}, threshold=0
+    )
+    assert packed == expanded
+
+
+def test_review_index_shares_the_owner_set_across_same_name_targets(tmp_path, monkeypatch):
+    graph = ReferenceGraph()
+    owners = {f"caller_{i}.run" for i in range(200)}
+    targets = {f"module_{i}.run" for i in range(200)}
+    for owner in owners:
+        graph.protect_name("run", targets, owner)
+
+    def fail_expansion(_owner):
+        pytest.fail("Building the index expanded a shared name into individual edges")
+
+    monkeypatch.setattr(graph, "uncertain_destinations", fail_expansion)
+    report = SimpleNamespace(graph=graph, project_root=tmp_path)
+    analyzer = SimpleNamespace(_python_reachability_report=report)
+    context = review_proof.prepare_dead_code_review_proofs(analyzer)
+    assert context.incomplete_reason is None
+    first = context.reverse_edges["module_0.run"]
+    assert first == owners
+    assert context.reverse_edges["module_1.run"] is first
 
 
 @pytest.mark.parametrize("live", [False, True])
@@ -487,6 +562,26 @@ def test_opaque_lookup_keeps_callables_named_in_repository_data(tmp_path):
     )
     assert "worker.export_report" not in report.unreachable_keys
     assert report.dynamic_lookup_keys == {"worker.never_named"}
+
+
+def test_shared_ast_session_sees_edited_data_names(tmp_path):
+    definitions, files = _project(
+        tmp_path,
+        {
+            "worker.py": "def export_report(): return 1\ndef another_step(): return 2\n"
+            "def run(receiver, step): return getattr(receiver, step)()\n"
+            "run(load(), load())\n"
+        },
+    )
+    data = tmp_path / "pipeline.json"
+    with python_ast_cache_session():
+        assert write_text_no_symlink(data, '{"steps": ["export_report"]}\n')
+        first = _analyze(definitions, files, tmp_path)
+        assert first.dynamic_lookup_keys == {"worker.another_step"}
+
+        assert write_text_no_symlink(data, '{"steps": ["another_step"]}\n')
+        second = _analyze(definitions, files, tmp_path)
+        assert second.dynamic_lookup_keys == {"worker.export_report"}
 
 
 def test_opaque_lookup_needs_a_whole_data_value_not_a_matching_word(tmp_path):

@@ -193,12 +193,42 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
             definition.references += 1
             definition.heuristic_refs[reason] = 1.0
 
+    resolved_path_cache = {}
+
+    def resolved_str(raw_path):
+        cached = resolved_path_cache.get(raw_path)
+        if cached is None:
+            cached = str(Path(raw_path).resolve())
+            resolved_path_cache[raw_path] = cached
+        return cached
+
+    members_by_owner_prefix = {}
+    methods_by_simple_name = {}
+    for owner, member_map in members.items():
+        prefix_map = defaultdict(list)
+        simple_map = defaultdict(list)
+        for full_name, group in member_map.items():
+            prefix, sep, member_name = full_name.rpartition(".")
+            if sep:
+                prefix_map[prefix].append((member_name, group))
+            for definition in group:
+                if definition.type == "method":
+                    simple_map[definition.simple_name].append(definition)
+        members_by_owner_prefix[owner] = prefix_map
+        methods_by_simple_name[owner] = simple_map
+
     visible_extensions = defaultdict(dict)
+    extension_members = defaultdict(list)
     for owner, paths in units.items():
+        visible = visible_extensions[owner]
         for values in local[owner].values():
             for definition in values:
                 if getattr(definition, "dart_extension_target", None):
-                    visible_extensions[owner][id(definition)] = definition
+                    visible.setdefault(id(definition), len(visible))
+                    for member_name, methods in members_by_owner_prefix.get(
+                        owner, {}
+                    ).get(definition.name, ()):
+                        extension_members[member_name].append((owner, definition, methods))
         for path in paths:
             for directive in metadata[path].get("imports", []):
                 for source in directive.get("sources", []):
@@ -209,31 +239,67 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
                     for values in selected(names, directive).values():
                         for definition in values:
                             if getattr(definition, "dart_extension_target", None):
-                                visible_extensions[owner][id(definition)] = definition
+                                visible.setdefault(id(definition), len(visible))
+
+    visible_members_cache = {}
+
+    def visible_members(owner, member):
+        key = (owner, member)
+        cached = visible_members_cache.get(key)
+        if cached is None:
+            visible = visible_extensions[owner]
+            private = member.startswith("_")
+            cached = sorted(
+                (
+                    (extension, methods)
+                    for provider, extension, methods in extension_members.get(member, ())
+                    if id(extension) in visible and (not private or provider == owner)
+                ),
+                key=lambda pair: visible[id(pair[0])],
+            )
+            visible_members_cache[key] = cached
+        return cached
+
+    subtype_cache = {}
 
     def subtype(owner, receiver, target):
+        key = (owner, receiver, target)
+        cached = subtype_cache.get(key)
+        if cached is not None:
+            return cached
         if receiver == target:
-            return True
-        if target == "Object" and receiver not in {"dynamic", "void", "Null"}:
-            return True
-        if target == "num" and receiver in {"int", "double"}:
-            return True
-        if target == "Iterable" and receiver in {"List", "Set"}:
-            return True
-        pending, seen = [receiver], set()
-        while pending:
-            name = pending.pop()
-            if name in seen:
-                continue
-            seen.add(name)
-            for definition in local[owner].get(name, []):
-                for base in definition.base_classes:
-                    if base == target:
-                        return True
-                    pending.append(base)
-        return False
+            result = True
+        elif target == "Object" and receiver not in {"dynamic", "void", "Null"}:
+            result = True
+        elif target == "num" and receiver in {"int", "double"}:
+            result = True
+        elif target == "Iterable" and receiver in {"List", "Set"}:
+            result = True
+        else:
+            result = False
+            pending, seen = [receiver], set()
+            while pending:
+                name = pending.pop()
+                if name in seen:
+                    continue
+                seen.add(name)
+                for definition in local[owner].get(name, []):
+                    for base in definition.base_classes:
+                        if base == target:
+                            result = True
+                            break
+                        pending.append(base)
+                    if result:
+                        break
+        subtype_cache[key] = result
+        return result
+
+    ext_dispatch_cache = {}
 
     def extension_dispatch(owner, use):
+        cache_key = (owner, id(use))
+        if cache_key in ext_dispatch_cache:
+            return ext_dispatch_cache[cache_key]
         receiver, member = use.get("receiver_type"), use.get("member")
         if (
             not receiver
@@ -241,35 +307,39 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
             or use.get("known_receiver_member")
             or members[owner].get(use.get("target"))
         ):
+            ext_dispatch_cache[cache_key] = None
             return None
-        candidates = []
-        for extension in visible_extensions[owner].values():
-            target = extension.dart_extension_target
-            if not subtype(owner, receiver, target):
-                continue
-            provider = unit(str(Path(extension.filename).resolve()))
-            if member.startswith("_") and provider != owner:
-                continue
-            methods = members[provider].get(f"{extension.name}.{member}", [])
-            if methods:
-                candidates.append((extension, methods))
-        # A less specific on-type cannot win over a visible more specific one.
         candidates = [
-            candidate
-            for candidate in candidates
-            if not any(
-                other[0].dart_extension_target != candidate[0].dart_extension_target
-                and subtype(
-                    owner,
-                    other[0].dart_extension_target,
-                    candidate[0].dart_extension_target,
-                )
-                for other in candidates
-            )
+            (extension, methods)
+            for extension, methods in visible_members(owner, member)
+            if subtype(owner, receiver, extension.dart_extension_target)
         ]
-        return candidates[0] if len(candidates) == 1 else None
+        # A less specific on-type cannot win over a visible more specific one.
+        if len(candidates) > 1:
+            candidates = [
+                candidate
+                for candidate in candidates
+                if not any(
+                    other[0].dart_extension_target != candidate[0].dart_extension_target
+                    and subtype(
+                        owner,
+                        other[0].dart_extension_target,
+                        candidate[0].dart_extension_target,
+                    )
+                    for other in candidates
+                )
+            ]
+        result = candidates[0] if len(candidates) == 1 else None
+        ext_dispatch_cache[cache_key] = result
+        return result
+
+    open_dispatch_cache = {}
 
     def open_receiver_dispatch(owner, use):
+        cache_key = (owner, id(use))
+        cached = open_dispatch_cache.get(cache_key)
+        if cached is not None:
+            return cached
         member = use.get("member")
         receiver = use["name"].rpartition(".")[0]
         if (
@@ -283,16 +353,11 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
             or local[owner].get(use.get("target"))
             or members[owner].get(use.get("target"))
         ):
-            return []
-        found = []
-        for extension in visible_extensions[owner].values():
-            provider = unit(str(Path(extension.filename).resolve()))
-            if member.startswith("_") and provider != owner:
-                continue
-            methods = members[provider].get(f"{extension.name}.{member}", [])
-            if methods:
-                found.append((extension, methods))
-        return found
+            result = []
+        else:
+            result = visible_members(owner, member)
+        open_dispatch_cache[cache_key] = result
+        return result
 
     call_graph = {
         id_to_key[id(definition)]: set()
@@ -312,9 +377,12 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
                     definition.called_by.add(calling.name)
                     call_graph[id_to_key[id(calling)]].add(id_to_key[id(definition)])
 
-    rescued, uncertain = 0, 0
-    for path, facts in metadata.items():
-        owner = unit(path)
+    owner_context_cache = {}
+
+    def get_owner_context(owner):
+        cached = owner_context_cache.get(owner)
+        if cached is not None:
+            return cached
         unit_uses = [
             use for member in units[owner] for use in metadata[member].get("uses", [])
         ]
@@ -340,6 +408,16 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
                     if provider is not None:
                         names, _ = exported(provider)
                         bound_names.update(selected(names, imported))
+        cached = (unit_uses, possible_extensions, uses, prefixes, bound_names)
+        owner_context_cache[owner] = cached
+        return cached
+
+    rescued, uncertain = 0, 0
+    for path, facts in metadata.items():
+        owner = unit(path)
+        unit_uses, possible_extensions, uses, prefixes, bound_names = get_owner_context(
+            owner
+        )
         for use in facts.get("uses", []):
             if (
                 use.get("import_eligible", True)
@@ -348,13 +426,9 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
                 continue
             target = use.get("target")
             if use.get("unknown_receiver"):
-                values = [
-                    definition
-                    for group in members[owner].values()
-                    for definition in group
-                    if definition.type == "method"
-                    and definition.simple_name == use.get("member")
-                ]
+                values = methods_by_simple_name.get(owner, {}).get(
+                    use.get("member"), []
+                )
             else:
                 values = local[owner].get(target, []) or members[owner].get(target, [])
                 dispatch = extension_dispatch(owner, use) if not values else None
@@ -383,12 +457,10 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
                             definition.is_exported = True
                             definition.heuristic_refs["dart_explicit_export"] = 1.0
                             if definition.type == "extension":
-                                provider_owner = unit(
-                                    str(Path(definition.filename).resolve())
-                                )
-                                for name, group in members[provider_owner].items():
-                                    if not name.startswith(definition.name + "."):
-                                        continue
+                                provider_owner = unit(resolved_str(definition.filename))
+                                for _member_name, group in members_by_owner_prefix.get(
+                                    provider_owner, {}
+                                ).get(definition.name, ()):
                                     for method in group:
                                         if not method.simple_name.startswith("_"):
                                             method.is_exported = True

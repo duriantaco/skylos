@@ -83,7 +83,7 @@ def scan_js_local_api_hallucinations(
     if root is None:
         return [], failed_js_api_check("invalid_project_root")
     if monorepo_resolver is None:
-        monorepo_resolver = MonorepoResolver(str(root))
+        monorepo_resolver = MonorepoResolver(str(root), snapshot=True)
     js_files = _safe_js_files(root, files)
     if not js_files:
         return [], _not_applicable_check()

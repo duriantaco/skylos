@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections import Counter
+from operator import itemgetter
 
 from tree_sitter import Language, Node, Parser
 
@@ -159,7 +161,7 @@ def scan_source(file_path: str, source: str, *, enable_danger: bool = False):
 
 def _local_bindings(nodes, source):
     """Prove ordinary block locals and parameters; leave complex lookup opaque."""
-    bindings = []
+    bindings: dict[str, list[tuple[int, int]]] = {}
     offsets = set()
     for node in nodes:
         if node.type == "declaration" and node.parent.type == "compound_statement":
@@ -196,19 +198,35 @@ def _local_bindings(nodes, source):
             if declarator is None or declarator.type != "identifier":
                 continue
             offsets.add(declarator.start_byte)
-            bindings.append((_text(declarator, source), declarator.end_byte, scope.start_byte, scope.end_byte))
-    return bindings, offsets
+            bindings.setdefault(_text(declarator, source), []).append(
+                (max(declarator.end_byte, scope.start_byte), scope.end_byte)
+            )
+    return {name: _merge_binding_spans(spans) for name, spans in bindings.items()}, offsets
+
+
+def _merge_binding_spans(spans):
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if start >= end:
+            continue
+        if merged and start <= merged[-1][1]:
+            previous_start, previous_end = merged[-1]
+            merged[-1] = (previous_start, max(end, previous_end))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def _has_local_binding(node, source, bindings):
     # Explicit qualification still refers to the outer declaration.
     if node.parent is not None and node.parent.type == "qualified_identifier":
         return False
-    name = _text(node, source)
-    return any(
-        name == bound and start <= node.start_byte and low <= node.start_byte < high
-        for bound, start, low, high in bindings
-    )
+    spans = bindings.get(_text(node, source))
+    if not spans:
+        return False
+    pos = node.start_byte
+    index = bisect_right(spans, pos, key=itemgetter(0)) - 1
+    return index >= 0 and pos < spans[index][1]
 
 
 def _walk(node: Node):

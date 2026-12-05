@@ -44,10 +44,9 @@ def _find_nearest_tsconfig(start_path: str, stop_dir: str | None = None) -> str 
     stop_real = os.path.realpath(stop_dir) if stop_dir else None
 
     while True:
-        for name in ("tsconfig.json", "tsconfig.base.json"):
-            candidate = os.path.join(current, name)
-            if os.path.isfile(candidate):
-                return candidate
+        candidate = _tsconfig_in_dir(current)
+        if candidate is not None:
+            return candidate
 
         if stop_real and current == stop_real:
             break
@@ -56,6 +55,14 @@ def _find_nearest_tsconfig(start_path: str, stop_dir: str | None = None) -> str 
         if parent == current:
             break
         current = parent
+    return None
+
+
+def _tsconfig_in_dir(directory: str) -> str | None:
+    for name in ("tsconfig.json", "tsconfig.base.json"):
+        candidate = os.path.join(directory, name)
+        if os.path.isfile(candidate):
+            return candidate
     return None
 
 
@@ -230,14 +237,25 @@ def _build_package_map(project_root: str) -> dict[str, str]:
     return pkg_map
 
 
-@lru_cache(maxsize=None)
 def _read_json_file(path: str) -> dict:
+    if not os.path.isabs(path):
+        path = os.path.join(os.getcwd(), path)
+    try:
+        info = os.stat(path)
+        stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        return _read_json_snapshot(path, stamp)
+    except OSError:
+        return {}
+
+
+@lru_cache(maxsize=4096)
+def _read_json_snapshot(path: str, stamp: tuple[int, ...]) -> dict:
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict):
             return data
-    except (json.JSONDecodeError, OSError):
+    except json.JSONDecodeError:
         pass
     return {}
 
@@ -550,28 +568,78 @@ def _resolve_from_pkg_dir(pkg_dir: str, subpath: str | None = None) -> str | Non
     return None
 
 
+_TsconfigContext = tuple[str, dict[str, list[str]], list[str]]
+
+
 class MonorepoResolver:
-    def __init__(self, project_root: str) -> None:
+    """Resolve project modules. Snapshot caches belong to a single static scan."""
+
+    def __init__(self, project_root: str, *, snapshot: bool = False) -> None:
         self.project_root = project_root
+        self._snapshot = snapshot
+        self._project_root_real = (
+            os.path.realpath(project_root) if snapshot and project_root else None
+        )
         self._package_map: dict[str, str] | None = None
-        self._tsconfig_cache: dict[
-            str, tuple[str, dict[str, list[str]], list[str]]
-        ] = {}
+        self._tsconfig_cache: dict[str, _TsconfigContext] = {}
+        self._real_importer_dir: dict[str, str] = {}
+        self._nearest_tsconfig_cache: dict[str, str | None] = {}
+        self._bare_resolve_cache: dict[tuple[str, str | None], str | None] = {}
+        self._dir_resolve_cache: dict[tuple[str, str], str | None] = {}
+        self._ref_pkg_name_cache: dict[str, str | None] = {}
 
-    def _get_tsconfig_context(
-        self, importer: str
-    ) -> tuple[str, dict[str, list[str]], list[str]] | None:
-        tsconfig = _find_nearest_tsconfig(importer, self.project_root)
-        if not tsconfig:
-            return None
+    def _nearest_tsconfig(self, importer: str) -> str | None:
+        if not self._snapshot:
+            return _find_nearest_tsconfig(importer, self.project_root)
+        if importer not in self._real_importer_dir:
+            self._real_importer_dir[importer] = os.path.dirname(
+                os.path.realpath(importer)
+            )
+        return self._cached_tsconfig_from(self._real_importer_dir[importer])
 
-        if tsconfig not in self._tsconfig_cache:
-            base_url, paths = _parse_tsconfig_paths(tsconfig)
-            references = _parse_tsconfig_references(tsconfig)
-            self._tsconfig_cache[tsconfig] = (base_url, paths, references)
-        return self._tsconfig_cache[tsconfig]
+    def _cached_tsconfig_from(self, current: str) -> str | None:
+        cache = self._nearest_tsconfig_cache
+        visited = []
+        while current not in cache:
+            visited.append(current)
+            found = _tsconfig_in_dir(current)
+            parent = os.path.dirname(current)
+            if found is not None or current in (self._project_root_real, parent):
+                cache[current] = found
+                break
+            current = parent
+
+        found = cache[current]
+        for visited_dir in visited:
+            cache[visited_dir] = found
+        return found
+
+    def _get_tsconfig_context(self, importer: str) -> _TsconfigContext | None:
+        tsconfig = self._nearest_tsconfig(importer)
+        return self._tsconfig_context(tsconfig) if tsconfig is not None else None
+
+    def _tsconfig_context(self, tsconfig: str) -> _TsconfigContext:
+        if tsconfig in self._tsconfig_cache:
+            return self._tsconfig_cache[tsconfig]
+        base_url, paths = _parse_tsconfig_paths(tsconfig)
+        context = (base_url, paths, _parse_tsconfig_references(tsconfig))
+        if self._snapshot:
+            self._tsconfig_cache[tsconfig] = context
+        return context
+
+    def _reference_package_name(self, reference_root: str) -> str | None:
+        if reference_root in self._ref_pkg_name_cache:
+            return self._ref_pkg_name_cache[reference_root]
+        package = _read_json_file(os.path.join(reference_root, "package.json"))
+        name = package.get("name")
+        result = name if isinstance(name, str) else None
+        if self._snapshot:
+            self._ref_pkg_name_cache[reference_root] = result
+        return result
 
     def _ensure_package_map(self) -> dict[str, str]:
+        if not self._snapshot:
+            return _build_package_map(self.project_root)
         if self._package_map is None:
             self._package_map = _build_package_map(self.project_root)
         return self._package_map
@@ -595,9 +663,8 @@ class MonorepoResolver:
             if first_part and os.path.exists(os.path.join(base_url, first_part)):
                 return True
             for reference_root in project_references:
-                package = _read_json_file(os.path.join(reference_root, "package.json"))
-                name = package.get("name")
-                if isinstance(name, str) and (
+                name = self._reference_package_name(reference_root)
+                if name is not None and (
                     source == name or source.startswith(f"{name}/")
                 ):
                     return True
@@ -611,29 +678,14 @@ class MonorepoResolver:
         if source.startswith("."):
             return None
 
-        if source.startswith(("@site/", "@theme/")):
-            from .site_generators import resolve_docusaurus_alias
-
-            result = resolve_docusaurus_alias(source, importer)
-            if result:
+        if source.startswith(("@site/", "@theme/", "#")):
+            result = self._resolve_scoped_alias(source, importer)
+            if result is not None:
                 return result
 
-        if source.startswith("#"):
-            result = _resolve_package_imports(self.project_root, importer, source)
-            if result:
-                return result
-
-        tsconfig_context = self._get_tsconfig_context(importer)
-        if tsconfig_context is not None:
-            base_url, tsconfig_paths, project_references = tsconfig_context
-            result = self._resolve_via_tsconfig(source, base_url, tsconfig_paths)
-            if result:
-                return result
-            result = self._resolve_via_project_references(source, project_references)
-            if result:
-                return result
-
-        result = self._resolve_via_packages(source)
+        result = self._resolve_bare_for_tsconfig(
+            source, self._nearest_tsconfig(importer)
+        )
         if result is not None:
             return result
         if (
@@ -643,6 +695,45 @@ class MonorepoResolver:
 
             return resolve_sveltekit_alias(source, importer)
         return None
+
+    def _resolve_scoped_alias(self, source: str, importer: str) -> str | None:
+        key = (source, os.path.dirname(importer))
+        if key in self._dir_resolve_cache:
+            return self._dir_resolve_cache[key]
+
+        if source.startswith(("@site/", "@theme/")):
+            from .site_generators import resolve_docusaurus_alias
+
+            result = resolve_docusaurus_alias(source, importer)
+        else:
+            result = _resolve_package_imports(self.project_root, importer, source)
+
+        if self._snapshot:
+            self._dir_resolve_cache[key] = result
+        return result
+
+    def _resolve_bare_for_tsconfig(
+        self, source: str, tsconfig: str | None
+    ) -> str | None:
+        cache_key = (source, tsconfig)
+        if cache_key in self._bare_resolve_cache:
+            return self._bare_resolve_cache[cache_key]
+
+        result: str | None = None
+        if tsconfig is not None:
+            base_url, tsconfig_paths, project_references = self._tsconfig_context(
+                tsconfig
+            )
+            result = self._resolve_via_tsconfig(source, base_url, tsconfig_paths)
+            if result is None:
+                result = self._resolve_via_project_references(
+                    source, project_references
+                )
+        if not result:
+            result = self._resolve_via_packages(source)
+        if self._snapshot:
+            self._bare_resolve_cache[cache_key] = result
+        return result
 
     def _resolve_via_tsconfig(
         self, source: str, base_url: str, tsconfig_paths: dict[str, list[str]]
@@ -711,10 +802,7 @@ class MonorepoResolver:
             return None
 
         for reference_root in project_references:
-            pkg_json = os.path.join(reference_root, "package.json")
-            pkg_data = _read_json_file(pkg_json)
-            ref_name = pkg_data.get("name")
-            if ref_name != package_name:
+            if self._reference_package_name(reference_root) != package_name:
                 continue
             return _resolve_from_pkg_dir(reference_root, subpath)
 

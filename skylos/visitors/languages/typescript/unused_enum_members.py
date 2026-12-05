@@ -11,8 +11,8 @@ members stay live. This pass does not infer compiler types or edit enums.
 
 from __future__ import annotations
 
-import os
 import json
+import os
 from collections import defaultdict
 from pathlib import Path
 
@@ -110,8 +110,8 @@ def _enum_is_tagged(enum, source):
 def _closed_source_graph(files, root, cores, resolver):
     """Prove source inventory, package ownership and direct import identities."""
     from skylos.core.js_ast import iter_import_clause_bindings
+
     from .analysis import resolve_ts_module
-    from .resolve import MonorepoResolver
 
     root = Path(root).resolve()
     selected = {Path(path).absolute() for path in files if Path(path).suffix in _SOURCE_SUFFIXES}
@@ -172,7 +172,6 @@ def _closed_source_graph(files, root, cores, resolver):
             issues.append({"kind": "source_parse_error", "file": str(path)})
     if issues:
         return manifests, {}, issues, unresolved
-    resolver = resolver or MonorepoResolver(str(root))
     consumers = defaultdict(list)
     for consumer in component_consumers:
         # A component template, MDX expression or page reads what its script
@@ -254,7 +253,37 @@ def _closed_source_graph(files, root, cores, resolver):
     return manifests, consumers, issues, unresolved
 
 
-def _reached_by_unresolved(path, unresolved, resolver, project_root):
+def _matched_unresolved_package_roots(bare_specifiers, resolver):
+    if not bare_specifiers:
+        return set()
+
+    packages = resolver._ensure_package_map()
+    matched = set()
+    max_name_length = max(map(len, packages), default=0)
+    for specifier in bare_specifiers:
+        if specifier in packages:
+            matched.add(packages[specifier])
+        for offset, char in enumerate(specifier[:max_name_length + 1]):
+            if char == "/" and specifier[:offset] in packages:
+                matched.add(packages[specifier[:offset]])
+    return {os.path.realpath(root) for root in matched}
+
+
+def _unresolved_reach_index(unresolved, resolver):
+    from .unused_reexports import _specifier_tails
+
+    tails = set()
+    bare_specifiers = set()
+    for item in unresolved:
+        specifier = item["specifier"]
+        tails.update(_specifier_tails(specifier))
+        if not specifier.startswith((".", "/", "#")):
+            bare_specifiers.add(specifier)
+
+    return tails, _matched_unresolved_package_roots(bare_specifiers, resolver)
+
+
+def _reached_by_unresolved(real, index):
     """Whether an unresolved import could name the enum's module.
 
     A relative specifier that matches no file cannot load an existing module
@@ -262,32 +291,27 @@ def _reached_by_unresolved(path, unresolved, resolver, project_root):
     specifier (path alias, workspace package) may also reach any module of
     the workspace package it names.
     """
-    from .resolve import MonorepoResolver
-    from .unused_reexports import _names_module, _specifier_tails
+    from .unused_reexports import _names_module
 
-    real = os.path.realpath(str(path))
-    tails = set()
-    packages = None
-    for item in unresolved:
-        specifier = item["specifier"]
-        tails.update(_specifier_tails(specifier))
-        if specifier.startswith((".", "/", "#")):
-            continue
-        if packages is None:
-            packages = (resolver or MonorepoResolver(str(project_root)))._ensure_package_map()
-        for name, root in packages.items():
-            if specifier == name or specifier.startswith(f"{name}/"):
-                root = os.path.realpath(root)
-                if real.startswith(root.rstrip(os.sep) + os.sep):
-                    return True
+    tails, matched_roots = index
+    if matched_roots and any(
+        str(parent) in matched_roots for parent in Path(real).parents
+    ):
+        return True
     return _names_module(real, tails)
 
 
 def _exported_enum_findings(exported, files, project_root, cores, resolver, receipt, surface):
+    from .resolve import MonorepoResolver
+
+    resolver = resolver or MonorepoResolver(str(project_root), snapshot=True)
     _manifests, consumers, issues, unresolved = _closed_source_graph(files, project_root, cores, resolver)
     receipt["exported_scope_reasons"] = issues
     receipt["unresolved_imports"] = unresolved
     internal = surface.internal if surface is not None else set()
+    unresolved_index = None
+    realpath_by_path = {}
+    reads_by_core = {}
     findings = []
     for path, core, enum in exported:
         name = _text(core.source, enum.child_by_field_name("name"))
@@ -296,16 +320,31 @@ def _exported_enum_findings(exported, files, project_root, cores, resolver, rece
             reason = "export_surface_unavailable"
         elif _enum_is_tagged(enum, core.source):
             reason = "public_api_tag"
-        elif unresolved and _reached_by_unresolved(path, unresolved, resolver, project_root):
-            reason = "unresolved_import_may_reach_module"
-        elif os.path.realpath(str(path)) not in internal:
-            reason = "public_module_enum"
-        elif issues:
-            reason = "incomplete_project_source_graph"
+        else:
+            if path not in realpath_by_path:
+                realpath_by_path[path] = os.path.realpath(str(path))
+            real_path = realpath_by_path[path]
+            if unresolved and unresolved_index is None:
+                unresolved_index = _unresolved_reach_index(unresolved, resolver)
+            if unresolved_index is not None and _reached_by_unresolved(
+                real_path, unresolved_index
+            ):
+                reason = "unresolved_import_may_reach_module"
+            elif real_path not in internal:
+                reason = "public_module_enum"
+            elif issues:
+                reason = "incomplete_project_source_graph"
         members = _members(enum, core.source)
         if members is None:
             reason = reason or "unsupported_enum_initializer_or_members"
-        consumed = namespace_member_reads(core.root_node, core.source, include_local_enums=True).get(name)
+        core_key = id(core)
+        core_reads = reads_by_core.get(core_key)
+        if core_reads is None:
+            core_reads = namespace_member_reads(
+                core.root_node, core.source, include_local_enums=True
+            )
+            reads_by_core[core_key] = core_reads
+        consumed = core_reads.get(name)
         if consumed is None:
             reason = reason or "opaque_enum_use"
         else:

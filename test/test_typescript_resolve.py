@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from skylos.visitors.base import Definition
 from skylos.visitors.languages.typescript.analysis import build_ts_import_graph
 from skylos.visitors.languages.typescript.resolve import MonorepoResolver
@@ -17,6 +19,139 @@ def _make_def(name: str, filename: str, exported: bool = True) -> Definition:
     d = Definition(name, "function", filename, 1)
     d.is_exported = exported
     return d
+
+
+def _write_alias(config: Path, specifier: str, target: str) -> None:
+    _write(config, json.dumps({"compilerOptions": {"paths": {specifier: [target]}}}))
+
+
+@pytest.mark.parametrize("specifier", ["@app/color", "#color", "@site/color"])
+def test_snapshot_tsconfig_resolution_distinguishes_symlinked_importers(
+    tmp_path, specifier
+):
+    from skylos.visitors.languages.typescript.module_requests import (
+        CachedModuleResolver,
+    )
+
+    root = tmp_path.resolve()
+    linked, real = root / "one/linked.ts", root / "one/main.ts"
+    other = root / "two/main.ts"
+    _write(real, "")
+    _write(other, "")
+    try:
+        linked.symlink_to(other)
+    except OSError:
+        pytest.skip("File symlinks unavailable")
+    for directory in (real.parent, other.parent):
+        _write_alias(directory / "tsconfig.json", specifier, "./color.ts")
+        _write(directory / "color.ts", "export const color = 'blue';")
+
+    for order in ((real, linked), (linked, real)):
+        direct = MonorepoResolver(str(root))
+        snapshot = MonorepoResolver(str(root), snapshot=True)
+        requests = CachedModuleResolver(snapshot)
+        for importer in order:
+            expected = str(importer.resolve().with_name("color.ts"))
+            assert direct.resolve(specifier, str(importer)) == expected
+            assert snapshot.resolve(specifier, str(importer)) == expected
+            assert requests.resolve(specifier, str(importer)) == expected
+
+
+def test_live_tsconfig_tracks_creation_inheritance_edits_and_removal(tmp_path):
+    root = tmp_path.resolve()
+    importer = str(root / "src/main.ts")
+    config = root / "src/tsconfig.json"
+    parent = root / "shared.json"
+    _write(Path(importer), "")
+    _write(root / "first.ts", "export const first = 1;")
+    _write(root / "second.ts", "export const second = 2;")
+    resolver = MonorepoResolver(str(root))
+    assert resolver.resolve("@app/value", importer) is None
+
+    _write(config, '{"extends": "../shared.json"}')
+    _write_alias(parent, "@app/value", "./first.ts")
+    assert resolver.resolve("@app/value", importer) == str(root / "first.ts")
+    assert resolver.claims_local_source("@app/value", importer)
+    _write_alias(parent, "@app/value", "./second.ts")
+    assert resolver.resolve("@app/value", importer) == str(root / "second.ts")
+    (root / "second.ts").unlink()
+    assert resolver.resolve("@app/value", importer) is None
+    config.unlink()
+    assert not resolver.claims_local_source("@app/value", importer)
+
+
+def test_live_package_imports_track_manifest_and_workspace_edits(tmp_path):
+    root = tmp_path.resolve()
+    importer = str(root / "src/main.ts")
+    manifest = root / "package.json"
+    _write(Path(importer), "")
+    _write(root / "first.ts", "export const first = 1;")
+    _write(root / "other/index.ts", "export const other = 2;")
+    _write(root / "other/package.json", '{"name": "local-package"}')
+    resolver = MonorepoResolver(str(root))
+    assert resolver.resolve("#local", importer) is None
+    assert resolver.resolve("local-package", importer) is None
+
+    _write(manifest, '{"imports": {"#local": "./first.ts"}}')
+    assert resolver.resolve("#local", importer) == str(root / "first.ts")
+    _write(
+        manifest,
+        '{"imports": {"#local": "./other/index.ts"}, "workspaces": ["other"]}',
+    )
+    assert resolver.resolve("#local", importer) == str(root / "other/index.ts")
+    assert resolver.resolve("local-package", importer) == str(root / "other/index.ts")
+
+
+def test_live_site_alias_tracks_docusaurus_config_creation_and_removal(tmp_path):
+    root = tmp_path.resolve()
+    importer = str(root / "docs/main.ts")
+    config = root / "docusaurus.config.ts"
+    target = root / "helper.ts"
+    _write(Path(importer), "")
+    _write(root / "package.json", "{}")
+    _write(target, "export const helper = 1;")
+    resolver = MonorepoResolver(str(root))
+    assert resolver.resolve("@site/helper", importer) is None
+    _write(config, "export default {};")
+    assert resolver.resolve("@site/helper", importer) == str(target)
+    config.unlink()
+    assert resolver.resolve("@site/helper", importer) is None
+
+
+def test_snapshot_reuses_config_search_and_bare_result(tmp_path, monkeypatch):
+    from collections import Counter
+
+    from skylos.visitors.languages.typescript import resolve
+
+    root = tmp_path.resolve()
+    config_checks = Counter()
+    resolutions = Counter()
+    check_config = resolve._tsconfig_in_dir
+    resolve_paths = MonorepoResolver._resolve_via_tsconfig
+
+    def count_config(directory):
+        config_checks[directory] += 1
+        return check_config(directory)
+
+    def count_resolution(self, source, base_url, paths):
+        resolutions[source] += 1
+        return resolve_paths(self, source, base_url, paths)
+
+    _write_alias(root / "tsconfig.json", "@app/value", "./value.ts")
+    target = root / "value.ts"
+    _write(target, "export const value = 1;")
+    monkeypatch.setattr(resolve, "_tsconfig_in_dir", count_config)
+    monkeypatch.setattr(MonorepoResolver, "_resolve_via_tsconfig", count_resolution)
+    resolver = MonorepoResolver(str(root), snapshot=True)
+    for i in range(20):
+        importer = root / f"src/branch-{i % 2}/file-{i}.ts"
+        _write(importer, "")
+        assert resolver.resolve("@app/value", str(importer)) == str(target)
+        assert resolver.resolve("@app/missing", str(importer)) is None
+    assert config_checks == {
+        str(root / name): 1 for name in ("src/branch-0", "src/branch-1", "src", ".")
+    }
+    assert resolutions == {"@app/value": 1, "@app/missing": 1}
 
 
 def test_workspace_package_exports_root_and_subpath_resolution(tmp_path):

@@ -283,6 +283,43 @@ def test_unresolved_path_alias_holds_back_only_the_module_it_names(tmp_path):
     assert coverage["abstained_enums"] == [{"file": str(tmp_path / "status.ts"), "name": "Status", "reason": "unresolved_import_may_reach_module"}]
 
 
+def test_unresolved_enum_index_normalizes_only_matching_workspace_roots(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from skylos.visitors.languages.typescript import unused_enum_members as enums
+
+    packages = {
+        f"@workspace/pkg-{i}": str(tmp_path / "packages" / f"pkg-{i}")
+        for i in range(1000)
+    }
+    resolver = SimpleNamespace(_ensure_package_map=lambda: packages)
+    normalized = []
+    realpath = enums.os.path.realpath
+
+    def count_realpath(path):
+        normalized.append(path)
+        return realpath(path)
+
+    monkeypatch.setattr(enums.os.path, "realpath", count_realpath)
+    unmatched = enums._unresolved_reach_index([{"specifier": "@alias/unrelated"}], resolver)
+    assert normalized == []
+    matched = enums._unresolved_reach_index(
+        [
+            {"specifier": "@workspace/pkg-1/missing"},
+            {"specifier": "@workspace/pkg-1/other"},
+        ],
+        resolver,
+    )
+    matching_root = packages["@workspace/pkg-1"]
+    similar_root = packages["@workspace/pkg-10"]
+    assert normalized == [matching_root]
+    assert not enums._reached_by_unresolved(realpath(f"{matching_root}/status.ts"), unmatched)
+    assert enums._reached_by_unresolved(realpath(f"{matching_root}/status.ts"), matched)
+    assert not enums._reached_by_unresolved(realpath(f"{similar_root}/status.ts"), matched)
+
+
 def test_effectful_exported_enum_initializer_is_retained(tmp_path):
     found, coverage = _cross_file(tmp_path, 'import {Status} from "./status"; console.log(Status.Ready);', provider='export enum Status {Ready=1, Spare=compute()};')
     assert found == []

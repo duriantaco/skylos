@@ -173,6 +173,11 @@ class ReferenceGraph:
     uncertain_edges: dict[str, set[str]] = field(
         default_factory=lambda: defaultdict(set)
     )
+    uncertain_name_edges: dict[str, set[str]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    _name_targets: dict[str, frozenset[str]] = field(default_factory=dict)
+    _protected_root_names: set[str] = field(default_factory=set)
     opaque_owners: set[str] = field(default_factory=set)
     opaque_root: bool = False
     opaque_receiver_root: bool = False
@@ -200,6 +205,32 @@ class ReferenceGraph:
         )
         destination.update(symbols)
 
+    def protect_name(
+        self, name: str, symbols: Iterable[str], owner: str | None
+    ) -> None:
+        if not symbols:
+            return
+        if owner is None:
+            if name not in self._protected_root_names:
+                self._protected_root_names.add(name)
+                self.uncertain_roots.update(symbols)
+            return
+        self.uncertain_name_edges[owner].add(name)
+        if name not in self._name_targets:
+            self._name_targets[name] = frozenset(symbols)
+
+    def name_targets(self, name: str) -> frozenset[str]:
+        return self._name_targets.get(name, frozenset())
+
+    def iter_uncertain_owners(self) -> set[str]:
+        return set(self.uncertain_edges) | set(self.uncertain_name_edges)
+
+    def uncertain_destinations(self, owner: str) -> set[str]:
+        combined = set(self.uncertain_edges.get(owner, ()))
+        for name in self.uncertain_name_edges.get(owner, ()):
+            combined.update(self.name_targets(name))
+        return combined
+
     def record(
         self,
         index: SourceIndex,
@@ -224,7 +255,7 @@ class ReferenceGraph:
         creates_edge = not (import_only or registration_only)
         if target is None:
             if creates_edge:
-                self.protect(index.by_simple_name.get(name, ()), owner)
+                self.protect_name(name, index.by_simple_name.get(name, ()), owner)
             return
         self.observed[target] += 1
         if creates_edge:
@@ -262,6 +293,7 @@ class ReferenceGraph:
         reached = set()
         todo = list(roots)
         expanded_opaque = False
+        expanded_names: set[str] = set()
         if uncertainty and expand_opaque and self.opaque_root:
             todo.extend(candidates)
             expanded_opaque = True
@@ -273,6 +305,10 @@ class ReferenceGraph:
             todo.extend(self.edges.get(key, ()))
             if uncertainty:
                 todo.extend(self.uncertain_edges.get(key, ()))
+                for name in self.uncertain_name_edges.get(key, ()):
+                    if name not in expanded_names:
+                        expanded_names.add(name)
+                        todo.extend(self._name_targets.get(name, ()))
                 if expand_opaque and key in self.opaque_owners and not expanded_opaque:
                     todo.extend(candidates)
                     expanded_opaque = True

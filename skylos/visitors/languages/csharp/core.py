@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import bisect
 import re
+from collections import defaultdict
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 
 from skylos.visitors.base import Definition
@@ -10,6 +13,9 @@ from skylos.visitors.languages.csharp._lex import (
 )
 from skylos.visitors.languages.csharp.bindings import (
     ReferenceContext,
+    _build_span_index,
+    _paired_ranges,
+    _span_index_contains,
     collect_binding_references,
     non_field_ranges,
     reference_expression_mask,
@@ -183,6 +189,69 @@ _NON_TYPE_STATEMENT_WORDS = {
 }
 
 
+class _TypeScopeIndex:
+    def __init__(self, spans: Sequence[tuple[int, int]]) -> None:
+        self.positions: list[int] = []
+        self.owners: list[int | None] = []
+        self.parents: list[int | None] = [None] * len(spans)
+        active: list[int] = []
+        for offset, opening, index in self._events(spans):
+            if opening:
+                self.parents[index] = active[-1] if active else None
+                active.append(index)
+            else:
+                active.pop()
+            self.positions.append(offset)
+            self.owners.append(active[-1] if active else None)
+
+    @staticmethod
+    def _events(spans: Sequence[tuple[int, int]]) -> list[tuple[int, bool, int]]:
+        # Paired braces are disjoint or nested. If two declarations share an
+        # opening brace, the earlier declaration is the innermost owner.
+        events = []
+        seen_starts = set()
+        for index, (start, end) in enumerate(spans):
+            if start in seen_starts:
+                continue
+            seen_starts.add(start)
+            events.append((start, True, index))
+            events.append((end + 1, False, index))
+        return sorted(events)
+
+    def at(self, offset: int) -> int | None:
+        index = bisect.bisect_right(self.positions, offset) - 1
+        return self.owners[index] if index >= 0 else None
+
+
+class _TypeRanges(Sequence[_TypeRange]):
+    def __init__(
+        self, ranges: list[_TypeRange], scopes: _TypeScopeIndex | None = None
+    ) -> None:
+        self._ranges = ranges
+        self._scopes = scopes or _TypeScopeIndex([(lo, hi) for lo, hi, _, _ in ranges])
+
+    def __len__(self) -> int:
+        return len(self._ranges)
+
+    def __getitem__(self, index):
+        return self._ranges[index]
+
+    def __iter__(self) -> Iterator[_TypeRange]:
+        return iter(self._ranges)
+
+    def owner_at(self, offset: int) -> _TypeRange | None:
+        index = self._scopes.at(offset)
+        return None if index is None else self._ranges[index]
+
+    def enclosing_at(self, offset: int) -> Iterator[_TypeRange]:
+        index = self._scopes.at(offset)
+        while index is not None:
+            span = self._ranges[index]
+            if offset < span[1]:
+                yield span
+            index = self._scopes.parents[index]
+
+
 class CSharpDefinition(Definition):
     __slots__ = (
         "csharp_signature",
@@ -219,6 +288,7 @@ class _RefState:
     refs: list[tuple[str, str]] = field(default_factory=list)
     seen: set[tuple[str, int]] = field(default_factory=set)
     context: ReferenceContext | None = None
+    known_types: frozenset[str] = frozenset()
 
 
 def scan_symbols(
@@ -324,7 +394,7 @@ def _type_defs(
     file_path: str,
     source: str,
     masked: str,
-    type_ranges: list[_TypeRange],
+    type_ranges: _TypeRanges,
     namespace_ranges: list[_NamespaceRange],
 ) -> list[Definition]:
     defs: list[Definition] = []
@@ -351,7 +421,7 @@ def _method_defs(
     file_path: str,
     source: str,
     masked: str,
-    type_ranges: list[_TypeRange],
+    type_ranges: _TypeRanges,
 ) -> tuple[list[Definition], set[int]]:
     defs: list[Definition] = []
     method_decl_offsets: set[int] = set()
@@ -397,7 +467,7 @@ def _constructor_defs(
     file_path: str,
     source: str,
     masked: str,
-    type_ranges: list[_TypeRange],
+    type_ranges: _TypeRanges,
 ) -> list[Definition]:
     """Private constructors with parameters, the only ones Roslyn IDE0051 reports.
 
@@ -470,53 +540,248 @@ def _private_constructor_called(
     return False
 
 
-def _field_defs(
-    file_path: str,
-    source: str,
+_FIELD_IDENT_RE = re.compile(r"\b[A-Za-z_]\w*\b")
+
+
+def _brace_index(text: str) -> tuple[list[int], dict[int, int]]:
+    depths = [0] * (len(text) + 1)
+    stack: list[int] = []
+    pairs: dict[int, int] = {}
+    depth = 0
+    for idx, ch in enumerate(text):
+        if ch == "{":
+            depth += 1
+            stack.append(idx)
+        elif ch == "}":
+            depth -= 1
+            if stack:
+                pairs[stack.pop()] = idx
+        depths[idx + 1] = depth
+    return depths, pairs
+
+
+def _advance_block_stack(
+    masked: str, cursor: int, target: int, block_stack: list[int]
+) -> int:
+    while cursor < target:
+        ch = masked[cursor]
+        if ch == "{":
+            block_stack.append(cursor)
+        elif ch == "}" and block_stack:
+            block_stack.pop()
+        cursor += 1
+    return cursor
+
+
+def _collect_method_local_shadows(
     masked: str,
-    type_ranges: list[_TypeRange],
-    reference_mask: str | None = None,
-) -> list[Definition]:
-    defs: list[Definition] = []
-    excluded = non_field_ranges(masked)
-    layout_types = {
+    method_open: int,
+    method_end: int,
+    pairs: dict[int, int],
+    local_shadows: dict[str, list[tuple[int, int]]],
+) -> None:
+    block_stack = [method_open]
+    cursor = method_open + 1
+    # A lambda in an initializer can declare locals before later declarators.
+    declarations = sorted(
+        (offset, name)
+        for declaration in _FIELD_RE.finditer(masked, method_open + 1, method_end)
+        if declaration.group("type") not in _NON_TYPE_STATEMENT_WORDS
+        for name, offset in _field_declarators(masked, declaration)
+    )
+    for offset, name in declarations:
+        cursor = _advance_block_stack(masked, cursor, offset, block_stack)
+        close = pairs.get(block_stack[-1], -1) if block_stack else -1
+        if close != -1:
+            local_shadows[name].append((offset, close))
+
+
+def _record_method_shadows(
+    masked: str,
+    method: re.Match[str],
+    pairs: dict[int, int],
+    param_shadows: dict[str, list[tuple[int, int, int, int]]],
+    local_shadows: dict[str, list[tuple[int, int]]],
+) -> None:
+    parameter_start, parameter_end = method.span("params")
+    method_open = method.end() - 1
+    is_block = masked[method_open] == "{"
+    method_end = (
+        pairs.get(method_open, -1)
+        if is_block
+        else _declaration_semicolon(masked, method_open)
+    )
+    if method_end is None or method_end == -1:
+        return
+    span = (parameter_start, parameter_end, method_open, method_end)
+    for pname in _parameter_names(method.group("params")):
+        param_shadows[pname].append(span)
+    if is_block:
+        _collect_method_local_shadows(
+            masked, method_open, method_end, pairs, local_shadows
+        )
+
+
+def _build_class_field_index(
+    masked: str,
+    owner_range: _TypeRange,
+    depths: list[int],
+    pairs: dict[int, int],
+) -> tuple[
+    dict[str, list[int]],
+    dict[str, list[tuple[int, int, int, int]]],
+    dict[str, list[tuple[int, int]]],
+]:
+    body_start = owner_range[0] + 1
+    body_end = owner_range[1]
+    owner_depth = depths[body_start]
+
+    ident_offsets: dict[str, list[int]] = defaultdict(list)
+    for match in _FIELD_IDENT_RE.finditer(masked, body_start, body_end):
+        ident_offsets[match.group()].append(match.start())
+
+    param_shadows: dict[str, list[tuple[int, int, int, int]]] = defaultdict(list)
+    local_shadows: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for method in _METHOD_RE.finditer(masked, body_start, body_end):
+        if depths[method.start()] == owner_depth:
+            _record_method_shadows(
+                masked, method, pairs, param_shadows, local_shadows
+            )
+
+    return ident_offsets, param_shadows, local_shadows
+
+
+def _get_class_field_index(
+    cache: dict,
+    ref_text: str,
+    owner_range: _TypeRange,
+    ref_depths: list[int],
+    ref_pairs: dict[int, int],
+):
+    class_index = cache.get(owner_range)
+    if class_index is None:
+        class_index = _build_class_field_index(
+            ref_text, owner_range, ref_depths, ref_pairs
+        )
+        cache[owner_range] = class_index
+    return class_index
+
+
+def _is_direct_field_match(
+    match: re.Match[str],
+    owner_range: _TypeRange | None,
+    masked_depths: list[int],
+    excluded_index,
+) -> bool:
+    if owner_range is None or owner_range[3] or match.group("attrs").strip():
+        return False
+    if masked_depths[match.start()] != masked_depths[owner_range[0] + 1]:
+        return False
+    return not _span_index_contains(excluded_index, match.start("name"))
+
+
+def _layout_type_names(masked: str) -> set[str]:
+    return {
         match.group("name")
         for match in _TYPE_RE.finditer(masked)
         if "StructLayout" in _attribute_names(match.group("attrs"))
     }
+
+
+def _field_defs_for_match(
+    file_path: str,
+    masked: str,
+    match: re.Match[str],
+    owner_range: _TypeRange,
+    *,
+    ref_text: str,
+    newline_offsets: list[int],
+    layout_types: set[str],
+    class_index_getter,
+) -> list[Definition]:
+    is_exported = bool(
+        re.search(r"\b(public|protected|internal)\b", match.group("mods"))
+    )
+    always_live = is_exported or owner_range[2].rsplit(".", 1)[-1] in layout_types
+    class_index = None if always_live else class_index_getter(owner_range)
+    built: list[Definition] = []
+    for name, offset in _field_declarators(masked, match):
+        line = bisect.bisect_left(newline_offsets, max(offset, 0)) + 1
+        definition = CSharpDefinition(
+            f"{owner_range[2]}.{name}", "variable", file_path, line
+        )
+        definition.is_exported = is_exported
+        if always_live or _has_field_use(
+            ref_text, owner_range, name, offset, _class_index=class_index
+        ):
+            definition.references = 1
+        built.append(definition)
+    return built
+
+
+def _field_defs(
+    file_path: str,
+    source: str,
+    masked: str,
+    type_ranges: _TypeRanges,
+    reference_mask: str | None = None,
+) -> list[Definition]:
+    defs: list[Definition] = []
+    excluded_index = _build_span_index(non_field_ranges(masked))
+    masked_depths, masked_pairs = _brace_index(masked)
+    ref_text = reference_mask if reference_mask is not None else masked
+    ref_depths, ref_pairs = (
+        (masked_depths, masked_pairs)
+        if ref_text is masked
+        else _brace_index(ref_text)
+    )
+    class_field_cache: dict = {}
+    newline_offsets = [idx for idx, ch in enumerate(source) if ch == "\n"]
+    layout_types = _layout_type_names(masked)
+
+    def get_index(owner_range: _TypeRange):
+        return _get_class_field_index(
+            class_field_cache, ref_text, owner_range, ref_depths, ref_pairs
+        )
+
     for match in _FIELD_RE.finditer(masked):
         owner_range = _containing_type_range(type_ranges, match.start())
-        if (
-            owner_range is None
-            or owner_range[3]
-            or match.group("attrs").strip()
-            or not _is_direct_member(masked, owner_range, match.start())
-            or any(start <= match.start("name") < end for start, end in excluded)
+        if not _is_direct_field_match(
+            match, owner_range, masked_depths, excluded_index
         ):
             continue
-        for name, offset in _field_declarators(masked, match):
-            definition = CSharpDefinition(
-                f"{owner_range[2]}.{name}",
-                "variable",
+        assert owner_range is not None
+        defs.extend(
+            _field_defs_for_match(
                 file_path,
-                _line_for_offset(source, offset),
+                masked,
+                match,
+                owner_range,
+                ref_text=ref_text,
+                newline_offsets=newline_offsets,
+                layout_types=layout_types,
+                class_index_getter=get_index,
             )
-            definition.is_exported = bool(
-                re.search(r"\b(public|protected|internal)\b", match.group("mods"))
-            )
-            if (
-                definition.is_exported
-                or owner_range[2].rsplit(".", 1)[-1] in layout_types
-                or _has_field_use(
-                    reference_mask if reference_mask is not None else masked,
-                    owner_range,
-                    name,
-                    offset,
-                )
-            ):
-                definition.references = 1
-            defs.append(definition)
+        )
     return defs
+
+
+def _offset_is_shadowed(
+    masked: str,
+    offset: int,
+    parameter_shadows,
+    local_shadows,
+) -> bool:
+    for param_start, param_end, method_start, method_end in parameter_shadows:
+        if param_start <= offset < param_end:
+            return True
+        if method_start <= offset < method_end and not _is_qualified_field_access(
+            masked, offset
+        ):
+            return True
+    if not local_shadows or _is_qualified_field_access(masked, offset):
+        return False
+    return any(start <= offset < end for start, end in local_shadows)
 
 
 def _has_field_use(
@@ -524,29 +789,28 @@ def _has_field_use(
     owner_range: _TypeRange,
     name: str,
     declaration_offset: int,
+    *,
+    _class_index=None,
 ) -> bool:
-    body_start = owner_range[0] + 1
-    body = masked[body_start : owner_range[1]]
-    parameter_shadows = _parameter_shadow_ranges(masked, owner_range, name)
-    local_shadows = _local_shadow_ranges(masked, owner_range, name)
-    for match in re.finditer(rf"\b{re.escape(name)}\b", body, re.ASCII):
-        offset = body_start + match.start()
-        if offset == declaration_offset:
-            continue
-        if any(
-            parameter_start <= offset < parameter_end
-            or (
-                method_start <= offset < method_end
-                and not _is_qualified_field_access(masked, offset)
-            )
-            for parameter_start, parameter_end, method_start, method_end in parameter_shadows
+    if _class_index is not None:
+        ident_offsets, param_shadow_map, local_shadow_map = _class_index
+        offsets = ident_offsets.get(name, ())
+        parameter_shadows = param_shadow_map.get(name, ())
+        local_shadows = local_shadow_map.get(name, ())
+    else:
+        body_start = owner_range[0] + 1
+        body = masked[body_start : owner_range[1]]
+        offsets = [
+            body_start + match.start()
+            for match in re.finditer(rf"\b{re.escape(name)}\b", body)
+        ]
+        parameter_shadows = _parameter_shadow_ranges(masked, owner_range, name)
+        local_shadows = _local_shadow_ranges(masked, owner_range, name)
+    for offset in offsets:
+        if offset != declaration_offset and not _offset_is_shadowed(
+            masked, offset, parameter_shadows, local_shadows
         ):
-            continue
-        if not _is_qualified_field_access(masked, offset) and any(
-            start <= offset < end for start, end in local_shadows
-        ):
-            continue
-        return True
+            return True
     return False
 
 
@@ -725,7 +989,7 @@ def _argument_arities(args: str) -> tuple[int, ...]:
 def _refs(
     file_path: str,
     masked: str,
-    type_ranges: list[_TypeRange],
+    type_ranges: _TypeRanges,
     namespace_ranges: list[_NamespaceRange],
     method_decl_offsets: set[int],
     reference_context: dict[str, list[dict]] | None = None,
@@ -735,8 +999,9 @@ def _refs(
         context=ReferenceContext(
             masked, type_ranges, namespace_ranges, reference_context
         ),
+        known_types=frozenset(item[2] for item in type_ranges),
     )
-    type_names = {item[2].split(".")[-1] for item in type_ranges}
+    type_names = {name.rsplit(".", 1)[-1] for name in state.known_types}
     _collect_call_refs(
         masked,
         type_ranges,
@@ -755,7 +1020,7 @@ def _refs(
 
 def _collect_call_refs(
     masked: str,
-    type_ranges: list[_TypeRange],
+    type_ranges: _TypeRanges,
     namespace_ranges: list[_NamespaceRange],
     method_decl_offsets: set[int],
     type_names: set[str],
@@ -812,7 +1077,7 @@ def _collect_new_refs(
 
 def _collect_type_refs(
     masked: str,
-    type_ranges: list[_TypeRange],
+    type_ranges: _TypeRanges,
     namespace_ranges: list[_NamespaceRange],
     state: _RefState,
 ) -> None:
@@ -900,7 +1165,7 @@ def _collect_type_refs(
 def _append_parameter_type_refs(
     params: str,
     start: int,
-    type_ranges: list[_TypeRange],
+    type_ranges: _TypeRanges,
     namespace_ranges: list[_NamespaceRange],
     state: _RefState,
 ) -> None:
@@ -921,7 +1186,7 @@ def _append_parameter_type_refs(
 def _append_type_tokens(
     expression: str,
     start: int,
-    type_ranges: list[_TypeRange],
+    type_ranges: _TypeRanges,
     namespace_ranges: list[_NamespaceRange],
     state: _RefState,
 ) -> None:
@@ -932,11 +1197,10 @@ def _append_type_tokens(
         namespace = _namespace_at(namespace_ranges, offset)
         qualified = f"{namespace}.{name}" if namespace and "." not in name else name
         if owner is not None and "." not in name:
-            known = {item[2] for item in type_ranges}
             scope = owner[2]
             while scope:
                 nested = f"{scope}.{name}"
-                if nested in known:
+                if nested in state.known_types:
                     qualified = nested
                     break
                 scope = scope.rpartition(".")[0]
@@ -1010,7 +1274,7 @@ def _namespace_at(ranges: list[_NamespaceRange], offset: int) -> str:
 
 def _qualified_type_name(
     match: re.Match[str],
-    type_ranges: list[_TypeRange],
+    type_ranges: _TypeRanges,
     namespace_ranges: list[_NamespaceRange],
 ) -> str:
     parent = _containing_type_range(type_ranges, match.start())
@@ -1051,33 +1315,38 @@ def _interface_method_names(masked: str, match: re.Match[str]) -> frozenset[str]
     return frozenset(names)
 
 
-def _type_ranges(
-    masked: str, namespace_ranges: list[_NamespaceRange]
-) -> list[_TypeRange]:
-    ranges: list[_TypeRange] = []
-    for match in _TYPE_RE.finditer(masked):
+def _type_ranges(masked: str, namespace_ranges: list[_NamespaceRange]) -> _TypeRanges:
+    declarations = list(_TYPE_RE.finditer(masked))
+    if not declarations:
+        return _TypeRanges([])
+    brace_pairs = {lo: hi - 1 for lo, hi in _paired_ranges(masked, "{", "}")}
+    candidates = []
+    for match in declarations:
         terminator = _TYPE_BODY_START_RE.search(masked, match.end())
-        if terminator is None or terminator.group() != "{":
-            continue
-        open_brace = terminator.start()
-        close_brace = matching_brace(masked, open_brace)
-        if close_brace != -1:
-            ranges.append(
-                (
-                    open_brace,
-                    close_brace,
-                    _qualified_type_name(match, ranges, namespace_ranges),
-                    "partial" in match.group("mods").split(),
-                )
+        if terminator is not None and terminator.start() in brace_pairs:
+            start = terminator.start()
+            candidates.append((match, start, brace_pairs[start]))
+
+    ranges: list[_TypeRange] = []
+    indexed = _TypeRanges(
+        ranges, _TypeScopeIndex([(lo, hi) for _, lo, hi in candidates])
+    )
+    # A declaration's opening brace comes after its header. Looking up the
+    # header's owner can only reach a range that already has a qualified name.
+    for match, lo, hi in candidates:
+        ranges.append(
+            (
+                lo,
+                hi,
+                _qualified_type_name(match, indexed, namespace_ranges),
+                "partial" in match.group("mods").split(),
             )
-    return ranges
+        )
+    return indexed
 
 
-def _containing_type_range(ranges: list[_TypeRange], offset: int) -> _TypeRange | None:
-    candidates = [item for item in ranges if item[0] <= offset <= item[1]]
-    if not candidates:
-        return None
-    return max(candidates, key=lambda item: item[0])
+def _containing_type_range(ranges: _TypeRanges, offset: int) -> _TypeRange | None:
+    return ranges.owner_at(offset) if ranges else None
 
 
 def _is_direct_member(masked: str, owner_range: _TypeRange, offset: int) -> bool:

@@ -196,6 +196,7 @@ class JavaCore:
         self.refs: list[tuple[str, str]] = []
         self.imports: list[dict[str, str | int]] = []
         self._receiver_type_cache: dict[int, dict[str, set[str]]] = {}
+        self._class_has_main_cache: dict[int, bool] = {}
         self.lang: Language | None = JAVA_LANG
 
         if self.lang:
@@ -317,12 +318,17 @@ class JavaCore:
                 "enum_declaration",
                 "record_declaration",
             ):
-                for child in self._walk_nodes(current):
-                    if child.type != "method_declaration":
-                        continue
-                    if self._is_java_main_entrypoint(child):
-                        return True
-                return False
+                cache_key = current.id
+                cached = self._class_has_main_cache.get(cache_key)
+                if cached is not None:
+                    return cached
+                has_main = any(
+                    self._is_java_main_entrypoint(child)
+                    for child in self._walk_nodes(current)
+                    if child.type == "method_declaration"
+                )
+                self._class_has_main_cache[cache_key] = has_main
+                return has_main
             current = current.parent
         return False
 

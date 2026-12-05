@@ -247,6 +247,38 @@ def test_local_shadow_preserves_type_qualified_static_field_access(
     assert field.references == 1
 
 
+def test_field_references_keep_unicode_identifier_tails(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "Meter.cs",
+        "public class Meter {\n"
+        "    private int caf = 1, caféCount = 2;\n"
+        "    public int Read() => caféCount;\n"
+        "}\n",
+    )
+
+    result = json.loads(analyze(str(tmp_path), conf=40))
+    assert not result.get("analysis_errors")
+    assert _unused(result, "unused_variables") == {"Meter.caf"}
+
+
+def test_lambda_local_shadows_end_before_later_field_read(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "Meter.cs",
+        "public class Meter {\n"
+        "    private int count = 1, shadowed = 2;\n"
+        "    public int Read() {\n"
+        "        System.Func<int> first = () => { int count = 3, shadowed = 4;\n"
+        "            return count + shadowed; }, second = () => 5;\n"
+        "        return count + first() + second();\n"
+        "    }\n"
+        "}\n",
+    )
+
+    result = json.loads(analyze(str(tmp_path), conf=40))
+    assert not result.get("analysis_errors")
+    assert _unused(result, "unused_variables") == {"Meter.shadowed"}
+
+
 def test_private_run_is_not_implicitly_a_lifecycle_entrypoint(tmp_path: Path) -> None:
     path = tmp_path / "Runner.cs"
     _write(

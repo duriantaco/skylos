@@ -103,8 +103,7 @@ _DOCUSAURUS_CONFIGS = tuple(
 DOCUSAURUS_EXTENSIONS = (".mjs", ".js", ".jsx", ".ts", ".tsx")
 
 
-@lru_cache(maxsize=4096)
-def docusaurus_site_root(directory: str) -> str | None:
+def _find_docusaurus_site_root(directory: str) -> str | None:
     """The Docusaurus site (folder with ``docusaurus.config.*``) holding
     ``directory``; the search stops at the first enclosing ``package.json``."""
     current = os.path.abspath(directory)
@@ -117,6 +116,9 @@ def docusaurus_site_root(directory: str) -> str | None:
         if parent == current:
             return None
         current = parent
+
+
+docusaurus_site_root = lru_cache(maxsize=4096)(_find_docusaurus_site_root)
 
 
 def resolve_with_extensions(base: str, extensions=DOCUSAURUS_EXTENSIONS) -> str | None:
@@ -145,7 +147,7 @@ def resolve_docusaurus_alias(source: str, importer: str) -> str | None:
     alias = next((key for key in aliases if source.startswith(key + "/")), None)
     if alias is None:
         return None
-    site = docusaurus_site_root(os.path.dirname(os.path.abspath(importer)))
+    site = _find_docusaurus_site_root(os.path.dirname(os.path.abspath(importer)))
     if site is None:
         return None
     relative = source[len(alias) + 1 :]

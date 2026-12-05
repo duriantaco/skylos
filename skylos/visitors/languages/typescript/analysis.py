@@ -5,7 +5,7 @@ import json
 import os
 import re
 import shlex
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -37,6 +37,7 @@ from .nextjs import (
     is_nextjs_project_pages_file,
 )
 from .resolve import (
+    MonorepoResolver,
     _find_nearest_tsconfig,
     _parse_tsconfig_references,
     _resolve_path_target,
@@ -182,6 +183,8 @@ def _resolve_ts_module_spelling(
     source: str, importer: str, monorepo_resolver=None
 ) -> str | None:
     if not source.startswith("."):
+        if isinstance(monorepo_resolver, MonorepoResolver):
+            return monorepo_resolver.resolve(source, importer)
         if source.startswith(("@site/", "@theme/")):
             resolved = resolve_docusaurus_alias(source, importer)
             if resolved is not None:
@@ -454,17 +457,15 @@ def _build_ts_import_graph(
                     ):
                         defs[target_key].references += 1
 
-    for resolved in consume_all_exports:
+    if consume_all_exports or namespace_export_surfaces:
         for defn in defs.values():
-            if str(defn.filename) != resolved or defn.type == "import":
-                continue
-            consumed_exports[resolved].add(defn.simple_name)
-            defn.references = max(defn.references, 1)
-
-    for defn in defs.values():
-        if str(defn.filename) in namespace_export_surfaces and defn.is_exported:
-            consumed_exports[str(defn.filename)].add(defn.simple_name)
-            defn.references = max(defn.references, 1)
+            filename = str(defn.filename)
+            if filename in consume_all_exports and defn.type != "import":
+                consumed_exports[filename].add(defn.simple_name)
+                defn.references = max(defn.references, 1)
+            if filename in namespace_export_surfaces and defn.is_exported:
+                consumed_exports[filename].add(defn.simple_name)
+                defn.references = max(defn.references, 1)
 
     _resolve_wildcard_consumed(consumed_exports, wildcard_edges, defs)
     _resolve_reexport_aliases(consumed_exports, ts_raw_imports, defs, monorepo_resolver)
@@ -560,40 +561,104 @@ def _resolve_reexport_aliases(
                             defs[target_key].references += 1
 
 
+def _credit_namespace_reexport_source(
+    consumed_exports, defs, source_file, source_defs, repeat_count: int
+) -> None:
+    if not source_defs or repeat_count <= 0:
+        return
+    consumed = consumed_exports[source_file]
+    for name in source_defs:
+        consumed.add(name)
+        target_key = f"{source_file}:{name}"
+        if target_key in defs:
+            defs[target_key].references += repeat_count
+
+
+def _index_file_symbol_names(defs):
+    local_defs_by_file = defaultdict(set)
+    import_names_by_file = defaultdict(set)
+    for defn in defs.values():
+        filename = str(defn.filename)
+        if defn.type == "import":
+            import_names_by_file[filename].add(defn.simple_name)
+        else:
+            local_defs_by_file[filename].add(defn.simple_name)
+    return local_defs_by_file, import_names_by_file
+
+
+def _self_reexport_credits(consumed, import_names, source_defs, repetitions):
+    first_credits = 0
+    for name in import_names:
+        if name in consumed:
+            if first_credits == 0:
+                consumed.update(source_defs)
+            first_credits += 1
+    return first_credits + (repetitions - 1) * len(import_names & consumed)
+
+
+def _credit_reexporter_namespaces(
+    consumed_exports,
+    defs,
+    local_defs_by_file,
+    monorepo_resolver,
+    *,
+    reexporter,
+    sources,
+    raw_imports,
+    import_names,
+    matched_ns_count: int,
+) -> None:
+    resolved_counts = Counter(
+        _resolve_ts_import(imp, reexporter, monorepo_resolver)
+        for imp in raw_imports
+        if "*" in imp["names"]
+    )
+    consumed = consumed_exports[reexporter]
+    for source in sources:
+        repetitions = resolved_counts.get(source, 0)
+        source_defs = local_defs_by_file.get(source, ())
+        if not repetitions or not source_defs:
+            continue
+        credits = repetitions * matched_ns_count
+        if source == reexporter:
+            credits = _self_reexport_credits(
+                consumed, import_names, source_defs, repetitions
+            )
+            matched_ns_count = len(import_names & consumed)
+        _credit_namespace_reexport_source(
+            consumed_exports, defs, source, source_defs, credits
+        )
+
+
 def _resolve_namespace_reexports(
     consumed_exports, wildcard_edges, defs, ts_raw_imports, monorepo_resolver=None
 ):
-    local_defs_by_file = defaultdict(set)
-    for defn in defs.values():
-        if defn.type != "import":
-            local_defs_by_file[str(defn.filename)].add(defn.simple_name)
+    if not wildcard_edges:
+        return
+
+    local_defs_by_file, import_names_by_file = _index_file_symbol_names(defs)
+    raw_imports_by_file = defaultdict(list)
+    for importer_file, raw_imports in ts_raw_imports.items():
+        raw_imports_by_file[str(importer_file)].extend(raw_imports)
 
     for reexporter, sources in wildcard_edges.items():
         consumed_from_reexporter = consumed_exports.get(reexporter, set())
-        if not consumed_from_reexporter:
+        if not consumed_from_reexporter or not sources:
             continue
-
-        for source_file in sources:
-            for importer_file, raw_imports in ts_raw_imports.items():
-                if str(importer_file) != reexporter:
-                    continue
-                for imp in raw_imports:
-                    resolved = _resolve_ts_import(imp, str(importer_file), monorepo_resolver)
-                    if resolved != source_file:
-                        continue
-                    if "*" in imp["names"]:
-                        ns_names = set()
-                        for dk, dv in defs.items():
-                            if str(dv.filename) == reexporter and dv.type == "import":
-                                ns_names.add(dv.simple_name)
-                        for ns_name in ns_names:
-                            if ns_name in consumed_from_reexporter:
-                                source_defs = local_defs_by_file.get(source_file, set())
-                                for name in source_defs:
-                                    consumed_exports[source_file].add(name)
-                                    target_key = f"{source_file}:{name}"
-                                    if target_key in defs:
-                                        defs[target_key].references += 1
+        import_names = import_names_by_file.get(reexporter, set())
+        matched_ns_count = len(import_names & consumed_from_reexporter)
+        if matched_ns_count:
+            _credit_reexporter_namespaces(
+                consumed_exports,
+                defs,
+                local_defs_by_file,
+                monorepo_resolver,
+                reexporter=reexporter,
+                sources=sources,
+                raw_imports=raw_imports_by_file.get(reexporter, ()),
+                import_names=import_names,
+                matched_ns_count=matched_ns_count,
+            )
 
 
 _VSCODE_EXTENSION_LIFECYCLE_EXPORTS = frozenset({"activate", "deactivate"})

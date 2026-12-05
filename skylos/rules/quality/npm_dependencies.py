@@ -1830,7 +1830,7 @@ def scan_npm_dependencies(project_root, files, *, workspace_inventory=None, cove
     ambient_seen = set()
     from skylos.visitors.languages.typescript.resolve import MonorepoResolver
 
-    resolver = MonorepoResolver(str(root))
+    resolver = MonorepoResolver(str(root), snapshot=True)
     virtual_modules = {package: _configured_virtual_modules(root, package, data) for package, data in manifests.items()}
     bytes_read = 0
     alias_scopes = []

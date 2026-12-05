@@ -2685,7 +2685,7 @@ def _typescript_dependency_hash(
     except (ImportError, OSError):
         return None
 
-    resolver = MonorepoResolver(str(root))
+    resolver = MonorepoResolver(str(root), snapshot=True)
     source_suffixes = {
         ".ts",
         ".tsx",

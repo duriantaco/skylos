@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from skylos.analyzer import Skylos
-from skylos.visitors.languages.csharp.core import CSharpDefinition
 import pytest
+
+from skylos.analyzer import Skylos
+from skylos.visitors.languages.csharp.bindings import ReferenceContext
+from skylos.visitors.languages.csharp.core import CSharpDefinition, _type_ranges
 
 
 def _definition(name, kind, file="Types.cs"):
@@ -94,6 +96,44 @@ def test_same_owner_internal_call_does_not_create_external_class_use():
     )
     assert method.references == 1
     assert owner.references == 0
+
+
+def test_reference_context_visits_only_enclosing_type_ranges():
+    class CountingRange(tuple):
+        visits = 0
+
+        def __iter__(self):
+            type(self).visits += 1
+            return super().__iter__()
+
+        def __getitem__(self, index):
+            type(self).visits += 1
+            return super().__getitem__(index)
+
+    nested = "\n".join(
+        f"public class Item{index} {{ private int inner; "
+        "public int Read() { return outer; } }"
+        for index in range(80)
+    )
+    source = f"public class Outer {{ private int outer;\n{nested}\n}}"
+    type_ranges = _type_ranges(source, [])
+    reference = "@member:outer"
+    context = ReferenceContext(
+        source, [CountingRange(span) for span in type_ranges], []
+    )
+    CountingRange.visits = 0
+
+    for start, end, _, _ in type_ranges[1:]:
+        context.record(reference, source.index("return outer", start) + len("return "))
+        context.record(reference, end)
+
+    records = context.destination[reference]
+    assert len(records) == 160
+    for index, (in_body, at_close) in enumerate(zip(records[::2], records[1::2])):
+        assert in_body["owner"] == at_close["owner"] == f"Outer.Item{index}"
+        assert in_body["shadowed_names"] == ["inner", "outer"]
+        assert at_close["shadowed_names"] == ["outer"]
+    assert CountingRange.visits <= 6 * len(records)
 
 
 @pytest.mark.parametrize(

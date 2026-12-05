@@ -2631,8 +2631,14 @@ class Skylos:
         )
 
         if framework_bindings:
+            realpath_cache: dict[str, str] = {}
             for defn in self.defs.values():
-                bindings = framework_bindings.get(os.path.realpath(defn.filename), ())
+                raw_filename = str(defn.filename)
+                real_filename = realpath_cache.get(raw_filename)
+                if real_filename is None:
+                    real_filename = os.path.realpath(raw_filename)
+                    realpath_cache[raw_filename] = real_filename
+                bindings = framework_bindings.get(real_filename, ())
                 if (defn.name, defn.line) in bindings:
                     defn.references = max(defn.references, 1)
                     _mark_evidence_ref(defn, "framework_root")
@@ -4419,24 +4425,30 @@ class Skylos:
         for class_qname, methods in class_methods.items():
             if class_qname not in children_of:
                 continue
+            referenced_methods = [
+                method_name
+                for method_name, method_def in methods.items()
+                if method_def.references != 0
+            ]
+            if not referenced_methods:
+                continue
 
-            for method_name, method_def in methods.items():
-                if method_def.references == 0:
+            stack = list(children_of[class_qname])
+            visited = set()
+            while stack:
+                child = stack.pop()
+                if child in visited:
                     continue
+                visited.add(child)
 
-                stack = list(children_of[class_qname])
-                visited = set()
-                while stack:
-                    child = stack.pop()
-                    if child in visited:
-                        continue
-                    visited.add(child)
+                child_methods = class_methods.get(child)
+                if child_methods:
+                    for method_name in referenced_methods:
+                        child_def = child_methods.get(method_name)
+                        if child_def is not None:
+                            child_def.references += 1
 
-                    child_methods = class_methods.get(child, {})
-                    if method_name in child_methods:
-                        child_methods[method_name].references += 1
-
-                    stack.extend(children_of.get(child, set()))
+                stack.extend(children_of.get(child, set()))
 
     def _build_def_call_graph(self, definitions=None):
         definitions = self.defs if definitions is None else definitions
@@ -5487,6 +5499,7 @@ class Skylos:
                 enable_quality_rules=enable_quality,
                 enable_danger_rules=enable_danger,
                 enable_dead_code=enable_dead_code,
+                include_source_lines=enable_secrets,
                 config_file=config_file,
                 project_root=project_root,
                 credential_source_locations=credential_source_locations,
@@ -7105,7 +7118,7 @@ class Skylos:
             start_phase(progress_callback, "project imports")
             from skylos.visitors.languages.typescript.resolve import MonorepoResolver
 
-            monorepo_resolver = MonorepoResolver(str(self._project_root))
+            monorepo_resolver = MonorepoResolver(str(self._project_root), snapshot=True)
 
         if enable_dead_code or enable_quality:
             try:
@@ -7398,18 +7411,33 @@ class Skylos:
                 framework_entry_points=self._ts_framework_entry_points,
             )
             if dead_ts_modules:
-                local_import_reads = {
-                    (definition.simple_name, os.path.realpath(str(definition.filename)))
-                    for definition in self.defs.values()
-                    if definition.type == "import"
-                    and os.path.realpath(str(definition.filename)) in dead_ts_modules
-                }
-                self.refs = [
-                    (name, filename)
-                    for name, filename in self.refs
-                    if os.path.realpath(str(filename)) not in dead_ts_modules
-                    or (name, os.path.realpath(str(filename))) in local_import_reads
-                ]
+                realpath_cache: dict[str, str] = {}
+
+                def _cached_realpath(path_value) -> str:
+                    key = str(path_value)
+                    resolved = realpath_cache.get(key)
+                    if resolved is None:
+                        resolved = os.path.realpath(key)
+                        realpath_cache[key] = resolved
+                    return resolved
+
+                local_import_reads = set()
+                for definition in self.defs.values():
+                    if definition.type != "import":
+                        continue
+                    real_filename = _cached_realpath(definition.filename)
+                    if real_filename in dead_ts_modules:
+                        local_import_reads.add((definition.simple_name, real_filename))
+
+                filtered_refs = []
+                for name, filename in self.refs:
+                    real_filename = _cached_realpath(filename)
+                    if (
+                        real_filename not in dead_ts_modules
+                        or (name, real_filename) in local_import_reads
+                    ):
+                        filtered_refs.append((name, filename))
+                self.refs = filtered_refs
             reexport_context = discover_ts_reexport_context(
                 files,
                 live_ts_imports,
@@ -8041,6 +8069,7 @@ def proc_file(
     csharp_route_facts=None,
     *,
     enable_dead_code=True,
+    include_source_lines=True,
 ) -> tuple | None:
     return process_file(
         file_or_args,
@@ -8053,6 +8082,7 @@ def proc_file(
         enable_quality_rules=enable_quality_rules,
         enable_danger_rules=enable_danger_rules,
         enable_dead_code=enable_dead_code,
+        include_source_lines=include_source_lines,
         config_file=config_file,
         project_root=project_root,
         credential_source_locations=credential_source_locations,
