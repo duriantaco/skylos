@@ -107,6 +107,8 @@ FILE_GAP_ERROR_KINDS = frozenset(
         "source_read_error",
         "worker_crash",
         "worker_error",
+        "file_timeout",
+        "file_too_large",
         "security_scan_error",
         "cpp_parse_error",
         "secret_config_read_error",

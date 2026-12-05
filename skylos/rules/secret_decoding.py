@@ -9,15 +9,17 @@ from __future__ import annotations
 
 import base64
 import binascii
-from bisect import bisect_right
 import codecs
+import re
+from bisect import bisect_right
 from collections import deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 from html import unescape
-import re
 
 
-_BASE64_BLOCK = re.compile(r"[A-Za-z0-9+/_-]+={0,2}")
+# The complete candidate needs 24 characters and can contain up to two pads.
+_BASE64_BLOCK = re.compile(r"[A-Za-z0-9+/_-]{22,}={0,2}")
 _ESCAPED_TOKEN = re.compile(r"[^\s\"'`<>]+")
 _UNICODE_ESCAPE = re.compile(r"\\(?:u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|x[0-9A-Fa-f]{2})")
 _HTML_ENTITY = re.compile(
@@ -132,9 +134,21 @@ def _base64_candidate(value: str) -> str | None:
     padding = len(value) - len(body)
     if len(body) % 4 == 1 or (padding and len(value) % 4):
         return None
-    if any(char in body for char in "+/") and any(char in body for char in "-_"):
+    urlsafe = "-" in body or "_" in body
+    if urlsafe and ("+" in body or "/" in body):
         return None
-    return "base64url" if any(char in body for char in "-_") else "base64"
+    return "base64url" if urlsafe else "base64"
+
+
+def has_decode_candidate_hint(text: str) -> bool:
+    """Check for syntax required by at least one decoder."""
+    return _has_escape_marker(text) or (
+        len(text) >= 24 and _BASE64_BLOCK.search(text) is not None
+    )
+
+
+def _has_escape_marker(text: str) -> bool:
+    return "\\" in text or "&" in text or "%" in text
 
 
 def _json_string_candidates(text: str):
@@ -181,6 +195,13 @@ def _candidates(text: str, *, include_record_escapes: bool = False):
             yield _Candidate(text, 0, len(text), "unicode")
     if include_record_escapes:
         yield from _json_string_candidates(text)
+    if len(text) >= 24:
+        yield from _base64_candidates(text)
+    if _has_escape_marker(text):
+        yield from _escaped_candidates(text)
+
+
+def _base64_candidates(text: str):
     for match in _BASE64_BLOCK.finditer(text):
         # A third pad character is not a boundary around a valid encoding.
         if match.end() < len(text) and text[match.end()] == "=":
@@ -189,6 +210,9 @@ def _candidates(text: str, *, include_record_escapes: bool = False):
         encoding = _base64_candidate(value)
         if encoding is not None:
             yield _Candidate(value, match.start(), match.end(), encoding)
+
+
+def _escaped_candidates(text: str):
     for match in _ESCAPED_TOKEN.finditer(text):
         value = match.group()
         if _UNICODE_ESCAPE.search(value):
@@ -217,7 +241,7 @@ def _has_printable_base64_prefix(candidate: _Candidate, max_chars: int) -> bool:
     length -= length % 4
     if length < 4:
         return True
-    encoded = candidate.text[:length].translate(str.maketrans("-_", "+/"))
+    encoded = candidate.text[:length].translate(_URLSAFE_B64_TRANS)
     try:
         data = base64.b64decode(encoded, validate=True)
         codec, _ = _base64_text_encoding(data)
@@ -486,6 +510,17 @@ def _canonical_views(views: list[DecodedSecretView]) -> tuple[DecodedSecretView,
     return tuple(view for _, view in sorted(chosen, key=lambda entry: entry[0]))
 
 
+def _normalize_provider_prefixes(provider_prefixes) -> tuple[str, ...]:
+    prefixes = tuple(dict.fromkeys(provider_prefixes))
+    if any(not isinstance(prefix, str) or not prefix for prefix in prefixes):
+        raise ValueError("provider prefixes must be nonempty strings")
+    # Case-insensitive hints leave exact credential syntax to the validators.
+    return tuple(dict.fromkeys(prefix.casefold() for prefix in prefixes))
+
+
+_cached_provider_prefixes = lru_cache(maxsize=64)(_normalize_provider_prefixes)
+
+
 def decode_provider_views(
     text: str,
     *,
@@ -521,14 +556,14 @@ def decode_provider_views(
         or max_candidate_chars < 1
     ):
         raise ValueError("secret decoding requires valid bounded limits")
-    prefixes = tuple(dict.fromkeys(provider_prefixes))
-    if any(not isinstance(prefix, str) or not prefix for prefix in prefixes):
-        raise ValueError("provider prefixes must be nonempty strings")
+    normalize = (
+        _cached_provider_prefixes
+        if type(provider_prefixes) is tuple
+        else _normalize_provider_prefixes
+    )
+    prefixes = normalize(provider_prefixes)
     if not prefixes:
         return SecretDecodeResult((), True, (), 0, 0)
-    # Hints only route text to provider validators. Scheme/authority casing
-    # must not lose a candidate; exact credential syntax remains their job.
-    prefixes = tuple(dict.fromkeys(prefix.casefold() for prefix in prefixes))
 
     queue = deque([DecodedSecretView(text, 0, len(text), (), _source_map=_SourceMap())])
     seen = {((), (0, len(text)), text, True)}

@@ -19,6 +19,13 @@ from skylos.analysis.file_processing import (
     set_linter_node_types,
 )
 from skylos.analysis.finding_filter import partition_inline_ignored_findings
+from skylos.analysis.source_limits import (
+    DEFAULT_MAX_FILE_BYTES,
+    SourceFileTooLarge,
+    file_size_error,
+    read_source_text,
+    resolve_max_file_bytes,
+)
 from skylos.config import (
     get_noqa_codes_by_line,
     get_skylos_ignore_lines,
@@ -26,11 +33,7 @@ from skylos.config import (
     load_config,
 )
 from skylos.core.linter import LinterVisitor
-from skylos.core.safe_cache_io import (
-    read_project_text_no_symlink,
-    read_text_no_symlink,
-    strip_utf8_bom,
-)
+from skylos.core.safe_cache_io import strip_utf8_bom
 from skylos.rules.danger.calls import DangerousCallsRule
 from skylos.rules.quality.clones import extract_fragments
 from skylos.visitors.base import Visitor
@@ -39,7 +42,7 @@ from skylos.visitors.test_aware import TestAwareVisitor
 
 
 logger = logging.getLogger("Skylos")
-MAX_PYTHON_SOURCE_BYTES = 2_000_000
+MAX_PYTHON_SOURCE_BYTES = DEFAULT_MAX_FILE_BYTES
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +56,7 @@ class _WorkerOptions:
     enable_danger_rules: bool
     enable_dead_code: bool
     include_source_lines: bool
+    max_file_bytes: int
     project_root: str | Path | None
     credential_source_locations: tuple | list
     visitor_class: type
@@ -116,20 +120,13 @@ def _file_and_module(file_or_args, mod):
     return file_or_args, mod
 
 
-def _read_python_source(file, project_root=None) -> str:
-    read_kwargs = {
-        "max_bytes": MAX_PYTHON_SOURCE_BYTES,
-        "encoding": "utf-8",
-    }
-    if project_root is None:
-        source = read_text_no_symlink(file, **read_kwargs)
-    else:
-        source = read_project_text_no_symlink(project_root, file, **read_kwargs)
+def _read_python_source(file, project_root=None, *, max_file_bytes=None) -> str:
+    limit = resolve_max_file_bytes(
+        max_file_bytes, default_bytes=MAX_PYTHON_SOURCE_BYTES
+    )
+    source = read_source_text(file, limit, project_root=project_root)
     if source is None:
-        raise SourceReadError(
-            "source must be a regular, non-symlink UTF-8 file no larger than "
-            f"{MAX_PYTHON_SOURCE_BYTES} bytes"
-        )
+        raise SourceReadError("source must be a readable, regular, non-symlink UTF-8 file")
     # Python skips a leading byte-order mark; ast.parse(str) does not.
     return strip_utf8_bom(source)
 
@@ -577,16 +574,19 @@ def _error_result(file, cfg, error, options: _WorkerOptions) -> tuple:
         [],
         None,
         set(),
-        analysis_error_payload(
-            file,
-            error,
-            kind="source_read_error" if isinstance(error, SourceReadError) else None,
-        ),
+        _worker_error_payload(file, error),
         {},
         False,
         {},
         {},
     )
+
+
+def _worker_error_payload(file, error):
+    if isinstance(error, SourceFileTooLarge):
+        return file_size_error(file, error)
+    kind = "source_read_error" if isinstance(error, SourceReadError) else None
+    return analysis_error_payload(file, error, kind=kind)
 
 
 def _prepare_python(
@@ -696,7 +696,9 @@ def _process_python_file(file, mod, cfg, source, options: _WorkerOptions) -> tup
 
 def _process_python_entry(file, mod, config_file, options: _WorkerOptions) -> tuple:
     try:
-        source = _read_python_source(file, options.project_root)
+        source = _read_python_source(
+            file, options.project_root, max_file_bytes=options.max_file_bytes
+        )
     except Exception as error:
         config_start = options.project_root or Path(file).parent
         cfg = load_config(config_start, config_file=config_file)
@@ -723,6 +725,7 @@ def process_file(
     *,
     enable_dead_code: bool = True,
     include_source_lines: bool = True,
+    max_file_bytes: int | None = None,
     project_root: str | Path | None = None,
     credential_source_locations: tuple | list = (),
     go_scan_scope: tuple | None = None,
@@ -743,6 +746,9 @@ def process_file(
         enable_danger_rules=enable_danger_rules,
         enable_dead_code=enable_dead_code,
         include_source_lines=include_source_lines,
+        max_file_bytes=resolve_max_file_bytes(
+            max_file_bytes, default_bytes=MAX_PYTHON_SOURCE_BYTES
+        ),
         project_root=project_root,
         credential_source_locations=credential_source_locations,
         visitor_class=visitor_class,
@@ -759,6 +765,7 @@ def process_file(
         enable_quality_rules=enable_quality_rules,
         enable_danger_rules=enable_danger_rules,
         enable_dead_code=enable_dead_code,
+        max_file_bytes=max_file_bytes,
         project_root=project_root,
         go_scan_scope=go_scan_scope,
         csharp_route_facts=csharp_route_facts,

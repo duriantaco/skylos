@@ -3016,8 +3016,10 @@ class TestClass:
         assert result[28] == {}
         assert result[0] == []
         assert result[19] == []
-        assert result[25]["kind"] == "source_read_error"
-        assert result[25]["error_type"] == "SourceReadError"
+        assert result[25]["kind"] == "file_too_large"
+        assert result[25]["error_type"] == "SourceFileTooLarge"
+        assert result[25]["size_bytes"] == 33
+        assert result[25]["max_file_bytes"] == 32
 
     def test_proc_file_accepts_source_at_size_limit(self, monkeypatch, tmp_path):
         from skylos.analysis import file_worker

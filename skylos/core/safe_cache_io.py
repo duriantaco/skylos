@@ -32,13 +32,13 @@ def strip_utf8_bom(text: str) -> str:
 def read_text_no_symlink(
     path: str | Path,
     *,
-    max_bytes: int,
+    max_bytes: int | None,
     encoding: str = "utf-8",
     errors: str | None = None,
     newline: str | None = None,
     prefix: bool = False,
 ) -> str | None:
-    if max_bytes < 0:
+    if _invalid_read_limit(max_bytes, prefix):
         return None
     try:
         if Path(path).is_symlink():
@@ -62,7 +62,7 @@ def read_text_no_symlink(
         stat_result = os.fstat(fd)
         if not stat.S_ISREG(stat_result.st_mode):
             return None
-        if not prefix and stat_result.st_size > max_bytes:
+        if not prefix and max_bytes is not None and stat_result.st_size > max_bytes:
             return None
         if prefix:
             return _decode_text_prefix(
@@ -79,7 +79,7 @@ def read_text_no_symlink(
             newline=newline,
         ) as handle:
             fd = None
-            text = handle.read(max_bytes + 1)
+            text = handle.read() if max_bytes is None else handle.read(max_bytes + 1)
     except (OSError, UnicodeError):
         return None
     finally:
@@ -89,6 +89,8 @@ def read_text_no_symlink(
             except OSError:
                 pass
 
+    if max_bytes is None:
+        return text
     encoded_errors = errors or "strict"
     encoded = text.encode(encoding, encoded_errors)
     if len(encoded) > max_bytes:
@@ -100,7 +102,7 @@ def read_project_text_no_symlink(
     project_root: str | Path,
     path: str | Path,
     *,
-    max_bytes: int,
+    max_bytes: int | None,
     encoding: str = "utf-8",
     errors: str | None = None,
     newline: str | None = None,
@@ -111,7 +113,7 @@ def read_project_text_no_symlink(
     Prefix mode keeps the no-follow checks and decodes at most ``max_bytes``
     raw bytes without requiring the whole source file to fit that limit.
     """
-    if max_bytes < 0:
+    if _invalid_read_limit(max_bytes, prefix):
         return None
     project_path = _project_relative_path(project_root, path)
     if project_path is None:
@@ -146,7 +148,7 @@ def read_project_text_no_symlink(
         file_fd = os.open(relative.parts[-1], flags, dir_fd=directory_fd)
         file_stat = os.fstat(file_fd)
         if not stat.S_ISREG(file_stat.st_mode) or (
-            not prefix and file_stat.st_size > max_bytes
+            not prefix and max_bytes is not None and file_stat.st_size > max_bytes
         ):
             return None
         if prefix:
@@ -164,18 +166,24 @@ def read_project_text_no_symlink(
             newline=newline,
         ) as handle:
             file_fd = None
-            text = handle.read(max_bytes + 1)
+            text = handle.read() if max_bytes is None else handle.read(max_bytes + 1)
     except (OSError, UnicodeError):
         return None
     finally:
         _close_file_descriptor(file_fd)
         _close_file_descriptor(directory_fd)
 
+    if max_bytes is None:
+        return text
     encoded_errors = errors or "strict"
     encoded = text.encode(encoding, encoded_errors)
     if len(encoded) > max_bytes:
         return None
     return text
+
+
+def _invalid_read_limit(max_bytes: int | None, prefix: bool) -> bool:
+    return prefix if max_bytes is None else max_bytes < 0
 
 
 def _decode_text_prefix(
@@ -230,7 +238,7 @@ def _read_project_text_fallback(
     root: Path,
     relative: Path,
     *,
-    max_bytes: int,
+    max_bytes: int | None,
     encoding: str,
     errors: str | None,
     newline: str | None,

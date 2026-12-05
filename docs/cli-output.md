@@ -29,6 +29,21 @@ about every ten seconds. To follow a machine-readable scan in CI, use
 `skylos . --format json --progress plain > findings.json`. Use
 `--progress off` to disable both progress displays.
 
+### File analysis limits
+
+The CLI allows 30 seconds for each static analysis or secrets file task and
+admits source files up to 2,000,000 bytes by default. Use `--file-timeout`
+and `--max-file-bytes` to change the limits for one scan, or set
+`SKYLOS_FILE_TIMEOUT` and `SKYLOS_MAX_FILE_BYTES` in the environment. A
+flag takes precedence over its environment variable. Set either limit to
+`0` to disable that limit. The worker idle deadline, Go module subprocess
+timeout, and safety limits for specific file readers still apply.
+
+A file that exceeds a limit appears in `analysis_errors` as
+`file_timeout` or `file_too_large`. Skylos reports findings for completed
+work. With `--strict`, a file coverage gap makes the verdict incomplete
+and gives exit code 2.
+
 ## Choosing an Output Mode
 
 | Need | Command | Best For |

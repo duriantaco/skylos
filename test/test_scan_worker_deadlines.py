@@ -1,0 +1,177 @@
+import os
+import signal
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+
+import pytest
+
+from skylos.scale import worker_deadlines
+from skylos.scale.parallel_static import run_proc_file_parallel
+from skylos.scale.worker_deadlines import (
+    WorkerTimeout,
+    optional_file_timeout,
+    resolve_file_timeout,
+    run_guarded_file_jobs,
+)
+
+
+def _measure_sleep(job):
+    duration, label = job
+    time.sleep(duration)
+    return label, os.getpid()
+
+
+def _static_worker(path, *_args, max_file_bytes=None):
+    if path.stem == "slow":
+        time.sleep(2)
+    return str(path), (path.stem, max_file_bytes, os.getpid())
+
+
+class _SlowResult:
+    def __reduce__(self):
+        time.sleep(2)
+        return str, ("delivered",)
+
+
+def _produce_result(slow):
+    return _SlowResult() if slow else "quick"
+
+
+def test_timeout_settings_keep_cli_default_and_embedded_opt_in(monkeypatch):
+    monkeypatch.delenv("SKYLOS_FILE_TIMEOUT", raising=False)
+    assert resolve_file_timeout() == 30
+    assert optional_file_timeout() == 0
+    monkeypatch.setenv("SKYLOS_FILE_TIMEOUT", "3.5")
+    assert resolve_file_timeout() == optional_file_timeout() == 3.5
+    assert resolve_file_timeout(0) == optional_file_timeout(0) == 0
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("nan"), -1, "broken"])
+def test_invalid_file_timeout_is_rejected(value):
+    with pytest.raises(ValueError, match="finite, non-negative"):
+        resolve_file_timeout(value)
+
+
+def test_single_worker_restarts_after_deadline():
+    jobs = [("slow.py", (2, "slow")), ("quick.py", (0, "quick"))]
+    progress = []
+    results = run_guarded_file_jobs(
+        jobs, _measure_sleep, file_timeout=0.3, progress=progress.append
+    )
+
+    assert results[0][0] == "slow.py"
+    assert isinstance(results[0][1], WorkerTimeout)
+    assert results[0][1].timeout_seconds == 0.3
+    assert results[1][0] == "quick.py"
+    label, worker_pid = results[1][1]
+    assert label == "quick"
+    assert worker_pid != os.getpid()
+    assert progress == ["slow.py", "quick.py"]
+
+
+def test_worker_deadline_includes_result_delivery_and_keeps_siblings():
+    jobs = [("slow.py", True), ("quick.py", False), ("next.py", False)]
+    progress = []
+    results = run_guarded_file_jobs(
+        jobs, _produce_result, workers=2, file_timeout=0.3, progress=progress.append
+    )
+
+    assert results[0][0] == "slow.py"
+    assert isinstance(results[0][1], WorkerTimeout)
+    assert results[0][1].timeout_seconds == 0.3
+    assert results[1:] == [("quick.py", "quick"), ("next.py", "quick")]
+    assert sorted(progress) == sorted(path for path, _ in jobs)
+
+
+def test_deadline_checks_only_in_flight_work(monkeypatch):
+    widths = []
+    check = worker_deadlines._FilePool._check_file_deadlines
+
+    def count_active(pool, now):
+        widths.append(len(pool.active))
+        return check(pool, now)
+
+    monkeypatch.setattr(
+        worker_deadlines._FilePool, "_check_file_deadlines", count_active
+    )
+    jobs = [(f"{index}.py", (0, str(index))) for index in range(40)]
+    results = run_guarded_file_jobs(jobs, _measure_sleep, workers=3, file_timeout=2)
+
+    assert [path for path, _ in results] == [path for path, _ in jobs]
+    assert [label for _, (label, _) in results] == [payload[1] for _, payload in jobs]
+    assert 0 < max(widths) <= 3
+
+
+def test_idle_watchdog_covers_work_with_no_worker_start(monkeypatch):
+    shutdowns = []
+
+    class IdleExecutor:
+        def __init__(self, **_options):
+            pass
+
+        def submit(self, *_args):
+            return Future()
+
+        def shutdown(self, *, wait, cancel_futures=False):
+            shutdowns.append((wait, cancel_futures))
+
+    monkeypatch.setenv("SKYLOS_WORKER_IDLE_TIMEOUT", "0.05")
+    monkeypatch.setattr(worker_deadlines, "ProcessPoolExecutor", IdleExecutor)
+    ((_, result),) = run_guarded_file_jobs(
+        [("pending.py", None)], _produce_result, file_timeout=2
+    )
+
+    assert isinstance(result, WorkerTimeout)
+    assert result.timeout_seconds is None
+    assert shutdowns == [(False, True), (False, True)]
+
+
+def test_single_static_file_timeout_in_background_thread(tmp_path):
+    path = tmp_path / "slow.py"
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(
+            run_proc_file_parallel,
+            [path],
+            {path: path.stem},
+            jobs=1,
+            _worker_fn=_static_worker,
+            file_timeout=0.3,
+            max_file_bytes=4096,
+        )
+        (result,) = future.result(timeout=15)
+    assert isinstance(result, WorkerTimeout)
+    assert result.file == str(path)
+    assert result.timeout_seconds == 0.3
+
+
+def test_static_file_size_budget_reaches_guarded_worker(tmp_path):
+    path = tmp_path / "quick.py"
+    (result,) = run_proc_file_parallel(
+        [path],
+        {path: path.stem},
+        jobs=1,
+        _worker_fn=_static_worker,
+        file_timeout=2,
+        max_file_bytes=4096,
+    )
+    label, max_file_bytes, worker_pid = result
+    assert label == "quick"
+    assert max_file_bytes == 4096
+    assert worker_pid != os.getpid()
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="POSIX interval timer")
+def test_worker_deadline_preserves_caller_interval_timer():
+    previous = signal.getitimer(signal.ITIMER_REAL)
+    previous_handler = signal.signal(signal.SIGALRM, signal.SIG_IGN)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 9)
+        results = run_guarded_file_jobs(
+            [("quick.py", (0, "quick"))], _measure_sleep, file_timeout=2
+        )
+        assert results[0][1][0] == "quick"
+        assert signal.getitimer(signal.ITIMER_REAL)[0] > 0
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        signal.setitimer(signal.ITIMER_REAL, *previous)

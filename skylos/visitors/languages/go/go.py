@@ -1,4 +1,8 @@
+import os
+import stat
 from pathlib import Path
+
+from skylos.analysis.source_limits import partition_source_files
 from skylos.engines.go_runner import run_go_engine_for_module
 from skylos.visitors.base import Definition
 from skylos.visitors.languages.go.quality import scan_go_quality, GO_LANG
@@ -39,6 +43,7 @@ _GO_RULE_REMAP = {
 _go_module_cache = {}
 _go_scope_cache = {}
 _go_inventory_keys = {}
+_go_size_limit_cache = {}
 
 
 class _InventoryKey(tuple):
@@ -66,6 +71,7 @@ def clear_go_cache():
     _go_module_cache.clear()
     _go_scope_cache.clear()
     _go_inventory_keys.clear()
+    _go_size_limit_cache.clear()
 
 
 def get_go_engine_failures():
@@ -82,6 +88,15 @@ def get_go_engine_failures():
             }
         )
     return failures
+
+
+def get_go_source_size_errors():
+    errors = {
+        error["file"]: error
+        for _, skipped in _go_size_limit_cache.values()
+        for error in skipped
+    }
+    return [errors[path] for path in sorted(errors)]
 
 
 def _build_module_index(result):
@@ -136,8 +151,6 @@ def _get_module_entry(module_root, file_path=None, *, source_files=None):
                 "files": set(),
             }
         except Exception as e:
-            import os
-
             if os.getenv("SKYLOS_DEBUG"):
                 print(f"Go analysis failed: {e}")
             empty_result = {"findings": [], "symbols": None}
@@ -181,7 +194,7 @@ def _convert_file_symbols(raw_defs, raw_refs, file_path):
     return defs, refs
 
 
-def scan_go_file(file_path, cfg, *, go_scan_scope=None):
+def scan_go_file(file_path, cfg, *, go_scan_scope=None, max_file_bytes=0):
     file_path = Path(file_path)
 
     module_root = _find_module_root(file_path)
@@ -199,6 +212,7 @@ def scan_go_file(file_path, cfg, *, go_scan_scope=None):
     if not _is_safe_go_file(file_path, module_root):
         return _empty_go_scan_result(cfg)
 
+    source_files = _size_limited_go_sources(module_root, source_files, max_file_bytes)
     entry = _get_module_entry(module_root, file_path, source_files=source_files)
     index = entry["index"]
     is_generated = _is_generated_go_file(file_path)
@@ -229,8 +243,6 @@ def scan_go_file(file_path, cfg, *, go_scan_scope=None):
                 str(file_path),
             )
         except Exception:
-            import os
-
             if os.getenv("SKYLOS_DEBUG"):
                 import traceback
 
@@ -294,6 +306,38 @@ def _find_module_root(file_path):
     return None
 
 
+def _go_module_sources(root):
+    # Match the directories pruned by the native analyzer and symbols walker.
+    skipped = {"vendor", "node_modules", "testdata"}
+    for directory, dirs, names in os.walk(root):
+        dirs[:] = [
+            name for name in dirs if not name.startswith(".") and name not in skipped
+        ]
+        for name in names:
+            if not name.endswith(".go"):
+                continue
+            path = Path(directory) / name
+            try:
+                if stat.S_ISREG(path.lstat().st_mode):
+                    yield str(path)
+            except OSError:
+                continue
+
+
+def _size_limited_go_sources(module_root, source_files, max_file_bytes):
+    if not max_file_bytes:
+        return source_files
+    root = Path(module_root).resolve()
+    scope_key = None if source_files is None else _inventory_key(source_files)
+    key = (str(root), scope_key, max_file_bytes)
+    if key not in _go_size_limit_cache:
+        candidates = _go_module_sources(root) if source_files is None else source_files
+        admitted, skipped = partition_source_files(candidates, max_file_bytes)
+        selected = tuple(sorted(admitted)) if skipped else source_files
+        _go_size_limit_cache[key] = (selected, skipped)
+    return _go_size_limit_cache[key][0]
+
+
 def _admitted_go_sources(root, paths):
     admitted = set()
     for value in paths:
@@ -353,8 +397,6 @@ def _scoped_go_context(file_path, module_root, scope, *, legacy_project=False):
 
 
 def _scoped_workspace_root(file_path, scan_root):
-    import os
-
     workspace = os.getenv("GOWORK", "")
     if workspace == "off":
         return None

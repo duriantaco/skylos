@@ -19,14 +19,21 @@ def dedupe_source_analysis_errors(errors: list[dict[str, Any]]) -> list[dict[str
         for error in errors
         if error.get("kind") in {"syntax_error", "source_read_error"}
     }
-    return [
-        error
-        for error in errors
-        if not (
+    unique = []
+    oversized = set()
+    for error in errors:
+        if (
             error.get("kind") == "credential_source_analysis"
             and tuple(error.get(field) for field in fields) in worker_failures
-        )
-    ]
+        ):
+            continue
+        if error.get("kind") == "file_too_large":
+            file = error.get("file")
+            if file in oversized:
+                continue
+            oversized.add(file)
+        unique.append(error)
+    return unique
 
 
 def analysis_result_incomplete(result: object) -> bool:

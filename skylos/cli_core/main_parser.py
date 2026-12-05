@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Sequence
+from threading import TIMEOUT_MAX
 
 
 class _ScanArgumentParser(argparse.ArgumentParser):
@@ -32,6 +33,26 @@ def _closest_option(parser: argparse.ArgumentParser, unknown: list[str]):
         if matches:
             return matches[0]
     return None
+
+
+def _file_timeout_seconds(value: str) -> float:
+    seconds = float(value)
+    if not 0 <= seconds <= TIMEOUT_MAX:
+        raise argparse.ArgumentTypeError(
+            "expected a non-negative duration within the platform limit"
+        )
+    return seconds
+
+
+def _source_size_bytes(value: str) -> int:
+    from skylos.analysis.source_limits import MAX_FILE_BYTES_LIMIT
+
+    size = int(value)
+    if not 0 <= size <= MAX_FILE_BYTES_LIMIT:
+        raise argparse.ArgumentTypeError(
+            "expected a non-negative byte count within the platform limit"
+        )
+    return size
 
 
 def build_main_parser(*, version: str) -> argparse.ArgumentParser:
@@ -351,6 +372,25 @@ def build_main_parser(*, version: str) -> argparse.ArgumentParser:
         "--no-dead-code",
         action="store_true",
         help="Skip dead-code analysis for faster security, secrets, or quality scans.",
+    )
+    parser.add_argument(
+        "--file-timeout",
+        type=_file_timeout_seconds,
+        metavar="SECONDS",
+        help=(
+            "Time limit for each static or secrets file task "
+            "(default: 30; 0 disables the file deadline; env: SKYLOS_FILE_TIMEOUT). "
+            "Go module analysis has its own timeout."
+        ),
+    )
+    parser.add_argument(
+        "--max-file-bytes",
+        type=_source_size_bytes,
+        metavar="BYTES",
+        help=(
+            "Source size limit in bytes (default: 2000000; 0 disables this limit; "
+            "env: SKYLOS_MAX_FILE_BYTES)."
+        ),
     )
     parser.add_argument(
         "--ai-review",

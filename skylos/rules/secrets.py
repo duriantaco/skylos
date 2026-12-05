@@ -21,7 +21,10 @@ from urllib.parse import unquote
 from skylos.core.message_catalogs import is_message_catalog_path
 from skylos.rules import secret_shapes
 from skylos.rules.secret_database import database_passwords
-from skylos.rules.secret_decoding import decode_provider_views
+from skylos.rules.secret_decoding import (
+    decode_provider_views,
+    has_decode_candidate_hint,
+)
 from skylos.rules.secret_key_material import MAX_PEM_CHARS, inspect_pem_private_key
 from skylos.rules.secret_providers import (
     DEPTH_PROVIDER_PATTERNS,
@@ -358,6 +361,37 @@ PROVIDER_PATTERNS = [
     *DEPTH_PROVIDER_PATTERNS,
 ]
 
+
+def _compile_provider_prefilter(patterns):
+    """Combine independent patterns for an existence check."""
+    group_references = re.compile(r"\\[1-9]|\(\?P=|\(\?\(")
+    branches = []
+    for _, pattern in patterns:
+        if (
+            pattern.flags != re.UNICODE
+            or pattern.groupindex
+            or group_references.search(pattern.pattern)
+        ):
+            return None
+        branches.append(f"(?:{pattern.pattern})")
+    try:
+        return re.compile("|".join(branches))
+    except re.error:
+        return None
+
+
+_DEFAULT_PROVIDER_PATTERNS = tuple(PROVIDER_PATTERNS)
+_PROVIDER_PREFILTER = _compile_provider_prefilter(_DEFAULT_PROVIDER_PATTERNS)
+
+
+def _raw_provider_matches(line_content, patterns, prefilter):
+    if prefilter is not None and prefilter.search(line_content) is None:
+        return
+    for name, pattern in patterns:
+        for match in pattern.finditer(line_content):
+            yield name, match
+
+
 # These providers normally require word boundaries to avoid matching inside
 # identifiers. A structurally approved checksum has no identifier semantics,
 # so inspect its decoded payload without those boundaries before suppressing it.
@@ -438,6 +472,9 @@ _COMPACT_SECRET_KEY_RE = (
     r"bearer|credentials?))"
 )
 _SECRET_KEY_NAME_RE = rf"(?:{_SEGMENTED_SECRET_KEY_RE}|{_COMPACT_SECRET_KEY_RE})"
+_SECRET_KEY_HINT_RE = re.compile(
+    r"key|token|secret|password|passwd|pwd|bearer|credential", re.IGNORECASE
+)
 
 # How a name is bound to a quoted value: ``name = "v"``, ``name: "v"``, Go's
 # ``name := "v"``, a type annotation (``API_TOKEN: &str = "v"`` in Rust,
@@ -638,6 +675,8 @@ HASH_FIELD_VALUE_RE = re.compile(
     )
 """
 )
+_INTEGRITY_FIELD_HINT_RE = re.compile(r"integrity|narhash|contenthash", re.IGNORECASE)
+_HASH_FIELD_HINT_RE = re.compile(r"hash|checksum", re.IGNORECASE)
 _DOTENV_ASSIGNMENT_RE = re.compile(
     r"(?i)^[ \t]*(?:export[ \t]+)?"
     r"(?:'(?P<quoted_field>[A-Za-z_][A-Za-z0-9_.-]*)'|"
@@ -665,6 +704,7 @@ SRI_CANDIDATE_RE = re.compile(
     r"(?P<token>sha(?:1|224|256|384|512)-[A-Za-z0-9+/_-]+={0,2})"
     r"(?![A-Za-z0-9+/_-])"
 )
+_SRI_PREFIX_HINT_RE = re.compile(r"sha", re.IGNORECASE)
 NPM_SRI_VALUE_RE = re.compile(
     r"^(?P<algorithm>sha(?:256|384|512))-(?P<digest>[A-Za-z0-9+/]+={0,2})$"
 )
@@ -1087,6 +1127,16 @@ def _keyed_value_is_noncredential_in_context(
     )
 
 
+def _quoted_secret_assignments(line_content):
+    if (
+        ("'" not in line_content and '"' not in line_content)
+        or ("=" not in line_content and ":" not in line_content)
+        or _SECRET_KEY_HINT_RE.search(line_content) is None
+    ):
+        return ()
+    return GENERIC_KEYED_VALUE.finditer(line_content)
+
+
 def _keyed_generic_candidates(
     line_content: str,
     *,
@@ -1098,7 +1148,7 @@ def _keyed_generic_candidates(
 ):
     candidates = []
     keyed_spans = []
-    for keyed_match in GENERIC_KEYED_VALUE.finditer(line_content):
+    for keyed_match in _quoted_secret_assignments(line_content):
         keyed_token = keyed_match.group("val")
         keyed_start = keyed_match.start("val")
         keyed_end = keyed_match.end("val")
@@ -1280,6 +1330,9 @@ def _integrity_field_candidates(
     *,
     rel_name: str,
 ):
+    # Bare quoted integrity metadata can use whitespace as its separator.
+    if _INTEGRITY_FIELD_HINT_RE.search(line_content) is None:
+        return [], []
     candidates = []
     value_spans = []
     for match in INTEGRITY_FIELD_VALUE_RE.finditer(line_content):
@@ -1302,6 +1355,10 @@ def _hash_field_candidates(
     *,
     rel_name: str,
 ):
+    if ("=" not in line_content and ":" not in line_content) or (
+        _HASH_FIELD_HINT_RE.search(line_content) is None
+    ):
+        return [], []
     candidates = []
     value_spans = []
     for match in HASH_FIELD_VALUE_RE.finditer(line_content):
@@ -1322,6 +1379,8 @@ def _hash_field_candidates(
 def _sri_generic_candidates(
     line_content: str, keyed_spans, integrity_spans, approved_spans
 ):
+    if "-" not in line_content or _SRI_PREFIX_HINT_RE.search(line_content) is None:
+        return [], []
     candidates = []
     sri_spans = []
     for match in SRI_CANDIDATE_RE.finditer(line_content):
@@ -1340,6 +1399,8 @@ def _sri_generic_candidates(
 def _bare_generic_candidates(
     line_content: str, keyed_spans, sri_spans, integrity_spans, approved_spans
 ):
+    if len(line_content) < 32:
+        return []
     candidates = []
     for match in BARE_GENERIC_VALUE.finditer(line_content):
         token = match.group("bare")
@@ -4603,6 +4664,8 @@ def _is_placeholder_url_host(host: str) -> bool:
 
 
 def _url_credential_candidates(line_content: str, *, database_only: bool = False):
+    if "://" not in line_content:
+        return
     for match in URL_CREDENTIAL_RE.finditer(line_content):
         scheme = match.group("scheme")
         user = match.group("user")
@@ -5302,6 +5365,10 @@ def scan_ctx(
             ),
         )
 
+    provider_patterns = tuple(PROVIDER_PATTERNS)
+    provider_prefilter = (
+        _PROVIDER_PREFILTER if provider_patterns == _DEFAULT_PROVIDER_PATTERNS else None
+    )
     for line_number, raw_line in enumerate(file_lines, start=1):
         line_content = raw_line.rstrip("\n")
         inline_png_spans = None
@@ -5330,49 +5397,51 @@ def scan_ctx(
         # insufficient to establish that it is the same credential.
         provider_values = set()
         line_finding_start = len(findings)
-        for provider_name, pattern_regex in PROVIDER_PATTERNS:
-            pattern_matches = pattern_regex.finditer(line_content)
+        for provider_name, regex_match in _raw_provider_matches(
+            line_content, provider_patterns, provider_prefilter
+        ):
+            potential_secret = regex_match.group(0)
 
-            for regex_match in pattern_matches:
-                potential_secret = regex_match.group(0)
+            if _provider_value_is_placeholder(provider_name, potential_secret):
+                continue
+            if (
+                in_tests or line_number in rust_test_lines
+            ) and _is_ordered_run_placeholder(potential_secret):
+                continue
+            if (
+                provider_name == "private_key_block"
+                and _private_key_material(file_lines, line_number, regex_match)
+                == "documentation"
+            ):
+                continue
 
-                if _provider_value_is_placeholder(provider_name, potential_secret):
-                    continue
-                if (
-                    in_tests or line_number in rust_test_lines
-                ) and _is_ordered_run_placeholder(potential_secret):
-                    continue
-                if (
-                    provider_name == "private_key_block"
-                    and _private_key_material(file_lines, line_number, regex_match)
-                    == "documentation"
-                ):
-                    continue
+            col_pos = regex_match.start()
 
-                col_pos = regex_match.start()
+            finding = {
+                "rule_id": "SKY-S101",
+                "severity": "CRITICAL",
+                "provider": provider_name,
+                "message": f"Potential {provider_name} secret detected",
+                "file": rel_path,
+                "line": line_number,
+                "col": max(0, col_pos),
+                "end_col": max(1, col_pos + len(potential_secret)),
+                "preview": _mask(potential_secret),
+            }
+            findings.append(finding)
+            provider_values.add(
+                (potential_secret, col_pos, col_pos + len(potential_secret))
+            )
 
-                finding = {
-                    "rule_id": "SKY-S101",
-                    "severity": "CRITICAL",
-                    "provider": provider_name,
-                    "message": f"Potential {provider_name} secret detected",
-                    "file": rel_path,
-                    "line": line_number,
-                    "col": max(0, col_pos),
-                    "end_col": max(1, col_pos + len(potential_secret)),
-                    "preview": _mask(potential_secret),
-                }
-                findings.append(finding)
-                provider_values.add(
-                    (potential_secret, col_pos, col_pos + len(potential_secret))
-                )
-
-        findings.extend(_extra_private_key_findings(file_lines, line_number, rel_path))
+        if "PRIVATE KEY" in line_content:
+            findings.extend(
+                _extra_private_key_findings(file_lines, line_number, rel_path)
+            )
 
         if (
             decode_candidates_left > 0
             or "secret_decode_candidate_count_limit" not in decode_diagnostics
-        ):
+        ) and has_decode_candidate_hint(line_content):
             decoded = decode_provider_views(
                 line_content,
                 provider_prefixes=_DECODE_PROVIDER_PREFIXES,

@@ -50,7 +50,7 @@ def test_direct_go_worker_preserves_the_supplied_scope(monkeypatch, tmp_path):
     scope = (str(tmp_path), (str(source),))
     captured = []
 
-    def scan(file, config, *, go_scan_scope=None):
+    def scan(file, config, *, go_scan_scope=None, max_file_bytes=0):
         captured.append((file, go_scan_scope))
         return file_processing._scan_config_only_file(file, config)
 

@@ -9,6 +9,7 @@ from pathlib import Path
 from skylos.analysis.circular_deps import _absolute_from_module
 from skylos.analysis.errors import analysis_error_payload
 from skylos.analysis.file_worker import _parse_python_source, _read_python_source
+from skylos.analysis.source_limits import SourceFileTooLarge, file_size_error
 from skylos.config import load_config
 from skylos.rules.quality.logic_security import (
     HardcodedCredentialRule,
@@ -19,7 +20,8 @@ from skylos.rules.vibe_dictionary import build_vibe_dictionary
 
 
 def collect_project_credential_sources(
-    files, modmap, *, project_root=None, config_file=None, analysis_errors=None
+    files, modmap, *, project_root=None, config_file=None, analysis_errors=None,
+    max_file_bytes=None,
 ):
     """Return literal locations that can reach credential arguments.
 
@@ -112,7 +114,9 @@ def collect_project_credential_sources(
         try:
             cfg = load_config(file, config_file=config_file)
             rule = HardcodedCredentialRule(build_vibe_dictionary(cfg.get("vibe")))
-            source = _read_python_source(file, project_root)
+            source = _read_python_source(
+                file, project_root, max_file_bytes=max_file_bytes
+            )
             tree = _parse_python_source(source, file)
             absolute = str(file.absolute())
             for node in ast.walk(tree):
@@ -130,6 +134,8 @@ def collect_project_credential_sources(
                 imported_sources=import_resolver(module_name, absolute),
                 resolver_callback=register,
             )
+        except SourceFileTooLarge as error:
+            errors.append(file_size_error(file, error))
         except Exception as error:
             errors.append(
                 analysis_error_payload(file, error, kind="credential_source_analysis")

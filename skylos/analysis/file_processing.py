@@ -8,6 +8,12 @@ import traceback
 from pathlib import Path
 
 from skylos.analysis.finding_filter import partition_inline_ignored_findings
+from skylos.analysis.source_limits import (
+    SourceFileTooLarge,
+    check_source_file_size,
+    file_size_error,
+    resolve_max_file_bytes,
+)
 from skylos.core.inline_directives import inline_ignores
 from skylos.core.linter import LinterVisitor
 from skylos.core.safe_cache_io import read_project_text_no_symlink, read_text_no_symlink
@@ -449,10 +455,10 @@ def _scan_typescript_like_file(
     )
 
 
-def _scan_go_file(file, cfg, *, go_scan_scope=None, **_options):
-    if go_scan_scope is None:
-        return scan_go_file(file, cfg)
-    return scan_go_file(file, cfg, go_scan_scope=go_scan_scope)
+def _scan_go_file(file, cfg, *, go_scan_scope=None, max_file_bytes=0, **_options):
+    return scan_go_file(
+        file, cfg, go_scan_scope=go_scan_scope, max_file_bytes=max_file_bytes
+    )
 
 
 def _scan_java_like_file(
@@ -666,9 +672,19 @@ _ANALYSIS_TUPLE_DEFAULTS = (
 _MAX_DIRECTIVE_SOURCE_BYTES = 4_000_000
 
 
-def _read_directive_source(file, *, project_root=None) -> str | None:
+def _oversized_source_result(file, cfg, error):
+    out = list(_scan_config_only_file(file, cfg))
+    out.extend(factory() for factory in _ANALYSIS_TUPLE_DEFAULTS)
+    out[25] = file_size_error(file, error)
+    return tuple(out)
+
+
+def _read_directive_source(file, *, project_root=None, max_file_bytes=0) -> str | None:
     read_kwargs = {
-        "max_bytes": _MAX_DIRECTIVE_SOURCE_BYTES,
+        "max_bytes": min(
+            _MAX_DIRECTIVE_SOURCE_BYTES,
+            max_file_bytes or _MAX_DIRECTIVE_SOURCE_BYTES,
+        ),
         "encoding": "utf-8",
         "errors": "replace",
         "newline": "",
@@ -678,7 +694,7 @@ def _read_directive_source(file, *, project_root=None) -> str | None:
     return read_project_text_no_symlink(project_root, file, **read_kwargs)
 
 
-def _with_comment_directives(file, out, *, project_root=None):
+def _with_comment_directives(file, out, *, project_root=None, max_file_bytes=0):
     """Apply ``skylos: ignore`` comments to every finding category of a file.
 
     Quality and security findings on an ignored line move to the suppressed
@@ -687,7 +703,9 @@ def _with_comment_directives(file, out, *, project_root=None):
     """
     if not isinstance(out, tuple) or len(out) < 13:
         return out
-    source = _read_directive_source(file, project_root=project_root)
+    source = _read_directive_source(
+        file, project_root=project_root, max_file_bytes=max_file_bytes
+    )
     if source is None:
         return out
     ignore_lines, ignore_rules_by_line = inline_ignores(file, source)
@@ -721,6 +739,7 @@ def scan_non_python_file(
     enable_quality_rules: bool = True,
     enable_danger_rules: bool = True,
     enable_dead_code: bool = True,
+    max_file_bytes: int | None = None,
     project_root=None,
     go_scan_scope=None,
     csharp_route_facts=None,
@@ -730,11 +749,14 @@ def scan_non_python_file(
         file_name = file_name.lower()
     for suffixes, scanner in NON_PYTHON_SCANNERS:
         if file_name.endswith(suffixes):
-            scope_options = (
-                {"go_scan_scope": go_scan_scope}
-                if scanner is _scan_go_file and go_scan_scope is not None
-                else {}
-            )
+            limit = resolve_max_file_bytes(max_file_bytes)
+            try:
+                check_source_file_size(file, limit)
+            except SourceFileTooLarge as error:
+                return _oversized_source_result(file, cfg, error)
+            scope_options = {}
+            if scanner is _scan_go_file:
+                scope_options.update(go_scan_scope=go_scan_scope, max_file_bytes=limit)
             if scanner is _scan_csharp_file:
                 scope_options["csharp_route_facts"] = csharp_route_facts
             if scanner in (_scan_typescript_like_file, _scan_rust_file):
@@ -752,7 +774,9 @@ def scan_non_python_file(
             )
             out = _normalize_language_scan_output(out)
             if scanner in _COMMENT_DIRECTIVE_SCANNERS:
-                return _with_comment_directives(file, out, project_root=project_root)
+                return _with_comment_directives(
+                    file, out, project_root=project_root, max_file_bytes=limit
+                )
             return out
     return None
 

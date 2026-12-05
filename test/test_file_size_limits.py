@@ -1,0 +1,146 @@
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from skylos import analyzer
+from skylos.analysis import credential_sources, file_worker
+from skylos.analysis.source_limits import (
+    SourceFileTooLarge,
+    read_source_text,
+    resolve_max_file_bytes,
+)
+from skylos.visitors.languages.go import go
+
+
+@pytest.mark.parametrize("suffix", [".py", ".js", ".go", ".sql", ".cs"])
+def test_worker_reports_oversized_source(tmp_path, suffix):
+    source = tmp_path / ("oversized" + suffix)
+    source.write_bytes(b" " * 129)
+
+    out = analyzer.proc_file(source, max_file_bytes=128, project_root=tmp_path)
+
+    assert out[0] == []
+    assert out[25]["kind"] == "file_too_large"
+    assert out[25]["size_bytes"] == 129
+    assert out[25]["max_file_bytes"] == 128
+
+
+def test_zero_overrides_size_environment_variable(monkeypatch, tmp_path):
+    source = tmp_path / "module.py"
+    source.write_text("value = 42\n", encoding="utf-8")
+    monkeypatch.setenv("SKYLOS_MAX_FILE_BYTES", "2")
+    monkeypatch.setattr(file_worker, "MAX_PYTHON_SOURCE_BYTES", 2)
+
+    limited = analyzer.proc_file(source, "module", project_root=tmp_path)
+    unlimited = analyzer.proc_file(source, "module", project_root=tmp_path, max_file_bytes=0)
+
+    assert limited[25]["kind"] == "file_too_large"
+    assert unlimited[25] is None
+    assert unlimited[19] == ["value = 42\n"]
+
+
+@pytest.mark.parametrize("limit", [-10, sys.maxsize, sys.maxsize * 2])
+def test_invalid_size_environment_keeps_default(monkeypatch, limit):
+    monkeypatch.setenv("SKYLOS_MAX_FILE_BYTES", str(limit))
+    assert resolve_max_file_bytes(default_bytes=17) == 17
+    with pytest.raises(ValueError, match="non-negative"):
+        resolve_max_file_bytes(limit)
+
+
+def test_missing_source_is_a_read_error_not_a_size_error(tmp_path):
+    missing = tmp_path / "missing.py"
+    out = analyzer.proc_file(missing, "missing", project_root=tmp_path, max_file_bytes=16)
+    assert out[25]["kind"] == "source_read_error"
+
+
+def test_source_reader_counts_raw_bytes_before_decoding(tmp_path):
+    source = tmp_path / "document.js"
+    source.write_bytes(b"\xc3\xa9\r\n")
+    with pytest.raises(SourceFileTooLarge):
+        read_source_text(source, 3, project_root=tmp_path)
+    assert read_source_text(source, 4, project_root=tmp_path) == "é\n"
+    assert read_source_text(source, 4, project_root=tmp_path, newline="") == "é\r\n"
+
+
+def test_oversized_sources_stay_out_of_prepass_and_secrets(tmp_path, monkeypatch):
+    paths = [tmp_path / name for name in ("heavy.py", "heavy.js", "table.c")]
+    for path in paths:
+        path.write_text(" " * 129, encoding="utf-8")
+    small = tmp_path / "small.py"
+    small.write_text("value = 42\n", encoding="utf-8")
+    credentials_checked = []
+    secrets_checked = []
+
+    def credentials(files, _modmap, **options):
+        credentials_checked.extend(files)
+        assert options["max_file_bytes"] == 128
+        return {}
+
+    def scan_secrets(context):
+        secrets_checked.append(Path(context["abs_path"]))
+        return []
+
+    monkeypatch.setattr(credential_sources, "collect_project_credential_sources", credentials)
+    monkeypatch.setattr(analyzer, "_secrets_scan_ctx", scan_secrets)
+    monkeypatch.setenv("SKYLOS_JOBS", "1")
+    result = json.loads(
+        analyzer.analyze(
+            str(tmp_path),
+            enable_quality=True,
+            enable_secrets=True,
+            enable_dead_code=False,
+            max_file_bytes=128,
+            file_timeout=0,
+        )
+    )
+
+    assert credentials_checked == [small]
+    assert secrets_checked == [small]
+    assert {Path(row["file"]) for row in result["analysis_errors"]} == set(paths)
+    assert {row["kind"] for row in result["analysis_errors"]} == {"file_too_large"}
+
+
+def test_all_oversized_sources_keep_coverage_errors(tmp_path):
+    source = tmp_path / "oversized.py"
+    source.write_text("#" * 129, encoding="utf-8")
+
+    result = json.loads(analyzer.analyze(str(tmp_path), max_file_bytes=128))
+
+    assert result["analysis_summary"]["total_files"] == 1
+    assert result["analysis_summary"]["analysis_error_count"] == 1
+    assert [row["kind"] for row in result["analysis_errors"]] == ["file_too_large"]
+
+
+def test_go_module_pass_never_admits_an_oversized_sibling(tmp_path, monkeypatch):
+    (tmp_path / "go.mod").write_text("module example.test/mod\n", encoding="utf-8")
+    first = tmp_path / "first.go"
+    first.write_text("package module\n", encoding="utf-8")
+    second = tmp_path / "second.go"
+    second.write_text("package module\n", encoding="utf-8")
+    huge = tmp_path / "huge.go"
+    huge.write_text("// " + " " * 129, encoding="utf-8")
+    admitted = []
+
+    def engine(module_root, *, source_files=None):
+        assert module_root == tmp_path
+        admitted.append(source_files)
+        return {"findings": [], "symbols": None}
+
+    monkeypatch.setattr(go, "run_go_engine_for_module", engine)
+    monkeypatch.setattr(
+        analyzer, "_go_engine_analysis_report",
+        lambda files: {"status": "available", "file_count": len(files)},
+    )
+    try:
+        result = json.loads(
+            analyzer.analyze(str(first), max_file_bytes=128, file_timeout=0)
+        )
+    finally:
+        go.clear_go_cache()
+    assert admitted == [(str(first), str(second))]
+    assert [(row["file"], row["kind"]) for row in result["analysis_errors"]] == [
+        (str(huge), "file_too_large")
+    ]
+    assert result["analysis_summary"]["total_files"] == 2

@@ -30,6 +30,17 @@ def test_short_integrity_metadata_does_not_trigger_entropy_work(monkeypatch):
     assert entropy_values == []
 
 
+@pytest.mark.parametrize("field", ["integrity", "İntegrity", "narhash", "contenthash"])
+def test_whitespace_delimited_integrity_metadata_keeps_its_finding_span(field):
+    value = "A1b2C3d4E5f6G7h8J9k0L1m2"
+    source = f'{field} "{value}"\n'
+    findings = secrets.scan_ctx({"relpath": "settings.conf", "lines": [source]})
+    assert [
+        (item["rule_id"], item["provider"], item["line"], item["col"], item["end_col"])
+        for item in findings
+    ] == [("SKY-S101", "generic", 1, len(field) + 2, len(field) + 2 + len(value))]
+
+
 @pytest.mark.parametrize("escaped", [False, True])
 @pytest.mark.parametrize(
     "token,provider",

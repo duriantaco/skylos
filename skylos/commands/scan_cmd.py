@@ -533,6 +533,15 @@ def _config_scope_options(args, config):
     }
 
 
+def _file_limit_options(args):
+    from skylos.scale.worker_deadlines import resolve_file_timeout
+
+    return {
+        "file_timeout": resolve_file_timeout(getattr(args, "file_timeout", None)),
+        "max_file_bytes": getattr(args, "max_file_bytes", None),
+    }
+
+
 # Commands dispatched by name before a scan path is read (`skylos done`, ...).
 # Removed commands are left out so a typo is never steered to them.
 _REMOVED_COMMANDS = frozenset({"city", "run"})
@@ -1111,6 +1120,10 @@ def _run_scan_command(
             scan_path = args.path[0]
 
         analysis_profile_summary = None
+        try:
+            file_limit_options = _file_limit_options(args)
+        except ValueError as error:
+            parser.error(str(error))
 
         def call_main_analysis(progress_callback=None):
             return run_analyze(
@@ -1141,6 +1154,7 @@ def _run_scan_command(
                 **report_scope_options,
                 **changed_file_scope_options,
                 **_config_scope_options(args, config),
+                **file_limit_options,
             )
 
         def run_main_analysis(progress_callback=None):

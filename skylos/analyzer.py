@@ -13,6 +13,7 @@ import traceback
 from pathlib import Path
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
 from typing import TypeVar
 
@@ -130,6 +131,13 @@ from skylos.rules.quality.clones import (
 from skylos.analysis.penalties import apply_penalties
 from skylos.analysis.progress import counted_items, start_phase
 from skylos.analysis.file_worker import process_file
+from skylos.analysis.source_limits import (
+    SourceFileTooLarge,
+    check_source_file_size,
+    file_size_error,
+    partition_source_files,
+    resolve_max_file_bytes,
+)
 
 from skylos.scale.parallel_static import (
     WORKER_CRASH_MESSAGE,
@@ -1134,18 +1142,22 @@ def _normalize_secret_changed_files(
     return normalized
 
 
-def _read_secret_file_content(root: Path, path: Path):
+def _read_secret_file_content(root: Path, path: Path, *, max_file_bytes=None):
     from skylos.rules.secret_text import decode_secret_file_text
 
+    scan_limit = resolve_max_file_bytes(max_file_bytes)
+    check_source_file_size(path, scan_limit)
     # Latin-1 plus unchanged newlines transports every original byte through
     # the existing contained, size-bounded no-follow reader before decoding.
     raw_text = read_project_text_no_symlink(
         root,
         path,
-        max_bytes=MAX_SECRET_CONFIG_BYTES,
+        max_bytes=min(scan_limit or MAX_SECRET_CONFIG_BYTES, MAX_SECRET_CONFIG_BYTES),
         encoding="latin-1",
         newline="",
     )
+    if raw_text is None:
+        check_source_file_size(path, scan_limit)
     return (
         decode_secret_file_text(
             raw_text.encode("latin-1"),
@@ -1156,7 +1168,104 @@ def _read_secret_file_content(root: Path, path: Path):
     )
 
 
-def _scan_secret_config_candidate(
+@dataclass(frozen=True)
+class _SecretFileTask:
+    root: Path
+    file: Path
+    max_file_bytes: int
+    config_reader: bool
+    context_options: dict
+    source_lines: list[str] | None = None
+    check_shell: bool = False
+
+
+@dataclass(frozen=True)
+class _SecretFileResult:
+    findings: tuple[dict, ...] = ()
+    error: dict | None = None
+    checked: bool = False
+
+
+def _secret_file_lines(task):
+    from skylos.analysis.source_limits import read_source_text
+
+    if task.config_reader:
+        content = _read_secret_file_content(
+            task.root, task.file, max_file_bytes=task.max_file_bytes
+        )
+        if content is None:
+            return None, None
+        return content.text.splitlines(True), content.encoding
+    if task.source_lines:
+        check_source_file_size(task.file, task.max_file_bytes)
+        return task.source_lines, None
+    text = read_source_text(
+        task.file, task.max_file_bytes, project_root=task.root, errors="ignore"
+    )
+    return (text.splitlines(True) if text is not None else None), None
+
+
+def _scan_secret_file(task: _SecretFileTask) -> _SecretFileResult:
+    try:
+        if task.check_shell:
+            check_source_file_size(task.file, task.max_file_bytes)
+            if not _file_starts_like_shell_script(task.file):
+                return _SecretFileResult()
+        lines, encoding = _secret_file_lines(task)
+        if lines is None:
+            return _SecretFileResult(error=_secret_read_error(task))
+        context = {
+            "relpath": str(task.file.relative_to(task.root)),
+            "lines": lines,
+            "tree": None,
+            "abs_path": str(task.file),
+            **task.context_options,
+        }
+        findings = tuple(_secrets_scan_ctx(context))
+        if encoding is not None:
+            for finding in findings:
+                finding["source_encoding"] = encoding
+        return _SecretFileResult(findings, checked=True)
+    except SourceFileTooLarge as error:
+        return _SecretFileResult(error=file_size_error(task.file, error))
+    except Exception as error:
+        logger.debug("Secret scan failed for %s", task.file, exc_info=True)
+        return _SecretFileResult(
+            error=_analysis_error_payload(task.file, error, kind="security_scan_error")
+        )
+
+
+def _secret_task_findings(
+    jobs, file_timeout, analysis_errors, checked_files, *, progress_callback=None
+):
+    from skylos.scale.worker_deadlines import optional_file_timeout, run_guarded_file_jobs
+
+    completed = 0
+
+    def report_completed(file):
+        nonlocal completed
+        completed += 1
+        progress_callback(completed, len(jobs), Path(file))
+
+    for file, result in run_guarded_file_jobs(
+        jobs,
+        _scan_secret_file,
+        file_timeout=optional_file_timeout(file_timeout),
+        progress=report_completed if progress_callback is not None else None,
+    ):
+        if isinstance(result, (WorkerCrash, WorkerTimeout)):
+            if analysis_errors is not None:
+                analysis_errors.append(_worker_failure_payload(file, result))
+            continue
+        if result.error is not None and analysis_errors is not None:
+            analysis_errors.append(result.error)
+        if result.checked and checked_files is not None:
+            checked_files.add(str(Path(file).resolve()))
+        if result.findings:
+            yield file, result.findings
+
+
+def _prepare_secret_config_candidate(
     candidate: Path,
     *,
     root: Path,
@@ -1165,8 +1274,8 @@ def _scan_secret_config_candidate(
     scan_target=None,
     selected_by_changed_files: bool = False,
     analysis_errors: list[dict] | None = None,
-    checked_files: set[str] | None = None,
-) -> list[dict]:
+    max_file_bytes: int,
+) -> _SecretFileTask | None:
     if _is_provider_only_secret_text(candidate):
         from skylos.security.regression_diff import _lexical_repository_path
 
@@ -1176,13 +1285,12 @@ def _scan_secret_config_candidate(
         _record_unreadable_secret_text(
             candidate, root, excluded, scanned, analysis_errors
         )
-        return []
+        return None
     if str(resolved) in scanned:
-        return []
+        return None
     try:
-        rel = str(resolved.relative_to(root))
         if should_exclude_path(resolved, root, excluded):
-            return []
+            return None
         if not _should_scan_generated_grep_cache(
             resolved,
             root=root,
@@ -1190,41 +1298,25 @@ def _scan_secret_config_candidate(
             selected_by_changed_files=selected_by_changed_files,
         ):
             scanned.add(str(resolved))
-            return []
+            return None
         scanned.add(str(resolved))
-        if (
-            not _is_aws_credential_path(str(resolved))
-            and _may_be_shell_script(resolved.name)
-            and not _file_starts_like_shell_script(resolved)
-        ):
-            return []
-        content = _read_secret_file_content(root, resolved)
-        if content is None:
-            if analysis_errors is not None:
-                analysis_errors.append(_secret_config_read_error_payload(resolved))
-            return []
-        ctx = {
-            "relpath": rel,
-            "lines": content.text.splitlines(True),
-            "tree": None,
-            "abs_path": str(resolved),
-        }
-        if _is_provider_only_secret_text(resolved):
-            ctx["provider_only"] = True
-        if _is_aws_credential_path(str(resolved)):
-            ctx["aws_credential_file"] = True
-        findings = list(_secrets_scan_ctx(ctx))
-        if content.encoding is not None:
-            for finding in findings:
-                finding["source_encoding"] = content.encoding
-        if checked_files is not None:
-            checked_files.add(str(resolved))
-        return findings
+        aws_file = _is_aws_credential_path(str(resolved))
+        return _SecretFileTask(
+            root,
+            resolved,
+            max_file_bytes,
+            config_reader=True,
+            context_options={
+                "provider_only": _is_provider_only_secret_text(resolved),
+                "aws_credential_file": aws_file,
+            },
+            check_shell=not aws_file and _may_be_shell_script(resolved.name),
+        )
     except Exception:
         logger.debug("Secret scan failed for config file: %s", candidate, exc_info=True)
         if _is_provider_only_secret_text(resolved) and analysis_errors is not None:
             analysis_errors.append(_secret_config_read_error_payload(resolved))
-        return []
+        return None
 
 
 def _record_unreadable_secret_text(candidate, root, excluded, scanned, analysis_errors):
@@ -1276,6 +1368,8 @@ def _scan_secret_config_candidates(
     included_files=(),
     included_file_exclude_folders=None,
     checked_files: set[str] | None = None,
+    max_file_bytes=None,
+    file_timeout=None,
 ) -> list[dict]:
     if _secrets_scan_ctx is None:
         return []
@@ -1287,37 +1381,83 @@ def _scan_secret_config_candidates(
     excluded = set(exclude_folders or [])
     included = {Path(candidate) for candidate in included_files}
     included_excluded = set(included_file_exclude_folders or [])
-    findings: list[dict] = []
+    byte_limit = resolve_max_file_bytes(max_file_bytes)
+    jobs = []
     from itertools import chain
 
     for candidate in chain(
         _iter_secret_config_candidates(root, scan_target, changed_files, excluded),
         included,
     ):
-        findings.extend(
-            _scan_secret_config_candidate(
-                candidate,
-                root=root,
-                excluded=(
-                    included_excluded
-                    if candidate in included
-                    or (
-                        changed_files is not None
-                        and included_file_exclude_folders is not None
-                        and _is_provider_only_secret_text(candidate)
-                    )
-                    else excluded
-                ),
-                scanned=scanned,
-                scan_target=scan_target,
-                selected_by_changed_files=(
-                    changed_files is not None or candidate in included
-                ),
-                analysis_errors=analysis_errors,
-                checked_files=checked_files,
-            )
+        task = _prepare_secret_config_candidate(
+            candidate,
+            root=root,
+            excluded=(
+                included_excluded
+                if candidate in included
+                or (
+                    changed_files is not None
+                    and included_file_exclude_folders is not None
+                    and _is_provider_only_secret_text(candidate)
+                )
+                else excluded
+            ),
+            scanned=scanned,
+            scan_target=scan_target,
+            selected_by_changed_files=changed_files is not None or candidate in included,
+            analysis_errors=analysis_errors,
+            max_file_bytes=byte_limit,
         )
-    return findings
+        if task is not None:
+            jobs.append((task.file, task))
+    return [
+        finding
+        for _, findings in _secret_task_findings(
+            jobs, file_timeout, analysis_errors, checked_files
+        )
+        for finding in findings
+    ]
+
+
+def _secret_read_error(task):
+    if task.config_reader:
+        return _secret_config_read_error_payload(task.file)
+    return _analysis_error_payload(
+        task.file,
+        OSError("Secret scan could not safely read source"),
+        kind="source_read_error",
+    )
+
+
+def _source_secret_task(file, root, max_file_bytes, source_lines, ignore_lines, ignore_rules):
+    context_options = {
+        # Keep finding boundaries when inline ignores partition the file.
+        "group_private_key_fragments": not (ignore_lines or ignore_rules),
+    }
+    if str(file).endswith(_TS_JS_SOURCE_EXTS) or comment_family(file) is not None:
+        context_options["honor_inline_ignores"] = False
+    return _SecretFileTask(
+        root,
+        file,
+        max_file_bytes,
+        config_reader=_is_secret_config_candidate(file),
+        context_options=context_options,
+        source_lines=source_lines,
+    )
+
+
+def _secret_findings_after_inline_ignores(findings, ignore_lines, ignore_rules, suppressed):
+    if not (ignore_lines or ignore_rules):
+        return findings
+    retained = []
+    for finding in findings:
+        if _finding_is_inline_ignored(finding, ignore_lines, ignore_rules):
+            suppressed.append(
+                {**finding, "category": "secrets", "reason": "inline ignore comment"}
+            )
+        else:
+            retained.append(finding)
+    return retained
 
 
 def _secret_config_read_error_payload(path: Path) -> dict:
@@ -4693,6 +4833,9 @@ class Skylos:
         changed_file_exclude_folders=None,
         config_exclude_folders=None,
         enable_dead_code=True,
+        *,
+        file_timeout=None,
+        max_file_bytes=None,
     ) -> str:
         if not isinstance(path, (str, list, tuple)):
             raise TypeError(
@@ -4820,6 +4963,9 @@ class Skylos:
                 f for f in files
                 if f.suffix.lower() != ".sql" or str(f.absolute()) in changed_sql
             ]
+        max_file_bytes = resolve_max_file_bytes(max_file_bytes)
+        files, size_errors = partition_source_files(files, max_file_bytes)
+        oversized_sources = {error["file"] for error in size_errors}
         self._generated_file_scope = None
         if skip_generated and files:
             files, self._generated_file_scope = _skip_generated_files(
@@ -4930,9 +5076,9 @@ class Skylos:
                 "unused_variables": [],
                 "unused_parameters": [],
                 "unused_files": [],
-                "analysis_errors": [],
+                "analysis_errors": list(size_errors),
                 "analysis_summary": {
-                    "total_files": 0,
+                    "total_files": len(size_errors),
                     "languages": {},
                     "grade_categories": [
                         *(["security"] if enable_danger else []),
@@ -4943,7 +5089,7 @@ class Skylos:
                         *(["secrets"] if enable_secrets else []),
                     ],
                     "excluded_folders": exclude_folders if exclude_folders else [],
-                    "analysis_error_count": 0,
+                    "analysis_error_count": len(size_errors),
                     "resolution_scope_limited": resolution_scope_limited,
                     "comparison_scope": dict(self._analysis_scope),
                     "monorepo_detected": workspace_inventory.is_monorepo,
@@ -5215,10 +5361,13 @@ class Skylos:
                     ),
                     changed_files=changed_files,
                     exclude_folders=exclude_folders,
+                    already_scanned=set(oversized_sources),
                     analysis_errors=result["analysis_errors"],
                     included_files=changed_secret_configs,
                     included_file_exclude_folders=changed_file_exclude_folders,
                     checked_files=secret_checked_files,
+                    max_file_bytes=max_file_bytes,
+                    file_timeout=file_timeout,
                 )
                 if secret_findings:
                     result["secrets"] = secret_findings
@@ -5402,8 +5551,11 @@ class Skylos:
         self._annotation_coverage = []
         all_ai_defects = []
         all_suppressed = []
-        secret_scanned_files = set()
-        analysis_errors = list(language_engine_errors)
+        secret_scanned_files = set(oversized_sources)
+        unavailable_sources = set()
+        additional_go_size_gaps = 0
+        source_secret_jobs = []
+        analysis_errors = [*size_errors, *language_engine_errors]
         credential_source_locations = None
         if enable_quality and "SKY-L014" not in project_ignore:
             from skylos.analysis.credential_sources import (
@@ -5416,6 +5568,7 @@ class Skylos:
                 project_root=project_root,
                 config_file=config_file,
                 analysis_errors=analysis_errors,
+                max_file_bytes=max_file_bytes,
             )
         empty_files = []
         file_contexts = []
@@ -5500,6 +5653,8 @@ class Skylos:
                 enable_danger_rules=enable_danger,
                 enable_dead_code=enable_dead_code,
                 include_source_lines=enable_secrets,
+                file_timeout=file_timeout,
+                max_file_bytes=max_file_bytes,
                 config_file=config_file,
                 project_root=project_root,
                 credential_source_locations=credential_source_locations,
@@ -5509,7 +5664,10 @@ class Skylos:
                 logger.info(f"[DBG] run_proc_file_parallel returned outs={len(outs)}")
 
             if go_engine_report is not None:
-                from skylos.visitors.languages.go.go import get_go_engine_failures
+                from skylos.visitors.languages.go.go import (
+                    get_go_engine_failures,
+                    get_go_source_size_errors,
+                )
 
                 analysis_errors.extend(
                     _go_runtime_analysis_errors(
@@ -5517,24 +5675,23 @@ class Skylos:
                         get_go_engine_failures(),
                     )
                 )
+                go_size_errors = get_go_source_size_errors()
+                if go_size_errors:
+                    known_paths = set(map(str, files)) | oversized_sources
+                    analysis_errors.extend(go_size_errors)
+                    additional_go_size_gaps = sum(
+                        error["file"] not in known_paths for error in go_size_errors
+                    )
 
             for file, out in counted_items(
                 zip(files, outs), progress_callback, "combining file results", len(files),
                 path_of=lambda item: item[0],
             ):
                 if isinstance(out, WorkerCrash):
-                    timed_out = isinstance(out, WorkerTimeout)
-                    analysis_errors.append(
-                        _analysis_error_payload(
-                            file,
-                            RuntimeError(
-                                WORKER_TIMEOUT_MESSAGE
-                                if timed_out
-                                else WORKER_CRASH_MESSAGE
-                            ),
-                            kind="worker_timeout" if timed_out else "worker_crash",
-                        )
-                    )
+                    analysis_errors.append(_worker_failure_payload(file, out))
+                    if isinstance(out, WorkerTimeout):
+                        secret_scanned_files.add(str(file))
+                        unavailable_sources.add(file)
                     continue
                 if out is None:
                     analysis_errors.append(
@@ -5587,6 +5744,10 @@ class Skylos:
                     )
                 if isinstance(file_analysis_error, dict):
                     analysis_errors.append(file_analysis_error)
+                    if file_analysis_error.get("kind") == "file_too_large":
+                        secret_scanned_files.add(str(file))
+                        unavailable_sources.add(file)
+                        continue
                 elif isinstance(file_analysis_error, list):
                     analysis_errors.extend(
                         error
@@ -5759,92 +5920,41 @@ class Skylos:
                 if pro_finds:
                     all_dangers.extend(pro_finds)
 
-                if enable_secrets and _secrets_scan_ctx is not None:
-                    if (
-                        secret_changed_files is None
-                        or str(file) in secret_changed_files
-                    ):
-                        secret_scanned_files.add(str(Path(file).resolve()))
-                        try:
-                            file_source_lines = (
-                                out[19]
-                                if isinstance(out, tuple) and len(out) > 19
-                                else None
-                            )
-                            file_secret_content = None
-                            if _is_secret_config_candidate(Path(file)):
-                                file_secret_content = _read_secret_file_content(
-                                    root, Path(file)
-                                )
-                                if file_secret_content is None:
-                                    analysis_errors.append(
-                                        _secret_config_read_error_payload(Path(file))
-                                    )
-                                    continue
-                                src_lines = file_secret_content.text.splitlines(True)
-                            elif file_source_lines:
-                                src_lines = file_source_lines
-                            else:
-                                src = Path(file).read_text(
-                                    encoding="utf-8", errors="ignore"
-                                )
-                                src_lines = src.splitlines(True)
-                            rel = str(Path(file).relative_to(root))
-                            f_ignore = per_file_ignore_lines.get(str(file), set())
-                            f_ignore_rules = per_file_ignore_rules.get(str(file), {})
-                            ctx = {
-                                "relpath": rel,
-                                "lines": src_lines,
-                                "tree": None,
-                                "abs_path": str(file),
-                                # Keep original finding boundaries when the
-                                # native analyzer partitions inline ignores.
-                                "group_private_key_fragments": not (
-                                    f_ignore or f_ignore_rules
-                                ),
-                            }
-                            if str(file).endswith(_TS_JS_SOURCE_EXTS) or (
-                                comment_family(file) is not None
-                            ):
-                                ctx["honor_inline_ignores"] = False
-                            findings = list(_secrets_scan_ctx(ctx))
-                            if file_secret_content is not None and (
-                                file_secret_content.encoding is not None
-                            ):
-                                for finding in findings:
-                                    finding["source_encoding"] = (
-                                        file_secret_content.encoding
-                                    )
-                            secret_checked_files.add(str(Path(file).resolve()))
-                            if findings:
-                                if f_ignore or f_ignore_rules:
-                                    for sf in findings:
-                                        if _finding_is_inline_ignored(
-                                            sf,
-                                            f_ignore,
-                                            f_ignore_rules,
-                                        ):
-                                            all_suppressed.append(
-                                                {
-                                                    **sf,
-                                                    "category": "secrets",
-                                                    "reason": "inline ignore comment",
-                                                }
-                                            )
-                                    findings = [
-                                        sf
-                                        for sf in findings
-                                        if not _finding_is_inline_ignored(
-                                            sf,
-                                            f_ignore,
-                                            f_ignore_rules,
-                                        )
-                                    ]
-                                all_secrets.extend(findings)
-                        except Exception:
-                            logger.debug("Secret scan failed for file", exc_info=True)
+                if enable_secrets and _secrets_scan_ctx is not None and (
+                    secret_changed_files is None or str(file) in secret_changed_files
+                ):
+                    secret_scanned_files.add(str(Path(file).resolve()))
+                    source_secret_jobs.append(
+                        (
+                            file,
+                            _source_secret_task(
+                                Path(file),
+                                root,
+                                max_file_bytes,
+                                out[19] if len(out) > 19 else None,
+                                file_ignore_lines,
+                                file_ignore_rules,
+                            ),
+                        )
+                    )
 
             if enable_secrets and _secrets_scan_ctx is not None:
+                start_phase(progress_callback, "source secrets", total=len(source_secret_jobs))
+                for file, findings in _secret_task_findings(
+                    source_secret_jobs,
+                    file_timeout,
+                    analysis_errors,
+                    secret_checked_files,
+                    progress_callback=progress_callback,
+                ):
+                    all_secrets.extend(
+                        _secret_findings_after_inline_ignores(
+                            findings,
+                            per_file_ignore_lines.get(str(file), set()),
+                            per_file_ignore_rules.get(str(file), {}),
+                            all_suppressed,
+                        )
+                    )
                 start_phase(progress_callback, "configuration secrets")
                 scanned = set(secret_scanned_files)
                 all_secrets.extend(
@@ -5858,12 +5968,17 @@ class Skylos:
                         included_files=changed_secret_configs,
                         included_file_exclude_folders=changed_file_exclude_folders,
                         checked_files=secret_checked_files,
+                        max_file_bytes=max_file_bytes,
+                        file_timeout=file_timeout,
                     )
                 )
 
         finally:
             if injected:
                 os.environ.pop("SKYLOS_CUSTOM_RULES", None)
+
+        if unavailable_sources:
+            files = [file for file in files if file not in unavailable_sources]
 
         if enable_quality:
             if progress_callback:
@@ -7895,6 +8010,9 @@ class Skylos:
             review_config=project_cfg,
             enable_dead_code=enable_dead_code,
         )
+        result["analysis_summary"]["total_files"] += (
+            len(size_errors) + len(unavailable_sources) + additional_go_size_gaps
+        )
         result["analysis_summary"]["enum_member_analysis"] = enum_member_coverage
         result["analysis_summary"]["namespace_member_analysis"] = (
             namespace_member_coverage
@@ -7980,6 +8098,22 @@ def _skip_generated_files(path, files, root, keep_paths, *, changed_files=()):
         Path(root),
         keep_paths=keep_paths,
         explicit_files=explicit_files,
+    )
+
+
+def _worker_failure_payload(file, failure):
+    if isinstance(failure, WorkerTimeout):
+        if failure.timeout_seconds is not None:
+            return _analysis_error_payload(
+                file,
+                TimeoutError(f"File analysis exceeded {failure.timeout_seconds:g} seconds"),
+                kind="file_timeout",
+            )
+        return _analysis_error_payload(
+            file, RuntimeError(WORKER_TIMEOUT_MESSAGE), kind="worker_timeout"
+        )
+    return _analysis_error_payload(
+        file, RuntimeError(WORKER_CRASH_MESSAGE), kind="worker_crash"
     )
 
 
@@ -8070,6 +8204,7 @@ def proc_file(
     *,
     enable_dead_code=True,
     include_source_lines=True,
+    max_file_bytes=None,
 ) -> tuple | None:
     return process_file(
         file_or_args,
@@ -8083,6 +8218,7 @@ def proc_file(
         enable_danger_rules=enable_danger_rules,
         enable_dead_code=enable_dead_code,
         include_source_lines=include_source_lines,
+        max_file_bytes=max_file_bytes,
         config_file=config_file,
         project_root=project_root,
         credential_source_locations=credential_source_locations,
@@ -8138,6 +8274,9 @@ def analyze(
     changed_file_exclude_folders=None,
     config_exclude_folders=None,
     enable_dead_code=True,
+    *,
+    file_timeout=None,
+    max_file_bytes=None,
 ) -> str:
     return Skylos().analyze(
         path,
@@ -8168,6 +8307,8 @@ def analyze(
         changed_file_exclude_folders=changed_file_exclude_folders,
         config_exclude_folders=config_exclude_folders,
         enable_dead_code=enable_dead_code,
+        file_timeout=file_timeout,
+        max_file_bytes=max_file_bytes,
     )
 
 

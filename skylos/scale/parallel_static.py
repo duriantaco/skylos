@@ -1,11 +1,10 @@
-from concurrent.futures import ProcessPoolExecutor
-from concurrent.futures.process import BrokenProcessPool
 import logging
 import os
+import signal
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from queue import Empty, SimpleQueue
-import signal
-from threading import TIMEOUT_MAX
 
 from skylos.analysis.ast_cache import (
     in_python_ast_cache_session,
@@ -14,49 +13,30 @@ from skylos.analysis.ast_cache import (
 from skylos.analysis.progress import active_file, forward_activity
 from skylos.analysis.worker_cache import SecurityUnitCache, security_units
 from skylos.scale.safe_spawn import no_cwd_imports_in_children
-
+from skylos.scale.worker_deadlines import (
+    WorkerCrash,
+    WorkerTimeout,
+    optional_file_timeout,
+    run_guarded_file_jobs,
+)
+from skylos.scale.worker_deadlines import (
+    abort_pool as _abort_pool,
+)
+from skylos.scale.worker_deadlines import (
+    worker_idle_timeout as _worker_idle_timeout,
+)
 
 logger = logging.getLogger("Skylos")
 
 
 WORKER_CRASH_MESSAGE = "parser crashed on this file; skipped"
 WORKER_TIMEOUT_MESSAGE = "static analysis worker made no progress before its deadline"
-_DEFAULT_WORKER_IDLE_TIMEOUT = 300.0
-
-
-class WorkerCrash:
-    """Parent-side marker for a file whose analysis killed a worker process."""
-
-    __slots__ = ("file",)
-
-    def __init__(self, file):
-        self.file = file
-
-    def __repr__(self):
-        return f"WorkerCrash({self.file!r})"
-
-
-class WorkerTimeout(WorkerCrash):
-    """An isolated worker exceeded the pool's completion deadline."""
 
 
 class _PoolTimeout(Exception):
     def __init__(self, files):
         self.files = files
         super().__init__(WORKER_TIMEOUT_MESSAGE)
-
-
-def _worker_idle_timeout():
-    """Read the completion deadline in seconds. Zero allows an unlimited wait."""
-    try:
-        seconds = float(
-            os.environ.get("SKYLOS_WORKER_IDLE_TIMEOUT", _DEFAULT_WORKER_IDLE_TIMEOUT)
-        )
-    except ValueError:
-        return _DEFAULT_WORKER_IDLE_TIMEOUT
-    if not 0 <= seconds <= TIMEOUT_MAX:
-        return _DEFAULT_WORKER_IDLE_TIMEOUT
-    return seconds or None
 
 
 def _completed_futures(fut_to_file):
@@ -122,6 +102,13 @@ def _exit_worker_ast_session() -> None:
 def _init_worker_with_ast_cache() -> None:
     _ignore_sigint()
     _enter_worker_ast_session(True)
+
+
+def _init_guarded_static_worker(use_ast_cache, use_security_cache):
+    _ignore_sigint()
+    _enter_worker_ast_session(use_ast_cache)
+    if use_security_cache:
+        security_units.set(SecurityUnitCache())
 
 
 def _init_observed_worker(flags, worker_fn):
@@ -241,27 +228,6 @@ def _ignore_sigint():
         pass
 
 
-def _abort_pool(ex, *, kill=False):
-    processes = list((getattr(ex, "_processes", None) or {}).values())
-    try:
-        ex.shutdown(wait=False, cancel_futures=True)
-    except Exception:
-        logger.debug("process pool shutdown failed", exc_info=True)
-    for process in processes:
-        try:
-            if kill:
-                process.kill()
-            else:
-                process.terminate()
-        except Exception:
-            logger.debug("could not stop a static worker", exc_info=True)
-    for process in processes:
-        try:
-            process.join(timeout=2)
-        except Exception:
-            logger.debug("could not join a static worker", exc_info=True)
-
-
 def _csharp_route_facts(files, project_root, enable_danger):
     if not enable_danger or project_root is None:
         return {}
@@ -284,40 +250,48 @@ def _file_security_options(file, credential_sources, csharp_routes):
     return options
 
 
+def _worker_call(file, modmap, changed_files, options):
+    args = (
+        file,
+        modmap[file],
+        options["extra_visitors"],
+        changed_files is None or str(file) in changed_files,
+        options["collect_clone_fragments"],
+        options["clone_cfg"],
+        options["collect_architecture_metrics"],
+        options["enable_quality_rules"],
+        options["enable_danger_rules"],
+        options["config_file"],
+        options["project_root"],
+    )
+    kwargs = _file_security_options(
+        file, options.get("credential_source_locations"), options.get("csharp_routes")
+    )
+    for flag in ("enable_dead_code", "include_source_lines"):
+        if not options.get(flag, True):
+            kwargs[flag] = False
+    if options.get("max_file_bytes") is not None:
+        kwargs["max_file_bytes"] = options["max_file_bytes"]
+    return args, kwargs
+
+
+def _run_guarded_static_job(request):
+    worker, (args, kwargs) = request
+    _, result = worker(*args, **kwargs)
+    return result
+
+
 def _drain_pool(
     ex, files, modmap, changed_files, worker_fn, proc_kwargs, progress, results, broken,
     activity_flags=None,
 ):
     fut_to_file = {}
     for index, f in enumerate(files):
-        full_scan = changed_files is None or str(f) in changed_files
+        args, file_options = _worker_call(f, modmap, changed_files, proc_kwargs)
+        if activity_flags is not None:
+            file_options["_activity_index"] = index
         try:
-            file_options = _file_security_options(
-                f,
-                proc_kwargs.get("credential_source_locations"),
-                proc_kwargs.get("csharp_routes"),
-            )
-            if activity_flags is not None:
-                file_options["_activity_index"] = index
-            if not proc_kwargs.get("enable_dead_code", True):
-                file_options["enable_dead_code"] = False
-            if not proc_kwargs.get("include_source_lines", True):
-                file_options["include_source_lines"] = False
-            fut = ex.submit(
-                worker_fn,
-                f,
-                modmap[f],
-                proc_kwargs["extra_visitors"],
-                full_scan,
-                proc_kwargs["collect_clone_fragments"],
-                proc_kwargs["clone_cfg"],
-                proc_kwargs["collect_architecture_metrics"],
-                proc_kwargs["enable_quality_rules"],
-                proc_kwargs["enable_danger_rules"],
-                proc_kwargs["config_file"],
-                proc_kwargs["project_root"],
-                **file_options,
-            )
+            fut = ex.submit(worker_fn, *args, **file_options)
         except BrokenProcessPool:
             broken.append(f)
             continue
@@ -358,7 +332,7 @@ def _retry_in_parent(f, modmap, changed_files, proc_kwargs):
         )
         return proc_file(f, modmap[f], full_scan=full_scan, **kwargs)
     except Exception:
-        logger.error("Parent-process static retry failed for %s", str(f), exc_info=True)
+        logger.exception("Parent-process static retry failed for %s", f)
         return None
 
 
@@ -379,16 +353,18 @@ def _worker(
     enable_dead_code=True,
     *,
     include_source_lines=True,
+    max_file_bytes=None,
 ):
     import multiprocessing
 
-    from skylos.analyzer import proc_file
     from skylos.analysis.implicit_refs import pattern_tracker
+    from skylos.analyzer import proc_file
 
     if multiprocessing.parent_process() is not None:
         # The parent merges the tracker returned with each file (see
         # ImplicitRefTracker.merge); reset so it holds only this file's refs.
         pattern_tracker.reset_for_worker_file()
+    limits = {} if max_file_bytes is None else {"max_file_bytes": max_file_bytes}
     out = proc_file(
         file_path,
         mod,
@@ -405,8 +381,15 @@ def _worker(
         project_root=project_root,
         credential_source_locations=credential_source_locations,
         csharp_route_facts=csharp_route_facts,
+        **limits,
     )
     return str(file_path), out
+
+
+def _static_job_count(files, jobs, worker_fn):
+    if len(files) <= 1 or (os.getenv("PYTEST_CURRENT_TEST") and worker_fn is None):
+        return 1
+    return jobs if jobs > 0 else max(1, (os.cpu_count() or 4) - 1)
 
 
 def run_proc_file_parallel(
@@ -429,60 +412,11 @@ def run_proc_file_parallel(
     enable_dead_code=True,
     *,
     include_source_lines=True,
+    file_timeout=None,
+    max_file_bytes=None,
 ):
-    if os.getenv("PYTEST_CURRENT_TEST") and _worker_fn is None:
-        jobs = 1
-
-    if jobs <= 0:
-        jobs = max(1, (os.cpu_count() or 4) - 1)
-    if len(files) <= 1:
-        jobs = 1
-
-    if jobs <= 1:
-        token = security_units.set(SecurityUnitCache())
-        try:
-            return _run_proc_files_serial(
-                files,
-                modmap,
-                extra_visitors=extra_visitors,
-                progress_callback=progress_callback,
-                changed_files=changed_files,
-                collect_clone_fragments=collect_clone_fragments,
-                clone_cfg=clone_cfg,
-                collect_architecture_metrics=collect_architecture_metrics,
-                enable_quality_rules=enable_quality_rules,
-                enable_danger_rules=enable_danger_rules,
-                config_file=config_file,
-                project_root=project_root,
-                credential_source_locations=credential_source_locations,
-                enable_dead_code=enable_dead_code,
-                include_source_lines=include_source_lines,
-            )
-        finally:
-            security_units.reset(token)
-
-    if any(str(f).endswith(".go") for f in files):
-        return _run_mixed_files_with_serial_go(
-            files,
-            modmap,
-            extra_visitors=extra_visitors,
-            jobs=jobs,
-            progress_callback=progress_callback,
-            custom_rules_data=custom_rules_data,
-            changed_files=changed_files,
-            collect_clone_fragments=collect_clone_fragments,
-            clone_cfg=clone_cfg,
-            collect_architecture_metrics=collect_architecture_metrics,
-            enable_quality_rules=enable_quality_rules,
-            enable_danger_rules=enable_danger_rules,
-            config_file=config_file,
-            project_root=project_root,
-            _worker_fn=_worker_fn,
-            credential_source_locations=credential_source_locations,
-            enable_dead_code=enable_dead_code,
-            include_source_lines=include_source_lines,
-        )
-
+    file_timeout = optional_file_timeout(file_timeout)
+    jobs = _static_job_count(files, jobs, _worker_fn)
     proc_kwargs = {
         "extra_visitors": extra_visitors,
         "collect_clone_fragments": collect_clone_fragments,
@@ -495,8 +429,36 @@ def run_proc_file_parallel(
         "config_file": config_file,
         "project_root": project_root,
         "credential_source_locations": credential_source_locations,
-        "csharp_routes": _csharp_route_facts(files, project_root, enable_danger_rules),
     }
+    if max_file_bytes is not None:
+        proc_kwargs["max_file_bytes"] = max_file_bytes
+    if jobs <= 1 and (not file_timeout or all(str(f).endswith(".go") for f in files)):
+        token = security_units.set(SecurityUnitCache())
+        try:
+            return _run_proc_files_serial(
+                files,
+                modmap,
+                progress_callback=progress_callback,
+                changed_files=changed_files,
+                **proc_kwargs,
+            )
+        finally:
+            security_units.reset(token)
+
+    if any(str(f).endswith(".go") for f in files):
+        return _run_mixed_files_with_serial_go(
+            files,
+            modmap,
+            jobs=jobs,
+            progress_callback=progress_callback,
+            custom_rules_data=custom_rules_data,
+            changed_files=changed_files,
+            _worker_fn=_worker_fn,
+            file_timeout=file_timeout,
+            **proc_kwargs,
+        )
+
+    proc_kwargs["csharp_routes"] = _csharp_route_facts(files, project_root, enable_danger_rules)
     worker_fn = _worker_fn or _worker
     total = len(files)
     done = 0
@@ -508,8 +470,32 @@ def run_proc_file_parallel(
             progress_callback(done, total, f)
 
     forward_activity(progress_callback, _progress)
-    results, suspects, _timed_out = _run_pool(
+    if file_timeout:
+        requests = (
+            (f, (worker_fn, _worker_call(f, modmap, changed_files, proc_kwargs)))
+            for f in files
+        )
+        guarded = run_guarded_file_jobs(
+            requests,
+            _run_guarded_static_job,
+            file_timeout=file_timeout,
+            workers=min(jobs, len(files)),
+            initializer=_init_guarded_static_worker,
+            initargs=(in_python_ast_cache_session(), jobs == 1),
+            progress=_progress,
+            activity=getattr(_progress, "parallel_activity", None),
+        )
+        return [result for _, result in guarded]
+    return _run_unguarded_parallel(
         files, modmap, changed_files, jobs, worker_fn, proc_kwargs, _progress
+    )
+
+
+def _run_unguarded_parallel(
+    files, modmap, changed_files, jobs, worker_fn, proc_kwargs, progress
+):
+    results, suspects, _timed_out = _run_pool(
+        files, modmap, changed_files, jobs, worker_fn, proc_kwargs, progress
     )
 
     # A stopped pool leaves unfinished work with ambiguous ownership. Retry
@@ -517,19 +503,19 @@ def run_proc_file_parallel(
     while suspects:
         chunk, suspects = suspects[:jobs], suspects[jobs:]
         chunk_results, broken, chunk_timed_out = _run_pool(
-            chunk, modmap, changed_files, jobs, worker_fn, proc_kwargs, _progress
+            chunk, modmap, changed_files, jobs, worker_fn, proc_kwargs, progress
         )
         results.update(chunk_results)
         if chunk_timed_out and len(chunk) == 1:
-            _mark_worker_failure(results, chunk[0], True, _progress)
+            _mark_worker_failure(results, chunk[0], True, progress)
             continue
         for f in broken:
             solo_results, solo_broken, solo_timed_out = _run_pool(
-                [f], modmap, changed_files, 1, worker_fn, proc_kwargs, _progress
+                [f], modmap, changed_files, 1, worker_fn, proc_kwargs, progress
             )
             results.update(solo_results)
             if solo_broken:
-                _mark_worker_failure(results, f, solo_timed_out, _progress)
+                _mark_worker_failure(results, f, solo_timed_out, progress)
 
     ordered = []
     for f in files:
@@ -558,6 +544,8 @@ def _run_mixed_files_with_serial_go(
     enable_dead_code=True,
     *,
     include_source_lines=True,
+    file_timeout=None,
+    max_file_bytes=None,
 ):
     go_files = []
     other_files = []
@@ -598,6 +586,8 @@ def _run_mixed_files_with_serial_go(
             credential_source_locations=credential_source_locations,
             enable_dead_code=enable_dead_code,
             include_source_lines=include_source_lines,
+            file_timeout=file_timeout,
+            max_file_bytes=max_file_bytes,
         )
         for f, out in zip(other_files, other_outs):
             results[str(f)] = out
@@ -619,6 +609,7 @@ def _run_mixed_files_with_serial_go(
             credential_source_locations=credential_source_locations,
             enable_dead_code=enable_dead_code,
             include_source_lines=include_source_lines,
+            max_file_bytes=max_file_bytes,
         )
         for f, out in zip(go_files, go_outs):
             results[str(f)] = out
@@ -643,6 +634,7 @@ def _run_proc_files_serial(
     enable_dead_code=True,
     *,
     include_source_lines=True,
+    max_file_bytes=None,
 ):
     outs = []
     csharp_routes = _csharp_route_facts(files, project_root, enable_danger_rules)
@@ -657,6 +649,8 @@ def _run_proc_files_serial(
         file_options = _file_security_options(
             f, credential_source_locations, csharp_routes
         )
+        if max_file_bytes is not None:
+            file_options["max_file_bytes"] = max_file_bytes
         if str(f).endswith(".go") and project_root is not None:
             file_options["go_scan_scope"] = (
                 str(Path(project_root).absolute()),
