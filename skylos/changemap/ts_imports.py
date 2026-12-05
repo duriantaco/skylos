@@ -35,7 +35,7 @@ class Bindings:
 class Resolver:
     def __init__(self, root: Path):
         self.root = Path(root)
-        self.monorepo = MonorepoResolver(str(self.root))
+        self.monorepo = MonorepoResolver(str(self.root), snapshot=True)
         self.cache: dict[tuple[str, str], str | None] = {}
 
     def _existing(self, candidate: Path) -> str | None:

@@ -12,15 +12,15 @@ import re
 import textwrap
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from skylos.analysis.known_patterns import PYTEST_HOOKS
 from skylos.constants import DEFAULT_EXCLUDE_FOLDERS
 from skylos.core.file_discovery import discover_source_files
 from skylos.core.grep_verify_common import _grep_line_number, _grep_line_path
 from skylos.core.safe_cache_io import read_text_no_symlink
-from skylos.analysis.known_patterns import PYTEST_HOOKS
-from skylos.deadcode.data_names import names_in_data
 from skylos.deadcode._reachability_bindings import (
     FUNCTION_NODES,
     FunctionNode,
@@ -33,9 +33,10 @@ from skylos.deadcode._reachability_graph import (
     SourceIndex,
     SourceReference,
 )
-from skylos.deadcode._reachability_visitor import SourceVisitor
 from skylos.deadcode._reachability_receivers import bind_classes, stable_receivers
 from skylos.deadcode._reachability_scopes import bind_nested_functions
+from skylos.deadcode._reachability_visitor import SourceVisitor
+from skylos.deadcode.data_names import names_in_data
 from skylos.deadcode.python_ast import ParsedPythonFile, parse_python_files
 
 if TYPE_CHECKING:
@@ -362,22 +363,7 @@ class PythonReachabilityReport:
 
     def _names_held_as_data(self) -> frozenset[str]:
         if self._data_names is None:
-            names: set[str] = set()
-            files = discover_source_files(
-                self.project_root,
-                _DATA_NAME_SUFFIXES,
-                exclude_folders=sorted(DEFAULT_EXCLUDE_FOLDERS),
-            )
-            for path in files[:_MAX_DATA_FILES]:
-                text = read_text_no_symlink(
-                    path,
-                    max_bytes=_MAX_DATA_FILE_BYTES,
-                    encoding="utf-8",
-                    errors="ignore",
-                )
-                if text:
-                    names.update(names_in_data(Path(path).suffix, text))
-            self._data_names = frozenset(names)
+            self._data_names = _collect_data_names(self.project_root)
         return self._data_names
 
     def _current_roots(self, additional: Iterable[str]) -> tuple[set[str], set[str]]:
@@ -765,6 +751,25 @@ _COG_SUFFIXES = (
 )
 
 
+def _collect_data_names(project_root: Path) -> frozenset[str]:
+    names: set[str] = set()
+    files = discover_source_files(
+        project_root,
+        _DATA_NAME_SUFFIXES,
+        exclude_folders=sorted(DEFAULT_EXCLUDE_FOLDERS),
+    )
+    for path in files[:_MAX_DATA_FILES]:
+        text = read_text_no_symlink(
+            path,
+            max_bytes=_MAX_DATA_FILE_BYTES,
+            encoding="utf-8",
+            errors="ignore",
+        )
+        if text:
+            names.update(names_in_data(Path(path).suffix, text))
+    return frozenset(names)
+
+
 def _cog_block_imports(root: Path) -> frozenset[tuple[str, str]]:
     found: set[tuple[str, str]] = set()
     files = discover_source_files(
@@ -777,16 +782,22 @@ def _cog_block_imports(root: Path) -> frozenset[tuple[str, str]]:
         if not text or "[[[cog" not in text:
             continue
         for block in _cog_blocks(text):
-            try:
-                tree = ast.parse(block)
-            except (SyntaxError, ValueError, RecursionError):
-                continue
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-                    stem = node.module.rsplit(".", 1)[-1]
-                    for alias in node.names:
-                        found.add((stem, alias.name))
+            found.update(_imports_in_cog_block(block))
     return frozenset(found)
+
+
+@lru_cache(maxsize=128)
+def _imports_in_cog_block(block: str) -> frozenset[tuple[str, str]]:
+    try:
+        tree = ast.parse(block)
+    except (SyntaxError, ValueError, RecursionError):
+        return frozenset()
+    return frozenset(
+        (node.module.rsplit(".", 1)[-1], alias.name)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module and node.level == 0
+        for alias in node.names
+    )
 
 
 def _cog_blocks(text: str) -> list[str]:

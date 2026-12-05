@@ -251,6 +251,56 @@ _REPO_SECURITY_POLICY_WEAKENING_KEYS = _REPO_POLICY_WEAKENING_KEYS | {
 }
 
 
+def _load_base_policy_config(
+    current: Path,
+    policy_base: str,
+    explicit_config: Path | None,
+    operator_synced_cfg: dict | None,
+) -> dict:
+    from skylos.cicd.policy import load_base_policy
+
+    user_layers, synced_cfg = load_base_policy(current, policy_base)
+    unused_synced_gate = False
+    if operator_synced_cfg is not None:
+        synced_cfg = operator_synced_cfg
+    elif not isinstance(synced_cfg.get("gate"), dict):
+        synced_cfg, unused_synced_gate = _pulled_synced_policy(current, synced_cfg)
+    # An explicitly supplied operator file remains supported. Repository
+    # discovery comes exclusively from the selected base; synced policy
+    # from the base, or from an untracked file that sync pull wrote.
+    if explicit_config is not None:
+        user_layers = [_load_toml_user_config(explicit_config, explicit=True)]
+    final_cfg = _merge_user_config(copy.deepcopy(DEFAULTS), synced_cfg)
+    # Root first, nearest last: the nearest file wins per key.
+    for user_cfg in user_layers:
+        user_cfg = dict(user_cfg)
+        user_cfg.pop(INHERITANCE_ROOT_SETTING, None)
+        final_cfg = _merge_user_config(final_cfg, user_cfg)
+    return _finalize_loaded_config(
+        _restore_synced_policy_precedence(final_cfg, synced_cfg),
+        synced_cfg,
+        unused_synced_gate=unused_synced_gate,
+    )
+
+
+def _merge_config_file_layers(
+    final_cfg: dict, layers: list[Path], *, explicit: bool
+) -> dict:
+    # Root first, nearest last: the nearest file wins per key.
+    for config_path in reversed(layers):
+        try:
+            user_cfg = _load_toml_user_config(config_path, explicit=explicit)
+        except ConfigError:
+            raise
+        except Exception:
+            if explicit:
+                raise ConfigError(f"Could not load config file: {config_path}")
+            continue
+        user_cfg.pop(INHERITANCE_ROOT_SETTING, None)
+        final_cfg = _merge_user_config(final_cfg, user_cfg)
+    return final_cfg
+
+
 def load_config(start_path, config_file=None) -> dict:
     current = Path(start_path).resolve()
     if current.is_file():
@@ -260,29 +310,8 @@ def load_config(start_path, config_file=None) -> dict:
     operator_synced_cfg = load_operator_synced_policy()
     policy_base = os.environ.get(POLICY_BASE_ENV_VAR)
     if policy_base:
-        from skylos.cicd.policy import load_base_policy
-
-        user_layers, synced_cfg = load_base_policy(current, policy_base)
-        unused_synced_gate = False
-        if operator_synced_cfg is not None:
-            synced_cfg = operator_synced_cfg
-        elif not isinstance(synced_cfg.get("gate"), dict):
-            synced_cfg, unused_synced_gate = _pulled_synced_policy(current, synced_cfg)
-        # An explicitly supplied operator file remains supported. Repository
-        # discovery comes exclusively from the selected base; synced policy
-        # from the base, or from an untracked file that sync pull wrote.
-        if explicit_config is not None:
-            user_layers = [_load_toml_user_config(explicit_config, explicit=True)]
-        final_cfg = _merge_user_config(copy.deepcopy(DEFAULTS), synced_cfg)
-        # Root first, nearest last: the nearest file wins per key.
-        for user_cfg in user_layers:
-            user_cfg = dict(user_cfg)
-            user_cfg.pop(INHERITANCE_ROOT_SETTING, None)
-            final_cfg = _merge_user_config(final_cfg, user_cfg)
-        return _finalize_loaded_config(
-            _restore_synced_policy_precedence(final_cfg, synced_cfg),
-            synced_cfg,
-            unused_synced_gate=unused_synced_gate,
+        return _load_base_policy_config(
+            current, policy_base, explicit_config, operator_synced_cfg
         )
     layers, sync_config = _find_config_layers(current)
     if explicit_config is not None:
@@ -299,20 +328,9 @@ def load_config(start_path, config_file=None) -> dict:
     if not layers:
         return _finalize_loaded_config(final_cfg, synced_cfg)
 
-    # Root first, nearest last: the nearest file wins per key.
-    for config_path in reversed(layers):
-        try:
-            user_cfg = _load_toml_user_config(
-                config_path, explicit=explicit_config is not None
-            )
-        except ConfigError:
-            raise
-        except Exception:
-            if explicit_config is not None:
-                raise ConfigError(f"Could not load config file: {config_path}")
-            continue
-        user_cfg.pop(INHERITANCE_ROOT_SETTING, None)
-        final_cfg = _merge_user_config(final_cfg, user_cfg)
+    final_cfg = _merge_config_file_layers(
+        final_cfg, layers, explicit=explicit_config is not None
+    )
     return _finalize_loaded_config(
         _restore_synced_policy_precedence(final_cfg, synced_cfg), synced_cfg
     )
@@ -544,6 +562,9 @@ def _sets_inheritance_root(path: Path) -> bool:
 
 
 def _load_toml_data(root_config: Path) -> dict:
+    """Reuse a read-only parse only while the file holds the same bytes."""
+    from skylos.analysis.ast_cache import run_memo
+
     try:
         import tomllib
     except ImportError:
@@ -552,8 +573,13 @@ def _load_toml_data(root_config: Path) -> dict:
         except ImportError:
             return {}
 
-    with root_config.open("rb") as f:
-        return tomllib.load(f)
+    source = root_config.read_bytes()
+    _, data = run_memo(
+        ("config_toml", root_config),
+        lambda: (source, tomllib.loads(source.decode("utf-8"))),
+        is_current=lambda cached: cached[0] == source,
+    )
+    return data
 
 
 def is_standalone_config_name(file_name: str) -> bool:

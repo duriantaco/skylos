@@ -5,9 +5,9 @@ import textwrap
 
 import pytest
 
-from test.fixture_paths import write_fixture
-
+from skylos.analysis.ast_cache import python_ast_cache_session
 from skylos.analyzer import analyze
+from test.fixture_paths import write_fixture
 
 
 def _write(root, relative, body):
@@ -298,6 +298,24 @@ def test_pytest_plugin_hooks_and_cog_blocks_are_entry_points(tmp_path):
         "helper_nobody_calls",
         "unused_snippet",
     ]
+
+
+def test_shared_ast_session_sees_new_cog_document(tmp_path):
+    _write(tmp_path, "snippets.py", "def render_table():\n    return 'table'\n")
+
+    with python_ast_cache_session():
+        assert _unused_functions(tmp_path) == ["render_table"]
+        _write(
+            tmp_path,
+            "docs/index.rst",
+            """
+            .. [[[cog
+                from snippets import render_table
+                render_table()
+            .. ]]]
+            """,
+        )
+        assert _unused_functions(tmp_path) == []
 
 
 def _package(tmp_path, module_body):

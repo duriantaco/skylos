@@ -58,7 +58,9 @@ _TEST_DIRS = frozenset({"test", "tests"})
 # ``from a.b import c`` / ``import a.b, c as d``: the module part of each
 # import statement (a parenthesised name list continues on later lines but
 # never changes the module).
-_FROM_IMPORT_RE = re.compile(r"^[ \t]*from[ \t]+(\.*)([\w.]*)[ \t]+import\b(.*)$", re.M)
+_FROM_IMPORT_RE = re.compile(
+    r"^[ \t]*from[ \t]+(\.*)(?:(\w[\w.]*))?[ \t]+import\b(.*)$", re.M
+)
 _IMPORT_RE = re.compile(r"^[ \t]*import[ \t]+([\w., \t]+?)[ \t]*(?:#.*)?$", re.M)
 
 _DYNAMIC_IMPORT_RE = re.compile(
@@ -276,6 +278,9 @@ class _ProjectIndex:
         ]
         self._code_texts: dict[Path, str] = {}
         self._computed_loaders: dict[Path, bool] = {}
+        self._is_test_cache: dict[Path, bool] = {}
+        self._raw_imports_cache: dict[Path, frozenset[str]] = {}
+        self._code_imports_cache: dict[Path, frozenset[str]] = {}
 
     def code_text(self, path: Path) -> str:
         """The file without its comments, computed only for files whose raw
@@ -340,11 +345,25 @@ class _ProjectIndex:
                 continue
             if word.search(other_text) and word.search(self.code_text(other)):
                 return False
-            if reachable & self._imported_modules(other, other_text) and (
-                reachable & self._imported_modules(other, self.code_text(other))
+            if reachable & self._cached_imported_modules(
+                other, other_text, raw=True
+            ) and (
+                reachable
+                & self._cached_imported_modules(other, self.code_text(other), raw=False)
             ):
                 return False
         return not self._named_in_config(relative) and not self._dynamically_loadable(path)
+
+    def _cached_imported_modules(
+        self, path: Path, text: str, *, raw: bool
+    ) -> frozenset[str]:
+        cache = self._raw_imports_cache if raw else self._code_imports_cache
+        cached = cache.get(path)
+        if cached is not None:
+            return cached
+        result = frozenset(self._imported_modules(path, text))
+        cache[path] = result
+        return result
 
     def _imported_modules(self, path: Path, text: str) -> set[str]:
         """Dotted modules (and ``module.name`` for ``from`` imports) that
@@ -361,6 +380,7 @@ class _ProjectIndex:
                 if name:
                     modules.add(name)
         for dots, module, names in _FROM_IMPORT_RE.findall(text):
+            module = module or ""
             if dots:
                 base = package[: len(package) - (len(dots) - 1)] if len(dots) > 1 else package
                 module = ".".join([*base, *([module] if module else [])])
@@ -375,7 +395,12 @@ class _ProjectIndex:
     def is_test_file(self, path: Path) -> bool:
         """Test code by name or folder that holds tests (``ab_test.py`` with
         no tests in it is production code)."""
-        return is_python_test_file(path, self.root, self.py_texts.get(path))
+        cached = self._is_test_cache.get(path)
+        if cached is not None:
+            return cached
+        result = is_python_test_file(path, self.root, self.py_texts.get(path))
+        self._is_test_cache[path] = result
+        return result
 
     def _named_in_config(self, relative: Path) -> bool:
         """A config file loads the module by dotted path, ``module:attr`` or

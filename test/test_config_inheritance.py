@@ -3,9 +3,13 @@
 import subprocess
 
 import pytest
+import tomllib
 
+from skylos.analysis.ast_cache import python_ast_cache_session
 from skylos.config import (
     POLICY_BASE_ENV_VAR,
+    SYNCED_POLICY_ENV_VAR,
+    ConfigError,
     describe_config_sources,
     load_config,
 )
@@ -37,6 +41,42 @@ def test_package_pyproject_without_skylos_table_inherits_root(repo):
 
     assert config["confidence"] == 90
     assert config["exclude"] == ["legacy"]
+
+
+def test_shared_ast_session_reuses_parsing_and_reloads_config_edits(repo, monkeypatch):
+    path = repo / "pyproject.toml"
+    original_loads = tomllib.loads
+    parsed = []
+
+    def record_loads(source):
+        parsed.append(source)
+        return original_loads(source)
+
+    monkeypatch.setattr(tomllib, "loads", record_loads)
+    _write(path, '[tool.skylos]\ncomplexity = 15\nexclude = ["legacy"]\n')
+    with python_ast_cache_session():
+        first = load_config(repo)
+        first["exclude"].append("mutated")
+        assert load_config(repo)["exclude"] == ["legacy"]
+        first_parse_count = len(parsed)
+
+        _write(path, '[tool.skylos]\ncomplexity = 12\nexclude = ["legacy"]\n')
+        assert load_config(repo)["complexity"] == 12
+        assert first_parse_count == 1
+        assert len(parsed) == 2
+
+
+def test_shared_ast_session_reports_removed_operator_policy(repo, monkeypatch):
+    policy = repo.parent / "config.yaml"
+    _write(policy, "quality_enabled: true\n")
+    monkeypatch.setenv(SYNCED_POLICY_ENV_VAR, str(policy))
+
+    with python_ast_cache_session():
+        assert load_config(repo)["quality_enabled"] is True
+
+        policy.unlink()
+        with pytest.raises(ConfigError, match=SYNCED_POLICY_ENV_VAR):
+            load_config(repo)
 
 
 def test_nearest_file_wins_per_key_and_root_is_the_base(repo):

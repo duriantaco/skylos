@@ -1583,7 +1583,7 @@ def _build_ts_monorepo_resolver(root: Path):
         from skylos.visitors.languages.typescript.resolve import MonorepoResolver
     except ImportError:
         return None
-    return MonorepoResolver(str(root))
+    return MonorepoResolver(str(root), snapshot=True)
 
 
 def _iter_event_handler_values(source: str):

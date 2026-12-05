@@ -38,11 +38,34 @@ _GO_RULE_REMAP = {
 
 _go_module_cache = {}
 _go_scope_cache = {}
+_go_inventory_keys = {}
+
+
+class _InventoryKey(tuple):
+    def __new__(cls, paths):
+        key = super().__new__(cls, paths)
+        key._hash = tuple.__hash__(key)
+        return key
+
+    def __hash__(self):
+        return self._hash
+
+
+def _inventory_key(paths):
+    # The analyzer passes the same immutable tuple to each file in the scan.
+    # Retaining it here also prevents object identifiers from being reused.
+    identity = id(paths)
+    cached = _go_inventory_keys.get(identity)
+    if cached is None:
+        cached = (paths, _InventoryKey(paths))
+        _go_inventory_keys[identity] = cached
+    return cached[1]
 
 
 def clear_go_cache():
     _go_module_cache.clear()
     _go_scope_cache.clear()
+    _go_inventory_keys.clear()
 
 
 def get_go_engine_failures():
@@ -61,11 +84,42 @@ def get_go_engine_failures():
     return failures
 
 
-def _get_module_result(module_root, file_path=None, *, source_files=None):
+def _build_module_index(result):
+    findings_by_file = {}
+    for finding in result.get("findings", []):
+        rid = finding.get("rule_id", "")
+        if rid in _GO_RULE_REMAP:
+            finding["rule_id"] = _GO_RULE_REMAP[rid]
+        resolved = Path(finding.get("file", "")).resolve()
+        findings_by_file.setdefault(resolved, []).append(finding)
+
+    symbols_data = result.get("symbols")
+    defs_by_file = {}
+    refs_by_file = {}
+    if symbols_data:
+        unreachable = {
+            d["name"]
+            for d in symbols_data.get("defs", [])
+            if d.get("reachability") == "unreachable"
+        }
+        for d in symbols_data.get("defs", []):
+            defs_by_file.setdefault(d.get("file"), []).append(d)
+        for r in symbols_data.get("refs", []):
+            if r.get("name") not in unreachable:
+                refs_by_file.setdefault(r.get("file"), []).append(r)
+
+    return {
+        "findings_by_file": findings_by_file,
+        "defs_by_file": defs_by_file,
+        "refs_by_file": refs_by_file,
+    }
+
+
+def _get_module_entry(module_root, file_path=None, *, source_files=None):
     resolved_root = Path(module_root).resolve()
     key = str(resolved_root)
     if source_files is not None:
-        key = (key, source_files)
+        key = (key, _inventory_key(source_files))
     if key not in _go_module_cache:
         try:
             if source_files is None:
@@ -77,7 +131,7 @@ def _get_module_result(module_root, file_path=None, *, source_files=None):
             if not isinstance(result, dict):
                 raise TypeError("Go engine returned a non-object result")
             _go_module_cache[key] = {
-                "result": result,
+                "index": _build_module_index(result),
                 "failure": None,
                 "files": set(),
             }
@@ -86,8 +140,9 @@ def _get_module_result(module_root, file_path=None, *, source_files=None):
 
             if os.getenv("SKYLOS_DEBUG"):
                 print(f"Go analysis failed: {e}")
+            empty_result = {"findings": [], "symbols": None}
             _go_module_cache[key] = {
-                "result": {"findings": [], "symbols": None},
+                "index": _build_module_index(empty_result),
                 "failure": {
                     "module_root": str(resolved_root),
                     "error_type": type(e).__name__,
@@ -98,26 +153,13 @@ def _get_module_result(module_root, file_path=None, *, source_files=None):
     entry = _go_module_cache[key]
     if file_path is not None:
         entry["files"].add(str(Path(file_path)))
-    return entry["result"]
+    return entry
 
 
-def _convert_symbols(symbols_data, file_path):
-    if not symbols_data:
-        return [], []
-
+def _convert_file_symbols(raw_defs, raw_refs, file_path):
     file_str = str(file_path)
     defs = []
-    refs = []
-
-    unreachable = {
-        d["name"]
-        for d in symbols_data.get("defs", [])
-        if d.get("reachability") == "unreachable"
-    }
-
-    for d in symbols_data.get("defs", []):
-        if d.get("file") != file_str:
-            continue
+    for d in raw_defs:
         defn = Definition(
             name=d["name"],
             t=d["type"],
@@ -135,10 +177,7 @@ def _convert_symbols(symbols_data, file_path):
             defn.references = 1
         defs.append(defn)
 
-    for r in symbols_data.get("refs", []):
-        if r.get("file") == file_str and r.get("name") not in unreachable:
-            refs.append((r["name"], r["file"]))
-
+    refs = [(r["name"], r["file"]) for r in raw_refs]
     return defs, refs
 
 
@@ -160,24 +199,22 @@ def scan_go_file(file_path, cfg, *, go_scan_scope=None):
     if not _is_safe_go_file(file_path, module_root):
         return _empty_go_scan_result(cfg)
 
-    result = _get_module_result(module_root, file_path, source_files=source_files)
+    entry = _get_module_entry(module_root, file_path, source_files=source_files)
+    index = entry["index"]
     is_generated = _is_generated_go_file(file_path)
 
-    findings = result.get("findings", [])
-    file_findings = [
-        f for f in findings if Path(f.get("file", "")).resolve() == file_path.resolve()
-    ]
+    resolved_file = file_path.resolve()
+    file_findings = list(index["findings_by_file"].get(resolved_file, ()))
 
-    for f in file_findings:
-        rid = f.get("rule_id", "")
-        if rid in _GO_RULE_REMAP:
-            f["rule_id"] = _GO_RULE_REMAP[rid]
-
-    symbols_data = result.get("symbols")
     if is_generated:
         defs, refs = [], []
     else:
-        defs, refs = _convert_symbols(symbols_data, str(file_path.resolve()))
+        resolved_str = str(resolved_file)
+        defs, refs = _convert_file_symbols(
+            index["defs_by_file"].get(resolved_str, ()),
+            index["refs_by_file"].get(resolved_str, ()),
+            resolved_str,
+        )
 
     # Run tree-sitter-based quality checks
     quality_findings = []
@@ -257,6 +294,23 @@ def _find_module_root(file_path):
     return None
 
 
+def _admitted_go_sources(root, paths):
+    admitted = set()
+    for value in paths:
+        path = Path(value)
+        if not path.is_absolute() or path.suffix != ".go":
+            raise ValueError("invalid file")
+        current = root
+        for part in path.relative_to(root).parts:
+            current /= part
+            if current.is_symlink():
+                raise ValueError("symlink source")
+        if not path.is_file() or path.resolve() != path:
+            raise ValueError("non-regular source")
+        admitted.add(path)
+    return frozenset(admitted)
+
+
 def _scoped_go_context(file_path, module_root, scope, *, legacy_project=False):
     """Admit workspace siblings only through the caller's source inventory."""
     from skylos.engines.go_runner import GoEngineError
@@ -267,26 +321,12 @@ def _scoped_go_context(file_path, module_root, scope, *, legacy_project=False):
         if not root.is_dir() or not isinstance(paths, tuple):
             raise ValueError("invalid inventory")
         file_path = Path(file_path).absolute()
-        cache_key = (str(root), paths)
+        if len(paths) > 32768:
+            raise ValueError("oversized source inventory")
+        cache_key = (str(root), _inventory_key(paths))
         admitted = _go_scope_cache.get(cache_key)
         if admitted is None:
-            if len(paths) > 32768:
-                raise ValueError("oversized source inventory")
-            admitted = set()
-            for value in paths:
-                path = Path(value)
-                if not path.is_absolute() or path.suffix != ".go":
-                    raise ValueError("invalid file")
-                relative = path.relative_to(root)
-                current = root
-                for part in relative.parts:
-                    current /= part
-                    if current.is_symlink():
-                        raise ValueError("symlink source")
-                if not path.is_file() or path.resolve() != path:
-                    raise ValueError("non-regular source")
-                admitted.add(path)
-            admitted = frozenset(admitted)
+            admitted = _admitted_go_sources(root, paths)
             _go_scope_cache[cache_key] = admitted
         if file_path not in admitted:
             raise ValueError("file is outside admitted inventory")
@@ -298,9 +338,15 @@ def _scoped_go_context(file_path, module_root, scope, *, legacy_project=False):
             # scanner retains its existing invocation and discovery policy.
             return engine_root, None
         engine_root.relative_to(root)
-        selected = tuple(
-            sorted({str(path) for path in admitted if path.is_relative_to(engine_root)})
-        )
+        selected_key = ("selected", cache_key, str(engine_root))
+        selected = _go_scope_cache.get(selected_key)
+        if selected is None:
+            selected = tuple(
+                sorted(
+                    {str(path) for path in admitted if path.is_relative_to(engine_root)}
+                )
+            )
+            _go_scope_cache[selected_key] = selected
         return engine_root, selected
     except (OSError, TypeError, ValueError) as exc:
         raise GoEngineError("Invalid admitted Go source scope") from exc

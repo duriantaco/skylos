@@ -52,6 +52,7 @@ class _WorkerOptions:
     enable_quality_rules: bool
     enable_danger_rules: bool
     enable_dead_code: bool
+    include_source_lines: bool
     project_root: str | Path | None
     credential_source_locations: tuple | list
     visitor_class: type
@@ -441,6 +442,7 @@ def _empty_success_result(
     *,
     analysis_error: dict | list[dict] | None = None,
     annotation_coverage=None,
+    include_source_lines: bool = True,
 ) -> tuple:
     return (
         [],
@@ -462,7 +464,7 @@ def _empty_success_result(
         {},
         set(),
         set(),
-        prepared.source.splitlines(True),
+        prepared.source.splitlines(True) if include_source_lines else [],
         {},
         {},
         artifacts.clone_fragments,
@@ -503,6 +505,7 @@ def _success_result(
     *,
     analysis_error: dict | list[dict] | None = None,
     annotation_coverage=None,
+    include_source_lines: bool = True,
 ) -> tuple:
     visitor = visitors.visitor
     return (
@@ -525,7 +528,7 @@ def _success_result(
         visitor.instance_attr_types,
         getattr(visitor, "_used_attr_names", set()),
         getattr(visitor, "_used_attr_names_with_context", set()),
-        prepared.source.splitlines(True),
+        prepared.source.splitlines(True) if include_source_lines else [],
         getattr(visitor, "param_method_refs", {}),
         getattr(visitor, "call_arg_types", {}),
         artifacts.clone_fragments,
@@ -677,6 +680,7 @@ def _process_python_file(file, mod, cfg, source, options: _WorkerOptions) -> tup
             artifacts,
             analysis_error=analysis_error,
             annotation_coverage=annotation_coverage,
+            include_source_lines=options.include_source_lines,
         )
     return _success_result(
         cfg,
@@ -686,6 +690,7 @@ def _process_python_file(file, mod, cfg, source, options: _WorkerOptions) -> tup
         artifacts,
         analysis_error=analysis_error,
         annotation_coverage=annotation_coverage,
+        include_source_lines=options.include_source_lines,
     )
 
 
@@ -717,6 +722,7 @@ def process_file(
     config_file: str | Path | None = None,
     *,
     enable_dead_code: bool = True,
+    include_source_lines: bool = True,
     project_root: str | Path | None = None,
     credential_source_locations: tuple | list = (),
     go_scan_scope: tuple | None = None,
@@ -736,6 +742,7 @@ def process_file(
         enable_quality_rules=enable_quality_rules,
         enable_danger_rules=enable_danger_rules,
         enable_dead_code=enable_dead_code,
+        include_source_lines=include_source_lines,
         project_root=project_root,
         credential_source_locations=credential_source_locations,
         visitor_class=visitor_class,

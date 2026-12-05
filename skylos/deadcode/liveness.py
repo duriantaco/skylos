@@ -743,9 +743,13 @@ def _sphinx_documented_method_keys(
     by_method: dict[str, set[tuple[str, str]]],
 ) -> set[tuple[str, str]]:
     referenced: set[tuple[str, str]] = set()
-    role_targets = [
+    if ":meth:`" not in text:
+        return referenced
+    role_targets = {
         match.group(1) for match in re.finditer(r"(?=:meth:`([^`]*)`)", text)
-    ]
+    }
+    if not role_targets:
+        return referenced
     for method_name, keys in by_method.items():
         if any(target.endswith(method_name) for target in role_targets):
             referenced.update(keys)

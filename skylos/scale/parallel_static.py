@@ -301,6 +301,8 @@ def _drain_pool(
                 file_options["_activity_index"] = index
             if not proc_kwargs.get("enable_dead_code", True):
                 file_options["enable_dead_code"] = False
+            if not proc_kwargs.get("include_source_lines", True):
+                file_options["include_source_lines"] = False
             fut = ex.submit(
                 worker_fn,
                 f,
@@ -375,6 +377,8 @@ def _worker(
     credential_source_locations=(),
     csharp_route_facts=None,
     enable_dead_code=True,
+    *,
+    include_source_lines=True,
 ):
     import multiprocessing
 
@@ -396,6 +400,7 @@ def _worker(
         enable_quality_rules=enable_quality_rules,
         enable_danger_rules=enable_danger_rules,
         enable_dead_code=enable_dead_code,
+        include_source_lines=include_source_lines,
         config_file=config_file,
         project_root=project_root,
         credential_source_locations=credential_source_locations,
@@ -422,6 +427,8 @@ def run_proc_file_parallel(
     _worker_fn=None,
     credential_source_locations=None,
     enable_dead_code=True,
+    *,
+    include_source_lines=True,
 ):
     if os.getenv("PYTEST_CURRENT_TEST") and _worker_fn is None:
         jobs = 1
@@ -449,6 +456,7 @@ def run_proc_file_parallel(
                 project_root=project_root,
                 credential_source_locations=credential_source_locations,
                 enable_dead_code=enable_dead_code,
+                include_source_lines=include_source_lines,
             )
         finally:
             security_units.reset(token)
@@ -472,6 +480,7 @@ def run_proc_file_parallel(
             _worker_fn=_worker_fn,
             credential_source_locations=credential_source_locations,
             enable_dead_code=enable_dead_code,
+            include_source_lines=include_source_lines,
         )
 
     proc_kwargs = {
@@ -482,6 +491,7 @@ def run_proc_file_parallel(
         "enable_quality_rules": enable_quality_rules,
         "enable_danger_rules": enable_danger_rules,
         "enable_dead_code": enable_dead_code,
+        "include_source_lines": include_source_lines,
         "config_file": config_file,
         "project_root": project_root,
         "credential_source_locations": credential_source_locations,
@@ -546,6 +556,8 @@ def _run_mixed_files_with_serial_go(
     _worker_fn=None,
     credential_source_locations=None,
     enable_dead_code=True,
+    *,
+    include_source_lines=True,
 ):
     go_files = []
     other_files = []
@@ -585,6 +597,7 @@ def _run_mixed_files_with_serial_go(
             _worker_fn=_worker_fn,
             credential_source_locations=credential_source_locations,
             enable_dead_code=enable_dead_code,
+            include_source_lines=include_source_lines,
         )
         for f, out in zip(other_files, other_outs):
             results[str(f)] = out
@@ -605,6 +618,7 @@ def _run_mixed_files_with_serial_go(
             project_root=project_root,
             credential_source_locations=credential_source_locations,
             enable_dead_code=enable_dead_code,
+            include_source_lines=include_source_lines,
         )
         for f, out in zip(go_files, go_outs):
             results[str(f)] = out
@@ -627,6 +641,8 @@ def _run_proc_files_serial(
     project_root=None,
     credential_source_locations=None,
     enable_dead_code=True,
+    *,
+    include_source_lines=True,
 ):
     outs = []
     csharp_routes = _csharp_route_facts(files, project_root, enable_danger_rules)
@@ -658,6 +674,7 @@ def _run_proc_files_serial(
                 enable_quality_rules=enable_quality_rules,
                 enable_danger_rules=enable_danger_rules,
                 enable_dead_code=enable_dead_code,
+                include_source_lines=include_source_lines,
                 config_file=config_file,
                 project_root=project_root,
                 **file_options,

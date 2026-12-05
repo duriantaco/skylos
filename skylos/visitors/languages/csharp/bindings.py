@@ -6,12 +6,19 @@ declaration before keeping its type or member alive.
 
 from __future__ import annotations
 
+import bisect
 import re
+from collections import defaultdict
+from collections.abc import Iterator
+from itertools import accumulate, chain
 
 from ._lex import matching_brace
 
 _IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
 _SPACE = re.compile(r"\s*")
+_VALUE_DELIM = re.compile(r"\s*[,);}]")
+_VAR_NEW_INIT = re.compile(r"=\s*new\s+(?P<type>[^();={}]+)\s*\(")
+_VALUE_BEFORE = re.compile(r"(?:[=(,]|=>|\breturn|[(,]\s*[A-Za-z_]\w*\s*:)\s*$")
 _INTERPOLATED_START = re.compile(r'(?:\$@|@\$|\$)"')
 _LOCAL_DECLARATION = re.compile(
     r"(?m)(?:^|(?<=[;{}]))\s*(?:const\s+)?"
@@ -166,70 +173,173 @@ def non_field_ranges(masked: str) -> list[tuple[int, int]]:
     return ranges
 
 
+def _build_span_index(
+    ranges: list[tuple[int, int]],
+) -> tuple[list[int], list[tuple[int, int]], list[int]]:
+    if not ranges:
+        return [], [], []
+    ordered = sorted(ranges, key=lambda item: item[0])
+    starts: list[int] = []
+    max_ends: list[int] = []
+    running_max = -1
+    for lo, hi in ordered:
+        starts.append(lo)
+        if hi > running_max:
+            running_max = hi
+        max_ends.append(running_max)
+    return starts, ordered, max_ends
+
+
+def _span_index_contains(
+    span_index: tuple[list[int], list[tuple[int, int]], list[int]], offset: int
+) -> bool:
+    starts, ordered, max_ends = span_index
+    idx = bisect.bisect_right(starts, offset) - 1
+    while idx >= 0 and max_ends[idx] > offset:
+        if ordered[idx][1] > offset:
+            return True
+        idx -= 1
+    return False
+
+
+def _matching_spans(
+    span_index: tuple[list[int], list[tuple[int, int]], list[int]], offset: int
+) -> list[tuple[int, int]]:
+    starts, ordered, max_ends = span_index
+    matches: list[tuple[int, int]] = []
+    idx = bisect.bisect_right(starts, offset) - 1
+    while idx >= 0 and max_ends[idx] > offset:
+        if ordered[idx][1] > offset:
+            matches.append(ordered[idx])
+        idx -= 1
+    return matches
+
+
 class ReferenceContext:
     def __init__(self, masked, type_ranges, namespace_ranges, destination=None):
+        from .core import _namespace_at, _TypeRanges
+
         self.masked = masked
-        self.type_ranges = type_ranges
+        self.type_ranges = (
+            type_ranges
+            if isinstance(type_ranges, _TypeRanges)
+            else _TypeRanges(list(type_ranges))
+        )
         self.namespace_ranges = namespace_ranges
         self.destination = destination if destination is not None else {}
         self.usings = list(_USING.finditer(masked))
+        self._using_specs = [
+            (
+                _namespace_at(namespace_ranges, directive.start("name")),
+                directive.group("name").replace("global::", ""),
+                directive.group("alias"),
+                bool(directive.group("static")),
+            )
+            for directive in self.usings
+        ]
+        self._namespace_usings_cache: dict[
+            str, tuple[list[str], dict[str, str], list[str]]
+        ] = {}
         self.receiver_types = []
-        self.shadows = _shadows(masked, type_ranges, self.receiver_types)
-        for name, type_name, lo, hi in _member_shadows(masked, type_ranges):
+        local_shadows = _shadows(masked, type_ranges, self.receiver_types)
+        self.shadows = list(local_shadows)
+        self._member_shadows_by_span: dict[tuple[int, int], list[str]] = defaultdict(
+            list
+        )
+        for name, type_name, lo, hi in _member_shadows(masked, self.type_ranges):
             self.shadows.append((name, lo, hi))
+            self._member_shadows_by_span[(lo, hi)].append(name)
             if type_name:
                 self.receiver_types.append((name, type_name, lo, hi))
+
+        local_ordered = sorted(local_shadows, key=lambda item: item[1])
+        self._local_shadow_starts = [item[1] for item in local_ordered]
+        self._local_shadow_items = local_ordered
+        self._local_shadow_max_ends = list(
+            accumulate((hi for _, _, hi in local_ordered), max)
+        )
+
+        self._shadows_by_name: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        for name, lo, hi in self.shadows:
+            self._shadows_by_name[name].append((lo, hi))
+        self._receiver_types_by_key: dict[tuple[str, int, int], set[str]] = defaultdict(
+            set
+        )
+        for name, type_name, lo, hi in self.receiver_types:
+            self._receiver_types_by_key[(name, lo, hi)].add(type_name)
+
+    def _usings_for_namespace(
+        self, namespace: str
+    ) -> tuple[list[str], dict[str, str], list[str]]:
+        cached = self._namespace_usings_cache.get(namespace)
+        if cached is not None:
+            return cached
+        aliases: dict[str, str] = {}
+        usings: list[str] = []
+        seen_usings: set[str] = set()
+        static_usings: list[str] = []
+        for scope, name, alias, is_static in self._using_specs:
+            if scope and namespace != scope and not namespace.startswith(scope + "."):
+                continue
+            if alias:
+                aliases[alias] = name
+            elif is_static:
+                static_usings.append(name)
+            elif name not in seen_usings:
+                seen_usings.add(name)
+                usings.append(name)
+        cached = (usings, aliases, static_usings)
+        self._namespace_usings_cache[namespace] = cached
+        return cached
+
+    def _local_shadows_at(self, offset: int) -> Iterator[tuple[str, int, int]]:
+        idx = bisect.bisect_right(self._local_shadow_starts, offset) - 1
+        while idx >= 0 and self._local_shadow_max_ends[idx] > offset:
+            name, lo, hi = self._local_shadow_items[idx]
+            if offset < hi:
+                yield name, lo, hi
+            idx -= 1
+
+    def _shadow_scopes_at(self, offset: int) -> dict[str, tuple[int, int]]:
+        member_shadows = (
+            (name, lo, hi)
+            for lo, hi, _, _ in self.type_ranges.enclosing_at(offset)
+            for name in self._member_shadows_by_span.get((lo, hi), ())
+        )
+        found: dict[str, tuple[int, int]] = {}
+        for name, lo, hi in chain(self._local_shadows_at(offset), member_shadows):
+            span = (lo, hi)
+            found[name] = max(found.get(name, span), span)
+        return found
 
     def record(self, reference: str, offset: int, *, spelling=None) -> None:
         from .core import _containing_type_range, _namespace_at
 
         owner = _containing_type_range(self.type_ranges, offset)
         namespace = _namespace_at(self.namespace_ranges, offset)
-        aliases = {}
-        usings = []
-        static_usings = []
-        for directive in self.usings:
-            scope = _namespace_at(self.namespace_ranges, directive.start("name"))
-            if scope and namespace != scope and not namespace.startswith(scope + "."):
-                continue
-            name = directive.group("name").replace("global::", "")
-            alias = directive.group("alias")
-            if alias:
-                aliases[alias] = name
-            elif directive.group("static"):
-                static_usings.append(name)
-            elif name not in usings:
-                usings.append(name)
+        usings, aliases, static_usings = self._usings_for_namespace(namespace)
         record = {
             "spelling": spelling
             if spelling is not None
             else reference.split(":", 1)[-1],
             "owner": owner[2] if owner else None,
             "namespace": namespace,
-            "usings": usings,
-            "aliases": aliases,
-            "static_usings": static_usings,
+            "usings": list(usings),
+            "aliases": dict(aliases),
+            "static_usings": list(static_usings),
             "offset": offset,
         }
-        shadowed = sorted({name for name, lo, hi in self.shadows if lo <= offset < hi})
-        record["shadowed_names"] = shadowed
+        shadowed = self._shadow_scopes_at(offset)
+        record["shadowed_names"] = sorted(shadowed)
         receiver = record["spelling"].split(".", 1)[0]
-        record["receiver_shadowed"] = receiver in shadowed
-        if record["receiver_shadowed"]:
+        scope = shadowed.get(receiver)
+        record["receiver_shadowed"] = scope is not None
+        if scope is not None:
             # Use the innermost declaration even when its type is unknown: an
             # untyped lambda parameter must not inherit an outer local's type.
-            scope = max(
-                (lo, hi)
-                for name, lo, hi in self.shadows
-                if name == receiver and lo <= offset < hi
-            )
-            types = {
-                type_name
-                for name, type_name, lo, hi in self.receiver_types
-                if name == receiver and (lo, hi) == scope
-            }
-            if len(types) == 1:
-                record["receiver_type"] = types.pop()
+            types = self._receiver_types_by_key.get((receiver, scope[0], scope[1]))
+            if types and len(types) == 1:
+                record["receiver_type"] = next(iter(types))
         self.destination.setdefault(reference, []).append(record)
 
 
@@ -280,16 +390,18 @@ def _member_shadows(masked: str, type_ranges):
         _PROPERTY_RE,
         _containing_type_range,
         _field_declarators,
-        _is_direct_member,
     )
 
-    excluded = non_field_ranges(masked)
+    excluded_index = _build_span_index(non_field_ranges(masked))
+    from .core import _brace_index
+
+    depths, _pairs = _brace_index(masked)
     for pattern in (_FIELD_RE, _PROPERTY_RE):
         for match in pattern.finditer(masked):
             owner = _containing_type_range(type_ranges, match.start())
-            if owner is None or not _is_direct_member(masked, owner, match.start()):
+            if owner is None or depths[match.start()] != depths[owner[0] + 1]:
                 continue
-            if any(lo <= match.start("name") < hi for lo, hi in excluded):
+            if _span_index_contains(excluded_index, match.start("name")):
                 continue
             type_name = _type_spelling(match.group("type"))
             if type_name in {
@@ -321,11 +433,14 @@ def _shadows(
     )
 
     shadows = []
-    parentheses = _paired_ranges(masked, "(", ")")
+    parentheses_index = _build_span_index(_paired_ranges(masked, "(", ")"))
+    from .core import _brace_index
+
+    _depths, brace_pairs = _brace_index(masked)
     for method in _METHOD_RE.finditer(masked):
         opening = method.end() - 1
         end = (
-            matching_brace(masked, opening)
+            brace_pairs.get(opening, -1)
             if masked[opening] == "{"
             else _declaration_semicolon(masked, opening)
         )
@@ -338,26 +453,36 @@ def _shadows(
                 (name, type_name, method.start("params"), end)
                 for name, type_name in _parameter_types(method.group("params")).items()
             )
+        block_stack = [opening] if masked[opening] == "{" else []
+        cursor = opening + 1
         for local in _LOCAL_DECLARATION.finditer(masked, opening + 1, end):
-            if local.group("type").split()[0] in _NON_TYPE_STATEMENT_WORDS or any(
-                lo <= local.start("name") < hi for lo, hi in parentheses
+            if local.group("type").split()[0] in _NON_TYPE_STATEMENT_WORDS or _span_index_contains(
+                parentheses_index, local.start("name")
             ):
                 continue
             # Restrict a local's shadow to its enclosing block, not the rest of
             # the type. Explicit qualified type names are resolved separately.
-            from .core import _containing_block_end
-
-            scope_end = _containing_block_end(masked, opening, local.start())
-            if scope_end is None:
+            if masked[opening] == "{":
+                target = local.start()
+                while cursor < target:
+                    ch = masked[cursor]
+                    if ch == "{":
+                        block_stack.append(cursor)
+                    elif ch == "}" and block_stack:
+                        block_stack.pop()
+                    cursor += 1
+                scope_end = (
+                    brace_pairs.get(block_stack[-1], -1) if block_stack else -1
+                )
+                if scope_end == -1:
+                    scope_end = end
+            else:
                 scope_end = end
             shadows.append((local.group("name"), local.start("name"), scope_end))
             if receiver_types is not None:
                 type_name = _type_spelling(local.group("type"))
                 if type_name == "var":
-                    initializer = re.match(
-                        r"=\s*new\s+(?P<type>[^();={}]+)\s*\(",
-                        masked[local.end() : scope_end],
-                    )
+                    initializer = _VAR_NEW_INIT.match(masked, local.end(), scope_end)
                     type_name = (
                         _type_spelling(initializer.group("type"))
                         if initializer is not None
@@ -426,18 +551,20 @@ def collect_binding_references(masked, type_ranges, declarations, state, append_
         _NAMESPACE_RE,
     )
 
-    shadows = (
-        state.context.shadows
-        if state.context is not None
-        else _shadows(masked, type_ranges)
-    )
-    signatures = _paired_ranges(masked, "(", ")")
+    if state.context is not None:
+        shadows_by_name = state.context._shadows_by_name
+    else:
+        shadows_by_name = defaultdict(list)
+        for bound, lo, hi in _shadows(masked, type_ranges):
+            shadows_by_name[bound].append((lo, hi))
+    signatures_index = _build_span_index(_paired_ranges(masked, "(", ")"))
     # Attribute lists occur at a declaration boundary, including parameters.
     attributes = re.compile(r"(?m)(?:^|(?<=[;{}(,\]]))\s*\[(?P<body>[^\]\n]*)\]")
     attribute_ranges = []
     ignored_ranges = [item.span() for item in _NAMESPACE_RE.finditer(masked)]
     if state.context is not None:
         ignored_ranges.extend(item.span() for item in state.context.usings)
+    ignored_index = _build_span_index(ignored_ranges)
     for attribute in attributes.finditer(masked):
         before = masked[max(0, attribute.start() - 80) : attribute.start()].rstrip()
         chained = (
@@ -471,20 +598,26 @@ def collect_binding_references(masked, type_ranges, declarations, state, append_
                     spelling=name,
                 )
 
+    attribute_index = _build_span_index(attribute_ranges)
+    types_by_simple: dict[str, set[str]] = defaultdict(set)
+    for item in type_ranges:
+        types_by_simple[item[2].rsplit(".", 1)[-1]].add(item[2])
+
     consumed = -1
     for token in _IDENTIFIER.finditer(masked):
         start = token.start()
         if start < consumed or start in declarations:
             continue
-        if any(lo <= start < hi for lo, hi in ignored_ranges):
+        if _span_index_contains(ignored_index, start):
             continue
         before = masked[max(0, start - 80) : start].rstrip()
         if before.endswith(".") or before.endswith("::"):
             continue
         name = token.group()
-        if any(bound == name and lo <= start < hi for bound, lo, hi in shadows):
+        name_shadows = shadows_by_name.get(name)
+        if name_shadows and any(lo <= start < hi for lo, hi in name_shadows):
             continue
-        if any(lo <= start < hi for lo, hi in attribute_ranges):
+        if _span_index_contains(attribute_index, start):
             continue
         names = [name]
         position = token.end()
@@ -512,11 +645,7 @@ def collect_binding_references(masked, type_ranges, declarations, state, append_
             if generic_receiver:
                 receiver = ".".join(names[:-1])
                 owner = _containing_type_range(type_ranges, start)
-                local = [
-                    item[2]
-                    for item in type_ranges
-                    if item[2].rsplit(".", 1)[-1] == names[-2]
-                ]
+                local = types_by_simple.get(names[-2], ())
                 exact = f"{owner[2]}.{receiver}" if owner else receiver
                 if exact in local:
                     append_ref("@type:" + exact, start, state, spelling=receiver)
@@ -534,16 +663,14 @@ def collect_binding_references(masked, type_ranges, declarations, state, append_
             # Bare names in value positions may be method-group conversions.
             # The project binder still requires an exact enclosing type or a
             # proven using-static provider; locals and parameters were removed.
-            if re.search(
-                r"(?:[=(,]|=>|\breturn|[(,]\s*[A-Za-z_]\w*\s*:)\s*$", before
-            ) and re.match(r"\s*[,);}]", masked[position:]):
+            if _VALUE_BEFORE.search(before) and _VALUE_DELIM.match(masked, position):
                 if not any(
-                    lo <= start < hi and _looks_like_signature(masked, lo, hi)
-                    for lo, hi in signatures
+                    _looks_like_signature(masked, lo, hi)
+                    for lo, hi in _matching_spans(signatures_index, start)
                 ):
                     append_ref("@member:" + name, start, state, spelling=name)
 
 
 def _looks_like_signature(masked: str, start: int, end: int) -> bool:
-    following = masked[end:].lstrip()
-    return following.startswith(("{", "=>"))
+    pos = _SPACE.match(masked, end).end()
+    return masked.startswith("{", pos) or masked.startswith("=>", pos)

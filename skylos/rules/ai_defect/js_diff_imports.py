@@ -345,7 +345,7 @@ class _Project:
         self.root = root
         self.added = {path: {line for line, _ in lines} for path, lines in added_files}
         self.status_checker = status_checker
-        self.resolver = MonorepoResolver(str(root))
+        self.resolver = MonorepoResolver(str(root), snapshot=True)
         self.unreachable = False
         self.lookups: dict[str, str] = {}
         self._registry_cache: dict[Path, tuple[bool, frozenset[str]]] = {}

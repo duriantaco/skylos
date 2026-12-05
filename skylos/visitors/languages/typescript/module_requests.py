@@ -183,11 +183,7 @@ def _proved_request_targets(raw_imports) -> dict[tuple[str, str], str]:
 
 
 class CachedModuleResolver:
-    """Reuse proved targets, then resolve a specifier once per importing directory.
-
-    Relative, tsconfig ``paths`` and package ``imports`` resolution all depend
-    only on the importer's directory, so the cache key is exact.
-    """
+    """Reuse proved targets and module resolutions within a single scan."""
 
     def __init__(self, resolver=None, *, ts_raw_imports=None) -> None:
         self.resolver = resolver
@@ -201,7 +197,9 @@ class CachedModuleResolver:
         if proved is not None:
             return proved
 
-        key = (source, os.path.dirname(importer))
+        # Bare imports may pick the tsconfig by the symlinked file's target.
+        scope = os.path.dirname(importer) if source.startswith(".") else importer
+        key = (source, scope)
         if key not in self._cache:
             try:
                 resolved = resolve_ts_module(source, importer, self.resolver)

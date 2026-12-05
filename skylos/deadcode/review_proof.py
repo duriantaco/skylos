@@ -6,13 +6,14 @@ import hashlib
 import json
 import os
 from collections import defaultdict, deque
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from skylos.core.review_context import review_config_projection
+from skylos.deadcode._reachability_graph import ReferenceGraph
 from skylos.deadcode.evidence import CLASSIFICATION_POLICY
-
 
 PROOF_SCHEMA = "skylos.dead-code-review-proof-v1"
 _MAX_SLICE_NODES = 4_096
@@ -28,6 +29,25 @@ class DeadCodeReviewProofContext:
     reverse_edges: Mapping[str, frozenset[str]]
     references_by_node: Mapping[str, tuple[dict[str, Any], ...]]
     incomplete_reason: str | None = None
+
+
+@dataclass(frozen=True, eq=False)
+class _ReverseEdges(Mapping[str, frozenset[str]]):
+    direct: Mapping[str, frozenset[str]]
+    named: Mapping[str, frozenset[str]]
+
+    def __getitem__(self, target: str) -> frozenset[str]:
+        if target in self.direct:
+            named = self.named.get(target)
+            return self.direct[target] if named is None else self.direct[target] | named
+        return self.named[target]
+
+    def __iter__(self) -> Iterator[str]:
+        yield from self.direct
+        yield from (target for target in self.named if target not in self.direct)
+
+    def __len__(self) -> int:
+        return len(self.direct.keys() | self.named.keys())
 
 
 def _canonical_digest(payload: Mapping[str, Any]) -> str:
@@ -66,6 +86,105 @@ def _relative_path(value: Any, root: Path) -> str | None:
         return None
 
 
+def _named_reverse_groups(
+    graph: ReferenceGraph,
+) -> tuple[dict[str, frozenset[str]] | None, int]:
+    owners_by_name: dict[str, set[str]] = defaultdict(set)
+    for owner, names in graph.uncertain_name_edges.items():
+        for name in names:
+            owners_by_name[name].add(str(owner))
+
+    groups: dict[str, frozenset[str]] = {}
+    edge_count = 0
+    for name, owners in owners_by_name.items():
+        targets = graph.name_targets(name)
+        shared = frozenset(owners)
+        edge_count += len(targets) * len(shared)
+        for target in targets:
+            key = str(target)
+            if key in groups:
+                return None, 0
+            groups[key] = shared
+        if edge_count > _MAX_INDEX_ITEMS:
+            break
+    return groups, edge_count
+
+
+def _index_reverse_edges(graph: ReferenceGraph) -> _ReverseEdges | None:
+    groups, edge_count = _named_reverse_groups(graph)
+    if edge_count > _MAX_INDEX_ITEMS:
+        return None
+    reverse: dict[str, set[str]] = defaultdict(set)
+    edge_count = _add_reverse_edges(reverse, graph.edges.items(), {}, edge_count)
+    if edge_count > _MAX_INDEX_ITEMS:
+        return None
+    # Definition names normally partition targets. A manually built graph can
+    # overlap buckets, so count its resolved union once per owner.
+    if groups is None:
+        uncertain = (
+            (owner, graph.uncertain_destinations(owner))
+            for owner in graph.iter_uncertain_owners()
+        )
+        groups = {}
+    else:
+        uncertain = graph.uncertain_edges.items()
+    if _add_reverse_edges(reverse, uncertain, groups, edge_count) > _MAX_INDEX_ITEMS:
+        return None
+    return _ReverseEdges(
+        {target: frozenset(owners) for target, owners in reverse.items()}, groups
+    )
+
+
+def _add_reverse_edges(
+    reverse: dict[str, set[str]],
+    edges: Iterable[tuple[str, set[str]]],
+    covered: Mapping[str, frozenset[str]],
+    edge_count: int,
+) -> int:
+    for owner, destinations in edges:
+        owner = str(owner)
+        for destination in destinations:
+            target = str(destination)
+            if owner in covered.get(target, ()):
+                continue
+            edge_count += 1
+            if edge_count > _MAX_INDEX_ITEMS:
+                return edge_count
+            reverse[target].add(owner)
+    return edge_count
+
+
+def _reference_record(reference: Any, relative: str) -> dict[str, str | None]:
+    target = getattr(reference, "target", None)
+    owner = getattr(reference, "owner", None)
+    # Line movement leaves the ownership and resolution proof unchanged.
+    return {
+        "file": relative,
+        "name": str(getattr(reference, "name", ""))[:500],
+        "target": str(target) if target is not None else None,
+        "owner": str(owner) if owner is not None else None,
+    }
+
+
+def _index_references(
+    graph: ReferenceGraph, root: Path
+) -> tuple[dict[str, tuple[dict[str, Any], ...]], str | None]:
+    references_by_node: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    reference_count = 0
+    for (path, _line), references in graph.references.items():
+        relative = _relative_path(path, root)
+        if relative is None:
+            return {}, "invalid_reference_path"
+        reference_count += len(references)
+        if reference_count > _MAX_INDEX_ITEMS:
+            return {}, "proof_reference_index_limit_exceeded"
+        for reference in references:
+            record = _reference_record(reference, relative)
+            for node in {record["target"], record["owner"]} - {None}:
+                references_by_node[str(node)].append(record)
+    return {key: tuple(value) for key, value in references_by_node.items()}, None
+
+
 def prepare_dead_code_review_proofs(analyzer: Any) -> DeadCodeReviewProofContext:
     """Index shared graph inputs once for all findings in an analysis."""
     report = getattr(analyzer, "_python_reachability_report", None)
@@ -78,86 +197,86 @@ def prepare_dead_code_review_proofs(analyzer: Any) -> DeadCodeReviewProofContext
             report, None, {}, {}, "invalid_project_root"
         )
 
-    reverse: dict[str, set[str]] = defaultdict(set)
-    edge_count = 0
-    for edge_map in (report.graph.edges, report.graph.uncertain_edges):
-        for owner, destinations in edge_map.items():
-            for destination in destinations:
-                edge_count += 1
-                if edge_count > _MAX_INDEX_ITEMS:
-                    return DeadCodeReviewProofContext(
-                        report, root, {}, {}, "proof_graph_limit_exceeded"
-                    )
-                reverse[str(destination)].add(str(owner))
+    reverse = _index_reverse_edges(report.graph)
+    if reverse is None:
+        return DeadCodeReviewProofContext(
+            report, root, {}, {}, "proof_graph_limit_exceeded"
+        )
 
-    references_by_node: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    reference_count = 0
-    for (path, _line), references in report.graph.references.items():
-        relative = _relative_path(path, root)
-        if relative is None:
-            return DeadCodeReviewProofContext(
-                report, root, {}, {}, "invalid_reference_path"
-            )
-        for reference in references:
-            target = getattr(reference, "target", None)
-            owner = getattr(reference, "owner", None)
-            record = {
-                # Line numbers are deliberately omitted so formatting-only
-                # movement leaves the ownership/resolution proof unchanged.
-                "file": relative,
-                "name": str(getattr(reference, "name", ""))[:500],
-                "target": str(target) if target is not None else None,
-                "owner": str(owner) if owner is not None else None,
-            }
-            for node in {record["target"], record["owner"]} - {None}:
-                references_by_node[str(node)].append(record)
-            reference_count += 1
-            if reference_count > _MAX_INDEX_ITEMS:
-                return DeadCodeReviewProofContext(
-                    report,
-                    root,
-                    {},
-                    {},
-                    "proof_reference_index_limit_exceeded",
-                )
+    references_by_node, reason = _index_references(report.graph, root)
+    if reason:
+        return DeadCodeReviewProofContext(report, root, {}, {}, reason)
 
     return DeadCodeReviewProofContext(
         report=report,
         root=root,
-        reverse_edges={key: frozenset(value) for key, value in reverse.items()},
-        references_by_node={
-            key: tuple(value) for key, value in references_by_node.items()
-        },
+        reverse_edges=reverse,
+        references_by_node=references_by_node,
     )
 
 
 def _inbound_slice(
     context: DeadCodeReviewProofContext, target: str
 ) -> tuple[set[str], bool]:
-
+    expanded: set[frozenset[str]] = set()
     nodes = {target}
     pending = deque([target])
     while pending:
         destination = pending.popleft()
-        for owner in context.reverse_edges.get(destination, ()):
-            if owner in nodes:
+        for owners in _reverse_owner_groups(context.reverse_edges, destination):
+            if not owners or owners in expanded:
                 continue
-            nodes.add(owner)
+            if len(owners) > _MAX_SLICE_NODES:
+                return set(), False
+            expanded.add(owners)
+            unseen = owners.difference(nodes)
+            nodes.update(unseen)
             if len(nodes) > _MAX_SLICE_NODES:
                 return set(), False
-            pending.append(owner)
+            pending.extend(unseen)
     return nodes, True
 
 
+def _reverse_owner_groups(
+    reverse: Mapping[str, frozenset[str]], destination: str
+) -> tuple[frozenset[str] | None, ...]:
+    if isinstance(reverse, _ReverseEdges):
+        return reverse.direct.get(destination), reverse.named.get(destination)
+    return (reverse.get(destination),)
+
+
 def _edge_records(edge_map: Any, nodes: set[str]) -> list[list[str]] | None:
+    return _edge_records_from(lambda owner: edge_map.get(owner, ()), nodes)
+
+
+def _edge_records_from(
+    destinations: Callable[[str], Iterable[str]], nodes: set[str]
+) -> list[list[str]] | None:
     records: list[list[str]] = []
     for owner in sorted(nodes):
-        for destination in sorted(edge_map.get(owner, ())):
-            if destination in nodes:
-                records.append([owner, str(destination)])
-                if len(records) > _MAX_SLICE_EDGES:
-                    return None
+        for destination in sorted(destinations(owner)):
+            if destination not in nodes:
+                continue
+            records.append([owner, str(destination)])
+            if len(records) > _MAX_SLICE_EDGES:
+                return None
     return records
+
+
+def _uncertain_edge_records(
+    graph: ReferenceGraph, nodes: set[str]
+) -> list[list[str]] | None:
+    targets_by_name: dict[str, frozenset[str]] = {}
+
+    def destinations(owner: str) -> set[str]:
+        targets = nodes.intersection(graph.uncertain_edges.get(owner, ()))
+        for name in graph.uncertain_name_edges.get(owner, ()):
+            if name not in targets_by_name:
+                targets_by_name[name] = graph.name_targets(name).intersection(nodes)
+            targets.update(targets_by_name[name])
+        return targets
+
+    return _edge_records_from(destinations, nodes)
 
 
 def _reference_records(
@@ -229,9 +348,7 @@ def build_dead_code_review_proof(
 
     nodes, bounded = _inbound_slice(context, key)
     proven_edges = _edge_records(report.graph.edges, nodes) if bounded else None
-    uncertain_edges = (
-        _edge_records(report.graph.uncertain_edges, nodes) if bounded else None
-    )
+    uncertain_edges = _uncertain_edge_records(report.graph, nodes) if bounded else None
     root = context.root
     references = _reference_records(context, nodes) if bounded else None
     if (
