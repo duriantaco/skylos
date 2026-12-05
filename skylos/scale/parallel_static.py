@@ -4,6 +4,10 @@ import logging
 from pathlib import Path
 import signal
 
+from skylos.analysis.ast_cache import (
+    in_python_ast_cache_session,
+    python_ast_cache_session,
+)
 from skylos.analysis.progress import active_file, forward_activity
 from skylos.analysis.worker_cache import SecurityUnitCache, security_units
 from skylos.scale.safe_spawn import no_cwd_imports_in_children
@@ -41,11 +45,44 @@ def _active_paths(flags, files):
     return tuple(paths)
 
 
+_worker_ast_session = None
+
+
+def _enter_worker_ast_session(enabled: bool) -> None:
+    global _worker_ast_session
+    if not enabled or in_python_ast_cache_session():
+        return
+    import atexit
+
+    session = python_ast_cache_session()
+    session.__enter__()
+    _worker_ast_session = session
+    atexit.register(_exit_worker_ast_session)
+
+
+def _exit_worker_ast_session() -> None:
+    global _worker_ast_session
+    if _worker_ast_session is None:
+        return
+    session, _worker_ast_session = _worker_ast_session, None
+    session.__exit__(None, None, None)
+
+
+def _init_worker_with_ast_cache() -> None:
+    _ignore_sigint()
+    _enter_worker_ast_session(True)
+
+
 def _init_observed_worker(flags, worker_fn):
     global _worker_activity_flags, _observed_worker_fn
     _ignore_sigint()
     _worker_activity_flags = flags
     _observed_worker_fn = worker_fn
+
+
+def _init_observed_worker_with_ast_cache(flags, worker_fn):
+    _init_observed_worker(flags, worker_fn)
+    _enter_worker_ast_session(True)
 
 
 def _run_observed_worker(*args, _activity_index, **kwargs):
@@ -77,7 +114,12 @@ def _run_pool_in_safe_env(
     broken = []
     activity_hook = getattr(progress, "parallel_activity", None)
     flags = None
-    pool_options = {"initializer": _ignore_sigint}
+    use_ast_cache_session = in_python_ast_cache_session()
+    pool_options = {
+        "initializer": (
+            _init_worker_with_ast_cache if use_ast_cache_session else _ignore_sigint
+        ),
+    }
     if activity_hook is not None:
         try:
             from multiprocessing import RawArray
@@ -87,7 +129,12 @@ def _run_pool_in_safe_env(
             logger.debug("Worker activity unavailable", exc_info=True)
         else:
             pool_options.update(
-                initializer=_init_observed_worker, initargs=(flags, worker_fn)
+                initializer=(
+                    _init_observed_worker_with_ast_cache
+                    if use_ast_cache_session
+                    else _init_observed_worker
+                ),
+                initargs=(flags, worker_fn),
             )
             worker_fn = _run_observed_worker
     ex = ProcessPoolExecutor(max_workers=jobs, **pool_options)
@@ -195,6 +242,8 @@ def _drain_pool(
             )
             if activity_flags is not None:
                 file_options["_activity_index"] = index
+            if not proc_kwargs.get("enable_dead_code", True):
+                file_options["enable_dead_code"] = False
             fut = ex.submit(
                 worker_fn,
                 f,
@@ -268,6 +317,7 @@ def _worker(
     project_root=None,
     credential_source_locations=(),
     csharp_route_facts=None,
+    enable_dead_code=True,
 ):
     import multiprocessing
 
@@ -288,6 +338,7 @@ def _worker(
         collect_architecture_metrics=collect_architecture_metrics,
         enable_quality_rules=enable_quality_rules,
         enable_danger_rules=enable_danger_rules,
+        enable_dead_code=enable_dead_code,
         config_file=config_file,
         project_root=project_root,
         credential_source_locations=credential_source_locations,
@@ -313,6 +364,7 @@ def run_proc_file_parallel(
     project_root=None,
     _worker_fn=None,
     credential_source_locations=None,
+    enable_dead_code=True,
 ):
     import os
 
@@ -341,6 +393,7 @@ def run_proc_file_parallel(
                 config_file=config_file,
                 project_root=project_root,
                 credential_source_locations=credential_source_locations,
+                enable_dead_code=enable_dead_code,
             )
         finally:
             security_units.reset(token)
@@ -363,6 +416,7 @@ def run_proc_file_parallel(
             project_root=project_root,
             _worker_fn=_worker_fn,
             credential_source_locations=credential_source_locations,
+            enable_dead_code=enable_dead_code,
         )
 
     proc_kwargs = {
@@ -372,6 +426,7 @@ def run_proc_file_parallel(
         "collect_architecture_metrics": collect_architecture_metrics,
         "enable_quality_rules": enable_quality_rules,
         "enable_danger_rules": enable_danger_rules,
+        "enable_dead_code": enable_dead_code,
         "config_file": config_file,
         "project_root": project_root,
         "credential_source_locations": credential_source_locations,
@@ -440,6 +495,7 @@ def _run_mixed_files_with_serial_go(
     project_root=None,
     _worker_fn=None,
     credential_source_locations=None,
+    enable_dead_code=True,
 ):
     go_files = []
     other_files = []
@@ -478,6 +534,7 @@ def _run_mixed_files_with_serial_go(
             project_root=project_root,
             _worker_fn=_worker_fn,
             credential_source_locations=credential_source_locations,
+            enable_dead_code=enable_dead_code,
         )
         for f, out in zip(other_files, other_outs):
             results[str(f)] = out
@@ -497,6 +554,7 @@ def _run_mixed_files_with_serial_go(
             config_file=config_file,
             project_root=project_root,
             credential_source_locations=credential_source_locations,
+            enable_dead_code=enable_dead_code,
         )
         for f, out in zip(go_files, go_outs):
             results[str(f)] = out
@@ -518,6 +576,7 @@ def _run_proc_files_serial(
     config_file=None,
     project_root=None,
     credential_source_locations=None,
+    enable_dead_code=True,
 ):
     outs = []
     csharp_routes = _csharp_route_facts(files, project_root, enable_danger_rules)
@@ -548,6 +607,7 @@ def _run_proc_files_serial(
                 collect_architecture_metrics=collect_architecture_metrics,
                 enable_quality_rules=enable_quality_rules,
                 enable_danger_rules=enable_danger_rules,
+                enable_dead_code=enable_dead_code,
                 config_file=config_file,
                 project_root=project_root,
                 **file_options,

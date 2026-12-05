@@ -29,7 +29,7 @@ class ReceiverResolver:
     MAX_FILE_BYTES = 2_000_000
     MAX_DEPTH = 16
 
-    def __init__(self, module, file_path, project_root=None):
+    def __init__(self, module, file_path, project_root=None, *, shared_modules=None):
         self.path = Path(file_path).absolute()
         if project_root is None:
             project_root = self.path.parent
@@ -47,11 +47,22 @@ class ReceiverResolver:
         if (self.root / "src").is_dir():
             self.search_roots.append(self.root / "src")
         self.modules = {}
+        self._shared_modules = shared_modules
         self._unavailable_modules = set()
-        self.main = _Module(module, self.path, self._module_name(self.path))
-        self.modules[str(self.path)] = self.main
+        main_key = str(self.path)
+        shared_main = (
+            shared_modules.get(main_key) if shared_modules is not None else None
+        )
+        if shared_main is not None and shared_main.tree is module:
+            self.main = shared_main
+        else:
+            self.main = _Module(module, self.path, self._module_name(self.path))
+            if shared_modules is not None and main_key not in shared_modules:
+                shared_modules[main_key] = self.main
+        self.modules[main_key] = self.main
         self._effect_cache = {}
         self._bound_receiver_context = {}
+        self._class_safe_cache = {}
 
     def _module_name(self, path):
         for root in reversed(self.search_roots):
@@ -96,6 +107,11 @@ class ReceiverResolver:
             return self.modules[key]
         if len(self.modules) >= self.MAX_FILES:
             return None
+        if self._shared_modules is not None and key in self._shared_modules:
+            module = self._shared_modules[key]
+            self.modules[key] = module
+            self._unavailable_modules.discard(name)
+            return module
         try:
             text = read_project_text_no_symlink(
                 self.root, path, max_bytes=self.MAX_FILE_BYTES, newline=""
@@ -107,6 +123,8 @@ class ReceiverResolver:
             return None
         module = _Module(tree, path, name)
         self.modules[key] = module
+        if self._shared_modules is not None:
+            self._shared_modules[key] = module
         self._unavailable_modules.discard(name)
         return module
 
@@ -125,6 +143,16 @@ class ReceiverResolver:
         return ".".join(parts)
 
     def _class_safe(self, ref):
+        node = ref.node
+        node_id = id(node)
+        cached = self._class_safe_cache.get(node_id)
+        if cached is not None:
+            return cached
+        result = self._compute_class_safe(ref)
+        self._class_safe_cache[node_id] = result
+        return result
+
+    def _compute_class_safe(self, ref):
         node = ref.node
         if not isinstance(node, ast.ClassDef) or node.decorator_list or node.keywords:
             return False

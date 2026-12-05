@@ -950,10 +950,28 @@ def _resolve_secret_config_candidate(path: Path, root: Path) -> Path | None:
     return resolved
 
 
+def _walk_secret_config_dir(target: Path, root: Path, excluded: set[str] | None):
+    for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+        base = Path(dirpath)
+        kept = []
+        for dirname in dirnames:
+            child = base / dirname
+            if excluded and should_exclude_path(child, root, excluded):
+                continue
+            if child.is_symlink():
+                yield child
+                continue
+            kept.append(dirname)
+        dirnames[:] = kept
+        for filename in filenames:
+            yield base / filename
+
+
 def _iter_secret_config_candidates(
     root: Path,
     scan_target,
     changed_files: set[str] | None,
+    excluded: set[str] | None = None,
 ):
     if changed_files is not None:
         for candidate in _normalize_secret_changed_files(
@@ -966,7 +984,7 @@ def _iter_secret_config_candidates(
         if target.is_file() or target.is_symlink() or not target.is_dir():
             yield target
         elif target.is_dir():
-            yield from target.rglob("*")
+            yield from _walk_secret_config_dir(target, root, excluded)
 
 
 def _absolute_secret_scan_targets(scan_target) -> tuple[Path, ...]:
@@ -1265,7 +1283,8 @@ def _scan_secret_config_candidates(
     from itertools import chain
 
     for candidate in chain(
-        _iter_secret_config_candidates(root, scan_target, changed_files), included
+        _iter_secret_config_candidates(root, scan_target, changed_files, excluded),
+        included,
     ):
         findings.extend(
             _scan_secret_config_candidate(
@@ -4584,6 +4603,7 @@ class Skylos:
         analysis_errors=None,
         include_review_proofs=False,
         review_config=None,
+        enable_dead_code=True,
     ):
         from skylos.reporting.result_builder import build_analysis_result
 
@@ -4619,6 +4639,7 @@ class Skylos:
             analysis_errors=analysis_errors,
             include_review_proofs=include_review_proofs,
             review_config=review_config,
+            enable_dead_code=enable_dead_code,
         )
 
     @releases_python_ast_cache
@@ -4651,6 +4672,7 @@ class Skylos:
         all_advice=True,
         changed_file_exclude_folders=None,
         config_exclude_folders=None,
+        enable_dead_code=True,
     ) -> str:
         if not isinstance(path, (str, list, tuple)):
             raise TypeError(
@@ -4896,7 +4918,7 @@ class Skylos:
                         *(["security"] if enable_danger else []),
                         *(["quality"] if enable_quality else []),
                         *(["ai_defects"] if enable_ai_defects else []),
-                        "dead_code",
+                        *(["dead_code"] if enable_dead_code else []),
                         *(["dependencies"] if enable_sca else []),
                         *(["secrets"] if enable_secrets else []),
                     ],
@@ -5456,6 +5478,7 @@ class Skylos:
                 collect_architecture_metrics=enable_quality,
                 enable_quality_rules=enable_quality,
                 enable_danger_rules=enable_danger,
+                enable_dead_code=enable_dead_code,
                 config_file=config_file,
                 project_root=project_root,
                 credential_source_locations=credential_source_locations,
@@ -6008,137 +6031,142 @@ class Skylos:
 
         self.pattern_trackers = pattern_trackers
 
-        start_phase(progress_callback, "framework analysis")
-        _suppress_django_admin_stubs(empty_files, file_contexts, root)
-
         self._global_abc_classes = set()
         self._global_protocol_classes = set()
         self._global_abstract_methods = {}
         self._global_abc_implementers = {}
         self._global_protocol_implementers = {}
         self._global_protocol_method_names = {}
-        self._global_django_path_converter_classes = find_django_converter_classes(
-            self.defs, files, root, progress_callback=progress_callback
-        )
-        start_phase(progress_callback, "framework analysis")
+        self._global_django_path_converter_classes = set()
         self._global_dependency_alias_names = set()
-
-        from skylos.deadcode.fastapi_evidence import reconcile_fastapi_evidence
-
-        self._fastapi_liveness_report = reconcile_fastapi_evidence(
-            self.defs,
-            file_contexts,
-            self.refs,
-            files,
-            root,
-            closed_world=(
-                not analysis_errors and self._has_complete_python_reachability_scope()
-            ),
-        )
-
-        from skylos.deadcode.web_framework_liveness import (
-            reconcile_flask_blueprint_decorators,
-        )
-
-        if not analysis_errors and self._has_complete_python_reachability_scope():
-            reconcile_flask_blueprint_decorators(
-                self.defs, file_contexts, self.refs, files, root
-            )
-
-        for defs, test_flags, framework_flags, file, mod, cfg in file_contexts:
-            self._global_dependency_alias_names.update(
-                getattr(framework_flags, "dependency_alias_names", set())
-            )
-            self._global_abc_classes.update(
-                getattr(framework_flags, "abc_classes", set())
-            )
-            self._global_protocol_classes.update(
-                getattr(framework_flags, "protocol_classes", set())
-            )
-
-            for cls, methods in getattr(
-                framework_flags, "abstract_methods", {}
-            ).items():
-                if cls not in self._global_abstract_methods:
-                    self._global_abstract_methods[cls] = set()
-                self._global_abstract_methods[cls].update(methods)
-
-            for cls, parents in getattr(
-                framework_flags, "abc_implementers", {}
-            ).items():
-                if cls not in self._global_abc_implementers:
-                    self._global_abc_implementers[cls] = []
-                self._global_abc_implementers[cls].extend(parents)
-
-            for cls, parents in getattr(
-                framework_flags, "protocol_implementers", {}
-            ).items():
-                if cls not in self._global_protocol_implementers:
-                    self._global_protocol_implementers[cls] = []
-                self._global_protocol_implementers[cls].extend(parents)
-
-            for cls, methods in getattr(
-                framework_flags, "protocol_method_names", {}
-            ).items():
-                if cls not in self._global_protocol_method_names:
-                    self._global_protocol_method_names[cls] = set()
-                self._global_protocol_method_names[cls].update(methods)
-
+        self._fastapi_liveness_report = None
         self._duck_typed_implementers = set()
+        self._dotted_variable_simple_name_counts = Counter()
+        self._module_variable_names = set()
 
-        class_methods = {}
-        for def_obj in self.defs.values():
-            if def_obj.type == "method" and "." in def_obj.name:
-                parts = def_obj.name.split(".")
-                if len(parts) >= 2:
-                    class_name = parts[-2]
-                    method_name = parts[-1]
-                    if class_name not in class_methods:
-                        class_methods[class_name] = set()
-                    class_methods[class_name].add(method_name)
+        if enable_dead_code:
+            start_phase(progress_callback, "framework analysis")
+            _suppress_django_admin_stubs(empty_files, file_contexts, root)
 
-        for class_name, methods in class_methods.items():
-            if class_name in self._global_protocol_classes:
-                continue
+            self._global_django_path_converter_classes = find_django_converter_classes(
+                self.defs, files, root, progress_callback=progress_callback
+            )
+            start_phase(progress_callback, "framework analysis")
 
-            if class_name in self._global_protocol_implementers:
-                continue
+            from skylos.deadcode.fastapi_evidence import reconcile_fastapi_evidence
 
-            for protocol_methods in self._global_protocol_method_names.values():
-                if not protocol_methods or len(protocol_methods) < 3:
+            self._fastapi_liveness_report = reconcile_fastapi_evidence(
+                self.defs,
+                file_contexts,
+                self.refs,
+                files,
+                root,
+                closed_world=(
+                    not analysis_errors and self._has_complete_python_reachability_scope()
+                ),
+            )
+
+            from skylos.deadcode.web_framework_liveness import (
+                reconcile_flask_blueprint_decorators,
+            )
+
+            if not analysis_errors and self._has_complete_python_reachability_scope():
+                reconcile_flask_blueprint_decorators(
+                    self.defs, file_contexts, self.refs, files, root
+                )
+
+            for defs, test_flags, framework_flags, file, mod, cfg in file_contexts:
+                self._global_dependency_alias_names.update(
+                    getattr(framework_flags, "dependency_alias_names", set())
+                )
+                self._global_abc_classes.update(
+                    getattr(framework_flags, "abc_classes", set())
+                )
+                self._global_protocol_classes.update(
+                    getattr(framework_flags, "protocol_classes", set())
+                )
+
+                for cls, methods in getattr(
+                    framework_flags, "abstract_methods", {}
+                ).items():
+                    if cls not in self._global_abstract_methods:
+                        self._global_abstract_methods[cls] = set()
+                    self._global_abstract_methods[cls].update(methods)
+
+                for cls, parents in getattr(
+                    framework_flags, "abc_implementers", {}
+                ).items():
+                    if cls not in self._global_abc_implementers:
+                        self._global_abc_implementers[cls] = []
+                    self._global_abc_implementers[cls].extend(parents)
+
+                for cls, parents in getattr(
+                    framework_flags, "protocol_implementers", {}
+                ).items():
+                    if cls not in self._global_protocol_implementers:
+                        self._global_protocol_implementers[cls] = []
+                    self._global_protocol_implementers[cls].extend(parents)
+
+                for cls, methods in getattr(
+                    framework_flags, "protocol_method_names", {}
+                ).items():
+                    if cls not in self._global_protocol_method_names:
+                        self._global_protocol_method_names[cls] = set()
+                    self._global_protocol_method_names[cls].update(methods)
+
+            class_methods = {}
+            for def_obj in self.defs.values():
+                if def_obj.type == "method" and "." in def_obj.name:
+                    parts = def_obj.name.split(".")
+                    if len(parts) >= 2:
+                        class_name = parts[-2]
+                        method_name = parts[-1]
+                        if class_name not in class_methods:
+                            class_methods[class_name] = set()
+                        class_methods[class_name].add(method_name)
+
+            for class_name, methods in class_methods.items():
+                if class_name in self._global_protocol_classes:
                     continue
 
-                matching = methods & protocol_methods
-                match_ratio = len(matching) / len(protocol_methods)
+                if class_name in self._global_protocol_implementers:
+                    continue
 
-                if match_ratio >= 0.7 and len(matching) >= 3:
-                    self._duck_typed_implementers.add(class_name)
-                    break
+                for protocol_methods in self._global_protocol_method_names.values():
+                    if not protocol_methods or len(protocol_methods) < 3:
+                        continue
 
-        self._dotted_variable_simple_name_counts = Counter(
-            definition.simple_name
-            for definition in self.defs.values()
-            if definition.type == "variable" and "." in definition.name
-        )
-        module_by_file = {
-            str(path): module
-            for path, module in (
-                getattr(self, "_module_names_by_file", None) or {}
-            ).items()
-        }
-        self._module_variable_names = {
-            definition.name
-            for definition in self.defs.values()
-            if definition.type == "variable"
-            and "." in definition.name
-            and module_by_file.get(str(definition.filename))
-            == definition.name.rsplit(".", 1)[0]
-        }
+                    matching = methods & protocol_methods
+                    match_ratio = len(matching) / len(protocol_methods)
 
-        for defs, test_flags, framework_flags, file, mod, cfg in file_contexts:
-            _annotate_dead_code_evidence_sources(defs, test_flags, framework_flags)
-            for definition in defs:
-                apply_penalties(self, definition, test_flags, framework_flags, cfg)
+                    if match_ratio >= 0.7 and len(matching) >= 3:
+                        self._duck_typed_implementers.add(class_name)
+                        break
+
+            self._dotted_variable_simple_name_counts = Counter(
+                definition.simple_name
+                for definition in self.defs.values()
+                if definition.type == "variable" and "." in definition.name
+            )
+            module_by_file = {
+                str(path): module
+                for path, module in (
+                    getattr(self, "_module_names_by_file", None) or {}
+                ).items()
+            }
+            self._module_variable_names = {
+                definition.name
+                for definition in self.defs.values()
+                if definition.type == "variable"
+                and "." in definition.name
+                and module_by_file.get(str(definition.filename))
+                == definition.name.rsplit(".", 1)[0]
+            }
+
+            for defs, test_flags, framework_flags, file, mod, cfg in file_contexts:
+                _annotate_dead_code_evidence_sources(defs, test_flags, framework_flags)
+                for definition in defs:
+                    apply_penalties(self, definition, test_flags, framework_flags, cfg)
 
         if enable_danger:
             start_phase(progress_callback, "configuration checks")
@@ -7047,22 +7075,38 @@ class Skylos:
                 )
             )
 
-        start_phase(progress_callback, "project imports")
-        from skylos.visitors.languages.typescript.resolve import MonorepoResolver
+        monorepo_resolver = None
+        component_import_coverage = {}
+        sveltekit_export_bindings = None
+        self._ts_framework_entry_points = set()
+        self._ts_framework_reexport_reads = {}
+        self._ts_all_raw_imports = ts_raw_imports
+        self._ts_module_requests = None
+        self._ts_module_resolver = None
+        self._unresolved_import_analysis = None
+        self._browser_script_entry_files = set()
+        self._ts_file_importers_of = {}
+        self._ts_file_wildcard_edges = {}
 
-        monorepo_resolver = MonorepoResolver(str(self._project_root))
-        try:
-            from skylos.deadcode.browser_refs import collect_mdx_ts_imports
+        if enable_dead_code or enable_quality or enable_ai_defects:
+            start_phase(progress_callback, "project imports")
+            from skylos.visitors.languages.typescript.resolve import MonorepoResolver
 
-            mdx_raw_imports = collect_mdx_ts_imports(
-                Path(root),
-                files,
-                exclude_folders=exclude_folders,
-            )
-            ts_raw_imports.update(mdx_raw_imports)
-        except Exception:
-            if os.getenv("SKYLOS_DEBUG"):
-                logger.error("MDX component import graph scan failed", exc_info=True)
+            monorepo_resolver = MonorepoResolver(str(self._project_root))
+
+        if enable_dead_code or enable_quality:
+            try:
+                from skylos.deadcode.browser_refs import collect_mdx_ts_imports
+
+                mdx_raw_imports = collect_mdx_ts_imports(
+                    Path(root),
+                    files,
+                    exclude_folders=exclude_folders,
+                )
+                ts_raw_imports.update(mdx_raw_imports)
+            except Exception:
+                if os.getenv("SKYLOS_DEBUG"):
+                    logger.error("MDX component import graph scan failed", exc_info=True)
 
         if enable_ai_defects:
             from skylos.rules.ai_defect.js_api_hallucination import (
@@ -7100,450 +7144,490 @@ class Skylos:
                     if os.getenv("SKYLOS_DEBUG"):
                         logger.error("JS API hallucination scan failed", exc_info=True)
 
-        from skylos.deadcode.sveltekit import discover_sveltekit_entries
-        from skylos.deadcode.sveltekit_aliases import (
-            resolve_sveltekit_entry_imports,
-            sveltekit_resolver,
-        )
-
-        sveltekit = discover_sveltekit_entries(
-            project_root, files, exclude_folders=exclude_folders
-        )
-        component_root = Path(root).resolve()
-        entry_components = {
-            component
-            for component in sveltekit.components
-            if Path(component).is_relative_to(component_root)
-        }
-        self._ts_framework_entry_points = set(sveltekit.module_exports) | entry_components
-        self._ts_framework_reexport_reads = sveltekit.reexport_reads
-        framework_resolver = sveltekit_resolver(monorepo_resolver, sveltekit.lib_directories)
-
-        component_import_coverage = {}
-        try:
-            from skylos.deadcode.component_imports import expand_component_imports
-
-            component_imports, component_import_coverage = expand_component_imports(
-                Path(root),
-                files,
-                ts_raw_imports,
-                resolver=monorepo_resolver,
-                exclude_folders=exclude_folders,
-                framework_entries=self._ts_framework_entry_points,
-                framework_resolver=framework_resolver,
-            )
-            for importer, entries in component_imports.items():
-                ts_raw_imports.setdefault(importer, []).extend(entries)
-            from skylos.deadcode.component_imports import (
-                expand_framework_component_imports,
+        graph_resolver = monorepo_resolver
+        file_replacements = []
+        if enable_dead_code or enable_quality:
+            from skylos.deadcode.sveltekit import discover_sveltekit_entries
+            from skylos.deadcode.sveltekit_aliases import (
+                resolve_sveltekit_entry_imports,
+                sveltekit_resolver,
             )
 
-            # Pages, layouts and auto-registered components are graph roots
-            # (their imports are reachable), like MDX documents above.
-            for component, entries in expand_framework_component_imports(
-                Path(root),
-                files,
-                ts_raw_imports,
-                resolver=monorepo_resolver,
-                exclude_folders=exclude_folders,
-                sveltekit_explicit_packages=sveltekit.configured_packages,
-                framework_entries=entry_components,
-            ).items():
-                ts_raw_imports.setdefault(component, []).extend(entries)
-        except Exception as error:
-            component_import_coverage = {
-                "scope": "component_import_graph", "status": "incomplete", "complete": False,
-                "issues": [{"reason": "component_import_scan_failed", "error_type": type(error).__name__}],
+            sveltekit = discover_sveltekit_entries(
+                project_root, files, exclude_folders=exclude_folders
+            )
+            sveltekit_export_bindings = sveltekit.export_bindings
+            component_root = Path(root).resolve()
+            entry_components = {
+                component
+                for component in sveltekit.components
+                if Path(component).is_relative_to(component_root)
             }
-            if os.getenv("SKYLOS_DEBUG"):
-                logger.error("Component import graph scan failed", exc_info=True)
+            self._ts_framework_entry_points = (
+                set(sveltekit.module_exports) | entry_components
+            )
+            self._ts_framework_reexport_reads = sveltekit.reexport_reads
+            framework_resolver = sveltekit_resolver(
+                monorepo_resolver, sveltekit.lib_directories
+            )
 
-        resolve_sveltekit_entry_imports(
-            ts_raw_imports, self._ts_framework_entry_points, framework_resolver
-        )
+            try:
+                from skylos.deadcode.component_imports import expand_component_imports
 
-        if component_import_coverage.get("complete") is False:
-            for issue in component_import_coverage.get("issues", []):
-                analysis_errors.append({
-                    "kind": "component_import_graph_incomplete",
-                    "error_type": "ComponentImportError",
-                    "file": issue.get("file", str(project_root)),
-                    "line": issue.get("line", 1),
-                    "message": "Component import graph incomplete: " + issue.get("reason", "unknown"),
-                })
+                component_imports, component_import_coverage = expand_component_imports(
+                    Path(root),
+                    files,
+                    ts_raw_imports,
+                    resolver=monorepo_resolver,
+                    exclude_folders=exclude_folders,
+                    framework_entries=self._ts_framework_entry_points,
+                    framework_resolver=framework_resolver,
+                )
+                for importer, entries in component_imports.items():
+                    ts_raw_imports.setdefault(importer, []).extend(entries)
+                from skylos.deadcode.component_imports import (
+                    expand_framework_component_imports,
+                )
 
-        jest_mappings, file_replacements = [], []
-        try:
-            jest_mappings, file_replacements = discover_ts_build_aliases(
+                # Pages, layouts and auto-registered components are graph roots
+                # (their imports are reachable), like MDX documents above.
+                for component, entries in expand_framework_component_imports(
+                    Path(root),
+                    files,
+                    ts_raw_imports,
+                    resolver=monorepo_resolver,
+                    exclude_folders=exclude_folders,
+                    sveltekit_explicit_packages=sveltekit.configured_packages,
+                    framework_entries=entry_components,
+                ).items():
+                    ts_raw_imports.setdefault(component, []).extend(entries)
+            except Exception as error:
+                component_import_coverage = {
+                    "scope": "component_import_graph",
+                    "status": "incomplete",
+                    "complete": False,
+                    "issues": [
+                        {
+                            "reason": "component_import_scan_failed",
+                            "error_type": type(error).__name__,
+                        }
+                    ],
+                }
+                if os.getenv("SKYLOS_DEBUG"):
+                    logger.error("Component import graph scan failed", exc_info=True)
+
+            resolve_sveltekit_entry_imports(
+                ts_raw_imports, self._ts_framework_entry_points, framework_resolver
+            )
+
+            if component_import_coverage.get("complete") is False:
+                for issue in component_import_coverage.get("issues", []):
+                    analysis_errors.append(
+                        {
+                            "kind": "component_import_graph_incomplete",
+                            "error_type": "ComponentImportError",
+                            "file": issue.get("file", str(project_root)),
+                            "line": issue.get("line", 1),
+                            "message": "Component import graph incomplete: "
+                            + issue.get("reason", "unknown"),
+                        }
+                    )
+
+            jest_mappings, file_replacements = [], []
+            try:
+                jest_mappings, file_replacements = discover_ts_build_aliases(
+                    files,
+                    project_root=str(self._project_root),
+                    workspace_inventory=workspace_inventory,
+                    exclude_folders=exclude_folders,
+                )
+            except Exception:
+                if os.getenv("SKYLOS_DEBUG"):
+                    logger.error("JS/TS build config alias scan failed", exc_info=True)
+            if jest_mappings:
+                # Under Jest, moduleNameMapper decides what a bare import loads;
+                # the analysis resolver is only asked first.
+                graph_resolver = JestMappedResolver(
+                    monorepo_resolver,
+                    jest_mappings,
+                    {
+                        os.path.realpath(str(f))
+                        for f in files
+                        if str(f).endswith(_TS_JS_SOURCE_EXTS)
+                    },
+                )
+            self._ts_all_raw_imports = ts_raw_imports
+            self._build_ts_import_graph(
+                ts_raw_imports, graph_resolver, credit_references=False
+            )
+            apply_ts_module_substitutions(
+                file_replacements,
+                self.ts_consumed_exports,
+                self._ts_importers_of,
+                self._ts_wildcard_edges,
+            )
+            if any(str(f).endswith(_TS_JS_SOURCE_EXTS) for f in files):
+                self._collect_ts_module_requests(
+                    project_root,
+                    files,
+                    ts_raw_imports,
+                    graph_resolver,
+                    exclude_folders=exclude_folders,
+                    enable_quality=enable_quality,
+                    project_ignore=project_ignore,
+                    per_file_ignore_lines=per_file_ignore_lines,
+                    per_file_ignore_rules=per_file_ignore_rules,
+                    all_quality=all_quality,
+                    all_suppressed=all_suppressed,
+                )
+            # File findings and architecture describe syntactic dependency edges,
+            # including imports inside disconnected modules. Only symbol demand is
+            # rebuilt without those consumers.
+            self._ts_file_importers_of = self._ts_importers_of
+            self._ts_file_wildcard_edges = self._ts_wildcard_edges
+
+        self._global_type_map = {}
+        self._all_used_attr_names = set()
+        self._all_used_attr_context = set()
+        self._attribute_receiver_facts = receiver_facts
+        self._param_method_refs = {}
+        self._call_arg_types = {}
+
+        self._rust_project = None
+        has_rust_files = any(str(file).endswith(_RUST_SOURCE_EXTS) for file in files)
+        if has_rust_files and (enable_dead_code or enable_danger):
+            from skylos.visitors.languages.rust.project_model import build_project
+
+            self._rust_project = build_project(root, files)
+        self._dart_bound_files = set()
+        self._dart_binding_call_graph = {}
+        self._csharp_reference_context_by_file = csharp_reference_context
+        grep_verify_report = {
+            "enabled": bool(grep_verify and enable_dead_code),
+            "rescued_count": 0,
+        }
+        self._grep_verify_report = grep_verify_report
+        unused_ts_exports = []
+        ts_export_hygiene = {
+            "exports": [],
+            "namespace_members": [],
+            "namespace_receipt": {
+                "status": "not_run",
+                "complete": False,
+                "scope": "internal_module_namespaces",
+                "reasons": [{"kind": "dead_code_disabled"}],
+            },
+        }
+
+        if enable_dead_code:
+            self._global_type_map.update(all_inferred_types)
+            self._global_type_map.update(all_instance_attr_types)
+            self._all_used_attr_names = all_used_attr_names
+            self._all_used_attr_context = all_used_attr_context
+            self._param_method_refs = all_param_method_refs
+            self._call_arg_types = all_call_arg_types
+
+            try:
+                from skylos.deadcode.java_fxml_refs import collect_java_fxml_refs
+
+                java_fxml_refs = collect_java_fxml_refs(
+                    Path(root),
+                    files,
+                    exclude_folders=exclude_folders,
+                )
+                self.refs.extend(java_fxml_refs)
+            except Exception:
+                if os.getenv("SKYLOS_DEBUG"):
+                    logger.error("Java FXML liveness scan failed", exc_info=True)
+
+            try:
+                from skylos.deadcode.browser_refs import (
+                    collect_browser_script_entry_files,
+                )
+
+                self._browser_script_entry_files = collect_browser_script_entry_files(
+                    Path(root), files, exclude_folders=exclude_folders
+                )
+            except Exception:
+                if os.getenv("SKYLOS_DEBUG"):
+                    logger.error("Browser script entry scan failed", exc_info=True)
+
+            try:
+                from skylos.deadcode.browser_refs import (
+                    collect_browser_event_handler_refs,
+                )
+
+                browser_handler_refs = collect_browser_event_handler_refs(
+                    Path(root),
+                    files,
+                    exclude_folders=exclude_folders,
+                )
+                self.refs.extend(browser_handler_refs)
+            except Exception:
+                if os.getenv("SKYLOS_DEBUG"):
+                    logger.error(
+                        "Browser event handler liveness scan failed", exc_info=True
+                    )
+
+            # Framework entries protect live consumers during pruning.
+            live_ts_imports, dead_ts_modules = prune_dead_ts_import_consumers(
+                ts_raw_imports,
+                self.defs,
                 files,
+                self._ts_importers_of,
+                self._ts_wildcard_edges,
                 project_root=str(self._project_root),
                 workspace_inventory=workspace_inventory,
                 exclude_folders=exclude_folders,
+                browser_entry_points=self._browser_script_entry_files,
+                monorepo_resolver=graph_resolver,
+                analysis_errors=analysis_errors,
+                framework_entry_points=self._ts_framework_entry_points,
             )
-        except Exception:
-            if os.getenv("SKYLOS_DEBUG"):
-                logger.error("JS/TS build config alias scan failed", exc_info=True)
-        graph_resolver = monorepo_resolver
-        if jest_mappings:
-            # Under Jest, moduleNameMapper decides what a bare import loads;
-            # the analysis resolver is only asked first.
-            graph_resolver = JestMappedResolver(
-                monorepo_resolver,
-                jest_mappings,
-                {
-                    os.path.realpath(str(f))
-                    for f in files
-                    if str(f).endswith(_TS_JS_SOURCE_EXTS)
-                },
+            if dead_ts_modules:
+                local_import_reads = {
+                    (definition.simple_name, os.path.realpath(str(definition.filename)))
+                    for definition in self.defs.values()
+                    if definition.type == "import"
+                    and os.path.realpath(str(definition.filename)) in dead_ts_modules
+                }
+                self.refs = [
+                    (name, filename)
+                    for name, filename in self.refs
+                    if os.path.realpath(str(filename)) not in dead_ts_modules
+                    or (name, os.path.realpath(str(filename))) in local_import_reads
+                ]
+            reexport_context = discover_ts_reexport_context(
+                files,
+                live_ts_imports,
+                project_root=str(self._project_root),
+                workspace_inventory=workspace_inventory,
+                exclude_folders=exclude_folders,
+                browser_entry_points=self._browser_script_entry_files,
+                analysis_errors=analysis_errors,
             )
-        self._ts_all_raw_imports = ts_raw_imports
-        self._build_ts_import_graph(
-            ts_raw_imports, graph_resolver, credit_references=False
-        )
-        apply_ts_module_substitutions(
-            file_replacements,
-            self.ts_consumed_exports,
-            self._ts_importers_of,
-            self._ts_wildcard_edges,
-        )
-        self._ts_module_requests = None
-        self._ts_module_resolver = None
-        self._unresolved_import_analysis = None
-        if any(str(f).endswith(_TS_JS_SOURCE_EXTS) for f in files):
-            self._collect_ts_module_requests(
+            self._build_ts_import_graph(
+                live_ts_imports,
+                graph_resolver,
+                reexport_context=reexport_context,
+                framework_reexport_reads=self._ts_framework_reexport_reads,
+            )
+            if self._ts_reexport_ref_counts:
+                from skylos.visitors.languages.typescript.reexport_demand import (
+                    remove_reexport_only_refs,
+                )
+
+                self.refs = remove_reexport_only_refs(
+                    self.refs, self._ts_reexport_ref_counts
+                )
+            apply_ts_module_substitutions(
+                file_replacements,
+                self.ts_consumed_exports,
+                self._ts_importers_of,
+                self._ts_wildcard_edges,
+            )
+
+            for top_level_ref in all_top_level_refs:
+                defn = self.defs.get(top_level_ref)
+                if defn is not None:
+                    if self._fastapi_liveness_report is not None:
+                        from skylos.deadcode.fastapi_evidence import (
+                            suppress_synthetic_fastapi_execution,
+                        )
+
+                        if suppress_synthetic_fastapi_execution(
+                            defn, self._fastapi_liveness_report
+                        ):
+                            continue
+                    _mark_evidence_ref(defn, "top_level_execution")
+
+            start_phase(progress_callback, "reference indexing")
+            if has_rust_files:
+                from skylos.visitors.languages.rust.project_traits import (
+                    apply_project_trait_imports,
+                )
+
+                apply_project_trait_imports(
+                    self.defs,
+                    files,
+                    scan_root=root,
+                    analysis_scope=self._analysis_scope,
+                    analysis_errors=analysis_errors,
+                )
+                from skylos.visitors.languages.rust.effective_visibility import (
+                    apply_effective_visibility,
+                )
+
+                apply_effective_visibility(
+                    self.defs, self._rust_project, self._analysis_scope, analysis_errors
+                )
+            if swift_reflection_facts:
+                from skylos.visitors.languages.swift.project_reflection import (
+                    apply_project_reflection,
+                )
+
+                analysis_errors.extend(
+                    apply_project_reflection(
+                        self.defs, swift_reflection_facts, scan_root=root
+                    )
+                )
+            if dart_bindings:
+                from skylos.visitors.languages.dart.bindings import (
+                    apply_dart_project_bindings,
+                )
+
+                binding_report = apply_dart_project_bindings(
+                    self.defs, dart_bindings, root
+                )
+                self._dart_bound_files = set(binding_report.get("processed_files", ()))
+                self._dart_binding_call_graph = binding_report.get("call_graph", {})
+            self._mark_refs(progress_callback=progress_callback, scan_root=root)
+            if has_rust_files:
+                from skylos.visitors.languages.rust.project_liveness import (
+                    apply_project_liveness,
+                )
+
+                apply_project_liveness(
+                    self.defs,
+                    self.refs,
+                    self._rust_project,
+                    exclude_folders=exclude_folders,
+                )
+            self._mark_reflected_module_members(set(modmap.values()))
+            self._mark_call_arg_method_refs()
+            mark_signature_contract_parameters(self.defs)
+
+            if progress_callback:
+                progress_callback(0, 1, Path("PHASE: dead-code liveness"))
+            self._apply_dead_code_liveness(files, progress_callback=progress_callback)
+
+            if progress_callback:
+                progress_callback(0, 1, Path("PHASE: hierarchy refs"))
+            self._resolve_hierarchy_refs()
+
+            if progress_callback:
+                progress_callback(0, 1, Path("PHASE: heuristics"))
+            self._apply_heuristics()
+
+            if progress_callback:
+                progress_callback(0, 1, Path("PHASE: exports"))
+            self._mark_exports()
+
+            from skylos.deadcode.csharp_markup_refs import credit_csharp_markup_names
+            from skylos.visitors.languages.csharp.reachability import (
+                demote_application_public_symbols,
+            )
+
+            credit_csharp_markup_names(
+                self.defs.values(), project_root, files, exclude_folders=exclude_folders
+            )
+            demote_application_public_symbols(
+                self.defs.values(),
                 project_root,
                 files,
-                ts_raw_imports,
-                graph_resolver,
+                analysis_scope=self._analysis_scope,
+                analysis_errors=analysis_errors,
                 exclude_folders=exclude_folders,
-                enable_quality=enable_quality,
+            )
+
+            self._demote_unconsumed_ts_exports(
+                files,
+                exclude_folders,
+                workspace_inventory=workspace_inventory,
+                framework_bindings=sveltekit_export_bindings,
+            )
+
+            if progress_callback:
+                progress_callback(0, 1, Path("PHASE: entry reachability"))
+            evidence_root_names = {
+                name
+                for name, defn in self.defs.items()
+                if getattr(defn, "type", None) in ("function", "method")
+                and _has_evidence_marker(defn, _ROOT_EVIDENCE_MARKERS)
+            }
+            self._apply_entry_reachability(evidence_root_names=evidence_root_names)
+
+            if progress_callback:
+                progress_callback(0, 1, Path("PHASE: transitive dead code"))
+            self._propagate_transitive_dead(analysis_errors=analysis_errors)
+            self._prepare_python_reachability(
+                files, analysis_errors, module_names=modmap
+            )
+            from skylos.deadcode.wildcard_provider_imports import (
+                wildcard_provider_import_reads,
+            )
+
+            for key in wildcard_provider_import_reads(
+                self.defs, getattr(self, "_python_reachability_report", None)
+            ):
+                self.defs[key].references = max(1, self.defs[key].references)
+                self.defs[key].heuristic_refs["wildcard_binding_read"] = 1.0
+            # Resolve library callbacks from surviving callers, so speculative
+            # callback cycles cannot become roots or consume ordinary references.
+            self._apply_external_protocol_liveness(files)
+            self._refresh_python_reachability()
+            if self._mark_discovered_subclasses():
+                self._refresh_python_reachability()
+            self._suppress_standalone_orm_models()
+
+            self._dead_code_scope_keys = _without_generated_definitions(
+                _changed_definition_keys(
+                    self.defs,
+                    project_root,
+                    requested_changed_files,
+                ),
+                self.defs,
+                project_root,
+                getattr(self, "_generated_file_scope", None),
+            )
+            if grep_verify:
+                grep_verify_report["project_cache_enabled"] = bool(grep_cache)
+                if progress_callback:
+                    progress_callback(0, 1, Path("PHASE: grep verify"))
+                grep_verify_report["rescued_count"] = self._grep_verify(
+                    use_project_cache=grep_cache, progress_callback=progress_callback
+                )
+                if grep_verify_report.get("complete") is False:
+                    analysis_errors.append(
+                        _grep_verify_error_payload(
+                            project_root,
+                            grep_verify_report,
+                            getattr(self, "_grep_verify_incomplete_candidates", ()),
+                        )
+                    )
+
+            start_phase(progress_callback, "unused files and exports")
+            dead_ts_files = self._find_dead_ts_files(
+                files, exclude_folders, workspace_inventory=workspace_inventory
+            )
+            _extend_unsuppressed_dead_file_findings(
+                dead_ts_files,
                 project_ignore=project_ignore,
                 per_file_ignore_lines=per_file_ignore_lines,
                 per_file_ignore_rules=per_file_ignore_rules,
-                all_quality=all_quality,
+                unused_files=empty_files,
                 all_suppressed=all_suppressed,
             )
 
-        self._global_type_map = {}
-        self._global_type_map.update(all_inferred_types)
-        self._global_type_map.update(all_instance_attr_types)
-        self._all_used_attr_names = all_used_attr_names
-        self._all_used_attr_context = all_used_attr_context
-        self._attribute_receiver_facts = receiver_facts
-        self._param_method_refs = all_param_method_refs
-        self._call_arg_types = all_call_arg_types
-
-        try:
-            from skylos.deadcode.java_fxml_refs import collect_java_fxml_refs
-
-            java_fxml_refs = collect_java_fxml_refs(
-                Path(root),
+            unused_ts_exports = self._find_unused_ts_exports(
                 files,
-                exclude_folders=exclude_folders,
+                exclude_folders,
+                workspace_inventory=workspace_inventory,
             )
-            self.refs.extend(java_fxml_refs)
-        except Exception:
-            if os.getenv("SKYLOS_DEBUG"):
-                logger.error("Java FXML liveness scan failed", exc_info=True)
-
-        self._browser_script_entry_files = set()
-        try:
-            from skylos.deadcode.browser_refs import collect_browser_script_entry_files
-
-            self._browser_script_entry_files = collect_browser_script_entry_files(
-                Path(root), files, exclude_folders=exclude_folders
-            )
-        except Exception:
-            if os.getenv("SKYLOS_DEBUG"):
-                logger.error("Browser script entry scan failed", exc_info=True)
-
-        try:
-            from skylos.deadcode.browser_refs import (
-                collect_browser_event_handler_refs,
-            )
-
-            browser_handler_refs = collect_browser_event_handler_refs(
-                Path(root),
+            ts_export_hygiene = self._find_ts_export_hygiene(
                 files,
-                exclude_folders=exclude_folders,
-            )
-            self.refs.extend(browser_handler_refs)
-        except Exception:
-            if os.getenv("SKYLOS_DEBUG"):
-                logger.error(
-                    "Browser event handler liveness scan failed", exc_info=True
-                )
-
-        # File findings and architecture describe syntactic dependency edges,
-        # including imports inside disconnected modules. Only symbol demand is
-        # rebuilt without those consumers.
-        self._ts_file_importers_of = self._ts_importers_of
-        self._ts_file_wildcard_edges = self._ts_wildcard_edges
-        # Framework entries protect live consumers during pruning.
-        live_ts_imports, dead_ts_modules = prune_dead_ts_import_consumers(
-            ts_raw_imports,
-            self.defs,
-            files,
-            self._ts_importers_of,
-            self._ts_wildcard_edges,
-            project_root=str(self._project_root),
-            workspace_inventory=workspace_inventory,
-            exclude_folders=exclude_folders,
-            browser_entry_points=self._browser_script_entry_files,
-            monorepo_resolver=graph_resolver,
-            analysis_errors=analysis_errors,
-            framework_entry_points=self._ts_framework_entry_points,
-        )
-        if dead_ts_modules:
-            local_import_reads = {
-                (definition.simple_name, os.path.realpath(str(definition.filename)))
-                for definition in self.defs.values()
-                if definition.type == "import"
-                and os.path.realpath(str(definition.filename)) in dead_ts_modules
-            }
-            self.refs = [
-                (name, filename)
-                for name, filename in self.refs
-                if os.path.realpath(str(filename)) not in dead_ts_modules
-                or (name, os.path.realpath(str(filename))) in local_import_reads
-            ]
-        reexport_context = discover_ts_reexport_context(
-            files,
-            live_ts_imports,
-            project_root=str(self._project_root),
-            workspace_inventory=workspace_inventory,
-            exclude_folders=exclude_folders,
-            browser_entry_points=self._browser_script_entry_files,
-            analysis_errors=analysis_errors,
-        )
-        self._build_ts_import_graph(
-            live_ts_imports,
-            graph_resolver,
-            reexport_context=reexport_context,
-            framework_reexport_reads=self._ts_framework_reexport_reads,
-        )
-        if self._ts_reexport_ref_counts:
-            from skylos.visitors.languages.typescript.reexport_demand import (
-                remove_reexport_only_refs,
-            )
-
-            self.refs = remove_reexport_only_refs(
-                self.refs, self._ts_reexport_ref_counts
-            )
-        apply_ts_module_substitutions(
-            file_replacements,
-            self.ts_consumed_exports,
-            self._ts_importers_of,
-            self._ts_wildcard_edges,
-        )
-
-        for top_level_ref in all_top_level_refs:
-            defn = self.defs.get(top_level_ref)
-            if defn is not None:
-                if self._fastapi_liveness_report is not None:
-                    from skylos.deadcode.fastapi_evidence import (
-                        suppress_synthetic_fastapi_execution,
-                    )
-
-                    if suppress_synthetic_fastapi_execution(
-                        defn, self._fastapi_liveness_report
-                    ):
-                        continue
-                _mark_evidence_ref(defn, "top_level_execution")
-
-        start_phase(progress_callback, "reference indexing")
-        self._rust_project = None
-        if any(str(file).endswith(_RUST_SOURCE_EXTS) for file in files):
-            from skylos.visitors.languages.rust.project_model import build_project
-            from skylos.visitors.languages.rust.project_traits import (
-                apply_project_trait_imports,
-            )
-
-            apply_project_trait_imports(
-                self.defs,
-                files,
-                scan_root=root,
-                analysis_scope=self._analysis_scope,
+                exclude_folders,
+                workspace_inventory=workspace_inventory,
                 analysis_errors=analysis_errors,
             )
-            # Cargo targets and the `mod` tree: crate identity for the
-            # reference pass, then re-exports, aliases and lint levels.
-            self._rust_project = build_project(root, files)
-            from skylos.visitors.languages.rust.effective_visibility import (
-                apply_effective_visibility,
+            _extend_unsuppressed_dead_file_findings(
+                ts_export_hygiene["exports"],
+                project_ignore=project_ignore,
+                per_file_ignore_lines=per_file_ignore_lines,
+                per_file_ignore_rules=per_file_ignore_rules,
+                unused_files=unused_ts_exports,
+                all_suppressed=all_suppressed,
             )
-
-            apply_effective_visibility(
-                self.defs, self._rust_project, self._analysis_scope, analysis_errors
-            )
-        if swift_reflection_facts:
-            from skylos.visitors.languages.swift.project_reflection import (
-                apply_project_reflection,
-            )
-
-            analysis_errors.extend(
-                apply_project_reflection(
-                    self.defs, swift_reflection_facts, scan_root=root
-                )
-            )
-        self._dart_bound_files = set()
-        self._dart_binding_call_graph = {}
-        if dart_bindings:
-            from skylos.visitors.languages.dart.bindings import (
-                apply_dart_project_bindings,
-            )
-
-            binding_report = apply_dart_project_bindings(self.defs, dart_bindings, root)
-            self._dart_bound_files = set(binding_report.get("processed_files", ()))
-            self._dart_binding_call_graph = binding_report.get("call_graph", {})
-        self._csharp_reference_context_by_file = csharp_reference_context
-        self._mark_refs(progress_callback=progress_callback, scan_root=root)
-        if any(str(file).endswith(_RUST_SOURCE_EXTS) for file in files):
-            from skylos.visitors.languages.rust.project_liveness import (
-                apply_project_liveness,
-            )
-
-            apply_project_liveness(
-                self.defs, self.refs, self._rust_project, exclude_folders=exclude_folders
-            )
-        self._mark_reflected_module_members(set(modmap.values()))
-        self._mark_call_arg_method_refs()
-        mark_signature_contract_parameters(self.defs)
-
-        if progress_callback:
-            progress_callback(0, 1, Path("PHASE: dead-code liveness"))
-        self._apply_dead_code_liveness(files, progress_callback=progress_callback)
-
-        if progress_callback:
-            progress_callback(0, 1, Path("PHASE: hierarchy refs"))
-        self._resolve_hierarchy_refs()
-
-        if progress_callback:
-            progress_callback(0, 1, Path("PHASE: heuristics"))
-        self._apply_heuristics()
-
-        if progress_callback:
-            progress_callback(0, 1, Path("PHASE: exports"))
-        self._mark_exports()
-
-        from skylos.deadcode.csharp_markup_refs import credit_csharp_markup_names
-        from skylos.visitors.languages.csharp.reachability import (
-            demote_application_public_symbols,
-        )
-
-        credit_csharp_markup_names(
-            self.defs.values(), project_root, files, exclude_folders=exclude_folders
-        )
-        demote_application_public_symbols(
-            self.defs.values(),
-            project_root,
-            files,
-            analysis_scope=self._analysis_scope,
-            analysis_errors=analysis_errors,
-            exclude_folders=exclude_folders,
-        )
-
-        self._demote_unconsumed_ts_exports(
-            files,
-            exclude_folders,
-            workspace_inventory=workspace_inventory,
-            framework_bindings=sveltekit.export_bindings,
-        )
-
-        if progress_callback:
-            progress_callback(0, 1, Path("PHASE: entry reachability"))
-        evidence_root_names = {
-            name
-            for name, defn in self.defs.items()
-            if getattr(defn, "type", None) in ("function", "method")
-            and _has_evidence_marker(defn, _ROOT_EVIDENCE_MARKERS)
-        }
-        self._apply_entry_reachability(evidence_root_names=evidence_root_names)
-
-        if progress_callback:
-            progress_callback(0, 1, Path("PHASE: transitive dead code"))
-        self._propagate_transitive_dead(analysis_errors=analysis_errors)
-        self._prepare_python_reachability(files, analysis_errors, module_names=modmap)
-        from skylos.deadcode.wildcard_provider_imports import (
-            wildcard_provider_import_reads,
-        )
-
-        for key in wildcard_provider_import_reads(
-            self.defs, getattr(self, "_python_reachability_report", None)
-        ):
-            self.defs[key].references = max(1, self.defs[key].references)
-            self.defs[key].heuristic_refs["wildcard_binding_read"] = 1.0
-        # Resolve library callbacks from surviving callers, so speculative
-        # callback cycles cannot become roots or consume ordinary references.
-        self._apply_external_protocol_liveness(files)
-        self._refresh_python_reachability()
-        if self._mark_discovered_subclasses():
-            self._refresh_python_reachability()
-        self._suppress_standalone_orm_models()
-
-        grep_verify_report = {
-            "enabled": bool(grep_verify),
-            "rescued_count": 0,
-        }
-        self._dead_code_scope_keys = _without_generated_definitions(
-            _changed_definition_keys(
-                self.defs,
-                project_root,
-                requested_changed_files,
-            ),
-            self.defs,
-            project_root,
-            getattr(self, "_generated_file_scope", None),
-        )
-        self._grep_verify_report = grep_verify_report
-        if grep_verify:
-            grep_verify_report["project_cache_enabled"] = bool(grep_cache)
-            if progress_callback:
-                progress_callback(0, 1, Path("PHASE: grep verify"))
-            grep_verify_report["rescued_count"] = self._grep_verify(
-                use_project_cache=grep_cache, progress_callback=progress_callback
-            )
-            if grep_verify_report.get("complete") is False:
-                analysis_errors.append(
-                    _grep_verify_error_payload(
-                        project_root,
-                        grep_verify_report,
-                        getattr(self, "_grep_verify_incomplete_candidates", ()),
-                    )
-                )
-
-        start_phase(progress_callback, "unused files and exports")
-        dead_ts_files = self._find_dead_ts_files(
-            files, exclude_folders, workspace_inventory=workspace_inventory
-        )
-        _extend_unsuppressed_dead_file_findings(
-            dead_ts_files,
-            project_ignore=project_ignore,
-            per_file_ignore_lines=per_file_ignore_lines,
-            per_file_ignore_rules=per_file_ignore_rules,
-            unused_files=empty_files,
-            all_suppressed=all_suppressed,
-        )
-
-        unused_ts_exports = self._find_unused_ts_exports(
-            files,
-            exclude_folders,
-            workspace_inventory=workspace_inventory,
-        )
-        ts_export_hygiene = self._find_ts_export_hygiene(
-            files,
-            exclude_folders,
-            workspace_inventory=workspace_inventory,
-            analysis_errors=analysis_errors,
-        )
-        _extend_unsuppressed_dead_file_findings(
-            ts_export_hygiene["exports"],
-            project_ignore=project_ignore,
-            per_file_ignore_lines=per_file_ignore_lines,
-            per_file_ignore_rules=per_file_ignore_rules,
-            unused_files=unused_ts_exports,
-            all_suppressed=all_suppressed,
-        )
 
         if enable_quality:
             from skylos.analysis.typing_scope import scope_typing_findings
@@ -7660,19 +7744,29 @@ class Skylos:
         }
         self._enum_member_findings = []
         enum_member_coverage = {
-            "status": "not_run", "complete": False,
+            "status": "not_run",
+            "complete": False,
             "scope": "local_and_internal_module_enums",
-            "reasons": [{"kind": "rule_ignored"}],
+            "reasons": [
+                {
+                    "kind": "rule_ignored"
+                    if enable_dead_code
+                    else "dead_code_disabled"
+                }
+            ],
         }
-        if "SKY-U007" not in project_ignore:
+        if enable_dead_code and "SKY-U007" not in project_ignore:
             from skylos.visitors.languages.typescript.unused_enum_members import (
                 find_unused_ts_enum_members,
             )
 
             enum_member_coverage = {}
             enum_findings = find_unused_ts_enum_members(
-                files, project_root=project_root, analysis_errors=analysis_errors,
-                resolver=monorepo_resolver, workspace_inventory=workspace_inventory,
+                files,
+                project_root=project_root,
+                analysis_errors=analysis_errors,
+                resolver=monorepo_resolver,
+                workspace_inventory=workspace_inventory,
                 coverage=enum_member_coverage,
                 export_surface=getattr(self, "_ts_export_surface", None),
             )
@@ -7680,7 +7774,11 @@ class Skylos:
                 enum_findings, enum_member_coverage, "SKY-U007", **member_filter
             )
         self._rust_variants_below_threshold = False
-        if self._rust_project is not None and "SKY-U009" not in project_ignore:
+        if (
+            enable_dead_code
+            and self._rust_project is not None
+            and "SKY-U009" not in project_ignore
+        ):
             from skylos.deadcode.confidence import CONFIDENCE_CAPS
             from skylos.visitors.languages.rust.unused_variants import (
                 find_unused_variants,
@@ -7701,11 +7799,18 @@ class Skylos:
             )
         self._namespace_member_findings = []
         namespace_member_coverage = {
-            "status": "not_run", "complete": False,
+            "status": "not_run",
+            "complete": False,
             "scope": "internal_module_namespaces",
-            "reasons": [{"kind": "rule_ignored"}],
+            "reasons": [
+                {
+                    "kind": "rule_ignored"
+                    if enable_dead_code
+                    else "dead_code_disabled"
+                }
+            ],
         }
-        if "SKY-U008" not in project_ignore:
+        if enable_dead_code and "SKY-U008" not in project_ignore:
             namespace_member_coverage = ts_export_hygiene["namespace_receipt"]
             self._namespace_member_findings = _report_member_findings(
                 ts_export_hygiene["namespace_members"],
@@ -7747,6 +7852,7 @@ class Skylos:
             analysis_errors=analysis_errors,
             include_review_proofs=include_review_proofs,
             review_config=project_cfg,
+            enable_dead_code=enable_dead_code,
         )
         result["analysis_summary"]["enum_member_analysis"] = enum_member_coverage
         result["analysis_summary"]["namespace_member_analysis"] = (
@@ -7915,6 +8021,7 @@ def proc_file(
     collect_architecture_metrics=False,
     enable_quality_rules=True,
     enable_danger_rules=True,
+    enable_dead_code=True,
     config_file=None,
     project_root=None,
     credential_source_locations=(),
@@ -7931,6 +8038,7 @@ def proc_file(
         collect_architecture_metrics=collect_architecture_metrics,
         enable_quality_rules=enable_quality_rules,
         enable_danger_rules=enable_danger_rules,
+        enable_dead_code=enable_dead_code,
         config_file=config_file,
         project_root=project_root,
         credential_source_locations=credential_source_locations,
@@ -7985,6 +8093,7 @@ def analyze(
     all_advice=True,
     changed_file_exclude_folders=None,
     config_exclude_folders=None,
+    enable_dead_code=True,
 ) -> str:
     return Skylos().analyze(
         path,
@@ -8014,6 +8123,7 @@ def analyze(
         all_advice=all_advice,
         changed_file_exclude_folders=changed_file_exclude_folders,
         config_exclude_folders=config_exclude_folders,
+        enable_dead_code=enable_dead_code,
     )
 
 

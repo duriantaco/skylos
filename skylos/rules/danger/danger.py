@@ -637,7 +637,7 @@ def _contains_sensitive_file_open(node: ast.AST) -> bool:
     return False
 
 
-_DOT_DOT_LITERAL = re.compile(r"""['"][./\\]*\.\.[./\\]*['"]""")
+_DOT_DOT_LITERAL = re.compile(r"""['"](?:[/\\]|\.(?!\.))*\.\.[./\\]*['"]""")
 
 
 def _has_any(source: str, tokens: tuple[str, ...]) -> bool:

@@ -1123,6 +1123,7 @@ def _run_scan_command(
                 enable_danger=bool(args.danger),
                 enable_quality=bool(args.quality),
                 enable_ai_defects=bool(getattr(args, "ai_defects", False)),
+                enable_dead_code=not getattr(args, "no_dead_code", False),
                 exclude_folders=list(final_exclude_folders),
                 progress_callback=progress_callback,
                 custom_rules_data=custom_rules_data,
@@ -1383,7 +1384,9 @@ def _run_scan_command(
             except ValueError as exc:
                 cli_module._exit_diff_unavailable(args, str(exc))
 
-            if getattr(args, "diff_mode", "lines") == "impact":
+            if getattr(args, "diff_mode", "lines") == "impact" and not getattr(
+                args, "no_dead_code", False
+            ):
                 from skylos.core.pr_impact import annotate_dead_code_impact
 
                 impact_logs = nullcontext()

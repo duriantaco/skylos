@@ -231,6 +231,16 @@ def allows_unused_imports(lints) -> bool:
     return bool(_UNUSED_IMPORT_LINTS & set(lints))
 
 
+class _LookupContext:
+    __slots__ = ("local_found", "name", "truncated", "visited")
+
+    def __init__(self, name):
+        self.name = name
+        self.visited = set()
+        self.local_found = {}
+        self.truncated = False
+
+
 class RustProject:
     def __init__(self, root, files):
         self.root = Path(root)
@@ -249,6 +259,8 @@ class RustProject:
         self._sources = {}
         self._visited = set()
         self._use_cache = {}
+        self._glob_cache = {}
+        self._lookup_cache = {}
         self._resolving = set()
         self._impls_by_type = None
         self._types_by_crate_name = None
@@ -986,9 +998,9 @@ class RustProject:
         if any(start[1] is None for start in starts if start[0] == "module"):
             return [UNKNOWN]
         results = []
-        for start in starts:
+        for start in dict.fromkeys(starts):
             results.extend(self._walk(start, rest, used, depth))
-        return results or [UNKNOWN]
+        return list(dict.fromkeys(results)) or [UNKNOWN]
 
     def _walk(self, target, rest, used, depth):
         for index, segment in enumerate(rest):
@@ -999,11 +1011,11 @@ class RustProject:
                     return [UNKNOWN]
                 if len(found) > 1:
                     results = []
-                    for option in found:
+                    for option in dict.fromkeys(found):
                         results.extend(
                             self._walk(option, rest[index + 1 :], used, depth + 1)
                         )
-                    return results
+                    return list(dict.fromkeys(results))
                 target = found[0]
                 continue
             if kind == "item" and target[1].kind in TYPE_KINDS:
@@ -1015,53 +1027,168 @@ class RustProject:
             return [UNKNOWN]
         return [target]
 
-    def _lookup(self, module, name, used, depth, *, scope):
-        if module is None:
-            return []
+    def _resolve_glob_bases(self, glob, depth):
+        cached = self._glob_cache.get(glob)
+        if cached is not None:
+            return cached
+        if glob in self._resolving or depth > _MAX_DEPTH:
+            return ()
+        cacheable = not self._resolving
+        self._resolving.add(glob)
+        try:
+            bases = tuple(
+                dict.fromkeys(self.resolve(glob.module, glob.path, None, depth + 1))
+            )
+        finally:
+            self._resolving.discard(glob)
+        if cacheable:
+            self._glob_cache[glob] = bases
+        return bases
+
+    def _lookup_direct_item(self, item, used, depth):
+        if item.kind == "use":
+            if item in self._resolving:
+                return ()
+            if used is not None:
+                used.add(item)
+            return self.resolve_use(item, used, depth + 1)
+        if item.kind == "extern":
+            root = self._lib_roots.get(item.path[0])
+            return (("module", root) if root is not None else EXTERNAL,)
+        if item.kind == "mod":
+            return (("module", item.target) if item.target else UNKNOWN,)
+        return (("item", item),)
+
+    def _lookup_direct(self, module, name, used, depth):
         found = []
         for item in module.items.get(name, ()):
-            if item.kind == "use":
-                if item in self._resolving:
-                    continue
-                if used is not None:
-                    used.add(item)
-                found.extend(self.resolve_use(item, used, depth + 1))
-            elif item.kind == "extern":
-                root = self._lib_roots.get(item.path[0])
-                found.append(("module", root) if root is not None else EXTERNAL)
-            elif item.kind == "mod":
-                found.append(("module", item.target) if item.target else UNKNOWN)
-            else:
-                found.append(("item", item))
-        if found:
-            return found
+            found.extend(self._lookup_direct_item(item, used, depth))
+        return found
+
+    def _lookup_glob_base(self, base, used, depth, ctx):
+        if base[0] == "module":
+            return self._lookup(
+                base[1],
+                ctx.name,
+                used,
+                depth + 1,
+                scope=False,
+                _ctx=ctx,
+            )
+        if base[0] == "item" and ctx.name in base[1].variants:
+            return [("member", base[1], ctx.name)]
+        return []
+
+    def _lookup_globs(self, module, used, depth, ctx):
+        if depth >= _MAX_DEPTH:
+            if module.globs:
+                ctx.truncated = True
+            return []
+        found = []
         for glob in module.globs:
             if glob in self._resolving:
                 continue
-            self._resolving.add(glob)
-            try:
-                bases = self.resolve(glob.module, glob.path, None, depth + 1)
-            finally:
-                self._resolving.discard(glob)
-            for base in bases:
-                if base[0] == "module":
-                    inner = self._lookup(base[1], name, used, depth + 1, scope=False)
-                elif base[0] == "item" and name in base[1].variants:
-                    inner = [("member", base[1], name)]
-                else:
-                    inner = []
-                if inner:
-                    if used is not None:
-                        used.add(glob)
-                    found.extend(inner)
-        if found or not scope:
-            return found
-        # A workspace library named as an external crate (`use grep_printer::X`,
-        # or a binary naming its own package's library).
-        root = self._lib_roots.get(name)
-        if root is not None:
-            return [("module", root)]
-        return []
+            for base in self._resolve_glob_bases(glob, depth):
+                inner = self._lookup_glob_base(base, used, depth, ctx)
+                if not inner:
+                    continue
+                if used is not None:
+                    used.add(glob)
+                found.extend(inner)
+        return list(dict.fromkeys(found))
+
+    def _cached_lookup(self, cache_key, top_level, used):
+        if self._resolving:
+            return None
+        cached = self._lookup_cache.get(cache_key)
+        if cached is None or (not top_level and cached[0]):
+            return None
+        if used is not None and cached[1]:
+            used.update(cached[1])
+        return list(cached[0])
+
+    def _reused_local_lookup(self, mod_id, ctx, used):
+        reused = ctx.local_found.get(mod_id)
+        if reused is None:
+            return []
+        if used is not None and reused[1]:
+            used.update(reused[1])
+        return list(reused[0])
+
+    def _record_lookup_cache(self, cache_key, name, found, track_used, visited):
+        self._lookup_cache[cache_key] = (tuple(found), frozenset(track_used))
+        if not found:
+            empty = ((), frozenset())
+            for visited_id in visited:
+                self._lookup_cache.setdefault((visited_id, name, False), empty)
+
+    def _lookup_uncached(self, module, name, used, depth, *, scope, ctx):
+        found = self._lookup_direct(module, name, used, depth)
+        if not found:
+            found = self._lookup_globs(module, used, depth, ctx)
+        if not found and scope:
+            # A workspace library named as an external crate (`use grep_printer::X`,
+            # or a binary naming its own package's library).
+            root = self._lib_roots.get(name)
+            if root is not None:
+                found = [("module", root)]
+        return found
+
+    def _finish_lookup(
+        self, mod_id, cache_key, found, track_used, used, *, top_level, cacheable, ctx
+    ):
+        if found and not top_level:
+            ctx.local_found[mod_id] = (tuple(found), frozenset(track_used))
+        if used is not None and track_used is not None and track_used is not used:
+            used.update(track_used)
+        if cacheable and not ctx.truncated:
+            self._record_lookup_cache(
+                cache_key, ctx.name, found, track_used, ctx.visited
+            )
+        return found
+
+    def _lookup(self, module, name, used, depth, *, scope, _ctx=None):
+        if module is None:
+            return []
+        if depth > _MAX_DEPTH:
+            if _ctx is not None:
+                _ctx.truncated = True
+            return []
+
+        mod_id = id(module)
+        top_level = _ctx is None
+        cache_key = (mod_id, name, scope)
+        cached = self._cached_lookup(cache_key, top_level, used)
+        if cached is not None:
+            return cached
+        if not top_level and mod_id in _ctx.visited:
+            return self._reused_local_lookup(mod_id, _ctx, used)
+
+        ctx = _LookupContext(name) if top_level else _ctx
+        ctx.visited.add(mod_id)
+        return self._lookup_and_finish(
+            module, mod_id, cache_key, used, depth,
+            scope=scope, top_level=top_level, ctx=ctx,
+        )
+
+    def _lookup_and_finish(
+        self, module, mod_id, cache_key, used, depth, *, scope, top_level, ctx
+    ):
+        cacheable = top_level and not self._resolving
+        track_used = set() if (cacheable or not top_level) else used
+        found = self._lookup_uncached(
+            module, ctx.name, track_used, depth, scope=scope, ctx=ctx
+        )
+        return self._finish_lookup(
+            mod_id,
+            cache_key,
+            found,
+            track_used,
+            used,
+            top_level=top_level,
+            cacheable=cacheable,
+            ctx=ctx,
+        )
 
     def resolve_use(self, item, used=None, depth=0):
         cached = self._use_cache.get(item)

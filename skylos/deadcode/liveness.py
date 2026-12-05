@@ -465,12 +465,26 @@ def _python_files(root: Path, files: Iterable[str | Path] | None) -> list[Path]:
         return explicit_files
     if not root.exists():
         return []
-    ignored = {".git", ".venv", "venv", "__pycache__"}
+    import os
+
+    ignored = {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "node_modules",
+        "target",
+        "vendor",
+        "dist",
+        "build",
+    }
     python_files: list[Path] = []
-    for path in root.rglob("*.py"):
-        if _path_has_ignored_part(path, ignored):
-            continue
-        python_files.append(path)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in ignored]
+        base = Path(dirpath)
+        for filename in filenames:
+            if filename.endswith(".py"):
+                python_files.append(base / filename)
     return python_files
 
 
@@ -484,28 +498,43 @@ def _path_has_ignored_part(path: Path, ignored: set[str]) -> bool:
 def _read_public_docs(root: Path) -> str:
     if not root.exists() or not root.is_dir():
         return ""
+    import os
 
-    ignored = {".git", ".venv", "venv", "__pycache__"}
+    ignored = {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "node_modules",
+        "target",
+        "vendor",
+        "dist",
+        "build",
+    }
     parts: list[str] = []
     seen_bytes = 0
-    for path in root.rglob("*"):
-        if not path.is_file() or _path_has_ignored_part(path, ignored):
-            continue
-        if path.suffix.lower() not in DOC_EXTS and path.stem.upper() not in DOC_NAMES:
-            continue
-        try:
-            size = path.stat().st_size
-        except OSError:
-            continue
-        if size > 300_000:
-            continue
-        if seen_bytes + size > 2_000_000:
-            break
-        try:
-            parts.append(path.read_text(encoding="utf-8", errors="ignore"))
-            seen_bytes += size
-        except OSError:
-            continue
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in ignored]
+        base = Path(dirpath)
+        for filename in filenames:
+            path = base / filename
+            if path.suffix.lower() not in DOC_EXTS and path.stem.upper() not in DOC_NAMES:
+                continue
+            try:
+                if not path.is_file():
+                    continue
+                size = path.stat().st_size
+            except OSError:
+                continue
+            if size > 300_000:
+                continue
+            if seen_bytes + size > 2_000_000:
+                return "\n".join(parts)
+            try:
+                parts.append(path.read_text(encoding="utf-8", errors="ignore"))
+                seen_bytes += size
+            except OSError:
+                continue
     return "\n".join(parts)
 
 

@@ -48,6 +48,7 @@ from __future__ import annotations
 import ast
 import base64
 import html as _html
+import os
 import posixpath
 import re
 import shlex
@@ -1062,18 +1063,27 @@ class Project:
         self._text_cache = {}
         self._ext_cache = {}
         self._bind_cache = {}
+        self._ext_stems = None
+        self._shadowed_cache = {}
+        self._word_non_py_cache = {}
         self.engine = None
 
     # ---- files ----
     def py_files(self):
         if self._files is None:
+            skip_dirs = {"node_modules", "__pycache__", "venv", ".venv"}
             out = []
-            for p in sorted(self.root.rglob("*.py")):
-                rel = p.relative_to(self.root)
-                if any(part.startswith(".") for part in rel.parts[:-1]):
-                    continue
-                if p.is_file():
-                    out.append(rel.as_posix())
+            for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False):
+                dirnames[:] = sorted(
+                    d for d in dirnames if not d.startswith(".") and d not in skip_dirs
+                )
+                base = Path(dirpath)
+                for filename in sorted(filenames):
+                    if not filename.endswith(".py"):
+                        continue
+                    p = base / filename
+                    if p.is_file():
+                        out.append(p.relative_to(self.root).as_posix())
             self._files = out
         return self._files
 
@@ -1148,25 +1158,42 @@ class Project:
         base = pkg[:len(pkg) - (level - 1)] if level > 1 else pkg
         return ".".join(base + ([module] if module else []))
 
+    def _native_extension_stems(self):
+        if self._ext_stems is None:
+            skip_dirs = {"node_modules", "__pycache__", "venv", ".venv"}
+            stems = set()
+            for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False):
+                dirnames[:] = [
+                    d for d in dirnames if not d.startswith(".") and d not in skip_dirs
+                ]
+                for filename in filenames:
+                    if filename.endswith((".so", ".pyd")):
+                        stems.add(filename.split(".")[0])
+            self._ext_stems = frozenset(stems)
+        return self._ext_stems
+
     def shadowed(self, dotted):
         """Conservative loadable-shadow test: any file in the checkout that could be imported as `dotted`
         or as one of its parent packages, from any directory (sys.path may point anywhere in the checkout)."""
+        cached = self._shadowed_cache.get(dotted)
+        if cached is not None:
+            return cached
         parts = dotted.split(".")
         cands = {"/".join(parts[:i]) for i in range(1, len(parts) + 1)}
+        found = False
         for rel in self.py_files():
             stem = rel[:-3]
             if stem == "__init__":
                 continue
             if stem.endswith("/__init__"):
                 stem = stem[: -len("/__init__")]
-            for c in cands:
-                if stem == c or stem.endswith("/" + c):
-                    return True
-        for pattern in ("*.so", "*.pyd"):
-            for p in sorted(self.root.rglob(pattern)):
-                if p.name.split(".")[0] == parts[0]:
-                    return True
-        return False
+            if any(stem == c or stem.endswith("/" + c) for c in cands):
+                found = True
+                break
+        if not found and parts[0] in self._native_extension_stems():
+            found = True
+        self._shadowed_cache[dotted] = found
+        return found
 
     # ---- index ----
     def index(self):
@@ -1493,42 +1520,62 @@ class Project:
         self._ref_cache[name] = (ok, sites)
         return self._ref_cache[name]
 
-    def word_in_non_python(self, word):
-        if self._text_words is None:
-            words = []
-            for p in sorted(self.root.rglob("*")):
-                try:
-                    rel = p.relative_to(self.root)
-                except ValueError:
+    def _load_non_python_words(self):
+        skip_dirs = {"node_modules", "__pycache__", "venv", ".venv"}
+        words = []
+        for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False):
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and d not in skip_dirs
+            )
+            base = Path(dirpath)
+            for filename in sorted(filenames):
+                if filename.endswith(".py"):
                     continue
-                if any(part.startswith(".") for part in rel.parts[:-1]) or p.suffix == ".py" or not p.is_file():
+                p = base / filename
+                if not p.is_file():
                     continue
-                try:
-                    size = p.stat().st_size
-                except OSError:
-                    continue
-                if size > BIG_TEXT:
+                self._append_non_python_entry(p, words)
+        return words
+
+    @staticmethod
+    def _append_non_python_entry(p: Path, words: list):
+        try:
+            size = p.stat().st_size
+            if size > BIG_TEXT:
+                with p.open("rb") as handle:
+                    head = handle.read(8192)
+                if b"\x00" not in head:
                     words.append((p, None))
-                    continue
-                try:
-                    data = p.read_bytes()
-                except OSError:
-                    continue
-                if b"\x00" in data[:8192]:
-                    continue
-                words.append((p, set(_WORD.findall(data.decode("utf-8", errors="replace")))))
-            self._text_words = words
+                return
+            data = p.read_bytes()
+        except OSError:
+            return
+        if b"\x00" in data[:8192]:
+            return
+        words.append((p, set(_WORD.findall(data.decode("utf-8", errors="replace")))))
+
+    def word_in_non_python(self, word):
+        cached = self._word_non_py_cache.get(word)
+        if cached is not None:
+            return cached
+        if self._text_words is None:
+            self._text_words = self._load_non_python_words()
         pat = re.compile(rb"(?<![A-Za-z0-9_])" + re.escape(word.encode()) + rb"(?![A-Za-z0-9_])")
+        found = False
         for p, ws in self._text_words:
             if ws is None:
                 try:
                     if pat.search(p.read_bytes()):
-                        return True
+                        found = True
+                        break
                 except OSError:
-                    return True
+                    found = True
+                    break
             elif word in ws:
-                return True
-        return False
+                found = True
+                break
+        self._word_non_py_cache[word] = found
+        return found
 
 
 class _Indexer:
@@ -2068,15 +2115,14 @@ class Interp:
             if env is None:
                 self.mark_skipped(s)
                 continue
-            for c in self.collectors:
-                c.append(dict(env))
+            if self.collectors:
+                self.collectors[-1].append(dict(env))
             try:
                 env = self.exec_stmt(s, env)
             except PathRaise:
                 env = None
-            if env is not None:
-                for c in self.collectors:
-                    c.append(dict(env))
+            if env is not None and self.collectors:
+                self.collectors[-1].append(dict(env))
         return env
 
     def mark_skipped(self, node):
@@ -2146,9 +2192,10 @@ class Interp:
             self.collectors.append(coll)
             out = self.exec_block(s.body, env)
             self.collectors.pop()
-            for c in self.collectors:
-                c.extend(coll)
-            return join_env([out] + coll)
+            merged = join_env(coll)
+            if merged is not None and self.collectors:
+                self.collectors[-1].append(merged)
+            return join_env([out, merged])
         if isinstance(s, ast.Import):
             for a in s.names:
                 if a.asname:
@@ -2253,9 +2300,10 @@ class Interp:
         self.collectors.append(coll)
         body_out = self.exec_block(s.body, env)
         self.collectors.pop()
-        for c in self.collectors:
-            c.extend(coll)
-        entry = join_env([env] + coll)
+        merged = join_env(coll)
+        if merged is not None and self.collectors:
+            self.collectors[-1].append(merged)
+        entry = join_env([env, merged])
         outs = []
         if s.orelse:
             outs.append(self.exec_block(s.orelse, body_out) if body_out is not None else None)
@@ -3090,9 +3138,9 @@ _STEP_ANY = re.compile(r"^(?P<file>.+?\.py):(?P<line>\d+) ")
 
 
 class Engine:
-    def __init__(self, repo, cfg, log):
+    def __init__(self, repo, cfg, log, *, project=None):
         self.cfg = cfg
-        self.p = Project(repo, cfg)
+        self.p = project if project is not None else Project(repo, cfg)
         self.p.engine = self
         self.log = log
         self._eval_cache = {}
@@ -4005,7 +4053,7 @@ class Engine:
         return kept
 
 
-def refute(findings, repo, cfg=None):
+def refute(findings, repo, cfg=None, *, project=None):
     """Run the engine over ``findings`` (Skylos danger dicts) for the checkout ``repo``.
 
     Returns ``(kept, log)``: ``kept`` is the list of findings that were not refuted (same dict objects, same
@@ -4014,6 +4062,6 @@ def refute(findings, repo, cfg=None):
     failed closed on (those are kept).
     """
     log = []
-    eng = Engine(Path(repo), cfg if cfg is not None else Config(), log)
+    eng = Engine(Path(repo), cfg if cfg is not None else Config(), log, project=project)
     kept = eng.run({"danger": list(findings)})
     return kept, log

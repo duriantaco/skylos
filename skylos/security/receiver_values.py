@@ -18,6 +18,43 @@ _PATH_TYPES = {
 _PATH_METHODS = {"open", "read_text", "read_bytes", "write_text", "write_bytes"}
 
 
+def _record_self_assigns(child, assigned):
+    targets = child.targets if isinstance(child, ast.Assign) else (child.target,)
+    for target in targets:
+        if (
+            isinstance(target, ast.Attribute)
+            and isinstance(target.value, ast.Name)
+            and target.value.id == "self"
+        ):
+            assigned.add(target.attr)
+
+
+def _class_self_attribute_facts(module, class_node):
+    cache = getattr(module, "_class_self_attr_cache", None)
+    if cache is None:
+        cache = {}
+        module._class_self_attr_cache = cache
+    node_id = id(class_node)
+    cached = cache.get(node_id)
+    if cached is not None:
+        return cached
+    assigned = set()
+    writes = {}
+    for child in ast.walk(class_node):
+        if isinstance(child, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            _record_self_assigns(child, assigned)
+        if (
+            isinstance(child, ast.Attribute)
+            and isinstance(child.ctx, (ast.Store, ast.Del))
+            and isinstance(child.value, ast.Name)
+            and child.value.id == "self"
+        ):
+            writes[child.attr] = writes.get(child.attr, 0) + 1
+    result = (frozenset(assigned), writes)
+    cache[node_id] = result
+    return result
+
+
 def resolve_attribute(resolver, base, name, depth, active):
     if base is None or depth > resolver.MAX_DEPTH:
         return None
@@ -79,25 +116,14 @@ def resolve_attribute(resolver, base, name, depth, active):
         return _Reference("method", f"{base.name}.{name}", receiver=base, model="value")
     if base.module is None or not resolver._class_safe(base):
         return None
-    methods = []
-    for child in base.node.body:
-        if isinstance(child, _FUNCTIONS) and child.name == name:
-            methods.append(child)
-    if methods:
-        for child in ast.walk(base.node):
-            if isinstance(child, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                if isinstance(child, ast.Assign):
-                    targets = child.targets
-                else:
-                    targets = [child.target]
-                for target in targets:
-                    if (
-                        isinstance(target, ast.Attribute)
-                        and isinstance(target.value, ast.Name)
-                        and target.value.id == "self"
-                        and target.attr == name
-                    ):
-                        return None
+    self_assigned, self_writes = _class_self_attribute_facts(base.module, base.node)
+    methods = [
+        child
+        for child in base.node.body
+        if isinstance(child, _FUNCTIONS) and child.name == name
+    ]
+    if methods and name in self_assigned:
+        return None
     if len(methods) == 1 and not methods[0].decorator_list:
         return _Reference(
             "method", f"{base.name}.{name}", base.module, methods[0], base
@@ -106,18 +132,7 @@ def resolve_attribute(resolver, base, name, depth, active):
         return None
     # A field's concrete initializer can prove a list/string/owned instance.
     initializers = []
-    writes = 0
-    for child in ast.walk(base.node):
-        if isinstance(child, ast.Attribute) and isinstance(
-            child.ctx, (ast.Store, ast.Del)
-        ):
-            if (
-                isinstance(child.value, ast.Name)
-                and child.value.id == "self"
-                and child.attr == name
-            ):
-                writes += 1
-    if writes != 1:
+    if self_writes.get(name, 0) != 1:
         return None
     for child in base.node.body:
         if not isinstance(child, _FUNCTIONS) or child.name != "__init__":

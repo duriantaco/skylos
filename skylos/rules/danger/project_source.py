@@ -13,6 +13,8 @@ import os
 from pathlib import Path
 import stat
 
+from skylos.analysis.ast_cache import run_memo
+
 from .danger_fs.closed_world import _SKIP_DIRS
 
 _MAX_FILES = 2048
@@ -82,17 +84,7 @@ def _parse_snapshot(root, inventory, limits):
     return trees, True
 
 
-def project_source_snapshot(project_root):
-    """Return ``(file -> AST, complete)`` without importing project code."""
-    if not project_root:
-        return {}, False
-    try:
-        root = Path(project_root).resolve()
-        exists = root.is_dir()
-    except (OSError, RuntimeError, ValueError):
-        return {}, False
-    if not exists:
-        return {}, False
+def _build_project_source_snapshot(root: Path):
     inventory = []
     total = 0
     failed = []
@@ -112,10 +104,10 @@ def project_source_snapshot(project_root):
                 path = Path(directory) / name
                 if path.is_symlink():
                     return {}, False
-                stat = path.stat()
-                total += stat.st_size
+                st = path.stat()
+                total += st.st_size
                 if (
-                    stat.st_size > _MAX_FILE_BYTES
+                    st.st_size > _MAX_FILE_BYTES
                     or total > _MAX_TOTAL_BYTES
                     or len(inventory) >= _MAX_FILES
                 ):
@@ -123,10 +115,10 @@ def project_source_snapshot(project_root):
                 inventory.append(
                     (
                         str(path.relative_to(root)),
-                        stat.st_mtime_ns,
-                        stat.st_ctime_ns,
-                        stat.st_size,
-                        stat.st_ino,
+                        st.st_mtime_ns,
+                        st.st_ctime_ns,
+                        st.st_size,
+                        st.st_ino,
                     )
                 )
     except (OSError, ValueError):
@@ -139,3 +131,20 @@ def project_source_snapshot(project_root):
         )
     except (OSError, RecursionError):
         return {}, False
+
+
+def project_source_snapshot(project_root):
+    """Return ``(file -> AST, complete)`` without importing project code."""
+    if not project_root:
+        return {}, False
+    try:
+        root = Path(project_root).resolve()
+        exists = root.is_dir()
+    except (OSError, RuntimeError, ValueError):
+        return {}, False
+    if not exists:
+        return {}, False
+    return run_memo(
+        ("project_source_snapshot", str(root)),
+        lambda: _build_project_source_snapshot(root),
+    )

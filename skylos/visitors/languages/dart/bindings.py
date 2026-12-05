@@ -128,35 +128,65 @@ def apply_dart_project_bindings(definitions, metadata_by_file, project_root):
             if (not shown or name in shown) and name not in hidden
         }
 
-    def exported(path, seen=frozenset()):
+    exported_cache = {}
+
+    def exported(path, seen=frozenset(), _cycle=None):
         if path in _SDK:
             # This is a finite known subset, not a version-pinned exhaustive SDK
             # namespace. An unlisted identifier must remain unresolved.
             return {name: [] for name in _SDK[path]}, True
-        if path not in metadata or path in seen:
-            return {}, path not in metadata
+        if path not in metadata:
+            return {}, True
         owner = unit(path)
-        found = {
-            name: list(values)
-            for name, values in local[owner].items()
-            if not name.startswith("_")
-        }
+        cached = exported_cache.get(owner)
+        if cached is not None:
+            return cached
+        if owner in seen:
+            if _cycle is not None:
+                _cycle[0] = True
+            return {}, False
+        found = {}
+        seen_ids = {}
+        for name, values in local[owner].items():
+            if name.startswith("_"):
+                continue
+            deduped = []
+            bucket = set()
+            for definition in values:
+                def_id = id(definition)
+                if def_id not in bucket:
+                    bucket.add(def_id)
+                    deduped.append(definition)
+            found[name] = deduped
+            seen_ids[name] = bucket
         unresolved = False
+        local_cycle = [False] if _cycle is None else _cycle
+        next_seen = seen | {owner}
         for member in units[owner]:
             for name in metadata[member].get("declared_names", []):
                 if not name.startswith("_"):
                     found.setdefault(name, [])
+                    seen_ids.setdefault(name, set())
             for directive in metadata[member].get("exports", []):
                 for source in directive.get("sources", []):
                     provider = resolve(member, source)
                     if provider is None:
                         unresolved = True
                         continue
-                    names, unknown = exported(provider, seen | {path})
+                    names, unknown = exported(provider, next_seen, local_cycle)
                     unresolved |= unknown
                     for name, values in selected(names, directive).items():
-                        found.setdefault(name, []).extend(values)
-        return found, unresolved
+                        target = found.setdefault(name, [])
+                        bucket = seen_ids.setdefault(name, set())
+                        for definition in values:
+                            def_id = id(definition)
+                            if def_id not in bucket:
+                                bucket.add(def_id)
+                                target.append(definition)
+        result = (found, unresolved)
+        if not seen or not local_cycle[0]:
+            exported_cache[owner] = result
+        return result
 
     def credit(values, reason):
         for definition in values:

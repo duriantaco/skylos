@@ -1,10 +1,55 @@
 from __future__ import annotations
 
+import fnmatch
 import glob
 import os
 from pathlib import Path
 
 MAX_TYPESCRIPT_GLOB_MATCHES = 512
+_PRUNED_RECURSIVE_DIRS = frozenset(
+    {".git", "node_modules", ".pnpm", ".venv", "venv", "__pycache__", ".tox"}
+)
+
+
+def _match_segments(path_parts: tuple[str, ...], pattern_parts: tuple[str, ...]) -> bool:
+    memo: dict[tuple[int, int], bool] = {}
+
+    def match(pi: int, gi: int) -> bool:
+        key = (pi, gi)
+        if key in memo:
+            return memo[key]
+        if gi == len(pattern_parts):
+            res = pi == len(path_parts)
+        elif pattern_parts[gi] == "**":
+            res = match(pi, gi + 1) or (pi < len(path_parts) and match(pi + 1, gi))
+        elif pi < len(path_parts) and fnmatch.fnmatchcase(
+            path_parts[pi], pattern_parts[gi]
+        ):
+            res = match(pi + 1, gi + 1)
+        else:
+            res = False
+        memo[key] = res
+        return res
+
+    return match(0, 0)
+
+
+def _iter_pruned_glob(search_base: str, full_pattern: str):
+    if "**" not in full_pattern:
+        yield from glob.iglob(full_pattern, recursive=False)
+        return
+    if not os.path.isdir(search_base):
+        return
+    rel_pattern = os.path.relpath(full_pattern, search_base).replace("\\", "/")
+    pattern_parts = tuple(p for p in rel_pattern.split("/") if p and p != ".")
+    pruned = _PRUNED_RECURSIVE_DIRS - set(pattern_parts)
+    for dirpath, dirnames, filenames in os.walk(search_base, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in pruned]
+        rel_dir = os.path.relpath(dirpath, search_base)
+        dir_parts = () if rel_dir == "." else tuple(rel_dir.replace("\\", "/").split("/"))
+        for filename in filenames:
+            if _match_segments((*dir_parts, filename), pattern_parts):
+                yield os.path.join(dirpath, filename)
 
 
 def _is_inside_root(path: str, root: str) -> bool:
@@ -68,7 +113,7 @@ def safe_glob_paths(
         return []
 
     matches: list[str] = []
-    for candidate in glob.iglob(full_pattern, recursive=True):
+    for candidate in _iter_pruned_glob(search_base, full_pattern):
         real_path = os.path.realpath(candidate)
         if not _is_inside_root(real_path, root):
             continue

@@ -199,43 +199,55 @@ def _is_illuminate_command(base: str) -> bool:
     )
 
 
-def _extends_illuminate_command(root: str, bases, depth: int = 0) -> bool:
+def _extends_illuminate_command(root: str, bases, depth: int = 0, _seen=None) -> bool:
     if depth > _MAX_PARENT_DEPTH:
         return False
+    seen = set() if _seen is None else _seen
     for base in bases:
         if _is_illuminate_command(base):
             return True
+        if base in seen:
+            continue
+        seen.add(base)
         parent = _project_class(root, base)
         if parent is not None and _extends_illuminate_command(
-            root, parent[0], depth + 1
+            root, parent[0], depth + 1, seen
         ):
             return True
     return False
 
 
-def _extends_illuminate_seeder(root: str, bases, depth: int = 0) -> bool:
+def _extends_illuminate_seeder(root: str, bases, depth: int = 0, _seen=None) -> bool:
     if depth > _MAX_PARENT_DEPTH:
         return False
+    seen = set() if _seen is None else _seen
     for base in bases:
         if base == _ILLUMINATE_SEEDER:
             return True
+        if base in seen:
+            continue
+        seen.add(base)
         parent = _project_class(root, base)
         if parent is not None and _extends_illuminate_seeder(
-            root, parent[0], depth + 1
+            root, parent[0], depth + 1, seen
         ):
             return True
     return False
 
 
-def _uses_has_factory(root: str, bases, traits, depth: int = 0) -> bool:
+def _uses_has_factory(root: str, bases, traits, depth: int = 0, _seen=None) -> bool:
     if any(trait.rpartition(".")[2] == _HAS_FACTORY_TRAIT for trait in traits):
         return True
     if depth > _MAX_PARENT_DEPTH:
         return False
+    seen = set() if _seen is None else _seen
     for base in bases:
+        if base in seen:
+            continue
+        seen.add(base)
         parent = _project_class(root, base)
         if parent is not None and _uses_has_factory(
-            root, parent[0], parent[1], depth + 1
+            root, parent[0], parent[1], depth + 1, seen
         ):
             return True
     return False

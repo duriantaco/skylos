@@ -5369,32 +5369,36 @@ def scan_ctx(
 
         findings.extend(_extra_private_key_findings(file_lines, line_number, rel_path))
 
-        decoded = decode_provider_views(
-            line_content,
-            provider_prefixes=_DECODE_PROVIDER_PREFIXES,
-            include_record_escapes=True,
-            max_candidates=min(128, decode_candidates_left),
-            max_decoded_bytes=min(65_536, decode_bytes_left),
-        )
-        decode_candidates_left = max(
-            0, decode_candidates_left - decoded.candidates_checked
-        )
-        decode_bytes_left = max(0, decode_bytes_left - decoded.decoded_bytes)
-        if not decoded.complete:
-            decode_diagnostics.update(decoded.diagnostics)
-            if decode_incomplete_line is None:
-                decode_incomplete_line = line_number
-        if decoded.views:
-            findings.extend(
-                _decoded_provider_findings(
-                    decoded.views,
-                    line_content=line_content,
-                    line_number=line_number,
-                    rel_path=rel_path,
-                    provider_values=provider_values,
-                    raw_findings=findings[line_finding_start:],
-                )
+        if (
+            decode_candidates_left > 0
+            or "secret_decode_candidate_count_limit" not in decode_diagnostics
+        ):
+            decoded = decode_provider_views(
+                line_content,
+                provider_prefixes=_DECODE_PROVIDER_PREFIXES,
+                include_record_escapes=True,
+                max_candidates=min(128, decode_candidates_left),
+                max_decoded_bytes=min(65_536, decode_bytes_left),
             )
+            decode_candidates_left = max(
+                0, decode_candidates_left - decoded.candidates_checked
+            )
+            decode_bytes_left = max(0, decode_bytes_left - decoded.decoded_bytes)
+            if not decoded.complete:
+                decode_diagnostics.update(decoded.diagnostics)
+                if decode_incomplete_line is None:
+                    decode_incomplete_line = line_number
+            if decoded.views:
+                findings.extend(
+                    _decoded_provider_findings(
+                        decoded.views,
+                        line_content=line_content,
+                        line_number=line_number,
+                        rel_path=rel_path,
+                        provider_values=provider_values,
+                        raw_findings=findings[line_finding_start:],
+                    )
+                )
             structured_decoded, issues = _decoded_secret_record_findings(
                 decoded.views,
                 line_number=line_number,

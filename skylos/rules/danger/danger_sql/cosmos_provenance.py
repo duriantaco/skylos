@@ -173,6 +173,8 @@ class CosmosQueryProvenance:
         except (OSError, RuntimeError, ValueError, RecursionError):
             pass
         self._plain_classes = {}
+        self._name_cache = {}
+        self._field_cache = {}
         self.scopes = {}
         self.attribute_writes = []
         self.unknown_fields = set()
@@ -384,13 +386,18 @@ class CosmosQueryProvenance:
                 marker = (id(scope), name)
                 if marker in active or name in self.rebound:
                     return None
+                if not active and marker in self._name_cache:
+                    return self._name_cache[marker]
                 values = [
                     value
                     if isinstance(value, _Value)
                     else self._value(value, scope, active | {marker}, depth + 1)
                     for value in scope.bindings[name]
                 ]
-                return self._join(values)
+                joined = self._join(values)
+                if not active or joined is not None:
+                    self._name_cache[marker] = joined
+                return joined
             scope = scope.parent
         return None
 
@@ -426,11 +433,16 @@ class CosmosQueryProvenance:
                 return None
             if not self._plain_storage(owner) or name in owner.bindings:
                 return None
+            if not active and marker in self._field_cache:
+                return self._field_cache[marker]
             values = [
                 self._value(value, scope, active | {marker}, depth + 1)
                 for scope, value in owner.fields.get(name, ())
             ]
-            return self._join(values)
+            joined = self._join(values)
+            if not active or joined is not None:
+                self._field_cache[marker] = joined
+            return joined
         return None
 
     def _plain_storage(self, owner):

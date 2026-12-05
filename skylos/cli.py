@@ -2155,6 +2155,8 @@ def _apply_selected_rule_analysis_flags(args) -> None:
             args.quality = True
         elif category == "secrets":
             args.secrets = True
+        elif category == "dead_code" or rule_id in _RULE_SELECTION_DEFAULT_IDS.values():
+            args.no_dead_code = False
         elif category == "dependency" or rule_id.startswith("SKY-SCA-"):
             args.sca = True
         elif rule_id.startswith("CUSTOM-"):

@@ -363,7 +363,18 @@ class _ScopeAttributes:
 
 
 class _SecurityFlow(_ScopeAttributes):
-    def __init__(self, root, file_path, source, refuted=frozenset(), summaries=None, http_returns=None, *, siblings=None):
+    def __init__(
+        self,
+        root,
+        file_path,
+        source,
+        refuted=frozenset(),
+        summaries=None,
+        http_returns=None,
+        *,
+        siblings=None,
+        child_words_cache=None,
+    ):
         self.root = root
         self.file = str(Path(file_path))
         super().__init__(source)
@@ -373,6 +384,7 @@ class _SecurityFlow(_ScopeAttributes):
         self.http_returns_in = http_returns or {}
         self.http_returns = {}
         self.siblings = siblings
+        self._child_words_cache = child_words_cache if child_words_cache is not None else {}
         self.refuted = refuted
         self.call_arguments = {}
         self.tls_callers = (
@@ -2540,32 +2552,53 @@ class _SecurityFlow(_ScopeAttributes):
             elif child.type in {"declaration_list", "block", "function_item"}:
                 self.child_module_files(child, nested, found)
 
-    def names_used_by_child_modules(self, names):
-        """A private item is visible to its module's descendants, which live
-        in other files; a name one of them mentions has callers not seen here."""
+    def _iter_child_rust_files(self, targets):
+        import os
+
+        skip_dirs = {"target", ".git", "node_modules"}
+        for target in targets:
+            if target.is_file():
+                yield target
+            elif target.is_dir():
+                for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+                    dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+                    base = Path(dirpath)
+                    for filename in sorted(filenames):
+                        if filename.endswith(".rs"):
+                            yield base / filename
+
+    def _collect_child_module_words(self):
+        if "words" in self._child_words_cache:
+            return self._child_words_cache["words"]
         targets = []
         self.child_module_files(self.root, False, targets)
         if any(target is None for target in targets):
-            return set(names)
-        used = set()
+            self._child_words_cache["words"] = None
+            return None
+        words = set()
         budget = _CHILD_MODULE_FILES
-        for target in targets:
-            files = []
-            if target.is_file():
-                files = [target]
-            elif target.is_dir():
-                files = sorted(target.rglob("*.rs"))
-            for file in files:
-                budget -= 1
-                if budget < 0:
-                    return set(names)
-                try:
-                    text = file.read_text(encoding="utf-8", errors="ignore")
-                except OSError:
-                    return set(names)
-                words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text))
-                used |= names & words
-        return used
+        for file in self._iter_child_rust_files(targets):
+            budget -= 1
+            if budget < 0:
+                self._child_words_cache["words"] = None
+                return None
+            try:
+                text = file.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                self._child_words_cache["words"] = None
+                return None
+            words.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text))
+        frozen = frozenset(words)
+        self._child_words_cache["words"] = frozen
+        return frozen
+
+    def names_used_by_child_modules(self, names):
+        """A private item is visible to its module's descendants, which live
+        in other files; a name one of them mentions has callers not seen here."""
+        words = self._collect_child_module_words()
+        if words is None:
+            return set(names)
+        return set(names) & words
 
     def refuted_parameters(self):
         definitions = {}
@@ -3124,7 +3157,14 @@ def is_async_function(node):
 
 
 def analyze_security_flow(root_node, file_path, source, *, siblings=None):
-    flow = _SecurityFlow(root_node, file_path, source, siblings=siblings)
+    child_words_cache = {}
+    flow = _SecurityFlow(
+        root_node,
+        file_path,
+        source,
+        siblings=siblings,
+        child_words_cache=child_words_cache,
+    )
     flow.module(root_node)
     refuted = frozenset()
     for _round in range(_CALLER_ROUNDS):
@@ -3136,7 +3176,16 @@ def analyze_security_flow(root_node, file_path, source, *, siblings=None):
         if proven <= refuted and flow.summaries == flow.summaries_in and flow.http_returns == flow.http_returns_in:
             break
         refuted = refuted | proven
-        flow = _SecurityFlow(root_node, file_path, source, refuted, flow.summaries, flow.http_returns, siblings=siblings)
+        flow = _SecurityFlow(
+            root_node,
+            file_path,
+            source,
+            refuted,
+            flow.summaries,
+            flow.http_returns,
+            siblings=siblings,
+            child_words_cache=child_words_cache,
+        )
         flow.module(root_node)
     for switch, disabled, node, message, state in flow.tls_parameters:
         if any(
