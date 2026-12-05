@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ..builtin_bindings import builtin_references
 from ..module_namespace import (
+    NamespaceImports,
     attribute_write_names,
     has_mock_api_patching,
     module_name_for,
@@ -73,6 +74,18 @@ _LOADERS = {
     "importlib.machinery",
 }
 _MAX_STEPS = 50_000
+_MAX_LOCAL_NODES = 250_000
+_ESCAPE_MODULES = frozenset({"html", "importlib", "builtins"})
+_ESCAPE_MEMBERS = {"html.escape", "importlib.import_module"}
+_IMPORT_SYSTEM_FIELDS = {
+    "path", "meta_path", "path_hooks", "path_importer_cache", "modules",
+}
+_ESCAPE_EFFECT_NAMES = frozenset(
+    {
+        "escape", "__import__", "import_module", "vars", "frozenset", "setattr",
+        "delattr", "__code__", "__class__", "__dict__",
+    } | _IMPORT_SYSTEM_FIELDS
+)
 
 
 def _dotted(node):
@@ -1891,6 +1904,194 @@ def _literal_writes(unit, budget):
             resolved[id(node.args[1])] = key[0]
             protected.update(key[1])
     return resolved, protected
+
+
+def _reads_vars(call, parent, builtins):
+    """The namespace mapping is expanded or consumed without escaping."""
+    if isinstance(parent, ast.keyword):
+        return parent.arg is None
+    if isinstance(parent, ast.Dict):
+        return any(
+            key is None and value is call
+            for key, value in zip(parent.keys, parent.values)
+        )
+    return (
+        isinstance(parent, ast.Call)
+        and isinstance(parent.func, ast.Name)
+        and parent.func.id == "frozenset"
+        and id(parent.func) in builtins
+        and parent.args == [call]
+        and not parent.keywords
+    )
+
+
+def _copies_vars(call, parent, builtins):
+    return (
+        isinstance(call.func, ast.Name)
+        and call.func.id == "vars"
+        and id(call.func) in builtins
+        and len(call.args) == 1
+        and not isinstance(call.args[0], ast.Starred)
+        and not call.keywords
+        and _reads_vars(call, parent, builtins)
+    )
+
+
+def _literal_fromlist(keyword):
+    return (
+        keyword.arg == "fromlist"
+        and isinstance(keyword.value, (ast.List, ast.Tuple))
+        and all(
+            isinstance(item, ast.Constant)
+            and isinstance(item.value, str)
+            and item.value.isidentifier()
+            for item in keyword.value.elts
+        )
+    )
+
+
+def _has_foreign_module_name(call, protected):
+    if len(call.args) != 1 or not isinstance(call.args[0], ast.Constant):
+        return False
+    name = call.args[0].value
+    if not isinstance(name, str):
+        return False
+    parts = name.split(".")
+    return protected.isdisjoint(parts) and all(part.isidentifier() for part in parts)
+
+
+def _foreign_load(call, unit, builtins, protected):
+    if not _has_foreign_module_name(call, protected):
+        return False
+    if isinstance(call.func, ast.Name) and call.func.id == "__import__":
+        return id(call.func) in builtins and all(map(_literal_fromlist, call.keywords))
+    return (
+        not call.keywords
+        and unit.proven_import_origin(call.func, frozenset()) == "importlib.import_module"
+    )
+
+
+def _possible_import_override(unit):
+    for node in unit.nodes:
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module == "sys"
+            and any(alias.name in _IMPORT_SYSTEM_FIELDS for alias in node.names)
+        ):
+            return True
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr in _IMPORT_SYSTEM_FIELDS
+            and "sys" in unit.possible_import_origins(node.value, frozenset())
+        ):
+            return True
+    return False
+
+
+def _has_local_provider(file_path, project_root):
+    if not isinstance(project_root, (str, Path)) or not project_root:
+        return True
+    path = Path(file_path).resolve()
+    root = Path(project_root).resolve()
+    if not root.is_dir():
+        return True
+    path.relative_to(root)
+    for parent in path.parents:
+        for entry in parent.iterdir():
+            if entry.name.split(".", 1)[0].casefold() in _ESCAPE_MODULES:
+                return True
+        if parent == root:
+            break
+    return False
+
+
+def proven_html_escape_calls(tree, file_path, project_root):
+    """Resolve html.escape calls whose identity survives local namespace effects.
+
+    The general Namespace proof also models user-controlled attribute loops.
+    This check requires every attribute write to have a known name and models
+    only namespace reads and absolute imports with known targets.
+    """
+    try:
+        nodes = []
+        for node in ast.walk(tree):
+            nodes.append(node)
+            if len(nodes) > _MAX_LOCAL_NODES:
+                return frozenset()
+        if _has_local_provider(file_path, project_root):
+            return frozenset()
+        unit = _Unit(tree, nodes)
+        if _html_escape_effects(unit, file_path):
+            return _direct_escape_calls(unit)
+    except (OSError, ValueError, RecursionError, RuntimeError):
+        pass
+    return frozenset()
+
+
+def _direct_escape_calls(unit):
+    names = {
+        name
+        for (_, name), records in unit.import_origins.items()
+        if any(origin in _ESCAPE_MEMBERS for origin, _ in records)
+    }
+    calls = set()
+    for node in unit.nodes:
+        if not _member_reference(node, names):
+            continue
+        parent = unit.parents.get(id(node))
+        if not isinstance(parent, ast.Call) or parent.func is not node:
+            origins = unit.possible_import_origins(node, frozenset())
+            if origins & _ESCAPE_MEMBERS:
+                return frozenset()
+        elif unit.proven_import_origin(node, frozenset()) == "html.escape":
+            calls.add(id(parent))
+    return frozenset(calls)
+
+
+def _member_reference(node, aliases):
+    if isinstance(node, ast.Name):
+        return isinstance(node.ctx, ast.Load) and node.id in aliases
+    return (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.ctx, ast.Load)
+        and node.attr in {"escape", "import_module"}
+    )
+
+
+def _html_escape_effects(unit, file_path):
+    tree = unit.tree
+    keys, _key_bindings = _literal_writes(unit, [_MAX_STEPS])
+    names, computed = attribute_write_names(tree, resolved_attribute_names=keys)
+    if computed or names & _ESCAPE_EFFECT_NAMES or _possible_import_override(unit):
+        return False
+    return _escape_import_bindings_are_stable(unit, file_path)
+
+
+def _escape_import_bindings_are_stable(unit, file_path):
+    builtins = builtin_references(unit.tree, {"__import__", "vars", "frozenset"})
+    module_name = module_name_for(file_path)
+    protected = _ESCAPE_MODULES | {"__main__", module_name}
+    calls = [node for node in unit.nodes if isinstance(node, ast.Call)]
+    loads = frozenset(
+        id(call) for call in calls if _foreign_load(call, unit, builtins, protected)
+    )
+    reads = frozenset(
+        id(call)
+        for call in calls
+        if _copies_vars(call, unit.parents.get(id(call)), builtins)
+    )
+    module_reads = []
+    dynamic, rebound = module_rebinding(
+        unit.tree,
+        module_name,
+        unit.parents,
+        isolated_namespace_reads=reads,
+        module_reads=module_reads,
+        imports=NamespaceImports(_ESCAPE_MODULES, loads),
+    )
+    # Literal keys, callable bindings and receiver identity all depend on
+    # the names in this module retaining their source-defined bindings.
+    return not (dynamic or rebound or module_reads)
 
 
 def _input_data(expr, unit, function, parameters, reads, budget):
