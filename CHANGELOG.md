@@ -23,6 +23,15 @@
 * **cicd:** only treat a real YAML comment as an inline ignore for D340 and for shell-command findings on a one-line `run:`, so a marker inside a quoted step value no longer hides a publish or exfiltration finding.
 * **cicd:** locate each shell-command finding inside its own `run:` value, so repeating the command next to an ignore marker elsewhere in the workflow no longer hides it and identical steps are each reported.
 
+## [5.10.1](https://github.com/duriantaco/skylos/compare/v5.10.0...v5.10.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **perf:** speed up analysis on large repos ([#1335](https://github.com/duriantaco/skylos/issues/1335)) ([8611ac6](https://github.com/duriantaco/skylos/commit/8611ac655777a7f69829fb0505ecebbac9f8e387))
+* **perf:** speed up scans and bound parallel worker stalls ([#1334](https://github.com/duriantaco/skylos/issues/1334)) ([a7e1cd3](https://github.com/duriantaco/skylos/commit/a7e1cd3c4073db66fddfc2838cd898af93fa7ea8))
+* **security:** stop flagging escaped raster previews as XSS ([#1332](https://github.com/duriantaco/skylos/issues/1332)) ([5fc7fa3](https://github.com/duriantaco/skylos/commit/5fc7fa38b7a755252fff71b792dead0ef5520bd6))
+
 ## [5.10.0](https://github.com/duriantaco/skylos/compare/v5.9.0...v5.10.0) (2026-12-04)
 
 
