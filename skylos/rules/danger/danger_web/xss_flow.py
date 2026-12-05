@@ -1,7 +1,9 @@
 from __future__ import annotations
+
 import ast
 import re
 import sys
+
 from skylos.rules.danger.danger_web.html_context import (
     ATTR_SAFE,
     CLEAN,
@@ -14,15 +16,19 @@ from skylos.rules.danger.danger_web.html_context import (
     split_parts,
 )
 from skylos.rules.danger.danger_web.url_patterns import FLAG_NAMES, url_pattern_is_safe
-from skylos.rules.danger.taint import TaintVisitor, XSS_SANITIZERS
-from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
 from skylos.rules.danger.module_namespace import (
     attribute_write_names,
     has_mock_api_patching,
-    module_rebinding,
     module_name_for,
+    module_rebinding,
 )
-from .namespace_provenance import sanitizer_namespace_effects
+from skylos.rules.danger.taint import XSS_SANITIZERS, TaintVisitor
+from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
+
+from .namespace_provenance import (
+    proven_html_escape_calls,
+    sanitizer_namespace_effects,
+)
 
 # Template-source sinks: the first argument (or ``source=``) is compiled as a
 # Jinja template, so untrusted text there is template code, not data.
@@ -880,40 +886,41 @@ class _XSSFlowChecker(TaintVisitor):
         name that an import binds and the module cannot swap out, as in
         ``from html import escape`` or ``import html as h``."""
         call_name = _qualified_name_from_call(node)
-        if not call_name:
+        if not call_name or self._has_api_patching:
             return None
-        if self._has_api_patching:
+        sanitizer = self._sanitizer_candidate(call_name, func)
+        if sanitizer is None:
             return None
-        if call_name in self.sanitizers:
-            if self._root_is_rebound(call_name, func):
-                return None
-            if not self._import_names_are_stable(call_name):
-                return None
-            sanitizer = (
-                self.untrusted_sources.resolved_import(func, call_name) or call_name
-            )
-            if not self._sanitizer_is_unpatched(sanitizer):
-                return None
+        if self._import_names_are_stable(call_name) and self._sanitizer_is_unpatched(
+            sanitizer
+        ):
             return sanitizer
-        if not self._may_import(call_name, self._sanitizer_prefixes):
-            return None
-        if not self._import_names_are_stable(call_name):
-            return None
-        resolved = self.untrusted_sources.resolved_import(func, call_name)
-        if resolved in self.sanitizers and self._sanitizer_is_unpatched(resolved):
-            return resolved
+        if sanitizer == "html.escape" and id(node) in self._proven_html_escape_calls():
+            return sanitizer
         return None
 
-    def _root_is_rebound(self, call_name: str, func: ast.AST | None) -> bool:
-        """``html`` in ``html.escape`` is bound in scope to something other
-        than an import (a parameter, a local), so it is not the module."""
-        root = call_name.split(".")[0]
-        if not self._module_binding_counts().get(root):
-            return False
-        return (
-            self.untrusted_sources.resolved_import(func, call_name)
-            not in self.sanitizers
-        )
+    def _sanitizer_candidate(self, call_name: str, func: ast.AST | None):
+        known = call_name in self.sanitizers
+        if not known and not self._may_import(call_name, self._sanitizer_prefixes):
+            return None
+        resolved = self.untrusted_sources.resolved_import(func, call_name)
+        if resolved in self.sanitizers:
+            return resolved
+        if known and not self._module_binding_counts().get(call_name.split(".")[0]):
+            return call_name
+        return None
+
+    def _proven_html_escape_calls(self) -> frozenset[int]:
+        cached = getattr(self, "_local_html_escape_cache", None)
+        if cached is None or cached[0] is not self._tree:
+            cached = (
+                self._tree,
+                proven_html_escape_calls(
+                    self._tree, self.file_path, self._project_root
+                ),
+            )
+            self._local_html_escape_cache = cached
+        return cached[1]
 
     def _escapes_quotes(self, node: ast.Call, sanitizer: str) -> bool:
         if sanitizer not in _QUOTE_ESCAPING_SANITIZERS:
