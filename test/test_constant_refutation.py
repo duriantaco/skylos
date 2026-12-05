@@ -7,6 +7,7 @@ exported to ``fixtures/constant_refutation/cases.json``. Twin sources are
 written to ``tmp_path`` and only parsed, never imported or executed.
 """
 
+import ast
 import json
 import os
 import subprocess
@@ -35,6 +36,93 @@ CASES = json.loads(
         encoding="utf-8"
     )
 )
+
+
+def test_inventory_includes_project_files_in_ordinary_dependency_directories(tmp_path):
+    _materialise(
+        tmp_path,
+        {
+            "venv/local_provider.py": "VALUE = 1\n",
+            "node_modules/notes.txt": "demo_consumer\n",
+            ".providers/native_provider.so": "",
+        },
+    )
+    project = E.Project(tmp_path, E.Config())
+
+    assert project.py_files() == ["venv/local_provider.py"]
+    assert project.shadowed("local_provider")
+    assert project.shadowed("native_provider")
+    assert project.word_in_non_python("demo_consumer")
+
+
+def test_large_non_python_file_still_contributes_reference_words(tmp_path, monkeypatch):
+    monkeypatch.setattr(E, "BIG_TEXT", 8)
+    (tmp_path / "assets.dat").write_bytes(b"\x00 demo_consumer\x00")
+
+    project = E.Project(tmp_path, E.Config())
+
+    assert project.word_in_non_python("demo_consumer")
+
+
+def test_name_references_index_walks_each_tree_once(tmp_path, monkeypatch):
+    _materialise(
+        tmp_path,
+        {
+            "a.py": (
+                "from catalog import badge as display\n"
+                "display('a')\n"
+                "report(display=1)\n"
+                "callback = selected_action\n"
+            ),
+            "b.py": "panel.display('b')\n",
+            "c.py": "unparsed_label = (\n",
+        },
+    )
+    project = E.Project(tmp_path, E.Config())
+    trees = [project.parse(name) for name in ("a.py", "b.py")]
+    assert project.parse("c.py") is None
+    original_walk = ast.walk
+    walked = []
+
+    def count_walk(node):
+        walked.append(node)
+        return original_walk(node)
+
+    monkeypatch.setattr(ast, "walk", count_walk)
+
+    callee_only, sites = project.name_refs("display")
+    assert callee_only
+    assert [(rel, node.lineno) for rel, node in sites] == [("a.py", 2), ("b.py", 1)]
+    assert project.name_refs("badge") == (False, [])
+    assert project.name_refs("unparsed_label") == (False, [])
+    assert project.name_refs("selected_action") == (False, [])
+    assert walked == trees
+
+
+def test_large_text_byte_cache_respects_budget_and_metadata(tmp_path, monkeypatch):
+    monkeypatch.setattr(E, "BIG_TEXT", 8)
+    monkeypatch.setattr(E, "_LARGE_TEXT_CACHE_BYTES", 16)
+    report = tmp_path / "notes.txt"
+    report.write_text("first second\n", encoding="utf-8")
+    read_bytes = Path.read_bytes
+    reads = []
+
+    def count_reads(path):
+        reads.append(path)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", count_reads)
+    project = E.Project(tmp_path, E.Config())
+
+    assert project.word_in_non_python("first")
+    assert project.word_in_non_python("second")
+    assert reads == [report]
+
+    report.write_text("replacement extended\n", encoding="utf-8")
+    assert project.word_in_non_python("replacement")
+    assert project.word_in_non_python("extended")
+    assert reads == [report, report, report]
+    assert project._large_text_cached_bytes == 0
 
 
 def _materialise(root: Path, files: dict) -> Path:

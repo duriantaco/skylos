@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from skylos.discover.integration import LLMIntegration
+from skylos.discover.source_files import iter_discovery_files
 from skylos.visitors.languages.typescript.core import (
     TypeScriptCore,
     ecmascript_parser_bytes,
@@ -190,16 +191,12 @@ class TSClient:
 
 
 def collect_typescript_files(root: Path, exclude_folders: set[str]) -> list[Path]:
-    files = []
-    for path in root.rglob("*"):
-        if not path.is_file():
-            continue
-        if path.suffix.lower() not in TS_AI_EXTENSIONS:
-            continue
-        if _should_skip_typescript_file(root, path, exclude_folders):
-            continue
-        files.append(path)
-    return sorted(files)
+    return sorted(
+        path for path in iter_discovery_files(root, exclude_folders)
+        if path.suffix.lower() in TS_AI_EXTENSIONS
+        and not path.name.endswith(".d.ts")
+        and path.is_file()
+    )
 
 
 def scan_typescript_file(
@@ -290,19 +287,6 @@ def scan_typescript_file(
         seen.add(dedupe_key)
 
     return rel, integrations
-
-
-def _should_skip_typescript_file(
-    root: Path, path: Path, exclude_folders: set[str]
-) -> bool:
-    parts = path.relative_to(root).parts
-    if any(part in exclude_folders for part in parts):
-        return True
-    if any(part.endswith(".egg-info") for part in parts):
-        return True
-    if path.name.endswith(".d.ts"):
-        return True
-    return False
 
 
 def _parse_imports(source_text: str) -> dict[str, JSImport]:

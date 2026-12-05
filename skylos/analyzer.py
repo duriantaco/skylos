@@ -87,6 +87,7 @@ from skylos.analysis.finding_filter import (
 )
 from skylos.core.file_discovery import (
     discover_source_files,
+    exclusion_matcher,
     find_git_root,
     should_exclude_path,
 )
@@ -951,12 +952,17 @@ def _resolve_secret_config_candidate(path: Path, root: Path) -> Path | None:
 
 
 def _walk_secret_config_dir(target: Path, root: Path, excluded: set[str] | None):
+    # Literal exclusions match descendants too. A wildcard that matches a
+    # directory can still leave some files below it in scope.
+    prune_directory = exclusion_matcher(
+        root, [pattern for pattern in excluded or () if "*" not in pattern]
+    )
     for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
         base = Path(dirpath)
         kept = []
         for dirname in dirnames:
             child = base / dirname
-            if excluded and should_exclude_path(child, root, excluded):
+            if prune_directory(child):
                 continue
             if child.is_symlink():
                 yield child

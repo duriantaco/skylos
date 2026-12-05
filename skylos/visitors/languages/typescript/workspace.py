@@ -1,18 +1,20 @@
 from __future__ import annotations
 
 import fnmatch
-import glob
 import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from skylos.core.safe_cache_io import UTF8_BOM
+from skylos.visitors.languages.typescript.safe_glob import iter_bounded_glob
 
 try:
     import yaml
 except ImportError:  # pragma: no cover - pyyaml is a runtime dependency.
     yaml = None
+
+_IGNORED_WORKSPACE_DIRECTORIES = frozenset({"node_modules", "build", "dist"})
 
 
 # A manifest owns files when it can declare something about them: a package
@@ -416,61 +418,9 @@ def _should_skip_dir(path: Path, root: Path) -> bool:
     for part in parts:
         if part.startswith("."):
             return True
-        if part in {"node_modules", "build", "dist"}:
+        if part in _IGNORED_WORKSPACE_DIRECTORIES:
             return True
     return False
-
-
-def _match_glob_parts(path_parts: tuple[str, ...], pattern_parts: tuple[str, ...]) -> bool:
-    memo: dict[tuple[int, int], bool] = {}
-
-    def match(pi: int, gi: int) -> bool:
-        key = (pi, gi)
-        if key in memo:
-            return memo[key]
-        if gi == len(pattern_parts):
-            res = pi == len(path_parts)
-        elif pattern_parts[gi] == "**":
-            res = match(pi, gi + 1) or (pi < len(path_parts) and match(pi + 1, gi))
-        elif pi < len(path_parts) and fnmatch.fnmatchcase(
-            path_parts[pi], pattern_parts[gi]
-        ):
-            res = match(pi + 1, gi + 1)
-        else:
-            res = False
-        memo[key] = res
-        return res
-
-    return match(0, 0)
-
-
-def _iter_workspace_dirs_for_pattern(root: Path, pattern: str):
-    normalized = pattern.replace("\\", "/").strip("/")
-    if "**" not in normalized:
-        for matched in glob.glob(str(root / pattern), recursive=False):
-            yield Path(matched)
-        return
-    pattern_parts = tuple(p for p in normalized.split("/") if p and p != ".")
-    static_parts = []
-    for part in pattern_parts:
-        if glob.has_magic(part):
-            break
-        static_parts.append(part)
-    start = root.joinpath(*static_parts) if static_parts else root
-    if not start.is_dir():
-        return
-    for dirpath, dirnames, _filenames in os.walk(start, followlinks=False):
-        base = Path(dirpath)
-        kept = []
-        for dirname in dirnames:
-            child = base / dirname
-            if _should_skip_dir(child, root):
-                continue
-            kept.append(dirname)
-            rel_parts = child.relative_to(root).parts
-            if _match_glob_parts(rel_parts, pattern_parts):
-                yield child
-        dirnames[:] = kept
 
 
 def _expand_workspace_patterns(
@@ -484,10 +434,13 @@ def _expand_workspace_patterns(
         if pattern.endswith("/"):
             pattern = pattern + "*"
 
-        for matched in _iter_workspace_dirs_for_pattern(root, pattern):
-            candidate = matched.resolve()
-            if not candidate.is_dir():
+        for matched in iter_bounded_glob(
+            str(root), pattern, pruned_dirs=_IGNORED_WORKSPACE_DIRECTORIES
+        ):
+            path = Path(matched)
+            if not path.is_dir():
                 continue
+            candidate = path.resolve()
             if _should_skip_dir(candidate, root):
                 continue
 

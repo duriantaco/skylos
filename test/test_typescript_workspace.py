@@ -6,6 +6,21 @@ from skylos.analyzer import analyze
 from skylos.visitors.languages.typescript.workspace import discover_workspace_inventory
 
 
+def test_workspace_globstar_can_match_zero_directories(tmp_path):
+    (tmp_path / "package.json").write_text(
+        json.dumps({"name": "root", "workspaces": ["apps-main/**"]}),
+        encoding="utf-8",
+    )
+    workspace = tmp_path / "apps-main"
+    workspace.mkdir()
+    (workspace / "package.json").write_text('{"name": "app"}', encoding="utf-8")
+
+    inventory = discover_workspace_inventory(tmp_path)
+
+    assert inventory.root_package.name == "root"
+    assert {pkg.name for pkg in inventory.packages} == {"app"}
+
+
 def test_discover_workspace_inventory_reports_sources_and_diagnostics(tmp_path):
     (tmp_path / "packages" / "app").mkdir(parents=True)
     (tmp_path / "packages" / "lib").mkdir(parents=True)

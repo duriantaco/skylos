@@ -2555,17 +2555,22 @@ class _SecurityFlow(_ScopeAttributes):
     def _iter_child_rust_files(self, targets):
         import os
 
-        skip_dirs = {"target", ".git", "node_modules"}
         for target in targets:
             if target.is_file():
                 yield target
             elif target.is_dir():
-                for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
-                    dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+                errors = []
+                for dirpath, dirnames, filenames in os.walk(
+                    target, followlinks=False, onerror=errors.append
+                ):
+                    dirnames.sort()
                     base = Path(dirpath)
                     for filename in sorted(filenames):
-                        if filename.endswith(".rs"):
-                            yield base / filename
+                        candidate = base / filename
+                        if candidate.match("*.rs"):
+                            yield candidate
+                if errors:
+                    yield None
 
     def _collect_child_module_words(self):
         if "words" in self._child_words_cache:
@@ -2579,7 +2584,7 @@ class _SecurityFlow(_ScopeAttributes):
         budget = _CHILD_MODULE_FILES
         for file in self._iter_child_rust_files(targets):
             budget -= 1
-            if budget < 0:
+            if file is None or budget < 0:
                 self._child_words_cache["words"] = None
                 return None
             try:

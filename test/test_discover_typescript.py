@@ -1,3 +1,4 @@
+import os
 import tempfile
 from pathlib import Path
 
@@ -17,6 +18,29 @@ def test_collect_ai_files_includes_python_and_typescript(tmp_path):
     rel_paths = {str(path.relative_to(repo)) for path in files}
 
     assert rel_paths == {"app.py", "route.ts"}
+
+
+def test_discovery_walk_prunes_excluded_directories(tmp_path, monkeypatch):
+    for directory in (".git/objects", "node_modules/dep", "sample.egg-info"):
+        excluded = tmp_path / directory
+        excluded.mkdir(parents=True)
+        (excluded / "skip.py").touch()
+        (excluded / "skip.ts").touch()
+    (tmp_path / "app.py").touch()
+    (tmp_path / "app.ts").touch()
+    scandir = os.scandir
+    visited = set()
+
+    def record_scandir(path):
+        visited.add(Path(path))
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", record_scandir)
+
+    files = _collect_ai_files(tmp_path, {"node_modules", ".git"})
+
+    assert {path.name for path in files} == {"app.py", "app.ts"}
+    assert visited == {tmp_path}
 
 
 @pytest.mark.parametrize("encoding", ["utf-8", "cp1252", "utf-16"])

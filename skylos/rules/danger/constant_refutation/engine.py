@@ -63,6 +63,7 @@ MAX_INT_BITS = 4096
 MAX_CHAINS = 4                 # Skylos 5.7.0 path_provenance._MAX_CHAINS (path_provenance.py:111)
 REPO_TOKEN = "/__sccp_repo__"  # stands for the checkout root inside folded path strings
 BIG_TEXT = 4_000_000           # non-Python files above this size are searched by bytes, not tokenised
+_LARGE_TEXT_CACHE_BYTES = 4 * BIG_TEXT
 
 
 class Config:
@@ -1046,6 +1047,30 @@ class Index:
         self.ns_reflect = []            # (rel, line, why): a namespace read by computed name (IPCP gate C8)
 
 
+def _record_name_reference(rel, node, non_calls, call_sites):
+    if isinstance(node, ast.alias):
+        original = node.name.rsplit(".", 1)[-1]
+        if node.asname and node.asname != original:
+            non_calls.add(original)
+        return
+    if isinstance(node, ast.Name):
+        name = node.id
+    elif isinstance(node, ast.Attribute):
+        name = node.attr
+    else:
+        return
+    parent = getattr(node, "parent", None)
+    if isinstance(parent, ast.Call) and parent.func is node and isinstance(node.ctx, ast.Load):
+        call_sites.setdefault(name, []).append((rel, parent))
+    else:
+        non_calls.add(name)
+
+
+def _file_identity(path: Path) -> tuple[int, int, int, int, int]:
+    stat = path.stat()
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
 class Project:
     def __init__(self, repo, cfg):
         self.repo = Path(repo)
@@ -1056,7 +1081,10 @@ class Project:
         self._files = None
         self._index = None
         self._ref_cache = {}
+        self._name_ref_index = None
         self._text_words = None
+        self._large_text_cache = {}
+        self._large_text_cached_bytes = 0
         self._gv_cache = {}
         self._gv_stack = set()
         self._setattr_names_cache = None
@@ -1071,20 +1099,15 @@ class Project:
     # ---- files ----
     def py_files(self):
         if self._files is None:
-            skip_dirs = {"node_modules", "__pycache__", "venv", ".venv"}
             out = []
             for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False):
-                dirnames[:] = sorted(
-                    d for d in dirnames if not d.startswith(".") and d not in skip_dirs
-                )
+                dirnames[:] = [name for name in dirnames if not name.startswith(".")]
                 base = Path(dirpath)
-                for filename in sorted(filenames):
-                    if not filename.endswith(".py"):
-                        continue
+                for filename in filenames:
                     p = base / filename
-                    if p.is_file():
-                        out.append(p.relative_to(self.root).as_posix())
-            self._files = out
+                    if p.match("*.py") and p.is_file():
+                        out.append(p)
+            self._files = [p.relative_to(self.root).as_posix() for p in sorted(out)]
         return self._files
 
     def rel(self, path):
@@ -1160,15 +1183,12 @@ class Project:
 
     def _native_extension_stems(self):
         if self._ext_stems is None:
-            skip_dirs = {"node_modules", "__pycache__", "venv", ".venv"}
             stems = set()
-            for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False):
-                dirnames[:] = [
-                    d for d in dirnames if not d.startswith(".") and d not in skip_dirs
-                ]
-                for filename in filenames:
-                    if filename.endswith((".so", ".pyd")):
-                        stems.add(filename.split(".")[0])
+            for _, dirnames, filenames in os.walk(self.root, followlinks=False):
+                for name in (*dirnames, *filenames):
+                    suffix = os.path.normcase(os.path.splitext(name)[1])
+                    if suffix in {".so", ".pyd"}:
+                        stems.add(name.split(".")[0])
             self._ext_stems = frozenset(stems)
         return self._ext_stems
 
@@ -1491,42 +1511,30 @@ class Project:
         func of a Call (or the def itself); also returns every such Call."""
         if name in self._ref_cache:
             return self._ref_cache[name]
-        ok = True
-        sites = []
+        if self._name_ref_index is None:
+            self._name_ref_index = self._index_name_refs()
+        non_calls, call_sites, unparsed_texts = self._name_ref_index
+        ok = name not in non_calls and all(name not in text for text in unparsed_texts)
+        self._ref_cache[name] = (ok, call_sites.get(name, []))
+        return self._ref_cache[name]
+
+    def _index_name_refs(self):
+        non_calls = set()
+        call_sites = {}
+        unparsed_texts = []
         for rel in self.py_files():
             tree = self.parse(rel)
             if tree is None:
-                if name in self.text(rel):
-                    ok = False
+                unparsed_texts.append(self.text(rel))
                 continue
-            for n in ast.walk(tree):
-                if isinstance(n, ast.Name) and n.id == name:
-                    par = getattr(n, "parent", None)
-                    if isinstance(par, ast.Call) and par.func is n and isinstance(n.ctx, ast.Load):
-                        sites.append((rel, par))
-                    else:
-                        ok = False
-                elif isinstance(n, ast.Attribute) and n.attr == name:
-                    par = getattr(n, "parent", None)
-                    if isinstance(par, ast.Call) and par.func is n and isinstance(n.ctx, ast.Load):
-                        sites.append((rel, par))
-                    else:
-                        ok = False
-                elif isinstance(n, ast.alias) and (n.name.split(".")[-1] == name or n.asname == name):
-                    if n.asname and n.asname != name:
-                        ok = False
-                elif isinstance(n, ast.keyword) and n.arg == name:
-                    pass
-        self._ref_cache[name] = (ok, sites)
-        return self._ref_cache[name]
+            for node in ast.walk(tree):
+                _record_name_reference(rel, node, non_calls, call_sites)
+        return non_calls, call_sites, unparsed_texts
 
     def _load_non_python_words(self):
-        skip_dirs = {"node_modules", "__pycache__", "venv", ".venv"}
         words = []
         for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False):
-            dirnames[:] = sorted(
-                d for d in dirnames if not d.startswith(".") and d not in skip_dirs
-            )
+            dirnames[:] = [name for name in dirnames if not name.startswith(".")]
             base = Path(dirpath)
             for filename in sorted(filenames):
                 if filename.endswith(".py"):
@@ -1542,10 +1550,7 @@ class Project:
         try:
             size = p.stat().st_size
             if size > BIG_TEXT:
-                with p.open("rb") as handle:
-                    head = handle.read(8192)
-                if b"\x00" not in head:
-                    words.append((p, None))
+                words.append((p, None))
                 return
             data = p.read_bytes()
         except OSError:
@@ -1565,7 +1570,7 @@ class Project:
         for p, ws in self._text_words:
             if ws is None:
                 try:
-                    if pat.search(p.read_bytes()):
+                    if pat.search(self._large_text_bytes(p)):
                         found = True
                         break
                 except OSError:
@@ -1576,6 +1581,23 @@ class Project:
                 break
         self._word_non_py_cache[word] = found
         return found
+
+    def _large_text_bytes(self, path: Path) -> bytes:
+        identity = _file_identity(path)
+        cached = self._large_text_cache.get(path)
+        if cached is not None:
+            previous, contents = cached
+            if previous == identity:
+                return contents
+            self._large_text_cached_bytes -= len(contents)
+            del self._large_text_cache[path]
+
+        contents = path.read_bytes()
+        remaining = _LARGE_TEXT_CACHE_BYTES - self._large_text_cached_bytes
+        if len(contents) <= remaining and identity == _file_identity(path):
+            self._large_text_cache[path] = (identity, contents)
+            self._large_text_cached_bytes += len(contents)
+        return contents
 
 
 class _Indexer:

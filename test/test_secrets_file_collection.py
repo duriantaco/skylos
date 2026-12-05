@@ -49,6 +49,18 @@ def _secret_locations(result):
     }
 
 
+def test_wildcard_exclusion_keeps_in_scope_descendant_config(tmp_path):
+    write_fixture(tmp_path, "packages/core-test/.env", "MODE=fixture\n")
+    write_fixture(tmp_path, "node_modules/demo/.env", "MODE=dependency\n")
+
+    result = _scan(
+        tmp_path, exclude_folders=["packages/*-test", "node_modules"]
+    )
+
+    assert result["analysis_summary"]["secrets_files_scanned"] == 1
+    assert result["analysis_errors"] == []
+
+
 @pytest.mark.parametrize("name", SECRET_TEXT_NAMES)
 @pytest.mark.parametrize("with_source", [False, True])
 def test_native_collection_finds_provider_tokens_in_secret_only_text(
