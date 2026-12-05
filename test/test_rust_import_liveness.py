@@ -434,3 +434,31 @@ def test_diamond_glob_reexports_credit_both_paths(tmp_path):
     assert ("b",) in glob_paths
     assert ("c",) in glob_paths
 
+def test_glob_reexports_credit_cycle_edges_with_a_shared_target(tmp_path):
+    from skylos.visitors.languages.rust.project_model import build_project
+
+    (tmp_path / "Cargo.toml").write_text(
+        '[package]\nname = "globcycle"\nversion = "0.1.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    src = tmp_path / "src"
+    src.mkdir()
+    lib_file = src / "lib.rs"
+    lib_file.write_text(
+        """
+        mod leaf { pub struct Target; }
+        mod a { pub use super::b::*; pub use super::leaf::*; }
+        mod b { pub use super::a::*; }
+        use a::*;
+        use b::*;
+        """,
+        encoding="utf-8",
+    )
+    project = build_project(tmp_path, [lib_file])
+    root = project.modules_of(lib_file)[0]
+    used = set()
+    targets = project.resolve(root, ("Target",), used=used)
+    assert len(targets) == 1 and targets[0][1].name == "Target"
+    assert {item.path for item in used if item.kind == "glob"} == {
+        ("a",), ("b",), ("super", "a"), ("super", "b"), ("super", "leaf"),
+    }

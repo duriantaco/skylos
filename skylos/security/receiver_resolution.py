@@ -49,17 +49,10 @@ class ReceiverResolver:
         self.modules = {}
         self._shared_modules = shared_modules
         self._unavailable_modules = set()
-        main_key = str(self.path)
-        shared_main = (
-            shared_modules.get(main_key) if shared_modules is not None else None
-        )
-        if shared_main is not None and shared_main.tree is module:
-            self.main = shared_main
-        else:
-            self.main = _Module(module, self.path, self._module_name(self.path))
-            if shared_modules is not None and main_key not in shared_modules:
-                shared_modules[main_key] = self.main
-        self.modules[main_key] = self.main
+        module_name = self._module_name(self.path)
+        self.main = _Module(module, self.path, module_name)
+        self.modules[self.path, module_name] = self.main
+        self._module_paths = {self.path}
         self._effect_cache = {}
         self._bound_receiver_context = {}
         self._class_safe_cache = {}
@@ -83,7 +76,7 @@ class ReceiverResolver:
         for part in parts:
             if not part.isidentifier():
                 return None
-        candidates = []
+        candidates = {}
         for root in self.search_roots:
             base = root.joinpath(*parts)
             for path in [base.with_suffix(".py"), base / "__init__.py"]:
@@ -94,39 +87,51 @@ class ReceiverResolver:
                         continue
                     if not path.resolve().is_relative_to(self.root.resolve()):
                         continue
-                    if path.stat().st_size > self.MAX_FILE_BYTES:
+                    stamp = self._module_stamp(path)
+                    if stamp[-1] > self.MAX_FILE_BYTES:
                         continue
                 except (OSError, ValueError):
                     continue
-                candidates.append(path.absolute())
-        if len(set(candidates)) != 1:
+                candidates[path.absolute()] = stamp
+        if len(candidates) != 1:
             return None
-        path = candidates[0]
-        key = str(path)
+        path, stamp = next(iter(candidates.items()))
+        key = (path, name)
         if key in self.modules:
-            return self.modules[key]
-        if len(self.modules) >= self.MAX_FILES:
-            return None
-        if self._shared_modules is not None and key in self._shared_modules:
-            module = self._shared_modules[key]
-            self.modules[key] = module
             self._unavailable_modules.discard(name)
-            return module
+            return self.modules[key]
+        if path not in self._module_paths and len(self._module_paths) >= self.MAX_FILES:
+            return None
+        shared = self._shared_modules
+        shared_key = (path, name, stamp)
+        module = shared.get(shared_key) if shared is not None else None
+        if module is None:
+            module = self._parse_module(path, name, stamp)
+            if module is None:
+                return None
+            if shared is not None:
+                shared[shared_key] = module
+        self.modules[key] = module
+        self._module_paths.add(path)
+        self._unavailable_modules.discard(name)
+        return module
+
+    @staticmethod
+    def _module_stamp(path):
+        stat = path.stat(follow_symlinks=False)
+        return (stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
+
+    def _parse_module(self, path, name, stamp):
         try:
             text = read_project_text_no_symlink(
                 self.root, path, max_bytes=self.MAX_FILE_BYTES, newline=""
             )
-            if text is None:
+            if text is None or self._module_stamp(path) != stamp:
                 return None
-            tree = ast.parse(text, filename=key)
+            tree = ast.parse(text, filename=str(path))
         except (OSError, UnicodeError, SyntaxError, ValueError, RecursionError):
             return None
-        module = _Module(tree, path, name)
-        self.modules[key] = module
-        if self._shared_modules is not None:
-            self._shared_modules[key] = module
-        self._unavailable_modules.discard(name)
-        return module
+        return _Module(tree, path, name)
 
     def _relative_import(self, module, node):
         if not node.level:

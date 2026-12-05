@@ -232,11 +232,10 @@ def allows_unused_imports(lints) -> bool:
 
 
 class _LookupContext:
-    __slots__ = ("local_found", "name", "truncated", "visited")
+    __slots__ = ("local_found", "name", "truncated")
 
     def __init__(self, name):
         self.name = name
-        self.visited = set()
         self.local_found = {}
         self.truncated = False
 
@@ -1028,12 +1027,12 @@ class RustProject:
         return [target]
 
     def _resolve_glob_bases(self, glob, depth):
-        cached = self._glob_cache.get(glob)
-        if cached is not None:
-            return cached
         if glob in self._resolving or depth > _MAX_DEPTH:
             return ()
         cacheable = not self._resolving
+        key = (glob, depth)
+        if cacheable and key in self._glob_cache:
+            return self._glob_cache[key]
         self._resolving.add(glob)
         try:
             bases = tuple(
@@ -1042,7 +1041,7 @@ class RustProject:
         finally:
             self._resolving.discard(glob)
         if cacheable:
-            self._glob_cache[glob] = bases
+            self._glob_cache[key] = bases
         return bases
 
     def _lookup_direct_item(self, item, used, depth):
@@ -1097,31 +1096,6 @@ class RustProject:
                 found.extend(inner)
         return list(dict.fromkeys(found))
 
-    def _cached_lookup(self, cache_key, top_level, used):
-        if self._resolving:
-            return None
-        cached = self._lookup_cache.get(cache_key)
-        if cached is None or (not top_level and cached[0]):
-            return None
-        if used is not None and cached[1]:
-            used.update(cached[1])
-        return list(cached[0])
-
-    def _reused_local_lookup(self, mod_id, ctx, used):
-        reused = ctx.local_found.get(mod_id)
-        if reused is None:
-            return []
-        if used is not None and reused[1]:
-            used.update(reused[1])
-        return list(reused[0])
-
-    def _record_lookup_cache(self, cache_key, name, found, track_used, visited):
-        self._lookup_cache[cache_key] = (tuple(found), frozenset(track_used))
-        if not found:
-            empty = ((), frozenset())
-            for visited_id in visited:
-                self._lookup_cache.setdefault((visited_id, name, False), empty)
-
     def _lookup_uncached(self, module, name, used, depth, *, scope, ctx):
         found = self._lookup_direct(module, name, used, depth)
         if not found:
@@ -1134,19 +1108,6 @@ class RustProject:
                 found = [("module", root)]
         return found
 
-    def _finish_lookup(
-        self, mod_id, cache_key, found, track_used, used, *, top_level, cacheable, ctx
-    ):
-        if found and not top_level:
-            ctx.local_found[mod_id] = (tuple(found), frozenset(track_used))
-        if used is not None and track_used is not None and track_used is not used:
-            used.update(track_used)
-        if cacheable and not ctx.truncated:
-            self._record_lookup_cache(
-                cache_key, ctx.name, found, track_used, ctx.visited
-            )
-        return found
-
     def _lookup(self, module, name, used, depth, *, scope, _ctx=None):
         if module is None:
             return []
@@ -1155,40 +1116,32 @@ class RustProject:
                 _ctx.truncated = True
             return []
 
-        mod_id = id(module)
         top_level = _ctx is None
-        cache_key = (mod_id, name, scope)
-        cached = self._cached_lookup(cache_key, top_level, used)
+        ctx = _LookupContext(name) if top_level else _ctx
+        key = (id(module), name, scope, depth)
+        cacheable = top_level and not self._resolving
+        found, glob_uses = self._lookup_result(
+            module, key, scope, depth, ctx, cacheable=cacheable
+        )
+        if used is not None:
+            used.update(glob_uses)
+        return list(found)
+
+    def _lookup_result(self, module, key, scope, depth, ctx, *, cacheable):
+        cached = self._lookup_cache.get(key) if cacheable else ctx.local_found.get(key)
         if cached is not None:
             return cached
-        if not top_level and mod_id in _ctx.visited:
-            return self._reused_local_lookup(mod_id, _ctx, used)
-
-        ctx = _LookupContext(name) if top_level else _ctx
-        ctx.visited.add(mod_id)
-        return self._lookup_and_finish(
-            module, mod_id, cache_key, used, depth,
-            scope=scope, top_level=top_level, ctx=ctx,
-        )
-
-    def _lookup_and_finish(
-        self, module, mod_id, cache_key, used, depth, *, scope, top_level, ctx
-    ):
-        cacheable = top_level and not self._resolving
-        track_used = set() if (cacheable or not top_level) else used
+        track_used = set()
         found = self._lookup_uncached(
             module, ctx.name, track_used, depth, scope=scope, ctx=ctx
         )
-        return self._finish_lookup(
-            mod_id,
-            cache_key,
-            found,
-            track_used,
-            used,
-            top_level=top_level,
-            cacheable=cacheable,
-            ctx=ctx,
-        )
+        result = (tuple(dict.fromkeys(found)), frozenset(track_used))
+        # Each re-export advances the depth. Reuse a completed lookup at the
+        # same depth without dropping edges through a cycle with an exit.
+        ctx.local_found[key] = result
+        if cacheable and not ctx.truncated:
+            self._lookup_cache[key] = result
+        return result
 
     def resolve_use(self, item, used=None, depth=0):
         cached = self._use_cache.get(item)

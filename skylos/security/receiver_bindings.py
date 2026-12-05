@@ -28,6 +28,14 @@ class _Reference:
     model: str | None = None
 
 
+def _expand_aliases(names, neighbors):
+    pending = list(names & neighbors.keys())
+    while pending:
+        for alias in neighbors[pending.pop()] - names:
+            names.add(alias)
+            pending.append(alias)
+
+
 class _Module:
     def __init__(self, tree, path, name):
         self.tree = tree
@@ -40,7 +48,7 @@ class _Module:
         self.binding_cache = {}
         self.mutated = set()
         self.dynamic_namespace = False
-        aliases = []
+        aliases = {}
         object_names = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
@@ -60,7 +68,8 @@ class _Module:
                     value = value.value
                 if isinstance(value, ast.Name):
                     for target in targets:
-                        aliases.append((target, value.id))
+                        aliases.setdefault(target, set()).add(value.id)
+                        aliases.setdefault(value.id, set()).add(target)
         for node in ast.walk(tree):
             if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(
                 node.ctx, (ast.Store, ast.Del)
@@ -88,14 +97,7 @@ class _Module:
                     root = node.args[0]
                     if isinstance(root, ast.Name):
                         self.mutated.add(root.id)
-        changed = True
-        while changed:
-            changed = False
-            for left, right in aliases:
-                if left in object_names or right in object_names:
-                    before = len(object_names)
-                    object_names.update((left, right))
-                    changed = changed or len(object_names) != before
+        _expand_aliases(object_names, aliases)
         # Passing an owned object/class to an unresolved callable can replace
         # its dispatch, including qualified/aliased setattr and patch helpers.
         for node in ast.walk(tree):
@@ -107,14 +109,7 @@ class _Module:
             for arg in arguments:
                 if isinstance(arg, ast.Name) and arg.id in object_names:
                     self.mutated.add(arg.id)
-        changed = True
-        while changed:
-            changed = False
-            for left, right in aliases:
-                if left in self.mutated or right in self.mutated:
-                    before = len(self.mutated)
-                    self.mutated.update((left, right))
-                    changed = changed or len(self.mutated) != before
+        _expand_aliases(self.mutated, aliases)
 
     def scope(self, node):
         parent = self.parents.get(node)

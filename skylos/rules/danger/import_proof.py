@@ -606,53 +606,56 @@ class _Effects:
             return node
         return None
 
-    def canonical_reference(self, node, seen=None, depth=0, _truncated=None):
+    def canonical_reference(self, node, seen=frozenset(), depth=0, _references=None):
+        """Prove reference identity within the current lookup's depth and path."""
         if depth > 32:
             self.complete = False
-            if _truncated is not None:
-                _truncated[0] = True
             return False
         if isinstance(node, ast.Attribute):
-            return self.canonical_reference(node.value, seen, depth + 1, _truncated)
+            return self.canonical_reference(node.value, seen, depth + 1, _references)
         if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
-            container = self.native_container(node.value)
-            if not isinstance(container, (ast.List, ast.Tuple)) or any(
-                isinstance(value, ast.Starred) for value in container.elts
-            ):
-                return False
-            index = node.slice
-            sign = 1
-            if isinstance(index, ast.UnaryOp) and isinstance(index.op, ast.USub):
-                sign, index = -1, index.operand
-            if not isinstance(index, ast.Constant) or type(index.value) is not int:
-                return False
-            position = sign * index.value
-            if not -len(container.elts) <= position < len(container.elts):
-                return False
-            return self.canonical_reference(
-                container.elts[position], seen, depth + 1, _truncated
+            item = self._canonical_container_item(node)
+            return item is not None and self.canonical_reference(
+                item, seen, depth + 1, _references
             )
         if not isinstance(node, ast.Name):
             return False
-        key = self.lookup_key(node)
-        cached = self._canonical_cache.get(key)
-        if cached is not None:
-            return cached
-        top_level = seen is None
-        seen = set() if top_level else seen
-        if key in seen:
-            if _truncated is not None:
-                _truncated[0] = True
-            return False
-        truncated = [False]
-        result = self._canonical_key_reference(key, seen, depth, truncated)
-        if truncated[0] and _truncated is not None:
-            _truncated[0] = True
-        if top_level or not truncated[0]:
-            self._canonical_cache[key] = result
-        return result
+        return self._canonical_name_reference(
+            self.lookup_key(node), seen, depth, _references
+        )
 
-    def _canonical_key_reference(self, key, seen, depth, truncated):
+    def _canonical_container_item(self, node):
+        container = self.native_container(node.value)
+        if not isinstance(container, (ast.List, ast.Tuple)) or any(
+            isinstance(value, ast.Starred) for value in container.elts
+        ):
+            return None
+        index = node.slice
+        sign = 1
+        if isinstance(index, ast.UnaryOp) and isinstance(index.op, ast.USub):
+            sign, index = -1, index.operand
+        if not isinstance(index, ast.Constant) or type(index.value) is not int:
+            return None
+        position = sign * index.value
+        if -len(container.elts) <= position < len(container.elts):
+            return container.elts[position]
+        return None
+
+    def _canonical_name_reference(self, key, seen, depth, references):
+        if key in seen:
+            return False
+        cache_key = (key, depth)
+        cached = self._canonical_cache.get(cache_key)
+        if cached is None or not cached.isdisjoint(seen):
+            local_references = {key}
+            if not self._canonical_key_reference(key, seen, depth, local_references):
+                return False
+            cached = self._canonical_cache[cache_key] = frozenset(local_references)
+        if references is not None:
+            references.update(cached)
+        return True
+
+    def _canonical_key_reference(self, key, seen, depth, references):
         values = self.value_bindings.get(key, ())
         iterations = self.iteration_bindings.get(key, ())
         if iterations and key in self.parameter_bindings:
@@ -661,7 +664,7 @@ class _Effects:
             return key in self.origin_bindings
         next_seen = seen | {key}
         if not all(
-            self.canonical_reference(value, next_seen, depth + 1, truncated)
+            self.canonical_reference(value, next_seen, depth + 1, references)
             for value in values
         ):
             return False
@@ -672,7 +675,7 @@ class _Effects:
             ):
                 return False
             if not all(
-                self.canonical_reference(value, next_seen, depth + 1, truncated)
+                self.canonical_reference(value, next_seen, depth + 1, references)
                 for value in container.elts
             ):
                 return False
