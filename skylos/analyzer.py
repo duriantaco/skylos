@@ -133,7 +133,9 @@ from skylos.analysis.file_worker import process_file
 
 from skylos.scale.parallel_static import (
     WORKER_CRASH_MESSAGE,
+    WORKER_TIMEOUT_MESSAGE,
     WorkerCrash,
+    WorkerTimeout,
     run_proc_file_parallel,
 )
 
@@ -5508,11 +5510,16 @@ class Skylos:
                 path_of=lambda item: item[0],
             ):
                 if isinstance(out, WorkerCrash):
+                    timed_out = isinstance(out, WorkerTimeout)
                     analysis_errors.append(
                         _analysis_error_payload(
                             file,
-                            RuntimeError(WORKER_CRASH_MESSAGE),
-                            kind="worker_crash",
+                            RuntimeError(
+                                WORKER_TIMEOUT_MESSAGE
+                                if timed_out
+                                else WORKER_CRASH_MESSAGE
+                            ),
+                            kind="worker_timeout" if timed_out else "worker_crash",
                         )
                     )
                     continue
@@ -8027,12 +8034,13 @@ def proc_file(
     collect_architecture_metrics=False,
     enable_quality_rules=True,
     enable_danger_rules=True,
-    enable_dead_code=True,
     config_file=None,
     project_root=None,
     credential_source_locations=(),
     go_scan_scope=None,
     csharp_route_facts=None,
+    *,
+    enable_dead_code=True,
 ) -> tuple | None:
     return process_file(
         file_or_args,

@@ -179,6 +179,7 @@ def scan_typescript_file(
     *,
     enable_quality_rules: bool = True,
     enable_danger_rules: bool = True,
+    enable_dead_code: bool = True,
     project_root=None,
     _include_analysis_metadata: bool = False,
 ) -> tuple:
@@ -215,10 +216,11 @@ def scan_typescript_file(
     complexity_limit = lang_overrides.get("complexity", complexity_limit)
 
     core = TypeScriptCore(file_path, source, project_root=project_root)
-    core.scan()
+    core.scan(enable_dead_code=enable_dead_code)
 
     fw = TSFrameworkVisitor()
-    fw.scan(file_path, core.root_node, source, core.lang)
+    if enable_dead_code:
+        fw.scan(file_path, core.root_node, source, core.lang)
 
     d_findings: list[dict] = (
         scan_danger(core.root_node, file_path, lang=core.lang, source=source)

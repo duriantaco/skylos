@@ -98,6 +98,7 @@ def scan_rust_file(
     *,
     enable_danger_rules: bool = True,
     enable_quality_rules: bool = True,
+    enable_dead_code: bool = True,
     _include_analysis_metadata: bool = False,
     project_root=None,
 ) -> tuple:
@@ -121,7 +122,8 @@ def scan_rust_file(
         )
 
     core = RustCore(str(path), source, project_root=project_root)
-    core.scan()
+    if enable_dead_code:
+        core.scan()
 
     visitor = DummyVisitor(
         is_test_file=core.is_test_file,

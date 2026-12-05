@@ -1,8 +1,11 @@
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 import logging
+import os
 from pathlib import Path
+from queue import Empty, SimpleQueue
 import signal
+from threading import TIMEOUT_MAX
 
 from skylos.analysis.ast_cache import (
     in_python_ast_cache_session,
@@ -17,6 +20,8 @@ logger = logging.getLogger("Skylos")
 
 
 WORKER_CRASH_MESSAGE = "parser crashed on this file; skipped"
+WORKER_TIMEOUT_MESSAGE = "static analysis worker made no progress before its deadline"
+_DEFAULT_WORKER_IDLE_TIMEOUT = 300.0
 
 
 class WorkerCrash:
@@ -29,6 +34,52 @@ class WorkerCrash:
 
     def __repr__(self):
         return f"WorkerCrash({self.file!r})"
+
+
+class WorkerTimeout(WorkerCrash):
+    """An isolated worker exceeded the pool's completion deadline."""
+
+
+class _PoolTimeout(Exception):
+    def __init__(self, files):
+        self.files = files
+        super().__init__(WORKER_TIMEOUT_MESSAGE)
+
+
+def _worker_idle_timeout():
+    """Read the completion deadline in seconds. Zero allows an unlimited wait."""
+    try:
+        seconds = float(
+            os.environ.get("SKYLOS_WORKER_IDLE_TIMEOUT", _DEFAULT_WORKER_IDLE_TIMEOUT)
+        )
+    except ValueError:
+        return _DEFAULT_WORKER_IDLE_TIMEOUT
+    if not 0 <= seconds <= TIMEOUT_MAX:
+        return _DEFAULT_WORKER_IDLE_TIMEOUT
+    return seconds or None
+
+
+def _completed_futures(fut_to_file):
+    done = SimpleQueue()
+    pending = set(fut_to_file)
+    for future in pending:
+        future.add_done_callback(done.put)
+    timeout = _worker_idle_timeout()
+    while pending:
+        try:
+            future = done.get(timeout=timeout)
+        except Empty as exc:
+            raise _PoolTimeout([fut_to_file[f] for f in pending]) from exc
+        pending.remove(future)
+        yield future
+
+
+def _mark_worker_failure(results, file, timed_out, progress):
+    reason = WORKER_TIMEOUT_MESSAGE if timed_out else WORKER_CRASH_MESSAGE
+    logger.error("Static analysis stopped on %s: %s", file, reason)
+    failure = WorkerTimeout if timed_out else WorkerCrash
+    results[str(file)] = failure(str(file))
+    progress(file)
 
 
 def _active_paths(flags, files):
@@ -96,10 +147,10 @@ def _run_observed_worker(*args, _activity_index, **kwargs):
 def _run_pool(files, modmap, changed_files, jobs, worker_fn, proc_kwargs, progress):
     """Run files in a fresh process pool.
 
-    Returns (results, broken): results maps str(path) -> proc_file output for
+    Returns (results, broken, timed_out): results maps str(path) -> proc_file output for
     every file that finished (or whose ordinary Python exception was retried
     in the parent); broken lists files whose futures failed because the pool
-    died, in submission order. Those must not be re-run in the parent.
+    stopped, in submission order. Those must not be re-run in the parent.
     """
     with no_cwd_imports_in_children():
         return _run_pool_in_safe_env(
@@ -107,19 +158,9 @@ def _run_pool(files, modmap, changed_files, jobs, worker_fn, proc_kwargs, progre
         )
 
 
-def _run_pool_in_safe_env(
-    files, modmap, changed_files, jobs, worker_fn, proc_kwargs, progress
-):
-    results = {}
-    broken = []
-    activity_hook = getattr(progress, "parallel_activity", None)
-    flags = None
-    use_ast_cache_session = in_python_ast_cache_session()
-    pool_options = {
-        "initializer": (
-            _init_worker_with_ast_cache if use_ast_cache_session else _ignore_sigint
-        ),
-    }
+def _pool_activity_options(files, worker_fn, activity_hook):
+    use_cache = in_python_ast_cache_session()
+    initializer = _init_worker_with_ast_cache if use_cache else _ignore_sigint
     if activity_hook is not None:
         try:
             from multiprocessing import RawArray
@@ -128,17 +169,26 @@ def _run_pool_in_safe_env(
         except (ImportError, MemoryError, OSError, RuntimeError, ValueError):
             logger.debug("Worker activity unavailable", exc_info=True)
         else:
-            pool_options.update(
-                initializer=(
-                    _init_observed_worker_with_ast_cache
-                    if use_ast_cache_session
-                    else _init_observed_worker
-                ),
-                initargs=(flags, worker_fn),
+            observed_init = (
+                _init_observed_worker_with_ast_cache if use_cache else _init_observed_worker
             )
-            worker_fn = _run_observed_worker
+            options = {"initializer": observed_init, "initargs": (flags, worker_fn)}
+            return flags, _run_observed_worker, options
+    return None, worker_fn, {"initializer": initializer}
+
+
+def _run_pool_in_safe_env(
+    files, modmap, changed_files, jobs, worker_fn, proc_kwargs, progress
+):
+    results = {}
+    broken = []
+    activity_hook = getattr(progress, "parallel_activity", None)
+    flags, worker_fn, pool_options = _pool_activity_options(
+        files, worker_fn, activity_hook
+    )
     ex = ProcessPoolExecutor(max_workers=jobs, **pool_options)
-    interrupted = False
+    stopped = False
+    timed_out = False
     try:
         if flags is not None:
             activity_hook(lambda: _active_paths(flags, files))
@@ -154,10 +204,14 @@ def _run_pool_in_safe_env(
             broken,
             flags,
         )
+    except _PoolTimeout as exc:
+        stopped = timed_out = True
+        broken.extend(exc.files)
+        _abort_pool(ex, kill=True)
     except KeyboardInterrupt:
         # Ctrl-C: drop queued files and stop the workers now. Leaving the
         # executor's context would wait for every queued file first.
-        interrupted = True
+        stopped = True
         _abort_pool(ex)
         raise
     finally:
@@ -168,12 +222,12 @@ def _run_pool_in_safe_env(
                 flags = None
                 activity_hook(None)
         finally:
-            if not interrupted:
+            if not stopped:
                 ex.shutdown(wait=True)
 
     order = {id(f): i for i, f in enumerate(files)}
     broken.sort(key=lambda f: order.get(id(f), 0))
-    return results, broken
+    return results, broken, timed_out
 
 
 def _ignore_sigint():
@@ -187,7 +241,7 @@ def _ignore_sigint():
         pass
 
 
-def _abort_pool(ex):
+def _abort_pool(ex, *, kill=False):
     processes = list((getattr(ex, "_processes", None) or {}).values())
     try:
         ex.shutdown(wait=False, cancel_futures=True)
@@ -195,7 +249,10 @@ def _abort_pool(ex):
         logger.debug("process pool shutdown failed", exc_info=True)
     for process in processes:
         try:
-            process.terminate()
+            if kill:
+                process.kill()
+            else:
+                process.terminate()
         except Exception:
             logger.debug("could not stop a static worker", exc_info=True)
     for process in processes:
@@ -264,7 +321,7 @@ def _drain_pool(
             continue
         fut_to_file[fut] = f
 
-    for fut in as_completed(fut_to_file):
+    for fut in _completed_futures(fut_to_file):
         f = fut_to_file[fut]
         file_str = str(f)
         try:
@@ -366,8 +423,6 @@ def run_proc_file_parallel(
     credential_source_locations=None,
     enable_dead_code=True,
 ):
-    import os
-
     if os.getenv("PYTEST_CURRENT_TEST") and _worker_fn is None:
         jobs = 1
 
@@ -443,33 +498,28 @@ def run_proc_file_parallel(
             progress_callback(done, total, f)
 
     forward_activity(progress_callback, _progress)
-    results, suspects = _run_pool(
+    results, suspects, _timed_out = _run_pool(
         files, modmap, changed_files, jobs, worker_fn, proc_kwargs, _progress
     )
 
-    # A native crash (e.g. SIGSEGV in a tree-sitter grammar) kills a worker and
-    # breaks the whole pool: every unfinished future fails with
-    # BrokenProcessPool, so the culprit cannot be identified from the parent.
-    # Never retry those files in the parent process (the crash would take the
-    # whole scan down). Re-run them in fresh pools, in chunks of `jobs`, and
-    # isolate any chunk that breaks again file-by-file in single-worker pools.
+    # A stopped pool leaves unfinished work with ambiguous ownership. Retry
+    # in fresh pools, then isolate any remaining files in single-worker pools.
     while suspects:
         chunk, suspects = suspects[:jobs], suspects[jobs:]
-        chunk_results, broken = _run_pool(
+        chunk_results, broken, chunk_timed_out = _run_pool(
             chunk, modmap, changed_files, jobs, worker_fn, proc_kwargs, _progress
         )
         results.update(chunk_results)
+        if chunk_timed_out and len(chunk) == 1:
+            _mark_worker_failure(results, chunk[0], True, _progress)
+            continue
         for f in broken:
-            solo_results, solo_broken = _run_pool(
+            solo_results, solo_broken, solo_timed_out = _run_pool(
                 [f], modmap, changed_files, 1, worker_fn, proc_kwargs, _progress
             )
             results.update(solo_results)
             if solo_broken:
-                logger.error(
-                    "Static analysis worker crashed on %s; file skipped", str(f)
-                )
-                results[str(f)] = WorkerCrash(str(f))
-                _progress(f)
+                _mark_worker_failure(results, f, solo_timed_out, _progress)
 
     ordered = []
     for f in files:

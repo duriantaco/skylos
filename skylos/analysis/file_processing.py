@@ -435,6 +435,7 @@ def _scan_typescript_like_file(
     *,
     enable_quality_rules: bool,
     enable_danger_rules: bool,
+    enable_dead_code: bool,
     project_root=None,
 ):
     return scan_typescript_file(
@@ -442,6 +443,7 @@ def _scan_typescript_like_file(
         cfg,
         enable_quality_rules=enable_quality_rules,
         enable_danger_rules=enable_danger_rules,
+        enable_dead_code=enable_dead_code,
         project_root=project_root,
         _include_analysis_metadata=True,
     )
@@ -483,6 +485,7 @@ def _scan_rust_file(
     *,
     enable_danger_rules: bool,
     enable_quality_rules: bool,
+    enable_dead_code: bool,
     project_root=None,
 ):
     return scan_rust_file(
@@ -490,6 +493,7 @@ def _scan_rust_file(
         cfg,
         enable_danger_rules=enable_danger_rules,
         enable_quality_rules=enable_quality_rules,
+        enable_dead_code=enable_dead_code,
         _include_analysis_metadata=True,
         project_root=project_root,
     )
@@ -716,6 +720,7 @@ def scan_non_python_file(
     *,
     enable_quality_rules: bool = True,
     enable_danger_rules: bool = True,
+    enable_dead_code: bool = True,
     project_root=None,
     go_scan_scope=None,
     csharp_route_facts=None,
@@ -732,7 +737,11 @@ def scan_non_python_file(
             )
             if scanner is _scan_csharp_file:
                 scope_options["csharp_route_facts"] = csharp_route_facts
-            if scanner in (_scan_typescript_like_file, _scan_rust_file, _scan_sql_file):
+            if scanner in (_scan_typescript_like_file, _scan_rust_file):
+                scope_options.update(
+                    project_root=project_root, enable_dead_code=enable_dead_code
+                )
+            elif scanner is _scan_sql_file:
                 scope_options["project_root"] = project_root
             out = scanner(
                 file,
