@@ -1,4 +1,4 @@
-"""Three bounded Kubernetes declaration policies, with explicit uncertainty."""
+"""Bounded Kubernetes declaration policies, with explicit uncertainty."""
 
 from __future__ import annotations
 
@@ -8,9 +8,11 @@ import posixpath
 
 from skylos.rules.config.findings import config_finding
 from skylos.rules.config.kubernetes.model import load_project
+from skylos.rules.config.kubernetes import security_context
 
 
 SUPPORTED_RULES = {"SKY-D409", "SKY-D410", "SKY-D411"}
+REPORTED_RULES = SUPPORTED_RULES | {security_context.RULE}
 MAX_CHECKS = 4096
 _WORKLOADS = {
     ("v1", "Pod"): ("spec",),
@@ -146,9 +148,10 @@ def _sensitivity(path):
 
 
 class _Evaluator:
-    def __init__(self, project, ignore):
+    def __init__(self, project, ignore, hardening=None):
         self.project = project
         self.ignore = set(ignore or ())
+        self.hardening = hardening
         self.checks = []
         self.findings = []
         self.resources = 0
@@ -241,6 +244,10 @@ class _Evaluator:
         for rule in sorted(SUPPORTED_RULES):
             self.check(manifest, resource, path, rule, "unknown", reason)
 
+    def _note_workload(self, manifest, data, resource, api_kind, prefix):
+        if self.hardening is not None:
+            self.hardening.workload(manifest, data, resource, api_kind, prefix)
+
     def document(self, manifest, data, prefix=(), depth=0):
         if self.exhausted:
             return
@@ -322,6 +329,7 @@ class _Evaluator:
                 )
             return
         self.workloads += 1
+        self._note_workload(manifest, data, resource, (api, kind), prefix)
         spec = _mapping_path(data, spec_path)
         path = prefix + spec_path
         if not isinstance(spec, dict):
@@ -623,6 +631,14 @@ class _Evaluator:
         )
 
 
+def _unresolved(check, rule):
+    """A check of ``rule`` that a run requiring it cannot count as judged."""
+    return check["rule_id"] == rule and (
+        check["status"] == "unknown"
+        or check["reason"] in security_context.ABSTENTION_REASONS
+    )
+
+
 def scan_kubernetes(
     root,
     *,
@@ -642,21 +658,20 @@ def scan_kubernetes(
             scan_paths=scan_paths,
             exclude_folders=exclude_folders,
         )
-    evaluator = _Evaluator(project, ignore)
+    hardening = security_context.SecurityContextPolicy(root, ignore)
+    evaluator = _Evaluator(project, ignore, hardening)
     for manifest in project.manifests:
         evaluator.document(manifest, manifest.data)
-    counts = Counter(check["status"] for check in evaluator.checks)
+    hardening_findings = hardening.finish()
+    checks = evaluator.checks + hardening.checks
+    counts = Counter(check["status"] for check in checks)
     errors = list(project.analysis_errors)
     requested = (
         [required_rules] if isinstance(required_rules, str) else required_rules or ()
     )
-    required = {str(rule).upper() for rule in requested} & SUPPORTED_RULES
+    required = {str(rule).upper() for rule in requested} & REPORTED_RULES
     for rule in sorted(required):
-        unknown = [
-            check
-            for check in evaluator.checks
-            if check["rule_id"] == rule and check["status"] == "unknown"
-        ]
+        unknown = [check for check in checks if _unresolved(check, rule)]
         if (
             unknown
             or project.coverage["status"] == "incomplete"
@@ -696,9 +711,9 @@ def scan_kubernetes(
         **project.coverage,
         "status": "incomplete" if partial else "complete",
         "evaluation_status": evaluation_status,
-        "supported_rules": sorted(SUPPORTED_RULES),
-        "checks": evaluator.checks,
-        "checks_evaluated": len(evaluator.checks),
+        "supported_rules": sorted(REPORTED_RULES),
+        "checks": checks,
+        "checks_evaluated": len(checks),
         "evaluation_counts": {
             status: counts[status]
             for status in ("unsafe", "safe", "unknown", "not_applicable")
@@ -720,4 +735,4 @@ def scan_kubernetes(
         analysis_errors.extend(errors)
     if configuration_coverage is not None:
         configuration_coverage["kubernetes"] = coverage
-    return evaluator.findings
+    return evaluator.findings + hardening_findings

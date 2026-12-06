@@ -1240,6 +1240,15 @@ No provider defaults or variable defaults are treated as observed cloud state.
 Kubernetes workload policies read literal YAML Pod specifications and standard
 workload templates, including init and ephemeral containers. They report
 privileged containers, host namespace sharing and mounted sensitive host paths.
+D421 reports a container or init container in a literal Pod, Deployment,
+StatefulSet, DaemonSet, ReplicaSet, Job or CronJob when neither it nor its pod
+sets any `securityContext`. It stays silent for files with template syntax,
+Helm charts, Windows pods and test, example or documentation folders, and for
+the whole repository when a Kustomize patch, component or transformer, a kpt
+mutator, a ytt overlay, Helmfile patches, an admission policy (Kyverno,
+Gatekeeper mutation, Kubewarden, jsPolicy, a mutating webhook or admission
+policy, PodSecurityPolicy, OpenShift) or a Flux or Argo CD manifest could
+change what is applied.
 They do not render Helm charts, query a cluster or evaluate admission policies.
 Ambiguous YAML, unsupported workload kinds and unresolved mount relationships
 remain incomplete in `analysis_summary.configuration_coverage.kubernetes`;
@@ -1260,6 +1269,7 @@ Read-only mounts can still expose sensitive data or container-runtime sockets.
 | D409 | HIGH | Kubernetes container explicitly privileged | Kubernetes YAML |
 | D410 | HIGH | Kubernetes workload explicitly shares host PID, IPC or network namespace | Kubernetes YAML |
 | D411 | HIGH | Kubernetes container mounts a sensitive host directory or container-runtime socket | Kubernetes YAML |
+| D421 | LOW | Kubernetes container or init container with no `securityContext` at container or pod level, so privilege escalation stays allowed and the image's own user (often root) runs it | Kubernetes YAML |
 | D413 | MEDIUM | An Envoy downstream HTTP/1 listener explicitly enables `allow_chunked_length`. Review how the other proxies on this route interpret request framing. | Envoy YAML |
 | D414 | MEDIUM | A saved Terraform plan releases an S3 bucket name while a matching Route 53 CNAME survives. A delete-before-create replacement can leave a temporary gap. Run `skylos rules terraform-plan plan.json` before applying the plan. | Terraform plan JSON / AWS |
 | D290 | HIGH | Dangerous trigger (`pull_request_target`, `workflow_run`). `issue_comment` counts only when a job that accounts without write access can start checks out pull request code (a `refs/pull/` ref, a step output assigned the pull request's head ref or SHA, `gh pr checkout`, a `git fetch` of a pull ref) and then runs it (a later command, `run:` step or local action) while holding a write or undeclared token, secrets, a write-capable `cache-mode` or a possibly self-hosted runner. Reach follows the job's `if:` and `needs`. Only a verified permission check stops outsiders: a known check action (actions-cool/check-user-permission with `error-if-missing: true`, prince-chrismc/check-actor-permissions-action, sushichop/action-repository-permission without `relax`, xt0rted/slash-command-action, lannonbr/repo-permission-check-action, skjnldsv/check-actor-permission, TheModdingInquisition/actions-team-membership, as their sources fail) that demands more than read access of the triggering account, or a script that looks the permission or association up and exits non-zero, with no `continue-on-error` and a later step that runs only on success; or a known check whose 'allowed' output the later step's `if:` requires. An action or step whose name or text only mentions permissions does not count, and a needed job gates only through such a failing check. `github.event.pull_request` and `github.head_ref` are empty on comment runs, so a checkout of them gets the default branch. | GitHub Actions |

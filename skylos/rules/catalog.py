@@ -1970,6 +1970,14 @@ _RULES = (
         finding_type="review",
     ),
     RuleCatalogEntry(
+        "SKY-D421",
+        "Kubernetes container without a securityContext",
+        "security",
+        "LOW",
+        finding_type="review",
+        cwe=("CWE-250",),
+    ),
+    RuleCatalogEntry(
         "SKY-D413",
         "Envoy HTTP/1 listener accepts ambiguous message framing",
         "security",
