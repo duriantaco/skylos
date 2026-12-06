@@ -3318,6 +3318,8 @@ def _redirect_target_is_same_origin(
         )
     if node.type == "new_expression":
         return _new_url_has_fixed_origin(node, source_bytes)
+    if bindings is not None:
+        node = _serialized_url_name(node, source_bytes) or node
     value = None
     if node.type == "identifier" and bindings is not None:
         value = _static_url_binding(node, source_bytes, bindings)
@@ -3327,6 +3329,30 @@ def _redirect_target_is_same_origin(
         )
     prefix, _ = _static_prefix_until_dynamic(node, source_bytes, bindings)
     return bool(prefix) and safe_redirect_prefix(prefix)
+
+
+def _serialized_url_name(node, source_bytes: bytes):
+    """The name in ``url.href`` or ``url.toString()``, which redirect to the
+    same address as ``url`` itself."""
+    if node.type == "call_expression":
+        if _html_call_arguments(node):
+            return None
+        node = _unwrap_ts_expression(node.child_by_field_name("function"))
+        expected = "toString"
+    else:
+        expected = "href"
+    if node is None or node.type != "member_expression":
+        return None
+    owner = node.child_by_field_name("object")
+    member = node.child_by_field_name("property")
+    if (
+        owner is None
+        or owner.type != "identifier"
+        or member is None
+        or _get_text(source_bytes, member) != expected
+    ):
+        return None
+    return owner
 
 
 def _bound_redirect_target_is_same_origin(
@@ -3356,7 +3382,7 @@ def _new_url_has_fixed_origin(node, source_bytes: bytes) -> bool:
         return False
     target = _string_literal_value(arguments[0], source_bytes)
     if len(arguments) == 1:
-        return _prefix_has_fixed_http_host(target)
+        return _literal_has_fixed_http_host(target)
     return safe_redirect_prefix(target) and _url_base_is_same_site(
         arguments[1], source_bytes
     )
@@ -3367,7 +3393,7 @@ def _url_base_is_same_site(base, source_bytes: bytes) -> bool:
     if base is None:
         return False
     if base.type == "string":
-        return safe_redirect_prefix(_string_literal_value(base, source_bytes))
+        return _literal_has_fixed_http_host(_string_literal_value(base, source_bytes))
     base_path = _get_text(source_bytes, base).replace(" ", "")
     return bool(re.fullmatch(r"(?:req|request)\.(?:url|nextUrl)", base_path))
 
@@ -3518,6 +3544,15 @@ def _redirect_target_from_operator_config(
 
 def _prefix_has_fixed_http_host(prefix: str) -> bool:
     match = re.match(r"^https?://([^/?#]+)([/?#].*)", prefix, re.IGNORECASE)
+    return bool(match and match.group(1))
+
+
+def _literal_has_fixed_http_host(text: str) -> bool:
+    """A whole literal, unlike a prefix, cannot be extended, so its host is
+    fixed even with no path after it."""
+    match = re.fullmatch(
+        r"https?://([^/?#]+)(?:[/?#].*)?", text, re.IGNORECASE | re.DOTALL
+    )
     return bool(match and match.group(1))
 
 

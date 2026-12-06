@@ -276,6 +276,39 @@ def test_const_url_object_changed_only_in_its_query_is_not_an_open_redirect(
     assert _lines(tmp_path, "app/auth/route.ts", code, "SKY-D230") == []
 
 
+def test_serialized_url_object_redirects_like_the_object(tmp_path):
+    code = (
+        "import express from 'express';\n"
+        "const app = express();\n"
+        "app.get('/login', (req, res) => {\n"
+        "  const url = new URL('/login', 'https://app.example.com');\n"
+        "  url.searchParams.set('next', String(req.query.next));\n"
+        "  res.redirect(url.toString());\n"
+        "});\n"
+        "app.get('/start', (req, res) => {\n"
+        "  const start = new URL('/start', 'https://app.example.com');\n"
+        "  start.hash = String(req.query.tab);\n"
+        "  res.redirect(start.href);\n"
+        "});\n"
+        "app.get('/moved', (req, res) => {\n"
+        "  const moved = new URL('/moved', 'https://app.example.com');\n"
+        "  moved.host = String(req.query.h);\n"
+        "  res.redirect(moved.toString());\n"
+        "});\n"
+        "app.get('/raw', (req, res) => {\n"
+        "  const raw = new URL(String(req.query.next));\n"
+        "  res.redirect(raw.href);\n"
+        "});\n"
+        "app.get('/alias', (req, res) => {\n"
+        "  const page = new URL('/page', 'https://app.example.com');\n"
+        "  const copy = page;\n"
+        "  copy.hostname = String(req.query.h);\n"
+        "  res.redirect(page.href);\n"
+        "});\n"
+    )
+    assert _lines(tmp_path, "src/server.ts", code, "SKY-D230") == [16, 20, 26]
+
+
 def test_url_object_whose_origin_can_change_still_reports(tmp_path):
     code = (
         "import { NextRequest, NextResponse } from 'next/server';\n"
