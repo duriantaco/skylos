@@ -108,6 +108,14 @@ def _typescript_inline_ignores(
     return directive_ignores(comments, line_count)
 
 
+def typescript_source_inline_ignores(
+    file_path, source: bytes
+) -> tuple[set[int], dict[int, set[str]]]:
+    """Directives from a parse of ``source`` alone, without file analysis."""
+    source = ecmascript_parser_bytes(source)
+    return _typescript_inline_ignores(TypeScriptCore(file_path, source).root_node, source)
+
+
 def _typescript_source_lines(source: bytes) -> list[str]:
     """Split source at ECMAScript line terminators, preserving each ending."""
     text = source.decode("utf-8", errors="replace")

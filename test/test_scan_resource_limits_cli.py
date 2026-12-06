@@ -82,6 +82,70 @@ def test_secrets_tasks_report_per_file_timeouts_and_keep_siblings(
     assert report["analysis_summary"]["secrets_files_scanned"] == 1
 
 
+_TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+
+
+def _secret_rows(report):
+    def rows(findings):
+        return sorted(
+            (Path(row["file"]).name, row["rule_id"], row["line"]) for row in findings
+        )
+
+    suppressed = [row for row in report["suppressed"] if row.get("category") == "secrets"]
+    return rows(report.get("secrets", [])), rows(suppressed)
+
+
+@pytest.mark.parametrize(
+    ("name", "source"),
+    [
+        ("app.py", f'TOKEN = "{_TOKEN}"\nSAFE = "{_TOKEN}"  # skylos: ignore\n'),
+        (
+            "app.ts",
+            (
+                f'export const TOKEN = "{_TOKEN}";\n'
+                f'export const SAFE = "{_TOKEN}"; // skylos: ignore\n'
+            ),
+        ),
+        (
+            "app.cpp",
+            (
+                f'const char *TOKEN = "{_TOKEN}";\n'
+                f'const char *SAFE = "{_TOKEN}"; // skylos: ignore\n'
+            ),
+        ),
+    ],
+)
+def test_static_timeout_keeps_the_independent_secrets_check(
+    tmp_path, monkeypatch, name, source
+):
+    (tmp_path / name).write_text(source, encoding="utf-8")
+
+    def scan():
+        return json.loads(
+            analyzer.analyze(
+                str(tmp_path), enable_secrets=True, enable_dead_code=False, file_timeout=0
+            )
+        )
+
+    expected = scan()
+    monkeypatch.setattr(
+        analyzer,
+        "run_proc_file_parallel",
+        lambda files, *_args, **_kwargs: [
+            worker_deadlines.WorkerTimeout(str(file), 5.0) for file in files
+        ],
+    )
+    timed_out = scan()
+
+    found, suppressed = _secret_rows(expected)
+    assert found == [(name, "SKY-S101", 1)]
+    assert suppressed == [(name, "SKY-S101", 2)]
+    assert _secret_rows(timed_out) == (found, suppressed)
+    assert [
+        (Path(error["file"]).name, error["kind"]) for error in timed_out["analysis_errors"]
+    ] == [(name, "file_timeout")]
+
+
 @pytest.mark.parametrize("strict", [False, True])
 def test_cli_reports_a_size_gap_with_strict_exit(strict, tmp_path, monkeypatch, capsys):
     (tmp_path / "oversized.py").write_text("# ordinary comment\n" * 20, encoding="utf-8")
