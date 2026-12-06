@@ -1592,6 +1592,10 @@ _RULES = (
         cwe=("CWE-117",),
     ),
     RuleCatalogEntry(
+        "SKY-D422", "Third-party resource without Subresource Integrity", "security",
+        "LOW", finding_type="review", cwe=("CWE-353",),
+    ),
+    RuleCatalogEntry(
         "SKY-D430", "Obsolete TLS protocol configured", "security", "HIGH",
         finding_type="review", cwe=("CWE-327",),
     ),

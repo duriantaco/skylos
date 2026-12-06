@@ -23,6 +23,7 @@ from skylos.rules.config.gpu.compatibility import scan_gpu_compatibility
 from skylos.rules.config.kubernetes import scan_kubernetes
 from skylos.rules.config.kubernetes.model import load_project as load_yaml_project
 from skylos.rules.config.terraform.scanner import scan_terraform
+from skylos.rules.config.web import scan_subresource_integrity
 
 
 def _subfolder_repository(
@@ -204,15 +205,16 @@ def scan_config_files(
     findings.extend(
         scan_deployment_exposure(root, changed_files=changed_files, ignore=ignore)
     )
-    findings.extend(
-        scan_spring_actuator(
-            root,
-            changed_files=changed_files,
-            ignore=ignore,
-            scan_paths=scan_paths,
-            exclude_folders=exclude_folders,
+    for scan_files in (scan_spring_actuator, scan_subresource_integrity):
+        findings.extend(
+            scan_files(
+                root,
+                changed_files=changed_files,
+                ignore=ignore,
+                scan_paths=scan_paths,
+                exclude_folders=exclude_folders,
+            )
         )
-    )
     selection_values = (
         [required_rules] if isinstance(required_rules, str) else required_rules or ()
     )
