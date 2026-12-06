@@ -290,6 +290,8 @@ _INTERNAL_URL_PREFIXES = (
     "https://127.0.0.1",
     "https://0.0.0.0",
 )
+_LOOPBACK_LITERAL_HINT = re.compile(rb"localhost|127\.0\.0\.1|0\.0\.0\.0", re.IGNORECASE)
+_PORTABILITY_PATTERN = "(string) @literal (template_string) @literal"
 _ENV_DEFAULT_OPERATORS = {"??", "||"}
 _LOOPBACK_BEFORE_PORT_RE = re.compile(
     r"^https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0):$", re.IGNORECASE
@@ -833,6 +835,42 @@ def _internal_url_is_reported(node, source_bytes: bytes, bindings) -> bool:
         _is_loopback_on_run_time_port(node, source_bytes, bindings)
         and runs_in_node(source_bytes)
     )
+
+
+def _is_test_or_runner_config(file_path) -> bool:
+    return (
+        get_non_library_dir_kind(file_path) == "test"
+        or is_test_source_file(file_path)
+        or bool(_TEST_RUNNER_CONFIG_RE.fullmatch(os.path.basename(str(file_path)).lower()))
+    )
+
+
+def scan_portability_advice(root_node, source_bytes, file_path, lang) -> list[dict]:
+    if root_node is None or lang is None or not _LOOPBACK_LITERAL_HINT.search(source_bytes):
+        return []
+    if _is_test_or_runner_config(file_path):
+        return []
+    captures = _run_batch(root_node, lang, "portability", _PORTABILITY_PATTERN)
+    bindings = None
+    findings = []
+    for node in captures.get("literal", []):
+        text = _get_text(source_bytes, node)[1:-1].lower()
+        if not text.startswith(_INTERNAL_URL_PREFIXES):
+            continue
+        if bindings is None:
+            bindings = _JsBindings(root_node, source_bytes)
+        if _internal_url_is_reported(node, source_bytes, bindings):
+            findings.append(
+                {
+                    "rule_id": "SKY-D248",
+                    "severity": "LOW",
+                    "message": "Hardcoded loopback URL. Use deployment configuration for the host.",
+                    "file": str(file_path),
+                    "line": node.start_point[0] + 1,
+                    "col": 0,
+                }
+            )
+    return findings
 
 
 def _extract_var_name(node, source_bytes: bytes) -> str | None:
@@ -3073,26 +3111,38 @@ _UNPROVEN_SSRF_MESSAGE = (
 )
 
 
-def _mark_unproven_request_urls(findings) -> None:
-    """The ``fetch()``/axios pattern (SKY-D216) fires on any variable URL.
+def _mark_unproven_redirect(finding) -> None:
+    if not finding.pop("_redirect_pattern", False) or finding.get("security_evidence"):
+        return
+    finding["metadata"] = {"redirect_source_status": "unresolved"}
+    finding["review_item"] = {"kind": "unproven_source", "blocking": False}
+    finding["message"] = "Review redirect target. Trace where its URL comes from."
 
-    Request taint (``express_taint``) adds ``security_evidence`` when request
-    data chooses the URL. Without it the destination is chosen by the
-    operator, an admin setting, a constant or an unseen caller, so the finding
-    stays in the report as a review signal that is not listed and does not
-    fail gates (``reporting.listing.is_unproven_source_review``)."""
+
+def _mark_unproven_ssrf(finding) -> None:
+    if finding.get("security_evidence"):
+        return
+    if (finding.get("metadata") or {}).get("security_evidence"):
+        return
+    message = str(finding.get("message") or "")
+    if message.startswith("fetch()"):
+        call = "fetch()"
+    elif message.startswith("axios"):
+        call = "an axios call"
+    else:
+        return
+    finding["review_item"] = {"kind": "unproven_source", "blocking": False}
+    finding["message"] = _UNPROVEN_SSRF_MESSAGE.format(call=call)
+
+
+def _mark_unproven_request_urls(findings) -> None:
+    """Keep pattern-only request and redirect destinations available for review."""
     for finding in findings:
-        if finding.get("rule_id") != "SKY-D216" or "security_evidence" in finding:
-            continue
-        message = str(finding.get("message") or "")
-        if message.startswith("fetch()"):
-            call = "fetch()"
-        elif message.startswith("axios"):
-            call = "an axios call"
-        else:
-            continue
-        finding["review_item"] = {"kind": "unproven_source", "blocking": False}
-        finding["message"] = _UNPROVEN_SSRF_MESSAGE.format(call=call)
+        rule = finding.get("rule_id")
+        if rule == "SKY-D230":
+            _mark_unproven_redirect(finding)
+        elif rule == "SKY-D216":
+            _mark_unproven_ssrf(finding)
 
 
 def _axios_call_sends_request(args_node, source_bytes: bytes) -> bool:
@@ -4188,9 +4238,6 @@ def scan_danger(
 
     # (SKY-S101) via batched string captures
     is_test_file = get_non_library_dir_kind(file_path) == "test"
-    test_runner_config = bool(
-        _TEST_RUNNER_CONFIG_RE.fullmatch(os.path.basename(str(file_path)).lower())
-    )
     # Test code (``*.spec.ts``, ``__tests__/``, Cypress and e2e suites, judged
     # from the nearest package root) follows the secrets scanner's policy for
     # tests: only provider-shaped tokens.
@@ -4251,32 +4298,6 @@ def scan_danger(
                         )
                     if names_credential or not encodes_public_text(text):
                         findings.append(entropy_finding)
-
-            # Hardcoded internal URL (SKY-D248)
-            if (
-                not (is_test_file or in_test_code or test_runner_config)
-                and len(text) >= MIN_SECRET_LENGTH
-            ):
-                text_lower = text.lower()
-                for url_prefix in _INTERNAL_URL_PREFIXES:
-                    if text_lower.startswith(url_prefix):
-                        if environment_bindings is None:
-                            environment_bindings = _JsBindings(root_node, source_bytes)
-                        if not _internal_url_is_reported(
-                            node, source_bytes, environment_bindings
-                        ):
-                            break
-                        findings.append(
-                            {
-                                "rule_id": "SKY-D248",
-                                "severity": "MEDIUM",
-                                "message": "Hardcoded internal URL detected. Use environment variables for host configuration.",
-                                "file": str(file_path),
-                                "line": node.start_point[0] + 1,
-                                "col": 0,
-                            }
-                        )
-                        break
 
     if not in_test_code:
         _check_hardcoded_signing_secrets(root_node, source_bytes, file_path, findings)
@@ -4378,6 +4399,7 @@ def scan_danger(
                 {
                     "rule_id": "SKY-D230",
                     "severity": "HIGH",
+                    "_redirect_pattern": True,
                     "message": "Open redirect — res.redirect() with variable argument. Validate redirect target.",
                     "file": str(file_path),
                     "line": node.start_point[0] + 1,

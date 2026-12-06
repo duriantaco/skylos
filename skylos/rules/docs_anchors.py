@@ -76,7 +76,7 @@ RULE_DOCS_ANCHORS = {
     "SKY-D245": "typescript-specific-security",
     "SKY-D246": "typescript-specific-security",
     "SKY-D247": "typescript-specific-security",
-    "SKY-D248": "typescript-specific-security",
+    "SKY-D248": "sky-d248--hard-coded-localhost-url",
     "SKY-D250": "typescript-specific-security",
     "SKY-D251": "typescript-specific-security",
     "SKY-D252": "sky-d252--insecure-cookie",

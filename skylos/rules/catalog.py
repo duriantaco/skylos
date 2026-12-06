@@ -943,9 +943,9 @@ _RULES = (
     RuleCatalogEntry(
         "SKY-D248",
         "Hardcoded internal URL",
-        "security",
-        "MEDIUM",
-        finding_type="review",
+        "quality",
+        "LOW",
+        finding_type="advice",
     ),
     RuleCatalogEntry(
         "SKY-D250", "Weak random source", "security", "MEDIUM", finding_type="review"

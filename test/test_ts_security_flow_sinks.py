@@ -464,7 +464,8 @@ def test_localhost_parse_base_is_not_an_internal_url(tmp_path):
         "}\n"
         "export const api = 'http://localhost:3000/api/v1';\n"
     )
-    assert _lines(_findings(tmp_path, code), "SKY-D248") == [6]
+    path = _write(tmp_path, "src/app.ts", code)
+    assert _lines(scan_typescript_file(str(path))[6], "SKY-D248") == [6]
 
 
 def test_math_random_in_seed_data_and_nested_helpers(tmp_path):

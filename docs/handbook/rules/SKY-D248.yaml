@@ -1,10 +1,14 @@
 id: SKY-D248
 title: Hard-coded localhost URL
-family: security
-severity: MEDIUM
+family: quality
+severity: LOW
 languages: [TypeScript/JavaScript]
 gate:
-  full: counted
+  full: listed
+  note: >-
+    This is informational portability advice. It keeps the SKY-D248 ID and
+    stays outside security and quality gate counts.
+run_with: '`skylos . --quality`'
 
 what_it_is: >-
   SKY-D248 reports a string in TypeScript or JavaScript code that starts
@@ -14,10 +18,9 @@ what_it_is: >-
   configuration was typed into the code.
 
 why_it_matters: >-
-  A build that ships with `http://localhost:8080/api` sends real users'
-  requests to their own computer: the feature breaks in production, or a
-  login or payment call goes to whatever happens to listen on that port. It
-  also tells an attacker which internal ports and paths the service uses.
+  A production build with `http://localhost:8080/api` sends requests to
+  each user's own computer. The request may fail or reach another local
+  service. Deployment configuration lets each environment choose its host.
 
 flagged_example:
   language: typescript
@@ -48,8 +51,8 @@ not_flagged_example:
 
 how_skylos_decides:
   - >-
-    Runs with `--danger` on TypeScript and JavaScript files. It looks at every
-    string literal and template literal of 16 or more characters.
+    Runs with `--quality` on TypeScript and JavaScript files. It reads
+    string literals and template literals for loopback URLs.
   - >-
     Reports the string when it starts (ignoring case) with `http://localhost`,
     `http://127.0.0.1`, `http://0.0.0.0` or the same three with `https://`.
@@ -58,7 +61,8 @@ how_skylos_decides:
     counts like the literal.
   - >-
     Skips files in test folders (`test`, `tests`, `__tests__`) and test file
-    names (`*.test.ts`, `*.spec.js` and similar).
+    names (`*.test.ts`, `*.spec.js` and similar), as well as known test
+    runner configuration files.
   - >-
     Skips a localhost literal that is only the base of `new URL(value,
     'https://localhost')`, directly, as a ternary branch, or through a
@@ -92,8 +96,8 @@ source_refs:
     symbol: "_INTERNAL_URL_PREFIXES = ("
     note: the six loopback prefixes.
   - path: skylos/visitors/languages/typescript/danger.py
-    symbol: "# Hardcoded internal URL (SKY-D248)"
-    note: the check itself, with the test-file skip.
+    symbol: "def scan_portability_advice("
+    note: the advisory and its test-file exclusions.
   - path: skylos/visitors/languages/typescript/danger.py
     symbol: "def _internal_url_is_reported("
     note: the skipped shapes.
@@ -101,8 +105,6 @@ source_refs:
     symbol: "def _is_environment_default("
   - path: skylos/visitors/languages/typescript/danger.py
     symbol: "def _is_environment_lookup("
-  - path: skylos/constants.py
-    symbol: "MIN_SECRET_LENGTH = 16"
   - path: test/test_security_lookalike_precision.py
     symbol: "def test_localhost_default_after_env_lookup_is_not_reported"
 

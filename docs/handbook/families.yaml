@@ -142,9 +142,9 @@ families:
 
   - id: quality
     title: Quality, structure and performance
-    prefixes: "`SKY-Q`, `SKY-C`, `SKY-P`, `SKY-T`, `SKY-F`, `SKY-R`, `SKY-CIRC`"
+    prefixes: "`SKY-Q`, `SKY-C`, `SKY-P`, `SKY-T`, `SKY-F`, `SKY-R`, `SKY-CIRC`, `SKY-D248`"
     match:
-      ids: ["SKY-Q*", "SKY-C*", "SKY-P*", "SKY-T*", "SKY-F*", "SKY-R*"]
+      ids: ["SKY-Q*", "SKY-C*", "SKY-P*", "SKY-T*", "SKY-F*", "SKY-R*", "SKY-D248"]
     intro: |
       Maintainability and performance: complexity, nesting and size,
       duplicated code, coupling, async and threading mistakes, typing

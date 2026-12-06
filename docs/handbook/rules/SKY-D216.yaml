@@ -3,17 +3,17 @@ title: Server-side request forgery (SSRF)
 family: security
 severity: CRITICAL
 severity_note: >-
-  Python and Go findings are CRITICAL. In TypeScript and JavaScript, request
-  data that chooses the URL of `fetch`, axios, got or a similar client in a
-  route handler is HIGH, and a `fetch()` or axios call with any other
-  variable URL is MEDIUM.
+  Python and Go findings are CRITICAL. In TypeScript and JavaScript,
+  a traced request value that selects the destination is HIGH. A
+  `fetch()` or axios destination with unresolved provenance is a MEDIUM
+  review item.
 languages: [Python, TypeScript/JavaScript, Go, Java, Kotlin, C#, PHP, Rust, Dart, Shell, Ruby]
 gate:
   full: critical_blocks
   note: >-
-    The TypeScript and JavaScript findings are HIGH or MEDIUM and are only
-    counted. A TypeScript or JavaScript call whose URL no request data reaches
-    is a review signal that gates do not count.
+    TypeScript and JavaScript findings with a proven untrusted source
+    count toward the normal security gate limits. Review items with
+    unresolved provenance stay in the report and outside gate counts.
 cwe: [CWE-918]
 
 what_it_is: >-
@@ -231,11 +231,10 @@ how_skylos_decides:
   - >-
     TypeScript and JavaScript: request data in an Express, Fastify, Koa,
     NestJS or Next.js handler that reaches the URL of `fetch`, axios, got,
-    undici or `http(s).get` is HIGH. Any other `fetch()` or axios call with a
-    URL that is not built from constants is MEDIUM and only a review signal:
-    the destination comes from configuration, an admin setting, a constant or
-    a caller the analysis cannot see, so the finding stays in the report but
-    is not listed by default and does not fail a gate. A URL whose literal
+    undici or `http(s).get` is HIGH. When the pattern check sees a variable
+    `fetch()` or axios destination and cannot trace an untrusted source to
+    it, Skylos keeps a MEDIUM review item in the report. That item stays
+    outside the default findings list and gate counts. A URL whose literal
     host is followed by `/`, `?`, `#` or by a port the code fills in
     (`` `http://127.0.0.1:${port}/health` ``) has a fixed host and is not
     reported; a `const` holding such a URL is read in its own scope even

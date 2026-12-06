@@ -25,7 +25,7 @@ def _findings(tmp_path, name: str, code: str, rule_id: str) -> list[dict]:
     assert write_text_no_symlink(path, code, encoding="utf-8")
     return [
         finding
-        for finding in scan_typescript_file(str(path))[7]
+        for finding in scan_typescript_file(str(path))[6 if rule_id == "SKY-D248" else 7]
         if finding["rule_id"] == rule_id
     ]
 

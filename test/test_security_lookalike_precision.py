@@ -20,8 +20,9 @@ def _ts_lines(
 ) -> list[int]:
     path = tmp_path / filename
     _write(path, code)
-    danger = scan_typescript_file(str(path))[7]
-    return sorted(f["line"] for f in danger if f["rule_id"] == rule_id)
+    result = scan_typescript_file(str(path))
+    findings = result[6] if rule_id == "SKY-D248" else result[7]
+    return sorted(f["line"] for f in findings if f["rule_id"] == rule_id)
 
 
 def _shell_lines(tmp_path: Path, code: str) -> list[int]:

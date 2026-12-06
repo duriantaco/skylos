@@ -2,9 +2,16 @@ id: SKY-D228
 title: HTML response built from user input
 family: security
 severity: HIGH
+severity_note: >-
+  In Python, HTML built only from unchanged parameter names in a plain
+  helper is a MEDIUM review item when the parameter sources are unresolved.
+  A value traced from a request still reports at HIGH.
 languages: [Python, TypeScript/JavaScript, Go, PHP, C#, Rust]
 gate:
   full: counted
+  note: >-
+    Python review items with only unresolved parameters stay in the
+    report and outside gate counts.
 cwe: [CWE-79]
 
 what_it_is: >-
@@ -166,7 +173,9 @@ how_skylos_decides:
     a `%` format or a `.format()` call whose text contains a real HTML tag
     (`<h1`, `<div`, `<a`, `<script` and so on). Function parameters,
     `request.*` and `input()` count as user data, and assignments carry it
-    to later names.
+    to later names. An undecorated helper without argument defaults gets
+    MEDIUM review only when each interpolated value is an unchanged parameter
+    name and Skylos traces no request or other untrusted source to the HTML.
   - >-
     Python: tracks where each value lands in the HTML: element text needs
     `<`, `>` and `&` escaped, a quoted attribute also needs quotes escaped,

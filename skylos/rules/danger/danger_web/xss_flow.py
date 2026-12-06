@@ -373,6 +373,7 @@ class _XSSFlowChecker(TaintVisitor):
         super().__init__(file_path, findings, sanitizers=sanitizers)
         self.untrusted_sources = UntrustedSourceIndex(tree)
         self._tree = tree
+        self._caller_sources: UntrustedSourceIndex | None = None
         self._counts = None
         self._imports = None
         self._stable_builtins: dict[str, bool] = {}
@@ -1258,7 +1259,7 @@ class _XSSFlowChecker(TaintVisitor):
         params = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]
         if name not in {param.arg for param in params}:
             return False
-        return _binding_counts(func).get(name) == 1
+        return self._function_counts(func).get(name) == 1
 
     def _module_helpers(self) -> dict:
         """Undecorated module-level functions bound once and never rebound,
@@ -1459,23 +1460,57 @@ class _XSSFlowChecker(TaintVisitor):
                     return value
         return value.args[0]
 
+    def _only_unproven_html_parameters(self, html: ast.AST, scope: _Scope) -> bool:
+        func = scope.func
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        if func.decorator_list or func.args.defaults or any(func.args.kw_defaults):
+            return False
+        if not self._uses_only_unrebound_html_parameters(html, func):
+            return False
+        if self._caller_sources is None:
+            self._caller_sources = UntrustedSourceIndex(
+                self._tree, follow_local_calls=True
+            )
+        return not self._caller_sources.for_function(func).sources_in(html)
+
+    def _uses_only_unrebound_html_parameters(
+        self, html: ast.AST, func: ast.FunctionDef | ast.AsyncFunctionDef
+    ) -> bool:
+        fields = [
+            field
+            for part in split_parts(html) or ()
+            if part[0] == "value"
+            for field in part[1]
+        ]
+        return bool(fields) and all(
+            isinstance(field, ast.Name) and self._is_unrebound_param(field.id, func)
+            for field in fields
+        )
+
     def visit_Return(self, node: ast.Return):
         if node.value is not None:
             scope = self._scope()
             html = self._returned_html(node.value, scope)
             failure = self._html_failure(html, scope)
             if failure is not None:
-                self.findings.append(
-                    {
-                        "rule_id": "SKY-D228",
-                        "severity": "HIGH",
-                        "message": _unescaped_message(*failure),
-                        "file": str(self.file_path),
-                        "line": node.lineno,
-                        "col": node.col_offset,
-                        "symbol": self._current_symbol(),
+                finding = {
+                    "rule_id": "SKY-D228",
+                    "severity": "HIGH",
+                    "message": _unescaped_message(*failure),
+                    "file": str(self.file_path),
+                    "line": node.lineno,
+                    "col": node.col_offset,
+                    "symbol": self._current_symbol(),
+                }
+                if self._only_unproven_html_parameters(html, scope):
+                    finding["severity"] = "MEDIUM"
+                    finding["metadata"] = {"xss_source_status": "unresolved_parameter"}
+                    finding["review_item"] = {
+                        "kind": "unproven_source",
+                        "blocking": False,
                     }
-                )
+                self.findings.append(finding)
         self.generic_visit(node)
 
 

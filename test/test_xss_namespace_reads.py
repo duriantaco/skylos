@@ -3,8 +3,8 @@
 import pytest
 
 from skylos.core.gatekeeper import check_gate
+from skylos.reporting.listing import is_gate_exempt_review
 from test.test_namespace_write_boundaries import RENDER, _scan
-
 
 CASES = [
     pytest.param(
@@ -342,14 +342,17 @@ def test_namespace_reads_and_keys_preserve_xss_evidence(
     if with_render:
         source = RENDER + source
     raw, listed, result = _scan(tmp_path, monkeypatch, source, providers)
+    review_only = not with_render
+    severity = "MEDIUM" if review_only else "HIGH"
     for findings in (raw, listed):
         assert [
             (row["rule_id"], row["symbol"], row["line"], row["severity"])
             for row in findings
-        ] == ([("SKY-D228", "fragment_link", 5, "HIGH")] if expected else [])
+        ] == ([("SKY-D228", "fragment_link", 5, severity)] if expected else [])
+        assert all(is_gate_exempt_review(row) == review_only for row in findings)
     if expected:
         assert listed[0]["listing"]["listed"] is True
         assert listed[0]["finding_type"] == "review"
         assert listed[0]["metadata"]["security_trace"]
-    passed, reasons = check_gate(result, {"gate": {"max_high": 0}})
-    assert passed is (not expected), reasons
+    passed, reasons = check_gate(result, {"gate": {"max_high": 0, "max_security": 0}})
+    assert passed is (not expected or review_only), reasons

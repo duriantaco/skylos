@@ -34,9 +34,11 @@ def _rules(tmp_path, name: str, code: str) -> list[tuple[str, int]]:
     path = tmp_path / name
     path.parent.mkdir(parents=True, exist_ok=True)
     assert write_text_no_symlink(path, code, encoding="utf-8")
+    result = scan_typescript_file(str(path))
+    portability = [finding for finding in result[6] if finding["rule_id"] == "SKY-D248"]
     return sorted(
         (finding["rule_id"], finding["line"])
-        for finding in scan_typescript_file(str(path))[7]
+        for finding in [*result[7], *portability]
     )
 
 

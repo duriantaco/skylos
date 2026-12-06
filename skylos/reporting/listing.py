@@ -150,9 +150,8 @@ def demotion_reason(finding):
 UNPROVEN_SOURCE_REASON = "unproven-source"
 UNPROVEN_SOURCE_KIND = "unproven_source"
 _PATH_UNPROVEN_RULES = frozenset({"SKY-D215", "SKY-D324", "SKY-D325"})
-# Pattern sinks whose only proof is the shape of the call: a request URL
-# (SKY-D216) built from a variable that no request value was traced into.
-_PATTERN_UNPROVEN_RULES = frozenset({"SKY-D216"})
+# A variable URL sent to an HTTP client or redirect without traced request input.
+_PATTERN_UNPROVEN_RULES = frozenset({"SKY-D216", "SKY-D230"})
 # A YAML loader proven safe in its own file, in a project too large for the
 # whole-project proof (see skylos.rules.danger.calls).
 YAML_PROJECT_TOO_LARGE = "project_too_large"
@@ -176,9 +175,10 @@ def is_unproven_source_review(finding):
       provenance (``metadata.path_provenance``) stopped incomplete before any
       chain reached web request data, an upload, a network message or an
       archive member, so only "callers not visible" remains;
-    * a pattern SSRF finding (SKY-D216) that request taint never reached: the
-      URL is a variable whose value comes from configuration, stored settings,
-      a constant or a caller the analysis cannot see;
+    * a pattern SSRF or redirect finding (SKY-D216/D230) with a variable URL
+      and no traced request source;
+    * HTML assembled from Python parameters (SKY-D228) with no traced
+      untrusted argument from a caller;
     * a shell command, path or URL (SKY-D212/D215/D216) whose only source is
       the script's own command-line arguments, which its operator chooses;
     * a Rust command or path (SKY-D212/D215) whose only inputs are environment
@@ -230,7 +230,15 @@ def is_unproven_source_review(finding):
         )
     if rule == "SKY-D206":
         return metadata.get("yaml_loader_proof") == YAML_PROJECT_TOO_LARGE
+    if rule == "SKY-D228":
+        return (
+            metadata.get("xss_source_status") == "unresolved_parameter"
+            and not finding.get("security_evidence")
+            and not metadata.get("security_evidence")
+        )
     if rule in _PATTERN_UNPROVEN_RULES:
+        if rule == "SKY-D230" and metadata.get("redirect_source_status") != "unresolved":
+            return False
         return not finding.get("security_evidence") and not metadata.get(
             "security_evidence"
         )
@@ -252,7 +260,8 @@ POSTGRESQL_SECURITY_REVIEWS = {
 def is_informational_quality_finding(finding) -> bool:
     return (
         isinstance(finding, Mapping)
-        and str(finding.get("rule_id") or finding.get("id") or "").upper() == "SKY-Q415"
+        and str(finding.get("rule_id") or finding.get("id") or "").upper()
+        in {"SKY-Q415", "SKY-D248"}
         and not is_custom_finding(finding)
     )
 

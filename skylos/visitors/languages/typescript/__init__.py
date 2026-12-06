@@ -7,7 +7,7 @@ from skylos.analysis.finding_filter import partition_inline_ignored_findings
 from skylos.core.inline_directives import directive_ignores
 
 from .core import TypeScriptCore, ecmascript_parser_bytes
-from .danger import scan_danger
+from .danger import scan_danger, scan_portability_advice
 from .framework import TSFrameworkVisitor
 from .quality import scan_quality
 from .source_lines import split_ecmascript_lines
@@ -240,6 +240,10 @@ def scan_typescript_file(
         if enable_quality_rules
         else []
     )
+    if enable_quality_rules:
+        q_findings.extend(
+            scan_portability_advice(core.root_node, source, file_path, core.lang)
+        )
     raw_ignored_rule_ids = config.get("ignore") or []
     ignored_rule_ids = (
         {

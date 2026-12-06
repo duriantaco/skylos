@@ -51,7 +51,7 @@ def link(target):
 """
     raw, listed, _ = _scan(tmp_path, monkeypatch, source)
     expected = [
-        ("SKY-D228", "caption", 31, "HIGH"),
+        ("SKY-D228", "caption", 31, "MEDIUM"),
         ("SKY-D228", "link", 34, "HIGH"),
     ]
     assert _warnings(raw) == _warnings(listed) == expected

@@ -6,9 +6,9 @@ import pytest
 
 from skylos.analyzer import analyze
 from skylos.core.gatekeeper import check_gate
+from skylos.reporting.listing import is_gate_exempt_review
 from skylos.rules.danger.danger import scan_ctx
 from test.fixture_paths import write_fixture
-
 
 RENDER = """import argparse
 import html
@@ -66,9 +66,11 @@ def test_escaping_without_a_mutator_keeps_its_original_html_context(
     if not escaped:
         source = source.replace("html.escape(name, quote=True)", "name")
     raw, listed, result = _scan(tmp_path, monkeypatch, source)
-    assert len(raw) == len(listed) == (0 if escaped else 1)
-    passed, reasons = check_gate(result, {"gate": {"max_high": 0, "max_security": 10}})
-    assert passed is escaped, reasons
+    for findings in (raw, listed):
+        assert [row["severity"] for row in findings] == ([] if escaped else ["MEDIUM"])
+        assert all(is_gate_exempt_review(row) for row in findings)
+    passed, reasons = check_gate(result, {"gate": {"max_high": 0, "max_security": 0}})
+    assert passed, reasons
 
 
 @pytest.mark.parametrize(
