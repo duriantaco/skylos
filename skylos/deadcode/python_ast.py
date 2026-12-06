@@ -7,6 +7,7 @@ from typing import Iterable
 
 from skylos.analysis.ast_cache import (
     MODE_STRICT,
+    freeze_run_heap,
     load_python_module,
     releases_python_ast_cache,
 )
@@ -32,4 +33,5 @@ def parse_python_files(files: Iterable[Path]) -> list[ParsedPythonFile]:
         if tree is None:
             continue
         parsed.append(ParsedPythonFile(path=path, tree=tree))
+    freeze_run_heap()
     return parsed

@@ -60,6 +60,8 @@ _path_tokens: dict[str, tuple | None] = {}
 _dependent_clears: list[Callable[[], None]] = []
 _run_memo: dict[tuple, object] = {}
 _session_depth = 0
+_heap_frozen = False
+_host_froze_heap = False
 
 
 def mode_max_bytes(mode: str) -> int | None:
@@ -251,9 +253,10 @@ def python_ast_cache_session() -> Iterator[None]:
     and releases everything it cached, while the same pass nested inside an
     analyzer run neither inherits stale entries nor drops the run's.
     """
-    global _session_depth
+    global _session_depth, _heap_frozen, _host_froze_heap
     if _session_depth == 0:
         clear_python_ast_cache()
+        _host_froze_heap = gc.get_freeze_count() > 0
     _session_depth += 1
     try:
         yield
@@ -261,6 +264,26 @@ def python_ast_cache_session() -> Iterator[None]:
         _session_depth -= 1
         if _session_depth == 0:
             clear_python_ast_cache()
+            if _heap_frozen:
+                _heap_frozen = False
+                gc.unfreeze()
+
+
+def freeze_run_heap() -> None:
+    """Keep objects alive now out of cyclic collections until the session ends.
+
+    In a run, file results and parsed trees live until the end, and once the
+    heap reaches gigabytes the full collections that keep walking them cost
+    more than the analysis. Reference counting still frees acyclic garbage,
+    and the outermost session hands everything back to the collector. A host
+    process that froze objects itself is left alone, since unfreezing would
+    release its objects too.
+    """
+    global _heap_frozen
+    if _session_depth == 0 or _host_froze_heap:
+        return
+    gc.freeze()
+    _heap_frozen = True
 
 
 def in_python_ast_cache_session() -> bool:
