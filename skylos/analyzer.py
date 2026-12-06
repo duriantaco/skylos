@@ -93,7 +93,7 @@ from skylos.core.file_discovery import (
     should_exclude_path,
 )
 from skylos.core.git_context import GitContext
-from skylos.core.inline_directives import comment_family
+from skylos.core.inline_directives import comment_family, inline_ignores
 from skylos.core.git_safety import (
     read_only_git_command,
     read_only_git_environment,
@@ -1177,6 +1177,7 @@ class _SecretFileTask:
     context_options: dict
     source_lines: list[str] | None = None
     check_shell: bool = False
+    recover_directives: bool = False
 
 
 @dataclass(frozen=True)
@@ -1184,6 +1185,7 @@ class _SecretFileResult:
     findings: tuple[dict, ...] = ()
     error: dict | None = None
     checked: bool = False
+    suppressed: tuple[dict, ...] = ()
 
 
 def _secret_file_lines(task):
@@ -1205,27 +1207,60 @@ def _secret_file_lines(task):
     return (text.splitlines(True) if text is not None else None), None
 
 
+def _source_inline_directives(path: Path, text: str):
+    """The inline directives a static worker reports for ``path``."""
+    if str(path).endswith((".py", ".pyi", ".pyw")):
+        from skylos.config import (
+            get_skylos_ignore_lines,
+            get_skylos_ignore_rules_by_line,
+        )
+
+        return get_skylos_ignore_lines(text), get_skylos_ignore_rules_by_line(text)
+    if str(path).endswith(_TS_JS_SOURCE_EXTS):
+        from skylos.visitors.languages.typescript import (
+            typescript_source_inline_ignores,
+        )
+
+        return typescript_source_inline_ignores(str(path), text.encode("utf-8"))
+    if comment_family(path) is not None:
+        return inline_ignores(path, text)
+    return set(), {}
+
+
+def _scan_secret_lines(task, lines, encoding):
+    ignore_lines, ignore_rules = (
+        _source_inline_directives(task.file, "".join(lines))
+        if task.recover_directives
+        else (set(), {})
+    )
+    context = {
+        "relpath": str(task.file.relative_to(task.root)),
+        "lines": lines,
+        "tree": None,
+        "abs_path": str(task.file),
+        **task.context_options,
+    }
+    if ignore_lines or ignore_rules:
+        context["group_private_key_fragments"] = False
+    findings = list(_secrets_scan_ctx(context))
+    if encoding is not None:
+        for finding in findings:
+            finding["source_encoding"] = encoding
+    suppressed = []
+    findings = _secret_findings_after_inline_ignores(
+        findings, ignore_lines, ignore_rules, suppressed
+    )
+    return _SecretFileResult(tuple(findings), checked=True, suppressed=tuple(suppressed))
+
+
 def _scan_secret_file(task: _SecretFileTask) -> _SecretFileResult:
     try:
-        if task.check_shell:
-            check_source_file_size(task.file, task.max_file_bytes)
-            if not _file_starts_like_shell_script(task.file):
-                return _SecretFileResult()
+        if task.check_shell and not _file_starts_like_shell_script(task.file):
+            return _SecretFileResult()
         lines, encoding = _secret_file_lines(task)
         if lines is None:
             return _SecretFileResult(error=_secret_read_error(task))
-        context = {
-            "relpath": str(task.file.relative_to(task.root)),
-            "lines": lines,
-            "tree": None,
-            "abs_path": str(task.file),
-            **task.context_options,
-        }
-        findings = tuple(_secrets_scan_ctx(context))
-        if encoding is not None:
-            for finding in findings:
-                finding["source_encoding"] = encoding
-        return _SecretFileResult(findings, checked=True)
+        return _scan_secret_lines(task, lines, encoding)
     except SourceFileTooLarge as error:
         return _SecretFileResult(error=file_size_error(task.file, error))
     except Exception as error:
@@ -1236,7 +1271,13 @@ def _scan_secret_file(task: _SecretFileTask) -> _SecretFileResult:
 
 
 def _secret_task_findings(
-    jobs, file_timeout, analysis_errors, checked_files, *, progress_callback=None
+    jobs,
+    file_timeout,
+    analysis_errors,
+    checked_files,
+    *,
+    progress_callback=None,
+    suppressed=None,
 ):
     from skylos.scale.worker_deadlines import optional_file_timeout, run_guarded_file_jobs
 
@@ -1253,16 +1294,26 @@ def _secret_task_findings(
         file_timeout=optional_file_timeout(file_timeout),
         progress=report_completed if progress_callback is not None else None,
     ):
-        if isinstance(result, (WorkerCrash, WorkerTimeout)):
-            if analysis_errors is not None:
-                analysis_errors.append(_worker_failure_payload(file, result))
-            continue
-        if result.error is not None and analysis_errors is not None:
-            analysis_errors.append(result.error)
-        if result.checked and checked_files is not None:
-            checked_files.add(str(Path(file).resolve()))
-        if result.findings:
-            yield file, result.findings
+        findings = _record_secret_result(
+            file, result, analysis_errors, checked_files, suppressed
+        )
+        if findings:
+            yield file, findings
+
+
+def _record_secret_result(file, result, analysis_errors, checked_files, suppressed):
+    """Record one secrets task's coverage and return its findings."""
+    if isinstance(result, (WorkerCrash, WorkerTimeout)):
+        if analysis_errors is not None:
+            analysis_errors.append(_worker_failure_payload(file, result))
+        return ()
+    if result.error is not None and analysis_errors is not None:
+        analysis_errors.append(result.error)
+    if result.checked and checked_files is not None:
+        checked_files.add(str(Path(file).resolve()))
+    if result.suppressed and suppressed is not None:
+        suppressed.extend(result.suppressed)
+    return result.findings
 
 
 def _prepare_secret_config_candidate(
@@ -1429,7 +1480,24 @@ def _secret_read_error(task):
     )
 
 
-def _source_secret_task(file, root, max_file_bytes, source_lines, ignore_lines, ignore_rules):
+def _source_secrets_wanted(file, enable_secrets, secret_changed_files):
+    return (
+        enable_secrets
+        and _secrets_scan_ctx is not None
+        and (secret_changed_files is None or str(file) in secret_changed_files)
+    )
+
+
+def _source_secret_task(
+    file,
+    root,
+    max_file_bytes,
+    source_lines,
+    ignore_lines,
+    ignore_rules,
+    *,
+    recover_directives=False,
+):
     context_options = {
         # Keep finding boundaries when inline ignores partition the file.
         "group_private_key_fragments": not (ignore_lines or ignore_rules),
@@ -1443,6 +1511,7 @@ def _source_secret_task(file, root, max_file_bytes, source_lines, ignore_lines, 
         config_reader=_is_secret_config_candidate(file),
         context_options=context_options,
         source_lines=source_lines,
+        recover_directives=recover_directives,
     )
 
 
@@ -4963,9 +5032,6 @@ class Skylos:
                 f for f in files
                 if f.suffix.lower() != ".sql" or str(f.absolute()) in changed_sql
             ]
-        max_file_bytes = resolve_max_file_bytes(max_file_bytes)
-        files, size_errors = partition_source_files(files, max_file_bytes)
-        oversized_sources = {error["file"] for error in size_errors}
         self._generated_file_scope = None
         if skip_generated and files:
             files, self._generated_file_scope = _skip_generated_files(
@@ -4975,6 +5041,9 @@ class Skylos:
                 generated_keep_paths,
                 changed_files=changed_source_paths,
             )
+        max_file_bytes = resolve_max_file_bytes(max_file_bytes)
+        files, size_errors = partition_source_files(files, max_file_bytes)
+        oversized_sources = {error["file"] for error in size_errors}
         start_phase(progress_callback, "scan preparation")
         verification_surface_root = _verification_surface_root(
             path,
@@ -5692,6 +5761,19 @@ class Skylos:
                     if isinstance(out, WorkerTimeout):
                         secret_scanned_files.add(str(file))
                         unavailable_sources.add(file)
+                    if isinstance(out, WorkerTimeout) and _source_secrets_wanted(
+                        file, enable_secrets, secret_changed_files
+                    ):
+                        secret_scanned_files.add(str(Path(file).resolve()))
+                        source_secret_jobs.append(
+                            (
+                                file,
+                                _source_secret_task(
+                                    Path(file), root, max_file_bytes, None, (), {},
+                                    recover_directives=True,
+                                ),
+                            )
+                        )
                     continue
                 if out is None:
                     analysis_errors.append(
@@ -5920,9 +6002,7 @@ class Skylos:
                 if pro_finds:
                     all_dangers.extend(pro_finds)
 
-                if enable_secrets and _secrets_scan_ctx is not None and (
-                    secret_changed_files is None or str(file) in secret_changed_files
-                ):
+                if _source_secrets_wanted(file, enable_secrets, secret_changed_files):
                     secret_scanned_files.add(str(Path(file).resolve()))
                     source_secret_jobs.append(
                         (
@@ -5946,6 +6026,7 @@ class Skylos:
                     analysis_errors,
                     secret_checked_files,
                     progress_callback=progress_callback,
+                    suppressed=all_suppressed,
                 ):
                     all_secrets.extend(
                         _secret_findings_after_inline_ignores(
@@ -8205,6 +8286,7 @@ def proc_file(
     enable_dead_code=True,
     include_source_lines=True,
     max_file_bytes=None,
+    go_facts=None,
 ) -> tuple | None:
     return process_file(
         file_or_args,
@@ -8224,6 +8306,7 @@ def proc_file(
         credential_source_locations=credential_source_locations,
         go_scan_scope=go_scan_scope,
         csharp_route_facts=csharp_route_facts,
+        go_facts=go_facts,
         visitor_class=Visitor,
         test_aware_visitor_class=TestAwareVisitor,
         framework_aware_visitor_class=FrameworkAwareVisitor,

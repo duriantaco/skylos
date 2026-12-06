@@ -4,6 +4,7 @@ import re
 
 from skylos.analysis.errors import analysis_error_payload
 from skylos.analysis.finding_filter import partition_inline_ignored_findings
+from skylos.analysis.source_limits import SourceFileTooLarge, read_bounded_bytes
 from skylos.core.inline_directives import directive_ignores
 
 from .core import TypeScriptCore, ecmascript_parser_bytes
@@ -108,6 +109,14 @@ def _typescript_inline_ignores(
     return directive_ignores(comments, line_count)
 
 
+def typescript_source_inline_ignores(
+    file_path, source: bytes
+) -> tuple[set[int], dict[int, set[str]]]:
+    """Directives from a parse of ``source`` alone, without file analysis."""
+    source = ecmascript_parser_bytes(source)
+    return _typescript_inline_ignores(TypeScriptCore(file_path, source).root_node, source)
+
+
 def _typescript_source_lines(source: bytes) -> list[str]:
     """Split source at ECMAScript line terminators, preserving each ending."""
     text = source.decode("utf-8", errors="replace")
@@ -181,6 +190,7 @@ def scan_typescript_file(
     enable_danger_rules: bool = True,
     enable_dead_code: bool = True,
     project_root=None,
+    max_file_bytes: int = 0,
     _include_analysis_metadata: bool = False,
 ) -> tuple:
     if config is None:
@@ -192,7 +202,9 @@ def scan_typescript_file(
 
     try:
         with open(file_path, "rb") as f:
-            source = ecmascript_parser_bytes(f.read())
+            source = ecmascript_parser_bytes(read_bounded_bytes(f, max_file_bytes))
+    except SourceFileTooLarge:
+        raise
     except (OSError, UnicodeError) as error:
         if not _include_analysis_metadata:
             if isinstance(error, OSError):

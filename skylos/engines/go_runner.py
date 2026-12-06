@@ -153,6 +153,19 @@ def resolve_go_engine_bin():
     )
 
 
+_MAX_INVENTORY_BYTES = 4 << 20
+_MAX_INVENTORY_PATHS = 32768
+
+
+def go_inventory_fits(source_files) -> bool:
+    """Whether the engine accepts ``source_files`` as an explicit inventory."""
+    paths = list(source_files)
+    return (
+        len(paths) <= _MAX_INVENTORY_PATHS
+        and len(json.dumps(paths).encode("utf-8")) <= _MAX_INVENTORY_BYTES
+    )
+
+
 def run_go_engine_for_module(module_root, timeout_s=60, *, source_files=None):
     engine_bin = resolve_go_engine_bin()
     module_root = Path(module_root).resolve()
@@ -173,7 +186,7 @@ def run_go_engine_for_module(module_root, timeout_s=60, *, source_files=None):
                 )
                 inventory = inventory_dir / "sources.json"
                 encoded = json.dumps(list(source_files))
-                if len(encoded.encode("utf-8")) > 4 << 20:
+                if len(encoded.encode("utf-8")) > _MAX_INVENTORY_BYTES:
                     raise GoEngineError(
                         "Go source inventory exceeds the supported limit"
                     )

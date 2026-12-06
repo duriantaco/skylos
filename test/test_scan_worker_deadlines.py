@@ -1,10 +1,16 @@
+import ast
+import json
 import os
 import signal
+import subprocess
+import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
+from skylos import analyzer
 from skylos.scale import worker_deadlines
 from skylos.scale.parallel_static import run_proc_file_parallel
 from skylos.scale.worker_deadlines import (
@@ -13,6 +19,7 @@ from skylos.scale.worker_deadlines import (
     resolve_file_timeout,
     run_guarded_file_jobs,
 )
+from skylos.visitors.languages.go import go
 
 
 def _measure_sleep(job):
@@ -25,6 +32,31 @@ def _static_worker(path, *_args, max_file_bytes=None):
     if path.stem == "slow":
         time.sleep(2)
     return str(path), (path.stem, max_file_bytes, os.getpid())
+
+
+def _go_worker(path, *_args, max_file_bytes=None, go_facts=None):
+    if path.stem == "slow":
+        time.sleep(2)
+    rules = [finding["rule_id"] for finding in go_facts.findings]
+    return str(path), (path.stem, rules, os.getpid())
+
+
+def _go_module(root):
+    (root / "go.mod").write_text("module example.test/mod\n", encoding="utf-8")
+    for name in ("slow.go", "quick.go"):
+        (root / name).write_text("package mod\n\nfunc Run() {}\n", encoding="utf-8")
+    return [root / "slow.go", root / "quick.go"]
+
+
+def _parent_go_engine(module_root, *, source_files=None):
+    files = source_files or sorted(str(path) for path in Path(module_root).glob("*.go"))
+    return {
+        "findings": [
+            {"rule_id": "SKY-D211", "file": file, "line": 3, "message": "parent"}
+            for file in files
+        ],
+        "symbols": None,
+    }
 
 
 class _SlowResult:
@@ -50,6 +82,27 @@ def test_timeout_settings_keep_cli_default_and_embedded_opt_in(monkeypatch):
 def test_invalid_file_timeout_is_rejected(value):
     with pytest.raises(ValueError, match="finite, non-negative"):
         resolve_file_timeout(value)
+
+
+def test_guarded_jobs_need_no_writable_temporary_directory():
+    # A short missing base keeps multiprocessing from falling back to /tmp.
+    missing = os.path.join(os.sep, "skylos-missing-tmp")
+    assert not os.path.exists(missing)
+    script = (
+        "import sys, tempfile\n"
+        "tempfile.tempdir = sys.argv[1]\n"
+        "from skylos.scale.worker_deadlines import run_guarded_file_jobs\n"
+        "print(run_guarded_file_jobs([('a.py', -3)], abs, file_timeout=30))\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script, missing],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "[('a.py', 3)]"
 
 
 def test_single_worker_restarts_after_deadline():
@@ -158,6 +211,89 @@ def test_static_file_size_budget_reaches_guarded_worker(tmp_path):
     assert label == "quick"
     assert max_file_bytes == 4096
     assert worker_pid != os.getpid()
+
+
+def test_guarded_scan_keeps_local_extra_visitors(tmp_path):
+    path = tmp_path / "app.py"
+    path.write_text("def handler():\n    return 1\n", encoding="utf-8")
+
+    class LocalVisitor(ast.NodeVisitor):
+        def __init__(self, file, findings):
+            self.file = file
+            self.findings = findings
+
+        def visit_FunctionDef(self, node):
+            self.findings.append(
+                {"rule_id": "CUSTOM-1", "file": str(self.file), "line": node.lineno}
+            )
+
+    (result,) = run_proc_file_parallel(
+        [path],
+        {path: "app"},
+        extra_visitors=(LocalVisitor,),
+        jobs=1,
+        file_timeout=30,
+        project_root=tmp_path,
+    )
+
+    assert not isinstance(result, worker_deadlines.WorkerCrash)
+    assert [finding["rule_id"] for finding in result[8]] == ["CUSTOM-1"]
+
+
+def test_go_file_work_runs_under_the_file_deadline(tmp_path, monkeypatch):
+    files = _go_module(tmp_path)
+    monkeypatch.setattr(go, "run_go_engine_for_module", _parent_go_engine)
+    try:
+        slow, quick = run_proc_file_parallel(
+            files,
+            {file: file.stem for file in files},
+            jobs=1,
+            _worker_fn=_go_worker,
+            file_timeout=0.3,
+            project_root=tmp_path,
+        )
+    finally:
+        go.clear_go_cache()
+
+    assert isinstance(slow, WorkerTimeout)
+    assert slow.timeout_seconds == 0.3
+    label, rules, worker_pid = quick
+    assert (label, rules) == ("quick", ["SKY-D211"])
+    assert worker_pid != os.getpid()
+
+
+def test_guarded_go_scan_matches_the_serial_scan(tmp_path, monkeypatch):
+    _go_module(tmp_path)
+    monkeypatch.setattr(go, "run_go_engine_for_module", _parent_go_engine)
+    monkeypatch.setattr(
+        analyzer,
+        "_go_engine_analysis_report",
+        lambda files: {"status": "available", "file_count": len(files)},
+    )
+
+    def go_findings(file_timeout):
+        report = json.loads(
+            analyzer.analyze(
+                str(tmp_path),
+                enable_danger=True,
+                enable_dead_code=False,
+                file_timeout=file_timeout,
+            )
+        )
+        assert report["analysis_errors"] == []
+        return sorted(
+            (Path(row["file"]).name, row["rule_id"], row["line"])
+            for row in report["danger"]
+        )
+
+    try:
+        serial = go_findings(0)
+        guarded = go_findings(30)
+    finally:
+        go.clear_go_cache()
+
+    assert serial == [("quick.go", "SKY-D211", 3), ("slow.go", "SKY-D211", 3)]
+    assert guarded == serial
 
 
 @pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="POSIX interval timer")
