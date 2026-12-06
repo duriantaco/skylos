@@ -226,3 +226,33 @@ def test_go_module_pass_never_admits_an_oversized_sibling(tmp_path, monkeypatch)
         (str(huge), "file_too_large")
     ]
     assert result["analysis_summary"]["total_files"] == 2
+
+
+def test_standalone_go_scan_measures_siblings_again(tmp_path, monkeypatch):
+    (tmp_path / "go.mod").write_text("module example.test/mod\n", encoding="utf-8")
+    first = tmp_path / "a.go"
+    first.write_text("package mod\n", encoding="utf-8")
+    sibling = tmp_path / "b.go"
+    sibling.write_text("package mod\n// " + "x" * 120 + "\n", encoding="utf-8")
+
+    def engine(module_root, *, source_files=None):
+        files = source_files
+        if files is None:
+            files = sorted(str(path) for path in Path(module_root).glob("*.go"))
+        return {
+            "findings": [
+                {"rule_id": "SKY-D211", "file": file, "line": 1, "message": "probe"}
+                for file in files
+            ],
+            "symbols": None,
+        }
+
+    monkeypatch.setattr(go, "run_go_engine_for_module", engine)
+    try:
+        analyzer.proc_file(first, "a", max_file_bytes=128)
+        sibling.write_text("package mod\n", encoding="utf-8")
+        out = analyzer.proc_file(sibling, "b", max_file_bytes=128)
+    finally:
+        go.clear_go_cache()
+
+    assert [finding["rule_id"] for finding in out[7]] == ["SKY-D211"]

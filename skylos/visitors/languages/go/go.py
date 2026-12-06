@@ -212,7 +212,9 @@ def scan_go_file(file_path, cfg, *, go_scan_scope=None, max_file_bytes=0):
     if not _is_safe_go_file(file_path, module_root):
         return _empty_go_scan_result(cfg)
 
-    source_files = _size_limited_go_sources(module_root, source_files, max_file_bytes)
+    source_files = _size_limited_go_sources(
+        module_root, source_files, max_file_bytes, reuse=go_scan_scope is not None
+    )
     entry = _get_module_entry(module_root, file_path, source_files=source_files)
     index = entry["index"]
     is_generated = _is_generated_go_file(file_path)
@@ -324,13 +326,18 @@ def _go_module_sources(root):
                 continue
 
 
-def _size_limited_go_sources(module_root, source_files, max_file_bytes):
+def _size_limited_go_sources(module_root, source_files, max_file_bytes, *, reuse):
+    """Admit module sources within the byte limit.
+
+    A scan clears this cache when it starts. A standalone call has no scan
+    to bound the cache's lifetime, so it measures the files again.
+    """
     if not max_file_bytes:
         return source_files
     root = Path(module_root).resolve()
     scope_key = None if source_files is None else _inventory_key(source_files)
     key = (str(root), scope_key, max_file_bytes)
-    if key not in _go_size_limit_cache:
+    if not reuse or key not in _go_size_limit_cache:
         candidates = _go_module_sources(root) if source_files is None else source_files
         admitted, skipped = partition_source_files(candidates, max_file_bytes)
         selected = tuple(sorted(admitted)) if skipped else source_files
