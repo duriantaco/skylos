@@ -87,7 +87,7 @@ def dead_code_evidence(
 
 
 class _NamedEvidence:
-    """Evidence entries sharing one qualified name, indexed by source file."""
+    """Evidence entries sharing one qualified name, indexed by source location."""
 
     __slots__ = ("entries", "_exact", "_relative")
 
@@ -99,27 +99,44 @@ class _NamedEvidence:
     def _index(self):
         self._exact = {}
         self._relative = {}
-        for position, entry in enumerate(self.entries):
+        for entry in self.entries:
             entry_path = _normalized_file(entry.get("file"))
             if not entry_path:
                 continue
-            self._exact.setdefault(entry_path, []).append((position, entry))
+            location = (
+                entry_path,
+                entry.get("line", 0) or 0,
+                str(entry.get("kind", "")),
+            )
+            self._exact.setdefault(location, []).append(entry)
             if not Path(entry_path).is_absolute():
-                self._relative.setdefault(entry_path, []).append((position, entry))
+                self._relative.setdefault(location, []).append(entry)
 
-    def file_matches(self, definition_file):
-        """Entries ``_files_identify_same_source`` accepts, in entry order."""
+    def located(self, definition_file, line, kind):
+        """Entries naming ``definition_file`` (or a relative suffix of it) at ``line`` with ``kind``."""
         if not definition_file:
             return []
         if self._exact is None:
             self._index()
-        found = list(self._exact.get(definition_file, ()))
+        found = list(self._exact.get((definition_file, line, kind), ()))
         slash = definition_file.find("/")
         while slash != -1:
-            found.extend(self._relative.get(definition_file[slash + 1 :], ()))
+            found.extend(
+                self._relative.get((definition_file[slash + 1 :], line, kind), ())
+            )
             slash = definition_file.find("/", slash + 1)
-        found.sort(key=lambda item: item[0])
-        return [entry for _, entry in found]
+        return found
+
+
+def _names_definition_file(entry, definition_file) -> bool:
+    entry_path = _normalized_file(entry.get("file"))
+    if not entry_path or not definition_file:
+        return False
+    if entry_path == definition_file:
+        return True
+    return not Path(entry_path).is_absolute() and definition_file.endswith(
+        "/" + entry_path
+    )
 
 
 def _evidence_by_name(dead_code_evidence_payload):
@@ -139,13 +156,12 @@ def _evidence_for_definition(evidence_by_name, definition):
     candidates = group.entries
 
     definition_file = _normalized_file(getattr(definition, "filename", ""))
-    file_matches = group.file_matches(definition_file)
     definition_line = getattr(definition, "line", 0) or 0
     definition_kind = str(getattr(definition, "type", ""))
 
     if len(candidates) == 1:
         entry = candidates[0]
-        if entry.get("file") and not file_matches:
+        if entry.get("file") and not _names_definition_file(entry, definition_file):
             return None
         if entry.get("kind") and str(entry["kind"]) != definition_kind:
             return None
@@ -153,15 +169,7 @@ def _evidence_for_definition(evidence_by_name, definition):
             return None
         return entry
 
-    narrowed = file_matches
-    if not narrowed:
-        return None
-    exact_matches = [
-        entry
-        for entry in narrowed
-        if (entry.get("line", 0) or 0) == definition_line
-        and str(entry.get("kind", "")) == definition_kind
-    ]
+    exact_matches = group.located(definition_file, definition_line, definition_kind)
     if len(exact_matches) == 1:
         return exact_matches[0]
     return None

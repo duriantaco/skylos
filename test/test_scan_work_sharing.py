@@ -288,6 +288,32 @@ def test_evidence_index_matches_scanning_every_entry():
             assert got is want, (symbols, definition)
 
 
+def test_same_file_duplicates_resolve_by_location_from_one_index(monkeypatch):
+    symbols = [
+        {"qualified_name": "same", "file": "src/app.ts", "line": line, "kind": "function"}
+        for line in range(1, 513)
+    ]
+    symbols.append(
+        {"qualified_name": "same", "file": "src/app.ts", "line": 7, "kind": "function"}
+    )
+    builds = []
+    original = dead_code_result._NamedEvidence._index
+
+    def counted(self):
+        builds.append(self)
+        original(self)
+
+    monkeypatch.setattr(dead_code_result._NamedEvidence, "_index", counted)
+    indexed = dead_code_result._evidence_by_name({"symbols": symbols})
+    for line in range(1, 513):
+        definition = SimpleNamespace(
+            name="same", filename="/repo/src/app.ts", line=line, type="function"
+        )
+        found = dead_code_result._evidence_for_definition(indexed, definition)
+        assert found is (None if line == 7 else symbols[line - 1])
+    assert len(builds) == 1
+
+
 def test_project_source_trees_are_shared_only_for_identical_text(tmp_path):
     tmp_path = tmp_path.resolve()
     plain = tmp_path / "plain.py"
