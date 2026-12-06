@@ -11,6 +11,12 @@ The file is judged by its path alone: a JSON, YAML or ARB file inside a
 localisation folder named for a language, or named for a language and
 region (``pt_BR.json``) anywhere. Callers use it only to read values as
 text; a random token or a provider credential in a catalog stays reported.
+
+Many web applications keep the same catalogs as JavaScript or TypeScript
+modules (``src/i18n/locales/de.ts`` exporting an object of labels).
+``is_message_module_path`` names those for the secrets scanner only: a
+module is code, so callers that judge code (invisible characters) keep
+treating it as source.
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ from functools import lru_cache
 from pathlib import PurePosixPath
 
 CATALOG_SUFFIXES = frozenset({".json", ".yml", ".yaml", ".arb"})
+MODULE_SUFFIXES = frozenset({".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"})
 
 LOCALE_DIRECTORIES = frozenset(
     {
@@ -279,3 +286,20 @@ def is_message_catalog_path(path: str) -> bool:
             _is_locale_tag(folder) for folder in folders
         )
     return _is_locale_tag(stem, regional_only=True)
+
+
+@lru_cache(maxsize=4096)
+def is_message_module_path(path: str) -> bool:
+    """Whether ``path`` is a JavaScript or TypeScript module of translations:
+    inside a localisation folder, named for a language (``locales/pt-BR.ts``)
+    or inside a folder named for one (``i18n/de/common.js``)."""
+    if not path:
+        return False
+    posix = PurePosixPath(str(path).replace("\\", "/").lower())
+    if posix.suffix not in MODULE_SUFFIXES:
+        return False
+    stem = posix.name[: -len(posix.suffix)]
+    folders = posix.parts[:-1]
+    if not any(folder in LOCALE_DIRECTORIES for folder in folders):
+        return False
+    return _is_locale_tag(stem) or any(_is_locale_tag(folder) for folder in folders)

@@ -1913,6 +1913,21 @@ def private_key_body_is_elided(
     return False
 
 
+def private_key_body(line: str, header_end: int, following: list[str]) -> str:
+    """The key data after a ``-----BEGIN ... PRIVATE KEY-----`` header, up to
+    its ``-----END`` line, with line breaks and string quoting removed."""
+    segments = _PEM_BODY_SPLIT_RE.split(line[header_end:])
+    for text in following[:_MAX_PEM_BODY_LINES]:
+        segments.extend(_PEM_BODY_SPLIT_RE.split(text))
+    body = []
+    for segment in segments[: _MAX_PEM_BODY_LINES * 2]:
+        text = segment.strip(_PEM_BODY_STRIP)
+        if text.startswith("-----END"):
+            break
+        body.append(text)
+    return "".join(body)
+
+
 def private_key_header_material(
     line: str, header_end: int, following: list[str]
 ) -> str:

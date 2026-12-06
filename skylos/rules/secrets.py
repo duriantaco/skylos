@@ -18,7 +18,10 @@ from math import log2
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
-from skylos.core.message_catalogs import is_message_catalog_path
+from skylos.core.message_catalogs import (
+    is_message_catalog_path,
+    is_message_module_path,
+)
 from skylos.rules import secret_shapes
 from skylos.rules.secret_database import database_passwords
 from skylos.rules.secret_decoding import decode_provider_views
@@ -28,6 +31,7 @@ from skylos.rules.secret_providers import (
     DEPTH_PROVIDER_PREFIXES,
     GITLAB_LEGACY_PATTERN,
     is_provider_marker_placeholder,
+    is_slack_word_name,
 )
 from skylos.rules.secret_records import (
     component_locations,
@@ -562,6 +566,8 @@ _IETF_PARAMS_URN = re.compile(r"^urn:ietf:params:[a-z0-9.-]+(?::[A-Za-z0-9._-]+)
 # test_ordered_runs_do_not_hide_bare_secret_lookalikes).
 _PLACEHOLDER_RUN_MIN_CHARACTERS = 16
 _PLACEHOLDER_RUN_MIN_SHARE = 0.6
+_PAYLOAD_SEGMENT_RE = re.compile(r"[A-Za-z0-9]+")
+_GLUED_PREFIX_MAX = 4
 
 
 def _is_ordered_run_placeholder(token: str) -> bool:
@@ -575,6 +581,54 @@ def _is_ordered_run_placeholder(token: str) -> bool:
     )
 
 
+def _is_uniform_run(text: str) -> bool:
+    return len(text) >= _ORDERED_ASCII_RUN_MIN_LENGTH and len(set(text)) == 1
+
+
+def _is_filler_payload(token: str) -> bool:
+    """In test code: every long field of a provider token is one character
+    repeated (``ghp_aaaa...``, ``xoxb-1111...-aaaa...``, ``AIzaaaaa...``,
+    where the first field may start with the provider's glued prefix). A
+    random payload has no field like that, and one other character in the
+    field (``npm_xxxx...A``) keeps the token reported."""
+    fields = _PAYLOAD_SEGMENT_RE.findall(token)
+    long_fields = [
+        field for field in fields if len(field) >= _ORDERED_ASCII_RUN_MIN_LENGTH
+    ]
+    if not long_fields:
+        return False
+    for index, field in enumerate(fields):
+        if len(field) < _ORDERED_ASCII_RUN_MIN_LENGTH:
+            continue
+        head = 0
+        if index == 0:
+            head = len(field.rstrip(field[-1]))
+            head = head if head <= _GLUED_PREFIX_MAX else len(field)
+        if not _is_uniform_run(field[head:]):
+            return False
+    return True
+
+
+def _is_filler_key_body(body: str) -> bool:
+    """In test code: a private key body made mostly of runs of one character
+    (``MIIEpAIBAAKCAQEA`` then ``aaaa...``). Real key data is random base64;
+    its longest runs (``AAAAAAAA`` zero padding) are a small share."""
+    characters = "".join(character for character in body if character.isalnum())
+    filler = sum(
+        len(run.group(0))
+        for run in re.finditer(r"([A-Za-z0-9])\1*", characters)
+        if _is_uniform_run(run.group(0))
+    )
+    return (
+        filler >= _PLACEHOLDER_RUN_MIN_CHARACTERS
+        and filler >= _PLACEHOLDER_RUN_MIN_SHARE * len(characters)
+    )
+
+
+def _is_test_fixture_token(token: str) -> bool:
+    return _is_ordered_run_placeholder(token) or _is_filler_payload(token)
+
+
 def _is_obvious_placeholder(token: str) -> bool:
     if token.strip("'\"") in _DOCUMENTED_EXAMPLE_CREDENTIALS:
         return True
@@ -582,8 +636,10 @@ def _is_obvious_placeholder(token: str) -> bool:
 
 
 def _provider_value_is_placeholder(provider: str, token: str) -> bool:
-    return _is_obvious_placeholder(token) or is_provider_marker_placeholder(
-        provider, token
+    return (
+        _is_obvious_placeholder(token)
+        or is_provider_marker_placeholder(provider, token)
+        or is_slack_word_name(provider, token)
     )
 
 
@@ -4742,23 +4798,33 @@ def _is_public_bare_token(file_lines, line_number, token, start, public_pem):
     )
 
 
-def _private_key_material(file_lines, line_number, match) -> str:
+def _private_key_material(file_lines, line_number, match, *, test_code=False) -> str:
     line = file_lines[line_number - 1].rstrip("\n")
     material = secret_shapes.private_key_header_material(
         line,
         match.end(),
         file_lines[line_number : line_number + 2],
     )
+    following = file_lines[line_number : line_number + 80]
     if material == "key" and secret_shapes.private_key_body_is_elided(
-        line, match.end(), file_lines[line_number : line_number + 80]
+        line, match.end(), following
     ):
         # One real-looking line, then ``...``: an excerpt of a key in a test
         # or a doc, which cannot be used (W3 R3: caddy admin_test.go).
         return "documentation"
+    if (
+        material == "key"
+        and test_code
+        and _is_filler_key_body(
+            secret_shapes.private_key_body(line, match.end(), following)
+        )
+    ):
+        # A test's key body made of filler (``MIIE...aaaa``) is not a key.
+        return "documentation"
     return material
 
 
-def _extra_private_key_findings(file_lines, line_number, rel_path):
+def _extra_private_key_findings(file_lines, line_number, rel_path, *, test_code=False):
     """PKCS#8, encrypted PKCS#8 and OpenPGP private keys: headers the
     provider pattern does not match, reported when key data follows."""
     line = file_lines[line_number - 1].rstrip("\n")
@@ -4766,7 +4832,10 @@ def _extra_private_key_findings(file_lines, line_number, rel_path):
         return []
     found = []
     for match in secret_shapes.EXTRA_PRIVATE_KEY_HEADER_RE.finditer(line):
-        if _private_key_material(file_lines, line_number, match) != "key":
+        if (
+            _private_key_material(file_lines, line_number, match, test_code=test_code)
+            != "key"
+        ):
             continue
         found.append(
             {
@@ -4876,9 +4945,17 @@ def _is_shell_script_file(rel_name: str, lines) -> bool:
 
 
 def _decoded_provider_findings(
-    views, *, line_content, line_number, rel_path, provider_values, raw_findings
+    views,
+    *,
+    line_content,
+    line_number,
+    rel_path,
+    provider_values,
+    raw_findings,
+    test_code=False,
 ):
-    """Keep one provider finding per source occurrence in each decoding frame."""
+    """Keep one provider finding per source occurrence in each decoding frame.
+    In test code a decoded filler token is a fixture, as a raw one is."""
     findings = []
     occurrences = {}
     for finding in raw_findings:
@@ -4903,8 +4980,12 @@ def _decoded_provider_findings(
                     token = match.group(0)
                     if _provider_value_is_placeholder(provider_name, token):
                         continue
+                    if test_code and _is_test_fixture_token(token):
+                        continue
                     if provider_name == "private_key_block":
-                        material = _private_key_material(decoded_lines, number, match)
+                        material = _private_key_material(
+                            decoded_lines, number, match, test_code=test_code
+                        )
                         if material == "documentation" or (
                             pattern is secret_shapes.EXTRA_PRIVATE_KEY_HEADER_RE
                             and material != "key"
@@ -5257,7 +5338,9 @@ def scan_ctx(
         rel_name.lower().endswith((*SECRET_TEXT_FILE_SUFFIXES, ".log", ".csv"))
         and not in_tests
     )
-    message_catalog = is_message_catalog_path(rel_path)
+    message_catalog = is_message_catalog_path(rel_path) or is_message_module_path(
+        rel_path
+    )
     has_pem_marker = any("-----BEGIN " in line for line in file_lines)
     public_pem = secret_shapes.public_pem_spans(file_lines) if has_pem_marker else {}
     group_private_key_fragments = has_pem_marker and ctx.get(
@@ -5330,6 +5413,7 @@ def scan_ctx(
         # insufficient to establish that it is the same credential.
         provider_values = set()
         line_finding_start = len(findings)
+        test_code = in_tests or line_number in rust_test_lines
         for provider_name, pattern_regex in PROVIDER_PATTERNS:
             pattern_matches = pattern_regex.finditer(line_content)
 
@@ -5338,13 +5422,13 @@ def scan_ctx(
 
                 if _provider_value_is_placeholder(provider_name, potential_secret):
                     continue
-                if (
-                    in_tests or line_number in rust_test_lines
-                ) and _is_ordered_run_placeholder(potential_secret):
+                if test_code and _is_test_fixture_token(potential_secret):
                     continue
                 if (
                     provider_name == "private_key_block"
-                    and _private_key_material(file_lines, line_number, regex_match)
+                    and _private_key_material(
+                        file_lines, line_number, regex_match, test_code=test_code
+                    )
                     == "documentation"
                 ):
                     continue
@@ -5367,7 +5451,11 @@ def scan_ctx(
                     (potential_secret, col_pos, col_pos + len(potential_secret))
                 )
 
-        findings.extend(_extra_private_key_findings(file_lines, line_number, rel_path))
+        findings.extend(
+            _extra_private_key_findings(
+                file_lines, line_number, rel_path, test_code=test_code
+            )
+        )
 
         if (
             decode_candidates_left > 0
@@ -5397,6 +5485,7 @@ def scan_ctx(
                         rel_path=rel_path,
                         provider_values=provider_values,
                         raw_findings=findings[line_finding_start:],
+                        test_code=test_code,
                     )
                 )
             structured_decoded, issues = _decoded_secret_record_findings(
