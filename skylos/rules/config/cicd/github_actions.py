@@ -12,7 +12,15 @@ from pathlib import Path
 from typing import Any
 
 from skylos.core.safe_cache_io import read_project_text_no_symlink, read_text_no_symlink
+from skylos.rules.config.cicd.env_file_values import (
+    echo_writes_fixed_text,
+    fixed_variables,
+)
 from skylos.rules.config.cicd.forge_workflow_paths import compatible_workflow_platform
+from skylos.rules.config.cicd.install_scripts import (
+    INSTALL_COMMAND_RE,
+    runs_dependency_scripts,
+)
 from skylos.rules.config.cicd.release_context import has_release_context
 from skylos.rules.config.cicd.runner_labels import runner_may_be_self_hosted
 from skylos.rules.config.cicd.template_injection import interpolates_untrusted
@@ -97,9 +105,6 @@ LOCAL_SCRIPT_RE = re.compile(
     r"|(?:npm|pnpm|yarn|bun)\s+run\s+"
     r"|make(?:\s|$)"
     r")"
-)
-JS_INSTALL_RE = re.compile(
-    r"(?im)^\s*(?:npm|pnpm|yarn|bun)\s+(?:ci|install)\b(?![^\n]*--ignore-scripts)"
 )
 DOCKER_CMD_RE = re.compile(r"(?im)^\s*docker\s+(pull|run)\b(?P<args>[^\n]*)")
 
@@ -2446,7 +2451,9 @@ _LITERAL_ECHO_RE = re.compile(
 )
 
 
-def _run_line_writes_env_unsafely(line: str) -> bool:
+def _run_line_writes_env_unsafely(
+    line: str, fixed: frozenset[str] | None = None
+) -> bool:
     if not GITHUB_ENV_DEST_RE.search(line):
         return False
     if (
@@ -2467,7 +2474,21 @@ def _run_line_writes_env_unsafely(line: str) -> bool:
         return False
     if _LITERAL_ECHO_RE.fullmatch(stripped):
         return False
-    return True
+    return not echo_writes_fixed_text(stripped, fixed)
+
+
+def _posix_run_step(job: dict[str, Any] | None, step: dict[str, Any], data) -> bool:
+    """A bash or sh run step: an explicit POSIX shell, or a Linux or macOS
+    job with no other default shell."""
+    shell = step.get("shell")
+    if shell is not None:
+        return isinstance(shell, str) and shell.strip() in POSIX_SHELLS
+    if job is None or not _runs_on_posix(job.get("runs-on")):
+        return False
+    return all(
+        _default_run_setting(layer, "shell") in (None, *POSIX_SHELLS)
+        for layer in (data, job)
+    )
 
 
 def _scan_github_env_writes(
@@ -2487,7 +2508,11 @@ def _scan_github_env_writes(
         run_body = step.get("run")
         if not isinstance(run_body, str):
             continue
-        if any(_run_line_writes_env_unsafely(line) for line in run_body.splitlines()):
+        job = data["jobs"][step_path[1]] if is_workflow else None
+        fixed = fixed_variables(run_body) if _posix_run_step(job, step, data) else None
+        if any(
+            _run_line_writes_env_unsafely(line, fixed) for line in run_body.splitlines()
+        ):
             _add_finding(
                 findings,
                 lines,
@@ -2996,13 +3021,18 @@ def _scan_js_install_scripts(
     rule_id = "SKY-D312"
     if rule_id in ignore:
         return
-    for step, _ in _steps_with_paths(data, is_workflow=is_workflow):
+    source = _source_for_lines(lines)
+    repository = _workflow_repository_root(path) if is_workflow else None
+    for step, step_path in _steps_with_paths(data, is_workflow=is_workflow):
         run_body = step.get("run")
         if not isinstance(run_body, str):
             continue
-        match = JS_INSTALL_RE.search(run_body)
-        if not match:
+        match = _first_script_running_install(
+            data, step, step_path, run_body, repository
+        )
+        if match is None:
             continue
+        run_line = source.line_for_path((*step_path, "run")) if source else None
         _add_finding(
             findings,
             lines,
@@ -3014,11 +3044,59 @@ def _scan_js_install_scripts(
                     "--ignore-scripts in workflows unless install scripts are required."
                 ),
                 file=path,
-                line=_line_for_contains(lines, match.group(0).strip()),
+                line=_line_for_contains(
+                    lines, match.group(0).strip(), start=run_line or 1
+                ),
                 severity="MEDIUM",
                 value=match.group(0).strip(),
             ),
         )
+
+
+def _workflow_repository_root(path: Path) -> Path | None:
+    """The checkout a workflow under ``.github/workflows`` runs in. A
+    composite action runs in its caller's checkout, which is unknown."""
+    workflows = path.parent
+    if workflows.name != "workflows" or workflows.parent.name != ".github":
+        return None
+    return workflows.parent.parent
+
+
+def _first_script_running_install(
+    data: dict[str, Any],
+    step: dict[str, Any],
+    step_path: tuple[Any, ...],
+    run_body: str,
+    repository: Path | None,
+):
+    job = data["jobs"][step_path[1]] if repository is not None else None
+    if job is None:
+        layers: list[Any] = [data.get("env"), step.get("env")]
+        directory = step.get("working-directory")
+    else:
+        layers = _env_layers(data, job, step)
+        directory = next(
+            (
+                value
+                for value in (
+                    step.get("working-directory"),
+                    _default_run_setting(job, "working-directory"),
+                    _default_run_setting(data, "working-directory"),
+                )
+                if value is not None
+            ),
+            None,
+        )
+    for match in INSTALL_COMMAND_RE.finditer(run_body):
+        if runs_dependency_scripts(
+            match.group("manager").lower(),
+            match.group("args"),
+            root=repository,
+            working_directory=directory,
+            env_layers=layers,
+        ):
+            return match
+    return None
 
 
 def _scan_privileged_job_timeouts(

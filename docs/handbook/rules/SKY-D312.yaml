@@ -97,20 +97,34 @@ how_skylos_decides:
     (`action.yml`, `action.yaml`). Every `run:` block is checked, in any
     job, whatever its trigger or permissions.
   - >-
-    Reports a line that starts (after spaces) with `npm`, `pnpm`, `yarn`
-    or `bun` followed by `ci` or `install`, unless `--ignore-scripts`
-    appears later on that same line.
+    Looks at lines that start (after spaces) with `npm`, `pnpm`, `yarn`
+    or `bun` followed by `ci` or `install`. `--ignore-scripts` before any
+    ` #` comment on that line clears it.
   - >-
-    Takes only the first match in each `run:` block. Reports MEDIUM on the
-    first line of the file that contains the matched text, such as
-    `npm ci`; blocks whose match has the same text give one finding there.
+    Reads the package manager's own policy. `bun install` runs dependency
+    scripts only for `trustedDependencies`, so it is not reported. In a
+    workflow under `.github/workflows`, the project is the nearest folder
+    with a `package.json` at or above the step's `working-directory` (the
+    step's, the job's or the workflow's default): pnpm 10 or later from
+    its `packageManager` field (unless `dangerouslyAllowAllBuilds` is on),
+    `ignore-scripts=true` in the project's `.npmrc` (npm, pnpm, yarn 1),
+    `ignore-scripts true` in `.yarnrc`, `enableScripts: false` in
+    `.yarnrc.yml`, or `npm_config_ignore_scripts: true` in the step's
+    `env` clear it. A global install (`-g`) and a composite action, which
+    runs in its caller's checkout, are judged by the line and `env` alone.
+  - >-
+    Takes the first install in each `run:` block that runs dependency
+    scripts and reports MEDIUM on its line, searching from the step's
+    `run:` key.
 
 source_refs:
   - path: skylos/rules/config/cicd/github_actions.py
     symbol: "def _scan_js_install_scripts("
-  - path: skylos/rules/config/cicd/github_actions.py
-    symbol: "JS_INSTALL_RE = re.compile("
+  - path: skylos/rules/config/cicd/install_scripts.py
+    symbol: "INSTALL_COMMAND_RE = re.compile("
     note: the install-command pattern.
+  - path: skylos/rules/config/cicd/install_scripts.py
+    symbol: "def runs_dependency_scripts("
   - path: test/test_github_actions_security.py
     symbol: "def test_github_actions_scanner_detects_issue_derived_hardening_gaps"
 
@@ -151,18 +165,12 @@ fix:
 false_alarms_and_suppression:
   misfires:
     - >-
-      Only the command line is read. `ignore-scripts=true` in `.npmrc` or
-      `npm config set ignore-scripts true` is not seen, and Bun, or pnpm
-      from version 10, which skip dependency scripts unless the project
-      trusts the package, are still reported.
+      `npm config set ignore-scripts true` in an earlier step, and a pnpm
+      version set only in `pnpm/action-setup`, are not seen.
     - >-
-      `--ignore-scripts` anywhere later on the line, even in a `#` comment,
-      clears it. Installs that do not start the line
-      (`cd web && npm ci`), `npm i` and a bare `yarn` are missed.
-    - >-
-      Location: the finding goes to the first line containing the same
-      text, so after an earlier `npm ci --ignore-scripts` a later plain
-      `npm ci` is reported on the earlier, safe line.
+      Installs that do not start the line (`cd web && npm ci`), `npm i`
+      and a bare `yarn` are missed; `cd` inside the block does not change
+      the project that is read.
   suppress:
     - check: inline
       text: >-

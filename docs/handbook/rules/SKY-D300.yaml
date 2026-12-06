@@ -83,10 +83,22 @@ how_skylos_decides:
     `GITHUB_PATH`. The line must also contain `>`, `>>`, `|` or `tee`, so
     reading the file is not a write.
   - >-
-    Accepts the line only when the part before the redirect is exactly
-    `echo "NAME=value"` (or single quotes) with no `$` or backtick in the
-    value. Everything else is reported: command output, variables, `${{ }}`
-    expressions, `printf`, heredocs, and unquoted `echo NAME=value`.
+    Accepts the line when the part before the redirect is `echo "NAME=value"`
+    (or single quotes) with no `$` or backtick in the value.
+  - >-
+    In a bash or sh step (an explicit `shell:`, or a Linux or macOS job with
+    no other default shell) it also accepts an `echo`, after an optional
+    `test && ` guard, whose expansions are all fixed: runner variables that
+    hold the runner's own paths and run facts (`$RUNNER_TEMP`,
+    `$GITHUB_ACTION_PATH`, `$GITHUB_WORKSPACE`, `$GITHUB_SHA`, but not
+    `GITHUB_HEAD_REF`, `GITHUB_REF` or `GITHUB_ACTOR`); variables the block
+    sets unconditionally before any use and only from fixed values; `$?`,
+    `${#NAME}` and `$((...))`; and `dirname`, `basename` or `mktemp` over
+    fixed arguments. A variable the block does not set first may come from
+    an earlier step or a caller, so it is not fixed. A block that runs
+    `eval`, `source` or `.`, or declares a name reference, proves nothing.
+    Everything else is reported: command output, `read` or `for` variables,
+    `${{ }}` expressions (even in single quotes), `printf` and heredocs.
   - >-
     Reports one MEDIUM finding per file. It is placed on the first line of
     the file that starts with `run:` (after spaces), which is not always the
@@ -98,6 +110,9 @@ source_refs:
     symbol: "def _scan_github_env_writes("
   - path: skylos/rules/config/cicd/github_actions.py
     symbol: "def _run_line_writes_env_unsafely("
+  - path: skylos/rules/config/cicd/env_file_values.py
+    symbol: "def fixed_variables("
+    note: which variables in a bash block hold fixed values.
   - path: skylos/rules/config/cicd/github_actions.py
     symbol: "def _line_for_key("
     note: picks the first `run:` key in the file as the finding line.
@@ -142,9 +157,8 @@ fix:
 false_alarms_and_suppression:
   misfires:
     - >-
-      Common safe writes are reported: `echo "$HOME/.local/bin" >>
-      "$GITHUB_PATH"` (every `GITHUB_PATH` line is a folder, never
-      `NAME=value`), `echo "SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"`, and a
+      Some safe writes are still reported: `echo "$HOME/.local/bin" >>
+      "$GITHUB_PATH"` (`HOME` can be set by the workflow), `$(date)`, and a
       value checked against a strict pattern first.
     - >-
       Several unsafe steps in one file give a single finding, on the first
