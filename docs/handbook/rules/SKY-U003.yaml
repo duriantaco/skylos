@@ -129,16 +129,20 @@ how_skylos_decides:
     in `__all__`, or public names of an `__init__.py` without `__all__`, as
     exported.
   - >-
-    Skips test, example and benchmark paths and lines marked `# noqa: F841`
-    or `# skylos: ignore[SKY-U003]`, then confirms with a text search of the
-    project (for a Python local, only inside the function that owns it).
-    The rest is listed when it scores at least the threshold (`--confidence`,
-    default 60).
+    Skips test, example and benchmark paths, except Python function locals
+    (a test runner never reads a function's own locals), and lines marked
+    `# noqa: F841` or `# skylos: ignore[SKY-U003]`, then confirms with a
+    text search of the project (for a Python local, only inside the
+    function that owns it). The rest is listed when it scores at least the
+    threshold (`--confidence`, default 60).
 
 source_refs:
   - path: skylos/analysis/penalties.py
     symbol: "def _check_data_model_fields(def_obj, analyzer, framework)"
     note: framework fields, `_`, dynamic locals and shared attribute names.
+  - path: skylos/deadcode/folder_role_bindings.py
+    symbol: "def is_scope_binding(definition: Any, definitions: Mapping[str, Any]) -> bool:"
+    note: Python locals in test, example and benchmark paths.
   - path: skylos/deadcode/model_liveness.py
     symbol: "def find_model_members(definitions, parsed_files, root)"
     note: Python model fields and ORM declarations.

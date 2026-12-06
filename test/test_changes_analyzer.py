@@ -154,12 +154,10 @@ def regular_func(_param: str):
 
         import_names = [i["simple_name"] for i in result["unused_imports"]]
         assert "annotations" not in import_names, "__future__ annotations flagged"
-        # File is named test_comprehensive.py so imports are suppressed as test-only path
-        assert "unused_import" not in import_names, (
-            "Unused import in test file should be suppressed"
+        assert "unused_import" in import_names, (
+            "An unread import is dead in a test file too"
         )
 
-        # File is named test_comprehensive.py — all definitions suppressed as test-only path
         function_names = [f["name"] for f in result["unused_functions"]]
         assert "_private_func" not in function_names, (
             "Private function in test file should be suppressed"

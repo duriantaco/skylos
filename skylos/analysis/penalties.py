@@ -4,6 +4,11 @@ from typing import Any, Optional, NamedTuple
 from skylos.constants import PENALTIES, get_non_library_dir_kind, is_test_path
 from skylos.config import is_whitelisted
 from skylos.deadcode.config_entrypoints import configured_entrypoint_reason
+from skylos.deadcode.folder_role_bindings import (
+    function_local_owner,
+    is_scope_binding,
+    pytest_namespace_import_reason,
+)
 from skylos.deadcode._reachability_bindings import bound_names
 from skylos.deadcode.django_hook_proofs import (
     django_clean_field,
@@ -623,6 +628,8 @@ def _check_non_library_path(def_obj, analyzer, cfg):
     )
     if non_library_kind == "test" and _proven_go_test_helper(def_obj, analyzer, cfg):
         return None
+    if non_library_kind and is_scope_binding(def_obj, getattr(analyzer, "defs", {})):
+        return _check_test_namespace_import(def_obj, analyzer, non_library_kind)
     if non_library_kind and def_obj.type in (
         "function",
         "method",
@@ -639,6 +646,21 @@ def _check_non_library_path(def_obj, analyzer, cfg):
             folder_role=non_library_kind,
         )
     return None
+
+
+def _check_test_namespace_import(def_obj, analyzer, non_library_kind):
+    if non_library_kind != "test":
+        return None
+    cache = getattr(analyzer, "_pytest_fixture_requests", None)
+    if cache is None:
+        cache = {}
+        analyzer._pytest_fixture_requests = cache
+    reason = pytest_namespace_import_reason(def_obj, analyzer.defs, cache)
+    if reason is None:
+        return None
+    return _suppress(
+        def_obj, reason, code="test_namespace", folder_role=non_library_kind
+    )
 
 
 def _proven_go_test_helper(def_obj, analyzer, cfg):
@@ -1565,10 +1587,7 @@ def _check_settings_config(def_obj):
 
 
 def _is_function_local(def_obj, analyzer):
-    if "." not in def_obj.name:
-        return False
-    owner = analyzer.defs.get(def_obj.name.rsplit(".", 1)[0])
-    return owner is not None and owner.type in ("function", "method")
+    return function_local_owner(def_obj, analyzer.defs) is not None
 
 
 def _check_data_model_fields(def_obj, analyzer, framework):

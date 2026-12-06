@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from typing import Any, Iterable
 
+from skylos.deadcode.folder_role_bindings import function_local_owner
+
 
 CLASSIFICATION_POLICY = "dead-code-evidence-v3"
 
@@ -465,7 +467,7 @@ def build_dead_code_evidence(
 
         symbol = SymbolKey.from_definition(definition)
         ledger.events_by_symbol.setdefault(symbol, [])
-        _add_root_evidence(ledger, symbol, definition, entrypoints)
+        _add_root_evidence(ledger, symbol, definition, entrypoints, definitions)
         _add_signal_evidence(ledger, symbol, definition)
         _add_uncertainty_evidence(ledger, symbol, definition)
         _add_reference_evidence(ledger, symbol, definition)
@@ -565,6 +567,7 @@ def _add_root_evidence(
     symbol: SymbolKey,
     definition: Any,
     entrypoints: set[str],
+    definitions: dict[str, Any],
 ) -> None:
     name = str(getattr(definition, "name", ""))
     simple_name = str(getattr(definition, "simple_name", ""))
@@ -580,7 +583,12 @@ def _add_root_evidence(
             ),
         )
 
-    if simple_name.startswith("test_") or "/tests/" in filename.replace("\\", "/"):
+    test_module_name = simple_name.startswith("test_") or "/tests/" in (
+        filename.replace("\\", "/")
+    )
+    # A test runner enters a module's top-level names, never a function's
+    # own locals.
+    if test_module_name and function_local_owner(definition, definitions) is None:
         ledger.add(
             symbol,
             EvidenceEvent(
