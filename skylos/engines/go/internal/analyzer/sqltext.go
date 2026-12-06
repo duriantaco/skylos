@@ -3,6 +3,7 @@ package analyzer
 import (
 	"go/ast"
 	"go/token"
+	"path/filepath"
 	"strings"
 )
 
@@ -90,6 +91,7 @@ type textCall struct {
 }
 
 type sqlTextIndex struct {
+	dir     string
 	main    bool
 	defs    map[textKey][]textDef
 	escaped map[textKey]bool
@@ -142,6 +144,7 @@ var slicesWriters = map[string]bool{"Insert": true, "Replace": true}
 
 func (a *Analyzer) buildSQLTextIndex(files []*ast.File, facts *pkgFacts) *sqlTextIndex {
 	idx := &sqlTextIndex{
+		dir:  filepath.Dir(a.fset.PositionFor(files[0].Package, false).Filename),
 		defs: map[textKey][]textDef{}, escaped: map[textKey]bool{}, risky: map[textKey]bool{},
 		params: map[*ast.Object]paramSlot{}, topLevel: map[*ast.ValueSpec]bool{}, varSpecs: map[string]*ast.ValueSpec{},
 		consts: map[string]bool{}, vars: map[string]bool{}, otherDecls: map[string]bool{},
@@ -154,9 +157,9 @@ func (a *Analyzer) buildSQLTextIndex(files []*ast.File, facts *pkgFacts) *sqlTex
 		argUses: map[textKey][]argUse{}, fieldArgUses: map[fieldKey][]argUse{}, methodNames: map[string][]*ast.FuncDecl{},
 		closures: map[*ast.FuncLit]*ast.Object{}, closureCalls: map[*ast.Object][]textCall{}, closureRefs: map[*ast.Object]bool{},
 	}
-	savedFacts, savedImports := a.facts, a.imports
-	a.facts = facts
-	defer func() { a.facts, a.imports = savedFacts, savedImports }()
+	savedFacts, savedImports, savedScope := a.facts, a.imports, a.scope
+	a.facts, a.scope = facts, nil
+	defer func() { a.facts, a.imports, a.scope = savedFacts, savedImports, savedScope }()
 	fileCtx := map[*ast.File]*textCtx{}
 	for _, file := range files {
 		idx.main = idx.main || file.Name.Name == "main"

@@ -2,15 +2,22 @@ package output
 
 import "encoding/json"
 
+type ReviewItem struct {
+	Kind     string `json:"kind"`
+	Blocking bool   `json:"blocking"`
+}
+
 type Finding struct {
-	RuleID     string  `json:"rule_id,omitempty"`
-	Severity   string  `json:"severity,omitempty"`
-	Confidence float64 `json:"confidence,omitempty"`
-	Message    string  `json:"message,omitempty"`
-	File       string  `json:"file,omitempty"`
-	Line       int     `json:"line,omitempty"`
-	Col        int     `json:"col,omitempty"`
-	Symbol     string  `json:"symbol,omitempty"`
+	RuleID     string            `json:"rule_id,omitempty"`
+	Severity   string            `json:"severity,omitempty"`
+	Confidence float64           `json:"confidence,omitempty"`
+	Message    string            `json:"message,omitempty"`
+	File       string            `json:"file,omitempty"`
+	Line       int               `json:"line,omitempty"`
+	Col        int               `json:"col,omitempty"`
+	Symbol     string            `json:"symbol,omitempty"`
+	Metadata   map[string]string `json:"metadata,omitempty"`
+	ReviewItem *ReviewItem       `json:"review_item,omitempty"`
 }
 
 type SymbolDef struct {

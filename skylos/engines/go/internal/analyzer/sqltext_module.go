@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"skylos/engines/go/internal/symbols"
@@ -16,20 +17,24 @@ import (
 // of the module reassigns. Other modules' packages are not read.
 
 type moduleText struct {
-	root     string
-	path     string
-	indexes  map[string]*sqlTextIndex
-	files    map[string][]*ast.File
-	writes   map[string]bool // "import/path.Name" reassigned or address taken
-	scanned  bool
-	building map[string]bool
+	root           string
+	path           string
+	indexes        map[string]*sqlTextIndex
+	files          map[string][]*ast.File
+	writes         map[string]bool // "import/path.Name" reassigned or address taken
+	dotImports     map[string]bool
+	scanned        bool
+	incomplete     bool
+	incompleteDirs map[string]bool
+	building       map[string]bool
 }
 
 func newModuleText(root string) *moduleText {
 	return &moduleText{
 		root: root, path: symbols.ReadModulePath(root),
 		indexes: map[string]*sqlTextIndex{}, files: map[string][]*ast.File{},
-		writes: map[string]bool{}, building: map[string]bool{},
+		writes: map[string]bool{}, dotImports: map[string]bool{},
+		incompleteDirs: map[string]bool{}, building: map[string]bool{},
 	}
 }
 
@@ -53,35 +58,44 @@ func (m *moduleText) dirOf(importPath string) (string, bool) {
 	return dir, true
 }
 
-// parsedDir parses the admitted, non-test files of one package directory.
-func (a *Analyzer) parsedDir(dir string) []*ast.File {
-	m := a.module
-	if files, ok := m.files[dir]; ok {
+func (m *moduleText) markIncomplete(dir string) {
+	m.incompleteDirs[dir] = true
+}
+
+func (m *moduleText) completeDir(dir string) bool {
+	return !m.incomplete && !m.incompleteDirs[dir]
+}
+
+// parseDir returns all admitted files, including alternate build variants.
+func (a *Analyzer) parseDir(dir string) []*ast.File {
+	if files, ok := a.module.files[dir]; ok {
 		return files
 	}
 	var files []*ast.File
-	names := map[string]int{}
 	for _, path := range a.dirFiles[dir] {
 		file, err := parser.ParseFile(a.fset, path, nil, parser.ParseComments)
-		if err == nil {
-			files = append(files, file)
-			names[file.Name.Name]++
+		if err != nil {
+			a.module.markIncomplete(dir)
+			continue
+		}
+		files = append(files, file)
+	}
+	return files
+}
+
+func (a *Analyzer) cacheParsedDir(dir string) []*ast.File {
+	files := a.parseDir(dir)
+	a.module.files[dir] = files
+	return files
+}
+
+func samePackage(files []*ast.File) bool {
+	for _, file := range files[1:] {
+		if file.Name.Name != files[0].Name.Name {
+			return false
 		}
 	}
-	main := ""
-	for name, count := range names {
-		if count > names[main] {
-			main = name
-		}
-	}
-	var kept []*ast.File
-	for _, file := range files {
-		if file.Name.Name == main {
-			kept = append(kept, file)
-		}
-	}
-	m.files[dir] = kept
-	return kept
+	return true
 }
 
 // packageText is the fixed-text index of a module package other than the
@@ -99,9 +113,9 @@ func (a *Analyzer) packageText(importPath string) *sqlTextIndex {
 	}
 	a.module.building[dir] = true
 	defer delete(a.module.building, dir)
-	files := a.parsedDir(dir)
+	files := a.cacheParsedDir(dir)
 	var idx *sqlTextIndex
-	if len(files) > 0 {
+	if len(files) > 0 && a.module.completeDir(dir) && samePackage(files) {
 		scopes, imports := a.funcScopes, a.imports
 		a.funcScopes = nil
 		idx = a.buildSQLTextIndex(files, collectPackageFacts(files))
@@ -111,23 +125,39 @@ func (a *Analyzer) packageText(importPath string) *sqlTextIndex {
 	return idx
 }
 
-// externallyWritten: a file of the module assigns importPath.name, or takes
-// its address.
-func (a *Analyzer) externallyWritten(importPath, name string) bool {
+func (a *Analyzer) packageVariableMayBeWritten(dir, name string) bool {
 	m := a.module
+	if m.incomplete || len(m.incompleteDirs) > 0 {
+		return true
+	}
+	rel, err := filepath.Rel(m.root, dir)
+	if err != nil {
+		return true
+	}
+	importPath := m.path
+	if rel != "." {
+		importPath += "/" + filepath.ToSlash(rel)
+	}
 	if !m.scanned {
 		m.scanned = true
 		for dir := range a.dirFiles {
-			for _, file := range a.parsedDir(dir) {
+			for _, file := range a.cacheParsedDir(dir) {
 				m.scanWrites(file)
 			}
 		}
 	}
-	return m.writes[importPath+"."+name]
+	return len(m.incompleteDirs) > 0 || m.dotImports[importPath] || m.writes[importPath+"."+name]
 }
 
 func (m *moduleText) scanWrites(file *ast.File) {
 	imports := fileImports(file)
+	for _, imp := range file.Imports {
+		if imp.Name != nil && imp.Name.Name == "." {
+			if importPath, err := strconv.Unquote(imp.Path.Value); err == nil {
+				m.dotImports[importPath] = true
+			}
+		}
+	}
 	record := func(expr ast.Expr) {
 		root, selectors := accessPath(expr)
 		if root == nil || root.Obj != nil || len(selectors) == 0 {
@@ -170,7 +200,7 @@ func (e *textEval) importedText(importPath, name string) bool {
 	if other.consts[name] && !other.vars[name] {
 		return true
 	}
-	if !other.vars[name] || !exportedText(other, name) || e.a.externallyWritten(importPath, name) {
+	if !other.vars[name] || !exportedText(other, name) {
 		return false
 	}
 	return e.inIndex(other, func() bool { return e.binding(textKey{name: name}) })

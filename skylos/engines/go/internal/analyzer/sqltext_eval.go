@@ -46,8 +46,11 @@ type textEval struct {
 const sqlTextBudget = 20000
 
 func (a *Analyzer) isFixedSQLText(expr ast.Expr, ft *funcTaint) bool {
-	if a.sqlText == nil {
+	if len(a.sqlFiles) == 0 {
 		return false
+	}
+	if a.sqlText == nil {
+		a.sqlText = a.buildSQLTextIndex(a.sqlFiles, a.sqlFacts)
 	}
 	e := &textEval{
 		a: a, idx: a.sqlText, env: map[*ast.Object]bool{}, visiting: map[textKey]bool{},
@@ -204,6 +207,9 @@ func (e *textEval) paramFixed(slot paramSlot) bool {
 // fixed and nothing else can change it.
 func (e *textEval) binding(key textKey) bool {
 	if e.idx.escaped[key] {
+		return false
+	}
+	if !e.idx.main && ast.IsExported(key.name) && e.a.packageVariableMayBeWritten(e.idx.dir, key.name) {
 		return false
 	}
 	defs := e.idx.defs[key]

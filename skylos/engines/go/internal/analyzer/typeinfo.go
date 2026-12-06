@@ -75,7 +75,10 @@ func newPkgFacts() *pkgFacts {
 func fileImports(file *ast.File) map[string]string {
 	imports := map[string]string{}
 	for _, imp := range file.Imports {
-		importPath := strings.Trim(imp.Path.Value, `"`)
+		importPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
 		var alias string
 		if imp.Name != nil {
 			alias = imp.Name.Name

@@ -306,6 +306,9 @@ def github_feedback_result(result):
 
 
 NONBLOCKING_REVIEW_RULES = frozenset({"SKY-D324", "SKY-D325"})
+_SCOPED_GATE_REVIEWS = {
+    "SKY-G206": ("generated_protobuf", "go_source", "generated_protobuf_descriptor"),
+}
 
 
 def is_nonblocking_review(finding):
@@ -346,6 +349,17 @@ def is_gate_exempt_review(finding):
     if not isinstance(finding, Mapping) or not isinstance(finding.get("rule_id"), str):
         return False
     rule_id = finding["rule_id"]
+    if rule_id in _SCOPED_GATE_REVIEWS:
+        kind, key, value = _SCOPED_GATE_REVIEWS[rule_id]
+        item = finding.get("review_item")
+        metadata = finding.get("metadata")
+        return (
+            isinstance(item, Mapping)
+            and item.get("kind") == kind
+            and item.get("blocking") is False
+            and isinstance(metadata, Mapping)
+            and metadata.get(key) == value
+        )
     if rule_id in POSTGRESQL_SECURITY_REVIEWS:
         item = finding.get("review_item")
         return (

@@ -142,7 +142,7 @@ func TestBoundedFixedOrDiscardedDecompressionIsNotReported(t *testing.T) {
 	}
 }
 
-func TestDecompressionInTestSupportOrGeneratedFilesIsNotReported(t *testing.T) {
+func TestDecompressionTestSupportAndGeneratedHeaders(t *testing.T) {
 	copyBody := "func Stage(out io.Writer, body io.Reader) {\n\tgz, _ := gzip.NewReader(body)\n\tio.Copy(out, gz)\n}\n"
 	cases := map[string]map[string]string{
 		"test file": {
@@ -165,8 +165,12 @@ func TestDecompressionInTestSupportOrGeneratedFilesIsNotReported(t *testing.T) {
 	}
 	for name, files := range cases {
 		t.Run(name, func(t *testing.T) {
-			if lines := decompressionLines(t, files); len(lines) != 0 {
-				t.Fatalf("unexpected SKY-G290 on lines %v", lines)
+			want := 0
+			if files["bindata.go"] != "" {
+				want = 1
+			}
+			if lines := decompressionLines(t, files); len(lines) != want {
+				t.Fatalf("want %d SKY-G290 results, got %v", want, lines)
 			}
 		})
 	}
@@ -199,5 +203,56 @@ func TestEmbeddedVariableInAnotherFileIsFixed(t *testing.T) {
 	}
 	if lines := decompressionLines(t, files); len(lines) != 0 {
 		t.Fatalf("unexpected SKY-G290 on lines %v", lines)
+	}
+}
+
+func TestDecompressionNeedsEvidenceOfLimitOrOwnedInput(t *testing.T) {
+	cases := map[string]string{
+		"ZIP size appears in diagnostics": `func A(f *zip.File, dst io.Writer) error {
+			_ = f.UncompressedSize64
+			rc, _ := f.Open()
+			_, err := io.Copy(dst, rc)
+			return err
+		}`,
+		"ZIP size is checked after copying": `func A(f *zip.File, dst io.Writer) error {
+			rc, _ := f.Open()
+			_, err := io.Copy(dst, rc)
+			if f.UncompressedSize64 > 1 << 20 { return io.ErrShortBuffer }
+			return err
+		}`,
+		"compression buffer comes from caller": `func A(dst io.Writer, buf *bytes.Buffer) {
+			w := gzip.NewWriter(buf)
+			w.Close()
+			r, _ := gzip.NewReader(buf)
+			io.Copy(dst, r)
+		}`,
+		"compression buffer is also used as storage": `func A(dst io.Writer, data []byte) {
+			var buf bytes.Buffer
+			w := gzip.NewWriter(&buf)
+			w.Close()
+			buf.Write(data)
+			r, _ := gzip.NewReader(&buf)
+			io.Copy(dst, r)
+		}`,
+		"package bytes are passed to a caller": `var table = []byte("table")
+			func A(dst io.Writer, edit func([]byte)) {
+				edit(table)
+				r, _ := gzip.NewReader(bytes.NewReader(table))
+				io.Copy(dst, r)
+			}`,
+		"local bytes are passed to a caller": `func A(dst io.Writer, edit func([]byte)) {
+			table := []byte("table")
+			edit(table)
+			r, _ := gzip.NewReader(bytes.NewReader(table))
+			io.Copy(dst, r)
+		}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			lines := decompressionLines(t, map[string]string{"store.go": decompressionHeader + body})
+			if len(lines) != 1 {
+				t.Fatalf("want one SKY-G290 result, got %v", lines)
+			}
+		})
 	}
 }

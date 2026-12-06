@@ -26,18 +26,18 @@ flagged_example:
     package store
 
     import (
-    	"compress/gzip"
-    	"io"
+        "compress/gzip"
+        "io"
     )
 
     func Stage(out io.Writer, body io.Reader) error {
-    	gz, err := gzip.NewReader(body)
-    	if err != nil {
-    		return err
-    	}
-    	defer gz.Close()
-    	_, err = io.Copy(out, gz)
-    	return err
+        gz, err := gzip.NewReader(body)
+        if err != nil {
+            return err
+        }
+        defer gz.Close()
+        _, err = io.Copy(out, gz)
+        return err
     }
 
 not_flagged_example:
@@ -47,20 +47,20 @@ not_flagged_example:
     package store
 
     import (
-    	"compress/gzip"
-    	"io"
+        "compress/gzip"
+        "io"
     )
 
     const maxStaged = 64 << 20
 
     func Stage(out io.Writer, body io.Reader) error {
-    	gz, err := gzip.NewReader(body)
-    	if err != nil {
-    		return err
-    	}
-    	defer gz.Close()
-    	_, err = io.Copy(out, io.LimitReader(gz, maxStaged))
-    	return err
+        gz, err := gzip.NewReader(body)
+        if err != nil {
+            return err
+        }
+        defer gz.Close()
+        _, err = io.Copy(out, io.LimitReader(gz, maxStaged))
+        return err
     }
   why: >-
     The decompressed side is wrapped in `io.LimitReader`, so at most
@@ -69,9 +69,9 @@ not_flagged_example:
 how_skylos_decides:
   - >-
     Runs with `--danger`. The bundled Go engine, `skylos-go`, parses each
-    `.go` file with Go's own parser. `_test.go` files, test-support files
-    (they import `testing` and take a `*testing.T` or similar) and files
-    whose header says `Code generated` and `DO NOT EDIT` are not reported.
+    `.go` file with Go's own parser. The check skips `_test.go` files
+    and test-support files that import `testing` and take a testing type
+    such as `*testing.T`.
   - >-
     The copy source must be the decompressing reader itself: the
     constructor call (`flate`, `bzip2` and `lzw` return one value), or a
@@ -81,13 +81,13 @@ how_skylos_decides:
   - >-
     Not reported when the copy reads a wrapper instead (`io.LimitReader`,
     `io.LimitedReader`, `http.MaxBytesReader`), for `io.CopyN`, when the
-    destination is `io.Discard` or a hash, for a zip entry whose
-    `UncompressedSize`, `UncompressedSize64` or `FileInfo` the function
-    reads, and when the compressed input is fixed when the program is
-    built: a `//go:embed` variable or file system, a string or byte-slice
-    literal (also a package variable no function assigns), a
-    `bytes.NewReader`/`strings.NewReader` of one, or a buffer the same
-    function compressed into.
+    destination is `io.Discard` or a hash, or when the compressed input
+    comes from embedded data, literals, or a fresh local buffer used only
+    by the matching compressor and decompressor.
+  - >-
+    For a ZIP entry, the check recognizes a return on oversized
+    `UncompressedSize64` against a constant limit immediately before
+    opening and copying the same entry.
   - >-
     `io.ReadAll` of a decompressing reader is not reported. Limiting the
     compressed input (`http.MaxBytesReader` on the request body) does not
@@ -109,27 +109,27 @@ fix:
     package store
 
     import (
-    	"compress/gzip"
-    	"errors"
-    	"io"
+        "compress/gzip"
+        "errors"
+        "io"
     )
 
     const maxStaged = 64 << 20
 
     func Stage(out io.Writer, body io.Reader) error {
-    	gz, err := gzip.NewReader(body)
-    	if err != nil {
-    		return err
-    	}
-    	defer gz.Close()
-    	n, err := io.CopyN(out, gz, maxStaged+1)
-    	if n > maxStaged {
-    		return errors.New("decompressed data too large")
-    	}
-    	if errors.Is(err, io.EOF) {
-    		return nil
-    	}
-    	return err
+        gz, err := gzip.NewReader(body)
+        if err != nil {
+            return err
+        }
+        defer gz.Close()
+        n, err := io.CopyN(out, gz, maxStaged+1)
+        if n > maxStaged {
+            return errors.New("decompressed data too large")
+        }
+        if errors.Is(err, io.EOF) {
+            return nil
+        }
+        return err
     }
 
 false_alarms_and_suppression:

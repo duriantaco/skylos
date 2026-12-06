@@ -167,3 +167,97 @@ func TestSQLTextFromAnotherModulePackage(t *testing.T) {
 	files["cmd/main.go"] = "package main\n\nimport (\n\t\"os\"\n\n\t\"example.com/shop/schema\"\n)\n\nfunc main() { schema.Columns = os.Getenv(\"COLS\") }\n"
 	assertSeverities(t, moduleSQLSeverities(t, files), []string{"HIGH", "HIGH"})
 }
+
+func TestImportedSQLVariableRequiresCompleteSourceInventory(t *testing.T) {
+	cases := map[string]struct {
+		additional string
+		scoped     bool
+	}{
+		"complete":         {},
+		"unparsed package": {additional: "package tools\nfunc incomplete("},
+		"excluded package": {additional: "package tools\n", scoped: true},
+	}
+	for name, test := range cases {
+		t.Run(name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			files := map[string]string{
+				"go.mod": "module example.com/shop\n\ngo 1.22\n",
+				"schema/types.go": `package schema
+					const Table = "orders"
+					var Columns = "id, amount"`,
+				"store/store.go": `package store
+					import (
+						"database/sql"
+						"example.com/shop/schema"
+					)
+					func List(db *sql.DB) {
+						db.Query("SELECT " + schema.Columns + " FROM orders")
+						db.Query("SELECT id FROM " + schema.Table)
+					}`,
+			}
+			if test.additional != "" {
+				files["tools/tools.go"] = test.additional
+			}
+			for rel, source := range files {
+				path := filepath.Join(root, rel)
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(source), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var scopedFiles map[string]bool
+			if test.scoped {
+				scopedFiles = map[string]bool{
+					filepath.Join(root, "store", "store.go"):  true,
+					filepath.Join(root, "schema", "types.go"): true,
+				}
+			}
+			findings, err := New().AnalyzeDirScoped(root, scopedFiles)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var severities []string
+			for _, finding := range findings {
+				if finding.RuleID == "SKY-G211" {
+					severities = append(severities, finding.Severity)
+				}
+			}
+			var want []string
+			if test.additional != "" {
+				want = []string{"HIGH"}
+			}
+			assertSeverities(t, severities, want)
+		})
+	}
+}
+
+func TestSQLTextIndexIsDemandDriven(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "store.go")
+	for _, snapshot := range []struct {
+		name, source string
+		indexed      bool
+	}{
+		{"no SQL", "package store\nfunc A() string { return \"orders\" }\n", false},
+		{"fixed SQL literal", sqlTextPrelude + "func A() { db.Query(\"SELECT * FROM orders\") }", false},
+		{"assembled SQL", sqlTextPrelude + "const table = \"orders\"\nfunc A() { db.Query(\"SELECT id FROM \" + table) }", true},
+	} {
+		t.Run(snapshot.name, func(t *testing.T) {
+			if err := os.WriteFile(file, []byte(snapshot.source), 0600); err != nil {
+				t.Fatal(err)
+			}
+			analysis := New()
+			if _, err := analysis.AnalyzeDir(root); err != nil {
+				t.Fatal(err)
+			}
+			if (analysis.sqlText != nil) != snapshot.indexed {
+				t.Errorf("wanted fixed SQL text index built=%t", snapshot.indexed)
+			}
+		})
+	}
+}
