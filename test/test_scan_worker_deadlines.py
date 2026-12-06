@@ -183,6 +183,31 @@ def test_aborted_pools_release_their_descriptors():
     assert completed.stdout.strip() == "0"
 
 
+def test_aborting_a_pool_mid_result_lets_the_process_exit():
+    script = (
+        "import os, struct, time\n"
+        "from concurrent.futures import ProcessPoolExecutor\n"
+        "from skylos.scale.worker_deadlines import abort_pool\n"
+        "if __name__ == '__main__':\n"
+        "    executor = ProcessPoolExecutor(max_workers=1)\n"
+        "    executor.submit(time.sleep, 0).result()\n"
+        "    writer = executor._result_queue._writer\n"
+        "    os.write(writer.fileno(), struct.pack('!i', 4096) + b'partial result')\n"
+        "    time.sleep(0.5)\n"
+        "    abort_pool(executor, kill=True)\n"
+        "    print('aborted')\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "aborted"
+
+
 def test_single_worker_restarts_after_deadline():
     jobs = [("slow.py", (2, "slow")), ("quick.py", (0, "quick"))]
     progress = []

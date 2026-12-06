@@ -107,11 +107,25 @@ def abort_pool(executor, *, kill=False):
             process.join(timeout=max(0, join_deadline - monotonic()))
         except Exception:
             logger.debug("could not join a scan worker", exc_info=True)
+    _close_result_writer(results)
     if manager is not None:
-        manager.join(timeout=max(0, join_deadline - monotonic()))
+        manager.join(timeout=2)
         if manager.is_alive():
             return
     _release_stopped_pool(processes, results)
+
+
+def _close_result_writer(results):
+    # A worker killed mid-result leaves the manager thread reading the rest of
+    # the message. This process holds a write end too, so that read never sees
+    # end of file and interpreter exit waits on the thread forever. Once the
+    # workers are gone, closing this end ends the read.
+    writer = getattr(results, "_writer", None)
+    try:
+        if writer is not None:
+            writer.close()
+    except Exception:
+        logger.debug("could not close the scan result writer", exc_info=True)
 
 
 def _release_stopped_pool(processes, results):
