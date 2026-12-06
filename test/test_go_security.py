@@ -399,6 +399,52 @@ func run(name string) error {
 # SSRF needs an untrusted URL: request or network input (coordinator round
 # 3). A parameter with no untrusted caller, config, flags or a fixed host are
 # the program's own inputs.
+def test_sql_assembled_from_fixed_text_is_not_injection(tmp_path):
+    findings = _scan_go(
+        tmp_path,
+        """package store
+
+import (
+    "database/sql"
+    "strings"
+)
+
+const columns = "id, title, created"
+
+type repo struct {
+    db    *sql.DB
+    table string
+}
+
+func NewRepo(db *sql.DB) *repo { return &repo{db: db, table: "notes"} }
+
+func marks(n int) string { return strings.TrimSuffix(strings.Repeat("?,", n), ",") }
+
+func (r *repo) ByIDs(ids []any) (*sql.Rows, error) {
+    return r.db.Query("SELECT "+columns+" FROM "+r.table+" WHERE id IN ("+marks(len(ids))+")", ids...)
+}
+""",
+    )
+    assert "SKY-D211" not in _rule_ids(findings)
+
+
+def test_sql_concatenating_a_caller_value_is_still_reported(tmp_path):
+    findings = _scan_go(
+        tmp_path,
+        """package store
+
+import "database/sql"
+
+const columns = "id, title, created"
+
+func ByTable(db *sql.DB, table string) (*sql.Rows, error) {
+    return db.Query("SELECT " + columns + " FROM " + table)
+}
+""",
+    )
+    assert "SKY-D211" in _rule_ids(findings)
+
+
 def test_http_new_request_request_url_flags_ssrf(tmp_path):
     findings = _scan_go(
         tmp_path,

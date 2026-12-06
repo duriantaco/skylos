@@ -81,6 +81,12 @@ type Analyzer struct {
 	dirFiles map[string][]string
 	// the function whose types resolve numeric values while taint is checked
 	scope *funcTaint
+	// the taint scope of each function of the current package
+	funcScopes map[*ast.FuncDecl]*funcTaint
+	// assignments and declarations that decide fixed SQL text (SKY-G211)
+	sqlText *sqlTextIndex
+	// the other packages of the module, read for their fixed text
+	module *moduleText
 }
 
 func New() *Analyzer {
@@ -139,6 +145,7 @@ func (a *Analyzer) AnalyzeDirScoped(root string, sourceFiles map[string]bool) ([
 		return nil
 	})
 
+	a.module = newModuleText(resolvedRoot)
 	visited := map[string]bool{}
 	for _, path := range files {
 		dir := filepath.Dir(path)
@@ -201,6 +208,7 @@ func (a *Analyzer) analyzePackage(paths []string) {
 			}
 		}
 		a.computeTaint(files, active, facts)
+		a.sqlText = a.buildSQLTextIndex(files, packageFacts)
 		for _, file := range files {
 			a.facts = facts[file]
 			a.analyzeParsedFile(file, filePaths[file])

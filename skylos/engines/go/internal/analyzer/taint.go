@@ -608,6 +608,7 @@ func (a *Analyzer) computeTaint(files []*ast.File, buildable map[*ast.File]bool,
 		}
 	}
 
+	a.funcScopes = scopes
 	metadata := map[*ast.File]guardFileFacts{}
 	for _, fd := range funcs {
 		file := owners[fd]
@@ -974,9 +975,9 @@ func (a *Analyzer) isOpenRedirectTarget(expr ast.Expr, ft *funcTaint) bool {
 }
 
 // sqlQuerySeverity (SKY-G211): CRITICAL when request or network input reaches
-// the query text; HIGH when the query is string-built from a non-constant
-// value with no proven source (Python D211 reports that case too); none for
-// placeholders or constants.
+// the query text; HIGH when the query is string-built from a value that is
+// not fixed text (isFixedSQLText) and has no proven source; none for
+// placeholders, constants and text assembled only from fixed parts.
 //
 // stringOnly is set for ORMs (GORM) that bind a struct, map, slice or pointer
 // argument as parameters: an argument resolved to such a type is not query
@@ -988,20 +989,30 @@ func (a *Analyzer) sqlQuerySeverity(query ast.Expr, ft *funcTaint, stringOnly bo
 	if a.isTainted(query, ft.tainted) {
 		return "CRITICAL", "SQL query text comes from request or network input. Use parameterized queries instead."
 	}
-	stringBuilt := a.isStringBuiltSQL(query)
-	if id, ok := query.(*ast.Ident); ok && !stringBuilt {
-		// q := fmt.Sprintf(...); db.Query(q), like gosec G201/G202's
-		// variable case: moving the formatting out of the call hides nothing.
-		for _, value := range ft.defs[id.Name] {
-			if value != nil && a.isStringBuiltSQL(value) {
-				stringBuilt = true
-			}
-		}
-	}
-	if stringBuilt {
+	if a.isStringBuiltQuery(query, ft) && !a.isFixedSQLText(query, ft) {
 		return "HIGH", "SQL query built with string concatenation or formatting from a non-constant value. Use parameterized queries instead."
 	}
 	return "", ""
+}
+
+// isStringBuiltQuery: the query is concatenated or formatted at the sink or
+// in the variable passed to it. q := fmt.Sprintf(...); db.Query(q), like
+// gosec G201/G202's variable case: moving the formatting out of the call
+// hides nothing.
+func (a *Analyzer) isStringBuiltQuery(query ast.Expr, ft *funcTaint) bool {
+	if a.isStringBuiltSQL(query) {
+		return true
+	}
+	id, ok := query.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	for _, value := range ft.defs[id.Name] {
+		if value != nil && a.isStringBuiltSQL(value) {
+			return true
+		}
+	}
+	return false
 }
 
 // isStringBuiltSQL: concatenation or fmt formatting that inserts a
@@ -1056,7 +1067,7 @@ func (a *Analyzer) formatsTextArgument(call *ast.CallExpr) bool {
 	}
 	format, ok := stringLiteralValue(call.Args[0])
 	sel, _ := call.Fun.(*ast.SelectorExpr)
-	if !ok || sel == nil || sel.Sel.Name != "Sprintf" || strings.Contains(format, "[") {
+	if !ok || sel == nil || sel.Sel.Name != "Sprintf" {
 		for _, arg := range call.Args[1:] {
 			if nonConstant(arg) {
 				return true
@@ -1064,24 +1075,33 @@ func (a *Analyzer) formatsTextArgument(call *ast.CallExpr) bool {
 		}
 		return false
 	}
+	return textArgument(format, call.Args, nonConstant)
+}
+
+// textArgument: a text verb of the format in args[0] receives an argument
+// that unsafe accepts, or one is left over. With explicit argument indexes
+// every argument counts.
+func textArgument(format string, args []ast.Expr, unsafe func(ast.Expr) bool) bool {
 	arg := 1
-	for _, loc := range formatVerbPositionRE.FindAllStringIndex(format, -1) {
-		spec := format[loc[0]:loc[1]]
-		verb := spec[len(spec)-1]
-		if verb == '%' {
-			continue
+	if !strings.Contains(format, "[") {
+		for _, loc := range formatVerbPositionRE.FindAllStringIndex(format, -1) {
+			spec := format[loc[0]:loc[1]]
+			verb := spec[len(spec)-1]
+			if verb == '%' {
+				continue
+			}
+			arg += strings.Count(spec, "*")
+			if arg >= len(args) {
+				return false
+			}
+			if !strings.ContainsRune(numericVerbs, rune(verb)) && unsafe(args[arg]) {
+				return true
+			}
+			arg++
 		}
-		arg += strings.Count(spec, "*")
-		if arg >= len(call.Args) {
-			return false
-		}
-		if !strings.ContainsRune(numericVerbs, rune(verb)) && nonConstant(call.Args[arg]) {
-			return true
-		}
-		arg++
 	}
-	for _, extra := range call.Args[arg:] {
-		if nonConstant(extra) {
+	for _, extra := range args[arg:] {
+		if unsafe(extra) {
 			return true
 		}
 	}
