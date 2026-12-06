@@ -386,24 +386,58 @@ def test_dynamic_module_reads_are_decided_once_per_file(tmp_path, monkeypatch):
     assert len(builds) == 1
 
 
-def test_function_locals_share_one_walk_of_their_owner(tmp_path, monkeypatch):
+def test_function_locals_share_one_walk_of_the_module(tmp_path, monkeypatch):
     names = [f"local_{index}" for index in range(40)]
     body = "".join(f"    {name} = {index}\n" for index, name in enumerate(names))
     path = tmp_path / "module.py"
     path.write_text("def owner():\n" + body + "    return local_0\n")
-    walks = []
-    original = bindings._OwnerIndex.__init__
+    builds = []
+    original = bindings._index_scopes
 
-    def counted(self, owner):
-        walks.append(owner)
-        original(self, owner)
+    def counted(tree):
+        builds.append(tree)
+        return original(tree)
 
-    monkeypatch.setattr(bindings._OwnerIndex, "__init__", counted)
+    monkeypatch.setattr(bindings, "_index_scopes", counted)
     for line, name in enumerate(names, start=2):
         assert bindings.local_binding_owner(str(path), name, line) is not None
         expected = [len(names) + 2] if name == "local_0" else []
         assert bindings.local_binding_reads(str(path), name, line) == expected
-    assert len(walks) == 1
+    assert len(builds) == 1
+
+
+def test_nested_global_declarations_cost_one_pass_over_the_module(tmp_path, monkeypatch):
+    depth = 30
+    lines = []
+    for level in range(depth):
+        pad = "    " * level
+        lines.append(f"{pad}def f{level}():")
+        lines.append(f"{pad}    global g{level}")
+        lines.append(f"{pad}    g{level} = {level}")
+    pad = "    " * depth
+    lines.append(f"{pad}return " + " + ".join(f"r{index}" for index in range(400)))
+    source = "\n".join(lines) + "\n"
+    path = tmp_path / "module.py"
+    path.write_text(source)
+    tree = ast.parse(source)
+    for level in range(depth):
+        line = 3 * level + 3
+        assert bindings.local_binding_owner(str(path), f"g{level}", line) is None
+        assert _reference_owner(tree, f"g{level}", line) is None
+    visits = []
+    original = ast.iter_child_nodes
+
+    def counted(node):
+        visits.append(node)
+        return original(node)
+
+    bindings._parse_cached.cache_clear()
+    monkeypatch.setattr(ast, "iter_child_nodes", counted)
+    for level in range(depth):
+        bindings.local_binding_owner(str(path), f"g{level}", 3 * level + 3)
+    monkeypatch.setattr(ast, "iter_child_nodes", original)
+    nodes = sum(1 for _ in ast.walk(tree))
+    assert len(visits) <= 2 * nodes
 
 
 def test_scan_leaves_the_host_collector_alone(tmp_path):

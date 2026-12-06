@@ -19,37 +19,67 @@ _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef)
 _UNBUILT = object()
 
 
-class _OwnerIndex:
-    """Declarations, binding sites and reads anywhere inside one function."""
+class _ScopeRecord:
+    """What one function holds itself, outside the functions nested in it."""
 
-    __slots__ = ("declared", "bind_sites", "load_lines")
+    __slots__ = ("declared", "bind_sites", "load_lines", "nested")
 
-    def __init__(self, owner: ast.AST):
+    def __init__(self):
         self.declared: set[str] = set()
         self.bind_sites: set[tuple[str, int]] = set()
         self.load_lines: dict[str, set[int]] = {}
-        for node in ast.walk(owner):
-            if isinstance(node, (ast.Global, ast.Nonlocal)):
-                self.declared.update(node.names)
-            elif isinstance(node, ast.Name):
-                if isinstance(node.ctx, ast.Store):
-                    self.bind_sites.add((node.id, node.lineno))
-                elif isinstance(node.ctx, ast.Load):
-                    self.load_lines.setdefault(node.id, set()).add(node.lineno)
-            elif isinstance(node, ast.ExceptHandler) and node.name:
-                self.bind_sites.add((node.name, node.lineno))
+        self.nested: list[_ScopeRecord] = []
+
+    def add(self, node: ast.AST) -> None:
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            self.declared.update(node.names)
+        elif isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Store):
+                self.bind_sites.add((node.id, node.lineno))
+            elif isinstance(node.ctx, ast.Load):
+                self.load_lines.setdefault(node.id, set()).add(node.lineno)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            self.bind_sites.add((node.name, node.lineno))
+
+
+def _index_scopes(tree: ast.Module) -> dict[ast.AST, _ScopeRecord]:
+    """One pass over the module, crediting each node to its innermost function."""
+    records: dict[ast.AST, _ScopeRecord] = {}
+    stack: list[tuple[ast.AST, _ScopeRecord | None]] = [(tree, None)]
+    while stack:
+        node, record = stack.pop()
+        if isinstance(node, _SCOPES):
+            inner = _ScopeRecord()
+            records[node] = inner
+            if record is not None:
+                record.nested.append(inner)
+            record = inner
+        if record is not None:
+            record.add(node)
+        stack.extend((child, record) for child in ast.iter_child_nodes(node))
+    return records
+
+
+def _subtree(record: _ScopeRecord) -> list[_ScopeRecord]:
+    """A function's own record followed by every function nested inside it."""
+    found = [record]
+    index = 0
+    while index < len(found):
+        found.extend(found[index].nested)
+        index += 1
+    return found
 
 
 class _ParsedSource:
     """A parsed module plus lookup tables built once per file version."""
 
-    __slots__ = ("tree", "_functions", "_module_reads", "_owners")
+    __slots__ = ("tree", "_functions", "_module_reads", "_scopes")
 
     def __init__(self, tree: ast.Module):
         self.tree = tree
         self._functions = None
         self._module_reads = _UNBUILT
-        self._owners: dict[ast.AST, _OwnerIndex] = {}
+        self._scopes = None
 
     def functions(self) -> list:
         if self._functions is None:
@@ -63,11 +93,10 @@ class _ParsedSource:
             self._module_reads = _index_module_reads(self.tree)
         return self._module_reads
 
-    def owner_index(self, owner: ast.AST) -> _OwnerIndex:
-        index = self._owners.get(owner)
-        if index is None:
-            index = self._owners[owner] = _OwnerIndex(owner)
-        return index
+    def scope(self, owner: ast.AST) -> list[_ScopeRecord]:
+        if self._scopes is None:
+            self._scopes = _index_scopes(self.tree)
+        return _subtree(self._scopes[owner])
 
 
 def _parsed(file_path: str):
@@ -95,7 +124,7 @@ def _parse_cached(file_path: str, _mtime_ns: int, _size: int):
 
 
 def _binding_owner(file_path: str, name: str, line: int):
-    """``(parsed, owner)`` for the innermost function binding ``name`` at ``line``."""
+    """``(scope, owner)`` for the innermost function binding ``name`` at ``line``."""
     parsed = _parsed(file_path)
     if parsed is None or not name or not isinstance(line, int):
         return None, None
@@ -108,10 +137,12 @@ def _binding_owner(file_path: str, name: str, line: int):
             owner = node
     if owner is None:
         return None, None
-    index = parsed.owner_index(owner)
-    if name in index.declared or (name, line) not in index.bind_sites:
+    scope = parsed.scope(owner)
+    if any(name in record.declared for record in scope):
         return None, None
-    return parsed, owner
+    if not any((name, line) in record.bind_sites for record in scope):
+        return None, None
+    return scope, owner
 
 
 def local_binding_owner(file_path: str, name: str, line: int):
@@ -131,10 +162,13 @@ def local_binding_reads(file_path: str, name: str, line: int):
 
     Returns None when ``name`` is not a function-local binding at ``line``.
     """
-    parsed, owner = _binding_owner(file_path, name, line)
+    scope, owner = _binding_owner(file_path, name, line)
     if owner is None:
         return None
-    return sorted(parsed.owner_index(owner).load_lines.get(name, ()))
+    lines: set[int] = set()
+    for record in scope:
+        lines.update(record.load_lines.get(name, ()))
+    return sorted(lines)
 
 
 _NAMESPACE_READERS = {"globals", "vars", "locals", "eval", "exec", "__import__"}
