@@ -57,7 +57,6 @@ from pathlib import Path
 
 import yaml
 
-from skylos.analysis.ast_cache import parse_paused, run_memo
 from skylos.core.file_discovery import discover_source_files
 from skylos.core.js_ast import call_arguments
 from skylos.deadcode.python_source_proofs import _PythonReferenceProof, _scope_nodes
@@ -482,7 +481,7 @@ def _shell_load_paths(source: str):
 
 def _python_load_paths(source: str):
     try:
-        tree = parse_paused(source)
+        tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError):
         return
     imports = {}
@@ -638,7 +637,7 @@ def _python_script_tag_loads(
     from arbitrary string arguments to that helper.
     """
     try:
-        tree = parse_paused(source)
+        tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError):
         return
     proof = _PythonReferenceProof(tree, root, source_file)
@@ -1253,25 +1252,6 @@ def _is_tool_configuration(path: str) -> bool:
     }
 
 
-def _rendered_script_entry_files(root_path: Path, python_files) -> frozenset:
-    """Script files the project's Python renders into HTML, interpreted once per run."""
-
-    def interpret():
-        from skylos.deadcode.python_browser_effects import project_script_entry_files
-        from skylos.deadcode.python_project_sources import ProjectSourceIndex
-
-        return frozenset(
-            project_script_entry_files(ProjectSourceIndex(root_path, python_files))
-        )
-
-    key = (
-        "rendered_script_entry_files",
-        str(root_path),
-        tuple(sorted(str(path) for path in python_files)),
-    )
-    return run_memo(key, interpret)
-
-
 def collect_ts_path_references(
     project_root: str | os.PathLike[str],
     js_files: set[str],
@@ -1334,9 +1314,13 @@ def collect_ts_path_references(
             path for path in reference_files if path.suffix.lower() in _PYTHON_SUFFIXES
         ]
         if python_files:
+            from skylos.deadcode.python_browser_effects import project_script_entry_files
+            from skylos.deadcode.python_project_sources import ProjectSourceIndex
+
+            project_index = ProjectSourceIndex(root_path, python_files)
             roots.update(
                 str(path)
-                for path in _rendered_script_entry_files(root_path, python_files)
+                for path in project_script_entry_files(project_index)
                 if str(path) in targets
             )
 

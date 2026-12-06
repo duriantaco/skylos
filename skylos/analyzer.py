@@ -61,7 +61,6 @@ from skylos.visitors.languages.typescript.build_configs import (
 from skylos.visitors.languages.typescript.framework import is_framework_loaded_file
 from skylos.analysis.ast_cache import (
     MODE_IGNORE,
-    freeze_run_heap,
     load_python_module,
     run_memo,
     releases_python_ast_cache,
@@ -6039,7 +6038,6 @@ class Skylos:
                     }
                 )
 
-        freeze_run_heap()
         start_phase(progress_callback, "project changes")
         git_context = GitContext.from_path(root)
         # Diff-based signals also read uncommitted work during a full scan.

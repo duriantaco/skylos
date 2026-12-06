@@ -2,9 +2,9 @@
 
 Large scans rebuild nothing per candidate or per pass: binding owners and
 module reads are indexed once per file, a definition index resolves each
-filename once and knows its importing paths, evidence is grouped by file,
-project source indexes reuse the run's trees, and long-lived objects stay out
-of full garbage collections. Each test pins one of these to the old answers.
+filename once and knows its importing paths, evidence is grouped by file, and
+project source indexes reuse the run's trees. Each test pins one of these to
+the old answers.
 """
 
 import ast
@@ -16,12 +16,11 @@ from types import SimpleNamespace
 
 from skylos.analysis.ast_cache import (
     MODE_STRICT,
-    freeze_run_heap,
     load_python_module,
-    parse_paused,
     parse_source_text,
     python_ast_cache_session,
 )
+from skylos.analyzer import analyze
 from skylos.core import python_local_bindings as bindings
 from skylos.deadcode.framework_liveness import _DefinitionIndex
 from skylos.deadcode.python_ast import ParsedPythonFile
@@ -60,6 +59,16 @@ _BINDINGS_SOURCE = textwrap.dedent(
 ).lstrip()
 
 
+def _reference_binds_at(node, name, line):
+    if isinstance(node, ast.Name):
+        return (
+            node.id == name and isinstance(node.ctx, ast.Store) and node.lineno == line
+        )
+    if isinstance(node, ast.ExceptHandler):
+        return node.name == name and node.lineno == line
+    return False
+
+
 def _reference_owner(tree, name, line):
     owner = None
     for node in ast.walk(tree):
@@ -76,7 +85,7 @@ def _reference_owner(tree, name, line):
     for node in ast.walk(owner):
         if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
             return None
-        if bindings._binds_at(node, name, line):
+        if _reference_binds_at(node, name, line):
             binds = True
     return owner if binds else None
 
@@ -291,69 +300,40 @@ def test_project_source_trees_are_shared_only_for_identical_text(tmp_path):
     assert parse_source_text(plain, "def broken(:\n") is None
 
 
-def test_rendered_script_entries_are_interpreted_once_per_run(tmp_path, monkeypatch):
-    from skylos.deadcode import python_browser_effects
+def test_rendered_scripts_follow_a_handler_edited_between_passes(tmp_path):
+    tmp_path = tmp_path.resolve()
+    web = tmp_path / "web"
+    web.mkdir()
+    scripts = {str(web / "shapes.js"), str(web / "legacy.js")}
+    for script in scripts:
+        Path(script).write_text("var value = 1;\n")
+    handler = tmp_path / "app.py"
 
-    one = tmp_path / "one.py"
-    two = tmp_path / "two.py"
-    one.write_text("a = 1\n")
-    two.write_text("b = 2\n")
-    calls = []
+    def render(script):
+        handler.write_text(
+            "from flask import Flask\n"
+            "app = Flask(__name__)\n\n"
+            '@app.route("/")\n'
+            "def index():\n"
+            f"    return '<script src=\"web/{script}\"></script>'\n"
+        )
+        roots, _ = file_references.collect_ts_path_references(
+            tmp_path, scripts, scripts
+        )
+        return {Path(root).name for root in roots}
 
-    def fake_entries(index, *, classic_only=False):
-        calls.append(sorted(index.trees))
-        return {tmp_path / "static" / "app.js"}
-
-    monkeypatch.setattr(python_browser_effects, "project_script_entry_files", fake_entries)
     with python_ast_cache_session():
-        first = file_references._rendered_script_entry_files(tmp_path, [one, two])
-        second = file_references._rendered_script_entry_files(tmp_path, [two, one])
-    assert first == second == frozenset({tmp_path / "static" / "app.js"})
-    assert len(calls) == 1
-    file_references._rendered_script_entry_files(tmp_path, [one, two])
-    file_references._rendered_script_entry_files(tmp_path, [one, two])
-    assert len(calls) == 3
+        assert render("shapes.js") == {"shapes.js"}
+        assert render("legacy.js") == {"legacy.js"}
 
 
-def test_paused_parse_restores_the_collector_state():
+def test_scan_leaves_the_host_collector_alone(tmp_path):
+    (tmp_path / "module.py").write_text("def used():\n    return 1\n\nused()\n")
+    frozen = gc.get_freeze_count()
     assert gc.isenabled()
-    assert isinstance(parse_paused("value = 1\n"), ast.Module)
+    analyze(str(tmp_path), conf=0, grep_verify=True)
     assert gc.isenabled()
-    try:
-        parse_paused("def broken(:\n")
-    except SyntaxError:
-        pass
-    assert gc.isenabled()
-    gc.disable()
-    try:
-        parse_paused("value = 1\n")
-        assert not gc.isenabled()
-    finally:
-        gc.enable()
-
-
-def test_run_heap_is_frozen_only_inside_a_session_and_released_after():
-    assert gc.get_freeze_count() == 0
-    freeze_run_heap()
-    assert gc.get_freeze_count() == 0
-    with python_ast_cache_session():
-        with python_ast_cache_session():
-            freeze_run_heap()
-            assert gc.get_freeze_count() > 0
-        assert gc.get_freeze_count() > 0
-    assert gc.get_freeze_count() == 0
-
-
-def test_run_heap_leaves_a_host_freeze_alone():
-    gc.freeze()
-    try:
-        host_frozen = gc.get_freeze_count()
-        with python_ast_cache_session():
-            freeze_run_heap()
-            assert gc.get_freeze_count() == host_frozen
-        assert gc.get_freeze_count() == host_frozen
-    finally:
-        gc.unfreeze()
+    assert gc.get_freeze_count() == frozen
 
 
 def test_shared_trees_survive_a_scan_unchanged(tmp_path):

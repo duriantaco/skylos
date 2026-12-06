@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import ast
 import functools
-import gc
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -60,8 +59,6 @@ _path_tokens: dict[str, tuple | None] = {}
 _dependent_clears: list[Callable[[], None]] = []
 _run_memo: dict[tuple, object] = {}
 _session_depth = 0
-_heap_frozen = False
-_host_froze_heap = False
 
 
 def mode_max_bytes(mode: str) -> int | None:
@@ -151,22 +148,6 @@ def load_python_source(path: Path, mode: str) -> str | None:
     return source
 
 
-def parse_paused(source: str, filename: str = "<unknown>") -> ast.Module:
-    """``ast.parse`` with the cyclic garbage collector paused.
-
-    A parse builds an acyclic tree, so a collection during it finds nothing,
-    yet every node it allocates counts towards collections that walk the
-    whole heap. In a large scan those walks cost more than the parse.
-    """
-    enabled = gc.isenabled()
-    gc.disable()
-    try:
-        return ast.parse(source, filename=filename)
-    finally:
-        if enabled:
-            gc.enable()
-
-
 def load_python_module(path: Path, mode: str) -> tuple[str | None, ast.Module | None]:
     """Return ``(source, tree)`` for ``path`` under read mode ``mode``.
 
@@ -180,7 +161,7 @@ def load_python_module(path: Path, mode: str) -> tuple[str | None, ast.Module | 
     tree = per_path.get(source, _MISSING)
     if tree is _MISSING:
         try:
-            tree = parse_paused(source, str(path))
+            tree = ast.parse(source, filename=str(path))
         except SyntaxError:
             tree = None
         per_path[source] = tree
@@ -196,14 +177,14 @@ def parse_source_text(path: Path, source: str) -> ast.Module | None:
     """
     if _session_depth == 0:
         try:
-            return parse_paused(source, str(path))
+            return ast.parse(source, filename=str(path))
         except SyntaxError:
             return None
     per_path = _trees.setdefault(str(path), {})
     tree = per_path.get(source, _MISSING)
     if tree is _MISSING:
         try:
-            tree = parse_paused(source, str(path))
+            tree = ast.parse(source, filename=str(path))
         except SyntaxError:
             tree = None
         per_path[source] = tree
@@ -253,10 +234,9 @@ def python_ast_cache_session() -> Iterator[None]:
     and releases everything it cached, while the same pass nested inside an
     analyzer run neither inherits stale entries nor drops the run's.
     """
-    global _session_depth, _heap_frozen, _host_froze_heap
+    global _session_depth
     if _session_depth == 0:
         clear_python_ast_cache()
-        _host_froze_heap = gc.get_freeze_count() > 0
     _session_depth += 1
     try:
         yield
@@ -264,26 +244,6 @@ def python_ast_cache_session() -> Iterator[None]:
         _session_depth -= 1
         if _session_depth == 0:
             clear_python_ast_cache()
-            if _heap_frozen:
-                _heap_frozen = False
-                gc.unfreeze()
-
-
-def freeze_run_heap() -> None:
-    """Keep objects alive now out of cyclic collections until the session ends.
-
-    In a run, file results and parsed trees live until the end, and once the
-    heap reaches gigabytes the full collections that keep walking them cost
-    more than the analysis. Reference counting still frees acyclic garbage,
-    and the outermost session hands everything back to the collector. A host
-    process that froze objects itself is left alone, since unfreezing would
-    release its objects too.
-    """
-    global _heap_frozen
-    if _session_depth == 0 or _host_froze_heap:
-        return
-    gc.freeze()
-    _heap_frozen = True
 
 
 def in_python_ast_cache_session() -> bool:
