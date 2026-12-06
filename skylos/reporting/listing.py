@@ -307,6 +307,7 @@ def github_feedback_result(result):
 
 NONBLOCKING_REVIEW_RULES = frozenset({"SKY-D324", "SKY-D325"})
 _SCOPED_GATE_REVIEWS = {
+    "SKY-D312": ("dependency_script_policy", "dependency_script_policy", "unresolved"),
     "SKY-G206": ("generated_protobuf", "go_source", "generated_protobuf_descriptor"),
 }
 

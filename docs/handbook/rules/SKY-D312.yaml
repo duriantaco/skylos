@@ -3,17 +3,18 @@ title: JavaScript install runs dependency scripts in CI
 family: ci-cd
 severity: HIGH
 severity_note: >-
-  The catalog lists HIGH, but the detector reports every finding as
-  MEDIUM, whether or not the job holds secrets or a write token.
+  The catalog lists HIGH. An install that allows dependency scripts
+  reports MEDIUM. An unresolved Bun default trust list is a LOW review item.
 languages: [GitHub Actions workflows, composite actions]
 gate:
   full: counted
+  note: Unresolved Bun trust-list reviews stay outside gate counts.
 
 what_it_is: >-
   `npm ci`, `npm install`, `yarn install`, `pnpm install` and
   `bun install` can run each dependency's lifecycle scripts, such as
-  `postinstall`, while installing. SKY-D312 reports such an install in a
-  workflow `run:` block that does not pass `--ignore-scripts`.
+  `postinstall`, while installing. SKY-D312 reports installs in a workflow
+  `run:` block when the effective package-manager policy allows scripts.
 
 why_it_matters: >-
   A compromised dependency's `postinstall` script runs inside the job,
@@ -101,25 +102,31 @@ how_skylos_decides:
     or `bun` followed by `ci` or `install`. `--ignore-scripts` before any
     ` #` comment on that line clears it.
   - >-
-    Reads the package manager's own policy. `bun install` runs dependency
-    scripts only for `trustedDependencies`, so it is not reported. In a
-    workflow under `.github/workflows`, the project is the nearest folder
-    with a `package.json` at or above the step's `working-directory` (the
-    step's, the job's or the workflow's default): pnpm 10 or later (the
-    `version` of an earlier `pnpm/action-setup` step, else the
-    `packageManager` field; unless `dangerouslyAllowAllBuilds` is on),
-    `ignore-scripts=true` in the project's `.npmrc` (npm, pnpm, yarn 1),
-    `ignore-scripts true` in `.yarnrc`, `enableScripts: false` in
-    `.yarnrc.yml`, or `npm_config_ignore_scripts: true` in the step's
-    `env` clear it. A composite action runs in its caller's checkout: one
-    under the repository's `.github` folder that a workflow of the same
-    repository calls as `uses: ./<folder>` reads that repository's
-    policy. Any other composite action and a global install (`-g`) are
-    judged by the line and `env` alone.
+    In a workflow, the project is the nearest folder with a
+    `package.json` at or above the effective `working-directory`.
+    For Bun, explicit `trustedDependencies` entries allow scripts and an
+    empty list keeps them blocked. `install.ignoreScripts = true` in
+    `bunfig.toml` disables them. When there are dependencies and the
+    project's list is absent, the built-in approvals depend on the Bun
+    version and lockfile. Skylos keeps that case visible for LOW review.
   - >-
-    Takes the first install in each `run:` block that runs dependency
-    scripts and reports MEDIUM on its line, searching from the step's
-    `run:` key.
+    For pnpm, uses the `version` of an earlier `pnpm/action-setup` step
+    or the project's `packageManager` field. For pnpm 10 and later,
+    dependency scripts are blocked by default. Skylos checks
+    `dangerouslyAllowAllBuilds`, true `allowBuilds` entries, the pnpm 10
+    settings `onlyBuiltDependencies` and `onlyBuiltDependenciesFile`,
+    and `permissions` entries with `build: true` in newer configurations.
+    An older or unknown pnpm version does not establish a default block.
+  - >-
+    Also checks `ignore-scripts=true` in `.npmrc`, the applicable
+    `npm_config_ignore_scripts` environment setting, `ignore-scripts true`
+    in `.yarnrc` and `enableScripts: false` in `.yarnrc.yml`. A composite
+    action reads repository policy when a workflow in that repository calls
+    it locally from under `.github`. Other composite actions and global
+    installs use the command and environment available to the check.
+  - >-
+    Reports at most one install per `run:` block. An install that allows
+    scripts takes precedence over an unresolved Bun policy.
 
 source_refs:
   - path: skylos/rules/config/cicd/github_actions.py

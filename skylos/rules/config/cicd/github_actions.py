@@ -3031,30 +3031,37 @@ def _scan_js_install_scripts(
         run_body = step.get("run")
         if not isinstance(run_body, str):
             continue
-        match = _first_script_running_install(
+        selected = _first_install_with_script_review(
             data, step, step_path, run_body, repository
         )
-        if match is None:
+        if selected is None:
             continue
+        match, allows_scripts = selected
         run_line = source.line_for_path((*step_path, "run")) if source else None
-        _add_finding(
-            findings,
-            lines,
-            _finding(
-                rule_id=rule_id,
-                name="github-actions-js-install-scripts",
-                message=(
-                    "JavaScript package installation runs lifecycle scripts. Use "
-                    "--ignore-scripts in workflows unless install scripts are required."
-                ),
-                file=path,
-                line=_line_for_contains(
-                    lines, match.group(0).strip(), start=run_line or 1
-                ),
-                severity="MEDIUM",
-                value=match.group(0).strip(),
-            ),
-        )
+        command = match.group(0).strip()
+        line = _line_for_contains(lines, command, start=run_line or 1)
+        _add_finding(findings, lines, _install_script_finding(path, line, command, allows_scripts))
+
+
+def _install_script_finding(path: Path, line: int, command: str, allows_scripts: bool):
+    finding = _finding(
+        rule_id="SKY-D312",
+        name="github-actions-js-install-scripts",
+        message=(
+            "JavaScript package installation allows dependency lifecycle scripts. "
+            "Use --ignore-scripts unless the workflow requires them."
+            if allows_scripts
+            else "Review which dependency lifecycle scripts this installation can run."
+        ),
+        file=path,
+        line=line,
+        severity="MEDIUM" if allows_scripts else "LOW",
+        value=command,
+    )
+    if not allows_scripts:
+        finding["review_item"] = {"kind": "dependency_script_policy", "blocking": False}
+        finding["metadata"] = {"dependency_script_policy": "unresolved"}
+    return finding
 
 
 def _workflow_repository_root(path: Path) -> Path | None:
@@ -3065,44 +3072,50 @@ def _workflow_repository_root(path: Path) -> Path | None:
     return workflows.parent.parent
 
 
-def _first_script_running_install(
+def _step_install_context(data, step, step_path):
+    if step_path[0] != "jobs":
+        steps = data["runs"]["steps"]
+        return [data.get("env"), step.get("env")], step.get("working-directory"), steps
+    job = data["jobs"][step_path[1]]
+    directory = next(
+        (
+            value
+            for value in (
+                step.get("working-directory"),
+                _default_run_setting(job, "working-directory"),
+                _default_run_setting(data, "working-directory"),
+            )
+            if value is not None
+        ),
+        None,
+    )
+    return _env_layers(data, job, step), directory, job["steps"]
+
+
+def _first_install_with_script_review(
     data: dict[str, Any],
     step: dict[str, Any],
     step_path: tuple[Any, ...],
     run_body: str,
     repository: Path | None,
 ):
-    job = data["jobs"][step_path[1]] if step_path[0] == "jobs" else None
-    container = job if job is not None else data["runs"]
-    pnpm_major = pnpm_setup_major(container["steps"][: step_path[-1]])
-    if job is None:
-        layers: list[Any] = [data.get("env"), step.get("env")]
-        directory = step.get("working-directory")
-    else:
-        layers = _env_layers(data, job, step)
-        directory = next(
-            (
-                value
-                for value in (
-                    step.get("working-directory"),
-                    _default_run_setting(job, "working-directory"),
-                    _default_run_setting(data, "working-directory"),
-                )
-                if value is not None
-            ),
-            None,
-        )
+    layers, directory, steps = _step_install_context(data, step, step_path)
+    pnpm_major = pnpm_setup_major(steps[: step_path[-1]])
+    first_unresolved = None
     for match in INSTALL_COMMAND_RE.finditer(run_body):
-        if runs_dependency_scripts(
+        policy = runs_dependency_scripts(
             match.group("manager").lower(),
             match.group("args"),
             root=repository,
             working_directory=directory,
             env_layers=layers,
             pnpm_major=pnpm_major,
-        ):
-            return match
-    return None
+        )
+        if policy is True:
+            return match, True
+        if policy is None and first_unresolved is None:
+            first_unresolved = match
+    return (first_unresolved, False) if first_unresolved is not None else None
 
 
 def _scan_privileged_job_timeouts(

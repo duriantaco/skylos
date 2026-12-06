@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from skylos.reporting.listing import is_gate_exempt_review
 from skylos.rules.config.cicd.github_actions import scan_github_actions
 from test.fixture_paths import write_fixture
 
@@ -127,6 +128,81 @@ def test_the_working_directory_selects_the_project(tmp_path):
 )
 def test_installs_that_run_dependency_scripts_stay_reported(tmp_path, run, files):
     assert len(_rules(tmp_path, _workflow(run), "SKY-D312", files)) == 1
+
+
+@pytest.mark.parametrize(
+    ("run", "files"),
+    [
+        ("bun install", {"package.json": '{"trustedDependencies": ["example-addon"]}'}),
+        (
+            "pnpm install",
+            {
+                "package.json": _package("pnpm@10.8.0"),
+                "pnpm-workspace.yaml": "onlyBuiltDependencies:\n  - example-addon\n",
+            },
+        ),
+        (
+            "pnpm install",
+            {
+                "package.json": _package("pnpm@11.0.0"),
+                "pnpm-workspace.yaml": "allowBuilds:\n  example-addon: true\n",
+            },
+        ),
+    ],
+)
+def test_install_policy_counts_approved_dependency_scripts(tmp_path, run, files):
+    findings = _rules(tmp_path, _workflow(run), "SKY-D312", files)
+    assert [finding["severity"] for finding in findings] == ["MEDIUM"]
+    assert not is_gate_exempt_review(findings[0])
+    disabled = tmp_path / "disabled"
+    disabled.mkdir()
+    assert _rules(disabled, _workflow(run + " --ignore-scripts"), "SKY-D312", files) == []
+
+
+@pytest.mark.parametrize(
+    ("env_name", "npmrc", "ignore_config", "reported"),
+    [
+        ("NPM_CONFIG_IGNORE_SCRIPTS", "ignore-scripts=true\n", "", True),
+        ("PNPM_CONFIG_IGNORE_SCRIPTS", "", "", False),
+        (None, "", "ignoreScripts: true\n", False),
+    ],
+)
+def test_pnpm_11_uses_its_own_script_settings(tmp_path, env_name, npmrc, ignore_config, reported):
+    workflow = _workflow("pnpm install")
+    if env_name:
+        workflow = f"env:\n  {env_name}: 'true'\n" + workflow
+    files = {
+        "package.json": _package("pnpm@11.0.0"),
+        "pnpm-workspace.yaml": ignore_config + "allowBuilds:\n  example-addon: true\n",
+        ".npmrc": npmrc,
+    }
+    findings = _rules(tmp_path, workflow, "SKY-D312", files)
+    assert bool(findings) == reported
+
+
+@pytest.mark.parametrize("step_disables", [True, False])
+def test_install_uses_the_steps_ignore_scripts_setting(tmp_path, step_disables):
+    workflow = (
+        "env:\n  NPM_CONFIG_IGNORE_SCRIPTS: "
+        f"'{str(not step_disables).lower()}'\n"
+        + HEADER
+        + "      - run: npm ci\n        env:\n          NPM_CONFIG_IGNORE_SCRIPTS: "
+        f"'{str(step_disables).lower()}'\n"
+    )
+    findings = _rules(tmp_path, workflow, "SKY-D312")
+    assert bool(findings) == (not step_disables)
+
+
+def test_bun_default_trust_policy_is_a_review_when_dependencies_are_present(tmp_path):
+    files = {"package.json": '{"dependencies": {"example-addon": "1.0.0"}}'}
+    findings = _rules(tmp_path, _workflow("bun install"), "SKY-D312", files)
+    assert len(findings) == 1
+    assert is_gate_exempt_review(findings[0])
+    assert findings[0]["severity"] == "LOW"
+    assert findings[0]["review_item"] == {
+        "kind": "dependency_script_policy",
+        "blocking": False,
+    }
 
 
 def test_the_finding_points_at_the_install_not_an_earlier_comment(tmp_path):
