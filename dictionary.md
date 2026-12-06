@@ -463,9 +463,14 @@ local provenance record includes `validation_uncertainty`; this does not
 change severity, source evidence or gate behavior.
 A path whose only proven source is the program operator (a CLI
 argument or environment variable) is suppressed, unless a project process
-launch passes untrusted arguments. An exclusive create (`open(p, "x")`,
-`os.open` with the `os` module's `O_CREAT | O_EXCL`) cannot follow a final
-symlink, so D324/D325 skip it while D215 still checks it.
+launch passes untrusted arguments. `x.parse_args()` on a parser one file
+cannot type (built by a helper, configured with subparsers or defaults) is
+traced through the project like a naming convention: an argparse parser or
+subclass is operator input, a flask-restful/flask-restx `reqparse` or webargs
+parser is request data, any other parser is unknown, and an argument vector
+or namespace passed explicitly keeps its own sources. An exclusive create
+(`open(p, "x")`, `os.open` with the `os` module's `O_CREAT | O_EXCL`) cannot
+follow a final symlink, so D324/D325 skip it while D215 still checks it.
 An `os.open` call proven to include the native `O_DIRECTORY` flag and only
 read access opens a directory descriptor, so it is not a D325 file-content
 read. D215 still checks its path; unknown flags and a fallback such as
