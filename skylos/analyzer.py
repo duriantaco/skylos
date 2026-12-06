@@ -1255,10 +1255,8 @@ def _scan_secret_lines(task, lines, encoding):
 
 def _scan_secret_file(task: _SecretFileTask) -> _SecretFileResult:
     try:
-        if task.check_shell:
-            check_source_file_size(task.file, task.max_file_bytes)
-            if not _file_starts_like_shell_script(task.file):
-                return _SecretFileResult()
+        if task.check_shell and not _file_starts_like_shell_script(task.file):
+            return _SecretFileResult()
         lines, encoding = _secret_file_lines(task)
         if lines is None:
             return _SecretFileResult(error=_secret_read_error(task))
@@ -5034,9 +5032,6 @@ class Skylos:
                 f for f in files
                 if f.suffix.lower() != ".sql" or str(f.absolute()) in changed_sql
             ]
-        max_file_bytes = resolve_max_file_bytes(max_file_bytes)
-        files, size_errors = partition_source_files(files, max_file_bytes)
-        oversized_sources = {error["file"] for error in size_errors}
         self._generated_file_scope = None
         if skip_generated and files:
             files, self._generated_file_scope = _skip_generated_files(
@@ -5046,6 +5041,9 @@ class Skylos:
                 generated_keep_paths,
                 changed_files=changed_source_paths,
             )
+        max_file_bytes = resolve_max_file_bytes(max_file_bytes)
+        files, size_errors = partition_source_files(files, max_file_bytes)
+        oversized_sources = {error["file"] for error in size_errors}
         start_phase(progress_callback, "scan preparation")
         verification_surface_root = _verification_surface_root(
             path,

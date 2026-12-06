@@ -158,6 +158,32 @@ def test_oversized_sources_stay_out_of_prepass_and_secrets(tmp_path, monkeypatch
     assert {row["kind"] for row in result["analysis_errors"]} == {"file_too_large"}
 
 
+def test_out_of_scope_files_never_become_size_gaps(tmp_path, monkeypatch):
+    vendored = tmp_path / "static" / "lib" / "vendor.min.js"
+    vendored.parent.mkdir(parents=True)
+    vendored.write_text("var a=1;" * 40, encoding="utf-8")
+    (tmp_path / "LICENSE").write_text("Permission is granted.\n" * 10, encoding="utf-8")
+    (tmp_path / "deploy").write_text("#!/bin/sh\n" + "# step\n" * 40, encoding="utf-8")
+    (tmp_path / "app.js").write_text("// ordinary\n" * 20, encoding="utf-8")
+    (tmp_path / "small.py").write_text("value = 1\n", encoding="utf-8")
+    monkeypatch.setenv("SKYLOS_JOBS", "1")
+
+    result = json.loads(
+        analyzer.analyze(
+            str(tmp_path),
+            enable_secrets=True,
+            enable_dead_code=False,
+            skip_generated=True,
+            max_file_bytes=128,
+            file_timeout=0,
+        )
+    )
+
+    assert sorted(
+        (Path(row["file"]).name, row["kind"]) for row in result["analysis_errors"]
+    ) == [("app.js", "file_too_large"), ("deploy", "file_too_large")]
+
+
 def test_all_oversized_sources_keep_coverage_errors(tmp_path):
     source = tmp_path / "oversized.py"
     source.write_text("#" * 129, encoding="utf-8")
