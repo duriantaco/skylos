@@ -3,6 +3,7 @@ from pathlib import Path
 
 from skylos.analyzer import analyze
 from skylos.analysis.errors import analysis_result_incomplete
+from skylos.visitors.languages import rust as rust_scanner
 from skylos.visitors.languages.rust import _parse_error, scan_rust_file
 
 
@@ -46,14 +47,14 @@ def test_missing_rust_source_returns_error_metadata(tmp_path):
 def test_rust_source_read_failure_makes_analyzer_incomplete(tmp_path, monkeypatch):
     path = tmp_path / "main.rs"
     path.write_text("fn main() {}\n")
-    original = Path.read_bytes
+    original = rust_scanner.read_scanned_bytes
 
     def read_bytes(file):
-        if file.resolve() == path.resolve():
+        if Path(file).resolve() == path.resolve():
             raise OSError("source became unreadable")
         return original(file)
 
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(rust_scanner, "read_scanned_bytes", read_bytes)
     report = json.loads(analyze(str(tmp_path)))
     assert analysis_result_incomplete(report)
     assert any(

@@ -7,7 +7,7 @@ import os
 import shutil
 import stat
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -20,6 +20,21 @@ PROJECT_CACHE_LOCK_STALE_SECONDS = 3600.0
 
 
 UTF8_BOM = "\ufeff"
+# A read request preallocates its whole size, so a configured limit near
+# sys.maxsize must be read in pieces.
+_READ_CHUNK_SIZE = 1 << 20
+
+
+def read_at_most(handle, size: int):
+    """Read up to ``size`` bytes or characters from an open file."""
+    if size <= _READ_CHUNK_SIZE:
+        return handle.read(size)
+    parts = [handle.read(_READ_CHUNK_SIZE)]
+    size -= len(parts[0])
+    while size > 0 and parts[-1]:
+        parts.append(handle.read(min(size, _READ_CHUNK_SIZE)))
+        size -= len(parts[-1])
+    return parts[0][:0].join(parts)
 
 
 def strip_utf8_bom(text: str) -> str:
@@ -37,7 +52,13 @@ def read_text_no_symlink(
     errors: str | None = None,
     newline: str | None = None,
     prefix: bool = False,
+    too_large: Callable[[int], object] | None = None,
 ) -> str | None:
+    """Read a regular file without following a final symlink.
+
+    Returns None when the file is unsafe, unreadable or over ``max_bytes``.
+    ``too_large`` receives the observed size in the last case only.
+    """
     if _invalid_read_limit(max_bytes, prefix):
         return None
     try:
@@ -63,7 +84,7 @@ def read_text_no_symlink(
         if not stat.S_ISREG(stat_result.st_mode):
             return None
         if not prefix and max_bytes is not None and stat_result.st_size > max_bytes:
-            return None
+            return _over_limit(too_large, stat_result.st_size)
         if prefix:
             return _decode_text_prefix(
                 os.read(fd, max_bytes),
@@ -79,7 +100,9 @@ def read_text_no_symlink(
             newline=newline,
         ) as handle:
             fd = None
-            text = handle.read() if max_bytes is None else handle.read(max_bytes + 1)
+            text = (
+                handle.read() if max_bytes is None else read_at_most(handle, max_bytes + 1)
+            )
     except (OSError, UnicodeError):
         return None
     finally:
@@ -89,13 +112,7 @@ def read_text_no_symlink(
             except OSError:
                 pass
 
-    if max_bytes is None:
-        return text
-    encoded_errors = errors or "strict"
-    encoded = text.encode(encoding, encoded_errors)
-    if len(encoded) > max_bytes:
-        return None
-    return text
+    return _text_within_limit(text, max_bytes, encoding, errors, too_large)
 
 
 def read_project_text_no_symlink(
@@ -107,11 +124,13 @@ def read_project_text_no_symlink(
     errors: str | None = None,
     newline: str | None = None,
     prefix: bool = False,
+    too_large: Callable[[int], object] | None = None,
 ) -> str | None:
     """Read a scoped regular file, optionally only a bounded text prefix.
 
     Prefix mode keeps the no-follow checks and decodes at most ``max_bytes``
     raw bytes without requiring the whole source file to fit that limit.
+    ``too_large`` is called as in ``read_text_no_symlink``.
     """
     if _invalid_read_limit(max_bytes, prefix):
         return None
@@ -128,6 +147,7 @@ def read_project_text_no_symlink(
             errors=errors,
             newline=newline,
             prefix=prefix,
+            too_large=too_large,
         )
 
     directory_fd: int | None = None
@@ -147,10 +167,11 @@ def read_project_text_no_symlink(
             flags |= os.O_CLOEXEC
         file_fd = os.open(relative.parts[-1], flags, dir_fd=directory_fd)
         file_stat = os.fstat(file_fd)
-        if not stat.S_ISREG(file_stat.st_mode) or (
+        regular = stat.S_ISREG(file_stat.st_mode)
+        if not regular or (
             not prefix and max_bytes is not None and file_stat.st_size > max_bytes
         ):
-            return None
+            return _over_limit(too_large if regular else None, file_stat.st_size)
         if prefix:
             return _decode_text_prefix(
                 os.read(file_fd, max_bytes),
@@ -166,20 +187,37 @@ def read_project_text_no_symlink(
             newline=newline,
         ) as handle:
             file_fd = None
-            text = handle.read() if max_bytes is None else handle.read(max_bytes + 1)
+            text = (
+                handle.read() if max_bytes is None else read_at_most(handle, max_bytes + 1)
+            )
     except (OSError, UnicodeError):
         return None
     finally:
         _close_file_descriptor(file_fd)
         _close_file_descriptor(directory_fd)
 
+    return _text_within_limit(text, max_bytes, encoding, errors, too_large)
+
+
+def _text_within_limit(
+    text: str,
+    max_bytes: int | None,
+    encoding: str,
+    errors: str | None,
+    too_large: Callable[[int], object] | None,
+) -> str | None:
     if max_bytes is None:
         return text
-    encoded_errors = errors or "strict"
-    encoded = text.encode(encoding, encoded_errors)
+    encoded = text.encode(encoding, errors or "strict")
     if len(encoded) > max_bytes:
-        return None
+        return _over_limit(too_large, len(encoded))
     return text
+
+
+def _over_limit(too_large: Callable[[int], object] | None, size: int) -> None:
+    if too_large is not None:
+        too_large(size)
+    return None
 
 
 def _invalid_read_limit(max_bytes: int | None, prefix: bool) -> bool:
@@ -243,6 +281,7 @@ def _read_project_text_fallback(
     errors: str | None,
     newline: str | None,
     prefix: bool = False,
+    too_large: Callable[[int], object] | None = None,
 ) -> str | None:
     current = root
     try:
@@ -261,6 +300,7 @@ def _read_project_text_fallback(
         errors=errors,
         newline=newline,
         prefix=prefix,
+        too_large=too_large,
     )
 
 

@@ -6,8 +6,9 @@ from pathlib import Path
 import pytest
 
 from skylos.analyzer import analyze
-from skylos.engines.go_runner import GoEngineError, run_go_engine_for_module
+from skylos.engines.go_runner import run_go_engine_for_module
 from skylos.visitors.languages.go import clear_go_cache
+from skylos.visitors.languages.go import go as go_module
 from skylos.visitors.languages.go.go import scan_go_file
 
 
@@ -164,5 +165,20 @@ def test_go_source_scope_rejects_invalid_inventory(tmp_path, monkeypatch, kind):
         selected.append(str(link))
     else:
         selected.remove(str(main))
-    with pytest.raises(GoEngineError, match="Invalid admitted Go source scope"):
-        scan_go_file(main, {}, go_scan_scope=(str(root), tuple(selected)))
+    engine_runs = []
+    monkeypatch.setattr(
+        go_module,
+        "run_go_engine_for_module",
+        lambda *args, **kwargs: engine_runs.append(args),
+    )
+    clear_go_cache()
+    try:
+        result = scan_go_file(main, {}, go_scan_scope=(str(root), tuple(selected)))
+        failures = go_module.get_go_engine_failures()
+    finally:
+        clear_go_cache()
+    assert engine_runs == []
+    assert (result[0], result[1], result[7]) == ([], [], [])
+    assert [(row["reason"], row["files"]) for row in failures] == [
+        ("Invalid admitted Go source scope", [str(main)])
+    ]

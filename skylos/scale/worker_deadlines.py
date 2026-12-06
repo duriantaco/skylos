@@ -7,6 +7,7 @@ from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import TIMEOUT_MAX, current_thread, main_thread
@@ -17,6 +18,11 @@ from skylos.scale.safe_spawn import no_cwd_imports_in_children
 logger = logging.getLogger("Skylos")
 DEFAULT_FILE_TIMEOUT = 30.0
 _DEFAULT_WORKER_IDLE_TIMEOUT = 300.0
+# Missing temporary directories, process or descriptor limits, absent
+# semaphores and the Windows worker cap all surface as one of these.
+_POOL_START_ERRORS = (ImportError, OSError, RuntimeError, ValueError)
+# Pool stop reason: no worker process could start.
+_UNAVAILABLE = "unavailable"
 
 
 class WorkerCrash:
@@ -81,6 +87,8 @@ def worker_idle_timeout():
 
 def abort_pool(executor, *, kill=False):
     processes = list((getattr(executor, "_processes", None) or {}).values())
+    manager = getattr(executor, "_executor_manager_thread", None)
+    results = getattr(executor, "_result_queue", None)
     try:
         executor.shutdown(wait=False, cancel_futures=True)
     except Exception:
@@ -99,6 +107,27 @@ def abort_pool(executor, *, kill=False):
             process.join(timeout=max(0, join_deadline - monotonic()))
         except Exception:
             logger.debug("could not join a scan worker", exc_info=True)
+    if manager is not None:
+        manager.join(timeout=max(0, join_deadline - monotonic()))
+        if manager.is_alive():
+            return
+    _release_stopped_pool(processes, results)
+
+
+def _release_stopped_pool(processes, results):
+    # A waiting shutdown closes these; an aborted one leaves them to garbage
+    # collection, which an embedding caller may have disabled.
+    try:
+        if results is not None:
+            results.close()
+    except Exception:
+        logger.debug("could not close the scan result queue", exc_info=True)
+    for process in processes:
+        try:
+            if process.exitcode is not None:
+                process.close()
+        except Exception:
+            logger.debug("could not release a scan worker", exc_info=True)
 
 
 _start_events = None
@@ -151,6 +180,10 @@ class _PoolOptions:
     activity: object
 
 
+def _report_finish(done, future):
+    done.put((future, monotonic()))
+
+
 class _FilePool:
     def __init__(self, options, workers, tasks, results):
         self.options = options
@@ -162,28 +195,38 @@ class _FilePool:
         self.failed = []
         self.reason = None
         self.last_completion = monotonic()
+        self.workers = workers
+        self.start_events = None
+        self.started = {}
+        self.executor = None
+
+    def _start(self):
         context = (
             multiprocessing.get_context("spawn")
             if current_thread() is not main_thread()
             else multiprocessing.get_context()
         )
         self.start_events = context.SimpleQueue()
-        self.started = {}
         self.executor = ProcessPoolExecutor(
-            max_workers=workers,
+            max_workers=self.workers,
             mp_context=context,
             initializer=_init_worker,
             initargs=(
                 self.start_events,
-                options.worker,
-                options.initializer,
-                options.initargs,
+                self.options.worker,
+                self.options.initializer,
+                self.options.initargs,
             ),
         )
 
     def run(self):
         finished = False
         try:
+            try:
+                self._start()
+            except _POOL_START_ERRORS:
+                self._unavailable()
+                return [], self.failed, self.reason
             if self.options.activity is not None:
                 self.options.activity(self._active_paths)
             self._fill()
@@ -195,13 +238,29 @@ class _FilePool:
         finally:
             self.active.clear()
             try:
-                if finished:
-                    self.executor.shutdown(wait=True)
-                else:
-                    abort_pool(self.executor, kill=True)
+                self._stop(finished)
             finally:
                 if self.options.activity is not None:
                     self.options.activity(None)
+
+    def _stop(self, finished):
+        try:
+            if finished:
+                self.executor.shutdown(wait=True)
+            elif self.executor is not None:
+                abort_pool(self.executor, kill=True)
+        finally:
+            if self.start_events is not None:
+                # Release the pipe now rather than when this pool is collected.
+                self.start_events.close()
+
+    def _unavailable(self):
+        logger.warning(
+            "Scan worker processes could not start; analysing files in this "
+            "process without the per-file deadline",
+            exc_info=logger.isEnabledFor(logging.DEBUG),
+        )
+        self.reason = _UNAVAILABLE
 
     def _active_paths(self):
         return tuple(
@@ -227,11 +286,16 @@ class _FilePool:
                 self.reason = "broken"
                 self.failed.append(task)
                 return
+            except _POOL_START_ERRORS:
+                # A worker failed to start on submission, so this pool can
+                # never return the file's result.
+                self.tasks.requeue([task])
+                self._unavailable()
+                return
             self.active[future] = (slot, task)
-            future.add_done_callback(self._task_finished)
-
-    def _task_finished(self, future):
-        self.done.put((future, monotonic()))
+            # Abandoned futures outlive the pool; their callbacks must not
+            # keep its pipe and semaphores alive.
+            future.add_done_callback(partial(_report_finish, self.done))
 
     def _step(self):
         while True:
@@ -323,6 +387,19 @@ def _retry_file(task, options, results):
             options.progress(task.path)
 
 
+def _run_in_process(queue, options, results):
+    """Finish queued files here, as an unguarded scan would."""
+    while (task := queue.take()) is not None:
+        try:
+            value = options.worker(task.job)
+        except Exception:
+            logger.debug("File analysis failed for %s", task.path, exc_info=True)
+            value = WorkerCrash(str(task.path))
+        results[task.number] = (task.path, value)
+        if options.progress is not None:
+            options.progress(task.path)
+
+
 def _run_in_pools(tasks, options, workers):
     results = {}
     queue = _TaskQueue(tasks)
@@ -332,12 +409,14 @@ def _run_in_pools(tasks, options, workers):
             unfinished, failed, reason = _FilePool(
                 options, workers, queue, results
             ).run()
-            if reason == "file":
+            if reason in ("file", _UNAVAILABLE):
                 queue.requeue(unfinished)
             else:
                 failed.extend(unfinished)
             for task in failed:
                 _retry_file(task, options, results)
+            if reason == _UNAVAILABLE:
+                _run_in_process(queue, options, results)
     return [results[number] for number in range(len(results))]
 
 

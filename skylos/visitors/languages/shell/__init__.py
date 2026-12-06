@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from skylos.analysis.source_limits import read_scanned_text
+
 from .danger import scan_danger
 
 
@@ -51,10 +53,7 @@ def scan_shell_file(
         path = Path(file_path)
         if path.suffix.lower() not in SHELL_SOURCE_EXTS:
             raise ValueError("unsupported shell path")
-        source = path.read_text(  # skylos: ignore[SKY-D215] analyzer reads discovered shell source files
-            encoding="utf-8",
-            errors="ignore",
-        )
+        source = read_scanned_text(path, encoding="utf-8", errors="ignore")
     except Exception:
         return _empty_result(config)
 

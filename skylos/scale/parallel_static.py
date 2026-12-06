@@ -1,3 +1,5 @@
+import inspect
+import io
 import logging
 import os
 import pickle
@@ -393,12 +395,38 @@ def _worker(
     return str(file_path), out
 
 
+class _MainModuleReference(pickle.PicklingError):
+    pass
+
+
+class _WorkerPayloadPickler(pickle.Pickler):
+    def persistent_id(self, obj):
+        # A spawned worker cannot import a class or function defined in an
+        # interactive or ``python -c`` main module, though pickling succeeds.
+        if isinstance(obj, type) or inspect.isroutine(obj):
+            if getattr(obj, "__module__", None) == "__main__":
+                raise _MainModuleReference(obj)
+        return None
+
+
 def _crosses_processes(extra_visitors):
     try:
-        pickle.dumps(extra_visitors)
+        _WorkerPayloadPickler(io.BytesIO()).dump(extra_visitors)
     except (pickle.PicklingError, AttributeError, TypeError):
         return False
     return True
+
+
+def _process_plan(files, jobs, worker_fn, file_timeout, extra_visitors):
+    """The job count and file deadline the extra visitors allow."""
+    jobs = _static_job_count(files, jobs, worker_fn)
+    if (file_timeout or jobs > 1) and not _crosses_processes(extra_visitors):
+        logger.warning(
+            "Extra visitors cannot be sent to worker processes; "
+            "scanning in this process without worker deadlines"
+        )
+        return 1, 0
+    return jobs, file_timeout
 
 
 def _go_file_facts(files, project_root, max_file_bytes, progress_callback):
@@ -423,12 +451,12 @@ def _go_file_facts(files, project_root, max_file_bytes, progress_callback):
     facts = {}
     for file in go_files:
         with active_file(progress_callback, file):
-            try:
-                facts[str(file)] = collect_go_file_facts(
-                    file, go_scan_scope=scope, max_file_bytes=limit
-                )
-            except Exception:
-                logger.debug("Go module analysis failed for %s", file, exc_info=True)
+            # Engine and scope failures are recorded here. Every Go file
+            # needs facts: a worker without them would rerun the engine
+            # unscoped, where its failures are never reported.
+            facts[str(file)] = collect_go_file_facts(
+                file, go_scan_scope=scope, max_file_bytes=limit
+            )
     return facts
 
 
@@ -461,14 +489,9 @@ def run_proc_file_parallel(
     file_timeout=None,
     max_file_bytes=None,
 ):
-    file_timeout = optional_file_timeout(file_timeout)
-    if file_timeout and not _crosses_processes(extra_visitors):
-        logger.warning(
-            "Extra visitors cannot be sent to worker processes; "
-            "scanning without the per-file deadline"
-        )
-        file_timeout = 0
-    jobs = _static_job_count(files, jobs, _worker_fn)
+    jobs, file_timeout = _process_plan(
+        files, jobs, _worker_fn, optional_file_timeout(file_timeout), extra_visitors
+    )
     proc_kwargs = {
         "extra_visitors": extra_visitors,
         "collect_clone_fragments": collect_clone_fragments,

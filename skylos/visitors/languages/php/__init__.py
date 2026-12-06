@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from skylos.analysis.source_limits import read_scanned_bytes
+
 from .blade import blade_template_refs
 from .core import PhpCore
 from .danger import blade_raw_echo_findings, blade_raw_echo_source, scan_danger
@@ -92,7 +94,7 @@ def scan_php_file(
         path = Path(file_path)
         if path.suffix.lower() not in PHP_SOURCE_EXTS:
             raise ValueError("unsupported PHP path")
-        source = path.read_bytes()
+        source = read_scanned_bytes(path)
     except Exception:
         return _empty_result(config)
 

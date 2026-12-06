@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from skylos.analysis.source_limits import read_scanned_bytes
+
 from .core import JavaCore
 from .danger import scan_danger
 from .quality import scan_quality
@@ -30,8 +32,7 @@ def scan_java_file(
         config = {}
 
     try:
-        with open(file_path, "rb") as f:
-            source = f.read()
+        source = read_scanned_bytes(file_path)
     except Exception:
         return (
             [],

@@ -109,12 +109,35 @@ def _typescript_inline_ignores(
     return directive_ignores(comments, line_count)
 
 
+def _parsed_inline_ignores(file_path, source: bytes):
+    # The same checks follow the parse in _typescript_inline_ignores; running
+    # them first skips a parse that cannot yield a directive.
+    if not _SKYLOS_BYTES_RE.search(source) or _UNSUPPORTED_LINE_ENDING_RE.search(source):
+        return set(), {}
+    return _typescript_inline_ignores(TypeScriptCore(file_path, source).root_node, source)
+
+
 def typescript_source_inline_ignores(
     file_path, source: bytes
 ) -> tuple[set[int], dict[int, set[str]]]:
     """Directives from a parse of ``source`` alone, without file analysis."""
-    source = ecmascript_parser_bytes(source)
-    return _typescript_inline_ignores(TypeScriptCore(file_path, source).root_node, source)
+    return _parsed_inline_ignores(file_path, ecmascript_parser_bytes(source))
+
+
+def recovered_typescript_source(file_path: str, raw: bytes):
+    """Source lines and directives as ``scan_typescript_file`` reports them.
+
+    Lines are ``None`` where that scan reports none.
+    """
+    if is_minified_js_source(file_path, b""):
+        return None, (set(), {})
+    try:
+        source = ecmascript_parser_bytes(raw)
+    except UnicodeError:
+        return None, (set(), {})
+    if is_minified_js_source(file_path, source):
+        return None, (set(), {})
+    return _typescript_source_lines(source), _parsed_inline_ignores(file_path, source)
 
 
 def _typescript_source_lines(source: bytes) -> list[str]:

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import tomllib
 
+from skylos.analysis.source_limits import read_scanned_text_no_symlink
 from skylos.core.safe_cache_io import read_project_text_no_symlink, strip_utf8_bom
 
 POSTGRES_DUMP_BYTE_LIMIT = 16_000_000
@@ -68,8 +69,12 @@ def analyze_sql_file(file, cfg, project_root):
     if dialect != "postgresql":
         return [], {**coverage, "status": "unsupported_dialect"}
 
-    source = read_project_text_no_symlink(
-        root, path, max_bytes=POSTGRES_DUMP_BYTE_LIMIT, encoding="utf-8", newline=""
+    source = read_scanned_text_no_symlink(
+        path,
+        max_bytes=POSTGRES_DUMP_BYTE_LIMIT,
+        project_root=root,
+        encoding="utf-8",
+        newline="",
     )
     if source is None:
         return [], {

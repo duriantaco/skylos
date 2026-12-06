@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from skylos.analysis.source_limits import read_scanned_bytes
+
 from .core import DartCore
 from .danger import scan_danger
 from .tls import scan_bad_certificate_callbacks
@@ -55,7 +57,7 @@ def scan_dart_file(
         path = Path(file_path)
         if path.suffix.lower() != ".dart":
             raise ValueError("unsupported Dart path")
-        source = path.read_bytes()  # skylos: ignore[SKY-D215] reads analyzer-discovered .dart source file after suffix check
+        source = read_scanned_bytes(path)
     except Exception:
         return _empty_result(config)
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from skylos.analysis.errors import analysis_error_payload
-from skylos.core.safe_cache_io import read_text_no_symlink
+from skylos.analysis.source_limits import read_scanned_text_no_symlink
 
 from .core import CppScanError, scan_source
 
@@ -76,7 +76,7 @@ def scan_cpp_file(
         path = Path(file_path)
         if path.suffix.lower() not in CPP_SOURCE_EXTS + CPP_HEADER_EXTS:
             return _empty_result(config)
-        source = read_text_no_symlink(
+        source = read_scanned_text_no_symlink(
             path,
             max_bytes=MAX_CPP_SOURCE_BYTES,
             encoding="utf-8",

@@ -10,6 +10,7 @@ from pathlib import Path
 from skylos.analysis.finding_filter import partition_inline_ignored_findings
 from skylos.analysis.source_limits import (
     SourceFileTooLarge,
+    bounded_source_reads,
     check_source_file_size,
     file_size_error,
     read_source_text,
@@ -684,17 +685,34 @@ def _oversized_source_result(file, cfg, error):
     return tuple(out)
 
 
-def _read_directive_source(file, *, project_root=None, max_file_bytes=0) -> str | None:
-    limit = min(
+def _directive_source_limit(max_file_bytes) -> int:
+    return min(
         _MAX_DIRECTIVE_SOURCE_BYTES,
         max_file_bytes or _MAX_DIRECTIVE_SOURCE_BYTES,
     )
+
+
+def _read_directive_source(file, *, project_root=None, max_file_bytes=0) -> str | None:
+    limit = _directive_source_limit(max_file_bytes)
     try:
         return read_source_text(
-            file, limit, project_root=project_root, errors="replace", newline=""
+            file,
+            limit,
+            project_root=project_root,
+            errors="replace",
+            newline="",
         )
     except SourceFileTooLarge:
+        if limit == max_file_bytes:
+            raise
         return None
+
+
+def comment_directive_ignores(file, raw: bytes, max_file_bytes=0):
+    """The comment directives ``scan_non_python_file`` reads from these bytes."""
+    if len(raw) > _directive_source_limit(max_file_bytes):
+        return set(), {}
+    return inline_ignores(file, raw.decode("utf-8", errors="replace"))
 
 
 def _with_comment_directives(file, out, *, project_root=None, max_file_bytes=0):
@@ -764,28 +782,38 @@ def scan_non_python_file(
             csharp_route_facts=csharp_route_facts,
             go_facts=go_facts,
         )
+        scope_options.update(
+            enable_quality_rules=enable_quality_rules,
+            enable_danger_rules=enable_danger_rules,
+        )
         try:
-            check_source_file_size(file, limit)
-            out = _normalize_language_scan_output(
-                scanner(
-                    file,
-                    cfg,
-                    enable_quality_rules=enable_quality_rules,
-                    enable_danger_rules=enable_danger_rules,
-                    **scope_options,
-                )
+            return _scan_within_limit(
+                file,
+                cfg,
+                scanner,
+                limit=limit,
+                options=scope_options,
+                project_root=project_root,
             )
-            if scanner in _COMMENT_DIRECTIVE_SCANNERS:
-                out = _with_comment_directives(
-                    file, out, project_root=project_root, max_file_bytes=limit
-                )
-            # A file that grew past the limit while it was scanned is a size
-            # gap; its results may describe bytes beyond the limit.
-            check_source_file_size(file, limit)
         except SourceFileTooLarge as error:
             return _oversized_source_result(file, cfg, error)
-        return out
     return None
+
+
+def _scan_within_limit(file, cfg, scanner, *, limit, options, project_root):
+    check_source_file_size(file, limit)
+    with bounded_source_reads(limit) as reads:
+        out = _normalize_language_scan_output(scanner(file, cfg, **options))
+        if scanner in _COMMENT_DIRECTIVE_SCANNERS:
+            out = _with_comment_directives(
+                file, out, project_root=project_root, max_file_bytes=limit
+            )
+    if reads.overflow is not None:
+        raise reads.overflow
+    # Native engines read sources themselves: a file that grew past the
+    # limit while it was scanned is a size gap.
+    check_source_file_size(file, limit)
+    return out
 
 
 def _language_scan_options(

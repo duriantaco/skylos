@@ -4,8 +4,8 @@ from pathlib import Path
 
 from skylos.analysis.errors import analysis_error_payload
 from skylos.analysis.finding_filter import partition_inline_ignored_findings
+from skylos.analysis.source_limits import read_scanned_text_no_symlink
 from skylos.core.inline_directives import directive_ignores
-from skylos.core.safe_cache_io import read_text_no_symlink
 
 from .core import SwiftCore, SwiftScanError, descendants
 from .danger import scan_foundation_storage
@@ -105,7 +105,7 @@ def scan_swift_file(
         path = Path(file_path)
         if path.suffix.lower() != ".swift":
             raise ValueError("unsupported Swift source path")
-        source = read_text_no_symlink(
+        source = read_scanned_text_no_symlink(
             path,
             max_bytes=MAX_SWIFT_SOURCE_BYTES,
             encoding="utf-8",

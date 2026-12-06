@@ -4,6 +4,7 @@ from pathlib import Path
 
 from skylos.analysis.errors import analysis_error_payload
 from skylos.analysis.finding_filter import partition_inline_ignored_findings
+from skylos.analysis.source_limits import read_scanned_bytes
 
 from .core import RustCore
 from .danger import scan_danger
@@ -109,7 +110,7 @@ def scan_rust_file(
         path = Path(file_path)
         if path.suffix.lower() != ".rs":
             raise ValueError("unsupported Rust path")
-        source = path.read_bytes()  # skylos: ignore[SKY-D215] reads analyzer-discovered .rs source file after suffix check
+        source = read_scanned_bytes(path)
     except Exception as error:
         result = _empty_result(config)
         if not _include_analysis_metadata:

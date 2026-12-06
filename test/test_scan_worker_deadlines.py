@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from skylos import analyzer
-from skylos.scale import worker_deadlines
+from skylos.scale import parallel_static, worker_deadlines
 from skylos.scale.parallel_static import run_proc_file_parallel
 from skylos.scale.worker_deadlines import (
     WorkerTimeout,
@@ -103,6 +103,84 @@ def test_guarded_jobs_need_no_writable_temporary_directory():
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == "[('a.py', 3)]"
+
+
+@pytest.mark.skipif(
+    "forkserver" not in __import__("multiprocessing").get_all_start_methods(),
+    reason="forkserver start method",
+)
+def test_guarded_jobs_run_in_process_when_workers_cannot_start():
+    missing = os.path.join(os.sep, "skylos-missing-tmp")
+    assert not os.path.exists(missing)
+    script = (
+        "import multiprocessing, sys, tempfile\n"
+        "multiprocessing.set_start_method('forkserver')\n"
+        "tempfile.tempdir = sys.argv[1]\n"
+        "from skylos.scale.worker_deadlines import run_guarded_file_jobs\n"
+        "print(run_guarded_file_jobs([('a.py', -3), ('b.py', 4)], abs, file_timeout=30))\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script, missing],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "[('a.py', 3), ('b.py', 4)]"
+
+
+def _fail_odd(value):
+    if value % 2:
+        raise RuntimeError("odd")
+    return value
+
+
+def test_pool_start_failure_reports_failed_jobs_as_worker_crashes(monkeypatch):
+    class UnstartableExecutor:
+        def __init__(self, **_options):
+            raise OSError("no processes")
+
+    monkeypatch.setattr(worker_deadlines, "ProcessPoolExecutor", UnstartableExecutor)
+    progress = []
+    results = run_guarded_file_jobs(
+        [("a.py", 2), ("b.py", 3), ("c.py", 4)],
+        _fail_odd,
+        file_timeout=30,
+        workers=2,
+        progress=progress.append,
+    )
+
+    assert [path for path, _ in results] == ["a.py", "b.py", "c.py"]
+    assert results[0][1] == 2 and results[2][1] == 4
+    assert type(results[1][1]) is worker_deadlines.WorkerCrash
+    assert progress == ["a.py", "b.py", "c.py"]
+
+
+@pytest.mark.skipif(not hasattr(os, "pipe") or os.name == "nt", reason="POSIX /dev/fd")
+def test_aborted_pools_release_their_descriptors():
+    script = (
+        "import gc, os, time\n"
+        "from skylos.scale.worker_deadlines import run_guarded_file_jobs\n"
+        "def count():\n"
+        "    return len(os.listdir('/dev/fd'))\n"
+        "if __name__ == '__main__':\n"
+        "    gc.disable()\n"
+        "    run_guarded_file_jobs([('warm.py', 0)], time.sleep, file_timeout=30)\n"
+        "    before = count()\n"
+        "    for _ in range(3):\n"
+        "        run_guarded_file_jobs([('slow.py', 30)], time.sleep, file_timeout=0.2)\n"
+        "    print(count() - before)\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "0"
 
 
 def test_single_worker_restarts_after_deadline():
@@ -240,6 +318,74 @@ def test_guarded_scan_keeps_local_extra_visitors(tmp_path):
     assert [finding["rule_id"] for finding in result[8]] == ["CUSTOM-1"]
 
 
+def test_local_visitor_fallback_starts_no_process_pool(tmp_path, monkeypatch):
+    files = []
+    for name in ("first", "second"):
+        path = tmp_path / f"{name}.py"
+        path.write_text("def handler():\n    return 1\n", encoding="utf-8")
+        files.append(path)
+
+    class LocalVisitor(ast.NodeVisitor):
+        def __init__(self, file, findings):
+            self.file = file
+            self.findings = findings
+
+        def visit_FunctionDef(self, node):
+            self.findings.append({"rule_id": "CUSTOM-1", "file": str(self.file)})
+
+    class WindowsSizedExecutor:
+        def __init__(self, max_workers=None, **_options):
+            raise ValueError("max_workers must be <= 61")
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(parallel_static, "ProcessPoolExecutor", WindowsSizedExecutor)
+    monkeypatch.setattr(worker_deadlines, "ProcessPoolExecutor", WindowsSizedExecutor)
+    results = run_proc_file_parallel(
+        files,
+        {path: path.stem for path in files},
+        extra_visitors=(LocalVisitor,),
+        jobs=64,
+        file_timeout=30,
+        project_root=tmp_path,
+    )
+
+    assert [[row["file"] for row in result[8]] for result in results] == [
+        [str(files[0])],
+        [str(files[1])],
+    ]
+
+
+def test_spawned_guarded_scan_keeps_main_module_visitors(tmp_path):
+    source = tmp_path / "app.py"
+    source.write_text("def handler():\n    return 1\n", encoding="utf-8")
+    script = (
+        "import ast, multiprocessing, sys\n"
+        "from pathlib import Path\n"
+        "class MainVisitor(ast.NodeVisitor):\n"
+        "    def __init__(self, file, findings):\n"
+        "        self.file, self.findings = file, findings\n"
+        "    def visit_FunctionDef(self, node):\n"
+        "        self.findings.append({'rule_id': 'CUSTOM-MAIN'})\n"
+        "if __name__ == '__main__':\n"
+        "    multiprocessing.set_start_method('spawn')\n"
+        "    from skylos.scale.parallel_static import run_proc_file_parallel\n"
+        "    path = Path(sys.argv[1])\n"
+        "    (out,) = run_proc_file_parallel([path], {path: 'app'},\n"
+        "        extra_visitors=(MainVisitor,), jobs=1, file_timeout=30,\n"
+        "        project_root=path.parent)\n"
+        "    print(type(out).__name__, [row['rule_id'] for row in out[8]])\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(source)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip().splitlines()[-1] == "tuple ['CUSTOM-MAIN']"
+
+
 def test_go_file_work_runs_under_the_file_deadline(tmp_path, monkeypatch):
     files = _go_module(tmp_path)
     monkeypatch.setattr(go, "run_go_engine_for_module", _parent_go_engine)
@@ -294,6 +440,82 @@ def test_guarded_go_scan_matches_the_serial_scan(tmp_path, monkeypatch):
 
     assert serial == [("quick.go", "SKY-D211", 3), ("slow.go", "SKY-D211", 3)]
     assert guarded == serial
+
+
+@pytest.mark.parametrize("file_timeout", [0, 30])
+def test_go_source_vanishing_before_the_module_pass_is_reported(
+    tmp_path, monkeypatch, file_timeout
+):
+    _, vanished = _go_module(tmp_path)
+    engine_runs = []
+    run_files = analyzer.run_proc_file_parallel
+
+    def vanish_after_discovery(files, *args, **kwargs):
+        vanished.unlink()
+        return run_files(files, *args, **kwargs)
+
+    def engine(module_root, *, source_files=None):
+        engine_runs.append(source_files)
+        return _parent_go_engine(module_root, source_files=source_files)
+
+    monkeypatch.setattr(analyzer, "run_proc_file_parallel", vanish_after_discovery)
+    monkeypatch.setattr(go, "run_go_engine_for_module", engine)
+    monkeypatch.setattr(
+        analyzer,
+        "_go_engine_analysis_report",
+        lambda files: {"status": "available", "file_count": len(files)},
+    )
+    try:
+        report = json.loads(
+            analyzer.analyze(
+                str(tmp_path),
+                enable_danger=True,
+                enable_dead_code=False,
+                file_timeout=file_timeout,
+            )
+        )
+    finally:
+        go.clear_go_cache()
+
+    assert engine_runs == []
+    assert report.get("danger", []) == []
+    assert [
+        (row["kind"], "Invalid admitted Go source scope" in row["message"])
+        for row in report["analysis_errors"]
+    ] == [("language_engine_unavailable", True)]
+
+
+_MANY_PARAMETERS = "package mod\n\nfunc Wide(a, b, c, d, e, f, g, h int) {}\n"
+
+
+@pytest.mark.skipif(go.GO_LANG is None, reason="tree-sitter-go")
+def test_guarded_go_worker_skips_a_source_replaced_by_a_symlink(tmp_path, monkeypatch):
+    files = _go_module(tmp_path)
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.go"
+    outside.write_text(_MANY_PARAMETERS, encoding="utf-8")
+    collect = parallel_static._go_file_facts
+    monkeypatch.setattr(go, "run_go_engine_for_module", _parent_go_engine)
+
+    def collect_then_swap(*args):
+        facts = collect(*args)
+        files[1].unlink()
+        files[1].symlink_to(outside)
+        return facts
+
+    monkeypatch.setattr(parallel_static, "_go_file_facts", collect_then_swap)
+    try:
+        _, quick = run_proc_file_parallel(
+            files,
+            {file: file.stem for file in files},
+            jobs=1,
+            file_timeout=30,
+            project_root=tmp_path,
+        )
+    finally:
+        go.clear_go_cache()
+
+    assert not isinstance(quick, worker_deadlines.WorkerCrash)
+    assert (quick[0], quick[6], quick[7]) == ([], [], [])
 
 
 @pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="POSIX interval timer")

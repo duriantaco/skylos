@@ -93,7 +93,7 @@ from skylos.core.file_discovery import (
     should_exclude_path,
 )
 from skylos.core.git_context import GitContext
-from skylos.core.inline_directives import comment_family, inline_ignores
+from skylos.core.inline_directives import comment_family
 from skylos.core.git_safety import (
     read_only_git_command,
     read_only_git_environment,
@@ -1207,32 +1207,70 @@ def _secret_file_lines(task):
     return (text.splitlines(True) if text is not None else None), None
 
 
-def _source_inline_directives(path: Path, text: str):
-    """The inline directives a static worker reports for ``path``."""
-    if str(path).endswith((".py", ".pyi", ".pyw")):
-        from skylos.config import (
-            get_skylos_ignore_lines,
-            get_skylos_ignore_rules_by_line,
-        )
-
-        return get_skylos_ignore_lines(text), get_skylos_ignore_rules_by_line(text)
-    if str(path).endswith(_TS_JS_SOURCE_EXTS):
-        from skylos.visitors.languages.typescript import (
-            typescript_source_inline_ignores,
-        )
-
-        return typescript_source_inline_ignores(str(path), text.encode("utf-8"))
-    if comment_family(path) is not None:
-        return inline_ignores(path, text)
-    return set(), {}
+def _universal_source_lines(text: str) -> list[str]:
+    return text.replace("\r\n", "\n").replace("\r", "\n").splitlines(True)
 
 
-def _scan_secret_lines(task, lines, encoding):
-    ignore_lines, ignore_rules = (
-        _source_inline_directives(task.file, "".join(lines))
-        if task.recover_directives
-        else (set(), {})
-    )
+def _recovered_python_source(raw: bytes):
+    from skylos.config import get_skylos_ignore_lines, get_skylos_ignore_rules_by_line
+    from skylos.core.safe_cache_io import strip_utf8_bom
+
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError:
+        return None, (set(), {})
+    text = strip_utf8_bom(text.replace("\r\n", "\n").replace("\r", "\n"))
+    directives = get_skylos_ignore_lines(text), get_skylos_ignore_rules_by_line(text)
+    return text.splitlines(True), directives
+
+
+def _recovered_worker_lines(path: str, raw: bytes):
+    if path.endswith(_RUST_SOURCE_EXTS):
+        return raw.decode("utf-8", errors="replace").splitlines(True)
+    if path.endswith(_SWIFT_SOURCE_EXTS):
+        try:
+            return raw.decode("utf-8").splitlines(True)
+        except UnicodeError:
+            return None
+    return None
+
+
+def _recovered_source(task):
+    """Lines and inline directives as the timed-out static worker reads them."""
+    from skylos.analysis.source_limits import read_source_bytes
+
+    raw = read_source_bytes(task.file, task.max_file_bytes, project_root=task.root)
+    if raw is None:
+        return None, (set(), {})
+    path = str(task.file)
+    directives = (set(), {})
+    if path.endswith(_TS_JS_SOURCE_EXTS):
+        from skylos.visitors.languages.typescript import recovered_typescript_source
+
+        lines, directives = recovered_typescript_source(path, raw)
+    elif path.endswith((".py", ".pyi", ".pyw")):
+        lines, directives = _recovered_python_source(raw)
+    else:
+        if comment_family(path) is not None:
+            from skylos.analysis.file_processing import comment_directive_ignores
+
+            directives = comment_directive_ignores(path, raw, task.max_file_bytes)
+        lines = _recovered_worker_lines(path, raw)
+    # Where the worker reports no lines, the secrets check reads the file.
+    return lines or _universal_source_lines(raw.decode("utf-8", "ignore")), directives
+
+
+def _secret_file_source(task):
+    if not task.recover_directives:
+        return (*_secret_file_lines(task), (set(), {}))
+    lines, directives = _recovered_source(task)
+    if task.config_reader:
+        return (*_secret_file_lines(task), directives)
+    return lines, None, directives
+
+
+def _scan_secret_lines(task, lines, encoding, directives):
+    ignore_lines, ignore_rules = directives
     context = {
         "relpath": str(task.file.relative_to(task.root)),
         "lines": lines,
@@ -1257,10 +1295,10 @@ def _scan_secret_file(task: _SecretFileTask) -> _SecretFileResult:
     try:
         if task.check_shell and not _file_starts_like_shell_script(task.file):
             return _SecretFileResult()
-        lines, encoding = _secret_file_lines(task)
+        lines, encoding, directives = _secret_file_source(task)
         if lines is None:
             return _SecretFileResult(error=_secret_read_error(task))
-        return _scan_secret_lines(task, lines, encoding)
+        return _scan_secret_lines(task, lines, encoding, directives)
     except SourceFileTooLarge as error:
         return _SecretFileResult(error=file_size_error(task.file, error))
     except Exception as error:

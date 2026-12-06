@@ -3,7 +3,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from contextlib import ExitStack
+from contextlib import contextmanager
 from pathlib import Path
 
 import skylos
@@ -166,7 +166,87 @@ def go_inventory_fits(source_files) -> bool:
     )
 
 
+class GoInventoryBatches(tuple):
+    """One module's admitted sources, split into inventories the engine accepts."""
+
+
+def _inventory_bytes(path) -> int:
+    # The JSON string plus two bytes: a ", " separator or the list brackets.
+    return len(json.dumps(path).encode("utf-8")) + 2
+
+
+def _batch_has_room(batch, size, paths, cost) -> bool:
+    return not batch or (
+        len(batch) + paths <= _MAX_INVENTORY_PATHS
+        and size + cost <= _MAX_INVENTORY_BYTES
+    )
+
+
+def _package_groups(source_files):
+    directories = {}
+    for path in sorted(source_files):
+        directories.setdefault(os.path.dirname(path), []).append(path)
+    return directories.values()
+
+
+def split_go_inventory(source_files) -> GoInventoryBatches:
+    """Split sources into inventories the engine accepts.
+
+    A directory is one Go package, so its files share an inventory unless the
+    directory alone exceeds the engine's limits.
+    """
+    batches, batch, size = [], [], 0
+    for paths in _package_groups(source_files):
+        if not _batch_has_room(batch, size, len(paths), sum(map(_inventory_bytes, paths))):
+            batches.append(tuple(batch))
+            batch, size = [], 0
+        for path in paths:
+            cost = _inventory_bytes(path)
+            if not _batch_has_room(batch, size, 1, cost):
+                batches.append(tuple(batch))
+                batch, size = [], 0
+            batch.append(path)
+            size += cost
+    if batch:
+        batches.append(tuple(batch))
+    return GoInventoryBatches(batches)
+
+
+def _merged_engine_results(results) -> dict:
+    findings, defs, refs, has_symbols = [], [], [], False
+    for result in results:
+        findings.extend(result["findings"])
+        symbols = result["symbols"]
+        if symbols:
+            has_symbols = True
+            defs.extend(symbols.get("defs", []))
+            refs.extend(symbols.get("refs", []))
+    return {
+        "findings": findings,
+        "symbols": {"defs": defs, "refs": refs} if has_symbols else None,
+    }
+
+
+@contextmanager
+def _inventory_args(source_files):
+    if source_files is None:
+        yield []
+        return
+    encoded = json.dumps(list(source_files))
+    if len(encoded.encode("utf-8")) > _MAX_INVENTORY_BYTES:
+        raise GoEngineError("Go source inventory exceeds the supported limit")
+    with tempfile.TemporaryDirectory(prefix="skylos-go-scope-") as directory:
+        inventory = Path(directory) / "sources.json"
+        inventory.write_text(encoded, encoding="utf-8")
+        yield ["--source-files", str(inventory)]
+
+
 def run_go_engine_for_module(module_root, timeout_s=60, *, source_files=None):
+    if isinstance(source_files, GoInventoryBatches):
+        return _merged_engine_results(
+            run_go_engine_for_module(module_root, timeout_s, source_files=batch)
+            for batch in source_files
+        )
     engine_bin = resolve_go_engine_bin()
     module_root = Path(module_root).resolve()
 
@@ -177,21 +257,8 @@ def run_go_engine_for_module(module_root, timeout_s=60, *, source_files=None):
     )
 
     try:
-        with ExitStack() as cleanup:
-            if source_files is not None:
-                inventory_dir = Path(
-                    cleanup.enter_context(
-                        tempfile.TemporaryDirectory(prefix="skylos-go-scope-")
-                    )
-                )
-                inventory = inventory_dir / "sources.json"
-                encoded = json.dumps(list(source_files))
-                if len(encoded.encode("utf-8")) > _MAX_INVENTORY_BYTES:
-                    raise GoEngineError(
-                        "Go source inventory exceeds the supported limit"
-                    )
-                inventory.write_text(encoded, encoding="utf-8")
-                argv.extend(["--source-files", str(inventory)])
+        with _inventory_args(source_files) as inventory_args:
+            argv.extend(inventory_args)
             proc = subprocess.run(
                 argv,
                 cwd=str(module_root),

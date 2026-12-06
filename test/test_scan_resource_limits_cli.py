@@ -146,6 +146,94 @@ def test_static_timeout_keeps_the_independent_secrets_check(
     ] == [(name, "file_timeout")]
 
 
+def _secret_sites(report):
+    def sites(findings):
+        return sorted((row["rule_id"], row["line"], row["col"]) for row in findings)
+
+    suppressed = [row for row in report["suppressed"] if row.get("category") == "secrets"]
+    return sites(report.get("secrets", [])), sites(suppressed)
+
+
+def _time_out_static_analysis(monkeypatch):
+    monkeypatch.setattr(
+        analyzer,
+        "run_proc_file_parallel",
+        lambda files, *_args, **_kwargs: [
+            worker_deadlines.WorkerTimeout(str(file), 5.0) for file in files
+        ],
+    )
+
+
+def _secrets_scan(root):
+    return json.loads(
+        analyzer.analyze(
+            str(root), enable_secrets=True, enable_dead_code=False, file_timeout=0
+        )
+    )
+
+
+_IGNORED = "skylos: ignore"
+
+
+_RECOVERY_SOURCES = {
+    "utf16.ts": f'export const TOKEN = "{_TOKEN}";\n'.encode("utf-16"),
+    "lone_cr.ts": (
+        f'export const TOKEN = "{_TOKEN}"; // {_IGNORED}\rexport const B = 1;\r'.encode()
+    ),
+    "form_feed.ts": f'\fexport const TOKEN = "{_TOKEN}";\n'.encode(),
+    "windows.ts": (
+        b"// caf\x97\nexport const T = \"" + _TOKEN.encode() + b'"; // skylos: ignore\n'
+    ),
+    "bom.py": f'\ufeffTOKEN = "{_TOKEN}"\n'.encode(),
+    "invalid.py": b"# caf\x97\nT = \"" + _TOKEN.encode() + b'"  # skylos: ignore\n',
+    "lone_cr.go": f'package a\nvar T = "{_TOKEN}" // {_IGNORED}\rvar U = 1\n'.encode(),
+    "lone_cr.rs": (
+        f'const T: &str = "{_TOKEN}"; // {_IGNORED}\rconst U: u8 = 1;\n'.encode()
+    ),
+    "crlf.swift": f'let t = "{_TOKEN}"\r\nlet u = 1\n'.encode(),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_RECOVERY_SOURCES))
+def test_static_timeout_recovery_reads_source_like_the_static_worker(
+    tmp_path, monkeypatch, name
+):
+    (tmp_path / name).write_bytes(_RECOVERY_SOURCES[name])
+    expected = _secret_sites(_secrets_scan(tmp_path))
+    _time_out_static_analysis(monkeypatch)
+    timed_out = _secrets_scan(tmp_path)
+
+    assert expected != ([], [])
+    assert _secret_sites(timed_out) == expected
+    assert [error["kind"] for error in timed_out["analysis_errors"]] == ["file_timeout"]
+
+
+def test_static_timeout_recovery_parses_only_sources_with_directives(
+    tmp_path, monkeypatch
+):
+    from skylos.visitors.languages import typescript
+
+    (tmp_path / "plain.ts").write_text(
+        f'export const TOKEN = "{_TOKEN}";\n', encoding="utf-8"
+    )
+    (tmp_path / "directed.ts").write_text(
+        f'export const TOKEN = "{_TOKEN}"; // {_IGNORED}\n', encoding="utf-8"
+    )
+    parsed = []
+    core = typescript.TypeScriptCore
+
+    def record_parse(file_path, *args, **kwargs):
+        parsed.append(Path(file_path).name)
+        return core(file_path, *args, **kwargs)
+
+    _time_out_static_analysis(monkeypatch)
+    monkeypatch.setattr(typescript, "TypeScriptCore", record_parse)
+    found, suppressed = _secret_sites(_secrets_scan(tmp_path))
+
+    assert parsed == ["directed.ts"]
+    assert len(found) == len(suppressed) == 1
+
+
 @pytest.mark.parametrize("strict", [False, True])
 def test_cli_reports_a_size_gap_with_strict_exit(strict, tmp_path, monkeypatch, capsys):
     (tmp_path / "oversized.py").write_text("# ordinary comment\n" * 20, encoding="utf-8")

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from skylos.analysis.source_limits import read_scanned_text
+
 from .core import scan_symbols
 from .danger import scan_danger
 from .quality import scan_quality
@@ -53,10 +55,7 @@ def scan_csharp_file(
         path = Path(file_path)
         if path.suffix.lower() != ".cs":
             raise ValueError("unsupported C# path")
-        source = path.read_text(  # skylos: ignore[SKY-D215] analyzer reads discovered C# source files
-            encoding="utf-8",
-            errors="ignore",
-        )
+        source = read_scanned_text(path, encoding="utf-8", errors="ignore")
     except Exception:
         return _empty_result(config)
 

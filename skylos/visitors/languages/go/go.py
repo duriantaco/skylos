@@ -3,8 +3,18 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from skylos.analysis.source_limits import partition_source_files
-from skylos.engines.go_runner import go_inventory_fits, run_go_engine_for_module
+from skylos.analysis.source_limits import (
+    SourceFileTooLarge,
+    file_size_error,
+    read_source_bytes,
+)
+from skylos.core.safe_cache_io import read_text_no_symlink
+from skylos.engines.go_runner import (
+    GoEngineError,
+    go_inventory_fits,
+    run_go_engine_for_module,
+    split_go_inventory,
+)
 from skylos.visitors.base import Definition
 from skylos.visitors.languages.go.quality import scan_go_quality, GO_LANG
 
@@ -94,7 +104,7 @@ def get_go_engine_failures():
 def get_go_source_size_errors():
     errors = {
         error["file"]: error
-        for _, skipped in _go_size_limit_cache.values()
+        for _, skipped, _ in _go_size_limit_cache.values()
         for error in skipped
     }
     return [errors[path] for path in sorted(errors)]
@@ -131,11 +141,32 @@ def _build_module_index(result):
     }
 
 
-def _get_module_entry(module_root, file_path=None, *, source_files=None):
+def _failed_module_entry(module_root, error):
+    return {
+        "index": _build_module_index({"findings": [], "symbols": None}),
+        "failure": {
+            "module_root": str(module_root),
+            "error_type": type(error).__name__,
+            "reason": str(error) or type(error).__name__,
+        },
+        "files": set(),
+    }
+
+
+def _record_module_failure(module_root, file_path, error):
+    resolved_root = Path(module_root).resolve()
+    key = ("invalid_scope", str(resolved_root))
+    entry = _go_module_cache.setdefault(key, _failed_module_entry(resolved_root, error))
+    entry["files"].add(str(Path(file_path)))
+
+
+def _get_module_entry(module_root, file_path=None, *, source_files=None, stamp=None):
     resolved_root = Path(module_root).resolve()
     key = str(resolved_root)
     if source_files is not None:
         key = (key, _inventory_key(source_files))
+    if stamp is not None:
+        key = (key, stamp)
     if key not in _go_module_cache:
         try:
             if source_files is None:
@@ -154,16 +185,7 @@ def _get_module_entry(module_root, file_path=None, *, source_files=None):
         except Exception as e:
             if os.getenv("SKYLOS_DEBUG"):
                 print(f"Go analysis failed: {e}")
-            empty_result = {"findings": [], "symbols": None}
-            _go_module_cache[key] = {
-                "index": _build_module_index(empty_result),
-                "failure": {
-                    "module_root": str(resolved_root),
-                    "error_type": type(e).__name__,
-                    "reason": str(e) or type(e).__name__,
-                },
-                "files": set(),
-            }
+            _go_module_cache[key] = _failed_module_entry(resolved_root, e)
     entry = _go_module_cache[key]
     if file_path is not None:
         entry["files"].add(str(Path(file_path)))
@@ -207,6 +229,7 @@ class GoFileFacts:
     findings: tuple = ()
     defs: tuple = ()
     refs: tuple = ()
+    module_root: str | None = None
 
 
 def collect_go_file_facts(file_path, *, go_scan_scope=None, max_file_bytes=0):
@@ -219,23 +242,35 @@ def collect_go_file_facts(file_path, *, go_scan_scope=None, max_file_bytes=0):
         module_root = file_path.parent
 
     source_files = None
+    scope_error = None
     if go_scan_scope is not None:
-        module_root, source_files = _scoped_go_context(
-            file_path, module_root, go_scan_scope, legacy_project=legacy_project
-        )
+        try:
+            module_root, source_files = _scoped_go_context(
+                file_path, module_root, go_scan_scope, legacy_project=legacy_project
+            )
+        except GoEngineError as error:
+            scope_error = error
 
     if not _is_safe_go_file(file_path, module_root):
         return GoFileFacts(safe=False)
+    if scope_error is not None:
+        # Without a valid inventory the module is not analysed; report it
+        # like an engine failure and keep this file's own checks.
+        _record_module_failure(module_root, file_path, scope_error)
+        return GoFileFacts(module_root=str(module_root))
 
-    source_files = _size_limited_go_sources(
+    source_files, stamp = _size_limited_go_sources(
         module_root, source_files, max_file_bytes, reuse=go_scan_scope is not None
     )
-    index = _get_module_entry(module_root, file_path, source_files=source_files)["index"]
+    index = _get_module_entry(
+        module_root, file_path, source_files=source_files, stamp=stamp
+    )["index"]
     resolved_file = file_path.resolve()
     return GoFileFacts(
         findings=tuple(index["findings_by_file"].get(resolved_file, ())),
         defs=tuple(index["defs_by_file"].get(str(resolved_file), ())),
         refs=tuple(index["refs_by_file"].get(str(resolved_file), ())),
+        module_root=str(module_root),
     )
 
 
@@ -245,7 +280,8 @@ def scan_go_file(file_path, cfg, *, go_scan_scope=None, max_file_bytes=0, go_fac
         go_facts = collect_go_file_facts(
             file_path, go_scan_scope=go_scan_scope, max_file_bytes=max_file_bytes
         )
-    if not go_facts.safe:
+    # Facts may come from another process, so check the path again here.
+    if not go_facts.safe or not _is_safe_go_file(file_path, go_facts.module_root):
         return _empty_go_scan_result(cfg)
 
     is_generated = _is_generated_go_file(file_path)
@@ -258,25 +294,9 @@ def scan_go_file(file_path, cfg, *, go_scan_scope=None, max_file_bytes=0, go_fac
             go_facts.defs, go_facts.refs, str(file_path.resolve())
         )
 
-    # Run tree-sitter-based quality checks
     quality_findings = []
-    if not is_generated and Parser is not None and GO_LANG is not None:
-        try:
-            source = file_path.read_bytes()
-            parser = Parser(GO_LANG)
-            tree = parser.parse(source)
-            quality_findings = scan_go_quality(
-                tree.root_node,
-                source,
-                str(file_path),
-            )
-        except Exception:
-            if os.getenv("SKYLOS_DEBUG"):
-                import traceback
-
-                print(
-                    f"Go quality scan failed for {file_path}: {traceback.format_exc()}"
-                )
+    if not is_generated:
+        quality_findings = _go_quality_findings(file_path, max_file_bytes)
 
     return (
         defs,  # 0: definitions
@@ -293,6 +313,24 @@ def scan_go_file(file_path, cfg, *, go_scan_scope=None, max_file_bytes=0, go_fac
         cfg,  # 11: config
         [],  # 12: raw_imports
     )
+
+
+def _go_quality_findings(file_path, max_file_bytes):
+    """Tree-sitter quality checks on the source, read within the byte limit."""
+    if Parser is None or GO_LANG is None:
+        return []
+    source = read_source_bytes(file_path, max_file_bytes)
+    if source is None:
+        return []
+    try:
+        tree = Parser(GO_LANG).parse(source)
+        return scan_go_quality(tree.root_node, source, str(file_path))
+    except Exception:
+        if os.getenv("SKYLOS_DEBUG"):
+            import traceback
+
+            print(f"Go quality scan failed for {file_path}: {traceback.format_exc()}")
+        return []
 
 
 def _empty_go_scan_result(cfg):
@@ -352,30 +390,53 @@ def _go_module_sources(root):
                 continue
 
 
+def _measure_go_sources(candidates, max_file_bytes):
+    """Split sources at the byte limit and stamp each with its size and mtime."""
+    admitted, skipped, stamps = [], [], []
+    for path in candidates:
+        try:
+            metadata = os.lstat(path)
+        except OSError:
+            admitted.append(path)
+            continue
+        stamps.append((path, metadata.st_size, metadata.st_mtime_ns))
+        if stat.S_ISREG(metadata.st_mode) and metadata.st_size > max_file_bytes:
+            error = SourceFileTooLarge(metadata.st_size, max_file_bytes)
+            skipped.append(file_size_error(path, error))
+        else:
+            admitted.append(path)
+    return admitted, skipped, _InventoryKey(stamps)
+
+
 def _size_limited_go_sources(module_root, source_files, max_file_bytes, *, reuse):
     """Admit module sources within the byte limit.
 
-    A scan clears this cache when it starts. A standalone call has no scan
-    to bound the cache's lifetime, so it measures the files again.
+    Also returns a stamp of the measured sources for the module cache key. A
+    scan clears these caches when it starts. A standalone call has no scan
+    to bound their lifetime, so it measures the files again, and the stamp
+    keeps an earlier result for the same admitted files from being reused
+    after any of them changed.
     """
     if not max_file_bytes:
-        return source_files
+        return source_files, None
     root = Path(module_root).resolve()
     scope_key = None if source_files is None else _inventory_key(source_files)
     key = (str(root), scope_key, max_file_bytes)
     if not reuse or key not in _go_size_limit_cache:
         candidates = _go_module_sources(root) if source_files is None else source_files
-        admitted, skipped = partition_source_files(candidates, max_file_bytes)
+        admitted, skipped, stamp = _measure_go_sources(candidates, max_file_bytes)
         selected = source_files
         if skipped:
             selected = tuple(sorted(admitted))
             if source_files is None and not go_inventory_fits(selected):
-                # The engine cannot take this inventory. Its own directory
-                # walk, under the engine timeout, keeps the module's results;
-                # the skipped files are still reported as size gaps.
-                selected = None
-        _go_size_limit_cache[key] = (selected, skipped)
-    return _go_size_limit_cache[key][0]
+                # The engine's own walk would parse the skipped files. Each
+                # batch keeps its packages whole, and the engine treats
+                # packages outside its inventory as incomplete, so their
+                # links are handled conservatively.
+                selected = split_go_inventory(selected)
+        _go_size_limit_cache[key] = (selected, skipped, stamp)
+    selected, _, stamp = _go_size_limit_cache[key]
+    return selected, stamp
 
 
 def _admitted_go_sources(root, paths):
@@ -397,8 +458,6 @@ def _admitted_go_sources(root, paths):
 
 def _scoped_go_context(file_path, module_root, scope, *, legacy_project=False):
     """Admit workspace siblings only through the caller's source inventory."""
-    from skylos.engines.go_runner import GoEngineError
-
     try:
         root, paths = scope
         root = Path(root).resolve(strict=True)
@@ -460,12 +519,10 @@ def _scoped_workspace_root(file_path, scan_root):
 def _is_generated_go_file(file_path: Path) -> bool:
     if file_path.name.endswith(".pb.go"):
         return True
-    try:
-        if file_path.is_symlink() or not file_path.is_file():
-            return False
-        with file_path.open("rb") as handle:
-            prefix = handle.read(4096).decode("utf-8", errors="ignore")
-    except Exception:
+    prefix = read_text_no_symlink(
+        file_path, max_bytes=4096, encoding="utf-8", errors="ignore", prefix=True
+    )
+    if prefix is None:
         return False
     normalized = prefix.lower()
     return "code generated" in normalized and "do not edit" in normalized
