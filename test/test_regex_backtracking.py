@@ -146,6 +146,8 @@ def test_attack_string_is_reported_and_reproduces():
         "import re\nre.compile('(a+)' '+$')\n",
         "import re\nre.sub(r'(a+)+$', '', text)\n",
         "import re\nre.compile(r'''\n  (a+)+   # words\n  $\n''', re.VERBOSE)\n",
+        "import os, re\nre.compile(r'(a+)+$')\n",
+        "import json,\tre as rx\nrx.search(r'(a+)+$', text)\n",
     ],
 )
 def test_regex_calls_are_reported(tmp_path, code):
@@ -167,6 +169,7 @@ def test_regex_calls_are_reported(tmp_path, code):
         "import re\nre.compile(r'(a+)+$', flags)\n",
         "class re:\n    @staticmethod\n    def compile(value): pass\nre.compile(r'(a+)+$')\n",
         "import regex\nregex.compile(r'(a+)+$')\n",
+        "import os, regex\nregex.compile(r'(a+)+$')\n",
         "import re\ndef build(re):\n    return re.compile(r'(a+)+$')\n",
         "import re\nre.escape(r'(a+)+$')\n",
         "import re\nPATTERN = r'(a+)+$'\nPATTERN = load()\nre.compile(PATTERN)\n",

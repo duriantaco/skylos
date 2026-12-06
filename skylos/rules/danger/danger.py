@@ -638,6 +638,10 @@ def _contains_sensitive_file_open(node: ast.AST) -> bool:
 
 
 _DOT_DOT_LITERAL = re.compile(r"""['"](?:[/\\]|\.(?!\.))*\.\.[./\\]*['"]""")
+_RE_IN_IMPORT_LIST = re.compile(
+    r"^[ \t]*import[ \t]+(?:[\w.]+(?:[ \t]+as[ \t]+\w+)?[ \t]*,[ \t]*)+re\b(?![\w.])",
+    re.MULTILINE,
+)
 
 
 def _has_any(source: str, tokens: tuple[str, ...]) -> bool:
@@ -718,7 +722,12 @@ def scan_file_with_tree(
     ):
         scan_python_security_gaps(tree, file_path, findings, project_root=project_root)
     review = []
-    if source is None or "import re" in source or "from re " in source:
+    if (
+        source is None
+        or "import re" in source
+        or "from re " in source
+        or _RE_IN_IMPORT_LIST.search(source)
+    ):
         scan_regex_backtracking(tree, file_path, review)
     if source is None or _DOT_DOT_LITERAL.search(source):
         scan_weak_path_defence(tree, file_path, review)
