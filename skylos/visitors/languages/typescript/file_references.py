@@ -57,7 +57,7 @@ from pathlib import Path
 
 import yaml
 
-from skylos.analysis.ast_cache import run_memo
+from skylos.analysis.ast_cache import parse_paused, run_memo
 from skylos.core.file_discovery import discover_source_files
 from skylos.core.js_ast import call_arguments
 from skylos.deadcode.python_source_proofs import _PythonReferenceProof, _scope_nodes
@@ -482,7 +482,7 @@ def _shell_load_paths(source: str):
 
 def _python_load_paths(source: str):
     try:
-        tree = ast.parse(source)
+        tree = parse_paused(source)
     except (SyntaxError, ValueError, RecursionError):
         return
     imports = {}
@@ -638,7 +638,7 @@ def _python_script_tag_loads(
     from arbitrary string arguments to that helper.
     """
     try:
-        tree = ast.parse(source)
+        tree = parse_paused(source)
     except (SyntaxError, ValueError, RecursionError):
         return
     proof = _PythonReferenceProof(tree, root, source_file)

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import gc
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -148,6 +149,22 @@ def load_python_source(path: Path, mode: str) -> str | None:
     return source
 
 
+def parse_paused(source: str, filename: str = "<unknown>") -> ast.Module:
+    """``ast.parse`` with the cyclic garbage collector paused.
+
+    A parse builds an acyclic tree, so a collection during it finds nothing,
+    yet every node it allocates counts towards collections that walk the
+    whole heap. In a large scan those walks cost more than the parse.
+    """
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        return ast.parse(source, filename=filename)
+    finally:
+        if enabled:
+            gc.enable()
+
+
 def load_python_module(path: Path, mode: str) -> tuple[str | None, ast.Module | None]:
     """Return ``(source, tree)`` for ``path`` under read mode ``mode``.
 
@@ -161,7 +178,7 @@ def load_python_module(path: Path, mode: str) -> tuple[str | None, ast.Module | 
     tree = per_path.get(source, _MISSING)
     if tree is _MISSING:
         try:
-            tree = ast.parse(source, filename=str(path))
+            tree = parse_paused(source, str(path))
         except SyntaxError:
             tree = None
         per_path[source] = tree
@@ -177,14 +194,14 @@ def parse_source_text(path: Path, source: str) -> ast.Module | None:
     """
     if _session_depth == 0:
         try:
-            return ast.parse(source, filename=str(path))
+            return parse_paused(source, str(path))
         except SyntaxError:
             return None
     per_path = _trees.setdefault(str(path), {})
     tree = per_path.get(source, _MISSING)
     if tree is _MISSING:
         try:
-            tree = ast.parse(source, filename=str(path))
+            tree = parse_paused(source, str(path))
         except SyntaxError:
             tree = None
         per_path[source] = tree

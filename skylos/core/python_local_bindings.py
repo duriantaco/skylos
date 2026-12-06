@@ -12,6 +12,7 @@ import ast
 import functools
 from pathlib import Path
 
+from skylos.analysis.ast_cache import parse_paused
 from skylos.core.safe_cache_io import read_text_no_symlink
 
 _MAX_SOURCE_BYTES = 2_000_000
@@ -60,7 +61,7 @@ def _parse_cached(file_path: str, _mtime_ns: int, _size: int):
     if source is None:
         return None
     try:
-        return _ParsedSource(ast.parse(source))
+        return _ParsedSource(parse_paused(source, file_path))
     except (SyntaxError, ValueError):
         return None
 
