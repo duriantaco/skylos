@@ -12,11 +12,11 @@ from skylos.analysis.source_limits import (
     SourceFileTooLarge,
     check_source_file_size,
     file_size_error,
+    read_source_text,
     resolve_max_file_bytes,
 )
 from skylos.core.inline_directives import inline_ignores
 from skylos.core.linter import LinterVisitor
-from skylos.core.safe_cache_io import read_project_text_no_symlink, read_text_no_symlink
 from skylos.rules.custom import load_community_rules, load_custom_rules
 from skylos.rules.danger.calls import DangerousCallsRule
 from skylos.rules.quality._readability import OpaqueIdentifierRule
@@ -680,18 +680,16 @@ def _oversized_source_result(file, cfg, error):
 
 
 def _read_directive_source(file, *, project_root=None, max_file_bytes=0) -> str | None:
-    read_kwargs = {
-        "max_bytes": min(
-            _MAX_DIRECTIVE_SOURCE_BYTES,
-            max_file_bytes or _MAX_DIRECTIVE_SOURCE_BYTES,
-        ),
-        "encoding": "utf-8",
-        "errors": "replace",
-        "newline": "",
-    }
-    if project_root is None:
-        return read_text_no_symlink(file, **read_kwargs)
-    return read_project_text_no_symlink(project_root, file, **read_kwargs)
+    limit = min(
+        _MAX_DIRECTIVE_SOURCE_BYTES,
+        max_file_bytes or _MAX_DIRECTIVE_SOURCE_BYTES,
+    )
+    try:
+        return read_source_text(
+            file, limit, project_root=project_root, errors="replace", newline=""
+        )
+    except SourceFileTooLarge:
+        return None
 
 
 def _with_comment_directives(file, out, *, project_root=None, max_file_bytes=0):

@@ -64,6 +64,25 @@ def test_source_reader_counts_raw_bytes_before_decoding(tmp_path):
     assert read_source_text(source, 4, project_root=tmp_path, newline="") == "é\r\n"
 
 
+def test_inline_directives_count_raw_bytes_at_the_limit(tmp_path):
+    # One Windows-1252 byte decodes to a three-byte replacement character.
+    source = (
+        b"#include <cstring>\n// caf\x97\n"
+        b"void copy(char *d, const char *s) {\n"
+        b"    strcpy(d, s); // skylos: ignore[SKY-D435]\n}\n"
+    )
+    path = tmp_path / "copy.cpp"
+    path.write_bytes(source)
+
+    out = analyzer.proc_file(
+        path, "copy", project_root=tmp_path, max_file_bytes=len(source)
+    )
+
+    assert [finding["rule_id"] for finding in out[7]] == []
+    assert [finding["rule_id"] for finding in out[14]] == ["SKY-D435"]
+    assert out[25] is None
+
+
 def test_oversized_sources_stay_out_of_prepass_and_secrets(tmp_path, monkeypatch):
     paths = [tmp_path / name for name in ("heavy.py", "heavy.js", "table.c")]
     for path in paths:
