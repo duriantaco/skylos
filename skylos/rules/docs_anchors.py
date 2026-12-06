@@ -234,6 +234,7 @@ RULE_DOCS_ANCHORS = {
     "SKY-G221": "sky-g221--insecure-cookie",
     "SKY-G260": "sky-g260--unclosed-resource",
     "SKY-G280": "sky-g280--weak-tls-version",
+    "SKY-G290": "go-specific-rules-sky-g",
     "SKY-GPU000": "gpu-release-compatibility-sky-gpu",
     "SKY-GPU001": "gpu-release-compatibility-sky-gpu",
     "SKY-GPU002": "gpu-release-compatibility-sky-gpu",

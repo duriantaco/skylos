@@ -76,6 +76,8 @@ type Analyzer struct {
 	literalTaint map[*ast.CompositeLit]*funcTaint
 	// the current file is test-support code (see isTestSupportFile)
 	testSupport bool
+	// the current file says it is generated (see generatedFile)
+	generated bool
 	// declarations of the current file's package directory
 	facts    *pkgFacts
 	dirFiles map[string][]string
@@ -219,6 +221,7 @@ func (a *Analyzer) analyzePackage(paths []string) {
 func (a *Analyzer) analyzeParsedFile(file *ast.File, path string) {
 	a.imports = fileImports(file)
 	a.testSupport = a.isTestSupportFile(file)
+	a.generated = generatedFile(file)
 
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch node := n.(type) {
@@ -227,12 +230,14 @@ func (a *Analyzer) analyzeParsedFile(file *ast.File, path string) {
 				a.checkDeferInLoop(node.Body, path)
 				a.checkUnclosedResource(node.Body, path)
 				a.checkArchiveExtraction(node.Body, path)
+				a.checkDecompression(node.Body, path)
 			}
 		case *ast.FuncLit:
 			if node.Body != nil {
 				a.checkDeferInLoop(node.Body, path)
 				a.checkUnclosedResource(node.Body, path)
 				a.checkArchiveExtraction(node.Body, path)
+				a.checkDecompression(node.Body, path)
 			}
 		case *ast.CallExpr:
 			a.checkCallExpr(node, path)

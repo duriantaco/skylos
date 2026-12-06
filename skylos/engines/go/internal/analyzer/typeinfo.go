@@ -53,6 +53,9 @@ type pkgFacts struct {
 	funcResults   map[string]typeRef
 	methodResults map[string]map[string]typeRef
 	importPaths   map[string]bool
+	// the package's files and, once read, its embedded and literal data
+	files   []*ast.File
+	literal *packageLiteralData
 }
 
 func newPkgFacts() *pkgFacts {
@@ -103,6 +106,7 @@ func isMajorVersionSuffix(element string) bool {
 
 func collectPackageFacts(files []*ast.File) *pkgFacts {
 	facts := newPkgFacts()
+	facts.files = files
 	for _, file := range files {
 		imports := fileImports(file)
 		for _, importPath := range imports {

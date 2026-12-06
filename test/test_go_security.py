@@ -1274,3 +1274,71 @@ _GO_PATH_PRELUDE = (
     '    "strings"\n)\n\nvar root = "/srv"\nvar _ = strings.HasPrefix\n'
     "var _ = http.ServeFile\nvar _ = filepath.Join\nvar _ = os.ReadFile\n\n"
 )
+
+
+_GO_DECOMPRESSION_PRELUDE = (
+    'package main\n\nimport (\n    "bytes"\n    "compress/gzip"\n    "io"\n'
+    '    "net/http"\n    "os"\n)\n\nvar _ = bytes.NewReader\nvar _ = http.MaxBytesReader\n'
+    "var _ = os.Create\n\n"
+)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            "func stage(out io.Writer, body io.Reader) error {\n"
+            "    gz, err := gzip.NewReader(body)\n    if err != nil {\n        return err\n    }\n"
+            "    _, err = io.Copy(out, gz)\n    return err\n}\n",
+            id="gzip-copy",
+        ),
+        pytest.param(
+            "func upload(w http.ResponseWriter, r *http.Request) {\n"
+            "    gz, _ := gzip.NewReader(r.Body)\n"
+            '    f, _ := os.Create("/srv/upload")\n    defer f.Close()\n'
+            "    io.Copy(f, gz)\n}\n",
+            id="request-body",
+        ),
+    ],
+)
+def test_go_decompression_without_limit(tmp_path, body):
+    findings = _scan_go(tmp_path, _GO_DECOMPRESSION_PRELUDE + body)
+    rows = [f for f in findings if f["rule_id"] == "SKY-G290"]
+    assert [f["severity"] for f in rows] == ["MEDIUM"]
+    assert "io.LimitReader" in rows[0]["message"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            "func stage(out io.Writer, body io.Reader) {\n"
+            "    gz, _ := gzip.NewReader(body)\n    io.Copy(out, io.LimitReader(gz, 1<<20))\n}\n",
+            id="limit-reader",
+        ),
+        pytest.param(
+            "func stage(out io.Writer, body io.Reader) {\n"
+            "    gz, _ := gzip.NewReader(body)\n    io.CopyN(out, gz, 1<<20)\n}\n",
+            id="copy-n",
+        ),
+        pytest.param(
+            "func drain(body io.Reader) {\n"
+            "    gz, _ := gzip.NewReader(body)\n    io.Copy(io.Discard, gz)\n}\n",
+            id="discard",
+        ),
+        pytest.param(
+            'var table = []byte("\\x1f\\x8b\\x08")\n\n'
+            "func load(out io.Writer) {\n"
+            "    gz, _ := gzip.NewReader(bytes.NewReader(table))\n    io.Copy(out, gz)\n}\n",
+            id="literal-input",
+        ),
+        pytest.param(
+            "func load(out io.Writer, body io.Reader) {\n"
+            "    gz, _ := gzip.NewReader(body)\n    data, _ := io.ReadAll(gz)\n    out.Write(data)\n}\n",
+            id="read-all",
+        ),
+    ],
+)
+def test_go_bounded_or_fixed_decompression_is_quiet(tmp_path, body):
+    findings = _scan_go(tmp_path, _GO_DECOMPRESSION_PRELUDE + body)
+    assert "SKY-G290" not in _rule_ids(findings)

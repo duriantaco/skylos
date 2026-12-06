@@ -1818,6 +1818,7 @@ The Go engine may emit `SKY-G` IDs. Cross-language equivalents are remapped to
 | SKY-G228 | SKY-D228 | XSS: request input written to an HTML response |
 | SKY-G260 | SKY-G260 | Unclosed resource |
 | SKY-G280 | SKY-G280 | Weak TLS version |
+| SKY-G290 | SKY-G290 | Decompression without a size limit: `io.Copy`/`io.CopyBuffer` reads a `compress/gzip`, `zlib`, `flate`, `bzip2` or `lzw` reader, or an `archive/zip` entry's `Open()`, to the end (MEDIUM, CWE-409). Not reported for a reader wrapped in `io.LimitReader`/`io.LimitedReader`/`http.MaxBytesReader`, `io.CopyN`, `io.Discard` or a hash as destination, embedded or literal compressed input (`//go:embed`, string or byte-slice literals, `bytes.NewReader` of one, a buffer the function compressed into), a zip entry whose uncompressed size the function reads, `io.ReadAll`, and test-support or generated files |
 | SKY-G305 | SKY-D215 | Archive extraction path traversal |
 
 ## AI Defects

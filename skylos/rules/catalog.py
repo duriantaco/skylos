@@ -2139,6 +2139,15 @@ _RULES = (
         "SKY-G280", "Go weak TLS version", "security", "HIGH", finding_type="review"
     ),
     RuleCatalogEntry(
+        "SKY-G290",
+        "Go decompression without a size limit",
+        "security",
+        "MEDIUM",
+        aliases=("decompression bomb", "zip bomb"),
+        finding_type="review",
+        cwe=("CWE-409",),
+    ),
+    RuleCatalogEntry(
         "SKY-S101", "Secret detected", "secrets", "CRITICAL", finding_type="review"
     ),
     RuleCatalogEntry(

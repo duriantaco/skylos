@@ -707,6 +707,9 @@ RULE_FIXES: dict[str, dict[str, str]] = {
         "default": "Close the resource with defer x.Close() right after checking the error."
     },
     "SKY-G280": {"default": "Set tls.Config MinVersion to tls.VersionTLS12 or higher."},
+    "SKY-G290": {
+        "default": "Copy at most a maximum size: io.CopyN(dst, r, max), or io.Copy(dst, io.LimitReader(r, max)) and fail when the limit is reached."
+    },
     "SKY-GPU000": {
         "default": "Complete the GPU release contract fields the message lists."
     },
