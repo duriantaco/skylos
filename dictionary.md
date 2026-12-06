@@ -470,7 +470,10 @@ subclass is operator input, a flask-restful/flask-restx `reqparse` or webargs
 parser is request data, any other parser is unknown, and an argument vector
 or namespace passed explicitly keeps its own sources. An exclusive create
 (`open(p, "x")`, `os.open` with the `os` module's `O_CREAT | O_EXCL`) cannot
-follow a final symlink, so D324/D325 skip it while D215 still checks it.
+follow a final symlink, so D324/D325 skip it while D215 still checks it. A
+later read or write of the same unchanged name in the same block, after such
+a create on every path to it, accesses the file the program created and is
+skipped too.
 An `os.open` call proven to include the native `O_DIRECTORY` flag and only
 read access opens a directory descriptor, so it is not a D325 file-content
 read. D215 still checks its path; unknown flags and a fallback such as

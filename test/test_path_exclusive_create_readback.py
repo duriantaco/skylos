@@ -1,0 +1,115 @@
+"""Reading back a file the same block just created with an exclusive open.
+
+``open(p, "x")`` / ``Path.open("xb")`` / ``os.open`` with ``O_CREAT | O_EXCL``
+fails on any existing entry, a symlink included, so after it succeeds the
+name refers to the regular file the program created. A later read or write of
+that unchanged name in the same block is not a symlink-following access.
+A non-exclusive create, a create on only one branch, or a rebinding between
+the create and the access keeps the finding.
+"""
+
+import json
+from pathlib import Path
+
+from skylos.analyzer import analyze
+from skylos.core.safe_cache_io import write_text_no_symlink
+
+SYMLINK_RULES = {"SKY-D324", "SKY-D325"}
+
+
+def _project(tmp_path: Path, source: str) -> Path:
+    root = tmp_path / "proj"
+    (root / ".git").mkdir(parents=True)
+    assert write_text_no_symlink(root / "pyproject.toml", '[project]\nname = "proj"\n')
+    assert write_text_no_symlink(root / "unpack.py", source)
+    return root
+
+
+def _reported_lines(tmp_path: Path, body: str) -> dict[str, list[int]]:
+    source = (
+        "import hashlib\n"
+        "import os\n"
+        "import shutil\n"
+        "import sys\n"
+        "import tarfile\n"
+        "from pathlib import Path, PurePosixPath\n\n\n"
+        "def unpack(archive, destination):\n"
+        "    with tarfile.open(archive) as bundle:\n"
+        "        for member in bundle:\n"
+        "            parts = PurePosixPath(member.name).parts\n"
+        "            if '..' in parts or PurePosixPath(member.name).is_absolute():\n"
+        "                raise ValueError('unsafe member')\n"
+        "            target = destination / member.name\n"
+        f"{body}"
+        "\n\n"
+        "if __name__ == '__main__':\n"
+        "    unpack(sys.argv[1], Path(sys.argv[2]))\n"
+    )
+    result = json.loads(analyze(str(_project(tmp_path, source)), enable_danger=True))
+    lines: dict[str, list[int]] = {}
+    for finding in result.get("danger") or []:
+        if finding.get("rule_id") in SYMLINK_RULES and finding.get("symbol") == "unpack":
+            lines.setdefault(finding["rule_id"], []).append(finding["line"])
+    return lines
+
+
+def test_reading_back_an_exclusively_created_file_is_not_reported(tmp_path):
+    lines = _reported_lines(
+        tmp_path,
+        "            with bundle.extractfile(member) as stream, target.open('xb') as out:\n"
+        "                shutil.copyfileobj(stream, out)\n"
+        "            print(hashlib.sha256(target.read_bytes()).hexdigest())\n",
+    )
+    assert lines == {}
+
+
+def test_access_inside_the_exclusive_with_block_is_not_reported(tmp_path):
+    lines = _reported_lines(
+        tmp_path,
+        "            with open(target, 'x') as out:\n"
+        "                out.write('header')\n"
+        "                print(target.read_text())\n",
+    )
+    assert lines == {}
+
+
+def test_os_open_exclusive_then_write_back_is_not_reported(tmp_path):
+    lines = _reported_lines(
+        tmp_path,
+        "            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n"
+        "            os.close(fd)\n"
+        "            target.write_bytes(bundle.extractfile(member).read())\n",
+    )
+    assert lines == {}
+
+
+def test_reading_back_after_a_truncating_create_is_still_reported(tmp_path):
+    lines = _reported_lines(
+        tmp_path,
+        "            with bundle.extractfile(member) as stream, target.open('wb') as out:\n"
+        "                shutil.copyfileobj(stream, out)\n"
+        "            print(hashlib.sha256(target.read_bytes()).hexdigest())\n",
+    )
+    assert lines.get("SKY-D325") == [18]
+
+
+def test_exclusive_create_on_one_branch_only_is_still_reported(tmp_path):
+    lines = _reported_lines(
+        tmp_path,
+        "            if member.size:\n"
+        "                with target.open('xb') as out:\n"
+        "                    shutil.copyfileobj(bundle.extractfile(member), out)\n"
+        "            print(target.read_text())\n",
+    )
+    assert lines.get("SKY-D325") == [19]
+
+
+def test_rebinding_after_the_exclusive_create_is_still_reported(tmp_path):
+    lines = _reported_lines(
+        tmp_path,
+        "            with target.open('xb') as out:\n"
+        "                shutil.copyfileobj(bundle.extractfile(member), out)\n"
+        "            target = destination / (member.name + '.sum')\n"
+        "            print(target.read_text())\n",
+    )
+    assert lines.get("SKY-D325") == [19]

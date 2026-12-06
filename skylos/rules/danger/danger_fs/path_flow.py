@@ -500,6 +500,56 @@ def _exclusive_create_modes(modes):
     return bool(modes) and all("x" in mode for mode in modes)
 
 
+_OPENERS = {"open": ("file", False), "os.open": ("path", True)}
+_BLOCK_FIELDS = ("body", "orelse", "finalbody")
+_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef, ast.Module)
+_LOOP_NODES = (ast.For, ast.AsyncFor, ast.While)
+
+
+def _statement_blocks(node):
+    return [
+        block
+        for block in (getattr(node, field, None) for field in _BLOCK_FIELDS)
+        if isinstance(block, list)
+    ]
+
+
+def _stored_names(node):
+    """Every name ``node`` binds or deletes, nested blocks included."""
+    names = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+            names.add(sub.id)
+        elif isinstance(sub, (ast.Global, ast.Nonlocal)):
+            names.update(sub.names)
+        elif isinstance(sub, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and sub.name:
+            names.add(sub.name)
+        elif isinstance(sub, ast.MatchMapping) and sub.rest:
+            names.add(sub.rest)
+    return names
+
+
+def _rebinds_on_exit(node, name):
+    """Leaving ``node`` outward: a loop that binds the name anywhere can run
+    the access again after a rebinding, and any other node can bind it in a
+    header (``with ... as``, ``except ... as``, a walrus, a ``case`` pattern)
+    before its nested block runs."""
+    if isinstance(node, _LOOP_NODES):
+        return name in _stored_names(node)
+    if isinstance(node, ast.ExceptHandler) and node.name == name:
+        return True
+    return any(name in _stored_names(part) for part in _header_parts(node))
+
+
+def _header_parts(node):
+    for field, value in ast.iter_fields(node):
+        if field in _BLOCK_FIELDS or field in {"handlers", "cases"}:
+            continue
+        for part in value if isinstance(value, list) else [value]:
+            if isinstance(part, ast.AST):
+                yield part
+
+
 def _class_method_spans(module):
     spans = []
     for node in ast.walk(module):
@@ -2068,6 +2118,8 @@ class _PathFlowChecker(TaintVisitor):
     def _flag_symlink_write_if_unsafe(self, node, path_expr):
         if not self._path_needs_symlink_protection(path_expr):
             return
+        if self._created_exclusively_before(node, path_expr):
+            return
         if self._has_symlink_write_guard():
             return
         evidence = self._untrusted_path_evidence(path_expr, "filesystem write")
@@ -2104,6 +2156,8 @@ class _PathFlowChecker(TaintVisitor):
     def _flag_symlink_read_if_unsafe(self, node, path_expr):
         if not self._path_needs_symlink_protection(path_expr):
             return
+        if self._created_exclusively_before(node, path_expr):
+            return
         bounded = id(node) in self._bounded_opens
         if self._has_symlink_read_guard() or (
             bounded and self._has_symlink_read_path_guard()
@@ -2118,6 +2172,96 @@ class _PathFlowChecker(TaintVisitor):
             else "Possible symlink-following or unbounded read on attacker-controlled path; require a regular in-root file and a size cap."
         )
         self._add_finding(node, SYMLINK_READ_RULE, "MEDIUM", message, evidence, path_expr)
+
+    def _created_exclusively_before(self, node, path_expr):
+        """The same block already created this name with an exclusive open
+        (``"x"`` mode or ``O_CREAT | O_EXCL``) on every path to ``node`` and
+        has not rebound it since. That open fails on any existing entry, a
+        symlink included, so the name refers to the regular file the program
+        itself created. Only a concurrent writer in that directory could swap
+        it afterwards, the race the exclusive-create exemption already accepts."""
+        if not isinstance(path_expr, ast.Name) or path_expr.id in self._global_names:
+            return False
+        name = path_expr.id
+        child, parent = node, self._path_parents.get(id(node))
+        while parent is not None:
+            verdict = self._exclusive_create_in(parent, child, name)
+            if verdict is not None:
+                return verdict
+            if isinstance(parent, _SCOPE_NODES) or _rebinds_on_exit(parent, name):
+                return False
+            child, parent = parent, self._path_parents.get(id(parent))
+        return False
+
+    def _exclusive_create_in(self, parent, child, name):
+        """``True`` or ``False`` once what precedes ``child`` inside ``parent``
+        settles the name, ``None`` to keep looking outward."""
+        for block in _statement_blocks(parent):
+            verdict = self._settled_before(block, child, name)
+            if verdict is not None:
+                return verdict
+        in_with_body = isinstance(parent, (ast.With, ast.AsyncWith)) and any(
+            statement is child for statement in parent.body
+        )
+        if in_with_body and self._creates_exclusively(parent, name):
+            return True
+        return None
+
+    def _settled_before(self, block, child, name):
+        index = next((i for i, statement in enumerate(block) if statement is child), None)
+        if index is None:
+            return None
+        for previous in reversed(block[:index]):
+            if name in _stored_names(previous):
+                return False
+            if self._creates_exclusively(previous, name):
+                return True
+        return None
+
+    def _creates_exclusively(self, statement, name):
+        if isinstance(statement, (ast.With, ast.AsyncWith)):
+            return any(
+                self._exclusive_create_of(item.context_expr, name)
+                for item in statement.items
+            )
+        if not isinstance(statement, (ast.Expr, ast.Assign, ast.AnnAssign)):
+            return False
+        value = statement.value
+        while isinstance(value, ast.Call):
+            if self._exclusive_create_of(value, name):
+                return True
+            if not isinstance(value.func, ast.Attribute):
+                return False
+            value = value.func.value
+        return False
+
+    def _exclusive_create_of(self, call, name):
+        """``call`` opens the plain name ``name`` with an exclusive create."""
+        if not isinstance(call, ast.Call) or self.path_open_modes is None:
+            return False
+        target, bound_method, takes_flags = self._opened_path(call)
+        if not (isinstance(target, ast.Name) and target.id == name):
+            return False
+        if takes_flags:
+            return self._os_open_is_exclusive(call)
+        try:
+            modes = self.path_open_modes.modes(call, bound_method=bound_method)
+        except Exception:
+            return False
+        return _exclusive_create_modes(modes)
+
+    def _opened_path(self, call):
+        """The path operand of ``open()``, ``os.open()`` or a ``.open()``
+        method, whether the mode is the first argument, and whether the call
+        takes ``os`` flags instead of a mode string."""
+        opener = _OPENERS.get(_qualified_name(call))
+        if opener is not None:
+            parameter, takes_flags = opener
+            return _bound_argument(call, 0, parameter), False, takes_flags
+        if isinstance(call.func, ast.Attribute) and call.func.attr == "open":
+            target, bound_method = self._method_path_operand(call)
+            return target, bound_method, False
+        return None, False, False
 
     def _flag_archive_extract_if_unsafe(self, node):
         if self._has_archive_guard():
