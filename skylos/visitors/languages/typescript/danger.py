@@ -44,6 +44,7 @@ from skylos.visitors.languages.typescript.angular_sanitizer import (
     check_angular_sanitizer_bypass,
 )
 from skylos.visitors.languages.typescript.library_sinks import check_library_sinks
+from skylos.visitors.languages.typescript.temp_paths import check_temp_paths
 from skylos.visitors.languages.typescript.browser_messages import (
     find_browser_message_issues,
 )
@@ -4623,6 +4624,15 @@ def scan_danger(
     # SKY-D233); request data raises these to CRITICAL in the merge below.
     check_library_sinks(root_node, source_bytes, str(file_path), findings)
     check_angular_sanitizer_bypass(root_node, source_bytes, str(file_path), findings)
+    if b"tmpdir" in source_bytes and not (is_test_file or in_test_code):
+        findings.extend(
+            check_temp_paths(
+                root_node,
+                source_bytes,
+                str(file_path),
+                _JsBindings(root_node, source_bytes),
+            )
+        )
     request_taint = scan_request_taint(
         root_node,
         source_bytes,

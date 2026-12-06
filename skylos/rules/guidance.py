@@ -581,6 +581,7 @@ RULE_FIXES: dict[str, dict[str, str]] = {
     "SKY-D348": {
         "default": "Create temporary files atomically with a secure temp-file API.",
         "python": "Use tempfile.NamedTemporaryFile or mkstemp instead of tempfile.mktemp.",
+        "js": "Create a private directory with fs.mkdtemp(path.join(os.tmpdir(), 'app-')) and write inside it, or open the file with flag 'wx'.",
     },
     "SKY-D349": {
         "default": "Render fixed templates with user data as variables; never compile templates from input."
