@@ -19,6 +19,7 @@ RULE_ID = "SKY-D389"
 LOOKUP_FACT = "lookup"
 _REGEXP = b"RegExp"
 _MAX_KEY_DEPTH = 3
+_MAX_WRITE_SCAN_NODES = 200_000
 _LITERAL_KEYS = frozenset({"string", "number", "true", "false", "null"})
 
 _MESSAGE = (
@@ -96,7 +97,63 @@ def lookup_key(taint, node, truth: bool):
         return None
     if taint.taint(collection, "raw") is not None:
         return None
+    if _takes_request_keys(taint, collection):
+        return None
     return key
+
+
+_KEY_WRITERS = frozenset({b"set", b"add"})
+
+
+def _takes_request_keys(taint, collection) -> bool:
+    """Somewhere in the file a request value becomes a key of this
+    collection (``seen[k] = 1``, ``seen.set(k, v)``, ``seen.add(k)``), so
+    finding a key in it proves nothing about where the key came from."""
+    name = taint.source[collection.start_byte : collection.end_byte]
+    stack = [taint.ctx.root]
+    visited = 0
+    while stack:
+        visited += 1
+        if visited > _MAX_WRITE_SCAN_NODES:
+            return True
+        node = stack.pop()
+        key = _written_key(taint, node, name)
+        if key is not None and taint.taint(key, "raw") is not None:
+            return True
+        stack.extend(node.children)
+    return False
+
+
+def _written_key(taint, node, name: bytes):
+    """The key ``node`` stores in the collection spelled ``name``, if any."""
+    if node.type == "assignment_expression":
+        owner, key = _subscript_store(node)
+    elif node.type == "call_expression":
+        owner, key = _key_writer_call(taint, node)
+    else:
+        return None
+    if owner is None or taint.source[owner.start_byte : owner.end_byte] != name:
+        return None
+    return key
+
+
+def _subscript_store(node):
+    target = node.child_by_field_name("left")
+    if target is None or target.type != "subscript_expression":
+        return None, None
+    return target.child_by_field_name("object"), target.child_by_field_name("index")
+
+
+def _key_writer_call(taint, node):
+    callee = node.child_by_field_name("function")
+    args = node.child_by_field_name("arguments")
+    if callee is None or callee.type != "member_expression" or args is None:
+        return None, None
+    method = callee.child_by_field_name("property")
+    if method is None or taint.source[method.start_byte : method.end_byte] not in _KEY_WRITERS:
+        return None, None
+    keys = [child for child in args.named_children if child.type != "comment"]
+    return callee.child_by_field_name("object"), (keys[0] if keys else None)
 
 
 def _key_subjects(taint, key, subject_of, depth: int = 0) -> set[str]:

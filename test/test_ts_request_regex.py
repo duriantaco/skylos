@@ -111,6 +111,30 @@ POSITIVES = {
           res.json({ ok: new RegExp(String(req.query.q)).test('x') });
         });
         """,
+    "lookup_in_collection_given_request_keys": """
+        const seen: Record<string, number> = {};
+        app.get('/mark', (req, res) => {
+          seen[String(req.query.tag)] = 1;
+          const name = String(req.query.name);
+          if (!seen[name]) {
+            return res.status(404).end();
+          }
+          res.json({ ok: new RegExp(name).test('x') });
+        });
+        """,
+    "lookup_in_set_filled_by_another_route": """
+        const names = new Set<string>();
+        app.post('/names', (req, res) => {
+          names.add(String(req.body.name));
+          res.status(201).end();
+        });
+        app.get('/names/:name', (req, res) => {
+          if (!names.has(req.params.name)) {
+            return res.status(404).end();
+          }
+          res.json({ ok: new RegExp(req.params.name).test('x') });
+        });
+        """,
     "same_file_helper_keeps_text": """
         function wrap(text: string) {
           return '(' + text + ')';
