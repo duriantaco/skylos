@@ -80,7 +80,9 @@ families:
       Skylos reads `.github/workflows/*.yml` and `*.yaml`, `action.yml`,
       `action.yaml`, `.github/dependabot.yml` and `.gitlab-ci.yml` (whose
       `include:` entries are checked for pinning; the included files are not
-      read). These rules run with `--danger` or `-a`; the publish-job rules
+      read). Gitea and Forgejo workflows (`.gitea/workflows`,
+      `.forgejo/workflows`) get only the two pinning rules, SKY-D292 and
+      SKY-D296. These rules run with `--danger` or `-a`; the publish-job rules
       are decided by the `ca9` library, and SKY-D375 appears only in diff
       scans. Note that `SKY-G` IDs belong to Go, not to CI.
 

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from skylos.core.safe_cache_io import read_project_text_no_symlink, read_text_no_symlink
+from skylos.rules.config.cicd.forge_workflow_paths import compatible_workflow_platform
 from skylos.rules.config.cicd.release_context import has_release_context
 from skylos.rules.config.cicd.runner_labels import runner_may_be_self_hosted
 from skylos.rules.config.cicd.template_injection import interpolates_untrusted
@@ -220,7 +221,11 @@ def _is_action_file(path: Path) -> bool:
 
 
 def _is_github_actions_file(path: Path) -> bool:
-    return _is_workflow_file(path) or _is_action_file(path)
+    return (
+        _is_workflow_file(path)
+        or _is_action_file(path)
+        or compatible_workflow_platform(path) is not None
+    )
 
 
 def _is_under_root(path: Path, root: Path) -> bool:
@@ -3090,6 +3095,10 @@ def scan_github_actions_file(
     file_path = _resolve_github_actions_scan_path(path, root=root_path)
     if file_path is None:
         return []
+    if compatible_workflow_platform(file_path) is not None:
+        from skylos.rules.config.cicd import compatible_forges
+
+        return compatible_forges.scan_workflow_file(file_path, root_path, ignore)
     loaded = _load_yaml(file_path, root=root_path, analysis_errors=analysis_errors)
     if loaded is None:
         return []

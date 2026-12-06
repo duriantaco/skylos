@@ -5,7 +5,7 @@ severity: HIGH
 severity_note: >-
   HIGH for an image with no tag or the tag `latest`. MEDIUM for any other
   tag, such as `node:20`, and for an image name built from an expression.
-languages: [GitHub Actions workflows, Docker and composite actions]
+languages: [GitHub Actions workflows, Docker and composite actions, Gitea and Forgejo workflows]
 gate:
   full: counted
 
@@ -89,6 +89,13 @@ how_skylos_decides:
     One finding per place the image is named, on the line of that
     `container:`, `services:`, `uses: docker://` or `image:` value, or the
     line of the `run:` script that holds the docker command.
+  - >-
+    Also reads `.gitea/workflows` and `.forgejo/workflows` in the repository
+    root: job containers, services and `docker://` steps, but not `run:`
+    scripts, and not an image written as `${{ … }}`. A Forgejo LXC runner
+    reads a job `image` such as `debian:bookworm` as an LXC template, so on
+    Forgejo only an image with a registry or namespace path (a `/`) on a job
+    whose `runs-on` has no `lxc` label is judged.
 
 source_refs:
   - path: skylos/rules/config/cicd/github_actions.py
@@ -97,6 +104,9 @@ source_refs:
     symbol: "def _scan_image_value("
   - path: skylos/rules/config/cicd/github_actions.py
     symbol: "DOCKER_CMD_RE = re.compile("
+  - path: skylos/rules/config/cicd/compatible_forges.py
+    symbol: "def _job_image_is_oci("
+    note: Gitea and Forgejo images.
   - path: test/test_github_actions_security.py
     symbol: "def test_github_actions_scanner_detects_composite_action_risks("
 
