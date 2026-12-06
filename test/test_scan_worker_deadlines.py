@@ -1,3 +1,4 @@
+import ast
 import os
 import signal
 import subprocess
@@ -181,6 +182,33 @@ def test_static_file_size_budget_reaches_guarded_worker(tmp_path):
     assert label == "quick"
     assert max_file_bytes == 4096
     assert worker_pid != os.getpid()
+
+
+def test_guarded_scan_keeps_local_extra_visitors(tmp_path):
+    path = tmp_path / "app.py"
+    path.write_text("def handler():\n    return 1\n", encoding="utf-8")
+
+    class LocalVisitor(ast.NodeVisitor):
+        def __init__(self, file, findings):
+            self.file = file
+            self.findings = findings
+
+        def visit_FunctionDef(self, node):
+            self.findings.append(
+                {"rule_id": "CUSTOM-1", "file": str(self.file), "line": node.lineno}
+            )
+
+    (result,) = run_proc_file_parallel(
+        [path],
+        {path: "app"},
+        extra_visitors=(LocalVisitor,),
+        jobs=1,
+        file_timeout=30,
+        project_root=tmp_path,
+    )
+
+    assert not isinstance(result, worker_deadlines.WorkerCrash)
+    assert [finding["rule_id"] for finding in result[8]] == ["CUSTOM-1"]
 
 
 @pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="POSIX interval timer")

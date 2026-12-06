@@ -1,5 +1,6 @@
 import logging
 import os
+import pickle
 import signal
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -386,6 +387,14 @@ def _worker(
     return str(file_path), out
 
 
+def _crosses_processes(extra_visitors):
+    try:
+        pickle.dumps(extra_visitors)
+    except (pickle.PicklingError, AttributeError, TypeError):
+        return False
+    return True
+
+
 def _static_job_count(files, jobs, worker_fn):
     if len(files) <= 1 or (os.getenv("PYTEST_CURRENT_TEST") and worker_fn is None):
         return 1
@@ -416,6 +425,12 @@ def run_proc_file_parallel(
     max_file_bytes=None,
 ):
     file_timeout = optional_file_timeout(file_timeout)
+    if file_timeout and not _crosses_processes(extra_visitors):
+        logger.warning(
+            "Extra visitors cannot be sent to worker processes; "
+            "scanning without the per-file deadline"
+        )
+        file_timeout = 0
     jobs = _static_job_count(files, jobs, _worker_fn)
     proc_kwargs = {
         "extra_visitors": extra_visitors,
