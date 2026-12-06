@@ -115,6 +115,18 @@ _SUBSTITUTION_RE = re.compile(
     r"\$\(\s*(?!\()(?P<command>[^\s)`]*)(?P<rest>[^()`]*)|`\s*(?P<backtick>[^\s`]*)(?P<tail>[^`]*)"
 )
 _PATH_TRANSFORMS = {"basename", "dirname", "realpath"}
+_TEXT_EMITTERS = {"echo", "printf"}
+_SILENT_BUILTINS = {"true", "false", ":"}
+_STDIN_FILTER_VALUE_OPTIONS = {
+    "cut": {"-b", "-c", "-d", "-f", "--bytes", "--characters", "--delimiter",
+            "--fields", "--output-delimiter"},
+    "grep": {"-A", "-B", "-C", "-e", "-f", "-m", "--after-context",
+             "--before-context", "--context", "--file", "--max-count",
+             "--regexp", "--label"},
+}  # fmt: skip
+_RECURSIVE_GREP_OPTIONS = {"--recursive", "--dereference-recursive", "--directories"}
+_FUNCTION_ORIGIN = frozenset({"function"})
+_ARGV_ORIGIN = frozenset({"argv"})
 _CANONICAL_READLINK_RE = re.compile(
     r"(?:^|\s)(?:-[A-Za-z]*[efm][A-Za-z]*|--canonicalize\S*)(?:\s|$)"
 )
@@ -287,32 +299,52 @@ def _function_scopes(statements: list[tuple[int, str]]) -> list[str | None]:
 
 def _tainted_functions(
     statements: list[tuple[int, str]], scopes: list[str | None]
-) -> set[str]:
-    """Functions whose positional parameters can carry untrusted data."""
+) -> dict[str, frozenset[str]]:
+    """Functions whose positional parameters can carry untrusted data, with
+    where that data comes from: the origins of the tainted arguments at the
+    script's own call sites."""
     functions = {scope for scope in scopes if scope}
     called: set[str] = set()
-    tainted: set[str] = set()
+    origins: dict[str, set[str]] = {}
     for _ in range(4):
-        state = _ShellState()
-        before = set(tainted)
-        for (_line_no, statement), scope in zip(statements, scopes):
-            text = statement.strip()
-            state.positional_tainted = scope is None or scope in tainted
-            _handle_read(text, state)
-            _handle_assignment(text, state)
-            tokens = _shell_tokens(text)
-            idx = _command_index(tokens)
-            if idx is None or tokens[idx] not in functions:
-                continue
-            name = tokens[idx]
-            called.add(name)
-            if any(_is_tainted(arg, state) for arg in tokens[idx + 1 :]):
-                tainted.add(name)
-        if tainted == before:
+        before = {name: set(found) for name, found in origins.items()}
+        _collect_call_origins(statements, scopes, functions, called, origins)
+        if origins == before:
             break
     # A function that is never called here is a library entry point: its
     # arguments come from whoever sources the script.
-    return tainted | (functions - called)
+    tainted = {name: frozenset(found) for name, found in origins.items()}
+    for name in functions - called:
+        tainted[name] = _FUNCTION_ORIGIN
+    return tainted
+
+
+def _collect_call_origins(
+    statements: list[tuple[int, str]],
+    scopes: list[str | None],
+    functions: set[str],
+    called: set[str],
+    origins: dict[str, set[str]],
+) -> None:
+    """One pass over the script, adding the origins of the tainted arguments
+    each call of a script function passes."""
+    state = _ShellState()
+    for (_line_no, statement), scope in zip(statements, scopes):
+        text = statement.strip()
+        state.positional_tainted = scope is None or scope in origins
+        state.positional_origins = (
+            _ARGV_ORIGIN if scope is None else frozenset(origins.get(scope, ()))
+        )
+        _handle_read(text, state)
+        _handle_assignment(text, state)
+        tokens = _shell_tokens(text)
+        idx = _command_index(tokens)
+        if idx is None or tokens[idx] not in functions:
+            continue
+        called.add(tokens[idx])
+        found = set().union(*(_taint_origins(arg, state) for arg in tokens[idx + 1 :]))
+        if found:
+            origins.setdefault(tokens[idx], set()).update(found)
 
 
 def scan_danger(file_path: str, source: str) -> list[dict]:
@@ -333,7 +365,9 @@ def scan_danger(file_path: str, source: str) -> list[dict]:
             continue
 
         state.positional_tainted = scope is None or scope in tainted_functions
-        state.positional_origins = _positional_origins(scope, structure, line_no)
+        state.positional_origins = _positional_origins(
+            scope, structure, line_no, tainted_functions
+        )
         _handle_read(text, state)
         _handle_assignment(text, state)
 
@@ -355,16 +389,17 @@ def _positional_origins(
     scope: str | None,
     structure: ShellStructure | None,
     line_no: int,
+    function_origins: dict[str, frozenset[str]] | None = None,
 ) -> frozenset[str]:
     if scope is not None:
-        return frozenset({"function"})
+        return (function_origins or {}).get(scope) or _FUNCTION_ORIGIN
     if structure is None:
-        return frozenset({"argv"})
+        return _ARGV_ORIGIN
     if structure.in_function(line_no):
-        return frozenset({"function"})
+        return _FUNCTION_ORIGIN
     if structure.positionals_rebound:
         return frozenset({"rebound"})
-    return frozenset({"argv"})
+    return _ARGV_ORIGIN
 
 
 def _assessed(
@@ -1170,6 +1205,17 @@ def _taint_origins(
     state: _ShellState,
     environment: dict[str, set[str]] | None = None,
 ) -> set[str]:
+    origins = _direct_origins(expr, state, environment)
+    if origins and _runs_untracked_command(expr, state, environment):
+        origins.add("derived")
+    return origins
+
+
+def _direct_origins(
+    expr: str,
+    state: _ShellState,
+    environment: dict[str, set[str]] | None = None,
+) -> set[str]:
     if not expr:
         return set()
     origins: set[str] = set()
@@ -1181,27 +1227,144 @@ def _taint_origins(
             origins |= environment[name]
         if name in state.tainted_vars:
             origins |= state.origins.get(name, {"unknown"})
-    if origins and _runs_untracked_command(expr):
-        origins.add("derived")
     return origins
 
 
-def _runs_untracked_command(expr: str) -> bool:
-    for match in _SUBSTITUTION_RE.finditer(expr):
-        command = match.group("command")
-        rest = match.group("rest")
-        if command is None:
-            command = match.group("backtick")
-            rest = match.group("tail")
-        if not command or command[0] in "<>":
-            return True
-        name = _command_name(command)
-        if name in _PATH_TRANSFORMS:
-            continue
-        if name == "readlink" and _CANONICAL_READLINK_RE.search(rest or ""):
-            continue
+def _runs_untracked_command(
+    expr: str,
+    state: _ShellState,
+    environment: dict[str, set[str]] | None = None,
+) -> bool:
+    """A command substitution that takes tainted text and may print other
+    data (file contents, a download). One that no tainted text reaches, such
+    as ``$(date +%s)``, adds nothing to the value's sources."""
+    return any(
+        _untracked_substitution(expr, match, state, environment)
+        for match in _SUBSTITUTION_RE.finditer(expr)
+    )
+
+
+def _untracked_substitution(
+    expr: str,
+    match: re.Match[str],
+    state: _ShellState,
+    environment: dict[str, set[str]] | None,
+) -> bool:
+    command, rest = _substitution_parts(match)
+    body = f"{command}{rest}"
+    nested = expr[match.end() : match.end() + 1] == "("
+    if not nested and not _direct_origins(body, state, environment):
+        return False
+    if not command or command[0] in "<>":
         return True
-    return False
+    if _keeps_the_path(command, rest):
+        return False
+    return nested or not _prints_only_its_arguments(body)
+
+
+def _substitution_parts(match: re.Match[str]) -> tuple[str, str]:
+    if match.group("command") is None:
+        return match.group("backtick") or "", match.group("tail") or ""
+    return match.group("command"), match.group("rest") or ""
+
+
+def _keeps_the_path(command: str, rest: str) -> bool:
+    name = _command_name(command)
+    if name == "readlink":
+        return bool(_CANONICAL_READLINK_RE.search(rest))
+    return name in _PATH_TRANSFORMS
+
+
+def _prints_only_its_arguments(body: str) -> bool:
+    """``printf``/``echo`` piped only through filters that read standard
+    input (``tr``, and ``grep``/``cut`` without a file operand): the output is
+    the given text, selected or mapped, never a file or another program's data."""
+    try:
+        lexer = shlex.shlex(body, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    pipelines: list[list[list[str]]] = [[[]]]
+    for token in tokens:
+        if token == "|":
+            pipelines[-1].append([])
+        elif token in {"||", "&&", ";"}:
+            pipelines.append([[]])
+        elif token and set(token) <= set("();<>|&"):
+            return False
+        else:
+            pipelines[-1][-1].append(token)
+    return all(_prints_given_text(stages) for stages in pipelines)
+
+
+def _prints_given_text(stages: list[list[str]]) -> bool:
+    if any(not stage for stage in stages):
+        return False
+    first = _command_name(stages[0][0])
+    if first in _SILENT_BUILTINS and len(stages) == 1:
+        return True
+    if first not in _TEXT_EMITTERS:
+        return False
+    return all(_filters_standard_input(stage) for stage in stages[1:])
+
+
+def _filters_standard_input(stage: list[str]) -> bool:
+    name = _command_name(stage[0])
+    if name == "tr":
+        return True
+    options = _STDIN_FILTER_VALUE_OPTIONS.get(name)
+    if options is None:
+        return False
+    parsed = _filter_operands(name, stage[1:], options)
+    if parsed is None:
+        return False
+    operands, pattern_given = parsed
+    if name == "grep" and not pattern_given:
+        operands = operands[1:]
+    return not operands
+
+
+def _filter_operands(
+    name: str, args: list[str], options: set[str]
+) -> tuple[list[str], bool] | None:
+    """The operands of a ``grep``/``cut`` call and whether ``-e``/``-f`` gave
+    the pattern; ``None`` when ``grep`` may search directories."""
+    operands: list[str] = []
+    pattern_given = False
+    takes_value = False
+    for position, token in enumerate(args):
+        if takes_value:
+            takes_value = False
+            continue
+        if token == "--":
+            return operands + args[position + 1 :], pattern_given
+        if token == "-" or not token.startswith("-"):
+            operands.append(token)
+            continue
+        option = _option_effect(name, token, options)
+        if option is None:
+            return None
+        pattern_given = pattern_given or option[0]
+        takes_value = option[1]
+    return operands, pattern_given
+
+
+def _option_effect(name: str, token: str, options: set[str]) -> tuple[bool, bool] | None:
+    """Whether one option token gives the pattern and whether the next token
+    is its value; ``None`` for a recursive ``grep``."""
+    if token.startswith("--"):
+        option, _, attached = token.partition("=")
+        if option in _RECURSIVE_GREP_OPTIONS:
+            return None
+        return option in {"--regexp", "--file"}, not attached and option in options
+    letters = token[1:]
+    if name == "grep" and set(letters) & {"r", "R", "d"}:
+        return None
+    for position, letter in enumerate(letters):
+        if f"-{letter}" in options:
+            return letter in {"e", "f"}, position == len(letters) - 1
+    return False, False
 
 
 def _tainted_refs(expr: str, state: _ShellState) -> set[str]:

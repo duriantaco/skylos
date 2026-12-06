@@ -242,8 +242,11 @@ do not count it (`--all-advice` or naming the rule lists it). This covers
 Python D215/D324/D325 whose caller provenance stopped `incomplete` ("callers
 not visible"), the TS/JS `fetch`/axios D216 pattern on a URL no request data
 reaches, shell D212/D215/D216 whose only source is the script's own
-command-line arguments, and Rust D212/D215 whose only inputs are environment
-variables, command-line arguments or a function's parameters
+command-line arguments (a command substitution that no tainted text reaches,
+such as `$(date +%s)`, or one that only prints its arguments through `tr`, or
+`grep`/`cut` without a file operand, keeps that source; a shell function's
+`$1` carries the sources its call sites pass), and Rust D212/D215 whose only
+inputs are environment variables, command-line arguments or a function's parameters
 (`metadata.rust_source = "operator_input"`). Python sink findings (D201-D217, D226-D230, D233,
 D245, D265, D324-D326, D357) inside a statement that follows an unconditional
 `return`, `raise`, `continue` or `break` in the same block are not reported:
