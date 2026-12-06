@@ -55,6 +55,17 @@ def check_source_file_size(path: str | Path, max_file_bytes: int) -> None:
         raise SourceFileTooLarge(metadata.st_size, max_file_bytes)
 
 
+def read_bounded_bytes(handle, max_file_bytes: int) -> bytes:
+    """Read an open binary source, raising when it exceeds the byte limit."""
+    if not max_file_bytes:
+        return handle.read()
+    data = handle.read(max_file_bytes + 1)
+    if len(data) > max_file_bytes:
+        size = max(len(data), os.fstat(handle.fileno()).st_size)
+        raise SourceFileTooLarge(size, max_file_bytes)
+    return data
+
+
 def file_size_error(path: str | Path, error: SourceFileTooLarge) -> dict:
     return {
         **analysis_error_payload(path, error, kind="file_too_large"),

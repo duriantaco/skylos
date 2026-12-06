@@ -443,6 +443,7 @@ def _scan_typescript_like_file(
     enable_danger_rules: bool,
     enable_dead_code: bool,
     project_root=None,
+    max_file_bytes=0,
 ):
     return scan_typescript_file(
         file,
@@ -451,6 +452,7 @@ def _scan_typescript_like_file(
         enable_danger_rules=enable_danger_rules,
         enable_dead_code=enable_dead_code,
         project_root=project_root,
+        max_file_bytes=max_file_bytes,
         _include_analysis_metadata=True,
     )
 
@@ -746,37 +748,56 @@ def scan_non_python_file(
     if Path(file).suffix.lower() == ".sql":
         file_name = file_name.lower()
     for suffixes, scanner in NON_PYTHON_SCANNERS:
-        if file_name.endswith(suffixes):
-            limit = resolve_max_file_bytes(max_file_bytes)
-            try:
-                check_source_file_size(file, limit)
-            except SourceFileTooLarge as error:
-                return _oversized_source_result(file, cfg, error)
-            scope_options = {}
-            if scanner is _scan_go_file:
-                scope_options.update(go_scan_scope=go_scan_scope, max_file_bytes=limit)
-            if scanner is _scan_csharp_file:
-                scope_options["csharp_route_facts"] = csharp_route_facts
-            if scanner in (_scan_typescript_like_file, _scan_rust_file):
-                scope_options.update(
-                    project_root=project_root, enable_dead_code=enable_dead_code
+        if not file_name.endswith(suffixes):
+            continue
+        limit = resolve_max_file_bytes(max_file_bytes)
+        scope_options = _language_scan_options(
+            scanner,
+            limit,
+            project_root=project_root,
+            enable_dead_code=enable_dead_code,
+            go_scan_scope=go_scan_scope,
+            csharp_route_facts=csharp_route_facts,
+        )
+        try:
+            check_source_file_size(file, limit)
+            out = _normalize_language_scan_output(
+                scanner(
+                    file,
+                    cfg,
+                    enable_quality_rules=enable_quality_rules,
+                    enable_danger_rules=enable_danger_rules,
+                    **scope_options,
                 )
-            elif scanner is _scan_sql_file:
-                scope_options["project_root"] = project_root
-            out = scanner(
-                file,
-                cfg,
-                enable_quality_rules=enable_quality_rules,
-                enable_danger_rules=enable_danger_rules,
-                **scope_options,
             )
-            out = _normalize_language_scan_output(out)
             if scanner in _COMMENT_DIRECTIVE_SCANNERS:
-                return _with_comment_directives(
+                out = _with_comment_directives(
                     file, out, project_root=project_root, max_file_bytes=limit
                 )
-            return out
+            # A file that grew past the limit while it was scanned is a size
+            # gap; its results may describe bytes beyond the limit.
+            check_source_file_size(file, limit)
+        except SourceFileTooLarge as error:
+            return _oversized_source_result(file, cfg, error)
+        return out
     return None
+
+
+def _language_scan_options(
+    scanner, limit, *, project_root, enable_dead_code, go_scan_scope, csharp_route_facts
+):
+    options = {}
+    if scanner is _scan_go_file:
+        options.update(go_scan_scope=go_scan_scope, max_file_bytes=limit)
+    if scanner is _scan_csharp_file:
+        options["csharp_route_facts"] = csharp_route_facts
+    if scanner in (_scan_typescript_like_file, _scan_rust_file):
+        options.update(project_root=project_root, enable_dead_code=enable_dead_code)
+    elif scanner is _scan_sql_file:
+        options["project_root"] = project_root
+    if scanner is _scan_typescript_like_file:
+        options["max_file_bytes"] = limit
+    return options
 
 
 def _current_package(file, mod: str | None) -> str:

@@ -5,12 +5,13 @@ from pathlib import Path
 import pytest
 
 from skylos import analyzer
-from skylos.analysis import credential_sources, file_worker
+from skylos.analysis import credential_sources, file_processing, file_worker
 from skylos.analysis.source_limits import (
     SourceFileTooLarge,
     read_source_text,
     resolve_max_file_bytes,
 )
+from skylos.visitors.languages import typescript
 from skylos.visitors.languages.go import go
 
 
@@ -81,6 +82,42 @@ def test_inline_directives_count_raw_bytes_at_the_limit(tmp_path):
     assert [finding["rule_id"] for finding in out[7]] == []
     assert [finding["rule_id"] for finding in out[14]] == ["SKY-D435"]
     assert out[25] is None
+
+
+@pytest.mark.parametrize(
+    ("name", "source", "addition"),
+    [
+        ("grow.ts", "export const small = 1;\n", "export function grown() {}\n"),
+        ("grow.cpp", "int small = 1;\n", "void grown(char *d, char *s) { strcpy(d, s); }\n"),
+    ],
+)
+def test_source_that_grows_after_admission_is_a_size_gap(
+    tmp_path, monkeypatch, name, source, addition
+):
+    path = tmp_path / name
+    path.write_text(source, encoding="utf-8")
+    admit = file_processing.check_source_file_size
+    parsed_sizes = []
+    parser_bytes = typescript.ecmascript_parser_bytes
+
+    def grow_after_admission(file, limit):
+        admit(file, limit)
+        if path.stat().st_size <= limit:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(addition * 20)
+
+    def record_parser_input(raw):
+        parsed_sizes.append(len(raw))
+        return parser_bytes(raw)
+
+    monkeypatch.setattr(file_processing, "check_source_file_size", grow_after_admission)
+    monkeypatch.setattr(typescript, "ecmascript_parser_bytes", record_parser_input)
+    out = analyzer.proc_file(path, "grow", project_root=tmp_path, max_file_bytes=64)
+
+    assert (out[0], out[6], out[7]) == ([], [], [])
+    assert out[25]["kind"] == "file_too_large"
+    assert out[25]["size_bytes"] == path.stat().st_size
+    assert all(size <= 64 for size in parsed_sizes)
 
 
 def test_oversized_sources_stay_out_of_prepass_and_secrets(tmp_path, monkeypatch):
