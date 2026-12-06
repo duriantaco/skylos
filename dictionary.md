@@ -1180,8 +1180,11 @@ D379 parses each literal pattern and counts the steps of a backtracking matcher
 inside Skylos on generated inputs of growing length; nothing from the scanned
 project runs. It reports only measured growth, so a pattern that merely looks
 nested (`(\d+\.)+`) is not reported, and quadratic patterns are not reported.
-Patterns built at run time, unknown flags, back-references, look-behind and
-scoped inline flags give no verdict. `re.compile`, `re.match` and
+The generated inputs also take each optional part and the later branches of an
+alternation, so overlap that only an optional part reaches, such as a bare
+attribute value that also accepts quotes (`(?:=(?:"[^"]*"|[^\s>]+))?`), is
+measured too. Patterns built at run time, unknown flags, back-references,
+look-behind and scoped inline flags give no verdict. `re.compile`, `re.match` and
 `re.fullmatch` are measured as one attempt from the start of the text; the
 other `re` functions as a search over every start position. It does not prove
 that attacker-controlled text reaches the pattern.

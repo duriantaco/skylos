@@ -34,6 +34,7 @@ _MAX_REJECTED = 4
 _MAX_NAMED = 4
 _MAX_PATTERN_LENGTH = 10_000
 _PUMP_WIDTHS = (1, 2, 3)
+_PUMP_CHOICES = 3
 _RECURSION_LIMIT = 6_000
 _SUFFIXES = ("\x00", "!", "")
 _PREFERRED = "a0 _-./:,;=<>\"'@#%&()[]{}|\\+*?^$~`\t\n"
@@ -296,8 +297,13 @@ def _sample(op, value):
     raise _Unsupported
 
 
-def _witness(items, width=1):
-    """A short text the items match; unbounded repeats run ``width`` times."""
+def _witness(items, width=1, choice=None):
+    """A short text the items match; unbounded repeats run ``width`` times.
+
+    With ``choice`` set, optional parts are taken once and every alternation
+    takes its ``choice``-th branch (or its last), so the text also walks the
+    paths the shortest text skips.
+    """
     parts = []
     for op, value in items:
         if op in (
@@ -308,18 +314,22 @@ def _witness(items, width=1):
         ):
             parts.append(_sample(op, value))
         elif op is _constants.SUBPATTERN:
-            parts.append(_witness(value[3], width))
+            parts.append(_witness(value[3], width, choice))
         elif op is _constants.BRANCH:
-            parts.append(_witness(value[1][0], width))
+            branches = value[1]
+            branch = branches[0 if choice is None else min(choice, len(branches) - 1)]
+            parts.append(_witness(branch, width, choice))
         elif _is_repeat(op):
             count = value[0]
             if value[1] is _constants.MAXREPEAT:
                 count = max(count, width)
+            elif choice is not None:
+                count = max(count, min(value[1], 1))
             if count > 64:
                 raise _Unsupported
-            parts.append(_witness(value[2], width) * count)
+            parts.append(_witness(value[2], width, choice) * count)
         elif op is _constants.ATOMIC_GROUP:
-            parts.append(_witness(value, width))
+            parts.append(_witness(value, width, choice))
         elif op in (_constants.AT, _constants.ASSERT, _constants.ASSERT_NOT):
             continue
         else:
@@ -418,6 +428,13 @@ def _pumps(body, flags, literals):
     for width in _PUMP_WIDTHS:
         try:
             whole = _witness(body, width)
+        except _Unsupported:
+            break
+        if whole and whole not in pumps:
+            pumps.append(whole)
+    for choice in range(_PUMP_CHOICES):
+        try:
+            whole = _witness(body, 1, choice)
         except _Unsupported:
             break
         if whole and whole not in pumps:
