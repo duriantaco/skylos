@@ -1,13 +1,4 @@
-"""Reading back a file the same block just created with an exclusive open.
-
-``open(p, "x")`` / ``Path.open("xb")`` / ``os.open`` with ``O_CREAT | O_EXCL``
-fails on any existing entry, a symlink included, so after it succeeds the
-name refers to the regular file the program created. A later read or write of
-that unchanged name in the same block is not a symlink-following access.
-A non-exclusive create, a create on only one branch, a rebinding between
-the create and the access, or a call between them that may remove, move or
-replace the file keeps the finding.
-"""
+"""Exclusive creation protects that operation. Analyze each later open independently."""
 
 import json
 from pathlib import Path
@@ -54,34 +45,59 @@ def _reported_lines(tmp_path: Path, body: str) -> dict[str, list[int]]:
     return lines
 
 
-def test_reading_back_an_exclusively_created_file_is_not_reported(tmp_path):
+def test_reading_back_an_exclusively_created_file_is_reported(tmp_path):
     lines = _reported_lines(
         tmp_path,
         "            with bundle.extractfile(member) as stream, target.open('xb') as out:\n"
         "                shutil.copyfileobj(stream, out)\n"
         "            print(hashlib.sha256(target.read_bytes()).hexdigest())\n",
     )
+    assert lines == {"SKY-D325": [18]}
+
+
+def test_bounded_read_on_the_exclusive_handle_is_quiet(tmp_path):
+    lines = _reported_lines(
+        tmp_path,
+        "            with target.open('x+b') as out:\n"
+        "                out.write(b'header')\n"
+        "                out.seek(0)\n"
+        "                print(out.read(16))\n",
+    )
     assert lines == {}
 
 
-def test_access_inside_the_exclusive_with_block_is_not_reported(tmp_path):
+def test_guarded_reopen_still_checks_read_size(tmp_path):
+    lines = _reported_lines(
+        tmp_path,
+        "            with target.open('xb') as out:\n"
+        "                out.write(b'header')\n"
+        "            if target.is_symlink():\n"
+        "                raise ValueError('unexpected link')\n"
+        "            with target.open('rb') as data:\n"
+        "                print(data.read(16))\n"
+        "            print(target.read_bytes())\n",
+    )
+    assert lines == {"SKY-D325": [22]}
+
+
+def test_reopen_inside_the_exclusive_with_block_is_reported(tmp_path):
     lines = _reported_lines(
         tmp_path,
         "            with open(target, 'x') as out:\n"
         "                out.write('header')\n"
         "                print(target.read_text())\n",
     )
-    assert lines == {}
+    assert lines == {"SKY-D325": [18]}
 
 
-def test_os_open_exclusive_then_write_back_is_not_reported(tmp_path):
+def test_os_open_exclusive_then_write_back_is_reported(tmp_path):
     lines = _reported_lines(
         tmp_path,
         "            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n"
         "            os.close(fd)\n"
         "            target.write_bytes(bundle.extractfile(member).read())\n",
     )
-    assert lines == {}
+    assert lines == {"SKY-D324": [18]}
 
 
 def test_reading_back_after_a_truncating_create_is_still_reported(tmp_path):
@@ -136,7 +152,7 @@ def test_removing_or_moving_the_file_after_the_create_is_still_reported(tmp_path
     assert lines.get("SKY-D325") == [20, 24, 28]
 
 
-def test_reporting_the_path_between_create_and_read_back_is_not_reported(tmp_path):
+def test_logging_the_path_leaves_readback_checks_required(tmp_path):
     lines = _reported_lines(
         tmp_path,
         "            with target.open('xb') as out:\n"
@@ -144,4 +160,4 @@ def test_reporting_the_path_between_create_and_read_back_is_not_reported(tmp_pat
         "            print('wrote', target, os.path.getsize(target))\n"
         "            print(hashlib.sha256(target.read_bytes()).hexdigest())\n",
     )
-    assert lines == {}
+    assert lines == {"SKY-D325": [19]}
