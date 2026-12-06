@@ -529,6 +529,38 @@ def _stored_names(node):
     return names
 
 
+_ENTRY_PRESERVING_CALLS = frozenset(
+    {"print", "len", "str", "repr", "format", "os.fspath", "os.stat", "os.lstat"}
+)
+_LOG_METHODS = frozenset(
+    {"debug", "info", "warning", "warn", "error", "exception", "critical", "log"}
+)
+
+
+def _leaves_entry_alone(call):
+    """Calls that only read or report a path and cannot remove, move or
+    replace what it names."""
+    qualified = _qualified_name(call) or ""
+    if qualified in _ENTRY_PRESERVING_CALLS or qualified.startswith("os.path."):
+        return True
+    return isinstance(call.func, ast.Attribute) and call.func.attr in _LOG_METHODS
+
+
+def _passes_name(call, name):
+    """``call`` receives ``name`` as an operand or as the object it runs on."""
+    receiver = call.func
+    while isinstance(receiver, ast.Attribute):
+        receiver = receiver.value
+    if isinstance(receiver, ast.Name) and receiver.id == name:
+        return True
+    operands = [*call.args, *(keyword.value for keyword in call.keywords)]
+    return any(
+        isinstance(sub, ast.Name) and sub.id == name
+        for operand in operands
+        for sub in ast.walk(operand)
+    )
+
+
 def _rebinds_on_exit(node, name):
     """Leaving ``node`` outward: a loop that binds the name anywhere can run
     the access again after a rebinding, and any other node can bind it in a
@@ -2212,11 +2244,23 @@ class _PathFlowChecker(TaintVisitor):
         if index is None:
             return None
         for previous in reversed(block[:index]):
-            if name in _stored_names(previous):
+            if name in _stored_names(previous) or self._hands_on_path(previous, name):
                 return False
             if self._creates_exclusively(previous, name):
                 return True
         return None
+
+    def _hands_on_path(self, statement, name):
+        """A call in ``statement`` other than the exclusive create receives the
+        name and may remove, move or replace the file, after which the name
+        can lead anywhere again."""
+        return any(
+            isinstance(sub, ast.Call)
+            and _passes_name(sub, name)
+            and not _leaves_entry_alone(sub)
+            and not self._exclusive_create_of(sub, name)
+            for sub in ast.walk(statement)
+        )
 
     def _creates_exclusively(self, statement, name):
         if isinstance(statement, (ast.With, ast.AsyncWith)):

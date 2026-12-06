@@ -4,8 +4,9 @@
 fails on any existing entry, a symlink included, so after it succeeds the
 name refers to the regular file the program created. A later read or write of
 that unchanged name in the same block is not a symlink-following access.
-A non-exclusive create, a create on only one branch, or a rebinding between
-the create and the access keeps the finding.
+A non-exclusive create, a create on only one branch, a rebinding between
+the create and the access, or a call between them that may remove, move or
+replace the file keeps the finding.
 """
 
 import json
@@ -113,3 +114,34 @@ def test_rebinding_after_the_exclusive_create_is_still_reported(tmp_path):
         "            print(target.read_text())\n",
     )
     assert lines.get("SKY-D325") == [19]
+
+
+def test_removing_or_moving_the_file_after_the_create_is_still_reported(tmp_path):
+    lines = _reported_lines(
+        tmp_path,
+        "            with target.open('xb') as out:\n"
+        "                shutil.copyfileobj(bundle.extractfile(member), out)\n"
+        "            if member.size > 10:\n"
+        "                os.remove(target)\n"
+        "            print(target.read_text())\n"
+        "            with target.open('xb') as out:\n"
+        "                shutil.copyfileobj(bundle.extractfile(member), out)\n"
+        "            shutil.move(target, destination / 'old')\n"
+        "            print(target.read_text())\n"
+        "            with target.open('xb') as out:\n"
+        "                shutil.copyfileobj(bundle.extractfile(member), out)\n"
+        "            target.unlink()\n"
+        "            print(target.read_text())\n",
+    )
+    assert lines.get("SKY-D325") == [20, 24, 28]
+
+
+def test_reporting_the_path_between_create_and_read_back_is_not_reported(tmp_path):
+    lines = _reported_lines(
+        tmp_path,
+        "            with target.open('xb') as out:\n"
+        "                shutil.copyfileobj(bundle.extractfile(member), out)\n"
+        "            print('wrote', target, os.path.getsize(target))\n"
+        "            print(hashlib.sha256(target.read_bytes()).hexdigest())\n",
+    )
+    assert lines == {}
