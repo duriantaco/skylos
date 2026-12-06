@@ -19,6 +19,8 @@ from skylos.rules.config.cicd.env_file_values import (
 from skylos.rules.config.cicd.forge_workflow_paths import compatible_workflow_platform
 from skylos.rules.config.cicd.install_scripts import (
     INSTALL_COMMAND_RE,
+    local_action_root,
+    pnpm_setup_major,
     runs_dependency_scripts,
 )
 from skylos.rules.config.cicd.release_context import has_release_context
@@ -3022,7 +3024,9 @@ def _scan_js_install_scripts(
     if rule_id in ignore:
         return
     source = _source_for_lines(lines)
-    repository = _workflow_repository_root(path) if is_workflow else None
+    repository = (
+        _workflow_repository_root(path) if is_workflow else local_action_root(path)
+    )
     for step, step_path in _steps_with_paths(data, is_workflow=is_workflow):
         run_body = step.get("run")
         if not isinstance(run_body, str):
@@ -3054,8 +3058,7 @@ def _scan_js_install_scripts(
 
 
 def _workflow_repository_root(path: Path) -> Path | None:
-    """The checkout a workflow under ``.github/workflows`` runs in. A
-    composite action runs in its caller's checkout, which is unknown."""
+    """The checkout a workflow under ``.github/workflows`` runs in."""
     workflows = path.parent
     if workflows.name != "workflows" or workflows.parent.name != ".github":
         return None
@@ -3069,7 +3072,9 @@ def _first_script_running_install(
     run_body: str,
     repository: Path | None,
 ):
-    job = data["jobs"][step_path[1]] if repository is not None else None
+    job = data["jobs"][step_path[1]] if step_path[0] == "jobs" else None
+    container = job if job is not None else data["runs"]
+    pnpm_major = pnpm_setup_major(container["steps"][: step_path[-1]])
     if job is None:
         layers: list[Any] = [data.get("env"), step.get("env")]
         directory = step.get("working-directory")
@@ -3094,6 +3099,7 @@ def _first_script_running_install(
             root=repository,
             working_directory=directory,
             env_layers=layers,
+            pnpm_major=pnpm_major,
         ):
             return match
     return None

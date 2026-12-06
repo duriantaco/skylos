@@ -138,3 +138,61 @@ def test_the_finding_points_at_the_install_not_an_earlier_comment(tmp_path):
     )
     findings = _rules(tmp_path, workflow, "SKY-D312", {"package.json": "{}"})
     assert [finding["line"] for finding in findings] == [len(workflow.splitlines())]
+
+
+def _with_pnpm_setup(version: str) -> str:
+    setup = (
+        "      - uses: pnpm/action-setup@v4\n"
+        f"        with:\n          version: {version}\n"
+    )
+    return HEADER + setup
+
+
+@pytest.mark.parametrize("version,reported", [("10.12.1", 0), ("'^11'", 0), ("9", 1)])
+def test_pnpm_installed_by_the_setup_action_sets_the_policy(
+    tmp_path, version, reported
+):
+    workflow = _with_pnpm_setup(version) + "      - run: pnpm install\n"
+    findings = _rules(tmp_path, workflow, "SKY-D312", {"package.json": "{}"})
+    assert len(findings) == reported
+
+
+def test_a_setup_action_after_the_install_does_not_set_the_policy(tmp_path):
+    workflow = (
+        HEADER
+        + "      - run: pnpm install\n"
+        + "      - uses: pnpm/action-setup@v4\n        with:\n          version: 10\n"
+    )
+    findings = _rules(tmp_path, workflow, "SKY-D312", {"package.json": "{}"})
+    assert len(findings) == 1
+
+
+COMPOSITE = (
+    "name: install\nruns:\n  using: composite\n  steps:\n"
+    "    - shell: bash\n      run: yarn install --immutable\n"
+)
+YARN_POLICY = {"package.json": "{}", ".yarnrc.yml": "enableScripts: false\n"}
+
+
+def _composite_rules(tmp_path, workflow: str, files: dict) -> list[dict]:
+    write_fixture(tmp_path, ".github/actions/setup/action.yml", COMPOSITE)
+    return _rules(tmp_path, workflow, "SKY-D312", files)
+
+
+def test_a_local_action_called_by_the_repository_uses_its_policy(tmp_path):
+    workflow = HEADER + "      - uses: ./.github/actions/setup\n"
+    assert _composite_rules(tmp_path, workflow, YARN_POLICY) == []
+
+
+@pytest.mark.parametrize(
+    "uses,files",
+    [
+        ("./.github/actions/setup", {"package.json": "{}"}),
+        ("./.github/actions/setup-node", YARN_POLICY),
+        ("other/repo/.github/actions/setup@v1", YARN_POLICY),
+    ],
+)
+def test_an_action_without_a_known_project_policy_stays_reported(tmp_path, uses, files):
+    workflow = HEADER + f"      - uses: {uses}\n"
+    findings = _composite_rules(tmp_path, workflow, files)
+    assert [finding["file"].endswith("action.yml") for finding in findings] == [True]
