@@ -251,6 +251,7 @@ def _module_name(path: Path, root: Path) -> str:
 class _DefinitionIndex:
     def __init__(self, definitions, parsed, root):
         self._resolved_paths: dict[Path, Path] = {}
+        self._resolved_filenames: dict = {}
         self.by_location = {}
         self.by_name = defaultdict(list)
         self.imports = defaultdict(list)
@@ -263,6 +264,7 @@ class _DefinitionIndex:
         self._backend_exports = None
         self.celery_scanners = {}
         self.celery_task_registrations = []
+        self._importing_paths: dict[str, frozenset] = {}
         for module in parsed:
             path = self._resolve_path(module.path)
             self.modules[path] = _module_name(path, root)
@@ -279,7 +281,7 @@ class _DefinitionIndex:
                     self.shadowed.add(framework)
         for definition in definitions.values():
             kind = getattr(definition, "type", "")
-            path = self._resolve_path(Path(definition.filename))
+            path = self.definition_path(definition)
             if path not in self.modules:
                 continue
             if kind == "parameter":
@@ -297,7 +299,7 @@ class _DefinitionIndex:
         # django/flask import left settings-only trees and local
         # ``register_converter`` shims unable to resolve classes/functions.
         for definition in definitions.values():
-            path = self._resolve_path(Path(definition.filename))
+            path = self.definition_path(definition)
             if path in self.modules:
                 self.all_by_name[definition.name].append(definition)
                 self.all_by_location[(path, definition.line)].append(definition)
@@ -381,6 +383,25 @@ class _DefinitionIndex:
         resolved = path.resolve()
         self._resolved_paths[path] = resolved
         return resolved
+
+    def definition_path(self, definition) -> Path:
+        """Resolved path of ``definition.filename``, cached by its raw value."""
+        filename = definition.filename
+        cached = self._resolved_filenames.get(filename)
+        if cached is None:
+            cached = self._resolve_path(Path(filename))
+            self._resolved_filenames[filename] = cached
+        return cached
+
+    def importing_paths(self, package: str) -> frozenset:
+        """Paths with an import definition whose top-level module is ``package``."""
+        cached = self._importing_paths.get(package)
+        if cached is None:
+            cached = frozenset(
+                path for path, name in self.imports if name.split(".", 1)[0] == package
+            )
+            self._importing_paths[package] = cached
+        return cached
 
     def callable(self, name):
         candidates = self.by_name.get(name, ())

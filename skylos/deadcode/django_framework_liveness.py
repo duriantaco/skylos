@@ -701,7 +701,7 @@ def _view_targets(name, project):
         return []
     definition, _, members, _ = classes[name]
     module = project.index.modules[
-        project.index._resolve_path(Path(definition.filename))
+        project.index.definition_path(definition)
     ]
     scanner = project.scanners[module]
     targets = [(definition, "django_web_view_registration")]

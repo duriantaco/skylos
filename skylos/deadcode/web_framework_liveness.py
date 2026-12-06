@@ -779,7 +779,7 @@ class _WebScanner:
                     for statement in definition.node.body
                     for node in _eager_nodes(statement)
                 )
-                and self.index._resolve_path(Path(definition.filename))
+                and self.index.definition_path(definition)
                 == self.evidence.path
             ):
                 self.module_function_calls[definition.node.lineno].append(
@@ -883,10 +883,7 @@ class _WebScanner:
     def _module_imports_flask(self):
         cached = getattr(self, "_imports_flask", None)
         if cached is None:
-            cached = any(
-                path == self.evidence.path and name.split(".", 1)[0] == "flask"
-                for path, name in self.index.imports
-            )
+            cached = self.evidence.path in self.index.importing_paths("flask")
             self._imports_flask = cached
         return cached
 
@@ -1291,9 +1288,7 @@ def _flask_app_factories(index):
     """Module-level ``create_app``/``make_app`` in modules that import Flask."""
     if "flask" in index.shadowed:
         return []
-    flask_modules = {
-        path for path, name in index.imports if name.split(".", 1)[0] == "flask"
-    }
+    flask_modules = index.importing_paths("flask")
     factories = []
     for name, group in index.by_name.items():
         if name.rpartition(".")[2] not in _FLASK_APP_FACTORY_NAMES:
@@ -1301,7 +1296,7 @@ def _flask_app_factories(index):
         for definition in group:
             if definition.type != "function":
                 continue
-            path = index._resolve_path(Path(definition.filename))
+            path = index.definition_path(definition)
             if path in flask_modules:
                 factories.append(definition)
     return factories

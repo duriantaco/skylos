@@ -708,7 +708,7 @@ def find_django_signal_targets(definitions, parsed_files, root):
         return []
     if not index.all_by_name:
         for definition in definitions.values():
-            path = index._resolve_path(Path(definition.filename))
+            path = index.definition_path(definition)
             if path in index.modules:
                 index.all_by_name[definition.name].append(definition)
                 index.all_by_location[(path, definition.line)].append(definition)
