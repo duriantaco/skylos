@@ -107,6 +107,18 @@ def _reference_module_reads(tree, name):
     return sorted(reads)
 
 
+def _reference_local_reads(owner, name):
+    return sorted(
+        {
+            node.lineno
+            for node in ast.walk(owner)
+            if isinstance(node, ast.Name)
+            and node.id == name
+            and isinstance(node.ctx, ast.Load)
+        }
+    )
+
+
 def test_binding_indexes_match_a_full_walk(tmp_path):
     path = tmp_path / "module.py"
     path.write_text(_BINDINGS_SOURCE)
@@ -123,6 +135,10 @@ def test_binding_indexes_match_a_full_walk(tmp_path):
             assert (got is None, getattr(got, "lineno", None)) == (
                 want is None,
                 getattr(want, "lineno", None),
+            ), (name, line)
+            reads = bindings.local_binding_reads(str(path), name, line)
+            assert reads == (
+                None if want is None else _reference_local_reads(want, name)
             ), (name, line)
 
 
@@ -325,6 +341,43 @@ def test_rendered_scripts_follow_a_handler_edited_between_passes(tmp_path):
     with python_ast_cache_session():
         assert render("shapes.js") == {"shapes.js"}
         assert render("legacy.js") == {"legacy.js"}
+
+
+def test_dynamic_module_reads_are_decided_once_per_file(tmp_path, monkeypatch):
+    names = [f"value_{index}" for index in range(40)]
+    source = "".join(f"{name} = {index}\n" for index, name in enumerate(names))
+    path = tmp_path / "module.py"
+    path.write_text(source + "print(globals())\n")
+    builds = []
+    original = bindings._index_module_reads
+
+    def counted(tree):
+        builds.append(tree)
+        return original(tree)
+
+    monkeypatch.setattr(bindings, "_index_module_reads", counted)
+    assert all(bindings.module_binding_reads(str(path), name) is None for name in names)
+    assert len(builds) == 1
+
+
+def test_function_locals_share_one_walk_of_their_owner(tmp_path, monkeypatch):
+    names = [f"local_{index}" for index in range(40)]
+    body = "".join(f"    {name} = {index}\n" for index, name in enumerate(names))
+    path = tmp_path / "module.py"
+    path.write_text("def owner():\n" + body + "    return local_0\n")
+    walks = []
+    original = bindings._OwnerIndex.__init__
+
+    def counted(self, owner):
+        walks.append(owner)
+        original(self, owner)
+
+    monkeypatch.setattr(bindings._OwnerIndex, "__init__", counted)
+    for line, name in enumerate(names, start=2):
+        assert bindings.local_binding_owner(str(path), name, line) is not None
+        expected = [len(names) + 2] if name == "local_0" else []
+        assert bindings.local_binding_reads(str(path), name, line) == expected
+    assert len(walks) == 1
 
 
 def test_scan_leaves_the_host_collector_alone(tmp_path):

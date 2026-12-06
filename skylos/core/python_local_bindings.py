@@ -16,17 +16,40 @@ from skylos.core.safe_cache_io import read_text_no_symlink
 
 _MAX_SOURCE_BYTES = 2_000_000
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef)
+_UNBUILT = object()
+
+
+class _OwnerIndex:
+    """Declarations, binding sites and reads anywhere inside one function."""
+
+    __slots__ = ("declared", "bind_sites", "load_lines")
+
+    def __init__(self, owner: ast.AST):
+        self.declared: set[str] = set()
+        self.bind_sites: set[tuple[str, int]] = set()
+        self.load_lines: dict[str, set[int]] = {}
+        for node in ast.walk(owner):
+            if isinstance(node, (ast.Global, ast.Nonlocal)):
+                self.declared.update(node.names)
+            elif isinstance(node, ast.Name):
+                if isinstance(node.ctx, ast.Store):
+                    self.bind_sites.add((node.id, node.lineno))
+                elif isinstance(node.ctx, ast.Load):
+                    self.load_lines.setdefault(node.id, set()).add(node.lineno)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                self.bind_sites.add((node.name, node.lineno))
 
 
 class _ParsedSource:
     """A parsed module plus lookup tables built once per file version."""
 
-    __slots__ = ("tree", "_functions", "_module_reads")
+    __slots__ = ("tree", "_functions", "_module_reads", "_owners")
 
     def __init__(self, tree: ast.Module):
         self.tree = tree
         self._functions = None
-        self._module_reads = None
+        self._module_reads = _UNBUILT
+        self._owners: dict[ast.AST, _OwnerIndex] = {}
 
     def functions(self) -> list:
         if self._functions is None:
@@ -36,9 +59,15 @@ class _ParsedSource:
         return self._functions
 
     def module_reads(self):
-        if self._module_reads is None:
+        if self._module_reads is _UNBUILT:
             self._module_reads = _index_module_reads(self.tree)
         return self._module_reads
+
+    def owner_index(self, owner: ast.AST) -> _OwnerIndex:
+        index = self._owners.get(owner)
+        if index is None:
+            index = self._owners[owner] = _OwnerIndex(owner)
+        return index
 
 
 def _parsed(file_path: str):
@@ -65,21 +94,11 @@ def _parse_cached(file_path: str, _mtime_ns: int, _size: int):
         return None
 
 
-def _binds_at(node: ast.AST, name: str, line: int) -> bool:
-    if isinstance(node, ast.Name):
-        return (
-            node.id == name and isinstance(node.ctx, ast.Store) and node.lineno == line
-        )
-    if isinstance(node, ast.ExceptHandler):
-        return node.name == name and node.lineno == line
-    return False
-
-
-def local_binding_owner(file_path: str, name: str, line: int):
-    """The innermost function that binds ``name`` at ``line``, or None."""
+def _binding_owner(file_path: str, name: str, line: int):
+    """``(parsed, owner)`` for the innermost function binding ``name`` at ``line``."""
     parsed = _parsed(file_path)
     if parsed is None or not name or not isinstance(line, int):
-        return None
+        return None, None
     owner = None
     for node in parsed.functions():
         end = getattr(node, "end_lineno", None)
@@ -88,16 +107,16 @@ def local_binding_owner(file_path: str, name: str, line: int):
         if owner is None or node.lineno > owner.lineno:
             owner = node
     if owner is None:
-        return None
-    binds = False
-    for node in ast.walk(owner):
-        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
-            return None
-        if _binds_at(node, name, line):
-            binds = True
-    if not binds:
-        return None
-    return owner
+        return None, None
+    index = parsed.owner_index(owner)
+    if name in index.declared or (name, line) not in index.bind_sites:
+        return None, None
+    return parsed, owner
+
+
+def local_binding_owner(file_path: str, name: str, line: int):
+    """The innermost function that binds ``name`` at ``line``, or None."""
+    return _binding_owner(file_path, name, line)[1]
 
 
 def local_binding_span(file_path: str, name: str, line: int):
@@ -112,18 +131,10 @@ def local_binding_reads(file_path: str, name: str, line: int):
 
     Returns None when ``name`` is not a function-local binding at ``line``.
     """
-    owner = local_binding_owner(file_path, name, line)
+    parsed, owner = _binding_owner(file_path, name, line)
     if owner is None:
         return None
-    return sorted(
-        {
-            node.lineno
-            for node in ast.walk(owner)
-            if isinstance(node, ast.Name)
-            and node.id == name
-            and isinstance(node.ctx, ast.Load)
-        }
-    )
+    return sorted(parsed.owner_index(owner).load_lines.get(name, ()))
 
 
 _NAMESPACE_READERS = {"globals", "vars", "locals", "eval", "exec", "__import__"}
