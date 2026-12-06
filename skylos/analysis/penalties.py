@@ -5,6 +5,8 @@ from skylos.constants import PENALTIES, get_non_library_dir_kind, is_test_path
 from skylos.config import is_whitelisted
 from skylos.deadcode.config_entrypoints import configured_entrypoint_reason
 from skylos.deadcode.folder_role_bindings import (
+    PYTEST_FIXTURE_PROVIDER_UNRESOLVED,
+    PytestImportLookup,
     function_local_owner,
     is_scope_binding,
     pytest_namespace_import_reason,
@@ -649,14 +651,17 @@ def _check_non_library_path(def_obj, analyzer, cfg):
 
 
 def _check_test_namespace_import(def_obj, analyzer, non_library_kind):
-    if non_library_kind != "test":
+    if non_library_kind != "test" or def_obj.type != "import":
         return None
-    cache = getattr(analyzer, "_pytest_fixture_requests", None)
-    if cache is None:
-        cache = {}
-        analyzer._pytest_fixture_requests = cache
-    reason = pytest_namespace_import_reason(def_obj, analyzer.defs, cache)
+    lookup = getattr(analyzer, "_pytest_import_lookup", None)
+    if lookup is None:
+        lookup = PytestImportLookup(analyzer._project_root)
+        analyzer._pytest_import_lookup = lookup
+    reason = pytest_namespace_import_reason(def_obj, analyzer.defs, lookup)
     if reason is None:
+        return None
+    if reason == PYTEST_FIXTURE_PROVIDER_UNRESOLVED:
+        def_obj.framework_signals.append(reason)
         return None
     return _suppress(
         def_obj, reason, code="test_namespace", folder_role=non_library_kind

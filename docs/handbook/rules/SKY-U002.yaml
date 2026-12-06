@@ -133,11 +133,12 @@ how_skylos_decides:
   - >-
     Reads Python imports in test, example and benchmark paths the same way,
     except names pytest or unittest take from a test module's namespace:
-    `from` imports in `conftest.py`, pytest fixtures (a project fixture, or
-    a name a function in the file takes as a parameter or passes to
-    `usefixtures` or `getfixturevalue`), `test*` and `Test*` names, and
-    `TestCase` subclasses. Imports in those paths in other languages are
-    skipped.
+    pytest hooks in `conftest.py`, pytest fixtures, `test*` and `Test*`
+    names, and `TestCase` subclasses. Skylos can inspect a fixture provider
+    in the repository even when the scan selects only the test file. It
+    records a direct import with an unresolved provider in a pytest test
+    module as uncertain. Ordinary imports with no reads are still checked.
+    Imports in those paths in other languages are skipped.
   - >-
     Skips imports whose line carries `# noqa: F401`, a bare `# noqa`,
     `# skylos: ignore` or `# skylos: ignore[SKY-U002]`. Other imports with

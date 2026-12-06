@@ -166,6 +166,7 @@ _OPTIONAL_RUN_STATE_ATTRIBUTES = (
     "_language_engine_reports",
     "_module_root_path",
     "_project_root",
+    "_pytest_import_lookup",
     "pattern_trackers",
     "_global_abc_classes",
     "_global_protocol_classes",

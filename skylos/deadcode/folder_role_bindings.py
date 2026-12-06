@@ -10,15 +10,91 @@ and unittest read from a test module's namespace without a visible read.
 from __future__ import annotations
 
 import ast
+import sys
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
-from skylos.analysis.ast_cache import MODE_STRICT, load_python_module
+from skylos.core.safe_cache_io import read_project_text_no_symlink, strip_utf8_bom
+from skylos.deadcode._reachability_bindings import bound_names
 
 _FUNCTION_TYPES = frozenset({"function", "method"})
 _FIXTURE_NAME_CALLS = frozenset({"usefixtures", "getfixturevalue", "lazy_fixture"})
 _MAX_BASE_DEPTH = 16
+_MAX_FIXTURE_SOURCE_BYTES = 1_000_000
+PYTEST_FIXTURE_PROVIDER_UNRESOLVED = "pytest_fixture_provider_unresolved"
+
+
+class _TestNamespace(NamedTuple):
+    requests: frozenset[str]
+    imports: dict[tuple[int, str], tuple[ast.ImportFrom, str]]
+
+
+class PytestImportLookup:
+    def __init__(self, project_root: Path | str):
+        self.root = Path(project_root).resolve()
+        self.namespaces: dict[Path, _TestNamespace] = {}
+        self.providers: dict[Path, dict[str, bool | None] | None] = {}
+
+    def _tree(self, path: Path) -> ast.Module | None:
+        source = read_project_text_no_symlink(
+            self.root, path, max_bytes=_MAX_FIXTURE_SOURCE_BYTES
+        )
+        if source is None:
+            return None
+        try:
+            return ast.parse(strip_utf8_bom(source), filename=str(path))
+        except (SyntaxError, ValueError, RecursionError):
+            return None
+
+    def namespace(self, path: Path) -> _TestNamespace:
+        if path not in self.namespaces:
+            tree = self._tree(path)
+            self.namespaces[path] = _test_namespace(path, tree)
+        return self.namespaces[path]
+
+    def provider_fixture(
+        self, path: Path, node: ast.ImportFrom, name: str
+    ) -> bool | None:
+        statuses = {
+            bindings.get(name)
+            for path in self._provider_paths(path, node)
+            if (bindings := self._provider_bindings(path)) is not None
+        }
+        if len(statuses) == 1:
+            return statuses.pop()
+        if (
+            not statuses
+            and node.level == 0
+            and node.module
+            and node.module.split(".", 1)[0] in sys.stdlib_module_names
+        ):
+            return False
+        return None
+
+    def _provider_bindings(self, path: Path) -> dict[str, bool | None] | None:
+        if path not in self.providers:
+            tree = self._tree(path)
+            self.providers[path] = None if tree is None else _provider_bindings(tree)
+        return self.providers[path]
+
+    def _provider_paths(self, path: Path, node: ast.ImportFrom):
+        parts = node.module.split(".") if node.module else ()
+        if node.level:
+            bases = path.parents[node.level - 1 : node.level]
+        else:
+            bases = (
+                self.root,
+                self.root / "src",
+                self.root / "lib",
+                self.root / "python",
+                path.parent,
+            )
+        for base in dict.fromkeys(bases):
+            module_path = base.joinpath(*parts)
+            if parts:
+                yield module_path.with_suffix(".py")
+            yield module_path / "__init__.py"
 
 
 def function_local_owner(definition: Any, definitions: Mapping[str, Any]) -> Any:
@@ -47,25 +123,41 @@ def is_scope_binding(definition: Any, definitions: Mapping[str, Any]) -> bool:
 def pytest_namespace_import_reason(
     definition: Any,
     definitions: Mapping[str, Any],
-    fixture_requests: dict[str, frozenset[str]],
+    lookup: PytestImportLookup,
 ) -> str | None:
-    """Why pytest or unittest reads this imported name from a test module."""
+    """Evidence that pytest or unittest reads an import from a test module."""
     if getattr(definition, "type", None) != "import":
         return None
     path = Path(str(definition.filename))
     target = str(definition.name)
     binding = str(getattr(definition, "binding_name", "") or definition.simple_name)
-    reason = _collected_name_reason(path, target, binding) or (
-        _imported_definition_reason(definitions.get(target), definitions)
+    resolved = definitions.get(target)
+    reason = _collected_name_reason(path, binding) or (
+        _imported_definition_reason(resolved, definitions)
     )
-    if reason is None and binding in _fixture_requests(path, fixture_requests):
-        reason = "pytest fixture requested by name in this module"
-    return reason
+    if reason is not None:
+        return reason
+    namespace = lookup.namespace(path)
+    if binding in namespace.requests:
+        return "pytest fixture requested by name in this module"
+    imported = namespace.imports.get((definition.line, binding))
+    return _direct_fixture_reason(lookup, path, imported) if imported else None
 
 
-def _collected_name_reason(path: Path, target: str, binding: str) -> str | None:
-    if path.name == "conftest.py" and "." in target:
-        return "conftest import pytest may load as a fixture or hook"
+def _direct_fixture_reason(
+    lookup: PytestImportLookup, path: Path, imported: tuple[ast.ImportFrom, str]
+) -> str | None:
+    provider = lookup.provider_fixture(path, *imported)
+    if provider is True:
+        return "pytest fixture imported into a test module"
+    if provider is False:
+        return None
+    return PYTEST_FIXTURE_PROVIDER_UNRESOLVED
+
+
+def _collected_name_reason(path: Path, binding: str) -> str | None:
+    if path.name == "conftest.py" and binding.startswith("pytest_"):
+        return "pytest hook imported into conftest.py"
     if binding.startswith(("test", "Test")):
         return "pytest collects test names from the test module"
     return None
@@ -117,14 +209,102 @@ def _new_base_names(definition: Any, seen: set[str]) -> list[str]:
     return names
 
 
-def _fixture_requests(path: Path, cache: dict[str, frozenset[str]]) -> frozenset[str]:
-    key = str(path)
-    requests = cache.get(key)
-    if requests is None:
-        _, tree = load_python_module(path, MODE_STRICT)
-        requests = frozenset() if tree is None else _requested_names(tree)
-        cache[key] = requests
-    return requests
+def _test_namespace(path: Path, tree: ast.Module | None) -> _TestNamespace:
+    if tree is None:
+        return _TestNamespace(frozenset(), {})
+    requests = _requested_names(tree)
+    if not _possible_pytest_namespace(path, tree):
+        return _TestNamespace(requests, {})
+    imports = {
+        (alias.lineno, alias.asname or alias.name): (node, alias.name)
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if alias.name != "*"
+    }
+    return _TestNamespace(requests, imports)
+
+
+def _possible_pytest_namespace(path: Path, tree: ast.Module) -> bool:
+    if path.name == "conftest.py" or path.stem.startswith("test_"):
+        return True
+    if path.stem.endswith("_test"):
+        return True
+    return any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and node.name.startswith(("test", "Test"))
+        for node in tree.body
+    )
+
+
+def _provider_bindings(tree: ast.Module) -> dict[str, bool | None]:
+    module_aliases: set[str] = set()
+    fixture_aliases: set[str] = set()
+    bindings: dict[str, bool | None] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            _note_provider_imports(node, module_aliases, fixture_aliases, bindings)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bindings[node.name] = _fixture_definition(
+                node, module_aliases, fixture_aliases
+            )
+            module_aliases.discard(node.name)
+            fixture_aliases.discard(node.name)
+        else:
+            names = bound_names((node,)).counts
+            fixture = _assigned_fixture(node, module_aliases, fixture_aliases)
+            module_aliases.difference_update(names)
+            fixture_aliases.difference_update(names)
+            bindings.update(dict.fromkeys(names, fixture))
+    return bindings
+
+
+def _assigned_fixture(node, module_aliases, fixture_aliases) -> bool | None:
+    if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+        return None
+    if isinstance(node.value, ast.Constant):
+        return False
+    if isinstance(node.value, ast.Call) and _is_pytest_fixture_decorator(
+        node.value.func, module_aliases, fixture_aliases
+    ):
+        return True
+    return None
+
+
+def _note_provider_imports(node, module_aliases, fixture_aliases, bindings) -> None:
+    for alias in node.names:
+        name = alias.asname or alias.name.split(".", 1)[0]
+        module_aliases.discard(name)
+        fixture_aliases.discard(name)
+        bindings[name] = None
+        if isinstance(node, ast.Import):
+            if alias.name == "pytest":
+                module_aliases.add(name)
+        elif node.level == 0 and node.module == "pytest" and alias.name == "fixture":
+            fixture_aliases.add(name)
+
+
+def _fixture_definition(node, module_aliases, fixture_aliases) -> bool | None:
+    if not node.decorator_list:
+        return False
+    if _is_pytest_fixture_decorator(
+        node.decorator_list[0], module_aliases, fixture_aliases
+    ):
+        return True
+    return None
+
+
+def _is_pytest_fixture_decorator(decorator, module_aliases, fixture_aliases) -> bool:
+    if isinstance(decorator, ast.Call):
+        decorator = decorator.func
+    if isinstance(decorator, ast.Name):
+        return decorator.id in fixture_aliases
+    return (
+        isinstance(decorator, ast.Attribute)
+        and decorator.attr == "fixture"
+        and isinstance(decorator.value, ast.Name)
+        and decorator.value.id in module_aliases
+    )
 
 
 def _requested_names(tree: ast.Module) -> frozenset[str]:

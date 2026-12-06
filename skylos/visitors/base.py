@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from bisect import bisect_right
 from keyword import iskeyword as _is_python_keyword
 import re
 import sys
@@ -20,7 +21,7 @@ from skylos.visitors.registration_decorators import (
     collect_local_registration_decorators,
 )
 from skylos.visitors.framework_aware import is_registration_decorator
-from typing import Any, Optional, Union
+from typing import Any, NamedTuple, Optional, Union
 
 # Django field constructors used by the class metaclass.
 ORM_DECLARATIVE_CONSTRUCTORS = frozenset(
@@ -564,11 +565,13 @@ def _binding_arms(statement: ast.stmt) -> list[tuple[list, list]]:
     return []
 
 
-def _scope_nodes(statements):
+def _scope_nodes(statements, *, skip_handlers=False):
     pending = list(statements)
     while pending:
         node = pending.pop()
         yield node
+        if skip_handlers and isinstance(node, ast.ExceptHandler):
+            continue
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             pending.extend(node.args.defaults)
             pending.extend(
@@ -583,16 +586,123 @@ def _scope_nodes(statements):
             pending.extend(ast.iter_child_nodes(node))
 
 
-def _local_import_reaches(function_node, name: str, read_line: int) -> bool:
-    import_line = _last_import_line(function_node.body, name, read_line)
-    if import_line is None:
-        return False
-    return not any(
-        import_line < node.lineno
-        and (node.end_lineno or node.lineno) < read_line
-        and name in _bound_names(node)
-        for node in _scope_nodes(function_node.body)
-        if hasattr(node, "lineno")
+class _LocalImportTimeline(NamedTuple):
+    imports: list[ast.alias]
+    import_positions: list[tuple[int, int]]
+    overwrites: list[tuple[int, int]]
+    definite_bindings: list[tuple[tuple[int, int], bool]]
+    next_uncredited: dict[int, int]
+
+    def reaching_aliases(self, node: ast.Name):
+        position = (node.lineno, node.col_offset)
+        end = bisect_right(self.import_positions, position)
+        if not end:
+            return
+        last_overwrite = bisect_right(self.overwrites, position)
+        if (
+            last_overwrite
+            and self.overwrites[last_overwrite - 1] >= self.import_positions[end - 1]
+        ):
+            return
+        definitive = bisect_right(self.definite_bindings, (position, True))
+        start = 0
+        if definitive:
+            binding_position, is_import = self.definite_bindings[definitive - 1]
+            start = bisect_right(self.import_positions, binding_position) - int(
+                is_import
+            )
+        # Each alias contributes one reference from this scope. Skip aliases
+        # covered by earlier loads without expanding their candidate ranges again.
+        index = self._uncredited_at(start)
+        while index < end:
+            self.next_uncredited[index] = self._uncredited_at(index + 1)
+            yield self.imports[index]
+            index = self.next_uncredited[index]
+
+    def _uncredited_at(self, index: int) -> int:
+        while index in self.next_uncredited:
+            successor = self.next_uncredited[index]
+            next_index = self.next_uncredited.get(successor, successor)
+            self.next_uncredited[index] = next_index
+            index = next_index
+        return index
+
+
+def _local_import_timelines(function_node):
+    unconditional = set(function_node.body)
+    nodes = list(_scope_nodes(function_node.body))
+    imports, ordinary, definite = _index_local_imports(nodes, unconditional)
+    overwrites = _index_local_overwrites(nodes, imports, unconditional, definite)
+    return {
+        name: _make_import_timelines(
+            aliases, ordinary[name], overwrites[name], definite[name]
+        )
+        for name, aliases in imports.items()
+    }
+
+
+def _handler_import_aliases(nodes):
+    return {
+        alias
+        for handler in nodes
+        if isinstance(handler, ast.ExceptHandler)
+        for node in _scope_nodes(handler.body, skip_handlers=True)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+    }
+
+
+def _index_local_imports(nodes, unconditional):
+    imports = defaultdict(list)
+    ordinary = defaultdict(list)
+    definite = defaultdict(list)
+    handler_aliases = _handler_import_aliases(nodes)
+    for node in nodes:
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            name = alias.asname or alias.name.split(".", 1)[0]
+            imports[name].append(alias)
+            if alias not in handler_aliases:
+                ordinary[name].append(alias)
+            if node in unconditional:
+                definite[name].append(((alias.lineno, alias.col_offset), True))
+    return imports, ordinary, definite
+
+
+def _index_local_overwrites(nodes, imports, unconditional, definite):
+    overwrites = defaultdict(list)
+    for node in nodes:
+        for name in _bound_names(node):
+            if name not in imports:
+                continue
+            position = (node.end_lineno, node.end_col_offset)
+            overwrites[name].append(position)
+            if node in unconditional:
+                definite[name].append((position, False))
+    return overwrites
+
+
+def _make_import_timelines(aliases, ordinary_aliases, overwrites, definite_bindings):
+    overwrites.sort()
+    definite_bindings.sort()
+    all_imports = _sorted_import_timeline(aliases, overwrites, definite_bindings)
+    if len(ordinary_aliases) == len(aliases):
+        return all_imports, all_imports
+    ordinary = _sorted_import_timeline(ordinary_aliases, overwrites, definite_bindings)
+    return all_imports, ordinary
+
+
+def _sorted_import_timeline(aliases, overwrites, definite_bindings):
+    aliases.sort(key=lambda alias: (alias.lineno, alias.col_offset))
+    return _LocalImportTimeline(
+        aliases,
+        [(alias.lineno, alias.col_offset) for alias in aliases],
+        overwrites,
+        definite_bindings,
+        {},
     )
 
 
@@ -601,7 +711,7 @@ def _bound_names(node) -> set[str]:
     branches, handlers or loops."""
     names = _target_names(_binding_targets(node))
     if isinstance(node, ast.stmt):
-        names |= _assigned_names(node) | set(_import_binding_names(node))
+        names |= _assigned_names(node)
     if isinstance(node, ast.ExceptHandler) and node.name:
         names.add(node.name)
     return names
@@ -636,27 +746,6 @@ def _target_names(targets: list) -> set[str]:
         elif isinstance(target, ast.Starred):
             targets.append(target.value)
     return names
-
-
-def _last_import_line(statements, name: str, read_line: int) -> int | None:
-    """The last import of ``name`` before ``read_line`` outside exception
-    handlers. Whether a handler's import runs depends on what its ``try`` body
-    can raise, which the fallback reads decide."""
-    in_handlers = {
-        id(child)
-        for handler in _scope_nodes(statements)
-        if isinstance(handler, ast.ExceptHandler)
-        for child in _scope_nodes(handler.body)
-    }
-    import_lines = [
-        child.lineno
-        for child in _scope_nodes(statements)
-        if isinstance(child, (ast.Import, ast.ImportFrom))
-        and id(child) not in in_handlers
-        and child.lineno <= read_line
-        and name in _import_binding_names(child)
-    ]
-    return max(import_lines, default=None)
 
 
 def _arm_bindings(statements: list) -> tuple[set[str], set[str]]:
@@ -1073,6 +1162,7 @@ class Visitor(ast.NodeVisitor):
         self.current_function_params = []
         self.local_var_maps = []
         self._local_import_maps = []
+        self._local_import_timelines = []
         self._local_import_fallback_reads = []
         self._local_import_collisions = set()
         self.in_cst_class = 0
@@ -1509,50 +1599,64 @@ class Visitor(ast.NodeVisitor):
 
         return targets
 
-    def _note_local_import_binding(self, alias_name: str, target: str) -> None:
+    def _note_local_import_binding(
+        self, alias_name: str, target: str, alias: ast.alias
+    ) -> None:
         if not self.current_function_scope or not self._local_import_maps:
             return
-        self._local_import_maps[-1].setdefault(alias_name, []).append(target)
+        self._local_import_maps[-1].setdefault(alias_name, {})[alias] = target
 
     def _credit_local_import_read(self, node: ast.Name) -> bool:
         if not self.current_function_scope:
             return False
-        for scope_map in reversed(self._local_import_maps):
-            targets = scope_map.get(node.id)
-            if not targets:
-                continue
-            for target in targets:
-                self.first_read_lineno.setdefault(target, node.lineno)
-                self.add_ref(target)
-            return True
+        for index in range(len(self._local_import_maps) - 1, -1, -1):
+            if self._local_import_maps[index].get(node.id):
+                self._credit_rebinding_import_read(node, index, include_handlers=True)
+                return True
         return False
 
     def _credit_parameter_import_read(self, node: ast.Name) -> None:
-        if not self._local_import_maps or not self._function_node_stack:
+        if not self._local_import_maps:
             return
         self._credit_rebinding_import_read(node, len(self._local_import_maps) - 1)
 
-    def _credit_rebinding_import_read(self, node: ast.Name, index: int) -> None:
-        if index >= min(len(self._local_import_maps), len(self._function_node_stack)):
+    def _credit_rebinding_import_read(
+        self, node: ast.Name, index: int, *, include_handlers: bool = False
+    ) -> None:
+        bindings = self._local_import_maps[index].get(node.id)
+        if not bindings:
             return
-        targets = self._local_import_maps[index].get(node.id)
-        if not targets:
+        if index != len(self._local_import_maps) - 1:
+            self._credit_import_targets(bindings.values(), node.lineno)
             return
-        if not _local_import_reaches(
-            self._function_node_stack[index], node.id, node.lineno
-        ):
-            return
-        for target in targets:
-            self.first_read_lineno.setdefault(target, node.lineno)
-            self.add_ref(target)
+        timelines = self._local_import_timelines[index]
+        if timelines is None:
+            timelines = _local_import_timelines(self._function_node_stack[index])
+            self._local_import_timelines[index] = timelines
+        pair = timelines.get(node.id)
+        if pair is not None:
+            all_imports, ordinary = pair
+            timeline = all_imports if include_handlers else ordinary
+            self._credit_import_targets(
+                (
+                    bindings[alias]
+                    for alias in timeline.reaching_aliases(node)
+                    if alias in bindings
+                ),
+                node.lineno,
+            )
 
     def _credit_fallback_import_read(self, node: ast.Name, index: int) -> None:
         if index >= len(self._local_import_fallback_reads):
             return
         if id(node) not in self._local_import_fallback_reads[index]:
             return
-        for target in self._local_import_maps[index].get(node.id, ()):
-            self.first_read_lineno.setdefault(target, node.lineno)
+        bindings = self._local_import_maps[index].get(node.id, {})
+        self._credit_import_targets(bindings.values(), node.lineno)
+
+    def _credit_import_targets(self, targets, lineno: int) -> None:
+        for target in targets:
+            self.first_read_lineno.setdefault(target, lineno)
             self.add_ref(target)
 
     def _credit_rebinding_reads(self, node: ast.Assign) -> None:
@@ -1584,7 +1688,7 @@ class Visitor(ast.NodeVisitor):
                 target = head
 
             line = getattr(a, "lineno", node.lineno)
-            self._note_local_import_binding(alias_name, target)
+            self._note_local_import_binding(alias_name, target, a)
             self.alias[alias_name] = target
             self._alias_binding_lines[alias_name] = line
             self._note_module_import_binding(alias_name, target)
@@ -1654,7 +1758,7 @@ class Visitor(ast.NodeVisitor):
                 full = a.name
 
             line = getattr(a, "lineno", node.lineno)
-            self._note_local_import_binding(alias_name, full)
+            self._note_local_import_binding(alias_name, full, a)
             self.alias[alias_name] = full
             self._alias_binding_lines[alias_name] = line
             self._note_module_import_binding(alias_name, full)
@@ -2153,6 +2257,7 @@ class Visitor(ast.NodeVisitor):
         self._function_node_stack.append(node)
         self.local_var_maps.append({})
         self._local_import_maps.append({})
+        self._local_import_timelines.append(None)
         self._local_import_fallback_reads.append(_function_import_fallback_reads(node))
         self.local_type_maps.append({})
         self.local_constants.append({})
@@ -2265,6 +2370,7 @@ class Visitor(ast.NodeVisitor):
         self.current_function_params = self._param_stack.pop()
         self.local_var_maps.pop()
         self._local_import_maps.pop()
+        self._local_import_timelines.pop()
         self._local_import_fallback_reads.pop()
         self.local_type_maps.pop()
         self.local_constants.pop()

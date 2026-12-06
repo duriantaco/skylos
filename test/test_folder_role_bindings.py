@@ -169,6 +169,70 @@ def test_fixture_imports_that_pytest_reads_stay_quiet(tmp_path):
         assert ("test_rows.py", name) not in imports
 
 
+def test_direct_fixture_provider_is_checked_outside_scan_selection(tmp_path):
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": '[project]\nname = "sample"\n',
+            "tests/__init__.py": "",
+            "tests/support.py": """
+                from pytest import fixture as declare_fixture
+
+                @declare_fixture(autouse=True)
+                def clean_environment():
+                    yield
+
+                def build_row(value):
+                    return {"value": value}
+            """,
+            "tests/test_rows.py": """
+                from .support import clean_environment, build_row
+
+                def test_row():
+                    assert 2 + 2 == 4
+            """,
+        },
+    )
+
+    result = _scan(tmp_path / "tests" / "test_rows.py")
+    assert _reported(result, "unused_imports") == {("test_rows.py", "build_row")}
+    assert not result.get("dead_code_abstentions")
+
+
+def test_unresolved_direct_import_is_a_fixture_abstention_only(tmp_path):
+    _write(
+        tmp_path,
+        {
+            "tests/test_storage.py": """
+                from external_plugin.fixtures import prepare_storage as provision
+                from pathlib import Path
+                import ordinary_package
+
+                def test_storage():
+                    assert 2 + 2 == 4
+            """,
+            "tests/helper.py": "from ordinary_package import setup\n",
+        },
+    )
+
+    result = _scan(tmp_path)
+    assert _reported(result, "unused_imports") == {
+        ("helper.py", "setup"),
+        ("test_storage.py", "ordinary_package"),
+        ("test_storage.py", "Path"),
+    }
+    import_abstentions = [
+        item for item in result["dead_code_abstentions"] if item["type"] == "import"
+    ]
+    assert [
+        (item["simple_name"], item["dead_code_classification"])
+        for item in import_abstentions
+    ] == [("prepare_storage", "uncertain")]
+    assert import_abstentions[0]["framework_signals"] == [
+        "pytest_fixture_provider_unresolved"
+    ]
+
+
 def test_conftest_keeps_name_imports_and_reports_unread_modules(tmp_path):
     _write(
         tmp_path,
@@ -183,6 +247,7 @@ def test_conftest_keeps_name_imports_and_reports_unread_modules(tmp_path):
             """,
             "tests/conftest.py": """
                 import json
+                from pathlib import Path
                 from tests.support import session_token
             """,
         },
@@ -191,6 +256,7 @@ def test_conftest_keeps_name_imports_and_reports_unread_modules(tmp_path):
     imports = _reported(_scan(tmp_path), "unused_imports")
 
     assert ("conftest.py", "json") in imports
+    assert ("conftest.py", "Path") in imports
     assert ("conftest.py", "session_token") not in imports
 
 

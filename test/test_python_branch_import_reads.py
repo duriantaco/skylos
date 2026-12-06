@@ -33,6 +33,45 @@ def _consumer_imports(report):
     }
 
 
+def test_only_latest_straight_line_import_reaches_the_local_read(tmp_path):
+    report = _scan(
+        tmp_path,
+        """
+        def use():
+            active = None
+            from pkg.left import convert as active
+            from pkg.right import convert as active; return active(1)
+        """,
+    )
+
+    assert _consumer_imports(report) == {("pkg.left.convert", 3)}
+
+
+def test_many_local_alias_reads_share_one_binding_index(tmp_path, monkeypatch):
+    from skylos.visitors import base
+
+    tree = ast.parse(
+        "def use():\n"
+        "    active = None\n"
+        "    from pkg.right import convert as active\n" + "    print(active)\n" * 300
+    )
+    function_walks = 0
+    original = base._scope_nodes
+
+    def count_scope_walks(statements, **kwargs):
+        nonlocal function_walks
+        if statements is tree.body[0].body:
+            function_walks += 1
+        yield from original(statements, **kwargs)
+
+    monkeypatch.setattr(base, "_scope_nodes", count_scope_walks)
+    visitor = base.Visitor("consumer", tmp_path / "consumer.py")
+    visitor.visit(tree)
+
+    assert function_walks == 1
+    assert "pkg.right.convert" in {name for name, _file in visitor.refs}
+
+
 @pytest.mark.parametrize(
     "body",
     [
