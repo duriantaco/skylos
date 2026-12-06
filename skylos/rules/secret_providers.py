@@ -61,6 +61,21 @@ def is_slack_word_name(provider: str, token: str) -> bool:
     return True
 
 
+_SLACK_ID_LED_PREFIXES = ("xoxb-", "xoxp-", "xoxs-")
+
+
+def lacks_slack_workspace_id(provider: str, token: str) -> bool:
+    """``xoxb-test-token-123``: bot, user and session tokens start with the
+    numeric workspace ID, so one that starts with any other character names
+    a token. Legacy ``xoxa-`` and ``xoxr-`` tokens may start with a letter.
+    """
+    return (
+        provider == "slack"
+        and token.startswith(_SLACK_ID_LED_PREFIXES)
+        and not token[5:6].isdigit()
+    )
+
+
 def _token_pattern(prefixes, alphabet, *, minimum, maximum=None):
     alternatives = "|".join(re.escape(prefix) for prefix in prefixes)
     length = f"{{{minimum},}}" if maximum is None else f"{{{minimum},{maximum}}}"

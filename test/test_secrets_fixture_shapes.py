@@ -6,6 +6,8 @@ variant that must stay reported.
   such runs is a fixture. One other character in the field, or the same
   token outside test code, stays reported.
 * A Slack-prefixed value with no digit, made of words, names a token.
+* A Slack bot, user or session value that does not start with the numeric
+  workspace ID names a token.
 * A JavaScript or TypeScript module of translations holds labels.
 """
 
@@ -106,6 +108,33 @@ def test_a_slack_prefixed_word_name_is_not_a_token(token, path):
 )
 def test_slack_tokens_with_digits_or_random_text_stay_reported(token):
     assert _providers(f'TOKEN = "{token}"\n', "src/slack/client.py") == ["slack"]
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["xoxb-test-token-123", "xoxp-user1-secret-2024", "xoxs-session-value-01"],
+)
+@pytest.mark.parametrize("path", ["src/slack/client.py", "tests/test_slack.py"])
+def test_a_slack_value_without_the_workspace_id_is_not_a_token(token, path):
+    assert _providers(f'TOKEN = "{token}"\n', path) == []
+
+
+def test_random_text_after_a_slack_prefix_is_left_to_the_entropy_check():
+    providers = _providers('TOKEN = "xoxs-Q7rK2vX9Lm4Tz8Wc1Nb6"\n', "src/slack/client.py")
+
+    assert providers == ["generic"]
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "xoxp-" + "4821937465-7730291846-7730291847-" + "3f9a1c7e5b2d4a6f8e0c1b3d5f7a9c2e",
+        "xoxs-" + "4821937465-7730291846-" + "9c2e3f9a1c7e5b2d",
+        "xoxr-" + "Hq7Rk2Vx9Lm4Tz8Wc1Nb6Yd3",
+    ],
+)
+def test_slack_values_led_by_the_workspace_id_or_legacy_stay_reported(token):
+    assert "slack" in _providers(f'TOKEN = "{token}"\n', "src/slack/client.py")
 
 
 def _secrets(source: str, path: str) -> list[dict]:

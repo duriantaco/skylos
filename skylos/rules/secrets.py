@@ -32,6 +32,7 @@ from skylos.rules.secret_providers import (
     GITLAB_LEGACY_PATTERN,
     is_provider_marker_placeholder,
     is_slack_word_name,
+    lacks_slack_workspace_id,
 )
 from skylos.rules.secret_records import (
     component_locations,
@@ -640,6 +641,7 @@ def _provider_value_is_placeholder(provider: str, token: str) -> bool:
         _is_obvious_placeholder(token)
         or is_provider_marker_placeholder(provider, token)
         or is_slack_word_name(provider, token)
+        or lacks_slack_workspace_id(provider, token)
     )
 
 
