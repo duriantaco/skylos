@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 from pathlib import Path
 
 
@@ -85,24 +86,60 @@ def dead_code_evidence(
     )
 
 
+class _NamedEvidence:
+    """Evidence entries sharing one qualified name, indexed by source file."""
+
+    __slots__ = ("entries", "_exact", "_relative")
+
+    def __init__(self):
+        self.entries = []
+        self._exact = None
+        self._relative = None
+
+    def _index(self):
+        self._exact = {}
+        self._relative = {}
+        for position, entry in enumerate(self.entries):
+            entry_path = _normalized_file(entry.get("file"))
+            if not entry_path:
+                continue
+            self._exact.setdefault(entry_path, []).append((position, entry))
+            if not Path(entry_path).is_absolute():
+                self._relative.setdefault(entry_path, []).append((position, entry))
+
+    def file_matches(self, definition_file):
+        """Entries ``_files_identify_same_source`` accepts, in entry order."""
+        if not definition_file:
+            return []
+        if self._exact is None:
+            self._index()
+        found = list(self._exact.get(definition_file, ()))
+        slash = definition_file.find("/")
+        while slash != -1:
+            found.extend(self._relative.get(definition_file[slash + 1 :], ()))
+            slash = definition_file.find("/", slash + 1)
+        found.sort(key=lambda item: item[0])
+        return [entry for _, entry in found]
+
+
 def _evidence_by_name(dead_code_evidence_payload):
     by_name = {}
     for entry in dead_code_evidence_payload.get("symbols", []):
-        by_name.setdefault(entry["qualified_name"], []).append(entry)
+        group = by_name.get(entry["qualified_name"])
+        if group is None:
+            group = by_name[entry["qualified_name"]] = _NamedEvidence()
+        group.entries.append(entry)
     return by_name
 
 
 def _evidence_for_definition(evidence_by_name, definition):
-    candidates = evidence_by_name.get(getattr(definition, "name", ""), [])
-    if not candidates:
+    group = evidence_by_name.get(getattr(definition, "name", ""))
+    if group is None:
         return None
+    candidates = group.entries
 
     definition_file = _normalized_file(getattr(definition, "filename", ""))
-    file_matches = [
-        entry
-        for entry in candidates
-        if _files_identify_same_source(entry.get("file"), definition_file)
-    ]
+    file_matches = group.file_matches(definition_file)
     definition_line = getattr(definition, "line", 0) or 0
     definition_kind = str(getattr(definition, "type", ""))
 
@@ -130,19 +167,13 @@ def _evidence_for_definition(evidence_by_name, definition):
     return None
 
 
+@functools.lru_cache(maxsize=8192)
+def _normalized_file_text(value: str) -> str:
+    return Path(value).as_posix().removeprefix("./")
+
+
 def _normalized_file(value):
-    return Path(str(value or "")).as_posix().removeprefix("./")
-
-
-def _files_identify_same_source(entry_file, definition_file):
-    entry_path = _normalized_file(entry_file)
-    if not entry_path or not definition_file:
-        return False
-    if entry_path == definition_file:
-        return True
-    if not Path(entry_path).is_absolute():
-        return definition_file.endswith(f"/{entry_path}")
-    return False
+    return _normalized_file_text(str(value or ""))
 
 
 def _attach_evidence(target: dict, definition, evidence_by_name) -> None:
