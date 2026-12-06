@@ -133,8 +133,11 @@ how_skylos_decides:
     (a test runner never reads a function's own locals), and lines marked
     `# noqa: F841` or `# skylos: ignore[SKY-U003]`, then confirms with a
     text search of the project (for a Python local, only inside the
-    function that owns it). The rest is listed when it scores at least the
-    threshold (`--confidence`, default 60).
+    function that owns it). A config or CI line that runs the file with
+    Python (`python scripts/report.py`) does not keep the file's variables,
+    unless it names one; a line that hands the file to another tool does.
+    The rest is listed when it scores at least the threshold
+    (`--confidence`, default 60).
 
 source_refs:
   - path: skylos/analysis/penalties.py
@@ -156,6 +159,9 @@ source_refs:
   - path: skylos/core/grep_verify.py
     symbol: "def _filter_python_local_binding_evidence("
     note: grep evidence for a local must come from its own function.
+  - path: skylos/core/grep_verify_python_strategy.py
+    symbol: "def _runs_file_as_main(grep_line: str, rel_file: str, simple_name: str) -> bool:"
+    note: config lines that only run the file with Python.
 
 fix:
   explanation: >-
