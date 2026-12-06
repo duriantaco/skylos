@@ -152,7 +152,7 @@ Rule IDs are unified across languages where the same vulnerability exists.
 | D211 | CRITICAL | SQL injection | Python, TS/JS, Go, Java, Kotlin, C#, PHP, Rust, audit | CWE-89 / A03 |
 | D212 | CRITICAL | Command injection. In TS/JS, `X.exec(...)` is a command sink only when the file loads a command-execution module: `child_process`, `node:child_process`, `shelljs`, or remote/container exec (`ssh2`, `node-ssh`, `dockerode`; there `conn`/`connection` are not treated as database handles unless a database driver is also loaded). Without one it is `RegExp.prototype.exec` or another library method; a proven RegExp receiver is never a command sink, nor is a receiver imported or required from a database package (`const { R } = require("redbean-node")`, `pg`, `mysql2`, `knex`, `sequelize`, `typeorm`, `kysely`, `drizzle-orm`, ...). A TS/JS `exec` whose whole command is a string literal gets `low_risk_context.reason = "constant-argument"` (kept in JSON and gates, left out of the default listing), as for D203/D209 | Python, TS/JS, Go, Java, Kotlin, C#, PHP, Rust, Ruby (explicit Kernel calls), Dart, Shell, audit | CWE-78 / A03 |
 | D215 | HIGH | Path traversal and archive extraction traversal | Python, TS/JS, Go, Java, Kotlin, C#, PHP, Rust, Dart, Shell | CWE-22 / A01 |
-| D216 | CRITICAL | Server-side request forgery | Python, TS/JS, Go, Java, Kotlin, C#, PHP, Rust, Dart, Shell, audit | CWE-918 / A10 |
+| D216 | CRITICAL | Server-side request forgery. TypeScript and JavaScript report HIGH for proven request flow and MEDIUM review for unresolved destinations | Python, TS/JS, Go, Java, Kotlin, C#, PHP, Rust, Dart, Shell, audit | CWE-918 / A10 |
 | D213 | HIGH | Hugging Face `trust_remote_code=True`: loading the model or dataset imports and runs Python files from its repository. MEDIUM when `revision=` pins a commit SHA or the path is a local directory; a non-literal value is the caller's choice and is not reported | Python | CWE-94, CWE-829 / A08 |
 | D217 | CRITICAL | Raw SQL / ORM SQL injection: Django `.objects.raw()`, `QuerySet.extra()` (`select` values, `where`/`tables`/`order_by` entries) and `RawSQL()`, peewee `Model.raw()`. SQLAlchemy `text()` and pandas `read_sql` are reported once, as D211 | Python | CWE-89 / A03 |
 | D218 | MEDIUM | Conditional URL scheme audit; unresolved cases are diagnostics | Python | CWE-918 |
@@ -160,9 +160,9 @@ Rule IDs are unified across languages where the same vulnerability exists.
 | D223 | MEDIUM | Undeclared third-party dependency | Python | supply-chain |
 | D226 | CRITICAL | XSS: unsafe DOM or HTML rendering (Go: request input converted to an `html/template` safe type such as `template.HTML`; Java/Kotlin: request data written to a servlet response writer (HIGH), Kotlin also Ktor `respondText(..., ContentType.Text.Html)`; C#: request input in `HtmlString`, `Html.Raw` or `MarkupString`, HIGH; PHP: Drupal `Markup::create()` and Blade `{!! !!}` of request data, HIGH; TS/JS: Angular `DomSanitizer.bypassSecurityTrust*` of a non-constant value, HIGH from the URL or browser storage, MEDIUM otherwise) | Python, TS/JS, Go, Java, Kotlin, C#, PHP, audit | CWE-79 / A03 |
 | D227 | HIGH | XSS: unsafe template rendering | Python | CWE-79 / A03 |
-| D228 | HIGH | XSS: unescaped HTML output (Go: request input written to an HTML HTTP response; PHP: request data printed by `echo`, `print`, `<?= ?>`, `printf`, `die`/`exit`, `print_r`/`var_export`/`var_dump`; Rust: request data inserted by `format!`/`write!` into a template with HTML markup) | Python, TS/JS, Go, C#, PHP, Rust | CWE-79 / A03 |
+| D228 | HIGH or MEDIUM review | XSS: unescaped HTML output (Python helpers using only bare parameters of unknown origin get MEDIUM review; Go: request input written to an HTML HTTP response; PHP: request data printed by `echo`, `print`, `<?= ?>`, `printf`, `die`/`exit`, `print_r`/`var_export`/`var_dump`; Rust: request data inserted by `format!`/`write!` into a template with HTML markup) | Python, TS/JS, Go, C#, PHP, Rust | CWE-79 / A03 |
 | D229 | CRITICAL | XPath injection: request data in a `javax.xml.xpath.XPath` `compile`/`evaluate` expression or dom4j `DocumentHelper.createXPath` | Java | CWE-643 / A03 |
-| D230 | HIGH | Open redirect (Java/Kotlin: Spring `"redirect:"` views, `RedirectView`, servlet `sendRedirect`; Kotlin also Ktor `respondRedirect`) | Python, TS/JS, Go, Java, Kotlin, C#, audit | CWE-601 / A01 |
+| D230 | HIGH | Open redirect (Java/Kotlin: Spring `"redirect:"` views, `RedirectView`, servlet `sendRedirect`; Kotlin also Ktor `respondRedirect`). An unresolved TypeScript or JavaScript target stays in non-blocking review | Python, TS/JS, Go, Java, Kotlin, C#, audit | CWE-601 / A01 |
 | D231 | HIGH | CORS misconfiguration: wildcard origin with credentials; wildcard origin (`CORSMiddleware`, flask-cors) in a module whose app has state-changing routes without an auth guard (reported on the origin setting; HIGH when one of those routes is a SKY-D283 privileged route, MEDIUM otherwise; open means the SKY-D283 test without the action word); a literal `Access-Control-Allow-Origin: *` key in a response dict (any module); a header (dict, subscript or `set`/`add`/`setdefault`, including an f-string) echoing the request's `Origin` without a membership, equality or `fullmatch` allowlist check that guards the header, an early reject or a reset to a fixed origin, or a same-module helper returning such a check. A substring test against a string, a prefix check, an ignored result, the wrong branch, a `fullmatch` pattern with a `.*`/`.+` run, or an allowlist containing `*` or `null` does not count. A wildcard middleware in a module that only serves reads, or whose routes something may authenticate, is not reported | Python | CWE-942 / A05 |
 | D232 | CRITICAL | JWT verification disabled or unsafe algorithm | Python | A02 |
 | D233 | MEDIUM-CRITICAL | Unsafe deserialization: `marshal.load(s)`, `shelve.open`, `jsonpickle.decode`, `dill.load(s)`, `dill.Unpickler`; Java `XMLDecoder`, XStream `fromXML` with `AnyTypePermission` (HIGH, CRITICAL with request data) or without explicit type permissions (MEDIUM, HIGH with request data: XStream has an allowlist by default from 1.4.18), SnakeYAML `load` without `SafeConstructor` (MEDIUM, HIGH with request data: safe by default from SnakeYAML 2.0), Jackson `enableDefaultTyping` or `activateDefaultTyping` with `LaissezFaireSubTypeValidator`, `@JsonTypeInfo(use = Id.CLASS/MINIMAL_CLASS)` (MEDIUM), Kryo `setRegistrationRequired(false)`; C# `BinaryFormatter`, `SoapFormatter`, `NetDataContractSerializer`, `LosFormatter` and `ObjectStateFormatter` deserialization (HIGH, CRITICAL with request data), Json.NET `TypeNameHandling` other than `None` (HIGH, MEDIUM with a `SerializationBinder`), `new JavaScriptSerializer(new SimpleTypeResolver())` (HIGH); TS/JS `node-serialize` `unserialize`, `serialize-to-js` `deserialize` and `funcster` `deepDeserialize` of a non-literal (HIGH, CRITICAL with request data) and js-yaml 3 `load`/`loadAll` of request data (HIGH) | Python, Java, Kotlin, C#, TS/JS, Rust | CWE-502 / A08 |
@@ -180,7 +180,6 @@ Rule IDs are unified across languages where the same vulnerability exists.
 | D245 | HIGH | Dynamic `require()` with variable argument | TS/JS | CWE-94 / A03 |
 | D246 | HIGH | JWT decode without verification | TS/JS | CWE-347 / A02 |
 | D247 | MEDIUM | CORS wildcard origin | TS/JS | CWE-942 / A05 |
-| D248 | MEDIUM | Hardcoded internal URL. Not reported in test code or in test-runner configuration (`cypress.config.ts`, `playwright.config.ts`, `jest.config.js`, `karma.conf.js` and the like) | TS/JS | CWE-798 |
 | D250 | MEDIUM | Insecure randomness for security-sensitive values | Python, TS/JS, Go, Java | CWE-330 |
 | D251 | HIGH | Sensitive data in logs | Python, TS/JS, Rust | CWE-532 |
 | D252 | MEDIUM | Insecure cookie flags, including Rust session cookies added to a cookie jar without Secure. | Python, TS/JS, Go, Java, Rust | CWE-614 |
@@ -1295,7 +1294,7 @@ Read-only mounts can still expose sensitive data or container-runtime sockets.
 | D309 | HIGH | Broad secret environment exposure. A secret named for a location, setting or identifier (`*_URL`, `*_REGION`, `*_ID`) with no credential word is kept but hidden by default (`non-credential-secret`), as for D299 | GitHub Actions |
 | D310 | HIGH | OIDC token exposed to local build script | GitHub Actions |
 | D311 | MEDIUM | Lax artifact upload | GitHub Actions |
-| D312 | MEDIUM | JavaScript install scripts in CI | GitHub Actions |
+| D312 | MEDIUM or LOW review | JavaScript CI install permits dependency scripts under the effective package-manager policy. Unresolved Bun default trust is a non-blocking review item | GitHub Actions |
 | D313 | LOW | Privileged job missing a bounded timeout while reachable accounts without write access can run pull request code. The default is 360 minutes on both GitHub-hosted and self-hosted runners; trusted jobs and jobs that do not run PR code are not reported | GitHub Actions |
 | D350 | MEDIUM-CRITICAL | AI agent on an untrusted trigger with no actor gate | GitHub Actions |
 | D351 | MEDIUM-CRITICAL | AI agent action's write-access check widened (`*`) | GitHub Actions |
@@ -1803,7 +1802,7 @@ The Go engine may emit `SKY-G` IDs. Cross-language equivalents are remapped to
 | Go Output | Unified ID | Vulnerability |
 |:---|:---|:---|
 | SKY-G203 | SKY-G203 | Defer in loop / resource leak risk |
-| SKY-G206 | SKY-G206 | Unsafe package usage |
+| SKY-G206 | SKY-G206 | Unsafe package calls. Verified generated protobuf descriptor conversions stay visible for review and outside gate counts |
 | SKY-G207 | SKY-D207 | Weak MD5 |
 | SKY-G208 | SKY-D208 | Weak SHA1 |
 | SKY-G209 | SKY-D250 | Weak random source |
@@ -1818,7 +1817,7 @@ The Go engine may emit `SKY-G` IDs. Cross-language equivalents are remapped to
 | SKY-G228 | SKY-D228 | XSS: request input written to an HTML response |
 | SKY-G260 | SKY-G260 | Unclosed resource |
 | SKY-G280 | SKY-G280 | Weak TLS version |
-| SKY-G290 | SKY-G290 | Decompression without a size limit: `io.Copy`/`io.CopyBuffer` reads a `compress/gzip`, `zlib`, `flate`, `bzip2` or `lzw` reader, or an `archive/zip` entry's `Open()`, to the end (MEDIUM, CWE-409). Not reported for a reader wrapped in `io.LimitReader`/`io.LimitedReader`/`http.MaxBytesReader`, `io.CopyN`, `io.Discard` or a hash as destination, embedded or literal compressed input (`//go:embed`, string or byte-slice literals, `bytes.NewReader` of one, a buffer the function compressed into), a zip entry whose uncompressed size the function reads, `io.ReadAll`, and test-support or generated files |
+| SKY-G290 | SKY-G290 | Decompression without a size limit: `io.Copy`/`io.CopyBuffer` reads a `compress/gzip`, `zlib`, `flate`, `bzip2` or `lzw` reader, or an `archive/zip` entry's `Open()`, to the end (MEDIUM, CWE-409). Not reported for a reader wrapped in `io.LimitReader`/`io.LimitedReader`/`http.MaxBytesReader`, `io.CopyN`, `io.Discard` or a hash as destination, embedded or literal compressed input (`//go:embed`, string or byte-slice literals, `bytes.NewReader` of one, a buffer the function compressed into), a ZIP entry whose declared uncompressed size is checked against a constant limit before it is opened, `io.ReadAll`, and test-support or generated files |
 | SKY-G305 | SKY-D215 | Archive extraction path traversal |
 
 ## AI Defects
@@ -2133,6 +2132,11 @@ name); an earlier re-raise that keeps a later handler away is not reported, nor
 is `except*`, nor clauses with a comment in them (a documented placeholder).
 
 ## Quality, Structure, Architecture, and Performance
+
+`SKY-D248` reports hard-coded localhost URLs in TypeScript and JavaScript as
+LOW portability advice with `--quality`. These findings stay outside
+quality gate counts. Known test files and test-runner configuration are
+outside its scope.
 
 `SKY-L040`–`SKY-L043` add static Python test-quality review. They select directly
 declared pytest tests under configured collection or proven unittest bases,
@@ -2811,6 +2815,10 @@ file-level I/A/D optional with `--all-advice`; explicit enforcement and raw
 report/gate policy remain unchanged.
 
 ## Dead Code and Reachability
+
+`SKY-U002` records a direct import with an unresolved fixture provider in a
+pytest test module as uncertain. Ordinary imports with proven absence of
+use remain eligible for reporting.
 
 TS/JS namespace imports keep only the exports selected by static member reads
 such as `api.render()` and `api["render"]`, including stable `const` aliases and
