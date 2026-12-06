@@ -583,25 +583,27 @@ def _scope_nodes(statements):
             pending.extend(ast.iter_child_nodes(node))
 
 
-def _parameter_import_reaches(function_node, name: str, read_line: int) -> bool:
-    import_line = None
-    for child in _scope_nodes(function_node.body):
-        if not isinstance(child, (ast.Import, ast.ImportFrom)):
-            continue
-        if name not in _import_binding_names(child) or child.lineno > read_line:
-            continue
-        if import_line is None or child.lineno > import_line:
-            import_line = child.lineno
+def _local_import_reaches(function_node, name: str, read_line: int) -> bool:
+    import_line = _last_import_line(function_node.body, name, read_line)
     if import_line is None:
         return False
-    for statement in function_node.body:
-        if statement.lineno <= import_line:
-            continue
-        if (statement.end_lineno or statement.lineno) >= read_line:
-            continue
-        if name in _assigned_names(statement):
-            return False
-    return True
+    return not any(
+        name in _assigned_names(statement)
+        for statement in function_node.body
+        if import_line < statement.lineno
+        and (statement.end_lineno or statement.lineno) < read_line
+    )
+
+
+def _last_import_line(statements, name: str, read_line: int) -> int | None:
+    import_lines = [
+        child.lineno
+        for child in _scope_nodes(statements)
+        if isinstance(child, (ast.Import, ast.ImportFrom))
+        and child.lineno <= read_line
+        and name in _import_binding_names(child)
+    ]
+    return max(import_lines, default=None)
 
 
 def _arm_bindings(statements: list) -> tuple[set[str], set[str]]:
@@ -1475,11 +1477,16 @@ class Visitor(ast.NodeVisitor):
     def _credit_parameter_import_read(self, node: ast.Name) -> None:
         if not self._local_import_maps or not self._function_node_stack:
             return
-        targets = self._local_import_maps[-1].get(node.id)
+        self._credit_rebinding_import_read(node, len(self._local_import_maps) - 1)
+
+    def _credit_rebinding_import_read(self, node: ast.Name, index: int) -> None:
+        if index >= min(len(self._local_import_maps), len(self._function_node_stack)):
+            return
+        targets = self._local_import_maps[index].get(node.id)
         if not targets:
             return
-        if not _parameter_import_reaches(
-            self._function_node_stack[-1], node.id, node.lineno
+        if not _local_import_reaches(
+            self._function_node_stack[index], node.id, node.lineno
         ):
             return
         for target in targets:
@@ -4117,6 +4124,7 @@ class Visitor(ast.NodeVisitor):
                     self.first_read_lineno.setdefault(fq, node.lineno)
                     self.add_ref(fq)
                     self._credit_fallback_import_read(node, index)
+                    self._credit_rebinding_import_read(node, index)
                     return
 
         if self._credit_local_import_read(node):
