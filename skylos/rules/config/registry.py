@@ -136,7 +136,7 @@ def scan_config_files(
     changed_files: set[str] | None = None,
     ignore: set[str] | None = None,
     analysis_errors: list[dict[str, Any]] | None = None,
-    required_rules: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    required_rules: str | list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
     scan_paths: list[str] | tuple[str, ...] | None = None,
     configuration_coverage: dict[str, Any] | None = None,
     exclude_folders: list[str] | tuple[str, ...] | None = None,
@@ -205,16 +205,27 @@ def scan_config_files(
     findings.extend(
         scan_deployment_exposure(root, changed_files=changed_files, ignore=ignore)
     )
-    for scan_files in (scan_spring_actuator, scan_subresource_integrity):
-        findings.extend(
-            scan_files(
-                root,
-                changed_files=changed_files,
-                ignore=ignore,
-                scan_paths=scan_paths,
-                exclude_folders=exclude_folders,
-            )
+    findings.extend(
+        scan_spring_actuator(
+            root,
+            changed_files=changed_files,
+            ignore=ignore,
+            scan_paths=scan_paths,
+            exclude_folders=exclude_folders,
         )
+    )
+    findings.extend(
+        scan_subresource_integrity(
+            root,
+            changed_files=changed_files,
+            ignore=ignore,
+            scan_paths=scan_paths,
+            exclude_folders=exclude_folders,
+            required_rules=required_rules,
+            analysis_errors=analysis_errors,
+            configuration_coverage=configuration_coverage,
+        )
+    )
     selection_values = (
         [required_rules] if isinstance(required_rules, str) else required_rules or ()
     )

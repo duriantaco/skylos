@@ -7,9 +7,10 @@ services, first-party URLs, templates, generated pages and tests stay quiet.
 
 import pytest
 
+from skylos.core.gate_incomplete import analysis_coverage
 from skylos.core.safe_cache_io import write_text_no_symlink
 from skylos.rules.config import scan_config_files
-from skylos.rules.config.web import scan_subresource_integrity
+from skylos.rules.config.web import scan_subresource_integrity, subresource_integrity
 
 HASH = 'integrity="sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC"'
 
@@ -263,3 +264,91 @@ def test_config_scan_reports_the_rule(tmp_path):
     )
 
     assert [item["rule_id"] for item in scan_config_files(tmp_path)] == ["SKY-D422"]
+
+
+@pytest.mark.parametrize("scope", ["diff", "directory", "excluded"])
+def test_file_budget_counts_only_eligible_paths(tmp_path, monkeypatch, scope):
+    _write(tmp_path, "a/index.html", _page())
+    _write(tmp_path, "a/test/page.html", _page())
+    selected = _write(
+        tmp_path,
+        "b/index.html",
+        _page('<script src="https://unpkg.com/react@18.2.0/umd/react.js"></script>'),
+    )
+    # Known fixture paths never use the budget, including in a full scan.
+    _write(tmp_path, "aa/fixtures/page.html", _page())
+    monkeypatch.setattr(subresource_integrity, "MAX_FILES", 1)
+    scopes = {
+        "diff": {"changed_files": {"b/index.html"}},
+        "directory": {"scan_paths": [str(tmp_path / "b")]},
+        "excluded": {"exclude_folders": ["a"]},
+    }
+    errors = []
+    coverage = {}
+    findings = scan_config_files(
+        tmp_path,
+        required_rules=["SKY-D422"],
+        analysis_errors=errors,
+        configuration_coverage=coverage,
+        **scopes[scope],
+    )
+
+    assert [finding["file"] for finding in findings] == [str(selected)]
+    assert errors == []
+    assert coverage["html_sri"]["status"] == "complete"
+    assert coverage["html_sri"]["files_read"] == 1
+
+
+@pytest.mark.parametrize(
+    ("required", "skipped_by", "kind"),
+    [
+        ("SKY-D422", "file budget", "html_sri_file_budget"),
+        ("SKY-D409", "file budget", "html_sri_file_budget"),
+        ("SKY-D422", "byte budget", "html_sri_read_error"),
+    ],
+)
+def test_scan_records_unchecked_files_for_the_scoped_rule(
+    tmp_path, monkeypatch, required, skipped_by, kind
+):
+    _write(tmp_path, "a/index.html", _page())
+    _write(tmp_path, "b/index.html", _page(body="A page with more content."))
+    limit = "MAX_FILES" if skipped_by == "file budget" else "MAX_FILE_BYTES"
+    monkeypatch.setattr(
+        subresource_integrity, limit, 1 if skipped_by == "file budget" else len(_page())
+    )
+    errors = []
+    coverage = {}
+
+    assert scan_config_files(
+        tmp_path,
+        required_rules=[required],
+        analysis_errors=errors,
+        configuration_coverage=coverage,
+    ) == []
+    assert coverage["html_sri"]["status"] == "incomplete"
+    assert [row["kind"] for row in coverage["html_sri"]["discovery_errors"]] == [kind]
+    assert [row["required_rule"] for row in errors] == (
+        ["SKY-D422"] if required == "SKY-D422" else []
+    )
+    if required == "SKY-D409":
+        summary = {"configuration_coverage": coverage}
+        result = {"analysis_summary": summary, "analysis_errors": errors}
+        assert analysis_coverage(result).status == "partial"
+        assert analysis_coverage(result, require_complete=True).status == "incomplete"
+        summary["selected_rules"] = [required]
+        assert analysis_coverage(result, strict=True).status == "complete"
+
+
+def test_html_parser_failure_records_incomplete_coverage(tmp_path, monkeypatch):
+    _write(tmp_path, "index.html", _page())
+
+    def cannot_parse(_parser, _source):
+        raise ValueError("parser failure")
+
+    monkeypatch.setattr(subresource_integrity._ResourceTags, "feed", cannot_parse)
+    coverage = {}
+    assert scan_subresource_integrity(tmp_path, configuration_coverage=coverage) == []
+    assert coverage["html_sri"]["status"] == "incomplete"
+    assert [row["kind"] for row in coverage["html_sri"]["discovery_errors"]] == [
+        "html_sri_parse_error"
+    ]

@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from skylos.core.file_discovery import discover_source_files
 from skylos.core.inline_directives import directive_ignores
 from skylos.core.safe_cache_io import read_project_text_no_symlink
+from skylos.reporting.listing import normalize_rule_ids
 from skylos.rules.config.findings import config_finding
 
 RULE = "SKY-D422"
@@ -261,13 +262,13 @@ def _is_ignored(line, blanket, by_line, lines) -> bool:
     )
 
 
-def _file_findings(path: Path, text: str) -> list[dict[str, Any]]:
+def _file_findings(path: Path, text: str) -> list[dict[str, Any]] | None:
     parser = _ResourceTags()
     try:
         parser.feed(text)
         parser.close()
     except (AssertionError, ValueError):
-        return []
+        return None
     blanket, by_line = directive_ignores(parser.comments, text.count("\n") + 1)
     lines = text.splitlines()
     findings = []
@@ -342,25 +343,120 @@ def _changed_paths(project: Path, changed_files) -> set[Path] | None:
     }
 
 
-def scan_subresource_integrity(
-    root, *, changed_files=None, ignore=None, scan_paths=None, exclude_folders=None
-) -> list[dict[str, Any]]:
-    if RULE in (ignore or ()):
-        return []
-    target = Path(root)
-    project = (target.parent if target.is_file() else target).resolve()
-    changed = _changed_paths(project, changed_files)
-    selected_files, selected_dirs = _selection(scan_paths)
-    findings: list[dict[str, Any]] = []
+def _coverage_gap(path, reason, message):
+    return {"file": str(path), "kind": reason, "message": message, "line": 1}
+
+
+def _report_coverage(
+    *, checked, gaps, required, configuration_coverage, analysis_errors
+):
+    if configuration_coverage is not None:
+        configuration_coverage["html_sri"] = {
+            "status": "incomplete" if gaps else "complete",
+            "evaluation_status": (
+                "partial" if gaps else "complete" if checked else "not_applicable"
+            ),
+            "supported_rules": [RULE],
+            "files_read": checked,
+            "discovery_errors": gaps,
+        }
+    if gaps and required and analysis_errors is not None:
+        analysis_errors.append(
+            {
+                **gaps[0],
+                "kind": "html_sri_evaluation_incomplete",
+                "rule_id": "SKY-ANALYSIS-INCOMPLETE",
+                "error_type": "HtmlIntegrityPolicyUnresolved",
+                "severity": "HIGH",
+                "column": 1,
+                "message": f"Required HTML integrity policy {RULE} could not be fully evaluated. "
+                f"{gaps[0]['message']}",
+                "required_rule": RULE,
+            }
+        )
+
+
+def _scan_pages(target, project, changed, selection, exclude_folders):
     candidates = discover_source_files(target, _SUFFIXES, exclude_folders)
-    for path in candidates[:MAX_FILES]:
-        if _is_skipped_file(path, project) or not _selected(
-            path, changed, selected_files, selected_dirs
-        ):
-            continue
-        text = read_project_text_no_symlink(
+    eligible = (
+        path
+        for path in candidates
+        if _selected(path, changed, *selection) and not _is_skipped_file(path, project)
+    )
+    checked = 0
+    findings: list[dict[str, Any]] = []
+    gaps = []
+    for index, path in enumerate(eligible):
+        if index >= MAX_FILES:
+            gaps.append(
+                _coverage_gap(
+                    path,
+                    "html_sri_file_budget",
+                    f"HTML integrity scan reached its {MAX_FILES:,} file limit",
+                )
+            )
+            break
+        source = read_project_text_no_symlink(
             project, path, max_bytes=MAX_FILE_BYTES, encoding="utf-8"
         )
-        if text is not None and _is_hand_written_html(text):
-            findings.extend(_file_findings(path, text))
+        if source is None:
+            gaps.append(
+                _coverage_gap(
+                    path,
+                    "html_sri_read_error",
+                    f"HTML could not be read as UTF-8 within the {MAX_FILE_BYTES:,} byte limit",
+                )
+            )
+            continue
+        checked += 1
+        if not _is_hand_written_html(source):
+            continue
+        page_findings = _file_findings(path, source)
+        if page_findings is None:
+            gaps.append(
+                _coverage_gap(path, "html_sri_parse_error", "HTML could not be parsed")
+            )
+        else:
+            findings.extend(page_findings)
+    return findings, checked, gaps
+
+
+def scan_subresource_integrity(
+    root,
+    *,
+    changed_files=None,
+    ignore=None,
+    scan_paths=None,
+    exclude_folders=None,
+    required_rules=None,
+    analysis_errors=None,
+    configuration_coverage=None,
+) -> list[dict[str, Any]]:
+    required = RULE in normalize_rule_ids(required_rules)
+    target = Path(root)
+    if RULE in (ignore or ()):
+        if required:
+            _report_coverage(
+                checked=0,
+                gaps=[_coverage_gap(target, "html_sri_rule_ignored", f"{RULE} is ignored")],
+                required=required,
+                configuration_coverage=configuration_coverage,
+                analysis_errors=analysis_errors,
+            )
+        return []
+    project = (target.parent if target.is_file() else target).resolve()
+    findings, checked, gaps = _scan_pages(
+        target,
+        project,
+        _changed_paths(project, changed_files),
+        _selection(scan_paths),
+        exclude_folders,
+    )
+    _report_coverage(
+        checked=checked,
+        gaps=gaps,
+        required=required,
+        configuration_coverage=configuration_coverage,
+        analysis_errors=analysis_errors,
+    )
     return findings

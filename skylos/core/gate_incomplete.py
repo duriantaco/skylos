@@ -17,6 +17,7 @@ from skylos.core.sca_coverage import (
     NON_REGISTRY_COVERAGE_STATUS,
     valid_non_registry_sca_receipt,
 )
+from skylos.reporting.listing import normalize_rule_ids
 
 DETAIL_LINE_LIMIT = 10
 DETAIL_MESSAGE_CHARS = 160
@@ -189,10 +190,13 @@ def incomplete_analysis_reasons(results) -> list[IncompleteReason]:
     if sca_reason is not None:
         reasons.append(sca_reason)
 
+    reasons.extend(reason for reason, _rules in _configuration_gaps(summary))
     return reasons
 
 
-def analysis_coverage(results, *, strict=False, require_complete=False):
+def analysis_coverage(
+    results, *, strict=False, require_complete=False, required_rules=frozenset()
+):
     """Split what was not analysed into blockers (exit 2) and coverage gaps.
 
     A gap is a file that did not parse or could not be read, the files of a
@@ -297,6 +301,8 @@ def analysis_coverage(results, *, strict=False, require_complete=False):
         unchecked_count = _unchecked_file_count(file_gaps, language_gaps)
         if source_count is not None:
             unchecked_count = min(unchecked_count, source_count)
+    for reason, rules in _configuration_gaps(summary):
+        (blocking if rules & required_rules else gaps).append(reason)
     if (strict or require_complete) and gaps:
         blocking.extend(gaps)
         gaps = []
@@ -379,6 +385,62 @@ def _languages_block_diff(results, errors):
 
 def _non_negative_int(value):
     return value if type(value) is int and value >= 0 else None
+
+
+def _configuration_gaps(summary):
+    configurations = summary.get("configuration_coverage")
+    if not isinstance(configurations, dict):
+        return
+    selected = normalize_rule_ids(summary.get("selected_rules"))
+    for provider, name in (
+        ("kubernetes", "Kubernetes policy checks"),
+        ("html_sri", "HTML integrity checks"),
+    ):
+        receipt = configurations.get(provider)
+        if not isinstance(receipt, dict) or receipt.get("status") != "incomplete":
+            continue
+        scope = normalize_rule_ids(receipt.get("supported_rules"))
+        if selected:
+            scope &= selected
+        yield from _configuration_provider_gaps(provider, name, receipt, scope)
+
+
+def _receipt_records(receipt, key):
+    records = receipt.get(key)
+    if not isinstance(records, list):
+        return []
+    return [row for row in records if isinstance(row, dict)]
+
+
+def _configuration_provider_gaps(provider, name, receipt, scope):
+    if not scope:
+        return
+    discovery = _receipt_records(receipt, "discovery_errors")
+    if provider == "kubernetes":
+        discovery = [
+            row for row in discovery
+            if row.get("kind") == "kubernetes_template_unrendered"
+        ]
+    if discovery:
+        yield _configuration_gap_reason(name, discovery), scope
+
+    by_rule = {}
+    for row in _receipt_records(receipt, "coverage_gaps"):
+        matching = normalize_rule_ids(row.get("required_rule")) & scope
+        for rule in matching:
+            by_rule.setdefault(rule, []).append(row)
+    for rule, gaps in by_rule.items():
+        yield _configuration_gap_reason(f"{name} for {rule}", gaps), {rule}
+
+
+def _configuration_gap_reason(name, gaps):
+    details = _bounded_lines(
+        [_analysis_error_line(row) for row in gaps[:DETAIL_LINE_LIMIT]], len(gaps)
+    )
+    hint = None
+    if any(row.get("kind") == "kubernetes_template_unrendered" for row in gaps):
+        hint = "Render the Helm chart and scan the resulting manifests."
+    return IncompleteReason(f"{name} could not finish", tuple(details), hint)
 
 
 def _sql_file_gaps(summary):

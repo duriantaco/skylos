@@ -85,6 +85,11 @@ how_skylos_decides:
     or first-party URLs are never reported.
   - >-
     Reports LOW on the line where the tag starts, once per tag.
+  - >-
+    Attempts up to 5,000 eligible HTML files in the scan scope. Each file
+    must be readable as UTF-8 and no larger than 2,000,000 bytes. The report
+    records incomplete coverage if a file cannot be checked. A gate that
+    requires this rule fails when its coverage is incomplete.
 
 source_refs:
   - path: skylos/rules/config/web/subresource_integrity.py

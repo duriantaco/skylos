@@ -7,8 +7,9 @@ mutation source in the repository, and test or example folders keep it quiet.
 
 import pytest
 
+from skylos.core.gatekeeper import gate_analysis_coverage
 from skylos.core.safe_cache_io import write_text_no_symlink
-from skylos.rules.config.kubernetes import scan_kubernetes
+from skylos.rules.config.kubernetes import scan_kubernetes, security_context
 
 RULE = "SKY-D421"
 
@@ -480,3 +481,69 @@ def test_required_rule_with_a_judged_container_is_complete(tmp_path):
 
     assert errors == []
     assert [item["rule_id"] for item in findings] == [RULE]
+
+
+@pytest.mark.parametrize(
+    ("spec", "reason"),
+    [
+        ("spec: []", "invalid_pod_spec"),
+        ("spec: {}", "invalid_container_list"),
+        ("spec: {containers: []}", "invalid_container_list"),
+        ("spec: {containers: [{image: example/web:1}]}", "invalid_or_ambiguous_container"),
+        (
+            "spec: {containers: [{name: web}, {name: web}]}",
+            "invalid_or_ambiguous_container",
+        ),
+        (
+            "spec: {containers: [{name: web, securityContext: []}]}",
+            "invalid_security_context",
+        ),
+    ],
+)
+def test_required_rule_records_unknown_workload_declarations(tmp_path, spec, reason):
+    path = _write(tmp_path, "deploy/pod.yaml", f"apiVersion: v1\nkind: Pod\n{spec}\n")
+    errors = []
+    findings, coverage = _scan(tmp_path, analysis_errors=errors, required_rules=[RULE])
+
+    assert [finding for finding in findings if finding["rule_id"] == RULE] == []
+    checks = [row for row in coverage["checks"] if row["rule_id"] == RULE]
+    assert checks
+    assert {(row["status"], row["reason"]) for row in checks} == {("unknown", reason)}
+    assert coverage["status"] == "incomplete"
+    assert [error["required_rule"] for error in errors] == [RULE]
+    assert errors[0]["file"] == str(path)
+
+
+def test_check_budget_records_gap_and_bounds_findings(tmp_path, monkeypatch):
+    _write(tmp_path, "deploy/a.yaml", _deployment())
+    _write(tmp_path, "deploy/b.yaml", _deployment())
+    monkeypatch.setattr(security_context, "MAX_CHECKS", 1)
+    errors = []
+
+    findings, coverage = _scan(tmp_path, analysis_errors=errors, required_rules=[RULE])
+
+    assert [finding["rule_id"] for finding in findings] == [RULE]
+    assert [
+        (row["status"], row["reason"])
+        for row in coverage["checks"]
+        if row["rule_id"] == RULE
+    ] == [("unsafe", "no_security_context"), ("unknown", "policy_evaluation_budget")]
+    assert coverage["status"] == "incomplete"
+    assert [row["kind"] for row in coverage["coverage_gaps"]] == [
+        "kubernetes_policy_evaluation_budget"
+    ]
+    assert [error["required_rule"] for error in errors] == [RULE]
+
+
+def test_incomplete_declaration_counts_for_d421_coverage(tmp_path):
+    _write(tmp_path, "deploy/pod.yaml", "apiVersion: v1\nkind: Pod\nspec: {}\n")
+    _findings, coverage = _scan(tmp_path)
+    result = {"analysis_summary": {"configuration_coverage": {"kubernetes": coverage}}}
+
+    assert gate_analysis_coverage(result).status == "partial"
+    assert gate_analysis_coverage(
+        result, config={"gate": {"rules": [RULE]}}
+    ).status == "incomplete"
+    assert gate_analysis_coverage(
+        result, config={"gate": {"rules": ["SKY-D410"]}}
+    ).status == "partial"

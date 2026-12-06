@@ -40,16 +40,18 @@ ABSTENTION_REASONS = frozenset(
     }
 )
 
-_WORKLOADS = {
-    ("v1", "Pod"): ("spec",),
-    **{
-        ("apps/v1", kind): ("spec", "template", "spec")
-        for kind in ("Deployment", "DaemonSet", "ReplicaSet", "StatefulSet")
-    },
-    ("batch/v1", "Job"): ("spec", "template", "spec"),
-    ("batch/v1", "CronJob"): ("spec", "jobTemplate", "spec", "template", "spec"),
-}
-_GROUPS = ("containers", "initContainers")
+_WORKLOADS = frozenset(
+    {
+        ("v1", "Pod"),
+        ("apps/v1", "Deployment"),
+        ("apps/v1", "DaemonSet"),
+        ("apps/v1", "ReplicaSet"),
+        ("apps/v1", "StatefulSet"),
+        ("batch/v1", "Job"),
+        ("batch/v1", "CronJob"),
+    }
+)
+CONTAINER_GROUPS = frozenset({"containers", "initContainers"})
 # Folders of fixtures, walkthroughs and development setups, not deployments.
 _NON_DEPLOYMENT_DIRS = frozenset(
     {
@@ -110,14 +112,6 @@ def _mapping_path(value: Any, path: tuple[Any, ...]) -> Any:
     return value
 
 
-def _literal_name(value: Any) -> bool:
-    return (
-        isinstance(value, str)
-        and 0 < len(value) <= 63
-        and not any(marker in value for marker in ("{{", "}}", "${", "$(", "\n"))
-    )
-
-
 def _windows_pod(spec: dict[str, Any]) -> bool:
     """Privilege escalation and Linux users do not apply to Windows pods."""
     os_name = _mapping_path(spec, ("os", "name"))
@@ -131,24 +125,6 @@ def _windows_pod(spec: dict[str, Any]) -> bool:
         isinstance(value, str) and value.lower() == "windows"
         for value in (os_name, *labels)
     )
-
-
-def _named_containers(spec: dict[str, Any]):
-    """``(group, index, container)`` for containers with a unique literal name."""
-    entries = [
-        (group, index, item)
-        for group in _GROUPS
-        for index, item in enumerate(
-            spec.get(group) if isinstance(spec.get(group), list) else []
-        )
-        if isinstance(item, dict)
-    ]
-    names = [item.get("name") for _group, _index, item in entries]
-    return [
-        (group, index, item)
-        for group, index, item in entries
-        if _literal_name(item.get("name")) and names.count(item.get("name")) == 1
-    ]
 
 
 class _Repository:
@@ -256,24 +232,30 @@ class SecurityContextPolicy:
         self.enabled = RULE not in set(ignore or ())
         self.repository = _Repository(Path(scan_root).resolve())
         self.checks: list[dict[str, Any]] = []
-        self._candidates: list[tuple[Any, str, tuple[Any, ...], dict[str, Any]]] = []
-        self.findings: list[dict[str, Any]] = []
+        self._candidates: list[tuple[Any, tuple[Any, ...], dict[str, Any]]] = []
+        self._exhausted = False
 
     def _row(self, manifest, resource, path, status, reason, evidence=None):
+        if not self.enabled or self._exhausted:
+            return None
         if len(self.checks) >= MAX_CHECKS:
-            return
-        self.checks.append(
-            {
-                "rule_id": RULE,
-                "resource": resource,
-                "resource_type": "kubernetes_workload",
-                "file": str(manifest.file),
-                "line": manifest.line(path),
-                "status": status,
-                "reason": reason,
-                "evidence": evidence or {},
-            }
-        )
+            self._exhausted = True
+            status, reason, evidence = "unknown", "policy_evaluation_budget", None
+        row = {
+            "rule_id": RULE,
+            "resource": resource,
+            "resource_type": "kubernetes_workload",
+            "file": str(manifest.file),
+            "line": manifest.line(path),
+            "status": status,
+            "reason": reason,
+            "evidence": evidence or {},
+        }
+        self.checks.append(row)
+        return None if self._exhausted else row
+
+    def unknown(self, manifest, resource, path, reason):
+        self._row(manifest, resource, path, "unknown", reason)
 
     def _file_abstention(self, manifest) -> str | None:
         file = Path(manifest.file)
@@ -290,50 +272,57 @@ class SecurityContextPolicy:
             return "template_syntax"
         return None
 
-    def workload(self, manifest, data, resource, api_kind, prefix) -> None:
-        """Judge one workload document ``data``; ``prefix`` locates it in its file."""
-        spec_path = _WORKLOADS.get(api_kind)
-        if not self.enabled or spec_path is None:
-            return
-        path = prefix + spec_path
-        spec = _mapping_path(data, spec_path)
-        if not isinstance(spec, dict):
-            return
+    def begin_workload(self, manifest, resource, path, spec, api_kind) -> bool:
+        """Return whether this parsed workload can be evaluated by this rule."""
+        if not self.enabled or self._exhausted or api_kind not in _WORKLOADS:
+            return False
         reason = self._file_abstention(manifest)
         if reason is None and _windows_pod(spec):
             reason = "windows_pod"
         if reason is not None:
             self._row(manifest, resource, path, "not_applicable", reason)
-            return
-        pod_context = "securityContext" in spec
-        for group, index, container in _named_containers(spec):
-            at = path + (group, index)
-            evidence = {"container": container["name"], "container_group": group}
-            if pod_context or "securityContext" in container:
-                self._row(
-                    manifest,
-                    resource,
-                    at,
-                    "safe",
-                    "security_context_declared",
-                    evidence,
-                )
-            else:
-                self._candidates.append((manifest, resource, at, evidence))
+            return False
+        return True
+
+    def container(self, manifest, resource, at, group, spec, container):
+        evidence = {"container": container["name"], "container_group": group}
+        contexts = [
+            item["securityContext"]
+            for item in (spec, container)
+            if "securityContext" in item
+        ]
+        if any(not isinstance(context, dict) for context in contexts):
+            self._row(
+                manifest, resource, at, "unknown", "invalid_security_context", evidence
+            )
+        elif contexts:
+            self._row(
+                manifest, resource, at, "safe", "security_context_declared", evidence
+            )
+        else:
+            row = self._row(
+                manifest, resource, at, "unsafe", "no_security_context", evidence
+            )
+            if row is not None:
+                self._candidates.append((manifest, at, row))
 
     def finish(self) -> list[dict[str, Any]]:
         if not self._candidates:
             return []
         abstention = self.repository.mutation_source()
-        for manifest, resource, at, evidence in self._candidates:
-            if abstention is not None:
-                self._row(
-                    manifest, resource, at, "not_applicable", abstention, evidence
-                )
-                continue
-            self._row(manifest, resource, at, "unsafe", "no_security_context", evidence)
-            self.findings.append(_finding(manifest, resource, at, evidence))
-        return self.findings
+        if abstention is not None:
+            status = (
+                "unknown"
+                if abstention in {_SEARCH_BUDGET, "unreadable_kustomization"}
+                else "not_applicable"
+            )
+            for _manifest, _path, row in self._candidates:
+                row.update(status=status, reason=abstention)
+            return []
+        return [
+            _finding(manifest, row["resource"], at, row["evidence"])
+            for manifest, at, row in self._candidates
+        ]
 
 
 def _finding(manifest, resource, at, evidence) -> dict[str, Any]:

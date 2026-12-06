@@ -84,11 +84,14 @@ how_skylos_decides:
     Checks `containers` and `initContainers` of a `v1` `Pod`, an `apps/v1`
     `Deployment`, `StatefulSet`, `DaemonSet` or `ReplicaSet`, and a
     `batch/v1` `Job` or `CronJob`, including items of a `v1` `List`. A
-    container needs a unique literal `name`.
+    container needs a unique literal `name`. Invalid container declarations
+    and exhausted evaluation limits are recorded as unchecked. A gate that
+    requires this rule fails when a declaration could not be evaluated.
   - >-
-    Passes a container when it or its pod has a `securityContext` key, with
-    any value. Windows pods (`os.name` or a `kubernetes.io/os` node selector
-    of `windows`) are not judged.
+    Passes a container when it or its pod declares a `securityContext`
+    mapping, including an empty one. A malformed value is recorded as
+    unchecked. Windows pods (`os.name` or a `kubernetes.io/os` node selector
+    of `windows`) are outside the rule's scope.
   - >-
     Stays silent for a file with template markers (`{{`, `{%`, `${`, `<%`,
     `#{`, `((` or a ytt `#@` line), a file inside a Helm chart (a folder with
@@ -109,14 +112,14 @@ how_skylos_decides:
 
 source_refs:
   - path: skylos/rules/config/kubernetes/security_context.py
-    symbol: "def workload("
+    symbol: "def container("
   - path: skylos/rules/config/kubernetes/security_context.py
     symbol: "def _file_abstention("
   - path: skylos/rules/config/kubernetes/security_context.py
     symbol: "_POLICY_MUTATION = re.compile("
     note: the documents that can change a manifest before it runs.
   - path: skylos/rules/config/kubernetes/scanner.py
-    symbol: "self.hardening.workload("
+    symbol: "self.hardening.begin_workload("
 
 fix:
   explanation: >-

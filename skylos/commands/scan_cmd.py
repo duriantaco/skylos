@@ -533,6 +533,21 @@ def _config_scope_options(args, config):
     }
 
 
+def _required_config_rules(args, config):
+    selected = args.select
+    if not getattr(args, "gate", False):
+        return selected
+
+    from skylos.reporting.listing import explicit_rule_ids
+    from skylos.rules.config.kubernetes.scanner import REPORTED_RULES
+    from skylos.rules.config.web.subresource_integrity import RULE as SRI_RULE
+
+    configured = explicit_rule_ids(config)
+    if configured & (REPORTED_RULES | {SRI_RULE}):
+        args.danger = True
+    return sorted(set(selected or ()) | configured)
+
+
 # Commands dispatched by name before a scan path is read (`skylos done`, ...).
 # Removed commands are left out so a typo is never steered to them.
 _REMOVED_COMMANDS = frozenset({"city", "run"})
@@ -1027,6 +1042,7 @@ def _run_scan_command(
     final_exclude_folders = context.final_exclude_folders
     config = context.config
     config_file = context.config_file
+    required_config_rules = _required_config_rules(args, config)
     report_scope_options = _report_scope_options(args, config)
     machine_output = _is_main_machine_output(args)
     from skylos.commands.project_context import command_project_context
@@ -1135,7 +1151,7 @@ def _run_scan_command(
                 enable_sca=bool(args.sca),
                 trace_file=trace_file,
                 config_file=config_file,
-                required_config_rules=args.select,
+                required_config_rules=required_config_rules,
                 include_review_proofs=include_review_proofs,
                 include_review_context=include_review_context,
                 **report_scope_options,

@@ -6,8 +6,15 @@ YAML that is broken without template syntax, and a required Kubernetes rule
 still make the scan incomplete.
 """
 
+import json
+
+import pytest
+
 from skylos.core.safe_cache_io import write_text_no_symlink
 from skylos.rules.config.kubernetes import scan_kubernetes
+from test import test_gate_verdict_output as gate_tests
+
+gate_project = gate_tests.project
 
 _TEMPLATE = """
 apiVersion: apps/v1
@@ -128,3 +135,67 @@ def test_chart_template_that_parses_is_still_checked(tmp_path):
 
     assert errors == []
     assert "SKY-D409" in [item["rule_id"] for item in findings]
+
+
+@pytest.mark.parametrize(
+    ("flags", "policy", "status", "exit_code", "required_rules"),
+    [
+        (("--danger",), "", "partial", 0, []),
+        (("--danger", "--strict"), "", "incomplete", 2, []),
+        (("--select", "SKY-D409"), "", "incomplete", 2, ["SKY-D409"]),
+        (
+            ("--gate",),
+            '[tool.skylos.gate]\nrules = ["SKY-D409"]\n',
+            "incomplete",
+            2,
+            ["SKY-D409"],
+        ),
+        (
+            ("--gate", "--danger"),
+            "[tool.skylos.gate.coverage]\nrequire_complete = true\n",
+            "incomplete",
+            2,
+            [],
+        ),
+    ],
+)
+def test_cli_reports_unrendered_chart_in_aggregate_coverage(
+    gate_project, monkeypatch, capsys, flags, policy, status, exit_code, required_rules
+):
+    _chart(gate_project)
+    _write(gate_project, "chart/templates/web.yaml", _TEMPLATE)
+    if policy:
+        _write(gate_project, "pyproject.toml", policy)
+
+    code, stdout, _stderr = gate_tests._scan(
+        monkeypatch, capsys, "--format", "json", "--no-dead-code", *flags
+    )
+
+    assert code == exit_code
+    result = json.loads(stdout)
+    summary = result["analysis_summary"]
+    assert summary["configuration_coverage"]["kubernetes"]["status"] == "incomplete"
+    assert summary["analysis_coverage"]["status"] == status
+    assert [error["required_rule"] for error in result.get("analysis_errors", [])] == (
+        required_rules
+    )
+
+
+def test_gate_input_honors_chart_coverage_from_an_earlier_report(
+    gate_project, monkeypatch, capsys
+):
+    _chart(gate_project)
+    _write(gate_project, "chart/templates/web.yaml", _TEMPLATE)
+    code, stdout, _stderr = gate_tests._scan(
+        monkeypatch, capsys, "--format", "json", "--no-dead-code", "--danger"
+    )
+    assert code == 0
+    _write(gate_project, "report.json", stdout)
+    _write(gate_project, "pyproject.toml", '[tool.skylos.gate]\nrules = ["SKY-D409"]\n')
+
+    code, gate_stdout, stderr = gate_tests._run(
+        monkeypatch, capsys, "cicd", "gate", "--input", "report.json"
+    )
+
+    assert code == 2
+    assert "Render the Helm chart" in gate_stdout + stderr
