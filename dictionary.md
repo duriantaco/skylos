@@ -618,7 +618,13 @@ one value: a `const`, or a `let`/`var` that is the name's only binding, found
 by lexical scope (also inside template substitutions and `+` chains). A URL
 built only from literals and such names (conditionals included when every
 branch is), or one whose literal `scheme://host/` prefix fixes the host, is not
-reported; a bound call, member, `||`/`??` or `new URL(...)` value is dynamic. A name assigned anywhere in the file, shadowed
+reported; neither is a literal host followed by a port the code fills in and
+then `/`, `?`, `#` or the end (`` `http://127.0.0.1:${port}/health` ``),
+because only a value carrying `@` could move that host and request data in
+the port is still reported by request taint. A bound call, member, `||`/`??`
+or `new URL(...)` value is dynamic. A `let`/`var` assigned anywhere in the
+file (a `const` cannot be reassigned, so an assignment to a same-named
+variable in another function does not unresolve it), a name shadowed
 by a parameter, loop or `catch` variable, destructured, imported, hoisted by a
 `var` next to other bindings, or in a file using `eval`/`with` is not resolved,
 except a name imported by name from a project module (`./x`, `@/x`, `~/x`,
@@ -742,6 +748,12 @@ without the `m` flag (any rule). An allowlist read from the environment, a
 mutated array, or a check that only logs is not a guard. A literal
 `scheme://host/` or relative-path prefix (`/users/` + id, not `/` alone) keeps
 D216 and D230 quiet; `new URL('/path', request.url)` stays on the site.
+The D230 pattern reads a redirect target through a `const`; a `const` URL
+object (`new URL('/path', request.url)` or `new URL('https://host/path')`)
+keeps its origin when it is not exported and every use reads it, changes
+only `searchParams`, `search`, `hash` or `pathname`, or passes it to a
+`.redirect()` call. Writing its `href`, `host`, `protocol` or `port`, or
+handing it to any other function, cancels the proof.
 
 TS/JS D238 (NoSQL injection, CWE-943) checks files that import `mongoose`,
 `mongodb`, `@nestjs/mongoose`, `@typegoose/typegoose`, `mongojs` or `monk`.
@@ -894,7 +906,20 @@ import(m)')`).
 TS/JS D248 does not report a `localhost` literal that is only the base of
 `new URL(value, 'https://localhost')` (also as a ternary branch, or through a
 `const` whose every use is that base argument): the base parses a relative
-path and is never contacted.
+path and is never contacted. Nor does it report a target in the `proxy` table
+of a dev-server option (Vite `server`/`preview`, webpack and Vue CLI
+`devServer`), which only the local development server uses, or a template
+whose port is not a constant (`` `http://127.0.0.1:${port}/health` ``) in a
+file that runs in Node and never in a browser (a `#!` line, a Node built-in
+import or `import 'server-only'`): such code reaches its own machine on
+purpose. A constant port counts like a literal.
+
+TS/JS D226 reads `JSON.stringify(value)` (optionally `(value, null, n)`) as
+fixed text when the value is literals, names bound to them, and object or
+array literals of them; an object or array held by a `const` counts only when
+the name is not exported and every use is a `JSON.stringify()` argument. The
+serialized text keeps `<`, so a constant holding `</script>` markup is still
+reported.
 
 TS/JS D207 also reports the `md5` npm package (`blueimp-md5`, `js-md5`)
 called in a statement about a token, password, secret, session, nonce, salt,

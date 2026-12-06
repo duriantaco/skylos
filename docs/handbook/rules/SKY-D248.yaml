@@ -53,8 +53,9 @@ how_skylos_decides:
   - >-
     Reports the string when it starts (ignoring case) with `http://localhost`,
     `http://127.0.0.1`, `http://0.0.0.0` or the same three with `https://`.
-    A template such as `` `http://127.0.0.1:${port}/health` `` counts, because
-    only the start of the text is checked.
+    A template whose port is a constant, such as
+    `` `http://localhost:${API_PORT}/api` `` with `const API_PORT = 8080`,
+    counts like the literal.
   - >-
     Skips files in test folders (`test`, `tests`, `__tests__`) and test file
     names (`*.test.ts`, `*.spec.js` and similar).
@@ -71,6 +72,18 @@ how_skylos_decides:
     variable named `process`, or code that reassigns `process.env`, cancels
     this proof.
   - >-
+    Skips a URL in the `proxy` table of a dev-server option (Vite `server` or
+    `preview`, webpack and Vue CLI `devServer`): only the local development
+    server forwards to it, and it is not part of the build. Other options in
+    the same config file, such as Vite `define`, are still read.
+  - >-
+    Skips a template whose port the code learns at run time, such as
+    `` `http://127.0.0.1:${port}/health` `` with `port` from a started
+    server, an argument or `process.env.PORT`, in a file that runs in Node
+    and never in a browser: it starts with a `#!` line, imports a Node
+    built-in module (`node:*`, `fs`, `http`, `child_process` and others) or
+    imports `server-only`. Such code reaches its own machine on purpose.
+  - >-
     Does not look at other private addresses such as `http://10.0.0.12` or
     internal host names, and does not read Python or other languages.
 
@@ -81,6 +94,9 @@ source_refs:
   - path: skylos/visitors/languages/typescript/danger.py
     symbol: "# Hardcoded internal URL (SKY-D248)"
     note: the check itself, with the test-file skip.
+  - path: skylos/visitors/languages/typescript/danger.py
+    symbol: "def _internal_url_is_reported("
+    note: the skipped shapes.
   - path: skylos/visitors/languages/typescript/danger.py
     symbol: "def _is_environment_default("
   - path: skylos/visitors/languages/typescript/danger.py
@@ -111,8 +127,13 @@ fix:
 false_alarms_and_suppression:
   misfires:
     - >-
-      Development-only code outside a test folder, such as a dev-server
-      config, a Storybook or Playwright setup file, is reported.
+      Development-only code outside a test folder, such as a Storybook or
+      Playwright setup file or a dev-server setting other than its proxy
+      table, is reported.
+    - >-
+      A local service default kept in a constant table, such as
+      `{ ollama: "http://127.0.0.1:11434" }`, is reported even when users
+      can change it in settings.
     - >-
       A ternary such as `isProd ? "https://api.example.com" :
       "http://localhost:3000"` is reported: only the `??`/`||` fallback

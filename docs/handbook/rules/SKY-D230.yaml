@@ -156,7 +156,11 @@ how_skylos_decides:
     TypeScript and JavaScript: any `.redirect(x)` call whose first argument
     is not a string, template literal or number is reported, unless `x`
     starts with a fixed relative path or `scheme://host/`, or is built only
-    from fixed text and `process.env` values. Request data does not have to
+    from fixed text and `process.env` values. A `const` is read through, and a
+    `const` URL object such as `new URL("/settings", request.url)` or
+    `new URL("https://accounts.example.com/auth")` counts when every use only
+    reads it, changes its `searchParams`, `search`, `hash` or `pathname`, or
+    redirects to it. Request data does not have to
     be proven. Inside an Express, Koa, Next.js or similar handler, request
     data that can choose the host through `res.redirect()`,
     `NextResponse.redirect()`, `res.location()` or a `Location` header is

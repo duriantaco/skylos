@@ -235,8 +235,13 @@ how_skylos_decides:
     URL that is not built from constants is MEDIUM and only a review signal:
     the destination comes from configuration, an admin setting, a constant or
     a caller the analysis cannot see, so the finding stays in the report but
-    is not listed by default and does not fail a gate. `await axios.get<T>(url)`
-    is recognised as an axios call. Go (reported by the Go
+    is not listed by default and does not fail a gate. A URL whose literal
+    host is followed by `/`, `?`, `#` or by a port the code fills in
+    (`` `http://127.0.0.1:${port}/health` ``) has a fixed host and is not
+    reported; a `const` holding such a URL is read in its own scope even
+    when another function reassigns a variable of the same name. Request
+    data in that port is still reported by the request check.
+    `await axios.get<T>(url)` is recognised as an axios call. Go (reported by the Go
     engine as SKY-G216): request or network input in `http.Get`, `http.Post`,
     `http.NewRequest`, an `http.Client` call or a reverse proxy target,
     unless a literal prefix fixes the host. The Go engine can follow a

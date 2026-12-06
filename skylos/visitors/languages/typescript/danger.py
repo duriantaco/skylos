@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
 import os
@@ -27,7 +28,10 @@ from skylos.rules import secret_shapes
 from skylos.security.sensitive_data import first_sensitive_name
 from skylos.security.command_guard import findings_for_command, is_external_url
 from skylos.visitors.languages.statement_scan import iter_semicolon_assignments
-from skylos.visitors.languages.typescript.client_runtime import runs_only_on_client
+from skylos.visitors.languages.typescript.client_runtime import (
+    runs_in_node,
+    runs_only_on_client,
+)
 from skylos.visitors.languages.typescript.security_flow import build_security_flow
 from skylos.visitors.languages.typescript.archive_guard import (
     ARCHIVE_SCOPE_NODE_TYPES,
@@ -286,6 +290,21 @@ _INTERNAL_URL_PREFIXES = (
     "https://0.0.0.0",
 )
 _ENV_DEFAULT_OPERATORS = {"??", "||"}
+_LOOPBACK_BEFORE_PORT_RE = re.compile(
+    r"^https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0):$", re.IGNORECASE
+)
+# Vite ``server``/``preview`` and webpack or Vue CLI ``devServer`` options:
+# their ``proxy`` table configures the local development server only.
+_DEV_SERVER_OPTION_KEYS = frozenset({"server", "preview", "devServer"})
+_CONFIG_VALUE_WRAPPERS = frozenset(
+    {
+        "object",
+        "array",
+        "parenthesized_expression",
+        "as_expression",
+        "satisfies_expression",
+    }
+)
 
 _BASE64_CHARS = set(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=-_"
@@ -728,6 +747,93 @@ def _is_environment_default(node, source_bytes: bytes, bindings) -> bool:
     )
 
 
+def _pair_holding(value_node):
+    """The ``key: value`` pair whose value is ``value_node``, if any."""
+    parent = value_node.parent
+    if parent is None or parent.type != "pair":
+        return None
+    value = parent.child_by_field_name("value")
+    return parent if value is not None and value.id == value_node.id else None
+
+
+def _enclosing_value_pair(node):
+    """The pair ``node`` is the value of, looking through the objects,
+    arrays, parentheses and type assertions around it."""
+    current = node
+    while current.parent is not None and current.parent.type in _CONFIG_VALUE_WRAPPERS:
+        current = current.parent
+    return _pair_holding(current)
+
+
+def _is_dev_server_options(options, source_bytes: bytes) -> bool:
+    if options is None or options.type != "object":
+        return False
+    holder = _pair_holding(options)
+    return (
+        holder is not None
+        and _static_ts_property_name(holder.child_by_field_name("key"), source_bytes)
+        in _DEV_SERVER_OPTION_KEYS
+    )
+
+
+def _is_dev_server_proxy_target(node, source_bytes: bytes) -> bool:
+    """A URL inside the ``proxy`` table of Vite's ``server``/``preview`` or a
+    ``devServer`` option: the development server on the developer's machine
+    forwards to it, and it is not part of the build."""
+    pair = _enclosing_value_pair(node)
+    while pair is not None:
+        key = pair.child_by_field_name("key")
+        if _static_ts_property_name(key, source_bytes) == "proxy":
+            return _is_dev_server_options(pair.parent, source_bytes)
+        pair = _enclosing_value_pair(pair)
+    return False
+
+
+def _single_substitution_expression(substitution):
+    """The expression of a ``${...}`` template part holding exactly one."""
+    if substitution.type != "template_substitution":
+        return None
+    expressions = [
+        part for part in substitution.children if part.type not in {"${", "}"}
+    ]
+    return expressions[0] if len(expressions) == 1 else None
+
+
+def _is_loopback_on_run_time_port(node, source_bytes: bytes, bindings) -> bool:
+    """`` `http://127.0.0.1:${port}/health` `` whose port is not a constant:
+    code addressing its own machine on a port it learns at run time (a
+    server it started, its own listening port, an operator setting)."""
+    if node.type != "template_string":
+        return False
+    pieces = [child for child in node.children if child.type != "`"]
+    if len(pieces) < 2:
+        return False
+    if not _LOOPBACK_BEFORE_PORT_RE.match(_get_text(source_bytes, pieces[0])):
+        return False
+    port = _single_substitution_expression(pieces[1])
+    if port is None:
+        return False
+    _, dynamic = _strict_static_prefix(port, source_bytes, bindings, 0)
+    return dynamic
+
+
+def _internal_url_is_reported(node, source_bytes: bytes, bindings) -> bool:
+    """SKY-D248 targets a loopback host typed into code that runs elsewhere.
+    An environment fallback, a ``new URL`` parse base, a dev-server proxy
+    target and server or script code reaching its own machine on a run-time
+    port are not that."""
+    if _is_environment_default(node, source_bytes, bindings):
+        return False
+    if _is_url_parse_base(node, source_bytes):
+        return False
+    if _is_dev_server_proxy_target(node, source_bytes):
+        return False
+    return not (
+        _is_loopback_on_run_time_port(node, source_bytes, bindings)
+        and runs_in_node(source_bytes)
+    )
+
+
 def _extract_var_name(node, source_bytes: bytes) -> str | None:
     node = _unwrap_ts_expression(node)
     if node is None:
@@ -1061,56 +1167,69 @@ def _html_static_values(
 ):
     """Every string ``node`` can evaluate to, when all of them are written in
     the file: literals, templates and ``+`` of them, each branch of a ternary,
-    and ``const`` names bound once in the file. None when any part is not."""
+    ``const`` names bound once in the file and ``JSON.stringify`` of such
+    values. None when any part is not."""
     node = _unwrap_ts_expression(node)
     if node is None or depth > _MAX_HTML_ALIAS_DEPTH:
         return None
     if node.type == "string":
-        value = _decode_html_js_piece(_string_literal_value(node, source_bytes))
-        return [value] if value is not None else None
-    if node.type == "template_string":
-        values = [""]
-        for child in node.children:
-            if child.type == "`":
-                continue
-            if child.type == "template_substitution":
-                inner = next((c for c in child.named_children), None)
-                parts = _html_static_values(inner, source_bytes, bindings, depth + 1)
-            else:
-                value = _decode_html_js_piece(_get_text(source_bytes, child))
-                parts = [value] if value is not None else None
-            values = _combine_html_values(values, parts)
-            if values is None:
-                return None
-        return values
-    if node.type == "binary_expression":
-        operator = node.child_by_field_name("operator")
-        if operator is None or _get_text(source_bytes, operator) != "+":
+        return _html_text_values(_string_literal_value(node, source_bytes))
+    reader = _HTML_VALUE_READERS.get(node.type)
+    return reader(node, source_bytes, bindings, depth) if reader else None
+
+
+def _html_text_values(text: str):
+    value = _decode_html_js_piece(text)
+    return [value] if value is not None else None
+
+
+def _html_template_values(node, source_bytes: bytes, bindings, depth: int):
+    values = [""]
+    for child in node.children:
+        if child.type == "`":
+            continue
+        if child.type == "template_substitution":
+            inner = next((c for c in child.named_children), None)
+            parts = _html_static_values(inner, source_bytes, bindings, depth + 1)
+        else:
+            parts = _html_text_values(_get_text(source_bytes, child))
+        values = _combine_html_values(values, parts)
+        if values is None:
             return None
-        left = _html_static_values(
-            node.child_by_field_name("left"), source_bytes, bindings, depth + 1
+    return values
+
+
+def _html_concat_values(node, source_bytes: bytes, bindings, depth: int):
+    operator = node.child_by_field_name("operator")
+    if operator is None or _get_text(source_bytes, operator) != "+":
+        return None
+    left = _html_static_values(
+        node.child_by_field_name("left"), source_bytes, bindings, depth + 1
+    )
+    right = _html_static_values(
+        node.child_by_field_name("right"), source_bytes, bindings, depth + 1
+    )
+    return _combine_html_values(left, right)
+
+
+def _html_ternary_values(node, source_bytes: bytes, bindings, depth: int):
+    branches = [
+        _html_static_values(
+            node.child_by_field_name(field), source_bytes, bindings, depth + 1
         )
-        right = _html_static_values(
-            node.child_by_field_name("right"), source_bytes, bindings, depth + 1
-        )
-        return _combine_html_values(left, right)
-    if node.type == "ternary_expression":
-        branches = [
-            _html_static_values(
-                node.child_by_field_name(field), source_bytes, bindings, depth + 1
-            )
-            for field in ("consequence", "alternative")
-        ]
-        if any(branch is None for branch in branches):
-            return None
-        values = branches[0] + branches[1]
-        return values if len(values) <= _MAX_HTML_VALUES else None
-    if node.type == "identifier":
-        binding = bindings.only_binding(_get_text(source_bytes, node), node)
-        if binding is None or binding[0] != "const" or binding[1] is None:
-            return None
-        return _html_static_values(binding[1], source_bytes, bindings, depth + 1)
-    return None
+        for field in ("consequence", "alternative")
+    ]
+    if any(branch is None for branch in branches):
+        return None
+    values = branches[0] + branches[1]
+    return values if len(values) <= _MAX_HTML_VALUES else None
+
+
+def _html_identifier_values(node, source_bytes: bytes, bindings, depth: int):
+    binding = bindings.only_binding(_get_text(source_bytes, node), node)
+    if binding is None or binding[0] != "const" or binding[1] is None:
+        return None
+    return _html_static_values(binding[1], source_bytes, bindings, depth + 1)
 
 
 def _combine_html_values(left, right):
@@ -1119,6 +1238,165 @@ def _combine_html_values(left, right):
     if any(len(a) + len(b) > _MAX_HTML_VALUE_BYTES for a in left for b in right):
         return None
     return [a + b for a in left for b in right]
+
+
+def _json_stringify_static_values(call, source_bytes: bytes, bindings, depth: int):
+    """The text of ``JSON.stringify(value)`` (optionally ``(value, null, n)``)
+    when the value is written entirely in this file. Serialization quotes
+    strings but keeps ``<`` and ``&``, so the caller still inspects the text
+    as markup."""
+    function = _unwrap_ts_expression(call.child_by_field_name("function"))
+    if (
+        function is None
+        or _normalized_ts_member_path(_get_text(source_bytes, function))
+        != "JSON.stringify"
+        or not bindings.unbound("JSON")
+    ):
+        return None
+    arguments = _html_call_arguments(call)
+    if not arguments or len(arguments) > 3:
+        return None
+    if any(
+        argument.type != expected
+        for argument, expected in zip(arguments[1:], ("null", "number"))
+    ):
+        return None
+    return _json_static_texts(arguments[0], source_bytes, bindings, depth + 1)
+
+
+def _json_static_texts(node, source_bytes: bytes, bindings, depth: int):
+    """Every JSON text a value written in this file serializes to: literals,
+    names bound to them, and object or array literals of them."""
+    node = _unwrap_ts_expression(node)
+    if node is None or depth > _MAX_HTML_ALIAS_DEPTH:
+        return None
+    if node.type in {"true", "false", "null", "number"}:
+        return [_get_text(source_bytes, node)]
+    container = _json_container_node(node, source_bytes, bindings)
+    if container is not None:
+        return _json_container_texts(container, source_bytes, bindings, depth)
+    values = _html_static_values(node, source_bytes, bindings, depth + 1)
+    if values is None:
+        return None
+    return [json.dumps(value, ensure_ascii=False) for value in values]
+
+
+def _json_container_node(node, source_bytes: bytes, bindings):
+    """The object or array literal ``node`` is or names. A name is read only
+    when it is a ``const`` that is not exported and each use serializes it,
+    so no code can change the object first."""
+    if node.type in {"object", "array"}:
+        return node
+    if node.type != "identifier":
+        return None
+    name = _get_text(source_bytes, node)
+    binding = bindings.only_binding(name, node)
+    if binding is None or binding[0] != "const":
+        return None
+    value = _unwrap_ts_expression(binding[1])
+    if value is None or value.type not in {"object", "array"}:
+        return None
+    return value if _const_container_only_serialized(name, bindings) else None
+
+
+def _json_member_key(key, source_bytes: bytes) -> str | None:
+    if key is None:
+        return None
+    if key.type in {"property_identifier", "number"}:
+        return _get_text(source_bytes, key)
+    if key.type == "string":
+        return _decode_html_js_piece(_string_literal_value(key, source_bytes))
+    return None
+
+
+def _json_container_texts(node, source_bytes: bytes, bindings, depth: int):
+    is_object = node.type == "object"
+    texts = ["{" if is_object else "["]
+    separator = ""
+    for child in node.named_children:
+        if child.type == "comment":
+            continue
+        texts = _combine_html_values(texts, [separator])
+        texts = _combine_html_values(
+            texts, _json_member_texts(child, is_object, source_bytes, bindings, depth)
+        )
+        if texts is None:
+            return None
+        separator = ","
+    return _combine_html_values(texts, ["}" if is_object else "]"])
+
+
+def _json_member_texts(
+    child, is_object: bool, source_bytes: bytes, bindings, depth: int
+):
+    """The texts of one array element, or of one ``"key":value`` member."""
+    if not is_object:
+        return _json_static_texts(child, source_bytes, bindings, depth + 1)
+    if child.type != "pair":
+        return None
+    key = _json_member_key(child.child_by_field_name("key"), source_bytes)
+    if key is None:
+        return None
+    return _combine_html_values(
+        [json.dumps(key, ensure_ascii=False) + ":"],
+        _json_static_texts(
+            child.child_by_field_name("value"), source_bytes, bindings, depth + 1
+        ),
+    )
+
+
+def _declaration_is_exported(statement) -> bool:
+    """True when a declaration statement is exported or cannot be found, so
+    other modules may hold the value it declares."""
+    return statement is None or (
+        statement.parent is not None and statement.parent.type == "export_statement"
+    )
+
+
+def _const_container_only_serialized(name: str, bindings) -> bool:
+    declared = bindings.declaration_nodes[name][0]
+    if declared.parent is None or _declaration_is_exported(declared.parent.parent):
+        return False
+    source_bytes = bindings.source_bytes
+    return all(
+        _is_json_stringify_subject(node, source_bytes)
+        for node in bindings.nodes
+        if node.id != declared.id
+        and node.type in _NAME_REFERENCE_TYPES
+        and _get_text(source_bytes, node) == name
+    )
+
+
+def _is_json_stringify_subject(node, source_bytes: bytes) -> bool:
+    arguments = node.parent
+    call = arguments.parent if arguments is not None else None
+    if (
+        arguments is None
+        or arguments.type != "arguments"
+        or call is None
+        or call.type != "call_expression"
+    ):
+        return False
+    values = _html_call_arguments(call)
+    function = _unwrap_ts_expression(call.child_by_field_name("function"))
+    return (
+        bool(values)
+        and values[0].id == node.id
+        and function is not None
+        and _normalized_ts_member_path(_get_text(source_bytes, function))
+        == "JSON.stringify"
+    )
+
+
+_NAME_REFERENCE_TYPES = frozenset({"identifier", "shorthand_property_identifier"})
+
+_HTML_VALUE_READERS = {
+    "template_string": _html_template_values,
+    "binary_expression": _html_concat_values,
+    "ternary_expression": _html_ternary_values,
+    "identifier": _html_identifier_values,
+    "call_expression": _json_stringify_static_values,
+}
 
 
 def _html_call_arguments(node):
@@ -2847,12 +3125,15 @@ def _is_bundled_asset_url(identifier, source_bytes: bytes, bindings) -> bool:
 
 def _static_url_binding(identifier, source_bytes: bytes, bindings):
     """The initializer of the variable ``identifier`` refers to, when that
-    variable can only ever hold it: a ``const``, or a ``let``/``var`` that is
-    the name's only binding. A name assigned anywhere in the file, or bound
-    by a hoisted ``var`` or function next to other bindings, is not resolved;
-    neither is any name in a file that uses ``eval`` or ``with``."""
+    variable can only ever hold it: the ``const`` its lexical scope resolves
+    to, or a ``let``/``var`` that is the name's only binding and is never
+    assigned. Assigning a ``const`` throws, so an assignment elsewhere in the
+    file reaches another binding of the same name (a ``let url`` in another
+    function) and does not change this one. A name bound by a hoisted
+    ``var`` or function next to other bindings is not resolved; neither is
+    any name in a file that uses ``eval`` or ``with``."""
     name = _get_text(source_bytes, identifier)
-    if bindings.dynamic_scope or name in bindings.assigned:
+    if bindings.dynamic_scope:
         return None
     kinds = [entry[0] for entry in bindings.bindings.get(name, [])]
     if len(kinds) > 1 and any(kind in {"var", "declaration"} for kind in kinds):
@@ -2860,14 +3141,19 @@ def _static_url_binding(identifier, source_bytes: bytes, bindings):
     declarator = _lexical_declarator(identifier, name, source_bytes)
     if declarator is None:
         return None
-    declaration = declarator.parent
-    kind_node = None
-    if declaration is not None and declaration.type == "lexical_declaration":
-        kind_node = declaration.child_by_field_name("kind")
-    if kind_node is None or _get_text(source_bytes, kind_node) != "const":
-        if len(kinds) != 1:
-            return None
+    if not _declarator_is_const(declarator, source_bytes) and (
+        len(kinds) != 1 or name in bindings.assigned
+    ):
+        return None
     return declarator.child_by_field_name("value")
+
+
+def _declarator_is_const(declarator, source_bytes: bytes) -> bool:
+    declaration = declarator.parent
+    if declaration is None or declaration.type != "lexical_declaration":
+        return False
+    kind = declaration.child_by_field_name("kind")
+    return kind is not None and _get_text(source_bytes, kind) == "const"
 
 
 def _resolved_template_prefix(node, source_bytes: bytes, bindings, depth: int):
@@ -2999,41 +3285,177 @@ def _static_prefix_until_dynamic(
     return "", _has_dynamic_url_part(node)
 
 
-def _redirect_target_is_same_origin(node, source_bytes: bytes) -> bool:
+def _redirect_target_is_proven_safe(node, source_bytes: bytes, bindings) -> bool:
+    """A redirect target that stays on the site or its fixed host, or one
+    built only from fixed text and an intact environment setting."""
+    if _redirect_target_is_same_origin(node, source_bytes, bindings):
+        return True
+    if b".env" not in source_bytes:
+        return False
+    proven, contains_environment = _redirect_target_from_operator_config(
+        node, source_bytes, bindings
+    )
+    return proven and contains_environment
+
+
+def _redirect_target_is_same_origin(
+    node, source_bytes: bytes, bindings=None, depth: int = 0
+) -> bool:
     """A literal relative path (``/users/`` + id) or fixed ``scheme://host/``
-    prefix, or ``new URL('/path', request.url)``, cannot leave the site; a
-    conditional between such targets cannot either."""
+    prefix, ``new URL('/path', request.url)`` or ``new URL('https://host/')``
+    cannot leave the site or its fixed host; a conditional between such
+    targets cannot either. With ``bindings`` a ``const`` holding such a target
+    is read through, a URL object only when no use can change its origin."""
     node = _unwrap_ts_expression(node)
-    if node is None:
+    if node is None or depth > _MAX_STATIC_BINDING_DEPTH:
         return False
     if node.type == "ternary_expression":
         return all(
             _redirect_target_is_same_origin(
-                node.child_by_field_name(field), source_bytes
+                node.child_by_field_name(field), source_bytes, bindings, depth + 1
             )
             for field in ("consequence", "alternative")
         )
     if node.type == "new_expression":
-        constructor = node.child_by_field_name("constructor")
-        arguments = _html_call_arguments(node)
-        if (
-            constructor is None
-            or _get_text(source_bytes, constructor) != "URL"
-            or len(arguments) != 2
-            or arguments[0].type != "string"
-        ):
-            return False
-        if not safe_redirect_prefix(_string_literal_value(arguments[0], source_bytes)):
-            return False
-        base = _unwrap_ts_expression(arguments[1])
-        if base is None:
-            return False
-        if base.type == "string":
-            return safe_redirect_prefix(_string_literal_value(base, source_bytes))
-        base_path = _get_text(source_bytes, base).replace(" ", "")
-        return bool(re.fullmatch(r"(?:req|request)\.(?:url|nextUrl)", base_path))
-    prefix, _ = _static_prefix_until_dynamic(node, source_bytes)
+        return _new_url_has_fixed_origin(node, source_bytes)
+    value = None
+    if node.type == "identifier" and bindings is not None:
+        value = _static_url_binding(node, source_bytes, bindings)
+    if value is not None:
+        return _bound_redirect_target_is_same_origin(
+            node, value, source_bytes, bindings, depth
+        )
+    prefix, _ = _static_prefix_until_dynamic(node, source_bytes, bindings)
     return bool(prefix) and safe_redirect_prefix(prefix)
+
+
+def _bound_redirect_target_is_same_origin(
+    name_node, value, source_bytes: bytes, bindings, depth: int
+) -> bool:
+    """The ``const`` ``name_node`` holds ``value``; a URL object it holds must
+    also keep its origin at every use."""
+    held = _unwrap_ts_expression(value)
+    if (
+        held is not None
+        and held.type == "new_expression"
+        and not _url_object_keeps_origin(name_node, source_bytes, bindings)
+    ):
+        return False
+    return _redirect_target_is_same_origin(value, source_bytes, bindings, depth + 1)
+
+
+def _new_url_has_fixed_origin(node, source_bytes: bytes) -> bool:
+    constructor = node.child_by_field_name("constructor")
+    arguments = _html_call_arguments(node)
+    if (
+        constructor is None
+        or _get_text(source_bytes, constructor) != "URL"
+        or len(arguments) not in {1, 2}
+        or arguments[0].type != "string"
+    ):
+        return False
+    target = _string_literal_value(arguments[0], source_bytes)
+    if len(arguments) == 1:
+        return _prefix_has_fixed_http_host(target)
+    return safe_redirect_prefix(target) and _url_base_is_same_site(
+        arguments[1], source_bytes
+    )
+
+
+def _url_base_is_same_site(base, source_bytes: bytes) -> bool:
+    base = _unwrap_ts_expression(base)
+    if base is None:
+        return False
+    if base.type == "string":
+        return safe_redirect_prefix(_string_literal_value(base, source_bytes))
+    base_path = _get_text(source_bytes, base).replace(" ", "")
+    return bool(re.fullmatch(r"(?:req|request)\.(?:url|nextUrl)", base_path))
+
+
+# A URL object keeps its origin when only its path, query or fragment change.
+_URL_PATH_QUERY_MEMBERS = frozenset({"searchParams", "search", "hash", "pathname"})
+_URL_READ_MEMBERS = frozenset(
+    {"href", "toString", "toJSON", "origin", "host", "hostname", "protocol", "port"}
+)
+
+
+def _url_object_keeps_origin(use_node, source_bytes: bytes, bindings) -> bool:
+    """Every use of the ``const`` URL object ``use_node`` names reads it,
+    changes only its path, query or fragment, or hands it to a ``redirect``
+    call; it is not exported and no use can move it to another origin."""
+    name = _get_text(source_bytes, use_node)
+    declarator = _lexical_declarator(use_node, name, source_bytes)
+    if declarator is None or _declaration_is_exported(declarator.parent):
+        return False
+    return all(
+        _url_use_keeps_origin(reference, source_bytes)
+        for reference in _declarator_references(
+            declarator, name, source_bytes, bindings
+        )
+    )
+
+
+def _declarator_references(declarator, name: str, source_bytes: bytes, bindings):
+    """Each use of ``name`` other than its declaration that resolves to
+    ``declarator``."""
+    declared = declarator.child_by_field_name("name")
+    for node in bindings.nodes:
+        if (
+            node.type not in _NAME_REFERENCE_TYPES
+            or node.id == declared.id
+            or _get_text(source_bytes, node) != name
+        ):
+            continue
+        referenced = _lexical_declarator(node, name, source_bytes)
+        if referenced is not None and referenced.id == declarator.id:
+            yield node
+
+
+def _url_use_keeps_origin(reference, source_bytes: bytes) -> bool:
+    parent = reference.parent
+    if parent is None:
+        return False
+    if parent.type == "member_expression":
+        return _url_member_use_keeps_origin(reference, parent, source_bytes)
+    return _is_redirect_call_argument(parent, source_bytes)
+
+
+def _url_member_use_keeps_origin(reference, member_use, source_bytes: bytes) -> bool:
+    owner = member_use.child_by_field_name("object")
+    member = member_use.child_by_field_name("property")
+    if owner is None or owner.id != reference.id or member is None:
+        return False
+    member_name = _get_text(source_bytes, member)
+    if member_name in _URL_PATH_QUERY_MEMBERS:
+        return True
+    return member_name in _URL_READ_MEMBERS and not _is_write_target(member_use)
+
+
+def _is_redirect_call_argument(arguments, source_bytes: bytes) -> bool:
+    if arguments.type != "arguments" or arguments.parent is None:
+        return False
+    function = _unwrap_ts_expression(arguments.parent.child_by_field_name("function"))
+    if function is None or function.type != "member_expression":
+        return False
+    method = function.child_by_field_name("property")
+    return method is not None and _get_text(source_bytes, method) == "redirect"
+
+
+def _is_write_target(node) -> bool:
+    parent = node.parent
+    if parent is None:
+        return False
+    if parent.type in {"assignment_expression", "augmented_assignment_expression"}:
+        left = parent.child_by_field_name("left")
+        return left is not None and left.id == node.id
+    if parent.type == "update_expression":
+        return True
+    operator = (
+        parent.child_by_field_name("operator")
+        if parent.type == "unary_expression"
+        else None
+    )
+    return operator is not None and operator.type == "delete"
 
 
 def _redirect_target_from_operator_config(
@@ -3099,6 +3521,103 @@ def _prefix_has_fixed_http_host(prefix: str) -> bool:
     return bool(match and match.group(1))
 
 
+_LITERAL_HOST_BEFORE_PORT_RE = re.compile(
+    r"^(?:https?:)?//[^/?#\\@:\s]+:$", re.IGNORECASE
+)
+
+
+def _url_text_parts(node, source_bytes: bytes, bindings, depth: int = 0):
+    """The URL in order as ``("text", str)`` and ``("dynamic", node)`` pieces,
+    read through the same bindings ``_strict_static_prefix`` trusts."""
+    node = _unwrap_ts_expression(node)
+    if node is None or depth >= _MAX_STATIC_BINDING_DEPTH:
+        return [("dynamic", node)]
+    if node.type == "string":
+        return [("text", _string_literal_value(node, source_bytes))]
+    if node.type == "number":
+        return [("text", _get_text(source_bytes, node))]
+    reader = _URL_TEXT_PART_READERS.get(node.type)
+    if reader is None:
+        return [("dynamic", node)]
+    return reader(node, source_bytes, bindings, depth)
+
+
+def _identifier_url_text_parts(node, source_bytes: bytes, bindings, depth: int):
+    value = _static_url_binding(node, source_bytes, bindings)
+    if value is not None:
+        return _url_text_parts(value, source_bytes, bindings, depth + 1)
+    imported = _imported_project_constant(node, source_bytes, bindings)
+    if imported is not None:
+        return [("text", imported)]
+    return [("dynamic", node)]
+
+
+def _template_url_text_parts(node, source_bytes: bytes, bindings, depth: int):
+    parts = []
+    for child in node.children:
+        if child.type == "`":
+            continue
+        if child.type != "template_substitution":
+            parts.append(("text", _get_text(source_bytes, child)))
+            continue
+        expression = _single_substitution_expression(child)
+        if expression is None:
+            parts.append(("dynamic", child))
+        else:
+            parts.extend(_url_text_parts(expression, source_bytes, bindings, depth + 1))
+    return parts
+
+
+def _concat_url_text_parts(node, source_bytes: bytes, bindings, depth: int):
+    operator = node.child_by_field_name("operator")
+    if operator is None or _get_text(source_bytes, operator) != "+":
+        return [("dynamic", node)]
+    left = node.child_by_field_name("left")
+    right = node.child_by_field_name("right")
+    return _url_text_parts(left, source_bytes, bindings, depth + 1) + _url_text_parts(
+        right, source_bytes, bindings, depth + 1
+    )
+
+
+_URL_TEXT_PART_READERS = {
+    "identifier": _identifier_url_text_parts,
+    "template_string": _template_url_text_parts,
+    "binary_expression": _concat_url_text_parts,
+}
+
+
+def _merged_url_pieces(parts):
+    """``parts`` without empty text and with neighbouring text joined."""
+    pieces = []
+    for kind, value in parts:
+        if kind == "text" and not value:
+            continue
+        if kind == "text" and pieces and pieces[-1][0] == "text":
+            pieces[-1] = ("text", pieces[-1][1] + value)
+        else:
+            pieces.append((kind, value))
+    return pieces
+
+
+def _host_fixed_before_port(node, source_bytes: bytes, bindings) -> bool:
+    """``http://127.0.0.1:${port}/health``: the scheme and host are literal
+    text and the first value the code supplies fills the port, followed by
+    a path, query, fragment or the end of the URL.
+
+    Only a value carrying ``@`` could turn that host into user info, and a
+    port does not; request data that reaches the port is still reported by
+    request taint, which requires a delimiter after a fixed host."""
+    if bindings is None:
+        return False
+    pieces = _merged_url_pieces(_url_text_parts(node, source_bytes, bindings))
+    if len(pieces) < 2 or pieces[0][0] != "text" or pieces[1][0] != "dynamic":
+        return False
+    if not _LITERAL_HOST_BEFORE_PORT_RE.match(pieces[0][1]):
+        return False
+    rest = pieces[2:3]
+    return not rest or (rest[0][0] == "text" and rest[0][1][:1] in {"/", "?", "#"})
+
+
 def _has_server_path_hint(file_path: str) -> bool:
     normalized = str(file_path).replace(os.sep, "/").lower()
     return any(hint in normalized for hint in _SERVER_PATH_HINTS)
@@ -3139,7 +3658,7 @@ def _url_arg_is_ssrf_relevant(
         if _prefix_has_fixed_http_host(prefix):
             return False
         if lower_prefix.startswith(("http://", "https://", "//")):
-            return True
+            return not _host_fixed_before_port(node, source_bytes, bindings)
         return False
 
     if file_path and _is_likely_browser_asset(file_path, source_bytes):
@@ -3707,9 +4226,9 @@ def scan_danger(
                     if text_lower.startswith(url_prefix):
                         if environment_bindings is None:
                             environment_bindings = _JsBindings(root_node, source_bytes)
-                        if _is_environment_default(node, source_bytes, environment_bindings):
-                            break
-                        if _is_url_parse_base(node, source_bytes):
+                        if not _internal_url_is_reported(
+                            node, source_bytes, environment_bindings
+                        ):
                             break
                         findings.append(
                             {
@@ -3808,16 +4327,12 @@ def scan_danger(
         first_arg = _first_real_arg(node)
         if first_arg is None:
             continue
-        if _redirect_target_is_same_origin(first_arg, source_bytes):
+        if environment_bindings is None:
+            environment_bindings = _JsBindings(root_node, source_bytes)
+        if _redirect_target_is_proven_safe(
+            first_arg, source_bytes, environment_bindings
+        ):
             continue
-        if b".env" in source_bytes:
-            if environment_bindings is None:
-                environment_bindings = _JsBindings(root_node, source_bytes)
-            proven, contains_environment = _redirect_target_from_operator_config(
-                first_arg, source_bytes, environment_bindings
-            )
-            if proven and contains_environment:
-                continue
         if first_arg.type not in (
             "string",
             "template_string",
