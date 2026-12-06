@@ -38,7 +38,16 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from skylos.core.test_paths import is_test_source_file
 from skylos.visitors.languages.typescript.child_process_shell import ShellProcessCalls
+from skylos.visitors.languages.typescript.request_regex import (
+    LOOKUP_FACT,
+    REGEX_KIND,
+    check_request_regex,
+    looked_up,
+    lookup_key,
+    without_test_findings,
+)
 
 _MAX_NODES = 200_000
 _MAX_LABEL = 80
@@ -356,6 +365,9 @@ _STRING_METHODS = frozenset(
     }
 )
 _CONTAINER_GETTERS = frozenset({"get", "getAll", "values", "entries", "item"})
+_IN_LIST_SAFE_KINDS = frozenset(
+    {"sql", "cmd", "xss", "nosql", "redirect", "code", "deser", REGEX_KIND}
+)
 _NUMERIC_CALLS = frozenset(
     {"Number", "parseInt", "parseFloat", "Boolean", "BigInt", "isNaN", "isFinite"}
 )
@@ -2045,6 +2057,8 @@ class _HandlerTaint:
                     return helper
         receiver = self.taint(obj, kind)
         if method in _STRING_METHODS:
+            if method in {"replace", "replaceAll"} and kind == REGEX_KIND:
+                return None
             if method in {"replace", "replaceAll"} and kind == "xss":
                 escaping = self._html_replacement(args)
                 if escaping is True:
@@ -2074,7 +2088,7 @@ class _HandlerTaint:
             nearest_project_root,
         )
 
-        if not args or not _is_project_module(module):
+        if not args or kind == REGEX_KIND or not _is_project_module(module):
             return None
         importer = os.path.realpath(self.ctx.file_path)
         root = nearest_project_root(importer)
@@ -2314,6 +2328,9 @@ class _HandlerTaint:
             if op in {"<", ">=", ">", "<="}:
                 return self._index_facts(left, right, op, truth, guard_end)
             return []
+        key = lookup_key(self, node, truth)
+        if key is not None:
+            return [_Fact(_subject(self.source, key), LOOKUP_FACT, guard_end, key)]
         if node.type == "call_expression":
             return self._call_facts(node, truth, guard_end)
         if node.type == "identifier" and truth:
@@ -2588,8 +2605,10 @@ class _HandlerTaint:
         own = [f for f in facts if f.subject == subject]
         if any(f.kind == "strict" for f in own):
             return True
-        if kind in {"sql", "cmd", "xss", "nosql", "redirect", "code", "deser"} and any(
-            f.kind == "in_list" for f in own
+        if kind in _IN_LIST_SAFE_KINDS and any(f.kind == "in_list" for f in own):
+            return True
+        if kind == REGEX_KIND and looked_up(
+            self, subject, facts, lambda node: _subject(self.source, node)
         ):
             return True
         if kind == "nosql" and any(f.kind == "typed" for f in own):
@@ -3355,10 +3374,11 @@ class _SinkChecker:
         return module, path[1]
 
     def _new(self, node) -> None:
-        """``new vm.Script(code)``."""
+        """``new vm.Script(code)``, ``new RegExp(pattern)``."""
         ctor = node.child_by_field_name("constructor")
-        target = self._library_target(ctor)
         args = _call_args(node)
+        check_request_regex(self, node, _unwrap(ctor), args, constructed=True)
+        target = self._library_target(ctor)
         if target is None or not args:
             return
         module, name = target
@@ -3544,6 +3564,7 @@ class _SinkChecker:
         self._merge(node, callee, args)
         self._library(node, callee, args)
         self._render(node, callee, args)
+        check_request_regex(self, node, callee, args, constructed=False)
 
     def _command(self, node, first, method: str = "exec") -> None:
         found = self._unguarded(first, "cmd", node)
@@ -4771,6 +4792,8 @@ def scan_request_taint(
         findings.extend(_check_reject_unauthorized(source, root_node, file_path))
     if _SOURCE_HINT_RE.search(source):
         taint_findings, safe_lines = _scan(root_node, source, file_path)
+        if is_test_file or is_test_source_file(file_path):
+            taint_findings = without_test_findings(taint_findings)
         findings.extend(taint_findings)
     return RequestTaintResult(findings, safe_lines)
 
