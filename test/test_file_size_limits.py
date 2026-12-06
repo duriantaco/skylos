@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -11,6 +13,8 @@ from skylos.analysis.source_limits import (
     read_source_text,
     resolve_max_file_bytes,
 )
+from skylos.engines import go_runner
+from skylos.engines.go_contract import ENGINE_ID
 from skylos.visitors.languages import typescript
 from skylos.visitors.languages.go import go
 
@@ -256,3 +260,40 @@ def test_standalone_go_scan_measures_siblings_again(tmp_path, monkeypatch):
         go.clear_go_cache()
 
     assert [finding["rule_id"] for finding in out[7]] == ["SKY-D211"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="builds 1,000-character paths")
+def test_go_module_too_large_to_list_keeps_engine_results(tmp_path, monkeypatch):
+    (tmp_path / "go.mod").write_text("module example.test/mod\n", encoding="utf-8")
+    first = tmp_path / "first.go"
+    first.write_text("package mod\n", encoding="utf-8")
+    (tmp_path / "huge.go").write_text("// " + " " * 129, encoding="utf-8")
+    deep = tmp_path.joinpath(*(letter * 200 for letter in "defg"))
+    deep.mkdir(parents=True)
+    stem = "h" * (1000 - len(str(deep)) - 9)
+    for index in range((4 << 20) // 1000 + 100):
+        (deep / f"{stem}{index:05}.go").write_text("package mod\n", encoding="utf-8")
+    engine_runs = []
+    run = subprocess.run
+
+    def engine(argv, **options):
+        if argv[0] != "skylos-go":
+            return run(argv, **options)
+        engine_runs.append(argv)
+        finding = {"rule_id": "SKY-D211", "file": str(first.resolve()), "line": 1}
+        output = {"engine": ENGINE_ID, "version": "test", "findings": [finding]}
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(output), stderr="")
+
+    monkeypatch.setattr(go_runner, "resolve_go_engine_bin", lambda: "skylos-go")
+    monkeypatch.setattr(go_runner.subprocess, "run", engine)
+    try:
+        out = analyzer.proc_file(first, "first", max_file_bytes=128)
+        failures = go.get_go_engine_failures()
+        size_errors = go.get_go_source_size_errors()
+    finally:
+        go.clear_go_cache()
+
+    assert failures == []
+    assert [finding["rule_id"] for finding in out[7]] == ["SKY-D211"]
+    assert [Path(error["file"]).name for error in size_errors] == ["huge.go"]
+    assert len(engine_runs) == 1 and "--source-files" not in engine_runs[0]

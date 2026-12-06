@@ -3,7 +3,7 @@ import stat
 from pathlib import Path
 
 from skylos.analysis.source_limits import partition_source_files
-from skylos.engines.go_runner import run_go_engine_for_module
+from skylos.engines.go_runner import go_inventory_fits, run_go_engine_for_module
 from skylos.visitors.base import Definition
 from skylos.visitors.languages.go.quality import scan_go_quality, GO_LANG
 
@@ -340,7 +340,14 @@ def _size_limited_go_sources(module_root, source_files, max_file_bytes, *, reuse
     if not reuse or key not in _go_size_limit_cache:
         candidates = _go_module_sources(root) if source_files is None else source_files
         admitted, skipped = partition_source_files(candidates, max_file_bytes)
-        selected = tuple(sorted(admitted)) if skipped else source_files
+        selected = source_files
+        if skipped:
+            selected = tuple(sorted(admitted))
+            if source_files is None and not go_inventory_fits(selected):
+                # The engine cannot take this inventory. Its own directory
+                # walk, under the engine timeout, keeps the module's results;
+                # the skipped files are still reported as size gaps.
+                selected = None
         _go_size_limit_cache[key] = (selected, skipped)
     return _go_size_limit_cache[key][0]
 
