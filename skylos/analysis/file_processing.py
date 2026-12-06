@@ -457,9 +457,12 @@ def _scan_typescript_like_file(
     )
 
 
-def _scan_go_file(file, cfg, *, go_scan_scope=None, max_file_bytes=0, **_options):
+def _scan_go_file(
+    file, cfg, *, go_scan_scope=None, max_file_bytes=0, go_facts=None, **_options
+):
+    facts = {} if go_facts is None else {"go_facts": go_facts}
     return scan_go_file(
-        file, cfg, go_scan_scope=go_scan_scope, max_file_bytes=max_file_bytes
+        file, cfg, go_scan_scope=go_scan_scope, max_file_bytes=max_file_bytes, **facts
     )
 
 
@@ -743,6 +746,7 @@ def scan_non_python_file(
     project_root=None,
     go_scan_scope=None,
     csharp_route_facts=None,
+    go_facts=None,
 ):
     file_name = str(file)
     if Path(file).suffix.lower() == ".sql":
@@ -758,6 +762,7 @@ def scan_non_python_file(
             enable_dead_code=enable_dead_code,
             go_scan_scope=go_scan_scope,
             csharp_route_facts=csharp_route_facts,
+            go_facts=go_facts,
         )
         try:
             check_source_file_size(file, limit)
@@ -784,11 +789,18 @@ def scan_non_python_file(
 
 
 def _language_scan_options(
-    scanner, limit, *, project_root, enable_dead_code, go_scan_scope, csharp_route_facts
+    scanner,
+    limit,
+    *,
+    project_root,
+    enable_dead_code,
+    go_scan_scope,
+    csharp_route_facts,
+    go_facts,
 ):
     options = {}
     if scanner is _scan_go_file:
-        options.update(go_scan_scope=go_scan_scope, max_file_bytes=limit)
+        options.update(go_scan_scope=go_scan_scope, max_file_bytes=limit, go_facts=go_facts)
     if scanner is _scan_csharp_file:
         options["csharp_route_facts"] = csharp_route_facts
     if scanner in (_scan_typescript_like_file, _scan_rust_file):

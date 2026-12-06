@@ -273,6 +273,9 @@ def _worker_call(file, modmap, changed_files, options):
             kwargs[flag] = False
     if options.get("max_file_bytes") is not None:
         kwargs["max_file_bytes"] = options["max_file_bytes"]
+    go_facts = options.get("go_facts") or {}
+    if str(file) in go_facts:
+        kwargs["go_facts"] = go_facts[str(file)]
     return args, kwargs
 
 
@@ -355,6 +358,7 @@ def _worker(
     *,
     include_source_lines=True,
     max_file_bytes=None,
+    go_facts=None,
 ):
     import multiprocessing
 
@@ -366,6 +370,8 @@ def _worker(
         # ImplicitRefTracker.merge); reset so it holds only this file's refs.
         pattern_tracker.reset_for_worker_file()
     limits = {} if max_file_bytes is None else {"max_file_bytes": max_file_bytes}
+    if go_facts is not None:
+        limits["go_facts"] = go_facts
     out = proc_file(
         file_path,
         mod,
@@ -393,6 +399,37 @@ def _crosses_processes(extra_visitors):
     except (pickle.PicklingError, AttributeError, TypeError):
         return False
     return True
+
+
+def _go_file_facts(files, project_root, max_file_bytes, progress_callback):
+    """Run each Go module engine here, where its failures are reported.
+
+    The per-file Go work then runs under the file deadline like any other
+    file, while the engine keeps its own timeout.
+    """
+    go_files = [file for file in files if str(file).endswith(".go")]
+    if not go_files:
+        return {}
+    from skylos.analysis.source_limits import resolve_max_file_bytes
+    from skylos.visitors.languages.go.go import collect_go_file_facts
+
+    scope = None
+    if project_root is not None:
+        scope = (
+            str(Path(project_root).absolute()),
+            tuple(str(Path(file).absolute()) for file in go_files),
+        )
+    limit = resolve_max_file_bytes(max_file_bytes)
+    facts = {}
+    for file in go_files:
+        with active_file(progress_callback, file):
+            try:
+                facts[str(file)] = collect_go_file_facts(
+                    file, go_scan_scope=scope, max_file_bytes=limit
+                )
+            except Exception:
+                logger.debug("Go module analysis failed for %s", file, exc_info=True)
+    return facts
 
 
 def _static_job_count(files, jobs, worker_fn):
@@ -447,7 +484,7 @@ def run_proc_file_parallel(
     }
     if max_file_bytes is not None:
         proc_kwargs["max_file_bytes"] = max_file_bytes
-    if jobs <= 1 and (not file_timeout or all(str(f).endswith(".go") for f in files)):
+    if jobs <= 1 and not file_timeout:
         token = security_units.set(SecurityUnitCache())
         try:
             return _run_proc_files_serial(
@@ -460,7 +497,7 @@ def run_proc_file_parallel(
         finally:
             security_units.reset(token)
 
-    if any(str(f).endswith(".go") for f in files):
+    if not file_timeout and any(str(f).endswith(".go") for f in files):
         return _run_mixed_files_with_serial_go(
             files,
             modmap,
@@ -486,6 +523,9 @@ def run_proc_file_parallel(
 
     forward_activity(progress_callback, _progress)
     if file_timeout:
+        proc_kwargs["go_facts"] = _go_file_facts(
+            files, project_root, max_file_bytes, progress_callback
+        )
         requests = (
             (f, (worker_fn, _worker_call(f, modmap, changed_files, proc_kwargs)))
             for f in files

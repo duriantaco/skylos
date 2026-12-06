@@ -1,5 +1,6 @@
 import os
 import stat
+from dataclasses import dataclass
 from pathlib import Path
 
 from skylos.analysis.source_limits import partition_source_files
@@ -194,7 +195,21 @@ def _convert_file_symbols(raw_defs, raw_refs, file_path):
     return defs, refs
 
 
-def scan_go_file(file_path, cfg, *, go_scan_scope=None, max_file_bytes=0):
+@dataclass(frozen=True)
+class GoFileFacts:
+    """One file's share of the module engine output.
+
+    The scan process owns the module cache and its failure and size reports,
+    so it collects these and hands them to the process that scans the file.
+    """
+
+    safe: bool = True
+    findings: tuple = ()
+    defs: tuple = ()
+    refs: tuple = ()
+
+
+def collect_go_file_facts(file_path, *, go_scan_scope=None, max_file_bytes=0):
     file_path = Path(file_path)
 
     module_root = _find_module_root(file_path)
@@ -210,26 +225,37 @@ def scan_go_file(file_path, cfg, *, go_scan_scope=None, max_file_bytes=0):
         )
 
     if not _is_safe_go_file(file_path, module_root):
-        return _empty_go_scan_result(cfg)
+        return GoFileFacts(safe=False)
 
     source_files = _size_limited_go_sources(
         module_root, source_files, max_file_bytes, reuse=go_scan_scope is not None
     )
-    entry = _get_module_entry(module_root, file_path, source_files=source_files)
-    index = entry["index"]
-    is_generated = _is_generated_go_file(file_path)
-
+    index = _get_module_entry(module_root, file_path, source_files=source_files)["index"]
     resolved_file = file_path.resolve()
-    file_findings = list(index["findings_by_file"].get(resolved_file, ()))
+    return GoFileFacts(
+        findings=tuple(index["findings_by_file"].get(resolved_file, ())),
+        defs=tuple(index["defs_by_file"].get(str(resolved_file), ())),
+        refs=tuple(index["refs_by_file"].get(str(resolved_file), ())),
+    )
+
+
+def scan_go_file(file_path, cfg, *, go_scan_scope=None, max_file_bytes=0, go_facts=None):
+    file_path = Path(file_path)
+    if go_facts is None:
+        go_facts = collect_go_file_facts(
+            file_path, go_scan_scope=go_scan_scope, max_file_bytes=max_file_bytes
+        )
+    if not go_facts.safe:
+        return _empty_go_scan_result(cfg)
+
+    is_generated = _is_generated_go_file(file_path)
+    file_findings = list(go_facts.findings)
 
     if is_generated:
         defs, refs = [], []
     else:
-        resolved_str = str(resolved_file)
         defs, refs = _convert_file_symbols(
-            index["defs_by_file"].get(resolved_str, ()),
-            index["refs_by_file"].get(resolved_str, ()),
-            resolved_str,
+            go_facts.defs, go_facts.refs, str(file_path.resolve())
         )
 
     # Run tree-sitter-based quality checks

@@ -8286,6 +8286,7 @@ def proc_file(
     enable_dead_code=True,
     include_source_lines=True,
     max_file_bytes=None,
+    go_facts=None,
 ) -> tuple | None:
     return process_file(
         file_or_args,
@@ -8305,6 +8306,7 @@ def proc_file(
         credential_source_locations=credential_source_locations,
         go_scan_scope=go_scan_scope,
         csharp_route_facts=csharp_route_facts,
+        go_facts=go_facts,
         visitor_class=Visitor,
         test_aware_visitor_class=TestAwareVisitor,
         framework_aware_visitor_class=FrameworkAwareVisitor,
