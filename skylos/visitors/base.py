@@ -588,18 +588,71 @@ def _local_import_reaches(function_node, name: str, read_line: int) -> bool:
     if import_line is None:
         return False
     return not any(
-        name in _assigned_names(statement)
-        for statement in function_node.body
-        if import_line < statement.lineno
-        and (statement.end_lineno or statement.lineno) < read_line
+        import_line < node.lineno
+        and (node.end_lineno or node.lineno) < read_line
+        and name in _bound_names(node)
+        for node in _scope_nodes(function_node.body)
+        if hasattr(node, "lineno")
     )
 
 
+def _bound_names(node) -> set[str]:
+    """Names ``node`` itself binds in the scope that holds it, at any depth of
+    branches, handlers or loops."""
+    names = _target_names(_binding_targets(node))
+    if isinstance(node, ast.stmt):
+        names |= _assigned_names(node) | set(_import_binding_names(node))
+    if isinstance(node, ast.ExceptHandler) and node.name:
+        names.add(node.name)
+    return names
+
+
+_SINGLE_TARGET_BINDINGS = (
+    ast.AugAssign,
+    ast.For,
+    ast.AsyncFor,
+    ast.NamedExpr,
+)
+
+
+def _binding_targets(node) -> list:
+    if isinstance(node, _SINGLE_TARGET_BINDINGS):
+        return [node.target]
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        return [item.optional_vars for item in node.items if item.optional_vars]
+    if isinstance(node, ast.Delete):
+        return list(node.targets)
+    return []
+
+
+def _target_names(targets: list) -> set[str]:
+    names = set()
+    while targets:
+        target = targets.pop()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            targets.extend(target.elts)
+        elif isinstance(target, ast.Starred):
+            targets.append(target.value)
+    return names
+
+
 def _last_import_line(statements, name: str, read_line: int) -> int | None:
+    """The last import of ``name`` before ``read_line`` outside exception
+    handlers. Whether a handler's import runs depends on what its ``try`` body
+    can raise, which the fallback reads decide."""
+    in_handlers = {
+        id(child)
+        for handler in _scope_nodes(statements)
+        if isinstance(handler, ast.ExceptHandler)
+        for child in _scope_nodes(handler.body)
+    }
     import_lines = [
         child.lineno
         for child in _scope_nodes(statements)
         if isinstance(child, (ast.Import, ast.ImportFrom))
+        and id(child) not in in_handlers
         and child.lineno <= read_line
         and name in _import_binding_names(child)
     ]

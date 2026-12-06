@@ -278,7 +278,31 @@ def test_a_local_import_that_rebinds_a_local_is_read_after_it(tmp_path):
             return 1
 
 
-        print(load("x"), overwritten(), read_before("y"))
+        def overwritten_in_a_block(items):
+            parse = None
+            from ast import literal_eval as parse
+            for parse in items:
+                pass
+            return parse
+
+
+        def overwritten_in_a_handler():
+            check = None
+            from shlex import quote as check
+            try:
+                raise ValueError
+            except ValueError as check:
+                pass
+            return check
+
+
+        print(
+            load("x"),
+            overwritten(),
+            read_before("y"),
+            overwritten_in_a_block([1]),
+            overwritten_in_a_handler(),
+        )
         """,
     )
 
@@ -286,6 +310,8 @@ def test_a_local_import_that_rebinds_a_local_is_read_after_it(tmp_path):
     assert ("a.py", "import_module") not in unused
     assert ("a.py", "dumps") in unused
     assert ("a.py", "loads") in unused
+    assert ("a.py", "literal_eval") in unused
+    assert ("a.py", "quote") in unused
 
 
 def test_attribute_access_does_not_keep_a_local_but_keeps_a_class_attribute(tmp_path):
