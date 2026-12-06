@@ -323,6 +323,49 @@ def embedded_mapping(text):
     return None
 
 
+
+def _report_unparsed(project, path, text, hinted, error):
+    mark = getattr(error, "problem_mark", None)
+    line = (mark.line + 1) if mark is not None else 1
+    if hinted and _is_helm_chart_template(Path(path), text):
+        project.error(
+            path,
+            "kubernetes_template_unrendered",
+            "Helm chart template was not checked: Kubernetes rules read "
+            "rendered manifests, not template sources",
+            line,
+            hard=False,
+        )
+    elif hinted:
+        project.error(
+            path,
+            "kubernetes_parse_error",
+            "Kubernetes YAML is malformed, ambiguous, or exceeds static parsing limits",
+            line,
+        )
+    elif hinted is None:
+        project.error(
+            path,
+            "kubernetes_identification_incomplete",
+            "Malformed YAML prevented reliable Kubernetes manifest identification",
+            hard=False,
+        )
+
+
+def _is_helm_chart_template(path, text):
+    # kubectl cannot apply a file that only parses once Helm renders it, so
+    # its template syntax is not a malformed manifest.
+    if "{{" not in text:
+        return False
+    return any(
+        folder.name == "templates"
+        and any((folder.parent / name).is_file() for name in _HELM_CHART_FILES)
+        for folder in path.parents
+    )
+
+
+_HELM_CHART_FILES = ("Chart.yaml", "Chart.yml")
+
 def load_project(root, *, changed_files=None, scan_paths=None, exclude_folders=None):
     project = Project()
     base, paths = _discover(
@@ -382,21 +425,7 @@ def load_project(root, *, changed_files=None, scan_paths=None, exclude_folders=N
                 project.coverage["documents_parsed"] += 1
             project.coverage["files_parsed"] += 1
         except (ValueError, TypeError, RecursionError, yaml.YAMLError) as error:
-            if hinted:
-                mark = getattr(error, "problem_mark", None)
-                project.error(
-                    path,
-                    "kubernetes_parse_error",
-                    "Kubernetes YAML is malformed, ambiguous, or exceeds static parsing limits",
-                    (mark.line + 1) if mark is not None else 1,
-                )
-            elif hinted is None:
-                project.error(
-                    path,
-                    "kubernetes_identification_incomplete",
-                    "Malformed YAML prevented reliable Kubernetes manifest identification",
-                    hard=False,
-                )
+            _report_unparsed(project, path, text, hinted, error)
         finally:
             if loader is not None:
                 loader.dispose()
