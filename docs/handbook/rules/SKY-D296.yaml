@@ -86,8 +86,9 @@ how_skylos_decides:
     HIGH with no tag or the tag `latest`, MEDIUM with another tag or when
     the name contains `${{ … }}`, because the value cannot be checked.
   - >-
-    One finding per image, on the first line of the file that contains the
-    image text.
+    One finding per place the image is named, on the line of that
+    `container:`, `services:`, `uses: docker://` or `image:` value, or the
+    line of the `run:` script that holds the docker command.
 
 source_refs:
   - path: skylos/rules/config/cicd/github_actions.py
@@ -133,9 +134,6 @@ false_alarms_and_suppression:
     - >-
       An image built earlier in the same job, as in `docker build -t app:ci .`
       followed by `docker run app:ci`, is reported as a tagged image.
-    - >-
-      The finding sits on the first line of the file that contains the image
-      text, which can be an earlier mention of the same name.
     - >-
       Missed: `docker create`, `docker compose`, `sudo docker run`, `podman`
       and images named in Compose files.

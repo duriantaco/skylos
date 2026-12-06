@@ -15,7 +15,10 @@ from skylos.core.safe_cache_io import read_project_text_no_symlink, read_text_no
 from skylos.rules.config.cicd.release_context import has_release_context
 from skylos.rules.config.cicd.runner_labels import runner_may_be_self_hosted
 from skylos.rules.config.cicd.template_injection import interpolates_untrusted
-from skylos.rules.config.cicd.workflow_references import local_workflow_reference
+from skylos.rules.config.cicd.workflow_references import (
+    local_action_reference,
+    local_workflow_reference,
+)
 from skylos.rules.config.cicd.yaml_source import YamlSource, load_yaml_with_locations
 from skylos.rules.config.findings import config_finding
 from skylos.security.command_guard import scan_shell_command
@@ -804,20 +807,6 @@ def _workflow_has_dangerous_trigger(trigger: Any) -> bool:
     )
 
 
-def _steps_from_workflow(data: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    jobs = data.get("jobs")
-    if not isinstance(jobs, dict):
-        return
-    for job in jobs.values():
-        if not isinstance(job, dict):
-            continue
-        steps = job.get("steps")
-        if isinstance(steps, list):
-            for step in steps:
-                if isinstance(step, dict):
-                    yield step
-
-
 def _steps_from_action(data: dict[str, Any]) -> Iterator[dict[str, Any]]:
     runs = data.get("runs")
     if not isinstance(runs, dict):
@@ -829,20 +818,13 @@ def _steps_from_action(data: dict[str, Any]) -> Iterator[dict[str, Any]]:
                 yield step
 
 
-def _job_uses_from_workflow(data: dict[str, Any]) -> Iterator[str]:
-    jobs = data.get("jobs")
-    if not isinstance(jobs, dict):
-        return
-    for job in jobs.values():
-        if isinstance(job, dict) and isinstance(job.get("uses"), str):
-            yield job["uses"]
-
-
-def _iter_steps(data: dict[str, Any], *, is_workflow: bool) -> Iterator[dict[str, Any]]:
-    if is_workflow:
-        yield from _steps_from_workflow(data)
-    else:
-        yield from _steps_from_action(data)
+def _job_uses_from_workflow(
+    data: dict[str, Any],
+) -> Iterator[tuple[str, tuple[Any, ...]]]:
+    """Each reusable workflow call with the YAML path of its ``uses`` key."""
+    for job_id, job in _jobs(data):
+        if isinstance(job.get("uses"), str):
+            yield job["uses"], ("jobs", job_id, "uses")
 
 
 def _steps_with_paths(
@@ -1036,13 +1018,40 @@ def _github_owned_version_tag(value: str) -> str | None:
     return ref
 
 
-def _unpinned_uses_finding(message: str, path: Path, lines: list[str], value: str):
+def _line_at(lines: list[str], yaml_path: tuple[Any, ...], needle: str) -> int:
+    """The line of ``needle`` inside the value at ``yaml_path``, else that key's line.
+
+    The same text can occur in several steps or in a comment, so a search of
+    the whole file is only the last resort.
+    """
+    source = _source_for_lines(lines)
+    if source is None:
+        return _line_for_contains(lines, needle)
+    span = source.scalar_lines_for_path(yaml_path)
+    if span is not None:
+        search_lines = (
+            lines.parsed_lines if isinstance(lines, _WorkflowLines) else lines
+        )
+        first, last = span
+        for lineno in range(first, min(last, len(search_lines)) + 1):
+            if needle in search_lines[lineno - 1]:
+                return lineno
+    return source.line_for_path(yaml_path) or _line_for_contains(lines, needle)
+
+
+def _unpinned_uses_finding(
+    message: str,
+    path: Path,
+    lines: list[str],
+    value: str,
+    yaml_path: tuple[Any, ...],
+):
     finding = _finding(
         rule_id="SKY-D292",
         name="github-actions-unpinned-uses",
         message=message,
         file=path,
-        line=_line_for_contains(lines, value),
+        line=_line_at(lines, yaml_path, value),
         severity=_unpinned_uses_severity(value),
         value=value,
     )
@@ -1413,7 +1422,7 @@ def _scan_uses(
     is_workflow: bool,
 ) -> None:
     workflow_uses = _job_uses_from_workflow(data) if is_workflow else ()
-    for job_uses in workflow_uses:
+    for job_uses, uses_path in workflow_uses:
         if "SKY-D292" not in ignore and not (
             _is_pinned_uses(job_uses) or local_workflow_reference(job_uses)
         ):
@@ -1425,15 +1434,18 @@ def _scan_uses(
                     path,
                     lines,
                     job_uses,
+                    uses_path,
                 ),
             )
 
-    for step in _iter_steps(data, is_workflow=is_workflow):
+    for step, step_path in _steps_with_paths(data, is_workflow=is_workflow):
         uses_value = step.get("uses")
         if not isinstance(uses_value, str):
             continue
 
-        if "SKY-D292" not in ignore and not _is_pinned_uses(uses_value):
+        if "SKY-D292" not in ignore and not (
+            _is_pinned_uses(uses_value) or local_action_reference(uses_value)
+        ):
             _add_finding(
                 findings,
                 lines,
@@ -1442,6 +1454,7 @@ def _scan_uses(
                     path,
                     lines,
                     uses_value,
+                    (*step_path, "uses"),
                 ),
             )
 
@@ -2131,6 +2144,7 @@ def _scan_image_value(
     lines: list[str],
     findings: list[dict[str, Any]],
     location: str,
+    yaml_path: tuple[Any, ...],
 ) -> None:
     if not isinstance(image, str) or not image:
         return
@@ -2150,7 +2164,7 @@ def _scan_image_value(
             name="github-actions-unpinned-container-image",
             message=f"{location} container image is {reason}.",
             file=path,
-            line=_line_for_value(lines, image),
+            line=_line_at(lines, yaml_path, image.splitlines()[0]),
             severity=severity,
             value=image,
         ),
@@ -2181,6 +2195,7 @@ def _scan_container_images(
                     lines=lines,
                     findings=findings,
                     location=f"job {job_id}",
+                    yaml_path=("jobs", job_id, "container"),
                 )
             elif isinstance(container, dict):
                 _scan_image_value(
@@ -2190,15 +2205,18 @@ def _scan_container_images(
                     lines=lines,
                     findings=findings,
                     location=f"job {job_id}",
+                    yaml_path=("jobs", job_id, "container", "image"),
                 )
 
             services = job.get("services")
             if isinstance(services, dict):
                 for service, config in services.items():
+                    service_path = ("jobs", job_id, "services", service)
                     if isinstance(config, str):
                         image = config
                     elif isinstance(config, dict):
                         image = config.get("image")
+                        service_path = (*service_path, "image")
                     else:
                         image = None
                     _scan_image_value(
@@ -2208,9 +2226,10 @@ def _scan_container_images(
                         lines=lines,
                         findings=findings,
                         location=f"service {service}",
+                        yaml_path=service_path,
                     )
 
-        for step in _iter_steps(data, is_workflow=True):
+        for step, step_path in _steps_with_paths(data, is_workflow=True):
             uses_value = step.get("uses")
             if isinstance(uses_value, str) and uses_value.startswith("docker://"):
                 _scan_image_value(
@@ -2220,6 +2239,7 @@ def _scan_container_images(
                     lines=lines,
                     findings=findings,
                     location="docker action",
+                    yaml_path=(*step_path, "uses"),
                 )
     else:
         runs = data.get("runs")
@@ -2231,9 +2251,10 @@ def _scan_container_images(
                 lines=lines,
                 findings=findings,
                 location="docker action",
+                yaml_path=("runs", "image"),
             )
 
-    for step in _iter_steps(data, is_workflow=is_workflow):
+    for step, _job, run_path in _run_steps_with_paths(data, is_workflow=is_workflow):
         run_body = step.get("run")
         if not isinstance(run_body, str):
             continue
@@ -2248,6 +2269,7 @@ def _scan_container_images(
                 lines=lines,
                 findings=findings,
                 location="docker command",
+                yaml_path=run_path,
             )
 
 
@@ -2539,7 +2561,7 @@ def _scan_github_app_tokens(
     rule_id = "SKY-D302"
     if rule_id in ignore:
         return
-    for step in _iter_steps(data, is_workflow=is_workflow):
+    for step, step_path in _steps_with_paths(data, is_workflow=is_workflow):
         uses_value = step.get("uses")
         if not isinstance(uses_value, str) or not _uses_matches(
             uses_value, "actions/create-github-app-token"
@@ -2555,7 +2577,11 @@ def _scan_github_app_tokens(
                     name="github-actions-github-app-token",
                     message="GitHub App token revocation is disabled.",
                     file=path,
-                    line=_line_for_contains(lines, "skip-token-revoke"),
+                    line=_line_at(
+                        lines,
+                        (*step_path, "with", "skip-token-revoke"),
+                        "skip-token-revoke",
+                    ),
                     severity="HIGH",
                     value="skip-token-revoke",
                 ),
@@ -2573,7 +2599,7 @@ def _scan_github_app_tokens(
                         "GitHub App token scopes an owner without limiting repositories."
                     ),
                     file=path,
-                    line=_line_for_contains(lines, "owner"),
+                    line=_line_at(lines, (*step_path, "with", "owner"), "owner"),
                     severity="HIGH",
                     value="owner_without_repository",
                 ),
@@ -2590,7 +2616,7 @@ def _scan_github_app_tokens(
                         "inherit broad installation permissions."
                     ),
                     file=path,
-                    line=_line_for_contains(lines, uses_value),
+                    line=_line_at(lines, (*step_path, "uses"), uses_value),
                     severity="HIGH",
                     value="missing_permission_inputs",
                 ),
@@ -2789,7 +2815,7 @@ def _scan_cache_poisoning(
     rule_id = "SKY-D308"
     if rule_id in ignore or not _is_release_like_workflow(_on_value(data)):
         return
-    for step in _iter_steps(data, is_workflow=True):
+    for step, step_path in _steps_with_paths(data, is_workflow=True):
         uses_value = step.get("uses")
         if not isinstance(uses_value, str):
             continue
@@ -2807,7 +2833,7 @@ def _scan_cache_poisoning(
                     "mutable CI cache state in artifact publishing workflows."
                 ),
                 file=path,
-                line=_line_for_contains(lines, uses_value),
+                line=_line_at(lines, (*step_path, "uses"), uses_value),
                 severity="MEDIUM",
                 value=uses_value,
             ),
@@ -2926,7 +2952,7 @@ def _scan_artifact_upload_policy(
     rule_id = "SKY-D311"
     if rule_id in ignore:
         return
-    for step in _iter_steps(data, is_workflow=is_workflow):
+    for step, step_path in _steps_with_paths(data, is_workflow=is_workflow):
         uses_value = step.get("uses")
         if not isinstance(uses_value, str) or not _uses_matches(
             uses_value, "actions/upload-artifact"
@@ -2946,7 +2972,7 @@ def _scan_artifact_upload_policy(
                     "so missing build outputs can pass silently."
                 ),
                 file=path,
-                line=_line_for_contains(lines, uses_value),
+                line=_line_at(lines, (*step_path, "uses"), uses_value),
                 severity="LOW",
                 value=uses_value,
             ),
@@ -2965,7 +2991,7 @@ def _scan_js_install_scripts(
     rule_id = "SKY-D312"
     if rule_id in ignore:
         return
-    for step in _iter_steps(data, is_workflow=is_workflow):
+    for step, _ in _steps_with_paths(data, is_workflow=is_workflow):
         run_body = step.get("run")
         if not isinstance(run_body, str):
             continue

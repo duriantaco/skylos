@@ -84,7 +84,9 @@ how_skylos_decides:
   - >-
     Leaves alone references that start with `./` or `../` (code in this
     repository), job calls of `./.github/workflows/<file>.yml` or
-    `$/.github/workflows/<file>.yml`, and `docker://` images that contain
+    `$/.github/workflows/<file>.yml`, step actions written as `$/<path>`
+    with no `@`, `${{ … }}` or dot segment (GitHub runs them from this
+    repository at the running commit), and `docker://` images that contain
     `@`, such as an `@sha256:` digest.
   - >-
     Everything else needs `@` followed by exactly 40 hex characters. A
@@ -96,8 +98,9 @@ how_skylos_decides:
     whose ref is a version tag such as `v4` or `v4.2.2` is marked as low
     risk, which hides it from the default listing.
   - >-
-    Reports on the first line that contains the reference. The same
-    reference used in several places is one finding.
+    Reports each `uses:` on its own line, so a reference repeated in
+    several jobs or steps is one finding per place, and a reference quoted
+    in a comment is never the reported line.
 
 source_refs:
   - path: skylos/rules/config/cicd/github_actions.py
@@ -109,6 +112,8 @@ source_refs:
     note: LOW for GitHub-owned actions; the low-risk mark is in _unpinned_uses_finding.
   - path: skylos/rules/config/cicd/workflow_references.py
     symbol: "def local_workflow_reference("
+  - path: skylos/rules/config/cicd/workflow_references.py
+    symbol: "def local_action_reference("
   - path: skylos/reporting/listing.py
     symbol: "LOW_RISK_REASONS = {"
 

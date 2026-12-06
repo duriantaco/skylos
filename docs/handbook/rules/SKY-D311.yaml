@@ -91,8 +91,7 @@ how_skylos_decides:
     `error` (any letter case). `warn`, `ignore`, a missing value and an
     expression are all reported.
   - >-
-    Reports LOW on the first line of the file that contains the step's
-    `uses:` text. Steps with the same `uses:` text give one finding there.
+    Reports LOW on the step's own `uses:` line, one finding per step.
 
 source_refs:
   - path: skylos/rules/config/cicd/github_actions.py
@@ -134,11 +133,6 @@ false_alarms_and_suppression:
     - >-
       Uploads of optional files, such as test logs after a failure, set
       `ignore` on purpose and are still reported.
-    - >-
-      Two upload steps with the same `uses:` text, for example
-      `actions/upload-artifact@v4`, give one finding on the first such
-      line, even when that step sets `error` and a later one does not. A
-      marker must then go on that first line.
   suppress:
     - check: inline
       text: >-

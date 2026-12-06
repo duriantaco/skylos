@@ -93,10 +93,9 @@ how_skylos_decides:
     Reports a step with no input whose name starts with `permission-`: the
     token gets every permission of the app installation.
   - >-
-    Each is a HIGH finding, placed on the first line of the file that
-    contains `skip-token-revoke`, `owner`, or the step's `uses:` value
-    respectively. Two steps with the same problem in one file share that
-    line and give one finding.
+    Each is a HIGH finding, placed on that step's `skip-token-revoke` or
+    `owner` input, or on its `uses:` line for missing permission inputs.
+    Two steps with the same problem give one finding each.
 
 source_refs:
   - path: skylos/rules/config/cicd/github_actions.py
@@ -140,10 +139,6 @@ false_alarms_and_suppression:
     - >-
       A job that really works across all of an owner's repositories, such as
       one that syncs labels everywhere, is reported for its `owner:` alone.
-    - >-
-      The `owner` finding goes on the first line containing the word, which
-      can be an earlier `if: github.repository_owner == 'acme'`. A marker
-      on the `owner:` line then does not silence it.
     - >-
       The examples also get SKY-D292 (LOW, hidden from the default list)
       for the version tag `@v1`.
