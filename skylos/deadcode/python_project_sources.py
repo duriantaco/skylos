@@ -10,6 +10,7 @@ import ast
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from skylos.analysis.ast_cache import parse_source_text
 from skylos.core.safe_cache_io import read_text_no_symlink
 from skylos.deadcode.python_source_proofs import _scope_nodes
 
@@ -162,8 +163,10 @@ class ProjectSourceIndex:
             if source is None:
                 continue
             try:
-                tree = ast.parse(source)
-            except (ValueError, SyntaxError, RecursionError):
+                tree = parse_source_text(path, source)
+            except (ValueError, RecursionError):
+                continue
+            if tree is None:
                 continue
             parts = list(relative.with_suffix("").parts)
             if parts[-1] == "__init__":

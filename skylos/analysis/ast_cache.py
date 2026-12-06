@@ -168,6 +168,29 @@ def load_python_module(path: Path, mode: str) -> tuple[str | None, ast.Module | 
     return source, tree
 
 
+def parse_source_text(path: Path, source: str) -> ast.Module | None:
+    """Tree for ``source``, text the caller read from ``path`` by its own rules.
+
+    Inside a session the tree is shared with every reader that obtained the
+    identical text for ``path``, so it must not be mutated. None when the text
+    is not valid Python; other parse errors propagate and are not cached.
+    """
+    if _session_depth == 0:
+        try:
+            return ast.parse(source, filename=str(path))
+        except SyntaxError:
+            return None
+    per_path = _trees.setdefault(str(path), {})
+    tree = per_path.get(source, _MISSING)
+    if tree is _MISSING:
+        try:
+            tree = ast.parse(source, filename=str(path))
+        except SyntaxError:
+            tree = None
+        per_path[source] = tree
+    return tree
+
+
 def run_memo(
     key: tuple,
     compute: Callable[[], object],
