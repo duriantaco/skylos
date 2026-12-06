@@ -1,5 +1,7 @@
 import os
 import signal
+import subprocess
+import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 
@@ -50,6 +52,27 @@ def test_timeout_settings_keep_cli_default_and_embedded_opt_in(monkeypatch):
 def test_invalid_file_timeout_is_rejected(value):
     with pytest.raises(ValueError, match="finite, non-negative"):
         resolve_file_timeout(value)
+
+
+def test_guarded_jobs_need_no_writable_temporary_directory():
+    # A short missing base keeps multiprocessing from falling back to /tmp.
+    missing = os.path.join(os.sep, "skylos-missing-tmp")
+    assert not os.path.exists(missing)
+    script = (
+        "import sys, tempfile\n"
+        "tempfile.tempdir = sys.argv[1]\n"
+        "from skylos.scale.worker_deadlines import run_guarded_file_jobs\n"
+        "print(run_guarded_file_jobs([('a.py', -3)], abs, file_timeout=30))\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script, missing],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "[('a.py', 3)]"
 
 
 def test_single_worker_restarts_after_deadline():

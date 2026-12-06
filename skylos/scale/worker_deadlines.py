@@ -101,22 +101,23 @@ def abort_pool(executor, *, kill=False):
             logger.debug("could not join a scan worker", exc_info=True)
 
 
-_start_times = None
+_start_events = None
 _worker = None
 
 
-def _init_worker(start_times, worker, initializer, initargs):
-    global _start_times, _worker
-    _start_times = start_times
+def _init_worker(start_events, worker, initializer, initargs):
+    global _start_events, _worker
+    _start_events = start_events
     _worker = worker
     if initializer is not None:
         initializer(*initargs)
 
 
-def _run_job(slot, job):
-    # The parent owns slot reuse after result delivery. Finishing the callback
-    # here still leaves serialization and result transport in the deadline.
-    _start_times[slot] = monotonic()
+def _run_job(number, job):
+    # A pipe needs no temporary directory, unlike a shared-memory array.
+    # Finishing the callback here still leaves serialization and result
+    # transport in the deadline.
+    _start_events.put((number, monotonic()))
     return _worker(job)
 
 
@@ -166,13 +167,14 @@ class _FilePool:
             if current_thread() is not main_thread()
             else multiprocessing.get_context()
         )
-        self.starts = context.RawArray("d", workers)
+        self.start_events = context.SimpleQueue()
+        self.started = {}
         self.executor = ProcessPoolExecutor(
             max_workers=workers,
             mp_context=context,
             initializer=_init_worker,
             initargs=(
-                self.starts,
+                self.start_events,
                 options.worker,
                 options.initializer,
                 options.initargs,
@@ -204,9 +206,14 @@ class _FilePool:
     def _active_paths(self):
         return tuple(
             Path(task.path)
-            for slot, task in tuple(self.active.values())
-            if self.starts[slot] > 0
+            for _, task in tuple(self.active.values())
+            if task.number in self.started
         )
+
+    def _receive_starts(self):
+        while not self.start_events.empty():
+            number, began = self.start_events.get()
+            self.started[number] = began
 
     def _fill(self):
         while self.slots:
@@ -214,9 +221,8 @@ class _FilePool:
             if task is None:
                 return
             slot = self.slots.popleft()
-            self.starts[slot] = 0
             try:
-                future = self.executor.submit(_run_job, slot, task.job)
+                future = self.executor.submit(_run_job, task.number, task.job)
             except BrokenProcessPool:
                 self.reason = "broken"
                 self.failed.append(task)
@@ -264,7 +270,8 @@ class _FilePool:
             logger.debug("File analysis worker failed for %s", task.path, exc_info=True)
             self.failed.append(task)
         else:
-            began = self.starts[slot]
+            self._receive_starts()
+            began = self.started.get(task.number)
             if began and finished - began >= self.options.deadline:
                 value = WorkerTimeout(str(task.path), self.options.deadline)
             self._record(task, value)
@@ -275,6 +282,7 @@ class _FilePool:
             self.options.progress(task.path)
 
     def _time_remaining(self):
+        self._receive_starts()
         now = monotonic()
         remaining = self._check_file_deadlines(now)
         if self.options.idle is not None:
@@ -286,8 +294,8 @@ class _FilePool:
 
     def _check_file_deadlines(self, now):
         remaining = max(self.options.deadline, 0.05)
-        for future, (slot, task) in tuple(self.active.items()):
-            started = self.starts[slot]
+        for future, (_, task) in tuple(self.active.items()):
+            started = self.started.get(task.number)
             if not started:
                 remaining = min(remaining, 0.05)
             elif future.done():
