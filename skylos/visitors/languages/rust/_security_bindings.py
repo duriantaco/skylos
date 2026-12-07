@@ -21,6 +21,8 @@ class Value:
     interpolated_request_pattern: bool = False
     canonical: bool = False
     contained: bool = False
+    server_path: bool = False
+    path_fields: frozenset[str] = frozenset()
     shell: bool = False
     shell_switch: bool = False
     items: tuple["Value", ...] = ()
@@ -125,6 +127,8 @@ def joined(values):
         ),
         canonical=all(v.canonical for v in values),
         contained=all(v.contained for v in values),
+        server_path=all(v.server_path for v in values),
+        path_fields=frozenset.intersection(*(v.path_fields for v in values)),
         shell=any(v.shell for v in values),
         shell_switch=any(v.shell_switch for v in values),
         items=items,
@@ -171,6 +175,7 @@ KNOWN_CRATES = frozenset(
         "axum",
         "axum_extra",
         "actix_web",
+        "warp",
         "cookie",
         "awc",
         "rocket",

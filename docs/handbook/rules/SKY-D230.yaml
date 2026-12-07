@@ -2,14 +2,15 @@ id: SKY-D230
 title: Open redirect
 family: security
 severity: HIGH
-languages: [Python, TypeScript/JavaScript, Go, Java, Kotlin, C#]
+languages: [Python, TypeScript/JavaScript, Go, Java, Kotlin, C#, Rust]
 gate:
   full: counted
   note: >-
     TypeScript and JavaScript findings with a proven untrusted source count
     toward the normal security gate limits. A variable redirect target
     with unresolved provenance stays in the report as a review item outside
-    gate counts.
+    gate counts. Rust findings count when the scanner traces request data
+    to the redirect destination.
 cwe: [CWE-601]
 
 what_it_is: >-
@@ -183,6 +184,12 @@ how_skylos_decides:
     unless a fixed prefix pins the host. C#: request data in `Redirect()` and
     its variants or `Response.Redirect()`, unless guarded by
     `Url.IsLocalUrl()`.
+  - >-
+    Rust traces request data into redirect calls from Actix, Axum, Rocket,
+    and Warp. A supported HTTP response builder must have a known redirect
+    status for its `Location` header to count. Fixed URL origins and literal
+    relative path prefixes can keep request data from choosing the host,
+    including when the destination flows through a local helper.
 
 source_refs:
   - path: skylos/rules/danger/danger_redirect/redirect_flow.py
@@ -207,6 +214,12 @@ source_refs:
     symbol: "def _report_spring_redirect"
   - path: skylos/visitors/languages/kotlin/security.py
     symbol: "def _process_redirect_call"
+  - path: skylos/visitors/languages/rust/web_model.py
+    symbol: REDIRECT_FUNCTIONS
+    note: Supported Rust redirect calls and their destination arguments.
+  - path: skylos/visitors/languages/rust/danger.py
+    symbol: "def redirect_sink"
+    note: Request data reaching a redirect origin.
   - path: test/test_redirect_flow.py
     symbol: "def test_django_host_and_scheme_check_guards_only_its_passing_branch"
 
