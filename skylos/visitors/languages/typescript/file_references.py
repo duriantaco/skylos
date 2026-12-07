@@ -151,6 +151,12 @@ _PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_@~+.\-/]+")
 _TEMPLATE_LITERAL_PATH_RE = re.compile(
     r"""^\{\{-?\s*(["'])(?P<path>.*?)\1(?:\s*\|\s*(?:url|relative_url|asset_url|safe))*\s*-?\}\}$"""
 )
+_RUST_COMMENTS = frozenset({"line_comment", "block_comment"})
+_RUST_INCLUDES = frozenset(
+    module + name
+    for module in (b"", b"std::", b"core::")
+    for name in (b"include_str", b"include_bytes")
+)
 _TEMPLATE_COMMENT_RES = (
     re.compile(r"<!--[\s\S]*?-->"),
     re.compile(r"{#[\s\S]*?#}"),
@@ -1216,6 +1222,111 @@ def _iter_reference_files(project_root: Path, js_files: set[str], exclude_folder
                 yield candidate
 
 
+def _nearest_cargo_root(file_path: Path, project_root: Path) -> Path:
+    current = file_path.parent
+    while True:
+        if (current / "Cargo.toml").is_file():
+            return current
+        if current == project_root or current.parent == current:
+            return project_root
+        current = current.parent
+
+
+def _rust_literal_path(node) -> str | None:
+    if node is None or node.type != "string_literal":
+        return None
+    parts = node.named_children
+    if len(parts) != 1 or parts[0].type != "string_content":
+        return None
+    return parts[0].text.decode("utf-8")
+
+
+def _rust_item_attributes(node):
+    previous = node.prev_named_sibling
+    while previous is not None:
+        if previous.type == "attribute_item" and previous.named_children:
+            yield previous.named_children[0]
+        elif previous.type not in _RUST_COMMENTS:
+            return
+        previous = previous.prev_named_sibling
+
+
+def _rust_embed_folder(node) -> str | None:
+    embedded = False
+    folders: list[str | None] = []
+    for attribute in _rust_item_attributes(node):
+        if not attribute.named_children:
+            continue
+        name = attribute.named_children[0].text
+        if name == b"derive":
+            args = attribute.child_by_field_name("arguments")
+            if args is not None:
+                derives = b"".join(args.text[1:-1].split()).split(b",")
+                embedded |= any(d in (b"RustEmbed", b"rust_embed::RustEmbed") for d in derives)
+        elif name == b"folder":
+            folders.append(_rust_literal_path(attribute.child_by_field_name("value")))
+    return folders[0] if embedded and len(folders) == 1 else None
+
+
+def _rust_include_path(node) -> str | None:
+    macro = node.child_by_field_name("macro")
+    if macro is None or macro.text not in _RUST_INCLUDES:
+        return None
+    tokens = next((child for child in node.named_children if child.type == "token_tree"), None)
+    if tokens is None:
+        return None
+    args = [child for child in tokens.named_children if child.type not in _RUST_COMMENTS]
+    return _rust_literal_path(args[0]) if len(args) == 1 else None
+
+
+def _rust_source_asset_roots(tree, rs_path: Path, root_path: Path, targets: set[str]) -> set[str]:
+    found: set[str] = set()
+    root = str(root_path)
+    crate_root = None
+    pending = [tree.root_node]
+    while pending:
+        node = pending.pop()
+        if node.type == "struct_item" and (name := _rust_embed_folder(node)):
+            crate_root = crate_root or _nearest_cargo_root(rs_path, root_path)
+            folder = os.path.realpath(crate_root / name)
+            if _inside(folder, root) and os.path.isdir(folder):
+                found.update(_folder_targets(root, targets, folder, "*", True))
+        elif node.type == "macro_invocation" and (name := _rust_include_path(node)):
+            candidate = os.path.realpath(rs_path.parent / name)
+            if candidate in targets and _inside(candidate, root):
+                found.add(candidate)
+        pending.extend(node.named_children)
+    return found
+
+
+def _rust_asset_roots(
+    root_path: Path, targets: set[str], exclude_folders=None
+) -> set[str]:
+    """JS/TS files embedded by Rust ``#[derive(RustEmbed)]`` or ``include_*!``."""
+    from skylos.visitors.languages.rust.core import RUST_LANG, _get_parser
+
+    if RUST_LANG is None:
+        return set()
+    parser = _get_parser(RUST_LANG)
+    found: set[str] = set()
+    rs_files = discover_source_files(
+        root_path, {".rs"}, exclude_folders=exclude_folders
+    )[:_MAX_REFERENCE_FILES]
+    for rs_path in rs_files:
+        if found == targets:
+            break
+        source = read_text_no_symlink(
+            rs_path,
+            max_bytes=_MAX_REFERENCE_FILE_BYTES,
+            encoding="utf-8",
+            errors="ignore",
+        )
+        if not source or not any(word in source for word in ("RustEmbed", "include_str", "include_bytes")):
+            continue
+        found.update(_rust_source_asset_roots(parser.parse(source.encode()), rs_path, root_path, targets))
+    return found
+
+
 def _folder_targets(
     root: str, targets: set[str], folder: str, pattern: str, recursive: bool
 ):
@@ -1323,6 +1434,8 @@ def collect_ts_path_references(
                 for path in project_script_entry_files(project_index)
                 if str(path) in targets
             )
+    if roots != targets:
+        roots.update(_rust_asset_roots(root_path, targets, exclude_folders))
 
     for js_file in sorted(js_files):
         source = read_text_no_symlink(
