@@ -698,12 +698,41 @@ class _Scope:
         self.binds.setdefault(name, []).append(bind)
 
 
+def _stable_text(item):
+    """Text naming ``item`` by source file, location and spelling, never by
+    memory address or the interpreter's per-process string hash seed."""
+    if isinstance(item, _V):
+        return item._stable_text
+    if item is None or isinstance(item, (bool, int, str)):
+        return repr(item)
+    if isinstance(item, ast.AST):
+        return (
+            f"{type(item).__name__}@{getattr(item, 'lineno', '')}:"
+            f"{getattr(item, 'col_offset', '')}-{getattr(item, 'end_lineno', '')}:"
+            f"{getattr(item, 'end_col_offset', '')}"
+        )
+    if isinstance(item, tuple):
+        return "(" + ",".join(_stable_text(part) for part in item) + ")"
+    if isinstance(item, frozenset):
+        return "{" + ",".join(sorted(_stable_text(part) for part in item)) + "}"
+    rel = getattr(item, "rel", None)
+    if isinstance(rel, str):
+        return "unit:" + rel
+    return type(item).__name__
+
+
 @dataclass(frozen=True)
 class _V:
     """A value a receiver or callee may hold: a project function (``fn``),
     class (``cls``), instance (``inst``), module (``mod``), partial
     (``partial``), the ``super()`` proxy, or an external dotted name
-    (``ext``, ``extinst`` for a call result, ``extattr`` for its attribute)."""
+    (``ext``, ``extinst`` for a call result, ``extattr`` for its attribute).
+
+    Equality keeps object identity for units and nodes. The hash comes from
+    source locations and names instead, so a set of values iterates in the
+    same order in every run: tracing visits these sets under work budgets
+    and keeps the first chains it finds, and an address- or seed-dependent
+    order made verdicts and reported sources differ between runs."""
 
     kind: str
     unit: object = None
@@ -711,6 +740,17 @@ class _V:
     name: str = ""
     bound: bool = False
     extra: tuple = ()
+    _stable_text: str = field(default="", init=False, repr=False, compare=False)
+    _stable_hash: int = field(default=0, init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        text = _stable_text((self.kind, self.unit, self.node, self.name, self.bound, self.extra))
+        digest = hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=8).digest()
+        object.__setattr__(self, "_stable_text", text)
+        object.__setattr__(self, "_stable_hash", int.from_bytes(digest, "big"))
+
+    def __hash__(self):
+        return self._stable_hash
 
 
 @dataclass(eq=False)
