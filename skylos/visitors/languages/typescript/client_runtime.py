@@ -76,6 +76,23 @@ def _has_client_directive(root_node, source_bytes: bytes) -> bool:
     return False
 
 
+_SERVER_ONLY_IMPORT_RE = re.compile(
+    rb"""(?:^|[;\n])[ \t]*import[ \t]*['"]server-only['"]"""
+)
+
+
+def runs_in_node(source_bytes: bytes) -> bool:
+    """The file runs in a server or command-line runtime, never in a user's
+    browser: it starts with a ``#!`` interpreter line, imports a Node
+    built-in module, or imports ``server-only``, which fails any client
+    bundle that includes it."""
+    return (
+        source_bytes.startswith(b"#!")
+        or bool(_NODE_MODULE_RE.search(source_bytes))
+        or bool(_SERVER_ONLY_IMPORT_RE.search(source_bytes))
+    )
+
+
 def runs_only_on_client(root_node, source_bytes: bytes, file_path: str) -> bool:
     if _NODE_MODULE_RE.search(source_bytes):
         return False

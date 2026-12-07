@@ -5,6 +5,11 @@ severity: HIGH
 languages: [Python, TypeScript/JavaScript, Go, Java, Kotlin, C#]
 gate:
   full: counted
+  note: >-
+    TypeScript and JavaScript findings with a proven untrusted source count
+    toward the normal security gate limits. A variable redirect target
+    with unresolved provenance stays in the report as a review item outside
+    gate counts.
 cwe: [CWE-601]
 
 what_it_is: >-
@@ -156,11 +161,17 @@ how_skylos_decides:
     TypeScript and JavaScript: any `.redirect(x)` call whose first argument
     is not a string, template literal or number is reported, unless `x`
     starts with a fixed relative path or `scheme://host/`, or is built only
-    from fixed text and `process.env` values. Request data does not have to
-    be proven. Inside an Express, Koa, Next.js or similar handler, request
-    data that can choose the host through `res.redirect()`,
-    `NextResponse.redirect()`, `res.location()` or a `Location` header is
-    reported too, template literals included.
+    from fixed text and `process.env` values. A `const` is read through, and a
+    `const` URL object such as `new URL("/settings", request.url)` or
+    `new URL("https://accounts.example.com/auth")` counts when every use only
+    reads it, changes its `searchParams`, `search`, `hash` or `pathname`, or
+    redirects to it. A pattern match with unresolved target provenance
+    stays in the report as a review item outside the default findings list
+    and gate counts. Inside an Express, Koa, Next.js or similar handler,
+    request data that can choose the host through `res.redirect()`,
+    `NextResponse.redirect()`, `res.location()` or a `Location` header
+    produces a HIGH finding, including when it flows through a template
+    literal.
   - >-
     Go (from the Go engine as SKY-G220): request data in the target of
     `http.Redirect`, Gin and Echo `c.Redirect` or Fiber `c.Redirect().To()`,

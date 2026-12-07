@@ -80,7 +80,8 @@ how_skylos_decides:
   - >-
     Skips exclusive creates (`open(p, "x")`, or `os.open()` with the `os`
     module's `O_CREAT | O_EXCL`) and an `os.open()` call that names
-    `O_NOFOLLOW`.
+    `O_NOFOLLOW`. Checks a later open separately because it resolves the
+    path again.
   - >-
     Skips the write when an earlier statement in the same function mentions
     a link, file-type or containment check: `is_symlink`, `readlink`,

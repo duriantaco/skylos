@@ -581,6 +581,7 @@ RULE_FIXES: dict[str, dict[str, str]] = {
     "SKY-D348": {
         "default": "Create temporary files atomically with a secure temp-file API.",
         "python": "Use tempfile.NamedTemporaryFile or mkstemp instead of tempfile.mktemp.",
+        "js": "Create a private directory with fs.mkdtemp(path.join(os.tmpdir(), 'app-')) and write inside it, or open the file with flag 'wx'.",
     },
     "SKY-D349": {
         "default": "Render fixed templates with user data as variables; never compile templates from input."
@@ -706,6 +707,9 @@ RULE_FIXES: dict[str, dict[str, str]] = {
         "default": "Close the resource with defer x.Close() right after checking the error."
     },
     "SKY-G280": {"default": "Set tls.Config MinVersion to tls.VersionTLS12 or higher."},
+    "SKY-G290": {
+        "default": "Copy at most a maximum size: io.CopyN(dst, r, max), or io.Copy(dst, io.LimitReader(r, max)) and fail when the limit is reached."
+    },
     "SKY-GPU000": {
         "default": "Complete the GPU release contract fields the message lists."
     },

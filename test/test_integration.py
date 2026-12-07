@@ -299,7 +299,7 @@ class TestSkylosIntegration:
         assert "root_conftest_helper" not in unused_functions
         assert "HelperSuite" not in unused_classes
         assert "BenchmarkSuite" not in unused_classes
-        assert "math" not in unused_imports
+        assert "math" in unused_imports
 
         suppressed_reasons = {
             item["reason"]

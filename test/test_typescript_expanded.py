@@ -2456,22 +2456,22 @@ class TestNewDangerRules:
     def test_hardcoded_localhost_url(self, tmp_path):
         """SKY-D248: Hardcoded localhost URL."""
         code = 'const API = "http://localhost:3000/api/v1";\n'
-        _, _, _, danger = _scan_ts(tmp_path, code)
-        ids = {f["rule_id"] for f in danger}
-        assert "SKY-D248" in ids
+        _, _, quality, danger = _scan_ts(tmp_path, code)
+        assert "SKY-D248" in {f["rule_id"] for f in quality}
+        assert "SKY-D248" not in {f["rule_id"] for f in danger}
 
     def test_hardcoded_127_url(self, tmp_path):
         """SKY-D248: Hardcoded 127.0.0.1 URL."""
         code = 'const API = "http://127.0.0.1:8080/health";\n'
-        _, _, _, danger = _scan_ts(tmp_path, code)
-        ids = {f["rule_id"] for f in danger}
+        _, _, quality, _ = _scan_ts(tmp_path, code)
+        ids = {f["rule_id"] for f in quality}
         assert "SKY-D248" in ids
 
     def test_normal_url_safe(self, tmp_path):
         """Normal external URL should NOT trigger SKY-D248."""
         code = 'const API = "https://api.example.com/v1";\n'
-        _, _, _, danger = _scan_ts(tmp_path, code)
-        ids = {f["rule_id"] for f in danger}
+        _, _, quality, _ = _scan_ts(tmp_path, code)
+        ids = {f["rule_id"] for f in quality}
         assert "SKY-D248" not in ids
 
     def test_entropy_secret_detection(self, tmp_path):

@@ -6,6 +6,11 @@ import os
 from pathlib import Path
 from typing import Any, Iterable
 
+from skylos.deadcode.folder_role_bindings import (
+    PYTEST_FIXTURE_PROVIDER_UNRESOLVED,
+    function_local_owner,
+)
+
 
 CLASSIFICATION_POLICY = "dead-code-evidence-v3"
 
@@ -450,11 +455,11 @@ def build_dead_code_evidence(
 
     for definition in definitions.values():
         kind = getattr(definition, "type", None)
-        # Dart and Rust imports can be used without their name being read
-        # (extension members, trait methods), so they carry uncertainty.
+        # Some imports can be used without a static read of their binding.
         filename = str(definition.filename)
         abstainable_import = kind == "import" and (
             filename.endswith(".dart")
+            or _unresolved_pytest_provider(definition)
             or (
                 filename.endswith(".rs")
                 and bool(getattr(definition, "why_confidence_reduced", None))
@@ -465,7 +470,7 @@ def build_dead_code_evidence(
 
         symbol = SymbolKey.from_definition(definition)
         ledger.events_by_symbol.setdefault(symbol, [])
-        _add_root_evidence(ledger, symbol, definition, entrypoints)
+        _add_root_evidence(ledger, symbol, definition, entrypoints, definitions)
         _add_signal_evidence(ledger, symbol, definition)
         _add_uncertainty_evidence(ledger, symbol, definition)
         _add_reference_evidence(ledger, symbol, definition)
@@ -560,11 +565,18 @@ def _source_key(filename: Any) -> str:
     return os.path.normcase(os.path.abspath(str(filename)))
 
 
+def _unresolved_pytest_provider(definition: Any) -> bool:
+    return PYTEST_FIXTURE_PROVIDER_UNRESOLVED in (
+        getattr(definition, "framework_signals", None) or ()
+    )
+
+
 def _add_root_evidence(
     ledger: EvidenceLedger,
     symbol: SymbolKey,
     definition: Any,
     entrypoints: set[str],
+    definitions: dict[str, Any],
 ) -> None:
     name = str(getattr(definition, "name", ""))
     simple_name = str(getattr(definition, "simple_name", ""))
@@ -580,7 +592,14 @@ def _add_root_evidence(
             ),
         )
 
-    if simple_name.startswith("test_") or "/tests/" in filename.replace("\\", "/"):
+    test_module_name = simple_name.startswith("test_") or "/tests/" in (
+        filename.replace("\\", "/")
+    )
+    if (
+        test_module_name
+        and not _unresolved_pytest_provider(definition)
+        and function_local_owner(definition, definitions) is None
+    ):
         ledger.add(
             symbol,
             EvidenceEvent(

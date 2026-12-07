@@ -1,10 +1,14 @@
 id: SKY-D248
 title: Hard-coded localhost URL
-family: security
-severity: MEDIUM
+family: quality
+severity: LOW
 languages: [TypeScript/JavaScript]
 gate:
-  full: counted
+  full: listed
+  note: >-
+    This is informational portability advice. It keeps the SKY-D248 ID and
+    stays outside security and quality gate counts.
+run_with: '`skylos . --quality`'
 
 what_it_is: >-
   SKY-D248 reports a string in TypeScript or JavaScript code that starts
@@ -14,10 +18,9 @@ what_it_is: >-
   configuration was typed into the code.
 
 why_it_matters: >-
-  A build that ships with `http://localhost:8080/api` sends real users'
-  requests to their own computer: the feature breaks in production, or a
-  login or payment call goes to whatever happens to listen on that port. It
-  also tells an attacker which internal ports and paths the service uses.
+  A production build with `http://localhost:8080/api` sends requests to
+  each user's own computer. The request may fail or reach another local
+  service. Deployment configuration lets each environment choose its host.
 
 flagged_example:
   language: typescript
@@ -48,16 +51,18 @@ not_flagged_example:
 
 how_skylos_decides:
   - >-
-    Runs with `--danger` on TypeScript and JavaScript files. It looks at every
-    string literal and template literal of 16 or more characters.
+    Runs with `--quality` on TypeScript and JavaScript files. It reads
+    string literals and template literals for loopback URLs.
   - >-
     Reports the string when it starts (ignoring case) with `http://localhost`,
     `http://127.0.0.1`, `http://0.0.0.0` or the same three with `https://`.
-    A template such as `` `http://127.0.0.1:${port}/health` `` counts, because
-    only the start of the text is checked.
+    A template whose port is a constant, such as
+    `` `http://localhost:${API_PORT}/api` `` with `const API_PORT = 8080`,
+    counts like the literal.
   - >-
     Skips files in test folders (`test`, `tests`, `__tests__`) and test file
-    names (`*.test.ts`, `*.spec.js` and similar).
+    names (`*.test.ts`, `*.spec.js` and similar), as well as known test
+    runner configuration files.
   - >-
     Skips a localhost literal that is only the base of `new URL(value,
     'https://localhost')`, directly, as a ternary branch, or through a
@@ -71,6 +76,18 @@ how_skylos_decides:
     variable named `process`, or code that reassigns `process.env`, cancels
     this proof.
   - >-
+    Skips a URL in the `proxy` table of a dev-server option (Vite `server` or
+    `preview`, webpack and Vue CLI `devServer`): only the local development
+    server forwards to it, and it is not part of the build. Other options in
+    the same config file, such as Vite `define`, are still read.
+  - >-
+    Skips a template whose port the code learns at run time, such as
+    `` `http://127.0.0.1:${port}/health` `` with `port` from a started
+    server, an argument or `process.env.PORT`, in a file that runs in Node
+    and never in a browser: it starts with a `#!` line, imports a Node
+    built-in module (`node:*`, `fs`, `http`, `child_process` and others) or
+    imports `server-only`. Such code reaches its own machine on purpose.
+  - >-
     Does not look at other private addresses such as `http://10.0.0.12` or
     internal host names, and does not read Python or other languages.
 
@@ -79,14 +96,15 @@ source_refs:
     symbol: "_INTERNAL_URL_PREFIXES = ("
     note: the six loopback prefixes.
   - path: skylos/visitors/languages/typescript/danger.py
-    symbol: "# Hardcoded internal URL (SKY-D248)"
-    note: the check itself, with the test-file skip.
+    symbol: "def scan_portability_advice("
+    note: the advisory and its test-file exclusions.
+  - path: skylos/visitors/languages/typescript/danger.py
+    symbol: "def _internal_url_is_reported("
+    note: the skipped shapes.
   - path: skylos/visitors/languages/typescript/danger.py
     symbol: "def _is_environment_default("
   - path: skylos/visitors/languages/typescript/danger.py
     symbol: "def _is_environment_lookup("
-  - path: skylos/constants.py
-    symbol: "MIN_SECRET_LENGTH = 16"
   - path: test/test_security_lookalike_precision.py
     symbol: "def test_localhost_default_after_env_lookup_is_not_reported"
 
@@ -111,8 +129,13 @@ fix:
 false_alarms_and_suppression:
   misfires:
     - >-
-      Development-only code outside a test folder, such as a dev-server
-      config, a Storybook or Playwright setup file, is reported.
+      Development-only code outside a test folder, such as a Storybook or
+      Playwright setup file or a dev-server setting other than its proxy
+      table, is reported.
+    - >-
+      A local service default kept in a constant table, such as
+      `{ ollama: "http://127.0.0.1:11434" }`, is reported even when users
+      can change it in settings.
     - >-
       A ternary such as `isProd ? "https://api.example.com" :
       "http://localhost:3000"` is reported: only the `??`/`||` fallback

@@ -2,6 +2,10 @@ id: SKY-D345
 title: Hugging Face download not pinned to a commit
 family: security
 severity: HIGH
+severity_note: >-
+  HIGH for model weights, Hub file downloads and any load with
+  `trust_remote_code`; MEDIUM for a Hub dataset; LOW for a config,
+  tokenizer, processor or feature extractor, which is data only.
 languages: [Python]
 gate:
   full: counted
@@ -82,12 +86,21 @@ how_skylos_decides:
     `os.path.join("owner", "model")` does not prove that the load is local;
     those values can still name a Hub repository.
   - >-
-    Reports HIGH when `revision=` is missing, `None`, or a string that is
+    Reports when `revision=` is missing, `None`, or a string that is
     not 40 hexadecimal characters. `main`, `master`, `latest`, tags such as
     `v1.2`, `refs/heads/…` and `refs/pr/…` all count as movable.
   - >-
     A `revision` held in a variable or built by an expression is not
     judged, so the call is not reported.
+  - >-
+    Severity follows what a moved revision can change. Model weights may be
+    pickled and remote code runs, so weights, `hf_hub_download`,
+    `snapshot_download` and any call with `trust_remote_code` are HIGH.
+    `load_dataset` is MEDIUM: the data can change, and only old `datasets`
+    releases ran a dataset's loading script. `from_pretrained` on a class
+    whose name ends in `Config`, `Tokenizer`, `TokenizerFast`, `Processor`,
+    `ImageProcessor` or `FeatureExtractor` is LOW: those files are JSON,
+    vocabularies and SentencePiece models.
 
 source_refs:
   - path: skylos/rules/danger/danger_ml/model_deserialization.py
@@ -98,6 +111,8 @@ source_refs:
     symbol: "def _call_uses_missing_or_mutable_revision"
   - path: skylos/rules/danger/danger_ml/model_deserialization.py
     symbol: "def _is_immutable_commit_revision"
+  - path: skylos/rules/danger/danger_ml/hub_revision.py
+    symbol: "def huggingface_revision_severity"
   - path: test/test_deserialization.py
     symbol: "def test_transformers_from_pretrained_without_revision_flags_d345"
 

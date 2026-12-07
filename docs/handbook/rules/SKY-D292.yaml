@@ -6,7 +6,7 @@ severity_note: >-
   HIGH for every owner except GitHub. An `actions/*` or `github/*` action at
   a tag or branch is LOW, unless the reference has an expression or its path
   has `.`, `..` or empty parts.
-languages: [GitHub Actions workflows, composite actions]
+languages: [GitHub Actions workflows, composite actions, Gitea and Forgejo workflows]
 gate:
   full: counted
   note: >-
@@ -84,7 +84,9 @@ how_skylos_decides:
   - >-
     Leaves alone references that start with `./` or `../` (code in this
     repository), job calls of `./.github/workflows/<file>.yml` or
-    `$/.github/workflows/<file>.yml`, and `docker://` images that contain
+    `$/.github/workflows/<file>.yml`, step actions written as `$/<path>`
+    with no `@`, `${{ … }}` or dot segment (GitHub runs them from this
+    repository at the running commit), and `docker://` images that contain
     `@`, such as an `@sha256:` digest.
   - >-
     Everything else needs `@` followed by exactly 40 hex characters. A
@@ -96,8 +98,21 @@ how_skylos_decides:
     whose ref is a version tag such as `v4` or `v4.2.2` is marked as low
     risk, which hides it from the default listing.
   - >-
-    Reports on the first line that contains the reference. The same
-    reference used in several places is one finding.
+    Reports each `uses:` on its own line, so a reference repeated in
+    several jobs or steps is one finding per place, and a reference quoted
+    in a comment is never the reported line.
+  - >-
+    Also reads `.gitea/workflows/*.yml` and `.forgejo/workflows/*.yml` in
+    the repository root, where Gitea and Forgejo run the same syntax and
+    download actions by tag. A bare `owner/repo@ref` is fetched from GitHub
+    (Gitea) or the data.forgejo.org mirror (Forgejo) and graded as above. A
+    full `https://host/owner/repo@ref` is fetched from that host: LOW for
+    `actions/*` and `github/*` on github.com, `actions/*` on gitea.com and
+    `actions/*` and `forgejo/*` on code.forgejo.org and data.forgejo.org,
+    HIGH otherwise, and never marked low risk. A full 40- or 64-character
+    commit ID pins (both forges host SHA-256 repositories). `./`, `../`,
+    `$/` and `builtin:` actions and `${{ … }}` references are not reported.
+    The other workflow rules describe GitHub itself and do not run there.
 
 source_refs:
   - path: skylos/rules/config/cicd/github_actions.py
@@ -109,6 +124,13 @@ source_refs:
     note: LOW for GitHub-owned actions; the low-risk mark is in _unpinned_uses_finding.
   - path: skylos/rules/config/cicd/workflow_references.py
     symbol: "def local_workflow_reference("
+  - path: skylos/rules/config/cicd/compatible_forges.py
+    symbol: "_FORGE_VENDOR_OWNERS = {"
+    note: Gitea and Forgejo grading.
+  - path: skylos/rules/config/cicd/compatible_forges.py
+    symbol: "def _uses_is_reported("
+  - path: skylos/rules/config/cicd/workflow_references.py
+    symbol: "def local_action_reference("
   - path: skylos/reporting/listing.py
     symbol: "LOW_RISK_REASONS = {"
 

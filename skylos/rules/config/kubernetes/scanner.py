@@ -1,16 +1,17 @@
-"""Three bounded Kubernetes declaration policies, with explicit uncertainty."""
+"""Bounded Kubernetes declaration policies, with explicit uncertainty."""
 
 from __future__ import annotations
 
+import posixpath
 from collections import Counter
 from pathlib import Path
-import posixpath
 
 from skylos.rules.config.findings import config_finding
+from skylos.rules.config.kubernetes import security_context
 from skylos.rules.config.kubernetes.model import load_project
 
-
 SUPPORTED_RULES = {"SKY-D409", "SKY-D410", "SKY-D411"}
+REPORTED_RULES = SUPPORTED_RULES | {security_context.RULE}
 MAX_CHECKS = 4096
 _WORKLOADS = {
     ("v1", "Pod"): ("spec",),
@@ -145,10 +146,40 @@ def _sensitivity(path):
     return None
 
 
+def _container_name_counts(spec):
+    return Counter(
+        container["name"]
+        for group in _CONTAINERS
+        for container in (
+            spec[group] if isinstance(spec.get(group), list) else ()
+        )
+        if isinstance(container, dict) and isinstance(container.get("name"), str)
+    )
+
+
+def _container_items(spec, group):
+    """Use None for an invalid list and an empty tuple for an absent optional list."""
+    items = spec.get(group)
+    if items is None and group != "containers":
+        return ()
+    if not isinstance(items, list) or (not items and group == "containers"):
+        return None
+    return items
+
+
+def _unique_container_name(container, names):
+    return (
+        isinstance(container, dict)
+        and _literal_string(container.get("name"), 63)
+        and names[container["name"]] == 1
+    )
+
+
 class _Evaluator:
-    def __init__(self, project, ignore):
+    def __init__(self, project, ignore, hardening):
         self.project = project
         self.ignore = set(ignore or ())
+        self.hardening = hardening
         self.checks = []
         self.findings = []
         self.resources = 0
@@ -191,6 +222,7 @@ class _Evaluator:
                         "evidence": {},
                     }
                 )
+            self.hardening.unknown(manifest, resource, path, "policy_evaluation_budget")
             return
         if rule in self.ignore:
             status, reason = "unknown", "rule_ignored"
@@ -238,6 +270,8 @@ class _Evaluator:
         self.findings.append(finding)
 
     def unknown(self, manifest, resource, path, reason):
+        if reason != "unsupported_resource_or_api_version":
+            self.hardening.unknown(manifest, resource, path, reason)
         for rule in sorted(SUPPORTED_RULES):
             self.check(manifest, resource, path, rule, "unknown", reason)
 
@@ -328,50 +362,46 @@ class _Evaluator:
             self.unknown(manifest, resource, path, "invalid_pod_spec")
             return
         self.namespaces(manifest, resource, path, spec)
-        volumes = self.volumes(spec)
-        names = Counter(
-            container.get("name")
-            for group in _CONTAINERS
-            for container in (
-                spec.get(group) if isinstance(spec.get(group), list) else []
-            )
-            if isinstance(container, dict) and isinstance(container.get("name"), str)
+        check_hardening = self.hardening.begin_workload(
+            manifest, resource, path, spec, (api, kind)
         )
+        self.containers(manifest, resource, path, spec, check_hardening)
+
+    def containers(self, manifest, resource, path, spec, check_hardening):
+        volumes = self.volumes(spec)
+        names = _container_name_counts(spec)
         for group in _CONTAINERS:
-            containers = spec.get(group)
-            if containers is None and group != "containers":
+            check_context = (
+                check_hardening and group in security_context.CONTAINER_GROUPS
+            )
+            items = _container_items(spec, group)
+            group_path = path + (group,)
+            if items is None:
+                self._unknown_container(
+                    manifest, resource, group_path, "invalid_container_list", check_context
+                )
                 continue
-            if not isinstance(containers, list) or (
-                not containers and group == "containers"
-            ):
-                for rule in ("SKY-D409", "SKY-D411"):
-                    self.check(
-                        manifest,
-                        resource,
-                        path + (group,),
-                        rule,
-                        "unknown",
-                        "invalid_container_list",
+            for index, container in enumerate(items):
+                if self.exhausted:
+                    return
+                at = group_path + (index,)
+                if not _unique_container_name(container, names):
+                    self._unknown_container(
+                        manifest, resource, at, "invalid_or_ambiguous_container",
+                        check_context,
                     )
-                continue
-            for index, container in enumerate(containers):
-                at = path + (group, index)
-                if (
-                    not isinstance(container, dict)
-                    or not _literal_string(container.get("name"), 63)
-                    or names[container["name"]] != 1
-                ):
-                    for rule in ("SKY-D409", "SKY-D411"):
-                        self.check(
-                            manifest,
-                            resource,
-                            at,
-                            rule,
-                            "unknown",
-                            "invalid_or_ambiguous_container",
-                        )
                     continue
+                if check_context:
+                    self.hardening.container(
+                        manifest, resource, at, group, spec, container
+                    )
                 self.container(manifest, resource, at, container, volumes, group)
+
+    def _unknown_container(self, manifest, resource, at, reason, check_context):
+        if check_context:
+            self.hardening.unknown(manifest, resource, at, reason)
+        for rule in ("SKY-D409", "SKY-D411"):
+            self.check(manifest, resource, at, rule, "unknown", reason)
 
     def namespaces(self, manifest, resource, path, spec):
         for flag in _HOST_FLAGS:
@@ -623,6 +653,27 @@ class _Evaluator:
         )
 
 
+def _unresolved(check, rule):
+    """A check of ``rule`` that a run requiring it cannot count as judged."""
+    return check["rule_id"] == rule and (
+        check["status"] == "unknown"
+        or check["reason"] in security_context.ABSTENTION_REASONS
+    )
+
+
+def _hardening_coverage_gaps(checks):
+    return [
+        {
+            "kind": f"kubernetes_{row['reason']}",
+            "file": row["file"],
+            "line": row["line"],
+            "required_rule": security_context.RULE,
+        }
+        for row in checks
+        if row["status"] == "unknown"
+    ]
+
+
 def scan_kubernetes(
     root,
     *,
@@ -642,21 +693,20 @@ def scan_kubernetes(
             scan_paths=scan_paths,
             exclude_folders=exclude_folders,
         )
-    evaluator = _Evaluator(project, ignore)
+    hardening = security_context.SecurityContextPolicy(root, ignore)
+    evaluator = _Evaluator(project, ignore, hardening)
     for manifest in project.manifests:
         evaluator.document(manifest, manifest.data)
-    counts = Counter(check["status"] for check in evaluator.checks)
+    hardening_findings = hardening.finish()
+    checks = evaluator.checks + hardening.checks
+    counts = Counter(check["status"] for check in checks)
     errors = list(project.analysis_errors)
     requested = (
         [required_rules] if isinstance(required_rules, str) else required_rules or ()
     )
-    required = {str(rule).upper() for rule in requested} & SUPPORTED_RULES
+    required = {str(rule).strip().upper() for rule in requested} & REPORTED_RULES
     for rule in sorted(required):
-        unknown = [
-            check
-            for check in evaluator.checks
-            if check["rule_id"] == rule and check["status"] == "unknown"
-        ]
+        unknown = [check for check in checks if _unresolved(check, rule)]
         if (
             unknown
             or project.coverage["status"] == "incomplete"
@@ -696,9 +746,10 @@ def scan_kubernetes(
         **project.coverage,
         "status": "incomplete" if partial else "complete",
         "evaluation_status": evaluation_status,
-        "supported_rules": sorted(SUPPORTED_RULES),
-        "checks": evaluator.checks,
-        "checks_evaluated": len(evaluator.checks),
+        "supported_rules": sorted(REPORTED_RULES),
+        "checks": checks,
+        "coverage_gaps": _hardening_coverage_gaps(hardening.checks),
+        "checks_evaluated": len(checks),
         "evaluation_counts": {
             status: counts[status]
             for status in ("unsafe", "safe", "unknown", "not_applicable")
@@ -720,4 +771,4 @@ def scan_kubernetes(
         analysis_errors.extend(errors)
     if configuration_coverage is not None:
         configuration_coverage["kubernetes"] = coverage
-    return evaluator.findings
+    return evaluator.findings + hardening_findings

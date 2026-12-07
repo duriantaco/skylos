@@ -84,8 +84,10 @@ how_skylos_decides:
     A type written as `unsafe.Pointer` (a field or a variable declaration)
     is not a call and is not reported.
   - >-
-    Reports LOW on the line of the call. The ID stays SKY-G206 in the
-    output; it is not renamed to a cross-language rule.
+    Reports LOW on the line of the call. In protoc-gen-go files, the
+    standard conversion of a constant descriptor passed to the protobuf
+    runtime stays visible as a review item and is excluded from gate counts.
+    Other calls keep the usual gate behavior.
 
 source_refs:
   - path: skylos/engines/go/internal/analyzer/analyzer.go

@@ -135,6 +135,12 @@ how_skylos_decides:
     `path` or `file` never count as sensitive. When the data cannot be read
     from the call, the finding stays listed.
   - >-
+    A Python digest cut to 64 bits or fewer (`md5(user_id).hexdigest()[:16]`,
+    `.digest()[:8]`) is marked low-risk the same way unless a hashed name is
+    a credential or certificate: any hash that short collides after about
+    2**32 tries, so it names data (a cache file, a bucket) and a stronger
+    algorithm would change nothing.
+  - >-
     In TypeScript and JavaScript it reports `<object>.createHash("md5")`
     with a literal string. The same low-risk mark applies when the hash is
     chained into `.update(x)` and the names in `x` (one step back through a

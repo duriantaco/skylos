@@ -39,11 +39,14 @@ _WORKFLOW = (
 # reach it, whatever their severity (an unpinned GitHub-owned action is LOW).
 _CONFIG = "[tool.skylos]\n\n[tool.skylos.gate]\nmax_security = 0\n"
 _SOURCE = "answer = 42\nprint(answer)\n"
-_RULE_COUNTS = Counter({"SKY-D291": 1, "SKY-D292": 2, "SKY-D293": 1})
+# Each job's unpinned step is its own finding at its own line.
+_RULE_COUNTS = Counter({"SKY-D291": 1, "SKY-D292": 4, "SKY-D293": 1})
 _RECORD_SIGNATURES = {
     ("SKY-D291", "MEDIUM", 1),
     ("SKY-D292", "LOW", 9),
     ("SKY-D292", "HIGH", 10),
+    ("SKY-D292", "LOW", 17),
+    ("SKY-D292", "HIGH", 18),
     ("SKY-D293", "MEDIUM", 17),
 }
 

@@ -3421,6 +3421,25 @@ class _Project:
         return any(name in bases for name in external)
 
 
+def _explicit_parse_inputs(call):
+    """The argument vector and namespace a ``parse_args`` call is given in
+    place of ``sys.argv``; ``None`` means the process arguments."""
+    starred = any(isinstance(argument, ast.Starred) for argument in call.args)
+    positional = call.args if starred else call.args[:2]
+    inputs = [
+        argument.value if isinstance(argument, ast.Starred) else argument
+        for argument in positional
+    ]
+    inputs.extend(
+        keyword.value for keyword in call.keywords
+        if keyword.arg in {None, "args", "namespace"}
+    )
+    return [
+        value for value in inputs
+        if not (isinstance(value, ast.Constant) and value.value is None)
+    ]
+
+
 def _first_argument(call, keyword):
     if call.args:
         return call.args[0]
@@ -4992,7 +5011,7 @@ class _Tracer:
                     names.add(value.name)
         source = self._call_source(unit, scope, node, names)
         if source is not None:
-            return source
+            return self._with_parsed_vector(unit, scope, node, env, source)
         if values and all(value.kind in {"fn", "partial", "cls"} for value in values):
             facts = _Facts()
             for value in values:
@@ -5418,15 +5437,30 @@ class _Tracer:
             for value in parsers
         ):
             return _Facts.leaf(UNTRUSTED, _step(unit, node, f"request arguments `{_describe(node)}`"))
-        if parsers and all(
-            value.kind in {"extinst", "extattr"} and value.name.startswith("argparse.")
-            for value in parsers
+        if parsers and (
+            all(
+                value.kind in {"extinst", "extattr"} and value.name.startswith("argparse.")
+                for value in parsers
+            )
+            or all(
+                value.kind == "inst" and self._extends_argparse(value.node)
+                for value in parsers
+            )
         ):
             return _Facts.leaf(OPERATOR, _step(unit, node, f"CLI arguments `{_describe(node)}`"))
-        if parsers and all(value.kind == "inst" for value in parsers):
-            if all(self._extends_argparse(value.node) for value in parsers):
-                return _Facts.leaf(OPERATOR, _step(unit, node, f"CLI arguments `{_describe(node)}`"))
         return _Facts.leaf(UNKNOWN, _step(unit, node, f"`{_describe(node)}` is not a proven command-line parser"))
+
+    def _with_parsed_vector(self, unit, scope, node, env, facts):
+        """An argument vector or namespace passed to ``parse_args()`` replaces
+        ``sys.argv``, so the parsed values carry its sources as well."""
+        func = node.func
+        if not (isinstance(func, ast.Attribute) and func.attr in {"parse_args", "parse_known_args"}):
+            return facts
+        explicit = _explicit_parse_inputs(node)
+        if not explicit:
+            return facts
+        parsed = self._union(unit, scope, explicit, env)
+        return facts.add(parsed.then(_step(unit, node, f"parsed by `{_describe(node)}`")))
 
     def _extends_argparse(self, cls_node):
         _, external = self.project.mro(cls_node)
@@ -8079,6 +8113,7 @@ def _scan_root(scan_path, project_root):
 _CONVENTION_SOURCES = (
     re.compile(r"^route parameter `[^`]+` of `[^`]+` \(@(?:[\w]+\.)*(?:command|group|callback|argument|option)\)$"),
     re.compile(r"^request data `(?:request|req)\b"),
+    re.compile(r"^parser arguments `[^`]+\(\)`$"),
 )
 _STANDALONE_STDIN_SOURCE = re.compile(
     r"^(?:standard input|`?(?:input|raw_input|sys\.stdin)(?:`|\.|\())"
@@ -8089,7 +8124,9 @@ PATH_RULES_TRACED = frozenset({"SKY-D215", "SKY-D324", "SKY-D325"})
 def _convention_finding(finding):
     """A path finding whose only sources are naming conventions that need
     project context: a ``@<name>.command`` decorator (a Click group or a chat
-    bot?) or a parameter called ``request``/``req``."""
+    bot?), a parameter called ``request``/``req``, or ``x.parse_args()`` on a
+    parser the file alone cannot type (argparse reads the command line, a
+    ``reqparse`` parser reads the HTTP request)."""
     if finding.get("rule_id") not in PATH_RULES_TRACED:
         return False
     metadata = finding.get("metadata")

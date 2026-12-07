@@ -1107,10 +1107,13 @@ def coverage_requires_complete(config):
 
 def gate_analysis_coverage(results, *, strict=False, config=None):
     """Coverage as a gate or an exit code sees it (``strict`` blocks on gaps)."""
+    from skylos.reporting.listing import explicit_rule_ids
+
     return analysis_coverage(
         results,
         strict=bool(strict),
         require_complete=coverage_requires_complete(config),
+        required_rules=explicit_rule_ids(config),
     )
 
 

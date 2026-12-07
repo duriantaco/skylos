@@ -943,9 +943,9 @@ _RULES = (
     RuleCatalogEntry(
         "SKY-D248",
         "Hardcoded internal URL",
-        "security",
-        "MEDIUM",
-        finding_type="review",
+        "quality",
+        "LOW",
+        finding_type="advice",
     ),
     RuleCatalogEntry(
         "SKY-D250", "Weak random source", "security", "MEDIUM", finding_type="review"
@@ -1592,6 +1592,10 @@ _RULES = (
         cwe=("CWE-117",),
     ),
     RuleCatalogEntry(
+        "SKY-D422", "Third-party resource without Subresource Integrity", "security",
+        "LOW", finding_type="review", cwe=("CWE-353",),
+    ),
+    RuleCatalogEntry(
         "SKY-D430", "Obsolete TLS protocol configured", "security", "HIGH",
         finding_type="review", cwe=("CWE-327",),
     ),
@@ -1970,6 +1974,14 @@ _RULES = (
         finding_type="review",
     ),
     RuleCatalogEntry(
+        "SKY-D421",
+        "Kubernetes container without a securityContext",
+        "security",
+        "LOW",
+        finding_type="review",
+        cwe=("CWE-250",),
+    ),
+    RuleCatalogEntry(
         "SKY-D413",
         "Envoy HTTP/1 listener accepts ambiguous message framing",
         "security",
@@ -2125,6 +2137,15 @@ _RULES = (
     ),
     RuleCatalogEntry(
         "SKY-G280", "Go weak TLS version", "security", "HIGH", finding_type="review"
+    ),
+    RuleCatalogEntry(
+        "SKY-G290",
+        "Go decompression without a size limit",
+        "security",
+        "MEDIUM",
+        aliases=("decompression bomb", "zip bomb"),
+        finding_type="review",
+        cwe=("CWE-409",),
     ),
     RuleCatalogEntry(
         "SKY-S101", "Secret detected", "secrets", "CRITICAL", finding_type="review"

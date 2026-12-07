@@ -3,7 +3,6 @@ package analyzer
 import (
 	"go/ast"
 	"go/build"
-	"go/parser"
 	"go/token"
 	"math"
 	"os"
@@ -75,12 +74,21 @@ type Analyzer struct {
 	assignTaint  map[*ast.AssignStmt]*funcTaint
 	literalTaint map[*ast.CompositeLit]*funcTaint
 	// the current file is test-support code (see isTestSupportFile)
-	testSupport bool
+	testSupport             bool
+	protobufDescriptorCalls map[*ast.CallExpr]bool
 	// declarations of the current file's package directory
 	facts    *pkgFacts
 	dirFiles map[string][]string
 	// the function whose types resolve numeric values while taint is checked
 	scope *funcTaint
+	// the taint scope of each function of the current package
+	funcScopes map[*ast.FuncDecl]*funcTaint
+	// assignments and declarations that decide fixed SQL text (SKY-G211)
+	sqlText  *sqlTextIndex
+	sqlFiles []*ast.File
+	sqlFacts *pkgFacts
+	// the other packages of the module, read for their fixed text
+	module *moduleText
 }
 
 func New() *Analyzer {
@@ -103,9 +111,11 @@ func (a *Analyzer) AnalyzeDirScoped(root string, sourceFiles map[string]bool) ([
 	}
 	root = resolvedRoot
 
+	a.module = newModuleText(resolvedRoot)
 	var files []string
 	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
+			a.module.incomplete = true
 			return nil
 		}
 
@@ -117,19 +127,17 @@ func (a *Analyzer) AnalyzeDirScoped(root string, sourceFiles map[string]bool) ([
 			return nil
 		}
 
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil
-		}
-
 		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
-		if sourceFiles != nil && !sourceFiles[path] {
+		if info.Mode()&os.ModeSymlink != 0 || sourceFiles != nil && !sourceFiles[path] {
+			a.module.markIncomplete(filepath.Dir(path))
 			return nil
 		}
 
 		resolvedPath, err := filepath.EvalSymlinks(path)
 		if err != nil || !isPathWithinRoot(resolvedRoot, resolvedPath) {
+			a.module.markIncomplete(filepath.Dir(path))
 			return nil
 		}
 
@@ -144,7 +152,7 @@ func (a *Analyzer) AnalyzeDirScoped(root string, sourceFiles map[string]bool) ([
 		dir := filepath.Dir(path)
 		if !visited[dir] {
 			visited[dir] = true
-			a.analyzePackage(a.dirFiles[dir])
+			a.analyzePackage(dir)
 		}
 	}
 	return a.findings, err
@@ -158,14 +166,10 @@ func isPathWithinRoot(root, path string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
 }
 
-func (a *Analyzer) analyzePackage(paths []string) {
+func (a *Analyzer) analyzePackage(dir string) {
 	packages := map[string][]*ast.File{}
 	var order []string
-	for _, path := range paths {
-		file, err := parser.ParseFile(a.fset, path, nil, parser.ParseComments)
-		if err != nil {
-			continue
-		}
+	for _, file := range a.parseDir(dir) {
 		name := file.Name.Name
 		if len(packages[name]) == 0 {
 			order = append(order, name)
@@ -201,6 +205,10 @@ func (a *Analyzer) analyzePackage(paths []string) {
 			}
 		}
 		a.computeTaint(files, active, facts)
+		a.sqlText, a.sqlFiles, a.sqlFacts = nil, nil, nil
+		if a.module.completeDir(dir) {
+			a.sqlFiles, a.sqlFacts = files, packageFacts
+		}
 		for _, file := range files {
 			a.facts = facts[file]
 			a.analyzeParsedFile(file, filePaths[file])
@@ -211,6 +219,7 @@ func (a *Analyzer) analyzePackage(paths []string) {
 func (a *Analyzer) analyzeParsedFile(file *ast.File, path string) {
 	a.imports = fileImports(file)
 	a.testSupport = a.isTestSupportFile(file)
+	a.protobufDescriptorCalls = a.generatedProtobufDescriptorCalls(file, path)
 
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch node := n.(type) {
@@ -219,12 +228,14 @@ func (a *Analyzer) analyzeParsedFile(file *ast.File, path string) {
 				a.checkDeferInLoop(node.Body, path)
 				a.checkUnclosedResource(node.Body, path)
 				a.checkArchiveExtraction(node.Body, path)
+				a.checkDecompression(node.Body, path)
 			}
 		case *ast.FuncLit:
 			if node.Body != nil {
 				a.checkDeferInLoop(node.Body, path)
 				a.checkUnclosedResource(node.Body, path)
 				a.checkArchiveExtraction(node.Body, path)
+				a.checkDecompression(node.Body, path)
 			}
 		case *ast.CallExpr:
 			a.checkCallExpr(node, path)
@@ -1084,18 +1095,24 @@ func (a *Analyzer) addFinding(node ast.Node, path, ruleID, severity, message, de
 	pos := a.fset.PositionFor(node.Pos(), false)
 	fullMessage := message + " " + detail
 	key := ruleID + "\x00" + path + "\x00" + strconv.Itoa(pos.Line) + "\x00" + fullMessage
-	if a.seen[key] {
-		return
-	}
-	a.seen[key] = true
-	a.findings = append(a.findings, output.Finding{
+	finding := output.Finding{
 		RuleID:   ruleID,
 		Severity: severity,
 		Message:  fullMessage,
 		File:     path,
 		Line:     pos.Line,
 		Col:      pos.Column,
-	})
+	}
+	if call, ok := node.(*ast.CallExpr); ruleID == "SKY-G206" && ok && a.protobufDescriptorCalls[call] {
+		finding.Metadata = map[string]string{"go_source": "generated_protobuf_descriptor"}
+		finding.ReviewItem = &output.ReviewItem{Kind: "generated_protobuf", Blocking: false}
+		key += "\x00generated_protobuf_descriptor"
+	}
+	if a.seen[key] {
+		return
+	}
+	a.seen[key] = true
+	a.findings = append(a.findings, finding)
 }
 
 // checkDeferInLoop (SKY-G203, MEDIUM like Python's SKY-L008 missing resource

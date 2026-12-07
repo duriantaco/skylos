@@ -235,3 +235,51 @@ def test_reporter_reproduction_is_clean_through_public_static_cli(tmp_path):
     assert result.get("analysis_errors", []) == []
     assert [f for f in result.get("danger", []) if f["rule_id"] == "SKY-D292"] == []
     assert scan.returncode == 0, scan.stderr
+
+
+def _steps_file(composite, references):
+    if composite:
+        head = "name: Composite\nruns:\n  using: composite\n  steps:\n"
+        return ".github/actions/outer/action.yml", head + "".join(
+            f"    - uses: {json.dumps(reference)}\n" for reference in references
+        )
+    head = (
+        "name: Steps\non: workflow_dispatch\npermissions:\n  contents: read\n"
+        "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n"
+    )
+    return ".github/workflows/steps.yml", head + "".join(
+        f"      - uses: {json.dumps(reference)}\n" for reference in references
+    )
+
+
+@pytest.mark.parametrize("composite", [False, True], ids=["step", "composite"])
+def test_dollar_step_actions_resolve_at_the_running_commit(tmp_path, composite):
+    root = tmp_path.resolve()
+    relative, content = _steps_file(
+        composite,
+        ["$/.github/actions/helper", "$/.github/actions/helper", "$/tools/setup"],
+    )
+    _write(root, relative, content)
+    assert _pin_findings(root) == []
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "$/.github/actions/helper@main",
+        "$/.github/actions/helper@v1",
+        "$/.github/actions/${{ inputs.name }}",
+        "$/../outside/action",
+        "$/.github/actions//helper",
+        "$/./helper",
+        "$/",
+        "$\\.github\\actions\\helper",
+    ],
+)
+def test_dollar_step_action_lookalikes_still_need_a_pin(tmp_path, reference):
+    root = tmp_path.resolve()
+    relative, content = _steps_file(False, [reference])
+    _write(root, relative, content)
+    assert [(f["value"], f["severity"]) for f in _pin_findings(root)] == [
+        (reference, "HIGH")
+    ]

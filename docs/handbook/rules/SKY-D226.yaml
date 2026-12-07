@@ -79,8 +79,10 @@ how_skylos_decides:
     reported unless the value is proven safe.
   - >-
     A value is proven safe when it is fixed markup Skylos can read (string
-    literals, templates and `+` joins of literals, both sides of a `? :`, or
-    a `const` bound to one) and that markup cannot run script: no `on…=`
+    literals, templates and `+` joins of literals, both sides of a `? :`, a
+    `const` bound to one, or `JSON.stringify()` of an object or array of
+    such values whose `const` is not exported and is used only by
+    `JSON.stringify()`) and that markup cannot run script: no `on…=`
     attributes, no `javascript:` URLs, and no `<script>`, `<iframe>`,
     `<svg>` or similar tags. The empty string is safe.
   - >-

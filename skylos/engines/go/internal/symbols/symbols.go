@@ -602,6 +602,11 @@ func isPathWithinRoot(root, path string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
 }
 
+// ReadModulePath is the module path declared by root/go.mod, or "".
+func ReadModulePath(root string) string {
+	return readModulePath(root)
+}
+
 func readModulePath(root string) string {
 	name := filepath.Join(root, "go.mod")
 	info, err := os.Lstat(name)

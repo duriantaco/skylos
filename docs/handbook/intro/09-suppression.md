@@ -61,7 +61,7 @@ several rules and `ignore-start` / `ignore-end` are not read there.
 
 Some rules read no inline marker at all: agent and editor settings and
 publish-job rules (SKY-D365 to SKY-D377), Terraform and Kubernetes rules
-(SKY-D400 to SKY-D411), security-contract regressions (SKY-SC001), the
+(SKY-D400 to SKY-D411 and SKY-D421), security-contract regressions (SKY-SC001), the
 prompt-injection text rules SKY-D260 and SKY-D266, empty files (SKY-E002),
 duplicated code (SKY-C401), circular imports (SKY-CIRC), the module design
 rules SKY-Q802 to SKY-Q805, and the AI-code rules that compare a change with

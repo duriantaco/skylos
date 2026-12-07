@@ -2,15 +2,19 @@ id: SKY-D389
 title: Request text inserted into a regular expression
 family: security
 severity: MEDIUM
-languages: [Rust]
+languages: [Rust, TypeScript, JavaScript]
 cwe: [CWE-74]
 gate:
   full: counted
 
 what_it_is: >-
   Unescaped request text is placed between fixed parts of a regular expression. The input can change the pattern.
+  In TypeScript and JavaScript, request text anywhere in the pattern of `new RegExp()` or `RegExp()` is reported,
+  including a whole pattern taken from the request.
 why_it_matters: >-
-  Input with regex syntax can change which strings an application accepts.
+  Input with regex syntax can change which strings an application accepts. JavaScript's RegExp engine backtracks,
+  so a short pattern such as `(a+)+$` can also make one match take exponential time and block the event loop
+  (ReDoS).
 
 flagged_example:
   language: rust
@@ -37,21 +41,69 @@ not_flagged_example:
   why: >-
     The extractor value is escaped before interpolation.
 
+more_examples:
+  - flagged:
+      language: typescript
+      filename: src/routes/search.ts
+      expect_line: 6
+      code: |
+        import express from "express";
+
+        const app = express();
+
+        app.get("/search", (req, res) => {
+          const re = new RegExp(String(req.query.q), "i");
+          res.json(products.filter((p) => re.test(p.name)));
+        });
+    not_flagged:
+      language: typescript
+      filename: src/routes/search.ts
+      code: |
+        import express from "express";
+        import escapeRegExp from "lodash/escapeRegExp";
+
+        const app = express();
+
+        app.get("/search", (req, res) => {
+          const re = new RegExp(escapeRegExp(String(req.query.q)), "i");
+          res.json(products.filter((p) => re.test(p.name)));
+        });
+      why: >-
+        `escapeRegExp` puts a backslash before every regex metacharacter, so the
+        query is matched as plain text.
+
 how_skylos_decides:
   - >-
     Skylos checks supported request string extractors, simple format! placeholders between literal fragments, and a resolved regex constructor.
   - >-
     Supplying a complete search pattern has separate semantics.
+  - >-
+    In TypeScript and JavaScript, the pattern is followed with the request-taint analysis of Express, Koa, Fastify,
+    Hapi, NestJS, Next.js and Remix handlers (as for SKY-D212 and SKY-D216), through locals, concatenation, template
+    literals, string methods and helpers in the same file. Only the global `RegExp` is a sink.
+  - >-
+    A `replace` or `replaceAll` (the usual metacharacter escape), a library call such as lodash `escapeRegExp`, a
+    helper imported from another file, a number, a literal allowlist check (`includes`, an anchored `.test`) and
+    values from a database, configuration or file end the taint. So does a guard that rejects the request unless the
+    value, or a key built from it, is already in a collection that holds no request data (`if (!handlers[name])
+    return`, `routes.has(name)`): the value is then part of a name the server defined. Test files are not reported.
 source_refs:
   - path: skylos/visitors/languages/rust/request_patterns.py
     symbol: 'REGEX ='
+  - path: skylos/visitors/languages/typescript/request_regex.py
+    symbol: 'def check_request_regex('
 fix:
   explanation: >-
-    Use regex::escape before inserting a value intended to match literal text.
+    Use regex::escape before inserting a value intended to match literal text. In TypeScript and JavaScript, escape
+    it with lodash `escapeRegExp` (or `text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")`), or compare plain strings
+    with `includes` instead of building a pattern.
 false_alarms_and_suppression:
   misfires:
     - >-
       Search or policy features that deliberately accept regex fragments may need this behavior.
+    - >-
+      In TypeScript and JavaScript, any `replace` counts as escaping, even one that does not escape metacharacters, and
+      helpers from other files are not followed, so some unsafe patterns are missed.
   suppress:
     - text: >-
         Record the reason on the reported line with `// skylos: ignore[SKY-D389]`.

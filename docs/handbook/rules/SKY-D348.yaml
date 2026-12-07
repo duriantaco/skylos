@@ -2,7 +2,7 @@ id: SKY-D348
 title: Insecure temporary filename
 family: security
 severity: HIGH
-languages: [Python]
+languages: [Python, TypeScript, JavaScript]
 gate:
   full: counted
 cwe: [CWE-377]
@@ -12,7 +12,9 @@ what_it_is: >-
   every user and process on the machine. SKY-D348 reports Python code that
   picks a temporary name first and creates the file later, with
   `tempfile.mktemp()`, or that reuses a fixed, guessable folder under `/tmp`
-  with `exist_ok=True`.
+  with `exist_ok=True`. In TypeScript and JavaScript it reports a fixed path
+  under `os.tmpdir()` that is written without an exclusive flag, or created
+  as a folder with `recursive: true`.
 
 why_it_matters: >-
   Between choosing the name and opening it, another local user can create
@@ -91,6 +93,44 @@ more_examples:
         current user can open. The flagged version accepts a folder that
         any local user could have created, or replaced with a symlink,
         before the program ran.
+  - flagged:
+      language: typescript
+      filename: src/cache.ts
+      expect_line: 8
+      code: |
+        import { mkdirSync, writeFileSync } from "node:fs";
+        import { tmpdir } from "node:os";
+        import { join } from "node:path";
+
+        const CACHE_DIR = join(tmpdir(), "report-cache");
+
+        export function saveReport(json: string): string {
+          mkdirSync(CACHE_DIR, { recursive: true });
+          const file = join(CACHE_DIR, "report.json");
+          writeFileSync(file, json, { flag: "wx" });
+          return file;
+        }
+    not_flagged:
+      language: typescript
+      filename: src/cache.ts
+      code: |
+        import { mkdtempSync, writeFileSync } from "node:fs";
+        import { tmpdir } from "node:os";
+        import { join } from "node:path";
+
+        export function saveReport(json: string): string {
+          const dir = mkdtempSync(join(tmpdir(), "report-cache-"));
+          const file = join(dir, "report.json");
+          writeFileSync(file, json);
+          return file;
+        }
+      why: >-
+        `mkdtempSync()` adds random characters to the prefix and creates
+        a new folder only the current user can open, so the file inside
+        it cannot be planted. The flagged version accepts a
+        `report-cache` folder, or a symlink in its place, that another
+        user made first. The write itself opens with flag `wx`, which
+        fails on an existing path, so only the folder is reported there.
 
 how_skylos_decides:
   - >-
@@ -110,6 +150,22 @@ how_skylos_decides:
     Leaves the path alone when any part after the root is random,
     caller-supplied or unknown, because such a name cannot be guessed in
     advance.
+  - >-
+    In TypeScript and JavaScript, the root is `os.tmpdir()` (or `tmpdir`
+    imported from `os` or `node:os`); a literal `/tmp` is not read. Parts
+    after it are string and number literals, names bound once to one of
+    them (module constants), `process.pid` and `path.sep`, joined with
+    `path.join`, `path.resolve`, `+` or a template literal. Names are
+    resolved by scope, so a parameter or local that shadows `os`, `fs` or
+    `path` is not mistaken for the module.
+  - >-
+    Reports, HIGH, `writeFile`, `writeFileSync`, `appendFile`,
+    `appendFileSync` and `createWriteStream` (from `fs`, `fs/promises`,
+    `fs.promises`, `graceful-fs` or `fs-extra`) unless the options set a
+    flag with `x`, `open` or `openSync` with a literal write flag, and
+    `mkdir` or `mkdirSync` with a literal `recursive: true`. Options held
+    in a variable, a spread or a non-literal flag are left alone, as are
+    reads and test files.
 
 source_refs:
   - path: skylos/rules/danger/calls.py
@@ -120,6 +176,10 @@ source_refs:
     symbol: "def _created_directory"
   - path: skylos/rules/danger/python_security_gaps.py
     symbol: "def _temp_root"
+  - path: skylos/visitors/languages/typescript/temp_paths.py
+    symbol: "def temp_path("
+  - path: skylos/visitors/languages/typescript/temp_paths.py
+    symbol: "def unsafe_use("
 
 fix:
   explanation: >-
@@ -150,6 +210,11 @@ false_alarms_and_suppression:
     - >-
       `mktemp()` used only to invent a name that is passed to a tool which
       creates the file exclusively itself is reported the same way.
+    - >-
+      In TypeScript and JavaScript, a write to a literal `/tmp/...` path,
+      a name built from a function parameter or a package version, and
+      `fs-extra` helpers such as `ensureDir` and `outputFile` are not
+      reported.
   suppress:
     - check: inline
       text: >-

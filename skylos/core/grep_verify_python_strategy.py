@@ -158,6 +158,23 @@ def _confirmed_qualified_references(
     return confirmed
 
 
+def _runs_file_as_main(grep_line: str, rel_file: str, simple_name: str) -> bool:
+    """A command line that runs ``rel_file`` with the Python interpreter.
+
+    Python executes the file as ``__main__``, so the command reads none of
+    its variables unless it names one.
+    """
+    content = _grep_line_content(grep_line)
+    if re.search(rf"\b{re.escape(simple_name)}\b", content):
+        return False
+    pattern = (
+        r"(?:^|[\s\"'`(;&|=])(?:[\w.+-]*/)*python(?:\d+(?:\.\d+)*)?"
+        r"(?:\s+-[A-Za-z]\S*)*\s+[\"']?(?:\./)?"
+        rf"{re.escape(rel_file)}(?![\w./-])"
+    )
+    return re.search(pattern, content) is not None
+
+
 def _only_attribute_reads(grep_line: str, simple_name: str) -> bool:
     """Every occurrence on this analysed source line is ``something.NAME``.
 
@@ -739,6 +756,12 @@ def multi_strategy_search(
             )
         if config_refs:
             _defs, usages = filter_grep_results(config_refs, finding)
+            if kind == "variable":
+                usages = [
+                    usage
+                    for usage in usages
+                    if not _runs_file_as_main(usage, rel_file, simple_name)
+                ]
             if usages:
                 results["config_references"] = limit_grep_evidence(
                     usages, max_per_strategy, strategy="config_references"

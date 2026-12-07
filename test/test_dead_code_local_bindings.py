@@ -253,6 +253,67 @@ def test_rebinding_an_import_reads_the_import_first(tmp_path):
     assert ("a.py", "temp") in _unused(tmp_path, "unused_variables")
 
 
+def test_a_local_import_that_rebinds_a_local_is_read_after_it(tmp_path):
+    _write(
+        tmp_path,
+        "a.py",
+        """
+        def load(base):
+            loader = base + "/pkg"
+            print(loader)
+            from importlib import import_module as loader
+            return loader("os")
+
+
+        def overwritten():
+            from json import dumps as encode
+            encode = repr
+            return encode(1)
+
+
+        def read_before(base):
+            reader = base
+            print(reader)
+            from pickle import loads as reader
+            return 1
+
+
+        def overwritten_in_a_block(items):
+            parse = None
+            from ast import literal_eval as parse
+            for parse in items:
+                pass
+            return parse
+
+
+        def overwritten_in_a_handler():
+            check = None
+            from shlex import quote as check
+            try:
+                raise ValueError
+            except ValueError as check:
+                pass
+            return check
+
+
+        print(
+            load("x"),
+            overwritten(),
+            read_before("y"),
+            overwritten_in_a_block([1]),
+            overwritten_in_a_handler(),
+        )
+        """,
+    )
+
+    unused = _unused(tmp_path, "unused_imports")
+    assert ("a.py", "import_module") not in unused
+    assert ("a.py", "dumps") in unused
+    assert ("a.py", "loads") in unused
+    assert ("a.py", "literal_eval") in unused
+    assert ("a.py", "quote") in unused
+
+
 def test_attribute_access_does_not_keep_a_local_but_keeps_a_class_attribute(tmp_path):
     _write(
         tmp_path,

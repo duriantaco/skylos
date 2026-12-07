@@ -23,6 +23,7 @@ from skylos.rules.config.gpu.compatibility import scan_gpu_compatibility
 from skylos.rules.config.kubernetes import scan_kubernetes
 from skylos.rules.config.kubernetes.model import load_project as load_yaml_project
 from skylos.rules.config.terraform.scanner import scan_terraform
+from skylos.rules.config.web import scan_subresource_integrity
 
 
 def _subfolder_repository(
@@ -66,6 +67,24 @@ def _subfolder_repository(
     return repository
 
 
+def _repository_workflows(repository: Path) -> list[Path]:
+    """Workflow files GitHub, Gitea and Forgejo run from the repository top."""
+    found: list[Path] = []
+    for forge in (".github", ".gitea", ".forgejo"):
+        folder = repository / forge
+        workflows = folder / "workflows"
+        if folder.is_symlink() or workflows.is_symlink() or not workflows.is_dir():
+            continue
+        found.extend(
+            path
+            for path in sorted(workflows.iterdir())
+            if path.suffix.lower() in {".yml", ".yaml"}
+            and path.is_file()
+            and not path.is_symlink()
+        )
+    return found
+
+
 def _repository_ci_findings(
     root: str | Path,
     *,
@@ -84,17 +103,9 @@ def _repository_ci_findings(
         if changed_files is None
         else {Path(os.path.abspath(repository / path)) for path in changed_files}
     )
-    candidates: list[tuple[Path, Any]] = []
-    github = repository / ".github"
-    workflows = github / "workflows"
-    if not github.is_symlink() and not workflows.is_symlink() and workflows.is_dir():
-        candidates.extend(
-            (path, scan_github_actions_file)
-            for path in sorted(workflows.iterdir())
-            if path.suffix.lower() in {".yml", ".yaml"}
-            and path.is_file()
-            and not path.is_symlink()
-        )
+    candidates: list[tuple[Path, Any]] = [
+        (path, scan_github_actions_file) for path in _repository_workflows(repository)
+    ]
     gitlab = repository / ".gitlab-ci.yml"
     if gitlab.is_file() and not gitlab.is_symlink():
         candidates.append((gitlab, scan_gitlab_ci_file))
@@ -125,7 +136,7 @@ def scan_config_files(
     changed_files: set[str] | None = None,
     ignore: set[str] | None = None,
     analysis_errors: list[dict[str, Any]] | None = None,
-    required_rules: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    required_rules: str | list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
     scan_paths: list[str] | tuple[str, ...] | None = None,
     configuration_coverage: dict[str, Any] | None = None,
     exclude_folders: list[str] | tuple[str, ...] | None = None,
@@ -201,6 +212,18 @@ def scan_config_files(
             ignore=ignore,
             scan_paths=scan_paths,
             exclude_folders=exclude_folders,
+        )
+    )
+    findings.extend(
+        scan_subresource_integrity(
+            root,
+            changed_files=changed_files,
+            ignore=ignore,
+            scan_paths=scan_paths,
+            exclude_folders=exclude_folders,
+            required_rules=required_rules,
+            analysis_errors=analysis_errors,
+            configuration_coverage=configuration_coverage,
         )
     )
     selection_values = (

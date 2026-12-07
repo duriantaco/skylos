@@ -126,8 +126,8 @@ how_skylos_decides:
     request code, expands event text into its script, or downloads the
     triggering run's artifacts. HIGH, on the `cache-mode` line.
   - >-
-    In the release check, steps with the same `uses:` text report once, on
-    the first line that contains it.
+    In the release check, each cache step is reported on its own `uses:`
+    line.
 
 source_refs:
   - path: skylos/rules/config/cicd/github_actions.py

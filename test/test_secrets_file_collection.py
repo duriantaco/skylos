@@ -345,6 +345,92 @@ def test_changed_unsafe_text_stays_incomplete_when_source_is_also_discovered(tmp
     assert result.get("analysis_warnings", []) == []
 
 
+def _unread_text_errors(result):
+    return [
+        error["file"]
+        for error in result["analysis_errors"]
+        if error["kind"] == "secret_text_unsafe_input"
+    ]
+
+
+@pytest.mark.parametrize("folder", [".", "packages/cli"])
+def test_document_linked_to_a_sibling_document_is_read_through_the_sibling(
+    tmp_path, monkeypatch, folder
+):
+    from skylos.analyzer import read_project_text_no_symlink
+
+    directory = make_fixture_directory(tmp_path, folder)
+    write_fixture(directory, "AGENTS.md", f"github_token: {TOKEN}\n")
+    (directory / "CLAUDE.md").symlink_to("AGENTS.md")
+    read_paths = []
+
+    def recording_read(root, path, **kwargs):
+        read_paths.append(os.path.basename(path))
+        return read_project_text_no_symlink(root, path, **kwargs)
+
+    monkeypatch.setattr("skylos.analyzer.read_project_text_no_symlink", recording_read)
+
+    result = _scan(tmp_path)
+
+    expected = os.path.normpath(os.path.join(folder, "AGENTS.md"))
+    assert _secret_locations(result) == {("SKY-S101", expected, 1)}
+    assert result["analysis_errors"] == []
+    assert result["analysis_summary"]["secrets_files_scanned"] == 1
+    assert "CLAUDE.md" not in read_paths
+
+
+@pytest.mark.parametrize(
+    ("link", "target"),
+    [
+        ("CLAUDE.md", "docs/AGENTS.md"),
+        ("notes.md", "notes.txt"),
+        ("CLAUDE.md", "missing.md"),
+    ],
+)
+def test_document_link_that_the_scan_cannot_cover_stays_incomplete(
+    tmp_path, link, target
+):
+    if not target.startswith("missing"):
+        write_fixture(tmp_path, target, f"github_token: {TOKEN}\n")
+    (tmp_path / link).symlink_to(target)
+
+    result = _scan(tmp_path)
+
+    assert _unread_text_errors(result) == [link]
+
+
+def test_explicitly_scanned_document_link_stays_incomplete(tmp_path):
+    write_fixture(tmp_path, "AGENTS.md", f"github_token: {TOKEN}\n")
+    (tmp_path / "CLAUDE.md").symlink_to("AGENTS.md")
+
+    result = _scan(tmp_path / "CLAUDE.md")
+
+    assert _secret_locations(result) == set()
+    assert _unread_text_errors(result) == ["CLAUDE.md"]
+
+
+def test_changed_document_link_to_a_sibling_stays_incomplete(tmp_path):
+    write_fixture(tmp_path, "app.py", "print('ok')\n")
+    write_fixture(tmp_path, "AGENTS.md", f"github_token: {TOKEN}\n")
+    link = tmp_path / "CLAUDE.md"
+    link.symlink_to("AGENTS.md")
+
+    result = _scan(tmp_path, changed_files={str(link)})
+
+    assert _secret_locations(result) == set()
+    assert _unread_text_errors(result) == ["CLAUDE.md"]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO paths require POSIX")
+def test_document_link_to_a_sibling_fifo_stays_incomplete(tmp_path):
+    os.mkfifo(tmp_path / "AGENTS.md")
+    (tmp_path / "CLAUDE.md").symlink_to("AGENTS.md")
+
+    result = _scan(tmp_path)
+
+    assert "CLAUDE.md" in _unread_text_errors(result)
+
+
 @pytest.mark.parametrize("with_source", [False, True])
 @pytest.mark.parametrize("parent_link", [False, True])
 def test_changed_unsafe_text_outside_target_is_reported_without_following(

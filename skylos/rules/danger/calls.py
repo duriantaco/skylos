@@ -16,7 +16,7 @@ from .module_namespace import module_name_for, module_rebinding
 from .builtin_bindings import builtin_references
 from .callable_bindings import callable_names
 from skylos.security.command_guard import scan_shell_command
-from skylos.security.sensitive_data import first_sensitive_name
+from skylos.security.sensitive_data import first_sensitive_name, sensitive_category
 from skylos.security.command_guard_types import (
     DATA_EXFIL_RULE,
     DESTRUCTIVE_RULE,
@@ -133,13 +133,13 @@ DANGEROUS_CALLS = {
         "SKY-D207",
         "MEDIUM",
         "Weak hash (MD5)",
-        {"security_optout": True},
+        {"security_optout": True, "digest_bytes": 16},
     ),
     "hashlib.sha1": (
         "SKY-D208",
         "MEDIUM",
         "Weak hash (SHA1)",
-        {"security_optout": True},
+        {"security_optout": True, "digest_bytes": 20},
     ),
     "random.random": (
         "SKY-D250",
@@ -1057,15 +1057,7 @@ def _call_low_risk_context(
             "detail": "the command is a fixed string with no input",
         }
     if opts.get("security_optout"):
-        names = _hash_input_names(node, opts.get("hash_data_index", 0))
-        if names is None:
-            return None
-        sensitive = first_sensitive_name(names)
-        if sensitive is None:
-            return {
-                "reason": "non-sensitive-hash-input",
-                "detail": "the hashed data is not a credential, identity or certificate",
-            }
+        return _weak_hash_low_risk_context(node, opts)
     kind = opts.get("constant_argument")
     if kind and _constant_argument_safely_proved(node, kind, filename, project_root):
         return {
@@ -1131,6 +1123,76 @@ def _hash_object_name(node: ast.Call) -> str | None:
         if isinstance(target, ast.Name):
             return target.id
     return None
+
+
+_NAME_DIGEST_MAX_BITS = 64
+_SECRET_CATEGORIES = frozenset({"credential", "certificate"})
+
+
+def _digest_slice(node: ast.Call) -> tuple[str, ast.Slice] | None:
+    """``<hash call>.hexdigest()[a:b]``: the digest method and the slice."""
+    method = getattr(node, "parent", None)
+    if not isinstance(method, ast.Attribute) or method.attr not in {
+        "digest",
+        "hexdigest",
+    }:
+        return None
+    call = getattr(method, "parent", None)
+    if not isinstance(call, ast.Call) or call.func is not method:
+        return None
+    sliced = getattr(call, "parent", None)
+    if not isinstance(sliced, ast.Subscript) or sliced.value is not call:
+        return None
+    if not isinstance(sliced.slice, ast.Slice) or sliced.slice.step is not None:
+        return None
+    return method.attr, sliced.slice
+
+
+def _truncated_digest_bits(node: ast.Call) -> int | None:
+    """``md5(data).hexdigest()[:12]`` or ``sha1(data).digest()[:8]``: the
+    number of bits the slice keeps, or None when the digest is not cut."""
+    found = _digest_slice(node)
+    if found is None:
+        return None
+    method, bounds = found
+    start = 0 if bounds.lower is None else _int_constant(bounds.lower)
+    stop = None if bounds.upper is None else _int_constant(bounds.upper)
+    if start is None or stop is None or not 0 <= start < stop:
+        return None
+    return (stop - start) * (4 if method == "hexdigest" else 8)
+
+
+def _int_constant(node: ast.AST) -> int | None:
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    return None
+
+
+def _weak_hash_low_risk_context(node: ast.Call, opts) -> dict | None:
+    """A weak hash over data that is neither a credential, an identity nor a
+    certificate (CodeQL reports only those), or a digest cut to 64 bits or
+    fewer: any hash that short has collisions after about 2**32 tries, so it
+    names things (a cache file, a fingerprint bucket) rather than protects
+    them, and a stronger algorithm would change nothing. A cut digest of a
+    credential or certificate stays reported."""
+    names = _hash_input_names(node, opts.get("hash_data_index", 0))
+    if names is None:
+        return None
+    if first_sensitive_name(names) is None:
+        return {
+            "reason": "non-sensitive-hash-input",
+            "detail": "the hashed data is not a credential, identity or certificate",
+        }
+    bits = _truncated_digest_bits(node)
+    full_bits = 8 * opts.get("digest_bytes", 16)
+    if bits is None or bits > _NAME_DIGEST_MAX_BITS or bits >= full_bits:
+        return None
+    if any(sensitive_category(name) in _SECRET_CATEGORIES for name in names):
+        return None
+    return {
+        "reason": "truncated-digest-name",
+        "detail": f"the digest is cut to {bits} bits and names data that is not a credential",
+    }
 
 
 def _hash_input_names(node: ast.Call, data_index: int = 0) -> list[str] | None:

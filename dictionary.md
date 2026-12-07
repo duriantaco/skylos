@@ -152,7 +152,7 @@ Rule IDs are unified across languages where the same vulnerability exists.
 | D211 | CRITICAL | SQL injection | Python, TS/JS, Go, Java, Kotlin, C#, PHP, Rust, audit | CWE-89 / A03 |
 | D212 | CRITICAL | Command injection. In TS/JS, `X.exec(...)` is a command sink only when the file loads a command-execution module: `child_process`, `node:child_process`, `shelljs`, or remote/container exec (`ssh2`, `node-ssh`, `dockerode`; there `conn`/`connection` are not treated as database handles unless a database driver is also loaded). Without one it is `RegExp.prototype.exec` or another library method; a proven RegExp receiver is never a command sink, nor is a receiver imported or required from a database package (`const { R } = require("redbean-node")`, `pg`, `mysql2`, `knex`, `sequelize`, `typeorm`, `kysely`, `drizzle-orm`, ...). A TS/JS `exec` whose whole command is a string literal gets `low_risk_context.reason = "constant-argument"` (kept in JSON and gates, left out of the default listing), as for D203/D209 | Python, TS/JS, Go, Java, Kotlin, C#, PHP, Rust, Ruby (explicit Kernel calls), Dart, Shell, audit | CWE-78 / A03 |
 | D215 | HIGH | Path traversal and archive extraction traversal | Python, TS/JS, Go, Java, Kotlin, C#, PHP, Rust, Dart, Shell | CWE-22 / A01 |
-| D216 | CRITICAL | Server-side request forgery | Python, TS/JS, Go, Java, Kotlin, C#, PHP, Rust, Dart, Shell, audit | CWE-918 / A10 |
+| D216 | CRITICAL | Server-side request forgery. TypeScript and JavaScript report HIGH for proven request flow and MEDIUM review for unresolved destinations | Python, TS/JS, Go, Java, Kotlin, C#, PHP, Rust, Dart, Shell, audit | CWE-918 / A10 |
 | D213 | HIGH | Hugging Face `trust_remote_code=True`: loading the model or dataset imports and runs Python files from its repository. MEDIUM when `revision=` pins a commit SHA or the path is a local directory; a non-literal value is the caller's choice and is not reported | Python | CWE-94, CWE-829 / A08 |
 | D217 | CRITICAL | Raw SQL / ORM SQL injection: Django `.objects.raw()`, `QuerySet.extra()` (`select` values, `where`/`tables`/`order_by` entries) and `RawSQL()`, peewee `Model.raw()`. SQLAlchemy `text()` and pandas `read_sql` are reported once, as D211 | Python | CWE-89 / A03 |
 | D218 | MEDIUM | Conditional URL scheme audit; unresolved cases are diagnostics | Python | CWE-918 |
@@ -160,9 +160,9 @@ Rule IDs are unified across languages where the same vulnerability exists.
 | D223 | MEDIUM | Undeclared third-party dependency | Python | supply-chain |
 | D226 | CRITICAL | XSS: unsafe DOM or HTML rendering (Go: request input converted to an `html/template` safe type such as `template.HTML`; Java/Kotlin: request data written to a servlet response writer (HIGH), Kotlin also Ktor `respondText(..., ContentType.Text.Html)`; C#: request input in `HtmlString`, `Html.Raw` or `MarkupString`, HIGH; PHP: Drupal `Markup::create()` and Blade `{!! !!}` of request data, HIGH; TS/JS: Angular `DomSanitizer.bypassSecurityTrust*` of a non-constant value, HIGH from the URL or browser storage, MEDIUM otherwise) | Python, TS/JS, Go, Java, Kotlin, C#, PHP, audit | CWE-79 / A03 |
 | D227 | HIGH | XSS: unsafe template rendering | Python | CWE-79 / A03 |
-| D228 | HIGH | XSS: unescaped HTML output (Go: request input written to an HTML HTTP response; PHP: request data printed by `echo`, `print`, `<?= ?>`, `printf`, `die`/`exit`, `print_r`/`var_export`/`var_dump`; Rust: request data inserted by `format!`/`write!` into a template with HTML markup) | Python, TS/JS, Go, C#, PHP, Rust | CWE-79 / A03 |
+| D228 | HIGH or MEDIUM review | XSS: unescaped HTML output (Python helpers using only bare parameters of unknown origin get MEDIUM review; Go: request input written to an HTML HTTP response; PHP: request data printed by `echo`, `print`, `<?= ?>`, `printf`, `die`/`exit`, `print_r`/`var_export`/`var_dump`; Rust: request data inserted by `format!`/`write!` into a template with HTML markup) | Python, TS/JS, Go, C#, PHP, Rust | CWE-79 / A03 |
 | D229 | CRITICAL | XPath injection: request data in a `javax.xml.xpath.XPath` `compile`/`evaluate` expression or dom4j `DocumentHelper.createXPath` | Java | CWE-643 / A03 |
-| D230 | HIGH | Open redirect (Java/Kotlin: Spring `"redirect:"` views, `RedirectView`, servlet `sendRedirect`; Kotlin also Ktor `respondRedirect`) | Python, TS/JS, Go, Java, Kotlin, C#, audit | CWE-601 / A01 |
+| D230 | HIGH | Open redirect (Java/Kotlin: Spring `"redirect:"` views, `RedirectView`, servlet `sendRedirect`; Kotlin also Ktor `respondRedirect`). An unresolved TypeScript or JavaScript target stays in non-blocking review | Python, TS/JS, Go, Java, Kotlin, C#, audit | CWE-601 / A01 |
 | D231 | HIGH | CORS misconfiguration: wildcard origin with credentials; wildcard origin (`CORSMiddleware`, flask-cors) in a module whose app has state-changing routes without an auth guard (reported on the origin setting; HIGH when one of those routes is a SKY-D283 privileged route, MEDIUM otherwise; open means the SKY-D283 test without the action word); a literal `Access-Control-Allow-Origin: *` key in a response dict (any module); a header (dict, subscript or `set`/`add`/`setdefault`, including an f-string) echoing the request's `Origin` without a membership, equality or `fullmatch` allowlist check that guards the header, an early reject or a reset to a fixed origin, or a same-module helper returning such a check. A substring test against a string, a prefix check, an ignored result, the wrong branch, a `fullmatch` pattern with a `.*`/`.+` run, or an allowlist containing `*` or `null` does not count. A wildcard middleware in a module that only serves reads, or whose routes something may authenticate, is not reported | Python | CWE-942 / A05 |
 | D232 | CRITICAL | JWT verification disabled or unsafe algorithm | Python | A02 |
 | D233 | MEDIUM-CRITICAL | Unsafe deserialization: `marshal.load(s)`, `shelve.open`, `jsonpickle.decode`, `dill.load(s)`, `dill.Unpickler`; Java `XMLDecoder`, XStream `fromXML` with `AnyTypePermission` (HIGH, CRITICAL with request data) or without explicit type permissions (MEDIUM, HIGH with request data: XStream has an allowlist by default from 1.4.18), SnakeYAML `load` without `SafeConstructor` (MEDIUM, HIGH with request data: safe by default from SnakeYAML 2.0), Jackson `enableDefaultTyping` or `activateDefaultTyping` with `LaissezFaireSubTypeValidator`, `@JsonTypeInfo(use = Id.CLASS/MINIMAL_CLASS)` (MEDIUM), Kryo `setRegistrationRequired(false)`; C# `BinaryFormatter`, `SoapFormatter`, `NetDataContractSerializer`, `LosFormatter` and `ObjectStateFormatter` deserialization (HIGH, CRITICAL with request data), Json.NET `TypeNameHandling` other than `None` (HIGH, MEDIUM with a `SerializationBinder`), `new JavaScriptSerializer(new SimpleTypeResolver())` (HIGH); TS/JS `node-serialize` `unserialize`, `serialize-to-js` `deserialize` and `funcster` `deepDeserialize` of a non-literal (HIGH, CRITICAL with request data) and js-yaml 3 `load`/`loadAll` of request data (HIGH) | Python, Java, Kotlin, C#, TS/JS, Rust | CWE-502 / A08 |
@@ -180,7 +180,6 @@ Rule IDs are unified across languages where the same vulnerability exists.
 | D245 | HIGH | Dynamic `require()` with variable argument | TS/JS | CWE-94 / A03 |
 | D246 | HIGH | JWT decode without verification | TS/JS | CWE-347 / A02 |
 | D247 | MEDIUM | CORS wildcard origin | TS/JS | CWE-942 / A05 |
-| D248 | MEDIUM | Hardcoded internal URL. Not reported in test code or in test-runner configuration (`cypress.config.ts`, `playwright.config.ts`, `jest.config.js`, `karma.conf.js` and the like) | TS/JS | CWE-798 |
 | D250 | MEDIUM | Insecure randomness for security-sensitive values | Python, TS/JS, Go, Java | CWE-330 |
 | D251 | HIGH | Sensitive data in logs | Python, TS/JS, Rust | CWE-532 |
 | D252 | MEDIUM | Insecure cookie flags, including Rust session cookies added to a cookie jar without Secure. | Python, TS/JS, Go, Java, Rust | CWE-614 |
@@ -207,7 +206,7 @@ Rule IDs are unified across languages where the same vulnerability exists.
 | D386 | HIGH | OpenSSL encrypts new data with DES, RC2 or RC4, or RustCrypto CBC encrypts with single DES. | Rust | CWE-327 |
 | D387 | HIGH | A rusqlite or SQLx write binds an exposed SecretString to a password column. | Rust | CWE-256 |
 | D388 | HIGH | A JWT signing key or AES-GCM key is fixed in source. | Rust | CWE-321 |
-| D389 | MEDIUM | Unescaped request text is placed between fixed parts of a regular expression. | Rust | CWE-74 |
+| D389 | MEDIUM | Unescaped request text is placed between fixed parts of a regular expression. In TS/JS, request text anywhere in the pattern of `new RegExp()`/`RegExp()` (a whole pattern too: JS regexes backtrack, so it is also ReDoS); a `replace`, lodash `escapeRegExp`, other-file helpers, literal allowlists, a rejecting lookup in a server-side collection (`if (!handlers[name]) return`) and test files are not reported. | Rust, TS/JS | CWE-74 |
 | D390 | HIGH | A Rust request supplies a buffer capacity for a String or integer Vec. | Rust | CWE-789 |
 | D391 | HIGH | An exposed `secrecy::SecretString` appears in the path or query of a dispatched reqwest request. | Rust | CWE-598 |
 | D392 | MEDIUM | A Rust `log` or `tracing` message displays decoded request text that can contain line breaks. | Rust | CWE-117 |
@@ -242,8 +241,11 @@ do not count it (`--all-advice` or naming the rule lists it). This covers
 Python D215/D324/D325 whose caller provenance stopped `incomplete` ("callers
 not visible"), the TS/JS `fetch`/axios D216 pattern on a URL no request data
 reaches, shell D212/D215/D216 whose only source is the script's own
-command-line arguments, and Rust D212/D215 whose only inputs are environment
-variables, command-line arguments or a function's parameters
+command-line arguments (a command substitution that no tainted text reaches,
+such as `$(date +%s)`, or one that only prints its arguments through `tr`, or
+`grep`/`cut` without a file operand, keeps that source; a shell function's
+`$1` carries the sources its call sites pass), and Rust D212/D215 whose only
+inputs are environment variables, command-line arguments or a function's parameters
 (`metadata.rust_source = "operator_input"`). Python sink findings (D201-D217, D226-D230, D233,
 D245, D265, D324-D326, D357) inside a statement that follows an unconditional
 `return`, `raise`, `continue` or `break` in the same block are not reported:
@@ -463,9 +465,17 @@ local provenance record includes `validation_uncertainty`; this does not
 change severity, source evidence or gate behavior.
 A path whose only proven source is the program operator (a CLI
 argument or environment variable) is suppressed, unless a project process
-launch passes untrusted arguments. An exclusive create (`open(p, "x")`,
-`os.open` with the `os` module's `O_CREAT | O_EXCL`) cannot follow a final
-symlink, so D324/D325 skip it while D215 still checks it.
+launch passes untrusted arguments. `x.parse_args()` on a parser one file
+cannot type (built by a helper, configured with subparsers or defaults) is
+traced through the project like a naming convention: an argparse parser or
+subclass is operator input, a flask-restful/flask-restx `reqparse` or webargs
+parser is request data, any other parser is unknown, and an argument vector
+or namespace passed explicitly keeps its own sources. An exclusive create
+(`open(p, "x")`, `os.open` with the `os` module's `O_CREAT | O_EXCL`) cannot
+follow a final symlink, so D324/D325 skip it while D215 still checks it. A
+later read or write of the same unchanged name in the same block, after such
+a create on every path to it, accesses the file the program created and is
+skipped too.
 An `os.open` call proven to include the native `O_DIRECTORY` flag and only
 read access opens a directory descriptor, so it is not a D325 file-content
 read. D215 still checks its path; unknown flags and a fallback such as
@@ -618,7 +628,13 @@ one value: a `const`, or a `let`/`var` that is the name's only binding, found
 by lexical scope (also inside template substitutions and `+` chains). A URL
 built only from literals and such names (conditionals included when every
 branch is), or one whose literal `scheme://host/` prefix fixes the host, is not
-reported; a bound call, member, `||`/`??` or `new URL(...)` value is dynamic. A name assigned anywhere in the file, shadowed
+reported; neither is a literal host followed by a port the code fills in and
+then `/`, `?`, `#` or the end (`` `http://127.0.0.1:${port}/health` ``),
+because only a value carrying `@` could move that host and request data in
+the port is still reported by request taint. A bound call, member, `||`/`??`
+or `new URL(...)` value is dynamic. A `let`/`var` assigned anywhere in the
+file (a `const` cannot be reassigned, so an assignment to a same-named
+variable in another function does not unresolve it), a name shadowed
 by a parameter, loop or `catch` variable, destructured, imported, hoisted by a
 `var` next to other bindings, or in a file using `eval`/`with` is not resolved,
 except a name imported by name from a project module (`./x`, `@/x`, `~/x`,
@@ -742,6 +758,12 @@ without the `m` flag (any rule). An allowlist read from the environment, a
 mutated array, or a check that only logs is not a guard. A literal
 `scheme://host/` or relative-path prefix (`/users/` + id, not `/` alone) keeps
 D216 and D230 quiet; `new URL('/path', request.url)` stays on the site.
+The D230 pattern reads a redirect target through a `const`; a `const` URL
+object (`new URL('/path', request.url)` or `new URL('https://host/path')`)
+keeps its origin when it is not exported and every use reads it, changes
+only `searchParams`, `search`, `hash` or `pathname`, or passes it to a
+`.redirect()` call. Writing its `href`, `host`, `protocol` or `port`, or
+handing it to any other function, cancels the proof.
 
 TS/JS D238 (NoSQL injection, CWE-943) checks files that import `mongoose`,
 `mongodb`, `@nestjs/mongoose`, `@typegoose/typegoose`, `mongojs` or `monk`.
@@ -894,7 +916,20 @@ import(m)')`).
 TS/JS D248 does not report a `localhost` literal that is only the base of
 `new URL(value, 'https://localhost')` (also as a ternary branch, or through a
 `const` whose every use is that base argument): the base parses a relative
-path and is never contacted.
+path and is never contacted. Nor does it report a target in the `proxy` table
+of a dev-server option (Vite `server`/`preview`, webpack and Vue CLI
+`devServer`), which only the local development server uses, or a template
+whose port is not a constant (`` `http://127.0.0.1:${port}/health` ``) in a
+file that runs in Node and never in a browser (a `#!` line, a Node built-in
+import or `import 'server-only'`): such code reaches its own machine on
+purpose. A constant port counts like a literal.
+
+TS/JS D226 reads `JSON.stringify(value)` (optionally `(value, null, n)`) as
+fixed text when the value is literals, names bound to them, and object or
+array literals of them; an object or array held by a `const` counts only when
+the name is not exported and every use is a `JSON.stringify()` argument. The
+serialized text keeps `<`, so a constant holding `</script>` markup is still
+reported.
 
 TS/JS D207 also reports the `md5` npm package (`blueimp-md5`, `js-md5`)
 called in a statement about a token, password, secret, session, nonce, salt,
@@ -1117,7 +1152,7 @@ Skylos does not execute pytest or load `conftest.py` to resolve these values.
 | D345 | HIGH | Mutable Hugging Face artifact revision | Python |
 | D346 | HIGH | Flask debug mode enabled | Python |
 | D347 | MEDIUM | Unsafe logging config listener | Python |
-| D348 | HIGH | Insecure temporary filename: `tempfile.mktemp()`, or `os.makedirs`/`Path.mkdir` with `exist_ok=True` on a fixed directory under the shared temp root. The root is a literal `/tmp` or `/var/tmp`, or `tempfile.gettempdir()`, followed through `os.path.join`, `Path(...) / "name"`, an f-string, a local name, a `self` attribute set in the same function, and an `a or default` or conditional default. Every component after the root must be a constant; a random, caller-supplied or otherwise unknown component is not reported | Python |
+| D348 | HIGH | Insecure temporary filename: `tempfile.mktemp()`, or `os.makedirs`/`Path.mkdir` with `exist_ok=True` on a fixed directory under the shared temp root. The root is a literal `/tmp` or `/var/tmp`, or `tempfile.gettempdir()`, followed through `os.path.join`, `Path(...) / "name"`, an f-string, a local name, a `self` attribute set in the same function, and an `a or default` or conditional default. Every component after the root must be a constant; a random, caller-supplied or otherwise unknown component is not reported. TS/JS: a path under `os.tmpdir()` (or `tmpdir` from `os`/`node:os`; a literal `/tmp` is not read) built only from literals, names bound once to one, `process.pid` and `path.sep` with `path.join`/`path.resolve`, `+` or a template literal, and then written by `fs` `writeFile(Sync)`/`appendFile(Sync)`/`createWriteStream` (also `fs/promises`, `fs.promises`, `graceful-fs`, `fs-extra`) without an `x` flag, opened by `open(Sync)` with a literal write flag, or created by `mkdir(Sync)` with a literal `recursive: true`. `mkdtemp`, `randomUUID`, `randomBytes` and parameter parts, unreadable options, reads and test files are not reported | Python, TS/JS |
 | D349 | CRITICAL | Server-side template injection (request data compiled as Jinja template source; Java Velocity `evaluate`, FreeMarker `new Template(...)` source, `StringTemplateLoader.putTemplate`, Groovy `TemplateEngine.createTemplate`; PHP Drupal `inline_template` render arrays) | Python, Java, PHP |
 | D355 | HIGH | Jinja environment with omitted or explicitly disabled autoescape | Python |
 | D356 | MEDIUM | Cleartext outbound HTTP request. In Rust, a reqwest request targets a literal HTTP URL and carries Basic, Bearer or Authorization credentials. | Python, Rust |
@@ -1155,8 +1190,11 @@ D379 parses each literal pattern and counts the steps of a backtracking matcher
 inside Skylos on generated inputs of growing length; nothing from the scanned
 project runs. It reports only measured growth, so a pattern that merely looks
 nested (`(\d+\.)+`) is not reported, and quadratic patterns are not reported.
-Patterns built at run time, unknown flags, back-references, look-behind and
-scoped inline flags give no verdict. `re.compile`, `re.match` and
+The generated inputs also take each optional part and the later branches of an
+alternation, so overlap that only an optional part reaches, such as a bare
+attribute value that also accepts quotes (`(?:=(?:"[^"]*"|[^\s>]+))?`), is
+measured too. Patterns built at run time, unknown flags, back-references,
+look-behind and scoped inline flags give no verdict. `re.compile`, `re.match` and
 `re.fullmatch` are measured as one attempt from the start of the text; the
 other `re` functions as a search over every start position. It does not prove
 that attacker-controlled text reaches the pattern.
@@ -1201,6 +1239,15 @@ No provider defaults or variable defaults are treated as observed cloud state.
 Kubernetes workload policies read literal YAML Pod specifications and standard
 workload templates, including init and ephemeral containers. They report
 privileged containers, host namespace sharing and mounted sensitive host paths.
+D421 reports a container or init container in a literal Pod, Deployment,
+StatefulSet, DaemonSet, ReplicaSet, Job or CronJob when neither it nor its pod
+sets any `securityContext`. It stays silent for files with template syntax,
+Helm charts, Windows pods and test, example or documentation folders, and for
+the whole repository when a Kustomize patch, component or transformer, a kpt
+mutator, a ytt overlay, Helmfile patches, an admission policy (Kyverno,
+Gatekeeper mutation, Kubewarden, jsPolicy, a mutating webhook or admission
+policy, PodSecurityPolicy, OpenShift) or a Flux or Argo CD manifest could
+change what is applied.
 They do not render Helm charts, query a cluster or evaluate admission policies.
 Ambiguous YAML, unsupported workload kinds and unresolved mount relationships
 remain incomplete in `analysis_summary.configuration_coverage.kubernetes`;
@@ -1221,15 +1268,17 @@ Read-only mounts can still expose sensitive data or container-runtime sockets.
 | D409 | HIGH | Kubernetes container explicitly privileged | Kubernetes YAML |
 | D410 | HIGH | Kubernetes workload explicitly shares host PID, IPC or network namespace | Kubernetes YAML |
 | D411 | HIGH | Kubernetes container mounts a sensitive host directory or container-runtime socket | Kubernetes YAML |
+| D421 | LOW | Kubernetes container or init container with no `securityContext` at container or pod level, so privilege escalation stays allowed and the image's own user (often root) runs it | Kubernetes YAML |
+| D422 | LOW | A hand-written `.html`/`.htm` page loads a script or stylesheet from a public CDN that never changes a published version's files (cdnjs, jsDelivr `/npm/`, unpkg, Google Hosted Libraries, code.jquery.com, BootstrapCDN) at one exact `x.y.z` version over `https`, without an `integrity` attribute. Ranges, `latest`, query strings, font and tag-manager services, first-party or relative URLs, inline scripts, page fragments, templates, generated pages, tests and vendored or build output are not reported | HTML |
 | D413 | MEDIUM | An Envoy downstream HTTP/1 listener explicitly enables `allow_chunked_length`. Review how the other proxies on this route interpret request framing. | Envoy YAML |
 | D414 | MEDIUM | A saved Terraform plan releases an S3 bucket name while a matching Route 53 CNAME survives. A delete-before-create replacement can leave a temporary gap. Run `skylos rules terraform-plan plan.json` before applying the plan. | Terraform plan JSON / AWS |
 | D290 | HIGH | Dangerous trigger (`pull_request_target`, `workflow_run`). `issue_comment` counts only when a job that accounts without write access can start checks out pull request code (a `refs/pull/` ref, a step output assigned the pull request's head ref or SHA, `gh pr checkout`, a `git fetch` of a pull ref) and then runs it (a later command, `run:` step or local action) while holding a write or undeclared token, secrets, a write-capable `cache-mode` or a possibly self-hosted runner. Reach follows the job's `if:` and `needs`. Only a verified permission check stops outsiders: a known check action (actions-cool/check-user-permission with `error-if-missing: true`, prince-chrismc/check-actor-permissions-action, sushichop/action-repository-permission without `relax`, xt0rted/slash-command-action, lannonbr/repo-permission-check-action, skjnldsv/check-actor-permission, TheModdingInquisition/actions-team-membership, as their sources fail) that demands more than read access of the triggering account, or a script that looks the permission or association up and exits non-zero, with no `continue-on-error` and a later step that runs only on success; or a known check whose 'allowed' output the later step's `if:` requires. An action or step whose name or text only mentions permissions does not count, and a needed job gates only through such a failing check. `github.event.pull_request` and `github.head_ref` are empty on comment runs, so a checkout of them gets the default branch. | GitHub Actions |
 | D291 | MEDIUM-HIGH | Missing or excessive permissions. A job's own `permissions` replaces the workflow's, so workflow-level values are judged by the jobs that inherit them: missing permissions are one finding per workflow naming those jobs (none when every job declares its own), `read-all`/`write-all` need an inheriting job, and a workflow-level `X: write` needs two (with one it is already job-scoped). A job's own `read-all`/`write-all` is reported on that job | GitHub Actions |
-| D292 | HIGH (LOW for GitHub-owned) | Unpinned action or reusable workflow (not a full commit SHA). Valid same-repository job calls using `./.github/workflows/...` or `$/.github/workflows/...` already select the caller's commit and need no additional SHA pin. GitHub-owned `actions/*` and `github/*` at a tag or branch are LOW (GitHub runs the workflow and owns them); a path with `.`, `..` or empty segments gets no such discount. Every other owner, dynamic `${{ }}` refs and refs with no `@` are HIGH | GitHub Actions |
+| D292 | HIGH (LOW for GitHub-owned) | Unpinned action or reusable workflow (not a full commit SHA). Valid same-repository job calls using `./.github/workflows/...` or `$/.github/workflows/...` already select the caller's commit and need no additional SHA pin, and so does a step action written as `$/path` (no `@`, expression or dot segment), which GitHub resolves in the same repository at the running commit. Each `uses:` is reported at its own line, so a repeated reference is reported once per step. GitHub-owned `actions/*` and `github/*` at a tag or branch are LOW (GitHub runs the workflow and owns them); a path with `.`, `..` or empty segments gets no such discount. Every other owner, dynamic `${{ }}` refs and refs with no `@` are HIGH. Also applied to Gitea (`.gitea/workflows`) and Forgejo (`.forgejo/workflows`) workflows: a full SHA-1 or SHA-256 commit pins; a bare `owner/repo@ref` is graded as on GitHub; a full `https://` URL is LOW only for `actions/*` and `github/*` on github.com, `actions/*` on gitea.com and `actions/*` and `forgejo/*` on code.forgejo.org and data.forgejo.org, HIGH for any other host or owner; local `./`, `../`, `$/` and `builtin:` actions and `${{ }}` refs are not reported | GitHub Actions, Gitea, Forgejo |
 | D293 | MEDIUM | Checkout persists credentials where they can reach someone new: a later `actions/upload-artifact` of the checkout (`.git` included: before v4.4, or with `include-hidden-files: true`, or a SHA pin), a pull request's code checked out in a job accounts without write access can start, or an explicitly write-scoped token beside a later third-party action. GitHub-owned and local actions already hold the token; an undeclared token scope is D291's finding | GitHub Actions |
 | D294 | HIGH-LOW | Template injection: a `${{ }}` expression in code (`run:`, container and service `options`, code inputs of known actions such as `actions/github-script` `script`) whose value an attacker can shape. Each expression is parsed (`format()`, `toJSON()`, `fromJSON()`, `join()`, `case()` values, `a && b || c`, `github['event']`); a comparison or `contains()` result is not a value. What a context can hold comes from GitHub's webhook payload schemas (PR number or SHA: fixed, not reported). `env` and `matrix` values are followed to the expressions that set them; step outputs to the `$GITHUB_OUTPUT` line that writes them (a direct `${{ }}` or a `$VAR` from `env`), job outputs through `needs`, and reusable-workflow inputs to the local callers that pass them. A payload field counts only for the events that carry it (`github.event.inputs` exists on `workflow_dispatch`, `head_commit` on `push`); base-repository, organization and installation fields are set by maintainers. Severity is who can make the job run: HIGH (MEDIUM for structured text) when an account without write access can, after `if:`/`needs` gates; MEDIUM when it is not known (composite actions, reusable workflows without a local caller); LOW when only writers can or a fork's own sandboxed `pull_request` run sets it. Writer-set values not listed as untrusted by GitHub (`github.ref`, `ref_name`, `base_ref`, `vars.*`) and step/job outputs are not reported. Following GitHub's hardening guide, an event payload field is attacker text only when its name ends with `body`, `default_branch`, `email`, `head_ref`, `label`, `message`, `name`, `page_name`, `ref` or `title` (plus `head_branch`, a branch name); logins, node ids, SHAs, URLs, states and other GitHub-formatted values cannot carry shell syntax and are not reported, nor is the base side of a pull request (`pull_request.base.*`, a branch of the target repository). An expression whose every value is set by maintainers (`workflow_dispatch` inputs, `release` and `repository_dispatch` payloads) or by a caller not visible here gets `low_risk_context.reason = "no-outsider-input"`: kept in JSON and gates as hygiene, left out of the default listing | GitHub Actions |
 | D295 | HIGH | Self-hosted runner exposure | GitHub Actions |
-| D296 | MEDIUM | Unpinned container image | GitHub Actions |
+| D296 | MEDIUM | Unpinned container image (HIGH with no tag or `latest`). Also applied to Gitea and Forgejo job containers, services and `docker://` actions; a Forgejo image with no registry path or on an `lxc` runner is an LXC template and is skipped | GitHub Actions, Gitea, Forgejo |
 | D297 | HIGH | Secrets inheritance into reusable workflow | GitHub Actions |
 | D298 | MEDIUM | Overprovisioned secrets | GitHub Actions |
 | D299 | MEDIUM | Secret used outside protected environment in a job that accounts without write access can start (`issues`, `issue_comment`, `pull_request_target`, `discussion`, review events, `workflow_run` after a fork-reachable run), after the job's `if`, `needs` and approval environment are applied. Writer-started events and `pull_request` (no secrets for forks) are not reported | GitHub Actions |
@@ -1245,7 +1294,7 @@ Read-only mounts can still expose sensitive data or container-runtime sockets.
 | D309 | HIGH | Broad secret environment exposure. A secret named for a location, setting or identifier (`*_URL`, `*_REGION`, `*_ID`) with no credential word is kept but hidden by default (`non-credential-secret`), as for D299 | GitHub Actions |
 | D310 | HIGH | OIDC token exposed to local build script | GitHub Actions |
 | D311 | MEDIUM | Lax artifact upload | GitHub Actions |
-| D312 | MEDIUM | JavaScript install scripts in CI | GitHub Actions |
+| D312 | MEDIUM or LOW review | JavaScript CI install permits dependency scripts under the effective package-manager policy. Unresolved Bun default trust is a non-blocking review item | GitHub Actions |
 | D313 | LOW | Privileged job missing a bounded timeout while reachable accounts without write access can run pull request code. The default is 360 minutes on both GitHub-hosted and self-hosted runners; trusted jobs and jobs that do not run PR code are not reported | GitHub Actions |
 | D350 | MEDIUM-CRITICAL | AI agent on an untrusted trigger with no actor gate | GitHub Actions |
 | D351 | MEDIUM-CRITICAL | AI agent action's write-access check widened (`*`) | GitHub Actions |
@@ -1753,7 +1802,7 @@ The Go engine may emit `SKY-G` IDs. Cross-language equivalents are remapped to
 | Go Output | Unified ID | Vulnerability |
 |:---|:---|:---|
 | SKY-G203 | SKY-G203 | Defer in loop / resource leak risk |
-| SKY-G206 | SKY-G206 | Unsafe package usage |
+| SKY-G206 | SKY-G206 | Unsafe package calls. Verified generated protobuf descriptor conversions stay visible for review and outside gate counts |
 | SKY-G207 | SKY-D207 | Weak MD5 |
 | SKY-G208 | SKY-D208 | Weak SHA1 |
 | SKY-G209 | SKY-D250 | Weak random source |
@@ -1768,6 +1817,7 @@ The Go engine may emit `SKY-G` IDs. Cross-language equivalents are remapped to
 | SKY-G228 | SKY-D228 | XSS: request input written to an HTML response |
 | SKY-G260 | SKY-G260 | Unclosed resource |
 | SKY-G280 | SKY-G280 | Weak TLS version |
+| SKY-G290 | SKY-G290 | Decompression without a size limit: `io.Copy`/`io.CopyBuffer` reads a `compress/gzip`, `zlib`, `flate`, `bzip2` or `lzw` reader, or an `archive/zip` entry's `Open()`, to the end (MEDIUM, CWE-409). Not reported for a reader wrapped in `io.LimitReader`/`io.LimitedReader`/`http.MaxBytesReader`, `io.CopyN`, `io.Discard` or a hash as destination, embedded or literal compressed input (`//go:embed`, string or byte-slice literals, `bytes.NewReader` of one, a buffer the function compressed into), a ZIP entry whose declared uncompressed size is checked against a constant limit before it is opened, `io.ReadAll`, and test-support or generated files |
 | SKY-G305 | SKY-D215 | Archive extraction path traversal |
 
 ## AI Defects
@@ -2082,6 +2132,11 @@ name); an earlier re-raise that keeps a later handler away is not reported, nor
 is `except*`, nor clauses with a comment in them (a documented placeholder).
 
 ## Quality, Structure, Architecture, and Performance
+
+`SKY-D248` reports hard-coded localhost URLs in TypeScript and JavaScript as
+LOW portability advice with `--quality`. These findings stay outside
+quality gate counts. Known test files and test-runner configuration are
+outside its scope.
 
 `SKY-L040`–`SKY-L043` add static Python test-quality review. They select directly
 declared pytest tests under configured collection or proven unittest bases,
@@ -2760,6 +2815,10 @@ file-level I/A/D optional with `--all-advice`; explicit enforcement and raw
 report/gate policy remain unchanged.
 
 ## Dead Code and Reachability
+
+`SKY-U002` records a direct import with an unresolved fixture provider in a
+pytest test module as uncertain. Ordinary imports with proven absence of
+use remain eligible for reporting.
 
 TS/JS namespace imports keep only the exports selected by static member reads
 such as `api.render()` and `api["render"]`, including stable `const` aliases and

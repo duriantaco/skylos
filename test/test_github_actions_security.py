@@ -97,12 +97,7 @@ on: pull_request
 jobs:
   one:
     runs-on: ubuntu-latest
-    steps:
-      - uses: someorg/action@v1
-  two:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: someorg/action@v1
+    steps: [{uses: someorg/action@v1}, {uses: someorg/action@v1}]
 """.lstrip(),
         encoding="utf-8",
     )

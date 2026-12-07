@@ -71,10 +71,13 @@ from skylos.rules.secrets import (
     SECRET_CONFIG_SUFFIXES as _SECRET_CONFIG_SUFFIXES,
     SECRET_FILE_NAMES as _SECRET_FILE_NAMES,
     SECRET_ONLY_FILE_SUFFIXES as _SECRET_ONLY_FILE_SUFFIXES,
+    SECRET_TEXT_FILE_SUFFIXES as _SECRET_TEXT_FILE_SUFFIXES,
     file_starts_like_shell_script as _file_starts_like_shell_script,
     is_aws_credential_path as _is_aws_credential_path,
+    is_client_exposure_context as _is_client_exposure_context,
     is_provider_only_secret_name as _is_provider_only_secret_name,
     is_secret_scan_name as _is_secret_scan_name,
+    is_test_secret_path as _is_test_secret_path,
     may_be_shell_script as _may_be_shell_script,
 )
 from skylos.rules.secrets import scan_ctx as _secrets_scan_ctx
@@ -163,6 +166,7 @@ _OPTIONAL_RUN_STATE_ATTRIBUTES = (
     "_language_engine_reports",
     "_module_root_path",
     "_project_root",
+    "_pytest_import_lookup",
     "pattern_trackers",
     "_global_abc_classes",
     "_global_protocol_classes",
@@ -972,7 +976,39 @@ def _walk_secret_config_dir(target: Path, root: Path, excluded: set[str] | None)
             kept.append(dirname)
         dirnames[:] = kept
         for filename in filenames:
-            yield base / filename
+            path = base / filename
+            if not _links_to_sibling_text(path, root, excluded):
+                yield path
+
+
+def _links_to_sibling_text(path: Path, root: Path, excluded) -> bool:
+    # The walk reads the sibling on its own under the same path rules, so the
+    # link adds no unread text. The link itself is never opened.
+    target = _sibling_text_link_target(path)
+    return (
+        target is not None
+        and _resolve_secret_config_candidate(target, root) == target
+        and not should_exclude_path(target, root, excluded)
+        and _secret_path_rules(path, root) == _secret_path_rules(target, root)
+    )
+
+
+def _sibling_text_link_target(path: Path) -> Path | None:
+    suffix = path.suffix.lower()
+    if suffix not in _SECRET_TEXT_FILE_SUFFIXES or not path.is_symlink():
+        return None
+    try:
+        target = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if target.parent != path.parent or target.suffix.lower() != suffix:
+        return None
+    return target
+
+
+def _secret_path_rules(path: Path, root: Path) -> tuple[bool, bool]:
+    relative = path.relative_to(root).as_posix()
+    return _is_test_secret_path(relative), _is_client_exposure_context(relative, ())
 
 
 def _iter_secret_config_candidates(

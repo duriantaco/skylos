@@ -33,6 +33,49 @@ def is_provider_marker_placeholder(provider: str, token: str) -> bool:
     return not body.strip("xX")
 
 
+_SLACK_PREFIX_RE = re.compile(r"^xox[a-z]-")
+_WORD_RE = re.compile(r"[A-Z]?[a-z]+")
+_VOWELS = frozenset("aeiouy")
+
+
+def is_slack_word_name(provider: str, token: str) -> bool:
+    """``xoxb-test-bot-token``, ``xoxb-DocsExample``: a Slack-prefixed name.
+
+    Every Slack token carries digits after its prefix: the numeric team,
+    user or version fields that lead bot, user and refresh tokens, or the
+    random alphanumeric secret of a legacy workspace token. A payload with no
+    digit, made only of word-shaped parts (each word has a vowel), names a
+    token rather than holding one.
+    """
+    if provider != "slack" or not _SLACK_PREFIX_RE.match(token):
+        return False
+    payload = token[5:]
+    if any(character.isdigit() for character in payload):
+        return False
+    for part in payload.split("-"):
+        words = _WORD_RE.findall(part)
+        if not part or "".join(words) != part:
+            return False
+        if not all(_VOWELS.intersection(word.lower()) for word in words):
+            return False
+    return True
+
+
+_SLACK_ID_LED_PREFIXES = ("xoxb-", "xoxp-", "xoxs-")
+
+
+def lacks_slack_workspace_id(provider: str, token: str) -> bool:
+    """``xoxb-test-token-123``: bot, user and session tokens start with the
+    numeric workspace ID, so one that starts with any other character names
+    a token. Legacy ``xoxa-`` and ``xoxr-`` tokens may start with a letter.
+    """
+    return (
+        provider == "slack"
+        and token.startswith(_SLACK_ID_LED_PREFIXES)
+        and not token[5:6].isdigit()
+    )
+
+
 def _token_pattern(prefixes, alphabet, *, minimum, maximum=None):
     alternatives = "|".join(re.escape(prefix) for prefix in prefixes)
     length = f"{{{minimum},}}" if maximum is None else f"{{{minimum},{maximum}}}"

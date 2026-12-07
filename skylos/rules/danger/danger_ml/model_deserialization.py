@@ -6,6 +6,7 @@ import sys
 from skylos.rules.danger.builtin_bindings import builtin_references
 from skylos.rules.danger.calls import _qualified_name_from_call, track_import_aliases
 from skylos.rules.danger.danger_ml.config_constructors import DataConstructorProof
+from skylos.rules.danger.danger_ml.hub_revision import huggingface_revision_severity
 from skylos.rules.danger.taint import TaintVisitor
 from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
 
@@ -364,7 +365,7 @@ class _ModelDeserializationChecker(TaintVisitor):
         self.findings.append(
             {
                 "rule_id": "SKY-D345",
-                "severity": "HIGH",
+                "severity": huggingface_revision_severity(node, call_name),
                 "message": (
                     f"Hugging Face artifact download via {call_name} uses a "
                     "missing or mutable revision; pin revision to an immutable "

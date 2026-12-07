@@ -1,0 +1,159 @@
+id: SKY-G290
+title: Go decompression without a size limit
+family: go
+severity: MEDIUM
+languages: [Go]
+cwe: [CWE-409]
+gate:
+  full: counted
+
+what_it_is: >-
+  `io.Copy` or `io.CopyBuffer` reads a decompressing reader to the end: a
+  `compress/gzip`, `zlib`, `flate`, `bzip2` or `lzw` reader, or an
+  `archive/zip` entry opened with `Open()`. Nothing limits how many bytes
+  the decompressed data can grow to.
+
+why_it_matters: >-
+  Compression ratios of 1000:1 are easy to build, so a few kilobytes of
+  input can expand to gigabytes (a decompression bomb). Copied into memory
+  or onto disk, they can exhaust either and take the service down.
+
+flagged_example:
+  language: go
+  filename: store/stage.go
+  expect_line: 14
+  code: |
+    package store
+
+    import (
+        "compress/gzip"
+        "io"
+    )
+
+    func Stage(out io.Writer, body io.Reader) error {
+        gz, err := gzip.NewReader(body)
+        if err != nil {
+            return err
+        }
+        defer gz.Close()
+        _, err = io.Copy(out, gz)
+        return err
+    }
+
+not_flagged_example:
+  language: go
+  filename: store/stage.go
+  code: |
+    package store
+
+    import (
+        "compress/gzip"
+        "io"
+    )
+
+    const maxStaged = 64 << 20
+
+    func Stage(out io.Writer, body io.Reader) error {
+        gz, err := gzip.NewReader(body)
+        if err != nil {
+            return err
+        }
+        defer gz.Close()
+        _, err = io.Copy(out, io.LimitReader(gz, maxStaged))
+        return err
+    }
+  why: >-
+    The decompressed side is wrapped in `io.LimitReader`, so at most
+    `maxStaged` bytes are copied.
+
+how_skylos_decides:
+  - >-
+    Runs with `--danger`. The bundled Go engine, `skylos-go`, parses each
+    `.go` file with Go's own parser. The check skips `_test.go` files
+    and test-support files that import `testing` and take a testing type
+    such as `*testing.T`.
+  - >-
+    The copy source must be the decompressing reader itself: the
+    constructor call (`flate`, `bzip2` and `lzw` return one value), or a
+    local of the same function that is assigned it once. A zip entry is an
+    element of a `zip.Reader`'s `File` list, by index or range, or a
+    `*zip.File` parameter.
+  - >-
+    Not reported when the copy reads a wrapper instead (`io.LimitReader`,
+    `io.LimitedReader`, `http.MaxBytesReader`), for `io.CopyN`, when the
+    destination is `io.Discard` or a hash, or when the compressed input
+    comes from embedded data, literals, or a fresh local buffer used only
+    by the matching compressor and decompressor.
+  - >-
+    For a ZIP entry, the check recognizes a return on oversized
+    `UncompressedSize64` against a constant limit immediately before
+    opening and copying the same entry.
+  - >-
+    `io.ReadAll` of a decompressing reader is not reported. Limiting the
+    compressed input (`http.MaxBytesReader` on the request body) does not
+    limit the output and is still reported.
+
+source_refs:
+  - path: skylos/engines/go/internal/analyzer/decompression.go
+    symbol: "func (a *Analyzer) checkDecompression("
+  - path: skylos/engines/go/internal/analyzer/decompression.go
+    symbol: "var decompressorConstructors = map[string]map[string]bool{"
+
+fix:
+  explanation: >-
+    Copy at most a maximum size, and fail when the data is larger: copy
+    one byte more than the limit with `io.CopyN` and check the count, or
+    wrap the reader in `io.LimitReader`.
+  filename: store/stage.go
+  code: |
+    package store
+
+    import (
+        "compress/gzip"
+        "errors"
+        "io"
+    )
+
+    const maxStaged = 64 << 20
+
+    func Stage(out io.Writer, body io.Reader) error {
+        gz, err := gzip.NewReader(body)
+        if err != nil {
+            return err
+        }
+        defer gz.Close()
+        n, err := io.CopyN(out, gz, maxStaged+1)
+        if n > maxStaged {
+            return errors.New("decompressed data too large")
+        }
+        if errors.Is(err, io.EOF) {
+            return nil
+        }
+        return err
+    }
+
+false_alarms_and_suppression:
+  misfires:
+    - >-
+      Input the program wrote itself, such as a cache file it compressed
+      earlier, is reported because only embedded, literal and same-function
+      data counts as fixed.
+    - >-
+      A destination that limits what it accepts (a fixed-size buffer, a
+      writer that fails after a quota) is not recognized.
+    - >-
+      It misses copies through a reader passed in from another function,
+      readers built by other compression libraries and `io.ReadAll`.
+  suppress:
+    - check: inline
+      text: >-
+        At the end of the reported line:
+      language: go
+      code: |
+        _, err = io.Copy(out, gz) // skylos: ignore[SKY-G290] input is our own cache file
+    - check: config
+      text: >-
+        `[tool.skylos] ignore = ["SKY-G290"]` in a `pyproject.toml` at the
+        project root turns the rule off.
+
+related: [SKY-G260, SKY-D215]

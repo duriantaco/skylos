@@ -1,0 +1,181 @@
+id: SKY-D421
+title: Kubernetes container without a securityContext
+family: infrastructure
+severity: LOW
+languages: [Kubernetes YAML]
+cwe: [CWE-250]
+gate:
+  full: counted
+  note: >-
+    Reported under security (`danger`). It counts toward `max_security`;
+    the rule only reports LOW.
+
+what_it_is: >-
+  A `securityContext` tells Kubernetes which user a container runs as and
+  whether it may gain more privileges. SKY-D421 reports a container or init
+  container that sets none, in a pod that sets none either, so every
+  default applies.
+
+why_it_matters: >-
+  With no `securityContext`, Kubernetes allows privilege escalation and runs
+  the user built into the image, which for most images is root. A bug in the
+  application then gives an attacker root inside the container and an easier
+  path to the node.
+
+flagged_example:
+  language: yaml
+  filename: deploy/web.yaml
+  expect_line: 15
+  code: |
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: web
+    spec:
+      selector:
+        matchLabels:
+          app: web
+      template:
+        metadata:
+          labels:
+            app: web
+        spec:
+          containers:
+            - name: web
+              image: registry.example.com/web:1.4.2
+              ports:
+                - containerPort: 8080
+
+not_flagged_example:
+  language: yaml
+  filename: deploy/web.yaml
+  code: |
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: web
+    spec:
+      selector:
+        matchLabels:
+          app: web
+      template:
+        metadata:
+          labels:
+            app: web
+        spec:
+          securityContext:
+            runAsNonRoot: true
+          containers:
+            - name: web
+              image: registry.example.com/web:1.4.2
+              ports:
+                - containerPort: 8080
+  why: >-
+    The pod declares a `securityContext`, which applies to every container
+    in it. Any declared `securityContext`, even an empty one, is a choice
+    the rule leaves to review; what it sets is outside this rule.
+
+how_skylos_decides:
+  - >-
+    Runs with `--danger` (or `-a`) on the same literal YAML files as the
+    other Kubernetes rules. It never renders Helm or Kustomize and never
+    contacts a cluster.
+  - >-
+    Checks `containers` and `initContainers` of a `v1` `Pod`, an `apps/v1`
+    `Deployment`, `StatefulSet`, `DaemonSet` or `ReplicaSet`, and a
+    `batch/v1` `Job` or `CronJob`, including items of a `v1` `List`. A
+    container needs a unique literal `name`. Invalid container declarations
+    and exhausted evaluation limits are recorded as unchecked. A gate that
+    requires this rule fails when a declaration could not be evaluated.
+  - >-
+    Passes a container when it or its pod declares a `securityContext`
+    mapping, including an empty one. A malformed value is recorded as
+    unchecked. Windows pods (`os.name` or a `kubernetes.io/os` node selector
+    of `windows`) are outside the rule's scope.
+  - >-
+    Stays silent for a file with template markers (`{{`, `{%`, `${`, `<%`,
+    `#{`, `((` or a ytt `#@` line), a file inside a Helm chart (a folder with
+    `Chart.yaml`), and folders named `test`, `tests`, `testdata`, `e2e`,
+    `fixtures`, `examples`, `samples`, `demo`, `docs` or `hack`.
+  - >-
+    Stays silent for the whole repository when something in it could add a
+    `securityContext` before the pod runs: a `kustomization.yaml` with
+    `patches`, `patchesStrategicMerge`, `patchesJson6902`, `components`,
+    `transformers` or `replacements`, a Kustomize `Component`, a `Kptfile`
+    with `mutators`, a Kyverno, Gatekeeper mutation, Kubewarden or jsPolicy
+    policy, a mutating webhook or admission policy, a PodSecurityPolicy or
+    OpenShift object, a Flux `Kustomization` or Argo CD object, Helmfile
+    patches, or a ytt overlay.
+  - >-
+    Reports LOW on the line where the container's entry starts (its `-`
+    item), once per container.
+
+source_refs:
+  - path: skylos/rules/config/kubernetes/security_context.py
+    symbol: "def container("
+  - path: skylos/rules/config/kubernetes/security_context.py
+    symbol: "def _file_abstention("
+  - path: skylos/rules/config/kubernetes/security_context.py
+    symbol: "_POLICY_MUTATION = re.compile("
+    note: the documents that can change a manifest before it runs.
+  - path: skylos/rules/config/kubernetes/scanner.py
+    symbol: "self.hardening.begin_workload("
+
+fix:
+  explanation: >-
+    Set a `securityContext` on the container: forbid privilege escalation,
+    run as a non-root user and drop the Linux capabilities the process does
+    not need. The Pod Security Admission `restricted` level enforces the
+    same settings cluster-wide.
+  filename: deploy/web.yaml
+  language: yaml
+  code: |
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: web
+    spec:
+      selector:
+        matchLabels:
+          app: web
+      template:
+        metadata:
+          labels:
+            app: web
+        spec:
+          containers:
+            - name: web
+              image: registry.example.com/web:1.4.2
+              securityContext:
+                allowPrivilegeEscalation: false
+                runAsNonRoot: true
+                capabilities:
+                  drop: ["ALL"]
+              ports:
+                - containerPort: 8080
+
+false_alarms_and_suppression:
+  misfires:
+    - >-
+      A cluster that enforces the same settings outside this repository, for
+      example with Pod Security Admission or a policy engine installed from
+      elsewhere, still gets the finding. Use the config ignore there.
+    - >-
+      Missed on purpose: Helm templates, files with template syntax, and any
+      manifest in a repository that also holds a Kustomize patch or another
+      mutation source, because what is applied may differ from the file.
+  suppress:
+    - check: {kind: inline, expect: reported}
+      text: >-
+        The Kubernetes rules read no inline marker: `# skylos:
+        ignore[SKY-D421]` on the reported line does not hide the finding.
+    - check: config
+      text: >-
+        `[tool.skylos] ignore = ["SKY-D421"]` turns the rule off for the
+        project.
+    - check: baseline
+      text: >-
+        A baseline (`skylos baseline .`, then `--baseline`) accepts the
+        containers that exist today and reports new ones.
+
+related: [SKY-D409, SKY-D410, SKY-D411]

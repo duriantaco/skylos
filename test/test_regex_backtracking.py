@@ -79,6 +79,46 @@ def test_linear_and_quadratic_patterns_stay_quiet(pattern, mode):
     assert analyze_pattern(pattern, 0, mode) is None
 
 
+# The overlap sits in a part the shortest text skips: an optional suffix, or
+# an alternation whose later branch matches the same text as an earlier one.
+_OPTIONAL_OVERLAP = [
+    (r'<\w+(?:\s+\w+(?:=(?:"[^"]*"|[^\s>]+))?)*>', ' a="a"'),
+    (r"^(?:\w+(?::(?:\d+|\w+))?,)*$", "a:0,"),
+]
+_OPTIONAL_DISJOINT = [
+    r'<\w+(?:\s+\w+(?:=(?:"[^"]*"|[^\s"\'>]+))?)*>',
+    r"^(?:\w+(?::\d+)?,)*$",
+]
+
+
+@pytest.mark.parametrize(("pattern", "pump"), _OPTIONAL_OVERLAP)
+def test_overlap_inside_an_optional_part_is_found(pattern, pump):
+    verdict = analyze_pattern(pattern, 0, "search")
+
+    assert verdict is not None
+    assert verdict["pump"] == pump
+
+
+@pytest.mark.parametrize("pattern", _OPTIONAL_DISJOINT)
+def test_optional_parts_without_overlap_stay_quiet(pattern):
+    assert analyze_pattern(pattern, 0, "search") is None
+
+
+def _tag_reader(pattern):
+    return f"import re\n\n\ndef tags(page):\n    return re.findall({pattern!r}, page)\n"
+
+
+def test_attribute_list_with_a_quote_accepting_bare_value_is_reported(tmp_path):
+    findings = scan(tmp_path, _tag_reader(_OPTIONAL_OVERLAP[0][0]))
+
+    assert [f["line"] for f in findings] == [5]
+    assert findings[0]["metadata"]["regex_attack"]["pump"] == ' a="a"'
+
+
+def test_attribute_list_whose_bare_value_refuses_quotes_stays_quiet(tmp_path):
+    assert scan(tmp_path, _tag_reader(_OPTIONAL_DISJOINT[0])) == []
+
+
 @pytest.mark.parametrize(
     "pattern",
     [r"(a+)+\1$", r"(?<=x)(a+)+$", r"(a+", r"(?i:(a+))+$"],
@@ -106,6 +146,8 @@ def test_attack_string_is_reported_and_reproduces():
         "import re\nre.compile('(a+)' '+$')\n",
         "import re\nre.sub(r'(a+)+$', '', text)\n",
         "import re\nre.compile(r'''\n  (a+)+   # words\n  $\n''', re.VERBOSE)\n",
+        "import os, re\nre.compile(r'(a+)+$')\n",
+        "import json,\tre as rx\nrx.search(r'(a+)+$', text)\n",
     ],
 )
 def test_regex_calls_are_reported(tmp_path, code):
@@ -127,6 +169,7 @@ def test_regex_calls_are_reported(tmp_path, code):
         "import re\nre.compile(r'(a+)+$', flags)\n",
         "class re:\n    @staticmethod\n    def compile(value): pass\nre.compile(r'(a+)+$')\n",
         "import regex\nregex.compile(r'(a+)+$')\n",
+        "import os, regex\nregex.compile(r'(a+)+$')\n",
         "import re\ndef build(re):\n    return re.compile(r'(a+)+$')\n",
         "import re\nre.escape(r'(a+)+$')\n",
         "import re\nPATTERN = r'(a+)+$'\nPATTERN = load()\nre.compile(PATTERN)\n",

@@ -3,8 +3,8 @@
 import pytest
 
 from skylos.core.gatekeeper import check_gate
+from skylos.reporting.listing import is_gate_exempt_review
 from test.test_namespace_write_boundaries import _scan
-
 
 RENDER = """# app.py
 import argparse
@@ -67,14 +67,15 @@ def test_reported_namespace_shapes_preserve_real_escaping(
         RENDER if escaped else RENDER.replace("html.escape(name, quote=True)", "name")
     )
     raw, listed, result = _scan(tmp_path, monkeypatch, render + "\n" + extra)
-    expected = [] if escaped else [("SKY-D228", "fragment_link", 7, "HIGH")]
+    expected = [] if escaped else [("SKY-D228", "fragment_link", 7, "MEDIUM")]
     for findings in (raw, listed):
         assert [
             (row["rule_id"], row["symbol"], row["line"], row["severity"])
             for row in findings
         ] == expected
+        assert all(is_gate_exempt_review(row) for row in findings)
     if listed:
         assert listed[0]["listing"]["listed"] is True
         assert listed[0]["metadata"]["security_trace"]
-    passed, reasons = check_gate(result, {"gate": {"max_high": 0}})
-    assert passed is escaped, reasons
+    passed, reasons = check_gate(result, {"gate": {"max_high": 0, "max_security": 0}})
+    assert passed, reasons

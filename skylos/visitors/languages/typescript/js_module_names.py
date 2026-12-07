@@ -1,0 +1,301 @@
+"""Scope-aware names of a TS/JS file: which declaration an identifier refers
+to where it is used, and which module (``import`` or ``require``) it is bound
+to. Built on ``danger._JsBindings``; any doubt (``with``, ``eval``, a name
+assigned anywhere, two declarations in one scope) gives None."""
+
+from __future__ import annotations
+
+_WRAPPERS = frozenset(
+    {
+        "parenthesized_expression",
+        "as_expression",
+        "non_null_expression",
+        "satisfies_expression",
+        "type_assertion",
+    }
+)
+_FUNCTIONS = frozenset(
+    {
+        "function_declaration",
+        "generator_function_declaration",
+        "function_expression",
+        "function",
+        "generator_function",
+        "arrow_function",
+        "method_definition",
+    }
+)
+_SIGNATURES = frozenset(
+    {
+        "method_signature",
+        "abstract_method_signature",
+        "function_signature",
+        "call_signature",
+        "construct_signature",
+        "function_type",
+        "constructor_type",
+    }
+)
+_HOISTED_DECLARATIONS = frozenset(
+    {
+        "function_declaration",
+        "generator_function_declaration",
+        "class_declaration",
+        "abstract_class_declaration",
+        "enum_declaration",
+        "internal_module",
+        "module",
+    }
+)
+_NAMED_EXPRESSIONS = frozenset(
+    {"function_expression", "function", "generator_function", "class"}
+)
+_BLOCK_SCOPES = frozenset(
+    {
+        "program",
+        "statement_block",
+        "switch_body",
+        "for_statement",
+        "for_in_statement",
+        "class_static_block",
+    }
+)
+_VARIABLES = frozenset({"const", "let", "var"})
+
+
+def unwrap(node):
+    """The expression inside parentheses and type assertions."""
+    while node is not None and node.type in _WRAPPERS:
+        inner = next(
+            (child for child in node.named_children if child.type != "comment"),
+            None,
+        )
+        if inner is None:
+            return node
+        node = inner
+    return node
+
+
+def call_arguments(call) -> list:
+    args = call.child_by_field_name("arguments")
+    if args is None:
+        return []
+    return [child for child in args.named_children if child.type != "comment"]
+
+
+def _contains(outer, inner) -> bool:
+    return outer.start_byte <= inner.start_byte and inner.end_byte <= outer.end_byte
+
+
+def _enclosing(node, types):
+    while node is not None and node.type not in types:
+        node = node.parent
+    return node
+
+
+def _parameter_scope(declared):
+    parent = declared.parent
+    if parent is not None and parent.type in _FUNCTIONS | _SIGNATURES:
+        return parent
+    return None
+
+
+def _declaration_scope(declared):
+    parent = declared.parent
+    if parent is None:
+        return None
+    if parent.type in _NAMED_EXPRESSIONS:
+        return parent
+    if parent.type in _HOISTED_DECLARATIONS:
+        return _enclosing(parent.parent, _BLOCK_SCOPES)
+    return None
+
+
+def _loop_scope(declared):
+    loop = declared.parent
+    if loop is None or loop.type != "for_in_statement":
+        return None
+    keywords = {child.type for child in loop.children[: loop.children.index(declared)]}
+    if "var" in keywords:
+        return _enclosing(loop.parent, _FUNCTIONS | {"program"})
+    if keywords & {"let", "const"}:
+        return loop
+    return None
+
+
+_SCOPES = {
+    "parameter": _parameter_scope,
+    "import": lambda declared: _enclosing(declared, {"program"}),
+    "catch": lambda declared: declared.parent,
+    "loop": _loop_scope,
+    "declaration": _declaration_scope,
+    "var": lambda declared: _enclosing(declared.parent, _FUNCTIONS | {"program"}),
+    "const": lambda declared: _enclosing(declared.parent, _BLOCK_SCOPES),
+    "let": lambda declared: _enclosing(declared.parent, _BLOCK_SCOPES),
+}
+
+
+def _scope(kind: str, declared):
+    """The node a declaration is visible in, or None when that is unknown."""
+    scope_of = _SCOPES.get(kind)
+    return None if scope_of is None else scope_of(declared)
+
+
+def _imported_member(source: str | None, imported: str | None):
+    if not source or imported is None:
+        return None
+    return source, "*" if imported in {"*", "default"} else imported
+
+
+class JsModuleNames:
+    """Declarations and module bindings of one TS/JS file."""
+
+    def __init__(self, source: bytes, bindings):
+        self.source = source
+        self.bindings = bindings
+
+    def text(self, node) -> str:
+        return self.source[node.start_byte : node.end_byte].decode("utf-8", "replace")
+
+    def binding(self, ident):
+        """(kind, value, source, imported, declared) for the one declaration
+        of an identifier visible at its use, or None when that is unsure."""
+        name = self.text(ident)
+        table = self.bindings
+        if table.dynamic_scope or name in table.assigned:
+            return None
+        best = None
+        for entry, declared in zip(
+            table.bindings.get(name, ()), table.declaration_nodes.get(name, ())
+        ):
+            scope = _scope(entry[0], declared)
+            if scope is None:
+                return None
+            if not _contains(scope, ident):
+                continue
+            if best is not None and _contains(scope, best[0]):
+                if _contains(best[0], scope):
+                    return None
+                continue
+            best = (scope, (*entry, declared))
+        return None if best is None else best[1]
+
+    def is_global(self, name: str) -> bool:
+        table = self.bindings
+        return not table.dynamic_scope and table.unbound(name)
+
+    def string(self, node) -> str | None:
+        """The value of a string literal without escape sequences."""
+        node = unwrap(node)
+        if node is None or node.type != "string":
+            return None
+        parts = []
+        for child in node.named_children:
+            if child.type != "string_fragment":
+                return None
+            parts.append(self.text(child))
+        return "".join(parts)
+
+    def _required_module(self, node) -> str | None:
+        node = unwrap(node)
+        if node is None or node.type != "call_expression":
+            return None
+        callee = unwrap(node.child_by_field_name("function"))
+        args = call_arguments(node)
+        if (
+            callee is None
+            or callee.type != "identifier"
+            or self.text(callee) != "require"
+            or not self.is_global("require")
+            or len(args) != 1
+        ):
+            return None
+        return self.string(args[0])
+
+    def _required_member(self, value) -> tuple[str, str] | None:
+        value = unwrap(value)
+        member = "*"
+        if value is not None and value.type == "member_expression":
+            prop = value.child_by_field_name("property")
+            if prop is None or prop.type != "property_identifier":
+                return None
+            member = self.text(prop)
+            value = value.child_by_field_name("object")
+        module = self._required_module(value)
+        return None if module is None else (module, member)
+
+    def _pattern_key(self, pattern, name: str) -> str | None:
+        for child in pattern.named_children:
+            if child.type == "shorthand_property_identifier_pattern":
+                if self.text(child) == name:
+                    return name
+                continue
+            if child.type != "pair_pattern":
+                continue
+            key = child.child_by_field_name("key")
+            value = child.child_by_field_name("value")
+            if (
+                key is not None
+                and key.type == "property_identifier"
+                and value is not None
+                and value.type == "identifier"
+                and self.text(value) == name
+            ):
+                return self.text(key)
+        return None
+
+    def _destructured_member(self, declared, ident) -> tuple[str, str] | None:
+        """``const { tmpdir } = require('os')``."""
+        declarator = declared.parent
+        if declared.type != "object_pattern" or declarator is None:
+            return None
+        module = self._required_module(declarator.child_by_field_name("value"))
+        key = self._pattern_key(declared, self.text(ident))
+        return None if module is None or key is None else (module, key)
+
+    def module_member(self, ident) -> tuple[str, str] | None:
+        """(module, member) an identifier is bound to by ``import`` or
+        ``require``; member ``*`` is the module object itself."""
+        found = self.binding(ident)
+        if found is None:
+            return None
+        kind, value, source, imported, declared = found
+        if kind == "import":
+            return _imported_member(source, imported)
+        if kind not in _VARIABLES:
+            return None
+        if value is not None:
+            return self._required_member(value)
+        return self._destructured_member(declared, ident)
+
+    def bound_value(self, ident):
+        """The initial value of a variable visible at this identifier."""
+        found = self.binding(ident)
+        if found is None or found[0] not in _VARIABLES:
+            return None
+        return found[1]
+
+    def module_object(self, node, modules) -> bool:
+        """``fs`` from ``import * as fs from 'fs'`` or ``require('fs')``."""
+        node = unwrap(node)
+        if node is None or node.type != "identifier":
+            return False
+        bound = self.module_member(node)
+        return bound is not None and bound[0] in modules and bound[1] == "*"
+
+    def module_function(self, callee, modules, name: str) -> bool:
+        """``tmpdir`` imported from a module, or ``os.tmpdir``."""
+        callee = unwrap(callee)
+        if callee is None:
+            return False
+        if callee.type == "identifier":
+            bound = self.module_member(callee)
+            return bound is not None and bound[0] in modules and bound[1] == name
+        if callee.type != "member_expression":
+            return False
+        prop = callee.child_by_field_name("property")
+        return (
+            prop is not None
+            and self.text(prop) == name
+            and self.module_object(callee.child_by_field_name("object"), modules)
+        )

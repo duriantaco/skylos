@@ -3,17 +3,18 @@ title: JavaScript install runs dependency scripts in CI
 family: ci-cd
 severity: HIGH
 severity_note: >-
-  The catalog lists HIGH, but the detector reports every finding as
-  MEDIUM, whether or not the job holds secrets or a write token.
+  The catalog lists HIGH. An install that allows dependency scripts
+  reports MEDIUM. An unresolved Bun default trust list is a LOW review item.
 languages: [GitHub Actions workflows, composite actions]
 gate:
   full: counted
+  note: Unresolved Bun trust-list reviews stay outside gate counts.
 
 what_it_is: >-
   `npm ci`, `npm install`, `yarn install`, `pnpm install` and
   `bun install` can run each dependency's lifecycle scripts, such as
-  `postinstall`, while installing. SKY-D312 reports such an install in a
-  workflow `run:` block that does not pass `--ignore-scripts`.
+  `postinstall`, while installing. SKY-D312 reports installs in a workflow
+  `run:` block when the effective package-manager policy allows scripts.
 
 why_it_matters: >-
   A compromised dependency's `postinstall` script runs inside the job,
@@ -97,20 +98,44 @@ how_skylos_decides:
     (`action.yml`, `action.yaml`). Every `run:` block is checked, in any
     job, whatever its trigger or permissions.
   - >-
-    Reports a line that starts (after spaces) with `npm`, `pnpm`, `yarn`
-    or `bun` followed by `ci` or `install`, unless `--ignore-scripts`
-    appears later on that same line.
+    Looks at lines that start (after spaces) with `npm`, `pnpm`, `yarn`
+    or `bun` followed by `ci` or `install`. `--ignore-scripts` before any
+    ` #` comment on that line clears it.
   - >-
-    Takes only the first match in each `run:` block. Reports MEDIUM on the
-    first line of the file that contains the matched text, such as
-    `npm ci`; blocks whose match has the same text give one finding there.
+    In a workflow, the project is the nearest folder with a
+    `package.json` at or above the effective `working-directory`.
+    For Bun, explicit `trustedDependencies` entries allow scripts and an
+    empty list keeps them blocked. `install.ignoreScripts = true` in
+    `bunfig.toml` disables them. When there are dependencies and the
+    project's list is absent, the built-in approvals depend on the Bun
+    version and lockfile. Skylos keeps that case visible for LOW review.
+  - >-
+    For pnpm, uses the `version` of an earlier `pnpm/action-setup` step
+    or the project's `packageManager` field. For pnpm 10 and later,
+    dependency scripts are blocked by default. Skylos checks
+    `dangerouslyAllowAllBuilds`, true `allowBuilds` entries, the pnpm 10
+    settings `onlyBuiltDependencies` and `onlyBuiltDependenciesFile`,
+    and `permissions` entries with `build: true` in newer configurations.
+    An older or unknown pnpm version does not establish a default block.
+  - >-
+    Also checks `ignore-scripts=true` in `.npmrc`, the applicable
+    `npm_config_ignore_scripts` environment setting, `ignore-scripts true`
+    in `.yarnrc` and `enableScripts: false` in `.yarnrc.yml`. A composite
+    action reads repository policy when a workflow in that repository calls
+    it locally from under `.github`. Other composite actions and global
+    installs use the command and environment available to the check.
+  - >-
+    Reports at most one install per `run:` block. An install that allows
+    scripts takes precedence over an unresolved Bun policy.
 
 source_refs:
   - path: skylos/rules/config/cicd/github_actions.py
     symbol: "def _scan_js_install_scripts("
-  - path: skylos/rules/config/cicd/github_actions.py
-    symbol: "JS_INSTALL_RE = re.compile("
+  - path: skylos/rules/config/cicd/install_scripts.py
+    symbol: "INSTALL_COMMAND_RE = re.compile("
     note: the install-command pattern.
+  - path: skylos/rules/config/cicd/install_scripts.py
+    symbol: "def runs_dependency_scripts("
   - path: test/test_github_actions_security.py
     symbol: "def test_github_actions_scanner_detects_issue_derived_hardening_gaps"
 
@@ -151,18 +176,12 @@ fix:
 false_alarms_and_suppression:
   misfires:
     - >-
-      Only the command line is read. `ignore-scripts=true` in `.npmrc` or
-      `npm config set ignore-scripts true` is not seen, and Bun, or pnpm
-      from version 10, which skip dependency scripts unless the project
-      trusts the package, are still reported.
+      `npm config set ignore-scripts true` in an earlier step, and a pnpm
+      version set only in `engines`, are not seen.
     - >-
-      `--ignore-scripts` anywhere later on the line, even in a `#` comment,
-      clears it. Installs that do not start the line
-      (`cd web && npm ci`), `npm i` and a bare `yarn` are missed.
-    - >-
-      Location: the finding goes to the first line containing the same
-      text, so after an earlier `npm ci --ignore-scripts` a later plain
-      `npm ci` is reported on the earlier, safe line.
+      Installs that do not start the line (`cd web && npm ci`), `npm i`
+      and a bare `yarn` are missed; `cd` inside the block does not change
+      the project that is read.
   suppress:
     - check: inline
       text: >-
