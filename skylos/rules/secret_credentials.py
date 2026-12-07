@@ -464,7 +464,8 @@ def _azure_records(text):
 
 _GOOGLE_EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.iam\.gserviceaccount\.com\Z")
 _CREDENTIAL_HINT = re.compile(
-    r"AccountKey|aws_secret_access_key|secretAccessKey|private_key|AKIA|ASIA", re.I
+    r"(?i:AccountKey|aws_secret_access_key|secretAccessKey|private_key)"
+    r"|(?:AKIA|ASIA)[A-Z0-9]{16}"
 )
 
 
