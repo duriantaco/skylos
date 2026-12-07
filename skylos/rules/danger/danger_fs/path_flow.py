@@ -596,6 +596,46 @@ def _is_pytest_fixture_function(fn: ast.AST):
     return False
 
 
+_NOT_CONST_DICT_GET = object()
+_DICT_READ_METHODS = frozenset({"get", "keys", "values", "items", "copy"})
+_ARCHIVE_REJECTION_FACTS = frozenset({"symlink", "hardlink", "absolute", "parent"})
+_ARCHIVE_GUARD_METHODS = frozenset(
+    {"getmembers", "extractall", "issym", "islnk", "isfile", "isreg", "name", "is_absolute", "parts"}
+)
+
+
+def _name_is(node, name):
+    return isinstance(node, ast.Name) and node.id == name
+
+
+def _no_arg_method(node):
+    if isinstance(node, ast.Call) and not node.args and not node.keywords:
+        if isinstance(node.func, ast.Attribute):
+            return node.func
+    return None
+
+
+def _binding_position(node):
+    return node.lineno, node.col_offset
+
+
+def _can_inspect_dictionary_bindings(node):
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        return node.func.id in {"locals", "vars", "eval", "exec"}
+    return isinstance(node, ast.ImportFrom) and any(
+        alias.name == "*" for alias in node.names
+    )
+
+
+def _rejecting_archive_terms(stmt):
+    if not isinstance(stmt, ast.If) or stmt.orelse or len(stmt.body) != 1:
+        return ()
+    if not isinstance(stmt.body[0], (ast.Raise, ast.Return)):
+        return ()
+    if isinstance(stmt.test, ast.BoolOp) and isinstance(stmt.test.op, ast.Or):
+        return stmt.test.values
+    return (stmt.test,)
+
 class _PathFlowChecker(TaintVisitor):
     cfg_sink_mask = 4  # TAINT_PATH
     resolve_sanitizer_imports = True
@@ -634,7 +674,6 @@ class _PathFlowChecker(TaintVisitor):
                 "regular_file": False,
                 "bounded_read": False,
                 "containment": False,
-                "archive_member_guard": False,
             }
         ]
         self._emitted = set()
@@ -647,6 +686,7 @@ class _PathFlowChecker(TaintVisitor):
         self.branch_validated = []
         # ids of open() calls whose ``with`` handle is only read in bounded chunks
         self._bounded_opens = set()
+        self._constant_dicts_by_scope = {}
         self._constant_sizes = {}
         self.receiver_resolver = None
         self._receiver_proofs = {}
@@ -764,7 +804,6 @@ class _PathFlowChecker(TaintVisitor):
                 "regular_file": False,
                 "bounded_read": False,
                 "containment": False,
-                "archive_member_guard": False,
             }
         )
 
@@ -1126,6 +1165,14 @@ class _PathFlowChecker(TaintVisitor):
             return False
         if isinstance(node, ast.Call) and self._is_filename_validator_call(node):
             return False
+        if isinstance(node, ast.Call):
+            const_default = self._local_constant_dict_get_default(node)
+            if const_default is not _NOT_CONST_DICT_GET:
+                return (
+                    self.is_tainted(const_default)
+                    if const_default is not None
+                    else False
+                )
         # The common taint visitor does not seed stdin readers. Keep them as
         # candidates here so repository provenance can distinguish a local
         # program's operator input from a web/tool application's input stream.
@@ -1296,6 +1343,82 @@ class _PathFlowChecker(TaintVisitor):
             return set()
 
         return names_when(test, False, call_names)
+
+    @staticmethod
+    def _is_constant_dict_expr(expr) -> bool:
+        if not isinstance(expr, ast.Dict) or not expr.values:
+            return False
+        return all(
+            key is not None
+            and isinstance(key, ast.Constant)
+            and isinstance(val, ast.Constant)
+            and isinstance(val.value, (str, bytes, int, float, bool, type(None)))
+            for key, val in zip(expr.keys, expr.values)
+        )
+
+    def _read_only_dict_reference(self, node) -> bool:
+        parent = self._path_parents.get(id(node))
+        if isinstance(parent, ast.Subscript):
+            return parent.value is node and isinstance(parent.ctx, ast.Load)
+        if not isinstance(parent, ast.Attribute) or parent.attr not in _DICT_READ_METHODS:
+            return False
+        call = self._path_parents.get(id(parent))
+        return isinstance(call, ast.Call) and call.func is parent
+
+    def _literal_dict_bindings(self, fn):
+        bindings = scope_bindings(fn)
+        candidates = {}
+        for stmt in fn.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                target = stmt.targets[0]
+            elif isinstance(stmt, ast.AnnAssign):
+                target = stmt.target
+            else:
+                continue
+            if isinstance(target, ast.Name) and self._is_constant_dict_expr(stmt.value):
+                if bindings.get(target.id) == [stmt.value]:
+                    candidates[target.id] = stmt
+        return candidates
+
+    def _unescaped_literal_dicts(self, fn):
+        candidates = self._literal_dict_bindings(fn)
+        if not candidates:
+            return frozenset()
+        for node in ast.walk(fn):
+            if _can_inspect_dictionary_bindings(node):
+                return frozenset()
+            if not isinstance(node, ast.Name) or not isinstance(node.ctx, ast.Load):
+                continue
+            binding = candidates.get(node.id)
+            if binding is None:
+                continue
+            if _binding_position(node) <= _binding_position(binding):
+                candidates.pop(node.id)
+            elif not self._read_only_dict_reference(node):
+                candidates.pop(node.id)
+        return frozenset(candidates)
+
+    def _local_constant_dict_is_safe(self, fn, name: str) -> bool:
+        if fn not in self._constant_dicts_by_scope:
+            self._constant_dicts_by_scope[fn] = self._unescaped_literal_dicts(fn)
+        return name in self._constant_dicts_by_scope[fn]
+
+    def _is_constant_dict_receiver(self, receiver):
+        if not isinstance(receiver, ast.Name):
+            return self._is_constant_dict_expr(receiver)
+        fn = self._current_function()
+        return fn is not None and self._local_constant_dict_is_safe(fn, receiver.id)
+
+    def _local_constant_dict_get_default(self, node: ast.Call):
+        if not isinstance(node.func, ast.Attribute) or node.func.attr != "get":
+            return _NOT_CONST_DICT_GET
+        if not 1 <= len(node.args) <= 2 or node.keywords:
+            return _NOT_CONST_DICT_GET
+        if any(isinstance(arg, ast.Starred) for arg in node.args):
+            return _NOT_CONST_DICT_GET
+        if not self._is_constant_dict_receiver(node.func.value):
+            return _NOT_CONST_DICT_GET
+        return node.args[1] if len(node.args) == 2 else None
 
     def _is_filename_validator_call(self, node):
         """A call to a same-module function that only returns a name it
@@ -1603,19 +1726,6 @@ class _PathFlowChecker(TaintVisitor):
             self._mark_safety("bounded_read")
         if _node_mentions(node, {"resolve", "relative_to", "is_relative_to"}):
             self._mark_safety("containment")
-        if _node_mentions(
-            node,
-            {
-                "issym",
-                "islnk",
-                "is_symlink",
-                "is_absolute",
-                "normpath",
-                "commonpath",
-                "relative_to",
-            },
-        ):
-            self._mark_safety("archive_member_guard")
 
     def _has_symlink_write_guard(self):
         safety = self._current_safety()
@@ -1641,8 +1751,148 @@ class _PathFlowChecker(TaintVisitor):
             safety["bounded_read"] or safety["regular_file"]
         )
 
-    def _has_archive_guard(self):
-        return self._current_safety()["archive_member_guard"]
+    def _archive_provider_is(self, node, expected):
+        if not isinstance(node, ast.Call):
+            return False
+        name = _qualified_name(node)
+        return (
+            name is not None
+            and self.untrusted_sources.resolved_import(self._current_function(), name)
+            == expected
+            and provider_binding_is_stable(
+                expected, self.untrusted_sources.module, self.file_path,
+                getattr(self, "project_root", None),
+            )
+        )
+
+    def _path_of_archive_member(self, node, member):
+        if not isinstance(node, ast.Call) or len(node.args) != 1 or node.keywords:
+            return False
+        arg = node.args[0]
+        return (
+            isinstance(arg, ast.Attribute)
+            and arg.attr == "name"
+            and _name_is(arg.value, member)
+            and self._archive_provider_is(node, "pathlib.Path")
+        )
+
+    def _archive_path_operand(self, node, member, path_binding):
+        return _name_is(node, path_binding) or self._path_of_archive_member(node, member)
+
+    def _archive_path_rejection(self, term, member, path_binding):
+        method = _no_arg_method(term)
+        if method is not None and method.attr == "is_absolute":
+            if self._archive_path_operand(method.value, member, path_binding):
+                return "absolute"
+        if not self._rejects_archive_parent_part(term):
+            return None
+        parts = term.comparators[0]
+        if self._archive_path_operand(parts.value, member, path_binding):
+            return "parent"
+        return None
+
+    @staticmethod
+    def _rejects_archive_parent_part(term):
+        if not isinstance(term, ast.Compare) or len(term.ops) != 1:
+            return False
+        if not isinstance(term.ops[0], ast.In):
+            return False
+        if not (isinstance(term.left, ast.Constant) and term.left.value == ".."):
+            return False
+        parts = term.comparators[0]
+        return isinstance(parts, ast.Attribute) and parts.attr == "parts"
+
+    def _archive_rejection_facts(self, term, member, path_binding):
+        method = _no_arg_method(term)
+        if method is not None and _name_is(method.value, member):
+            return {"issym": {"symlink"}, "islnk": {"hardlink"}}.get(method.attr)
+        if isinstance(term, ast.UnaryOp) and isinstance(term.op, ast.Not):
+            method = _no_arg_method(term.operand)
+            if method is not None and _name_is(method.value, member):
+                if method.attr in {"isreg", "isfile"}:
+                    return {"symlink", "hardlink"}
+        path_fact = self._archive_path_rejection(term, member, path_binding)
+        return {path_fact} if path_fact else None
+
+    def _archive_member_body(self, loop, member, archive):
+        first = loop.body[0]
+        if not isinstance(first, ast.Assign):
+            return None, loop.body
+        if len(first.targets) != 1 or not isinstance(first.targets[0], ast.Name):
+            return None, ()
+        name = first.targets[0].id
+        if name in {member, archive} or not self._path_of_archive_member(first.value, member):
+            return None, ()
+        return name, loop.body[1:]
+
+    @staticmethod
+    def _archive_loop_member(loop, archive):
+        if not isinstance(loop, ast.For) or not isinstance(loop.target, ast.Name) or loop.orelse:
+            return None
+        method = _no_arg_method(loop.iter)
+        if method is None or method.attr != "getmembers" or not _name_is(method.value, archive):
+            return None
+        member = loop.target.id
+        return member if member != archive else None
+
+    def _archive_loop_validates_members(self, loop, archive):
+        member = self._archive_loop_member(loop, archive)
+        if member is None:
+            return False
+        path_binding, guard_stmts = self._archive_member_body(loop, member, archive)
+        return self._archive_guard_facts(guard_stmts, member, path_binding) == _ARCHIVE_REJECTION_FACTS
+
+    def _archive_guard_facts(self, guard_stmts, member, path_binding):
+        facts = set()
+        for stmt in guard_stmts:
+            terms = _rejecting_archive_terms(stmt)
+            if not terms:
+                return frozenset()
+            for term in terms:
+                proven = self._archive_rejection_facts(term, member, path_binding)
+                if proven is None:
+                    return frozenset()
+                facts.update(proven)
+        return facts
+
+    def _tar_extractall_statement(self, node):
+        method = node.func
+        if not (
+            isinstance(method, ast.Attribute)
+            and isinstance(method.value, ast.Name)
+            and method.attr == "extractall"
+        ):
+            return None
+        if len(node.args) > 1 or any(isinstance(arg, ast.Starred) for arg in node.args):
+            return None
+        if any(keyword.arg != "path" for keyword in node.keywords):
+            return None
+        stmt = self._path_parents.get(id(node))
+        return stmt if isinstance(stmt, ast.Expr) and stmt.value is node else None
+
+    def _has_archive_guard(self, node):
+        """A rejecting loop over this native tar's members directly precedes extraction."""
+        stmt = self._tar_extractall_statement(node)
+        if stmt is None:
+            return False
+        context = self._path_parents.get(id(stmt))
+        if not (
+            isinstance(context, ast.With)
+            and len(context.items) == 1
+            and len(context.body) >= 2
+            and context.body[1] is stmt
+        ):
+            return False
+        archive = node.func.value.id
+        item = context.items[0]
+        if not _name_is(item.optional_vars, archive):
+            return False
+        writes, computed = self._attribute_writes
+        if computed or writes & _ARCHIVE_GUARD_METHODS:
+            return False
+        return self._archive_provider_is(item.context_expr, "tarfile.open") and (
+            self._archive_loop_validates_members(context.body[0], archive)
+        )
 
     def _path_needs_symlink_protection(self, node):
         return (
@@ -2120,7 +2370,7 @@ class _PathFlowChecker(TaintVisitor):
         self._add_finding(node, SYMLINK_READ_RULE, "MEDIUM", message, evidence, path_expr)
 
     def _flag_archive_extract_if_unsafe(self, node):
-        if self._has_archive_guard():
+        if self._has_archive_guard(node):
             return
         self._add_finding(
             node,
