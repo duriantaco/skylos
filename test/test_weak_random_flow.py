@@ -2,8 +2,10 @@
 (str, slicing, f-strings, encodings, local names, a module helper's return)
 into a credential-named store or keyword, the session, a cookie value or a
 comparison with a request cookie. Jitter, sampling, display shuffles,
-user-agent choice, ``SystemRandom`` and ``secrets`` stay quiet. Runs the
-production analyzer path."""
+user-agent choice, ``SystemRandom`` and ``secrets`` stay quiet, as does a
+weak value that only sets how many times a loop draws from ``secrets``; it
+is reported again once it also enters the secret or the loop variable does.
+Runs the production analyzer path."""
 
 import json
 
@@ -76,6 +78,28 @@ REPORTED = {
         "        otp_code += str(random.randint(0, 9))\n"
         "    return otp_code\n"
     ),
+    "secure_count_also_in_secret": (
+        "import random\n"
+        "import secrets\n"
+        "def make_password(alphabet):\n"
+        "    length = random.randint(10, 14)\n"
+        "    body = ''.join(secrets.choice(alphabet) for _ in range(length))\n"
+        "    return f'{length}{body}'\n"
+    ),
+    "secure_count_loop_index_in_secret": (
+        "import random\n"
+        "import secrets\n"
+        "def make_token(alphabet):\n"
+        "    parts = []\n"
+        "    for index in range(random.randint(8, 12)):\n"
+        "        parts.append(secrets.choice(alphabet) + str(index))\n"
+        "    return ''.join(parts)\n"
+    ),
+    "count_of_constant_characters": (
+        "import random\n"
+        "def make_password():\n"
+        "    return ''.join('x' for _ in range(random.randint(10, 14)))\n"
+    ),
 }
 
 QUIET = {
@@ -135,6 +159,25 @@ QUIET = {
         "    value = str(random.random())\n"
         "    value = secrets.token_urlsafe(16)\n"
         "    response.set_cookie('sid', value)\n"
+    ),
+    "length_of_secure_password": (
+        "import random\n"
+        "import secrets\n"
+        "import string\n"
+        "def generate_password(length=None):\n"
+        "    if length is None:\n"
+        "        length = random.randint(10, 14)\n"
+        "    chars = string.ascii_letters + string.digits\n"
+        "    return ''.join(secrets.choice(chars) for _ in range(length - 1))\n"
+    ),
+    "inline_count_of_secure_draws": (
+        "from random import randint\n"
+        "from secrets import token_hex\n"
+        "def make_token():\n"
+        "    token = ''\n"
+        "    for _ in range(randint(8, 12)):\n"
+        "        token += token_hex(1)\n"
+        "    return token\n"
     ),
     "random_index_choice": (
         "import random\n"
