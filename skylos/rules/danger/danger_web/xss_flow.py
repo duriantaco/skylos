@@ -1601,7 +1601,7 @@ class _XSSFlowChecker(TaintVisitor):
             return False
         if func.decorator_list or func.args.defaults or any(func.args.kw_defaults):
             return False
-        if not self._uses_only_unrebound_html_parameters(html, func):
+        if not self._uses_only_unrebound_html_parameters(html, func, scope):
             return False
         if self._caller_sources is None:
             self._caller_sources = UntrustedSourceIndex(
@@ -1610,12 +1610,18 @@ class _XSSFlowChecker(TaintVisitor):
         return not self._caller_sources.for_function(func).sources_in(html)
 
     def _uses_only_unrebound_html_parameters(
-        self, html: ast.AST, func: ast.FunctionDef | ast.AsyncFunctionDef
+        self, html: ast.AST, func: ast.FunctionDef | ast.AsyncFunctionDef, scope: _Scope
     ) -> bool:
+        """Every value that can carry markup is a parameter the function
+        never rebinds. A value already clean for any spot, such as a number
+        format or ``int(...)``, cannot carry markup and is not counted."""
+        parts = split_parts(html) or []
+        values = [part for part in parts if part[0] == "value"]
+        levels = self._hole_levels(parts, scope)
         fields = [
             field
-            for part in split_parts(html) or ()
-            if part[0] == "value"
+            for part, level in zip(values, levels)
+            if level < CLEAN
             for field in part[1]
         ]
         return bool(fields) and all(
