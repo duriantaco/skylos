@@ -1685,11 +1685,33 @@ def _check_data_model_fields(def_obj, analyzer, framework):
         if fr is not None and fr >= def_obj.line:
             return _suppress(def_obj)
 
+    if def_obj.type == "import":
+        import_scope = getattr(def_obj, "import_scope", None)
+        if import_scope and import_scope in getattr(
+            framework, "dynamic_local_functions", ()
+        ):
+            return _suppress(def_obj, "function reads its locals dynamically")
+
     if def_obj.type == "variable" and _is_function_local(def_obj, analyzer):
         owner = def_obj.name.rsplit(".", 1)[0]
         if owner in getattr(framework, "dynamic_local_functions", ()):
             return _suppress(def_obj, "function reads its locals dynamically")
         return None
+
+    if (
+        def_obj.type == "variable"
+        and getattr(def_obj, "python_class_owner", None) is not None
+    ):
+        dynamic_signals = set(getattr(def_obj, "dynamic_signals", ()) or ())
+        if dynamic_signals & {
+            "vars_class",
+            "dict_class",
+            "getattr_self",
+            "dir_self",
+            "dir_class",
+            "inspect_getmembers",
+        }:
+            return _suppress(def_obj, "class reads its attributes dynamically")
 
     if (
         def_obj.type == "variable"

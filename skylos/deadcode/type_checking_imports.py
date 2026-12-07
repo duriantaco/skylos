@@ -20,6 +20,13 @@ from skylos.rules.quality._protocols import type_checking_context
 
 
 class _FunctionBindings(BoundNames):
+    def __init__(self):
+        super().__init__()
+        self.globals = set()
+
+    def visit_Global(self, node):
+        self.globals.update(node.names)
+
     def visit_ListComp(self, node):
         # Iteration targets belong to the comprehension. Walrus assignments
         # in its expressions can still bind names in the containing function.
@@ -39,8 +46,9 @@ class _FunctionBindings(BoundNames):
 
 
 class _ModuleImportReads(ast.NodeVisitor):
-    def __init__(self, names):
+    def __init__(self, names, *, include_strings):
         self.names = names
+        self.include_strings = include_strings
         self.read = set()
         self.shadowed = set()
         self.class_name = ""
@@ -56,7 +64,7 @@ class _ModuleImportReads(ast.NodeVisitor):
     def visit_Constant(self, node):
         # Retain forward annotations, __all__ and possible dynamic string
         # lookups conservatively. Ordinary prose is not a Python expression.
-        if not isinstance(node.value, str):
+        if not self.include_strings or not isinstance(node.value, str):
             return
         pending = [(node.value, 0)]
         while pending:
@@ -85,11 +93,6 @@ class _ModuleImportReads(ast.NodeVisitor):
             self.read.update(self.names)
         self.generic_visit(node)
 
-    def visit_Global(self, node):
-        self.read.update(self._name(name) for name in node.names)
-
-    visit_Nonlocal = visit_Global
-
     def visit_FunctionDef(self, node):
         # Signatures and defaults resolve in the enclosing scope, before the
         # body's local imports exist. Nested functions inherit local bindings.
@@ -107,9 +110,10 @@ class _ModuleImportReads(ast.NodeVisitor):
         bindings = _FunctionBindings()
         for statement in node.body:
             bindings.visit(statement)
-        self.shadowed = previous | {self._name(name) for name in bindings.counts} | {
-            self._name(item.arg) for item in arguments
-        }
+        local_names = {self._name(name) for name in bindings.counts}
+        local_names.update(self._name(item.arg) for item in arguments)
+        global_names = {self._name(name) for name in bindings.globals}
+        self.shadowed = (previous | local_names) - global_names
         for statement in node.body:
             self.visit(statement)
         self.shadowed = previous
@@ -143,8 +147,16 @@ class _ModuleImportReads(ast.NodeVisitor):
         self.shadowed = previous
 
 
-def unread_type_checking_imports(tree: ast.Module):
-    """Map an unread outer import's line/provider leaf to its binding facts.
+def module_import_reads(
+    tree: ast.Module, names: set[str], *, include_strings: bool = False
+) -> set[str]:
+    reads = _ModuleImportReads(names, include_strings=include_strings)
+    reads.visit(tree)
+    return reads.read & names
+
+
+def type_checking_import_bindings(tree: ast.Module):
+    """Map outer imports' line and provider leaf to their binding facts.
 
     Multiple module bindings and unsupported dynamic scope writes are retained
     conservatively. Class bodies do not introduce function-local shadowing:
@@ -170,20 +182,18 @@ def unread_type_checking_imports(tree: ast.Module):
     collect(tree)
     if not imports:
         return {}
-    reads = _ModuleImportReads({name for _, _, name in imports})
-    reads.visit(tree)
+    reads = module_import_reads(
+        tree, {name for _, _, name in imports}, include_strings=True
+    )
     result = {}
     ambiguous = set()
     for node, alias, name in imports:
-        provider_leaf = (
-            alias.name.rsplit(".", 1)[-1]
-            if isinstance(node, ast.ImportFrom) or alias.asname
-            else alias.name.split(".", 1)[0]
-        )
+        provider_leaf = alias.name.rsplit(".", 1)[-1]
         key = (alias.lineno, provider_leaf)
-        if key in result or name in reads.read:
+        if key in result:
             ambiguous.add(key)
         result[key] = {
+            "read": name in reads,
             "binding_name": name,
             "is_exported": alias.asname == alias.name,
             "suppression_lines": {alias.lineno, node.lineno, node.end_lineno},
