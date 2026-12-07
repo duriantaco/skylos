@@ -45,6 +45,12 @@ from skylos.rules.danger.untrusted_sources import (
 SYMLINK_WRITE_RULE = "SKY-D324"
 SYMLINK_READ_RULE = "SKY-D325"
 ARCHIVE_EXTRACTION_RULE = "SKY-D326"
+HTTP_HANDLER_BASES = frozenset(
+    {"http.server.BaseHTTPRequestHandler", "http.server.SimpleHTTPRequestHandler",
+     "http.server.CGIHTTPRequestHandler", "socketserver.BaseRequestHandler",
+     "socketserver.StreamRequestHandler", "socketserver.DatagramRequestHandler"}
+)  # fmt: skip
+HTTP_HANDLER_ATTRS = frozenset({"path", "headers", "rfile", "requestline", "raw_requestline", "request"})
 ARCHIVE_CONSTRUCTORS = {
     "zipfile.ZipFile": "zip",
     "zipfile.PyZipFile": "zip",
@@ -515,6 +521,44 @@ def _class_method_spans(module):
     return tuple(spans)
 
 
+def _http_handler_methods(module, canonical):
+    """Undecorated methods of module-level classes that extend a standard
+    library request handler, directly or through other classes defined once
+    in this module, mapped to the name of their instance parameter."""
+    classes = {}
+    for statement in module.body:
+        if isinstance(statement, ast.ClassDef):
+            classes.setdefault(statement.name, []).append(statement)
+    bindings = scope_bindings(module)
+
+    def extends(cls, seen):
+        for base in cls.bases:
+            if canonical(base) in HTTP_HANDLER_BASES:
+                return True
+            if (
+                isinstance(base, ast.Name)
+                and base.id not in seen
+                and len(classes.get(base.id, ())) == 1
+                and len(bindings.get(base.id, ())) == 1
+                and extends(classes[base.id][0], seen | {base.id})
+            ):
+                return True
+        return False
+
+    methods = {}
+    for named in classes.values():
+        for cls in named:
+            if not extends(cls, frozenset({cls.name})):
+                continue
+            for item in cls.body:
+                if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                positional = [*item.args.posonlyargs, *item.args.args]
+                if positional and not item.decorator_list:
+                    methods[id(item)] = positional[0].arg
+    return methods
+
+
 def _archive_call_name(node):
     """``extract`` or ``extractall`` of an archive. ``ZipFile.extract`` and
     ``TarFile.extract`` require a member, so a call that cannot pass one
@@ -665,6 +709,7 @@ class _PathFlowChecker(TaintVisitor):
         self.archive_kind_stack = [{}]
         self.basename_sanitized_stack = [{}]
         self.symlink_sensitive_stack = [{}]
+        self.handler_request_stack = [{}]
         self.os_open_write_flags_stack = [{}]
         self.os_open_exclusive_stack = [{}]
         self.safety_stack = [
@@ -706,6 +751,7 @@ class _PathFlowChecker(TaintVisitor):
         self._function_import_aliases = {}
         self._module_functions = {}
         self._filename_validators = {}
+        self._handler_methods = {}
 
     def visit_Module(self, node):
         self.untrusted_sources = UntrustedSourceIndex(node, follow_local_calls=True)
@@ -749,6 +795,9 @@ class _PathFlowChecker(TaintVisitor):
             self.path_open_modes = None
         self._constant_sizes = _module_constant_sizes(node)
         self._class_methods = _class_method_spans(node)
+        self._handler_methods = _http_handler_methods(
+            node, self._prefix_module_canonical
+        )
         try:
             self.update_handle_reads = UpdateHandleReads(node, self.receiver_resolver)
         except Exception:
@@ -795,6 +844,7 @@ class _PathFlowChecker(TaintVisitor):
         self.archive_kind_stack.append({})
         self.basename_sanitized_stack.append({})
         self.symlink_sensitive_stack.append({})
+        self.handler_request_stack.append({})
         self.os_open_write_flags_stack.append({})
         self.os_open_exclusive_stack.append({})
         self.safety_stack.append(
@@ -824,6 +874,8 @@ class _PathFlowChecker(TaintVisitor):
             self.basename_sanitized_stack.pop()
         if self.symlink_sensitive_stack:
             self.symlink_sensitive_stack.pop()
+        if self.handler_request_stack:
+            self.handler_request_stack.pop()
         if self.os_open_write_flags_stack:
             self.os_open_write_flags_stack.pop()
         if self.os_open_exclusive_stack:
@@ -1160,9 +1212,41 @@ class _PathFlowChecker(TaintVisitor):
         target = _unique_module_function(tree, function_name, file_path) if tree is not None else None
         return (file_path, target) if target is not None else None
 
+    def _is_handler_request_read(self, node):
+        """``self.path``, ``self.headers``, ``self.rfile`` ... read in a
+        method of a standard-library request handler: data the client sent.
+        Repository provenance proves the class and classifies the path."""
+        function = self._current_function()
+        return (
+            function is not None
+            and isinstance(node, ast.Attribute)
+            and node.attr in HTTP_HANDLER_ATTRS
+            and isinstance(node.value, ast.Name)
+            and node.value.id == self._handler_methods.get(id(function))
+        )
+
+    def _set_handler_request(self, name, derived):
+        if not self.handler_request_stack:
+            self.handler_request_stack.append({})
+        self.handler_request_stack[-1][name] = bool(derived)
+
+    def _mentions_handler_request(self, expr):
+        for node in ast.walk(expr):
+            if self._is_handler_request_read(node):
+                return True
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                for env in reversed(self.handler_request_stack):
+                    if node.id in env:
+                        if env[node.id]:
+                            return True
+                        break
+        return False
+
     def is_tainted(self, node):
         if _is_path_name_projection(node) or is_traversal_safe_value(node):
             return False
+        if self._is_handler_request_read(node):
+            return True
         if isinstance(node, ast.Call) and self._is_filename_validator_call(node):
             return False
         if isinstance(node, ast.Call):
@@ -1210,6 +1294,9 @@ class _PathFlowChecker(TaintVisitor):
                 self._set_symlink_sensitive(
                     tgt.id, self._is_symlink_sensitive_expr(node.value)
                 )
+                self._set_handler_request(
+                    tgt.id, self._mentions_handler_request(node.value)
+                )
                 self._set_os_open_write_flags(
                     tgt.id, _node_mentions(node.value, OS_OPEN_WRITE_FLAGS)
                 )
@@ -1233,6 +1320,9 @@ class _PathFlowChecker(TaintVisitor):
                 )
                 self._set_symlink_sensitive(
                     node.target.id, self._is_symlink_sensitive_expr(node.value)
+                )
+                self._set_handler_request(
+                    node.target.id, self._mentions_handler_request(node.value)
                 )
                 self._set_os_open_write_flags(
                     node.target.id, _node_mentions(node.value, OS_OPEN_WRITE_FLAGS)
@@ -2124,6 +2214,8 @@ class _PathFlowChecker(TaintVisitor):
                 ]
             return evidence
         if self._has_open_world_parameter(path_expr, facts):
+            return _HelperParameterEvidence()
+        if self._mentions_handler_request(path_expr):
             return _HelperParameterEvidence()
         if evidence is None:
             return {}

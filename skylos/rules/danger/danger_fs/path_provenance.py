@@ -50,7 +50,10 @@ from skylos.rules.danger.danger_fs.closed_world import (
     _is_python_source,
     is_helper_parameter_finding,
 )
+from skylos.rules.danger.danger_fs.filename_match import names_when
 from skylos.rules.danger.danger_fs.path_flow import (
+    HTTP_HANDLER_ATTRS,
+    HTTP_HANDLER_BASES,
     _allowlist_names,
     polarity_names,
     _commonpath_elements,
@@ -88,6 +91,10 @@ TRAVERSAL_RULE = "SKY-D215"
 ALLOWLIST_CHECK = "is checked against a constant allowlist"
 CONTAINMENT_CHECK = "is checked to stay inside a base directory"
 PATTERN_CHECK = "fully matches a pattern of filename characters"
+CHARACTER_CHECK = "passes a letters-and-digits test"
+# str predicates that are False for "" and for any text holding a separator,
+# a dot or a drive colon.
+_FILENAME_CHARACTER_TESTS = frozenset({"isalnum", "isalpha", "isdigit", "isdecimal", "isnumeric", "isidentifier"})
 _PATH_CONSTRUCTORS = frozenset({"pathlib.Path", "pathlib.PosixPath", "pathlib.WindowsPath"})
 _REALPATH_FUNCTIONS = frozenset({"os.path.realpath", "posixpath.realpath", "ntpath.realpath"})
 _COMMONPATH_FUNCTIONS = frozenset({"os.path.commonpath", "posixpath.commonpath", "ntpath.commonpath"})
@@ -183,12 +190,6 @@ _ARCHIVE_TYPES = frozenset(
 _ARCHIVE_MEMBER_METHODS = frozenset(
     {"namelist", "infolist", "getinfo", "getmembers", "getnames", "getmember", "next"}
 )
-_HTTP_HANDLER_BASES = frozenset(
-    {"http.server.BaseHTTPRequestHandler", "http.server.SimpleHTTPRequestHandler",
-     "http.server.CGIHTTPRequestHandler", "socketserver.BaseRequestHandler",
-     "socketserver.StreamRequestHandler", "socketserver.DatagramRequestHandler"}
-)  # fmt: skip
-_HTTP_HANDLER_ATTRS = frozenset({"path", "headers", "rfile", "requestline", "raw_requestline", "request"})
 _TORNADO_HANDLER_BASES = frozenset({"tornado.web.RequestHandler"})
 _TORNADO_ARGUMENT_METHODS = frozenset(
     {"get_argument", "get_arguments", "get_query_argument", "get_query_arguments",
@@ -998,6 +999,53 @@ def _filename_allowlist_value(value):
         and value not in {"", ".", ".."}
         and not any(char in value for char in "/\\:\x00")
     )
+
+
+def _character_test_subject(call):
+    """The name a call like ``name.isalnum()`` or
+    ``name.replace("_", "").isalnum()`` tests, or None. Only ``-`` and ``_``
+    may be removed before the test, so every character of ``name`` is a
+    letter, a digit, ``-`` or ``_`` when it returns True."""
+    if (
+        not isinstance(call, ast.Call)
+        or not isinstance(call.func, ast.Attribute)
+        or call.func.attr not in _FILENAME_CHARACTER_TESTS
+        or call.args
+        or call.keywords
+    ):
+        return None
+    subject = call.func.value
+    while isinstance(subject, ast.Call):
+        func = subject.func
+        if (
+            not isinstance(func, ast.Attribute)
+            or func.attr != "replace"
+            or subject.keywords
+            or len(subject.args) != 2
+            or not all(isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in subject.args)
+            or not subject.args[0].value
+            or not set(subject.args[0].value) <= {"-", "_"}
+            or subject.args[1].value
+        ):
+            return None
+        subject = func.value
+    return subject if isinstance(subject, ast.Name) else None
+
+
+def _int_literal(node):
+    """The value of an int literal such as ``2`` or ``-1``, else None."""
+    sign = 1
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        sign, node = -1, node.operand
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return sign * node.value
+    return None
+
+
+def _guards_body(unit, statement, node):
+    """``node`` runs inside the body of the ``if`` ``statement``."""
+    body = {id(item) for item in getattr(statement, "body", ())}
+    return any(id(ancestor) in body for ancestor in unit.ancestors(node)) or id(node) in body
 
 
 def _mutable_literal(node):
@@ -3877,6 +3925,9 @@ class _Tracer:
                 "passes a body-proven filename check": self._filename_equality_guard,
                 PATTERN_CHECK: self._filename_pattern_guard,
                 ALLOWLIST_CHECK: self._filename_allowlist_guard,
+                CHARACTER_CHECK: lambda u, s, statement, n: self._filename_character_guard(
+                    u, s, statement, n, _guards_body(u, statement, node)
+                ),
             }
             if guard is not None and guard[1][0] in proofs:
                 if not any(
@@ -4260,6 +4311,12 @@ class _Tracer:
                 check = self._branch_check(unit, scope, node.test, name)
                 if check is not None:
                     return node, check
+                if (
+                    self.filename_proofs
+                    and self._filename_character_guard(unit, scope, node, name, True)
+                    is not None
+                ):
+                    return node, (CHARACTER_CHECK, SAFE)
             for block in ("body", "orelse", "finalbody"):
                 statements = getattr(node, block, None)
                 if isinstance(statements, list) and child in statements:
@@ -4304,6 +4361,12 @@ class _Tracer:
                 is not None
             ):
                 return PATTERN_CHECK, SAFE
+            if (
+                self.filename_proofs
+                and self._filename_character_guard(unit, scope, statement, name, False)
+                is not None
+            ):
+                return CHARACTER_CHECK, SAFE
             if name in self._allowlisted(unit, scope, statement.test, False):
                 return ALLOWLIST_CHECK, SAFE
             status = self._contained(unit, scope, statement.test, False, name)
@@ -4993,7 +5056,7 @@ class _Tracer:
         base = node.value
         owner_class = self._self_class(unit, scope, base)
         if owner_class is not None:
-            if node.attr in _HTTP_HANDLER_ATTRS and self.project._class_extends(owner_class, _HTTP_HANDLER_BASES):
+            if node.attr in HTTP_HANDLER_ATTRS and self.project._class_extends(owner_class, HTTP_HANDLER_BASES):
                 return UNTRUSTED, f"HTTP request `self.{node.attr}` of `{owner_class.name}`"
             if node.attr in {"path_args", "path_kwargs"} and self.project._class_extends(owner_class, _TORNADO_HANDLER_BASES):
                 return UNTRUSTED, f"URL arguments `self.{node.attr}` of `{owner_class.name}`"
@@ -5007,8 +5070,60 @@ class _Tracer:
             return self._environment(unit, node, node.slice)
         if self.project.constant_table(unit, scope, node.value):
             return _Facts.leaf(SAFE, _step(unit, node, f"entry of constant table `{_describe(node.value)}`"))
+        if self.rule == TRAVERSAL_RULE and self._posix_final_segment(unit, scope, node):
+            return _Facts.leaf(SAFE, _step(unit, node, f"`{_describe(node)}` keeps only the final path component"))
         base = self._gateway_item(unit, node, self.trace(unit, scope, node.value, env), node.slice)
         return base.then(_step(unit, node, f"item of `{_describe(node.value)}`"))
+
+    def _dict_display(self, unit, scope, expr):
+        """``expr`` is a dict display, a constant module table, or a
+        function-local name that every binding sets to a dict display."""
+        if isinstance(expr, (ast.Dict, ast.DictComp)) or self.project.constant_table(unit, scope, expr):
+            return True
+        if not isinstance(expr, ast.Name):
+            return False
+        found = unit.lookup(scope, expr.id)
+        if found is None:
+            return False
+        owner, binds = found
+        return (
+            owner.kind == "function"
+            and bool(binds)
+            and all(
+                bind.kind == "assign" and isinstance(bind.value, (ast.Dict, ast.DictComp))
+                for bind in binds
+            )
+        )
+
+    def _posix_final_segment(self, unit, scope, node):
+        """``text.split("/")[-1]``, ``text.rsplit("/", 1)[-1]`` or
+        ``text.rpartition("/")[2]``: the text after the last ``/``, which is
+        what ``posixpath.basename`` returns and is trusted the same way."""
+        call = node.value
+        if (
+            not isinstance(call, ast.Call)
+            or not isinstance(call.func, ast.Attribute)
+            or call.keywords
+            or not call.args
+            or not isinstance(call.args[0], ast.Constant)
+            or call.args[0].value != "/"
+        ):
+            return False
+        index = _int_literal(node.slice)
+        values = self.project.values(unit, scope, call.func)
+        if index is None or (values and any(value.kind == "fn" for value in values)):
+            return False
+        method, extra = call.func.attr, call.args[1:]
+        if method == "rpartition":
+            return not extra and index in {2, -1}
+        if index != -1:
+            return False
+        if method == "split":
+            return not extra
+        if method == "rsplit":
+            limit = _int_literal(extra[0]) if len(extra) == 1 else None
+            return not extra or (limit is not None and (limit >= 1 or limit == -1))
+        return False
 
     def _gateway_item(self, unit, node, facts, key):
         """Keep an item of a WSGI ``environ`` or ASGI ``scope`` untrusted only
@@ -5089,6 +5204,21 @@ class _Tracer:
                 if not arguments:
                     return _Facts.leaf(SAFE, _step(unit, node, f"`.{func.attr}()` formats a date or time"))
                 return self._union(unit, scope, arguments, env).then(_step(unit, node, f"`.{func.attr}()` formats a date or time"))
+            if (
+                func.attr == "get"
+                and 1 <= len(node.args) <= 2
+                and not node.keywords
+                and not any(isinstance(argument, ast.Starred) for argument in node.args)
+                and self._dict_display(unit, scope, func.value)
+            ):
+                # dict.get returns one of the dict's values or the default,
+                # never the key, exactly like a subscript of the same dict.
+                if self.project.constant_table(unit, scope, func.value):
+                    receiver = _Facts.leaf(SAFE, _step(unit, node, f"entry of constant table `{_describe(func.value)}`"))
+                facts = _Facts().add(receiver.then(_step(unit, node, f"value of `{_describe(func.value)}` looked up by `.get()`")))
+                if len(node.args) == 2:
+                    facts.add(self.trace(unit, scope, node.args[1], env))
+                return facts
             if func.attr in {"get", "pop", "setdefault"} and node.args:
                 receiver = self._gateway_item(unit, node, receiver, node.args[0])
             if func.attr in _TRANSPARENT_METHODS and not (values and any(value.kind == "fn" for value in values)):
@@ -7739,6 +7869,33 @@ class _Tracer:
             return None
         return tuple(dict.fromkeys(escapes))
 
+    def _filename_character_guard(self, unit, scope, statement, name, holds):
+        """Hidden-caller steps (possibly none) when the ``if`` ``statement``
+        proves the native string ``name`` is non-empty letters, digits and
+        ``-``/``_``: inside its body when ``holds``, or after a body that
+        always leaves when not. Else None."""
+        if not isinstance(statement, ast.If) or not self.project.complete:
+            return None
+        if not holds and not self._guard_terminates(unit, scope, statement.body):
+            return None
+        subjects = {}
+
+        def tested(call):
+            subject = _character_test_subject(call)
+            if subject is None:
+                return set()
+            subjects.setdefault(subject.id, subject)
+            return {subject.id}
+
+        if name not in names_when(statement.test, holds, tested):
+            return None
+        if not self._filename_runtime_is_stable((unit,)):
+            return None
+        escapes = []
+        if not self._native_string(unit, scope, subjects[name], None, frozenset(), escapes):
+            return None
+        return tuple(dict.fromkeys(escapes))
+
     def _pattern_subject(self, unit, scope, call):
         """The value ``call`` fully matches against a filename-only pattern."""
         func = call.func
@@ -8398,6 +8555,7 @@ _COMPONENT_PROOFS = (
     "produces only filename-component characters",
     "passes a body-proven filename check",
     PATTERN_CHECK,
+    CHARACTER_CHECK,
     ALLOWLIST_CHECK,
 )
 SHARED_TEMP_REASON = "Predictable name in a shared temporary directory"
