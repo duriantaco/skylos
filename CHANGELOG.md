@@ -23,6 +23,13 @@
 * **cicd:** only treat a real YAML comment as an inline ignore for D340 and for shell-command findings on a one-line `run:`, so a marker inside a quoted step value no longer hides a publish or exfiltration finding.
 * **cicd:** locate each shell-command finding inside its own `run:` value, so repeating the command next to an ignore marker elsewhere in the workflow no longer hides it and identical steps are each reported.
 
+## [5.11.0](https://github.com/duriantaco/skylos/compare/v5.10.1...v5.11.0) (2026-12-07)
+
+
+### Features
+
+* **scanner:** expand rule coverage and reduce FPs ([#1337](https://github.com/duriantaco/skylos/issues/1337)) ([c9ddadb](https://github.com/duriantaco/skylos/commit/c9ddadb1cc80ee3a9c2ad1f35489a29da1ced343))
+
 ## [5.10.1](https://github.com/duriantaco/skylos/compare/v5.10.0...v5.10.1) (2026-12-05)
 
 
