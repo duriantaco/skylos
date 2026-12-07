@@ -35,6 +35,7 @@ from skylos.deadcode._reachability_graph import (
 )
 from skylos.deadcode._reachability_receivers import bind_classes, stable_receivers
 from skylos.deadcode._reachability_scopes import bind_nested_functions
+from skylos.deadcode._reachability_spellings import NameSpellings
 from skylos.deadcode._reachability_visitor import SourceVisitor
 from skylos.deadcode.data_names import names_in_data
 from skylos.deadcode.python_ast import ParsedPythonFile, parse_python_files
@@ -128,7 +129,10 @@ class PythonReachabilityReport:
         self.dynamic_lookup_keys: set[str] = set()
         self.opaque_lookup = False
         self.name_exposed_keys: set[str] = set()
-        self._referenced_names: frozenset[str] | None = None
+        # Unnamed methods without other live evidence, and functions nested in
+        # them: code whose body cannot run.
+        self.silent_keys: set[str] = set()
+        self._spellings: NameSpellings | None = None
         self.reasons: dict[str, str] = {}
         self._data_names: frozenset[str] | None = None
         self._cog_imports: frozenset[tuple[str, str]] | None = None
@@ -254,25 +258,51 @@ class PythonReachabilityReport:
         An escaped instance exposes a method only to code that names it: an
         attribute access, a lookup pattern, a string or a data file. A method
         whose name appears nowhere has no caller that an unresolved receiver
-        could hide.
+        could hide. Its body never runs unless other evidence keeps it, so the
+        names spelled only there select nothing either.
         """
+        self.silent_keys = set()
         if self.graph.unread_text:
             return set()
-        named = self._names_in_source()
-        methods = self.index.method_classes
-        unnamed = set()
+        spellings = self._name_spellings()
+        live = Counter()
+        for names in spellings.by_owner.values():
+            live.update(names)
+        eligible = self._unnamed_method_candidates()
+        unnamed: set[str] = set()
+        while True:
+            found = {
+                key
+                for key in eligible - unnamed
+                if live[self.index.candidates[key].simple_name] <= 0
+            }
+            if not found:
+                return unnamed
+            unnamed |= found
+            for key in found:
+                definition = self._definitions.get(key, self.index.candidates[key])
+                if getattr(definition, "references", 0) <= 0:
+                    spellings.silence(key, live, self.silent_keys)
+
+    def _unnamed_method_candidates(self) -> set[str]:
+        shared = Counter(
+            definition.simple_name
+            for definition in self._definitions.values()
+            if getattr(definition, "type", None) == "method"
+        )
         retained = self.protected_keys | self.protected_callback_keys
+        eligible = set()
         for key in retained - self.name_exposed_keys:
-            if key not in methods:
+            if key not in self.index.method_classes:
                 continue
             definition = self.index.candidates[key]
             name = definition.simple_name
-            if name in named or (name.startswith("__") and name.endswith("__")):
+            if name.startswith("__") and name.endswith("__"):
                 continue
-            if getattr(definition, "decorators", None):
+            if getattr(definition, "decorators", None) or shared[name] != 1:
                 continue
-            unnamed.add(key)
-        return unnamed
+            eligible.add(key)
+        return eligible
 
     def direct_call_sites(self, names: set[str]) -> tuple[set[str], set[str]]:
         """Names the project only calls as ``name(...)``, and only as ``self.name(...)``.
@@ -316,20 +346,10 @@ class PythonReachabilityReport:
         wanted = names - unknown
         return wanted & (bare - on_self), wanted & (on_self - bare)
 
-    def _names_in_source(self) -> frozenset[str]:
-        if self._referenced_names is None:
-            names: set[str] = set()
-            for module in self.index.modules.values():
-                for node in ast.walk(module.tree):
-                    if isinstance(node, ast.Attribute):
-                        names.add(node.attr)
-                    elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-                        names.add(node.id)
-                    elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                        if len(node.value) <= 65_536:
-                            names.update(re.findall(r"\w+", node.value))
-            self._referenced_names = frozenset(names)
-        return self._referenced_names
+    def _name_spellings(self) -> NameSpellings:
+        if self._spellings is None:
+            self._spellings = NameSpellings.collect(self.index)
+        return self._spellings
 
     def _receiver_spelled_targets(self, reached: set[str]) -> set[str]:
         patterns = {
@@ -452,7 +472,7 @@ class PythonReachabilityReport:
         finding: Mapping[str, Any],
         raw_results: dict[str, Any],
     ) -> dict[str, Any]:
-        """Discard source matches only for candidates proved unreachable."""
+        """Discard source matches only for candidates proved unreachable or silent."""
         target = self._finding_target(finding)
         if target is None:
             return raw_results
@@ -472,7 +492,9 @@ class PythonReachabilityReport:
         except (ValueError, OSError, RuntimeError):
             return None
         target = self.index.by_location.get((file, finding.get("line")))
-        return target if target in self.unreachable_keys else None
+        if target in self.unreachable_keys or target in self.silent_keys:
+            return target
+        return None
 
     def _relevant_hit(self, value: Any, name: str, target: str) -> bool:
         references = self._hit_references(value, name, target)
@@ -482,6 +504,7 @@ class PythonReachabilityReport:
                 ref.target != target
                 or ref.registration_only
                 or ref.owner in self.unreachable_keys
+                or ref.owner in self.silent_keys
             )
             for ref in references
         )

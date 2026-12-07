@@ -13,9 +13,9 @@ from skylos.deadcode.python_ast import ParsedPythonFile
 from test.fixture_paths import write_fixture
 
 
-def _scan(tmp_path, code):
+def _scan(tmp_path, code, *, grep_verify=True):
     write_fixture(tmp_path, "app.py", textwrap.dedent(code).lstrip())
-    result = json.loads(analyze(str(tmp_path), conf=60, grep_verify=True))
+    result = json.loads(analyze(str(tmp_path), conf=60, grep_verify=grep_verify))
     assert not result.get("analysis_errors")
     return {item["full_name"] for item in result.get("unused_functions", [])}
 
@@ -47,6 +47,104 @@ def test_unnamed_methods_remain_dead_beside_an_unrelated_lookup(tmp_path):
     )
     assert "app.Cache.idle" in unused
     assert "app.Cache.get" not in unused
+
+
+_ESCAPED_ENGINE = """
+class Engine:
+    def run(self):
+        return 1
+
+    def run_all(self):
+        \"\"\"Run everything.\"\"\"
+
+        return self.step()
+
+    def step(self):
+        \"\"\"Probe, then help.\"\"\"
+
+        first = self._probe()
+
+        return first + self._helper()
+
+    def _probe(self):
+        \"\"\"Ask the helper.\"\"\"
+
+        return self._helper()
+
+    def _helper(self):
+        \"\"\"Answer.\"\"\"
+
+        return 2
+
+
+def main(registry):
+    engine = Engine()
+    registry.append(engine)
+    {live_call}
+    return engine.run()
+
+
+print(main([]))
+"""
+
+
+def test_methods_named_only_inside_unnamed_methods_of_an_escaped_instance_are_unused(
+    tmp_path,
+):
+    unused = _scan(tmp_path, _ESCAPED_ENGINE.format(live_call="pass"))
+    assert {
+        "app.Engine.run_all",
+        "app.Engine.step",
+        "app.Engine._probe",
+        "app.Engine._helper",
+    } <= unused
+    assert "app.Engine.run" not in unused
+
+
+def test_live_caller_keeps_methods_also_named_inside_unnamed_methods(tmp_path):
+    unused = _scan(tmp_path, _ESCAPED_ENGINE.format(live_call="engine.step()"))
+    assert "app.Engine.run_all" in unused
+    assert (
+        not {
+            "app.Engine.step",
+            "app.Engine._probe",
+            "app.Engine._helper",
+            "app.Engine.run",
+        }
+        & unused
+    )
+
+
+def test_spelling_in_an_unnamed_method_default_still_names_the_method(tmp_path):
+    # Without grep verification the source graph alone must keep step.
+    unused = _scan(
+        tmp_path,
+        """
+        class Engine:
+            def run(self):
+                return 1
+
+            def run_all(self, order=("step",)):
+                \"\"\"Return the order.\"\"\"
+
+                return order
+
+            def step(self):
+                \"\"\"Second.\"\"\"
+
+                return 2
+
+        def main(registry):
+            engine = Engine()
+            registry.append(engine)
+            return engine.run()
+
+        print(main([]))
+    """,
+        grep_verify=False,
+    )
+    assert "app.Engine.run_all" in unused
+    assert "app.Engine.step" not in unused
 
 
 def test_unnamed_receiver_benchmark_preserves_proxy_and_remote_consumers():

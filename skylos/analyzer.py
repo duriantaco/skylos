@@ -3199,21 +3199,8 @@ class Skylos:
         self._python_reachability_report = report
         self._apply_python_reachability(report)
 
-    def _unnamed_receiver_methods(self, report):
-        unnamed = report.unnamed_receiver_methods()
-        if not unnamed:
-            return unnamed
-        shared = Counter(
-            defn.simple_name for defn in self.defs.values() if defn.type == "method"
-        )
-        return {
-            key
-            for key in unnamed
-            if key in self.defs and shared[self.defs[key].simple_name] == 1
-        }
-
     def _retain_reachability_uncertainty(self, report):
-        unnamed = self._unnamed_receiver_methods(report)
+        unnamed = report.unnamed_receiver_methods()
         for key in report.protected_keys:
             defn = self.defs.get(key)
             if defn is not None and key not in unnamed:
