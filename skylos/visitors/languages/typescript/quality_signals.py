@@ -186,6 +186,13 @@ def scan_quality_signals(
     findings.extend(_blanket_eslint_findings(root_node, comments, source, file_path))
     findings.extend(_unfinished_stub_findings(nodes, source, file_path))
     findings.extend(_empty_catch_findings(nodes, source, file_path))
+    from .quality_extra import scan_extra_quality_signals
+
+    findings.extend(
+        scan_extra_quality_signals(
+            root_node, source, file_path, set(async_binding_scopes)
+        )
+    )
 
     async_binding_index = _index_async_binding_scopes(async_binding_scopes)
     async_candidates = [

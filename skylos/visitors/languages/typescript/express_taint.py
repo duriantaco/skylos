@@ -36,10 +36,12 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 
 from skylos.core.test_paths import is_test_source_file
 from skylos.visitors.languages.typescript.child_process_shell import ShellProcessCalls
+from skylos.visitors.languages.typescript.js_module_names import JsModuleNames
 from skylos.visitors.languages.typescript.request_regex import (
     LOOKUP_FACT,
     REGEX_KIND,
@@ -54,6 +56,7 @@ _MAX_LABEL = 80
 _MAX_TAINT_DEPTH = 40
 _MAX_SUMMARY_DEPTH = 3
 _MAX_LEAF_DEPTH = 3
+_TEMPLATE_SUBSTITUTION = "template_substitution"
 
 TEXT = "text"
 OBJECT = "object"
@@ -461,7 +464,8 @@ _QUERY_BUILDER_METHODS = frozenset(
     }
 )
 _SOURCE_HINT_RE = re.compile(
-    rb"\b(?:req|request|ctx|context)\b|@(?:Body|Query|Param|Params|Headers|Req|Request"
+    rb"\b(?:req|request|ctx|context|searchParams|hono)\b|@sveltejs/kit"
+    rb"|@(?:Body|Query|Param|Params|Headers|Req|Request"
     rb"|UploadedFiles?|HostParam|QueryParams?|BodyParam|HeaderParam|CookieParam)\b"
     rb"|\b(?:loader|action)\b"
     rb"|\}\s*:\s*(?:Request|FastifyRequest)\b"
@@ -818,6 +822,16 @@ class _FileContext:
         self.shell_process_calls = (
             ShellProcessCalls(source, root) if b"child_process" in source else None
         )
+
+    @cached_property
+    def module_names(self) -> JsModuleNames:
+        from .danger import _JsBindings
+
+        return JsModuleNames(self.source, _JsBindings(self.root, self.source))
+
+    @cached_property
+    def imports_template_engine(self) -> bool:
+        return any(module in _SSTI_MODULES for module, _ in self.imports.values())
 
     def _declare(self, name: str) -> None:
         self.declarations[name] = self.declarations.get(name, 0) + 1
@@ -1602,8 +1616,178 @@ def _express_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
     return spec
 
 
+_HONO_REQ_METHODS = {
+    "query": TEXT,
+    "queries": TEXT,
+    "param": TEXT,
+    "header": TEXT,
+    "json": OBJECT,
+    "text": TEXT,
+    "parseBody": OBJECT,
+    "formData": TEXT,
+    "valid": OBJECT,
+}
+_SVELTEKIT_ASTRO_FILE_RE = re.compile(
+    r"(?:^|/)(?:\+(?:page\.|layout\.)?server\.[cm]?[jt]s$|\+server\.[cm]?[jt]s$|pages/api/.*\.[cm]?[jt]s$)"
+)
+_SSTI_MODULES: dict[str, frozenset[str]] = {
+    "ejs": frozenset({"render", "compile"}),
+    "pug": frozenset({"render", "compile"}),
+    "jade": frozenset({"render", "compile"}),
+    "handlebars": frozenset({"compile", "precompile"}),
+    "nunjucks": frozenset({"renderString"}),
+    "eta": frozenset({"renderString"}),
+    "lodash": frozenset({"template"}),
+    "underscore": frozenset({"template"}),
+}
+
+
+def _hono_member(binding: tuple[str, str] | None, member: str) -> bool:
+    if binding is None:
+        return False
+    module, exported = binding
+    return exported == member and (module == "hono" or module.startswith("hono/"))
+
+
+def _hono_context_parameter(ctx: _FileContext, param) -> bool:
+    annotation = param.child_by_field_name("type")
+    if annotation is None or not annotation.named_children:
+        return False
+    node = annotation.named_children[-1]
+    if node.type == "generic_type":
+        node = node.child_by_field_name("name")
+    return (
+        node is not None
+        and node.type == "type_identifier"
+        and _hono_member(ctx.module_names.module_member(node), "Context")
+    )
+
+
+def _hono_builder_receiver(source: bytes, node):
+    if node.type != "call_expression":
+        return None
+    callee = _unwrap(node.child_by_field_name("function"))
+    if callee is None or callee.type != "member_expression":
+        return None
+    method = _text(source, callee.child_by_field_name("property"))
+    if method in _ROUTE_METHODS or method in {"basePath", "route"}:
+        return callee.child_by_field_name("object")
+    return None
+
+
+def _hono_route_receiver(ctx: _FileContext, node) -> bool:
+    for _ in range(8):
+        node = _unwrap(node)
+        if node is None:
+            break
+        if node.type == "new_expression":
+            constructor = node.child_by_field_name("constructor")
+            return _hono_member(ctx.module_names.invoked_member(constructor), "Hono")
+        if node.type == "identifier":
+            node = ctx.module_names.bound_value(node)
+        else:
+            node = _hono_builder_receiver(ctx.source, node)
+    return False
+
+
+def _hono_route_callback(ctx: _FileContext, func) -> bool:
+    if not _is_route_callback(ctx.source, func):
+        return False
+    callee = _unwrap(func.parent.parent.child_by_field_name("function"))
+    return (
+        callee is not None
+        and callee.type == "member_expression"
+        and _hono_route_receiver(ctx, callee.child_by_field_name("object"))
+    )
+
+
+def _hono_raw_interpolations(call, names: JsModuleNames):
+    template = next(
+        (node for node in call.named_children if node.type == "template_string"), None
+    )
+    if template is None:
+        return
+    for child in template.named_children:
+        if child.type != _TEMPLATE_SUBSTITUTION:
+            continue
+        for inner in child.named_children:
+            value = _unwrap(inner)
+            if value is None or value.type != "call_expression":
+                continue
+            if names.invoked_member(value.child_by_field_name("function")) == ("hono/html", "raw"):
+                yield value
+
+
+def _hono_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
+    if b"hono" not in ctx.source:
+        return None
+    params = _param_nodes(func)
+    if not params:
+        return None
+    req_name, _ = _param_name_and_type(ctx.source, params[0])
+    if not req_name:
+        return None
+    if not (_hono_context_parameter(ctx, params[0]) or _hono_route_callback(ctx, func)):
+        return None
+    spec = _HandlerSpec(func=func, framework="hono")
+    spec.request_names[req_name] = "hono"
+    spec.response_names.add(req_name)
+    return spec
+
+
+def _sveltekit_astro_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
+    name = _function_name(ctx.source, func)
+    if name not in _NEXT_ROUTE_METHODS or not _is_exported(func):
+        return None
+    imports_fw = any(
+        mod in {"@sveltejs/kit", "astro"} or mod.startswith(("astro/", "@sveltejs/kit/"))
+        for mod, _orig in ctx.imports.values()
+    )
+    if not imports_fw and not _SVELTEKIT_ASTRO_FILE_RE.search(ctx.file_path):
+        return None
+    params = _param_nodes(func)
+    if not params:
+        return None
+    pattern = _param_pattern(params[0])
+    if pattern is None:
+        return None
+    if pattern.type == "identifier":
+        event_name = _text(ctx.source, pattern)
+        spec = _HandlerSpec(func=func, framework="svelte-event")
+        spec.request_names[event_name] = "svelte-event"
+        return spec
+    if pattern.type != "object_pattern":
+        return None
+    spec = _HandlerSpec(func=func, framework="fetch")
+    for child in pattern.named_children:
+        if child.type == "shorthand_property_identifier_pattern":
+            field_name = local = _text(ctx.source, child)
+        elif child.type == "pair_pattern":
+            key = child.child_by_field_name("key")
+            value = child.child_by_field_name("value")
+            if key is None or value is None or value.type != "identifier":
+                continue
+            field_name, local = _text(ctx.source, key), _text(ctx.source, value)
+        else:
+            continue
+        if field_name == "request":
+            spec.request_names[local] = "fetch"
+        elif field_name in {"params", "url"}:
+            spec.seeded[local] = _Taint(_label(ctx.source, child, f"request {field_name}"), TEXT)
+        elif field_name == "cookies":
+            spec.request_names[local] = "koa"
+    return spec if (spec.request_names or spec.seeded) else None
+
+
 def _handler_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
-    for builder in (_nest_spec, _next_route_spec, _remix_spec, _express_spec):
+    for builder in (
+        _nest_spec,
+        _next_route_spec,
+        _sveltekit_astro_spec,
+        _remix_spec,
+        _hono_spec,
+        _express_spec,
+    ):
         spec = builder(ctx, func)
         if spec is not None:
             return spec
@@ -1796,6 +1980,8 @@ class _HandlerTaint:
             }:
                 return _Taint(label, TEXT)
             return None
+        if framework == "svelte-event" and path[1] in {"url", "params", "cookies", "request"}:
+            return _Taint(label, TEXT)
         if framework == "fetch" and path[1] in _FETCH_FIELDS:
             return _Taint(label, TEXT)
         if framework == _LONE_REQUEST and path[1] not in _LONE_REQUEST_FIELDS:
@@ -1843,6 +2029,19 @@ class _HandlerTaint:
                 _LONE_REQUEST,
             }:
                 return _Taint(label, _FETCH_BODY_METHODS[method])
+            return None
+        if framework == "hono" and len(path) >= 2 and path[1] == "req":
+            shape = _HONO_REQ_METHODS.get(method)
+            if shape is not None:
+                if not args and method in {"query", "param", "header"}:
+                    return _Taint(label, OBJECT)
+                return _Taint(label, shape)
+            return None
+        if framework == "svelte-event" and len(path) >= 2:
+            if path[1] == "request" and method in _FETCH_BODY_METHODS:
+                return _Taint(label, _FETCH_BODY_METHODS[method])
+            if path[1] in {"cookies", "url"} and method in {"get", "getAll"}:
+                return _Taint(label, TEXT)
             return None
         if framework == "koa" and path[1] in {"cookies", "request"} and method == "get":
             return _Taint(label, TEXT)
@@ -1973,6 +2172,14 @@ class _HandlerTaint:
         framework = self.spec.request_names.get(path[0])
         return framework is not None and path[1] in {"url", "nextUrl", "href", "origin"}
 
+    def _hono_html_tag_taint(self, call_node, kind: str) -> _Taint | None:
+        """Hono's `html` tagged template auto-escapes interpolations unless wrapped in `raw()`."""
+        for value in _hono_raw_interpolations(call_node, self.ctx.module_names):
+            hit = self.taint(value, kind)
+            if hit is not None:
+                return hit
+        return None
+
     def _call_taint(self, node, kind: str) -> _Taint | None:
         callee = _unwrap(node.child_by_field_name("function"))
         args = _call_args(node)
@@ -1997,6 +2204,12 @@ class _HandlerTaint:
             if function is not None:
                 return self._summary_taint(function, args, kind)
             binding = self.ctx.named_import(name)
+            if binding is not None and binding[0] == "hono/html":
+                actual = self.ctx.module_names.module_member(callee)
+                if actual == ("hono/html", "html") and kind == "xss":
+                    return self._hono_html_tag_taint(node, kind)
+                if actual == ("hono/html", "raw") and args:
+                    return _as_text(self.taint(args[0], kind))
             if binding is not None and binding[0] in _PATH_MODULES:
                 return self._path_call(binding[1], args, kind)
             if binding is not None:
@@ -3267,6 +3480,33 @@ class _SinkChecker:
             elif node.type == "assignment_expression":
                 self._assignment(node)
 
+    def _ssti_sink_label(self, callee) -> str | None:
+        imported = self.ctx.module_names.invoked_member(callee)
+        if imported is not None and imported[1] in _SSTI_MODULES.get(imported[0], ()):
+            return f"{imported[0]}.{imported[1]}()"
+        return None
+
+    def _ssti(self, node, callee, args) -> None:
+        if not args or not self.ctx.imports_template_engine:
+            return
+        sink_label = self._ssti_sink_label(callee)
+        if sink_label is None:
+            return
+        found = self._unguarded(args[0], "template", node)
+        if found is None:
+            return
+        self._report(
+            node,
+            "SKY-D349",
+            "CRITICAL",
+            f"Server-side template injection: request data reaches {sink_label} template source. Pass user input as template data, never as the template string.",
+            args[0],
+            found.label,
+            "template",
+            f"{sink_label} template",
+            "passing user input as template context values instead of template source",
+        )
+
     def _render(self, node, callee, args) -> None:
         """``res.render(view, locals)``: request data that names the view, or
         a request object spread into the locals, chooses which template file
@@ -3564,6 +3804,7 @@ class _SinkChecker:
         self._merge(node, callee, args)
         self._library(node, callee, args)
         self._render(node, callee, args)
+        self._ssti(node, callee, args)
         check_request_regex(self, node, callee, args, constructed=False)
 
     def _command(self, node, first, method: str = "exec") -> None:
@@ -4262,7 +4503,8 @@ class _SinkChecker:
         if prop is None or obj is None:
             return
         method = _text(self.source, prop)
-        if method not in {"send", "write", "end"}:
+        is_hono_html = self.taint.spec.framework == "hono" and method == "html"
+        if method not in {"send", "write", "end"} and not is_hono_html:
             return
         root = _chain_root(self.source, obj)
         if root is None:
@@ -4276,7 +4518,7 @@ class _SinkChecker:
         found = self._unguarded(first, "xss", node)
         if found is None:
             return
-        html = _has_html_literal(self.source, first) or self._html_binding(first)
+        html = is_hono_html or _has_html_literal(self.source, first) or self._html_binding(first)
         if not html:
             express_send = (
                 method == "send"

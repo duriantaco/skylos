@@ -133,7 +133,9 @@ def scan_rust_file(
         scan_danger(core.root_node, str(path), source) if enable_danger_rules else []
     )
     quality = (
-        scan_quality(core.root_node, str(path), source) if enable_quality_rules else []
+        scan_quality(core.root_node, str(path), source, config=config)
+        if enable_quality_rules
+        else []
     )
     ignored_rules = config.get("ignore", ())
     if isinstance(ignored_rules, (list, tuple, set, frozenset)):

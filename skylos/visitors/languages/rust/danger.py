@@ -63,6 +63,22 @@ _TAINT_NAME_RE = re.compile(
     r"|url|uri)",
     re.I,
 )
+_JWT_VALIDATION = "jsonwebtoken::Validation"
+_JWT_VALIDATION_CONSTRUCTORS = frozenset(
+    {"jsonwebtoken::Validation::new", "jsonwebtoken::Validation::default"}
+)
+_JWT_UNVERIFIED_DECODERS = frozenset(
+    {
+        "jsonwebtoken::dangerous::insecure_decode",
+        "jsonwebtoken::dangerous::insecure_decode_with_validation",
+        "jsonwebtoken::dangerous_insecure_decode",
+        "jsonwebtoken::dangerous_insecure_decode_with_validation",
+    }
+)
+_ZIP_ARCHIVES = frozenset({"zip::ZipArchive", "zip::read::ZipArchive"})
+_ZIP_CONSTRUCTORS = frozenset(f"{archive}::new" for archive in _ZIP_ARCHIVES)
+_ZIP_ENTRY = "zip::read::ZipFile"
+_ZIP_ENTRY_PATH = "ZIP archive entry name"
 _FILE_PATH_ARGS = {
     "read": (0,),
     "read_to_string": (0,),
@@ -408,6 +424,7 @@ class _SecurityFlow(_ScopeAttributes):
         self.tls_parameters = []
         self.library_calls = set()
         self.build_script = _is_build_script(file_path)
+        self.example_file = "examples" in Path(file_path).parts
         self.harness_file = (
             self.build_script
             or _is_test_path(file_path)
@@ -458,6 +475,7 @@ class _SecurityFlow(_ScopeAttributes):
         variables, command-line arguments or a caller's parameter."""
         request = sorted(value.request_sources)
         sources = sorted(value.real_sources)
+        archive_path = rule == _D215 and _ZIP_ENTRY_PATH in sources
         metadata = {
             "security_evidence": {
                 "evidence_kind": "bounded_rust_source_flow",
@@ -476,6 +494,11 @@ class _SecurityFlow(_ScopeAttributes):
             metadata["security_evidence"]["assumption"] = (
                 "The HTTP peer can supply SQL text. A source path alone does not establish exploitability."
             )
+        if archive_path:
+            message = "An archive entry path reaches a filesystem operation without a proven destination restriction."
+            metadata["security_evidence"]["assumption"] = (
+                "The archive producer controls the entry name."
+            )
         if extra:
             metadata.update(extra)
         finding = {
@@ -488,7 +511,7 @@ class _SecurityFlow(_ScopeAttributes):
             "category": "danger",
             "metadata": metadata,
         }
-        if not request and rule in _REVIEW_MESSAGES:
+        if not request and not archive_path and rule in _REVIEW_MESSAGES:
             finding["message"] = _REVIEW_MESSAGES[rule]
             finding["review_item"] = {"kind": "unproven_source", "blocking": False}
             metadata["rust_source"] = _OPERATOR_INPUT
@@ -800,8 +823,13 @@ class _SecurityFlow(_ScopeAttributes):
                 kind = api
             elif api in sql.EXECUTOR_TYPES:
                 kind = sql.executor_type(api, inner, state)
+            elif api in _ZIP_ARCHIVES:
+                kind = "zip_archive"
+            elif api == _ZIP_ENTRY:
+                kind = _ZIP_ENTRY
             elif (
                 api == sql.CONNECTION
+                or api == _JWT_VALIDATION
                 or api in sql.MYSQL_TYPES
                 or api in tls.HANDLE_TYPES
             ):
@@ -1008,6 +1036,12 @@ class _SecurityFlow(_ScopeAttributes):
                     value = Value(kind=request_patterns.EMPTY_VEC)
                 if api in tls.HANDLE_TYPES:
                     value = replace(value, kind=reqwest.TYPES.get(api, api))
+                elif api == _JWT_VALIDATION:
+                    value = replace(value, kind=api)
+                elif api in _ZIP_ARCHIVES:
+                    value = replace(value, kind="zip_archive")
+                elif api == _ZIP_ENTRY:
+                    value = replace(value, kind=api)
                 elif api in sql.EXECUTOR_TYPES or api in sql.MYSQL_TYPES:
                     value = Value(kind=sql.executor_type(api, inner, state))
             pattern = self.field(node, "pattern")
@@ -2101,6 +2135,10 @@ class _SecurityFlow(_ScopeAttributes):
             rule, node, state, "rust_resolved_api", message, severity=severity
         )
 
+    def jwt_verification_finding(self, node, state, message):
+        if not self.example_file:
+            self.sensitive_finding(node, state, ("SKY-D246", "CRITICAL", message))
+
     def certificate_verifier(self, node, state):
         """Detect native certificate verifiers that always return acceptance."""
         trait = self.field(node, "trait")
@@ -2360,6 +2398,8 @@ class _SecurityFlow(_ScopeAttributes):
                 api = "std::vec::Vec::with_capacity"
             if owner in {"curl::easy::Easy2", sql.BUILDER}:
                 api = owner + "::" + self.text(self.field(callee, "name"))
+            elif owner in _ZIP_ARCHIVES and self.text(self.field(callee, "name")) == "new":
+                api = owner + "::new"
         if (
             len(args) == 1
             and args[0].kind == "rust_closure"
@@ -2407,6 +2447,14 @@ class _SecurityFlow(_ScopeAttributes):
         handle = tls.constructor(api, len(args))
         if handle:
             return Value(kind=handle)
+        if api in _JWT_VALIDATION_CONSTRUCTORS:
+            return Value(kind=_JWT_VALIDATION)
+        if api in _JWT_UNVERIFIED_DECODERS:
+            self.jwt_verification_finding(
+                node, state, f"JWT decoded without signature verification via '{api}'."
+            )
+        if api in _ZIP_CONSTRUCTORS:
+            return Value(kind="result_zip_archive")
         if api and len(args) == 2:
             owner, _, name = api.rpartition("::")
             result = self.tls_setting(
@@ -2969,6 +3017,25 @@ class _SecurityFlow(_ScopeAttributes):
         return UNKNOWN
 
     def method(self, node, receiver_node, receiver, name, args, state):
+        if receiver.kind == "zip_archive" and name in {"by_index", "by_name"}:
+            return Value(kind=f"result_{_ZIP_ENTRY}")
+        if receiver.kind == _ZIP_ENTRY and not args:
+            if name == "name":
+                if self.harness_file or _TEST_CFG in state.conditions or self.example_file:
+                    return Value(kind=sql.TEXT)
+                return Value(kind=sql.TEXT, sources=frozenset({_ZIP_ENTRY_PATH}))
+            if name == "mangled_name":
+                return Value(kind="path")
+            if name == "enclosed_name":
+                return Value(kind="option_path")
+        if receiver.kind == _JWT_VALIDATION and not args:
+            if name == "clone":
+                return receiver
+            if name == "insecure_disable_signature_validation":
+                self.jwt_verification_finding(
+                    node, state, "JWT signature validation disabled on a Validation object."
+                )
+                return UNKNOWN
         if (
             receiver.kind == request_patterns.EMPTY_VEC
             and name in {"reserve", "reserve_exact"}
@@ -3406,8 +3473,12 @@ def analyze_security_flow(root_node, file_path, source, *, siblings=None):
 def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
     if root_node is None:
         return []
+    from .security_patterns import scan_security_patterns
+
     flow = analyze_security_flow(root_node, file_path, source)
-    return _dedupe_findings(flow.findings)
+    findings = list(flow.findings)
+    findings.extend(scan_security_patterns(root_node, file_path, source))
+    return _dedupe_findings(findings)
 
 
 def _module_source_guards(root):

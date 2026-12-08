@@ -17,10 +17,22 @@ _TERMINATORS = {
 }
 
 
-def scan_quality(root_node, file_path: str, source: bytes) -> list[dict]:
+from .quality_metrics import scan_rust_metrics
+from .quality_signals import scan_rust_quality_signals
+
+
+def scan_quality(
+    root_node,
+    file_path: str,
+    source: bytes,
+    config: dict | None = None,
+) -> list[dict]:
     if root_node is None or root_node.has_error:
         return []
-    return _Quality(file_path, source).scan(root_node)
+    findings = _Quality(file_path, source).scan(root_node)
+    findings.extend(scan_rust_metrics(root_node, file_path, source, config=config))
+    findings.extend(scan_rust_quality_signals(root_node, file_path, source))
+    return findings
 
 
 def quality_inline_ignores(root_node, source: bytes):

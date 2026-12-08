@@ -1,6 +1,6 @@
 import json
 import pathlib
-import time
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -945,8 +945,13 @@ class TestPipelinePhase2a:
         mock_agent = MagicMock()
         mock_agent.healthcheck.return_value = (True, "API connection successful")
 
-        def slow_verify_candidates(**kwargs):
-            time.sleep(0.05)
+        waiting_message = "Waiting for dead-code verification"
+        waiting_reported = Event()
+        verification_finished = Event()
+
+        def verify_after_progress(**kwargs):
+            assert waiting_reported.wait(timeout=10), "The audit never reported waiting"
+            verification_finished.set()
             return {
                 "verified_findings": [],
                 "new_dead_code": [],
@@ -954,11 +959,17 @@ class TestPipelinePhase2a:
                 "stats": {},
             }
 
-        mock_agent.verify_candidates.side_effect = slow_verify_candidates
+        mock_agent.verify_candidates.side_effect = verify_after_progress
 
         llm_result = MagicMock()
         llm_result.findings = []
         console = _console()
+
+        def observe_progress(message="", *args, **kwargs):
+            if waiting_message in str(message):
+                waiting_reported.set()
+
+        console.print.side_effect = observe_progress
 
         with (
             patch(P_STATIC_FN, return_value=_fresh_static()),
@@ -979,10 +990,8 @@ class TestPipelinePhase2a:
             )
 
         printed_messages = [str(call.args[0]) for call in console.print.call_args_list]
-        assert any(
-            "Waiting for dead-code verification" in message
-            for message in printed_messages
-        )
+        assert any(waiting_message in message for message in printed_messages)
+        assert verification_finished.is_set()
 
     def test_provider_and_base_url_passed_to_agent(self, tmp_path):
         """Verify that --provider and --base-url reach the dead code agent."""

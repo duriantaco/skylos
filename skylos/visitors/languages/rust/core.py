@@ -23,6 +23,10 @@ except Exception:
 
 _PARSER_CACHE: dict[int, Parser] = {}
 
+_FFI_LINK_ATTRS = frozenset(
+    {"no_mangle", "export_name", "used", "link_section", "linkage"}
+)
+
 _TYPE_ITEM_TYPES = {
     "struct_item",
     "enum_item",
@@ -1538,6 +1542,15 @@ class RustCore:
                 attrs = []
                 continue
 
+            if (
+                child.type in {"const_item", "static_item"}
+                and current_type is None
+                and current_callable is None
+            ):
+                self._scan_const_or_static(child, namespace=namespace, attrs=attrs)
+                attrs = []
+                continue
+
             if attrs:
                 self._add_attr_refs(attrs, current_callable=current_callable)
                 attrs = []
@@ -1551,6 +1564,48 @@ class RustCore:
                 pending_attrs=[],
             )
             attrs = []
+
+    def _has_ffi_link_attr(self, attrs: list) -> bool:
+        for attr in attrs:
+            text = self._get_text(attr)
+            for name in _FFI_LINK_ATTRS:
+                if name in text:
+                    return True
+        return False
+
+    def _scan_const_or_static(self, node, *, namespace: str, attrs: list) -> None:
+        self._add_attr_refs(attrs, current_callable=None)
+        parent = node.parent
+        in_foreign = (
+            parent is not None
+            and parent.parent is not None
+            and parent.parent.type == "foreign_mod_item"
+        )
+        name_node = node.child_by_field_name("name")
+        name = self._node_name_text(name_node)
+        if not in_foreign and name and name != "_" and not name.startswith("_"):
+            qualified = self._qualified_symbol(name, namespace)
+            line = name_node.start_point[0] + 1
+            d = Definition(qualified, "variable", self.file_path, line)
+            d.is_exported = (
+                self._is_public(node)
+                or self.is_test_file
+                or self._has_ffi_link_attr(attrs)
+                or self._has_attr_prefix(attrs, ("#[cfg(test)", "#[test"))
+            )
+            d.decorators = self._attrs_text(attrs)
+            self.defs.append(d)
+        for child in node.named_children:
+            if child is name_node or child.type == "visibility_modifier":
+                continue
+            self._scan_refs_in_node(child, current_callable=None)
+            self._scan_block(
+                child,
+                namespace=namespace,
+                current_type=None,
+                current_callable=None,
+                pending_attrs=[],
+            )
 
     def _scan_mod(self, node, *, namespace: str, attrs: list) -> None:
         name_node = self._child_by_type(node, "identifier")
@@ -2648,6 +2703,8 @@ class RustCore:
         parent = node.parent
         if parent is None:
             return False
+        if parent.type in {"const_item", "static_item"}:
+            return parent.child_by_field_name("name") == node
         if parent.type == "enum_variant":
             return parent.child_by_field_name("name") == node
         if parent.type in _DEF_CONTAINER_TYPES:
@@ -2772,8 +2829,33 @@ class RustCore:
             self._imported_name_set = names
         return names
 
+    def _scope_const_names(self, scope) -> frozenset[str]:
+        cache = self.__dict__.setdefault("_scope_const_name_cache", {})
+        if scope.id not in cache:
+            cache[scope.id] = frozenset(
+                self._node_name_text(child.child_by_field_name("name"))
+                for child in scope.named_children
+                if child.type == "const_item"
+            )
+        return cache[scope.id]
+
+    def _names_local_const(self, node, name: str) -> bool:
+        scope = node.parent
+        while scope is not None:
+            module = scope.type == "source_file" or (
+                scope.type == "declaration_list" and scope.parent.type == "mod_item"
+            )
+            if (module or scope.type == "block") and name in self._scope_const_names(scope):
+                return True
+            if module:
+                break
+            scope = scope.parent
+        return False
+
     def _names_imported_item(self, node) -> bool:
         name = self._node_name_text(node)
+        if self._names_local_const(node, name):
+            return True
         return bool(name[:1].isupper()) and name in self._imported_names()
 
     def _pattern_bindings(self, pattern):
