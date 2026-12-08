@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -436,6 +437,24 @@ def test_package_local_tsconfig_paths_override_root_in_monorepo(tmp_path):
     assert resolver.resolve("@app/components/Button", str(importer)) == str(
         local_target
     )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows path separators")
+def test_tsconfig_wildcard_alias_resolves_with_native_separators(tmp_path):
+    _write(
+        tmp_path / "tsconfig.json",
+        json.dumps(
+            {"compilerOptions": {"baseUrl": ".", "paths": {"@app/*": ["src/*"]}}}
+        ),
+    )
+    target = tmp_path / "src" / "util.ts"
+    importer = tmp_path / "src" / "main.ts"
+    _write(target, "export const one = 1;")
+    _write(importer, "import { one } from '@app/util';")
+
+    resolver = MonorepoResolver(str(tmp_path))
+
+    assert resolver.resolve("@app/util", str(importer)) == str(target)
 
 
 def test_workspace_package_exports_mjs_target_resolves_to_mts_source(tmp_path):

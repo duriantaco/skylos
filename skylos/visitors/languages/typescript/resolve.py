@@ -754,7 +754,7 @@ class MonorepoResolver:
                 continue
             rest = source[len(prefix) + 1 :]
             for target_pattern in targets:
-                if not target_pattern.endswith("/*"):
+                if not target_pattern.endswith(("/*", "\\*")):
                     continue
                 target_base = target_pattern[:-2]
                 resolved_base = os.path.normpath(os.path.join(target_base, rest))
