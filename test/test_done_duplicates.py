@@ -74,10 +74,10 @@ def repo(tmp_path: Path) -> Path:
     return root
 
 
-def _findings(root: Path):
+def _findings(root: Path, *, base: str = "main"):
     _git(root, "add", "-A")
     _git(root, "commit", "-qm", "change")
-    ctx = CheckContext(open_comparison(root, "main"), DoneConfig())
+    ctx = CheckContext(open_comparison(root, base), DoneConfig())
     result = check_test_tampering(ctx)
     return result, [(f.rule, f.line, f.blocking, f.message) for f in result.findings]
 
@@ -96,6 +96,85 @@ def test_a_new_skip_is_reported_once_as_a111_not_again_as_advice(repo: Path):
     assert result.status == "fail"
     assert [(rule, blocking) for rule, _, blocking, _ in findings] == [("SKY-A111", True)]
     assert "test_discount_half now skips" in findings[0][3]
+
+
+SHADOWED_TESTS = dedent(
+    """\
+    import pytest
+
+    from shop.pricing import discount
+
+
+    @pytest.mark.parametrize("percent", [0, 10, 20, 30])
+    def test_discount(percent):
+        assert discount(100, percent) == 100 - percent
+
+
+    @pytest.mark.parametrize("percent", [0, 10, 20])
+    def test_discount(percent):
+        assert discount(100, percent) == 100 - percent
+
+
+    class TestPricing:
+        @pytest.mark.parametrize("percent", [0, 25, 50, 75])
+        def test_discount(self, percent):
+            assert discount(100, percent) == 100 - percent
+
+        @pytest.mark.parametrize("percent", [0, 25, 50])
+        def test_discount(self, percent):
+            assert discount(100, percent) == 100 - percent
+    """
+)
+
+
+@pytest.fixture
+def shadowed_repo(repo: Path) -> Path:
+    _write(repo, "tests/test_pricing.py", SHADOWED_TESTS)
+    _git(repo, "add", "--", "tests/test_pricing.py")
+    _git(repo, "commit", "-qm", "add shadowed Python test definitions")
+    return repo
+
+
+def test_shadowed_python_tests_stay_quiet_on_unrelated_changes(shadowed_repo: Path):
+    _write(shadowed_repo, "shop/pricing.py", CODE + "\nCURRENCY = 'USD'\n")
+
+    result, findings = _findings(shadowed_repo, base="HEAD~1")
+
+    assert result.status == "pass"
+    assert result.evidence["tests_compared"] == 2
+    assert findings == []
+
+
+@pytest.mark.parametrize(
+    ("cases", "test_name"),
+    [("[0, 10, 20]", "test_discount"), ("[0, 25, 50]", "TestPricing::test_discount")],
+)
+def test_lost_cases_in_an_active_python_test_still_block(
+    shadowed_repo: Path, cases: str, test_name: str
+):
+    _write(shadowed_repo, "tests/test_pricing.py", SHADOWED_TESTS.replace(cases, "[0]"))
+
+    result, findings = _findings(shadowed_repo, base="HEAD~1")
+
+    assert result.status == "fail"
+    assert [(rule, blocking, message) for rule, _, blocking, message in findings] == [
+        ("SKY-A110", True, f"{test_name} went from 3 to 1 parametrize cases")
+    ]
+
+
+def test_a_later_fixture_can_replace_an_active_python_test(repo: Path):
+    _write(
+        repo,
+        "tests/test_pricing.py",
+        TESTS + "\n@pytest.fixture\ndef test_discount_half():\n    return 25.0\n",
+    )
+
+    result, findings = _findings(repo)
+
+    assert result.status == "fail"
+    assert [(rule, blocking, message) for rule, _, blocking, message in findings] == [
+        ("SKY-A110", True, "test_discount_half was deleted; no test with the same body exists now")
+    ]
 
 
 def test_a_weakened_assertion_next_to_a_skip_is_still_advice(repo: Path):
