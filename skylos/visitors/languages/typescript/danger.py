@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
+from functools import cached_property
 import os
 import re
 from html.parser import HTMLParser
@@ -983,6 +984,7 @@ class _JsBindings:
         self.bindings: dict[str, list[tuple]] = {}
         self.declaration_nodes: dict[str, list] = {}
         self.assigned: set[str] = set()
+        self.assignment_nodes: dict[str, list] = {}
         self.nodes = []
         self.dynamic_scope = False
         stack = [root_node]
@@ -1086,12 +1088,16 @@ class _JsBindings:
                 if child.type == "identifier":
                     self._bind(child, "import", source=source, imported="default")
         elif kind in {"assignment_expression", "augmented_assignment_expression"}:
-            for name in self._names(node.child_by_field_name("left") or node):
-                self.assigned.add(name)
+            self._record_write(node, node.child_by_field_name("left") or node)
         elif kind == "update_expression":
             argument = node.child_by_field_name("argument")
             if argument is not None:
-                self.assigned.update(self._names(argument))
+                self._record_write(node, argument)
+
+    def _record_write(self, node, target):
+        for name in self._names(target):
+            self.assigned.add(name)
+            self.assignment_nodes.setdefault(name, []).append(node)
 
     def _record_import(self, node, source: str) -> None:
         for clause in node.children:
@@ -1144,6 +1150,18 @@ class _JsBindings:
 
     def unbound(self, name: str) -> bool:
         return name not in self.bindings and name not in self.assigned
+
+    @cached_property
+    def native_dom_create_element(self) -> bool:
+        return _document_create_element_is_clean(self)
+
+    @cached_property
+    def native_array_methods(self) -> bool:
+        return (
+            not self.dynamic_scope
+            and self.unbound("Array")
+            and not any(_could_access_array_prototype(node) for node in self.nodes)
+        )
 
 
 def _decode_html_js_piece(text: str) -> str | None:
@@ -1686,7 +1704,25 @@ _NUMBER_TEXT = "0"
 _HTML_ESCAPED = "\ue001"
 _URI_COMPONENT = "\ue002"
 _URI_ENCODED = "\ue003"
-_ESCAPED_PLACEHOLDERS = (_HTML_ESCAPED, _URI_COMPONENT, _URI_ENCODED)
+_DOM_TEXT_ESCAPED = "\ue004"
+_ESCAPED_PLACEHOLDERS = (
+    _HTML_ESCAPED,
+    _URI_COMPONENT,
+    _URI_ENCODED,
+    _DOM_TEXT_ESCAPED,
+)
+_INERT_DOM_ESCAPE_TAGS = frozenset({"div", "span", "p", "b", "i", "em", "strong", "pre"})
+_FUNCTION_SCOPE_TYPES = frozenset(
+    {
+        "function_declaration",
+        "function_expression",
+        "function",
+        "arrow_function",
+        "method_definition",
+        "generator_function_declaration",
+        "generator_function",
+    }
+)
 _NUMERIC_OPERATORS = frozenset(
     {"-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>", ">>>"}
 )
@@ -1749,7 +1785,7 @@ def _escaper_kind(call, source_bytes: bytes, bindings: _JsBindings, depth: int =
                 if imported in _HTML_ESCAPER_IMPORTS.get(source or "", ())
                 else None
             )
-        if kind == "declaration":
+        if kind in {"declaration", "const"}:
             return _wrapper_escaper_kind(name, source_bytes, bindings, depth)
         return None
     if function.type == "member_expression":
@@ -1766,14 +1802,238 @@ def _escaper_kind(call, source_bytes: bytes, bindings: _JsBindings, depth: int =
     return None
 
 
+def _enclosing_function_scope(node):
+    current = node.parent if node is not None else None
+    while current is not None:
+        if current.type in _FUNCTION_SCOPE_TYPES:
+            return current
+        current = current.parent
+    return None
+
+
+def _function_param_names(function, source_bytes: bytes) -> list[str]:
+    if function.type == "arrow_function":
+        single = function.child_by_field_name("parameter")
+        if single is not None and single.type == "identifier":
+            return [_get_text(source_bytes, single)]
+    params = function.child_by_field_name("parameters")
+    if params is None:
+        return []
+    names = []
+    for child in params.named_children:
+        if child.type == "identifier":
+            names.append(_get_text(source_bytes, child))
+        elif child.type in {"required_parameter", "optional_parameter"}:
+            pat = child.child_by_field_name("pattern")
+            if pat is not None and pat.type == "identifier":
+                names.append(_get_text(source_bytes, pat))
+        elif child.type == "assignment_pattern":
+            left = child.child_by_field_name("left")
+            if left is not None and left.type == "identifier":
+                names.append(_get_text(source_bytes, left))
+    return names
+
+
+def _member_obj_prop(node, source_bytes: bytes) -> tuple[str, str] | None:
+    expr = _unwrap_ts_expression(node)
+    if expr is None or expr.type != "member_expression":
+        return None
+    obj = _unwrap_ts_expression(expr.child_by_field_name("object"))
+    prop = expr.child_by_field_name("property")
+    if obj is None or prop is None:
+        return None
+    return _get_text(source_bytes, obj), _get_text(source_bytes, prop)
+
+
+def _literal_member_name(node) -> bytes | None:
+    if node.type == "member_expression":
+        prop = node.child_by_field_name("property")
+        spelling = prop.text if prop is not None else None
+    elif node.type == "subscript_expression":
+        index = node.child_by_field_name("index")
+        spelling = index.text[1:-1] if index is not None and index.type == "string" else None
+    else:
+        return None
+    if spelling is None or b"\\" not in spelling:
+        return spelling
+    decoded = _decode_html_js_piece(spelling.decode("utf-8"))
+    return decoded.encode("utf-8", "surrogatepass") if decoded is not None else None
+
+
+def _could_access_array_prototype(node) -> bool:
+    if node.type == "identifier" and node.text == b"Array":
+        return True
+    member = _literal_member_name(node)
+    if member in {b"__proto__", b"getPrototypeOf", b"setPrototypeOf"}:
+        return True
+    if member not in {b"Array", None}:
+        return False
+    owner = node.child_by_field_name("object")
+    return owner is not None and owner.text in _HTML_GLOBAL_OBJECTS
+
+
+_HTML_GLOBAL_OBJECTS = frozenset({b"globalThis", b"window", b"self"})
+_UNRESOLVED_DOM_REFERENCES = frozenset(
+    {None, b"__proto__", b"prototype", b"constructor", b"defaultView", b"parentWindow", b"ownerDocument"}
+)
+
+
+def _document_reference_stays_local(node) -> bool:
+    current = node
+    saw_member = False
+    while (member := current.parent) is not None:
+        owner = member.child_by_field_name("object")
+        if owner is None or owner.id != current.id:
+            break
+        saw_member = True
+        prop = _literal_member_name(member)
+        if prop in _UNRESOLVED_DOM_REFERENCES:
+            return False
+        if prop == b"createElement":
+            call = member.parent
+            callee = call.child_by_field_name("function") if call is not None else None
+            return call is not None and call.type == "call_expression" and callee == member
+        current = member
+    return saw_member
+
+
+def _may_replace_dom_create_element(node) -> bool:
+    if node.type in {"identifier", "shorthand_property_identifier"}:
+        if node.text in {b"Document", b"HTMLDocument"}:
+            return True
+        if node.text == b"document":
+            return not _document_reference_stays_local(node)
+    if node.type not in {"member_expression", "subscript_expression"}:
+        return False
+    owner = node.child_by_field_name("object")
+    return (
+        owner is not None
+        and owner.text in _HTML_GLOBAL_OBJECTS
+        and _literal_member_name(node) in {None, b"document", b"Document", b"HTMLDocument"}
+    )
+
+
+def _document_create_element_is_clean(bindings: _JsBindings) -> bool:
+    return (
+        not bindings.dynamic_scope
+        and not bindings.bindings.get("document")
+        and not any(_may_replace_dom_create_element(node) for node in bindings.nodes)
+    )
+
+
+def _is_create_inert_element_call(node, source_bytes: bytes, bindings: _JsBindings) -> bool:
+    call = _unwrap_ts_expression(node)
+    if call is None or call.type != "call_expression":
+        return False
+    pair = _member_obj_prop(call.child_by_field_name("function"), source_bytes)
+    if pair != ("document", "createElement") or not bindings.native_dom_create_element:
+        return False
+    args = _html_call_arguments(call)
+    tag = _string_literal_value(args[0], source_bytes) if len(args) == 1 else None
+    return tag is not None and tag.lower() in _INERT_DOM_ESCAPE_TAGS
+
+
+def _is_string_wrap_call(expr, param_name: str, source_bytes: bytes) -> bool:
+    fn = _unwrap_ts_expression(expr.child_by_field_name("function"))
+    args = _html_call_arguments(expr)
+    if fn is None or fn.type != "identifier" or _get_text(source_bytes, fn) != "String":
+        return False
+    return len(args) == 1 and _is_param_or_safe_fallback(args[0], param_name, source_bytes)
+
+
+def _is_param_or_safe_fallback(node, param_name: str, source_bytes: bytes) -> bool:
+    expr = _unwrap_ts_expression(node)
+    if expr is None:
+        return False
+    if expr.type == "identifier":
+        return _get_text(source_bytes, expr) == param_name
+    if expr.type == "binary_expression":
+        op = expr.child_by_field_name("operator")
+        op_ok = op is not None and _get_text(source_bytes, op) in {"??", "||"}
+        return (
+            op_ok
+            and _is_param_or_safe_fallback(expr.child_by_field_name("left"), param_name, source_bytes)
+            and _string_literal_value(expr.child_by_field_name("right"), source_bytes) is not None
+        )
+    if expr.type == "call_expression":
+        return _is_string_wrap_call(expr, param_name, source_bytes)
+    return False
+
+
+def _dom_escaper_element_name(decl_stmt, source_bytes: bytes, bindings: _JsBindings) -> str | None:
+    if decl_stmt.type not in {"lexical_declaration", "variable_declaration"}:
+        return None
+    declarators = [c for c in decl_stmt.named_children if c.type == "variable_declarator"]
+    if len(declarators) != 1:
+        return None
+    el_node = declarators[0].child_by_field_name("name")
+    el_init = declarators[0].child_by_field_name("value")
+    if el_node is None or el_node.type != "identifier":
+        return None
+    if not _is_create_inert_element_call(el_init, source_bytes, bindings):
+        return None
+    return _get_text(source_bytes, el_node)
+
+
+def _assigns_text_content_param(
+    assign_stmt, el_name: str, param_name: str, source_bytes: bytes
+) -> bool:
+    if assign_stmt.type != "expression_statement" or not assign_stmt.named_children:
+        return False
+    assign = assign_stmt.named_children[0]
+    if assign.type != "assignment_expression":
+        return False
+    return _member_obj_prop(assign.child_by_field_name("left"), source_bytes) == (
+        el_name,
+        "textContent",
+    ) and _is_param_or_safe_fallback(
+        assign.child_by_field_name("right"), param_name, source_bytes
+    )
+
+
+def _returns_inner_html_of(ret_stmt, el_name: str, source_bytes: bytes) -> bool:
+    if ret_stmt.type != "return_statement":
+        return False
+    returned = next((c for c in ret_stmt.named_children if c.type != "comment"), None)
+    return _member_obj_prop(returned, source_bytes) == (el_name, "innerHTML")
+
+
+def _is_dom_text_escaper(function, source_bytes: bytes, bindings: _JsBindings) -> bool:
+    """Recognize ``const d = document.createElement('div'); d.textContent = s; return d.innerHTML;``."""
+    params = _function_param_names(function, source_bytes)
+    body = function.child_by_field_name("body")
+    if len(params) != 1 or body is None or body.type != "statement_block":
+        return False
+    statements = [child for child in body.named_children if child.type != "comment"]
+    if len(statements) != 3:
+        return False
+    el_name = _dom_escaper_element_name(statements[0], source_bytes, bindings)
+    if el_name is None:
+        return False
+    return _assigns_text_content_param(
+        statements[1], el_name, params[0], source_bytes
+    ) and _returns_inner_html_of(statements[2], el_name, source_bytes)
+
+
 def _wrapper_escaper_kind(name: str, source_bytes: bytes, bindings: _JsBindings, depth: int):
     declared = bindings.declaration_nodes.get(name, [None])[0]
-    function = declared.parent if declared is not None else None
-    if function is None or function.type != "function_declaration":
+    parent = declared.parent if declared is not None else None
+    function = None
+    if parent is not None and parent.type == "function_declaration":
+        function = parent
+    elif parent is not None and parent.type == "variable_declarator":
+        val = _unwrap_ts_expression(parent.child_by_field_name("value"))
+        if val is not None and val.type in {"arrow_function", "function_expression", "function"}:
+            function = val
+    if function is None:
         return None
+    if _is_dom_text_escaper(function, source_bytes, bindings):
+        return _DOM_TEXT_ESCAPED
     body = function.child_by_field_name("body")
     if body is None:
         return None
+    if body.type != "statement_block":
+        return _escaper_kind(body, source_bytes, bindings, depth + 1)
     statements = [child for child in body.named_children if child.type != "comment"]
     if len(statements) != 1 or statements[0].type != "return_statement":
         return None
@@ -1844,6 +2104,199 @@ def _number_valued(node, source_bytes: bytes, bindings: _JsBindings, depth: int 
     return False
 
 
+def _direct_body_statement(node, body):
+    while (parent := node.parent) is not None:
+        if parent.id == body.id:
+            return node
+        if parent.type in _FUNCTION_SCOPE_TYPES:
+            break
+        node = parent
+    return None
+
+
+def _html_name_declarator(name: str, bindings: _JsBindings):
+    declared = bindings.declaration_nodes.get(name, ())
+    if len(declared) != 1 or declared[0].parent.type != "variable_declarator":
+        return None
+    declarator = declared[0].parent
+    return declarator if declarator.child_by_field_name("name") == declared[0] else None
+
+
+def _local_html_declaration(node, bindings: _JsBindings):
+    if bindings.dynamic_scope or node.type != "identifier":
+        return None
+    declarator = _html_name_declarator(_get_text(bindings.source_bytes, node), bindings)
+    scope = _enclosing_function_scope(node)
+    body = scope.child_by_field_name("body") if scope is not None else None
+    if declarator is None or body is None or body.type != "statement_block":
+        return None
+    statement = declarator.parent
+    if statement.parent != body:
+        return None
+    use = _direct_body_statement(node, body)
+    if use is None or use.type not in {
+        "expression_statement", "return_statement", "lexical_declaration", "variable_declaration",
+    }:
+        return None
+    if use.start_byte < statement.end_byte:
+        return None
+    return body, statement, use, declarator.child_by_field_name("value")
+
+
+def _html_append_value(node, name: bytes):
+    lhs = node.child_by_field_name("left")
+    operator = node.child_by_field_name("operator")
+    if lhs is None or lhs.type != "identifier" or lhs.text != name:
+        return None
+    if node.parent.type != "expression_statement" or operator is None or operator.type != "+=":
+        return None
+    return node.child_by_field_name("right")
+
+
+def _local_html_appends(name, body, declaration, use, bindings: _JsBindings):
+    writes = []
+    name_bytes = name.encode("utf-8")
+    for node in bindings.assignment_nodes.get(name, ()):
+        if (statement := _direct_body_statement(node, body)) is None:
+            return None
+        if statement.start_byte > use.start_byte:
+            continue
+        if not declaration.end_byte <= statement.start_byte < use.start_byte:
+            return None
+        rhs = _html_append_value(node, name_bytes)
+        if rhs is None:
+            return None
+        writes.append((node.start_byte, rhs, statement != node.parent))
+        if len(writes) > 24:
+            return None
+    return sorted(writes, key=lambda write: write[0])
+
+
+def _html_chunk_is_self_contained(value: str) -> bool:
+    """True when a chunk leaves no unclosed start tag/comment and cannot
+    execute markup, so repeating or skipping it cannot shift tag/attribute context."""
+    if _html_template_can_execute(value):
+        return False
+    parser = _LiteralHtml()
+    try:
+        parser.feed(value)
+        if parser.rawdata or parser.cdata_elem is not None:
+            return False
+        parser.close()
+    except (AssertionError, ValueError, RecursionError):
+        return False
+    return not parser.executable
+
+
+def _all_chunks_self_contained(values: list[str]) -> bool:
+    return all(_html_chunk_is_self_contained(v) for v in values)
+
+
+def _accumulate_html_writes(
+    base_values: list[str], writes, source_bytes: bytes, bindings: _JsBindings, depth: int
+):
+    independent = any(in_branch for _, _, in_branch in writes)
+    if independent and not _all_chunks_self_contained(base_values):
+        return None
+    combined = base_values
+    for _, rhs, _ in writes:
+        rhs_values = _html_template_values(rhs, source_bytes, bindings, depth + 1)
+        if rhs_values is None or (independent and not _all_chunks_self_contained(rhs_values)):
+            return None
+        combined = _combine_html_values(combined, rhs_values)
+        if combined is None:
+            return None
+    return combined
+
+
+def _local_html_template_values(
+    node, source_bytes: bytes, bindings: _JsBindings, depth: int
+):
+    declared = _local_html_declaration(node, bindings)
+    if declared is None:
+        return None
+    body, declaration, use, init = declared
+    writes = _local_html_appends(_get_text(source_bytes, node), body, declaration, use, bindings)
+    if init is None or writes is None:
+        return None
+    base_values = _html_template_values(init, source_bytes, bindings, depth + 1)
+    if base_values is None or not writes:
+        return base_values
+    return _accumulate_html_writes(base_values, writes, source_bytes, bindings, depth)
+
+
+def _single_return_expression(cb):
+    body = cb.child_by_field_name("body")
+    if body is None:
+        return None
+    if body.type != "statement_block":
+        return body
+    stmts = [c for c in body.named_children if c.type != "comment"]
+    if len(stmts) != 1 or stmts[0].type != "return_statement":
+        return None
+    return next((c for c in stmts[0].named_children if c.type != "comment"), None)
+
+
+def _safe_join_separator(call_node, source_bytes: bytes) -> str | None:
+    join_args = _html_call_arguments(call_node)
+    if not join_args:
+        return ""
+    if len(join_args) != 1:
+        return None
+    sep = _string_literal_value(join_args[0], source_bytes)
+    if sep is not None:
+        sep = _decode_html_js_piece(sep)
+    if sep is None or any(ch in sep for ch in "<>\"'"):
+        return None
+    return sep
+
+
+def _map_callback_node(call_node, source_bytes: bytes, bindings: _JsBindings):
+    if call_node is None or call_node.type != "call_expression":
+        return None
+    fn = _unwrap_ts_expression(call_node.child_by_field_name("function"))
+    if fn is None or fn.type != "member_expression":
+        return None
+    prop = fn.child_by_field_name("property")
+    if prop is None or _get_text(source_bytes, prop) != "map":
+        return None
+    receiver = _unwrap_ts_expression(fn.child_by_field_name("object"))
+    if receiver is None or receiver.type != "array" or not bindings.native_array_methods:
+        return None
+    args = _html_call_arguments(call_node)
+    cb = _unwrap_ts_expression(args[0]) if len(args) == 1 else None
+    if cb is None or cb.type not in {"arrow_function", "function_expression", "function"}:
+        return None
+    return cb
+
+
+def _join_target_object(node, source_bytes: bytes):
+    if node.type != "call_expression":
+        return None
+    fn = _unwrap_ts_expression(node.child_by_field_name("function"))
+    if fn is None or fn.type != "member_expression":
+        return None
+    prop = fn.child_by_field_name("property")
+    if prop is None or _get_text(source_bytes, prop) != "join":
+        return None
+    return _unwrap_ts_expression(fn.child_by_field_name("object"))
+
+
+def _map_join_html_values(node, source_bytes: bytes, bindings: _JsBindings, depth: int):
+    """Recognize joins of safe fragments mapped from a fresh native array."""
+    joined_obj = _join_target_object(node, source_bytes)
+    if joined_obj is None:
+        return None
+    sep = _safe_join_separator(node, source_bytes)
+    cb = _map_callback_node(joined_obj, source_bytes, bindings)
+    if sep is None or cb is None:
+        return None
+    values = _html_template_values(_single_return_expression(cb), source_bytes, bindings, depth + 1)
+    if values is None or not _all_chunks_self_contained(values):
+        return None
+    return [v + sep + v if sep else v for v in values]
+
+
 def _html_template_values(node, source_bytes: bytes, bindings: _JsBindings, depth: int = 0):
     """Like ``_html_static_values``, but an interpolated number or escaped
     value contributes a placeholder instead of making the value unknown."""
@@ -1890,11 +2343,15 @@ def _html_template_values(node, source_bytes: bytes, bindings: _JsBindings, dept
             return None
         values = branches[0] + branches[1]
         return values if len(values) <= _MAX_HTML_VALUES else None
+    if node.type == "call_expression":
+        mapped = _map_join_html_values(node, source_bytes, bindings, depth)
+        if mapped is not None:
+            return mapped
     if node.type == "identifier":
         binding = bindings.only_binding(_get_text(source_bytes, node), node)
-        if binding is None or binding[0] != "const" or binding[1] is None:
-            return None
-        return _html_template_values(binding[1], source_bytes, bindings, depth + 1)
+        if binding is not None and binding[0] == "const" and binding[1] is not None:
+            return _html_template_values(binding[1], source_bytes, bindings, depth + 1)
+        return _local_html_template_values(node, source_bytes, bindings, depth)
     return None
 
 
@@ -1917,6 +2374,9 @@ class _EscapedValuePositions(HTMLParser):
                 return
             if value is None or not any(marker in value for marker in _ESCAPED_PLACEHOLDERS):
                 continue
+            if _DOM_TEXT_ESCAPED in value:
+                self.unsafe = True
+                return
             if name.startswith("on") or name in {"style", "srcdoc"}:
                 self.unsafe = True
                 return
@@ -2159,6 +2619,42 @@ def _assignment_rhs_for_property_capture(prop_node):
     return None
 
 
+def _is_receiver_property_write(node) -> bool:
+    target = node.child_by_field_name("left") or node.child_by_field_name("argument")
+    return target is not None and target.type in {"member_expression", "subscript_expression"}
+
+
+def _is_stable_html_receiver(receiver, bindings: _JsBindings) -> bool:
+    name = _get_text(bindings.source_bytes, receiver)
+    declared = bindings.declaration_nodes.get(name, ())
+    if len(declared) != 1:
+        return False
+    kind = bindings.bindings[name][0][0]
+    if kind == "parameter":
+        if _enclosing_function_scope(declared[0]) != _enclosing_function_scope(receiver):
+            return False
+    elif _local_html_declaration(receiver, bindings) is None:
+        return False
+    return all(_is_receiver_property_write(node) for node in bindings.assignment_nodes.get(name, ()))
+
+
+def _is_restoring_own_inner_html(prop_node, rhs_node, bindings: _JsBindings) -> bool:
+    """Check that saved markup belongs to the same stable receiver."""
+    member = prop_node.parent
+    receiver = _unwrap_ts_expression(member.child_by_field_name("object"))
+    saved = _unwrap_ts_expression(rhs_node)
+    if prop_node.text != b"innerHTML" or receiver is None or receiver.type != "identifier":
+        return False
+    if saved is None or (declaration := _local_html_declaration(saved, bindings)) is None:
+        return False
+    if _get_text(bindings.source_bytes, saved) in bindings.assigned:
+        return False
+    name = _get_text(bindings.source_bytes, receiver)
+    if not _is_stable_html_receiver(receiver, bindings):
+        return False
+    return _member_obj_prop(declaration[3], bindings.source_bytes) == (name, "innerHTML")
+
+
 def _html_property_capture_requires_finding(
     prop_node, source_bytes: bytes, bindings: _JsBindings
 ) -> bool:
@@ -2170,7 +2666,10 @@ def _html_property_capture_requires_finding(
     if (
         assignment is not None
         and assignment.type == "assignment_expression"
-        and _is_null_literal_expression(rhs_node)
+        and (
+            _is_null_literal_expression(rhs_node)
+            or _is_restoring_own_inner_html(prop_node, rhs_node, bindings)
+        )
     ):
         return False
     return _html_assignment_rhs_requires_finding(rhs_node, source_bytes, bindings)

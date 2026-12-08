@@ -448,6 +448,7 @@ _PATH_TOKENS = (
     "fileresponse",
     "extract(",
     "extractall",
+    "unpack_archive",
     "tarfile",
     "zipfile",
 )

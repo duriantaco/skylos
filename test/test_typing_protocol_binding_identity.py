@@ -43,6 +43,39 @@ def test_uncertain_or_replaced_protocol_base_is_not_a_contract(tmp_path, source)
 
 
 @pytest.mark.parametrize(
+    "prefix, import_statement, base, expected_bases",
+    [
+        (
+            "from typing import Protocol as Parent\nclass Parent: pass\n",
+            "from asyncio import Protocol as Parent",
+            "Parent",
+            ["app.Parent"],
+        ),
+        (
+            "import typing as t\nclass t:\n    Protocol = object\n",
+            "import asyncio as t",
+            "t.Protocol",
+            [],
+        ),
+        (
+            "class t:\n    Protocol = object\n",
+            "import asyncio as t",
+            "t.Protocol",
+            [],
+        ),
+    ],
+    ids=["shadowed-name", "shadowed-module", "local-module"],
+)
+def test_function_import_does_not_change_a_later_class_base(
+    tmp_path, prefix, import_statement, base, expected_bases
+):
+    source = (
+        prefix + f"def configure():\n    {import_statement}\nclass Repo({base}): pass\n"
+    )
+    assert _visitor(tmp_path, source).class_bases["app.Repo"] == expected_bases
+
+
+@pytest.mark.parametrize(
     "source",
     [
         "from typing import Protocol\nclass Repo(Protocol):\n    field: str\n",

@@ -35,6 +35,7 @@ class ReceiverFacts:
     star_sources: dict = field(default_factory=lambda: defaultdict(set))
     module_strings: set = field(default_factory=set)
     nested_classes: set = field(default_factory=set)
+    direct_module_imports: set = field(default_factory=set)
     dynamic: bool = False
 
     def add(self, module, payload):
@@ -47,6 +48,7 @@ class ReceiverFacts:
             self.star_sources[module].update(payload.get("star_sources", ()))
         self.module_strings.update(payload.get("module_strings", ()))
         self.nested_classes.update(payload.get("nested_classes", ()))
+        self.direct_module_imports.update(payload.get("direct_module_imports", ()))
         if payload.get("dynamic"):
             self.dynamic = True
 
@@ -112,8 +114,33 @@ class AttributeReceiverEvidence:
             and definition.simple_name in _DYNAMIC_ATTRIBUTE_HOOKS
         }
         self._memo = defaultdict(dict)
+        self._module_prefixes = self._compute_module_prefixes()
         self._escaped = self._escaped_modules()
         self._verdicts = {}
+
+    def _compute_module_prefixes(self):
+        prefixes = set()
+        for mod in self.modules:
+            parts = mod.split(".")
+            for i in range(1, len(parts) + 1):
+                prefixes.add(".".join(parts[:i]))
+        return prefixes
+
+    def is_external_module(self, target):
+        if not target or target.startswith(_SETTINGS_READERS):
+            return False
+        if self._module_named(target) is not None or target in self._classes:
+            return False
+        parts = target.split(".")
+        for i in range(len(parts), 0, -1):
+            prefix = ".".join(parts[:i])
+            if prefix in self.facts.direct_module_imports:
+                if (
+                    not self._module_index.matches(prefix)
+                    and prefix not in self._module_prefixes
+                ):
+                    return True
+        return False
 
     def rules_out(self, definition):
         """True when every same-named attribute load reads another object."""
@@ -150,7 +177,7 @@ class AttributeReceiverEvidence:
         return cache["modules"]
 
     def _rules_out(self, definition):
-        if definition.type != "variable" or "." not in definition.name:
+        if definition.type not in {"variable", "function"} or "." not in definition.name:
             return False
         if not _is_python(definition):
             return False
@@ -158,7 +185,15 @@ class AttributeReceiverEvidence:
         accesses = self.facts.receivers.get(attr)
         if not accesses:
             return False
-        if self.module_by_file.get(str(definition.filename)) == owner:
+        module_member = self.module_by_file.get(str(definition.filename)) == owner
+        if definition.type == "function":
+            # A callback can receive a project module from outside the scan.
+            # Keep uncertain reads even when the module has no local imports.
+            return module_member and all(
+                kind == "name" and self.is_external_module(target)
+                for kind, target in accesses
+            )
+        if module_member:
             reach = self._reaches_module_variable
         elif owner in self._classes and self._is_closed(owner):
             reach = self._reaches_class_variable
@@ -180,6 +215,8 @@ class AttributeReceiverEvidence:
                     return True
                 return resolved in self._dynamic_modules and module in self._escaped
             if target in self._classes:
+                return False
+            if self.is_external_module(target):
                 return False
         return module in self._escaped
 

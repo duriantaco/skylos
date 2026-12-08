@@ -69,7 +69,10 @@ def test_many_local_alias_reads_share_one_binding_index(tmp_path, monkeypatch):
     visitor.visit(tree)
 
     assert function_walks == 1
-    assert "pkg.right.convert" in {name for name, _file in visitor.refs}
+    references = {name for name, _file in visitor.refs}
+    assert "consumer.use::import::pkg.right.convert" in references
+    assert "pkg.right.convert" not in references
+    assert "pkg.right.convert" in visitor.call_graph["consumer.use"]
 
 
 @pytest.mark.parametrize(

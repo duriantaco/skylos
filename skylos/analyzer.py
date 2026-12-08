@@ -2051,25 +2051,65 @@ def _source_file_key(value) -> str | None:
     return os.path.normcase(os.path.abspath(path))
 
 
-def _python_import_bindings_by_module_attr(definitions, module_names) -> dict:
-    """Map ``module.binding`` to the Python imports that bind it in ``module``."""
-    if not module_names:
-        return {}
+def _python_module_import_bindings(definitions, module_names):
     module_by_file = {str(path): module for path, module in module_names.items()}
-    bindings = defaultdict(list)
     for definition in definitions:
         if getattr(definition, "type", None) != "import":
+            continue
+        if getattr(definition, "import_scope", None):
             continue
         filename = str(getattr(definition, "filename", ""))
         if _reference_language_family(filename) != "python":
             continue
         module = module_by_file.get(filename)
-        if not module:
-            continue
         binding = _definition_binding_name(definition)
-        if binding:
-            bindings[f"{module}.{binding}"].append(definition)
-    return bindings
+        if module and binding:
+            yield filename, module, binding, definition
+
+
+def _python_import_bindings_by_module_attr(
+    definitions, module_names, module_root, module_prefixes
+) -> tuple[dict, dict]:
+    """Index Python imports by canonical and source-backed import names."""
+    if not module_names:
+        return {}, {}
+    from skylos.deadcode.python_import_roots import PythonImportRoots
+
+    roots = PythonImportRoots(module_root) if module_root is not None else None
+    file_aliases = {}
+    bindings = defaultdict(list)
+    aliases = defaultdict(lambda: defaultdict(list))
+    for filename, module, binding, definition in _python_module_import_bindings(
+        definitions, module_names
+    ):
+        name = f"{module}.{binding}"
+        bindings[name].append(definition)
+        for prefix in module_prefixes:
+            bindings[f"{prefix}.{name}"].append(definition)
+        if roots is None:
+            continue
+        if filename not in file_aliases:
+            file_aliases[filename] = roots.aliases(filename)
+        for root, alias in file_aliases[filename]:
+            aliases[f"{alias}.{binding}"][root].append(definition)
+    return bindings, aliases
+
+
+def _resolve_reexported_import_bindings(
+    ref: str, ref_file, bindings: dict, aliases: dict
+) -> list:
+    if ref in bindings:
+        return bindings[ref]
+    candidates = aliases.get(ref)
+    if not candidates:
+        return []
+    importer = Path(str(ref_file))
+    roots = [root for root in candidates if importer.is_relative_to(root)]
+    if roots:
+        return candidates[max(roots, key=lambda root: len(root.parts))]
+    if len(candidates) == 1:
+        return next(iter(candidates.values()))
+    return []
 
 
 def _definition_binding_name(definition) -> str:
@@ -3562,8 +3602,13 @@ class Skylos:
             if d.type == "method":
                 _methods_by_file_and_name[(str(d.filename), d.simple_name)].append(d)
 
-        reexported_import_bindings = _python_import_bindings_by_module_attr(
-            self.defs.values(), getattr(self, "_module_names_by_file", None)
+        reexported_import_bindings, reexported_import_aliases = (
+            _python_import_bindings_by_module_attr(
+                self.defs.values(),
+                getattr(self, "_module_names_by_file", None),
+                getattr(self, "_module_root_path", None) or scan_root,
+                self._module_alias_prefix_values,
+            )
         )
 
         csharp_by_name = defaultdict(list)
@@ -3734,10 +3779,17 @@ class Skylos:
                     if d.type == "method":
                         d.references += 1
 
-            if ref_family in {None, "python"} and ref in reexported_import_bindings:
-                # ``from pkg.mod import name`` / ``mod.name`` elsewhere reads the
-                # name that pkg.mod binds by importing it, so that import is used.
-                for binding in reexported_import_bindings[ref]:
+            if ref_family in {None, "python"} and reexported_import_bindings:
+                reexport_ref = (
+                    ref.split("::import::", 1)[1] if "::import::" in ref else ref
+                )
+                matched_reexports = _resolve_reexported_import_bindings(
+                    reexport_ref,
+                    ref_file,
+                    reexported_import_bindings,
+                    reexported_import_aliases,
+                )
+                for binding in matched_reexports:
                     if str(binding.filename) != str(ref_file):
                         binding.references += 1
 
@@ -3758,8 +3810,7 @@ class Skylos:
 
             if file_key in self.defs:
                 definition = self.defs[file_key]
-                # Same-provider local imports share a legacy graph key. Their
-                # reads reach the provider, but not an unread outer binding.
+                # Preserve provider liveness independently of the guarded binding.
                 if not getattr(definition, "unread_type_checking_import", False):
                     definition.references += 1
                 if file_key in import_to_original:
@@ -3934,7 +3985,10 @@ class Skylos:
 
             if len(non_import_defs_fallback) == 1:
                 candidate = non_import_defs_fallback[0]
-                if ref_mod and receiver_evidence.rules_out(candidate):
+                if ref_mod and (
+                    receiver_evidence.rules_out(candidate)
+                    or receiver_evidence.is_external_module(ref_mod)
+                ):
                     continue
                 candidate.references += 1
                 continue
@@ -4053,8 +4107,11 @@ class Skylos:
             for defn in self.defs.values():
                 if not _compatible_family(defn, "python"):
                     continue
-                if defn.type in ("method", "function"):
+                if defn.type == "method":
                     pass
+                elif defn.type == "function":
+                    if receiver_evidence.rules_out(defn):
+                        continue
                 elif defn.type == "variable" and "." in defn.name:
                     if receiver_evidence.rules_out(defn):
                         continue
@@ -5729,7 +5786,14 @@ class Skylos:
 
                 for definition in defs:
                     if definition.type == "import":
-                        key = f"{definition.filename}:{definition.name}"
+                        import_scope = getattr(definition, "import_scope", None)
+                        if import_scope:
+                            key = (
+                                f"{definition.filename}:{import_scope}"
+                                f"::import::{definition.name}"
+                            )
+                        else:
+                            key = f"{definition.filename}:{definition.name}"
                         if str(definition.filename).endswith(_RUST_SOURCE_EXTS):
                             from skylos.visitors.languages.rust.import_bindings import (
                                 import_definition_key,

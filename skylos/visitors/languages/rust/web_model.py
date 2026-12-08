@@ -254,10 +254,77 @@ HTML_MARKUP_RE = re.compile(
 _FIXED_HOST_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#{}\s]+[/?#]")
 
 
+# Functions/constructors that produce an HTTP redirect response, mapped to the
+# argument index holding the redirect destination URL.
+REDIRECT_FUNCTIONS = {
+    "axum::response::Redirect::to": 0,
+    "axum::response::Redirect::temporary": 0,
+    "axum::response::Redirect::permanent": 0,
+    "axum_core::response::Redirect::to": 0,
+    "actix_web::web::Redirect::to": 0,
+    "rocket::response::Redirect::to": 0,
+    "rocket::response::Redirect::found": 0,
+    "rocket::response::Redirect::moved": 0,
+    "rocket::response::Redirect::temporary": 0,
+    "rocket::response::Redirect::permanent": 0,
+    "warp::redirect": 0,
+    "warp::redirect::see_other": 0,
+    "warp::redirect::temporary": 0,
+    "warp::redirect::found": 0,
+    "warp::redirect::permanent": 0,
+}
+
+ACTIX_REDIRECT_BUILDERS = frozenset(
+    f"actix_web::HttpResponse::{method}"
+    for method in (
+        "MovedPermanently", "Found", "SeeOther", "TemporaryRedirect", "PermanentRedirect",
+    )
+)
+HTTP_RESPONSE_BUILDERS = frozenset(
+    f"{path}::builder"
+    for path in (
+        "http::Response", "http::response::Response", "axum::http::Response",
+        "axum::response::Response", "hyper::Response",
+    )
+)
+REDIRECT_STATUS_CODES = frozenset({"301", "302", "303", "307", "308"})
+REDIRECT_STATUS_APIS = frozenset(
+    f"{path}::{status}"
+    for path in (
+        "http::StatusCode", "http::status::StatusCode", "actix_web::http::StatusCode",
+        "axum::http::StatusCode", "hyper::StatusCode",
+    )
+    for status in (
+        "MOVED_PERMANENTLY", "FOUND", "SEE_OTHER", "TEMPORARY_REDIRECT",
+        "PERMANENT_REDIRECT",
+    )
+)
+
+# Header-name constants that specify an HTTP redirect Location header.
+LOCATION_HEADER_APIS = frozenset(
+    {
+        "http::header::LOCATION",
+        "actix_web::http::header::LOCATION",
+        "axum::http::header::LOCATION",
+        "hyper::header::LOCATION",
+    }
+)
+
+LOCATION_HEADER_NAME_CONSTRUCTORS = frozenset(
+    api.removesuffix("LOCATION") + "HeaderName::from_static"
+    for api in LOCATION_HEADER_APIS
+)
+
+
 def fixes_host(prefix: str) -> bool:
     """A literal ``scheme://host`` followed by ``/``, ``?`` or ``#``: text
     appended later cannot change the host."""
     return bool(_FIXED_HOST_RE.match(prefix))
+
+
+def fixes_relative_origin(prefix: str) -> bool:
+    """A leading slash and a fixed ASCII path character before interpolation."""
+    return bool(re.match(r"^/[A-Za-z0-9_-]", prefix))
 
 
 def request_label(description: str) -> str:

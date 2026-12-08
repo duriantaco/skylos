@@ -340,8 +340,9 @@ def test_qualified_calls_distinguish_duplicate_module_basenames(
 
 
 @pytest.mark.parametrize("grep_verify", [False, True])
+@pytest.mark.parametrize("external_read", [False, True])
 def test_unresolved_receiver_preserves_same_named_function_candidates(
-    tmp_path, grep_verify
+    tmp_path, grep_verify, external_read
 ):
     _write_duplicate_basename_modules(tmp_path)
     _write(
@@ -353,6 +354,15 @@ def test_unresolved_receiver_preserves_same_named_function_candidates(
             return backend.decode_packet(2)
         """,
     )
+    if external_read:
+        _write(
+            tmp_path / "client.py",
+            """
+            import external_backend as backend
+
+            print(backend.decode_packet(2))
+            """,
+        )
 
     # The public callback accepts an unknown backend. Either package module
     # can satisfy that interface; the attribute hint cannot be discarded as

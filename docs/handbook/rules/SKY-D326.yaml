@@ -88,9 +88,10 @@ how_skylos_decides:
     Skips the call when it passes a literal `filter="data"` or
     `filter="tar"`.
   - >-
-    Skips it when the same function first checks members: it mentions
-    `issym`, `islnk`, `is_symlink`, `is_absolute`, `normpath`, `commonpath`
-    or `relative_to` before the extraction.
+    Recognizes a rejecting member loop directly before `extractall()`
+    inside the same native tar context. The loop must check every member
+    for both link types, absolute paths and parent directory components.
+    The extraction must use the archive's default member set.
   - >-
     Reports the rest as HIGH. Test files are scanned too.
 
@@ -104,8 +105,8 @@ source_refs:
   - path: skylos/rules/danger/danger_fs/path_flow.py
     symbol: "def _unpack_filter_is_safe"
   - path: skylos/rules/danger/danger_fs/path_flow.py
-    symbol: "def _record_safety_tokens"
-    note: the member-check words that count as a guard.
+    symbol: "def _has_archive_guard"
+    note: ties the rejecting member loop to the archive and extraction.
 
 fix:
   explanation: >-
@@ -114,20 +115,12 @@ fix:
     leaves the target folder.
   filename: app/plugins.py
   code: |
-    import os
     import tarfile
 
 
     def install_plugin(bundle_path, plugins_dir):
-        root = os.path.realpath(plugins_dir)
         with tarfile.open(bundle_path) as bundle:
-            for member in bundle.getmembers():
-                target = os.path.realpath(os.path.join(root, member.name))
-                if member.issym() or member.islnk():
-                    raise ValueError(f"link in bundle: {member.name}")
-                if os.path.commonpath([root, target]) != root:
-                    raise ValueError(f"unsafe path in bundle: {member.name}")
-            bundle.extractall(root)
+            bundle.extractall(plugins_dir, filter="data")
 
 false_alarms_and_suppression:
   misfires:
@@ -136,9 +129,9 @@ false_alarms_and_suppression:
       test fixture, is still reported: the rule does not ask where the
       archive comes from.
     - >-
-      A member check done in a helper function is not seen; only the words
-      in the extracting function count. Equally, mentioning one of those
-      words for another reason quiets the finding.
+      A custom validator, including one in a helper, can still produce a
+      finding when Skylos cannot tie its checks to the archive members
+      and extraction call.
   suppress:
     - check: inline
       text: >-

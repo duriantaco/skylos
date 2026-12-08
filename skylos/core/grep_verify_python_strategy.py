@@ -533,7 +533,7 @@ def multi_strategy_search(
                 )
                 break
 
-    if kind in ("method", "function"):
+    if kind in ("method", "function") and not finding.get("attribute_reads_resolved"):
         call_pattern = rf"\.{re.escape(simple_name)}[[:space:]]*\("
         call_refs = _strategy_search(
             "method_calls",

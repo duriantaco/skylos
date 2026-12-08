@@ -31,14 +31,21 @@ from ._security_bindings import (
 from .core import RUST_LANG, _get_parser, _is_test_path
 from .syntax import parse_rust_source
 from .web_model import (
+    ACTIX_REDIRECT_BUILDERS,
     GLOB_EXPORTS,
     HTML_ESCAPERS,
     HTML_MARKUP_RE,
     HTTP_CLIENT_CONSTRUCTORS,
     HTTP_CLIENT_TYPES,
     HTTP_FUNCTIONS,
+    HTTP_RESPONSE_BUILDERS,
     HTTP_VERBS,
+    LOCATION_HEADER_APIS,
+    LOCATION_HEADER_NAME_CONSTRUCTORS,
     NON_TEXT_TYPES,
+    REDIRECT_FUNCTIONS,
+    REDIRECT_STATUS_APIS,
+    REDIRECT_STATUS_CODES,
     REQUEST_EXTRACTORS,
     REQUEST_OBJECT_METHODS,
     REQUEST_OBJECTS,
@@ -47,6 +54,7 @@ from .web_model import (
     TRANSPARENT_WRAPPERS,
     URL_ENCODERS,
     fixes_host,
+    fixes_relative_origin,
     request_label,
 )
 
@@ -132,8 +140,10 @@ _D212 = "SKY-D212"
 _D215 = "SKY-D215"
 _D216 = "SKY-D216"
 _D228 = "SKY-D228"
+_D230 = "SKY-D230"
+_HTTP_RESPONSE_BUILDER = "http_response_builder"
 # Sinks that need request data; other inputs are not reported at all.
-_REQUEST_ONLY_RULES = frozenset({_D216, _D228})
+_REQUEST_ONLY_RULES = frozenset({_D216, _D228, _D230})
 _SEVERITY = {
     _D210: "HIGH",
     _D211: "CRITICAL",
@@ -141,6 +151,7 @@ _SEVERITY = {
     _D215: "HIGH",
     _D216: "CRITICAL",
     _D228: "HIGH",
+    _D230: "HIGH",
 }
 _CALL_SITE_MESSAGES = {
     _D212: (
@@ -159,6 +170,10 @@ _CALL_SITE_MESSAGES = {
     _D228: (
         "Request data reaches HTML markup through {chain} without escaping "
         "(cross-site scripting)."
+    ),
+    _D230: (
+        "Request data controls an HTTP redirect destination through {chain}; "
+        "validate against an allowlist or safe relative-path check."
     ),
 }
 _REVIEW_MESSAGES = {
@@ -526,6 +541,7 @@ class _SecurityFlow(_ScopeAttributes):
     def declarations(self, node, state):
         # Rust items (including use declarations) apply throughout their scope.
         local_names = set()
+        structs = {}
         for child, conditional in self.scope_statements(node):
             if child.type in _ITEMS:
                 name = self.field(child, "name")
@@ -538,6 +554,13 @@ class _SecurityFlow(_ScopeAttributes):
                         and ident not in local_names
                     ):
                         value = Value(local_function=child.start_byte)
+                    elif (
+                        child.type == "struct_item"
+                        and not conditional
+                        and ident not in local_names
+                    ):
+                        value = Value(kind="local_struct")
+                        structs[ident] = child
                     elif (
                         child.type == "const_item"
                         and not conditional
@@ -601,6 +624,29 @@ class _SecurityFlow(_ScopeAttributes):
         for name, apis in provided.items():
             api = next(iter(apis)) if len(apis) == 1 else None
             state.bind(name, Value(api=api) if api else UNKNOWN)
+        self.bind_struct_path_fields(structs, state)
+
+    def bind_struct_path_fields(self, structs, state):
+        for name, struct in structs.items():
+            if state.get(name).kind != "local_struct":
+                continue
+            if any(
+                attribute not in _INERT_ATTRIBUTES | {"derive"}
+                for attribute, _ in self.attributes(struct)
+            ):
+                continue
+            body = self.field(struct, "body")
+            if body is None or body.type != "field_declaration_list":
+                continue
+            paths = frozenset(
+                self.text(self.field(field, "name"))
+                for field, conditional in self.scope_statements(body)
+                if field.type == "field_declaration"
+                and not conditional
+                and state.resolve(self.text(self.field(field, "type"))) in _PATH_TYPES
+            )
+            if paths:
+                state.bind(name, Value(kind="local_struct", path_fields=paths))
 
     def scope_statements(self, node):
         for child, conditional, _guards, _complete in self.scope_entries(node):
@@ -1247,16 +1293,20 @@ class _SecurityFlow(_ScopeAttributes):
             or len(args) != 1
         ):
             return
-        value = state.get(self.text(receiver))
+        name = self.text(receiver)
+        value = state.get(name)
         root = self.expression(args[0], state)
-        if (
-            value.kind == root.kind == "path"
-            and value.canonical
+        if value.kind == "path" and value.canonical and self.trusted_root(root):
+            state.assign(name, replace(value, contained=True))
+
+    @staticmethod
+    def trusted_root(root):
+        return (
+            root.kind == "path"
             and root.canonical
             and not root.sources
-            and root.literal is not None
-        ):
-            state.assign(self.text(receiver), replace(value, contained=True))
+            and (root.literal is not None or root.server_path)
+        )
 
     def deferred_body(self, body, state):
         effects = []
@@ -1404,14 +1454,24 @@ class _SecurityFlow(_ScopeAttributes):
                 canonical=False,
                 contained=False,
             )
-        # Unknown transformations retain inputs; no helper spelling is a proof.
+        if kind == "field_expression":
+            owner = self.expression(self.field(node, "value"), state)
+            if (
+                owner.kind == "actix_app_data"
+                and self.text(self.field(node, "field")) in owner.path_fields
+            ):
+                return Value(kind="path", server_path=True)
+            value = joined((owner, UNKNOWN))
+        else:
+            value = joined(self.expression(child, state) for child in node.named_children)
         return replace(
-            joined(self.expression(child, state) for child in node.named_children),
+            value,
             kind=None,
             api=None,
             literal=None,
             canonical=False,
             contained=False,
+            server_path=False,
         )
 
     _FORMAT_MACROS = frozenset({"std::format", "std::format_args"})
@@ -1526,7 +1586,7 @@ class _SecurityFlow(_ScopeAttributes):
             index = end + 1
         tail = "".join(literal)
         inserted = joined(value for _text, value in parts) if parts else UNKNOWN
-        if not parts or fixes_host(parts[0][0]):
+        if not parts or fixes_host(parts[0][0]) or fixes_relative_origin(parts[0][0]):
             host = UNKNOWN
         elif not parts[0][0]:
             following = parts[1][0] if len(parts) > 1 else tail
@@ -1749,7 +1809,7 @@ class _SecurityFlow(_ScopeAttributes):
                     continue
                 value = (
                     argument.host
-                    if rule == _D216 and argument.host is not None
+                    if rule in {_D216, _D230} and argument.host is not None
                     else argument
                 )
                 if not self.reaches(rule, value):
@@ -1800,6 +1860,99 @@ class _SecurityFlow(_ScopeAttributes):
         for via, destination in value.pending_http:
             self.helper_http_sink(node, via, destination, state)
         return value.awaited if value.awaited is not None else UNKNOWN
+
+    def redirect_sink(self, node, value, description, state):
+        """An HTTP redirect destination (D230). Only the part that chooses the
+        redirect origin/host counts."""
+        target = value.host if value.host is not None else value
+        self.sink(
+            _D230,
+            f"Request data controls an HTTP redirect destination ({description}); "
+            "validate against an allowlist or safe relative-path check.",
+            node,
+            target,
+            state,
+            via=description,
+        )
+
+    def _unwrap_ref_or_paren(self, node):
+        while node is not None and node.type in {
+            "reference_expression",
+            "parenthesized_expression",
+        }:
+            inner = self.field(node, "value") or next(iter(node.named_children), None)
+            if inner is None:
+                break
+            node = inner
+        return node
+
+    def _is_location_header_call(self, node, state) -> bool:
+        callee = self.field(node, "function")
+        if callee is None:
+            return False
+        if state.resolve(self.text(callee)) not in LOCATION_HEADER_NAME_CONSTRUCTORS:
+            return False
+        call_args = self.argument_nodes(node)
+        if len(call_args) != 1:
+            return False
+        lit = self.expression(call_args[0], state).literal
+        return lit is not None and lit.lower() == "location"
+
+    def _is_location_header(self, node, state) -> bool:
+        node = self._unwrap_ref_or_paren(node)
+        if node is None:
+            return False
+        if node.type in {"string_literal", "raw_string_literal"}:
+            lit = self.expression(node, state).literal
+            return lit is not None and lit.lower() == "location"
+        if node.type in {"identifier", "scoped_identifier"}:
+            return state.resolve(self.text(node)) in LOCATION_HEADER_APIS
+        if node.type == "call_expression":
+            return self._is_location_header_call(node, state)
+        return False
+
+    def _redirect_status(self, node, state):
+        text = self.text(node)
+        if node.type == "integer_literal":
+            return text in REDIRECT_STATUS_CODES
+        return state.resolve(text) in REDIRECT_STATUS_APIS
+
+    def _response_builder(self, api, args, state):
+        if api in ACTIX_REDIRECT_BUILDERS and not args:
+            return Value(kind=cookies.ACTIX, literal="redirect")
+        if api in {"actix_web::HttpResponse::build", cookies.ACTIX + "::new"} and len(args) == 1:
+            status = "redirect" if self._redirect_status(args[0], state) else None
+            return Value(kind=cookies.ACTIX, literal=status)
+        if api in HTTP_RESPONSE_BUILDERS and not args:
+            return Value(kind=_HTTP_RESPONSE_BUILDER)
+        return None
+
+    def _redirect_header(self, receiver, name, arg_nodes):
+        if receiver.kind == _HTTP_RESPONSE_BUILDER:
+            return arg_nodes if name == "header" and len(arg_nodes) == 2 else ()
+        if name not in {"append_header", "insert_header"} or len(arg_nodes) != 1:
+            return ()
+        header = arg_nodes[0]
+        if header.type == "tuple_expression" and len(header.named_children) == 2:
+            return header.named_children
+        return ()
+
+    def _response_method(self, node, receiver_node, receiver, name, arg_nodes, state):
+        if name == "status" and len(arg_nodes) == 1:
+            status = "redirect" if self._redirect_status(arg_nodes[0], state) else None
+            updated = replace(receiver, literal=status)
+            if receiver.kind == cookies.ACTIX and receiver_node.type == "identifier":
+                state.assign(self.text(receiver_node), updated)
+            return updated
+        pair = self._redirect_header(receiver, name, arg_nodes)
+        if not pair:
+            return receiver if receiver.kind == cookies.ACTIX and name == "cookie" else None
+        header, destination = pair
+        if receiver.literal == "redirect" and self._is_location_header(header, state):
+            self.redirect_sink(
+                node, self.expression(destination, state), f"{name}(Location)", state
+            )
+        return receiver
 
     def url_sink(self, node, value, description, state):
         """The URL of an outbound HTTP request (D216). Only the part that
@@ -2099,9 +2252,34 @@ class _SecurityFlow(_ScopeAttributes):
             if child.type not in {"line_comment", "block_comment"}
         ]
 
+    @staticmethod
+    def _single_type_argument(arguments):
+        if arguments is None:
+            return None
+        types = [
+            child for child in arguments.named_children
+            if child.type not in {"line_comment", "block_comment"}
+        ]
+        return types[0] if len(types) == 1 else None
+
+    def _actix_app_data(self, arguments, state):
+        data = self._single_type_argument(arguments)
+        if data is None or data.type != "generic_type":
+            return None
+        if state.resolve(self.text(self.field(data, "type"))) != "actix_web::web::Data":
+            return None
+        target = self._single_type_argument(self.field(data, "type_arguments"))
+        if target is None or target.type != "type_identifier":
+            return None
+        struct = state.path_root(self.text(target))
+        if struct.kind == "local_struct" and struct.path_fields:
+            return Value(kind="option_actix_app_data", path_fields=struct.path_fields)
+        return None
+
     def call(self, node, state):
         callee = self.field(node, "function")
         arg_nodes = self.argument_nodes(node)
+        type_args = None
         if callee is not None and callee.type == "generic_function":
             member = self.field(callee, "function")
             type_args = self.field(callee, "type_arguments")
@@ -2129,6 +2307,10 @@ class _SecurityFlow(_ScopeAttributes):
             receiver_node = self.field(callee, "value")
             receiver = self.expression(receiver_node, state)
             method = self.text(self.field(callee, "field"))
+            if receiver.kind == "actix_http_request" and method == "app_data" and not arg_nodes:
+                config = self._actix_app_data(type_args, state)
+                if config is not None:
+                    return config
             buffer = tls.stdin_buffer(receiver, method, arg_nodes, state)
             args = [self.expression(arg, state) for arg in arg_nodes]
             if buffer is not None:
@@ -2206,6 +2388,9 @@ class _SecurityFlow(_ScopeAttributes):
                     return returned
         else:
             self.library_calls.add((node.start_byte, node.end_byte))
+        response = self._response_builder(api, arg_nodes, state)
+        if response is not None:
+            return response
         if api:
             cookie = cookies.constructor(api, arg_nodes, state, self.text)
             if cookie is not None:
@@ -2319,6 +2504,11 @@ class _SecurityFlow(_ScopeAttributes):
             if position < len(args):
                 self.url_sink(node, args[position], api, state)
             return UNKNOWN
+        if api in REDIRECT_FUNCTIONS:
+            position = REDIRECT_FUNCTIONS[api]
+            if position < len(args):
+                self.redirect_sink(node, args[position], api, state)
+            return UNKNOWN
         sql_result = sql.function(api, args, state)
         if sql_result is not None:
             return self.sql_result(node, sql_result, state)
@@ -2363,12 +2553,16 @@ class _SecurityFlow(_ScopeAttributes):
                     )
             if filesystem == "std::fs::" and operation == "canonicalize":
                 return replace(
-                    combined, kind="result_path", canonical=True, contained=False
+                    combined, kind="result_path", canonical=True, contained=False,
+                    server_path=combined.kind == "path" and combined.server_path,
                 )
         if api in permissions.FS_CALL_RESULTS:
             return Value(sources=combined.sources, kind=permissions.FS_CALL_RESULTS[api])
         if api in _PATH_CONSTRUCTORS:
-            return replace(combined, kind="path", canonical=False)
+            return replace(
+                combined, kind="path", canonical=False,
+                server_path=combined.kind == "path" and combined.server_path,
+            )
         if api == "std::string::String::from":
             return combined if combined.kind in sql.TEXT_KINDS else replace(combined, kind="string")
         if self.stored_data(self.text(callee), arg_nodes):
@@ -2961,6 +3155,12 @@ class _SecurityFlow(_ScopeAttributes):
             and receiver.kind.startswith(("result_", "option_"))
         ):
             return unwrap(receiver)
+        if name == "map_err" and receiver.kind == "result_path" and len(args) == 1:
+            return receiver
+        if receiver.kind in {cookies.ACTIX, _HTTP_RESPONSE_BUILDER}:
+            result = self._response_method(node, receiver_node, receiver, name, arg_nodes, state)
+            if result is not None:
+                return result
         if receiver.kind and receiver.kind.startswith("reqwest_"):
             if name == "url_mut" and receiver.kind in reqwest.REQUESTS and not args:
                 # A mutable URL reference can escape. Only a direct replacement
@@ -3016,13 +3216,14 @@ class _SecurityFlow(_ScopeAttributes):
                     receiver, kind="result_path", canonical=True, contained=False
                 )
             if name in {"join", "with_file_name", "with_extension"}:
-                restricted = not receiver.real_sources and all(
-                    not value.real_sources
+                restricted = not receiver.sources and all(
+                    not value.sources
                     or (value.kind == "basename" and value.contained)
                     for value in args
                 )
                 return replace(
-                    combined, kind="path", canonical=False, contained=restricted
+                    combined, kind="path", canonical=False, contained=restricted,
+                    server_path=False,
                 )
             if name in {"push", "set_file_name", "set_extension"}:
                 if args:
@@ -3035,13 +3236,14 @@ class _SecurityFlow(_ScopeAttributes):
                         state,
                         via=f"PathBuf::{name}()",
                     )
-                restricted = not receiver.real_sources and all(
-                    not value.real_sources
+                restricted = not receiver.sources and all(
+                    not value.sources
                     or (value.kind == "basename" and value.contained)
                     for value in args
                 )
                 changed = replace(
-                    combined, kind="path", canonical=False, contained=restricted
+                    combined, kind="path", canonical=False, contained=restricted,
+                    server_path=False,
                 )
                 if receiver_node.type == "identifier":
                     state.assign(self.text(receiver_node), changed)

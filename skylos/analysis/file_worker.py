@@ -489,6 +489,7 @@ def _receiver_facts(visitor) -> dict:
     return {
         "receivers": getattr(visitor, "_attr_receivers", set()),
         "module_objects": getattr(visitor, "_module_object_refs", set()),
+        "direct_module_imports": getattr(visitor, "_direct_module_imports", set()),
         "star_sources": getattr(visitor, "_star_import_sources", set()),
         "module_strings": getattr(visitor, "_module_name_strings", set()),
         "dynamic": bool(getattr(visitor, "_dynamic_module_access", False)),
