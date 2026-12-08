@@ -16,6 +16,7 @@ import functools
 import hashlib
 import operator
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
@@ -921,6 +922,19 @@ def _ratio(a: tuple[str, ...], b: tuple[str, ...], floor: float) -> float:
 # ---------------------------------------------------------------------------
 
 
+def _test_declarations(
+    body: list[ast.stmt],
+) -> Iterator[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef]:
+    """Yield class declarations and the last function bound to each name in the scope."""
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    last_definition = {node.name: node for node in body if isinstance(node, functions)}
+    for node in body:
+        if isinstance(node, ast.ClassDef):
+            yield node
+        elif isinstance(node, functions) and last_definition[node.name] is node:
+            yield node
+
+
 class _Collector:
     def __init__(self, path: str, *, pytest_style: bool) -> None:
         self.path = path
@@ -938,7 +952,7 @@ class _Collector:
         module_cases = _param_cases(
             module_marks, self.aliases, self.literal_cases, "module"
         )
-        for node in tree.body:
+        for node in _test_declarations(tree.body):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if (
                     self.pytest_style
@@ -992,7 +1006,7 @@ class _Collector:
                 class_marks, self.aliases, self.literal_cases, f"class {len(classes)}"
             ),
         )
-        for child in node.body:
+        for child in _test_declarations(node.body):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if child.name.startswith("test") and not _is_fixture(
                     child, self.aliases
