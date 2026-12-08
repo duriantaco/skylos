@@ -193,11 +193,12 @@ def test_websocket_taint_requires_connection_or_constructor_provenance(program, 
 
 
 @pytest.mark.parametrize(
-    ("registration", "expected"),
+    ("key", "registration", "expected"),
     [
-        ("", []),
-        ('import { ApolloServer } from "@apollo/server";', []),
+        ("Query", "", []),
+        ("Query", 'import { ApolloServer } from "@apollo/server";', []),
         (
+            '"Query"',
             (
                 'import { ApolloServer } from "@apollo/server"; '
                 "const options = { resolvers }; new ApolloServer(options);"
@@ -205,16 +206,17 @@ def test_websocket_taint_requires_connection_or_constructor_provenance(program, 
             ["value"],
         ),
         (
+            "Query",
             "function ApolloServer(options) {} new ApolloServer({resolvers});",
             [],
         ),
     ],
 )
-def test_graphql_quoted_root_uses_registered_map_and_reaches_the_scan(
-    monkeypatch, registration, expected
+def test_graphql_source_hint_and_resolver_registration(
+    monkeypatch, key, registration, expected
 ):
     ctx = _context(
-        'const resolvers = {"Query": { label(parent, {value}) { return value; } }}; '
+        f"const resolvers = {{{key}: {{ label(parent, {{value}}) {{ return value; }} }}}}; "
         + registration,
         "app.ts",
     )
