@@ -2615,8 +2615,10 @@ class Skylos:
             if "." not in def_obj.name:
                 continue
             parent = def_obj.name.rsplit(".", 1)[0]
-            if parent in exported_classes and not def_obj.simple_name.startswith(
-                ("_", "#")
+            if (
+                parent in exported_classes
+                and not def_obj.simple_name.startswith(("_", "#"))
+                and not getattr(def_obj, "is_private_member", False)
             ):
                 def_obj.is_exported = True
                 def_obj.references = max(def_obj.references, 1)
@@ -2662,8 +2664,10 @@ class Skylos:
                 if str(def_obj.filename).endswith(".java"):
                     continue
                 parent = target_name.rsplit(".", 1)[0]
-                if parent in transitive_classes and not def_obj.simple_name.startswith(
-                    ("_", "#")
+                if (
+                    parent in transitive_classes
+                    and not def_obj.simple_name.startswith(("_", "#"))
+                    and not getattr(def_obj, "is_private_member", False)
                 ):
                     def_obj.is_exported = True
                     def_obj.references = max(def_obj.references, 1)
@@ -2701,6 +2705,7 @@ class Skylos:
         workspace_inventory=None,
         *,
         framework_bindings=None,
+        complete_scope=False,
     ):
         if not hasattr(self, "ts_consumed_exports"):
             return
@@ -2746,6 +2751,8 @@ class Skylos:
             project_root=str(self._project_root),
             workspace_inventory=workspace_inventory,
             exclude_folders=exclude_folders,
+            importers_of=getattr(self, "_ts_importers_of", {}),
+            complete_scope=complete_scope,
         )
         lifecycle_entry_points = _discover_ts_vscode_lifecycle_entry_files(
             files or [],
@@ -3587,6 +3594,8 @@ class Skylos:
         non_import_by_simple = defaultdict(list)
         non_import_by_file_and_simple = defaultdict(list)
         for definition in self.defs.values():
+            if definition.is_private_member and definition.type == "variable":
+                continue
             simple_name_lookup[definition.simple_name].append(definition)
             if definition.type != "import":
                 non_import_by_simple[definition.simple_name].append(definition)
@@ -7647,6 +7656,24 @@ class Skylos:
                 )
                 self._dart_bound_files = set(binding_report.get("processed_files", ()))
                 self._dart_binding_call_graph = binding_report.get("call_graph", {})
+            complete_ts_scope = (
+                scans_repository_root
+                and requested_changed_files is None
+                and not diff_scope_enabled
+                and set(exclude_folders or ()).issubset(DEFAULT_EXCLUDE_FOLDERS)
+                and not analysis_errors
+                and not (
+                    self._generated_file_scope and self._generated_file_scope.excluded
+                )
+            )
+            if any(str(file).endswith(_TS_JS_SOURCE_EXTS) for file in files):
+                from skylos.visitors.languages.typescript.ts_private_members import (
+                    apply_private_member_observations,
+                )
+
+                self.refs = apply_private_member_observations(
+                    self.defs.values(), self.refs, complete_scope=complete_ts_scope
+                )
             self._mark_refs(progress_callback=progress_callback, scan_root=root)
             if has_rust_files:
                 from skylos.visitors.languages.rust.project_liveness import (
@@ -7701,6 +7728,7 @@ class Skylos:
                 exclude_folders,
                 workspace_inventory=workspace_inventory,
                 framework_bindings=sveltekit_export_bindings,
+                complete_scope=complete_ts_scope,
             )
 
             if progress_callback:
@@ -7837,30 +7865,29 @@ class Skylos:
         analysis_errors, outside_diff_warnings = _split_outside_diff_analysis_errors(
             analysis_errors, changed_files
         )
-        if (
-            enable_danger
-            and self._rust_project is not None
-            and "SKY-D216" not in project_ignore
-        ):
+        if enable_danger and self._rust_project is not None:
             from skylos.visitors.languages.rust.project_security import (
-                sibling_http_findings,
+                sibling_security_findings,
             )
 
-            selected = {
-                str(file)
+            rust_file_ignores = {
+                str(file): frozenset(cfg.get("ignore", ()))
                 for _, _, _, file, _, cfg in file_contexts
-                if str(file).endswith(".rs") and "SKY-D216" not in cfg.get("ignore", ())
+                if str(file).endswith(".rs")
             }
             existing = {
-                (row.get("file"), row.get("line"))
+                (row.get("rule_id"), row.get("file"), row.get("line"))
                 for row in all_dangers
-                if row.get("rule_id") == "SKY-D216"
             }
             _extend_unsuppressed_danger_findings(
                 (
                     row
-                    for row in sibling_http_findings(self._rust_project, selected)
-                    if (row["file"], row["line"]) not in existing
+                    for row in sibling_security_findings(
+                        self._rust_project, set(rust_file_ignores)
+                    )
+                    if row.get("rule_id") not in project_ignore
+                    and row.get("rule_id") not in rust_file_ignores.get(row["file"], ())
+                    and (row.get("rule_id"), row["file"], row["line"]) not in existing
                 ),
                 project_ignore=project_ignore,
                 per_file_ignore_lines=per_file_ignore_lines,
@@ -7981,6 +8008,39 @@ class Skylos:
             self._rust_variants_below_threshold = (
                 thr > CONFIDENCE_CAPS["experimental_language"]
                 and rust_coverage["below_threshold_count"] > 0
+            )
+        if (
+            enable_dead_code
+            and self._rust_project is not None
+            and "SKY-U003" not in project_ignore
+        ):
+            from skylos.visitors.languages.rust.unused_fields import (
+                find_unused_struct_fields,
+            )
+
+            dead_fn_lines: dict[Path, set[int]] = defaultdict(set)
+            for defn in self.defs.values():
+                if (
+                    defn.type in {"function", "method"}
+                    and defn.references == 0
+                    and not defn.is_exported
+                    and str(defn.filename).endswith(".rs")
+                ):
+                    try:
+                        dead_fn_lines[Path(defn.filename).resolve()].add(defn.line)
+                    except OSError:
+                        pass
+            rust_unused_fields = find_unused_struct_fields(
+                self._rust_project,
+                self._analysis_scope,
+                analysis_errors,
+                dead_fn_lines=dead_fn_lines,
+            )
+            field_coverage = {}
+            self._enum_member_findings.extend(
+                _report_member_findings(
+                    rust_unused_fields, field_coverage, "SKY-U003", **member_filter
+                )
             )
         self._namespace_member_findings = []
         namespace_member_coverage = {

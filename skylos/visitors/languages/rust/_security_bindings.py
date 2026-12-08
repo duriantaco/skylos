@@ -32,9 +32,8 @@ class Value:
     # For a URL string: the part that chooses the host. ``None`` means the
     # whole value; a value without sources means a literal fixed the host.
     host: Value | None = None
-    # A local async helper can send several requests and return a separate
-    # value. Its sends take effect when a caller actually polls its future.
-    pending_http: tuple[tuple[str, Value], ...] = ()
+    # An async helper's effects take place when the caller polls its future.
+    pending_sinks: tuple[tuple[str, str, Value], ...] = ()
     awaited: Value | None = None
     local_function: int | None = None
     # A verified password write records only bind positions and secret exposure.
@@ -101,11 +100,9 @@ def joined(values):
         local_function=first.local_function
         if all(v.local_function == first.local_function for v in values)
         else None,
-        pending_http=tuple(
-            dict.fromkeys(effect for v in values for effect in v.pending_http)
-        )
-        if any(v.pending_http for v in values)
-        else (),
+        pending_sinks=tuple(
+            dict.fromkeys(effect for v in values for effect in v.pending_sinks)
+        ),
         cookie_secure=first.cookie_secure
         if all(v.cookie_secure == first.cookie_secure for v in values)
         else None,
@@ -135,7 +132,7 @@ def joined(values):
     )
 
 
-def bind_http_return(template, function_key, arguments):
+def bind_http_return(template, function_key, arguments, *, use_host=True):
     """Replace formal destination parameters in a helper's returned HTTP value."""
     prefix = f"{SYMBOLIC}{function_key}#"
     sources = []
@@ -144,7 +141,9 @@ def bind_http_return(template, function_key, arguments):
             index = int(label[len(prefix) :])
             if index < len(arguments):
                 value = arguments[index]
-                sources.append(value.host if value.host is not None else value)
+                sources.append(
+                    value.host if use_host and value.host is not None else value
+                )
         elif not label.startswith("parameter:"):
             sources.append(Value(sources=frozenset({label})))
     bound = joined(sources)
@@ -155,9 +154,15 @@ def bind_http_return(template, function_key, arguments):
         host=bind_http_return(template.host, function_key, arguments)
         if template.host is not None
         else None,
-        pending_http=tuple(
-            (via, bind_http_return(value, function_key, arguments))
-            for via, value in template.pending_http
+        pending_sinks=tuple(
+            (
+                rule,
+                via,
+                bind_http_return(
+                    value, function_key, arguments, use_host=rule in {"SKY-D216", "SKY-D230"}
+                ),
+            )
+            for rule, via, value in template.pending_sinks
         ),
         awaited=bind_http_return(template.awaited, function_key, arguments)
         if template.awaited is not None

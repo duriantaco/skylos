@@ -122,7 +122,6 @@ def _private_member_name_node(member: Node) -> Node | None:
 
 
 def _private_member_write(node: Node) -> bool:
-    """Recognize assignment targets without treating their inputs as writes."""
     target = node.parent
     if (
         target is None
@@ -130,6 +129,11 @@ def _private_member_write(node: Node) -> bool:
         or target.child_by_field_name("property") != node
     ):
         return False
+    return _member_write_target(target)
+
+
+def _member_write_target(target: Node) -> bool:
+    """Recognize assignment targets without treating their inputs as writes."""
     while (parent := target.parent) is not None:
         if parent.type in {"assignment_expression", "for_in_statement"}:
             return parent.child_by_field_name("left") == target
@@ -730,6 +734,18 @@ class TypeScriptCore:
                 self._mark_private_member_use(node, active)
             stack.extend((child, None) for child in reversed(node.named_children))
         self._emit_unused_private_members(declarations)
+        from .ts_private_members import (
+            collect_unused_ts_private_fields,
+            private_member_observations,
+        )
+
+        self.defs.extend(
+            collect_unused_ts_private_fields(self.root_node, self.source, self.file_path)
+        )
+        self.refs.extend(
+            (ref, self.file_path)
+            for ref in private_member_observations(self.root_node, self.source)
+        )
 
     def _push_private_scope(
         self, body: Node, active: dict[str, list[_PrivateMember]], declarations: list
@@ -1206,10 +1222,21 @@ class TypeScriptCore:
         line = node.start_point[0] + 1
 
         is_ambient = self._is_ambient_declaration(node)
-        is_exported = self._is_exported(node) or self._is_declaration_file or is_ambient
+        is_ts_private = False
+        if type_name == "method" and node.parent is not None and node.parent.type == "method_definition":
+            from .ts_private_members import has_ts_private_modifier
+
+            is_ts_private = has_ts_private_modifier(node.parent, self.source)
+        is_exported = (
+            False
+            if is_ts_private
+            else (self._is_exported(node) or self._is_declaration_file or is_ambient)
+        )
 
         d = Definition(name, type_name, self.file_path, line)
         d.is_exported = is_exported
+        if is_ts_private:
+            d.is_private_member = True
         if self._is_declaration_file or is_ambient:
             d.framework_signals.append("ambient declaration")
         if extra_signal:

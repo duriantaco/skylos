@@ -7,98 +7,208 @@ from itertools import chain
 
 from skylos.constants import DEFAULT_EXCLUDE_FOLDERS
 
-from .project_model import allows_dead_code
+from .project_model import allows_dead_code, walk_crate_modules
+from .test_regions import _attribute_marks_test
+
+_INERT_ATTRS = frozenset(
+    {
+        b"allow",
+        b"expect",
+        b"warn",
+        b"deny",
+        b"forbid",
+        b"inline",
+        b"cold",
+        b"must_use",
+        b"deprecated",
+    }
+)
+_INCLUDE_MACROS = frozenset({b"include", b"include_str", b"include_bytes"})
+_ATTR_ITEM = "attribute_item"
+_MOD_ITEM = "mod_item"
+_MACRO_INVOC = "macro_invocation"
+_ATTR_NODES = frozenset({"inner_attribute_item", _ATTR_ITEM})
+_VIS_CONTAINERS = frozenset({"source_file", "declaration_list"})
+_BUILTIN_DERIVES = frozenset(
+    {b"Clone", b"Copy", b"Debug", b"Default", b"Eq", b"Hash", b"Ord", b"PartialEq", b"PartialOrd"}
+)
+_DERIVE_RE = re.compile(rb"#\[\s*derive\s*\(([^()]*)\)\s*\]")
+_USE_IDENT_RE = re.compile(rb"\b[A-Za-z_][A-Za-z_0-9]*\b|\*")
+
+
+def _attribute_name(node):
+    for attribute in node.named_children:
+        if attribute.type == "attribute" and attribute.named_children:
+            return attribute.named_children[0].text
+    return b""
 
 
 def _literal_module_path(node):
-    # The project model resolves this literal form relative to the containing
-    # source file. Inline-module overrides and escaped paths need more context.
     following = node.next_named_sibling
     while following is not None and following.type.endswith("comment"):
         following = following.next_named_sibling
     return (
-        node.type == "attribute_item"
+        node.type == _ATTR_ITEM
         and node.parent.type == "source_file"
         and following is not None
-        and following.type == "mod_item"
+        and following.type == _MOD_ITEM
         and following.child_by_field_name("body") is None
         and re.fullmatch(rb'#\[\s*path\s*=\s*"[^"\\]+"\s*\]', node.text) is not None
     )
 
 
-def _closed_source(root):
-    # Attribute/procedural macros, cfg-selected source, and include! can add
-    # callers and exports absent from the syntax tree. Do not guess what they
-    # expand to. Accept only recognized inert attributes.
+def _is_inert_attribute(node) -> bool:
+    attribute = next((n for n in node.named_children if n.type == "attribute"), None)
+    if attribute is None or not attribute.named_children:
+        return False
+    name = attribute.named_children[0].text
+    value = attribute.child_by_field_name("value")
+    if name == b"doc" and value is not None and value.type in {"string_literal", "raw_string_literal"}:
+        return True
+    if name == b"path" and _literal_module_path(node):
+        return True
+    return name in _INERT_ATTRS
+
+
+def _closed_source(root, _source=None):
     if root.has_error:
         return False
     pending = [root]
     while pending:
         node = pending.pop()
         kind = node.type
-        if kind in {"macro_invocation", "macro_definition"}:
+        if kind in {_MACRO_INVOC, "macro_definition"}:
             return False
-        if kind in {"inner_attribute_item", "attribute_item"}:
-            attribute = next(
-                (n for n in node.named_children if n.type == "attribute"), None
-            )
-            if attribute is None or not attribute.named_children:
-                return False
-            name = attribute.named_children[0].text
-            value = attribute.child_by_field_name("value")
-            if (
-                name == b"doc"
-                and value is not None
-                and value.type
-                in {
-                    "string_literal",
-                    "raw_string_literal",
-                }
-            ):
-                continue
-            if name == b"path" and _literal_module_path(node):
-                continue
-            if name not in {
-                b"allow",
-                b"expect",
-                b"warn",
-                b"deny",
-                b"forbid",
-                b"inline",
-                b"cold",
-                b"must_use",
-                b"deprecated",
-            }:
-                return False
-        if kind == "mod_item" and node.parent.type not in {
-            "source_file",
-            "declaration_list",
-        }:
+        if kind in _ATTR_NODES and not _is_inert_attribute(node):
+            return False
+        if kind == _MOD_ITEM and node.parent.type not in _VIS_CONTAINERS:
             return False
         pending.extend(node.named_children)
     return True
 
 
+def _is_include_macro(node) -> bool:
+    if node.type != _MACRO_INVOC:
+        return False
+    macro = node.child_by_field_name("macro")
+    return macro is not None and macro.text.rsplit(b"::", 1)[-1] in _INCLUDE_MACROS
+
+
+def _is_item_level_macro(node) -> bool:
+    if node.type != _MACRO_INVOC:
+        return False
+    parent = node.parent
+    if parent is None:
+        return False
+    if parent.type in _VIS_CONTAINERS:
+        return True
+    return (
+        parent.type == "expression_statement"
+        and parent.parent is not None
+        and parent.parent.type in _VIS_CONTAINERS
+    )
+
+
+def _attached_attributes(node):
+    prev = node.prev_named_sibling
+    while prev is not None and prev.type in {_ATTR_ITEM, "line_comment", "block_comment"}:
+        if prev.type == _ATTR_ITEM:
+            yield prev
+        prev = prev.prev_named_sibling
+
+
+def _is_test_only_item(node, source: bytes) -> bool:
+    return any(
+        _attribute_name(attr) == b"cfg" and _attribute_marks_test(attr, source)
+        for attr in _attached_attributes(node)
+    )
+
+
+def _test_item_attribute(node, source: bytes) -> bool:
+    if node.type != _ATTR_ITEM:
+        return False
+    owner = node.next_named_sibling
+    while owner is not None and (
+        owner.type == _ATTR_ITEM or owner.type.endswith("comment")
+    ):
+        owner = owner.next_named_sibling
+    return owner is not None and _is_test_only_item(owner, source)
+
+
+def _visibility_attribute_safe(node, source: bytes, derives: set[bytes]) -> bool:
+    if _is_inert_attribute(node) or _test_item_attribute(node, source):
+        return True
+    name = _attribute_name(node)
+    if name in {b"cfg", b"repr"}:
+        return True
+    if name != b"derive":
+        return False
+    match = _DERIVE_RE.fullmatch(node.text)
+    if not match:
+        return False
+    active = {part.strip() for part in match.group(1).split(b",") if part.strip()}
+    if not active or not active <= _BUILTIN_DERIVES:
+        return False
+    derives.update(active)
+    return True
+
+
+def _visibility_node_safe(node) -> bool:
+    if _is_include_macro(node) or _is_item_level_macro(node):
+        return False
+    kind = node.type
+    if kind == _MOD_ITEM and node.parent.type not in _VIS_CONTAINERS:
+        return False
+    if kind in {_MOD_ITEM, "use_declaration"} and node.parent.type in _VIS_CONTAINERS:
+        return all(_is_inert_attribute(attr) for attr in _attached_attributes(node))
+    return True
+
+
+def _closed_visibility_source(root, source: bytes) -> bool:
+    """Whether module-level exports and `mod` declarations in `root` are fully observable."""
+    if root.has_error:
+        return False
+    pending = [root]
+    derives: set[bytes] = set()
+    imported: set[bytes] = set()
+    while pending:
+        node = pending.pop()
+        kind = node.type
+        if kind in _ATTR_NODES:
+            if not _visibility_attribute_safe(node, source, derives):
+                return False
+            continue
+        if kind in {_MOD_ITEM, "function_item", "use_declaration"} and _is_test_only_item(node, source):
+            continue
+        if not _visibility_node_safe(node):
+            return False
+        if kind == "use_declaration":
+            imported.update(_USE_IDENT_RE.findall(node.text))
+        pending.extend(node.named_children)
+    if b"*" in imported:
+        imported.update(_BUILTIN_DERIVES)
+    return derives.isdisjoint(imported)
+
+
+def _walk_crate_tree(project, crate, source_check) -> bool:
+    if not project.complete or crate.package is None:
+        return False
+    checked_files: set = set()
+    for module in walk_crate_modules(crate):
+        if module is None or (source_check is _closed_visibility_source and module.opaque):
+            return False
+        if module.file in checked_files:
+            continue
+        checked_files.add(module.file)
+        parsed = project.source_tree(module.file)
+        if parsed is None or not source_check(parsed, project.source_bytes(module.file)):
+            return False
+    return True
+
+
 def complete_module_tree(project, crate):
     """Whether this Cargo target's declared modules and source are all known."""
-    if not project.complete or crate.package is None or crate.root is None:
-        return False
-    checked_files = set()
-    pending = [crate.root]
-    while pending:
-        module = pending.pop()
-        if module.file not in checked_files:
-            checked_files.add(module.file)
-            parsed = project.source_tree(module.file)
-            if parsed is None or not _closed_source(parsed):
-                return False
-        for items in module.items.values():
-            for item in items:
-                if item.kind == "mod":
-                    if item.target is None:
-                        return False
-                    pending.append(item.target)
-    return True
+    return _walk_crate_tree(project, crate, _closed_source)
 
 
 def complete_target_set(project):
@@ -113,6 +223,45 @@ def complete_target_set(project):
     return project.complete_target_set
 
 
+def complete_visibility_tree(project) -> bool:
+    """Whether all known Cargo targets have fully observable module export trees."""
+    return (
+        project.complete
+        and project.all_targets_scanned
+        and bool(project.crates)
+        and all(_walk_crate_tree(project, crate, _closed_visibility_source) for crate in project.crates)
+    )
+
+
+def _expand_public_use(project, crate, item, pending: list, visible: set) -> bool:
+    for target in project.resolve_use(item):
+        if target[0] == "module" and target[1].crate is crate:
+            pending.append(target[1])
+        elif target[0] in {"item", "member"}:
+            visible.add(target[1])
+        else:
+            return False
+    return True
+
+
+def _process_public_item(project, crate, item, pending: list, visible: set) -> bool:
+    if item.kind == "mod":
+        pending.append(item.target)
+    elif item.kind == "fn":
+        visible.add(item)
+    elif item.kind in {"use", "glob"}:
+        return _expand_public_use(project, crate, item, pending, visible)
+    return True
+
+
+def _collect_module_exports(project, crate, module, pending: list, visible: set) -> bool:
+    for items in chain(module.items.values(), (module.globs,)):
+        for item in items:
+            if item.public and not _process_public_item(project, crate, item, pending, visible):
+                return False
+    return True
+
+
 def _external_functions(project, crate):
     """Follow outward-visible modules and re-exports, including public globs."""
     visible = set()
@@ -123,72 +272,64 @@ def _external_functions(project, crate):
         if module in visited:
             continue
         visited.add(module)
-        for items in chain(module.items.values(), (module.globs,)):
-            for item in items:
-                if not item.public:
-                    continue
-                if item.kind == "mod":
-                    pending.append(item.target)
-                elif item.kind == "fn":
-                    visible.add(item)
-                elif item.kind in {"use", "glob"}:
-                    for target in project.resolve_use(item):
-                        if target[0] == "module" and target[1].crate is crate:
-                            pending.append(target[1])
-                        elif target[0] in {"item", "member"}:
-                            visible.add(target[1])
-                        else:
-                            # Unresolved/re-exported external names can shadow
-                            # local aliases. Keep the existing public roots.
-                            return None
+        if not _collect_module_exports(project, crate, module, pending, visible):
+            return None
     return visible
 
 
+def _is_externally_reachable(items, project, surfaces) -> bool:
+    for item in items:
+        crate = item.module.crate
+        if item.module.parent is None:
+            # A standalone binary root is not a library target. A shared
+            # source still inherits the public surfaces of its other targets.
+            if crate.kind == "bin" and len(items) == 1:
+                continue
+            return True
+        if crate not in surfaces:
+            surfaces[crate] = _external_functions(project, crate)
+        if surfaces[crate] is None or item in surfaces[crate]:
+            return True
+    return False
+
+
+def _scope_allows_visibility(project, scope, errors) -> bool:
+    if errors or project is None or not project.complete:
+        return False
+    if scope.get("kind") not in ("repository_root", "repository_root_with_exclusions"):
+        return False
+    if scope.get("changed_files_only") or scope.get("scan_path") != str(project.root):
+        return False
+    excluded = set(scope.get("excluded_folders", ()))
+    return excluded.issubset(DEFAULT_EXCLUDE_FOLDERS) and complete_visibility_tree(project)
+
+
+def _is_visibility_candidate(definition) -> bool:
+    if definition.type != "function" or not definition.is_exported:
+        return False
+    if not str(definition.filename).endswith(".rs") or definition.decorators:
+        return False
+    return definition.simple_name != "main" and not definition.simple_name.startswith("test_")
+
+
+def _all_public_free_fns(items) -> bool:
+    return bool(items) and all(
+        item.kind == "fn"
+        and item.public
+        and item.owner is None
+        and item.module.crate.package is not None
+        and not allows_dead_code(item.lints)
+        for item in items
+    )
+
+
 def apply_effective_visibility(definitions, project, scope, errors):
-    if (
-        errors
-        or project is None
-        or not project.complete
-        or scope.get("kind")
-        not in ("repository_root", "repository_root_with_exclusions")
-        or scope.get("changed_files_only")
-        or scope.get("scan_path") != str(project.root)
-        or not set(scope.get("excluded_folders", ())).issubset(DEFAULT_EXCLUDE_FOLDERS)
-    ):
+    if not _scope_allows_visibility(project, scope, errors):
         return
-    # A sibling target can include this very source under a different module
-    # path, making a function public even if this target hides it.
-    if not complete_target_set(project):
-        return
-    surfaces = {}
+    surfaces: dict = {}
     for definition in definitions.values():
-        if (
-            definition.type != "function"
-            or not definition.is_exported
-            or not str(definition.filename).endswith(".rs")
-            or definition.decorators
-            or definition.simple_name == "main"
-            or definition.simple_name.startswith("test_")
-        ):
+        if not _is_visibility_candidate(definition):
             continue
-        items = project.items_at(
-            definition.filename, definition.line, definition.simple_name
-        )
-        if not items or not all(
-            item.kind == "fn"
-            and item.public
-            and item.owner is None
-            and item.module.parent is not None
-            and item.module.crate.package is not None
-            and not allows_dead_code(item.lints)
-            for item in items
-        ):
-            continue
-        for item in items:
-            crate = item.module.crate
-            if crate not in surfaces:
-                surfaces[crate] = _external_functions(project, crate)
-            if surfaces[crate] is None or item in surfaces[crate]:
-                break
-        else:
+        items = project.items_at(definition.filename, definition.line, definition.simple_name)
+        if _all_public_free_fns(items) and not _is_externally_reachable(items, project, surfaces):
             definition.is_exported = False

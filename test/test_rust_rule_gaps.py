@@ -489,3 +489,387 @@ def test_rust_security_patterns_common_and_edge_cases(tmp_path):
     assert rules.count("SKY-D349") == 2
     assert rules.count("SKY-D355") == 2
     assert rules.count("SKY-D200") == 2
+
+
+def test_rust_effective_visibility_with_macros_and_private_workspace(tmp_path):
+    (tmp_path / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["crates/internal", "crates/app"]\nresolver = "2"\n'
+    )
+    (tmp_path / "crates/internal/src").mkdir(parents=True)
+    (tmp_path / "crates/internal/Cargo.toml").write_text(
+        '[package]\nname = "internal"\nversion = "0.1.0"\nedition = "2021"\npublish = false\n'
+    )
+    (tmp_path / "crates/internal/src/lib.rs").write_text(
+        dedent(
+            """
+            #[derive(Debug)]
+            pub struct Config { pub name: String }
+
+            pub fn used_across_ws() -> i32 {
+                println!("hello {}", 1);
+                inner::reexported_pub()
+            }
+
+            pub fn public_across_ws() -> i32 { 42 }
+
+            mod inner {
+                pub fn reexported_pub() -> i32 { 7 }
+                pub fn dead_hidden_pub() -> i32 {
+                    let v = vec![1, 2, 3];
+                    v.len() as i32
+                }
+            }
+
+            #[cfg(feature = "extra")]
+            #[cfg(test)]
+            mod stacked_tests {
+                use rstest::{fixture, rstest};
+
+                #[fixture]
+                fn db_fixture() -> i32 { 1 }
+
+                #[rstest]
+                fn parameterized_case(db_fixture: i32) {
+                    let _value = db_fixture;
+                }
+            }
+            """
+        ).lstrip()
+    )
+    (tmp_path / "crates/app/src").mkdir(parents=True)
+    (tmp_path / "crates/app/Cargo.toml").write_text(
+        '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n\n'
+        '[dependencies]\ninternal = { path = "../internal" }\n'
+    )
+    (tmp_path / "crates/app/src/main.rs").write_text(
+        "pub fn unused_binary_helper() {}\n"
+        "fn main() { println!(\"{}\", internal::used_across_ws()); }\n"
+    )
+
+    rep = json.loads(analyze(str(tmp_path), conf=40, enable_quality=False, enable_danger=False))
+    dead_fns = {item["simple_name"] for item in rep.get("unused_functions", [])}
+    assert "dead_hidden_pub" in dead_fns
+    assert "unused_binary_helper" in dead_fns
+    assert "public_across_ws" not in dead_fns
+    assert "used_across_ws" not in dead_fns
+    assert "reexported_pub" not in dead_fns
+    assert "db_fixture" not in dead_fns
+    assert "parameterized_case" not in dead_fns
+
+    opaque_root = tmp_path / "opaque_crate"
+    (opaque_root / "src").mkdir(parents=True)
+    (opaque_root / "Cargo.toml").write_text(
+        '[package]\nname = "opaque"\nversion = "0.1.0"\nedition = "2021"\n'
+    )
+    (opaque_root / "src/lib.rs").write_text(
+        dedent(
+            """
+            generate_public_api!();
+            mod hidden {
+                pub fn maybe_exported() -> i32 { 1 }
+            }
+            """
+        ).lstrip()
+    )
+    opaque_rep = json.loads(
+        analyze(str(opaque_root), conf=40, enable_quality=False, enable_danger=False)
+    )
+    opaque_dead = {item["simple_name"] for item in opaque_rep.get("unused_functions", [])}
+    assert "maybe_exported" not in opaque_dead
+
+
+def test_rust_unused_struct_fields_common_and_edge_cases(tmp_path):
+    (tmp_path / "Cargo.toml").write_text(
+        '[package]\nname = "fields_demo"\nversion = "0.1.0"\nedition = "2021"\n'
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/main.rs").write_text(
+        dedent(
+            """
+            use std::marker::PhantomData;
+
+            #[derive(Debug, Clone)]
+            struct Holder<T> {
+                pub public_field: i32,
+                live_field: i32,
+                destructured_field: i32,
+                write_only_field: i32,
+                dead_method_only_field: i32,
+                _ignored_field: i32,
+                marker: PhantomData<T>,
+                guard: TempDir,
+            }
+
+            struct TempDir;
+
+            #[derive(Serialize)]
+            struct WirePayload {
+                wire_only: String,
+            }
+
+            #[repr(C)]
+            struct FfiLayout {
+                abi_slot: u32,
+            }
+
+            impl<T> Holder<T> {
+                fn new() -> Self {
+                    Self {
+                        public_field: 1,
+                        live_field: 2,
+                        destructured_field: 3,
+                        write_only_field: 4,
+                        dead_method_only_field: 5,
+                        _ignored_field: 6,
+                        marker: PhantomData,
+                        guard: TempDir,
+                    }
+                }
+                fn touch(&mut self) -> i32 {
+                    self.write_only_field = 9;
+                    self.live_field
+                }
+                fn dead_reader(&self) -> i32 {
+                    self.dead_method_only_field
+                }
+            }
+
+            fn main() {
+                let mut h = Holder::<u8>::new();
+                let _ = h.touch();
+                let Holder { destructured_field, .. } = h;
+                let _ = destructured_field;
+                let _w = WirePayload { wire_only: String::new() };
+                let _f = FfiLayout { abi_slot: 0 };
+            }
+            """
+        ).lstrip()
+    )
+    rep = json.loads(analyze(str(tmp_path), conf=40, enable_quality=False, enable_danger=False))
+    dead_vars = {item["simple_name"] for item in rep.get("unused_variables", [])}
+    assert "write_only_field" in dead_vars
+    assert "dead_method_only_field" in dead_vars
+    for keep in (
+        "public_field",
+        "live_field",
+        "destructured_field",
+        "_ignored_field",
+        "marker",
+        "guard",
+        "wire_only",
+        "abi_slot",
+    ):
+        assert keep not in dead_vars
+
+
+def test_cargo_dev_and_build_dependencies_edge_cases(tmp_path):
+    (tmp_path / "Cargo.toml").write_text(
+        dedent(
+            """
+            [package]
+            name = "dep_sections"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            used_dep = "1"
+
+            [dev-dependencies]
+            doc_only_dev = "1"
+            dead_dev_dep = "1"
+
+            [build-dependencies]
+            build_mod_dep = "1"
+            dead_build_dep = "1"
+            """
+        ).lstrip()
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/lib.rs").write_text(
+        dedent(
+            """
+            /// ```
+            /// use doc_only_dev::check;
+            /// check();
+            /// ```
+            pub fn run() {
+                let _ = used_dep::go();
+            }
+            """
+        ).lstrip()
+    )
+    (tmp_path / "src/cli_meta.rs").write_text(
+        "pub fn help() { let _ = build_mod_dep::render(); }\n"
+    )
+    (tmp_path / "build.rs").write_text(
+        '#[path = "src/cli_meta.rs"]\nmod cli_meta;\nfn main() { cli_meta::help(); }\n'
+    )
+
+    findings = scan_cargo_dependencies(tmp_path)
+    by_name = {f["name"]: f["metadata"]["dependency_section"] for f in findings}
+    assert by_name == {
+        "dead_dev_dep": "dev-dependencies",
+        "dead_build_dep": "build-dependencies",
+    }
+
+
+def test_rust_cross_file_security_and_destructure_taint(tmp_path):
+    (tmp_path / "Cargo.toml").write_text(
+        dedent(
+            """
+            [package]
+            name = "xfile_sec"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            axum = "0.7"
+            sqlx = "0.8"
+            """
+        ).lstrip()
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/db.rs").write_text(
+        dedent(
+            """
+            pub async fn find_user(pool: &sqlx::PgPool, name: &str) {
+                let q = format!("SELECT * FROM users WHERE name = '{}'", name);
+                let _ = sqlx::query(&q).fetch_one(pool).await;
+            }
+            pub async fn safe_user(pool: &sqlx::PgPool, name: &str) {
+                let _ = sqlx::query("SELECT * FROM users WHERE name = $1").bind(name).fetch_one(pool).await;
+            }
+            """
+        ).lstrip()
+    )
+    (tmp_path / "src/files.rs").write_text(
+        dedent(
+            """
+            use std::path::{Component, Path, PathBuf};
+
+            pub fn read_doc(path: &str) -> std::io::Result<String> {
+                std::fs::read_to_string(path)
+            }
+
+            pub fn sanitize_path(raw: &str) -> PathBuf {
+                let mut buf = PathBuf::new();
+                for comp in Path::new(raw).components() {
+                    if let Component::Normal(seg) = comp {
+                        buf.push(seg);
+                    }
+                }
+                buf
+            }
+            """
+        ).lstrip()
+    )
+    (tmp_path / "src/exec.rs").write_text(
+        dedent(
+            """
+            use std::process::Command;
+            pub fn run_tool(arg: &str) {
+                let _ = Command::new("sh").arg("-c").arg(arg).status();
+            }
+            """
+        ).lstrip()
+    )
+    (tmp_path / "src/main.rs").write_text(
+        dedent(
+            """
+            mod db;
+            mod files;
+            mod exec;
+            use axum::extract::{Json, Query};
+
+            struct ReqParams { path: String }
+
+            async fn handler(Query(q): Query<String>, Json(body): Json<ReqParams>, pool: sqlx::PgPool) {
+                db::find_user(&pool, &q).await;
+                db::safe_user(&pool, &q).await;
+                let _ = files::read_doc(&q);
+                let _ = files::sanitize_path(&q);
+                exec::run_tool(&q);
+                let ReqParams { path, .. } = body;
+                let _ = std::fs::read_to_string(path);
+            }
+
+            fn main() {}
+            """
+        ).lstrip()
+    )
+
+    rep = json.loads(analyze(str(tmp_path), conf=40, enable_quality=False, enable_danger=True))
+    main_danger = [
+        (d["rule_id"], d["message"])
+        for d in rep.get("danger", [])
+        if str(d.get("file", "")).endswith("main.rs")
+    ]
+    assert any(r == "SKY-D211" and "db::find_user" in m for r, m in main_danger)
+    assert any(r == "SKY-D215" and "files::read_doc" in m for r, m in main_danger)
+    assert any(r == "SKY-D212" and "exec::run_tool" in m for r, m in main_danger)
+    assert sum(1 for r, _ in main_danger if r == "SKY-D215") == 2
+    assert not any("safe_user" in m for _, m in main_danger)
+    assert not any("sanitize_path" in m for _, m in main_danger)
+
+
+def test_rust_rudra_unsafe_soundness_common_and_edge_cases(tmp_path):
+    code = """
+    use std::io::Read;
+    use std::marker::PhantomData;
+    use std::mem::ManuallyDrop;
+
+    struct RawBox<T>(*mut T);
+    unsafe impl<T> Send for RawBox<T> {}
+    unsafe impl<T> Sync for RawBox<T> {}
+
+    struct SafeBox<T>(*mut T);
+    unsafe impl<T: Send> Send for SafeBox<T> {}
+    unsafe impl<T> Sync for SafeBox<T> where T: Sync {}
+
+    struct MarkerOnly<T> {
+        _m: PhantomData<fn() -> T>,
+        count: usize,
+    }
+    unsafe impl<T> Send for MarkerOnly<T> {}
+
+    unsafe fn double_free_risk<T: Clone>(p: *const T) -> T {
+        let val = std::ptr::read(p);
+        let cloned = val.clone();
+        std::mem::forget(val);
+        cloned
+    }
+
+    unsafe fn safe_manually_drop<T: Clone>(p: *const T) -> T {
+        let val = ManuallyDrop::new(std::ptr::read(p));
+        val.clone()
+    }
+
+    unsafe fn safe_copy_bound<T: Copy>(p: *const T) -> T {
+        let val = std::ptr::read(p);
+        assert!(true);
+        val
+    }
+
+    fn uninit_read_bug<R: Read>(r: &mut R, n: usize) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(n);
+        unsafe {
+            buf.set_len(n);
+            let _ = r.read_exact(&mut buf);
+        }
+        buf
+    }
+
+    fn safe_resize_read<R: Read>(r: &mut R, n: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.resize(n, 0);
+        let _ = r.read_exact(&mut buf);
+        buf
+    }
+    """
+    danger = _scan_rs(tmp_path, code)[7]
+    d200 = [f["message"] for f in danger if f["rule_id"] == "SKY-D200"]
+    assert any("unsafe impl Send" in m and "RawBox" in m for m in d200)
+    assert any("unsafe impl Sync" in m and "RawBox" in m for m in d200)
+    assert any("Panic-safety double-free" in m and "val" in m for m in d200)
+    assert any("set_len()" in m and "buf" in m for m in d200)
+    assert len(d200) == 4

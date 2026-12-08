@@ -2709,6 +2709,8 @@ def mark_package_api_ts_exports_consumed(
     project_root: str | None = None,
     workspace_inventory=None,
     exclude_folders=None,
+    importers_of=None,
+    complete_scope: bool = False,
 ) -> set[tuple[str, str]]:
     """Keep JS/TS definitions exposed by package entry points from demotion.
 
@@ -2786,9 +2788,23 @@ def mark_package_api_ts_exports_consumed(
                     defn.simple_name
                 )
 
+    workspace_importers = {}
+    manifests = {
+        package: _read_json_file(str(package / "package.json"))
+        for package in ordered_roots
+    }
+    if _can_narrow_workspace_entries(workspace_inventory, complete_scope, manifests, ts_files):
+        workspace_importers = _rooted_workspace_importers(
+            files, importers_of or {},
+            project_root=project_root, workspace_inventory=workspace_inventory,
+            exclude_folders=exclude_folders,
+        )
+    consumed_paths = {
+        os.path.realpath(str(path)) for path, names in consumed_exports.items() if names
+    } if workspace_importers else set()
+    members = set(_workspace_package_roots(workspace_inventory)) - {root}
     package_entries: set[str] = set()
-    for package_root in ordered_roots:
-        package_data = _read_json_file(os.path.join(str(package_root), "package.json"))
+    for package_root, package_data in manifests.items():
         if _has_vscode_extension_metadata(package_data):
             continue
         entry_files = _discover_package_entry_files(
@@ -2801,6 +2817,11 @@ def mark_package_api_ts_exports_consumed(
             )
             if resolved_browser_entry:
                 entry_files.add(os.path.realpath(resolved_browser_entry))
+        if package_root in members and package_data.get("private") is True:
+            if not package_data.get("bin") and not browser_entry:
+                entry_files -= _locally_consumed_workspace_entries(
+                    package_root, entry_files & consumed_paths, workspace_importers
+                )
         for entry_file in sorted(entry_files)[:MAX_JS_API_ENTRYPOINTS_PER_PACKAGE]:
             if entry_file in ts_files:
                 package_entries.add(entry_file)
@@ -2921,6 +2942,85 @@ def mark_package_api_ts_exports_consumed(
         consume_surface(entry_file)
 
     return marked
+
+
+def _can_narrow_workspace_entries(workspace_inventory, complete_scope, manifests, ts_files):
+    if not complete_scope or not workspace_inventory or not workspace_inventory.is_monorepo:
+        return False
+    if workspace_inventory.diagnostics:
+        return False
+    return all(
+        _package_scripts_are_covered(package, data, ts_files)
+        for package, data in manifests.items()
+    )
+
+
+def _package_scripts_are_covered(package, data, ts_files):
+    from skylos.rules.quality.npm_commands import _script_commands
+    from skylos.rules.quality.npm_dependencies import _command_preloads
+
+    if not data or not isinstance(scripts := data.get("scripts", {}), dict):
+        return False
+    for script in scripts.values():
+        commands, unknown = _script_commands(script, scripts)
+        if unknown:
+            return False
+        for command in commands:
+            loaded = tuple(_command_preloads(command))
+            if command.script is not None:
+                loaded += (command.script,)
+            if any(
+                not _is_scanned_script_source(package, value, ts_files) for value in loaded
+            ):
+                return False
+    return True
+
+
+def _is_scanned_script_source(package, specifier, ts_files):
+    resolved = _resolve_path_target(str(package), specifier)
+    return resolved is not None and os.path.realpath(resolved) in ts_files
+
+
+def _rooted_workspace_importers(
+    files, importers_of, *, project_root, workspace_inventory, exclude_folders
+):
+    if not importers_of:
+        return {}
+    edges = defaultdict(set)
+    importers_by_target = defaultdict(set)
+    for target, importers in importers_of.items():
+        real_target = os.path.realpath(str(target))
+        for importer in importers:
+            real_importer = os.path.realpath(str(importer))
+            edges[real_importer].add(real_target)
+            importers_by_target[real_target].add(real_importer)
+    roots = _discover_ts_reachability_entry_files(
+        files,
+        project_root=project_root,
+        workspace_inventory=workspace_inventory,
+        exclude_folders=exclude_folders,
+        include_dev_roots=False,
+    )
+    pending = list(roots)
+    while pending:
+        path = pending.pop()
+        neighbours = edges.get(path, set()) - roots
+        roots.update(neighbours)
+        pending.extend(neighbours)
+    return {
+        target: importers & roots
+        for target, importers in importers_by_target.items()
+    }
+
+
+def _locally_consumed_workspace_entries(package_root, entries, workspace_importers):
+    return {
+        entry for entry in entries
+        if any(
+            not Path(importer).is_relative_to(package_root)
+            for importer in workspace_importers.get(entry, ())
+        )
+    }
 
 
 # Package manifests read for public entries. The surface budget below bounds
@@ -3877,6 +3977,7 @@ def find_unused_ts_exports(
         candidate_files.append(reexporter)
         candidate_files.extend(sources)
     analysis_files = files if files is not None else candidate_files
+    analysis_root = _resolve_exclude_root(analysis_files, project_root)
     entry_points = _discover_ts_reachability_entry_files(
         analysis_files,
         project_root=project_root,
@@ -3919,6 +4020,8 @@ def find_unused_ts_exports(
         fname = str(defn.filename)
         if _is_ts_reachability_root(fname, entry_points):
             continue
+        if _is_ts_example_source(fname, analysis_root):
+            continue
         if defn.type == "method" or is_text_fixture(fname):
             continue
         if os.path.realpath(fname) in api_surface:
@@ -3944,3 +4047,16 @@ def find_unused_ts_exports(
             }
         )
     return findings
+
+
+def _is_ts_example_source(filename: str, project_root: Path | None) -> bool:
+    if project_root is None:
+        return False
+    try:
+        relative = Path(filename).resolve().relative_to(project_root)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return any(
+        part.lower() in {"example", "examples", "playground", "demos"}
+        for part in relative.parts[:-1]
+    )

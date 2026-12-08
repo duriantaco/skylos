@@ -298,7 +298,16 @@ _RUST_EXTERNAL_TRAIT_IMPORTS = {
 # `#[sqlx::test]`... all end in `test` or `bench`. These frameworks use other
 # names for the same role.
 _HARNESS_ATTRIBUTE_NAMES = frozenset(
-    {"test", "bench", "rstest", "test_case", "test_matrix", "wasm_bindgen_test"}
+    {
+        "test",
+        "bench",
+        "rstest",
+        "test_case",
+        "test_matrix",
+        "wasm_bindgen_test",
+        "quickcheck",
+        "proptest",
+    }
 )
 _ATTRIBUTE_PATH_RE = re.compile(
     r"#\[\s*((?:r#)?[A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*(?:r#)?[A-Za-z_][A-Za-z0-9_]*)*)"
@@ -447,6 +456,7 @@ class RustCore:
         self.raw_imports: list[dict[str, object]] = []
         self.call_pairs: list[tuple[str, str]] = []
         self.test_decorated_lines: set[int] = set()
+        self._rstest_bindings: dict = {}
         self.lang: Language | None = RUST_LANG
         self.is_test_file = _is_test_path(file_path)
         self.root_namespace = _module_namespace_for_path(file_path)
@@ -641,11 +651,10 @@ class RustCore:
             stack.extend(reversed(node.named_children))
 
     def _is_test_function(self, name: str, attrs: list, line: int) -> bool:
+        attrs_text = self._attrs_text(attrs)
         if self._has_attr_prefix(
             attrs, ("#[test", "#[tokio::test", "#[async_std::test")
-        ) or any(
-            is_harness_attribute(attribute) for attribute in self._attrs_text(attrs)
-        ):
+        ) or any(is_harness_attribute(attribute) for attribute in attrs_text):
             self.test_decorated_lines.add(line)
             return True
         if self.is_test_file and name.startswith("test_"):
@@ -1877,17 +1886,31 @@ class RustCore:
         d = Definition(
             qualified, "method" if current_type else "function", self.file_path, line
         )
+        applied_test, fixtures = False, ()
         if current_type is None:
             self._module_scoped_callables.add(qualified)
+            if attrs:
+                from .rstest_bindings import local_fixture_effects
+
+                applied_test, fixtures = local_fixture_effects(node, self._rstest_bindings)
+        if applied_test:
+            self.test_decorated_lines.add(line)
         d.is_exported = (
             self._is_public(node)
             or trait_impl
             or name in _IMPLICIT_ENTRYPOINTS
+            or applied_test
             or self._is_test_function(name, attrs, line)
             or self._has_attr_prefix(attrs, ("#[tokio::main", "#[actix_web::main"))
         )
         d.decorators = self._attrs_text(attrs)
         self.defs.append(d)
+        for fixture in fixtures:
+            self._record_ref(
+                self._qualified_symbol(fixture, namespace),
+                node.start_byte,
+                current_callable=qualified,
+            )
 
         self._scan_signature_refs(
             node,

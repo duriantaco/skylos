@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from skylos.core.test_paths import is_test_source_file
+from .security_proto import scan_prototype_pollution
 
 from .js_module_names import JsModuleNames, call_arguments, unwrap
 
@@ -198,18 +199,19 @@ def _check_node(node, env: _PatternEnv) -> list[dict]:
 
 
 def scan_ts_security_patterns(root_node, source: bytes, file_path: str) -> list[dict]:
-    if (
-        root_node is None
-        or getattr(root_node, "has_error", False)
-        or is_test_source_file(file_path)
-        or not any(hint in source for hint in _MODULE_HINTS)
-    ):
+    if root_node is None or getattr(root_node, "has_error", False) or is_test_source_file(file_path):
         return []
+    findings: list[dict] = (
+        scan_prototype_pollution(root_node, source, file_path)
+        if b"for" in source and b"[" in source
+        else []
+    )
+    if not any(hint in source for hint in _MODULE_HINTS):
+        return findings
     from .danger import _JsBindings
 
     names = JsModuleNames(source, _JsBindings(root_node, source))
     env = _PatternEnv(file_path, names)
-    findings: list[dict] = []
     stack = [root_node]
     while stack:
         node = stack.pop()

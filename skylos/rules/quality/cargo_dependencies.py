@@ -22,20 +22,24 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
 
 from skylos.core.file_discovery import _PathMatcher, discover_source_files
 from skylos.core.safe_cache_io import read_project_text_no_symlink
-from skylos.visitors.languages.rust.core import RUST_LANG, _get_parser
-from skylos.visitors.languages.rust.module_paths import has_unmodeled_module_path
-from skylos.visitors.languages.rust.project_model import build_project, walk_crate_modules
-from skylos.visitors.languages.rust.syntax import parse_rust_source
+from skylos.rules.quality._cargo_source_scan import (
+    collect_doc_idents,
+    collect_identifiers,
+    package_target_sources,
+)
+from skylos.visitors.languages.rust.project_model import RustProject, build_project
 
 RULE_ID = "SKY-U005"
 MAX_MANIFEST_BYTES = 1_000_000
 MAX_LOCKFILE_BYTES = 16_000_000
-MAX_SOURCE_BYTES = 2_000_000
 MAX_SOURCE_FILES = 10_000
 
 _MANIFEST_NAME = "Cargo.toml"
 _KEY_PACKAGE = "package"
 _KEY_DEPS = "dependencies"
+_KEY_DEV_DEPS = "dev-dependencies"
+_KEY_BUILD_DEPS = "build-dependencies"
+_ALL_DEP_SECTIONS = (_KEY_DEPS, _KEY_DEV_DEPS, _KEY_BUILD_DEPS)
 
 SKIP_DIRS = frozenset(
     {
@@ -101,20 +105,6 @@ _SIDE_EFFECT_CRATES = frozenset(
 _FEATURE_UNIFICATION_HINTS = frozenset(
     {"vendored", "static", "js", "wasm", "wasm-bindgen", "bundled"}
 )
-_AST_SKIP_NODES = frozenset(
-    {
-        "line_comment",
-        "block_comment",
-        "string_literal",
-        "raw_string_literal",
-        "char_literal",
-    }
-)
-_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
-_INCLUDE_MACRO_RE = re.compile(r"\binclude!\s*[(\[{]")
-_FALLBACK_STRIP_RE = re.compile(
-    r"//[^\n]*|/\*[\s\S]*?\*/|r(#*)\"[\s\S]*?\"\1|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])'"
-)
 
 
 @dataclass(frozen=True)
@@ -126,7 +116,10 @@ class _WorkspaceCtx:
     strict: bool
     files: set[Path]
     package_sources: dict[Path, set[Path]]
+    build_sources: dict[Path, set[Path]]
     incomplete_packages: set[Path]
+    rust_project: RustProject | None
+    excluded: _PathMatcher
 
 
 def _find_manifests(root: Path, exclude_folders) -> list[Path]:
@@ -209,16 +202,16 @@ def _feature_referenced_deps(data: dict) -> set[str]:
     return {dep for item in entries if (dep := item.removeprefix("dep:").split("/", 1)[0].removesuffix("?"))}
 
 
-def _dep_line_number(manifest_text: str, dep_key: str) -> int:
+def _dep_line_number(manifest_text: str, dep_key: str, section: str = _KEY_DEPS) -> int:
     in_deps = False
     key_pattern = re.compile(rf"^\s*(?:{re.escape(dep_key)}|\"{re.escape(dep_key)}\")\s*=")
     for lineno, raw_line in enumerate(manifest_text.splitlines(), 1):
         stripped = raw_line.strip()
         if stripped.startswith("["):
             header = stripped.split("#", 1)[0].strip()
-            if header == f"[{_KEY_DEPS}.{dep_key}]":
+            if header == f"[{section}.{dep_key}]":
                 return lineno
-            in_deps = header == f"[{_KEY_DEPS}]" or header.startswith(f"[{_KEY_DEPS}.")
+            in_deps = header == f"[{section}]" or header.startswith(f"[{section}.")
             continue
         if in_deps and key_pattern.match(raw_line):
             return lineno
@@ -255,75 +248,19 @@ def _package_file_index(manifests: list[Path], files: set[Path]) -> dict[Path, s
     return sources
 
 
-def _index_module_sources(project, package_sources, files) -> set[Path]:
+def _index_module_sources(project, package_sources, files):
     incomplete = set()
+    build_sources = {}
     if project is None:
-        return incomplete
+        return incomplete, build_sources
     for package in project.packages:
-        modules = {module for crate in package.crates for module in walk_crate_modules(crate)}
-        reachable = {module.file for module in modules if module is not None}
-        package_sources[package.manifest].update(reachable & files)
-        if not package.targets_scanned or None in modules or not reachable <= files:
+        regular, build, complete = package_target_sources(package)
+        build_sources[package.manifest] = build & files
+        package_sources[package.manifest].difference_update(build - regular)
+        package_sources[package.manifest].update(regular & files)
+        if not complete or not (regular | build) <= files:
             incomplete.add(package.manifest)
-    return incomplete
-
-
-def _is_include_macro(node, source: bytes) -> bool:
-    if node.type != "macro_invocation":
-        return False
-    macro = node.child_by_field_name("macro")
-    return macro is not None and source[macro.start_byte : macro.end_byte].decode("utf-8", "replace").rsplit("::", 1)[-1] == "include"
-
-
-def _ast_identifiers(source: bytes, fpath: Path) -> tuple[set[str], bool]:
-    parser = _get_parser(RUST_LANG)
-    root = parse_rust_source(parser, source, fpath).root_node
-    if root.has_error:
-        return set(), True
-    idents: set[str] = set()
-    opaque = False
-    stack = [root]
-    while stack:
-        node = stack.pop()
-        if node.type in _AST_SKIP_NODES:
-            continue
-        opaque = (
-            opaque
-            or _is_include_macro(node, source)
-            or has_unmodeled_module_path(node)
-        )
-        if node.type in {"identifier", "type_identifier", "field_identifier"}:
-            name = source[node.start_byte : node.end_byte].decode("utf-8", "replace").removeprefix("r#")
-            if name:
-                idents.add(name)
-            continue
-        stack.extend(reversed(node.named_children))
-    return idents, opaque
-
-
-def _collect_identifiers(root: Path, rs_files: set[Path]) -> tuple[set[str], bool]:
-    idents: set[str] = set()
-    opaque = False
-    for fpath in sorted(rs_files):
-        try:
-            rel = fpath.relative_to(root).as_posix()
-        except ValueError:
-            continue
-        text = read_project_text_no_symlink(root, rel, max_bytes=MAX_SOURCE_BYTES)
-        if text is None:
-            opaque = True
-            continue
-        if fpath.name == "build.rs" and "OUT_DIR" in text:
-            opaque = True
-        if RUST_LANG is not None:
-            file_idents, file_opaque = _ast_identifiers(text.encode("utf-8", "replace"), fpath)
-            idents.update(file_idents)
-            opaque = opaque or file_opaque
-        else:
-            cleaned = _FALLBACK_STRIP_RE.sub(" ", text)
-            opaque = opaque or bool(_INCLUDE_MACRO_RE.search(cleaned))
-            idents.update(_IDENT_RE.findall(cleaned))
-    return idents, opaque
+    return incomplete, build_sources
 
 
 def _effective_spec(dep_key: str, spec, ws_deps: dict[str, dict]) -> dict:
@@ -375,7 +312,18 @@ def _candidate_crate_idents(dep_key: str, spec: dict, lib_idents: dict[str, str]
     return names
 
 
-def _unused_dep_finding(dep_key: str, manifest: Path, rel_manifest: str, line: int, pkg_name: str) -> dict:
+def _unused_dep_finding(
+    dep_key: str,
+    manifest: Path,
+    rel_manifest: str,
+    line: int,
+    pkg_name: str,
+    section: str = _KEY_DEPS,
+) -> dict:
+    label = {
+        _KEY_DEV_DEPS: "Cargo dev-dependency",
+        _KEY_BUILD_DEPS: "Cargo build-dependency",
+    }.get(section, "Cargo dependency")
     return {
         "rule_id": RULE_ID,
         "kind": "quality",
@@ -383,27 +331,45 @@ def _unused_dep_finding(dep_key: str, manifest: Path, rel_manifest: str, line: i
         "type": "dependency",
         "name": dep_key,
         "simple_name": dep_key,
-        "message": f"Unused Cargo dependency '{dep_key}' in {rel_manifest} (never referenced in package Rust sources).",
+        "message": f"Unused {label} '{dep_key}' in {rel_manifest} (never referenced in package Rust sources).",
         "file": str(manifest),
         "basename": manifest.name,
         "line": line,
         "col": 0,
-        "metadata": {"ecosystem": "cargo", "dependency": dep_key, _KEY_PACKAGE: pkg_name},
+        "metadata": {
+            "ecosystem": "cargo",
+            "dependency": dep_key,
+            "dependency_section": section,
+            _KEY_PACKAGE: pkg_name,
+        },
     }
 
 
-def _collect_unused_findings(
+def _all_declared_dep_keys(data: dict) -> set[str]:
+    return {
+        k.lower()
+        for sec in _ALL_DEP_SECTIONS
+        if isinstance(data.get(sec), dict)
+        for k in data[sec]
+        if isinstance(k, str)
+    }
+
+
+def _collect_section_unused(
     manifest: Path,
     text: str,
     data: dict,
+    *,
+    section: str,
     idents: set[str],
     ctx: _WorkspaceCtx,
 ) -> list[dict]:
+    deps = data.get(section)
+    if not isinstance(deps, dict) or not deps:
+        return []
     pkg_name = str(data[_KEY_PACKAGE]["name"])
-    deps = data[_KEY_DEPS]
     rel_manifest = manifest.relative_to(ctx.root).as_posix()
-    sibling_deps = {k.lower() for k in deps if isinstance(k, str)}
-    meta = (_feature_referenced_deps(data), sibling_deps, ctx.lock_dependents)
+    meta = (_feature_referenced_deps(data), _all_declared_dep_keys(data), ctx.lock_dependents)
     findings: list[dict] = []
     for dep_key, raw_spec in sorted(deps.items()):
         if not isinstance(dep_key, str) or not dep_key:
@@ -412,7 +378,8 @@ def _collect_unused_findings(
         if _should_skip_dep(dep_key, spec, pkg_name, meta):
             continue
         if not (_candidate_crate_idents(dep_key, spec, ctx.lib_idents) & idents):
-            findings.append(_unused_dep_finding(dep_key, manifest, rel_manifest, _dep_line_number(text, dep_key), pkg_name))
+            line = _dep_line_number(text, dep_key, section)
+            findings.append(_unused_dep_finding(dep_key, manifest, rel_manifest, line, pkg_name, section))
     return findings
 
 
@@ -420,8 +387,31 @@ def _has_scannable_deps(data: dict | None) -> bool:
     if not data:
         return False
     pkg_meta = data.get(_KEY_PACKAGE)
-    deps = data.get(_KEY_DEPS)
-    return isinstance(pkg_meta, dict) and bool(pkg_meta.get("name")) and isinstance(deps, dict) and bool(deps)
+    if not isinstance(pkg_meta, dict) or not pkg_meta.get("name"):
+        return False
+    return any(isinstance(data.get(sec), dict) and bool(data[sec]) for sec in _ALL_DEP_SECTIONS)
+
+
+def _scan_regular_and_dev_deps(
+    manifest: Path, text: str, data: dict, rs_files: set[Path], ctx: _WorkspaceCtx
+) -> list[dict]:
+    idents, src_opaque, _ = collect_identifiers(ctx.root, rs_files)
+    if src_opaque and not ctx.strict:
+        return []
+    findings = _collect_section_unused(
+        manifest, text, data, section=_KEY_DEPS, idents=idents, ctx=ctx
+    )
+    if isinstance(data.get(_KEY_DEV_DEPS), dict) and data[_KEY_DEV_DEPS]:
+        doc_idents, docs_opaque = collect_doc_idents(
+            ctx.root, rs_files, ctx.rust_project, ctx.excluded
+        )
+        if not docs_opaque or ctx.strict:
+            findings.extend(
+                _collect_section_unused(
+                    manifest, text, data, section=_KEY_DEV_DEPS, idents=idents | doc_idents, ctx=ctx
+                )
+            )
+    return findings
 
 
 def _scan_manifest(manifest: Path, ctx: _WorkspaceCtx) -> list[dict]:
@@ -433,12 +423,24 @@ def _scan_manifest(manifest: Path, ctx: _WorkspaceCtx) -> list[dict]:
     rs_files = ctx.package_sources.get(manifest, set()) | _extra_target_files(
         manifest.parent, data, ctx.files
     )
-    if not rs_files or len(rs_files) > MAX_SOURCE_FILES:
+    build_files = ctx.build_sources.get(manifest, set())
+    if not rs_files or len(rs_files | build_files) > MAX_SOURCE_FILES:
         return []
-    idents, src_opaque = _collect_identifiers(ctx.root, rs_files)
-    if src_opaque and not ctx.strict:
-        return []
-    return _collect_unused_findings(manifest, text, data, idents, ctx)
+    build_findings, build_open = _scan_build_deps(manifest, text, data, ctx, build_files)
+    if build_open and not ctx.strict:
+        return build_findings
+    return _scan_regular_and_dev_deps(manifest, text, data, rs_files, ctx) + build_findings
+
+
+def _scan_build_deps(manifest, text, data, ctx, build_files):
+    build_idents, build_opaque, generates_code = collect_identifiers(ctx.root, build_files)
+    build_open = build_opaque or generates_code
+    if manifest not in ctx.build_sources or (build_opaque and not ctx.strict):
+        return [], build_open
+    findings = _collect_section_unused(
+        manifest, text, data, section=_KEY_BUILD_DEPS, idents=build_idents, ctx=ctx
+    )
+    return findings, build_open
 
 
 def _source_inventory(root, files, exclude_folders) -> set[Path]:
@@ -476,10 +478,11 @@ def scan_cargo_dependencies(
     if not strict and (rust_project is None or not rust_project.complete):
         return []
     package_sources = _package_file_index(manifests, sources)
-    incomplete = _index_module_sources(rust_project, package_sources, sources)
+    incomplete, build_sources = _index_module_sources(rust_project, package_sources, sources)
     ctx = _WorkspaceCtx(
         root, _cargo_lock_dependents(root), ws_deps, lib_idents, strict,
-        sources, package_sources, incomplete,
+        sources, package_sources, build_sources, incomplete, rust_project,
+        _PathMatcher(root, exclude_folders),
     )
     findings: list[dict] = []
     for manifest in manifests:
