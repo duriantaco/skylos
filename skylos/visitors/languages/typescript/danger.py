@@ -5204,6 +5204,10 @@ def scan_danger(
     for finding in findings:
         finding.pop("_ts_sql_sink_span", None)
 
+    from .security_patterns import scan_ts_security_patterns
+
+    findings.extend(scan_ts_security_patterns(root_node, source_bytes, file_path))
+
     return findings
 
 

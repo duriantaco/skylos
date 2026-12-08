@@ -216,6 +216,7 @@ KNOWN_CRATES = frozenset(
         "regex",
         "fancy_regex",
         "jsonwebtoken",
+        "zip",
         "secrecy",
         "serde_json",
         "log",
@@ -316,6 +317,8 @@ class State:
                 "::sqlx::",
                 "::mysql::",
                 "::mysql_async::",
+                "::jsonwebtoken::",
+                "::zip::",
             )
         ):
             root = path.split("::", 2)[1]

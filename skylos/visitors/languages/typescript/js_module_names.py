@@ -61,6 +61,7 @@ _BLOCK_SCOPES = frozenset(
     }
 )
 _VARIABLES = frozenset({"const", "let", "var"})
+_IDENTIFIER = "identifier"
 
 
 def unwrap(node):
@@ -184,6 +185,20 @@ class JsModuleNames:
         table = self.bindings
         return not table.dynamic_scope and table.unbound(name)
 
+    def is_global_at(self, ident) -> bool:
+        """Whether an identifier can only refer to a global at this use."""
+        name = self.text(ident)
+        table = self.bindings
+        if table.dynamic_scope or name in table.assigned:
+            return False
+        for entry, declared in zip(
+            table.bindings.get(name, ()), table.declaration_nodes.get(name, ())
+        ):
+            scope = _scope(entry[0], declared)
+            if scope is None or _contains(scope, ident):
+                return False
+        return True
+
     def string(self, node) -> str | None:
         """The value of a string literal without escape sequences."""
         node = unwrap(node)
@@ -204,7 +219,7 @@ class JsModuleNames:
         args = call_arguments(node)
         if (
             callee is None
-            or callee.type != "identifier"
+            or callee.type != _IDENTIFIER
             or self.text(callee) != "require"
             or not self.is_global("require")
             or len(args) != 1
@@ -238,7 +253,7 @@ class JsModuleNames:
                 key is not None
                 and key.type == "property_identifier"
                 and value is not None
-                and value.type == "identifier"
+                and value.type == _IDENTIFIER
                 and self.text(value) == name
             ):
                 return self.text(key)
@@ -278,24 +293,28 @@ class JsModuleNames:
     def module_object(self, node, modules) -> bool:
         """``fs`` from ``import * as fs from 'fs'`` or ``require('fs')``."""
         node = unwrap(node)
-        if node is None or node.type != "identifier":
+        if node is None or node.type != _IDENTIFIER:
             return False
         bound = self.module_member(node)
         return bound is not None and bound[0] in modules and bound[1] == "*"
 
     def module_function(self, callee, modules, name: str) -> bool:
         """``tmpdir`` imported from a module, or ``os.tmpdir``."""
+        target = self.invoked_member(callee)
+        return target is not None and target[0] in modules and target[1] == name
+
+    def invoked_member(self, callee) -> tuple[str, str] | None:
+        """Resolve a direct imported call or a member of a module object."""
         callee = unwrap(callee)
         if callee is None:
-            return False
-        if callee.type == "identifier":
-            bound = self.module_member(callee)
-            return bound is not None and bound[0] in modules and bound[1] == name
+            return None
+        if callee.type == _IDENTIFIER:
+            return self.module_member(callee)
         if callee.type != "member_expression":
-            return False
+            return None
+        obj = unwrap(callee.child_by_field_name("object"))
         prop = callee.child_by_field_name("property")
-        return (
-            prop is not None
-            and self.text(prop) == name
-            and self.module_object(callee.child_by_field_name("object"), modules)
-        )
+        bound = self.module_member(obj) if obj is not None and obj.type == _IDENTIFIER else None
+        if prop is None or bound is None or bound[1] != "*":
+            return None
+        return bound[0], self.text(prop)

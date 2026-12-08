@@ -2615,7 +2615,9 @@ class Skylos:
             if "." not in def_obj.name:
                 continue
             parent = def_obj.name.rsplit(".", 1)[0]
-            if parent in exported_classes and not def_obj.simple_name.startswith("_"):
+            if parent in exported_classes and not def_obj.simple_name.startswith(
+                ("_", "#")
+            ):
                 def_obj.is_exported = True
                 def_obj.references = max(def_obj.references, 1)
 
@@ -2661,7 +2663,7 @@ class Skylos:
                     continue
                 parent = target_name.rsplit(".", 1)[0]
                 if parent in transitive_classes and not def_obj.simple_name.startswith(
-                    "_"
+                    ("_", "#")
                 ):
                     def_obj.is_exported = True
                     def_obj.references = max(def_obj.references, 1)
@@ -7421,10 +7423,33 @@ class Skylos:
 
         self._rust_project = None
         has_rust_files = any(str(file).endswith(_RUST_SOURCE_EXTS) for file in files)
+        scan_cargo = (
+            enable_quality
+            and "SKY-U005" not in project_ignore
+            and scans_repository_root
+            and requested_changed_files is None
+            and not os.environ.get("SKYLOS_DIFF_BASE")
+        )
         if has_rust_files and (enable_dead_code or enable_danger):
             from skylos.visitors.languages.rust.project_model import build_project
 
             self._rust_project = build_project(root, files)
+        if has_rust_files and scan_cargo:
+            try:
+                from skylos.rules.quality.cargo_dependencies import scan_cargo_dependencies
+
+                all_quality.extend(
+                    scan_cargo_dependencies(
+                        project_root,
+                        strict=project_cfg.get("strict_dependencies") is True,
+                        files=files,
+                        exclude_folders=exclude_folders,
+                        rust_project=self._rust_project,
+                    )
+                )
+            except Exception:
+                if os.getenv("SKYLOS_DEBUG"):
+                    logger.error("cargo dependency usage scan failed", exc_info=True)
         self._dart_bound_files = set()
         self._dart_binding_call_graph = {}
         self._csharp_reference_context_by_file = csharp_reference_context
@@ -7749,6 +7774,25 @@ class Skylos:
                 unused_files=empty_files,
                 all_suppressed=all_suppressed,
             )
+            if self._rust_project is not None:
+                from skylos.visitors.languages.rust.orphan_files import (
+                    find_orphan_rust_files,
+                )
+
+                dead_rust_files = find_orphan_rust_files(
+                    files,
+                    self._rust_project,
+                    self._analysis_scope,
+                    analysis_errors,
+                )
+                _extend_unsuppressed_dead_file_findings(
+                    dead_rust_files,
+                    project_ignore=project_ignore,
+                    per_file_ignore_lines=per_file_ignore_lines,
+                    per_file_ignore_rules=per_file_ignore_rules,
+                    unused_files=empty_files,
+                    all_suppressed=all_suppressed,
+                )
 
             unused_ts_exports = self._find_unused_ts_exports(
                 files,

@@ -4,10 +4,11 @@ import os
 import posixpath
 import re
 from bisect import bisect_right
+from dataclasses import dataclass
 from pathlib import Path
 
 import tree_sitter_typescript as tsts
-from tree_sitter import Language, Parser, Query, QueryCursor
+from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
 from skylos.core.js_ast import first_call_argument
 from skylos.core.source_encoding import decode_ecmascript_source
@@ -96,6 +97,50 @@ _JSX_ELEMENT_TYPES = frozenset(
 _CLASS_DECLARATION_TYPES = frozenset(
     {"class_declaration", "abstract_class_declaration", "class"}
 )
+_PRIVATE_MEMBER_DECLARATIONS = frozenset(
+    {"field_definition", "method_definition", "public_field_definition"}
+)
+_PRIVATE_WRITE_CONTAINERS = frozenset(
+    {"array_pattern", "object_pattern", "parenthesized_expression", "rest_pattern"}
+)
+_PRIVATE_WRITE_FIELDS = {"pair_pattern": "value", "assignment_pattern": "left"}
+
+
+@dataclass(slots=True)
+class _PrivateMember:
+    name_node: Node
+    kind: str
+    has_setter: bool = False
+    used: bool = False
+
+
+def _private_member_name_node(member: Node) -> Node | None:
+    if member.type in _PRIVATE_MEMBER_DECLARATIONS:
+        field = "property" if member.type == "field_definition" else "name"
+        return member.child_by_field_name(field)
+    return None
+
+
+def _private_member_write(node: Node) -> bool:
+    """Recognize assignment targets without treating their inputs as writes."""
+    target = node.parent
+    if (
+        target is None
+        or target.type != "member_expression"
+        or target.child_by_field_name("property") != node
+    ):
+        return False
+    while (parent := target.parent) is not None:
+        if parent.type in {"assignment_expression", "for_in_statement"}:
+            return parent.child_by_field_name("left") == target
+        field = _PRIVATE_WRITE_FIELDS.get(parent.type)
+        if field is not None:
+            if parent.child_by_field_name(field) != target:
+                return False
+        elif parent.type not in _PRIVATE_WRITE_CONTAINERS:
+            return False
+        target = parent
+    return False
 
 _IMPORT_SOURCES_PATTERN = """
 (import_statement source: (string) @import_src)
@@ -644,6 +689,7 @@ class TypeScriptCore:
 
         self._scan_defs()
         self._scan_refs()
+        self._scan_private_class_members()
         self._scan_jsx_factory_refs()
         self._scan_imports()
         self._scan_raw_imports(self._defs_captures, self._refs_captures.get("ref", ()))
@@ -658,6 +704,104 @@ class TypeScriptCore:
             "abstract_class_declaration",
         }
     )
+
+    def _scan_private_class_members(self) -> None:
+        """Track ECMAScript `#private` fields and methods inside each class body."""
+        if self.root_node is None or str(self.file_path).endswith(
+            (".d.ts", ".d.mts", ".d.cts")
+        ):
+            return
+        active: dict[str, list[_PrivateMember]] = {}
+        declarations: list[tuple[str, dict[str, _PrivateMember]]] = []
+        stack: list[tuple[Node, dict[str, _PrivateMember] | None]] = [
+            (self.root_node, None)
+        ]
+        while stack:
+            node, exited = stack.pop()
+            if exited is not None:
+                self._pop_private_scope(active, exited)
+                continue
+            if node.type == "ambient_declaration":
+                continue
+            if node.type == "class_body":
+                declared = self._push_private_scope(node, active, declarations)
+                stack.append((node, declared))
+            elif node.type == "private_property_identifier":
+                self._mark_private_member_use(node, active)
+            stack.extend((child, None) for child in reversed(node.named_children))
+        self._emit_unused_private_members(declarations)
+
+    def _push_private_scope(
+        self, body: Node, active: dict[str, list[_PrivateMember]], declarations: list
+    ) -> dict[str, _PrivateMember]:
+        declared = self._declared_private_members(body)
+        if declared:
+            cls = body.parent
+            name_node = cls.child_by_field_name("name") if cls is not None else None
+            class_name = self._get_text(name_node) if name_node is not None else ""
+            declarations.append((class_name, declared))
+            for name, member in declared.items():
+                active.setdefault(name, []).append(member)
+        return declared
+
+    @staticmethod
+    def _pop_private_scope(
+        active: dict[str, list[_PrivateMember]], declared: dict[str, _PrivateMember]
+    ) -> None:
+        for name in declared:
+            bindings = active[name]
+            bindings.pop()
+            if not bindings:
+                del active[name]
+
+    def _declared_private_members(self, body: Node) -> dict[str, _PrivateMember]:
+        declared: dict[str, _PrivateMember] = {}
+        for child in body.named_children:
+            name_node = _private_member_name_node(child)
+            if name_node is None or name_node.type != "private_property_identifier":
+                continue
+            name = self._private_member_name(name_node)
+            kind = "method" if child.type == "method_definition" else "variable"
+            member = declared.setdefault(name, _PrivateMember(name_node, kind))
+            if kind == "method" and any(part.type == "set" for part in child.children):
+                member.has_setter = True
+        return declared
+
+    def _private_member_name(self, node: Node) -> str:
+        name = self._get_text(node)
+        if "\\" in name:
+            from .build_configs import _js_unescape
+
+            return _js_unescape(name)
+        return name
+
+    def _mark_private_member_use(
+        self, node: Node, active: dict[str, list[_PrivateMember]]
+    ) -> None:
+        if node.parent is not None and _private_member_name_node(node.parent) == node:
+            return
+        bindings = active.get(self._private_member_name(node))
+        if bindings:
+            member = bindings[-1]
+            if member.has_setter or not _private_member_write(node):
+                member.used = True
+
+    def _emit_unused_private_members(
+        self, declarations: list[tuple[str, dict[str, _PrivateMember]]]
+    ) -> None:
+        for class_name, declared in declarations:
+            for name, member in declared.items():
+                if member.used:
+                    continue
+                qualified = f"{class_name}.{name}" if class_name else name
+                self.defs.append(
+                    Definition(
+                        qualified,
+                        member.kind,
+                        self.file_path,
+                        member.name_node.start_point[0] + 1,
+                    )
+                )
 
     def _mark_default_export_defs(self) -> None:
         """Tag the module's default export: frameworks and tools load a module

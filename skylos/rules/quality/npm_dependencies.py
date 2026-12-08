@@ -16,19 +16,19 @@ from pathlib import Path
 
 from skylos.core.safe_cache_io import read_project_text_no_symlink
 from skylos.rules.quality.npm_commands import (
-    _ASSIGNMENT,
     _BIN_NAME,
     _GHA_EXPRESSION,
     _PACKAGE,
     _URL,
     MAX_COMMAND_FILE_DEPTH,
+    RUNTIME_EVAL_FLAGS,
+    RUNTIME_VALUE_FLAGS,
     SYSTEM_COMMANDS,
     _command_file_lines,
     _command_lines,
+    _expanded,
     _script_commands,
-    _segments,
     _shell_script,
-    _tokens,
     _unknown_words,
     _yaml_documents,
 )
@@ -206,6 +206,215 @@ _GENERIC_NAME_TOKENS = {"cli", "core", "js", "node", "bin", "tool", "tools", "de
 # of them ships the tool's own binary (eslint-config-x never provides eslint).
 _NON_BINARY_TOKENS = {"config", "configs", "plugin", "plugins", "preset", "presets"}
 _CATALOG_SCRIPT_REFERENCE = re.compile(r"((?:@[\w.~-]+/)?[\w.~-]+)@catalog:([\w.~-]*)")
+
+
+_BUNDLER_BUILD_COMMANDS = frozenset(
+    {
+        "astro",
+        "bun",
+        "gatsby",
+        "ng",
+        "next",
+        "nuxt",
+        "parcel",
+        "react-scripts",
+        "rsbuild",
+        "vite",
+    }
+)
+_BUNDLER_DEFAULT_COMMANDS = frozenset(
+    {
+        "microbundle",
+        "pkgroll",
+        "rolldown",
+        "rollup",
+        "rspack",
+        "tsdown",
+        "tsup",
+        "unbuild",
+        "webpack",
+        "webpack-cli",
+    }
+)
+_NODE_RUNTIME_COMMANDS = frozenset({"node", "nodejs", "bun"})
+_NODE_PRELOAD_FLAGS = frozenset(
+    {"-r", "--require", "--import", "--loader", "--experimental-loader"}
+)
+_RUNTIME_OPTION_TERMINATORS = RUNTIME_EVAL_FLAGS | {"--"}
+_TS_EXTENSION_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
+
+
+def _subpath_patterns(imports_map: dict) -> list[tuple[str, str, str]]:
+    patterns = [
+        (key, *key.split("*"))
+        for key in imports_map
+        if key.startswith("#") and key.count("*") == 1
+    ]
+    return sorted(patterns, key=lambda item: (len(item[1]), len(item[0])), reverse=True)
+
+
+def _select_subpath(
+    specifier: str, imports_map: dict, patterns: list[tuple[str, str, str]]
+) -> tuple[str, str | None] | None:
+    """Credit the matching key Node selects, including exact-key precedence."""
+    if specifier in imports_map:
+        return specifier, None
+    extensionless = None
+    for key, prefix, suffix in patterns:
+        if not specifier.startswith(prefix):
+            continue
+        stem = specifier[len(prefix):]
+        if stem.endswith(suffix) and len(stem) >= len(suffix):
+            return key, stem[: len(stem) - len(suffix)]
+        if extensionless is not None or suffix not in _TS_EXTENSION_SUFFIXES:
+            continue
+        if stem and "." not in stem.rsplit("/", 1)[-1]:
+            extensionless = key, None
+    # An extensionless source form is usage evidence for absence checks only.
+    return extensionless
+
+
+def _external_subpath_target(key, stem, value) -> str | None:
+    if stem is None and "*" in key:
+        return None
+    if isinstance(value, dict):
+        value = {condition: target for condition, target in value.items() if condition != "types"}
+    names = {
+        _package_name(target.replace("*", stem) if stem is not None else target)
+        for target in _string_values(value)
+    }
+    return next(iter(names)) if len(names) == 1 else None
+
+
+def _subpath_import_findings(
+    imports_map: dict,
+    manifest: Path,
+    manifest_text: str,
+    used_subpaths: set[str],
+) -> list[dict]:
+    out: list[dict] = []
+    for key in sorted(imports_map):
+        if not isinstance(key, str) or not key.startswith("#"):
+            continue
+        if key in used_subpaths:
+            continue
+        line = _section_line(manifest_text, "imports", key)
+        out.append(
+            _finding(
+                RULE_UNUSED,
+                key,
+                manifest,
+                line,
+                f"Declared package.json subpath import '{key}' is never referenced in this package.",
+                package_name=key,
+                package_manifest=str(manifest),
+                dependency_section="imports",
+                subpath=key,
+            )
+        )
+    return out
+
+
+def _command_builds_bundle(command) -> bool:
+    if command.name in _BUNDLER_BUILD_COMMANDS:
+        return command.args[:1] == ("build",)
+    if command.name == "esbuild":
+        return "--bundle" in command.args
+    return command.name in _BUNDLER_DEFAULT_COMMANDS and not (
+        {"--help", "--version", "-h", "-v", "serve"} & set(command.args)
+    )
+
+
+def _named_runtime_sources(package: Path, data: dict, fields) -> set[Path]:
+    from skylos.visitors.languages.typescript.analysis import _package_source_file
+
+    sources = set()
+    for field in fields:
+        for target in _string_values(data.get(field)):
+            source = _package_source_file(str(package), target)
+            if source is not None:
+                sources.add(Path(source))
+    return sources
+
+
+def _publication_patterns(data: dict) -> tuple[str, ...] | None:
+    if "files" not in data:
+        return None
+    values = data["files"]
+    if not isinstance(values, list):
+        return ()
+    if any(
+        not isinstance(value, str) or any(char in value for char in "[]{}()\\")
+        for value in values
+    ):
+        return ()  # Unsupported patterns don't prove a candidate will ship.
+    return tuple(value for value in values if value)
+
+
+def _matches_publication_files(path: Path, package: Path, patterns) -> bool:
+    from skylos.visitors.languages.typescript.script_inputs import _include_matches
+
+    if patterns is None:
+        return True
+    if not patterns or not path.is_relative_to(package):
+        return False
+    relative = path.relative_to(package)
+    names = [part.as_posix() for part in (relative, *relative.parents)]
+    included = False
+    for pattern in patterns:
+        excluded = pattern.startswith("!")
+        pattern = pattern.removeprefix("!").removeprefix("./").strip("/") or "."
+        if any(_include_matches(name, pattern) for name in names):
+            included = not excluded
+    return included
+
+
+def _production_dev_imports(pkg_imports, candidates):
+    for name, path, line, kind, role, *_rest in pkg_imports:
+        if name not in candidates or role != "production" or kind in _TYPE_KINDS:
+            continue
+        path = Path(path)
+        if path.name.endswith(_DECLARATION_SUFFIXES) or path.suffix.lower() not in SOURCE_SUFFIXES:
+            continue
+        yield name, path, line
+
+
+def _dev_dep_in_prod_findings(
+    pkg_imports, candidates, data, manifest, *, bundles, node_entries
+) -> list[dict]:
+    if not candidates:
+        return []
+    package = manifest.parent
+    always_shipped = _named_runtime_sources(package, data, ("main", "bin"))
+    direct = always_shipped | node_entries
+    if bundles:
+        direct |= _named_runtime_sources(package, data, ("module", "exports"))
+    patterns = _publication_patterns(data)
+    seen: set[tuple[str, Path, int]] = set()
+    out: list[dict] = []
+    for name, source, line in _production_dev_imports(pkg_imports, candidates):
+        if bundles and source not in direct:
+            continue
+        if source not in always_shipped and not _matches_publication_files(source, package, patterns):
+            continue
+        key = (name, source, line)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(
+            _finding(
+                RULE_UNLISTED,
+                name,
+                source,
+                line,
+                f"Production source imports '{name}', which is declared only in devDependencies; move it to dependencies for runtime installs.",
+                package_name=name,
+                package_manifest=str(manifest),
+                dependency_section="devDependencies",
+                dev_dependency_in_production=True,
+            )
+        )
+    return out
 
 
 def _package_name(specifier):
@@ -946,30 +1155,22 @@ def _finding(rule, name, path, line, message, *, severity="MEDIUM", **metadata):
     }
 
 
-def _script_preloads(script):
-    if not isinstance(script, str):
-        return set()
-    tokens = _tokens(script)
-    if tokens is None:
-        return set()
-    names = set()
-    flags = {"-r", "--require", "--import", "--loader", "--experimental-loader"}
-    for segment in _segments(tokens):
-        while segment and _ASSIGNMENT.fullmatch(segment[0]):
-            segment = segment[1:]
-        if not segment or segment[0] not in {"node", "nodejs", "bun"}:
-            continue
-        for index, token in enumerate(segment):
-            if token in flags and index + 1 < len(segment):
-                value = segment[index + 1]
-            elif any(token.startswith(flag + "=") for flag in flags):
-                value = token.split("=", 1)[1]
-            else:
-                continue
-            name = _package_name(value)
-            if name:
-                names.add(name)
-    return names
+def _command_preloads(command):
+    """Read preload operands before the runtime's entry or eval arguments."""
+    if command.name not in _NODE_RUNTIME_COMMANDS:
+        return
+    args = command.args
+    if command.name == "bun" and args[:1] == ("run",):
+        args = args[1:]
+    args = iter(args)
+    for token in args:
+        flag, has_value, value = token.partition("=")
+        if flag in _RUNTIME_OPTION_TERMINATORS or not flag.startswith("-"):
+            return
+        if flag in RUNTIME_VALUE_FLAGS:
+            value = value if has_value else next(args, "")
+        if flag in _NODE_PRELOAD_FLAGS:
+            yield value
 
 
 def _never_provides_binary(dependency):
@@ -1813,6 +2014,18 @@ def scan_npm_dependencies(project_root, files, *, workspace_inventory=None, cove
     static_imports = defaultdict(list)
     config_strings = defaultdict(set)
     node_usage = set()
+    used_subpaths = defaultdict(set)
+    package_imports = {
+        package: data["imports"]
+        for package, data in manifests.items()
+        if isinstance(data.get("imports"), dict) and data["imports"]
+    }
+    subpath_patterns = {
+        package: _subpath_patterns(mapping) for package, mapping in package_imports.items()
+    }
+    subpath_targets = {}
+    node_entries = defaultdict(set)
+    bundler_packages = set()
     selected = {Path(path).absolute() for path in files}
     package_names = {data.get("name") for data in manifests.values() if isinstance(data.get("name"), str)}
     workspace_manifests = {data["name"]: data for data in manifests.values() if isinstance(data.get("name"), str)}
@@ -1903,6 +2116,38 @@ def scan_npm_dependencies(project_root, files, *, workspace_inventory=None, cove
             relative = (path.name,)
         return manifests[package].get("private") is True or _tooling_file(relative)
 
+    def credit_subpath(package, specifier):
+        mapping = package_imports.get(package)
+        if mapping is None:
+            return None
+        lookup = package, specifier
+        if lookup not in subpath_targets:
+            match = _select_subpath(specifier, mapping, subpath_patterns[package])
+            target = None
+            if match is not None:
+                key, stem = match
+                used_subpaths[package].add(key)
+                target = _external_subpath_target(key, stem, mapping[key])
+            subpath_targets[lookup] = target
+        return subpath_targets[lookup]
+
+    def record_preloads(package, item, manifest, script_name):
+        for value in _command_preloads(item):
+            if _expanded(value):
+                unknown[package].append(
+                    {"kind": "unresolved_runtime_preload", "file": str(manifest)}
+                )
+                continue
+            name = (
+                credit_subpath(package, value)
+                if value.startswith("#")
+                else _package_name(value)
+            )
+            if name:
+                used[package].add(name)
+                line = _line(source_text[manifest.parent], script_name)
+                imports[package].append((name, manifest, line, "static", "tooling"))
+
     def record(package, path, items):
         data = manifests[package]
         names_here = file_names.setdefault(path, set())
@@ -1915,6 +2160,7 @@ def scan_npm_dependencies(project_root, files, *, workspace_inventory=None, cove
         for specifier, line, kind in items:
             if specifier in virtual_modules[package]:
                 continue
+            subpath = isinstance(specifier, str) and specifier.startswith("#")
             if kind in {"reference", "tsconfig"}:
                 name, types = _type_reference_name(specifier)
                 if types == "@types/node":
@@ -1924,14 +2170,14 @@ def scan_npm_dependencies(project_root, files, *, workspace_inventory=None, cove
                 if name is None:
                     continue
             else:
-                name = _package_name(specifier)
+                name = credit_subpath(package, specifier) if subpath else _package_name(specifier)
                 if name is None:
                     if _node_builtin(specifier):
                         node_usage.add(package)
                     continue
             if name == data.get("name"):
                 continue
-            if name not in package_names and resolver.claims_local_source(specifier, str(path)):
+            if not subpath and name not in package_names and resolver.claims_local_source(specifier, str(path)):
                 continue
             used[package].add(name)
             names_here.add(name)
@@ -2252,6 +2498,8 @@ def scan_npm_dependencies(project_root, files, *, workspace_inventory=None, cove
             if text is None:
                 complete = False
                 continue
+            if current.is_relative_to(package):
+                node_entries[package].add(current)
             items, limitations = _source_imports(current, text)
             if limitations and not current.is_relative_to(package):
                 complete = False
@@ -2265,7 +2513,10 @@ def scan_npm_dependencies(project_root, files, *, workspace_inventory=None, cove
                     if found is not None:
                         pending.append(found)
                     continue
-                name = _package_name(specifier)
+                if specifier.startswith("#"):
+                    name = credit_subpath(owner(current), specifier)
+                else:
+                    name = _package_name(specifier)
                 if name:
                     used[package].add(name)
         return complete
@@ -2328,6 +2579,12 @@ def scan_npm_dependencies(project_root, files, *, workspace_inventory=None, cove
                         continue
                     if item.name is None:
                         continue
+                    if target_package is not None:
+                        for value in _command_preloads(item):
+                            if value.startswith("#") and not _expanded(value):
+                                credit_subpath(target_package, value)
+                        if _command_builds_bundle(item):
+                            bundler_packages.add(target_package)
                     if item.script and target_package is not None:
                         follow_script(target_package, base, item.script)
                     found = False
@@ -2345,6 +2602,7 @@ def scan_npm_dependencies(project_root, files, *, workspace_inventory=None, cove
 
     findings = []
     optional_peer_limitations = []
+    package_sections = {}
     # Children supply source evidence for shared ancestor tooling before the
     # ancestor's absence check is evaluated.
     for package in roots:
@@ -2358,6 +2616,7 @@ def scan_npm_dependencies(project_root, files, *, workspace_inventory=None, cove
             for name in values:
                 declared.add(name)
                 sections[name].append(field)
+        package_sections[package] = sections
         shareable = set()
         lineage = [package, *ancestors_of(package)]
         declaring = lineage_declarations(package)
@@ -2416,9 +2675,6 @@ def scan_npm_dependencies(project_root, files, *, workspace_inventory=None, cove
         elif isinstance(data.get("bin"), dict):
             own_bins.update(binary for binary in data["bin"] if isinstance(binary, str))
         for script_name, script in scripts.items():
-            preloads = _script_preloads(script)
-            used[package].update(preloads)
-            imports[package].extend((name, manifest, _line(source_text[package], script_name), "static", "tooling") for name in preloads)
             commands, dynamic = _script_commands(script, scripts)
             if dynamic:
                 unknown[package].append({"kind": "unresolved_script", "script": script_name})
@@ -2437,6 +2693,9 @@ def scan_npm_dependencies(project_root, files, *, workspace_inventory=None, cove
                     context_declaring = lineage_declarations(context)
                     context_available = set(context_declaring)
                     base = context
+                record_preloads(context, item, manifest, script_name)
+                if _command_builds_bundle(item):
+                    bundler_packages.add(context)
                 if item.script and not follow_script(context, base, item.script):
                     unknown[package].append({"kind": "unresolved_script", "script": script_name, "file": item.script})
                 if item.name is None:
@@ -2604,6 +2863,37 @@ def scan_npm_dependencies(project_root, files, *, workspace_inventory=None, cove
             for reason in held[package][name]:
                 receipt["reasons"].append({"package_manifest": str(manifest), "dependency": name, **reason})
         receipt["packages"].append(str(manifest))
+    for package in roots:
+        # A parent script may select a child package or load one of its files.
+        manifest = package / "package.json"
+        ancestors = ancestors_of(package)
+        ancestor_runtime_deps = set()
+        if not strict:
+            for ancestor in ancestors:
+                ancestor_deps = manifests[ancestor].get("dependencies")
+                if isinstance(ancestor_deps, dict):
+                    ancestor_runtime_deps.update(ancestor_deps)
+        candidates = {
+            name for name, sections in package_sections[package].items()
+            if sections == ["devDependencies"] and not name.startswith("@types/")
+        }
+        candidates -= ancestor_runtime_deps | package_names
+        findings.extend(
+            _dev_dep_in_prod_findings(
+                imports[package],
+                candidates,
+                manifests[package],
+                manifest,
+                bundles=any(scope in bundler_packages for scope in (package, *ancestors)),
+                node_entries=node_entries[package],
+            )
+        )
+        if package in package_imports and not unknown[package]:
+            findings.extend(
+                _subpath_import_findings(
+                    package_imports[package], manifest, source_text[package], used_subpaths[package]
+                )
+            )
     catalog_analyses = []
     if workspace_files:
         findings.extend(_catalog_findings(root, workspace_files, manifests, source_text, catalog_analyses))
