@@ -439,3 +439,269 @@ def test_ts_hono_sveltekit_ssti_and_crypto_edge_cases(tmp_path):
     assert sec_rules.count("SKY-D386") == 3
     assert sec_rules.count("SKY-D246") == 2
     assert sec_rules.count("SKY-L011") == 3
+
+
+def test_ts_cross_file_helper_sink_summaries_and_edge_cases(tmp_path):
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "xfile-ts",
+                "dependencies": {"express": "^4", "@prisma/client": "^5"},
+            }
+        )
+    )
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "service.ts").write_text(
+        dedent(
+            """
+            import { PrismaClient } from "@prisma/client";
+            import { exec } from "node:child_process";
+            import fs from "node:fs";
+
+            const prisma = new PrismaClient();
+
+            export async function searchUsers(q: string) {
+              return prisma.$queryRawUnsafe(`SELECT * FROM users WHERE name = '${q}'`);
+            }
+
+            export async function safeSearch(q: string) {
+              return prisma.$queryRaw`SELECT * FROM users WHERE name = ${q}`;
+            }
+
+            export class UserRepo {
+              async find(email: string) {
+                return prisma.$queryRawUnsafe("SELECT * FROM users WHERE email = '" + email + "'");
+              }
+            }
+
+            export function readDoc({ path }: { path: string }) {
+              return fs.readFileSync(path, "utf8");
+            }
+
+            export function runCmd(cmd: string) {
+              return exec(cmd);
+            }
+            """
+        ).lstrip()
+    )
+    (src / "cycle_a.ts").write_text(
+        'import { pingB } from "./cycle_b";\nexport function pingA(x: string): string { return pingB(x); }\n'
+    )
+    (src / "cycle_b.ts").write_text(
+        'import { pingA } from "./cycle_a";\nexport function pingB(x: string): string { return pingA(x); }\n'
+    )
+    (src / "app.ts").write_text(
+        dedent(
+            """
+            import express from "express";
+            import { searchUsers, safeSearch, UserRepo, readDoc } from "./service";
+            import * as svc from "./service";
+            import { pingA } from "./cycle_a";
+
+            const app = express();
+            const repo = new UserRepo();
+
+            app.get("/search", async (req, res) => {
+              const q = req.query.q as string;
+              await searchUsers(q);
+              await searchUsers("constant-safe-user");
+              await safeSearch(q);
+              await repo.find(q);
+              readDoc({ path: q });
+              svc.runCmd(q);
+              pingA(q);
+              res.send("ok");
+            });
+            """
+        ).lstrip()
+    )
+
+    rep = json.loads(analyze(str(tmp_path), conf=40, enable_quality=False, enable_danger=True))
+    app_danger = [
+        (d["rule_id"], d["message"])
+        for d in rep.get("danger", [])
+        if str(d.get("file", "")).endswith("app.ts")
+    ]
+    assert any(r == "SKY-D211" and "service.ts:searchUsers" in m for r, m in app_danger)
+    assert any(r == "SKY-D211" and "service.ts:UserRepo.find" in m for r, m in app_danger)
+    assert any(r == "SKY-D215" and "service.ts:readDoc" in m for r, m in app_danger)
+    assert any(r == "SKY-D212" and "service.ts:runCmd" in m for r, m in app_danger)
+    assert sum(1 for _, m in app_danger if "searchUsers" in m) == 1
+    assert not any("safeSearch" in m for _, m in app_danger)
+
+
+def test_ts_trpc_procedure_taint_common_and_edge_cases(tmp_path):
+    code = """
+    import { initTRPC } from "@trpc/server";
+    import { exec } from "node:child_process";
+
+    const t = initTRPC.create();
+
+    export const appRouter = t.router({
+      destructured: t.procedure.query(({ input }: any) => {
+        exec("ping -c 1 " + input.host);
+      }),
+      optsForm: t.procedure.mutation((opts: any) => {
+        exec("whois " + opts.input.domain);
+      }),
+      safeLiteral: t.procedure.query(() => {
+        exec("uptime");
+      }),
+    });
+    """
+    danger = _scan_ts(tmp_path, code, "src/trpc.ts")[7]
+    d212 = [d for d in danger if d["rule_id"] == "SKY-D212"]
+    assert len(d212) == 2
+
+
+def test_ts_prototype_pollution_common_and_edge_cases(tmp_path):
+    code = """
+    export function deepMerge(target: any, source: any) {
+      for (const key in source) {
+        if (typeof source[key] === "object" && source[key] !== null) {
+          target[key] = deepMerge(target[key] || {}, source[key]);
+        } else {
+          target[key] = source[key];
+        }
+      }
+      return target;
+    }
+
+    export function nestedAssign(target: any, src: any, sub: string) {
+      for (const key in src) {
+        target[key][sub] = src[key];
+      }
+    }
+
+    export function safeDeepClone(obj: any): any {
+      if (obj === null || typeof obj !== "object") return obj;
+      const copy: any = {};
+      for (const attr in obj) {
+        if (Object.prototype.hasOwnProperty.call(obj, attr)) {
+          copy[attr] = safeDeepClone(obj[attr]);
+        }
+      }
+      return copy;
+    }
+
+    export function guardedMerge(target: any, source: any) {
+      for (const key in source) {
+        if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+        if (typeof source[key] === "object" && source[key] !== null) {
+          target[key] = guardedMerge(target[key] || {}, source[key]);
+        } else {
+          target[key] = source[key];
+        }
+      }
+      return target;
+    }
+
+    export function nullProtoMerge(source: any) {
+      const target: any = Object.create(null);
+      for (const key in source) {
+        target[key] = nullProtoMerge(source[key]);
+      }
+      return target;
+    }
+    """
+    danger = _scan_ts(tmp_path, code, "src/merge.ts")[7]
+    d510 = [d for d in danger if d["rule_id"] == "SKY-D510"]
+    assert len(d510) == 2
+
+
+def test_ts_private_members_private_workspace_and_examples_fp(tmp_path):
+    (tmp_path / "package.json").write_text(
+        json.dumps({"name": "mono", "private": True, "workspaces": ["packages/*"]})
+    )
+    (tmp_path / "packages/shared/src").mkdir(parents=True)
+    (tmp_path / "packages/shared/package.json").write_text(
+        json.dumps({"name": "@mono/shared", "private": True, "main": "./src/index.ts"})
+    )
+    (tmp_path / "packages/shared/src/index.ts").write_text(
+        "export function usedShared() { return 1; }\nexport function unusedPrivatePkgExport() { return 2; }\n"
+    )
+    (tmp_path / "packages/publib/src").mkdir(parents=True)
+    (tmp_path / "packages/publib/package.json").write_text(
+        json.dumps({"name": "@mono/publib", "main": "./src/index.ts"})
+    )
+    (tmp_path / "packages/publib/src/index.ts").write_text(
+        "export function publicApiFn() { return 3; }\n"
+    )
+    (tmp_path / "packages/app/src").mkdir(parents=True)
+    (tmp_path / "packages/app/package.json").write_text(
+        json.dumps(
+            {
+                "name": "@mono/app",
+                "private": True,
+                "main": "./src/entry.ts",
+                "dependencies": {"@mono/shared": "*", "@mono/publib": "*"},
+            }
+        )
+    )
+    (tmp_path / "packages/app/src/entry.ts").write_text(
+        dedent(
+            """
+            import { usedShared } from "@mono/shared";
+            import { Service, DynamicService } from "./service";
+
+            const s = new Service();
+            const d = new DynamicService();
+            console.log(usedShared(), s.run(), d.read("secret"));
+            """
+        ).lstrip()
+    )
+    (tmp_path / "packages/app/src/service.ts").write_text(
+        dedent(
+            """
+            function Column(): PropertyDecorator { return () => {}; }
+
+            export class Service {
+              private liveField = 1;
+              private destructuredField = 2;
+              private writeOnlyField = 3;
+              private _ignoredField = 4;
+              @Column()
+              private decoratedField = 5;
+              protected protectedField = 6;
+              private static staticSecret = 7;
+
+              run() {
+                this.writeOnlyField = 99;
+                const { destructuredField } = this;
+                return this.liveField + destructuredField + Service.staticSecret + this.liveHelper();
+              }
+
+              private liveHelper() { return 10; }
+              private deadPrivateMethod() { return 20; }
+            }
+
+            export class DynamicService {
+              private secret = "ok";
+              read(k: string) {
+                return (this as any)[k];
+              }
+            }
+            """
+        ).lstrip()
+    )
+    (tmp_path / "examples").mkdir()
+    (tmp_path / "examples/demo.mjs").write_text(
+        "export function demoApp() { return 'demo'; }\n"
+    )
+
+    rep = json.loads(analyze(str(tmp_path), conf=40, enable_quality=False, enable_danger=False))
+    dead_fns = {item["simple_name"] for item in rep.get("unused_functions", [])}
+    dead_vars = {item["simple_name"] for item in rep.get("unused_variables", [])}
+    dead_exports = {item.get("name") or item.get("simple_name") for item in rep.get("unused_exports", [])}
+
+    assert "deadPrivateMethod" in dead_fns
+    assert "liveHelper" not in dead_fns
+    assert "writeOnlyField" in dead_vars
+    for keep in ("liveField", "destructuredField", "_ignoredField", "decoratedField", "protectedField", "staticSecret", "secret"):
+        assert keep not in dead_vars
+
+    assert "unusedPrivatePkgExport" in dead_exports or "unusedPrivatePkgExport" in dead_fns
+    assert "usedShared" not in dead_exports
+    assert "publicApiFn" not in dead_exports
+    assert "demoApp" not in dead_exports

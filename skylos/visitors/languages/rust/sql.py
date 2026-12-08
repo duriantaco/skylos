@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 
-from ._security_bindings import REQUEST_TEXT, Value, joined
+from ._security_bindings import REQUEST_TEXT, SYMBOLIC, Value, joined
 from .permissions import trait_in_scope
 from .sensitive import password_write
 
@@ -203,11 +203,21 @@ def mutable_sql_value(value):
     )
 
 
+def _symbolic_sources(value):
+    return frozenset(s for s in value.sources if s.startswith(SYMBOLIC))
+
+
 def sql_sources(value):
-    if not value.items and value.kind in TEXT_KINDS:
-        return value.request_sources | (
-            REMOTE_SOURCES if value.kind == REMOTE_TEXT else frozenset()
+    if value.items or "SKY-D211" in value.cleared:
+        return frozenset()
+    if value.kind in TEXT_KINDS:
+        return (
+            value.request_sources
+            | _symbolic_sources(value)
+            | (REMOTE_SOURCES if value.kind == REMOTE_TEXT else frozenset())
         )
+    if value.kind == "string" and not value.request_sources:
+        return _symbolic_sources(value)
     return frozenset()
 
 
@@ -354,7 +364,7 @@ def method(receiver, name, args, state):
     if kind == BUILDER:
         if name == "push" and arity == 1:
             return replace(
-                receiver, sources=receiver.real_sources | sql_sources(args[0])
+                receiver, sources=receiver.sources | sql_sources(args[0])
             )
         if name == "push_bind" and arity == 1:
             return receiver
@@ -366,7 +376,7 @@ def method(receiver, name, args, state):
             "build_query_scalar": "sqlx::query_scalar",
         }
         if name in builds and arity == 0:
-            return Value(kind=_QUERY_TYPES[builds[name]], sources=receiver.real_sources)
+            return Value(kind=_QUERY_TYPES[builds[name]], sources=receiver.sources)
     if kind == CONNECTION:
         if name in {"prepare", "prepare_cached"} and arity == 1:
             return Value(kind="result_" + STATEMENT, sources=sql_sources(args[0]))
@@ -377,7 +387,7 @@ def method(receiver, name, args, state):
     elif kind == STATEMENT:
         if _STATEMENT_EXECUTES.get(name) == arity:
             return Value(
-                kind=EXECUTED + kind + "::" + name, sources=receiver.real_sources
+                kind=EXECUTED + kind + "::" + name, sources=receiver.sources
             )
         if name == "query" and arity == 1:
             return replace(receiver, kind="result_" + ROWS)
@@ -409,7 +419,7 @@ def method(receiver, name, args, state):
                 )
             return receiver
         return sqlx_execution(
-            kind, name, receiver.real_sources, checked_password_write(args[0], receiver)
+            kind, name, receiver.sources, checked_password_write(args[0], receiver)
         )
     elif (
         kind in EXECUTOR_TYPES
@@ -444,10 +454,18 @@ def format_argument(value, tokens):
 def formatted_kind(parts, inserted):
     if any(value.kind == REMOTE_TEXT and not value.items for _, value in parts):
         return REMOTE_TEXT
-    sources = {
+    if inserted.request_sources:
+        req_sources = {
+            source
+            for _, value in parts
+            if value.kind == TEXT
+            for source in value.request_sources
+        }
+        return TEXT if req_sources and req_sources == inserted.request_sources else "string"
+    sym_sources = {
         source
         for _, value in parts
-        if value.kind == TEXT
-        for source in value.request_sources
+        if value.kind in {TEXT, "string", None}
+        for source in _symbolic_sources(value)
     }
-    return TEXT if sources and sources == inserted.request_sources else "string"
+    return TEXT if sym_sources and sym_sources == _symbolic_sources(inserted) else "string"

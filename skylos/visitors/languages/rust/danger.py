@@ -152,6 +152,7 @@ _MAX_CHAIN = 4
 _OPERATOR_INPUT = "operator_input"
 _D210 = "SKY-D210"
 _D211 = "SKY-D211"
+_SQL_SAFE_PRIMITIVES = NON_TEXT_TYPES - {"char"}
 _D212 = "SKY-D212"
 _D215 = "SKY-D215"
 _D216 = "SKY-D216"
@@ -170,6 +171,10 @@ _SEVERITY = {
     _D230: "HIGH",
 }
 _CALL_SITE_MESSAGES = {
+    _D211: (
+        "Request data reaches a dynamic SQL query through {chain}; use a "
+        "fixed query and bind parameters instead of formatting SQL text."
+    ),
     _D212: (
         "Request data reaches a process command through {chain}; use a fixed "
         "program and an allowlist."
@@ -411,7 +416,7 @@ class _SecurityFlow(_ScopeAttributes):
         super().__init__(source)
         self.findings = []
         self.return_values = []
-        self.deferred_http = []
+        self.deferred_effects = []
         self.http_returns_in = http_returns or {}
         self.http_returns = {}
         self.siblings = siblings
@@ -547,11 +552,11 @@ class _SecurityFlow(_ScopeAttributes):
             return
         if (
             rule == _D216
-            and self.deferred_http
-            and self.deferred_http[-1] is not None
+            and self.deferred_effects
+            and self.deferred_effects[-1] is not None
             and reqwest.has_dispatch(via)
         ):
-            self.deferred_http[-1].append((via, value))
+            self.deferred_effects[-1].append((rule, via, value))
             return
         self.record_summary(rule, value, via)
         if rule in _REQUEST_ONLY_RULES:
@@ -807,6 +812,8 @@ class _SecurityFlow(_ScopeAttributes):
             name = self.text(pattern)
             sources = frozenset()
             kind = "path" if api in _PATH_TYPES else None
+            if api in {"str", "std::string::String"}:
+                kind = sql.TEXT
             if api in {sensitive.SECRET, unbounded_input.SOCKET}:
                 kind = api
             if api in permissions.FS_TYPES:
@@ -853,10 +860,20 @@ class _SecurityFlow(_ScopeAttributes):
                 if api in {"reqwest::Client", "reqwest::blocking::Client"}
                 else None
             )
-            state.bind_value(name, Value(sources=sources | symbolic, kind=kind, http_transport=http_transport))
+            state.bind_value(
+                name,
+                Value(
+                    sources=sources | symbolic,
+                    kind=kind,
+                    cleared=(
+                        frozenset({_D211}) if api in _SQL_SAFE_PRIMITIVES else frozenset()
+                    ),
+                    http_transport=http_transport,
+                ),
+            )
         self.return_values.append([])
         self.functions.append(node)
-        self.deferred_http.append(None)
+        self.deferred_effects.append(None)
         try:
             body = self.field(node, "body")
             tail, continuing = self.block(body, state)
@@ -872,7 +889,7 @@ class _SecurityFlow(_ScopeAttributes):
                 if value.kind:
                     self.http_returns[node.start_byte] = value
         finally:
-            self.deferred_http.pop()
+            self.deferred_effects.pop()
             self.functions.pop()
             self.return_values.pop()
 
@@ -917,7 +934,16 @@ class _SecurityFlow(_ScopeAttributes):
                     continue
                 inner = self.text(first) if first is not None else None
             type_node = self.field(type_node, "type")
-        return state.resolve(self.text(type_node)), inner
+        name = self.text(type_node)
+        resolved = state.resolve(name)
+        if (
+            resolved is None
+            and type_node is not None
+            and type_node.type == "primitive_type"
+            and not any(name in frame for frame in state.frames)
+        ):
+            resolved = name
+        return resolved, inner
 
     def fs_type_kind(self, node, state):
         if node is not None and node.type == "reference_type":
@@ -979,6 +1005,18 @@ class _SecurityFlow(_ScopeAttributes):
         if node.type in {"identifier", "shorthand_field_identifier"}:
             state.bind_value(self.text(node), value)
             return
+        if node.type == "field_pattern":
+            target = node.child_by_field_name("pattern") or node.child_by_field_name("name")
+            self.bind_pattern(target, value, state)
+            return
+        if node.type == "tuple_struct_pattern":
+            type_node = self.field(node, "type")
+            if (
+                value.kind == "path_component"
+                and type_node is not None
+                and state.resolve(self.text(type_node)) == "std::path::Component::Normal"
+            ):
+                value = replace(value, kind="basename", contained=True)
         for index, child in enumerate(node.children):
             if child.is_named and node.field_name_for_child(index) not in {
                 "type",
@@ -1093,7 +1131,7 @@ class _SecurityFlow(_ScopeAttributes):
                 self.field(node, "pattern"),
                 replace(
                     value,
-                    kind=None,
+                    kind="path_component" if value.kind == "path_components" else None,
                     api=None,
                     canonical=False,
                     contained=False,
@@ -1165,7 +1203,11 @@ class _SecurityFlow(_ScopeAttributes):
                     self.bind_pattern(
                         pattern,
                         replace(
-                            value, kind=None, api=None, canonical=False, contained=False
+                            value,
+                            kind=value.kind if value.kind == "path_component" else None,
+                            api=None,
+                            canonical=False,
+                            contained=False,
                         ),
                         branch,
                     )
@@ -1198,7 +1240,7 @@ class _SecurityFlow(_ScopeAttributes):
                 pattern,
                 replace(
                     subject,
-                    kind=None,
+                    kind=subject.kind if subject.kind == "path_component" else None,
                     api=None,
                     canonical=False,
                     contained=False,
@@ -1344,7 +1386,7 @@ class _SecurityFlow(_ScopeAttributes):
 
     def deferred_body(self, body, state):
         effects = []
-        self.deferred_http.append(effects)
+        self.deferred_effects.append(effects)
         self.return_values.append([])
         try:
             tail, continuing = self.statement(body, state)
@@ -1360,9 +1402,9 @@ class _SecurityFlow(_ScopeAttributes):
             result = joined(returned)
         finally:
             self.return_values.pop()
-            self.deferred_http.pop()
+            self.deferred_effects.pop()
         return Value(
-            kind="rust_helper_future", pending_http=tuple(effects), awaited=result
+            kind="rust_helper_future", pending_sinks=tuple(effects), awaited=result
         )
 
     def expression(self, node, state):
@@ -1658,7 +1700,7 @@ class _SecurityFlow(_ScopeAttributes):
 
     @staticmethod
     def rendered_string_length(value):
-        return Value(sources=value.sources, cleared=value.cleared | {_D228})
+        return Value(sources=value.sources, cleared=value.cleared | {_D211, _D228})
 
     def format_argument(self, tokens, state):
         # Macro arguments arrive as flat tokens. Only the entire expression
@@ -1848,22 +1890,10 @@ class _SecurityFlow(_ScopeAttributes):
                 )
                 if not self.reaches(rule, value):
                     continue
-                if rule == _D216:
-                    if is_async and reqwest.has_dispatch(via):
-                        effects.append((chain, value))
-                    else:
-                        self.helper_http_sink(node, chain, value, state)
+                if is_async and (rule != _D216 or reqwest.has_dispatch(via)):
+                    effects.append((rule, chain, value))
                 else:
-                    self.record_summary(rule, value, chain)
-                    if not value.request_sources or _TEST_CFG in state.conditions:
-                        continue
-                    self.emit(
-                        rule,
-                        _CALL_SITE_MESSAGES[rule].format(chain=chain),
-                        node,
-                        value,
-                        extra={"rust_flow": {"via": chain}},
-                    )
+                    self.helper_sink(node, rule, chain, value, state)
         result = (
             bind_http_return(returned, target_key, values)
             if returned is not None
@@ -1872,27 +1902,29 @@ class _SecurityFlow(_ScopeAttributes):
         if is_async and (effects or result is not None):
             return Value(
                 kind="rust_helper_future",
-                pending_http=tuple(effects),
+                pending_sinks=tuple(effects),
                 awaited=result
                 if result is not None
                 else Value(sources=joined(values).sources),
             )
         return result
 
-    def helper_http_sink(self, node, via, value, state):
-        self.sink(
-            _D216,
-            _CALL_SITE_MESSAGES[_D216].format(chain=via),
-            node,
-            value,
-            state,
-            via=via,
-            extra={"rust_flow": {"via": via}},
-        )
+    def helper_sink(self, node, rule, via, value, state):
+        message = _CALL_SITE_MESSAGES[rule].format(chain=via)
+        extra = {"rust_flow": {"via": via}}
+        if rule == _D216:
+            self.sink(rule, message, node, value, state, via=via, extra=extra)
+        elif self.reaches(rule, value):
+            if self.deferred_effects and self.deferred_effects[-1] is not None:
+                self.deferred_effects[-1].append((rule, via, value))
+                return
+            self.record_summary(rule, value, via)
+            if value.request_sources and _TEST_CFG not in state.conditions:
+                self.emit(rule, message, node, value, extra=extra)
 
     def poll_helper(self, node, value, state):
-        for via, destination in value.pending_http:
-            self.helper_http_sink(node, via, destination, state)
+        for rule, via, destination in value.pending_sinks:
+            self.helper_sink(node, rule, via, destination, state)
         return value.awaited if value.awaited is not None else UNKNOWN
 
     def redirect_sink(self, node, value, description, state):
@@ -2981,7 +3013,7 @@ class _SecurityFlow(_ScopeAttributes):
             result.password_write is not None and result.password_write.complete
         )
         if _TEST_CFG in state.conditions or not (
-            result.real_sources or exposed_password
+            result.sources or exposed_password
         ):
             return UNKNOWN
         # A closure or async block may be created and discarded without
@@ -3002,14 +3034,14 @@ class _SecurityFlow(_ScopeAttributes):
                     "A SQLx write binds an exposed SecretString directly to a password column. Store a password hash.",
                 ),
             )
-        if not result.real_sources:
+        if not result.sources:
             return UNKNOWN
         self.sink(
             _D211,
             f"Externally supplied text reaches the SQL statement executed by {api}. "
             "Use a fixed query and bind values separately.",
             node,
-            Value(sources=result.real_sources),
+            Value(sources=result.sources),
             state,
             via=api,
             extra={"rust_flow": {"via": api}},
@@ -3274,6 +3306,8 @@ class _SecurityFlow(_ScopeAttributes):
                 kind=sql.TEXT if raw_query else None,
             )
         if receiver.kind == "path":
+            if name == "components" and not args:
+                return Value(sources=receiver.sources, kind="path_components")
             if name == "file_name" and not args:
                 return Value(
                     sources=receiver.sources, kind="option_basename", contained=True

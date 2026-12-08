@@ -960,6 +960,10 @@ class RustProject:
         parsed = self._sources.get(path)
         return parsed[1] if parsed is not None else None
 
+    def source_bytes(self, path):
+        parsed = self._sources.get(path)
+        return parsed[0] if parsed is not None else None
+
     def items_at(self, filename, line, name):
         try:
             path = Path(filename).resolve()

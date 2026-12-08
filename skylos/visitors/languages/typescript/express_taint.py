@@ -464,12 +464,24 @@ _QUERY_BUILDER_METHODS = frozenset(
     }
 )
 _SOURCE_HINT_RE = re.compile(
-    rb"\b(?:req|request|ctx|context|searchParams|hono)\b|@sveltejs/kit"
+    rb"\b(?:req|request|ctx|context|searchParams|hono|procedure|publicProcedure|protectedProcedure)\b|@sveltejs/kit|@trpc/server"
     rb"|@(?:Body|Query|Param|Params|Headers|Req|Request"
     rb"|UploadedFiles?|HostParam|QueryParams?|BodyParam|HeaderParam|CookieParam)\b"
     rb"|\b(?:loader|action)\b"
     rb"|\}\s*:\s*(?:Request|FastifyRequest)\b"
 )
+_TRPC_HANDLER_METHODS = {"query", "mutation", "subscription"}
+_TRPC_HANDLER_HINT = re.compile(rb"\.\s*(?:query|mutation|subscription)\s*\(")
+_TRPC_PROCEDURE = "procedure"
+_TRPC_INITIALIZER = "initializer"
+_TRPC_BUILDER_STEPS = {
+    _TRPC_INITIALIZER: {
+        "context": _TRPC_INITIALIZER,
+        "meta": _TRPC_INITIALIZER,
+        "create": "router",
+    },
+    _TRPC_PROCEDURE: dict.fromkeys(("input", "output", "use", "meta"), _TRPC_PROCEDURE),
+}
 _HOST_CHECK_RE = re.compile(r"\.(?:hostname|host|origin)\b")
 _HOST_COMPARE_RE = re.compile(
     r"\.(?:some|every|find|findIndex)\s*\(\s*(?:\(?[\w$,\s]*\)?\s*=>|function\b)"
@@ -828,6 +840,12 @@ class _FileContext:
         from .danger import _JsBindings
 
         return JsModuleNames(self.source, _JsBindings(self.root, self.source))
+
+    @cached_property
+    def helper_sinks(self):
+        from .helper_sinks import HelperSinkAnalysis
+
+        return HelperSinkAnalysis(self.file_path)
 
     @cached_property
     def imports_template_engine(self) -> bool:
@@ -1779,12 +1797,125 @@ def _sveltekit_astro_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
     return spec if (spec.request_names or spec.seeded) else None
 
 
+def _trpc_import_value(ctx: _FileContext, node):
+    from .helper_sinks import _exported_decl_node
+
+    names = ctx.module_names
+    binding = (
+        names.import_binding(node)
+        if node.type == "identifier"
+        else names.invoked_member(node)
+    )
+    if binding is None:
+        return None
+    module, exported = binding
+    path = ctx.helper_sinks.resolve(ctx.file_path, module)
+    imported = ctx.helper_sinks.context(path) if path is not None else None
+    if imported is None:
+        return None
+    value = _exported_decl_node(imported.root, imported.source, exported)
+    return imported, value
+
+
+def _trpc_member_kind(ctx: _FileContext, node, limit: int) -> str | None:
+    call = node.type == "call_expression"
+    member = _unwrap(node.child_by_field_name("function")) if call else node
+    if member is None or member.type != "member_expression":
+        return None
+    prop = member.child_by_field_name("property")
+    if prop is None:
+        return None
+    name = _text(ctx.source, prop)
+    kind = _trpc_value_kind(ctx, member.child_by_field_name("object"), limit - 1)
+    if call:
+        return _TRPC_BUILDER_STEPS.get(kind, {}).get(name)
+    return _TRPC_PROCEDURE if name == _TRPC_PROCEDURE and kind == "router" else None
+
+
+def _trpc_value_kind(ctx: _FileContext, node, limit: int = 16) -> str | None:
+    node = _unwrap(node)
+    if node is None or limit == 0:
+        return None
+    names = ctx.module_names
+    if names.invoked_member(node) == ("@trpc/server", "initTRPC"):
+        return _TRPC_INITIALIZER
+    value = names.bound_value(node) if node.type == "identifier" else None
+    if value is not None:
+        return _trpc_value_kind(ctx, value, limit - 1)
+    kind = _trpc_member_kind(ctx, node, limit)
+    if kind is not None:
+        return kind
+    imported = (
+        _trpc_import_value(ctx, node)
+        if node.type in {"identifier", "member_expression"}
+        else None
+    )
+    return _trpc_value_kind(*imported, limit=limit - 1) if imported is not None else None
+
+
+def _trpc_callback_receiver(ctx: _FileContext, func):
+    parent = func.parent
+    if (
+        parent is None
+        or parent.type != "arguments"
+        or parent.parent is None
+        or parent.parent.type != "call_expression"
+    ):
+        return None
+    callee = _unwrap(parent.parent.child_by_field_name("function"))
+    if callee is None or callee.type != "member_expression":
+        return None
+    prop = callee.child_by_field_name("property")
+    if prop is None or _text(ctx.source, prop) not in _TRPC_HANDLER_METHODS:
+        return None
+    return callee.child_by_field_name("object")
+
+
+def _trpc_input_binding(ctx: _FileContext, child) -> str | None:
+    if child.type == "shorthand_property_identifier_pattern":
+        return "input" if _text(ctx.source, child) == "input" else None
+    if child.type != "pair_pattern":
+        return None
+    key = child.child_by_field_name("key")
+    value = child.child_by_field_name("value")
+    if (
+        key is not None
+        and _text(ctx.source, key) == "input"
+        and value is not None
+        and value.type == "identifier"
+    ):
+        return _text(ctx.source, value)
+    return None
+
+
+def _trpc_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
+    receiver = _trpc_callback_receiver(ctx, func)
+    if receiver is None or _trpc_value_kind(ctx, receiver) != _TRPC_PROCEDURE:
+        return None
+    params = _param_nodes(func)
+    pattern = _param_pattern(params[0]) if params else None
+    if pattern is None:
+        return None
+    spec = _HandlerSpec(func=func, framework="trpc")
+    if pattern.type == "identifier":
+        spec.request_names[_text(ctx.source, pattern)] = "trpc"
+        return spec
+    if pattern.type != "object_pattern":
+        return None
+    for child in pattern.named_children:
+        name = _trpc_input_binding(ctx, child)
+        if name is not None:
+            spec.seeded[name] = _Taint(_label(ctx.source, child, "tRPC input"), TEXT)
+    return spec if spec.seeded else None
+
+
 def _handler_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
     for builder in (
         _nest_spec,
         _next_route_spec,
         _sveltekit_astro_spec,
         _remix_spec,
+        _trpc_spec,
         _hono_spec,
         _express_spec,
     ):
@@ -1978,6 +2109,10 @@ class _HandlerTaint:
                 "rawHeaders",
                 "cookies",
             }:
+                return _Taint(label, TEXT)
+            return None
+        if framework == "trpc":
+            if path[1] == "input":
                 return _Taint(label, TEXT)
             return None
         if framework == "svelte-event" and path[1] in {"url", "params", "cookies", "request"}:
@@ -3426,11 +3561,19 @@ def _js_yaml_load_is_unsafe(file_path: str) -> bool:
 
 
 class _SinkChecker:
-    def __init__(self, ctx: _FileContext, taint: _HandlerTaint, file_path: str):
+    def __init__(
+        self,
+        ctx: _FileContext,
+        taint: _HandlerTaint,
+        file_path: str,
+        *,
+        helper_ancestry: tuple = (),
+    ):
         self.ctx = ctx
         self.source = ctx.source
         self.taint = taint
         self.file_path = file_path
+        self.helper_ancestry = helper_ancestry
         self.findings: list[dict[str, Any]] = []
         self.safe_lines: dict[str, set[int]] = {}
 
@@ -3806,6 +3949,9 @@ class _SinkChecker:
         self._render(node, callee, args)
         self._ssti(node, callee, args)
         check_request_regex(self, node, callee, args, constructed=False)
+        from .helper_sinks import check_project_helper_sink
+
+        check_project_helper_sink(self, node, callee, args)
 
     def _command(self, node, first, method: str = "exec") -> None:
         found = self._unguarded(first, "cmd", node)
@@ -5032,7 +5178,7 @@ def scan_request_taint(
         findings.extend(_check_tls_env(source, root_node, file_path))
     if not is_test_file and _REJECT_UNAUTHORIZED.encode() in source:
         findings.extend(_check_reject_unauthorized(source, root_node, file_path))
-    if _SOURCE_HINT_RE.search(source):
+    if _SOURCE_HINT_RE.search(source) or (b"input" in source and _TRPC_HANDLER_HINT.search(source)):
         taint_findings, safe_lines = _scan(root_node, source, file_path)
         if is_test_file or is_test_source_file(file_path):
             taint_findings = without_test_findings(taint_findings)

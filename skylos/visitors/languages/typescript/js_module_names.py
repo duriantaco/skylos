@@ -158,13 +158,17 @@ class JsModuleNames:
     def text(self, node) -> str:
         return self.source[node.start_byte : node.end_byte].decode("utf-8", "replace")
 
-    def binding(self, ident):
+    def binding(self, ident, *, allow_assigned: bool = False):
         """(kind, value, source, imported, declared) for the one declaration
         of an identifier visible at its use, or None when that is unsure."""
         name = self.text(ident)
         table = self.bindings
-        if table.dynamic_scope or name in table.assigned:
+        if table.dynamic_scope or (name in table.assigned and not allow_assigned):
             return None
+        return self._visible_binding(ident, name)
+
+    def _visible_binding(self, ident, name: str):
+        table = self.bindings
         best = None
         for entry, declared in zip(
             table.bindings.get(name, ()), table.declaration_nodes.get(name, ())
@@ -268,20 +272,25 @@ class JsModuleNames:
         key = self._pattern_key(declared, self.text(ident))
         return None if module is None or key is None else (module, key)
 
-    def module_member(self, ident) -> tuple[str, str] | None:
-        """(module, member) an identifier is bound to by ``import`` or
-        ``require``; member ``*`` is the module object itself."""
+    def import_binding(self, ident) -> tuple[str, str] | None:
+        """Resolve a runtime import, keeping default and namespace imports distinct."""
         found = self.binding(ident)
         if found is None:
             return None
         kind, value, source, imported, declared = found
         if kind == "import":
-            return _imported_member(source, imported)
+            return (source, imported) if source and imported is not None else None
         if kind not in _VARIABLES:
             return None
         if value is not None:
             return self._required_member(value)
         return self._destructured_member(declared, ident)
+
+    def module_member(self, ident) -> tuple[str, str] | None:
+        """(module, member) an identifier is bound to by ``import`` or
+        ``require``; member ``*`` is the module object itself."""
+        bound = self.import_binding(ident)
+        return _imported_member(*bound) if bound is not None else None
 
     def bound_value(self, ident):
         """The initial value of a variable visible at this identifier."""

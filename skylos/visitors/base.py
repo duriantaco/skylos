@@ -993,6 +993,7 @@ class Definition:
         "confidence",
         "references",
         "is_exported",
+        "is_private_member",
         "go_proven_unused_test_helper",
         "in_init",
         "binding_name",
@@ -1048,6 +1049,7 @@ class Definition:
         self.confidence = 100
         self.references = 0
         self.is_exported = False
+        self.is_private_member = False
         self.go_proven_unused_test_helper = False
         self.in_init = "__init__.py" in str(filename)
         self.binding_name = self.simple_name

@@ -6,6 +6,7 @@ import re
 
 from ._security_bindings import use_bindings
 from .core import _is_test_path
+from .security_unsafe_patterns import scan_unsafe_soundness
 from .security_web_patterns import (
     FileCtx,
     FnCtx,
@@ -273,8 +274,9 @@ def scan_security_patterns(root_node, file_path: str, source: bytes) -> list[dic
     test_lines: set[int] = set()
     mark_test_lines(root_node, source, test_lines)
     fctx = FileCtx(str(file_path), source, frozenset(test_lines))
-    findings: list[dict] = []
-    stack: list[tuple[object, dict[str, str]]] = [(root_node, _scope_imports(root_node, source, fctx.test_lines))]
+    root_imports = _scope_imports(root_node, source, fctx.test_lines)
+    findings: list[dict] = scan_unsafe_soundness(root_node, fctx, root_imports)
+    stack: list[tuple[object, dict[str, str]]] = [(root_node, root_imports)]
     while stack:
         node, imports = stack.pop()
         if node.type in _MACROS or node.type in _COMMENTS or (node.start_point[0] + 1) in fctx.test_lines:
