@@ -705,3 +705,184 @@ def test_ts_private_members_private_workspace_and_examples_fp(tmp_path):
     assert "usedShared" not in dead_exports
     assert "publicApiFn" not in dead_exports
     assert "demoApp" not in dead_exports
+
+
+def test_ts_cross_file_barrels_and_constructor_di_edge_cases(tmp_path):
+    (tmp_path / "package.json").write_text(
+        json.dumps({"name": "barrel-di", "dependencies": {"express": "^4", "@prisma/client": "^5"}})
+    )
+    src = tmp_path / "src"
+    (src / "services").mkdir(parents=True)
+    (src / "repo.ts").write_text(
+        dedent(
+            """
+            import { PrismaClient } from "@prisma/client";
+            const prisma = new PrismaClient();
+            export async function rawUserSql(q: string) {
+              return prisma.$queryRawUnsafe(`SELECT * FROM users WHERE name = '${q}'`);
+            }
+            export class Repo {
+              async run(q: string) {
+                return prisma.$queryRawUnsafe("SELECT * FROM users WHERE id = '" + q + "'");
+              }
+            }
+            """
+        ).lstrip()
+    )
+    (src / "services/named.ts").write_text('export { rawUserSql as aliasedSql, Repo } from "../repo";\n')
+    (src / "services/star.ts").write_text('export * from "../repo";\n')
+    (src / "services/ns.ts").write_text('export * as repoNs from "../repo";\n')
+    (src / "app.ts").write_text(
+        dedent(
+            """
+            import express from "express";
+            import { aliasedSql, Repo } from "./services/named";
+            import { rawUserSql as starSql } from "./services/star";
+            import { repoNs } from "./services/ns";
+
+            const app = express();
+            app.get("/named", async (req, res) => { res.json(await aliasedSql(req.query.q as string)); });
+            app.get("/star", async (req, res) => { res.json(await starSql(req.query.q as string)); });
+            app.get("/ns", async (req, res) => { res.json(await repoNs.rawUserSql(req.query.q as string)); });
+
+            class UserController {
+              constructor(private readonly repo: Repo) {}
+              async handle(req: express.Request, res: express.Response) {
+                res.json(await this.repo.run(req.query.q as string));
+              }
+            }
+            const userController = new UserController(new Repo());
+
+            export class FieldController {
+              private readonly repo: Repo = new Repo();
+              async handle(req: express.Request, res: express.Response) {
+                res.json(await this.repo.run(req.query.q as string));
+              }
+            }
+            """
+        ).lstrip()
+    )
+
+    rep = json.loads(analyze(str(tmp_path), conf=40, enable_quality=False, enable_danger=True))
+    app_d211 = [
+        d for d in rep.get("danger", [])
+        if str(d.get("file", "")).endswith("app.ts") and d["rule_id"] == "SKY-D211"
+    ]
+    assert len(app_d211) == 5
+
+
+def test_ts_object_entries_prototype_pollution_edge_cases(tmp_path):
+    code = """
+    export function unsafeEntriesMerge(target: any, source: any) {
+      for (const [key, val] of Object.entries(source)) {
+        if (typeof val === "object" && val !== null) {
+          target[key] = unsafeEntriesMerge(target[key] || {}, val);
+        } else {
+          target[key] = val;
+        }
+      }
+      return target;
+    }
+
+    export function guardedEntriesMerge(target: any, source: any) {
+      for (const [key, val] of Object.entries(source)) {
+        if (key === "__proto__" || key === "constructor") continue;
+        if (typeof val === "object" && val !== null) {
+          target[key] = guardedEntriesMerge(target[key] || {}, val);
+        } else {
+          target[key] = val;
+        }
+      }
+      return target;
+    }
+
+    export function arrayEntriesCopy(target: any[], items: any[]) {
+      for (const [idx, item] of items.entries()) {
+        if (Array.isArray(item)) {
+          target[idx] = arrayEntriesCopy(target[idx] || [], item);
+        } else {
+          target[idx] = item;
+        }
+      }
+      return target;
+    }
+    """
+    danger = _scan_ts(tmp_path, code, "src/entries.ts")[7]
+    d510 = [d for d in danger if d["rule_id"] == "SKY-D510"]
+    assert len(d510) == 1
+    assert d510[0]["line"] == 4
+
+
+def test_ts_websocket_graphql_and_client_dom_redirect_edge_cases(tmp_path):
+    ws_gql = """
+    import { ApolloServer } from "@apollo/server";
+    import { WebSocketServer } from "ws";
+    import { exec } from "node:child_process";
+    import { sql } from "drizzle-orm";
+
+    const wss = new WebSocketServer({ port: 8080 });
+    wss.on("connection", (ws) => {
+      ws.on("message", (data) => {
+        exec("echo " + data.toString());
+      });
+    });
+
+    export const resolvers = {
+      Query: {
+        findUser: (_parent: any, args: { name: string }, ctx: any) => {
+          return ctx.db.execute(sql.raw(`SELECT * FROM users WHERE name = '${args.name}'`));
+        },
+      },
+      Mutation: {
+        deleteUser(_parent: any, { id }: { id: string }, ctx: any) {
+          return ctx.db.execute(sql.raw("DELETE FROM users WHERE id = '" + id + "'"));
+        },
+      },
+    };
+    export const server = new ApolloServer({ resolvers });
+    """
+    non_ws = """
+    import { EventEmitter } from "node:events";
+    import { exec } from "node:child_process";
+    const emitter = new EventEmitter();
+    emitter.on("message", (msg: string) => { exec(msg); });
+    """
+    client = """
+    import { useRouter } from "next/navigation";
+
+    export function badRedirect() {
+      const next = new URLSearchParams(window.location.search).get("next") || "/";
+      window.location.href = next;
+    }
+
+    export function badRouterPush() {
+      const router = useRouter();
+      const params = new URLSearchParams(location.search);
+      router.push(params.get("to") ?? "/home");
+    }
+
+    export function safeRelativeRedirect() {
+      const next = new URLSearchParams(window.location.search).get("next") || "/";
+      if (next.startsWith("/dashboard/")) {
+        window.location.href = next;
+      }
+    }
+
+    export function safeOriginRedirect() {
+      const next = new URLSearchParams(window.location.search).get("next") || "/";
+      const parsed = new URL(next, window.location.origin);
+      if (parsed.origin === window.location.origin) {
+        window.location.href = parsed.href;
+      }
+    }
+    """
+    d_ws_gql = _scan_ts(tmp_path, ws_gql, "src/ws_gql.ts")[7]
+    assert any(d["rule_id"] == "SKY-D212" for d in d_ws_gql)
+    assert sum(1 for d in d_ws_gql if d["rule_id"] == "SKY-D211") == 2
+
+    d_non_ws = _scan_ts(tmp_path, non_ws, "src/emitter.ts")[7]
+    assert not any(d["rule_id"] == "SKY-D212" for d in d_non_ws)
+
+    d_client = _scan_ts(tmp_path, client, "src/client.ts")[7]
+    d230 = [d for d in d_client if d["rule_id"] == "SKY-D230"]
+    assert len(d230) == 2

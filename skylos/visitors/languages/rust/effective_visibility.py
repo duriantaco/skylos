@@ -1,4 +1,4 @@
-"""Conservative external visibility of Rust free functions in Cargo modules."""
+"""Conservative external visibility of Rust items in Cargo modules."""
 
 from __future__ import annotations
 
@@ -7,7 +7,8 @@ from itertools import chain
 
 from skylos.constants import DEFAULT_EXCLUDE_FOLDERS
 
-from .project_model import allows_dead_code, walk_crate_modules
+from ._visibility_items import VisibilityCache, is_visibility_candidate, should_narrow_definition
+from .project_model import walk_crate_modules
 from .test_regions import _attribute_marks_test
 
 _INERT_ATTRS = frozenset(
@@ -26,6 +27,7 @@ _INERT_ATTRS = frozenset(
 _INCLUDE_MACROS = frozenset({b"include", b"include_str", b"include_bytes"})
 _ATTR_ITEM = "attribute_item"
 _MOD_ITEM = "mod_item"
+_USE_DECL = "use_declaration"
 _MACRO_INVOC = "macro_invocation"
 _ATTR_NODES = frozenset({"inner_attribute_item", _ATTR_ITEM})
 _VIS_CONTAINERS = frozenset({"source_file", "declaration_list"})
@@ -34,6 +36,9 @@ _BUILTIN_DERIVES = frozenset(
 )
 _DERIVE_RE = re.compile(rb"#\[\s*derive\s*\(([^()]*)\)\s*\]")
 _USE_IDENT_RE = re.compile(rb"\b[A-Za-z_][A-Za-z_0-9]*\b|\*")
+_PUBLIC_SURFACE_KINDS = frozenset(
+    {"fn", "struct", "enum", "union", "trait", "type", "const", "static"}
+)
 
 
 def _attribute_name(node):
@@ -141,9 +146,7 @@ def _visibility_attribute_safe(node, source: bytes, derives: set[bytes]) -> bool
     name = _attribute_name(node)
     if name in {b"cfg", b"repr"}:
         return True
-    if name != b"derive":
-        return False
-    match = _DERIVE_RE.fullmatch(node.text)
+    match = _DERIVE_RE.fullmatch(node.text) if name == b"derive" else None
     if not match:
         return False
     active = {part.strip() for part in match.group(1).split(b",") if part.strip()}
@@ -159,7 +162,7 @@ def _visibility_node_safe(node) -> bool:
     kind = node.type
     if kind == _MOD_ITEM and node.parent.type not in _VIS_CONTAINERS:
         return False
-    if kind in {_MOD_ITEM, "use_declaration"} and node.parent.type in _VIS_CONTAINERS:
+    if kind in {_MOD_ITEM, _USE_DECL} and node.parent.type in _VIS_CONTAINERS:
         return all(_is_inert_attribute(attr) for attr in _attached_attributes(node))
     return True
 
@@ -178,11 +181,11 @@ def _closed_visibility_source(root, source: bytes) -> bool:
             if not _visibility_attribute_safe(node, source, derives):
                 return False
             continue
-        if kind in {_MOD_ITEM, "function_item", "use_declaration"} and _is_test_only_item(node, source):
+        if kind in {_MOD_ITEM, "function_item", _USE_DECL} and _is_test_only_item(node, source):
             continue
         if not _visibility_node_safe(node):
             return False
-        if kind == "use_declaration":
+        if kind == _USE_DECL:
             imported.update(_USE_IDENT_RE.findall(node.text))
         pending.extend(node.named_children)
     if b"*" in imported:
@@ -244,25 +247,23 @@ def _expand_public_use(project, crate, item, pending: list, visible: set) -> boo
     return True
 
 
-def _process_public_item(project, crate, item, pending: list, visible: set) -> bool:
-    if item.kind == "mod":
-        pending.append(item.target)
-    elif item.kind == "fn":
-        visible.add(item)
-    elif item.kind in {"use", "glob"}:
-        return _expand_public_use(project, crate, item, pending, visible)
-    return True
-
-
 def _collect_module_exports(project, crate, module, pending: list, visible: set) -> bool:
     for items in chain(module.items.values(), (module.globs,)):
         for item in items:
-            if item.public and not _process_public_item(project, crate, item, pending, visible):
+            if not item.public:
+                continue
+            if item.kind == "mod":
+                pending.append(item.target)
+            elif item.kind in _PUBLIC_SURFACE_KINDS:
+                visible.add(item)
+            elif item.kind in {"use", "glob"} and not _expand_public_use(
+                project, crate, item, pending, visible
+            ):
                 return False
     return True
 
 
-def _external_functions(project, crate):
+def _external_items(project, crate):
     """Follow outward-visible modules and re-exports, including public globs."""
     visible = set()
     visited = set()
@@ -281,13 +282,11 @@ def _is_externally_reachable(items, project, surfaces) -> bool:
     for item in items:
         crate = item.module.crate
         if item.module.parent is None:
-            # A standalone binary root is not a library target. A shared
-            # source still inherits the public surfaces of its other targets.
             if crate.kind == "bin" and len(items) == 1:
                 continue
             return True
         if crate not in surfaces:
-            surfaces[crate] = _external_functions(project, crate)
+            surfaces[crate] = _external_items(project, crate)
         if surfaces[crate] is None or item in surfaces[crate]:
             return True
     return False
@@ -304,32 +303,20 @@ def _scope_allows_visibility(project, scope, errors) -> bool:
     return excluded.issubset(DEFAULT_EXCLUDE_FOLDERS) and complete_visibility_tree(project)
 
 
-def _is_visibility_candidate(definition) -> bool:
-    if definition.type != "function" or not definition.is_exported:
-        return False
-    if not str(definition.filename).endswith(".rs") or definition.decorators:
-        return False
-    return definition.simple_name != "main" and not definition.simple_name.startswith("test_")
-
-
-def _all_public_free_fns(items) -> bool:
-    return bool(items) and all(
-        item.kind == "fn"
-        and item.public
-        and item.owner is None
-        and item.module.crate.package is not None
-        and not allows_dead_code(item.lints)
-        for item in items
-    )
-
-
 def apply_effective_visibility(definitions, project, scope, errors):
     if not _scope_allows_visibility(project, scope, errors):
         return
-    surfaces: dict = {}
+    cache = VisibilityCache()
     for definition in definitions.values():
-        if not _is_visibility_candidate(definition):
+        if not is_visibility_candidate(definition):
             continue
         items = project.items_at(definition.filename, definition.line, definition.simple_name)
-        if _all_public_free_fns(items) and not _is_externally_reachable(items, project, surfaces):
+        if should_narrow_definition(
+            definition,
+            items,
+            project,
+            cache,
+            reachable_fn=_is_externally_reachable,
+            surface_fn=_external_items,
+        ):
             definition.is_exported = False

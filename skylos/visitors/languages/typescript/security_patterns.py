@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from skylos.core.test_paths import is_test_source_file
+from .security_dom_redirect import scan_dom_redirects
 from .security_proto import scan_prototype_pollution
 
 from .js_module_names import JsModuleNames, call_arguments, unwrap
@@ -206,6 +207,7 @@ def scan_ts_security_patterns(root_node, source: bytes, file_path: str) -> list[
         if b"for" in source and b"[" in source
         else []
     )
+    findings.extend(scan_dom_redirects(root_node, source, file_path))
     if not any(hint in source for hint in _MODULE_HINTS):
         return findings
     from .danger import _JsBindings

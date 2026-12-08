@@ -170,12 +170,13 @@ class Item:
 
 
 class Impl:
-    __slots__ = ("methods", "module", "self_type", "target", "trait")
+    __slots__ = ("methods", "module", "self_type", "start_byte", "target", "trait")
 
-    def __init__(self, module, self_type, trait):
+    def __init__(self, module, self_type, trait, *, start_byte):
         self.module = module
         self.self_type = self_type
         self.trait = trait
+        self.start_byte = start_byte
         self.methods = []
         self.target = None
 
@@ -916,7 +917,7 @@ class RustProject:
     def _index_impl(self, module, node, data, lints):
         self_type = self._segments(data, node.child_by_field_name("type"))
         trait = self._segments(data, node.child_by_field_name("trait"))
-        impl = Impl(module, self_type, trait or None)
+        impl = Impl(module, self_type, trait or None, start_byte=node.start_byte)
         self.impls.append(impl)
         body = node.child_by_field_name("body")
         for child in node.children:

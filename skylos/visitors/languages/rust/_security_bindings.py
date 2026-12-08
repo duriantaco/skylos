@@ -175,6 +175,7 @@ def bind_http_return(template, function_key, arguments, *, use_host=True):
 KNOWN_CRATES = frozenset(
     {
         "std",
+        "core",
         "tokio",
         "async_std",
         "axum",
@@ -208,6 +209,8 @@ KNOWN_CRATES = frozenset(
         "rustls",
         "rusqlite",
         "sqlx",
+        "diesel",
+        "diesel_async",
         "mysql",
         "mysql_async",
         "futures",
@@ -275,6 +278,8 @@ class State:
             return Value(api="std::string::String")
         if name == "Box":
             return Value(api="std::boxed::Box")
+        if name == "AsRef":
+            return Value(api="std::convert::AsRef")
         if name in {"format", "format_args", "write", "writeln"}:
             return Value(api=f"std::{name}")
         return UNKNOWN
@@ -310,7 +315,7 @@ class State:
         self.bind(name, value)
 
     def resolve(self, path):
-        if path.startswith(("::std::", "::tokio::", "::async_std::")):
+        if path.startswith(("::std::", "::core::", "::tokio::", "::async_std::")):
             return path[2:]
         if path.startswith(
             (
@@ -320,6 +325,8 @@ class State:
                 "::curl::",
                 "::rusqlite::",
                 "::sqlx::",
+                "::diesel::",
+                "::diesel_async::",
                 "::mysql::",
                 "::mysql_async::",
                 "::jsonwebtoken::",

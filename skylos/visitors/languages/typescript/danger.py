@@ -1012,7 +1012,11 @@ class _JsBindings:
             self.declaration_nodes.setdefault(name, []).append(name_node)
 
     def _names(self, node) -> list[str]:
-        if node.type in {"identifier", "shorthand_property_identifier_pattern"}:
+        if node.type in {
+            "identifier",
+            "shorthand_property_identifier_pattern",
+            "type_identifier",
+        }:
             return [_get_text(self.source_bytes, node)]
         names = []
         stack = list(node.children)

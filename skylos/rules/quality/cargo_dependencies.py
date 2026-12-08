@@ -27,6 +27,7 @@ from skylos.rules.quality._cargo_source_scan import (
     collect_identifiers,
     package_target_sources,
 )
+from skylos.rules.quality._cargo_workspace_deps import scan_workspace_dependencies
 from skylos.visitors.languages.rust.project_model import RustProject, build_project
 
 RULE_ID = "SKY-U005"
@@ -184,11 +185,10 @@ def _record_manifest_workspace_meta(data: dict, ws_deps: dict[str, dict], lib_id
             lib_idents[pkg_name] = lib_name.replace("-", "_")
 
 
-def _workspace_index(manifests: list[Path], root: Path) -> tuple[dict[str, dict], dict[str, str]]:
+def _workspace_index(manifests) -> tuple[dict[str, dict], dict[str, str]]:
     ws_deps: dict[str, dict] = {}
     lib_idents: dict[str, str] = {}
-    for manifest in manifests:
-        data, _ = _load_toml(manifest, root, MAX_MANIFEST_BYTES)
+    for data, _ in manifests.values():
         if data:
             _record_manifest_workspace_meta(data, ws_deps, lib_idents)
     return ws_deps, lib_idents
@@ -414,10 +414,9 @@ def _scan_regular_and_dev_deps(
     return findings
 
 
-def _scan_manifest(manifest: Path, ctx: _WorkspaceCtx) -> list[dict]:
+def _scan_manifest(manifest: Path, data, text: str, ctx: _WorkspaceCtx) -> list[dict]:
     if manifest in ctx.incomplete_packages and not ctx.strict:
         return []
-    data, text = _load_toml(manifest, ctx.root, MAX_MANIFEST_BYTES)
     if not _has_scannable_deps(data):
         return []
     rs_files = ctx.package_sources.get(manifest, set()) | _extra_target_files(
@@ -472,7 +471,8 @@ def scan_cargo_dependencies(
     manifests = _find_manifests(root, exclude_folders)
     if not manifests:
         return []
-    ws_deps, lib_idents = _workspace_index(manifests, root)
+    manifest_data = {manifest: _load_toml(manifest, root, MAX_MANIFEST_BYTES) for manifest in manifests}
+    ws_deps, lib_idents = _workspace_index(manifest_data)
     if rust_project is None:
         rust_project = build_project(root, sources)
     if not strict and (rust_project is None or not rust_project.complete):
@@ -485,6 +485,7 @@ def scan_cargo_dependencies(
         _PathMatcher(root, exclude_folders),
     )
     findings: list[dict] = []
-    for manifest in manifests:
-        findings.extend(_scan_manifest(manifest, ctx))
+    for manifest, (data, text) in manifest_data.items():
+        findings.extend(_scan_manifest(manifest, data, text, ctx))
+    findings.extend(scan_workspace_dependencies(manifest_data, root))
     return findings
