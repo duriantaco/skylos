@@ -7,6 +7,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from . import (
+    _unsafe_request,
     cookies,
     log_formats,
     permissions,
@@ -617,7 +618,7 @@ class _SecurityFlow(_ScopeAttributes):
                     if (
                         self.siblings
                         and api
-                        and api.startswith("@crate::")
+                        and api.startswith("@crate#")
                         and any(
                             name not in _INERT_ATTRIBUTES
                             for name, _ in self.attributes(child)
@@ -782,36 +783,26 @@ class _SecurityFlow(_ScopeAttributes):
             symbolic = frozenset({f"{SYMBOLIC}{node.start_byte}#{index}"})
             index += 1
             pattern = self.field(param, "pattern")
-            api, inner = self.parameter_type(self.field(param, "type"), state)
+            type_node = self.field(param, "type")
+            api, inner = self.parameter_type(type_node, state)
             if api in REQUEST_EXTRACTORS:
                 sources = frozenset()
                 if inner not in NON_TEXT_TYPES:
                     sources = frozenset({request_label(f"extractor {api}")})
-                kind = None
-                if (
-                    pattern is not None
-                    and pattern.type == "tuple_struct_pattern"
-                    and inner
-                    and state.resolve(inner) == "std::string::String"
-                ):
-                    kind = sql.TEXT
-                elif (
-                    inner == "usize"
-                    and pattern is not None
-                    and pattern.type == "tuple_struct_pattern"
-                    and not any("usize" in frame for frame in state.frames)
-                ):
-                    kind = request_patterns.SIZE
+                kind = self._extractor_parameter_kind(pattern, type_node, inner, state)
                 self.bind_pattern(
                     pattern, Value(sources=sources | symbolic, kind=kind), state
                 )
                 continue
             if pattern is None or pattern.type != "identifier":
-                self.bind_pattern(pattern, Value(sources=symbolic), state)
+                state_kind = self._project_type_kind(self.field(param, "type"), state)
+                self.bind_pattern(pattern, Value(sources=symbolic, kind=state_kind), state)
                 continue
             name = self.text(pattern)
             sources = frozenset()
             kind = "path" if api in _PATH_TYPES else None
+            if kind is None and api and api.startswith("@crate"):
+                kind = f"project_type:{api}"
             if api in {"str", "std::string::String"}:
                 kind = sql.TEXT
             if api in {sensitive.SECRET, unbounded_input.SOCKET}:
@@ -916,7 +907,11 @@ class _SecurityFlow(_ScopeAttributes):
         while type_node is not None and type_node.type in {
             "reference_type",
             "generic_type",
+            "abstract_type",
         }:
+            if type_node.type == "abstract_type":
+                type_node = self.field(type_node, "trait")
+                continue
             if type_node.type == "generic_type":
                 outer = state.resolve(self.text(self.field(type_node, "type")))
                 arguments = self.field(type_node, "type_arguments")
@@ -929,7 +924,13 @@ class _SecurityFlow(_ScopeAttributes):
                     ),
                     None,
                 )
-                if outer in TRANSPARENT_WRAPPERS and first is not None:
+                if first is not None and (
+                    outer in TRANSPARENT_WRAPPERS
+                    or (
+                        outer == "std::convert::AsRef"
+                        and state.resolve(self.text(first)) in _PATH_TYPES
+                    )
+                ):
                     type_node = first
                     continue
                 inner = self.text(first) if first is not None else None
@@ -944,6 +945,41 @@ class _SecurityFlow(_ScopeAttributes):
         ):
             resolved = name
         return resolved, inner
+
+    def _extractor_parameter_kind(self, pattern, type_node, inner, state):
+        if pattern is None or pattern.type != "tuple_struct_pattern":
+            return None
+        if inner and state.resolve(inner) == "std::string::String":
+            return sql.TEXT
+        if inner == "usize" and not any("usize" in frame for frame in state.frames):
+            return request_patterns.SIZE
+        if _unsafe_request.request_byte_vector(type_node, state):
+            return _unsafe_request.BYTE_VECTOR
+        return None
+
+    def _project_type_kind(self, type_node, state):
+        if type_node is None or not self.siblings:
+            return None
+        node = type_node
+        while node is not None:
+            if node.type in {"reference_type", "pointer_type"}:
+                node = self.field(node, "type")
+                continue
+            if node.type == "generic_type":
+                outer = state.resolve(self.text(self.field(node, "type")))
+                first = _first_type_arg(node)
+                if first is not None and (
+                    outer in TRANSPARENT_WRAPPERS or outer in _STATE_EXTRACTORS
+                ):
+                    node = first
+                    continue
+                node = self.field(node, "type")
+                continue
+            break
+        if node is None:
+            return None
+        resolved = state.resolve(self.text(node))
+        return f"project_type:{resolved}" if resolved and resolved.startswith("@crate") else None
 
     def fs_type_kind(self, node, state):
         if node is not None and node.type == "reference_type":
@@ -1530,6 +1566,13 @@ class _SecurityFlow(_ScopeAttributes):
                 canonical=False,
                 contained=False,
             )
+        if kind == "struct_expression":
+            sname = self.field(node, "name")
+            resolved = state.resolve(self.text(sname)) if sname is not None else None
+            if resolved and resolved.startswith("@crate"):
+                for child in node.named_children:
+                    self.expression(child, state)
+                return Value(kind=f"project_type:{resolved}")
         if kind == "field_expression":
             owner = self.expression(self.field(node, "value"), state)
             if (
@@ -2498,6 +2541,10 @@ class _SecurityFlow(_ScopeAttributes):
             )
             if result is not None:
                 return result
+        if api in _unsafe_request.APIS:
+            message = _unsafe_request.finding(api, node, args, state, self)
+            if message:
+                self.sensitive_finding(node, state, ("SKY-D200", "HIGH", message))
         if len(args) == 1:
             argument = args[0]
             if (
@@ -3151,6 +3198,9 @@ class _SecurityFlow(_ScopeAttributes):
                 "as_bytes",
             }:
                 state.assign(self.text(receiver_node), replace(receiver, kind=None))
+            byte_view = _unsafe_request.text_bytes(receiver, name, args)
+            if byte_view is not None:
+                return byte_view
         arg_nodes = self.argument_nodes(node)
         if not receiver.items:
             if receiver.kind in cookies.RECEIVERS or receiver.kind in cookies.TYPES:
@@ -3285,6 +3335,20 @@ class _SecurityFlow(_ScopeAttributes):
                 and (receiver.http_transport or receiver.secret_in_url)
             ):
                 state.assign(self.text(receiver_node), replace(receiver, http_transport=None, secret_in_url=False))
+        if (
+            self.siblings
+            and receiver.kind
+            and receiver.kind.startswith("project_type:")
+        ):
+            if name in {"clone", "as_ref", "deref"} and not args:
+                return receiver
+            method_api = f"{receiver.kind.removeprefix('project_type:')}::{name}"
+            if method_api in self.siblings.helpers:
+                hname, key, sinks, returned, is_async = self.siblings.helpers[method_api]
+                return (
+                    self.apply_helper(node, hname, key, args, state, sinks, returned, is_async)
+                    or UNKNOWN
+                )
         if receiver.kind == "http_client":
             if name in HTTP_VERBS:
                 position = HTTP_VERBS[name]
@@ -3349,7 +3413,7 @@ class _SecurityFlow(_ScopeAttributes):
                 if receiver_node.type == "identifier":
                     state.assign(self.text(receiver_node), changed)
                 return changed
-            if name in {"as_path", "to_path_buf", "clone"} and not args:
+            if name in {"as_path", "as_ref", "to_path_buf", "clone"} and not args:
                 return receiver
             if name not in _PATH_READ_ONLY:
                 self.invalidate_path(receiver_node, state)
@@ -3461,6 +3525,28 @@ def is_async_function(node):
         for child in node.named_children
         if child.type == "function_modifiers"
         for token in child.children
+    )
+
+
+_STATE_EXTRACTORS = frozenset(
+    {
+        "axum::extract::State",
+        "axum::Extension",
+        "actix_web::web::Data",
+        "rocket::State",
+    }
+)
+def _first_type_arg(type_node):
+    arguments = type_node.child_by_field_name("type_arguments")
+    if arguments is None:
+        return None
+    return next(
+        (
+            child
+            for child in arguments.named_children
+            if child.type not in {"lifetime", "line_comment", "block_comment"}
+        ),
+        None,
     )
 
 

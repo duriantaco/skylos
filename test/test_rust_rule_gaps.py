@@ -338,6 +338,7 @@ def test_rust_orphan_file_and_unused_private_const_edge_cases(tmp_path):
             """
         ).lstrip()
     )
+    (src / "lib.rs").write_text("pub const LIB_PUBLIC_CONST: i32 = 5;\n")
     (src / "wired.rs").write_text("pub fn helper() -> i32 { 1 }\n")
     (src / "forgotten.rs").write_text("pub fn ghost() -> i32 { 9 }\n")
 
@@ -345,9 +346,10 @@ def test_rust_orphan_file_and_unused_private_const_edge_cases(tmp_path):
     unused_vars = {item["simple_name"] for item in report.get("unused_variables", [])}
     assert "DEAD_CONST" in unused_vars
     assert "DEAD_STATIC" in unused_vars
+    assert "PUBLIC_CONST" in unused_vars
     assert not (
         unused_vars
-        & {"BUF_SIZE", "USED_CONST", "MATCH_CONST", "_IGNORED_CONST", "PUBLIC_CONST", "FOREIGN_SYM"}
+        & {"BUF_SIZE", "USED_CONST", "MATCH_CONST", "_IGNORED_CONST", "LIB_PUBLIC_CONST", "FOREIGN_SYM"}
     )
     unused_files = {item["basename"] for item in report.get("unused_files", [])}
     assert "forgotten.rs" in unused_files
@@ -873,3 +875,225 @@ def test_rust_rudra_unsafe_soundness_common_and_edge_cases(tmp_path):
     assert any("Panic-safety double-free" in m and "val" in m for m in d200)
     assert any("set_len()" in m and "buf" in m for m in d200)
     assert len(d200) == 4
+
+
+def test_rust_effective_visibility_non_fn_items_and_unnameable_public_type(tmp_path):
+    (tmp_path / "Cargo.toml").write_text(
+        '[package]\nname = "vis_items"\nversion = "0.1.0"\nedition = "2021"\n'
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/lib.rs").write_text(
+        dedent(
+            """
+            mod hidden {
+                #[derive(Debug)]
+                pub struct HiddenDeadStruct { pub x: i32 }
+                pub type HiddenDeadAlias = u64;
+                pub const HIDDEN_DEAD_CONST: usize = 9;
+
+                pub struct HiddenDeadHolder { pub x: i32 }
+                impl HiddenDeadHolder {
+                    pub fn dead_hidden_method(&self) -> i32 { self.x }
+                }
+
+                pub struct ExposedToken { pub id: u32 }
+                impl ExposedToken {
+                    pub fn token_id(&self) -> u32 { self.id }
+                }
+
+                pub struct Reexported { pub v: i32 }
+                impl Reexported {
+                    pub fn api_method(&self) -> i32 { self.v }
+                }
+
+                #[repr(C)]
+                pub struct FfiHeader { pub magic: u32 }
+            }
+
+            pub use hidden::Reexported;
+
+            pub fn issue_token() -> hidden::ExposedToken {
+                hidden::ExposedToken { id: 1 }
+            }
+            """
+        ).lstrip()
+    )
+
+    rep = json.loads(analyze(str(tmp_path), conf=40, enable_quality=False, enable_danger=False))
+    dead_classes = {item["simple_name"] for item in rep.get("unused_classes", [])}
+    dead_vars = {item["simple_name"] for item in rep.get("unused_variables", [])}
+    dead_fns = {item["simple_name"] for item in rep.get("unused_functions", [])}
+
+    assert "HiddenDeadStruct" in dead_classes
+    assert "HiddenDeadAlias" in dead_classes
+    assert "HIDDEN_DEAD_CONST" in dead_vars
+    assert "dead_hidden_method" in dead_fns
+
+    assert "ExposedToken" not in dead_classes
+    assert "token_id" not in dead_fns
+    assert "Reexported" not in dead_classes
+    assert "api_method" not in dead_fns
+    assert "FfiHeader" not in dead_classes
+
+
+def test_cargo_workspace_dependencies_unused_and_target_inherited(tmp_path):
+    (tmp_path / "Cargo.toml").write_text(
+        dedent(
+            """
+            [workspace]
+            members = ["crates/*"]
+            resolver = "2"
+
+            [workspace.dependencies]
+            used_regular = "1.0"
+            used_in_target = "1.0"
+            unused_ws_dep = "1.0"
+            """
+        ).lstrip()
+    )
+    (tmp_path / "crates/app/src").mkdir(parents=True)
+    (tmp_path / "crates/app/Cargo.toml").write_text(
+        dedent(
+            """
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            used_regular = { workspace = true }
+
+            [target.'cfg(unix)'.dependencies]
+            used_in_target = { workspace = true }
+            """
+        ).lstrip()
+    )
+    (tmp_path / "crates/app/src/main.rs").write_text(
+        "fn main() { let _ = used_regular::go(); let _ = used_in_target::unix(); }\n"
+    )
+
+    findings = scan_cargo_dependencies(tmp_path)
+    ws_hits = [
+        f["name"]
+        for f in findings
+        if f.get("metadata", {}).get("dependency_section") == "workspace.dependencies"
+    ]
+    assert ws_hits == ["unused_ws_dep"]
+
+    excluded_hits = scan_cargo_dependencies(tmp_path, exclude_folders=["crates/app"])
+    assert not [
+        f for f in excluded_hits
+        if f.get("metadata", {}).get("dependency_section") == "workspace.dependencies"
+    ]
+
+
+def test_rust_interprocedural_impl_two_hop_cross_crate_and_diesel(tmp_path):
+    (tmp_path / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["crates/db", "crates/api"]\nresolver = "2"\n'
+    )
+    (tmp_path / "crates/db/src").mkdir(parents=True)
+    (tmp_path / "crates/db/Cargo.toml").write_text(
+        '[package]\nname = "db"\nversion = "0.1.0"\nedition = "2021"\n'
+        '[dependencies]\nsqlx = "0.8"\n'
+    )
+    (tmp_path / "crates/db/src/lib.rs").write_text(
+        dedent(
+            """
+            pub async fn cross_crate_sql(pool: &sqlx::PgPool, name: &str) {
+                let q = format!("SELECT * FROM users WHERE name = '{}'", name);
+                let _ = sqlx::query(&q).fetch_one(pool).await;
+            }
+            """
+        ).lstrip()
+    )
+    (tmp_path / "crates/api/src").mkdir(parents=True)
+    (tmp_path / "crates/api/Cargo.toml").write_text(
+        dedent(
+            """
+            [package]
+            name = "api"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            axum = "0.7"
+            sqlx = "0.8"
+            diesel = "2"
+            db = { path = "../db" }
+            """
+        ).lstrip()
+    )
+    (tmp_path / "crates/api/src/repo.rs").write_text(
+        dedent(
+            """
+            pub struct UserRepo { pub pool: sqlx::PgPool }
+            impl UserRepo {
+                pub async fn find_by_name(&self, name: &str) {
+                    let q = format!("SELECT * FROM users WHERE name = '{}'", name);
+                    let _ = sqlx::query(&q).fetch_one(&self.pool).await;
+                }
+            }
+            """
+        ).lstrip()
+    )
+    (tmp_path / "crates/api/src/low.rs").write_text(
+        "pub fn raw_read(p: &str) -> std::io::Result<String> { std::fs::read_to_string(p) }\n"
+    )
+    (tmp_path / "crates/api/src/service.rs").write_text(
+        "use crate::low;\npub fn two_hop_read(p: &str) -> std::io::Result<String> { low::raw_read(p) }\n"
+    )
+    (tmp_path / "crates/api/src/main.rs").write_text(
+        dedent(
+            """
+            mod repo;
+            mod service;
+            mod low;
+            use std::sync::Arc;
+            use axum::extract::{Query, State};
+
+            async fn h_repo(Query(q): Query<String>, State(r): State<Arc<repo::UserRepo>>) {
+                r.find_by_name(&q).await;
+            }
+
+            async fn h_two_hop(Query(p): Query<String>) {
+                let _ = service::two_hop_read(&p);
+            }
+
+            async fn h_cross_crate(Query(q): Query<String>, pool: sqlx::PgPool) {
+                db::cross_crate_sql(&pool, &q).await;
+            }
+
+            fn h_diesel(Query(q): Query<String>, conn: &mut diesel::PgConnection) {
+                let bad = format!("SELECT * FROM u WHERE name = '{}'", q);
+                let _ = diesel::sql_query(bad).execute(conn);
+                let _ = diesel::sql_query("SELECT * FROM u WHERE name = $1").bind(q.clone()).execute(conn);
+                let _unexec = diesel::sql_query(format!("SELECT * FROM u WHERE id = '{}'", q));
+            }
+
+            fn h_unsafe_tainted(Query(raw): Query<String>, ptr: *const u8) {
+                unsafe {
+                    let _ = String::from_utf8_unchecked(raw.into_bytes());
+                }
+                let local = b"ascii".to_vec();
+                unsafe {
+                    let _ = String::from_utf8_unchecked(local);
+                    let _ = std::slice::from_raw_parts(ptr, 4);
+                }
+            }
+
+            fn main() {}
+            """
+        ).lstrip()
+    )
+
+    rep = json.loads(analyze(str(tmp_path), conf=40, enable_quality=False, enable_danger=True))
+    main_d = [
+        (d["rule_id"], d.get("line"), d.get("message", ""))
+        for d in rep.get("danger", [])
+        if str(d.get("file", "")).endswith("main.rs")
+    ]
+    assert any(r == "SKY-D211" and "repo::UserRepo::find_by_name" in m for r, _, m in main_d)
+    assert any(r == "SKY-D215" and "service::two_hop_read" in m for r, _, m in main_d)
+    assert any(r == "SKY-D211" and "db::cross_crate_sql" in m for r, _, m in main_d)
+    assert sum(1 for r, l, _ in main_d if r == "SKY-D211" and 19 <= (l or 0) <= 24) == 1
+    assert not [r for r, l, _ in main_d if r == "SKY-D200" and 26 <= (l or 0) <= 35]

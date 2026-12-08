@@ -8,14 +8,20 @@ helper by reusing `express_taint`'s full taint/sanitizer/sink engine.
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from dataclasses import dataclass
 import os
-from pathlib import Path
 import re
+from collections import OrderedDict, deque
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from skylos.core.source_encoding import read_ecmascript_source_no_symlink
 
+from ._helper_targets import (
+    export_alias,
+    export_route,
+    resolve_this_field_binding,
+    runtime_export,
+)
 from .core import TypeScriptCore
 from .js_module_names import unwrap
 from .project_helpers import _is_project_module, _resolve, nearest_project_root
@@ -23,6 +29,8 @@ from .project_helpers import _is_project_module, _resolve, nearest_project_root
 _MAX_FILE_BYTES = 256 * 1024
 _CACHE_LIMIT = 256
 _MAX_DEPTH = 2
+_BARREL_DEPTH = 3
+_BARREL_WORK_LIMIT = 256
 _PARAM_PREFIX = "@param#"
 _FUNC_TYPES = frozenset(
     {
@@ -46,6 +54,14 @@ class _Callable:
     exported: str
     method: str | None = None
     instance: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _ExportBinding:
+    path: str
+    local: str | None
+    exported: str | None = field(compare=False)
+    depth: int = field(compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,38 +212,21 @@ def _match_top_level_decl(child, source: bytes, name: str, *, local: bool = Fals
     return None
 
 
-def _export_alias(node, source: bytes, exported: str) -> str | None:
-    clause = next(
-        (child for child in node.named_children if child.type == "export_clause"), None
-    )
-    if clause is None:
-        return None
-    for specifier in clause.named_children:
-        name = specifier.child_by_field_name("name")
-        alias = specifier.child_by_field_name("alias") or name
-        if name is not None and _node_text(source, alias) == exported:
-            return _node_text(source, name)
-    return None
-
-
 def _exported_decl_node(root, source: bytes, export_name: str):
     """Find a locally defined runtime export, including a local export alias."""
     local = None
     for child in root.named_children:
         if (
-            child.type != "export_statement"
+            not runtime_export(child, source)
             or child.child_by_field_name("source") is not None
         ):
             continue
         hit = _match_top_level_decl(child, source, export_name)
         if hit is not None and hit.type != _IDENT:
             return hit
-        alias = (
-            _export_alias(child, source, export_name)
-            if hit is None
-            else _node_text(source, hit)
-        )
-        local = alias or local
+        alias = export_alias(child, source, export_name) if hit is None else hit
+        if alias is not None:
+            local = _node_text(source, alias)
     return _local_declaration(root, source, local) if local is not None else None
 
 
@@ -259,6 +258,7 @@ class HelperSinkAnalysis:
         self.project_root = nearest_project_root(importer) if importer else None
         self.contexts = OrderedDict()
         self.cache = OrderedDict()
+        self.exports = OrderedDict()
 
     def resolve(self, importer: str, module: str) -> str | None:
         if self.project_root is None or not _is_project_module(module):
@@ -312,15 +312,85 @@ class HelperSinkAnalysis:
             self.cache.popitem(last=False)
         return result
 
-    def _summaries(self, path: str, target: _Callable, ancestry: tuple):
+    def _export_step(self, path, exported, depth):
+        if exported is None:
+            return _ExportBinding(path, None, None, depth), ()
         ctx = self.context(path)
         if ctx is None:
+            return None, None
+        route = export_route(ctx.root, ctx.module_names, exported)
+        if route.local is not None:
+            return _ExportBinding(path, route.local, exported, depth), ()
+        return None, route.hops
+
+    def _enqueue_exports(self, path, hops, depth, seen, pending) -> bool:
+        for module, exported in hops:
+            resolved = self.resolve(path, module)
+            if resolved is None:
+                return False
+            key = (resolved, exported)
+            if key in seen:
+                continue
+            if depth >= _BARREL_DEPTH:
+                return False
+            seen.add(key)
+            pending.append((*key, depth + 1))
+        return True
+
+    def _barrel_binding(self, path, exported, depth):
+        # Visit each export at its shortest depth so a diamond is evaluated once.
+        seen = {(path, exported)}
+        pending = deque([(path, exported, depth)])
+        resolved = None
+        work = 0
+        while pending:
+            path, exported, depth = pending.popleft()
+            binding, hops = self._export_step(path, exported, depth)
+            if binding is not None:
+                if resolved is not None and binding != resolved:
+                    return None
+                resolved = binding
+            if hops is None:
+                return None
+            work += len(hops)
+            if work > _BARREL_WORK_LIMIT or not self._enqueue_exports(
+                path, hops, depth, seen, pending
+            ):
+                return None
+        return resolved
+
+    def _cached_export(self, path, exported, depth=0):
+        key = (path, exported, depth)
+        if key not in self.exports:
+            self.exports[key] = self._barrel_binding(*key)
+        self.exports.move_to_end(key)
+        if len(self.exports) > _CACHE_LIMIT:
+            self.exports.popitem(last=False)
+        return self.exports[key]
+
+    def _resolve_across_barrels(self, path: str, target: _Callable):
+        binding = self._cached_export(path, target.exported)
+        if binding is not None and binding.local is None and target.method is not None:
+            binding = self._cached_export(binding.path, target.method, binding.depth)
+            target = _Callable(target.module, target.method)
+        if binding is None or binding.exported is None:
+            return None, None
+        ctx = self.context(binding.path)
+        if ctx is None:
+            return None, None
+        resolved = _Callable(
+            target.module, binding.exported, target.method, target.instance
+        )
+        return ctx, _resolve_target_callable(ctx.root, ctx.source, resolved)
+
+    def _summaries(self, path: str, target: _Callable, ancestry: tuple):
+        ctx, fn = self._resolve_across_barrels(path, target)
+        if ctx is None or fn is None:
             return ()
-        fn = _resolve_target_callable(ctx.root, ctx.source, target)
         label = (
             f"{target.exported}.{target.method}" if target.method else target.exported
         )
-        return _summarize_callable(ctx, fn, label, ancestry) if fn is not None else ()
+        return _summarize_callable(ctx, fn, label, ancestry)
 
 
 def _summarize_callable(
@@ -384,13 +454,7 @@ def _resolve_ctor_member(names, obj, method: str) -> _Callable | None:
     return _Callable(*imported, method, instance=True) if imported is not None else None
 
 
-def _resolve_callee_target(checker, callee) -> _Callable | None:
-    names = checker.ctx.module_names
-    if callee.type == _IDENT:
-        binding = names.import_binding(callee)
-        return _Callable(*binding) if binding is not None else None
-    if callee.type != "member_expression":
-        return None
+def _resolve_member_callee(checker, names, callee) -> _Callable | None:
     obj = unwrap(callee.child_by_field_name("object"))
     prop = callee.child_by_field_name("property")
     if obj is None or prop is None:
@@ -403,7 +467,20 @@ def _resolve_callee_target(checker, callee) -> _Callable | None:
             if binding[1] == "*"
             else _Callable(*binding, method)
         )
+    di_binding = resolve_this_field_binding(names, obj, checker.source)
+    if di_binding is not None:
+        return _Callable(*di_binding, method, instance=True)
     return _resolve_ctor_member(names, obj, method)
+
+
+def _resolve_callee_target(checker, callee) -> _Callable | None:
+    names = checker.ctx.module_names
+    if callee.type == _IDENT:
+        binding = names.import_binding(callee)
+        return _Callable(*binding) if binding is not None else None
+    if callee.type == "member_expression":
+        return _resolve_member_callee(checker, names, callee)
+    return None
 
 
 def check_project_helper_sink(checker, node, callee, args) -> None:

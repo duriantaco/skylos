@@ -148,6 +148,16 @@ def _imported_member(source: str | None, imported: str | None):
     return source, "*" if imported in {"*", "default"} else imported
 
 
+def _writes_member(node) -> bool:
+    target = unwrap(
+        node.child_by_field_name("left") or node.child_by_field_name("argument")
+    )
+    return target is not None and target.type in {
+        "member_expression",
+        "subscript_expression",
+    }
+
+
 class JsModuleNames:
     """Declarations and module bindings of one TS/JS file."""
 
@@ -189,11 +199,11 @@ class JsModuleNames:
         table = self.bindings
         return not table.dynamic_scope and table.unbound(name)
 
-    def is_global_at(self, ident) -> bool:
+    def is_global_at(self, ident, *, allow_member_writes: bool = False) -> bool:
         """Whether an identifier can only refer to a global at this use."""
         name = self.text(ident)
         table = self.bindings
-        if table.dynamic_scope or name in table.assigned:
+        if table.dynamic_scope or self._global_reassigned(name, allow_member_writes):
             return False
         for entry, declared in zip(
             table.bindings.get(name, ()), table.declaration_nodes.get(name, ())
@@ -202,6 +212,16 @@ class JsModuleNames:
             if scope is None or _contains(scope, ident):
                 return False
         return True
+
+    def _global_reassigned(self, name: str, allow_member_writes: bool) -> bool:
+        if name not in self.bindings.assigned:
+            return False
+        if not allow_member_writes:
+            return True
+        return any(
+            not _writes_member(node)
+            for node in self.bindings.assignment_nodes.get(name, ())
+        )
 
     def string(self, node) -> str | None:
         """The value of a string literal without escape sequences."""
@@ -323,7 +343,11 @@ class JsModuleNames:
             return None
         obj = unwrap(callee.child_by_field_name("object"))
         prop = callee.child_by_field_name("property")
-        bound = self.module_member(obj) if obj is not None and obj.type == _IDENTIFIER else None
+        bound = (
+            self.module_member(obj)
+            if obj is not None and obj.type == _IDENTIFIER
+            else None
+        )
         if prop is None or bound is None or bound[1] != "*":
             return None
         return bound[0], self.text(prop)

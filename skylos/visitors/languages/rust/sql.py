@@ -17,6 +17,10 @@ REMOTE_SOURCES = frozenset({REMOTE_SOURCE})
 TEXT_KINDS = {TEXT, REMOTE_TEXT}
 BUILDER = "sqlx::QueryBuilder"
 SQLX_EXECUTOR = "sqlx::Executor"
+DIESEL_QUERY = "diesel::query_builder::SqlQuery"
+_DIESEL_EXEC_METHODS = frozenset(
+    {"execute", "load", "get_result", "get_results", "first", "optional"}
+)
 # A pending cursor or future carries only the sources in the SQL text. Bound
 # arguments and the data returned by the database never become SQL sources.
 FUTURE = "sql_query_future:"
@@ -297,6 +301,8 @@ def function(api, args, state):
             return Value(kind="mysql_async::Pool")
         if api == "mysql_async::Conn::new":
             return pending_value("mysql_async::Conn")
+    if api in {"diesel::sql_query", "diesel::query_builder::sql_query"} and len(args) == 1:
+        return Value(kind=DIESEL_QUERY, sources=sql_sources(args[0]))
     if not api.startswith("sqlx::"):
         return None
     if api == "sqlx::AssertSqlSafe" and len(args) == 1:
@@ -343,6 +349,14 @@ def method(receiver, name, args, state):
     kind, arity = receiver.kind, len(args)
     if not kind or receiver.items:
         return None
+    if kind == DIESEL_QUERY:
+        if name == "bind" and arity == 1:
+            return receiver
+        if name == "sql" and arity == 1:
+            return replace(receiver, sources=receiver.sources | sql_sources(args[0]))
+        if name in _DIESEL_EXEC_METHODS and arity == 1:
+            prefix = FUTURE if trait_in_scope(state, "diesel_async::RunQueryDsl") else EXECUTED
+            return Value(kind=prefix + DIESEL_QUERY + "::" + name, sources=receiver.sources)
     if kind in MYSQL_TYPES:
         return mysql_method(receiver, name, args, state)
     if (

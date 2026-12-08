@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ._pattern_imports import node_text as _text
-from .js_module_names import JsModuleNames, unwrap
+from .js_module_names import JsModuleNames, call_arguments, unwrap
 
 _FUNC_NODES = frozenset(
     {
@@ -18,6 +18,8 @@ _INHERITED_PROTOTYPE_KEYS = frozenset({"__proto__", "constructor"})
 _PROTOTYPE_KEYS = _INHERITED_PROTOTYPE_KEYS | {"prototype"}
 _IDENT = "identifier"
 _SUBSCRIPT = "subscript_expression"
+_ARRAY_PATTERN = "array_pattern"
+_FIELD_RIGHT = "right"
 
 
 def _fn_name(fn_node, source: bytes) -> str:
@@ -32,11 +34,56 @@ def _fn_name(fn_node, source: bytes) -> str:
     return ""
 
 
-def _loop_key(loop_node):
+def _is_object_entries_call(node, names: JsModuleNames) -> bool:
+    expr = unwrap(node)
+    if expr is None or expr.type != "call_expression":
+        return False
+    callee = unwrap(expr.child_by_field_name("function"))
+    if callee is None or callee.type != "member_expression" or not call_arguments(expr):
+        return False
+    obj = unwrap(callee.child_by_field_name("object"))
+    prop = callee.child_by_field_name("property")
+    return (
+        obj is not None
+        and prop is not None
+        and names.text(obj) == "Object"
+        and names.text(prop) == "entries"
+        and names.is_global_at(obj)
+    )
+
+
+def _entries_key(loop_node, pattern, names: JsModuleNames):
+    operator = loop_node.child_by_field_name("operator")
+    if operator is None or operator.type != "of":
+        return None
+    if not _is_object_entries_call(loop_node.child_by_field_name(_FIELD_RIGHT), names):
+        return None
+    first = next(
+        (child for child in pattern.children[1:] if child.type != "comment"), None
+    )
+    return first if first is not None and first.type == _IDENT else None
+
+
+def _loop_key(loop_node, names: JsModuleNames):
     if loop_node.type != "for_in_statement":
         return None
     left = loop_node.child_by_field_name("left")
-    return left if left is not None and left.type == _IDENT else None
+    if left is None:
+        return None
+    if left.type == _IDENT:
+        return left
+    if left.type == _ARRAY_PATTERN:
+        return _entries_key(loop_node, left, names)
+    return None
+
+
+def _loop_decl_is_const(key) -> bool:
+    parent = key.parent
+    if parent is None:
+        return False
+    if parent.type == _ARRAY_PATTERN and parent.parent is not None:
+        parent = parent.parent
+    return any(child.type == "const" for child in parent.children)
 
 
 def _is_key_ident(
@@ -44,11 +91,13 @@ def _is_key_ident(
 ) -> bool:
     if node is None or node.type != _IDENT or names.text(node) != names.text(key):
         return False
-    # A subscript write records both its object and its index in assigned.
-    # A const loop binding still has the same key at the comparison and write.
-    immutable = any(child.type == "const" for child in key.parent.children)
-    binding = names.binding(node, allow_assigned=immutable)
-    return not require_binding if binding is None else binding[-1].id == key.id
+    pattern = key.parent
+    destructured = pattern is not None and pattern.type == _ARRAY_PATTERN
+    allow_assigned = _loop_decl_is_const(key) or (destructured and not require_binding)
+    binding = names.binding(node, allow_assigned=allow_assigned)
+    if binding is None:
+        return not (require_binding or destructured)
+    return binding[-1].id == (pattern.id if destructured else key.id)
 
 
 def _assignment_writes_key(assign_node, key, names: JsModuleNames) -> tuple[bool, bool]:
@@ -104,7 +153,7 @@ def _iter_loop_body(loop_node):
 
 def _comparison_domain(node, op: str, truth: bool, key, names: JsModuleNames):
     left = unwrap(node.child_by_field_name("left"))
-    right = unwrap(node.child_by_field_name("right"))
+    right = unwrap(node.child_by_field_name(_FIELD_RIGHT))
     for candidate, literal in ((left, right), (right, left)):
         if _is_key_ident(candidate, key, names, require_binding=True):
             value = names.string(literal)
@@ -139,7 +188,7 @@ def _logical_key_domain(
         node.child_by_field_name("left"), truth, key, names, depth + 1
     )
     b, blocked_b = _key_domain(
-        node.child_by_field_name("right"), truth, key, names, depth + 1
+        node.child_by_field_name(_FIELD_RIGHT), truth, key, names, depth + 1
     )
     if truth == (op == "&&"):
         allowed = b if a is None else a if b is None else a & b
@@ -256,7 +305,7 @@ def _check_function_proto(fn_node, names: JsModuleNames, file_path: str) -> dict
         node = stack.pop()
         if node is not body and node.type in _FUNC_NODES:
             continue
-        key = _loop_key(node)
+        key = _loop_key(node, names)
         if key is not None:
             hit = _inspect_loop(node, key, self_name, names)
             if hit is not None:

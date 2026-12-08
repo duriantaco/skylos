@@ -1,42 +1,35 @@
-"""Link request handlers to explicitly resolved cross-file helpers in their crate."""
+"""Link request handlers to explicitly resolved cross-file and cross-crate Rust helpers.
+
+Supports:
+- Free `pub`/`pub(crate)`/`pub(super)` functions within a crate and `pub` functions
+  across workspace library crates.
+- Inherent `impl Type { pub fn method(&self, ...) }` methods on project structs/enums.
+- Up to 2-hop cross-file call chains (e.g., `handler -> service -> repo -> sink`).
+"""
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter
 from dataclasses import dataclass
 
 from . import reqwest
-from .danger import (
-    _INERT_ATTRIBUTES,
-    _dedupe_findings,
-    _ScopeAttributes,
-    analyze_security_flow,
-    is_async_function,
+from ._project_security_index import (
+    ExportEntry,
+    ProjectIndex,
+    index_project,
+    resolve_caller_targets,
 )
+from .danger import _dedupe_findings, analyze_security_flow, is_async_function
 
-_SINK_FILE_HINTS = (
-    b"reqwest",
-    b"sqlx",
-    b"diesel",
-    b"rusqlite",
-    b"postgres",
-    b"mysql",
-    b"Command",
-    b"fs::",
-    b"File::",
-    b"OpenOptions",
-    b"Redirect",
-    b"Html",
-    b"HttpResponse",
-)
 _CROSS_FILE_RULES = frozenset(
     {"SKY-D211", "SKY-D212", "SKY-D215", "SKY-D216", "SKY-D228", "SKY-D230"}
 )
-_EXPORT_VIS = frozenset({b"pub", b"pub(crate)", b"pub(super)"})
 
 
-def _module_api(path):
-    return "::".join(("@crate", *path))
+@dataclass
+class SiblingBindings:
+    roots: dict
+    helpers: dict
 
 
 def _reqwest_return(value):
@@ -50,197 +43,91 @@ def _reqwest_return(value):
     return True
 
 
-@dataclass
-class SiblingBindings:
-    roots: dict
-    helpers: dict
-
-
-@dataclass
-class _BindingState:
-    project: object
-    bases: dict
-    exports: dict
-    pending: list
-
-
-def _has_non_inert_attr(node, reader: _ScopeAttributes) -> bool:
-    prev = node.prev_named_sibling
-    while prev and prev.type in {"attribute_item", "line_comment", "block_comment"}:
-        if prev.type == "attribute_item":
-            attr = next(iter(prev.named_children), None)
-            name = next(iter(attr.named_children), None) if attr is not None else None
-            if reader.text(name) not in _INERT_ATTRIBUTES:
-                return True
-        prev = prev.prev_named_sibling
-    return False
-
-
-def _ordinary_items(root):
-    """Unconditional source items with no attribute that can replace the item."""
-    reader = _ScopeAttributes(root.text)
-    for node, conditional, _, _ in reader.scope_entries(root):
-        if not conditional and not _has_non_inert_attr(node, reader):
-            yield node
-
-
-def _conditional_root(root) -> bool:
-    for child in root.named_children:
-        if child.type == "inner_attribute_item" and child.named_children:
-            attr = child.named_children[0]
-            if attr.named_children and attr.named_children[0].text in {b"cfg_attr", b"cfg"}:
-                return True
-    return False
-
-
-def _file_may_contain_sink(source: bytes) -> bool:
-    return any(hint in source for hint in _SINK_FILE_HINTS)
-
-
-def _record_mod_decl(node, item, name: str, module, state: _BindingState) -> None:
-    if node.child_by_field_name("body") is not None:
-        return
-    target = item.target
-    possible = {module.directory / f"{name}.rs", module.directory / name / "mod.rs"}
-    if target is not None and {p for p in possible if p in state.project.files} == {target.file}:
-        state.bases[name] = _module_api(target.path)
-        state.pending.append(target)
-
-
-def _record_exported_fn(node, item, state: _BindingState) -> None:
-    visibility = next((c for c in node.named_children if c.type == "visibility_modifier"), None)
-    if visibility and b"".join(visibility.text.split()) in _EXPORT_VIS:
-        state.exports[item] = node
-
-
-def _record_module_item(node, module, state: _BindingState, *, may_sink: bool) -> None:
-    if node.type not in {"function_item", "mod_item"}:
-        return
-    name_node = node.child_by_field_name("name")
-    if name_node is None:
-        return
-    name = name_node.text.decode("utf-8", "replace")
-    items = module.items.get(name, ())
-    if len(items) != 1:
-        return
-    if node.type == "mod_item":
-        _record_mod_decl(node, items[0], name, module, state)
-    elif may_sink:
-        _record_exported_fn(node, items[0], state)
-
-
-def _load_clean_module_root(project, module, selected, roots):
-    if module is None or project.files[module.file] not in selected or module in roots:
-        return None
-    root = project.source_tree(module.file)
-    if (
-        root is None
-        or root.has_error
-        or module.opaque
-        or _conditional_root(root)
-        or len(project.modules_by_file[module.file]) != 1
-    ):
-        return None
-    return root
-
-
-def _module_bindings(project, selected):
-    """Use only ordinary mod declarations and already scanned Cargo sources."""
-    roots = {}
-    exports = {}
-    pending = [crate.root for crate in project.crates if crate.kind in {"lib", "bin"}]
-    while pending:
-        module = pending.pop()
-        root = _load_clean_module_root(project, module, selected, roots)
-        if root is None:
-            continue
-        bases = {"crate": "@crate", "self": _module_api(module.path)}
-        if module.parent:
-            bases["super"] = _module_api(module.parent.path)
-        roots[module] = bases
-        state = _BindingState(project=project, bases=bases, exports=exports, pending=pending)
-        may_sink = _file_may_contain_sink(root.text)
-        for node in _ordinary_items(root):
-            _record_module_item(node, module, state, may_sink=may_sink)
-    return roots, exports
-
-
-def _resolve_single_target(project, caller, segments, local, exports):
-    resolved = project.resolve(caller, segments, local=local)
-    if len(resolved) != 1 or resolved[0][0] != "item":
-        return None
-    target = resolved[0][1]
-    if target in exports and caller.file != target.file and caller.crate is target.module.crate:
-        return target
-    return None
-
-
-def _iter_caller_refs(project):
-    for item in project.uses:
-        if item.kind == "use" and not item.cfg:
-            yield item.module, item.path, None
-    for ref in project.path_refs:
-        yield ref.module, ref.segments, ref.local
-
-
-def _resolve_caller_targets(project, roots, exports):
-    names = {item.name for item in exports}
-    targets = defaultdict(set)
-    for caller, segments, local in _iter_caller_refs(project):
-        if caller not in roots or not segments or segments[-1] not in names:
-            continue
-        target = _resolve_single_target(project, caller, segments, local, exports)
-        if target is not None:
-            targets[caller].add(target)
-    return targets
-
-
 def _filter_helper_sinks(effects, key: int) -> dict[int, set[tuple[str, str]]]:
     sinks: dict[int, set[tuple[str, str]]] = {}
-    for idx, entries in effects.get(key, {}).items():
+    for param_i, entries in effects.get(key, {}).items():
         kept = {
             (rule, via)
             for rule, via in entries
             if rule in _CROSS_FILE_RULES and (rule != "SKY-D216" or reqwest.has_dispatch(via))
         }
         if kept:
-            sinks[idx] = kept
+            sinks[param_i] = kept
     return sinks
 
 
-def _build_caller_helpers(items, exports, summaries):
+def _build_caller_helpers(entries: set[ExportEntry], summaries: dict) -> dict:
     helpers = {}
-    for item in items:
-        key = exports[item].start_byte
-        returns, effects = summaries[item.file]
+    target_counts = Counter(entry.api_path for entry in entries)
+    for entry in entries:
+        if target_counts[entry.api_path] != 1 or entry.file not in summaries:
+            continue
+        key = entry.node.start_byte
+        returns, effects = summaries[entry.file]
         sinks = _filter_helper_sinks(effects, key)
         returned = returns.get(key)
         if not _reqwest_return(returned):
             returned = None
         if not sinks and returned is None:
             continue
-        path = (*item.module.path, item.name)
-        helpers[_module_api(path)] = (
-            "::".join(path),
+        helpers[entry.api_path] = (
+            entry.display_name,
             key,
             sinks,
             returned,
-            is_async_function(exports[item]),
+            is_async_function(entry.node),
         )
     return helpers
 
 
-def _summarize_target_files(project, targets):
-    summaries = {}
-    for target in set().union(*targets.values()):
-        if target.file in summaries:
-            continue
-        tree = project.source_tree(target.file)
+def _merge_summary(existing, returns, effects):
+    if existing is None:
+        return dict(returns), {k: {i: set(v) for i, v in m.items()} for k, m in effects.items()}
+    merged_ret, merged_eff = existing
+    merged_ret.update(returns)
+    for key, param_map in effects.items():
+        dst = merged_eff.setdefault(key, {})
+        for param_i, entries in param_map.items():
+            dst.setdefault(param_i, set()).update(entries)
+    return merged_ret, merged_eff
+
+
+def _summarize_direct_files(idx: ProjectIndex, targets: dict[object, set[ExportEntry]]) -> dict:
+    summaries: dict = {}
+    direct_files = {
+        entry.file
+        for entries in targets.values()
+        for entry in entries
+        if entry.file in idx.sink_hint_files
+    }
+    for fpath in direct_files:
+        tree = idx.project.source_tree(fpath)
         flow = analyze_security_flow(
-            tree, project.files[target.file], tree.text, siblings=SiblingBindings({}, {})
+            tree, idx.project.files[fpath], tree.text, siblings=SiblingBindings({}, {})
         )
-        summaries[target.file] = flow.http_returns, flow.summaries
+        summaries[fpath] = _merge_summary(None, flow.http_returns, flow.summaries)
     return summaries
+
+
+def _propagate_second_hop(idx: ProjectIndex, targets: dict, summaries: dict) -> None:
+    targeted_files = {entry.file for entries in targets.values() for entry in entries}
+    propagated = {}
+    for mid_caller, entries in targets.items():
+        if mid_caller.file not in targeted_files:
+            continue
+        helpers = _build_caller_helpers(entries, summaries)
+        if not helpers:
+            continue
+        tree = idx.project.source_tree(mid_caller.file)
+        flow = analyze_security_flow(
+            tree,
+            idx.project.files[mid_caller.file],
+            tree.text,
+            siblings=SiblingBindings(idx.roots[mid_caller], helpers),
+        )
+        propagated[mid_caller.file] = flow.http_returns, flow.summaries
+    for path, (returns, effects) in propagated.items():
+        summaries[path] = _merge_summary(summaries.get(path), returns, effects)
 
 
 def _scan_caller_with_helpers(project, caller, bases, helpers) -> list[dict]:
@@ -259,21 +146,22 @@ def _scan_caller_with_helpers(project, caller, bases, helpers) -> list[dict]:
 
 
 def sibling_security_findings(project, selected) -> list[dict]:
-    """Trace request handlers into explicitly resolved cross-file helpers in the same crate."""
+    """Trace request handlers into resolved cross-file, cross-crate, and `impl` helpers."""
     if project is None or not project.complete:
         return []
-    roots, exports = _module_bindings(project, selected)
-    if not exports:
+    idx = index_project(project, selected)
+    if not idx.fn_exports and not idx.type_methods:
         return []
-    targets = _resolve_caller_targets(project, roots, exports)
+    targets = resolve_caller_targets(idx)
     if not targets:
         return []
-    summaries = _summarize_target_files(project, targets)
+    summaries = _summarize_direct_files(idx, targets)
+    _propagate_second_hop(idx, targets, summaries)
     findings: list[dict] = []
-    for caller, items in targets.items():
-        helpers = _build_caller_helpers(items, exports, summaries)
+    for caller, entries in targets.items():
+        helpers = _build_caller_helpers(entries, summaries)
         if helpers:
-            findings.extend(_scan_caller_with_helpers(project, caller, roots[caller], helpers))
+            findings.extend(_scan_caller_with_helpers(project, caller, idx.roots[caller], helpers))
     return _dedupe_findings(findings)
 
 
