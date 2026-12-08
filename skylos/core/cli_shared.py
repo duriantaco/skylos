@@ -207,6 +207,8 @@ def get_git_changed_files(
         files = []
         seen = set()
         for line in output.splitlines():
+            # Git quotes non-ASCII names as octal escapes by default; the
+            # callers disable core.quotepath so these are literal paths.
             full_path = pathlib.Path(repo_root) / line
             if (
                 pathlib.Path(line).name != ".env"
@@ -223,7 +225,9 @@ def get_git_changed_files(
         # Worktree diffs run the repository's clean filters; neutralize every
         # configured filter/diff driver or refuse (a refusal raises so the
         # strict-base path surfaces it).
-        cmd = worktree_safe_git_command(args, root)
+        cmd = worktree_safe_git_command(
+            args, root, extra_overrides=("core.quotepath=false",)
+        )
         if cmd is None:
             raise ValueError(
                 "the repository configures Git content filters that could "
@@ -235,7 +239,7 @@ def get_git_changed_files(
             stderr=subprocess.DEVNULL,
             timeout=timeout,
             env=read_only_git_environment(),
-        ).decode("utf-8")
+        ).decode("utf-8", errors="surrogateescape")
 
     try:
         repo_root = pathlib.Path(
@@ -264,12 +268,15 @@ def get_git_changed_files(
         output = _safe_diff(["diff", "--name-only", "HEAD"], repo_root, 30)
         try:
             untracked_output = subprocess.check_output(
-                read_only_git_command(["ls-files", "--others", "--exclude-standard"]),
+                read_only_git_command(
+                    ["ls-files", "--others", "--exclude-standard"],
+                    config_overrides=("core.quotepath=false",),
+                ),
                 cwd=repo_root,
                 stderr=subprocess.DEVNULL,
                 timeout=30,
                 env=read_only_git_environment(),
-            ).decode("utf-8")
+            ).decode("utf-8", errors="surrogateescape")
         except Exception:
             untracked_output = ""
 

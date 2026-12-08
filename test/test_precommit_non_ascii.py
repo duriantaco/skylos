@@ -91,6 +91,18 @@ def test_git_context_diff_keeps_cjk_text(repo_with_cjk_change):
     assert "+# 中文註解 😀" in diff
 
 
+def test_changed_file_discovery_keeps_non_ascii_paths(repo_with_cjk_change):
+    repo = repo_with_cjk_change
+    untracked = repo / "新增文件.py"
+    untracked.write_bytes(b"Z = 3\n")
+
+    files = cli.get_git_changed_files(repo)
+
+    assert repo / "app.py" in files
+    assert repo / "café.py" in files
+    assert untracked in files
+
+
 def test_per_file_diff_keeps_cp1252_and_utf8_lines(repo, monkeypatch):
     path = repo / "app.ts"
     path.write_bytes("// Status – ready\n".encode("cp1252"))

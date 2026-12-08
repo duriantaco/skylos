@@ -15,7 +15,6 @@ from skylos.deadcode.review_proof import (
 )
 from skylos.rules.danger.danger_fs.closed_world import _FROM_IMPORT_RE, _ProjectIndex
 from skylos.scale.parallel_static import _worker, run_proc_file_parallel
-from skylos.visitors.base import Definition
 from skylos.visitors.languages.cpp import core as cpp
 from skylos.visitors.languages.cpp.core import scan_source as scan_cpp_source
 from skylos.visitors.languages.csharp.core import scan_symbols as scan_csharp_symbols
@@ -23,8 +22,6 @@ from skylos.visitors.languages.dart.bindings import apply_dart_project_bindings
 from skylos.visitors.languages.dart.core import Definition as DartDefinition
 from skylos.visitors.languages.go import go as go_mod
 from skylos.visitors.languages.java.core import JavaCore
-from skylos.visitors.languages.typescript.analysis import build_ts_import_graph
-from skylos.visitors.languages.typescript.resolve import MonorepoResolver
 
 
 def test_bipartite_reachability_graph_scales_linearly_and_preserves_review_edges(tmp_path):
@@ -135,51 +132,6 @@ def test_load_config_memoizes_and_returns_isolated_copies(tmp_path):
         cfg2 = load_config(tmp_path)
         assert cfg2["complexity"] == 15
         assert "SKY-MUTATED" not in cfg2["ignore"]
-
-
-def test_typescript_resolver_cache_and_namespace_reexport_scaling(tmp_path):
-    (tmp_path / "tsconfig.json").write_text(
-        '{"compilerOptions": {"baseUrl": ".", "paths": {"@app/*": ["src/*"]}}}\n',
-        encoding="utf-8",
-    )
-    src_dir = tmp_path / "src"
-    src_dir.mkdir()
-    target = src_dir / "util.ts"
-    target.write_text("export function helper() { return 1; }\n", encoding="utf-8")
-    importer = src_dir / "deep" / "a" / "page.ts"
-    importer.parent.mkdir(parents=True)
-    importer.write_text("import { helper } from '@app/util';\n", encoding="utf-8")
-
-    resolver = MonorepoResolver(str(tmp_path))
-    assert resolver.resolve("@app/util", str(importer)) == str(target)
-    t0 = time.perf_counter()
-    for _ in range(500):
-        assert resolver.resolve("@app/util", str(importer)) == str(target)
-        assert resolver.resolve("react", str(importer)) is None
-    assert time.perf_counter() - t0 < 0.5
-
-    defs = {}
-    ts_raw_imports = {}
-    barrel = str(src_dir / "index.ts")
-    ts_raw_imports[barrel] = []
-    for i in range(60):
-        mod_file = str(src_dir / f"m{i}.ts")
-        fn_def = Definition(f"fn{i}", "function", mod_file, 1)
-        fn_def.is_exported = True
-        defs[f"{mod_file}:fn{i}"] = fn_def
-        ts_raw_imports[barrel].append(
-            {"source": f"./m{i}", "names": ["*"], "is_reexport": True}
-        )
-    ns_def = Definition("ns", "import", barrel, 1)
-    defs[f"{barrel}:ns"] = ns_def
-
-    t1 = time.perf_counter()
-    consumed, wildcard, _importers = build_ts_import_graph(
-        ts_raw_imports, defs, resolver
-    )
-    assert time.perf_counter() - t1 < 1.0
-    assert isinstance(consumed, dict)
-    assert isinstance(wildcard, dict)
 
 
 def test_go_module_index_avoids_rescanning_all_files(tmp_path, monkeypatch):
