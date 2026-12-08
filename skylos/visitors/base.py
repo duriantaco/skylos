@@ -2366,6 +2366,7 @@ class Visitor(ast.NodeVisitor):
         self._complexity_stack.append(1)
 
         prev_alias = dict(self.alias)
+        prev_alias_lines = dict(self._alias_binding_lines)
         self.current_function_scope.append(node.name)
         self._function_node_stack.append(node)
         self.local_var_maps.append({})
@@ -2495,6 +2496,7 @@ class Visitor(ast.NodeVisitor):
             self._type_parameter_scope_stack.pop()
 
         self.alias = prev_alias
+        self._alias_binding_lines = prev_alias_lines
         self._current_function_qname = prev_function_qname
         self._nonlocal_names = prev_nonlocals
         self._global_names = prev_globals

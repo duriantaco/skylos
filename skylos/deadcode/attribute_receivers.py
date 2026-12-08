@@ -185,13 +185,17 @@ class AttributeReceiverEvidence:
         accesses = self.facts.receivers.get(attr)
         if not accesses:
             return False
-        if self.module_by_file.get(str(definition.filename)) == owner:
+        module_member = self.module_by_file.get(str(definition.filename)) == owner
+        if definition.type == "function":
+            # A callback can receive a project module from outside the scan.
+            # Keep uncertain reads even when the module has no local imports.
+            return module_member and all(
+                kind == "name" and self.is_external_module(target)
+                for kind, target in accesses
+            )
+        if module_member:
             reach = self._reaches_module_variable
-        elif (
-            definition.type == "variable"
-            and owner in self._classes
-            and self._is_closed(owner)
-        ):
+        elif owner in self._classes and self._is_closed(owner):
             reach = self._reaches_class_variable
         else:
             return False
