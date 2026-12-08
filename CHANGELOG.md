@@ -4,6 +4,7 @@
 
 ### Bug Fixes
 
+* **typescript:** resolve wildcard `paths` targets on Windows, so a monorepo alias such as `@app/*` → `src/*` no longer leaves imports unresolved.
 * **git:** discover non-ASCII changed file names in the `--changed` scopes, so `skylos debt --changed` and agent changed-scope scans no longer skip them.
 * **git:** handle Unicode file names and staged text on Windows in `skylos agent pre-commit`, including partially staged files.
 * **danger:** keep prefix aliases in their declaration scope, reject ambiguous separator imports and captured reassignments, and bound tuple and string proof expansion without suppressing unresolved path findings.

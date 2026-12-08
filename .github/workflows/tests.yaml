@@ -46,6 +46,12 @@ jobs:
         shell: bash
         run: .venv/Scripts/python.exe -m pytest -q test/test_precommit_non_ascii.py
 
+      - name: Verify tsconfig path aliases on Windows
+        shell: bash
+        run: >-
+          .venv/Scripts/python.exe -m pytest -q
+          test/test_typescript_resolve.py -k tsconfig_wildcard_alias
+
   test_matrix:
     name: test-matrix (${{ matrix.install_target }}, shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
