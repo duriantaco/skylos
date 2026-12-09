@@ -4,6 +4,7 @@
 
 ### Bug Fixes
 
+* **typescript:** spell package entry points and `index.*` fallbacks with native path separators on Windows, so `MonorepoResolver.resolve` returns the same path as `str(Path)` and the resolver tests pass there.
 * **done:** stop reporting lost test cases and assertions when an unchanged Python test is shadowed by a later definition with the same name.
 * **typescript:** resolve wildcard `paths` targets on Windows, so a monorepo alias such as `@app/*` → `src/*` no longer leaves imports unresolved.
 * **git:** discover non-ASCII changed file names in the `--changed` scopes, so `skylos debt --changed` and agent changed-scope scans no longer skip them.

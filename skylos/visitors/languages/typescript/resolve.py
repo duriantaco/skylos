@@ -12,7 +12,7 @@ from skylos.visitors.languages.typescript.workspace import (
     discover_workspace_inventory,
 )
 
-_SOURCE_FILE_SUFFIXES = (
+_SOURCE_EXTENSIONS = (
     ".ts",
     ".tsx",
     ".js",
@@ -21,14 +21,14 @@ _SOURCE_FILE_SUFFIXES = (
     ".cts",
     ".mjs",
     ".cjs",
-    "/index.ts",
-    "/index.tsx",
-    "/index.js",
-    "/index.jsx",
-    "/index.mts",
-    "/index.cts",
-    "/index.mjs",
-    "/index.cjs",
+)
+
+# The ``index.*`` entries are appended to a candidate directory, so they need
+# the platform separator: a hard-coded "/" produces ``dir/index.ts`` on
+# Windows, which ``os.path.isfile`` accepts but callers never see spelled the
+# same way as the path they compare against.
+_SOURCE_FILE_SUFFIXES = _SOURCE_EXTENSIONS + tuple(
+    os.sep + "index" + extension for extension in _SOURCE_EXTENSIONS
 )
 
 _DECLARED_WORKSPACE_SOURCES = {
@@ -547,7 +547,7 @@ def _resolve_from_pkg_dir(pkg_dir: str, subpath: str | None = None) -> str | Non
         "index.mjs",
         "index.cjs",
     ):
-        candidate = os.path.join(pkg_dir, entry)
+        candidate = os.path.normpath(os.path.join(pkg_dir, entry))
         if os.path.isfile(candidate):
             return candidate
 

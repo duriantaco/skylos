@@ -440,6 +440,42 @@ def test_package_local_tsconfig_paths_override_root_in_monorepo(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows path separators")
+def test_workspace_directory_entry_uses_native_separators(tmp_path):
+    _write(
+        tmp_path / "package.json",
+        json.dumps({"name": "@w/root", "workspaces": ["packages/*"]}),
+    )
+    package = tmp_path / "packages" / "core"
+    _write(package / "package.json", json.dumps({"name": "@w/core", "main": "./src"}))
+    target = package / "src" / "index.ts"
+    importer = tmp_path / "packages" / "app" / "src" / "main.ts"
+    _write(target, "export const core = 1;")
+    _write(importer, "import { core } from '@w/core';")
+
+    resolver = MonorepoResolver(str(tmp_path))
+
+    assert resolver.resolve("@w/core", str(importer)) == str(target)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows path separators")
+def test_tsconfig_wildcard_directory_index_uses_native_separators(tmp_path):
+    _write(
+        tmp_path / "tsconfig.json",
+        json.dumps(
+            {"compilerOptions": {"baseUrl": ".", "paths": {"@app/*": ["src/*"]}}}
+        ),
+    )
+    target = tmp_path / "src" / "feature" / "index.ts"
+    importer = tmp_path / "src" / "main.ts"
+    _write(target, "export const feature = 1;")
+    _write(importer, "import { feature } from '@app/feature';")
+
+    resolver = MonorepoResolver(str(tmp_path))
+
+    assert resolver.resolve("@app/feature", str(importer)) == str(target)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows path separators")
 def test_tsconfig_wildcard_alias_resolves_with_native_separators(tmp_path):
     _write(
         tmp_path / "tsconfig.json",
