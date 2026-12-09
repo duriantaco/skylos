@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"skylos/engines/go/internal/output"
+	"skylos/engines/go/internal/vta"
 )
 
 type reachabilityFile struct {
@@ -19,15 +20,22 @@ type reachabilityFile struct {
 
 type pkgReachability struct {
 	pkgKey      string
+	pkgDir      string
+	pkg         *types.Package
+	info        *types.Info
 	files       []reachabilityFile
 	defs        map[string]*Def
 	owners      map[*ast.FuncDecl]string
+	vtaToGraph  map[string]string
 	roots       map[string]bool
 	edges       map[string]map[string]bool
 	refs        []Ref
 	unusedField []Def
 	quality     []output.Finding
 	complete    bool
+	opaque      bool
+	isMain      bool
+	isTestPkg   bool
 }
 
 // markFunctionReachability adds proof only for packages that fully type-check.
@@ -61,6 +69,14 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 	var completed []*pkgReachability
 	var fieldDefs []Def
 
+	allComplete := true
+	if project, ok := importer.(*projectSourceImporter); ok {
+		allComplete = len(project.incompleteDirs) == 0
+	}
+	anyOpaque := false
+	vtaInputs := make([]vta.PackageInput, 0, len(order))
+	vtaKeyToNode := map[string]string{}
+
 	for _, key := range order {
 		pkgFiles := packages[key]
 		packageDefs := map[string]*Def{}
@@ -74,7 +90,9 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 		result.Quality = append(result.Quality, pr.quality...)
 		if pr.complete {
 			completed = append(completed, pr)
-			preciseRefs = append(preciseRefs, pr.refs...)
+			if pr.opaque {
+				anyOpaque = true
+			}
 			for _, file := range pkgFiles {
 				preciseFiles[file.path] = true
 			}
@@ -88,6 +106,65 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 				for to := range targets {
 					globalEdges[from][to] = true
 				}
+			}
+			filePaths := make(map[*ast.File]string, len(pkgFiles))
+			asts := make([]*ast.File, 0, len(pkgFiles))
+			for _, f := range pkgFiles {
+				asts = append(asts, f.file)
+				filePaths[f.file] = f.path
+			}
+			vtaInputs = append(vtaInputs, vta.PackageInput{
+				Pkg:       pr.pkg,
+				Info:      pr.info,
+				Files:     asts,
+				FilePaths: filePaths,
+				PkgDir:    pr.pkgDir,
+				IsMain:    pr.isMain,
+				IsTestPkg: pr.isTestPkg,
+			})
+			for fk, gnode := range pr.vtaToGraph {
+				vtaKeyToNode[fk] = gnode
+			}
+		} else {
+			allComplete = false
+		}
+	}
+
+	// Run Variable Type Analysis across all complete packages to resolve
+	// interface method dispatch, function values, closures, and external escapes.
+	if len(vtaInputs) > 0 {
+		vtaGraph := vta.Build(fset, vtaInputs)
+		var resolved map[*ast.SelectorExpr]bool
+		if allComplete && !anyOpaque && !vtaGraph.Incomplete {
+			resolved = resolvedInterfaceSelectors(vtaGraph)
+		}
+		addInterfaceFallbackRoots(completed, globalRoots, resolved)
+		for callerFK, callees := range vtaGraph.Edges {
+			fromNode := vtaKeyToNode[callerFK]
+			if fromNode == "" {
+				continue
+			}
+			for calleeFK := range callees {
+				toNode := vtaKeyToNode[calleeFK]
+				if toNode == "" {
+					continue
+				}
+				if globalEdges[fromNode] == nil {
+					globalEdges[fromNode] = map[string]bool{}
+				}
+				globalEdges[fromNode][toNode] = true
+			}
+		}
+		for _, callees := range vtaGraph.InitEdges {
+			for calleeFK := range callees {
+				if toNode := vtaKeyToNode[calleeFK]; toNode != "" {
+					globalRoots[toNode] = true
+				}
+			}
+		}
+		for escFK := range vtaGraph.EscapedMethods {
+			if toNode := vtaKeyToNode[escFK]; toNode != "" {
+				globalRoots[toNode] = true
 			}
 		}
 	}
@@ -145,6 +222,7 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 	}
 
 	for _, pr := range completed {
+		preciseRefs = append(preciseRefs, pr.refs...)
 		for _, name := range pr.owners {
 			if def := pr.defs[name]; def != nil {
 				def.Reachability = "unreachable"
@@ -172,6 +250,7 @@ func analyzePackageReachability(pkgKey string, defs map[string]*Def, files []rea
 		Uses:       map[*ast.Ident]types.Object{},
 		Types:      map[ast.Expr]types.TypeAndValue{},
 		Selections: map[*ast.SelectorExpr]*types.Selection{},
+		Implicits:  map[ast.Node]types.Object{},
 	}
 	conf := types.Config{Importer: importer, Error: func(error) {}}
 	if project, ok := importer.(*projectSourceImporter); ok {
@@ -210,6 +289,7 @@ func analyzePackageReachability(pkgKey string, defs map[string]*Def, files []rea
 	edges := map[string]map[string]bool{}
 	owners := map[*ast.FuncDecl]string{}
 	ownerNodeKey := map[*ast.FuncDecl]string{}
+	vtaToGraph := map[string]string{}
 	for _, file := range files {
 		generated := generatedReachabilityFile(file)
 		isTest := strings.HasSuffix(file.path, "_test.go")
@@ -226,8 +306,15 @@ func analyzePackageReachability(pkgKey string, defs map[string]*Def, files []rea
 				graphNode = "__owner:" + pkgKey + ":" + name
 			}
 			ownerNodeKey[fn] = graphNode
-			if object := info.Defs[fn.Name]; object != nil && def != nil {
-				objects[object] = name
+			if object := info.Defs[fn.Name]; object != nil {
+				if def != nil {
+					objects[object] = name
+				}
+				if fnObj, ok := object.(*types.Func); ok {
+					if fk := vta.FuncKey(fnObj); fk != "" {
+						vtaToGraph[fk] = graphNode
+					}
+				}
 			}
 			if (isTest && (def == nil || !def.TestHelper)) || generated || fn.Body == nil || fn.Name.Name == "init" || (def != nil && def.IsExported) || hasExportDirective(fn) {
 				roots[graphNode] = true
@@ -252,25 +339,6 @@ func analyzePackageReachability(pkgKey string, defs map[string]*Def, files []rea
 				owner = ownerNodeKey[fn]
 			}
 			ast.Inspect(decl, func(node ast.Node) bool {
-				if iface, ok := node.(*ast.InterfaceType); ok && iface.Methods != nil {
-					for _, field := range iface.Methods.List {
-						for _, method := range field.Names {
-							for name, def := range defs {
-								if def.Type != "method" || !strings.HasSuffix(name, "."+method.Name) {
-									continue
-								}
-								if owner == "" {
-									roots[name] = true
-								} else {
-									if edges[owner] == nil {
-										edges[owner] = map[string]bool{}
-									}
-									edges[owner][name] = true
-								}
-							}
-						}
-					}
-				}
 				ident, ok := node.(*ast.Ident)
 				if !ok {
 					return true
@@ -299,13 +367,91 @@ func analyzePackageReachability(pkgKey string, defs map[string]*Def, files []rea
 			})
 		}
 	}
+	pr.pkgDir = files[0].pkgDir
+	pr.pkg = checkedPkg
+	pr.info = info
 	pr.owners = owners
+	pr.vtaToGraph = vtaToGraph
 	pr.roots = roots
 	pr.edges = edges
 	pr.refs = preciseRefs
 	pr.unusedField = collectUnusedStructFields(files, fset, info, false)
+	pr.opaque = vta.HasOpaqueImports(asts)
+	pr.isMain = files[0].file.Name.Name == "main"
+	pr.isTestPkg = strings.HasSuffix(files[0].file.Name.Name, "_test")
 	pr.complete = true
 	return pr
+}
+
+func resolvedInterfaceSelectors(graph *vta.Graph) map[*ast.SelectorExpr]bool {
+	selectors := map[*ast.SelectorExpr]bool{}
+	for call, known := range graph.ResolvedCalls {
+		if selector, ok := call.Fun.(*ast.SelectorExpr); ok && known && len(graph.CallTargets[call]) != 0 {
+			selectors[selector] = true
+		}
+	}
+	return selectors
+}
+
+type interfaceMethod struct {
+	iface *types.Interface
+	name  string
+}
+
+func interfaceReceiver(selection *types.Selection) *types.Interface {
+	if iface, ok := selection.Recv().Underlying().(*types.Interface); ok {
+		return iface
+	}
+	method, ok := selection.Obj().(*types.Func)
+	if !ok {
+		return nil
+	}
+	if recv := method.Type().(*types.Signature).Recv(); recv != nil {
+		iface, _ := recv.Type().Underlying().(*types.Interface)
+		return iface
+	}
+	return nil
+}
+
+func addInterfaceFallbackRoots(packages []*pkgReachability, roots map[string]bool, resolved map[*ast.SelectorExpr]bool) {
+	methods := map[string]bool{}
+	for _, pkg := range packages {
+		dispatched := map[interfaceMethod]bool{}
+		for selector, selection := range pkg.info.Selections {
+			if iface := interfaceReceiver(selection); iface != nil {
+				name := selection.Obj().Name()
+				if resolved[selector] {
+					dispatched[interfaceMethod{iface, name}] = true
+				} else {
+					methods[name] = true
+				}
+			}
+		}
+		for _, file := range pkg.files {
+			ast.Inspect(file.file, func(node ast.Node) bool {
+				iface, ok := node.(*ast.InterfaceType)
+				if !ok {
+					return true
+				}
+				if t, ok := pkg.info.TypeOf(iface).(*types.Interface); ok {
+					for i := 0; i < t.NumMethods(); i++ {
+						name := t.Method(i).Name()
+						if !dispatched[interfaceMethod{t, name}] {
+							methods[name] = true
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	for _, pkg := range packages {
+		for fn, name := range pkg.owners {
+			if fn.Recv != nil && methods[fn.Name.Name] && pkg.defs[name] != nil {
+				roots[name] = true
+			}
+		}
+	}
 }
 
 func projectObjectName(object types.Object, modulePath string, names map[string]bool, importer types.Importer) string {

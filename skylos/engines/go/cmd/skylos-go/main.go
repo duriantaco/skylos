@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -33,6 +34,8 @@ func main() {
 	switch os.Args[1] {
 	case "analyze":
 		analyze(os.Args[2:])
+	case "reachability":
+		reachability(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown command: %s\n\n", os.Args[1])
 		usage()
@@ -43,8 +46,44 @@ func main() {
 func usage() {
 	fmt.Fprintf(os.Stderr, `Usage:
   skylos-go analyze --root <path> --format json --skylos-version <ver>
+  skylos-go reachability --root <path> --targets <json>
   skylos-go --version
 `)
+}
+
+func reachability(args []string) {
+	fs := flag.NewFlagSet("reachability", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	var root string
+	var targetsRaw string
+	fs.StringVar(&root, "root", ".", "Root directory to analyze (Go module root)")
+	fs.StringVar(&targetsRaw, "targets", "", "JSON array of {package, symbols} targets")
+	if err := fs.Parse(args); err != nil {
+		os.Exit(2)
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to resolve root: %v\n", err)
+		os.Exit(2)
+	}
+	var targets []symbols.SCATarget
+	if strings.TrimSpace(targetsRaw) != "" {
+		if err := json.Unmarshal([]byte(targetsRaw), &targets); err != nil {
+			fmt.Fprintf(os.Stderr, "Invalid --targets JSON: %v\n", err)
+			os.Exit(2)
+		}
+	}
+	report, err := symbols.AnalyzeSCAReachability(absRoot, targets)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Reachability analysis failed: %v\n", err)
+		os.Exit(1)
+	}
+	b, err := json.Marshal(report)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to marshal JSON: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println(string(b))
 }
 
 func analyze(args []string) {

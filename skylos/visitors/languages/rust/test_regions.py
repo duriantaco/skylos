@@ -99,20 +99,15 @@ def _attribute_marks_test(attribute_item, source):
     )
 
 
-def _mark(lines, start_row, end_row):
-    lines.update(range(start_row + 1, end_row + 2))
-
-
-def _walk(root, source, lines):
-    """Mark every node an attribute excludes from non-test builds."""
+def _test_owners(root, source):
+    """Yield each region an attribute excludes from non-test builds."""
     stack = [root]
     while stack:
         node = stack.pop()
         if node.type == "inner_attribute_item":
             if _attribute_marks_test(node, source):
                 owner = node.parent
-                start = owner.start_point[0] if owner.parent is not None else 0
-                _mark(lines, start, owner.end_point[0])
+                yield owner, owner
             continue
         if node.type == "attribute_item":
             continue
@@ -123,18 +118,13 @@ def _walk(root, source, lines):
             for child in children:
                 if child.type == "attribute_item":
                     if pending_start is None:
-                        pending_start = child.start_point[0]
+                        pending_start = child
                     marked |= _attribute_marks_test(child, source)
                     continue
                 if child.type in _COMMENTS:
                     continue
                 if marked:
-                    first = (
-                        pending_start
-                        if pending_start is not None
-                        else child.start_point[0]
-                    )
-                    _mark(lines, first, child.end_point[0])
+                    yield pending_start or child, child
                 else:
                     stack.append(child)
                 pending_start = None
@@ -149,22 +139,44 @@ def _walk(root, source, lines):
             child.type == "attribute_item" and _attribute_marks_test(child, source)
             for child in children
         ):
-            _mark(lines, node.start_point[0], node.end_point[0])
+            yield node, node
             continue
         stack.extend(children)
 
 
-def test_line_numbers(source: bytes, file_path=None) -> frozenset[int]:
-    """1-based lines inside test-only code. A file that does not parse
-    cleanly has none, so nothing is excused on a guess."""
+def _parsed_root(source, file_path):
     if RUST_LANG is None or not source:
-        return frozenset()
+        return None
     root = parse_rust_source(_get_parser(RUST_LANG), source, file_path).root_node
-    if root.has_error:
+    return None if root.has_error else root
+
+
+def _walk(root, source, lines):
+    for first, last in _test_owners(root, source):
+        start = first.start_point[0] + 1 if first.parent is not None else 1
+        lines.update(range(start, last.end_point[0] + 2))
+
+
+def test_line_numbers(source: bytes, file_path=None) -> frozenset[int]:
+    """1-based lines inside test-only code in a clean parse."""
+    root = _parsed_root(source, file_path)
+    if root is None:
         return frozenset()
     lines: set[int] = set()
     _walk(root, source, lines)
     return frozenset(lines)
+
+
+def test_byte_ranges(
+    source: bytes, file_path=None
+) -> tuple[tuple[int, int], ...] | None:
+    """Return half-open test-only regions, or None for an unverified parse."""
+    root = _parsed_root(source, file_path)
+    if root is None:
+        return None
+    return tuple(
+        (first.start_byte, last.end_byte) for first, last in _test_owners(root, source)
+    )
 
 
 def _parent_module_files(path: Path) -> tuple[str, list[Path]]:

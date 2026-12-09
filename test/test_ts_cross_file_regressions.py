@@ -21,15 +21,15 @@ def test_helper_summary_depth_and_dependencies_are_scoped_to_the_scan(
 ):
     (tmp_path / "package.json").write_text("{}")
     importer = str(tmp_path / "app.ts")
-    (tmp_path / "outer.ts").write_text("export function outer(value) { return value; }")
-    (tmp_path / "middle.ts").write_text(
-        "export function middle(value) { return value; }"
-    )
+    chain = ["start", "first", "outer", "middle", "leaf"]
+    for name in chain[:-1]:
+        (tmp_path / f"{name}.ts").write_text(
+            f"export function {name}(value) {{ return value; }}"
+        )
     leaf = tmp_path / "leaf.ts"
     leaf.write_text("export function leaf(value) { return value.trim(); }")
-    outer = helper_sinks._Callable("./outer", "outer")
-    middle = helper_sinks._Callable("./middle", "middle")
-    children = {"outer": middle, "middle": helper_sinks._Callable("./leaf", "leaf")}
+    targets = {name: helper_sinks._Callable(f"./{name}", name) for name in chain}
+    children = dict(zip(chain, (targets[name] for name in chain[1:])))
 
     def summarize(ctx, _fn, label, ancestry):
         if label in children:
@@ -38,11 +38,11 @@ def test_helper_summary_depth_and_dependencies_are_scoped_to_the_scan(
 
     monkeypatch.setattr(helper_sinks, "_summarize_callable", summarize)
     scan = helper_sinks.HelperSinkAnalysis(importer)
-    assert scan.summaries(importer, outer, ()) == ()
-    assert scan.summaries(importer, middle, ()) == ("leaf",)
+    assert scan.summaries(importer, targets["start"], ()) == ()
+    assert scan.summaries(importer, targets["first"], ()) == ("leaf",)
     leaf.write_text("export function leaf(value) { return value; }")
     new_scan = helper_sinks.HelperSinkAnalysis(importer)
-    assert new_scan.summaries(importer, middle, ()) == ()
+    assert new_scan.summaries(importer, targets["first"], ()) == ()
 
 
 def test_cross_file_dispatch_distinguishes_static_instance_and_shadowed_names(tmp_path):

@@ -4,7 +4,7 @@ Supports:
 - Free `pub`/`pub(crate)`/`pub(super)` functions within a crate and `pub` functions
   across workspace library crates.
 - Inherent `impl Type { pub fn method(&self, ...) }` methods on project structs/enums.
-- Up to 2-hop cross-file call chains (e.g., `handler -> service -> repo -> sink`).
+- Up to four cross-file helper calls.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from .danger import _dedupe_findings, analyze_security_flow, is_async_function
 _CROSS_FILE_RULES = frozenset(
     {"SKY-D211", "SKY-D212", "SKY-D215", "SKY-D216", "SKY-D228", "SKY-D230"}
 )
+_MAX_HELPER_HOPS = 4
 
 
 @dataclass
@@ -119,25 +120,34 @@ def _summarize_direct_files(idx: ProjectIndex, targets: dict[object, set[ExportE
     return summaries
 
 
-def _propagate_second_hop(idx: ProjectIndex, targets: dict, summaries: dict) -> None:
+def _extend_helper_summaries(idx: ProjectIndex, targets: dict, summaries: dict) -> None:
     targeted_files = {entry.file for entries in targets.values() for entry in entries}
-    propagated = {}
-    for mid_caller, entries in targets.items():
-        if mid_caller.file not in targeted_files:
-            continue
+    callers = {caller: entries for caller, entries in targets.items() if caller.file in targeted_files}
+    prior_helpers = {}
+    for _ in range(_MAX_HELPER_HOPS - 1):
+        propagated = _one_helper_round(idx, callers, summaries, prior_helpers)
+        if not propagated:
+            break
+        for path, returns, effects in propagated:
+            summaries[path] = _merge_summary(summaries.get(path), returns, effects)
+
+
+def _one_helper_round(idx, callers, summaries, prior_helpers):
+    propagated = []
+    for caller, entries in callers.items():
         helpers = _build_caller_helpers(entries, summaries, idx.reexport_aliases)
-        if not helpers:
+        if not helpers or helpers == prior_helpers.get(caller):
             continue
-        tree = idx.project.source_tree(mid_caller.file)
+        prior_helpers[caller] = helpers
+        tree = idx.project.source_tree(caller.file)
         flow = analyze_security_flow(
             tree,
-            idx.project.files[mid_caller.file],
+            idx.project.files[caller.file],
             tree.text,
-            siblings=SiblingBindings(idx.roots[mid_caller], helpers),
+            siblings=SiblingBindings(idx.roots[caller], helpers),
         )
-        propagated[mid_caller.file] = flow.http_returns, flow.summaries
-    for path, (returns, effects) in propagated.items():
-        summaries[path] = _merge_summary(summaries.get(path), returns, effects)
+        propagated.append((caller.file, flow.http_returns, flow.summaries))
+    return propagated
 
 
 def _scan_caller_with_helpers(project, caller, bases, helpers) -> list[dict]:
@@ -166,7 +176,7 @@ def sibling_security_findings(project, selected) -> list[dict]:
     if not targets:
         return []
     summaries = _summarize_direct_files(idx, targets)
-    _propagate_second_hop(idx, targets, summaries)
+    _extend_helper_summaries(idx, targets, summaries)
     findings: list[dict] = []
     for caller, entries in targets.items():
         helpers = _build_caller_helpers(entries, summaries, idx.reexport_aliases)

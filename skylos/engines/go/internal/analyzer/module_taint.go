@@ -149,10 +149,10 @@ type exportedTarget struct {
 	decl *ast.FuncDecl
 }
 
-func (a *Analyzer) propagateArgsToCallee(call *ast.CallExpr, caller *funcTaint, callee *ast.FuncDecl, target *funcTaint) bool {
+func (a *Analyzer) propagateArgsToCallee(args []ast.Expr, caller *funcTaint, callee *ast.FuncDecl, target *funcTaint) bool {
 	changed := false
 	params := paramNames(callee.Type.Params)
-	for i, arg := range call.Args {
+	for i, arg := range args {
 		idx := i
 		if idx >= len(params) {
 			if callee.Type.Params == nil || len(params) == 0 {
@@ -234,10 +234,30 @@ func (a *Analyzer) analyzeModulePackages(dirs []string) {
 		}
 	}
 
+	vtaCtx := a.buildVTATaintContext(units)
+	a.vtaCtx = vtaCtx
+	defer func() { a.vtaCtx = nil }()
+	if vtaCtx != nil && len(vtaCtx.deadIfaceImpls) > 0 {
+		for _, u := range units {
+			for fd, ft := range u.scopes {
+				if vtaCtx.deadIfaceImpls[fd] {
+					ft.deadIfaceImpl = true
+					clear(ft.tainted)
+					clear(ft.xss)
+					clear(ft.pathTainted)
+					clear(ft.paramTainted)
+				}
+			}
+		}
+	}
+
 	for round := 0; round < maxTaintRounds; round++ {
 		changed := false
 		for _, u := range units {
 			for _, fd := range u.funcs {
+				if u.scopes[fd].deadIfaceImpl {
+					continue
+				}
 				a.imports = u.imports[u.owners[fd]]
 				a.facts = u.facts[u.owners[fd]]
 				if a.propagate(fd.Body, u.scopes[fd]) {
@@ -248,21 +268,46 @@ func (a *Analyzer) analyzeModulePackages(dirs []string) {
 		for _, u := range units {
 			for _, fd := range u.funcs {
 				caller := u.scopes[fd]
+				if caller.deadIfaceImpl {
+					continue
+				}
 				file := u.owners[fd]
 				a.imports = u.imports[file]
 				a.facts = u.facts[file]
 				a.scope = caller
+				// Propagate return-value TITO on assignments & var declarations.
+				if vtaCtx != nil && a.propagateCallReturnsInBody(fd.Body, caller, vtaCtx) {
+					changed = true
+				}
 				ast.Inspect(fd.Body, func(n ast.Node) bool {
 					call, ok := n.(*ast.CallExpr)
 					if !ok {
 						return true
+					}
+					// If VTA precisely resolved this call (interface, method, func value,
+					// or direct call without hitting TOP), use VTA targets exclusively and
+					// avoid noisy name-only fallback into unrelated implementations!
+					if vtaCtx != nil {
+						for _, t := range vtaCtx.targets[call] {
+							if a.propagateArgsToCallee(vtaCtx.callArgs(call, t.decl), caller, t.decl, t.unit.scopes[t.decl]) {
+								changed = true
+							}
+						}
+						for _, lit := range vtaCtx.funcLitCalls[call] {
+							if a.propagateArgsToLit(call, caller, lit, caller) {
+								changed = true
+							}
+						}
+						if vtaCtx.preciseCalls[call] {
+							return true
+						}
 					}
 					if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
 						if a.isPackageIdent(sel.X, caller.tainted) {
 							impPath := a.imports[sel.X.(*ast.Ident).Name]
 							if targets := exportedFuncs[impPath][sel.Sel.Name]; len(targets) == 1 {
 								t := targets[0]
-								if a.propagateArgsToCallee(call, caller, t.decl, t.unit.scopes[t.decl]) {
+								if a.propagateArgsToCallee(call.Args, caller, t.decl, t.unit.scopes[t.decl]) {
 									changed = true
 								}
 							}
@@ -272,7 +317,7 @@ func (a *Analyzer) analyzeModulePackages(dirs []string) {
 						if recvType.pkg != "" && recvType.name != "" {
 							if targets := exportedMethods[recvType.pkg][recvType.name][sel.Sel.Name]; len(targets) == 1 {
 								t := targets[0]
-								if a.propagateArgsToCallee(call, caller, t.decl, t.unit.scopes[t.decl]) {
+								if a.propagateArgsToCallee(call.Args, caller, t.decl, t.unit.scopes[t.decl]) {
 									changed = true
 								}
 								return true
@@ -288,7 +333,7 @@ func (a *Analyzer) analyzeModulePackages(dirs []string) {
 								continue
 							}
 						}
-						if a.propagateArgsToCallee(call, caller, callee, u.scopes[callee]) {
+						if a.propagateArgsToCallee(call.Args, caller, callee, u.scopes[callee]) {
 							changed = true
 						}
 					}

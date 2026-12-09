@@ -4968,7 +4968,7 @@ def scan_danger(
                 "message": "SQL query built with template literal — risk of SQL injection. Use parameterized queries.",
                 "file": str(file_path),
                 "line": node.start_point[0] + 1,
-                "col": 0,
+                "col": node.start_point[1],
                 "_ts_sql_sink_span": (call.start_byte, call.end_byte),
             }
         )

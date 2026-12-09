@@ -725,11 +725,11 @@ def enrich_polyglot_reachability(findings: list[dict], repo_path: Path) -> list[
         if not meta.get("package_name"):
             continue
         eco = str(meta.get("ecosystem") or "")
-        if eco == "npm":
+        if eco.lower() == "npm":
             npm_findings.append(finding)
-        elif eco == "Go":
+        elif eco.lower() == "go":
             go_findings.append(finding)
-        elif eco == "crates.io":
+        elif eco.lower() == "crates.io":
             rust_findings.append(finding)
 
     if npm_findings:
@@ -739,15 +739,20 @@ def enrich_polyglot_reachability(findings: list[dict], repo_path: Path) -> list[
             _apply_reachability(finding, pkg, npm_scan, ecosystem_label="npm")
 
     if go_findings:
-        go_mods = {
-            str((f.get("metadata") or {}).get("package_name") or "")
-            for f in go_findings
-            if (f.get("metadata") or {}).get("package_name")
-        }
-        go_scan = _scan_go(repo_path, go_mods)
-        for finding in go_findings:
-            mod = str((finding.get("metadata") or {}).get("package_name") or "")
-            _apply_reachability(finding, mod, go_scan, ecosystem_label="Go")
+        from skylos.rules.sca.go_vta_reachability import enrich_go_vta_reachability
+
+        vta_decided = enrich_go_vta_reachability(go_findings, repo_path)
+        fallback_go = [f for i, f in enumerate(go_findings) if i not in vta_decided]
+        if fallback_go:
+            go_mods = {
+                str((f.get("metadata") or {}).get("package_name") or "")
+                for f in fallback_go
+                if (f.get("metadata") or {}).get("package_name")
+            }
+            go_scan = _scan_go(repo_path, go_mods)
+            for finding in fallback_go:
+                mod = str((finding.get("metadata") or {}).get("package_name") or "")
+                _apply_reachability(finding, mod, go_scan, ecosystem_label="Go")
 
     if rust_findings:
         rust_crates = {

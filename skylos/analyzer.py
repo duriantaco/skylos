@@ -7909,6 +7909,38 @@ class Skylos:
                 all_dangers=all_dangers,
                 all_suppressed=all_suppressed,
             )
+        complete_project_scope = (
+            scans_repository_root
+            and requested_changed_files is None
+            and not diff_scope_enabled
+            and not os.getenv("SKYLOS_DIFF_BASE")
+            and set(exclude_folders or ()).issubset(DEFAULT_EXCLUDE_FOLDERS)
+            and not (analysis_errors or outside_diff_warnings)
+            and not (self._generated_file_scope and self._generated_file_scope.excluded)
+        )
+        tito_index = None
+        if enable_danger and any(Path(file).suffix in {".py", ".pyw"} for file in files):
+            from skylos.rules.danger.tito_summaries import scan_python_tito_sinks
+
+            tito_hits, tito_index = scan_python_tito_sinks(
+                files, project_root, complete_scope=complete_project_scope
+            )
+            existing_positions = {
+                (row.get("rule_id"), row.get("file"), row.get("line"), row.get("col"))
+                for row in all_dangers
+            }
+            _extend_unsuppressed_danger_findings(
+                (
+                    row for row in tito_hits
+                    if (row.get("rule_id"), row.get("file"), row.get("line"), row.get("col"))
+                    not in existing_positions
+                ),
+                project_ignore=project_ignore,
+                per_file_ignore_lines=per_file_ignore_lines,
+                per_file_ignore_rules=per_file_ignore_rules,
+                all_dangers=all_dangers,
+                all_suppressed=all_suppressed,
+            )
         if enable_danger and all_dangers:
             if self._rust_project is not None:
                 from skylos.visitors.languages.rust.danger import drop_non_unix_permission_reviews
@@ -7946,6 +7978,14 @@ class Skylos:
             )
 
             all_dangers = reconcile_python_cross_file_findings(all_dangers)
+            from skylos.rules.danger.path_refutation import refute_infeasible_path_findings
+
+            all_dangers = refute_infeasible_path_findings(
+                all_dangers,
+                tito_index=tito_index,
+                project_root=project_root,
+                suppressed=all_suppressed,
+            )
             from skylos.visitors.languages.typescript.weak_hash_callers import (
                 list_weak_hashes_of_credentials,
             )
@@ -7965,6 +8005,7 @@ class Skylos:
                 strip_python_cross_file_metadata,
             )
 
+            strip_python_cross_file_metadata(all_dangers)
             strip_python_cross_file_metadata(all_suppressed)
             relativize_receiver_paths(all_dangers, project_root)
             relativize_receiver_paths(all_suppressed, project_root)
@@ -8151,6 +8192,18 @@ class Skylos:
         result["analysis_summary"]["namespace_member_analysis"] = (
             namespace_member_coverage
         )
+        result["test_only_dead_code"] = []
+        if enable_dead_code and "SKY-A137" not in project_ignore:
+            from skylos.deadcode.test_only_zombies import find_test_only_zombies
+
+            zombie_findings, zombie_summary = find_test_only_zombies(
+                files,
+                project_root,
+                complete_scope=complete_project_scope,
+                rust_project=self._rust_project,
+            )
+            result["test_only_dead_code"] = zombie_findings
+            result["analysis_summary"]["test_only_zombie_analysis"] = zombie_summary
         result["analysis_summary"].update(npm_import_usage_summary)
         result["analysis_summary"]["component_import_graph"] = component_import_coverage
         if npm_dependency_analysis is not None:

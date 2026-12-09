@@ -44,6 +44,8 @@ type funcTaint struct {
 	// A tainted argument may affect only the path on a fixed destination.
 	fixedHostArgs    map[string]string
 	variableHostArgs map[string]bool
+	// VTA proved this method is an unreachable sibling interface implementation.
+	deadIfaceImpl bool
 }
 
 type taintKind int
@@ -228,6 +230,18 @@ func (a *Analyzer) taintedExpr(expr ast.Expr, tainted map[string]bool, kind tain
 		if a.isTaintBarrier(e, tainted, kind) {
 			return false
 		}
+		if ctx := a.vtaCtx; ctx != nil && len(ctx.targets[e]) > 0 {
+			allLiteral := ctx.preciseCalls[e] && len(ctx.funcLitCalls[e]) == 0
+			for _, target := range ctx.targets[e] {
+				if a.callReturnsTaintKind(e, tainted, kind, target.decl, ctx) {
+					return true
+				}
+				allLiteral = allLiteral && ctx.literalReturns[target.decl]
+			}
+			if allLiteral {
+				return false
+			}
+		}
 		if sel, ok := e.Fun.(*ast.SelectorExpr); ok && !a.isPackageIdent(sel.X, tainted) {
 			if nonDataRequestMethods[sel.Sel.Name] && len(e.Args) == 0 {
 				return false
@@ -350,10 +364,37 @@ func (a *Analyzer) propagateKind(body ast.Node, ft *funcTaint, t map[string]bool
 						changed = true
 					}
 				}
-			} else if len(node.Rhs) == 1 && tainted(node.Rhs[0]) {
-				for _, lhs := range node.Lhs {
-					if markTainted(t, lhs) {
-						changed = true
+			} else if len(node.Rhs) == 1 {
+				useVTASlot := false
+				if call, ok := node.Rhs[0].(*ast.CallExpr); ok && a.vtaCtx != nil && a.vtaCtx.preciseCalls[call] && len(a.vtaCtx.targets[call]) > 0 && len(a.vtaCtx.funcLitCalls[call]) == 0 {
+					allModeled := true
+					for _, tgt := range a.vtaCtx.targets[call] {
+						if !a.vtaCtx.literalReturns[tgt.decl] {
+							allModeled = false
+							break
+						}
+					}
+					if allModeled {
+						useVTASlot = true
+						for slot, lhs := range node.Lhs {
+							slotTainted := false
+							for _, tgt := range a.vtaCtx.targets[call] {
+								if a.callReturnsSlotTaintKind(call, slot, t, kind, tgt.decl, a.vtaCtx) {
+									slotTainted = true
+									break
+								}
+							}
+							if slotTainted && markTainted(t, lhs) {
+								changed = true
+							}
+						}
+					}
+				}
+				if !useVTASlot && tainted(node.Rhs[0]) {
+					for _, lhs := range node.Lhs {
+						if markTainted(t, lhs) {
+							changed = true
+						}
 					}
 				}
 			}
@@ -623,6 +664,9 @@ func (a *Analyzer) execCommandSeverity(call *ast.CallExpr, funcName string, ft *
 			return "CRITICAL", "Shell command built from request or network input. Pass arguments to a fixed program without a shell."
 		}
 	}
+	if ft != nil && ft.deadIfaceImpl {
+		return "", ""
+	}
 	return "HIGH", "Shell command built from a non-constant value. If any part comes from outside the program this is command injection; pass arguments to a fixed program without a shell."
 }
 
@@ -833,6 +877,9 @@ func (a *Analyzer) sqlQuerySeverity(query ast.Expr, ft *funcTaint, stringOnly bo
 	}
 	if a.isTainted(query, ft.tainted) {
 		return "CRITICAL", "SQL query text comes from request or network input. Use parameterized queries instead."
+	}
+	if ft != nil && ft.deadIfaceImpl {
+		return "", ""
 	}
 	if a.isStringBuiltQuery(query, ft) && !a.isFixedSQLText(query, ft) {
 		return "HIGH", "SQL query built with string concatenation or formatting from a non-constant value. Use parameterized queries instead."
