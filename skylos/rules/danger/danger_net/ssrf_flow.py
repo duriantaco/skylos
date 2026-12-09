@@ -55,6 +55,23 @@ HTTP_RECEIVER_NAMES = frozenset(
     }
 )
 
+_HTTP_CONTEXT_CLIENTS = frozenset(
+    {
+        "aiohttp.ClientSession",
+        "aiohttp.client.ClientSession",
+        "httpx.Client",
+        "httpx.AsyncClient",
+        "requests.Session",
+        "requests.session",
+        "requests.sessions.Session",
+        "requests.sessions.session",
+        "urllib3.PoolManager",
+        "urllib3.ProxyManager",
+        "urllib3.poolmanager.PoolManager",
+        "urllib3.poolmanager.ProxyManager",
+    }
+)
+
 # ORM sessions share method names with HTTP sessions (``get``, ``delete``...),
 # so ``session.delete(item)`` in a FastAPI/SQLModel route is a database call,
 # not an outbound request. A receiver counts as an ORM session only on proof:
@@ -986,7 +1003,7 @@ class _SSRFFlowChecker(TaintVisitor):
         super().__init__(file_path, findings, sanitizers=sanitizers)
         self.tree = tree
         self.http_names: set[str] = set()
-        self.http_receiver_alias_stack: list[set[str]] = [set()]
+        self.http_receiver_alias_stack: list[dict[str, bool | None]] = [{}]
         self.untrusted_sources = UntrustedSourceIndex(
             tree, follow_local_calls=True, prove_parser_factories=True
         )
@@ -1016,7 +1033,7 @@ class _SSRFFlowChecker(TaintVisitor):
 
     def _push(self):
         super()._push()
-        self.http_receiver_alias_stack.append(set())
+        self.http_receiver_alias_stack.append({})
         self.assigned_values.append({})
         self.request_url_mutations.append({})
 
@@ -1185,14 +1202,16 @@ class _SSRFFlowChecker(TaintVisitor):
                 self.assigned_values[-1][target.id] = value
 
     def _mark_http_receiver_alias(self, name: str) -> None:
-        if not self.http_receiver_alias_stack:
-            self.http_receiver_alias_stack.append(set())
-        self.http_receiver_alias_stack[-1].add(name)
+        self.http_receiver_alias_stack[-1][name] = True
+
+    def _http_receiver_alias(self, name: str) -> bool | None:
+        for scope in reversed(self.http_receiver_alias_stack):
+            if name in scope:
+                return scope[name]
+        return True if name in self.http_names else None
 
     def _is_known_http_receiver_name(self, name: str) -> bool:
-        if name in self.http_names:
-            return True
-        return any(name in scope for scope in reversed(self.http_receiver_alias_stack))
+        return self._http_receiver_alias(name) is True
 
     def _is_http_reference(self, node: ast.AST) -> bool:
         if isinstance(node, ast.Call):
@@ -1211,14 +1230,26 @@ class _SSRFFlowChecker(TaintVisitor):
         return self._is_known_http_receiver_name(root)
 
     def _track_http_receiver_aliases(self, targets, value: ast.AST | None) -> None:
-        if value is None or not self._is_http_reference(value):
+        if value is None:
             return
-
+        http_reference = self._is_http_reference(value)
         for target in targets:
             if isinstance(target, ast.Name):
-                self._mark_http_receiver_alias(target.id)
-            elif isinstance(target, ast.Attribute):
+                if http_reference:
+                    self._mark_http_receiver_alias(target.id)
+                elif self._is_direct_body_statement(self.parents.get(id(target))):
+                    aliases = self.http_receiver_alias_stack[-1]
+                    if target.id in aliases:
+                        aliases[target.id] = False if self._is_mapping_value(value) else None
+            elif isinstance(target, ast.Attribute) and http_reference:
                 self._mark_http_receiver_alias(target.attr)
+
+    def _is_direct_body_statement(self, node):
+        parent = self.parents.get(id(node))
+        return (
+            isinstance(parent, (ast.With, ast.AsyncWith, ast.FunctionDef, ast.AsyncFunctionDef, ast.Module))
+            and node in parent.body
+        )
 
     def is_tainted(self, node):
         if isinstance(node, ast.JoinedStr) and _has_safe_base_url(node):
@@ -1242,6 +1273,44 @@ class _SSRFFlowChecker(TaintVisitor):
                 for alias in node.names:
                     self.http_names.add(alias.asname or alias.name)
         self.generic_visit(node)
+
+    def _visit_with_block(self, node):
+        self.http_receiver_alias_stack.append({})
+        try:
+            for item in node.items:
+                self.visit(item.context_expr)
+                if item.optional_vars is not None:
+                    self._bind_context_receiver(item.optional_vars, item.context_expr)
+                    self.visit(item.optional_vars)
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            aliases = self.http_receiver_alias_stack.pop()
+            if self._is_direct_body_statement(node):
+                self.http_receiver_alias_stack[-1].update(aliases)
+
+    def _bind_context_receiver(self, target, context):
+        canonical = None
+        if isinstance(context, ast.Call):
+            qualified = _qualified_name_from_expr(context.func)
+            if qualified:
+                canonical = self.untrusted_sources.resolved_import(
+                    self._current_function(), qualified
+                )
+        alias = True if canonical in _HTTP_CONTEXT_CLIENTS else None
+        if canonical == "contextlib.nullcontext" and len(context.args) == 1:
+            self._record_assignment([target], context.args[0])
+            if self._is_mapping_value(context.args[0]):
+                alias = False
+        for bound in ast.walk(target):
+            if isinstance(bound, ast.Name) and isinstance(bound.ctx, ast.Store):
+                self.http_receiver_alias_stack[-1][bound.id] = alias if bound is target else None
+
+    def visit_With(self, node):
+        self._visit_with_block(node)
+
+    def visit_AsyncWith(self, node):
+        self._visit_with_block(node)
 
     def visit_Assign(self, node):
         for target in node.targets:
@@ -1672,8 +1741,11 @@ class _SSRFFlowChecker(TaintVisitor):
             receiver = getattr(node.func, "value", None)
             return isinstance(receiver, ast.Call) and self._is_http_reference(receiver)
 
-        if self._is_known_http_receiver_name(name):
+        alias = self._http_receiver_alias(name)
+        if alias is True:
             return True
+        if alias is False and isinstance(node.func.value, ast.Name):
+            return False
 
         if self._receiver_is_project_definition(node):
             return False

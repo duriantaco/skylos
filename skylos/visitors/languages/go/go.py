@@ -34,7 +34,12 @@ _GO_RULE_REMAP = {
     "SKY-G220": "SKY-D230",  # Open redirect
     "SKY-G226": "SKY-D226",  # XSS: untrusted value marked safe for html/template
     "SKY-G228": "SKY-D228",  # XSS: request input written to an HTML response
+    "SKY-G349": "SKY-D349",  # SSTI: untrusted Go template source
+    "SKY-G386": "SKY-D386",  # Weak legacy cipher (DES/3DES/RC4/MD4)
+    "SKY-G253": "SKY-D253",  # Timing-unsafe secret comparison
 }
+
+_GO_QUALITY_RULES = frozenset({"SKY-L007", "SKY-L031"})
 
 _go_module_cache = {}
 _go_scope_cache = {}
@@ -181,6 +186,35 @@ def _convert_file_symbols(raw_defs, raw_refs, file_path):
     return defs, refs
 
 
+def _partition_go_findings(findings):
+    quality = []
+    danger = []
+    for finding in findings:
+        if finding.get("rule_id") in _GO_QUALITY_RULES:
+            quality.append(finding)
+        else:
+            danger.append(finding)
+    return quality, danger
+
+
+def _tree_sitter_quality(file_path):
+    if Parser is None or GO_LANG is None:
+        return []
+    try:
+        source = file_path.read_bytes()
+        parser = Parser(GO_LANG)
+        tree = parser.parse(source)
+        return scan_go_quality(tree.root_node, source, str(file_path))
+    except Exception:
+        import os
+
+        if os.getenv("SKYLOS_DEBUG"):
+            import traceback
+
+            print(f"Go quality scan failed for {file_path}: {traceback.format_exc()}")
+        return []
+
+
 def scan_go_file(file_path, cfg, *, go_scan_scope=None):
     file_path = Path(file_path)
 
@@ -204,10 +238,12 @@ def scan_go_file(file_path, cfg, *, go_scan_scope=None):
     is_generated = _is_generated_go_file(file_path)
 
     resolved_file = file_path.resolve()
-    file_findings = list(index["findings_by_file"].get(resolved_file, ()))
+    quality_findings, file_findings = _partition_go_findings(
+        index["findings_by_file"].get(resolved_file, ())
+    )
 
     if is_generated:
-        defs, refs = [], []
+        defs, refs, quality_findings = [], [], []
     else:
         resolved_str = str(resolved_file)
         defs, refs = _convert_file_symbols(
@@ -215,28 +251,7 @@ def scan_go_file(file_path, cfg, *, go_scan_scope=None):
             index["refs_by_file"].get(resolved_str, ()),
             resolved_str,
         )
-
-    # Run tree-sitter-based quality checks
-    quality_findings = []
-    if not is_generated and Parser is not None and GO_LANG is not None:
-        try:
-            source = file_path.read_bytes()
-            parser = Parser(GO_LANG)
-            tree = parser.parse(source)
-            quality_findings = scan_go_quality(
-                tree.root_node,
-                source,
-                str(file_path),
-            )
-        except Exception:
-            import os
-
-            if os.getenv("SKYLOS_DEBUG"):
-                import traceback
-
-                print(
-                    f"Go quality scan failed for {file_path}: {traceback.format_exc()}"
-                )
+        quality_findings.extend(_tree_sitter_quality(file_path))
 
     return (
         defs,  # 0: definitions

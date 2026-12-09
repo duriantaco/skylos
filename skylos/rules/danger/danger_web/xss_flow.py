@@ -4,6 +4,7 @@ import ast
 import re
 import sys
 
+from skylos.rules.danger._literal_tables import LiteralTables
 from skylos.rules.danger.danger_web.html_context import (
     ATTR_SAFE,
     CLEAN,
@@ -411,6 +412,7 @@ class _XSSFlowChecker(TaintVisitor):
     def __init__(self, tree, file_path, findings, sanitizers=None, project_root=None):
         super().__init__(file_path, findings, sanitizers=sanitizers)
         self.untrusted_sources = UntrustedSourceIndex(tree)
+        self._literal_tables = LiteralTables(tree)
         self._tree = tree
         self._caller_sources: UntrustedSourceIndex | None = None
         self._counts = None
@@ -525,8 +527,19 @@ class _XSSFlowChecker(TaintVisitor):
         names, computed = cached[1]
         return not computed and qualified.rsplit(".", 1)[-1] not in names
 
+    _DIRECT_TEMPLATE_CTORS = {
+        "jinja2.Template": "source",
+        "jinja2.environment.Template": "source",
+        "mako.template.Template": "text",
+        "tornado.template.Template": "template_string",
+        "django.template.Template": "template_string",
+        "django.template.base.Template": "template_string",
+        "chameleon.PageTemplate": "body",
+    }
+
     def _template_source_arg(self, node: ast.Call, qn: str):
         last = qn.split(".")[-1]
+        kw_name = "source"
         if last == "from_string":
             # jinja2.Environment().from_string(src) / env.from_string(src);
             # require a receiver that looks like a Jinja environment.
@@ -535,12 +548,19 @@ class _XSSFlowChecker(TaintVisitor):
             receiver = (_qualified_name_from_call_target(node.func.value) or "").lower()
             if "env" not in receiver and "jinja" not in receiver:
                 return None
-        elif last != "render_template_string":
-            return None
+        elif last == "render_template_string":
+            kw_name = "source"
+        else:
+            resolved = self.untrusted_sources.resolved_import(
+                self._current_function(), qn
+            )
+            if resolved not in self._DIRECT_TEMPLATE_CTORS:
+                return None
+            kw_name = self._DIRECT_TEMPLATE_CTORS[resolved]
         if node.args:
             return node.args[0]
         for kw in node.keywords:
-            if kw.arg == "source":
+            if kw.arg == kw_name:
                 return kw.value
         return None
 
@@ -548,8 +568,11 @@ class _XSSFlowChecker(TaintVisitor):
         tmpl = self._template_source_arg(node, qn)
         if tmpl is None or isinstance(tmpl, ast.Constant):
             return
+        function = self._current_function()
+        if self._literal_tables.finite_string_lookup(tmpl, function or self._tree):
+            return
         evidence = self.untrusted_sources.evidence(
-            self._current_function(),
+            function,
             tmpl,
             sink=f"`{qn}()` template source",
             missing_guard="pass user input as a template variable, not template text",

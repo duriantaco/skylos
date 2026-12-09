@@ -2,7 +2,6 @@ package analyzer
 
 import (
 	"go/ast"
-	"go/build"
 	"go/token"
 	"math"
 	"os"
@@ -73,6 +72,7 @@ type Analyzer struct {
 	callTaint    map[*ast.CallExpr]*funcTaint
 	assignTaint  map[*ast.AssignStmt]*funcTaint
 	literalTaint map[*ast.CompositeLit]*funcTaint
+	binaryTaint  map[*ast.BinaryExpr]*funcTaint
 	// the current file is test-support code (see isTestSupportFile)
 	testSupport             bool
 	protobufDescriptorCalls map[*ast.CallExpr]bool
@@ -147,14 +147,16 @@ func (a *Analyzer) AnalyzeDirScoped(root string, sourceFiles map[string]bool) ([
 		return nil
 	})
 
+	var dirs []string
 	visited := map[string]bool{}
 	for _, path := range files {
 		dir := filepath.Dir(path)
 		if !visited[dir] {
 			visited[dir] = true
-			a.analyzePackage(dir)
+			dirs = append(dirs, dir)
 		}
 	}
+	a.analyzeModulePackages(dirs)
 	return a.findings, err
 }
 
@@ -166,60 +168,11 @@ func isPathWithinRoot(root, path string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
 }
 
-func (a *Analyzer) analyzePackage(dir string) {
-	packages := map[string][]*ast.File{}
-	var order []string
-	for _, file := range a.parseDir(dir) {
-		name := file.Name.Name
-		if len(packages[name]) == 0 {
-			order = append(order, name)
-		}
-		packages[name] = append(packages[name], file)
-	}
-	for _, name := range order {
-		files := packages[name]
-		active := make(map[*ast.File]bool, len(files))
-		filePaths := make(map[*ast.File]string, len(files))
-		var buildFiles []*ast.File
-		for _, file := range files {
-			path := a.fset.PositionFor(file.Package, false).Filename
-			filePaths[file] = path
-			matches := len(files) == 1
-			if !matches {
-				matches, _ = build.Default.MatchFile(filepath.Dir(path), filepath.Base(path))
-			}
-			if matches {
-				active[file] = true
-				buildFiles = append(buildFiles, file)
-			}
-		}
-		facts := make(map[*ast.File]*pkgFacts, len(files))
-		packageFacts := collectPackageFacts(buildFiles)
-		for _, file := range files {
-			if active[file] {
-				facts[file] = packageFacts
-			} else {
-				// Analyze alternate variants locally without borrowing declarations
-				// from the active build or another inactive variant.
-				facts[file] = collectPackageFacts([]*ast.File{file})
-			}
-		}
-		a.computeTaint(files, active, facts)
-		a.sqlText, a.sqlFiles, a.sqlFacts = nil, nil, nil
-		if a.module.completeDir(dir) {
-			a.sqlFiles, a.sqlFacts = files, packageFacts
-		}
-		for _, file := range files {
-			a.facts = facts[file]
-			a.analyzeParsedFile(file, filePaths[file])
-		}
-	}
-}
-
 func (a *Analyzer) analyzeParsedFile(file *ast.File, path string) {
 	a.imports = fileImports(file)
 	a.testSupport = a.isTestSupportFile(file)
 	a.protobufDescriptorCalls = a.generatedProtobufDescriptorCalls(file, path)
+	a.checkHTTPServerReceivers(file, path)
 
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch node := n.(type) {
@@ -227,6 +180,7 @@ func (a *Analyzer) analyzeParsedFile(file *ast.File, path string) {
 			if node.Body != nil {
 				a.checkDeferInLoop(node.Body, path)
 				a.checkUnclosedResource(node.Body, path)
+				a.checkLeakedContextCancel(node.Body, path)
 				a.checkArchiveExtraction(node.Body, path)
 				a.checkDecompression(node.Body, path)
 			}
@@ -234,11 +188,14 @@ func (a *Analyzer) analyzeParsedFile(file *ast.File, path string) {
 			if node.Body != nil {
 				a.checkDeferInLoop(node.Body, path)
 				a.checkUnclosedResource(node.Body, path)
+				a.checkLeakedContextCancel(node.Body, path)
 				a.checkArchiveExtraction(node.Body, path)
 				a.checkDecompression(node.Body, path)
 			}
 		case *ast.CallExpr:
 			a.checkCallExpr(node, path)
+		case *ast.BinaryExpr:
+			a.checkTimingCompare(node, path)
 		case *ast.CompositeLit:
 			a.checkCompositeLit(node, path)
 			a.checkSSHHostKeyConfig(node, path)
@@ -364,6 +321,9 @@ func (a *Analyzer) checkCallExpr(call *ast.CallExpr, path string) {
 	}
 
 	a.checkXSS(call, ft, path)
+	a.checkTemplateSSTI(call, ft, path)
+	a.checkWeakCipher(call, pkg, funcName, path)
+	a.checkHTTPServerTimeoutCall(call, pkg, funcName, path)
 
 	if funcs, ok := cryptoWeakFuncs[pkg]; ok && contains(funcs, funcName) {
 		rule := "SKY-G207"
@@ -1205,9 +1165,18 @@ func (a *Analyzer) checkUnclosedResource(body *ast.BlockStmt, path string) {
 			for _, rhs := range assign.Rhs {
 				if call, ok := rhs.(*ast.CallExpr); ok {
 					pkg, fn := a.getFuncInfo(call.Fun)
+					isOpen := false
 					if funcs, ok := openFuncs[pkg]; ok && funcs[fn] {
-						if len(assign.Lhs) > 0 {
-							if id, ok := assign.Lhs[0].(*ast.Ident); ok {
+						isOpen = true
+					} else if a.isHTTPResponseCall(call) {
+						isOpen = true
+					}
+					if isOpen && len(assign.Lhs) > 0 {
+						if id, ok := assign.Lhs[0].(*ast.Ident); ok {
+							if id.Name == "_" {
+								a.addFinding(call, path, "SKY-G260", "MEDIUM", "Unclosed Resource",
+									"Resource handle or HTTP response body is discarded without closing. Close it explicitly or with defer.")
+							} else {
 								openVars[bindingKey(id)] = call
 							}
 						}
@@ -1280,7 +1249,12 @@ func (a *Analyzer) checkUnclosedResource(body *ast.BlockStmt, path string) {
 				}
 				merge(owned(elt))
 			}
-		case *ast.SelectorExpr, *ast.IndexExpr:
+		case *ast.SelectorExpr:
+			merge(owners[resourceOwnerPath(expr, bindingKey)])
+			if node.Sel.Name == "Body" {
+				merge(owned(node.X))
+			}
+		case *ast.IndexExpr:
 			merge(owners[resourceOwnerPath(expr, bindingKey)])
 		case *ast.CallExpr:
 			if id, ok := node.Fun.(*ast.Ident); ok && id.Name == "append" && id.Obj == nil {

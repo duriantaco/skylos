@@ -132,10 +132,94 @@ _MYSQL_SYNC_ARITY = _MYSQL_QUERY_ARITY | {
 _MYSQL_ASYNC_ARITY = _MYSQL_QUERY_ARITY | {"query_stream": 1, "exec_stream": 2}
 _BUILDER_CTORS = {BUILDER + "::new": 1, BUILDER + "::with_arguments": 2}
 
+POSTGRES_TYPES = {
+    "tokio_postgres::Client",
+    "tokio_postgres::Transaction",
+    "tokio_postgres::GenericClient",
+    "postgres::Client",
+    "postgres::Transaction",
+    "postgres::GenericClient",
+    "deadpool_postgres::Client",
+    "deadpool_postgres::Object",
+    "deadpool_postgres::Transaction",
+    "deadpool_postgres::Pool",
+}
+_POSTGRES_QUERY_ARITY = {
+    "query": 2,
+    "query_one": 2,
+    "query_opt": 2,
+    "query_raw": 2,
+    "query_typed": 2,
+    "query_typed_raw": 2,
+    "execute": 2,
+    "execute_raw": 2,
+    "batch_execute": 1,
+    "simple_query": 1,
+}
+_POSTGRES_PREPARE_ARITY = {"prepare": 1, "prepare_typed": 2}
+_POSTGRES_ASYNC_CRATES = frozenset({"tokio_postgres", "deadpool_postgres"})
+_POSTGRES_STATEMENTS = frozenset(
+    f"{crate}::Statement" for crate in ("postgres", *_POSTGRES_ASYNC_CRATES)
+)
+_POSTGRES_TRANSACTION_BUILDERS = frozenset(
+    f"{crate}::TransactionBuilder" for crate in ("postgres", *_POSTGRES_ASYNC_CRATES)
+)
+_POSTGRES_START_TRANSACTION = frozenset(
+    {
+        ("Client", "transaction", 0),
+        ("Object", "transaction", 0),
+        ("Transaction", "transaction", 0),
+        ("TransactionBuilder", "start", 0),
+    }
+)
+_POSTGRES_BUILD_TRANSACTION = frozenset(
+    {("Client", "build_transaction", 0), ("Object", "build_transaction", 0)}
+)
+_POSTGRES_TRANSACTION_OPTIONS = frozenset({"deferrable", "isolation_level", "read_only"})
+POSTGRES_CONNECTION_PAIR = "postgres_connection_pair"
 
-def pending_value(kind, sources=frozenset()):
+
+def pending_value(kind, sources=frozenset(), *, items=()):
+    result = Value(kind="result_" + kind, sources=sources, items=items)
+    return Value(kind=VALUE_FUTURE, awaited=result)
+
+
+def _pg_tx_or_pool_method(crate: str, ty: str, name: str, arity: int):
+    operation = (ty, name, arity)
+    if operation == ("Pool", "get", 0):
+        return pending_value("deadpool_postgres::Object")
+    if operation in _POSTGRES_BUILD_TRANSACTION or (
+        arity == 1 and ty == "TransactionBuilder" and name in _POSTGRES_TRANSACTION_OPTIONS
+    ):
+        return Value(kind=f"{crate}::TransactionBuilder")
+    if operation in _POSTGRES_START_TRANSACTION:
+        tx_kind = f"{crate}::Transaction"
+        return pending_value(tx_kind) if crate in _POSTGRES_ASYNC_CRATES else Value(kind="result_" + tx_kind)
+    return None
+
+
+def postgres_method(receiver, name, args):
+    crate, _, ty = receiver.kind.partition("::")
+    asynchronous = crate in _POSTGRES_ASYNC_CRATES
+    arity = len(args)
+    lifecycle = _pg_tx_or_pool_method(crate, ty, name, arity)
+    if lifecycle is not None or ty in {"Pool", "TransactionBuilder"}:
+        return lifecycle
+    if _POSTGRES_PREPARE_ARITY.get(name) == arity:
+        sources = sql_sources(args[0])
+        stmt_kind = f"{crate}::Statement"
+        if asynchronous:
+            return pending_value(stmt_kind, sources)
+        return Value(kind="result_" + stmt_kind, sources=sources)
+    if _POSTGRES_QUERY_ARITY.get(name) != arity:
+        return None
+    query = args[0]
+    sources = sql_sources(query)
+    if query.kind in _POSTGRES_STATEMENTS and not query.items:
+        sources = query.sources
     return Value(
-        kind=VALUE_FUTURE, awaited=Value(kind="result_" + kind, sources=sources)
+        kind=(FUTURE if asynchronous else EXECUTED) + receiver.kind + "::" + name,
+        sources=sources,
     )
 
 
@@ -202,6 +286,7 @@ def mutable_sql_value(value):
             "mysql::Statement",
             "mysql_async::Statement",
         }
+        or kind in _POSTGRES_STATEMENTS
         or kind.startswith((FUTURE, STREAM))
         or value.password_write is not None
     )
@@ -283,6 +368,19 @@ def sqlx_execution(owner, name, sources, write=None):
     return None
 
 
+def _postgres_connection(api, args):
+    if len(args) != 2:
+        return None
+    if api == "postgres::Client::connect":
+        return Value(kind="result_postgres::Client")
+    if api == "tokio_postgres::connect":
+        return pending_value(
+            POSTGRES_CONNECTION_PAIR,
+            items=(Value(kind="tokio_postgres::Client"), Value()),
+        )
+    return None
+
+
 def function(api, args, state):
     if not api:
         return None
@@ -301,6 +399,8 @@ def function(api, args, state):
             return Value(kind="mysql_async::Pool")
         if api == "mysql_async::Conn::new":
             return pending_value("mysql_async::Conn")
+    if connection := _postgres_connection(api, args):
+        return connection
     if api in {"diesel::sql_query", "diesel::query_builder::sql_query"} and len(args) == 1:
         return Value(kind=DIESEL_QUERY, sources=sql_sources(args[0]))
     if not api.startswith("sqlx::"):
@@ -357,6 +457,8 @@ def method(receiver, name, args, state):
         if name in _DIESEL_EXEC_METHODS and arity == 1:
             prefix = FUTURE if trait_in_scope(state, "diesel_async::RunQueryDsl") else EXECUTED
             return Value(kind=prefix + DIESEL_QUERY + "::" + name, sources=receiver.sources)
+    if kind in POSTGRES_TYPES or kind in _POSTGRES_TRANSACTION_BUILDERS:
+        return postgres_method(receiver, name, args)
     if kind in MYSQL_TYPES:
         return mysql_method(receiver, name, args, state)
     if (

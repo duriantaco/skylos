@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"skylos/engines/go/internal/output"
 )
 
 type reachabilityFile struct {
@@ -15,16 +17,33 @@ type reachabilityFile struct {
 	pkgDir string
 }
 
+type pkgReachability struct {
+	pkgKey      string
+	files       []reachabilityFile
+	defs        map[string]*Def
+	owners      map[*ast.FuncDecl]string
+	roots       map[string]bool
+	edges       map[string]map[string]bool
+	refs        []Ref
+	unusedField []Def
+	quality     []output.Finding
+	complete    bool
+}
+
 // markFunctionReachability adds proof only for packages that fully type-check.
-// The graph follows declaration uses, including function values, rather than
-// counting text references from dead functions as roots. Local objects with the
-// same spelling as a package function therefore cannot keep that function live.
-// It deliberately keeps the legacy reference evidence when imports, build
-// variants or other type errors prevent a complete package proof.
+// The graph follows declaration uses, including function values, across module
+// packages rather than counting text references from dead functions as roots.
+// Local objects with the same spelling as a package function therefore cannot
+// keep that function live. It deliberately keeps legacy reference evidence when
+// imports, build variants or other type errors prevent a complete package proof.
 func markFunctionReachability(result *Result, files []reachabilityFile, fset *token.FileSet, modulePath string, importer types.Importer) {
 	packages := map[string][]reachabilityFile{}
+	var order []string
 	for _, file := range files {
 		key := file.pkgDir + "\x00" + file.file.Name.Name
+		if len(packages[key]) == 0 {
+			order = append(order, key)
+		}
 		packages[key] = append(packages[key], file)
 	}
 	defsByFile := map[string][]*Def{}
@@ -34,42 +53,125 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 		defsByFile[def.File] = append(defsByFile[def.File], def)
 		allNames[def.Name] = true
 	}
+
 	preciseFiles := map[string]bool{}
 	preciseRefs := []Ref{}
-	for _, pkgFiles := range packages {
+	globalRoots := map[string]bool{}
+	globalEdges := map[string]map[string]bool{}
+	var completed []*pkgReachability
+	var fieldDefs []Def
+
+	for _, key := range order {
+		pkgFiles := packages[key]
 		packageDefs := map[string]*Def{}
 		for _, file := range pkgFiles {
 			for _, def := range defsByFile[file.path] {
 				packageDefs[def.Name] = def
 			}
 		}
-		refs, complete := markPackageFunctionReachability(packageDefs, pkgFiles, fset, modulePath, importer, allNames)
-		if complete {
-			preciseRefs = append(preciseRefs, refs...)
+		pr := analyzePackageReachability(key, packageDefs, pkgFiles, fset, modulePath, importer, allNames)
+		fieldDefs = append(fieldDefs, pr.unusedField...)
+		result.Quality = append(result.Quality, pr.quality...)
+		if pr.complete {
+			completed = append(completed, pr)
+			preciseRefs = append(preciseRefs, pr.refs...)
 			for _, file := range pkgFiles {
 				preciseFiles[file.path] = true
 			}
+			for root := range pr.roots {
+				globalRoots[root] = true
+			}
+			for from, targets := range pr.edges {
+				if globalEdges[from] == nil {
+					globalEdges[from] = map[string]bool{}
+				}
+				for to := range targets {
+					globalEdges[from][to] = true
+				}
+			}
 		}
+	}
+
+	// Any package that did not complete type-checking may call into complete
+	// packages (including `internal/` exports); retain every AST-referenced
+	// target from incomplete files as a root. Also strip write-only field name
+	// refs (e.g. `cfg{deadField: 2}`) when no top-level symbol shares that name.
+	unreachableFieldRefs := map[string]bool{}
+	for _, fd := range fieldDefs {
+		if dot := strings.LastIndex(fd.Name, "."); dot >= 0 {
+			fieldSimple := fd.Name[dot+1:]
+			pkgPrefix := ""
+			if prevDot := strings.LastIndex(fd.Name[:dot], "."); prevDot >= 0 {
+				pkgPrefix = fd.Name[:prevDot]
+			}
+			simpleRef := fieldSimple
+			if pkgPrefix != "" {
+				simpleRef = pkgPrefix + "." + fieldSimple
+			}
+			if !allNames[simpleRef] {
+				unreachableFieldRefs[simpleRef] = true
+			}
+		}
+		unreachableFieldRefs[fd.Name] = true
 	}
 	refs := []Ref{}
 	for _, ref := range result.Refs {
 		if !preciseFiles[ref.File] {
+			if unreachableFieldRefs[ref.Name] {
+				continue
+			}
 			refs = append(refs, ref)
+			if allNames[ref.Name] {
+				globalRoots[ref.Name] = true
+			}
 		}
 	}
+
+	live := map[string]bool{}
+	queue := make([]string, 0, len(globalRoots))
+	for root := range globalRoots {
+		queue = append(queue, root)
+	}
+	for len(queue) > 0 {
+		current := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		if live[current] {
+			continue
+		}
+		live[current] = true
+		for target := range globalEdges[current] {
+			queue = append(queue, target)
+		}
+	}
+
+	for _, pr := range completed {
+		for _, name := range pr.owners {
+			if def := pr.defs[name]; def != nil {
+				def.Reachability = "unreachable"
+				if live[name] {
+					def.Reachability = "reachable"
+				}
+			}
+		}
+	}
+
 	result.Refs = append(refs, preciseRefs...)
+	result.Defs = append(result.Defs, fieldDefs...)
 }
 
-func markPackageFunctionReachability(defs map[string]*Def, files []reachabilityFile, fset *token.FileSet, modulePath string, importer types.Importer, allNames map[string]bool) ([]Ref, bool) {
+func analyzePackageReachability(pkgKey string, defs map[string]*Def, files []reachabilityFile, fset *token.FileSet, modulePath string, importer types.Importer, allNames map[string]bool) *pkgReachability {
+	pr := &pkgReachability{pkgKey: pkgKey, files: files, defs: defs}
 	if len(files) == 0 || packageHasAssembly(filepath.Dir(files[0].path)) {
-		return nil, false
+		return pr
 	}
 	if project, ok := importer.(*projectSourceImporter); ok && project.incompleteDirs[filepath.Dir(files[0].path)] {
-		return nil, false
+		return pr
 	}
 	info := &types.Info{
-		Defs: map[*ast.Ident]types.Object{},
-		Uses: map[*ast.Ident]types.Object{},
+		Defs:       map[*ast.Ident]types.Object{},
+		Uses:       map[*ast.Ident]types.Object{},
+		Types:      map[ast.Expr]types.TypeAndValue{},
+		Selections: map[*ast.SelectorExpr]*types.Selection{},
 	}
 	conf := types.Config{Importer: importer, Error: func(error) {}}
 	if project, ok := importer.(*projectSourceImporter); ok {
@@ -84,13 +186,15 @@ func markPackageFunctionReachability(defs map[string]*Def, files []reachabilityF
 		var known bool
 		importPath, known = project.packagePath(files[0].pkgDir, files[0].file.Name.Name)
 		if !known {
-			return nil, false
+			return pr
 		}
 	}
 	checkedPkg, err := conf.Check(importPath, fset, asts, info)
+	pr.quality = emptyErrorChecks(files, fset, info)
 	if err != nil {
 		markPartialLiveTestHelpers(defs, files, info)
-		return nil, false
+		pr.unusedField = collectUnusedStructFields(files, fset, info, true)
+		return pr
 	}
 
 	objects := map[types.Object]string{}
@@ -105,6 +209,7 @@ func markPackageFunctionReachability(defs map[string]*Def, files []reachabilityF
 	roots := map[string]bool{}
 	edges := map[string]map[string]bool{}
 	owners := map[*ast.FuncDecl]string{}
+	ownerNodeKey := map[*ast.FuncDecl]string{}
 	for _, file := range files {
 		generated := generatedReachabilityFile(file)
 		isTest := strings.HasSuffix(file.path, "_test.go")
@@ -115,18 +220,21 @@ func markPackageFunctionReachability(defs map[string]*Def, files []reachabilityF
 			}
 			name := typedCallerName(fn, file.pkgDir)
 			owners[fn] = name
-			if object := info.Defs[fn.Name]; object != nil && defs[name] != nil {
+			def := defs[name]
+			graphNode := name
+			if def == nil {
+				graphNode = "__owner:" + pkgKey + ":" + name
+			}
+			ownerNodeKey[fn] = graphNode
+			if object := info.Defs[fn.Name]; object != nil && def != nil {
 				objects[object] = name
 			}
-			def := defs[name]
 			if (isTest && (def == nil || !def.TestHelper)) || generated || fn.Body == nil || fn.Name.Name == "init" || (def != nil && def.IsExported) || hasExportDirective(fn) {
-				roots[name] = true
+				roots[graphNode] = true
 			}
 		}
 	}
 	preciseRefs := []Ref{}
-	// Linkname can be declared separately from the function. Treat every valid
-	// local name conservatively as an external entry point.
 	for _, file := range files {
 		for _, group := range file.file.Comments {
 			for _, comment := range group.List {
@@ -141,15 +249,10 @@ func markPackageFunctionReachability(defs map[string]*Def, files []reachabilityF
 		for _, decl := range file.file.Decls {
 			owner := ""
 			if fn, ok := decl.(*ast.FuncDecl); ok {
-				owner = owners[fn]
+				owner = ownerNodeKey[fn]
 			}
 			ast.Inspect(decl, func(node ast.Node) bool {
 				if iface, ok := node.(*ast.InterfaceType); ok && iface.Methods != nil {
-					// Private methods can be invoked through anonymous interfaces
-					// without a selector whose object names the concrete method.
-					// Retain possible implementations when the interface's owner
-					// is live, matching the existing conservative named-interface
-					// policy rather than pretending dispatch is a direct call.
 					for _, field := range iface.Methods.List {
 						for _, method := range field.Names {
 							for name, def := range defs {
@@ -185,8 +288,6 @@ func markPackageFunctionReachability(defs map[string]*Def, files []reachabilityF
 				}
 				preciseRefs = append(preciseRefs, Ref{Name: target, File: file.path})
 				if owner == "" {
-					// Package initialization and function values in declarations
-					// are roots even when their variable is not read elsewhere.
 					roots[target] = true
 				} else {
 					if edges[owner] == nil {
@@ -198,31 +299,13 @@ func markPackageFunctionReachability(defs map[string]*Def, files []reachabilityF
 			})
 		}
 	}
-	live := map[string]bool{}
-	queue := make([]string, 0, len(roots))
-	for root := range roots {
-		queue = append(queue, root)
-	}
-	for len(queue) > 0 {
-		current := queue[len(queue)-1]
-		queue = queue[:len(queue)-1]
-		if live[current] {
-			continue
-		}
-		live[current] = true
-		for target := range edges[current] {
-			queue = append(queue, target)
-		}
-	}
-	for _, name := range owners {
-		if def := defs[name]; def != nil {
-			def.Reachability = "unreachable"
-			if live[name] {
-				def.Reachability = "reachable"
-			}
-		}
-	}
-	return preciseRefs, true
+	pr.owners = owners
+	pr.roots = roots
+	pr.edges = edges
+	pr.refs = preciseRefs
+	pr.unusedField = collectUnusedStructFields(files, fset, info, false)
+	pr.complete = true
+	return pr
 }
 
 func projectObjectName(object types.Object, modulePath string, names map[string]bool, importer types.Importer) string {

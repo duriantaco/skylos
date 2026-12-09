@@ -142,6 +142,14 @@ class AttributeReceiverEvidence:
                     return True
         return False
 
+    def subclassed_class_sites(self) -> set[tuple[str, int]]:
+        """Declaration sites of Python classes with a resolved project subclass."""
+        return {
+            (str(self._classes[name].filename), self._classes[name].line)
+            for name, children in self._children.items()
+            if children
+        }
+
     def rules_out(self, definition):
         """True when every same-named attribute load reads another object."""
         key = (definition.name, str(definition.filename))

@@ -1097,3 +1097,145 @@ def test_rust_interprocedural_impl_two_hop_cross_crate_and_diesel(tmp_path):
     assert any(r == "SKY-D211" and "db::cross_crate_sql" in m for r, _, m in main_d)
     assert sum(1 for r, l, _ in main_d if r == "SKY-D211" and 19 <= (l or 0) <= 24) == 1
     assert not [r for r, l, _ in main_d if r == "SKY-D200" and 26 <= (l or 0) <= 35]
+
+
+def test_rust_pub_use_reexport_postgres_bincode_tar_and_enum_fields(tmp_path):
+    (tmp_path / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["crates/db", "crates/api"]\nresolver = "2"\n'
+    )
+    (tmp_path / "crates/db/src").mkdir(parents=True)
+    (tmp_path / "crates/db/Cargo.toml").write_text(
+        '[package]\nname = "db"\nversion = "0.1.0"\nedition = "2021"\n'
+    )
+    (tmp_path / "crates/db/src/inner.rs").write_text(
+        dedent(
+            """
+            use sqlx::PgPool;
+
+            pub async fn reexported_sql(pool: &PgPool, val: &str) {
+                let q = format!("SELECT * FROM u WHERE name = '{}'", val);
+                let _ = sqlx::query(&q).fetch_all(pool).await;
+            }
+
+            pub async fn safe_reexported(pool: &PgPool, val: &str) {
+                let _ = sqlx::query("SELECT * FROM u WHERE name = $1").bind(val).fetch_all(pool).await;
+            }
+            """
+        ).lstrip()
+    )
+    (tmp_path / "crates/db/src/lib.rs").write_text(
+        dedent(
+            """
+            mod inner;
+            pub use inner::*;
+            pub use inner::reexported_sql as run_renamed;
+
+            enum PrivateMsg {
+                Active { keep: i32, dead_variant_field: i32, _ignored: i32 },
+                #[allow(dead_code)]
+                Allowed { allowed_field: i32 },
+            }
+
+            impl PrivateMsg {
+                fn make() -> Self {
+                    Self::Active { keep: 1, dead_variant_field: 2, _ignored: 3 }
+                }
+
+                fn allowed() -> Self {
+                    Self::Allowed { allowed_field: 0 }
+                }
+
+                fn keep(self) -> i32 {
+                    match self {
+                        Self::Active { keep, .. } => keep,
+                        Self::Allowed { .. } => 0,
+                    }
+                }
+            }
+
+            #[derive(serde::Serialize)]
+            enum SerializedMsg {
+                Payload { kept_for_serde: i32 },
+            }
+
+            pub enum PublicMsg {
+                Visible { external_field: i32 },
+            }
+
+            pub fn consume() -> i32 {
+                let m = PrivateMsg::make();
+                let _a = PrivateMsg::allowed();
+                let _s = SerializedMsg::Payload { kept_for_serde: 4 };
+                let _p = PublicMsg::Visible { external_field: 5 };
+                m.keep()
+            }
+            """
+        ).lstrip()
+    )
+    (tmp_path / "crates/api/src").mkdir(parents=True)
+    (tmp_path / "crates/api/Cargo.toml").write_text(
+        '[package]\nname = "api"\nversion = "0.1.0"\nedition = "2021"\n\n'
+        '[dependencies]\ndb = { path = "../db" }\n'
+    )
+    (tmp_path / "crates/api/src/main.rs").write_text(
+        dedent(
+            """
+            use std::collections::HashMap;
+            use axum::extract::Query;
+            use tokio_postgres::Client;
+
+            async fn handler(
+                Query(params): Query<HashMap<String, String>>,
+                Query(nums): Query<HashMap<String, i32>>,
+                pg: &Client,
+                pool: &sqlx::PgPool,
+            ) {
+                let q = params.get("q").unwrap();
+                db::reexported_sql(pool, q).await;
+                db::run_renamed(pool, q).await;
+                db::safe_reexported(pool, q).await;
+
+                let bad_sql = format!("SELECT * FROM t WHERE a = '{}'", q);
+                let _ = pg.query(&bad_sql, &[]).await;
+                let _ = pg.batch_execute(&bad_sql).await;
+                let _ = pg.query("SELECT * FROM t WHERE a = $1", &[&q]).await;
+                let n = nums.get("n").unwrap();
+                let num_sql = format!("SELECT * FROM t WHERE id = {}", n);
+                let _ = pg.query(&num_sql, &[]).await;
+
+                let _: Result<String, _> = bincode::deserialize(q.as_bytes());
+                let local = b"trusted";
+                let _: Result<String, _> = bincode::deserialize(local);
+                let _: Result<String, _> = bincode::options().with_limit(1024).deserialize(q.as_bytes());
+
+                let mut ar = tar::Archive::new(std::io::Cursor::new(q.as_bytes()));
+                let _ = ar.unpack("/tmp/out");
+            }
+
+            fn main() { let _ = handler; }
+            """
+        ).lstrip()
+    )
+
+    rep = json.loads(analyze(str(tmp_path), conf=40, enable_quality=False, enable_danger=True))
+    main_d = [
+        (d["rule_id"], d.get("line"))
+        for d in rep.get("danger", [])
+        if str(d.get("file", "")).endswith("main.rs")
+    ]
+    assert ("SKY-D211", 12) in main_d, main_d  # db::reexported_sql
+    assert ("SKY-D211", 13) in main_d, main_d  # db::run_renamed
+    assert ("SKY-D211", 14) not in main_d, main_d  # db::safe_reexported
+    assert ("SKY-D211", 17) in main_d, main_d  # pg.query dynamic
+    assert ("SKY-D211", 18) in main_d, main_d  # pg.batch_execute dynamic
+    assert ("SKY-D211", 19) not in main_d, main_d  # pg.query parameterized $1
+    assert ("SKY-D211", 22) not in main_d, main_d  # HashMap<String, i32> numeric
+    assert not [rule for rule, _ in main_d if rule in {"SKY-D233", "SKY-D215"}], main_d
+
+    unused_vars = {x["name"] for x in rep.get("unused_variables", [])}
+    assert "PrivateMsg::Active.dead_variant_field" in unused_vars
+    assert "PrivateMsg::Active.keep" not in unused_vars
+    assert "PrivateMsg::Active._ignored" not in unused_vars
+    assert "PrivateMsg::Allowed.allowed_field" not in unused_vars
+    assert "SerializedMsg::Payload.kept_for_serde" not in unused_vars
+    assert "PublicMsg::Visible.external_field" not in unused_vars

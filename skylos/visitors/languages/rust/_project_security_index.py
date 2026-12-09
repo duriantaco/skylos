@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 
 from .danger import _INERT_ATTRIBUTES, _ScopeAttributes
@@ -18,6 +18,7 @@ _SINK_FILE_HINTS = (
     b"fs::",
     b"File::",
     b"OpenOptions",
+    b".unpack",
     b"Redirect",
     b"Html",
     b"HttpResponse",
@@ -44,6 +45,8 @@ class ProjectIndex:
     fn_exports: dict
     type_methods: dict
     sink_hint_files: set
+    reexport_aliases: dict
+    reexport_names: set
 
 
 def _crate_prefix(crate, crate_ids: dict) -> str:
@@ -234,8 +237,65 @@ def _index_module_items(root, module, bases: dict, pending: list, idx: ProjectIn
             _record_impl_methods(node, module, idx)
 
 
+def _record_reexport_target(idx: ProjectIndex, module, alias: str, item) -> None:
+    alias_api = f"{_module_api(module, idx.crate_ids)}::{alias}"
+    if item in idx.fn_exports:
+        idx.reexport_aliases.setdefault(item, set()).add(alias_api)
+    for entry in idx.type_methods.get(item, ()):
+        idx.reexport_aliases.setdefault(entry.item, set()).add(
+            f"{alias_api}::{entry.item.name}"
+        )
+    idx.reexport_names.add(alias)
+
+
+def _public_uses(idx: ProjectIndex):
+    for item in idx.project.uses:
+        if item.public and not item.cfg and item.module in idx.roots:
+            resolved = idx.project.resolve_use(item)
+            if len(resolved) == 1 and len(resolved[0]) == 2:
+                yield item, resolved[0]
+
+
+def _public_use_edges(idx: ProjectIndex, exports: set, pending: deque) -> dict:
+    glob_importers = defaultdict(set)
+    for use_item, (kind, target) in _public_uses(idx):
+        if use_item.kind == "glob" and kind == "module" and target in idx.roots:
+            glob_importers[target].add(use_item.module)
+        elif use_item.kind == "use" and kind == "item" and target in exports:
+            pending.append((use_item.module, use_item.name, target))
+    return glob_importers
+
+
+def _proven_public_binding(project, module, name, item) -> bool:
+    direct = module.items.get(name, ())
+    if direct and (len(direct) != 1 or not direct[0].public or direct[0].cfg):
+        return False
+    return project.resolve(module, ("self", name)) == [("item", item)]
+
+
+def _index_reexports(idx: ProjectIndex) -> None:
+    exports = {item for item in idx.fn_exports.keys() | idx.type_methods.keys() if item.public}
+    pending = deque()
+    glob_importers = _public_use_edges(idx, exports, pending)
+    pending.extend(
+        (item.module, item.name, item) for item in exports if item.module in glob_importers
+    )
+    seen = set()
+    while pending:
+        binding = pending.popleft()
+        if binding in seen:
+            continue
+        seen.add(binding)
+        module, name, item = binding
+        if not _proven_public_binding(idx.project, module, name, item):
+            continue
+        if (module, name) != (item.module, item.name):
+            _record_reexport_target(idx, module, name, item)
+        pending.extend((consumer, name, item) for consumer in glob_importers[module])
+
+
 def index_project(project, selected) -> ProjectIndex:
-    idx = ProjectIndex(project, {}, {}, {}, {}, set())
+    idx = ProjectIndex(project, {}, {}, {}, {}, set(), {}, set())
     pending = [crate.root for crate in project.crates if crate.kind in {"lib", "bin"}]
     while pending:
         module = pending.pop()
@@ -247,6 +307,7 @@ def index_project(project, selected) -> ProjectIndex:
         if any(hint in root.text for hint in _SINK_FILE_HINTS):
             idx.sink_hint_files.add(module.file)
         _index_module_items(root, module, bases, pending, idx)
+    _index_reexports(idx)
     return idx
 
 
@@ -274,7 +335,11 @@ def _accessible_entries(caller, target, idx: ProjectIndex) -> list[ExportEntry]:
 
 
 def resolve_caller_targets(idx: ProjectIndex) -> dict[object, set[ExportEntry]]:
-    names = {item.name for item in idx.fn_exports} | {item.name for item in idx.type_methods}
+    names = (
+        {item.name for item in idx.fn_exports}
+        | {item.name for item in idx.type_methods}
+        | idx.reexport_names
+    )
     targets: dict[object, set[ExportEntry]] = defaultdict(set)
     for caller, segments, local in _iter_caller_refs(idx.project):
         if caller not in idx.roots or not segments or segments[-1] not in names:

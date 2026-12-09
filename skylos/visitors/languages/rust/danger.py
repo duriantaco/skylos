@@ -7,6 +7,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from . import (
+    _bincode,
     _unsafe_request,
     cookies,
     log_formats,
@@ -17,8 +18,8 @@ from . import (
     sql,
     tls,
     transport,
+    unbounded_input,
 )
-from . import unbounded_input
 from ._security_bindings import (
     SYMBOLIC,
     UNKNOWN,
@@ -80,6 +81,10 @@ _ZIP_ARCHIVES = frozenset({"zip::ZipArchive", "zip::read::ZipArchive"})
 _ZIP_CONSTRUCTORS = frozenset(f"{archive}::new" for archive in _ZIP_ARCHIVES)
 _ZIP_ENTRY = "zip::read::ZipFile"
 _ZIP_ENTRY_PATH = "ZIP archive entry name"
+_TAR_ARCHIVES = frozenset({"tar::Archive", "tokio_tar::Archive", "async_tar::Archive"})
+_TAR_CONSTRUCTORS = {f"{archive}::new": archive for archive in _TAR_ARCHIVES}
+_TAR_UNPACK_FUTURE = "tar_unpack_future"
+_STRING_MAP = "string_map"
 _FILE_PATH_ARGS = {
     "read": (0,),
     "read_to_string": (0,),
@@ -823,12 +828,15 @@ class _SecurityFlow(_ScopeAttributes):
                 kind = sql.executor_type(api, inner, state)
             elif api in _ZIP_ARCHIVES:
                 kind = "zip_archive"
+            elif api in _TAR_ARCHIVES:
+                kind = api
             elif api == _ZIP_ENTRY:
                 kind = _ZIP_ENTRY
             elif (
                 api == sql.CONNECTION
                 or api == _JWT_VALIDATION
                 or api in sql.MYSQL_TYPES
+                or api in sql.POSTGRES_TYPES
                 or api in tls.HANDLE_TYPES
             ):
                 kind = api
@@ -901,6 +909,45 @@ class _SecurityFlow(_ScopeAttributes):
             and not (last.children and last.children[-1].type == ";")
         )
 
+    def _extractor_string_map(self, type_node, state):
+        inner = self._unwrap_extractor_type_arg(type_node)
+        if inner is None or inner.type != "generic_type":
+            return False
+        base = self.field(inner, "type")
+        base_api = state.resolve(self.text(base)) if base is not None else None
+        if base_api not in {
+            "std::collections::HashMap",
+            "std::collections::BTreeMap",
+            "std::collections::hash_map::HashMap",
+            "std::collections::btree_map::BTreeMap",
+        }:
+            return False
+        targs = self.field(inner, "type_arguments")
+        if targs is None:
+            return False
+        children = [
+            child for child in targs.named_children
+            if child.type not in {"lifetime", "line_comment", "block_comment"}
+        ]
+        if len(children) < 2:
+            return False
+        val_api = state.resolve(self.text(children[1]))
+        return val_api == "std::string::String"
+
+    def _unwrap_extractor_type_arg(self, type_node):
+        cur = type_node
+        while cur is not None and cur.type == "reference_type":
+            cur = self.field(cur, "type")
+        if cur is None or cur.type != "generic_type":
+            return None
+        targs = self.field(cur, "type_arguments")
+        if targs is None:
+            return None
+        for child in targs.named_children:
+            if child.type not in {"lifetime", "line_comment", "block_comment"}:
+                return child
+        return None
+
     def parameter_type(self, type_node, state):
         """(resolved outer type, text of its first type argument)."""
         inner = None
@@ -955,7 +1002,7 @@ class _SecurityFlow(_ScopeAttributes):
             return request_patterns.SIZE
         if _unsafe_request.request_byte_vector(type_node, state):
             return _unsafe_request.BYTE_VECTOR
-        return None
+        return _STRING_MAP if self._extractor_string_map(type_node, state) else None
 
     def _project_type_kind(self, type_node, state):
         if type_node is None or not self.siblings:
@@ -1045,6 +1092,9 @@ class _SecurityFlow(_ScopeAttributes):
             target = node.child_by_field_name("pattern") or node.child_by_field_name("name")
             self.bind_pattern(target, value, state)
             return
+        if node.type == "tuple_pattern" and value.kind == sql.POSTGRES_CONNECTION_PAIR:
+            self._bind_postgres_connection(node, value, state)
+            return
         if node.type == "tuple_struct_pattern":
             type_node = self.field(node, "type")
             if (
@@ -1060,6 +1110,17 @@ class _SecurityFlow(_ScopeAttributes):
                 "name",
             }:
                 self.bind_pattern(child, value, state)
+
+    def _bind_postgres_connection(self, node, value, state):
+        fields = [
+            child for child in node.children
+            if child.type not in {"(", ")", ",", "line_comment", "block_comment"}
+        ]
+        items = value.items
+        if len(fields) != len(items) or any(c.type == "remaining_field_pattern" for c in fields):
+            items = (UNKNOWN,) * len(fields)
+        for child, item in zip(fields, items):
+            self.bind_pattern(child, item, state)
 
     def block(self, node, state):
         if node is None:
@@ -1114,9 +1175,9 @@ class _SecurityFlow(_ScopeAttributes):
                     value = replace(value, kind=api)
                 elif api in _ZIP_ARCHIVES:
                     value = replace(value, kind="zip_archive")
-                elif api == _ZIP_ENTRY:
+                elif api in _TAR_ARCHIVES or api == _ZIP_ENTRY:
                     value = replace(value, kind=api)
-                elif api in sql.EXECUTOR_TYPES or api in sql.MYSQL_TYPES:
+                elif api in sql.EXECUTOR_TYPES or api in sql.MYSQL_TYPES or api in sql.POSTGRES_TYPES:
                     value = Value(kind=sql.executor_type(api, inner, state))
             pattern = self.field(node, "pattern")
             if pattern is not None and pattern.type == "identifier":
@@ -1558,9 +1619,10 @@ class _SecurityFlow(_ScopeAttributes):
             base, *indexes = node.named_children
             for index in indexes:
                 self.expression(index, state)
+            value = self.expression(base, state)
             return replace(
-                self.expression(base, state),
-                kind=None,
+                value,
+                kind=sql.TEXT if value.kind == _STRING_MAP else None,
                 api=None,
                 literal=None,
                 canonical=False,
@@ -1575,9 +1637,16 @@ class _SecurityFlow(_ScopeAttributes):
                 return Value(kind=f"project_type:{resolved}")
         if kind == "field_expression":
             owner = self.expression(self.field(node, "value"), state)
+            field = self.text(self.field(node, "field"))
+            if (
+                owner.kind == sql.POSTGRES_CONNECTION_PAIR
+                and len(owner.items) == 2
+                and field in {"0", "1"}
+            ):
+                return owner.items[int(field)]
             if (
                 owner.kind == "actix_app_data"
-                and self.text(self.field(node, "field")) in owner.path_fields
+                and field in owner.path_fields
             ):
                 return Value(kind="path", server_path=True)
             value = joined((owner, UNKNOWN))
@@ -2090,6 +2159,8 @@ class _SecurityFlow(_ScopeAttributes):
             )
         if value.kind == "rust_helper_future":
             return self.poll_helper(node, value, state)
+        if value.kind == _TAR_UNPACK_FUTURE:
+            return self._tar_unpack(node, value.awaited, value.api, state)
         if value.kind == "reqwest_future":
             self.authenticated_http(node, value, state)
             self.url_sink(node, value, f"reqwest dispatch ({operation})", state)
@@ -2375,6 +2446,23 @@ class _SecurityFlow(_ScopeAttributes):
         ]
         return types[0] if len(types) == 1 else None
 
+    def _bincode_decode(self, node, name, type_args, args, state, *, receiver=None):
+        if _bincode.needs_resource_limit(
+            name, node, type_args, args, state=state, reader=self, receiver=receiver
+        ):
+            self.sensitive_finding(
+                node,
+                state,
+                (
+                    "SKY-D233",
+                    "HIGH",
+                    (
+                        "Request data is decoded by bincode without an effective resource limit. "
+                        "Use a bounded reader with `Options::deserialize_from` and limit variable-size fields."
+                    ),
+                ),
+            )
+
     def _actix_app_data(self, arguments, state):
         data = self._single_type_argument(arguments)
         if data is None or data.type != "generic_type":
@@ -2426,6 +2514,11 @@ class _SecurityFlow(_ScopeAttributes):
                     return config
             buffer = tls.stdin_buffer(receiver, method, arg_nodes, state)
             args = [self.expression(arg, state) for arg in arg_nodes]
+            if receiver.kind in _bincode.OPTION_KINDS:
+                bincode_options = _bincode.options_method(receiver, method, args, arg_nodes)
+                if bincode_options is not None:
+                    return bincode_options
+                self._bincode_decode(node, method, type_args, args, state, receiver=receiver)
             if buffer is not None:
                 state.assign(buffer, replace(state.get(buffer), kind=tls.INPUT_LINE))
             network_buffer = unbounded_input.read_destination(
@@ -2530,6 +2623,13 @@ class _SecurityFlow(_ScopeAttributes):
             )
         if api in _ZIP_CONSTRUCTORS:
             return Value(kind="result_zip_archive")
+        if api in _TAR_CONSTRUCTORS:
+            return Value(kind=_TAR_CONSTRUCTORS[api])
+        if api and api.startswith("bincode::"):
+            bincode_options = _bincode.constructor(api, args)
+            if bincode_options is not None:
+                return bincode_options
+            self._bincode_decode(node, api.removeprefix("bincode::"), type_args, args, state)
         if api and len(args) == 2:
             owner, _, name = api.rpartition("::")
             result = self.tls_setting(
@@ -3095,9 +3195,30 @@ class _SecurityFlow(_ScopeAttributes):
         )
         return UNKNOWN
 
+    def _tar_unpack(self, node, destination, api, state):
+        if not (self.harness_file or _TEST_CFG in state.conditions or self.example_file):
+            self.sink(
+                _D215,
+                "Request data controls the archive extraction directory. "
+                "Choose a trusted directory or validate the destination under a trusted root.",
+                node,
+                destination,
+                state,
+                via=api,
+                extra={"rust_flow": {"via": api}},
+            )
+        return UNKNOWN
+
     def method(self, node, receiver_node, receiver, name, args, state):
+        if receiver.kind == _STRING_MAP and name == "get" and len(args) == 1:
+            return Value(kind="option_" + sql.TEXT, sources=receiver.sources)
         if receiver.kind == "zip_archive" and name in {"by_index", "by_name"}:
             return Value(kind=f"result_{_ZIP_ENTRY}")
+        if receiver.kind in _TAR_ARCHIVES and name == "unpack" and len(args) == 1:
+            api = f"{receiver.kind}::unpack"
+            if receiver.kind == "tar::Archive":
+                return self._tar_unpack(node, args[0], api, state)
+            return Value(kind=_TAR_UNPACK_FUTURE, api=api, awaited=args[0])
         if receiver.kind == _ZIP_ENTRY and not args:
             if name == "name":
                 if self.harness_file or _TEST_CFG in state.conditions or self.example_file:

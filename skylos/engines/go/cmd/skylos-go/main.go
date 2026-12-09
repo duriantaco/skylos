@@ -111,6 +111,7 @@ func analyze(args []string) {
 
 	var symData *output.SymbolData
 	if symResult != nil {
+		findings = append(findings, symResult.Quality...)
 		symData = &output.SymbolData{}
 		for _, d := range symResult.Defs {
 			symData.Defs = append(symData.Defs, output.SymbolDef{
