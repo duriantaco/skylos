@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"skylos/engines/go/internal/output"
 )
 
 type Def struct {
@@ -33,9 +35,10 @@ type CallPair struct {
 }
 
 type Result struct {
-	Defs      []Def      `json:"defs"`
-	Refs      []Ref      `json:"refs"`
-	CallPairs []CallPair `json:"call_pairs"`
+	Defs      []Def            `json:"defs"`
+	Refs      []Ref            `json:"refs"`
+	CallPairs []CallPair       `json:"call_pairs"`
+	Quality   []output.Finding `json:"-"`
 }
 
 var interfaceMethods = map[string]bool{
@@ -423,6 +426,8 @@ func ExtractScoped(root string, sourceFiles map[string]bool) (*Result, error) {
 		typedRefs, typedCalls := collectTypedSelectorRefs(root, resolvedRoot, modulePath, pkgDirs, defNames, typeImporter)
 		appendUniqueTypedSymbols(result, typedRefs, typedCalls)
 	}
+	// The import-path prefix allowed by internal/ can contain other modules.
+	// Exported symbols remain roots even when every file in this module is scanned.
 	if proofComplete {
 		markFunctionReachability(result, reachabilityFiles, fset, modulePath, typeImporter)
 		appendUninstantiatedTestMethods(result, reachabilityFiles, fset, incompleteDirs)

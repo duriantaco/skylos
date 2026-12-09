@@ -1,17 +1,20 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from textwrap import dedent
 from types import SimpleNamespace
 
 from skylos.visitors.languages.rust import (
+    _bincode,
     _unsafe_request,
     project_security,
     scan_rust_file,
+    sql,
 )
 from skylos.visitors.languages.rust._project_security_index import (
     index_project,
     resolve_caller_targets,
 )
-from skylos.visitors.languages.rust._security_bindings import State, Value
+from skylos.visitors.languages.rust._security_bindings import State, Value, unwrap
+from skylos.visitors.languages.rust.danger import _ScopeAttributes, _SecurityFlow
 from skylos.visitors.languages.rust.project_model import build_project
 
 
@@ -104,7 +107,9 @@ def test_second_hop_reads_only_direct_summaries(monkeypatch):
         files={name: name for name in "abcd"},
         source_tree=lambda path: SimpleNamespace(text=b""),
     )
-    idx = SimpleNamespace(project=project, roots={caller: {} for caller in ordered})
+    idx = SimpleNamespace(
+        project=project, roots={caller: {} for caller in ordered}, reexport_aliases={}
+    )
 
     results = []
     for sequence in (ordered, ordered[::-1]):
@@ -166,3 +171,94 @@ def test_inherent_method_index_requires_proven_identity_and_presence(tmp_path):
         for entry in entries
     }
     assert caller_entries == {"worker::Worker::measure"}
+
+
+def test_public_glob_keeps_renamed_exports(tmp_path):
+    (tmp_path / "Cargo.toml").write_text(
+        '[package]\nname = "reporting"\nversion = "0.1.0"\nedition = "2021"\n'
+    )
+    src = tmp_path / "src"
+    src.mkdir()
+    sources = {
+        "lib.rs": "mod surface; mod data; pub use surface::*;",
+        "surface.rs": "pub use crate::data::measure as measure_units;",
+        "data.rs": "pub fn measure() -> usize { 42 }",
+        "main.rs": "fn main() { assert_eq!(reporting::measure_units(), 42); }",
+    }
+    for name, source in sources.items():
+        (src / name).write_text(source)
+
+    project = build_project(tmp_path, src.glob("*.rs"))
+    index = index_project(project, set(project.files.values()))
+    targets = resolve_caller_targets(index)
+    entry, = [
+        entry for caller, entries in targets.items() if caller.file.name == "main.rs"
+        for entry in entries
+    ]
+    crate_prefix = entry.api_path.split("::", 1)[0]
+    assert index.reexport_aliases[entry.item] == {
+        f"{crate_prefix}::surface::measure_units",
+        f"{crate_prefix}::measure_units",
+    }
+
+
+def test_postgres_prepared_query_retains_symbolic_sources():
+    abstract_sql = Value(kind=sql.TEXT, sources=frozenset({"param#23#0"}))
+    for crate in ("postgres", "tokio_postgres", "deadpool_postgres"):
+        client = Value(kind=f"{crate}::Client")
+        prepare = sql.postgres_method(client, "prepare", [abstract_sql])
+        sync = crate == "postgres"
+        assert (prepare.kind == sql.VALUE_FUTURE) is not sync
+        statement = unwrap(prepare if sync else prepare.awaited)
+        assert statement.sources == abstract_sql.sources
+        query = sql.postgres_method(client, "query", [statement, Value()])
+        assert query.kind.startswith(sql.EXECUTED if sync else sql.FUTURE)
+        assert query.sources == abstract_sql.sources
+        fixed = sql.postgres_method(client, "query", [Value(kind="string"), abstract_sql])
+        assert fixed.sources == frozenset()
+
+
+def test_bincode_consumption_limits_apply_to_stream_readers():
+    state = State()
+    reader = _ScopeAttributes(b"StringVec")
+    args = [Value(sources=frozenset({"request: abstract unit input"}))]
+    text = SimpleNamespace(type="type_identifier", start_byte=0, end_byte=6)
+    collection = SimpleNamespace(type="generic_type", start_byte=6, end_byte=9)
+    options = _bincode.constructor("bincode::options", [])
+    literal = SimpleNamespace(type="integer_literal")
+    bounded = _bincode.options_method(options, "with_limit", [Value()], [literal])
+    unbounded = _bincode.options_method(bounded, "with_no_limit", [], [])
+    text_types = SimpleNamespace(named_children=[text])
+    collection_types = SimpleNamespace(named_children=[collection])
+
+    assert not _bincode.needs_resource_limit(
+        "deserialize", None, text_types, args, state=state, reader=reader,
+    )
+    assert not _bincode.needs_resource_limit(
+        "deserialize_from", None, text_types, args, state=state, reader=reader, receiver=bounded,
+    )
+    assert _bincode.needs_resource_limit(
+        "deserialize_from", None, text_types, args, state=state, reader=reader, receiver=unbounded,
+    )
+    assert _bincode.needs_resource_limit(
+        "deserialize", None, collection_types, args, state=state, reader=reader, receiver=bounded,
+    )
+
+
+def test_async_tar_extract_checks_destination_when_polled():
+    root = SimpleNamespace(named_children=[])
+    flow = _SecurityFlow(root, "src/archive.rs", b"", siblings=object())
+    state = State()
+    node = SimpleNamespace(start_point=(0, 0))
+    request = frozenset({"request: abstract unit input"})
+    archive = Value(kind="tokio_tar::Archive", sources=request)
+    destination = Value(kind="path", literal="scratch")
+    clean = flow.method(node, None, archive, "unpack", [destination], state)
+    flow.await_value(node, clean, state)
+    assert flow.findings == []
+
+    unproven = replace(destination, literal=None, sources=request)
+    pending = flow.method(node, None, archive, "unpack", [unproven], state)
+    assert flow.findings == []
+    flow.await_value(node, pending, state)
+    assert [(row["rule_id"], row["line"]) for row in flow.findings] == [("SKY-D215", 1)]

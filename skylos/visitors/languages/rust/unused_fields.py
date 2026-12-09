@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from pathlib import Path
-import re
 
 from skylos.constants import DEFAULT_EXCLUDE_FOLDERS
 from skylos.deadcode.confidence import CONFIDENCE_CAPS
@@ -148,15 +148,30 @@ def _record_pattern_or_field_read(node, source: bytes, reads: set[str]) -> None:
         _record_field_pattern_read(node, source, reads)
 
 
+def _record_struct_name(sname, node, source: bytes, struct_uses: set[str]) -> None:
+    parts = [
+        p.strip().removeprefix("r#")
+        for p in _text(sname, source).strip().split("::")
+        if p.strip()
+    ]
+    if not parts:
+        return
+    if parts[0] == "Self":
+        owner = _enclosing_impl_type_name(node, source)
+        if not owner:
+            return
+        parts[0] = owner
+    struct_uses.add(parts[-1])
+    if len(parts) >= 2:
+        struct_uses.add(f"{parts[-2]}::{parts[-1]}")
+
+
 def _record_struct_or_opaque(node, source: bytes, reads: set[str], struct_uses: set[str]) -> None:
     kind = node.type
-    if kind == "struct_expression":
-        sname = node.child_by_field_name("name")
+    if kind in {"struct_expression", "struct_pattern"}:
+        sname = node.child_by_field_name("name") or node.child_by_field_name("type")
         if sname is not None:
-            raw = _text(sname, source).rsplit("::", 1)[-1].removeprefix("r#")
-            resolved = _enclosing_impl_type_name(node, source) if raw == "Self" else raw
-            if resolved:
-                struct_uses.add(resolved)
+            _record_struct_name(sname, node, source, struct_uses)
     elif kind in {"macro_invocation", "unsafe_block"}:
         reads.update(_IDENT_RE.findall(_text(node, source)))
 
@@ -216,6 +231,40 @@ def _candidates_for_struct(node, source: bytes, fpath: Path, project) -> list[tu
     return out
 
 
+def _variant_field_candidates(ename: str, variant, source: bytes) -> list[tuple[str, str, int]]:
+    if variant.type != "enum_variant" or not _struct_attrs_safe(_leading_attrs(variant, source)):
+        return []
+    vname_node = variant.child_by_field_name("name")
+    vbody = variant.child_by_field_name("body")
+    if vname_node is None or vbody is None or vbody.type != "field_declaration_list":
+        return []
+    owner_key = f"{ename}::{_text(vname_node, source).removeprefix('r#')}"
+    return [
+        (owner_key, cand[0], cand[1])
+        for child in vbody.named_children
+        if (cand := _field_is_candidate(child, source)) is not None
+    ]
+
+
+def _candidates_for_enum(node, source: bytes, fpath: Path, project) -> list[tuple[str, str, int]]:
+    if any(c.type == "visibility_modifier" for c in node.named_children):
+        return []
+    ename_node = node.child_by_field_name("name")
+    body = node.child_by_field_name("body")
+    if ename_node is None or body is None or body.type != "enum_variant_list":
+        return []
+    ename = _text(ename_node, source).removeprefix("r#")
+    items = project.items_at(fpath, ename_node.start_point[0] + 1, ename)
+    if any(allows_dead_code(it.lints) for it in items) or not _struct_attrs_safe(
+        _leading_attrs(node, source)
+    ):
+        return []
+    out: list[tuple[str, str, int]] = []
+    for variant in body.named_children:
+        out.extend(_variant_field_candidates(ename, variant, source))
+    return out
+
+
 def _extract_struct_candidates(root, source: bytes, fpath: Path, project) -> list[tuple[str, str, int]]:
     test_lines: set[int] = set()
     mark_test_lines(root, source, test_lines)
@@ -227,6 +276,9 @@ def _extract_struct_candidates(root, source: bytes, fpath: Path, project) -> lis
             continue
         if node.type == "struct_item":
             out.extend(_candidates_for_struct(node, source, fpath, project))
+            continue
+        if node.type == "enum_item":
+            out.extend(_candidates_for_enum(node, source, fpath, project))
             continue
         stack.extend(node.named_children)
     return out

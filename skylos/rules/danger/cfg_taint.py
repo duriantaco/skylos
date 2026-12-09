@@ -1649,6 +1649,20 @@ class ModuleCFGTaintEngine:
             self._function_cfgs[key] = cfg
         return cfg
 
+    def analyze_function_inputs(
+        self, function: ast.FunctionDef | ast.AsyncFunctionDef, tainted_params: set[str]
+    ) -> FunctionTaintResult | None:
+        """Analyze a particular call with taint on only its proven inputs."""
+        initial = dict(self._const_scalars)
+        initial.update(
+            (name, FACT_TAINTED_ALL if name in tainted_params else FACT_CLEAN_UNKNOWN)
+            for name in _function_param_names(function)
+        )
+        try:
+            return self._solve_cfg(function, initial)
+        except _CFGBudgetExceeded:
+            return None
+
     # -----------------------------------------------------------------------
     # RPO Worklist Fixpoint Solver
     # -----------------------------------------------------------------------

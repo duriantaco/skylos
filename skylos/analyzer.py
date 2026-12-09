@@ -7432,7 +7432,7 @@ class Skylos:
 
         self._rust_project = None
         has_rust_files = any(str(file).endswith(_RUST_SOURCE_EXTS) for file in files)
-        scan_cargo = (
+        scan_dependency_usage = (
             enable_quality
             and "SKY-U005" not in project_ignore
             and scans_repository_root
@@ -7443,7 +7443,7 @@ class Skylos:
             from skylos.visitors.languages.rust.project_model import build_project
 
             self._rust_project = build_project(root, files)
-        if has_rust_files and scan_cargo:
+        if has_rust_files and scan_dependency_usage:
             try:
                 from skylos.rules.quality.cargo_dependencies import scan_cargo_dependencies
 
@@ -7459,6 +7459,20 @@ class Skylos:
             except Exception:
                 if os.getenv("SKYLOS_DEBUG"):
                     logger.error("cargo dependency usage scan failed", exc_info=True)
+        has_go_files = any(str(file).endswith(".go") for file in files)
+        if has_go_files and scan_dependency_usage:
+            try:
+                from skylos.rules.quality.go_dependencies import scan_go_dependencies
+
+                all_quality.extend(
+                    scan_go_dependencies(
+                        project_root,
+                        exclude_folders=exclude_folders,
+                    )
+                )
+            except Exception:
+                if os.getenv("SKYLOS_DEBUG"):
+                    logger.error("go dependency usage scan failed", exc_info=True)
         self._dart_bound_files = set()
         self._dart_binding_call_graph = {}
         self._csharp_reference_context_by_file = csharp_reference_context
@@ -7927,6 +7941,11 @@ class Skylos:
             all_dangers = refute_constant_argument_findings(
                 all_dangers, project_root=project_root, suppressed=all_suppressed
             )
+            from skylos.rules.danger.cross_file_sinks import (
+                reconcile_python_cross_file_findings,
+            )
+
+            all_dangers = reconcile_python_cross_file_findings(all_dangers)
             from skylos.visitors.languages.typescript.weak_hash_callers import (
                 list_weak_hashes_of_credentials,
             )
@@ -7942,7 +7961,11 @@ class Skylos:
             )
         if enable_danger:
             from skylos.reporting.metadata_paths import relativize_receiver_paths
+            from skylos.rules.danger.cross_file_sinks import (
+                strip_python_cross_file_metadata,
+            )
 
+            strip_python_cross_file_metadata(all_suppressed)
             relativize_receiver_paths(all_dangers, project_root)
             relativize_receiver_paths(all_suppressed, project_root)
         member_filter = {
@@ -8042,6 +8065,31 @@ class Skylos:
                     rust_unused_fields, field_coverage, "SKY-U003", **member_filter
                 )
             )
+        if (
+            enable_dead_code
+            and "SKY-U003" not in project_ignore
+            and self._has_complete_python_reachability_scope()
+            and not (self._generated_file_scope and self._generated_file_scope.excluded)
+            and (receivers := getattr(self, "_attribute_receiver_evidence", None))
+            is not None
+        ):
+            from skylos.deadcode.private_attributes import (
+                find_unused_private_attributes,
+            )
+
+            py_unused_attrs = find_unused_private_attributes(
+                files,
+                project_root,
+                analysis_errors,
+                receivers.subclassed_class_sites(),
+            )
+            if py_unused_attrs:
+                attr_coverage = {}
+                self._enum_member_findings.extend(
+                    _report_member_findings(
+                        py_unused_attrs, attr_coverage, "SKY-U003", **member_filter
+                    )
+                )
         self._namespace_member_findings = []
         namespace_member_coverage = {
             "status": "not_run",

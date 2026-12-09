@@ -32,6 +32,8 @@ from .python_security_gaps import (
     mentions_graph_query,
     scan as scan_python_security_gaps,
 )
+from .input_gaps import scan_python_input_gaps
+from .cross_file_sinks import scan_cross_file_sinks
 from .regex_dos import scan as scan_regex_backtracking
 from .django_balance_race import scan as scan_django_balance_race
 from skylos.rules.quality._test_code import is_python_test_file
@@ -457,6 +459,12 @@ _XSS_TOKENS = (
     "mark_safe",
     "render_template_string",
     "from_string",
+    "jinja2",
+    "mako",
+    "tornado.template",
+    "django.template",
+    "chameleon",
+    "template(",
     "|safe",
     "autoescape false",
     "<",
@@ -753,6 +761,8 @@ def scan_file_with_tree(
         scan_llm_consumption(tree, file_path, findings)
         scan_llm(tree, file_path, findings)
         scan_ml_model_load(tree, file_path, findings, project_root=project_root)
+        scan_python_input_gaps(tree, file_path, findings)
+        scan_cross_file_sinks(tree, file_path, findings, project_root=project_root)
         findings.extend(scan_secret_logging(tree, {"filename": file_path}))
         _PythonCommandExfilChecker(file_path, findings).visit(tree)
         return
@@ -798,6 +808,10 @@ def scan_file_with_tree(
         scan_llm(tree, file_path, findings)
     if _has_any(source_lower, _ML_MODEL_LOAD_TOKENS):
         scan_ml_model_load(tree, file_path, findings, project_root=project_root)
+    if _has_any(source_lower, ("re.", "regex.", "import re", "from re ", "from regex ", "setattr")):
+        scan_python_input_gaps(tree, file_path, findings)
+    if project_root and _has_any(source_lower, ("import ", "from ")):
+        scan_cross_file_sinks(tree, file_path, findings, project_root=project_root)
     if _has_any(source_lower, ("print", "logging", "loguru")):
         findings.extend(scan_secret_logging(tree, {"filename": file_path}))
     if _has_any(
@@ -824,8 +838,8 @@ _UNREACHABLE_SINK_RULES = frozenset(
         "SKY-D201", "SKY-D202", "SKY-D203", "SKY-D204", "SKY-D205",
         "SKY-D206", "SKY-D209", "SKY-D211", "SKY-D212", "SKY-D213",
         "SKY-D215", "SKY-D216", "SKY-D217", "SKY-D226", "SKY-D227",
-        "SKY-D228", "SKY-D230", "SKY-D233", "SKY-D245", "SKY-D265",
-        "SKY-D324", "SKY-D325", "SKY-D326", "SKY-D357",
+        "SKY-D228", "SKY-D230", "SKY-D233", "SKY-D234", "SKY-D245", "SKY-D265",
+        "SKY-D324", "SKY-D325", "SKY-D326", "SKY-D349", "SKY-D357", "SKY-D389",
     }
 )  # fmt: skip
 _TERMINATORS = (ast.Return, ast.Raise, ast.Continue, ast.Break)

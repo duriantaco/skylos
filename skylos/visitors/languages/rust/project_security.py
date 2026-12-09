@@ -56,27 +56,37 @@ def _filter_helper_sinks(effects, key: int) -> dict[int, set[tuple[str, str]]]:
     return sinks
 
 
-def _build_caller_helpers(entries: set[ExportEntry], summaries: dict) -> dict:
+def _summarized_helper(entry: ExportEntry, summary):
+    if summary is None:
+        return None
+    key = entry.node.start_byte
+    returns, effects = summary
+    sinks = _filter_helper_sinks(effects, key)
+    returned = returns.get(key)
+    if not _reqwest_return(returned):
+        returned = None
+    if not sinks and returned is None:
+        return None
+    return entry.display_name, key, sinks, returned, is_async_function(entry.node)
+
+
+def _export_api_paths(entry: ExportEntry, aliases: dict | None) -> tuple[str, ...]:
+    paths = aliases.get(entry.item, ()) if aliases else ()
+    return (entry.api_path, *paths)
+
+
+def _build_caller_helpers(
+    entries: set[ExportEntry], summaries: dict, reexport_aliases: dict | None = None
+) -> dict:
+    entry_paths = [
+        (entry, _export_api_paths(entry, reexport_aliases)) for entry in entries
+    ]
+    target_counts = Counter(path for _, paths in entry_paths for path in paths)
     helpers = {}
-    target_counts = Counter(entry.api_path for entry in entries)
-    for entry in entries:
-        if target_counts[entry.api_path] != 1 or entry.file not in summaries:
-            continue
-        key = entry.node.start_byte
-        returns, effects = summaries[entry.file]
-        sinks = _filter_helper_sinks(effects, key)
-        returned = returns.get(key)
-        if not _reqwest_return(returned):
-            returned = None
-        if not sinks and returned is None:
-            continue
-        helpers[entry.api_path] = (
-            entry.display_name,
-            key,
-            sinks,
-            returned,
-            is_async_function(entry.node),
-        )
+    for entry, paths in entry_paths:
+        payload = _summarized_helper(entry, summaries.get(entry.file))
+        if payload is not None:
+            helpers.update((path, payload) for path in paths if target_counts[path] == 1)
     return helpers
 
 
@@ -115,7 +125,7 @@ def _propagate_second_hop(idx: ProjectIndex, targets: dict, summaries: dict) -> 
     for mid_caller, entries in targets.items():
         if mid_caller.file not in targeted_files:
             continue
-        helpers = _build_caller_helpers(entries, summaries)
+        helpers = _build_caller_helpers(entries, summaries, idx.reexport_aliases)
         if not helpers:
             continue
         tree = idx.project.source_tree(mid_caller.file)
@@ -159,7 +169,7 @@ def sibling_security_findings(project, selected) -> list[dict]:
     _propagate_second_hop(idx, targets, summaries)
     findings: list[dict] = []
     for caller, entries in targets.items():
-        helpers = _build_caller_helpers(entries, summaries)
+        helpers = _build_caller_helpers(entries, summaries, idx.reexport_aliases)
         if helpers:
             findings.extend(_scan_caller_with_helpers(project, caller, idx.roots[caller], helpers))
     return _dedupe_findings(findings)
