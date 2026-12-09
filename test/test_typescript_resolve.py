@@ -439,7 +439,6 @@ def test_package_local_tsconfig_paths_override_root_in_monorepo(tmp_path):
     )
 
 
-@pytest.mark.skipif(os.name != "nt", reason="requires native Windows path separators")
 def test_workspace_directory_entry_uses_native_separators(tmp_path):
     _write(
         tmp_path / "package.json",
@@ -457,7 +456,6 @@ def test_workspace_directory_entry_uses_native_separators(tmp_path):
     assert resolver.resolve("@w/core", str(importer)) == str(target)
 
 
-@pytest.mark.skipif(os.name != "nt", reason="requires native Windows path separators")
 def test_tsconfig_wildcard_directory_index_uses_native_separators(tmp_path):
     _write(
         tmp_path / "tsconfig.json",
