@@ -47,6 +47,7 @@ _MAX_ROUNDS = 8
 _MAX_FILES = 1500
 _INIT_FILENAME = "__init__.py"
 _CLI_ORIGINS = ("os.environ", "os.getenv", "sys.argv", "argparse", "click")
+_MODULE_GUARD_PROVIDERS = frozenset({"frozenset", "re.compile", "regex.compile"})
 
 __all__ = [
     "FuncSummary",
@@ -279,7 +280,9 @@ class ProjectTITOIndex:
         regexes = {}
 
         def resolve(node):
-            return bindings.resolve(None, node, self.local_modules)
+            return bindings.resolve(
+                None, node, self.local_modules, candidates=_MODULE_GUARD_PROVIDERS
+            )
 
         for name, value in bindings.stable_module_bindings().items():
             if (pattern := _extract_compiled_regex(value, resolve)) is not None:

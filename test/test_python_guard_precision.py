@@ -39,6 +39,8 @@ def test_tito_only_proves_providers_used_by_its_models(tmp_path, monkeypatch):
     path.write_text(
         "from html import escape as escaped\n"
         "from os.path import isdir as exists\n"
+        "from pathlib import Path\n"
+        "base = Path('assets')\n"
         "def display(label):\n"
         "    exists(label)\n"
         "    return escaped(label)\n",

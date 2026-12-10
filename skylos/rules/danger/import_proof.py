@@ -8,7 +8,7 @@ import os
 import stat
 from pathlib import Path
 from .builtin_bindings import builtin_references
-from .project_imports import project_import_context
+from .project_imports import ProjectSourceChanged, project_import_context
 from skylos.analysis.ast_cache import (
     in_python_ast_cache_session,
     register_dependent_clear,
@@ -1152,17 +1152,30 @@ def provider_binding_is_stable(qualified, tree, filename, project_root=None):
         return False
     if not provider_is_unshadowed(qualified, filename, project_root):
         return False
-    context = None
     try:
-        if Path(filename).is_file():
-            context = project_import_context(tree, filename, project_root)
+        source = Path(filename).resolve()
+        if not source.is_file():
+            return project_root is None and provider_effects_are_stable(qualified, tree)
     except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+    snapshot, complete = project_source_snapshot(project_root or source.parent)
+    if not complete:
+        return False
+    try:
+        context = project_import_context(
+            tree, source, project_root, source_snapshot=snapshot
+        )
+    except ProjectSourceChanged:
         return False
     if context is not None and qualified.split(".", 1)[0] in context.modules:
         return False
-    if project_provider_effects_are_stable(qualified, tree, filename, project_root):
+    if context is not None and _context_provider_effects_are_stable(qualified, context):
         return True
-    return provider_is_visibly_untampered(qualified, tree, filename, project_root)
+    if not project_root or not _supports_visible_provider_proof(qualified):
+        return False
+    return _visible_provider_effects_are_stable(
+        qualified, tree, filename, project_root, context, snapshot
+    )
 
 
 _IMPORT_HOOK_NAMES = frozenset(
@@ -2834,7 +2847,7 @@ def _resolved(path):
         return None
 
 
-def _sources_mention_provider(project_root, sources, root, leaf):
+def _sources_mention_provider(project_root, sources, root, leaf, *, snapshot=None):
     """The mention scan over ``sources`` (``(path, tree)`` pairs) and the
     Python sources the snapshot skips. A loader or file-reading ``exec``
     must target one of these scanned sources. Unreadable or over-cap
@@ -2855,7 +2868,8 @@ def _sources_mention_provider(project_root, sources, root, leaf):
             return True
         if parsed[0] is not None:
             pending.append((path, parsed[0]))
-    snapshot, _ = project_source_snapshot(project_root)
+    if snapshot is None:
+        snapshot, _ = project_source_snapshot(project_root)
     key = (str(Path(project_root).resolve()), id(inventory), id(snapshot), root)
     known = _ALLOWED.get(key)
     if known is None:
@@ -2913,35 +2927,47 @@ def provider_is_visibly_untampered(qualified, tree, filename, project_root=None)
     completely, or when a scanned module's effects are too large to finish.
     Import path changes themselves are not modelled: with no loadable fake
     in the tree they can only reach code outside the project."""
+    if not project_root or not _supports_visible_provider_proof(qualified):
+        return False
+    snapshot, complete = project_source_snapshot(project_root)
+    if not complete:
+        return False
+    try:
+        context = project_import_context(
+            tree, filename, project_root, source_snapshot=snapshot
+        )
+    except ProjectSourceChanged:
+        return False
+    return _visible_provider_effects_are_stable(
+        qualified, tree, filename, project_root, context, snapshot
+    )
+
+
+def _supports_visible_provider_proof(qualified):
+    leaf = qualified.rsplit(".", 1)[-1]
+    return not leaf[:1].isupper() or qualified in _IMMUTABLE_VALUES
+
+
+def _visible_provider_effects_are_stable(
+    qualified, tree, filename, project_root, context, snapshot
+):
     root = qualified.split(".", 1)[0]
     leaf = qualified.rsplit(".", 1)[-1]
-    if leaf[:1].isupper() and qualified not in _IMMUTABLE_VALUES:
-        return False
     names = frozenset({qualified})
     effect_trees = [(tree, ())]
-    try:
-        source = Path(filename).resolve()
-        context = None
-        if source.is_file():
-            context = project_import_context(tree, source, project_root)
-    except (OSError, RuntimeError, ValueError, TypeError):
-        context = None
     if context is not None:
         names = context.qualified_names(qualified)
         effect_trees.extend(
             (parsed, context.local_symbols(path, names))
             for path, parsed in context.entries
         )
-    if not project_root:
-        return False
-    snapshot, complete = project_source_snapshot(project_root)
-    if not complete or _ships_provider_module(project_root, root):
+    if _ships_provider_module(project_root, root):
         return False
     sources = [(filename, tree)]
     if context is not None:
         sources.extend(context.entries)
     sources.extend(snapshot.items())
-    if _sources_mention_provider(project_root, sources, root, leaf):
+    if _sources_mention_provider(project_root, sources, root, leaf, snapshot=snapshot):
         return False
     for parsed, local_symbols in effect_trees:
         effects = _effects(parsed)
@@ -2949,7 +2975,8 @@ def provider_is_visibly_untampered(qualified, tree, filename, project_root=None)
             return False
         if not _provider_effects(names, parsed, local_symbols, opaque_ok=True):
             return False
-    return True
+    latest, complete = project_source_snapshot(project_root)
+    return complete and latest is snapshot
 
 
 def project_provider_effects_are_stable(qualified, tree, filename, project_root=None):
@@ -2973,6 +3000,10 @@ def project_provider_effects_are_stable(qualified, tree, filename, project_root=
     context = project_import_context(tree, source, project_root)
     if context is None:
         return False
+    return _context_provider_effects_are_stable(qualified, context)
+
+
+def _context_provider_effects_are_stable(qualified, context):
     names = context.qualified_names(qualified)
     cached = context.provider_results.get(names)
     if cached is not None:
