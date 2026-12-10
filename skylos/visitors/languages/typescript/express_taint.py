@@ -849,10 +849,10 @@ def _strict_regex(pattern: str, flags: str) -> bool:
 
 
 class _FileContext:
-    def __init__(self, source: bytes, root, file_path: str):
+    def __init__(self, source: bytes, root, file_path: str | os.PathLike[str]):
         self.source = source
         self.root = root
-        self.file_path = file_path.replace("\\", "/")
+        self.file_path = os.fspath(file_path).replace("\\", "/")
         self.imports: dict[str, tuple[str, str]] = {}
         self.declarations: dict[str, int] = {}
         self.functions: dict[str, Any] = {}

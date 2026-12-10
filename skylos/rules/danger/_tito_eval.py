@@ -29,7 +29,7 @@ __all__ = ["ProbeState", "SinkSummary", "eval_expr", "run_body_probe"]
 def _apply_side_effect_validator(
     call: ast.Call, cur_env: dict[str, int], state: ProbeState
 ) -> None:
-    fn_n = state.caller.provider(call.func)
+    fn_n = state.caller.provider(call.func, candidates=SIDE_EFFECT_VALIDATORS)
     if (
         fn_n in SIDE_EFFECT_VALIDATORS
         and call.args

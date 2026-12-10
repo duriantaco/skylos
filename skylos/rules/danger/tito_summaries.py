@@ -98,9 +98,11 @@ class FuncSummary:
     local_modules: frozenset[str] = frozenset()
     is_generator: bool = False
 
-    def provider(self, node):
+    def provider(self, node, *, candidates=None):
         return (
-            self.bindings.resolve(self.func, node, self.local_modules)
+            self.bindings.resolve(
+                self.func, node, self.local_modules, candidates=candidates
+            )
             if self.bindings
             else ""
         )
