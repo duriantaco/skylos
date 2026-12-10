@@ -75,6 +75,28 @@ type hostStdlibImporter struct {
 	cache  map[string]*types.Package
 }
 
+type hostTypeCache struct {
+	mu     sync.Mutex
+	source types.Importer
+}
+
+func (c *hostTypeCache) Import(importPath string) (*types.Package, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.source == nil {
+		c.source = newHostStdlibImporter(token.NewFileSet())
+	}
+	return c.source.Import(importPath)
+}
+
+var hostTypes hostTypeCache
+
+// SharedHostStdlibTypes reuses completed host type information for callers
+// that need package identities and method sets rather than source positions.
+func SharedHostStdlibTypes() types.Importer {
+	return &hostTypes
+}
+
 func newHostStdlibImporter(fset *token.FileSet) types.Importer {
 	ensureHostBuildContext()
 	return &hostStdlibImporter{

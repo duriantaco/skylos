@@ -408,7 +408,6 @@ func ExtractScoped(root string, sourceFiles map[string]bool) (*Result, error) {
 		return nil
 	})
 
-	markReferencedInterfaceMethods(result, projectInterfaceMethods)
 	markPluginLookupSymbols(result, reachabilityFiles)
 	typeImporter := newProjectSourceImporter(root, modulePath, fset, reachabilityFiles, newHostStdlibImporter(fset))
 	if project, ok := typeImporter.(*projectSourceImporter); ok {
@@ -432,6 +431,7 @@ func ExtractScoped(root string, sourceFiles map[string]bool) (*Result, error) {
 		markFunctionReachability(result, reachabilityFiles, fset, modulePath, typeImporter)
 		appendUninstantiatedTestMethods(result, reachabilityFiles, fset, incompleteDirs)
 	}
+	markReferencedInterfaceMethods(result, projectInterfaceMethods)
 	// Test helpers were previously omitted entirely. Only expose their private
 	// function definitions when complete type information establishes their use.
 	defs := result.Defs[:0]
@@ -541,7 +541,7 @@ func markReferencedInterfaceMethods(result *Result, methodsByType map[string]map
 	}
 
 	for i := range result.Defs {
-		if result.Defs[i].Type != "method" {
+		if result.Defs[i].Type != "method" || result.Defs[i].Reachability != "" {
 			continue
 		}
 		parts := strings.Split(result.Defs[i].Name, ".")

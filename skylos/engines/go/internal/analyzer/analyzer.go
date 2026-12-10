@@ -89,6 +89,8 @@ type Analyzer struct {
 	sqlFacts *pkgFacts
 	// the other packages of the module, read for their fixed text
 	module *moduleText
+	// VTA call graph and return summaries for this scan.
+	vtaCtx *vtaTaintContext
 }
 
 func New() *Analyzer {

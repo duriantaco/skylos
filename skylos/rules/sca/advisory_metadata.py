@@ -353,6 +353,36 @@ def malicious_evidence(vuln: dict, matching: list[dict] | None = None) -> list[s
     return evidence
 
 
+def _affected_imports(matching: list[dict]) -> list[dict]:
+    """Extract OSV ecosystem_specific.imports ([{path, symbols}]) when present."""
+    by_path: dict[str, list[str]] = {}
+    package_wide: set[str] = set()
+    for affected in matching:
+        eco_spec = affected.get("ecosystem_specific")
+        if not isinstance(eco_spec, dict):
+            continue
+        imports = eco_spec.get("imports")
+        if not isinstance(imports, list):
+            continue
+        for entry in imports:
+            if not isinstance(entry, dict):
+                continue
+            path = entry.get("path")
+            syms = _strings(entry.get("symbols"))
+            if not isinstance(path, str) or not (path := path.strip()):
+                continue
+            if not syms:
+                package_wide.add(path)
+            bucket = by_path.setdefault(path, [])
+            for sym in syms:
+                if sym not in bucket:
+                    bucket.append(sym)
+    return [
+        {"path": path, "symbols": [] if path in package_wide else symbols}
+        for path, symbols in by_path.items()
+    ]
+
+
 def extract_advisory_metadata(vuln: dict, dep: dict) -> dict:
     """Extract report data without implying that omitted details are known."""
     matching = _matching_affected(vuln, dep)
@@ -389,6 +419,9 @@ def extract_advisory_metadata(vuln: dict, dep: dict) -> dict:
     }
     if informational is not None:
         metadata["informational"] = informational
+    affected_imports = _affected_imports(matching)
+    if affected_imports:
+        metadata["affected_imports"] = affected_imports
     malicious = []
     if metadata["withdrawn"] is None:
         malicious = malicious_evidence(vuln, matching)

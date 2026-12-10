@@ -35,6 +35,7 @@ from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
 _MAX_HOPS = 2
 _METADATA = "metadata"
 _SQL_DESTINATIONS = "python_cross_file_sql_destinations"
+_PYTHON_SINK_LOCATIONS = "python_cross_file_sink_locations"
 _OPERATOR_MARKERS = (
     "os.environ",
     "os.getenv",
@@ -259,13 +260,17 @@ def _emit_cross_file_hits(
             "symbol": site.func_name,
             "security_evidence": {**site.base_ev, "cross_file_chain": list(hit.chain)},
         }
+        anchors = list(dict.fromkeys(item.destination for item in rule_hits))
+        finding[_METADATA] = {_PYTHON_SINK_LOCATIONS: anchors}
         if rule_id == "SKY-D211":
-            finding[_METADATA] = {
-                _SQL_DESTINATIONS: [
-                    (item.destination, item.message, item.chain)
-                    for item in dict.fromkeys(rule_hits)
-                ],
-            }
+            finding[_METADATA].update(
+                {
+                    _SQL_DESTINATIONS: [
+                        (item.destination, item.message, item.chain)
+                        for item in dict.fromkeys(rule_hits)
+                    ],
+                }
+            )
         findings.append(finding)
 
 
@@ -315,7 +320,20 @@ def _without_cross_file_metadata(item):
 
 def strip_python_cross_file_metadata(findings):
     """Remove internal sink anchors from findings excluded before reconciliation."""
-    findings[:] = [_without_cross_file_metadata(item) for item in findings]
+    for index, item in enumerate(findings):
+        stripped = _without_cross_file_metadata(item)
+        metadata = stripped.get(_METADATA) or {}
+        if _PYTHON_SINK_LOCATIONS not in metadata:
+            findings[index] = stripped
+            continue
+        remaining = {
+            key: value
+            for key, value in metadata.items()
+            if key != _PYTHON_SINK_LOCATIONS
+        }
+        findings[index] = {**stripped, _METADATA: remaining}
+        if not remaining:
+            del findings[index][_METADATA]
 
 
 def _public_call_finding(item, uncovered):

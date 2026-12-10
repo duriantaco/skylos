@@ -82,7 +82,7 @@ class _Module:
     file: str
 
 
-def test_second_hop_reads_only_direct_summaries(monkeypatch):
+def test_helper_rounds_read_only_the_previous_snapshot(monkeypatch):
     def summarize(tree, path, text, siblings):
         effects = {
             entry for helper in siblings.helpers.values() for entry in helper[2][0]
@@ -91,7 +91,7 @@ def test_second_hop_reads_only_direct_summaries(monkeypatch):
 
     monkeypatch.setattr(project_security, "analyze_security_flow", summarize)
     monkeypatch.setattr(project_security, "is_async_function", lambda node: False)
-    ordered = [_Module(name) for name in "abc"]
+    ordered = [_Module(name) for name in "abcde"]
     targets = {
         caller: [
             SimpleNamespace(
@@ -101,10 +101,10 @@ def test_second_hop_reads_only_direct_summaries(monkeypatch):
                 node=SimpleNamespace(start_byte=0),
             )
         ]
-        for caller, callee in zip(ordered, "bcd")
+        for caller, callee in zip(ordered, "bcdef")
     }
     project = SimpleNamespace(
-        files={name: name for name in "abcd"},
+        files={name: name for name in "abcdef"},
         source_tree=lambda path: SimpleNamespace(text=b""),
     )
     idx = SimpleNamespace(
@@ -113,13 +113,17 @@ def test_second_hop_reads_only_direct_summaries(monkeypatch):
 
     results = []
     for sequence in (ordered, ordered[::-1]):
-        summaries = {"d": ({}, {0: {0: {("SKY-D211", "abstract effect")}}})}
-        project_security._propagate_second_hop(
-            idx, {caller: targets[caller] for caller in sequence}, summaries
+        summaries = {"f": ({}, {0: {0: {("SKY-D211", "abstract effect")}}})}
+        callers = {caller: targets[caller] for caller in sequence}
+        pending = project_security._one_helper_round(idx, callers, summaries, {})
+        assert {file for file, _, _ in pending} == {"e"}
+        assert set(summaries) == {"f"}
+        project_security._extend_helper_summaries(
+            idx, callers, summaries
         )
         results.append(summaries)
     assert results[0] == results[1]
-    assert set(results[0]) == {"c", "d"}
+    assert set(results[0]) == {"c", "d", "e", "f"}
 
 
 def test_inherent_method_index_requires_proven_identity_and_presence(tmp_path):

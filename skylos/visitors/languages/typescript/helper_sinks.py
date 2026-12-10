@@ -28,7 +28,7 @@ from .project_helpers import _is_project_module, _resolve, nearest_project_root
 
 _MAX_FILE_BYTES = 256 * 1024
 _CACHE_LIMIT = 256
-_MAX_DEPTH = 2
+_MAX_DEPTH = 4
 _BARREL_DEPTH = 3
 _BARREL_WORK_LIMIT = 256
 _PARAM_PREFIX = "@param#"
