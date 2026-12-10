@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import re
+
 import libcst as cst
 from libcst.helpers import get_full_name_for_node
-from libcst.metadata import PositionProvider
+from libcst.metadata import PositionProvider, WhitespaceInclusivePositionProvider
 
 
 class _CommentOutBlock(cst.CSTTransformer):
-    METADATA_DEPENDENCIES = (PositionProvider,)
+    METADATA_DEPENDENCIES = (PositionProvider, WhitespaceInclusivePositionProvider)
 
     def __init__(self, module_code: str, marker: str = "SKYLOS DEADCODE"):
-        self.module_code = module_code.splitlines(True)
+        # Not splitlines(): it also breaks on form feeds and U+2028, which
+        # libcst does not count as line ends.
+        self.module_code = re.split(r"\r\n?|\n", module_code)
         self.marker = marker
 
     def _comment_block(self, start_line, end_line):
@@ -25,20 +29,30 @@ class _CommentOutBlock(cst.CSTTransformer):
         )
 
         for raw in lines:
-            out.append(cst.EmptyLine(comment=cst.Comment("# " + raw.rstrip("\n"))))
+            out.append(cst.EmptyLine(comment=cst.Comment("# " + raw)))
 
         out.append(cst.EmptyLine(comment=cst.Comment(f"# {self.marker} END")))
         return out
 
+    def _source_line_range(self, stmt: cst.SimpleStatementLine | cst.FunctionDef):
+        """Lines owned by stmt, from its first decorator to its last body comment."""
+        first: cst.CSTNode = stmt
+        if isinstance(stmt, cst.FunctionDef) and stmt.decorators:
+            first = stmt.decorators[0]
+        start = self.get_metadata(PositionProvider, first).start
+        end = self.get_metadata(WhitespaceInclusivePositionProvider, stmt).end
+        if end.column == 0:
+            return start.line, end.line - 1
+        return start.line, end.line
+
     def _replace_statement_with_comment_block(
-        self, orig_stmt: cst.SimpleStatementLine
+        self, orig_stmt: cst.SimpleStatementLine | cst.FunctionDef
     ) -> cst.SimpleStatementLine:
-        pos = self.get_metadata(PositionProvider, orig_stmt)
-        leading = self._comment_block(pos.start.line, pos.end.line)
+        block = self._comment_block(*self._source_line_range(orig_stmt))
 
         return cst.SimpleStatementLine(
             body=[cst.Pass()],
-            leading_lines=leading,
+            leading_lines=[*orig_stmt.leading_lines, *block],
         )
 
 
@@ -57,9 +71,7 @@ class _CommentOutFunctionAtLine(_CommentOutBlock):
         target = self.func_name.split(".")[-1]
         if self._is_target(orig) and orig.name.value == target:
             self.changed = True
-            pos = self.get_metadata(PositionProvider, orig)
-            leading = self._comment_block(pos.start.line, pos.end.line)
-            return cst.SimpleStatementLine(body=[cst.Pass()], leading_lines=leading)
+            return self._replace_statement_with_comment_block(orig)
         return updated
 
     def leave_AsyncFunctionDef(
@@ -68,9 +80,7 @@ class _CommentOutFunctionAtLine(_CommentOutBlock):
         target = self.func_name.split(".")[-1]
         if self._is_target(orig) and orig.name.value == target:
             self.changed = True
-            pos = self.get_metadata(PositionProvider, orig)
-            leading = self._comment_block(pos.start.line, pos.end.line)
-            return cst.SimpleStatementLine(body=[cst.Pass()], leading_lines=leading)
+            return self._replace_statement_with_comment_block(orig)
         return updated
 
 

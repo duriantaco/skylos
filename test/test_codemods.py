@@ -1,4 +1,8 @@
+import re
 import textwrap
+
+import pytest
+
 from skylos.remediation.codemods import (
     remove_unused_import_cst,
     remove_unused_function_cst,
@@ -354,6 +358,166 @@ def test_comment_out_idempotency_function():
     new2, changed2 = comment_out_unused_function_cst(new, "f", ln)
     assert changed2 is False
     assert new2 == new
+
+
+def test_comment_out_keeps_decorator_and_comment_above_in_place():
+    code = textwrap.dedent(
+        """\
+        class Repo:
+            url = "db"
+
+            # Called by the old importer.
+            @staticmethod
+            def unused(dsn):
+                return dsn
+
+            def used(self):
+                return self.url
+        """
+    )
+    ln = _line_no(code, "def unused")
+    new, changed = comment_out_unused_function_cst(code, "Repo.unused", ln)
+
+    assert changed is True
+    assert new == textwrap.dedent(
+        """\
+        class Repo:
+            url = "db"
+
+            # Called by the old importer.
+            # SKYLOS DEADCODE START (lines 5-7)
+            #     @staticmethod
+            #     def unused(dsn):
+            #         return dsn
+            # SKYLOS DEADCODE END
+            pass
+
+            def used(self):
+                return self.url
+        """
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "first", "last"),
+    [
+        pytest.param(
+            "@cache(\n    # small\n    size=8,\n)\ndef unused():\n    return 1\n",
+            1,
+            6,
+            id="multiline-decorator",
+        ),
+        pytest.param(
+            "x = 1\n# top\n@a\n# middle\n\n@b  # why\n# low\ndef unused():\n    pass\n",
+            3,
+            9,
+            id="comments-between-decorators",
+        ),
+        pytest.param(
+            "# License\n\n# About unused.\n@a\ndef unused():\n    pass\n",
+            4,
+            6,
+            id="first-statement-in-file",
+        ),
+        pytest.param(
+            "def outer():\n    # why\n    @a\n    def unused():\n        pass\n\n"
+            "    return 1\n",
+            3,
+            5,
+            id="nested-function",
+        ),
+        pytest.param(
+            "x = 1\n\n\n# why\n@a\nasync def unused():\n    pass\n\n\ny = 2\n",
+            5,
+            7,
+            id="async-function-and-blank-lines",
+        ),
+        pytest.param(
+            "class A:\n\tx = 1\n\n\t# why\n\t@a\n\tdef unused(self):\n\t\tpass\n",
+            5,
+            7,
+            id="tab-indentation",
+        ),
+        pytest.param(
+            "x = 1\n@a\ndef unused(): x; x  # why\ny = 2\n",
+            2,
+            3,
+            id="semicolon-body",
+        ),
+        pytest.param(
+            "def unused():\n    if x:\n        pass\n        # inner\n    # outer\n\n\n"
+            "# About y.\ny = 2\n",
+            1,
+            5,
+            id="comments-ending-the-body",
+        ),
+        pytest.param(
+            "x = 1\n@a\ndef unused():\n    return 1",
+            2,
+            4,
+            id="no-newline-at-end-of-file",
+        ),
+        pytest.param(
+            "x = 1\n\f\ndef unused():\n    y = 2\n    return y\n",
+            3,
+            5,
+            id="form-feed-above",
+        ),
+    ],
+)
+def test_commented_out_function_can_be_restored(code, first, last):
+    line = code[: code.index("def unused")].count("\n") + 1
+    new, changed = comment_out_unused_function_cst(code, "unused", line)
+
+    assert changed is True
+    assert f"# SKYLOS DEADCODE START (lines {first}-{last})\n" in new
+    assert _uncomment_block(new) == code
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "x = 1\n\n# Pinned below 2.0.\nimport unused  # why\ny = 2\n",
+        "def f():\n    # Slow to load.\n    import unused\n\n    return 1\n",
+        "x = 1\n# why\nfrom a import (\n    # inner\n    unused,  # tail\n)\n",
+    ],
+    ids=["module-level", "inside-function", "multiline"],
+)
+def test_commented_out_import_can_be_restored(code):
+    line = code[: code.index("unused")].count("\n") + 1
+    new, changed = comment_out_unused_import_cst(code, "unused", line)
+
+    assert changed is True
+    assert _uncomment_block(new) == code
+
+
+@pytest.mark.parametrize("newline", ["\r\n", "\r"], ids=["crlf", "cr"])
+def test_comment_out_copies_the_same_lines_with_other_line_endings(newline):
+    code = "x = 1\n@a\ndef unused():\n    return 1\n\ny = 2"
+    expected, _ = comment_out_unused_function_cst(code, "unused", 3)
+    new, changed = comment_out_unused_function_cst(
+        code.replace("\n", newline), "unused", 3
+    )
+
+    assert changed is True
+    assert new == expected.replace("\n", newline)
+
+
+def _uncomment_block(code: str) -> str:
+    block = re.compile(
+        r"^([ \t]*)# SKYLOS DEADCODE START [^\n]*\n(.*?)"
+        r"^\1# SKYLOS DEADCODE END\n\1pass(?:\n|\Z)",
+        re.DOTALL | re.MULTILINE,
+    )
+    match = block.search(code)
+    assert match is not None
+    prefix = match[1] + "# "
+    lines = match[2].splitlines(True)
+    assert all(line.startswith(prefix) for line in lines)
+    source = "".join(line.removeprefix(prefix) for line in lines)
+    if match.end() == len(code) and not code.endswith("\n"):
+        source = source.removesuffix("\n")
+    return code[: match.start()] + source + code[match.end() :]
 
 
 def _has_uncommented_line(code: str, startswith: str) -> bool:

@@ -26,6 +26,7 @@
 * **sca:** keep the npm mirror identity cache on disk and verify identities on hosts without a home directory.
 * **cicd:** only treat a real YAML comment as an inline ignore for D340 and for shell-command findings on a one-line `run:`, so a marker inside a quoted step value no longer hides a publish or exfiltration finding.
 * **cicd:** locate each shell-command finding inside its own `run:` value, so repeating the command next to an ignore marker elsewhere in the workflow no longer hides it and identical steps are each reported.
+* **clean:** keep decorators, the comments and blank lines above, and comments that end a function body when `--comment-out` replaces an unused function or import, so uncommenting the block restores the original code.
 
 ## [5.11.0](https://github.com/duriantaco/skylos/compare/v5.10.1...v5.11.0) (2026-12-07)
 
