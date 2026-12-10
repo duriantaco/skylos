@@ -16,7 +16,8 @@ from skylos.rules.danger._cross_file_target import (
 from skylos.rules.danger._literal_tables import LiteralTables
 from skylos.rules.danger._tito_guards import SAFE_FULL_SANITIZERS
 from skylos.rules.danger.builtin_bindings import builtin_references
-from skylos.rules.danger.import_proof import provider_effects_are_stable
+from skylos.rules.danger.danger_cmd.cmd_flow import shell_data_calls
+from skylos.rules.danger.import_proof import provider_binding_is_stable
 from skylos.rules.danger.module_namespace import module_name_for, module_rebinding
 from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
 
@@ -45,15 +46,17 @@ _NATIVE_ROOTS = frozenset(
         "jinja2",
         "mako",
         "tornado",
+        "tempfile",
         "ipaddress",
     }
 )
 
 
 class PythonGuardBindings:
-    def __init__(self, tree, path):
+    def __init__(self, tree, path, project_root=None):
         self.tree = tree
         self.path = Path(path)
+        self.project_root = project_root
         self.tables = LiteralTables(tree)
         self.sources = UntrustedSourceIndex(tree)
         self.provider_cache = {}
@@ -70,6 +73,10 @@ class PythonGuardBindings:
     def module_writes(self):
         return module_rebinding(self.tree, module_name_for(self.path))
 
+    @cached_property
+    def shell_data_calls(self):
+        return shell_data_calls(self.tree, self.path, self.project_root)
+
     def imports_for(self, func):
         return imports_in_scope(self.module_imports, func, self.tables)
 
@@ -85,8 +92,8 @@ class PythonGuardBindings:
         if root not in _NATIVE_ROOTS or root in local_modules:
             return ""
         if provider not in self.provider_cache:
-            self.provider_cache[provider] = provider_effects_are_stable(
-                provider, self.tree
+            self.provider_cache[provider] = provider_binding_is_stable(
+                provider, self.tree, self.path, self.project_root
             )
         if not self.provider_cache[provider]:
             return ""
@@ -114,7 +121,8 @@ class PythonGuardBindings:
         return refs is not None and name not in refs
 
 
-def python_guard_bindings(tree, path):
+def python_guard_bindings(tree, path, *, project_root=None):
     return run_memo(
-        ("python guard bindings", tree, path), lambda: PythonGuardBindings(tree, path)
+        ("python guard bindings", tree, path, project_root),
+        lambda: PythonGuardBindings(tree, path, project_root),
     )

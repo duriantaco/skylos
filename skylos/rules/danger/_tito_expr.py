@@ -231,6 +231,8 @@ def _eval_builtin_sanitizer(
     for matches, bit in single_clear:
         if matches and call.args:
             m, h = eval_expr(call.args[0], env, hops, state)
+            if bit == TAINT_CMD and not _proves_shell_data(call, state):
+                return m, h
             return m & ~bit, h
     if fn_name in _PATH_WRAP_FUNCS and call.args:
         return merge_items(call.args, env, hops, state)
@@ -250,6 +252,19 @@ def _eval_builtin_sanitizer(
     return None
 
 
+def _proves_shell_data(call: ast.Call, state: ProbeState) -> bool:
+    bindings = state.caller.bindings
+    return bindings is not None and call in bindings.shell_data_calls
+
+
+def _returned_argument_taint(argument, inherited, call, state):
+    passed = argument & inherited
+    if argument & TAINT_CMD and not passed & TAINT_CMD:
+        if not _proves_shell_data(call, state):
+            passed |= TAINT_CMD
+    return passed
+
+
 def _eval_tito_callee(
     call: ast.Call,
     callee,
@@ -263,7 +278,7 @@ def _eval_tito_callee(
         if i not in callee.ret_from_param:
             continue
         am, ah = eval_expr(arg, env, hops, state)
-        passed = am & callee.ret_from_param[i]
+        passed = _returned_argument_taint(am, callee.ret_from_param[i], call, state)
         if passed:
             mask |= passed
             out_hops = (*ah, callee.display) if ah else (callee.display,)
@@ -274,7 +289,7 @@ def _eval_tito_callee(
         if idx not in callee.ret_from_param:
             continue
         am, ah = eval_expr(kw.value, env, hops, state)
-        passed = am & callee.ret_from_param[idx]
+        passed = _returned_argument_taint(am, callee.ret_from_param[idx], call, state)
         if passed:
             mask |= passed
             out_hops = (*ah, callee.display) if ah else (callee.display,)

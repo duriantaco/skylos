@@ -13,6 +13,7 @@ from skylos.rules.danger._tito_guards import (
     _guarded_var_and_bits,
     _is_exiting_body,
 )
+from skylos.rules.danger.import_proof import project_provider_effects_are_stable
 
 EXPLICIT_SAN_FUNCS = frozenset(
     {
@@ -74,13 +75,51 @@ def _invalidate_local_slot(
     local_exprs.pop(nm, None)
 
 
+def _temporary_path_unpack(stmt, summary, project_root):
+    if project_root is None:
+        return None
+    match stmt:
+        case ast.Assign(
+            targets=[ast.Tuple(elts=[ast.Name(), ast.Name(id=path_name)])],
+            value=ast.Call() as call,
+        ):
+            pass
+        case _:
+            return None
+    if summary.provider(call.func) != "tempfile.mkstemp":
+        return None
+    bindings = summary.bindings.locals_for(summary.func)
+    if bindings.get(path_name) != [None]:
+        return None
+
+    # The returned path can depend on suffix, prefix or directory arguments.
+    if any(keyword.arg is None for keyword in call.keywords):
+        return None
+    dependencies: set[int] = set()
+    for arg in [*call.args, *(keyword.value for keyword in call.keywords)]:
+        if isinstance(arg, ast.Constant):
+            continue
+        if not isinstance(arg, ast.Name) or arg.id not in summary.params:
+            return None
+        if bindings.get(arg.id) != [None]:
+            return None
+        dependencies.add(summary.params.index(arg.id))
+    if not project_provider_effects_are_stable(
+        "tempfile.tempdir", summary.tree, summary.path, project_root
+    ):
+        return None
+    return path_name, dependencies
+
+
 def _step_structured_body(
-    body: list[ast.stmt],
+    summary,
     var_params: dict[str, set[int]],
     mutated_or_unknown: set[str],
     local_exprs: dict[str, ast.AST],
+    project_root,
 ) -> None:
-    for node in body:
+    for node in summary.func.body:
+        temp_path = _temporary_path_unpack(node, summary, project_root)
         lhs_val: tuple[str, ast.AST] | None = None
         if (
             isinstance(node, ast.Assign)
@@ -129,9 +168,13 @@ def _step_structured_body(
                     _invalidate_local_slot(
                         sub.func.value.id, var_params, mutated_or_unknown, local_exprs
                     )
+        if temp_path is not None:
+            name, deps = temp_path
+            var_params[name] = deps
+            mutated_or_unknown.discard(name)
 
 
-def collect_structured_returns(summary) -> None:
+def collect_structured_returns(summary, *, project_root=None) -> None:
     rets = [
         n
         for n in ast.walk(summary.func)
@@ -144,7 +187,7 @@ def collect_structured_returns(summary) -> None:
     mutated_or_unknown: set[str] = set()
     local_exprs: dict[str, ast.AST] = {}
     _step_structured_body(
-        summary.func.body, var_params, mutated_or_unknown, local_exprs
+        summary, var_params, mutated_or_unknown, local_exprs, project_root
     )
     if isinstance(val, ast.Name):
         if val.id in mutated_or_unknown or val.id not in local_exprs:

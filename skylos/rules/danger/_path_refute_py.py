@@ -80,6 +80,9 @@ class PyRefuteCtx:
             return self.providers.resolve(self.function, node, self.local_modules)
         return ""
 
+    def proves_shell_data(self, call):
+        return self.providers is not None and call in self.providers.shell_data_calls
+
     def guard(self, test, *, negated: bool):
         return _guarded_var_and_bits(
             test,
@@ -151,6 +154,8 @@ def _builtin_call_cleared_bits(call: ast.Call, fn: str, ctx: PyRefuteCtx) -> int
     if fn in {"str", "repr", "bytes"}:
         return _expr_cleared_bits(call.args[0], ctx) if call.args else TAINT_ALL
     if qbit := _quote_bit_for_caller(fn, ctx.caller_summary):
+        if qbit == TAINT_CMD and not ctx.proves_shell_data(call):
+            return 0
         inner = _expr_cleared_bits(call.args[0], ctx) if call.args else 0
         return inner | qbit
     single_groups = (
@@ -241,7 +246,10 @@ def _call_cleared_bits(call: ast.Call, ctx: PyRefuteCtx) -> int:
     callee = ctx.tito_index.resolve_call(ctx.caller_summary, call, ctx.local_classes)
     if callee is None or callee.ret_from_source != 0:
         return 0
-    return callee.ret_proven_cleared
+    cleared = callee.ret_proven_cleared
+    if cleared & TAINT_CMD and not ctx.proves_shell_data(call):
+        cleared &= ~TAINT_CMD
+    return cleared
 
 
 def _expr_cleared_bits(expr: ast.AST, ctx: PyRefuteCtx) -> int:
@@ -600,7 +608,11 @@ def _shell_command_refutes(arg, ctx):
             and value.format_spec is None
             and bool(_expr_cleared_bits(value.value, ctx) & TAINT_CMD)
         )
-    if isinstance(arg, ast.Call) and ctx.resolve(arg.func) == "shlex.join":
+    if (
+        isinstance(arg, ast.Call)
+        and ctx.resolve(arg.func) == "shlex.join"
+        and ctx.proves_shell_data(arg)
+    ):
         if (
             len(arg.args) == 1
             and not arg.keywords
@@ -693,7 +705,9 @@ def python_path_refutes(
             mod_consts.update(caller_summary.module_consts)
             mod_regexes.update(caller_summary.compiled_regexes)
 
-    providers = python_guard_bindings(tree, file_path)
+    providers = python_guard_bindings(
+        tree, file_path, project_root=tito_index.root if tito_index else None
+    )
     local_names = providers.locals_for(target_fn)
     scalars = {
         name: value.value

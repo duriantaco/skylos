@@ -150,6 +150,28 @@ def test_parameter_shadow_does_not_supply_builtin_conversion_proof(tmp_path):
     assert not providers.resolve(func, func.body[0].value.func)
 
 
+@pytest.mark.parametrize(
+    ("suffix", "dependencies"), [("'.bin'", set()), ("label", {0})]
+)
+def test_temporary_path_return_slot_keeps_allocation_dependencies(
+    tmp_path, suffix, dependencies
+):
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "catalog"\n', encoding="utf-8"
+    )
+    path = tmp_path / "catalog.py"
+    path.write_text(
+        "import tempfile\n"
+        "def prepare(label):\n"
+        f"    descriptor, path = tempfile.mkstemp(suffix={suffix})\n"
+        "    return label, path\n",
+        encoding="utf-8",
+    )
+    _, index = scan_python_tito_sinks([path], tmp_path, complete_scope=True)
+    (summary,) = index.summaries.values()
+    assert summary.ret_tuple_params == {0: {0}, 1: dependencies}
+
+
 def test_project_scan_keeps_literal_api_use_diagnostics(tmp_path):
     import json
 

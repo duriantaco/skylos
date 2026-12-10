@@ -241,7 +241,7 @@ class ProjectTITOIndex:
             if len(module_paths[mod]) != 1:
                 self.complete_scope = False
                 continue
-            bindings = python_guard_bindings(tree, resolved)
+            bindings = python_guard_bindings(tree, resolved, project_root=self.root)
             self.binding_index[resolved] = bindings
             self.file_to_mod[resolved] = mod
             self.mod_to_file[mod] = resolved
@@ -649,7 +649,6 @@ class ProjectTITOIndex:
                     existing_sinks.add(skey)
                     summary.param_sinks.append(sk)
                     changed = True
-        _collect_structured_returns(summary)
         old_guards = summary.param_sanitizes
         summary.param_sanitizes = _parameter_validator(summary)
         return (
@@ -704,6 +703,9 @@ class ProjectTITOIndex:
         """Run bottom-up fixed-point TITO summary computation and emit multi-hop findings."""
         if not self.summaries:
             return []
+        proof_root = self.root if self.complete_scope else None
+        for summary in self.summaries.values():
+            _collect_structured_returns(summary, project_root=proof_root)
         local_cls_cache = {
             k: self.collect_local_classes(s) for k, s in self.summaries.items()
         }

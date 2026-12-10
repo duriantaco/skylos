@@ -487,6 +487,12 @@ class _CmdFlowChecker(TaintVisitor):
         finally:
             self._parts_depth = depth
 
+    def _has_protocol_object_arguments(self, call):
+        return any(
+            self._contains_kind(self._shell_parts(value), {"object"})
+            for value in (*call.args, *(keyword.value for keyword in call.keywords))
+        )
+
     def _shell_parts_impl(self, node):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             return [("text", node.value)]
@@ -522,11 +528,7 @@ class _CmdFlowChecker(TaintVisitor):
             name = self.untrusted_sources.resolved_import(
                 self._current_function(), _qualified_name(node)
             )
-            arguments = [*node.args, *[kw.value for kw in node.keywords]]
-            if any(
-                self._contains_kind(self._shell_parts(value), {"object"})
-                for value in arguments
-            ):
+            if self._has_protocol_object_arguments(node):
                 return [("tainted", None)]
             if len(node.args) == 1 and not node.keywords:
                 try:
@@ -1100,6 +1102,30 @@ class _CmdFlowChecker(TaintVisitor):
                     )
             else:
                 self._check_argv_shell_script(node, qn)
+
+
+class _ShellArgumentChecker(_CmdFlowChecker):
+    def __init__(self, tree, file_path, project_root):
+        super().__init__(file_path, [], sanitizers=CMD_SANITIZERS, tree=tree)
+        self.project_root = project_root
+        self.call_sites = set()
+        self.protocol_objects = set()
+
+    def visit_Call(self, node):
+        self.call_sites.add(node)
+        if self._has_protocol_object_arguments(node):
+            self.protocol_objects.add(node)
+        self.generic_visit(node)
+
+
+def shell_data_calls(tree, file_path, project_root=None):
+    """Reuse the command flow model's source-created object checks."""
+    checker = _ShellArgumentChecker(tree, file_path, project_root)
+    try:
+        checker.visit(tree)
+    except RecursionError:
+        return frozenset()
+    return frozenset(checker.call_sites - checker.protocol_objects)
 
 
 def scan(tree, file_path, findings, *, project_root=None):
