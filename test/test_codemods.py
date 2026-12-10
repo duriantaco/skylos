@@ -70,6 +70,53 @@ def test_parenthesized_multiline_from_import_preserves_formatting():
     assert "c," in new
 
 
+@pytest.mark.parametrize(
+    ("code", "name", "expected"),
+    [
+        ("from a import b, c\n", "c", "from a import b\n"),
+        ("from a import b, c, d\n", "d", "from a import b, c\n"),
+        ("from a import b as x, c as y\n", "c", "from a import b as x\n"),
+        ("from a import b, c  # note\n", "c", "from a import b  # note\n"),
+        ("from a import b, \\\n    c\n", "c", "from a import b\n"),
+        ("import os, sys\n", "sys", "import os\n"),
+        ("import os.path as p, sys\n", "sys", "import os.path as p\n"),
+    ],
+)
+def test_removing_last_name_leaves_no_trailing_comma(code, name, expected):
+    new, changed = remove_unused_import_cst(code, name, 1)
+    assert changed is True
+    assert new == expected
+
+    commented, changed = comment_out_unused_import_cst(code, name, 1)
+    assert changed is True
+    comment, rest = commented.split("\n", 1)
+    assert comment.startswith("# SKYLOS DEADCODE: ")
+    assert rest == expected
+
+
+def test_removing_last_name_before_semicolon_leaves_no_trailing_comma():
+    new, changed = remove_unused_import_cst("from a import b, c; x = 1\n", "c", 1)
+    assert changed is True
+    assert new == "from a import b; x = 1\n"
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("from a import (b, c)\n", "from a import (b, )\n"),
+        ("from a import (b, c,)\n", "from a import (b, )\n"),
+        (
+            "from a import (\n    b,  # keep\n    c,\n)\n",
+            "from a import (\n    b,  # keep\n    )\n",
+        ),
+    ],
+)
+def test_removing_last_name_keeps_comma_inside_parentheses(code, expected):
+    new, changed = remove_unused_import_cst(code, "c", 1)
+    assert changed is True
+    assert new == expected
+
+
 def test_import_star_is_noop():
     code = "from x import *\n"
     ln = _line_no(code, "from x import *")
