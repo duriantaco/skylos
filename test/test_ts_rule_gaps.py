@@ -813,6 +813,16 @@ def test_ts_object_entries_prototype_pollution_edge_cases(tmp_path):
     assert d510[0]["line"] == 4
 
 
+def test_ts_client_location_scan_accepts_path_objects(tmp_path):
+    path = tmp_path / "client.js"
+    path.write_text(
+        'const tab = new URLSearchParams(window.location.search).get("tab");\n',
+        encoding="utf-8",
+    )
+
+    assert scan_typescript_file(path)[7] == scan_typescript_file(str(path))[7] == []
+
+
 def test_ts_websocket_graphql_and_client_dom_redirect_edge_cases(tmp_path):
     ws_gql = """
     import { ApolloServer } from "@apollo/server";

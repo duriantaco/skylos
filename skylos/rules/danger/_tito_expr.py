@@ -59,8 +59,8 @@ _SSRF_FUNCS = frozenset(
     }
 )
 _SSRF_METHODS = frozenset({"get", "post", "put", "delete", "head", "patch", "request"})
-_PATH_FUNCS = frozenset(
-    {"open", "pathlib.Path", "Path", "os.remove", "os.unlink", "shutil.rmtree"}
+_PATH_SINK_FUNCS = frozenset(
+    {"open", "os.remove", "os.unlink", "shutil.rmtree"}
 )
 _SSTI_FUNCS = frozenset(
     {
@@ -129,6 +129,20 @@ _PASSTHROUGH_BUILTINS = frozenset(
         "urllib.parse.urljoin",
     }
 )
+_SSRF_RECEIVERS = frozenset(
+    {"httpx.Client", "httpx.AsyncClient", "requests.Session", "requests.session"}
+)
+_SINK_PROVIDERS = _CMD_FUNCS | _SSRF_FUNCS | _PATH_SINK_FUNCS | _SSTI_FUNCS
+_CALL_PROVIDERS = (
+    SAFE_FULL_SANITIZERS
+    | PATH_SANITIZERS
+    | URL_QUOTE_SANITIZERS
+    | XSS_SANITIZERS
+    | SQL_IDENT_SANITIZERS
+    | _PATH_WRAP_FUNCS
+    | _PASSTHROUGH_BUILTINS
+    | {"shlex.quote", "shlex.join", "re.sub", "regex.sub"}
+)
 
 
 @dataclass(frozen=True)
@@ -182,12 +196,15 @@ def _shell_is_true(call: ast.Call) -> bool:
 def merge_items(
     items, env: dict[str, int], hops: dict[str, tuple[str, ...]], state: ProbeState
 ) -> tuple[int, tuple[str, ...]]:
+    return _merge_taints(
+        eval_expr(item, env, hops, state) for item in items if item is not None
+    )
+
+
+def _merge_taints(values) -> tuple[int, tuple[str, ...]]:
     mask = 0
     hop: tuple[str, ...] = ()
-    for item in items:
-        if item is None:
-            continue
-        m, h = eval_expr(item, env, hops, state)
+    for m, h in values:
         mask |= m
         if h and not hop:
             hop = h
@@ -302,14 +319,26 @@ def _eval_attr_call(
     hops: dict[str, tuple[str, ...]],
     state: ProbeState,
 ) -> tuple[int, tuple[str, ...]]:
-    if not isinstance(call.func, ast.Attribute):
-        return 0, ()
+    evaluated = {}
+
+    def evaluate(expr):
+        if expr not in evaluated:
+            evaluated[expr] = eval_expr(expr, env, hops, state)
+        return evaluated[expr]
+
+    receiver = call.func.value
+    arguments = [*call.args, *(kw.value for kw in call.keywords)]
+    result = _attribute_taint(call, arguments, evaluate(receiver), evaluate)
+    if result[0]:
+        return result
+    return _merge_taints(evaluate(expr) for expr in (*arguments, receiver))
+
+
+def _attribute_taint(call, arguments, receiver_taint, evaluate):
     attr = call.func.attr
-    rm, rh = eval_expr(call.func.value, env, hops, state)
+    rm, rh = receiver_taint
     if attr == "format":
-        am, ah = merge_items(
-            [*call.args, *(kw.value for kw in call.keywords)], env, hops, state
-        )
+        am, ah = _merge_taints(evaluate(arg) for arg in arguments)
         out = rm | am
         if (
             isinstance(call.func.value, ast.Constant)
@@ -321,10 +350,10 @@ def _eval_attr_call(
     if attr in {"get", "pop"}:
         defaults = [call.args[1]] if len(call.args) >= 2 else []
         defaults.extend(kw.value for kw in call.keywords if kw.arg == "default")
-        dm, dh = merge_items(defaults, env, hops, state)
+        dm, dh = _merge_taints(evaluate(arg) for arg in defaults)
         return rm | dm, rh or dh
     if attr in _STR_PASSTHROUGH_METHODS:
-        am, ah = merge_items(call.args, env, hops, state)
+        am, ah = _merge_taints(evaluate(arg) for arg in call.args)
         return rm | am, rh or ah
     return 0, ()
 
@@ -335,24 +364,18 @@ def _eval_call(
     hops: dict[str, tuple[str, ...]],
     state: ProbeState,
 ) -> tuple[int, tuple[str, ...]]:
-    fn_name = state.caller.provider(call.func)
+    fn_name = state.caller.provider(call.func, candidates=_CALL_PROVIDERS)
     san = _eval_builtin_sanitizer(call, fn_name, env, hops, state)
     if san is not None:
         return san
     callee = state.index.resolve_call(state.caller, call, state.local_classes)
     if callee is not None:
         return _eval_tito_callee(call, callee, env, hops, state)
-    if fn_name in _PASSTHROUGH_BUILTINS:
-        return merge_items(
-            [*call.args, *(kw.value for kw in call.keywords)], env, hops, state
-        )
-    attr_res = _eval_attr_call(call, env, hops, state)
-    if attr_res[0]:
-        return attr_res
-    items = [*call.args, *(kw.value for kw in call.keywords)]
-    if isinstance(call.func, ast.Attribute):
-        items.append(call.func.value)
-    return merge_items(items, env, hops, state)
+    if fn_name not in _PASSTHROUGH_BUILTINS and isinstance(call.func, ast.Attribute):
+        return _eval_attr_call(call, env, hops, state)
+    return merge_items(
+        [*call.args, *(kw.value for kw in call.keywords)], env, hops, state
+    )
 
 
 def _eval_ifexp(
@@ -464,12 +487,9 @@ def _http_method(call, provider, state):
             receiver, state.caller.func, module=False
         )
         receiver = binding[1] if binding else None
-    if isinstance(receiver, ast.Call) and state.caller.provider(receiver.func) in {
-        "httpx.Client",
-        "httpx.AsyncClient",
-        "requests.Session",
-        "requests.session",
-    }:
+    if isinstance(receiver, ast.Call) and state.caller.provider(
+        receiver.func, candidates=_SSRF_RECEIVERS
+    ):
         return call.func.attr
     return ""
 
@@ -486,7 +506,7 @@ def _sink_argument(call, position, names):
 
 
 def _direct_sink(call, state):
-    provider = state.caller.provider(call.func)
+    provider = state.caller.provider(call.func, candidates=_SINK_PROVIDERS)
     query = _sink_argument(call, 0, ("query", "sql", "statement"))
     if query is not None and _sql_shape(call, query, state):
         return (
@@ -514,12 +534,7 @@ def _direct_sink(call, state):
     if method and url is not None:
         return url, TAINT_SSRF, "SKY-D216", "HIGH", "SSRF via multi-hop tainted URL"
     path = _sink_argument(call, 0, ("path", "file"))
-    if path is not None and provider in {
-        "open",
-        "os.remove",
-        "os.unlink",
-        "shutil.rmtree",
-    }:
+    if path is not None and provider in _PATH_SINK_FUNCS:
         return (
             path,
             TAINT_PATH,

@@ -86,7 +86,7 @@ def _temporary_path_unpack(stmt, summary, project_root):
             pass
         case _:
             return None
-    if summary.provider(call.func) != "tempfile.mkstemp":
+    if not summary.provider(call.func, candidates={"tempfile.mkstemp"}):
         return None
     bindings = summary.bindings.locals_for(summary.func)
     if bindings.get(path_name) != [None]:
@@ -259,7 +259,7 @@ def _node_is_explicit_sanitizer(
             is not None
         )
     if isinstance(node, ast.Call):
-        if summary.provider(node.func) in EXPLICIT_SAN_FUNCS:
+        if summary.provider(node.func, candidates=EXPLICIT_SAN_FUNCS):
             return True
         callee = index.resolve_call(summary, node, lc)
         return callee is not None and bool(

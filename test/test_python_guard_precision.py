@@ -1,13 +1,17 @@
 import ast
+from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from skylos.rules.danger import _tito_bindings, _tito_expr
 from skylos.rules.danger._path_refute_py import PyRefuteCtx, _step_preceding_stmt
 from skylos.rules.danger._path_refute_py_sinks import sink_arg_node
 from skylos.rules.danger._tito_bindings import python_guard_bindings
 from skylos.rules.danger._tito_guards import (
     TAINT_PATH,
+    TAINT_XSS,
     _guarded_var_and_bits,
     regex_cleared_bits,
 )
@@ -16,6 +20,70 @@ from skylos.rules.danger.tito_summaries import scan_python_tito_sinks
 
 def _expr(text):
     return ast.parse(text, mode="eval").body
+
+
+def _unresolved_call_probe():
+    return _tito_expr.ProbeState(
+        index=SimpleNamespace(resolve_call=lambda *args: None),
+        caller=SimpleNamespace(provider=lambda node, **options: "", bindings=None),
+        local_classes={},
+        probe_param=None,
+        emitted=None,
+        local_consts={},
+        local_regexes={},
+    )
+
+
+def test_tito_only_proves_providers_used_by_its_models(tmp_path, monkeypatch):
+    path = tmp_path / "labels.py"
+    path.write_text(
+        "from html import escape as escaped\n"
+        "from os.path import isdir as exists\n"
+        "def display(label):\n"
+        "    exists(label)\n"
+        "    return escaped(label)\n",
+        encoding="utf-8",
+    )
+    proof = _tito_bindings.provider_binding_is_stable
+    checked = []
+
+    def record_provider(name, *args):
+        checked.append(name)
+        return proof(name, *args)
+
+    monkeypatch.setattr(_tito_bindings, "provider_binding_is_stable", record_provider)
+    _, index = scan_python_tito_sinks([path], tmp_path)
+
+    mask = next(iter(index.summaries.values())).ret_from_param[0]
+    assert mask & TAINT_PATH
+    assert not mask & TAINT_XSS
+    assert checked == ["html.escape"]
+
+
+def test_tito_evaluates_neutral_attribute_inputs_once(monkeypatch):
+    expr = _expr("label.strip().lower().title().split().copy().count('word')")
+    visits = Counter()
+    evaluate = _tito_expr.eval_expr
+
+    def track(node, *args):
+        visits[node] += 1
+        return evaluate(node, *args)
+
+    monkeypatch.setattr(_tito_expr, "eval_expr", track)
+
+    assert _tito_expr.eval_expr(expr, {}, {}, _unresolved_call_probe()) == (0, ())
+    assert max(visits.values()) == 1
+
+
+def test_tito_zero_mask_fallback_includes_argument_evidence():
+    expr = _expr("catalog.get(name, 'default')")
+    mask, hops = _tito_expr.eval_expr(
+        expr,
+        {"name": TAINT_PATH},
+        {"name": ("name",), "catalog": ("catalog",)},
+        _unresolved_call_probe(),
+    )
+    assert (mask, hops) == (TAINT_PATH, ("name",))
 
 
 @pytest.mark.parametrize("pattern", ["[0-z]+", r"\.\."])

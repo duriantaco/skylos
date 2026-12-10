@@ -83,24 +83,26 @@ class PythonGuardBindings:
     def locals_for(self, func):
         return _module_bindings(func)
 
-    def resolve(self, func, node, local_modules=()):
+    def resolve(self, func, node, local_modules=(), *, candidates=None):
         if isinstance(node, ast.Name) and id(node) in self.builtin_loads:
-            return node.id
+            return node.id if candidates is None or node.id in candidates else ""
         name = dotted_name(node)
         provider = self.sources.resolved_import(func, name) if name else None
         root = provider.split(".", 1)[0] if provider else ""
         if root not in _NATIVE_ROOTS or root in local_modules:
             return ""
+        resolved = provider
+        if root == "builtins":
+            resolved = provider.partition(".")[2]
+            if resolved not in _BUILTINS:
+                return ""
+        if candidates is not None and resolved not in candidates:
+            return ""
         if provider not in self.provider_cache:
             self.provider_cache[provider] = provider_binding_is_stable(
                 provider, self.tree, self.path, self.project_root
             )
-        if not self.provider_cache[provider]:
-            return ""
-        if root == "builtins":
-            name = provider.partition(".")[2]
-            return name if name in _BUILTINS else ""
-        return provider
+        return resolved if self.provider_cache[provider] else ""
 
     def stable_module_bindings(self):
         opaque, rebound = self.module_writes
