@@ -143,6 +143,36 @@ more_examples:
         `testing.TB`. The Go engine treats such files like tests and does not
         report `InsecureSkipVerify` there.
   - flagged:
+      language: python
+      filename: app/feeds.py
+      expect_line: 6
+      code: |
+        import ssl
+        import urllib.request
+
+
+        def fetch_feed(url: str) -> bytes:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            with urllib.request.urlopen(url, context=ctx, timeout=10) as response:
+                return response.read()
+    not_flagged:
+      language: python
+      filename: app/feeds.py
+      code: |
+        import ssl
+        import urllib.request
+
+
+        def fetch_feed(url: str) -> bytes:
+            ctx = ssl.create_default_context()
+            with urllib.request.urlopen(url, context=ctx, timeout=10) as response:
+                return response.read()
+      why: >-
+        The default context checks the certificate chain and the host name,
+        and nothing after it turns either check off.
+  - flagged:
       language: rust
       filename: src/client.rs
       expect_line: 4
@@ -176,6 +206,18 @@ how_skylos_decides:
     its defaults, or a context that the following code sets to
     `verify_mode = ssl.CERT_REQUIRED` and `check_hostname = True` before a
     client uses it. A protocol held in an unknown variable is not reported.
+  - >-
+    `ssl.create_default_context()` verifies by default. It is reported only
+    when a statement after it in the same block sets `verify_mode =
+    ssl.CERT_NONE`, or sets `check_hostname = False` while no own CA was
+    loaded (`cafile`, `capath`, `cadata` or `load_verify_locations`). A write
+    inside an `if` is a configured choice and stays quiet, like
+    `verify=settings.VERIFY_TLS`. A `Purpose.CLIENT_AUTH` context is a server
+    context and is not checked.
+  - >-
+    aiohttp calls with the literal `ssl=False` or `verify_ssl=False`
+    (session requests and `TCPConnector`) and urllib3 pools with
+    `cert_reqs="CERT_NONE"` or `cert_reqs=ssl.CERT_NONE` are reported.
   - >-
     Only the literal values count: `verify=settings.VERIFY_TLS` is not
     reported, and neither is `session.verify = False` set as an attribute.
@@ -286,10 +328,9 @@ false_alarms_and_suppression:
       literal, including options that never reach a TLS connection.
     - >-
       Missed: `session.verify = False`, a verification flag read from
-      settings, and `ssl.create_default_context()` followed by
-      `check_hostname = False` and `verify_mode = ssl.CERT_NONE`. In Go, a
-      flag that is not the literal `true` (`InsecureSkipVerify: cfg.Insecure`)
-      is missed.
+      settings, and a default context whose verification is turned off
+      inside an `if` or in another function. In Go, a flag that is not the
+      literal `true` (`InsecureSkipVerify: cfg.Insecure`) is missed.
   suppress:
     - check: inline
       text: >-

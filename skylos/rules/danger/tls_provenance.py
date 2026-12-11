@@ -13,6 +13,11 @@ from .import_proof import (
 )
 from .module_namespace import module_rebinding, module_name_for
 from .project_source import project_source_snapshot
+from .tls_client_settings import (
+    DEFAULT_CONTEXT,
+    client_settings_message,
+    default_context_disabled,
+)
 
 _SCOPES = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _BROWSER_MODULES = ("playwright.", "crawl4ai.", "browser_use.")
@@ -789,10 +794,12 @@ def _inert_call(node, bindings, qualified=None, filename=None, project_root=None
     return _pure_local_definition(definition)
 
 
-def tls_verification_disabled(
-    node, fallback_name=None, *, filename=None, project_root=None
-):
-    bindings = _bindings(node)
+_NATIVE_CONTEXTS = frozenset(
+    {"ssl.SSLContext", "ssl._create_unverified_context", DEFAULT_CONTEXT}
+)
+
+
+def _provider_name(node, bindings, fallback_name):
     name = bindings.name(node.func)
     if (
         (name is None or name.startswith("!local"))
@@ -801,36 +808,48 @@ def tls_verification_disabled(
     ):
         # Unknown parameters and imported objects can still be the native
         # provider. Only a visible non-native binding refutes that candidate.
-        name = fallback_name
-    verify_off = any(
-        kw.arg == "verify"
-        and isinstance(kw.value, ast.Constant)
-        and kw.value.value == 0
-        for kw in node.keywords
-    )
+        return fallback_name
+    return name
+
+
+def _context_message(node, name, bindings, filename, project_root):
+    if name == "ssl._create_unverified_context":
+        return "TLS context disables certificate verification"
+    if name == "ssl.SSLContext":
+        unsafe = _context_unsafe(node, bindings, filename, project_root)
+    else:
+        unsafe = default_context_disabled(
+            node,
+            bindings,
+            lambda value: _safe_native_name(value, bindings, filename, project_root),
+        )
+    return "TLS context does not verify certificates or host names" if unsafe else None
+
+
+def tls_verification_disabled(
+    node, fallback_name=None, *, filename=None, project_root=None
+):
+    bindings = _bindings(node)
+    name = _provider_name(node, bindings, fallback_name)
+
+    def safe_name(value):
+        return _safe_native_name(value, bindings, filename, project_root)
+
+    message = client_settings_message(node, name, safe_name)
+    context = name in _NATIVE_CONTEXTS
     ignore = any(
         kw.arg == "ignore_https_errors" and _constant_bool(kw.value, True)
         for kw in node.keywords
     )
-    native_candidate = name in {"ssl.SSLContext", "ssl._create_unverified_context"} or (
-        verify_off and name and name.startswith(("requests.", "httpx."))
-    )
-    if not (native_candidate or ignore):
+    if not (message or context or ignore):
         return None
-    inert = _inert_call(node, bindings, name, filename, project_root)
-    if inert:
+    if _inert_call(node, bindings, name, filename, project_root):
         return None
-    if verify_off and name and name.startswith(("requests.", "httpx.")):
-        return f"{name.split('.')[0]} call with verify=False"
-    if name == "ssl._create_unverified_context":
-        return "TLS context disables certificate verification"
-    if name == "ssl.SSLContext" and _context_unsafe(
-        node, bindings, filename, project_root
-    ):
-        return "TLS context does not verify certificates or host names"
-    if ignore:
+    if not message and context:
+        message = _context_message(node, name, bindings, filename, project_root)
+    if not message and ignore:
         # Explicit disabling is still a candidate when an async/branch/
         # container receiver is unresolved. Only positive inert-body and
         # discarded-result evidence can refute the old candidate.
-        return "Browser accepts any TLS certificate (ignore_https_errors=True)"
-    return None
+        message = "Browser accepts any TLS certificate (ignore_https_errors=True)"
+    return message
