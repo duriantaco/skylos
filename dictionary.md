@@ -1484,7 +1484,7 @@ above it. SKY-D355 to SKY-D359 cover the Python checks described above.
 | ID | Severity | What it reports |
 | --- | --- | --- |
 | SKY-D380 | HIGH | Paramiko or Go SSH client configuration that accepts unknown host keys. |
-| SKY-D384 | MEDIUM | ECB selected by a recognized Python cipher or Kotlin JCA block cipher. |
+| SKY-D384 | MEDIUM | ECB selected by a recognized Python cipher or Kotlin JCA block cipher; Java `Cipher.getInstance` with an ECB block-cipher transformation or a block cipher named without a mode (`"AES"`, `"DESede"`), which JCA providers run in ECB (bare `"DES"` stays SKY-D207). |
 | SKY-D430 | HIGH | A recognized Python TLS configuration explicitly selecting TLS 1.0, TLS 1.1, or an older protocol. |
 | SKY-D431 | HIGH | A browser Window sends runtime data to a wildcard origin, or unchecked Window message data reaches a supported sensitive action. |
 | SKY-D432 | MEDIUM | A Spring Boot application configuration exposes all enabled Actuator endpoints over HTTP. |

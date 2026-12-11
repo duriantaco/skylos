@@ -98,3 +98,63 @@ def test_lookalike_noop_verifier_without_the_apache_import_is_quiet(tmp_path):
     }
     """
     assert _findings(tmp_path, source, "SKY-D210") == []
+
+
+@pytest.mark.parametrize(
+    ("transformation", "expected"),
+    [
+        ('"AES/ECB/PKCS5Padding"', [6]),
+        ('"AES"', [6]),
+        ('"aes"', [6]),
+        ('"DESede"', [6]),
+        ('"DES/ECB/PKCS5Padding"', [6]),
+        ('"Blowfish/ECB/NoPadding"', [6]),
+        ("ecb", [6]),
+        ('"AES/GCM/NoPadding"', []),
+        ('"AES/CBC/PKCS5Padding"', []),
+        ('"RSA/ECB/OAEPWithSHA-256AndMGF1Padding"', []),
+        ('"RSA"', []),
+        ('"ChaCha20-Poly1305"', []),
+        ("mode", []),
+    ],
+)
+def test_jca_cipher_in_ecb_mode(tmp_path, transformation, expected):
+    source = f"""\
+    import javax.crypto.Cipher;
+
+    class Crypto {{
+      Object make(String mode) throws Exception {{
+        String ecb = "AES/ECB/NoPadding"; return Cipher.getInstance({transformation});
+      }}
+    }}
+    """
+    assert _findings(tmp_path, source, "SKY-D384") == expected
+
+
+def test_bare_des_stays_a_weak_cipher_finding_only(tmp_path):
+    source = """\
+    import javax.crypto.Cipher;
+
+    class Crypto {
+      Object make() throws Exception {
+        return Cipher.getInstance("DES");
+      }
+    }
+    """
+    assert _findings(tmp_path, source, "SKY-D384") == []
+    assert _findings(tmp_path, source, "SKY-D207") == [6]
+
+
+def test_other_get_instance_factories_and_local_cipher_are_quiet(tmp_path):
+    source = """\
+    import javax.crypto.KeyGenerator;
+
+    class Cipher { static Object getInstance(String name) { return null; } }
+    class Crypto {
+      Object make() throws Exception {
+        KeyGenerator.getInstance("AES");
+        return Cipher.getInstance("AES/ECB/PKCS5Padding");
+      }
+    }
+    """
+    assert _findings(tmp_path, source, "SKY-D384") == []
