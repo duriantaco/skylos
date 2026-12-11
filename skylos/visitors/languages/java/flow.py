@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from . import models
-from .cipher_mode import check_cipher_mode
+from .call_policy import check_call_policies
 from .properties import JavaPropertyResources
 from .source_helpers import JavaSourceHelpers
 from .transport_policy import (
@@ -1189,9 +1189,7 @@ class JavaSecurityFlowAnalyzer:
         line = self._line(call)
         if method in {"csrf", "disable"}:
             check_spring_csrf(self, call, state)
-        check_hostname_verifier(self, call)
-        if method == "getInstance":
-            check_cipher_mode(self, call, state)
+        check_call_policies(self, call, method, state)
 
         if (
             method == "getInstance"

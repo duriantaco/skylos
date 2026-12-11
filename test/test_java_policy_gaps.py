@@ -158,3 +158,82 @@ def test_other_get_instance_factories_and_local_cipher_are_quiet(tmp_path):
     }
     """
     assert _findings(tmp_path, source, "SKY-D384") == []
+
+
+_JWT_IMPORTS = """\
+import com.auth0.jwt.JWT;
+import com.auth0.jwt.JWTVerifier;
+import com.auth0.jwt.algorithms.Algorithm;
+import com.auth0.jwt.interfaces.DecodedJWT;
+import io.jsonwebtoken.Jwts;
+import javax.servlet.http.HttpServletRequest;
+"""
+_AUTH = 'req.getHeader("Authorization")'
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            f"DecodedJWT jwt = JWT.decode({_AUTH});\n"
+            '    return jwt.getClaim("admin").asBoolean();',
+            [10],
+        ),
+        (f"return JWT.decode({_AUTH}).getSubject();", [10]),
+        (
+            f"String raw = {_AUTH}.substring(7);\n"
+            "    return JWT.decode(raw).getClaims();",
+            [11],
+        ),
+        (f"return Jwts.parser().parseClaimsJwt({_AUTH}).getBody();", [10]),
+        (f"return Jwts.parser().build().parseUnsecuredClaims({_AUTH}).getPayload();", [10]),
+        (
+            f"String raw = {_AUTH};\n"
+            "    DecodedJWT jwt = JWT.decode(raw);\n"
+            "    JWTVerifier verifier = JWT.require(Algorithm.HMAC256(secret)).build();\n"
+            "    verifier.verify(raw);\n"
+            '    return jwt.getClaim("admin");',
+            [],
+        ),
+        (
+            f"String raw = {_AUTH};\n"
+            "    if (!tokens.isValid(raw)) { return null; }\n"
+            "    return JWT.decode(raw).getSubject();",
+            [],
+        ),
+        (
+            f"Object claims = Jwts.parser().setSigningKey(secret).parseClaimsJws({_AUTH}).getBody();\n"
+            f"    return Jwts.parser().parseClaimsJwt({_AUTH}).getBody();",
+            [],
+        ),
+        (f"DecodedJWT jwt = JWT.decode({_AUTH});\n    return jwt.getExpiresAt();", []),
+        (f"return JWT.decode({_AUTH}).getIssuer();", []),
+        ("return JWT.decode(token).getSubject();", []),
+        ("return Jwts.parser().parseClaimsJwt(token).getBody();", []),
+        ("return Jwts.parser().setSigningKey(secret).parseClaimsJws(token).getBody();", []),
+        (f"Jwts.parser().parseClaimsJwt({_AUTH});\n    return null;", []),
+    ],
+)
+def test_jwt_claims_read_without_signature_check(tmp_path, body, expected):
+    source = (
+        _JWT_IMPORTS
+        + "class Auth {\n"
+        + "  Object user(HttpServletRequest req, String token, String secret, TokenService tokens) {\n"
+        + f"    {body}\n"
+        + "  }\n}\n"
+    )
+    assert _findings(tmp_path, source, "SKY-D246") == expected
+
+
+def test_local_jwt_class_decode_is_quiet(tmp_path):
+    source = """\
+    import javax.servlet.http.HttpServletRequest;
+
+    class JWT { static JWT decode(String t) { return new JWT(); } String getSubject() { return ""; } }
+    class Auth {
+      Object user(HttpServletRequest req) {
+        return JWT.decode(req.getHeader("Authorization")).getSubject();
+      }
+    }
+    """
+    assert _findings(tmp_path, source, "SKY-D246") == []

@@ -2,7 +2,7 @@ id: SKY-D246
 title: JWT read with decode() instead of verify()
 family: security
 severity: HIGH
-languages: [TypeScript/JavaScript]
+languages: [TypeScript/JavaScript, Java]
 gate:
   full: counted
 
@@ -88,6 +88,45 @@ more_examples:
         still verifies the token on every request, so reading it unverified
         here grants nothing. The `jwt-decode` helper is not a `.decode()`
         call on `jwt`, `jsonwebtoken` or `jwtlib`, so it is not reported.
+  - flagged:
+      language: java
+      filename: src/main/java/com/example/AdminCheck.java
+      expect_line: 10
+      code: |
+        package com.example;
+
+        import com.auth0.jwt.JWT;
+        import com.auth0.jwt.interfaces.DecodedJWT;
+        import javax.servlet.http.HttpServletRequest;
+
+        public class AdminCheck {
+            public static boolean isAdmin(HttpServletRequest request) {
+                String token = request.getHeader("Authorization").substring(7);
+                DecodedJWT jwt = JWT.decode(token);
+                return jwt.getClaim("admin").asBoolean();
+            }
+        }
+    not_flagged:
+      language: java
+      filename: src/main/java/com/example/AdminCheck.java
+      code: |
+        package com.example;
+
+        import com.auth0.jwt.JWT;
+        import com.auth0.jwt.algorithms.Algorithm;
+        import com.auth0.jwt.interfaces.DecodedJWT;
+        import javax.servlet.http.HttpServletRequest;
+
+        public class AdminCheck {
+            public static boolean isAdmin(HttpServletRequest request, String secret) {
+                String token = request.getHeader("Authorization").substring(7);
+                DecodedJWT jwt = JWT.require(Algorithm.HMAC256(secret)).build().verify(token);
+                return jwt.getClaim("admin").asBoolean();
+            }
+        }
+      why: >-
+        `JWTVerifier.verify()` checks the signature before the claim is read,
+        and `JWT.decode()` is never called.
 
 how_skylos_decides:
   - >-
@@ -102,8 +141,21 @@ how_skylos_decides:
     `jwt` is reported, and `jsonwebtoken` imported under another name
     (`import tokens from "jsonwebtoken"`) is not. Python's `jwt.decode()`
     with verification turned off is SKY-D232.
+  - >-
+    In Java it reports auth0 `JWT.decode(token)` (resolved through the
+    `com.auth0.jwt.JWT` import) and jjwt `parseClaimsJwt`/`parseUnsecuredClaims`,
+    which accept only unsigned tokens, when the token comes from the request
+    (a header, parameter or other request source) and the same method reads
+    claims from the result: `getClaim`, `getClaims` or `getSubject` for auth0,
+    `getBody` or `getPayload` for jjwt. It stays quiet when the method calls
+    `verify`, `parseClaimsJws` or `parseSignedClaims`, when it passes the raw
+    token to another call that may check it, and when it only reads the
+    expiry, issuer or key ID. A token decoded in one method and verified in
+    another is not followed.
 
 source_refs:
+  - path: skylos/visitors/languages/java/jwt_policy.py
+    symbol: "def check_unverified_jwt("
   - path: skylos/visitors/languages/typescript/danger.py
     symbol: "# --- JWT decode without verify (SKY-D246) ---"
   - path: skylos/visitors/languages/typescript/danger.py

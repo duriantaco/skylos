@@ -178,7 +178,7 @@ Rule IDs are unified across languages where the same vulnerability exists.
 | D243 | CRITICAL | MCP server bound to `0.0.0.0` | Python | exposure |
 | D244 | CRITICAL | MCP hardcoded secrets in tool params | Python | CWE-798 |
 | D245 | HIGH | Dynamic `require()` with variable argument | TS/JS | CWE-94 / A03 |
-| D246 | HIGH | JWT decode without verification | TS/JS | CWE-347 / A02 |
+| D246 | HIGH | JWT decode without verification (Java: auth0 `JWT.decode` or jjwt `parseClaimsJwt`/`parseUnsecuredClaims` of a token taken from the request, when the method reads its claims and neither verifies a token nor passes the raw token to another call) | TS/JS, Java | CWE-347 / A02 |
 | D247 | MEDIUM | CORS wildcard origin | TS/JS | CWE-942 / A05 |
 | D250 | MEDIUM | Insecure randomness for security-sensitive values | Python, TS/JS, Go, Java | CWE-330 |
 | D251 | HIGH | Sensitive data in logs | Python, TS/JS, Rust | CWE-532 |
