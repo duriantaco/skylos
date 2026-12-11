@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from ._pattern_imports import node_text
+from .build_configs import _js_unescape
+
 _EFFECT_NODES = frozenset({"call_expression", "new_expression", "await_expression"})
 _DEFERRED_NODES = frozenset(
     {
@@ -40,3 +43,16 @@ def assigned_value(target):
             return None
         target = parent
     return None
+
+
+def eager_this_write_names(target, receiver, source: bytes) -> tuple[str, ...]:
+    """The field name of a ``this.<name> = <value>`` write whose value starts an effect.
+
+    Keeping such a field keeps the effect alive, so the write counts as a use.
+    """
+    prop = target.child_by_field_name("property")
+    if receiver is None or receiver.type != "this" or prop is None:
+        return ()
+    if not has_eager_effect(assigned_value(target)):
+        return ()
+    return (_js_unescape(node_text(prop, source)),)

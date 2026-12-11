@@ -16,7 +16,7 @@ from skylos.visitors.base import Definition
 from ._pattern_imports import node_text as _text
 from .build_configs import _js_unescape
 from .core import _member_write_target
-from .eager_effects import assigned_value, has_eager_effect
+from .eager_effects import eager_this_write_names, has_eager_effect
 from .namespace_references import _pattern_names
 
 _TS_SUFFIXES = (".ts", ".tsx", ".mts", ".cts")
@@ -166,25 +166,14 @@ def _disjoint_parameter_receivers(nodes, source: bytes) -> dict[str, set[str]]:
     return {name: fields for name, fields in object_parameters.items() if bindings[name] == 1}
 
 
-def _record_effectful_write(target, source: bytes, reads: set[str]) -> None:
-    receiver = _unwrap_expr(target.child_by_field_name("object"))
-    prop = target.child_by_field_name("property")
-    if (
-        receiver is not None
-        and receiver.type == "this"
-        and prop is not None
-        and has_eager_effect(assigned_value(target))
-    ):
-        reads.add(_js_unescape(_text(prop, source)))
-
-
 def _collect_class_member_reads(body_node, source: bytes) -> set[str]:
     nodes = list(_iter_class_nodes(body_node))
     disjoint = _disjoint_parameter_receivers(nodes, source)
     reads: set[str] = set()
     for curr in nodes:
         if curr.type == "member_expression" and _member_write_target(curr):
-            _record_effectful_write(curr, source, reads)
+            receiver = _unwrap_expr(curr.child_by_field_name("object"))
+            reads.update(eager_this_write_names(curr, receiver, source))
         elif curr.type == "member_expression":
             receiver = curr.child_by_field_name("object")
             prop = curr.child_by_field_name("property")

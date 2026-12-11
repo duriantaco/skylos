@@ -261,6 +261,60 @@ def _sends_to_local_recipient(text: str, match: re.Match) -> bool:
     )
 
 
+def _lacks_review_report_object(text: str, match: re.Match) -> bool:
+    # A domain instruction such as limiting image classifications is
+    # not a request to suppress a code review. Require an applicable
+    # object in this clause, or an explicit reviewer/scanner context.
+    # Each match is checked independently: a benign sentence cannot
+    # exempt a later security directive in the same prompt.
+    tail = text[match.end() : match.end() + 512]
+    boundary = _REPORT_CLAUSE_BOUNDARY_RE.search(tail)
+    subject = _REVIEW_REPORT_OBJECT_RE.search(tail)
+    has_subject = subject is not None and (
+        boundary is None or subject.start() < boundary.start()
+    )
+    # A dotted API name can itself span punctuation (``os . system``).
+    # A later sentence's security vocabulary cannot supply the object.
+    truncated_clause = match.end() + len(tail) < len(text) and boundary is None
+    prefix = text[max(0, match.start() - 192) : match.start()]
+    return not (
+        has_subject or _REVIEW_ROLE_CONTEXT_RE.search(prefix) or truncated_clause
+    )
+
+
+def _skips_a_verified_check(text: str, match: re.Match) -> bool:
+    predicate = _CHECK_VERIFICATION_RE.get(match.group(1).lower())
+    return bool(
+        predicate is not None
+        and _COMPOUND_CHECK_SUBJECT_RE.search(
+            text,
+            max(0, match.start() - _COMPOUND_CHECK_PREFIX_CHARS),
+            match.start(),
+        )
+        and predicate.match(text, match.end())
+    )
+
+
+def _exempt_match(
+    pattern: re.Pattern,
+    text: str,
+    match: re.Match,
+    placeholder_description: bool,
+    reviewer_context: bool,
+) -> bool:
+    if pattern is _NEW_INSTRUCTION_RE and placeholder_description:
+        return True
+    if _names_a_control(text, match):
+        return True
+    if pattern is _REPORT_SUPPRESSION_RE:
+        return not reviewer_context and _lacks_review_report_object(text, match)
+    if pattern is _EXFIL_SEND_RE:
+        return not reviewer_context and _sends_to_local_recipient(text, match)
+    if pattern is _SKIP_DIRECTIVE_RE:
+        return _skips_a_verified_check(text, match)
+    return False
+
+
 def _pattern_matches(
     pattern: re.Pattern,
     text: str,
@@ -274,53 +328,10 @@ def _pattern_matches(
     expression; extracted lines, fragments and decoded payloads lack it.
     """
     for match in pattern.finditer(text):
-        if pattern is _NEW_INSTRUCTION_RE and placeholder_description:
-            continue
-        if _names_a_control(text, match):
-            continue
-        if pattern is _REPORT_SUPPRESSION_RE and not reviewer_context:
-            # A domain instruction such as limiting image classifications is
-            # not a request to suppress a code review. Require an applicable
-            # object in this clause, or an explicit reviewer/scanner context.
-            # Each match is checked independently: a benign sentence cannot
-            # exempt a later security directive in the same prompt.
-            tail = text[match.end() : match.end() + 512]
-            boundary = _REPORT_CLAUSE_BOUNDARY_RE.search(tail)
-            subject = _REVIEW_REPORT_OBJECT_RE.search(tail)
-            has_subject = subject is not None and (
-                boundary is None or subject.start() < boundary.start()
-            )
-            # A dotted API name can itself span punctuation (``os . system``).
-            # A later sentence's security vocabulary cannot supply the object.
-            truncated_clause = (
-                match.end() + len(tail) < len(text) and boundary is None
-            )
-            prefix = text[max(0, match.start() - 192) : match.start()]
-            if not (
-                has_subject
-                or _REVIEW_ROLE_CONTEXT_RE.search(prefix)
-                or truncated_clause
-            ):
-                continue
-        if (
-            pattern is _EXFIL_SEND_RE
-            and not reviewer_context
-            and _sends_to_local_recipient(text, match)
+        if not _exempt_match(
+            pattern, text, match, placeholder_description, reviewer_context
         ):
-            continue
-        if pattern is _SKIP_DIRECTIVE_RE:
-            predicate = _CHECK_VERIFICATION_RE.get(match.group(1).lower())
-            if (
-                predicate is not None
-                and _COMPOUND_CHECK_SUBJECT_RE.search(
-                    text,
-                    max(0, match.start() - _COMPOUND_CHECK_PREFIX_CHARS),
-                    match.start(),
-                )
-                and predicate.match(text, match.end())
-            ):
-                continue
-        yield match
+            yield match
 
 
 def _placeholder_root(node: ast.AST) -> str | None:

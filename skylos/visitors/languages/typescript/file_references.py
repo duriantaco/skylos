@@ -314,16 +314,17 @@ def _resolve_token(
     return None
 
 
+def _static_template_path(token: str) -> str:
+    for pattern in (_TEMPLATE_LITERAL_PATH_RE, _LEADING_TEMPLATE_PREFIX_RE):
+        match = pattern.fullmatch(token)
+        if match is not None:
+            return match.group("path")
+    return token
+
+
 def _tokens(text: str, names: frozenset[str]):
     """A complete path operand, never a path-shaped word inside prose."""
-    token = text.strip()
-    template = _TEMPLATE_LITERAL_PATH_RE.fullmatch(token)
-    if template is not None:
-        token = template.group("path")
-    else:
-        prefixed = _LEADING_TEMPLATE_PREFIX_RE.fullmatch(token)
-        if prefixed is not None:
-            token = prefixed.group("path")
+    token = _static_template_path(text.strip())
     if "://" in token or token.startswith("//"):
         return
     token = token.split("?", 1)[0].split("#", 1)[0]
