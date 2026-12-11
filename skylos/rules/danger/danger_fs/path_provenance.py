@@ -2025,8 +2025,23 @@ class _Project:
                 result |= values
             return frozenset(result)
         if level:
-            return None
+            return self._namespace_submodule(unit, module, member, level)
         return frozenset({_V("ext", name=f"{module}.{member}")})
+
+    def _namespace_submodule(self, unit, module, member, level):
+        """``from . import views`` in a folder without ``__init__.py`` (an
+        implicit namespace package) can only import the submodule itself."""
+        package = unit.path.parent
+        for _ in range(level - 1):
+            package = package.parent
+        if module:
+            package = package.joinpath(*module.split("."))
+        if (package / "__init__.py").exists() or package.with_name(package.name + ".py").exists():
+            return None
+        submodules = self._units_at(package / member)
+        if not submodules:
+            return None
+        return frozenset(_V("mod", sub) for sub in submodules)
 
     def module_member(self, target, name, depth):
         if depth > _MAX_VALUE_DEPTH:
