@@ -38,6 +38,35 @@ def _rule(findings, rule_id):
     return [item for item in findings if item.get("rule_id") == rule_id]
 
 
+def test_value_e004_skips_examples_tests_and_benchmarks_but_flags_library_code(tmp_path):
+    _write(
+        tmp_path / "package.json",
+        json.dumps({"name": "demo", "type": "module", "main": "src/index.ts"}),
+    )
+    _write(tmp_path / "src/index.ts", 'import { api } from "./util";\nexport { api };\n')
+    _write(
+        tmp_path / "src/util.ts",
+        "export function helper() { return 1; }\nexport function api() { return helper(); }\n",
+    )
+    _write(tmp_path / "examples/basic.mjs", "export const app = { start() {} };\napp.start();\n")
+    _write(
+        tmp_path / "test/unit/sample.test.ts",
+        "export const fixture = 42;\nconsole.log(fixture);\n",
+    )
+    _write(tmp_path / "bench/load.ts", "export const rounds = 3;\nconsole.log(rounds);\n")
+
+    result = _scan_project(tmp_path)
+    flagged = {
+        (Path(item["file"]).name, item["name"])
+        for item in result.get("unused_exports", [])
+        if item.get("rule_id") == "SKY-E004"
+    }
+    assert ("util.ts", "helper") in flagged
+    assert ("basic.mjs", "app") not in flagged
+    assert ("sample.test.ts", "fixture") not in flagged
+    assert ("load.ts", "rounds") not in flagged
+
+
 def test_short_percent_escape_not_incomplete_while_real_3_layer_token_is(tmp_path):
     benign = "// %25252540 -> %40\nconst p = '/%25252540admin/x';\n"
     benign_findings = _secrets_findings(tmp_path / "b", benign, "scope.ts")
