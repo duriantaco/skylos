@@ -205,7 +205,7 @@ Rule IDs are unified across languages where the same vulnerability exists.
 | D383 | MEDIUM | A Django form default or a registered Oslo integer option can give `openssl genrsa` a key size below 2048 bits. Skylos flags the setting that supplies the size. | Python | CWE-326 |
 | D386 | HIGH | OpenSSL encrypts new data with DES, RC2 or RC4, or RustCrypto CBC encrypts with single DES. | Rust | CWE-327 |
 | D387 | HIGH | A rusqlite or SQLx write binds an exposed SecretString to a password column. | Rust | CWE-256 |
-| D388 | HIGH | A JWT signing key or AES-GCM key is fixed in source. | Rust | CWE-321 |
+| D388 | HIGH | A JWT signing key or AES-GCM key is fixed in source. Python: a PyJWT/python-jose `jwt.encode`/`jwt.decode` HMAC key that is a literal or a module-level literal bound once (not PEM/JWK text, not in test modules). | Rust, Python | CWE-321 |
 | D389 | MEDIUM | Unescaped request text is placed between fixed parts of a regular expression. In TS/JS, request text anywhere in the pattern of `new RegExp()`/`RegExp()` (a whole pattern too: JS regexes backtrack, so it is also ReDoS); a `replace`, lodash `escapeRegExp`, other-file helpers, literal allowlists, a rejecting lookup in a server-side collection (`if (!handlers[name]) return`) and test files are not reported. | Rust, TS/JS | CWE-74 |
 | D390 | HIGH | A Rust request supplies a buffer capacity for a String or integer Vec. | Rust | CWE-789 |
 | D391 | HIGH | An exposed `secrecy::SecretString` appears in the path or query of a dispatched reqwest request. | Rust | CWE-598 |
