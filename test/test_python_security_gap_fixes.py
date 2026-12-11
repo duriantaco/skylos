@@ -180,3 +180,44 @@ def test_direct_archive_import_keeps_d326_visible(tmp_path):
         item["symbol"] for item in scan_ctx(tmp_path, [source])
         if item["rule_id"] == "SKY-D326"
     ] == ["restore"]
+
+
+def test_urllib_urlretrieve_covered_for_url_scheme_and_ssrf(tmp_path):
+    p = _write(
+        tmp_path,
+        "fetch.py",
+        """
+        import urllib.request
+        from urllib.request import urlretrieve
+        from flask import Flask, abort, request
+
+        app = Flask(__name__)
+
+        @app.route("/fetch")
+        def fetch():
+            url = request.args["url"]
+            urllib.request.urlretrieve(url, "/tmp/out.bin")
+            return "ok"
+
+        @app.route("/https")
+        def fetch_https():
+            url = request.args["url"]
+            if not url.startswith("https://"):
+                abort(400)
+            urlretrieve(url, "/tmp/out.bin")
+            return "ok"
+
+        def download(url):
+            urlretrieve(url=url, filename="/tmp/dl.bin")
+
+        def fetch_fixed():
+            urllib.request.urlretrieve("https://example.com/a.bin", "/tmp/a.bin")
+        """,
+    )
+    by_rule = {(f["rule_id"], f["line"]) for f in scan_ctx(tmp_path, [p])}
+    assert ("SKY-D218", 10) in by_rule
+    assert ("SKY-D216", 10) in by_rule
+    assert ("SKY-D218", 18) not in by_rule
+    assert ("SKY-D216", 18) in by_rule
+    assert ("SKY-D218", 22) in by_rule
+    assert not {("SKY-D218", 25), ("SKY-D216", 25)} & by_rule
