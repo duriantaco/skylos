@@ -70,3 +70,18 @@ def test_every_decoded_provider_signature_is_longer_than_the_short_layer_cutoff(
         for _, pattern in secrets.PROVIDER_PATTERNS
     )
     assert shortest > secrets._MIN_DECODED_SIGNATURE_CHARS
+
+
+def test_parameterized_sql_password_query_vs_hardcoded_sql_password(tmp_path):
+    safe_sql = 'const UPDATE_USER_PASSWORD: &str = "UPDATE users SET password = $1 WHERE id = $2";\n'
+    unsafe_sql = (
+        "const UPDATE_USER_PASSWORD: &str = "
+        "\"UPDATE users SET password = 'Xy9!kL2@mN4#pQ6$rS8%tU0^vW' WHERE id = 1\";\n"
+    )
+    unbound_sql = (
+        'const UPDATE_USER_PASSWORD: &str = '
+        '"UPDATE users SET password = Xy9kL2mN4pQ6rS8tU0vW WHERE id = 1";\n'
+    )
+    assert _rule(_secrets_findings(tmp_path / "s", safe_sql, "db.rs"), "SKY-S101") == []
+    assert _rule(_secrets_findings(tmp_path / "u", unsafe_sql, "db.rs"), "SKY-S101")
+    assert _rule(_secrets_findings(tmp_path / "n", unbound_sql, "db.rs"), "SKY-S101")

@@ -5678,6 +5678,8 @@ def scan_ctx(
                 continue
             if not keyed and secret_shapes.is_prose(clean_token):
                 continue
+            if keyed and secret_shapes.is_parameterized_sql_statement(clean_token):
+                continue
 
             if _is_obvious_placeholder(clean_token):
                 continue
