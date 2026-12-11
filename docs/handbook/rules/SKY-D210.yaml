@@ -208,9 +208,11 @@ how_skylos_decides:
     client uses it. A protocol held in an unknown variable is not reported.
   - >-
     `ssl.create_default_context()` verifies by default. It is reported only
-    when a statement after it in the same block sets `verify_mode =
-    ssl.CERT_NONE`, or sets `check_hostname = False` while no own CA was
-    loaded (`cafile`, `capath`, `cadata` or `load_verify_locations`). A write
+    when a statement after it in the same block sets `check_hostname = False`
+    while no own CA was loaded (`cafile`, `capath`, `cadata` or
+    `load_verify_locations`), or sets `verify_mode = ssl.CERT_NONE` after a
+    `check_hostname = False` write. Without that write Python raises
+    `ValueError` for `CERT_NONE`, so the context never stops verifying. A write
     inside an `if` is a configured choice and stays quiet, like
     `verify=settings.VERIFY_TLS`. A `Purpose.CLIENT_AUTH` context is a server
     context and is not checked.

@@ -214,7 +214,11 @@ def test_native_report_lists_unsafe_context_and_fails_zero_security_gate(tmp_pat
             3,
         ),
         (
-            "import ssl\ndef context():\n    ctx = ssl.create_default_context()\n    ctx.verify_mode = 0\n    return ctx\n",
+            "import ssl\ndef context():\n    ctx = ssl.create_default_context(cafile='ca.pem')\n    ctx.check_hostname = False\n    ctx.verify_mode = 0\n    return ctx\n",
+            3,
+        ),
+        (
+            "import ssl\ndef context(strict):\n    ctx = ssl.create_default_context()\n    if not strict:\n        ctx.check_hostname = False\n    ctx.verify_mode = ssl.CERT_NONE\n    return ctx\n",
             3,
         ),
     ],
@@ -236,6 +240,7 @@ def test_default_context_with_verification_written_off_is_reported(
         "ctx.check_hostname = False\n    ctx.check_hostname = True\n    return ctx",
         "ctx = other\n    ctx.check_hostname = False\n    ctx.verify_mode = ssl.CERT_NONE\n    return ctx",
         "ctx.check_hostname = verify_hosts\n    return ctx",
+        "ctx.verify_mode = ssl.CERT_NONE\n    return ctx",
     ],
 )
 def test_default_context_without_unconditional_disabling_write_is_quiet(

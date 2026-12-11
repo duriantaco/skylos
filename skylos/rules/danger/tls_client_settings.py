@@ -83,19 +83,32 @@ def _client_purpose(node, bindings):
     return purpose is None or bindings.name(purpose) == "ssl.Purpose.SERVER_AUTH"
 
 
+def _may_turn_hostname_off(statement, names, bindings):
+    for part in ast.walk(statement):
+        field, value = _context_field_write(part, names)
+        if field == "check_hostname" and _literal(value, bindings, bool, False):
+            return True
+    return False
+
+
 def _verification_state(statements, names, bindings, safe_name):
-    certificates_off = hostname_off = custom_trust = False
+    certificates_off = hostname_off = custom_trust = hostname_seen_off = False
     for statement in statements:
         if _rebinds(statement, names):
             break
         custom_trust = custom_trust or _loads_custom_trust(statement, names)
         field, value = _context_field_write(statement, names)
         if field == "verify_mode":
-            certificates_off = safe_name(value) == "ssl.CERT_NONE" or _literal(
-                value, bindings, int, 0
+            # CPython raises ValueError for CERT_NONE while check_hostname is
+            # still on, so the write only takes effect after a False write.
+            certificates_off = hostname_seen_off and (
+                safe_name(value) == "ssl.CERT_NONE" or _literal(value, bindings, int, 0)
             )
         elif field == "check_hostname":
             hostname_off = _literal(value, bindings, bool, False)
+        hostname_seen_off = hostname_seen_off or _may_turn_hostname_off(
+            statement, names, bindings
+        )
     return certificates_off, hostname_off, custom_trust
 
 
