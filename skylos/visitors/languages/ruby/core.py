@@ -320,11 +320,18 @@ class RubyCore:
         if name not in self._referenced:
             self.refs.append((name, self.file_path))
             self._referenced.add(name)
-        if scope and scope.method and scope.method != name:
+        if scope is None:
+            return
+        if scope.method:
             for caller in self.methods.get(scope.method, []):
                 caller.calls.add(name)
             for definition in definitions:
                 definition.called_by.add(scope.method)
+            return
+        # Code outside any method body runs when the file is loaded, so this
+        # caller can never be proven dead by transitive propagation.
+        for definition in definitions:
+            definition.called_by.add("<module>")
 
     def _resolve_call(self, owner, method, singleton, scope, visited=None):
         visited = set() if visited is None else visited
