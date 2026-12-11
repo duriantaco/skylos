@@ -169,7 +169,7 @@ class _CommentOutImportAtLine(_CommentOutBlock):
             if not kept:
                 return self._replace_statement_with_comment_block(orig)
 
-            new_import = stmt.with_changes(names=tuple(kept))
+            new_import = _with_names(stmt, kept)
             new_line = updated.with_changes(body=[new_import])
 
             removed_txt = "; ".join(removed)
@@ -199,7 +199,7 @@ class _CommentOutImportAtLine(_CommentOutBlock):
             if not kept:
                 return self._replace_statement_with_comment_block(orig)
 
-            new_from = stmt.with_changes(names=tuple(kept))
+            new_from = _with_names(stmt, kept)
             new_line = updated.with_changes(body=[new_from])
 
             removed_txt = "; ".join(removed)
@@ -239,6 +239,14 @@ def _bound_name_for_import_alias(alias: cst.ImportAlias):
 
 def _is_plain_dotted_import(alias: cst.ImportAlias):
     return (alias.asname is None) and isinstance(alias.name, cst.Attribute)
+
+
+def _with_names(stmt: cst.Import | cst.ImportFrom, names: list[cst.ImportAlias]):
+    """Replace the imported names, dropping a final comma outside parentheses."""
+    if isinstance(stmt, cst.Import) or stmt.lpar is None:
+        last = names[-1].with_changes(comma=cst.MaybeSentinel.DEFAULT)
+        names = [*names[:-1], last]
+    return stmt.with_changes(names=tuple(names))
 
 
 class _RemoveImportAtLine(cst.CSTTransformer):
@@ -281,7 +289,7 @@ class _RemoveImportAtLine(cst.CSTTransformer):
         kept = self._filter_aliases(updated.names)
         if not kept:
             return cst.RemoveFromParent()
-        return updated.with_changes(names=tuple(kept))
+        return _with_names(updated, kept)
 
     def leave_ImportFrom(self, orig: cst.ImportFrom, updated: cst.ImportFrom):
         if not self._is_target_line(orig):
@@ -291,7 +299,7 @@ class _RemoveImportAtLine(cst.CSTTransformer):
         kept = self._filter_aliases(list(updated.names))
         if not kept:
             return cst.RemoveFromParent()
-        return updated.with_changes(names=tuple(kept))
+        return _with_names(updated, kept)
 
 
 class _RemoveFunctionAtLine(cst.CSTTransformer):
