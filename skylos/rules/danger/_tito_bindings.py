@@ -74,6 +74,15 @@ class PythonGuardBindings:
         return module_rebinding(self.tree, module_name_for(self.path))
 
     @cached_property
+    def declared_globals(self):
+        return frozenset(
+            name
+            for node in ast.walk(self.tree)
+            if isinstance(node, ast.Global)
+            for name in node.names
+        )
+
+    @cached_property
     def shell_data_calls(self):
         return shell_data_calls(self.tree, self.path, self.project_root)
 
@@ -111,7 +120,18 @@ class PythonGuardBindings:
         return {
             name: value[0]
             for name, value in _module_bindings(self.tree).items()
-            if len(value) == 1 and value[0] is not None and name not in rebound
+            if len(value) == 1
+            and value[0] is not None
+            and name not in rebound
+            and name not in self.declared_globals
+        }
+
+    def stable_module_scalars(self, func=None):
+        local_names = self.locals_for(func) if func is not None else {}
+        return {
+            name: value.value
+            for name, value in self.stable_module_bindings().items()
+            if isinstance(value, ast.Constant) and name not in local_names
         }
 
     def can_use_read_only_value(self, owner, name):

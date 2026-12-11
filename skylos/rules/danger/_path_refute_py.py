@@ -708,12 +708,7 @@ def python_path_refutes(
     providers = python_guard_bindings(
         tree, file_path, project_root=tito_index.root if tito_index else None
     )
-    local_names = providers.locals_for(target_fn)
-    scalars = {
-        name: value.value
-        for name, value in providers.stable_module_bindings().items()
-        if isinstance(value, ast.Constant) and name not in local_names
-    }
+    scalars = providers.stable_module_scalars(target_fn)
     ctx = PyRefuteCtx(
         tito_index,
         caller_summary,

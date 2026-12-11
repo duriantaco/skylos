@@ -453,21 +453,3 @@ def match_pattern_is_const(pat: ast.pattern) -> bool:
         )
     return False
 
-
-def module_const_scalars(tree: ast.Module) -> dict[str, object]:
-    consts: dict[str, object] = {}
-    mutated: set[str] = set()
-    for stmt in tree.body:
-        tgt: ast.AST | None = None
-        val: ast.AST | None = None
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            tgt, val = stmt.targets[0], stmt.value
-        elif isinstance(stmt, ast.AnnAssign):
-            tgt, val = stmt.target, stmt.value
-        if isinstance(tgt, ast.Name) and val is not None:
-            if isinstance(val, ast.Constant) and tgt.id not in mutated:
-                consts[tgt.id] = val.value
-            else:
-                mutated.add(tgt.id)
-                consts.pop(tgt.id, None)
-    return consts
