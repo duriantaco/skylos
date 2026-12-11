@@ -99,6 +99,26 @@ def test_api_folder_without_vercel_config_or_dependency_stays_judged(tmp_path):
     assert "nested.ts" in unused_files
 
 
+def test_templated_script_src_keeps_js_assets_live(tmp_path):
+    _write(
+        tmp_path / "templates/index.html",
+        '<script src="{{ base }}/app/live.js"></script>\n'
+        '<script src="<%= prefix %>/app/erb.js"></script>\n'
+        '<p>{{ base }} app/prose.js</p>\n',
+    )
+    _write(tmp_path / "web/app/live.js", "export function live() { return 2; }\n")
+    _write(tmp_path / "web/app/erb.js", "export function erb() { return 2; }\n")
+    _write(tmp_path / "web/app/prose.js", "export function prose() { return 2; }\n")
+    _write(tmp_path / "web/app/orphan.js", "export function orphan() { return 3; }\n")
+
+    result = _scan_project(tmp_path, conf=60)
+    unused_files = {Path(item["file"]).name for item in result.get("unused_files", [])}
+    assert "live.js" not in unused_files
+    assert "erb.js" not in unused_files
+    assert "prose.js" in unused_files
+    assert "orphan.js" in unused_files
+
+
 def test_short_percent_escape_not_incomplete_while_real_3_layer_token_is(tmp_path):
     benign = "// %25252540 -> %40\nconst p = '/%25252540admin/x';\n"
     benign_findings = _secrets_findings(tmp_path / "b", benign, "scope.ts")

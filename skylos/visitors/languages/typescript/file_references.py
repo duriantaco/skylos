@@ -151,6 +151,11 @@ _PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_@~+.\-/]+")
 _TEMPLATE_LITERAL_PATH_RE = re.compile(
     r"""^\{\{-?\s*(["'])(?P<path>.*?)\1(?:\s*\|\s*(?:url|relative_url|asset_url|safe))*\s*-?\}\}$"""
 )
+# A whole template expression or placeholder followed by an absolute path,
+# such as ``{{ base }}/app/main.js``: the static part names a project file.
+_LEADING_TEMPLATE_PREFIX_RE = re.compile(
+    r"^(?:\{\{[^}\r\n]+\}\}|<%=[^%\r\n]+%>|\$\{[^}\r\n]+\})(?P<path>/[^\s\"'<>]+)$"
+)
 _RUST_COMMENTS = frozenset({"line_comment", "block_comment"})
 _RUST_INCLUDES = frozenset(
     module + name
@@ -315,6 +320,10 @@ def _tokens(text: str, names: frozenset[str]):
     template = _TEMPLATE_LITERAL_PATH_RE.fullmatch(token)
     if template is not None:
         token = template.group("path")
+    else:
+        prefixed = _LEADING_TEMPLATE_PREFIX_RE.fullmatch(token)
+        if prefixed is not None:
+            token = prefixed.group("path")
     if "://" in token or token.startswith("//"):
         return
     token = token.split("?", 1)[0].split("#", 1)[0]
