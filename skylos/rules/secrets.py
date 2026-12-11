@@ -423,6 +423,9 @@ _DECODE_PROVIDER_PREFIXES = (
     *DEPTH_PROVIDER_PREFIXES,
 )
 _MAX_SECRET_DECODE_CANDIDATES = 4_096
+# Every provider signature and credential record is longer than this, so a
+# shorter decoded layer cannot decode further into one.
+_MIN_DECODED_SIGNATURE_CHARS = 12
 _MAX_SECRET_DECODE_BYTES = 2 * 1024 * 1024
 _AWS_SECRET_LITERAL = re.compile(
     r"(?<![A-Za-z0-9_])(?P<key_quote>['\"]?)"
@@ -5469,6 +5472,7 @@ def scan_ctx(
                 include_record_escapes=True,
                 max_candidates=min(128, decode_candidates_left),
                 max_decoded_bytes=min(65_536, decode_bytes_left),
+                min_decoded_chars=_MIN_DECODED_SIGNATURE_CHARS,
             )
             decode_candidates_left = max(
                 0, decode_candidates_left - decoded.candidates_checked
