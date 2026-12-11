@@ -192,6 +192,37 @@ more_examples:
             client.ssl_verify_peer(true)
         }
       why: The curl client checks the server's certificate chain.
+  - flagged:
+      language: java
+      filename: src/main/java/com/example/billing/BillingClient.java
+      expect_line: 7
+      code: |
+        package com.example.billing;
+
+        import javax.net.ssl.HttpsURLConnection;
+
+        public class BillingClient {
+            public static void configure() {
+                HttpsURLConnection.setDefaultHostnameVerifier((host, session) -> true);
+            }
+        }
+    not_flagged:
+      language: java
+      filename: src/main/java/com/example/billing/BillingClient.java
+      code: |
+        package com.example.billing;
+
+        import javax.net.ssl.HttpsURLConnection;
+
+        public class BillingClient {
+            public static void configure() {
+                HttpsURLConnection.setDefaultHostnameVerifier(
+                        (host, session) -> host.equals("billing.example.com"));
+            }
+        }
+      why: >-
+        The verifier compares the host name instead of accepting every host,
+        so Skylos cannot prove it is switched off.
 
 how_skylos_decides:
   - >-
@@ -263,6 +294,16 @@ how_skylos_decides:
     certificate checks that return without validating. The finding points to
     the method. It does not establish whether a client uses that manager.
   - >-
+    In Java it also reports a hostname verifier that accepts every host when
+    it is installed with `setDefaultHostnameVerifier`, `setHostnameVerifier`,
+    `setSSLHostnameVerifier` or OkHttp's `hostnameVerifier`, or passed to an
+    Apache `SSLConnectionSocketFactory`: a two-argument lambda or an anonymous
+    `HostnameVerifier` whose only `verify` method returns `true`, and Apache's
+    `NoopHostnameVerifier`, `AllowAllHostnameVerifier` and
+    `ALLOW_ALL_HOSTNAME_VERIFIER`. A local assigned once or a `final` field
+    holding one of these counts; any other verifier, or a mutable field, is
+    not judged. Hostname verifiers in a `test` or `tests` folder are skipped.
+  - >-
     In Dart, checks a resolved `dart:io` HttpClient whose effective
     `badCertificateCallback` accepts every certificate within the tracked scope.
   - >-
@@ -272,6 +313,8 @@ how_skylos_decides:
 source_refs:
   - path: skylos/visitors/languages/java/transport_policy.py
     symbol: "def scan_trust_managers("
+  - path: skylos/visitors/languages/java/transport_policy.py
+    symbol: "def check_hostname_verifier("
   - path: skylos/visitors/languages/dart/tls.py
     symbol: "def scan_bad_certificate_callbacks("
   - path: skylos/visitors/languages/php/curl_tls.py
