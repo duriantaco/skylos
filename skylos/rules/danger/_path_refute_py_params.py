@@ -187,6 +187,17 @@ def _caller_ctx_at_line(
     return None
 
 
+def _bound_only_as_parameter(caller, name: str) -> bool:
+    if name not in caller.params:
+        return False
+    if len(caller.bindings.locals_for(caller.func).get(name, ())) != 1:
+        return False
+    return not any(
+        isinstance(node, ast.Nonlocal) and name in node.names
+        for node in ast.walk(caller.func)
+    )
+
+
 def _arg_safe_or_recursive(
     arg: ast.AST | None,
     caller,
@@ -220,7 +231,7 @@ def _arg_safe_or_recursive(
     if (
         not isinstance(arg, ast.Name)
         or not non_const
-        or not all(n in caller.params for n in non_const)
+        or not all(_bound_only_as_parameter(caller, n) for n in non_const)
     ):
         return False
     pidxs = sorted({caller.params.index(n) for n in non_const})

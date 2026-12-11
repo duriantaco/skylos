@@ -219,3 +219,62 @@ def test_escaping_helper_is_not_a_proven_xss_clearing_summary(tmp_path):
     assert summaries["attr"].ret_from_param[0] & TAINT_XSS
     assert not summaries["attr"].ret_proven_cleared & TAINT_XSS
     assert summaries["count"].ret_proven_cleared & TAINT_XSS
+
+
+def _refutation(tmp_path, source, needle="open("):
+    from skylos.rules.danger._path_refute_py import python_path_refutes
+    from skylos.rules.danger._tito_guards import TAINT_PATH
+    from skylos.rules.danger.tito_summaries import scan_python_tito_sinks
+
+    path = tmp_path / "app.py"
+    path.write_text(source, encoding="utf-8")
+    _, index = scan_python_tito_sinks([path], tmp_path, complete_scope=True)
+    return python_path_refutes(
+        path, _line(source, needle), "SKY-D215", TAINT_PATH, index
+    )
+
+
+REPORT_HELPER = (
+    FLASK + 'BASE = "/srv/reports"\n'
+    "def _read_report(name):\n"
+    '    with open(f"{{BASE}}/{{name}}") as fh:\n'
+    "        return fh.read()\n"
+    "def _report_for(name):\n"
+    "{middle}"
+    "    return _read_report(name)\n"
+    '@app.route("/report")\n'
+    "def report():\n"
+    '    return _report_for("summary.txt")\n'
+)
+REBINDINGS = {
+    "conditional-assign": (
+        '    if request.args.get("custom"):\n'
+        '        name = request.args.get("name")\n'
+    ),
+    "for-target": '    for name in request.args.getlist("name"):\n        break\n',
+    "augmented": '    name += request.args.get("suffix", "")\n',
+    "walrus": '    if (name := request.args.get("name")) is None:\n        return ""\n',
+    "nested-nonlocal": (
+        "    def pick():\n"
+        "        nonlocal name\n"
+        '        name = request.args.get("name")\n'
+        "    pick()\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(REBINDINGS))
+def test_constant_caller_does_not_prove_a_rebound_middle_parameter(tmp_path, shape):
+    source = REPORT_HELPER.format(middle=REBINDINGS[shape])
+    assert _refutation(tmp_path, source) is None
+
+
+def test_constant_caller_still_proves_an_untouched_middle_parameter(tmp_path):
+    source = REPORT_HELPER.format(middle='    print(request.args.get("user"))\n')
+    assert _refutation(tmp_path, source) == "param_selective_constant_helper_arg"
+
+
+def test_middle_function_reassigning_the_parameter_keeps_the_path_finding(tmp_path):
+    source = REPORT_HELPER.format(middle=REBINDINGS["conditional-assign"])
+    reported, _ = _scan(tmp_path, {"app.py": source})
+    assert ("SKY-D215", _line(source, "open(")) in reported
