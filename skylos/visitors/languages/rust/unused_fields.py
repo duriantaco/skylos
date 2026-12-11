@@ -43,6 +43,10 @@ _RAII_TYPE_RE = re.compile(
     r"OwnedSemaphorePermit|Entered|EnteredSpan|WorkerGuard|FileLock|Guard)\b"
 )
 _IDENT_RE = re.compile(r"\b(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\b")
+# Token trees are not parsed into expressions, so a field read inside a macro
+# definition or an attribute such as ``#[instrument(fields(id = %self.id))]``
+# is only visible as an identifier token.
+_TOKEN_NODES = frozenset({"macro_invocation", "macro_definition", "token_tree"})
 _DERIVE_INNER_RE = re.compile(r"derive\s*\(([^)]*)\)")
 
 
@@ -172,7 +176,7 @@ def _record_struct_or_opaque(node, source: bytes, reads: set[str], struct_uses: 
         sname = node.child_by_field_name("name") or node.child_by_field_name("type")
         if sname is not None:
             _record_struct_name(sname, node, source, struct_uses)
-    elif kind in {"macro_invocation", "unsafe_block"}:
+    elif kind in _TOKEN_NODES or kind == "unsafe_block":
         reads.update(_IDENT_RE.findall(_text(node, source)))
 
 
@@ -192,7 +196,7 @@ def _walk_file_reads(root, source: bytes, skip_lines: set[int], reads: set[str],
             continue
         _record_pattern_or_field_read(node, source, reads)
         _record_struct_or_opaque(node, source, reads, struct_uses)
-        if node.type != "macro_invocation":
+        if node.type not in _TOKEN_NODES:
             stack.extend(node.named_children)
 
 
