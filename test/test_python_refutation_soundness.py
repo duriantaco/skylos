@@ -132,3 +132,90 @@ def test_stable_module_scalars_exclude_names_declared_global(tmp_path):
     bindings = python_guard_bindings(ast.parse(source), Path(path))
     assert set(bindings.stable_module_bindings()) == {"LABEL"}
     assert bindings.stable_module_scalars() == {"LABEL": "fixed"}
+
+
+MARKUP = "from markupsafe import Markup, escape\n" + FLASK
+ESCAPED_SINKS = {
+    "href": (
+        MARKUP + '@app.route("/go")\n'
+        "def go():\n"
+        '    target = request.args.get("next", "/")\n'
+        "    return Markup(f'<a href=\"{escape(target)}\">Continue</a>')\n"
+    ),
+    "html-escape-href": (
+        "import html\n" + MARKUP + '@app.route("/go")\n'
+        "def go():\n"
+        '    target = request.args.get("next", "/")\n'
+        "    return Markup('<a href=\"' + html.escape(target) + '\">Go</a>')\n"
+    ),
+    "unquoted-attribute": (
+        MARKUP + '@app.route("/box")\n'
+        "def box():\n"
+        '    color = request.args.get("color", "red")\n'
+        '    return Markup(f"<div class={escape(color)}>box</div>")\n'
+    ),
+    "script-block": (
+        MARKUP + '@app.route("/page")\n'
+        "def page():\n"
+        '    count = request.args.get("count", "0")\n'
+        '    return Markup(f"<script>var count = {escape(count)};</script>")\n'
+    ),
+    "django-href": (
+        "import html\n"
+        "from django.utils.safestring import mark_safe\n"
+        "def go(request):\n"
+        '    target = request.GET.get("next", "/")\n'
+        "    return mark_safe(f'<a href=\"{html.escape(target)}\">Go</a>')\n"
+    ),
+    "helper-href": (
+        MARKUP + "def _attr(value):\n"
+        "    return escape(value)\n"
+        '@app.route("/go")\n'
+        "def go():\n"
+        '    target = request.args.get("next", "/")\n'
+        "    return Markup(f'<a href=\"{_attr(target)}\">Go</a>')\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(ESCAPED_SINKS))
+def test_html_escaping_does_not_refute_an_unsafe_html_context(tmp_path, name):
+    source = ESCAPED_SINKS[name]
+    reported, _ = _scan(tmp_path, {"app.py": source})
+    assert ("SKY-D226", len(source.splitlines())) in reported
+
+
+@pytest.mark.parametrize(
+    "hole",
+    ["{escape(name)}", "{int(name)}"],
+    ids=["escaped-text", "integer-text"],
+)
+def test_escaped_or_numeric_element_text_stays_quiet(tmp_path, hole):
+    source = (
+        MARKUP + '@app.route("/hello")\n'
+        "def hello():\n"
+        '    name = request.args.get("name", "")\n'
+        f'    return Markup(f"<p>Hello {hole}</p>")\n'
+    )
+    reported, _ = _scan(tmp_path, {"app.py": source})
+    assert not {row for row in reported if row[0] in {"SKY-D226", "SKY-D228"}}
+
+
+def test_escaping_helper_is_not_a_proven_xss_clearing_summary(tmp_path):
+    from skylos.rules.danger._tito_guards import TAINT_XSS
+    from skylos.rules.danger.tito_summaries import scan_python_tito_sinks
+
+    path = tmp_path / "helpers.py"
+    path.write_text(
+        "import html\n"
+        "def attr(value):\n"
+        "    return html.escape(value)\n"
+        "def count(value):\n"
+        "    return int(value)\n",
+        encoding="utf-8",
+    )
+    _, index = scan_python_tito_sinks([path], tmp_path)
+    summaries = {s.func.name: s for s in index.summaries.values()}
+    assert summaries["attr"].ret_from_param[0] & TAINT_XSS
+    assert not summaries["attr"].ret_proven_cleared & TAINT_XSS
+    assert summaries["count"].ret_proven_cleared & TAINT_XSS

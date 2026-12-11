@@ -28,7 +28,6 @@ from skylos.rules.danger._tito_guards import (
     TAINT_PATH,
     TAINT_SQL,
     TAINT_SSRF,
-    TAINT_XSS,
     XSS_SANITIZERS,
     _extract_compiled_regex,
     _extract_const_set,
@@ -151,7 +150,7 @@ def _and_bits(nodes, ctx: PyRefuteCtx) -> int:
 def _builtin_call_cleared_bits(call: ast.Call, fn: str, ctx: PyRefuteCtx) -> int | None:
     if fn in SAFE_FULL_SANITIZERS:
         return TAINT_ALL
-    if fn in {"str", "repr", "bytes"}:
+    if fn in {"str", "repr", "bytes"} or fn in XSS_SANITIZERS:
         return _expr_cleared_bits(call.args[0], ctx) if call.args else TAINT_ALL
     if qbit := _quote_bit_for_caller(fn, ctx.caller_summary):
         if qbit == TAINT_CMD and not ctx.proves_shell_data(call):
@@ -160,7 +159,6 @@ def _builtin_call_cleared_bits(call: ast.Call, fn: str, ctx: PyRefuteCtx) -> int
         return inner | qbit
     single_groups = (
         (fn in PATH_SANITIZERS, TAINT_PATH),
-        (fn in XSS_SANITIZERS, TAINT_XSS),
         (fn in SQL_IDENT_SANITIZERS, TAINT_SQL),
     )
     for matches, bit in single_groups:
