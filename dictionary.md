@@ -2000,7 +2000,7 @@ uses project ignores, not inline comments, consistently across supported files.
 | L010 | MEDIUM | Security TODO/FIXME marker left in code | Python |
 | L011 | MEDIUM-HIGH | Disabled security control | Python |
 | L013 | HIGH | Insecure randomness for security values | Python |
-| L014 | HIGH | Hardcoded credential in code | Python |
+| L014 | HIGH | Hardcoded credential in code (also a string-keyed config item such as `app.config["SECRET_KEY"] = "..."`, read like `app.SECRET_KEY`) | Python |
 | L016 | MEDIUM | Undefined config / ghost feature flag | Python |
 | L017 | MEDIUM | Error information disclosure | Python |
 | L020 | HIGH | Overly broad file permissions | Python |

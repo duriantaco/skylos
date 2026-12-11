@@ -58,8 +58,10 @@ how_skylos_decides:
     Runs with `--quality` on Python files. Skips test files (`test_*.py`,
     `*_test.py` and `conftest.py`).
   - >-
-    Looks at string literals assigned to a name or attribute, used as a
-    default argument, or given as the fallback of `os.environ.get()`,
+    Looks at string literals assigned to a name, an attribute or a
+    string-keyed config item (`app.config["SECRET_KEY"]` is read like
+    `app.SECRET_KEY`), used as a default argument, or given as the fallback
+    of `os.environ.get()`,
     `os.getenv()`, `getattr()` and similar lookups. Empty strings are
     ignored.
   - >-
