@@ -1,8 +1,11 @@
 import ast
+import json
 import textwrap
 
 from skylos.rules.danger.danger import scan_ctx
 from skylos.rules.danger.danger_web import xss_flow
+from skylos.rules.secret_credentials import scan_credential_records
+from skylos.rules.secret_key_material import scan_private_jwk_objects
 
 
 def _write(root, rel_path, content):
@@ -221,3 +224,19 @@ def test_urllib_urlretrieve_covered_for_url_scheme_and_ssrf(tmp_path):
     assert ("SKY-D216", 18) in by_rule
     assert ("SKY-D218", 22) in by_rule
     assert not {("SKY-D218", 25), ("SKY-D216", 25)} & by_rule
+
+
+def test_large_numeric_vocab_json_does_not_trigger_secret_record_limits(monkeypatch):
+    import skylos.rules.secret_credentials as creds
+
+    monkeypatch.setattr(creds, "MAX_RECORD_TEXT", 64)
+    vocab = json.dumps(
+        {"Asia": 48231, "asian": 48232, "kty": 91827, "d": 67, "private_key": 999, "token": 1}
+    )
+    assert len(vocab) > 64
+    assert scan_credential_records(vocab, file_kind="vocab.json").issues == ()
+    assert scan_private_jwk_objects(vocab).issues == ()
+    keyed = vocab[:-1] + ', "private_key": "-----BEGIN PRIVATE KEY-----"}'
+    assert scan_credential_records(keyed, file_kind="vocab.json").issues == (
+        "credential_record_text_limit",
+    )
