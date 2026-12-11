@@ -329,3 +329,77 @@ def test_receiver_metadata_is_deterministic_and_preserves_taint_evidence(tmp_pat
     evidence = first[0]["metadata"]["security_evidence"]
     assert evidence["source"]
     assert evidence["sink"]
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "with connection.cursor() as c:\n        c.execute(QUERY % name)",
+        "with pg.cursor() as curs:\n        curs.execute(QUERY % name)",
+        "c = handle.cursor()\n    c.execute(QUERY % name)",
+        "with handle.cursor() as rows, open('log') as log:\n        rows.execute(QUERY % name)",
+        "with contextlib.closing(handle.cursor()) as rows:\n        rows.execute(QUERY % name)",
+    ],
+)
+def test_name_bound_to_a_cursor_call_is_a_sql_receiver(tmp_path, binding):
+    source = (
+        "import contextlib, psycopg2\nfrom django.db import connection\n"
+        "QUERY = \"SELECT * FROM t WHERE name = '%s'\"\n"
+        "pg = psycopg2.connect('dbname=x')\n"
+        "def lookup(handle, name):\n"
+        f"    {binding}\n"
+    )
+    assert [row["line"] for row in _check(tmp_path, source)] == [7]
+
+
+def test_async_with_cursor_binding_is_a_sql_receiver(tmp_path):
+    source = (
+        "QUERY = \"SELECT * FROM t WHERE name = '%s'\"\n"
+        "async def lookup(pool, name):\n"
+        "    async with pool.acquire() as handle:\n"
+        "        async with handle.cursor() as rows:\n"
+        "            await rows.execute(QUERY % name)\n"
+    )
+    assert [row["line"] for row in _check(tmp_path, source)] == [5]
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "with connection.cursor() as c:\n        c.execute(QUERY, (name,))",
+        "with handle.cursor() as rows:\n        rows.execute('SELECT 1')",
+        "with handle.open() as rows:\n        rows.execute(QUERY % name)",
+        "rows = handle.reader()\n    rows.execute(QUERY % name)",
+        "with closing(handle.reader()) as rows:\n        rows.execute(QUERY % name)",
+    ],
+)
+def test_parameterized_cursor_or_non_cursor_binding_is_quiet(tmp_path, binding):
+    source = (
+        "from contextlib import closing\nfrom django.db import connection\n"
+        "QUERY = \"SELECT * FROM t WHERE name = '%s'\"\n"
+        "def lookup(handle, name):\n"
+        f"    {binding}\n"
+    )
+    assert _check(tmp_path, source) == []
+
+
+def test_request_data_through_a_with_bound_cursor_reaches_the_pipeline(tmp_path):
+    findings = _check(
+        tmp_path,
+        """
+        from django.db import connection
+        from django.http import HttpResponse
+
+        def search(request):
+            with connection.cursor() as c:
+                c.execute("SELECT * FROM t WHERE name = '%s'" % request.POST["name"])
+            return HttpResponse("ok")
+
+        def safe_search(request):
+            with connection.cursor() as c:
+                c.execute("SELECT * FROM t WHERE name = %s", [request.POST["name"]])
+            return HttpResponse("ok")
+        """,
+        pipeline=True,
+    )
+    assert [(row["line"], row["severity"]) for row in findings] == [(7, "CRITICAL")]

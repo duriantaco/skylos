@@ -92,6 +92,29 @@ _SQL_KEYWORD_RE = re.compile(
 )
 
 
+def _is_cursor_call(node: ast.AST) -> bool:
+    """``<connection>.cursor()`` returns a DB-API cursor, whatever its name."""
+    if isinstance(node, ast.Await):
+        node = node.value
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "cursor"
+    )
+
+
+def _entered_value(node: ast.AST) -> ast.AST:
+    """``with closing(x) as y`` binds ``x`` itself to ``y``."""
+    if (
+        isinstance(node, ast.Call)
+        and len(node.args) == 1
+        and not node.keywords
+        and _qualified_name_from_expr(node.func) in {"closing", "contextlib.closing"}
+    ):
+        return node.args[0]
+    return node
+
+
 def _constant_text_parts(node: ast.AST) -> list[str]:
     parts = []
     for child in ast.walk(node):
@@ -1448,7 +1471,9 @@ class _SQLFlowChecker(TaintVisitor):
         return self._is_known_db_receiver_name(root)
 
     def _track_db_receiver_aliases(self, targets, value: ast.AST | None) -> None:
-        if value is None or not self._is_db_reference(value):
+        if value is None or not (
+            self._is_db_reference(value) or _is_cursor_call(value)
+        ):
             return
 
         for target in targets:
@@ -1987,6 +2012,16 @@ class _SQLFlowChecker(TaintVisitor):
         self._invalidate_branch_sql_bindings([node])
 
     visit_TryStar = visit_Try
+
+    def visit_With(self, node):
+        for item in node.items:
+            if isinstance(item.optional_vars, ast.Name):
+                self._track_db_receiver_aliases(
+                    [item.optional_vars], _entered_value(item.context_expr)
+                )
+        self.generic_visit(node)
+
+    visit_AsyncWith = visit_With
 
     def visit_Assign(self, node):
         self._track_db_receiver_aliases(node.targets, node.value)
