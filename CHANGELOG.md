@@ -4,6 +4,7 @@
 
 ### Bug Fixes
 
+* **clean:** preserve existing Python file line endings when removing or commenting out dead code, instead of rewriting the file to the host platform's default line endings.
 * **typescript:** spell package entry points and `index.*` fallbacks with native path separators on Windows, so `MonorepoResolver.resolve` returns the same path as `str(Path)` and the resolver tests pass there.
 * **done:** stop reporting lost test cases and assertions when an unchanged Python test is shadowed by a later definition with the same name.
 * **typescript:** resolve wildcard `paths` targets on Windows, so a monorepo alias such as `@app/*` → `src/*` no longer leaves imports unresolved.
