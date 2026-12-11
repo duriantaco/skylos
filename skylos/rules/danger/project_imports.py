@@ -263,15 +263,23 @@ class ProjectImports:
         return result
 
 
-def project_import_context(tree, filename, project_root=None):
+class ProjectSourceChanged(RuntimeError):
+    """A project changed while constructing an import proof."""
+
+
+def project_import_context(tree, filename, project_root=None, *, source_snapshot=None):
+    """Resolve imports using a fresh snapshot, or one validated by this proof."""
     try:
         source = Path(filename).resolve()
         root = Path(project_root).resolve() if project_root else source.parent
         if not source.is_relative_to(root):
             return None
-        snapshot, complete = project_source_snapshot(root)
-        if not complete:
-            return None
+        if source_snapshot is None:
+            snapshot, complete = project_source_snapshot(root)
+            if not complete:
+                return None
+        else:
+            snapshot = source_snapshot
         cached = getattr(tree, "_skylos_project_import_context", None)
         if (
             cached is not None
@@ -285,6 +293,10 @@ def project_import_context(tree, filename, project_root=None):
         if not hasattr(context, "stamp"):
             context.stamp = context.directory_stamp()
         tree._skylos_project_import_context = context
-        return context if context.complete else None
     except (OSError, RuntimeError, ValueError, TypeError, RecursionError):
         return None
+    if source_snapshot is not None:
+        latest, complete = project_source_snapshot(root)
+        if not complete or latest is not snapshot:
+            raise ProjectSourceChanged
+    return context if context.complete else None
