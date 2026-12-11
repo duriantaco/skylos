@@ -42,10 +42,11 @@ def _apply_codemod(
     file_path, transform, *transform_args, root_path=None, **transform_kwargs
 ):
     path = resolve_remediation_path(file_path, root_path=root_path)
-    src = path.read_text(encoding="utf-8")
+    with path.open(encoding="utf-8", newline="") as source:
+        src = source.read()
     new_code, changed = transform(src, *transform_args, **transform_kwargs)
     if changed:
-        path.write_text(new_code, encoding="utf-8")
+        path.write_text(new_code, encoding="utf-8", newline="")
     return changed
 
 
