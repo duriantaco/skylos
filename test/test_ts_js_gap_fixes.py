@@ -67,6 +67,38 @@ def test_value_e004_skips_examples_tests_and_benchmarks_but_flags_library_code(t
     assert ("load.ts", "rounds") not in flagged
 
 
+def test_vercel_config_enables_api_entrypoints_without_package_dep(tmp_path):
+    _write(tmp_path / "package.json", json.dumps({"name": "demo", "private": True}))
+    _write(tmp_path / "vercel.json", json.dumps({"cleanUrls": True}))
+    _write(
+        tmp_path / "api/hello.js",
+        "export default function handler(req, res) { res.end('ok'); }\n",
+    )
+    _write(
+        tmp_path / "api/v1/nested.ts",
+        "export default function nested(req: any, res: any) { res.end('ok'); }\n",
+    )
+    _write(tmp_path / "src/dead.js", "export function dead() { return 1; }\n")
+
+    result = _scan_project(tmp_path, conf=60)
+    unused_files = {Path(item["file"]).name for item in result.get("unused_files", [])}
+    unused_funcs = {item["name"] for item in result.get("unused_functions", [])}
+    assert "hello.js" not in unused_files
+    assert "nested.ts" not in unused_files
+    assert "handler" not in unused_funcs
+    assert "nested" not in unused_funcs
+    assert "dead.js" in unused_files
+
+
+def test_api_folder_without_vercel_config_or_dependency_stays_judged(tmp_path):
+    _write(tmp_path / "package.json", json.dumps({"name": "demo", "private": True}))
+    _write(tmp_path / "api/v1/nested.ts", "export function nested() { return 1; }\n")
+
+    result = _scan_project(tmp_path, conf=60)
+    unused_files = {Path(item["file"]).name for item in result.get("unused_files", [])}
+    assert "nested.ts" in unused_files
+
+
 def test_short_percent_escape_not_incomplete_while_real_3_layer_token_is(tmp_path):
     benign = "// %25252540 -> %40\nconst p = '/%25252540admin/x';\n"
     benign_findings = _secrets_findings(tmp_path / "b", benign, "scope.ts")
