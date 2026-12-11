@@ -5,6 +5,7 @@ package analyzer
 import (
 	"go/ast"
 	"go/token"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -466,12 +467,47 @@ func (w *valueGuardWalker) condition(expr ast.Expr, truth bool, s valueGuardStat
 			if !truth && prefix == ".." {
 				facts["relative:"+name] = true
 			}
-			if truth && strings.HasSuffix(prefix, "/") && strings.HasPrefix(prefix, "/") && !w.a.isTainted(call.Args[1], w.ft.tainted) && w.clean(call.Args[0], s, 0) {
-				facts["path:"+name] = true
-			}
+		}
+		if root, ok := w.pathPrefix(call.Args[1], s, 0); name != "" && ok && truth && strings.HasSuffix(root, "/") && strings.HasPrefix(root, "/") && !w.a.isTainted(call.Args[1], w.ft.tainted) && w.clean(call.Args[0], s, 0) {
+			facts["path:"+name] = true
 		}
 	}
 	return facts
+}
+
+// pathPrefix evaluates a fixed prefix such as filepath.Clean(root) +
+// string(os.PathSeparator), with the separator read as "/". A check against
+// it holds on every platform, because Join and Clean use the same separator.
+func (w *valueGuardWalker) pathPrefix(expr ast.Expr, s valueGuardState, depth int) (string, bool) {
+	if depth > 8 || expr == nil {
+		return "", false
+	}
+	if value, ok := w.constant(expr, s, 0); ok {
+		return value, true
+	}
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return w.pathPrefix(s.defs[simpleGuardName(e)], s, depth+1)
+	case *ast.ParenExpr:
+		return w.pathPrefix(e.X, s, depth+1)
+	case *ast.BinaryExpr:
+		if e.Op != token.ADD {
+			return "", false
+		}
+		left, lok := w.pathPrefix(e.X, s, depth+1)
+		right, rok := w.pathPrefix(e.Y, s, depth+1)
+		return left + right, lok && rok
+	case *ast.CallExpr:
+		if w.a.isPathSeparatorText(e) {
+			return "/", true
+		}
+		if (w.a.isPkgCall(e, "path/filepath", "Clean") || w.a.isPkgCall(e, "path", "Clean")) && len(e.Args) == 1 {
+			if value, ok := w.pathPrefix(e.Args[0], s, depth+1); ok && value != "" && !strings.Contains(value, "\\") {
+				return path.Clean(value), true
+			}
+		}
+	}
+	return "", false
 }
 
 func (w *valueGuardWalker) prove(s valueGuardState) (map[string]bool, map[string]bool) {
