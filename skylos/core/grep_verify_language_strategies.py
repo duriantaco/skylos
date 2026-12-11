@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 
 from skylos.core.grep_verify_common import (
@@ -8,6 +9,34 @@ from skylos.core.grep_verify_common import (
     detect_language,
     filter_grep_results,
 )
+from skylos.core.safe_cache_io import read_text_no_symlink
+
+_TS_INDEX_FILES = frozenset(
+    f"index.{extension}"
+    for extension in ("ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs")
+)
+_MAX_INDEX_BYTES = 2_000_000
+_REEXPORT_CLAUSE_RE = re.compile(
+    r"\bexport\s+(?:type\s*)?\{[^}]*\}"
+    r"|\bexport\s+default\b[^;\n]*"
+    r"|\bexport\s*=[^;\n]*"
+    r"|\bmodule\.exports\s*=\s*(?:\{[^}]*\}|[^;\n]*)"
+    r"|\bexports\.[A-Za-z_$][\w$]*\s*=[^;\n]*"
+)
+
+
+def _reexported_by_index_file(file_path: str, name: str) -> bool:
+    """A barrel keeps an import it re-exports; unreadable source stays live."""
+    source = read_text_no_symlink(
+        file_path, max_bytes=_MAX_INDEX_BYTES, errors="replace"
+    )
+    if source is None:
+        return True
+    pattern = re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
+    return any(
+        pattern.search(clause.group(0))
+        for clause in _REEXPORT_CLAUSE_RE.finditer(source)
+    )
 
 
 def _deterministic_suppress_ts(finding: dict) -> bool:
@@ -19,9 +48,8 @@ def _deterministic_suppress_ts(finding: dict) -> bool:
         if kind in ("function", "class") and simple_name.startswith("test"):
             return True
 
-    if file_path.endswith("index.ts") or file_path.endswith("index.js"):
-        if kind == "import":
-            return True
+    if kind == "import" and os.path.basename(file_path) in _TS_INDEX_FILES:
+        return _reexported_by_index_file(file_path, simple_name)
 
     return False
 
