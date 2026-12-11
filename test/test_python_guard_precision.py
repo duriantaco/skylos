@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from skylos.rules.danger import _tito_bindings, _tito_expr
+from skylos.rules.danger import _tito_bindings, _tito_expr, tito_summaries
 from skylos.rules.danger._path_refute_py import PyRefuteCtx, _step_preceding_stmt
 from skylos.rules.danger._path_refute_py_sinks import sink_arg_node
 from skylos.rules.danger._tito_bindings import python_guard_bindings
@@ -75,6 +75,33 @@ def test_tito_evaluates_neutral_attribute_inputs_once(monkeypatch):
 
     assert _tito_expr.eval_expr(expr, {}, {}, _unresolved_call_probe()) == (0, ())
     assert max(visits.values()) == 1
+
+
+def test_tito_reuses_mutation_facts_only_within_a_project_index(tmp_path, monkeypatch):
+    path = tmp_path / "labels.py"
+    path.write_text(
+        "def label(prefix, suffix):\n    parts = [prefix, suffix]\n"
+        "    parts.append(prefix)\n    return parts\n",
+        encoding="utf-8",
+    )
+    visits = Counter()
+    collect = tito_summaries.all_mutated_in_subtree
+
+    def record_visit(stmt):
+        visits[stmt] += 1
+        return collect(stmt)
+
+    monkeypatch.setattr(tito_summaries, "all_mutated_in_subtree", record_visit)
+    _, first = scan_python_tito_sinks([path], tmp_path)
+    (summary,) = first.summaries.values()
+    assignment, call, _ = summary.func.body
+    assert visits == {assignment: 1, call: 1}
+    assert first.mutated_names(call) == frozenset({"parts"})
+    assert first.mutated_names.cache_info().hits > 0
+
+    _, second = scan_python_tito_sinks([path], tmp_path)
+    assert second.mutated_names.cache_info().misses == 2
+    assert second.mutated_names is not first.mutated_names
 
 
 def test_tito_zero_mask_fallback_includes_argument_evidence():

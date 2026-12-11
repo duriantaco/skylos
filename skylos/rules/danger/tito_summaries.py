@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from skylos.analysis.ast_cache import MODE_SAFE_REPLACE_2MB, load_python_module
 from skylos.core.test_paths import is_test_code_path
 from skylos.rules.danger._cross_file_target import _defined_symbol
+from skylos.rules.danger._path_refute_py_sinks import all_mutated_in_subtree
 from skylos.rules.danger.module_namespace import attribute_write_names
 from skylos.rules.danger._tito_bindings import python_guard_bindings
 from skylos.rules.danger._tito_eval import SinkSummary, run_body_probe
@@ -159,6 +161,10 @@ def _is_rejection_guard(stmt):
     )
 
 
+def _mutation_names(stmt: ast.stmt) -> frozenset[str]:
+    return frozenset(all_mutated_in_subtree(stmt))
+
+
 class ProjectTITOIndex:
     """Holds all project Python function summaries and module resolution maps."""
 
@@ -179,6 +185,7 @@ class ProjectTITOIndex:
         self.module_consts_by_mod: dict[str, dict[str, set[object]]] = {}
         self.module_regexes_by_mod: dict[str, dict[str, str]] = {}
         self.parsed_trees: dict[Path, ast.Module] = {}
+        self.mutated_names = lru_cache(maxsize=16_384)(_mutation_names)
         self._load(files)
 
     def _module_name(self, path: Path) -> str:
