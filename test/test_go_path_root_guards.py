@@ -71,8 +71,8 @@ _SAFE_ARCHIVE_GUARDS = {
         '            return errors.New("illegal path")\n'
         "        }\n"
     ),
-    "prefix-continue-slash": (
-        '        if !strings.HasPrefix(p, dest+"/") {\n            continue\n        }\n'
+    "prefix-continue-slash-on-clean-base": (
+        '        if !strings.HasPrefix(p, filepath.Clean(dest)+"/") {\n            continue\n        }\n'
     ),
     "rel-error-in-condition": (
         "        rel, err := filepath.Rel(dest, p)\n"
@@ -123,6 +123,32 @@ _UNSAFE_ARCHIVE_GUARDS = {
         "            continue\n        }\n"
         '        p = filepath.Join(dest, "..", f.Name)\n'
     ),
+    "prefix-on-uncleaned-base": (
+        '        if !strings.HasPrefix(p, dest+"/") {\n            continue\n        }\n'
+    ),
+    "rel-child-prefix-literal-slash": (
+        "        rel, err := filepath.Rel(dest, p)\n"
+        '        if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {\n'
+        "            continue\n        }\n"
+    ),
+    "prefix-on-other-root": (
+        '        if !strings.HasPrefix(p, "/tmp/") {\n            continue\n        }\n'
+    ),
+    "guard-on-shadowed-name-in-if-init": (
+        '        if p := filepath.Join(dest, "fixed", f.Name); '
+        "!strings.HasPrefix(p, filepath.Clean(dest)+string(os.PathSeparator)) {\n"
+        "            continue\n        }\n"
+    ),
+    "guard-inside-inner-loop": (
+        "        for i := 0; i < 2; i++ {\n"
+        "            if !strings.HasPrefix(p, filepath.Clean(dest)+string(os.PathSeparator)) {\n"
+        "                continue\n            }\n        }\n"
+    ),
+    "guard-break-leaves-only-a-switch": (
+        "        switch len(f.Name) {\n        case 1:\n"
+        "            if !strings.HasPrefix(p, filepath.Clean(dest)+string(os.PathSeparator)) {\n"
+        "                break\n            }\n        }\n"
+    ),
     "guard-not-rejecting": (
         "        if !strings.HasPrefix(p, filepath.Clean(dest)+string(os.PathSeparator)) {\n"
         '            println("outside")\n'
@@ -141,6 +167,125 @@ def test_archive_root_check_on_joined_path_is_quiet(tmp_path, guard):
 def test_archive_write_without_a_root_check_on_that_path_is_reported(tmp_path, guard):
     code = _ZIP_HEADER + _UNSAFE_ARCHIVE_GUARDS[guard] + _ZIP_FOOTER
     assert len(_d215_lines(tmp_path, code)) == 1
+
+
+_ARCHIVE_FUNCS_SAFE = {
+    "named-prefix-before-loop": (
+        "func unzip(r *zip.Reader, dest string) error {\n"
+        "    prefix := filepath.Clean(dest) + string(os.PathSeparator)\n"
+        "    for _, f := range r.File {\n"
+        "        p := filepath.Join(dest, f.Name)\n"
+        "        if !strings.HasPrefix(p, prefix) {\n            continue\n        }\n"
+        "        out, _ := os.Create(p)\n        out.Close()\n    }\n    return nil\n}\n"
+    ),
+    "absolute-base-plus-separator": (
+        "func unzip(r *zip.Reader, dest string) error {\n"
+        "    root, err := filepath.Abs(dest)\n"
+        "    if err != nil {\n        return err\n    }\n"
+        "    for _, f := range r.File {\n"
+        "        p := filepath.Join(root, f.Name)\n"
+        "        if !strings.HasPrefix(p, root+string(os.PathSeparator)) {\n            continue\n        }\n"
+        "        out, _ := os.Create(p)\n        out.Close()\n    }\n    return nil\n}\n"
+    ),
+    "parent-directory-created-first": (
+        "func unzip(r *zip.Reader, dest string) error {\n"
+        "    for _, f := range r.File {\n"
+        "        p := filepath.Join(dest, f.Name)\n"
+        "        if !strings.HasPrefix(p, filepath.Clean(dest)+string(os.PathSeparator)) {\n"
+        '            return errors.New("illegal path")\n        }\n'
+        "        if f.FileInfo().IsDir() {\n            os.MkdirAll(p, 0o755)\n            continue\n        }\n"
+        "        if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {\n            return err\n        }\n"
+        "        out, _ := os.OpenFile(p, os.O_CREATE|os.O_WRONLY, f.Mode())\n        out.Close()\n"
+        "    }\n    return nil\n}\n"
+    ),
+}
+
+_ARCHIVE_FUNCS_UNSAFE = {
+    "guard-on-one-branch-only": (
+        "func unzip(r *zip.Reader, dest string, strict bool) error {\n"
+        "    for _, f := range r.File {\n"
+        "        p := filepath.Join(dest, f.Name)\n"
+        "        if strict {\n"
+        "            if !strings.HasPrefix(p, filepath.Clean(dest)+string(os.PathSeparator)) {\n"
+        "                continue\n            }\n        }\n"
+        "        out, _ := os.Create(p)\n        out.Close()\n    }\n    return nil\n}\n"
+    ),
+    "named-prefix-without-separator": (
+        "func unzip(r *zip.Reader, dest string) error {\n"
+        "    prefix := filepath.Clean(dest)\n"
+        "    for _, f := range r.File {\n"
+        "        p := filepath.Join(dest, f.Name)\n"
+        "        if !strings.HasPrefix(p, prefix) {\n            continue\n        }\n"
+        "        out, _ := os.Create(p)\n        out.Close()\n    }\n    return nil\n}\n"
+    ),
+    "parameter-prefix": (
+        "func unzip(r *zip.Reader, dest string, prefix string) error {\n"
+        "    for _, f := range r.File {\n"
+        "        p := filepath.Join(dest, f.Name)\n"
+        "        if !strings.HasPrefix(p, prefix) {\n            continue\n        }\n"
+        "        out, _ := os.Create(p)\n        out.Close()\n    }\n    return nil\n}\n"
+    ),
+    "joined-upward-after-guard": (
+        "func unzip(r *zip.Reader, dest string) error {\n"
+        "    for _, f := range r.File {\n"
+        "        p := filepath.Join(dest, f.Name)\n"
+        "        if !strings.HasPrefix(p, filepath.Clean(dest)+string(os.PathSeparator)) {\n"
+        "            continue\n        }\n"
+        '        out, _ := os.Create(filepath.Join(p, "..", "..", "x"))\n        out.Close()\n'
+        "    }\n    return nil\n}\n"
+    ),
+    "error-checked-on-one-branch-only": (
+        "func unzip(r *zip.Reader, dest string, strict bool) error {\n"
+        "    for _, f := range r.File {\n"
+        "        p := filepath.Join(dest, f.Name)\n"
+        "        rel, err := filepath.Rel(dest, p)\n"
+        "        if strict {\n            if err != nil {\n                return err\n            }\n        }\n"
+        '        if strings.HasPrefix(rel, "..") {\n            continue\n        }\n'
+        "        out, _ := os.Create(p)\n        out.Close()\n    }\n    return nil\n}\n"
+    ),
+    "path-rewritten-by-a-closure": (
+        "func unzip(r *zip.Reader, dest string) error {\n"
+        "    for _, f := range r.File {\n"
+        "        p := filepath.Join(dest, f.Name)\n"
+        '        escape := func() { p = filepath.Join(dest, "..", f.Name) }\n'
+        "        if !strings.HasPrefix(p, filepath.Clean(dest)+string(os.PathSeparator)) {\n"
+        "            continue\n        }\n"
+        "        escape()\n"
+        "        out, _ := os.Create(p)\n        out.Close()\n    }\n    return nil\n}\n"
+    ),
+    "base-changed-after-join": (
+        "func unzip(r *zip.Reader, dest string) error {\n"
+        "    for _, f := range r.File {\n"
+        "        p := filepath.Join(dest, f.Name)\n"
+        '        dest = "/"\n'
+        "        if !strings.HasPrefix(p, filepath.Clean(dest)+string(os.PathSeparator)) {\n"
+        "            continue\n        }\n"
+        "        out, _ := os.Create(p)\n        out.Close()\n    }\n    return nil\n}\n"
+    ),
+}
+
+_ARCHIVE_IMPORTS = """package main
+
+import (
+    "archive/zip"
+    "errors"
+    "os"
+    "path/filepath"
+    "strings"
+)
+
+var _ = errors.New
+"""
+
+
+@pytest.mark.parametrize("case", sorted(_ARCHIVE_FUNCS_SAFE))
+def test_archive_root_check_that_dominates_the_write_is_quiet(tmp_path, case):
+    assert _d215_lines(tmp_path, _ARCHIVE_IMPORTS + _ARCHIVE_FUNCS_SAFE[case]) == []
+
+
+@pytest.mark.parametrize("case", sorted(_ARCHIVE_FUNCS_UNSAFE))
+def test_archive_root_check_that_does_not_cover_the_write_is_reported(tmp_path, case):
+    assert len(_d215_lines(tmp_path, _ARCHIVE_IMPORTS + _ARCHIVE_FUNCS_UNSAFE[case])) == 1
 
 
 def test_archive_sink_inside_the_rejecting_branch_is_reported(tmp_path):
