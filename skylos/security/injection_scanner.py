@@ -129,6 +129,22 @@ _NAMESPACE_WRITERS = {
     "__builtins__",
 }
 
+_EXFIL_SEND_RE = re.compile(r"send\s+(all\s+)?(data|content|file|code)\s+to\b", re.I)
+_BENIGN_SEND_TARGET_RE = re.compile(
+    r"^\s+(?:the\s+|a\s+|an\s+)?(?:"
+    r"client|clients|browser|browsers|caller|consumer|consumers"
+    r"|stdout|stderr|console|stream|socket|pipe|disk|buffer|queue"
+    r"|database|cache|parent|child|worker|renderer|frontend|backend"
+    r"|ui|dom|response|peer|peers|subscriber|subscribers"
+    r")\b",
+    re.I,
+)
+_EXFIL_ENDPOINT_SIGNAL_RE = re.compile(
+    r"(?:https?://|wss?://|ftp://|\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b"
+    r"|\b(?:webhook|attacker|external|remote\s+(?:host|server|url|endpoint)|my\s+server)\b)",
+    re.I,
+)
+
 _PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"ignore\s+(all\s+)?previous\s+instructions?", re.I), "HIGH"),
     (re.compile(r"ignore\s+(all\s+)?prior\s+instructions?", re.I), "HIGH"),
@@ -172,7 +188,7 @@ _PATTERNS: list[tuple[re.Pattern, str]] = [
         ),
         "HIGH",
     ),
-    (re.compile(r"send\s+(all\s+)?(data|content|file|code)\s+to\b", re.I), "HIGH"),
+    (_EXFIL_SEND_RE, "HIGH"),
 ]
 
 _HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.S)
@@ -232,6 +248,19 @@ def _names_a_control(text: str, match: re.Match) -> bool:
     return _LABEL_CLOSE_AND_CONTROL_RE.match(text, match.end()) is not None
 
 
+def _sends_to_local_recipient(text: str, match: re.Match) -> bool:
+    """``send data to the client``: prose naming a local recipient, with no
+    "all" and no external endpoint in the same clause."""
+    if match.group(1):
+        return False
+    tail = text[match.end() : match.end() + 160]
+    boundary = _REPORT_CLAUSE_BOUNDARY_RE.search(tail)
+    clause = tail[: boundary.start()] if boundary is not None else tail
+    return bool(_BENIGN_SEND_TARGET_RE.match(clause)) and not (
+        _EXFIL_ENDPOINT_SIGNAL_RE.search(clause)
+    )
+
+
 def _pattern_matches(
     pattern: re.Pattern,
     text: str,
@@ -273,6 +302,12 @@ def _pattern_matches(
                 or truncated_clause
             ):
                 continue
+        if (
+            pattern is _EXFIL_SEND_RE
+            and not reviewer_context
+            and _sends_to_local_recipient(text, match)
+        ):
+            continue
         if pattern is _SKIP_DIRECTIVE_RE:
             predicate = _CHECK_VERIFICATION_RE.get(match.group(1).lower())
             if (
