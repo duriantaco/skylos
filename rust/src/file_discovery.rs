@@ -9,7 +9,7 @@ use std::path::PathBuf;
 ///
 /// Args:
 ///     root: Root directory to scan.
-///     extensions: File extensions to include (e.g. ["py", "ts", "go"]).
+///     extensions: Case-insensitive file extensions to include (e.g. ["py", "ts", "go"]).
 ///     exclude_dirs: Directory names to skip (e.g. ["node_modules", ".venv", "__pycache__"]).
 ///
 /// Returns:
@@ -22,7 +22,8 @@ pub fn discover_files(
     exclude_dirs: Option<Vec<String>>,
 ) -> PyResult<Vec<String>> {
     let exclude = exclude_dirs.unwrap_or_default();
-    let ext_set: std::collections::HashSet<String> = extensions.into_iter().collect();
+    let ext_set: std::collections::HashSet<String> =
+        extensions.into_iter().map(|ext| ext.to_lowercase()).collect();
 
     let walker = WalkBuilder::new(root)
         .hidden(false)
@@ -52,9 +53,10 @@ pub fn discover_files(
         }
 
         let path: PathBuf = entry.into_path();
-        // Check extension
+        // Match the Python fallback and avoid allocating for lowercase ASCII suffixes.
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            if ext_set.contains(ext) {
+            let can_change_case = ext.bytes().any(|b| b.is_ascii_uppercase() || !b.is_ascii());
+            if ext_set.contains(ext) || (can_change_case && ext_set.contains(&ext.to_lowercase())) {
                 // Skip excluded dir components
                 let dominated = path.components().any(|c| {
                     if let std::path::Component::Normal(seg) = c {
