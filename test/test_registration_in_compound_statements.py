@@ -83,7 +83,7 @@ def __getattr__(name):
     return getattr(import_module(_where[name]), name)
 """
 
-DECORATORS = """
+LAZY_DECORATORS = """
 from functools import wraps
 
 try:
@@ -136,7 +136,7 @@ def test_a_registering_decorator_is_found_through_a_lazy_package_export(tmp_path
     package = tmp_path / "pkg"
     package.mkdir()
     (package / "__init__.py").write_text(LAZY_PACKAGE, encoding="utf-8")
-    (package / "util.py").write_text(DECORATORS, encoding="utf-8")
+    (package / "util.py").write_text(LAZY_DECORATORS, encoding="utf-8")
     (package / "app.py").write_text(LAZY_USER, encoding="utf-8")
     report = json.loads(analyze(str(tmp_path), conf=60, grep_verify=True))
     unused = {item["name"].rsplit(".", 1)[-1] for item in report["unused_functions"]}
