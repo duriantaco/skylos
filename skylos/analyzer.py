@@ -40,6 +40,11 @@ from skylos.visitors.framework_aware import FrameworkAwareVisitor
 from skylos.visitors.test_aware import TestAwareVisitor
 from skylos.visitors.languages.cpp import CPP_HEADER_EXTS, CPP_SOURCE_EXTS
 from skylos.visitors.languages.php import PHP_SOURCE_EXTS
+from skylos.visitors.languages.php.callables import (
+    CLASS_PATTERN_PREFIX as PHP_CLASS_PATTERN_PREFIX,
+    SPELLED_PREFIX as PHP_SPELLED_PREFIX,
+    class_pattern as php_class_pattern,
+)
 from skylos.visitors.languages.shell import SHELL_SOURCE_EXTS
 from skylos.visitors.languages.typescript.analysis import (
     build_ts_import_graph,
@@ -66,6 +71,7 @@ from skylos.analysis.ast_cache import (
 )
 from skylos.visitors.languages.go import clear_go_cache
 from skylos.visitors.languages.php.drupal import clear_drupal_cache
+from skylos.visitors.languages.php.laravel import laravel_decides
 
 from skylos.rules.secrets import (
     SECRET_CONFIG_SUFFIXES as _SECRET_CONFIG_SUFFIXES,
@@ -103,6 +109,16 @@ from skylos.core.git_safety import (
 from skylos.core.safe_cache_io import read_project_text_no_symlink
 from skylos.core.linter import LinterVisitor
 from skylos.core.review_context import build_analysis_review_context
+from skylos.deadcode.ruby_inheritance import (
+    LINEAGE_PREFIX as RUBY_LINEAGE_PREFIX,
+    SELF_CALL_PREFIX as RUBY_SELF_CALL_PREFIX,
+    SUPER_PREFIX as RUBY_SUPER_PREFIX,
+    RubyInheritance,
+)
+from skylos.deadcode.php_inheritance import (
+    OVERRIDE_PREFIX as PHP_OVERRIDE_PREFIX,
+    PhpInheritance,
+)
 from skylos.deadcode.signature_contracts import mark_signature_contract_parameters
 from skylos.deadcode.attribute_receivers import (
     AttributeReceiverEvidence,
@@ -3667,6 +3683,29 @@ class Skylos:
                     matches.append(definition)
             return matches
 
+        php_definitions = [
+            definition
+            for definition in self.defs.values()
+            if _source_family(definition.filename) == "php"
+        ]
+        php_inheritance = PhpInheritance(php_definitions)
+        php_spelled_targets = defaultdict(list)
+        for definition in php_definitions:
+            if definition.type in {"function", "class"}:
+                php_spelled_targets[definition.name.casefold()].append(definition)
+        ruby_inheritance = RubyInheritance(
+            [
+                definition
+                for definition in self.defs.values()
+                if _source_family(definition.filename) == "ruby"
+            ],
+            [ref for ref, ref_file in self.refs if _source_family(ref_file) == "ruby"],
+        )
+        for definition in php_inheritance.supplied_elsewhere(laravel_decides):
+            if definition.references == 0:
+                definition.references = 1
+                definition.heuristic_refs["framework_root"] = 1.0
+
         tick_every = int(os.getenv("SKYLOS_MARKREFS_TICK", str(MARKREFS_TICK_DEFAULT)))
         rust_project = getattr(self, "_rust_project", None)
 
@@ -3761,6 +3800,47 @@ class Skylos:
                 for definition in matches:
                     definition.references += 1
                 csharp_references.mark_owners(matches, ref, ref_file)
+                continue
+
+            if ref.startswith(PHP_SPELLED_PREFIX):
+                # A PHP string names a function or class exactly; it selects no
+                # method, constant or property of the same spelling.
+                spelled = ref[len(PHP_SPELLED_PREFIX) :].casefold()
+                for definition in php_spelled_targets.get(spelled, ()):
+                    definition.references += 1
+                continue
+
+            if ref.startswith(PHP_CLASS_PATTERN_PREFIX):
+                pattern = php_class_pattern(ref)
+                for definition in php_definitions:
+                    if definition.type == "class" and pattern.fullmatch(
+                        definition.name
+                    ):
+                        definition.references += 1
+                continue
+
+            if ref.startswith(RUBY_LINEAGE_PREFIX):
+                continue
+
+            if ref.startswith((RUBY_SELF_CALL_PREFIX, RUBY_SUPER_PREFIX)):
+                reached = (
+                    ruby_inheritance.above(ref)
+                    if ref.startswith(RUBY_SUPER_PREFIX)
+                    else ruby_inheritance.called(ref)
+                )
+                for definition in reached:
+                    # The file's own analysis already recorded these callers.
+                    if not (
+                        definition.called_by
+                        and str(definition.filename) == str(ref_file)
+                    ):
+                        definition.references += 1
+                continue
+
+            if ref.startswith(PHP_OVERRIDE_PREFIX):
+                member = ref[len(PHP_OVERRIDE_PREFIX) :]
+                for definition in php_inheritance.overrides(member):
+                    definition.references += 1
                 continue
 
             if ref.startswith("~method."):

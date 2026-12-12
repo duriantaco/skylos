@@ -199,6 +199,15 @@ def _is_illuminate_command(base: str) -> bool:
     )
 
 
+def laravel_decides(file_path: str, base: str) -> bool:
+    """Whether the conventions below already say how ``base`` finds classes."""
+    if base.startswith("Illuminate."):
+        return True
+    return base.startswith("Symfony.Component.Console.") and (
+        _laravel_root_and_path(str(file_path)) is not None
+    )
+
+
 def _extends_illuminate_command(root: str, bases, depth: int = 0, _seen=None) -> bool:
     if depth > _MAX_PARENT_DEPTH:
         return False

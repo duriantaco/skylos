@@ -10,6 +10,12 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
+from skylos.deadcode.ruby_inheritance import (
+    ANY_METHOD,
+    SELF_CALL_PREFIX,
+    SUPER_PREFIX,
+    lineage_reference,
+)
 from skylos.visitors.base import Definition
 
 try:
@@ -19,6 +25,16 @@ except ImportError:  # Reported by the adapter, never treated as a clean scan.
     Language = Parser = tree_sitter_ruby = None
 
 
+_SELECTOR_METHODS = frozenset(
+    {
+        "__send__",
+        "instance_method",
+        "method",
+        "public_method",
+        "public_send",
+        "send",
+    }
+)
 _DECLARATION_MACROS = frozenset(
     {
         "private",
@@ -37,6 +53,34 @@ _DECLARATION_MACROS = frozenset(
         "remove_method",
     }
 )
+
+
+# Blocks that run as part of the class body around them.
+_INLINE_BLOCKS = frozenset(
+    """
+    begin body_statement case else elsif ensure if if_modifier rescue then unless
+    unless_modifier when
+    """.split()
+)
+_DEFINITIONS = frozenset({"class", "module", "method", "singleton_method"})
+
+
+def class_statements(body):
+    """Statements of a class body, conditional ones included."""
+    for node in body.named_children:
+        if node.type in _INLINE_BLOCKS:
+            yield from class_statements(node)
+        else:
+            yield node
+
+
+def definitions_in_blocks(node):
+    """Definitions a macro such as ``class_methods do`` creates somewhere."""
+    for child in node.named_children:
+        if child.type in _DEFINITIONS:
+            yield child
+        else:
+            yield from definitions_in_blocks(child)
 
 
 def parse(source: bytes):
@@ -83,6 +127,8 @@ class RubyCore:
         self.class_aliases = {}
         self.alias_budget_exhausted = False
         self._referenced = set()
+        self._methods_by_name = defaultdict(list)
+        self._method_bodies = {}
 
     def text(self, node):
         return (
@@ -119,6 +165,7 @@ class RubyCore:
         self.defs.append(definition)
         self.methods.setdefault(canonical, []).append(definition)
         body = node.child_by_field_name("body")
+        self._method_bodies[canonical] = body
         scope = Scope(body, owner, singleton, canonical)
         parameters = node.child_by_field_name("parameters")
         if parameters:
@@ -126,6 +173,23 @@ class RubyCore:
                 self.text(n) for n in descendants(parameters) if n.type == "identifier"
             )
         self.scopes.append(scope)
+
+    def _add_class(self, node, owner):
+        name = self._class_name(node.child_by_field_name("name"), owner)
+        definition = Definition(name, "class", self.file_path, node.start_point[0] + 1)
+        definition.is_exported = True
+        superclass = node.child_by_field_name("superclass")
+        if superclass and superclass.named_children:
+            self.base_nodes[name] = superclass.named_children[0]
+            definition.base_classes = [
+                self.text(superclass.named_children[0])
+                .removeprefix("::")
+                .replace("::", ".")
+            ]
+            self._reference(lineage_reference(name, definition.base_classes[0]))
+        self.defs.append(definition)
+        self.classes[name] = definition
+        self._collect(node.child_by_field_name("body"), name)
 
     def _collect(self, body, owner="", singleton=False):
         if body is None:
@@ -155,26 +219,13 @@ class RubyCore:
             pending.extend(node.named_children)
         visibility = "public"
         updates = []
-        for node in body.named_children:
+        for node in class_statements(body):
             if node.type in {"class", "module"}:
-                name = self._class_name(node.child_by_field_name("name"), owner)
-                definition = Definition(
-                    name, "class", self.file_path, node.start_point[0] + 1
-                )
-                definition.is_exported = True
-                superclass = node.child_by_field_name("superclass")
-                if superclass and superclass.named_children:
-                    self.base_nodes[name] = superclass.named_children[0]
-                    definition.base_classes = [
-                        self.text(superclass.named_children[0])
-                        .removeprefix("::")
-                        .replace("::", ".")
-                    ]
-                self.defs.append(definition)
-                self.classes[name] = definition
-                self._collect(node.child_by_field_name("body"), name)
+                self._add_class(node, owner)
             elif node.type in {"method", "singleton_method"}:
-                self._add_method(node, owner, singleton, visibility)
+                # ``private`` does not apply to ``def self.name``.
+                mode = visibility if node.type == "method" else "public"
+                self._add_method(node, owner, singleton, mode)
             elif (
                 node.type == "singleton_class"
                 and self.text(node.child_by_field_name("value")) == "self"
@@ -207,12 +258,25 @@ class RubyCore:
                             self._add_method(arg, owner, singleton, method)
                         elif arg.type == "simple_symbol":
                             updates.append((self.text(arg)[1:], method))
+                    continue
+                self._collect_blocks(node, owner, singleton)
+            else:
+                self._collect_blocks(node, owner, singleton)
         for name, mode in updates:
             canonical = self.method_name(
                 owner, name, singleton or mode.endswith("class_method")
             )
             for definition in self.methods.get(canonical, []):
                 definition.is_exported = not mode.startswith("private")
+
+    def _collect_blocks(self, node, owner, singleton):
+        """Definitions inside a block belong to whatever runs the block."""
+        for definition in definitions_in_blocks(node):
+            if definition.type in {"class", "module"}:
+                self._add_class(definition, owner)
+            else:
+                self._add_method(definition, owner, singleton, "public")
+                self.defs[-1].is_exported = True
 
     def _constant(self, node, scope, visited=None, at=None):
         if node is None or node.type not in {"constant", "scope_resolution"}:
@@ -253,36 +317,57 @@ class RubyCore:
         return value
 
     def _class_method_overridden(self, owner, method):
+        return self._inherited(owner, method, True) is not None
+
+    def _inherited(self, owner, method, singleton):
+        """The definition in this file that ``owner`` runs for ``method``."""
         pending, visited = [owner], set()
         while pending:
             current = pending.pop()
             if current in visited:
                 continue
             visited.add(current)
-            if self.method_name(current, method, True) in self.methods:
-                return True
+            canonical = self.method_name(current, method, singleton)
+            if canonical in self.methods:
+                return canonical
             if current in self.classes:
                 pending.extend(self.classes[current].base_classes)
-        return False
+        return None
 
-    def _has_external_base(self, owner):
+    def _has_unseen_base(self, owner):
+        """Whether code outside this file supplies methods to ``owner``."""
         pending, visited = [owner], set()
         while pending:
             current = pending.pop()
-            if current in visited:
+            if current in visited or current not in self.classes:
                 continue
             visited.add(current)
-            definition = self.classes.get(current)
-            if definition is None:
-                continue
-            for base in definition.base_classes:
+            for base in self.classes[current].base_classes:
                 if base in self.classes:
                     pending.append(base)
                 elif base and base not in self.alias_bindings:
                     return True
         return False
 
-    def _macro_symbols(self, args):
+    def _can_run_callbacks(self, receiver, owner, method, singleton):
+        """Whether ``method`` may call a method it is given the name of."""
+        if method in _DECLARATION_MACROS or method in _SELECTOR_METHODS:
+            return False
+        canonical = self._inherited(owner, method, singleton)
+        if canonical is None:
+            return (
+                receiver is not None
+                or not owner
+                or method == "respond_to?"
+                or self._has_unseen_base(owner)
+            )
+        body = self._method_bodies[canonical]
+        return body is not None and any(
+            node.type in {"call", "super", "yield"} for node in descendants(body)
+        )
+
+    def _macro_symbols(self, args, *, nested):
+        """Symbols among ``args``; ``nested`` also looks inside ``{...}``."""
         names = []
         pending = list(args)
         while pending:
@@ -293,7 +378,7 @@ class RubyCore:
                 names.append(self.text(node)[1:])
             elif node.type == "pair":
                 pending.append(node.child_by_field_name("value"))
-            elif node.type in {"array", "hash"}:
+            elif node.type == "array" or (node.type == "hash" and nested):
                 pending.extend(node.named_children)
         return names
 
@@ -349,15 +434,67 @@ class RubyCore:
                     return True
         return False
 
+    def _reference(self, name):
+        if name not in self._referenced:
+            self.refs.append((name, self.file_path))
+            self._referenced.add(name)
+
+    def _name_pattern(self, selector):
+        """``step_*`` for ``"step_#{name}"``; a lone ``*`` is any method."""
+        if selector is None or selector.type not in {"string", "delimited_symbol"}:
+            return ANY_METHOD
+        parts = selector.named_children
+        if not any(part.type == "interpolation" for part in parts):
+            return ANY_METHOD
+        start, end = (
+            self.text(part) if part.type == "string_content" else ""
+            for part in (parts[0], parts[-1])
+        )
+        return f"{start}{ANY_METHOD}{end}"
+
+    def _self_call(self, name, scope):
+        """A call on ``self`` can run an override that another file defines."""
+        running = scope.method.replace("#", ".").rpartition(".")[2]
+        if scope.owner and name != running:
+            self._reference(f"{SELF_CALL_PREFIX}{scope.owner}.{name}")
+
+    def _super_call(self, scope):
+        running = scope.method.replace("#", ".").rpartition(".")[2]
+        if scope.owner and running:
+            self._reference(f"{SUPER_PREFIX}{scope.owner}.{running}")
+
+    def _mixin(self, receiver, args, scope):
+        """``include Tools`` in a class, or ``Cleaner.prepend(Linux::Cleaner)``."""
+        owner = scope.owner
+        if receiver is not None and receiver.type != "self":
+            if receiver.type not in {"constant", "scope_resolution"}:
+                return
+            owner = self._constant(receiver, scope)
+        for arg in args:
+            if owner and arg.type in {"constant", "scope_resolution"}:
+                base = self.text(arg).removeprefix("::").replace("::", ".")
+                self._reference(lineage_reference(owner, base))
+
+    def _named_method(self, name, scope, *, anywhere):
+        """A symbol handed to a call: callbacks and ``send`` work this way.
+
+        The receiver that runs it is unknown, so every method of that name
+        counts. ``anywhere`` includes other files: a macro or a helper called
+        on ``self`` often names a method the class inherits.
+        """
+        for canonical in self._methods_by_name.get(name, ()):
+            self._ref(canonical, scope)
+        if anywhere and scope.method != name:
+            self._reference(name)
+
     def _global_call(self, name, scope):
         # A bare Ruby call may target Object's private top-level methods in
         # another required source file. Keep the actual call spelling, never
         # a string/symbol or a same-named receiver method.
         if name in self.methods:
             self._ref(name, scope)
-        elif name not in self._referenced:
-            self.refs.append((name, self.file_path))
-            self._referenced.add(name)
+        else:
+            self._reference(name)
 
     def _uncertain(self, owner, scope, node, reason, method=""):
         self.dynamic_dispatch.append(
@@ -499,9 +636,12 @@ class RubyCore:
                 "protected",
                 "public",
             }:
+                self._self_call(name, scope)
                 if not self._resolve_call(scope.owner, name, scope.singleton, scope):
                     self._global_call(name, scope)
             return
+        elif node.type == "super":
+            self._super_call(scope)
         elif node.type == "call":
             method_node = node.child_by_field_name("method")
             method = self.text(method_node)
@@ -509,6 +649,10 @@ class RubyCore:
             args_node = node.child_by_field_name("arguments")
             args = args_node.named_children if args_node else []
             owner, singleton = self._receiver(receiver, scope)
+            if receiver is None or receiver.type == "self":
+                self._self_call(method, scope)
+            if method in {"include", "prepend", "extend"}:
+                self._mixin(receiver, args, scope)
             if method == "new" and receiver is not None:
                 self._ref(owner, scope)
                 if not self._resolve_call(owner, "new", True, scope):
@@ -519,7 +663,7 @@ class RubyCore:
                     self._global_call(method, scope)
                 if receiver is not None and not owner and not resolved:
                     self._uncertain("", scope, node, "unresolved Ruby receiver", method)
-            if method in {"send", "public_send", "method"}:
+            if method in _SELECTOR_METHODS:
                 selector = args[0] if args else None
                 if selector and selector.type in {"simple_symbol", "string"}:
                     value = (
@@ -528,13 +672,17 @@ class RubyCore:
                         else self.literal_string(selector)
                     )
                     if value:
-                        self._resolve_call(owner, value, singleton, scope)
+                        if not self._resolve_call(owner, value, singleton, scope):
+                            self._named_method(value, scope, anywhere=True)
                     else:
                         self._uncertain(
                             owner, scope, node, "dynamic Ruby method selector"
                         )
                 else:
                     self._uncertain(owner, scope, node, "dynamic Ruby method selector")
+                    value = None
+                if not value and (receiver is None or receiver.type == "self"):
+                    self._self_call(self._name_pattern(selector), scope)
             if method in {
                 "eval",
                 "instance_eval",
@@ -581,15 +729,15 @@ class RubyCore:
                                 bindings=dict(scope.bindings),
                             ),
                         )
-            if (
-                receiver is None
-                and not scope.method
-                and method not in _DECLARATION_MACROS
-                and self._has_external_base(scope.owner)
-                and not self._class_method_overridden(scope.owner, method)
-            ):
-                for name in self._macro_symbols(args):
-                    self._resolve_call(scope.owner, name, False, scope)
+            if self._can_run_callbacks(receiver, owner, method, singleton):
+                # ``render json: { state: :open }``: inside a method, a hash
+                # handed to a method we cannot see is data.
+                nested = (
+                    not scope.method
+                    or self._inherited(owner, method, singleton) is not None
+                )
+                for name in self._macro_symbols(args, nested=nested):
+                    self._named_method(name, scope, anywhere=receiver is None)
             if (
                 method == "action"
                 and owner in self.rails_classes
@@ -682,6 +830,8 @@ class RubyCore:
                     if name not in self.rails_classes:
                         self.rails_classes.add(name)
                         pending.append(name)
+        for name, definitions in self.methods.items():
+            self._methods_by_name[definitions[0].simple_name].append(name)
         for scope in self.scopes:
             self._prepare_locals(scope)
             self._walk(scope.body, scope)
