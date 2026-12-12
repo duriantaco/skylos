@@ -11,7 +11,7 @@ what_it_is: >-
   Every call to a hosted model costs money per token and can take minutes
   to answer. SKY-D267 reports a model call with no cap on the length of
   the answer or no timeout, a model call inside a loop that never ends, and
-  an agent executor with no limit on how many steps it may take.
+  an agent executor whose limit on steps was removed.
 
 why_it_matters: >-
   One user can send long requests in a loop and run up the bill, or keep
@@ -77,7 +77,7 @@ more_examples:
         from app.tools import TOOLS, model, prompt
 
         agent = create_tool_calling_agent(model, TOOLS, prompt)
-        executor = AgentExecutor(agent=agent, tools=TOOLS)
+        executor = AgentExecutor(agent=agent, tools=TOOLS, max_iterations=None)
     not_flagged:
       language: python
       filename: app/agent.py
@@ -94,8 +94,8 @@ more_examples:
             max_execution_time=60,
         )
       why: >-
-        The executor stops after 8 steps or 60 seconds. Either
-        `max_iterations`, `max_iter` or `max_execution_time` is enough.
+        The executor stops after 8 steps or 60 seconds. Leaving both out is
+        not reported either: LangChain then stops after 15 steps.
 
 how_skylos_decides:
   - >-
@@ -114,18 +114,22 @@ how_skylos_decides:
     `max_output_tokens` or `maxOutputTokens` (embedding calls are exempt).
     "No request timeout" when neither sets `timeout`, `request_timeout` or
     `timeout_seconds`. A value of `None` or `False` counts as missing.
+    A missing timeout alone is not reported for the OpenAI and Anthropic
+    SDKs, which stop after ten minutes by default.
     Settings passed as `**params` are read when `params` is a dictionary
-    literal in the same function; an unknown `**` spread is trusted.
+    literal in the same function; an unknown `**` spread is trusted, and so
+    is a `chain` or `llm` that was built somewhere else.
   - >-
     Adds "call runs inside an obvious unbounded loop" for a call inside
     `while True:` or a `for` over `itertools.count()`, `cycle()` or
     `repeat()` without a count.
   - >-
     Reports `AgentExecutor(...)`, `AgentExecutor.from_agent_and_tools(...)`
-    and `initialize_agent(...)` without `max_iterations`, `max_iter` or
-    `max_execution_time`.
+    and `initialize_agent(...)` with `max_iterations=None` or
+    `max_iter=None` and no `max_execution_time`.
   - >-
     Each case is one MEDIUM finding on the line where the call starts.
+    Test files are skipped.
 
 source_refs:
   - path: skylos/rules/danger/danger_llm/consumption.py
@@ -179,10 +183,8 @@ false_alarms_and_suppression:
   misfires:
     - >-
       A timeout set another way is not seen:
-      `OpenAI(http_client=httpx.Client(timeout=20))` still gives "no
-      request timeout". The
-      OpenAI and Anthropic SDKs also have default timeouts of their own,
-      which the rule does not count.
+      `ChatOpenAI(http_client=httpx.Client(timeout=20))` still gives "no
+      request timeout".
     - >-
       Missed: clients built by a factory in another module and calls through
       `client.with_options(...)` (neither is recognised as a model call),
