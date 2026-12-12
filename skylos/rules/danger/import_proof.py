@@ -1099,9 +1099,14 @@ def import_environment_is_stable(tree, opaque_ok=False):
 
 
 def _provider_effects(
-    qualified_names, tree, local_symbols=(), opaque_ok=False, immutable_values=()
+    qualified_names,
+    tree,
+    local_symbols=(),
+    opaque_ok=False,
+    immutable_values=(),
+    check_import_state=True,
 ):
-    if not import_environment_is_stable(tree, opaque_ok):
+    if check_import_state and not import_environment_is_stable(tree, opaque_ok):
         return False
     effects = _effects(tree)
     names = set(qualified_names)
