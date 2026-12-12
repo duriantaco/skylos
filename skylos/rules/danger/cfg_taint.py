@@ -59,8 +59,17 @@ from skylos.rules.danger.module_namespace import (
     module_name_for,
     module_rebinding,
 )
+from skylos.rules.danger.never_returns import (
+    NEVER_RETURNING_BUILTINS,
+    NEVER_RETURNING_CALLS,
+)
 from skylos.rules.danger.project_helpers import whole_project_provider_is_stable
 from skylos.rules.danger.project_imports import project_import_context
+from skylos.rules.danger.request_reads import (
+    request_read_default,
+    request_read_key,
+    writes_request,
+)
 from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
 
 # ---------------------------------------------------------------------------
@@ -85,6 +94,8 @@ VAL_CONST = 1
 VAL_SET = 2
 VAL_TOP = 3
 VAL_DICT_CONST = 4
+VAL_COLLECTION = 5  # A list, set or tuple of constants; VAL_SET is one value out of several
+_CONTAINER_KINDS = frozenset({VAL_DICT_CONST, VAL_COLLECTION})
 _MAX_ALLOW_SET = 16
 
 # ---------------------------------------------------------------------------
@@ -104,6 +115,8 @@ SAFE_PATH_SANITIZED = 1 << 9  # Sanitizer call (basename / secure_filename / saf
 SAFE_REDIRECT_URL = 1 << 10   # Internal URL (url_for/reverse) or host/scheme check
 SAFE_URL_ALLOWLISTED = 1 << 11  # Explicit scheme (http/https) + host/netloc allowlist
 SAFE_CONSTANT_COMPOSITION = 1 << 12  # Composed from constant or scalar facts
+SAFE_FIXED_CHOICE = 1 << 13  # One of the program's own constants, or built from them
+_FIXED = SAFE_CONST | SAFE_FIXED_CHOICE
 
 _SAFE_HTTP_SCHEMES = frozenset({"http", "https"})
 _URLPARSE_QUALIFIED = frozenset({"urllib.parse.urlparse", "urllib.parse.urlsplit"})
@@ -199,6 +212,11 @@ _MAX_BLOCK_VISITS = 6
 _MAX_STEPS = 10_000
 _MAX_ENGINE_CACHE = 128
 
+# Facts kept beside the variables; ``\0`` keeps them off real names, and
+# ``join_env`` keeps them only when every incoming path agrees.
+_CHECKED_READS = "\0checked reads"
+_CHECKED_READ_PREFIX = "\0read:"
+
 _ENGINE_CACHE_LOCK = threading.RLock()
 _ENGINE_CACHE: OrderedDict[int, ModuleCFGTaintEngine] = OrderedDict()
 
@@ -246,6 +264,11 @@ class VarFact:
             self.safe_flags & (SAFE_ALLOWLIST | SAFE_IDENTIFIER)
         )
 
+    def is_fixed_choice(self) -> bool:
+        """The client can only pick one of the program's own constants. A
+        checked identifier or a number is safe text but still free choice."""
+        return self.taint == TAINT_NONE and bool(self.safe_flags & _FIXED)
+
     def is_proven_safe_for(self, sink_mask: int) -> bool:
         if self.taint & sink_mask:
             return False
@@ -273,10 +296,67 @@ def _const_fact(value: object) -> VarFact:
     return VarFact(TAINT_NONE, VAL_CONST, value, SAFE_CONST)
 
 
+def _one_of(values: frozenset) -> VarFact:
+    if len(values) <= _MAX_ALLOW_SET:
+        return VarFact(TAINT_NONE, VAL_SET, values, SAFE_ALLOWLIST | SAFE_FIXED_CHOICE)
+    return VarFact(TAINT_NONE, VAL_TOP, None, SAFE_ALLOWLIST | SAFE_FIXED_CHOICE)
+
+
+def _equal_to(value: object) -> VarFact:
+    # SAFE_ALLOWLIST, not SAFE_CONST: the compared name is still the caller's
+    # object and may define its own ``__eq__`` and ``__str__``.
+    return VarFact(TAINT_NONE, VAL_CONST, value, SAFE_ALLOWLIST | SAFE_FIXED_CHOICE)
+
+
+def _walrus_names(node: ast.AST) -> list[str]:
+    return [
+        child.target.id
+        for child in ast.walk(node)
+        if isinstance(child, ast.NamedExpr) and isinstance(child.target, ast.Name)
+    ]
+
+
 def _combined_universal_safety(facts: tuple[VarFact, ...] | list[VarFact]) -> int:
+    fixed = SAFE_FIXED_CHOICE if all(fact.is_fixed_choice() for fact in facts) else 0
     if all(fact.is_constant_argument() for fact in facts):
-        return SAFE_CONSTANT_COMPOSITION
-    return SAFE_ALLOWLIST
+        return SAFE_CONSTANT_COMPOSITION | fixed
+    return SAFE_ALLOWLIST | fixed
+
+
+def _collection_of(item: VarFact) -> VarFact:
+    if item.taint != TAINT_NONE or not item.safe_flags & _UNIVERSAL_SAFE:
+        return VarFact(item.taint, VAL_TOP, None, SAFE_NONE)
+    flags = _combined_universal_safety((item,))
+    return VarFact(TAINT_NONE, VAL_COLLECTION, None, flags)
+
+
+def _item_of(collection: VarFact) -> VarFact | None:
+    """One item of a collection whose items are all proven safe, else None."""
+    if collection.val_kind != VAL_COLLECTION or collection.taint != TAINT_NONE:
+        return None
+    if collection.val:
+        return _one_of(collection.val)
+    if not collection.safe_flags & _UNIVERSAL_SAFE:
+        return None
+    fixed = SAFE_FIXED_CHOICE if collection.is_fixed_choice() else SAFE_NONE
+    return VarFact(TAINT_NONE, VAL_TOP, None, SAFE_ALLOWLIST | fixed)
+
+
+def _join_containers(a: VarFact, b: VarFact, taint: int, safe_flags: int) -> VarFact:
+    # Another name may still change a container, and only a container kind
+    # records that. Without one, no safety claim can be kept.
+    if a.val_kind != b.val_kind:
+        return VarFact(taint, VAL_TOP, None, SAFE_NONE)
+    if a.val_kind == VAL_COLLECTION:
+        known = a.val is not None and b.val is not None
+        merged = a.val | b.val if known else None
+        if merged is not None and len(merged) > _MAX_ALLOW_SET:
+            merged = None
+        return VarFact(taint, VAL_COLLECTION, merged, safe_flags)
+    keys, values = a.val[0] | b.val[0], a.val[1] | b.val[1]
+    if len(keys) > _MAX_ALLOW_SET or len(values) > _MAX_ALLOW_SET:
+        return VarFact(taint, VAL_TOP, None, SAFE_NONE)
+    return VarFact(taint, VAL_DICT_CONST, (keys, values), safe_flags)
 
 
 def join_fact(a: VarFact, b: VarFact) -> VarFact:
@@ -298,16 +378,9 @@ def join_fact(a: VarFact, b: VarFact) -> VarFact:
         return VarFact(taint, bk, b.val, safe_flags)
     if bk == VAL_BOT:
         return VarFact(taint, ak, a.val, safe_flags)
+    if ak in _CONTAINER_KINDS or bk in _CONTAINER_KINDS:
+        return _join_containers(a, b, taint, safe_flags)
     if ak == VAL_TOP or bk == VAL_TOP:
-        return VarFact(taint, VAL_TOP, None, safe_flags)
-
-    if ak == VAL_DICT_CONST or bk == VAL_DICT_CONST:
-        if ak == VAL_DICT_CONST and bk == VAL_DICT_CONST:
-            ka, va = a.val
-            kb, vb = b.val
-            mk, mv = ka | kb, va | vb
-            if len(mk) <= _MAX_ALLOW_SET and len(mv) <= _MAX_ALLOW_SET:
-                return VarFact(taint, VAL_DICT_CONST, (mk, mv), safe_flags)
         return VarFact(taint, VAL_TOP, None, safe_flags)
 
     if ak == VAL_CONST and bk == VAL_CONST:
@@ -757,11 +830,14 @@ class ModuleCFGTaintEngine:
         self._cross_file_used: bool = False
         self._func_results: dict[int, FunctionTaintResult] = {}
         self._function_cfgs: dict[int, FunctionCFG] = {}
+        self._request_writers: dict[int, bool] = {}
         self._func_local_bindings: dict[int, frozenset[str]] = {}
         self._module_import_counts: dict[str, int] = {}
         self._stable_builtin_nodes: frozenset[int] = builtin_references(
             tree,
-            _SCALAR_BUILTINS | {"isinstance", "str", "frozenset", "set", "tuple"},
+            _SCALAR_BUILTINS
+            | NEVER_RETURNING_BUILTINS
+            | {"isinstance", "next", "str", "frozenset", "set", "tuple"},
         )
 
         self._index_module()
@@ -1444,7 +1520,7 @@ class ModuleCFGTaintEngine:
             joined_clean
             if not returns_passthrough
             and joined_clean.taint == TAINT_NONE
-            and joined_clean.val_kind in (VAL_CONST, VAL_SET)
+            and joined_clean.val_kind in (VAL_CONST, VAL_SET, VAL_COLLECTION)
             else None
         )
 
@@ -1494,7 +1570,7 @@ class ModuleCFGTaintEngine:
         )
         if is_pure_const_return:
             returns_passthrough = False
-            if joined_tainted.val_kind in (VAL_CONST, VAL_SET):
+            if joined_tainted.val_kind in (VAL_CONST, VAL_SET, VAL_COLLECTION):
                 const_fact = joined_tainted
 
         # If even with ALL params tainted, return is clean (e.g., validator or
@@ -1645,9 +1721,34 @@ class ModuleCFGTaintEngine:
         key = id(node)
         cfg = self._function_cfgs.get(key)
         if cfg is None:
-            cfg = build_function_cfg(node, use_cache=False)
+            cfg = build_function_cfg(
+                node,
+                use_cache=False,
+                never_returns=lambda call: self._never_returns(call, node),
+            )
             self._function_cfgs[key] = cfg
         return cfg
+
+    def _never_returns(self, call: ast.Call, func: ast.AST) -> bool:
+        """``abort(400)`` or ``sys.exit()``: it always raises or exits, so a
+        check that ends in it guards the code below as ``raise`` does."""
+        raw_dotted = _dotted_name(call.func)
+        if not raw_dotted:
+            return False
+        if raw_dotted in NEVER_RETURNING_BUILTINS:
+            return self._builtin_node_is_stable(call.func)
+        prev_active = self._active_func
+        self._active_func = func
+        try:
+            resolved = self._resolve_call_name(call)
+            return (
+                resolved in NEVER_RETURNING_CALLS
+                and raw_dotted.split(".")[0] in self._imports
+                and self._sanitizer_is_stable(resolved, raw_dotted)
+                and self._provider_is_stable(resolved)
+            )
+        finally:
+            self._active_func = prev_active
 
     def analyze_function_inputs(
         self, function: ast.FunctionDef | ast.AsyncFunctionDef, tainted_params: set[str]
@@ -1710,6 +1811,13 @@ class ModuleCFGTaintEngine:
             for stmt in blk.stmts:
                 self._apply_stmt(stmt, env)
 
+            for condition in {
+                id(edge.condition): edge.condition
+                for edge in blk.succs
+                if edge.condition is not None
+            }.values():
+                self._bind_condition_names(condition, env)
+
             # Propagate along outgoing edges with constant pruning & narrowing
             for edge in blk.succs:
                 if edge.kind == EDGE_EXCEPT:
@@ -1755,10 +1863,7 @@ class ModuleCFGTaintEngine:
     # -----------------------------------------------------------------------
     def _apply_header(self, header: ast.AST, env: dict[str, VarFact]) -> None:
         if isinstance(header, (ast.For, ast.AsyncFor)):
-            iter_fact = self._eval_expr(header.iter, env)
-            # Strip constant value when iterating over a collection, keep taint.
-            elem_fact = VarFact(iter_fact.taint, VAL_TOP, None, SAFE_NONE)
-            self._bind_target(header.target, elem_fact, env)
+            self._bind_target(header.target, self._element_fact(header.iter, env), env)
         elif isinstance(header, (ast.With, ast.AsyncWith)):
             for item in header.items:
                 if item.optional_vars is not None:
@@ -1767,6 +1872,16 @@ class ModuleCFGTaintEngine:
         elif isinstance(header, ast.ExceptHandler):
             if header.name:
                 env[header.name] = FACT_CLEAN_UNKNOWN
+
+    def _element_fact(self, iterable: ast.AST, env: dict[str, VarFact]) -> VarFact:
+        fact = self._eval_expr(iterable, env)
+        if fact.taint == TAINT_NONE:
+            values, is_cross_file = self._resolve_const_collection_with_origin(
+                iterable, env
+            )
+            if values and not is_cross_file:
+                return _one_of(values)
+        return _item_of(fact) or VarFact(fact.taint, VAL_TOP, None, SAFE_NONE)
 
     def _apply_stmt(self, stmt: ast.AST, env: dict[str, VarFact]) -> None:
         if isinstance(stmt, ast.Assign):
@@ -1777,7 +1892,7 @@ class ModuleCFGTaintEngine:
             if (
                 isinstance(stmt.value, ast.Name)
                 and stmt.value.id in env
-                and env[stmt.value.id].val_kind in (VAL_SET, VAL_DICT_CONST)
+                and env[stmt.value.id].val_kind in _CONTAINER_KINDS
             ):
                 demoted = VarFact(val_fact.taint, VAL_TOP, None, SAFE_NONE)
                 env[stmt.value.id] = demoted
@@ -1793,7 +1908,7 @@ class ModuleCFGTaintEngine:
                 if (
                     isinstance(stmt.value, ast.Name)
                     and stmt.value.id in env
-                    and env[stmt.value.id].val_kind in (VAL_SET, VAL_DICT_CONST)
+                    and env[stmt.value.id].val_kind in _CONTAINER_KINDS
                 ):
                     demoted = VarFact(val_fact.taint, VAL_TOP, None, SAFE_NONE)
                     env[stmt.value.id] = demoted
@@ -1877,12 +1992,12 @@ class ModuleCFGTaintEngine:
             target = arg.value if isinstance(arg, ast.Starred) else arg
             if isinstance(target, ast.Name) and target.id in env:
                 cur = env[target.id]
-                if cur.val_kind in (VAL_SET, VAL_DICT_CONST):
+                if cur.val_kind in _CONTAINER_KINDS:
                     env[target.id] = VarFact(cur.taint, VAL_TOP, None, SAFE_NONE)
         for kw in call.keywords:
             if isinstance(kw.value, ast.Name) and kw.value.id in env:
                 cur = env[kw.value.id]
-                if cur.val_kind in (VAL_SET, VAL_DICT_CONST):
+                if cur.val_kind in _CONTAINER_KINDS:
                     env[kw.value.id] = VarFact(cur.taint, VAL_TOP, None, SAFE_NONE)
 
     def _apply_inplace_call(self, call: ast.Call, env: dict[str, VarFact]) -> None:
@@ -1907,12 +2022,16 @@ class ModuleCFGTaintEngine:
             return
         recv = call.func.value.id
         cur = env.get(recv, FACT_CLEAN_UNKNOWN)
+        added = [self._eval_expr(arg, env) for arg in call.args]
+        added += [self._eval_expr(kw.value, env) for kw in call.keywords]
         added_taint = cur.taint
-        for arg in call.args:
-            added_taint |= self._eval_expr(arg, env).taint
-        for kw in call.keywords:
-            added_taint |= self._eval_expr(kw.value, env).taint
-        if added_taint != cur.taint or cur.val_kind in (VAL_SET, VAL_DICT_CONST):
+        for fact in added:
+            added_taint |= fact.taint
+        if (
+            added_taint != cur.taint
+            or cur.val_kind in _CONTAINER_KINDS
+            or not all(fact.safe_flags & _UNIVERSAL_SAFE for fact in added)
+        ):
             env[recv] = VarFact(added_taint, VAL_TOP, None, SAFE_NONE)
 
     def _bind_target(
@@ -2050,29 +2169,7 @@ class ModuleCFGTaintEngine:
             return VarFact(of.taint, VAL_TOP, None, of.safe_flags & SAFE_SCALAR)
 
         if isinstance(node, ast.BoolOp):
-            # Only short-circuit when ALL prior operands had known constant
-            # truth values; otherwise join every reachable operand!
-            acc: VarFact | None = None
-            is_and = isinstance(node.op, ast.And)
-            all_prev_const = True
-            for v in node.values:
-                vf = self._eval_expr(v, env)
-                acc = vf if acc is None else join_fact(acc, vf)
-                if vf.val_kind == VAL_CONST and vf.taint == TAINT_NONE:
-                    if all_prev_const:
-                        if is_and and not vf.val:
-                            return _const_fact(vf.val)
-                        if not is_and and vf.val:
-                            return _const_fact(vf.val)
-                    else:
-                        # Subsequent operands after a guaranteed truthy `or`
-                        # (or falsy `and`) are unreachable, but prior tainted
-                        # operand could still be returned!
-                        if (is_and and not vf.val) or (not is_and and vf.val):
-                            return acc
-                else:
-                    all_prev_const = False
-            return acc or FACT_CLEAN_UNKNOWN
+            return self._eval_bool_op(node, env)
 
         if isinstance(node, ast.IfExp):
             cond = self._eval_static_truth(node.test, env)
@@ -2094,23 +2191,22 @@ class ModuleCFGTaintEngine:
             return FACT_SCALAR_SAFE
 
         if isinstance(node, ast.Subscript):
+            read_fact = self._checked_request_read(node, env)
+            if read_fact is not None:
+                return read_fact
             # Constant dict lookup: SORT_MAP[user_key] or constants.SORT_MAP[user_key] -> SAFE_ALLOWLIST!
-            dict_ref = _dotted_name(node.value)
-            if dict_ref:
-                dvals = self._resolve_const_dict_values(dict_ref, env)
-                if dvals is not None:
-                    return VarFact(
-                        TAINT_NONE,
-                        VAL_SET if len(dvals) <= _MAX_ALLOW_SET else VAL_TOP,
-                        dvals if len(dvals) <= _MAX_ALLOW_SET else None,
-                        SAFE_ALLOWLIST,
-                    )
+            lookup = self._lookup_fact(node.value, env)
+            if lookup is not None:
+                return lookup
             base_root = _root_name(node.value)
             if base_root in _UNTRUSTED_REQUEST_ROOTS:
                 req_fact = env.get(base_root)
                 if req_fact is None or req_fact.taint != TAINT_NONE:
                     return FACT_TAINTED_ALL
             vf = self._eval_expr(node.value, env)
+            item = None if isinstance(node.slice, ast.Slice) else _item_of(vf)
+            if item is not None:
+                return item
             sf = self._eval_expr(node.slice, env)
             # Subscripting a tainted container yields tainted value; subscripting
             # an untrusted key into an unknown mutable mapping can also be tainted
@@ -2144,7 +2240,7 @@ class ModuleCFGTaintEngine:
             if coll is not None:
                 return VarFact(
                     TAINT_NONE,
-                    VAL_SET if len(coll) <= _MAX_ALLOW_SET else VAL_TOP,
+                    VAL_COLLECTION,
                     coll if len(coll) <= _MAX_ALLOW_SET else None,
                     SAFE_CONST,
                 )
@@ -2173,24 +2269,82 @@ class ModuleCFGTaintEngine:
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
             inner = dict(env)
             for gen in node.generators:
-                it_fact = self._eval_expr(gen.iter, inner)
-                self._bind_target(
-                    gen.target, VarFact(it_fact.taint, VAL_TOP, None, SAFE_NONE), inner
-                )
+                self._bind_target(gen.target, self._element_fact(gen.iter, inner), inner)
+                for condition in gen.ifs:
+                    self._bind_condition_names(condition, inner)
+                    self._apply_narrowing(inner, condition, True)
             if isinstance(node, ast.DictComp):
                 taint = (
                     self._eval_expr(node.key, inner).taint
                     | self._eval_expr(node.value, inner).taint
                 )
             else:
-                taint = self._eval_expr(node.elt, inner).taint
+                return _collection_of(self._eval_expr(node.elt, inner))
             return VarFact(taint, VAL_TOP, None, SAFE_NONE)
 
         return FACT_CLEAN_UNKNOWN
 
+    def _eval_bool_op(self, node: ast.BoolOp, env: dict[str, VarFact]) -> VarFact:
+        """Join the operands that can be the result.
+
+        An operand runs only after every earlier one was truthy (``and``) or
+        falsy (``or``), so the earlier tests narrow it. ``x and y`` yields
+        ``x`` only when ``x`` is falsy, and an empty value carries nothing."""
+        is_and = isinstance(node.op, ast.And)
+        acc: VarFact | None = None
+        all_prev_const = True
+        scope = env
+        previous = None
+        for value in node.values:
+            if previous is not None:
+                scope = self._narrow_state(scope, previous, is_and)
+            fact = self._eval_expr(value, scope)
+            self._keep_assigned_names(value, scope, env)
+            previous = value
+            if fact.val_kind == VAL_CONST and fact.taint == TAINT_NONE:
+                acc = fact if acc is None else join_fact(acc, fact)
+                if bool(fact.val) != is_and:
+                    # No later operand runs after a falsy ``and`` operand or a
+                    # truthy ``or`` operand.
+                    return _const_fact(fact.val) if all_prev_const else acc
+                continue
+            all_prev_const = False
+            if is_and and value is not node.values[-1]:
+                fact = self._falsy_fact(value, fact)
+            acc = fact if acc is None else join_fact(acc, fact)
+        return acc or FACT_CLEAN_UNKNOWN
+
+    @staticmethod
+    def _falsy_fact(value: ast.AST, fact: VarFact) -> VarFact:
+        if fact.taint != TAINT_NONE and request_read_key(value) is not None:
+            return VarFact(
+                TAINT_NONE, VAL_TOP, None, SAFE_ALLOWLIST | SAFE_FIXED_CHOICE
+            )
+        return VarFact(TAINT_NONE, VAL_TOP, None, fact.safe_flags & _UNIVERSAL_SAFE)
+
+    @staticmethod
+    def _keep_assigned_names(
+        value: ast.AST, scope: dict[str, VarFact], env: dict[str, VarFact]
+    ) -> None:
+        """``a and (b := f())`` binds ``b`` for the code after the operand."""
+        if scope is env:
+            return
+        for name in _walrus_names(value):
+            if name in scope:
+                env[name] = join_fact(env.get(name, FACT_CLEAN_UNKNOWN), scope[name])
+
+    def _bind_condition_names(
+        self, condition: ast.AST, env: dict[str, VarFact]
+    ) -> None:
+        if _walrus_names(condition):
+            self._eval_expr(condition, env)
+
     def _eval_call(self, call: ast.Call, env: dict[str, VarFact]) -> VarFact:
         raw_dotted = _dotted_name(call.func)
         resolved = self._resolve_call_name(call)
+        read_fact = self._checked_request_read(call, env)
+        if read_fact is not None:
+            return read_fact
 
         # 1. Explicit untrusted input sources
         if isinstance(call.func, ast.Name) and call.func.id in _UNTRUSTED_CALL_SOURCES:
@@ -2215,22 +2369,14 @@ class ModuleCFGTaintEngine:
             and not any(isinstance(a, ast.Starred) for a in call.args)
             and not any(kw.arg is None for kw in call.keywords)
         ):
-            dict_ref = _dotted_name(call.func.value)
-            if dict_ref:
-                dvals = self._resolve_const_dict_values(dict_ref, env)
-                if dvals is not None:
-                    base_fact = VarFact(
-                        TAINT_NONE,
-                        VAL_SET if len(dvals) <= _MAX_ALLOW_SET else VAL_TOP,
-                        dvals if len(dvals) <= _MAX_ALLOW_SET else None,
-                        SAFE_ALLOWLIST,
-                    )
-                    if len(call.args) >= 2:
-                        return join_fact(base_fact, self._eval_expr(call.args[1], env))
-                    for kw in call.keywords:
-                        if kw.arg == "default":
-                            return join_fact(base_fact, self._eval_expr(kw.value, env))
-                    return join_fact(base_fact, _const_fact(None))
+            base_fact = self._lookup_fact(call.func.value, env)
+            if base_fact is not None:
+                if len(call.args) >= 2:
+                    return join_fact(base_fact, self._eval_expr(call.args[1], env))
+                for kw in call.keywords:
+                    if kw.arg == "default":
+                        return join_fact(base_fact, self._eval_expr(kw.value, env))
+                return join_fact(base_fact, _const_fact(None))
 
         # 3. Scalar coercions: int(x), float(x), bool(x), UUID(x), Decimal(x), len(x)
         if resolved in _SCALAR_CONSTRUCTORS or raw_dotted in _SCALAR_CONSTRUCTORS:
@@ -2258,6 +2404,19 @@ class ModuleCFGTaintEngine:
             af = self._eval_expr(call.args[0], env)
             if af.taint == TAINT_NONE and (af.safe_flags & _UNIVERSAL_SAFE):
                 return VarFact(TAINT_NONE, VAL_TOP, None, af.safe_flags & _UNIVERSAL_SAFE)
+
+        # 3b. next(choices, default) is one of the items or the default
+        if (
+            isinstance(call.func, ast.Name)
+            and call.func.id == "next"
+            and len(call.args) in (1, 2)
+            and not call.keywords
+            and self._builtin_node_is_stable(call.func)
+        ):
+            facts = [self._eval_expr(arg, env) for arg in call.args]
+            item = _item_of(facts[0])
+            if item is not None:
+                return item if len(facts) == 1 else join_fact(item, facts[1])
 
         # 4. Sink-specific sanitizers (clear ONLY their target sink bits!)
         arg_facts = [self._eval_expr(a, env) for a in call.args]
@@ -2334,7 +2493,15 @@ class ModuleCFGTaintEngine:
                 (recv_fact.safe_flags & _UNIVERSAL_SAFE)
                 and all((f.safe_flags & _UNIVERSAL_SAFE) for f in arg_facts + kw_facts)
             ):
-                return FACT_ALLOWLIST_SAFE
+                fixed = all(
+                    f.is_fixed_choice() for f in (recv_fact, *arg_facts, *kw_facts)
+                )
+                return VarFact(
+                    TAINT_NONE,
+                    VAL_TOP,
+                    None,
+                    SAFE_ALLOWLIST | (SAFE_FIXED_CHOICE if fixed else SAFE_NONE),
+                )
             return VarFact(all_taint, VAL_TOP, None, SAFE_NONE)
 
         # String-cleaning methods that preserve safety flags (strip, lower, upper)
@@ -2472,6 +2639,57 @@ class ModuleCFGTaintEngine:
                     return member if isinstance(op, ast.In) else (not member)
         return None
 
+    def _lookup_fact(
+        self, table: ast.AST, env: dict[str, VarFact]
+    ) -> VarFact | None:
+        """What a lookup in a constant mapping returns. Other code can still
+        change a named mapping, so only an inline one is a fixed choice."""
+        if isinstance(table, ast.Dict):
+            values = _literal_dict_values(table)
+            return None if values is None else _one_of(values)
+        name = _dotted_name(table)
+        values = self._resolve_const_dict_values(name, env) if name else None
+        if values is None:
+            return None
+        fact = _one_of(values)
+        return VarFact(fact.taint, fact.val_kind, fact.val, SAFE_ALLOWLIST)
+
+    def _checked_request_read(
+        self, node: ast.AST, env: dict[str, VarFact]
+    ) -> VarFact | None:
+        """The fact a check on this same request field left behind."""
+        if _CHECKED_READS not in env:
+            return None
+        key = request_read_key(node)
+        if key is None:
+            return None
+        fact = env.get(_CHECKED_READ_PREFIX + key)
+        if fact is None:
+            return None
+        default = request_read_default(node)
+        return fact if default is None else join_fact(fact, self._eval_expr(default, env))
+
+    def _narrow_request_read(
+        self, env: dict[str, VarFact], node: ast.AST, fact: VarFact
+    ) -> bool:
+        """``request.args["sort"] in ALLOWED`` vouches for later reads of
+        that field: the parsed request is immutable, and the function neither
+        replaces nor writes to it."""
+        key = request_read_key(node)
+        if key is None or self._writes_request(self._active_func):
+            return False
+        env[_CHECKED_READS] = FACT_SCALAR_SAFE
+        env[_CHECKED_READ_PREFIX + key] = fact
+        return True
+
+    def _writes_request(self, func: ast.AST | None) -> bool:
+        key = id(func)
+        written = self._request_writers.get(key)
+        if written is None:
+            written = func is None or writes_request(func)
+            self._request_writers[key] = written
+        return written
+
     def _resolve_const_dict_values(
         self, name: str, env: dict[str, VarFact] | None = None
     ) -> frozenset | None:
@@ -2498,7 +2716,7 @@ class ModuleCFGTaintEngine:
         if isinstance(node, ast.Name):
             if env is not None and node.id in env:
                 fact = env[node.id]
-                if fact.val_kind == VAL_SET and isinstance(fact.val, frozenset):
+                if fact.val_kind == VAL_COLLECTION:
                     return fact.val, False
                 if fact.val_kind == VAL_DICT_CONST and isinstance(fact.val, tuple):
                     return fact.val[0], False
@@ -2605,6 +2823,10 @@ class ModuleCFGTaintEngine:
     def _apply_narrowing(
         self, env: dict[str, VarFact], cond: ast.AST, holds: bool
     ) -> None:
+        if isinstance(cond, ast.NamedExpr):
+            self._apply_narrowing(env, cond.target, holds)
+            return
+
         # Handle negation: ``not e`` flips ``holds``.
         if isinstance(cond, ast.UnaryOp) and isinstance(cond.op, ast.Not):
             self._apply_narrowing(env, cond.operand, not holds)
@@ -2637,6 +2859,8 @@ class ModuleCFGTaintEngine:
         if isinstance(cond, ast.Compare) and len(cond.ops) == 1:
             op = cond.ops[0]
             left = cond.left
+            if isinstance(left, ast.NamedExpr):
+                left = left.target
             right = cond.comparators[0]
 
             # ``regex.fullmatch(x) is not None`` / ``is None``
@@ -2667,13 +2891,11 @@ class ModuleCFGTaintEngine:
                             # Sound allowlist narrowing! (Never triggers for ``".." not in p``
                             # because ``left`` is a literal constant, NOT a variable, AND
                             # ``in_holds`` is False for ``not in`` when ``holds=True``!)
-                            env[left.id] = VarFact(
-                                TAINT_NONE,
-                                VAL_SET if len(coll) <= _MAX_ALLOW_SET else VAL_TOP,
-                                coll if len(coll) <= _MAX_ALLOW_SET else None,
-                                SAFE_ALLOWLIST,
-                            )
-                        else:
+                            env[left.id] = _one_of(coll)
+                        elif not (
+                            not is_cross_file
+                            and self._narrow_request_read(env, left, _one_of(coll))
+                        ):
                             self._narrow_urlparse_compare(env, left, coll)
                 return
 
@@ -2690,16 +2912,16 @@ class ModuleCFGTaintEngine:
                 ok_r, lit_r = _literal_value(right)
                 if ok_r:
                     if isinstance(left, ast.Name):
-                        # Use SAFE_ALLOWLIST (not SAFE_CONST) because ``left`` is
-                        # still the caller's object (may have custom ``__eq__``/``__str__``).
-                        env[left.id] = VarFact(TAINT_NONE, VAL_CONST, lit_r, SAFE_ALLOWLIST)
+                        env[left.id] = _equal_to(lit_r)
+                        return
+                    if self._narrow_request_read(env, left, _equal_to(lit_r)):
                         return
                     if self._narrow_urlparse_compare(env, left, frozenset((lit_r,))):
                         return
                 ok_l, lit_l = _literal_value(left)
                 if ok_l:
                     if isinstance(right, ast.Name):
-                        env[right.id] = VarFact(TAINT_NONE, VAL_CONST, lit_l, SAFE_ALLOWLIST)
+                        env[right.id] = _equal_to(lit_l)
                         return
                     if self._narrow_urlparse_compare(env, right, frozenset((lit_l,))):
                         return

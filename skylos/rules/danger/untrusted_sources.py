@@ -19,6 +19,8 @@ import ast
 from typing import Any
 from weakref import WeakKeyDictionary
 
+from skylos.rules.danger.value_flow import list_addition
+
 _MODULE_SHARED_CACHE: WeakKeyDictionary[ast.AST, dict[str, Any]] = WeakKeyDictionary()
 
 ROUTE_DECORATOR_NAMES = frozenset(
@@ -158,6 +160,10 @@ def _assign_parts(node: ast.AST) -> tuple[ast.AST | None, list[str]]:
         return node.context_expr, _target_names(targets)
     if isinstance(node, ast.NamedExpr):
         return node.value, _target_names([node.target])
+    added = list_addition(node)
+    if added is not None:
+        name, values = added
+        return values[0], [name]
     return None, []
 
 

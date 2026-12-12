@@ -403,7 +403,7 @@ def _apply_guard(ctx, test, *, negated):
 
 def _step_preceding_stmt(stmt: ast.stmt, ctx: PyRefuteCtx) -> None:
     if isinstance(stmt, ast.If):
-        if _is_exiting_body(stmt.body) and not stmt.orelse:
+        if _is_exiting_body(stmt.body, ctx.resolve) and not stmt.orelse:
             _apply_guard(ctx, stmt.test, negated=True)
             return
         _invalidate_mutated(_all_mutated_in_subtree(stmt), ctx)

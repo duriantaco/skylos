@@ -170,7 +170,7 @@ def test_cfg_is_lazy_outside_xss_sink_scopes(tmp_path, monkeypatch):
         ("SKY-D226", "registered"),
         ("SKY-D228", "page"),
     }
-    assert cfg_scopes == {None, "outer"}
+    assert cfg_scopes == {None, "outer", "page"}
 
 
 def test_scan_does_not_raise_on_exception(monkeypatch, capsys):

@@ -35,6 +35,14 @@ from skylos.rules.danger.danger_fs.filename_match import (
 from skylos.security.receiver_resolution import ReceiverResolver
 from skylos.rules.danger.danger_fs.path_open_modes import PathOpenModes
 from skylos.rules.danger.danger_fs.open_read_evidence import UpdateHandleReads
+from skylos.rules.danger.value_flow import (
+    bound_names as target_names,
+    is_comprehension,
+    kept_operands,
+    list_addition,
+    paired_targets,
+    value_branches,
+)
 from skylos.rules.danger.untrusted_sources import (
     is_traversal_safe_value,
     UntrustedSourceIndex,
@@ -628,7 +636,7 @@ def _is_probable_test_file(file_path):
     )
 
 
-def _is_operator_source(label):
+def is_operator_source(label):
     return any(marker in label for marker in _OPERATOR_SOURCE_MARKERS)
 
 
@@ -752,6 +760,9 @@ class _PathFlowChecker(TaintVisitor):
         self._module_functions = {}
         self._filename_validators = {}
         self._handler_methods = {}
+        # Names that held untrusted data on some path through the scope. The
+        # flow engine decides whether they still do at the point of use.
+        self._possible_stack = [set()]
 
     def visit_Module(self, node):
         self.untrusted_sources = UntrustedSourceIndex(node, follow_local_calls=True)
@@ -837,6 +848,7 @@ class _PathFlowChecker(TaintVisitor):
 
     def _push(self):
         super()._push()
+        self._possible_stack.append(set())
         self.normalized_stack.append(set())
         self.validated_stack.append(set())
         self.file_object_stack.append(set())
@@ -860,6 +872,7 @@ class _PathFlowChecker(TaintVisitor):
     def _pop(self):
         super()._pop()
         for stack in (
+            self._possible_stack,
             self.normalized_stack,
             self.validated_stack,
             self.file_object_stack,
@@ -1047,14 +1060,19 @@ class _PathFlowChecker(TaintVisitor):
             if not name or name in {"self", "cls"}:
                 continue
             if self._is_pytest_tmp_fixture_param(name, fn):
-                self._set(name, False)
+                self._set_trusted_parameter(name)
                 self._set_path_like(name, True)
                 self._set_basename_sanitized(name, False)
                 self._set_symlink_sensitive(name, False)
             else:
+                self._possible_stack[-1].add(name)
                 self._set_path_like(name, False)
                 if name in self._literal_pytest_paths.get(fn, ()):
-                    self._set(name, False)
+                    self._set_trusted_parameter(name)
+
+    def _set_trusted_parameter(self, name):
+        self._set(name, False)
+        self._possible_stack[-1].discard(name)
 
     def _is_pytest_tmp_fixture_param(self, name: str, fn: ast.AST) -> bool:
         if name not in PYTEST_TMP_FIXTURE_NAMES:
@@ -1067,6 +1085,10 @@ class _PathFlowChecker(TaintVisitor):
     def _is_path_like_expr(self, node):
         if _is_path_constructor_call(node):
             return True
+        if isinstance(node, (ast.BoolOp, ast.IfExp, ast.NamedExpr)):
+            return any(
+                self._is_path_like_expr(value) for value, _ in value_branches(node)
+            )
         if isinstance(node, ast.Name):
             return self._get_path_like(node.id)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
@@ -1243,6 +1265,31 @@ class _PathFlowChecker(TaintVisitor):
         return False
 
     def is_tainted(self, node):
+        return self._value_is_tainted(node) and not self._is_fixed_choice(node)
+
+    def _is_fixed_choice(self, node):
+        """An allowlist check leaves the client picking one of the program's
+        own values, so neither traversal nor a planted link is possible."""
+        if not isinstance(node, (ast.Name, ast.Subscript, ast.Call)):
+            return False
+        result = self._current_cfg_result()
+        if result is None or result.aborted_budget:
+            return False
+        fact = result.expr_fact_at(node, node)
+        return fact is not None and fact.is_fixed_choice()
+
+    def _only_fixed_choices(self, node):
+        return not self.is_tainted(node) and any(
+            self._is_fixed_choice(part) and self._value_is_tainted(part)
+            for part in ast.walk(node)
+        )
+
+    def _name_is_tainted(self, node):
+        return (
+            self._get(node.id) or self._may_hold_taint(node)
+        ) and not self._is_fixed_choice(node)
+
+    def _value_is_tainted(self, node):
         if _is_path_name_projection(node) or is_traversal_safe_value(node):
             return False
         if self._is_handler_request_read(node):
@@ -1276,11 +1323,170 @@ class _PathFlowChecker(TaintVisitor):
             qn = _qualified_name(node)
             if qn in {"os.getenv", "os.environ.get", "os.environ.__getitem__"}:
                 return True
+        if isinstance(node, ast.Name) and not self._get(node.id):
+            return self._may_hold_taint(node)
+        branches = value_branches(node)
+        if branches is not None:
+            return self._flow_agrees(node) and any(
+                self._branch_is_tainted(value, tests) for value, tests in branches
+            )
+        if is_comprehension(node):
+            return self._flow_agrees(node) and self._comprehension_is_tainted(node)
         return self._ast_is_tainted(node)
+
+    def _flow_fact_is_tainted(self, node):
+        result = self._current_cfg_result()
+        if result is None or result.aborted_budget:
+            return None
+        fact = result.expr_fact_at(node, node)
+        return None if fact is None else fact.is_tainted_for(self.cfg_sink_mask)
+
+    def _flow_agrees(self, node):
+        return (
+            self._flow_fact_is_tainted(node) is not False
+            or self._mentions_handler_request(node)
+        )
+
+    def _may_hold_taint(self, name):
+        for env, possible in zip(
+            reversed(self.env_stack), reversed(self._possible_stack)
+        ):
+            if name.id in possible:
+                return self._flow_fact_is_tainted(name) is True
+            if name.id in env:
+                return False
+        return False
+
+    def _branch_is_tainted(self, value, tests):
+        validated = set()
+        for test, outcome in tests:
+            validated |= set(self._validation_names(test, outcome))
+        self.branch_validated.append(validated)
+        try:
+            return (
+                self.is_tainted(value)
+                and self._is_the_data(value)
+                and not self._path_is_contained(value)
+            )
+        finally:
+            self.branch_validated.pop()
+
+    def _comprehension_is_tainted(self, node):
+        scope, possible = {}, set()
+        self.env_stack.append(scope)
+        self._possible_stack.append(possible)
+        try:
+            tests = []
+            for generator in node.generators:
+                carried = self._is_the_data(generator.iter)
+                for name in target_names(generator.target):
+                    scope[name] = carried
+                    if carried:
+                        possible.add(name)
+                tests.extend((condition, True) for condition in generator.ifs)
+            return self._branch_is_tainted(node.elt, tests)
+        finally:
+            self.env_stack.pop()
+            self._possible_stack.pop()
+
+    def _is_the_data(self, node):
+        """Untrusted text or items are still in ``node``'s value. A call that
+        looks something up by them (``load_user(user_id)``) returns the
+        program's own data."""
+        if isinstance(node, ast.Name):
+            return self._holds_the_data(node.id)
+        if isinstance(node, (ast.Attribute, ast.Subscript, ast.Await)):
+            return self._is_handler_request_read(node) or self._is_the_data(node.value)
+        if isinstance(node, ast.Call):
+            return self._call_returns_the_data(node)
+        if isinstance(node, ast.BinOp):
+            return self._is_the_data(node.left) or self._is_the_data(node.right)
+        if isinstance(node, ast.JoinedStr):
+            return any(
+                self._is_the_data(part.value)
+                for part in node.values
+                if isinstance(part, ast.FormattedValue)
+            )
+        if is_comprehension(node):
+            return self._comprehension_is_tainted(node)
+        branches = value_branches(node)
+        return branches is not None and any(
+            self._is_the_data(value) for value, _ in branches
+        )
+
+    def _call_returns_the_data(self, call):
+        if self._is_sanitizer_call(call) or self._is_filename_validator_call(call):
+            return False
+        if is_traversal_safe_value(call):
+            return False
+        if self.untrusted_sources.for_function(
+            self._current_function()
+        ).direct_sources_in(call.func):
+            return True
+        return any(self._is_the_data(part) for part in kept_operands(call))
+
+    def _holds_the_data(self, name):
+        for env, possible in zip(
+            reversed(self.env_stack), reversed(self._possible_stack)
+        ):
+            if name in possible:
+                return True
+            if name in env:
+                return False
+        return name == self.request_obj
+
+    def _forget_possible(self, name):
+        for possible in self._possible_stack:
+            possible.discard(name)
+
+    def _is_remote_data(self, value):
+        """``value`` holds data read from a named remote source. A bare helper
+        parameter has no such source: its callers decide what it is."""
+        facts = self.untrusted_sources.for_function(self._current_function())
+        return any(
+            not is_operator_source(source)
+            for source in facts.traversal_sources_in(value)
+        ) and self._is_the_data(value)
+
+    def _note_possible(self, target, value):
+        for part, source in paired_targets(target, value):
+            names = target_names(part)
+            if names and self._is_remote_data(source):
+                self._possible_stack[-1].update(names)
+                for name in names:
+                    self._forget_validation(name)
+
+    def _forget_validation(self, name):
+        self._current_validated().discard(name)
+        for names in self.branch_validated:
+            names.discard(name)
+
+    def visit_For(self, node):
+        self.visit(node.iter)
+        self._note_possible(node.target, node.iter)
+        self._visit_block(node.body)
+        self._visit_block(node.orelse)
+
+    visit_AsyncFor = visit_For
+
+    def visit_NamedExpr(self, node):
+        self.generic_visit(node)
+        self._note_possible(node.target, node.value)
+
+    def visit_Expr(self, node):
+        self.generic_visit(node)
+        added = list_addition(node.value)
+        if added is not None:
+            name, values = added
+            if any(self._is_remote_data(value) for value in values):
+                self._possible_stack[-1].add(name)
 
     def visit_Assign(self, node):
         self._record_safety_tokens(node)
         t = self.is_tainted(node.value)
+        for tgt in node.targets:
+            if isinstance(tgt, ast.Name):
+                self._track_possible(tgt.id, node.value, t)
         path_like = self._is_path_like_expr(node.value)
         archive_kind = self._archive_kind(node.value)
         for tgt in node.targets:
@@ -1303,14 +1509,26 @@ class _PathFlowChecker(TaintVisitor):
                 self._set_os_open_exclusive(
                     tgt.id, self._exclusive_create_flags(node.value)
                 )
+            else:
+                self._note_possible(tgt, node.value)
         self.generic_visit(node)
         for tgt in node.targets:
             self._track_serving_facts(tgt, node.value)
+
+    def _track_possible(self, name, value, tainted):
+        if tainted and self._is_the_data(value):
+            self._possible_stack[-1].add(name)
+        elif self._flow_fact_is_tainted(value):
+            # A check only this rule knows made the value safe, or it is the
+            # result of a lookup. Either way the name lost the data itself.
+            self._forget_possible(name)
 
     def visit_AnnAssign(self, node):
         self._record_safety_tokens(node)
         if node.value:
             t = self.is_tainted(node.value)
+            if isinstance(node.target, ast.Name):
+                self._track_possible(node.target.id, node.value, t)
             path_like = self._is_path_like_expr(node.value)
             if isinstance(node.target, ast.Name):
                 self._set(node.target.id, t)
@@ -1337,6 +1555,7 @@ class _PathFlowChecker(TaintVisitor):
     def visit_AugAssign(self, node):
         self._record_safety_tokens(node)
         self.generic_visit(node)
+        self._note_possible(node.target, node.value)
 
     def visit_If(self, node):
         self._record_safety_tokens(node.test)
@@ -1349,9 +1568,33 @@ class _PathFlowChecker(TaintVisitor):
         self.visit(node.test)
         self._visit_block(node.body, when_true)
         self._visit_block(node.orelse, when_false)
-        if when_false and _body_terminates(node.body):
+        if when_false and self._leaves_function(node.body):
             self._current_validated().update(when_false)
         self._clear_filename_matched(node)
+
+    def _leaves_function(self, body):
+        return _body_terminates(body) and not self._ends_in_replaced_call(body[-1])
+
+    def _ends_in_replaced_call(self, statement):
+        """``statement`` calls something this file itself named ``abort`` or
+        ``exit``, and that something can return."""
+        call = statement.value if isinstance(statement, ast.Expr) else None
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+            return False
+        name = call.func.id
+        function = self._current_function()
+        values = list(self._module_bindings.get(name, ()))
+        if function is not None:
+            values += scope_bindings(function).get(name, ())
+        if any(
+            value is not None
+            and getattr(value, "attr", getattr(value, "id", None))
+            not in _TERMINATING_CALLEES
+            for value in values
+        ):
+            return True
+        helper = self._module_functions.get(name)
+        return helper is not None and not _body_terminates(helper.body)
 
     def _clear_filename_matched(self, node):
         """After a top-level ``if`` that rejects every value but one made of
@@ -1361,11 +1604,12 @@ class _PathFlowChecker(TaintVisitor):
             function is None
             or node.orelse
             or not any(statement is node for statement in function.body)
-            or not _body_terminates(node.body)
+            or not self._leaves_function(node.body)
         ):
             return
         for name in self._filename_matched(node.test, function):
             self._set(name, False)
+            self._forget_possible(name)
 
     def _scope_binding(self, function, name):
         if function is not None:
@@ -1535,7 +1779,7 @@ class _PathFlowChecker(TaintVisitor):
             known = self._filename_validators[name] = validated_return(
                 helper,
                 lambda test: self._filename_matched(test, helper),
-                _body_terminates,
+                self._leaves_function,
             )
         return known
 
@@ -1578,9 +1822,7 @@ class _PathFlowChecker(TaintVisitor):
         if not isinstance(target, ast.Name):
             return
         name = target.id
-        self._current_validated().discard(name)
-        for names in self.branch_validated:
-            names.discard(name)
+        self._forget_validation(name)
         if self._is_normalized_expr(value):
             self.normalized_stack[-1].add(name)
         else:
@@ -1758,11 +2000,15 @@ class _PathFlowChecker(TaintVisitor):
         return False
 
     def _path_is_contained(self, node):
-        tainted_names = [
-            name
-            for name in sorted(_names_in(node))
-            if self._get(name) and not self._get_basename_sanitized(name)
-        ]
+        names = _names_in(node)
+        tainted_names = {
+            child.id
+            for child in ast.walk(node)
+            if isinstance(child, ast.Name)
+            and child.id in names
+            and not self._get_basename_sanitized(child.id)
+            and self._name_is_tainted(child)
+        }
         if not tainted_names:
             return False
         if not all(self._is_validated_name(name) for name in tainted_names):
@@ -1772,7 +2018,7 @@ class _PathFlowChecker(TaintVisitor):
         direct_sources = self.untrusted_sources.for_function(
             self._current_function()
         ).direct_sources_in(node)
-        return not any(not _is_operator_source(source) for source in direct_sources)
+        return not any(not is_operator_source(source) for source in direct_sources)
 
     def _flag_file_response(self, node, canonical):
         keyword, position = FILE_RESPONSE_SINKS[canonical]
@@ -1985,7 +2231,7 @@ class _PathFlowChecker(TaintVisitor):
         )
 
     def _path_needs_symlink_protection(self, node):
-        return (
+        return not self._only_fixed_choices(node) and (
             _is_interpolated_string(node)
             or self.is_tainted(node)
             or self._is_symlink_sensitive_expr(node)
@@ -2174,7 +2420,7 @@ class _PathFlowChecker(TaintVisitor):
         # A direct operator source is independent of unused helper parameters.
         # A derived name cannot establish that independence with this index.
         direct = facts.direct_sources_in(path_expr)
-        if direct and all(_is_operator_source(source) for source in direct):
+        if direct and all(is_operator_source(source) for source in direct):
             used_params = {param.arg for param in params} & _names_in(path_expr)
             if not used_params:
                 return False
@@ -2197,14 +2443,14 @@ class _PathFlowChecker(TaintVisitor):
             else facts.sources_in(path_expr)
         )
         remote_sources = [
-            source for source in all_sources if not _is_operator_source(source)
+            source for source in all_sources if not is_operator_source(source)
         ]
         if remote_sources:
             if evidence is None:
                 return {}
             evidence["sources"] = (
                 remote_sources
-                + [source for source in all_sources if _is_operator_source(source)]
+                + [source for source in all_sources if is_operator_source(source)]
             )[:4]
             if evidence["source"] != remote_sources[0]:
                 evidence["source"] = remote_sources[0]
@@ -2245,7 +2491,7 @@ class _PathFlowChecker(TaintVisitor):
         is_interp = _is_interpolated_string(path_expr)
         is_tainted = self.is_tainted(path_expr)
 
-        if not (is_interp or is_tainted):
+        if not (is_interp or is_tainted) or self._only_fixed_choices(path_expr):
             return
         if self._path_is_contained(path_expr):
             return
@@ -2604,7 +2850,7 @@ class _ContainmentProbeChecker(_PathFlowChecker):
         if fn is self._probe_target:
             for argument in _function_arguments(fn):
                 if argument not in self._probe_tainted:
-                    self._set(argument, False)
+                    self._set_trusted_parameter(argument)
 
     def visit_Return(self, node):
         if self._current_function() is self._probe_target:

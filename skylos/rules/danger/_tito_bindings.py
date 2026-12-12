@@ -14,14 +14,14 @@ from skylos.rules.danger._cross_file_target import (
     module_import_map,
 )
 from skylos.rules.danger._literal_tables import LiteralTables
-from skylos.rules.danger._tito_guards import SAFE_FULL_SANITIZERS
+from skylos.rules.danger._tito_guards import SAFE_BUILTINS
 from skylos.rules.danger.builtin_bindings import builtin_references
 from skylos.rules.danger.danger_cmd.cmd_flow import shell_data_calls
 from skylos.rules.danger.import_proof import provider_binding_is_stable
 from skylos.rules.danger.module_namespace import module_name_for, module_rebinding
 from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
 
-_BUILTINS = SAFE_FULL_SANITIZERS | {"str", "repr", "bytes", "open", "frozenset"}
+_BUILTINS = SAFE_BUILTINS | {"str", "repr", "bytes", "open", "frozenset"}
 _NATIVE_ROOTS = frozenset(
     {
         "builtins",
@@ -48,6 +48,11 @@ _NATIVE_ROOTS = frozenset(
         "tornado",
         "tempfile",
         "ipaddress",
+        "sys",
+        "uuid",
+        "bottle",
+        "flask_restful",
+        "flask_restx",
     }
 )
 
