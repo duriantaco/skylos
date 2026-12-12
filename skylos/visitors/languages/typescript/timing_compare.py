@@ -28,6 +28,7 @@ token/hash (``location.hash``, ``SyntaxKind.FooToken``) stay quiet.
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 
 _EQUALITY = frozenset({"==", "===", "!=", "!=="})
 _FUNCTION_TYPES = frozenset(
@@ -161,6 +162,105 @@ def _skip_nested(node, root) -> bool:
     return node is not root and node.type in _FUNCTION_TYPES
 
 
+class _EnclosingFunctions:
+    """Every function of a file in source order with the one around it.
+    Asking the parser for each parent in turn starts over from the root."""
+
+    def __init__(self, root):
+        self.functions: list[tuple[object, int | None]] = []
+        self._starts: list[int] = []
+        stack = [(root, None)]
+        while stack:
+            node, outer = stack.pop()
+            if node.type in _FUNCTION_TYPES:
+                self.functions.append((node, outer))
+                self._starts.append(node.start_byte)
+                outer = len(self.functions) - 1
+            stack.extend((child, outer) for child in reversed(node.children))
+
+    def innermost(self, node) -> int | None:
+        index = bisect_right(self._starts, node.start_byte) - 1
+        while index is not None and index >= 0:
+            function, outer = self.functions[index]
+            if self._contains(function, node):
+                return index
+            index = outer
+        return None
+
+    @staticmethod
+    def _contains(function, node) -> bool:
+        if function.end_byte < node.end_byte or function.id == node.id:
+            return False
+        if (function.start_byte, function.end_byte) != (node.start_byte, node.end_byte):
+            return True
+        parent = node.parent
+        while parent is not None and parent.id != function.id:
+            parent = parent.parent
+        return parent is not None
+
+
+class _MemberWrites:
+    """What one function copies and stores: ``aliases`` of ``const a = b`` and
+    ``members`` of ``o.field = v`` and ``Object.assign(o, {field: v})``, each
+    with where it starts. Read once, however many members are compared."""
+
+    def __init__(self, source: bytes, body):
+        self.source = source
+        self.aliases: list[tuple[int, str, str]] = []
+        self.members: dict[str, list[tuple[int, str, object]]] = {}
+        stack = [body] if body is not None else []
+        while stack:
+            current = stack.pop()
+            if _skip_nested(current, body):
+                continue
+            if current.type == "variable_declarator":
+                self._alias(current)
+            elif current.type == "assignment_expression":
+                self._assignment(current)
+            elif current.type == "call_expression":
+                self._object_assign(current)
+            stack.extend(current.children)
+
+    def _alias(self, node) -> None:
+        name = node.child_by_field_name("name")
+        value = _unwrap(node.child_by_field_name("value"))
+        if name is None or value is None:
+            return
+        if name.type == value.type == "identifier":
+            self.aliases.append(
+                (node.start_byte, _text(self.source, name), _text(self.source, value))
+            )
+
+    def _store(self, node, owner, field: str, value) -> None:
+        entry = (node.start_byte, _text(self.source, owner), value)
+        self.members.setdefault(field, []).append(entry)
+
+    def _assignment(self, node) -> None:
+        left = _unwrap(node.child_by_field_name("left"))
+        if left is None or left.type != "member_expression":
+            return
+        owner = _unwrap(left.child_by_field_name("object"))
+        field = left.child_by_field_name("property")
+        if owner is not None and owner.type == "identifier" and field is not None:
+            value = node.child_by_field_name("right")
+            self._store(node, owner, _text(self.source, field), value)
+
+    def _object_assign(self, node) -> None:
+        callee = _unwrap(node.child_by_field_name("function"))
+        if callee is None or _text(self.source, callee) != "Object.assign":
+            return
+        arguments = node.child_by_field_name("arguments")
+        values = [_unwrap(c) for c in (arguments.named_children if arguments else [])]
+        for source_object in values[1:]:
+            if source_object is None or source_object.type != "object":
+                continue
+            for pair in source_object.named_children:
+                key = pair.child_by_field_name("key") if pair.type == "pair" else None
+                if key is not None and values[0] is not None:
+                    field = _text(self.source, key).strip("'\"")
+                    self._store(node, values[0], field, pair.child_by_field_name("value"))
+
+
 class _TimingAnalysis:
     def __init__(self, root, source: bytes, bindings, environment_lookup):
         self.root = root
@@ -168,15 +268,16 @@ class _TimingAnalysis:
         self.bindings = bindings
         self._environment_lookup = environment_lookup
         self._scope_cache: dict[int, dict[str, list]] = {}
+        self._writes_cache: dict[int, _MemberWrites] = {}
+        self._enclosing = _EnclosingFunctions(root)
 
     # -- scopes -------------------------------------------------------------
 
     def _scopes(self, node):
-        current = node.parent
-        while current is not None:
-            if current.type in _FUNCTION_TYPES:
-                yield current
-            current = current.parent
+        index = self._enclosing.innermost(node)
+        while index is not None:
+            function, index = self._enclosing.functions[index]
+            yield function
         yield self.root
 
     def _declarations(self, scope) -> dict[str, list]:
@@ -801,76 +902,25 @@ class _TimingAnalysis:
         )
         if function is None:
             return False
+        earlier = node.start_byte
+        writes = self._secret_writes(function)
         names = {root_name}
-        body = function.child_by_field_name("body")
-        if body is None:
-            return False
-        nodes = []
-        stack = [body]
-        while stack:
-            current = stack.pop()
-            if _skip_nested(current, body):
-                continue
-            if current.start_byte >= node.start_byte:
-                stack.extend(current.children)
-                continue
-            nodes.append(current)
-            stack.extend(current.children)
-        for current in nodes:
-            if current.type == "variable_declarator":
-                name = current.child_by_field_name("name")
-                value = _unwrap(current.child_by_field_name("value"))
-                if (
-                    name is not None
-                    and name.type == "identifier"
-                    and value is not None
-                    and value.type == "identifier"
-                    and _text(self.source, value) in names
-                ):
-                    names.add(_text(self.source, name))
-        for current in nodes:
-            if current.type == "assignment_expression":
-                left = _unwrap(current.child_by_field_name("left"))
-                if left is None or left.type != "member_expression":
-                    continue
-                obj = _unwrap(left.child_by_field_name("object"))
-                prop = left.child_by_field_name("property")
-                if (
-                    obj is not None
-                    and obj.type == "identifier"
-                    and _text(self.source, obj) in names
-                    and prop is not None
-                    and _text(self.source, prop) == field
-                    and "strong"
-                    in self.classify(current.child_by_field_name("right"), depth + 1)
-                ):
-                    return True
-            elif current.type == "call_expression":
-                callee = _unwrap(current.child_by_field_name("function"))
-                if callee is None or _text(self.source, callee) != "Object.assign":
-                    continue
-                args = current.child_by_field_name("arguments")
-                values = [c for c in (args.named_children if args else [])]
-                if not values or _text(self.source, _unwrap(values[0])) not in names:
-                    continue
-                for source_object in values[1:]:
-                    source_object = _unwrap(source_object)
-                    if source_object is None or source_object.type != "object":
-                        continue
-                    for pair in source_object.named_children:
-                        if pair.type != "pair":
-                            continue
-                        key = pair.child_by_field_name("key")
-                        if (
-                            key is not None
-                            and _text(self.source, key).strip("'\"") == field
-                            and "strong"
-                            in self.classify(
-                                pair.child_by_field_name("value"), depth + 1
-                            )
-                        ):
-                            return True
-        return False
+        for start, alias, value in writes.aliases:
+            if start < earlier and value in names:
+                names.add(alias)
+        return any(
+            start < earlier
+            and owner in names
+            and "strong" in self.classify(value, depth + 1)
+            for start, owner, value in writes.members.get(field, ())
+        )
+
+    def _secret_writes(self, function) -> _MemberWrites:
+        writes = self._writes_cache.get(function.id)
+        if writes is None:
+            writes = _MemberWrites(self.source, function.child_by_field_name("body"))
+            self._writes_cache[function.id] = writes
+        return writes
 
     # -- verdict ------------------------------------------------------------
 

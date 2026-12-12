@@ -565,6 +565,7 @@ class TypeScriptCore:
         self._self_ref_index: (
             dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None
         ) = None
+        self._bundler_plugin_objects: dict[int, bool] = {}
         self._dependency_bindings: set[str] | None = None
         self._path_bindings: tuple[set[str], set[str]] | None = None
         self._class_bases: dict[str, str] | None = None
@@ -1388,6 +1389,13 @@ class TypeScriptCore:
         return None
 
     def _is_bundler_plugin_object(self, object_node) -> bool:
+        known = self._bundler_plugin_objects.get(object_node.id)
+        if known is None:
+            known = self._names_a_bundler_plugin(object_node)
+            self._bundler_plugin_objects[object_node.id] = known
+        return known
+
+    def _names_a_bundler_plugin(self, object_node) -> bool:
         has_name = False
         has_hook = False
 
