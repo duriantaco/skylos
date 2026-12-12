@@ -16,8 +16,11 @@ import string
 
 from .import_proof import provider_binding_is_stable
 from .logging_objects import (
+    PROCESS_TYPES,
     ProjectClass,
+    builds_mapping,
     builds_object,
+    gives_back_input,
     names_credential,
     project_classes,
     returns_content,
@@ -176,7 +179,9 @@ _MASKED_TYPES = frozenset(
 @dataclass(frozen=True)
 class _Value:
     """``sources`` show when the value is printed; ``held`` are kept inside an
-    object and show only through one of its members."""
+    object and show only through one of its members. ``given`` are those an
+    object received as text, and ``answer`` marks what an unknown call returned:
+    text or a connection, nothing here tells which."""
 
     sources: frozenset[str] = frozenset()
     api: str | None = None
@@ -187,6 +192,8 @@ class _Value:
     http: str | None = None
     text: bool = False
     held: frozenset[str] = frozenset()
+    given: frozenset[str] = frozenset()
+    answer: bool = False
     cls: ProjectClass | None = None
 
 
@@ -209,10 +216,50 @@ def _fields_of(value):
     return _Value(sources=value.sources | value.held)
 
 
+def _given(values):
+    """The credentials among ``values`` that are text or sit in a container. A
+    connection or a reply keeps its credential to itself."""
+    return _combined(
+        value
+        for value in values
+        if not (value.held or value.answer or value.http is not None)
+    ).sources
+
+
 def _element(iterable):
     """What a loop over ``iterable`` yields. An object built from a credential
-    yields its answers, not the credential."""
-    return _UNKNOWN if iterable.held else _Value(sources=iterable.sources)
+    yields its answers and a mapping its names, not the credential."""
+    if iterable.held or iterable.pairs is not None:
+        return _UNKNOWN
+    columns = _columns([row.items for row in iterable.items or ()])
+    return _sequence(columns) if columns else _Value(sources=iterable.sources)
+
+
+def _columns(rows):
+    """``(name, value)`` rows of one length, joined position by position."""
+    if not all(rows) or len({len(row) for row in rows}) != 1:
+        return []
+    return [_combined(column) for column in zip(*rows)]
+
+
+def _with_field(base, name, value):
+    """``base`` after ``base.name = value``."""
+    fields = dict(base.fields or ())
+    inherited = base.sources - _combined(fields.values()).sources
+    fields[name] = value
+    stored = _combined(fields.values()).sources
+    printed = base.cls is None or base.cls.prints_fields
+    return _Value(
+        sources=inherited | stored if printed else inherited,
+        fields=tuple(fields.items()),
+        held=base.held if printed else base.held | stored,
+        given=base.given,
+        cls=base.cls,
+    )
+
+
+def _named_fields(keyword_args):
+    return {name: value for name, value in keyword_args if name is not None}
 
 
 def _sequence(values):
@@ -223,6 +270,16 @@ def _sequence(values):
 def _mapping(pairs):
     pairs = tuple(dict(pairs).items())
     return _Value(sources=_combined(v for _, v in pairs).sources, pairs=pairs)
+
+
+def _view(mapping, method):
+    """What ``keys()``, ``values()`` or ``items()`` of a known mapping lists."""
+    if method == "values":
+        return _sequence(value for _, value in mapping.pairs)
+    names = [(_Value(literal=name), value) for name, value in mapping.pairs]
+    if method == "keys":
+        return _sequence(name for name, _ in names)
+    return _sequence(_sequence(pair) for pair in names)
 
 
 def _joined(left, right):
@@ -248,6 +305,7 @@ def _joined(left, right):
             sources=left.sources | right.sources,
             fields=fields,
             held=_joined_held(left, right),
+            given=left.given | right.given,
             cls=left.cls if left.cls is right.cls else None,
         )
     carriers = [value for value in (left, right) if value.sources]
@@ -255,6 +313,7 @@ def _joined(left, right):
         sources=left.sources | right.sources,
         text=bool(carriers) and all(value.text for value in carriers),
         held=_joined_held(left, right),
+        answer=left.answer or right.answer,
     )
 
 
@@ -478,18 +537,7 @@ class _LoggingFlow:
                         base, sources=base.sources | value.sources
                     )
             elif base is not _UNKNOWN:
-                fields = dict(base.fields or ())
-                inherited = base.sources - _combined(fields.values()).sources
-                fields[target.attr] = value
-                self._replace(
-                    base,
-                    _Value(
-                        sources=inherited | _combined(fields.values()).sources,
-                        fields=tuple(fields.items()),
-                        held=base.held,
-                        cls=base.cls,
-                    ),
-                )
+                self._replace(base, _with_field(base, target.attr, value))
         elif isinstance(target, ast.Subscript):
             base, key = self.expr(target.value), self.expr(target.slice).literal
             if base.pairs is not None and key is not None:
@@ -660,6 +708,9 @@ class _LoggingFlow:
         carried = base.sources | base.held
         if not base.held or names_credential(name):
             return _Value(sources=carried)
+        declared = base.cls is not None and name in base.cls.attributes
+        if base.given and gives_back_input(name) and not declared:
+            return _Value(sources=base.given)
         return _Value(held=carried)
 
     def _call_inputs(self, node):
@@ -754,24 +805,16 @@ class _LoggingFlow:
         if api in {"builtins.str", "builtins.repr", "builtins.ascii", "json.dumps"}:
             return _combined(args[:1])
         if api == "builtins.dict":
-            result = _mapping(())
-            for value in args:
-                result = self._mapping_update(result, value)
-            for key, value in keyword_args:
-                result = self._mapping_update(
-                    result, value if key is None else _mapping([(key, value)])
-                )
-            return result
+            return self._dictionary(args, keyword_args)
         if api in {"builtins.list", "builtins.tuple", "builtins.set"}:
             return _combined(args + list(keywords.values()))
         if builds_object(node.func, api) and _carried(passed):
             return self._built_object(node, api, args, keyword_args)
         if isinstance(node.func, ast.Attribute):
             method = node.func.attr
-            if base.cls is not None and method in base.cls.methods:
-                returned = self._method_result(
-                    base, base.cls.methods[method], args, keyword_args
-                )
+            owner, found = self._readable_method(node.func, base)
+            if found is not None:
+                returned = self._method_result(owner, found, args, keyword_args)
                 if returned is not None:
                     return returned
             if base.http == _HTTP_CLIENT and method in _HTTP_CLIENT_METHODS:
@@ -814,6 +857,8 @@ class _LoggingFlow:
                 return dict(base.pairs).get(
                     args[0].literal, args[1] if len(args) > 1 else _UNKNOWN
                 )
+            if method in {"items", "keys", "values"} and base.pairs is not None:
+                return _view(base, method)
             if method in {"append", "extend", "insert"} and base.items is not None:
                 value = args[-1] if args else _UNKNOWN
                 elements = list(base.items)
@@ -856,13 +901,42 @@ class _LoggingFlow:
                 "upper",
             }:
                 return _Value(sources=base.sources, text=base.text)
-            return _combined([self._answer(base, method)] + passed)
+            handed_back = self._handed_back(base, method, args, keywords)
+            if handed_back is not None:
+                return handed_back
+            return replace(
+                _combined([self._answer(base, method)] + passed), answer=True
+            )
         # A helper called redact(), hash(), or sanitize() is not proof that its
         # result omits the credential. Keep unknown transforms reviewable.
         helper = self._helper(node)
         if helper is not None:
             return self._helper_result(helper, args, keyword_args)
-        return _combined(args + list(keywords.values()))
+        return replace(_combined(args + list(keywords.values())), answer=True)
+
+    def _dictionary(self, args, keyword_args):
+        result = _mapping(())
+        for value in args:
+            result = self._mapping_update(result, value)
+        for key, value in keyword_args:
+            result = self._mapping_update(
+                result, value if key is None else _mapping([(key, value)])
+            )
+        return result
+
+    def _readable_method(self, func, base):
+        """The object ``func`` is called on and the method it reaches."""
+        if base.cls is not None:
+            return base, base.cls.methods.get(func.attr)
+        called = func.value.func if isinstance(func.value, ast.Call) else None
+        if getattr(called, "id", None) != "super" or not self._helper_stack:
+            return base, None
+        caller = self._helper_stack[-1]
+        spec = caller.args.posonlyargs + caller.args.args
+        owner = self.values.get(spec[0].arg, _UNKNOWN) if spec else _UNKNOWN
+        if owner.cls is None:
+            return base, None
+        return owner, owner.cls.supers.get(id(caller), {}).get(func.attr)
 
     @staticmethod
     def _answer(base, method):
@@ -872,26 +946,54 @@ class _LoggingFlow:
             return _Value(sources=carried)
         if not base.held and returns_content(method):
             return base
+        if base.held and gives_back_input(method):
+            return _Value(sources=base.given)
         return _UNKNOWN
 
+    def _handed_back(self, base, method, args, keywords):
+        """Methods that return the request or the URL an object was built from."""
+        if method == "prepare" and base.given:
+            return replace(base, sources=frozenset())
+        if method == "header_items" and base.held:
+            return self._member(base, "headers")
+        if method == "render_as_string" and _shows_password(args, keywords):
+            return _Value(sources=base.sources | base.given)
+        return None
+
     def _built_object(self, node, api, args, keyword_args):
-        carried = _carried(args + [value for _, value in keyword_args])
+        passed = args + [value for _, value in keyword_args]
+        carried = _carried(passed)
         if api in _MASKED_TYPES:
             return _Value(held=carried)
-        fields = {name: value for name, value in keyword_args if name is not None}
         cls = self._own_definition(node, self.classes)
-        if cls is None:
-            return _Value(sources=carried, held=carried, fields=tuple(fields.items()))
-        fields = {**dict(zip(cls.parameters, args)), **fields}
+        if cls is not None:
+            fields = self._own_fields(cls, args, keyword_args)
+            shown = carried if cls.prints_fields else frozenset()
+        elif builds_mapping(node.func) and (
+            entries := self._dictionary(args, keyword_args)
+        ).pairs is not None:
+            return entries
+        else:
+            fields = _named_fields(keyword_args)
+            if api in PROCESS_TYPES and args:
+                fields["args"] = args[0]
+            shown = carried
+        return _Value(
+            sources=shown,
+            held=carried,
+            given=_given(passed),
+            fields=tuple(fields.items()),
+            cls=cls,
+        )
+
+    def _own_fields(self, cls, args, keyword_args):
+        """What each field of a class of this module holds once it is built."""
         if "__init__" in cls.methods:
-            fresh = _Value(fields=())
+            fresh = _Value(fields=(), cls=cls)
             run = self._run(cls.methods["__init__"], [fresh, *args], keyword_args)
             if run is not None:
-                fields = dict(run[1].fields or ())
-        shown = carried if cls.prints_fields else frozenset()
-        return _Value(
-            sources=shown, held=carried, fields=tuple(fields.items()), cls=cls
-        )
+                return dict(run[1].fields or ())
+        return {**dict(zip(cls.parameters, args)), **_named_fields(keyword_args)}
 
     def _method_result(self, base, method, args, keyword_args):
         if method in self._helper_stack or len(self._helper_stack) >= _HELPER_DEPTH:
@@ -899,7 +1001,10 @@ class _LoggingFlow:
         run = self._run(method, [base, *args], keyword_args)
         if run is None:
             return None
-        return self._narrowed(run[0], [base, *args, *(v for _, v in keyword_args)])
+        returned, changed = run
+        if changed is not base:
+            self._replace(base, changed)
+        return self._narrowed(returned, [changed, *args, *(v for _, v in keyword_args)])
 
     def _own_definition(self, node, table):
         """The module's own function or class ``node`` calls, when its name
@@ -951,10 +1056,8 @@ class _LoggingFlow:
         the end, or ``None`` when these arguments do not fit it."""
         spec = helper.args
         positional = spec.posonlyargs + spec.args
-        named = {p.arg for p in spec.args + spec.kwonlyargs}
-        if len(args) > len(positional) or any(
-            name not in named for name, _ in keyword_args
-        ):
+        received = self._received(spec, args, keyword_args)
+        if received is None:
             return None
         saved = (self.values, self.symbol, self.function, self.findings)
         base = self.values
@@ -967,10 +1070,7 @@ class _LoggingFlow:
             local.visit(statement)
         for name in local.names | {p.arg for p in positional + spec.kwonlyargs}:
             self.values[name] = _Value()
-        for parameter, value in zip(positional, args):
-            self.values[parameter.arg] = value
-        for name, value in keyword_args:
-            self.values[name] = value
+        self.values.update(received)
         self.function, self.symbol = helper, helper.name
         self._helper_stack.append(helper)
         self._returns.append([])
@@ -982,6 +1082,23 @@ class _LoggingFlow:
             self._returns.pop()
             self._helper_stack.pop()
             self.values, self.symbol, self.function, self.findings = saved
+
+    def _received(self, spec, args, keyword_args):
+        """The value of each parameter given one, or ``None`` when these
+        arguments do not fit."""
+        positional = spec.posonlyargs + spec.args
+        named = {p.arg for p in spec.args + spec.kwonlyargs}
+        surplus = args[len(positional) :]
+        extra = [pair for pair in keyword_args if pair[0] not in named]
+        if (surplus and spec.vararg is None) or (extra and spec.kwarg is None):
+            return None
+        received = {p.arg: value for p, value in zip(positional, args)}
+        received.update(pair for pair in keyword_args if pair[0] in named)
+        if spec.vararg is not None:
+            received[spec.vararg.arg] = _sequence(surplus)
+        if spec.kwarg is not None:
+            received[spec.kwarg.arg] = self._dictionary([], extra)
+        return received
 
     def _mapping_update(self, base, value):
         pairs = value.pairs
@@ -1232,6 +1349,12 @@ class _LoggingFlow:
             for child in ast.iter_child_nodes(node):
                 self.expr(child)
         return True
+
+
+def _shows_password(args, keywords):
+    """SQLAlchemy prints ``***`` unless ``hide_password`` is false."""
+    hidden = args[0] if args else keywords.get("hide_password", _UNKNOWN)
+    return hidden.literal is False
 
 
 def _joined_states(values):
