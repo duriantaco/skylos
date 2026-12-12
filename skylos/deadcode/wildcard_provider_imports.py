@@ -53,6 +53,28 @@ def _statements(body):
             yield from _statements(case.body)
 
 
+def _parts(node):
+    """(expression evaluated first, statements it guards) of a compound statement."""
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        yield node.iter, node.body
+    elif isinstance(node, ast.While):
+        yield node.test, node.body
+    elif isinstance(node, (ast.With, ast.AsyncWith)):
+        for item in node.items:
+            yield item.context_expr, []
+        yield None, node.body
+    elif isinstance(node, ast.Match):
+        yield node.subject, []
+        for case in node.cases:
+            yield case.guard, case.body
+    else:
+        yield None, node.body
+        for handler in node.handlers:
+            yield handler.type, handler.body
+        yield None, node.finalbody
+    yield None, getattr(node, "orelse", [])
+
+
 def _star(node):
     return isinstance(node, ast.ImportFrom) and any(
         alias.name == "*" for alias in node.names
@@ -589,6 +611,7 @@ class _WildcardReads:
         collecting=False,
         globals_state=None,
         shadowed=frozenset(),
+        in_function=False,
     ):
         state = dict(state)
         for node in body:
@@ -656,6 +679,7 @@ class _WildcardReads:
                                 collecting=True,
                                 globals_state=globals_state,
                                 shadowed=local_names,
+                                in_function=True,
                             )
                 state[node.name] = frozenset()
             elif isinstance(node, ast.ClassDef):
@@ -702,6 +726,7 @@ class _WildcardReads:
                             collecting=collecting,
                             globals_state=globals_state,
                             shadowed=shadowed,
+                            in_function=in_function,
                         )
                         for branch in branches
                     ]
@@ -736,6 +761,21 @@ class _WildcardReads:
             elif isinstance(node, (ast.Return, ast.Raise)):
                 self.read(node, state, module, collecting)
                 break
+            elif isinstance(node, _UNSUPPORTED) and in_function:
+                # A name that is not local keeps its module binding through
+                # any statement of the function; local names are blank here.
+                for expression, nested in _parts(node):
+                    if expression is not None:
+                        self.read(expression, state, module, collecting)
+                    self.block(
+                        nested,
+                        state,
+                        module,
+                        collecting=collecting,
+                        globals_state=globals_state,
+                        shadowed=shadowed,
+                        in_function=True,
+                    )
             elif isinstance(node, _UNSUPPORTED):
                 # Unsupported control flow may replace a name. Never use a
                 # later read as proof that an earlier wildcard supplied it.
