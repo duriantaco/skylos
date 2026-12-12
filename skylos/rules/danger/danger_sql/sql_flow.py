@@ -14,7 +14,10 @@ from skylos.rules.danger.danger_sql.write_only_collections import (
     WriteOnlyReceiver,
     write_only_methods,
 )
-from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
+from skylos.rules.danger.untrusted_sources import (
+    UntrustedSourceIndex,
+    converted_request_read,
+)
 from skylos.security.receiver_resolution import ReceiverResolver
 from skylos.rules.danger.danger_sql.class_sql_constants import project_class_constants
 
@@ -1056,6 +1059,12 @@ class _SQLFlowChecker(TaintVisitor):
     def _is_numeric_call(self, node: ast.Call) -> bool:
         if self._builtin_called(node) in _NUMERIC_CALLS:
             return True
+        read = converted_request_read(node)
+        if read is not None:
+            conversion, default = read
+            return id(conversion) in self.builtin_names and (
+                default is None or self._is_sql_safe_text(default)
+            )
         return self._resolved_call_name(node.func) in _NUMERIC_MODULE_CALLS
 
     def _is_identifier_quote_call(self, node: ast.Call) -> bool:

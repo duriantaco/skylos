@@ -433,8 +433,9 @@ class _XSSFlowChecker(TaintVisitor):
         self._has_api_patching = has_mock_api_patching(tree)
         self._project_root = project_root
         self._cfg_scopes: set[ast.AST | None] | None = None
-        # (function, name) pairs that held unescaped data on some path.
-        self._once_raw: set[tuple[int, str]] = set()
+        # (function, name) pairs the flow engine decides: they held unescaped
+        # data on some path, or a loop, an unpacking or ``+=`` filled them.
+        self._flow_names: set[tuple[int, str]] = set()
 
     def _may_use_html_taint(self, node: ast.AST) -> bool:
         """Conservative syntax screen for the HTML checks in visit_Call and visit_Return."""
@@ -638,14 +639,14 @@ class _XSSFlowChecker(TaintVisitor):
             self._push()
         self.env_stack[-1][name] = level
         if level == RAW:
-            self._once_raw.add((id(self._current_function()), name))
+            self._flow_names.add((id(self._current_function()), name))
 
     def _still_raw(self, node: ast.Name, scope: _Scope) -> bool:
         """A later assignment on another branch (``if not name: name = "x"``)
         does not clean the branch that kept the untrusted value."""
         return (
             not scope.strict
-            and (id(scope.func), node.id) in self._once_raw
+            and (id(scope.func), node.id) in self._flow_names
             and self._has_remote_source(node, scope)
             and self._cfg_expr_is_tainted(node) is True
         )
@@ -675,7 +676,27 @@ class _XSSFlowChecker(TaintVisitor):
         for target in node.targets:
             if isinstance(target, ast.Name):
                 self._bind_level(target.id, level, node.value)
+            else:
+                self._leave_to_flow(target)
         self.generic_visit(node)
+
+    def visit_AugAssign(self, node):
+        self._leave_to_flow(node.target)
+        self.generic_visit(node)
+
+    def visit_For(self, node):
+        self._leave_to_flow(node.target)
+        self.generic_visit(node)
+
+    visit_AsyncFor = visit_For
+
+    def _leave_to_flow(self, target):
+        function = id(self._current_function())
+        self._flow_names.update(
+            (function, item.id)
+            for item in ast.walk(target)
+            if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)
+        )
 
     def visit_AnnAssign(self, node):
         if node.value is not None and isinstance(node.target, ast.Name):
@@ -686,9 +707,9 @@ class _XSSFlowChecker(TaintVisitor):
     def _bind_level(self, name, level, value):
         self._set(name, level)
         held = (id(self._current_function()), name)
-        if level != RAW and held in self._once_raw and self._cfg_expr_is_tainted(value):
+        if level != RAW and held in self._flow_names and self._cfg_expr_is_tainted(value):
             # An escape only this rule recognises cleaned the value.
-            self._once_raw.discard(held)
+            self._flow_names.discard(held)
 
     def is_tainted(self, node):
         return self._level(node, self._scope()) == RAW
@@ -1687,11 +1708,32 @@ class _XSSFlowChecker(TaintVisitor):
             for field in fields
         )
 
+    def _built_html_failure(self, html: ast.Name, scope: _Scope):
+        """Where request data enters the markup ``html`` was built from, for
+        ``body += f"<li>{item}</li>"`` followed by ``return body``."""
+        if (
+            scope.func is None
+            or not self._has_remote_source(html, scope)
+            or self._cfg_expr_is_tainted(html) is not True
+        ):
+            return None
+        for node in _own_nodes(scope.func):
+            if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                continue
+            targets, value = _binding_flow(node) or ((), None)
+            if html.id in targets and self._has_remote_source(value, scope):
+                failure = self._html_failure(value, scope)
+                if failure is not None:
+                    return failure
+        return None
+
     def visit_Return(self, node: ast.Return):
         if node.value is not None:
             scope = self._scope()
             html = self._returned_html(node.value, scope)
             failure = self._html_failure(html, scope)
+            if failure is None and isinstance(html, ast.Name):
+                failure = self._built_html_failure(html, scope)
             if failure is not None and not self._cfg_expr_proven_safe(
                 html, node, universal_only=True
             ):

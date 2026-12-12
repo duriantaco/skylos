@@ -70,7 +70,10 @@ from skylos.rules.danger.request_reads import (
     request_read_key,
     writes_request,
 )
-from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
+from skylos.rules.danger.untrusted_sources import (
+    UntrustedSourceIndex,
+    converted_request_read,
+)
 
 # ---------------------------------------------------------------------------
 # Sink-typed taint bitmask (join = bitwise OR)
@@ -837,7 +840,7 @@ class ModuleCFGTaintEngine:
             tree,
             _SCALAR_BUILTINS
             | NEVER_RETURNING_BUILTINS
-            | {"isinstance", "next", "str", "frozenset", "set", "tuple"},
+            | {"enumerate", "isinstance", "next", "str", "frozenset", "set", "tuple"},
         )
 
         self._index_module()
@@ -1863,7 +1866,7 @@ class ModuleCFGTaintEngine:
     # -----------------------------------------------------------------------
     def _apply_header(self, header: ast.AST, env: dict[str, VarFact]) -> None:
         if isinstance(header, (ast.For, ast.AsyncFor)):
-            self._bind_target(header.target, self._element_fact(header.iter, env), env)
+            self._bind_loop_target(header.target, header.iter, env)
         elif isinstance(header, (ast.With, ast.AsyncWith)):
             for item in header.items:
                 if item.optional_vars is not None:
@@ -2033,6 +2036,32 @@ class ModuleCFGTaintEngine:
             or not all(fact.safe_flags & _UNIVERSAL_SAFE for fact in added)
         ):
             env[recv] = VarFact(added_taint, VAL_TOP, None, SAFE_NONE)
+
+    def _bind_loop_target(
+        self, target: ast.AST, iterable: ast.AST, env: dict[str, VarFact]
+    ) -> None:
+        """Bind what a loop yields; ``enumerate`` yields a number first."""
+        self._bind_target(target, self._element_fact(iterable, env), env)
+        if (
+            isinstance(target, (ast.Tuple, ast.List))
+            and len(target.elts) == 2
+            and isinstance(target.elts[0], ast.Name)
+            and isinstance(iterable, ast.Call)
+            and isinstance(iterable.func, ast.Name)
+            and iterable.func.id == "enumerate"
+            and self._builtin_node_is_stable(iterable.func)
+        ):
+            env[target.elts[0].id] = FACT_SCALAR_SAFE
+
+    def _converted_request_value(
+        self, call: ast.Call, env: dict[str, VarFact]
+    ) -> VarFact | None:
+        read = converted_request_read(call)
+        if read is None or not self._builtin_node_is_stable(read[0]):
+            return None
+        if read[1] is None:
+            return FACT_SCALAR_SAFE
+        return join_fact(FACT_SCALAR_SAFE, self._eval_expr(read[1], env))
 
     def _bind_target(
         self, target: ast.AST, fact: VarFact, env: dict[str, VarFact]
@@ -2269,7 +2298,7 @@ class ModuleCFGTaintEngine:
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
             inner = dict(env)
             for gen in node.generators:
-                self._bind_target(gen.target, self._element_fact(gen.iter, inner), inner)
+                self._bind_loop_target(gen.target, gen.iter, inner)
                 for condition in gen.ifs:
                     self._bind_condition_names(condition, inner)
                     self._apply_narrowing(inner, condition, True)
@@ -2345,6 +2374,9 @@ class ModuleCFGTaintEngine:
         read_fact = self._checked_request_read(call, env)
         if read_fact is not None:
             return read_fact
+        converted = self._converted_request_value(call, env)
+        if converted is not None:
+            return converted
 
         # 1. Explicit untrusted input sources
         if isinstance(call.func, ast.Name) and call.func.id in _UNTRUSTED_CALL_SOURCES:

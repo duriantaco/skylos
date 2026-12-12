@@ -543,6 +543,29 @@ def _plain_parser_factory(func, bindings, module_values):
     return True
 
 
+def converted_request_read(call: ast.AST) -> tuple[ast.Name, ast.AST | None] | None:
+    """``request.args.get("page", 1, type=int)`` gives a number, or its default
+    when the text does not convert. Returns the conversion and the default; the
+    caller checks that the conversion is the builtin."""
+    if not isinstance(call, ast.Call) or len(call.args) > 2:
+        return None
+    parts = _dotted(call.func).split(".")
+    if len(parts) != 3 or parts[0] != "request" or parts[2] != "get":
+        return None
+    options = {keyword.arg: keyword.value for keyword in call.keywords}
+    conversion = options.get("type")
+    if (
+        parts[1] not in {"args", "form", "values", "cookies", "headers"}
+        or set(options) - {"type", "default"}
+        or any(isinstance(arg, ast.Starred) for arg in call.args)
+        or not isinstance(conversion, ast.Name)
+        or conversion.id not in {"int", "float", "bool"}
+    ):
+        return None
+    default = call.args[1] if len(call.args) == 2 else options.get("default")
+    return conversion, default
+
+
 def _call_source(node: ast.Call, cli_parser_names=frozenset()) -> str | None:
     name = _dotted(node.func)
     if name in SOURCE_CALLS:
