@@ -8,7 +8,7 @@ from skylos.cicd.review import filter_findings_to_diff
 from skylos.core.safe_cache_io import write_text_no_symlink
 from skylos.security.injection_scanner import scan_file
 
-ZW, BOM = "​", "﻿"
+ZW, BOM = "\u200b", "\ufeff"
 A = "а"
 LIST = [f"p{A}y{word}" for word in ("pal", "ment", "day", "out", "roll", "back")]
 
@@ -76,7 +76,7 @@ def test_line_numbers_hold_after_a_form_feed(tmp_path):
     "name,content",
     [
         ("data/feed.json", f'{{"rows": [{{"name{ZW}": "x"}}]}}\n'),
-        ("data/feed.json", f'{{"{BOM}id": 4}}\n'),
+        ("data/feed.json", f'{{"id{BOM}": 4}}\n'),
         ("tsconfig.json", f'{{\n  // checks\n  "strict{ZW}": true\n}}\n'),
         ("package.json", f'{{"dependencies": {{"left-pad{ZW}": "1.0.0"}}}}\n'),
         ("package.json", f'{{"scripts": {{"test{ZW}": "jest"}}}}\n'),
