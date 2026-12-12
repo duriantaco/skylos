@@ -65,6 +65,11 @@ from skylos.rules.danger.module_namespace import (
     module_rebinding,
 )
 from skylos.rules.danger.import_proof import provider_binding_is_stable
+from skylos.rules.danger.terminal_prompt import (
+    TERMINAL_INPUT_CALLS,
+    is_terminal_prompt,
+    replaces_terminal_input,
+)
 from skylos.rules.danger.untrusted_sources import (
     REQUEST_ANNOTATIONS,
     REQUEST_NAMES,
@@ -1342,6 +1347,7 @@ class _Project:
         self._import_maps = {}
         self._launch = None
         self._operator_stdin = None
+        self._operator_prompts = None
         self._constant_tables = {}
         self._store_cache = {}
         self._returned = {}
@@ -3276,7 +3282,10 @@ class _Project:
                 continue
             for call, scope in unit.calls:
                 values = self.values(unit, scope, call.func)
-                if not values or not any(value.kind == "ext" and value.name in _PROCESS_LAUNCHES for value in values):
+                if not _feeds_process_input(call) and not any(
+                    value.kind == "ext" and value.name in _PROCESS_LAUNCHES
+                    for value in values or ()
+                ):
                     continue
                 for argument in [*call.args, *[keyword.value for keyword in call.keywords]]:
                     tracer.work = 0
@@ -3454,6 +3463,26 @@ class _Project:
                     return False
         self._operator_stdin = True
         return True
+
+    def operator_prompts(self):
+        """``input("File: ")`` is answered by whoever runs the program.
+
+        The web or tool entry points that make a bare stdin read ambiguous do
+        not matter here: a remote caller never sees the terminal. Replaced
+        input, or a launch that feeds untrusted data to another program,
+        leaves the source untrusted."""
+        if self._operator_prompts is None:
+            self._operator_prompts = (
+                self.complete
+                and not self.truncated
+                and not any(
+                    replaces_terminal_input(unit.tree)
+                    for unit in self.units
+                    if not unit.is_test
+                )
+                and not self.launches_with_untrusted_arguments()
+            )
+        return self._operator_prompts
 
     def _cli_decorator(self, unit, fn, decorator):
         """A ``@<group>.command`` decorator is a command line when the group
@@ -5486,6 +5515,14 @@ class _Tracer:
         func = node.func
         for name in names:
             if name in _STDIN_CALLS:
+                if (
+                    name in TERMINAL_INPUT_CALLS
+                    and is_terminal_prompt(node)
+                    and self.project.operator_prompts()
+                ):
+                    return _Facts.leaf(
+                        OPERATOR, _step(unit, node, f"terminal prompt `{name}()`")
+                    )
                 if not self._native_stdin(unit, name):
                     return _Facts.leaf(
                         UNTRUSTED,
@@ -8297,6 +8334,18 @@ def _evidence(chain, finding):
     }
 
 
+def _feeds_process_input(call):
+    """``proc.communicate(data)`` or ``proc.stdin.write(data)``."""
+    func = call.func
+    if not isinstance(func, ast.Attribute):
+        return False
+    return func.attr == "communicate" or (
+        func.attr in {"write", "writelines"}
+        and isinstance(func.value, ast.Attribute)
+        and func.value.attr == "stdin"
+    )
+
+
 def _scan_root(scan_path, project_root):
     if project_root is not None:
         return Path(project_root), None, True
@@ -8330,6 +8379,7 @@ _CONVENTION_SOURCES = (
 _STANDALONE_STDIN_SOURCE = re.compile(
     r"^(?:standard input|`?(?:input|raw_input|sys\.stdin)(?:`|\.|\())"
 )
+_PROMPT_SOURCE = re.compile(r"^`(?:raw_)?input\(\)`$")
 PATH_RULES_TRACED = frozenset({"SKY-D215", "SKY-D324", "SKY-D325"})
 
 
@@ -8339,6 +8389,13 @@ def _convention_finding(finding):
     bot?), a parameter called ``request``/``req``, or ``x.parse_args()`` on a
     parser the file alone cannot type (argparse reads the command line, a
     ``reqparse`` parser reads the HTTP request)."""
+    patterns = _CONVENTION_SOURCES
+    if finding.get("symbol") in {None, "<module>"}:
+        patterns += (_STANDALONE_STDIN_SOURCE,)
+    return _sources_match(finding, patterns)
+
+
+def _sources_match(finding, patterns):
     if finding.get("rule_id") not in PATH_RULES_TRACED:
         return False
     metadata = finding.get("metadata")
@@ -8349,12 +8406,7 @@ def _convention_finding(finding):
         return False
     sources = evidence.get("sources") or [evidence.get("source")]
     sources = [source for source in sources if source]
-    if not sources:
-        return False
-    patterns = _CONVENTION_SOURCES
-    if finding.get("symbol") in {None, "<module>"}:
-        patterns += (_STANDALONE_STDIN_SOURCE,)
-    return all(
+    return bool(sources) and all(
         isinstance(source, str) and any(pattern.match(source) for pattern in patterns)
         for source in sources
     )
@@ -8371,11 +8423,39 @@ def _unsourced_finding(finding):
     return not metadata.get("security_evidence") and not metadata.get("path_source")
 
 
+def _prompt_candidate(finding):
+    """A path finding inside a function whose only sources are ``input()``
+    calls. The file check cannot tell a terminal prompt from a piped read, so
+    the finding stays as it is unless ``_only_prompted`` refutes that source."""
+    return finding.get("symbol") not in {None, "<module>"} and _sources_match(
+        finding, (_PROMPT_SOURCE,)
+    )
+
+
+def _only_prompted(project, finding, status):
+    """The file check names sources from its own file only, so when each
+    ``input()`` there is a terminal prompt, none of them is untrusted."""
+    if status != SAFE or not project.operator_prompts():
+        return False
+    unit = project.by_path.get(Path(str(finding.get("file", ""))).resolve())
+    return unit is not None and all(
+        is_terminal_prompt(node)
+        for node in ast.walk(unit.tree)
+        if isinstance(node, ast.Call) and _callee_leaf(node) in {"input", "raw_input"}
+    )
+
+
+def _callee_leaf(call):
+    func = call.func
+    return func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+
+
 def needs_provenance(finding):
     return (
         is_helper_parameter_finding(finding)
         or _convention_finding(finding)
         or _unsourced_finding(finding)
+        or _prompt_candidate(finding)
     )
 
 
@@ -8422,7 +8502,10 @@ def _resolve(findings, root, files, complete, suppressed):
                 verdict = _failed_verdict(finding, project, resolution_error)
             except (RecursionError, MemoryError, ValueError, TypeError, AttributeError, KeyError, IndexError) as error:
                 verdict = _failed_verdict(finding, project, type(error).__name__)
-        if verdict is None:
+        if verdict is None or (
+            _prompt_candidate(finding)
+            and not _only_prompted(project, finding, verdict[0])
+        ):
             kept.append(finding)
             continue
         status, record, chain = verdict
