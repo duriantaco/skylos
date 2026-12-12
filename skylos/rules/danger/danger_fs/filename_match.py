@@ -9,6 +9,7 @@ A prefix match or a search proves nothing about the rest of the value.
 from __future__ import annotations
 
 import ast
+import copy
 import re
 
 try:
@@ -140,11 +141,30 @@ def rejecting_guards(function, proven_names, terminates):
     return found
 
 
+def _without_outer_try(function: ast.FunctionDef) -> ast.FunctionDef:
+    """The function whose whole body sits in a ``try``, read as that body.
+    What the handlers return must be fixed, so a caught rejection cannot hand
+    the rejected name back."""
+    body = function.body[1:] if ast.get_docstring(function) else function.body
+    if len(body) != 1 or not isinstance(body[0], ast.Try) or body[0].orelse:
+        return function
+    for handler in (*body[0].handlers, *body[0].finalbody):
+        for node in ast.walk(handler):
+            if isinstance(node, ast.Return) and not isinstance(
+                node.value, (ast.Constant, type(None))
+            ):
+                return function
+    inner = copy.copy(function)
+    inner.body = body[0].body
+    return inner
+
+
 def validated_return(function, proven_names, terminates):
     """True when every value ``function`` returns is a name one of its
     top-level guards proved, and nothing rebinds that name afterwards."""
     if not isinstance(function, ast.FunctionDef) or function.decorator_list:
         return False
+    function = _without_outer_try(function)
     guards = rejecting_guards(function, proven_names, terminates)
     if not guards:
         return False
