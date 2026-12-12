@@ -306,3 +306,144 @@ def test_a_private_method_is_only_called_from_its_own_file(tmp_path):
     )
     body = "Vault.make(); Object box = null; unknown(box).open();"
     assert "Vault.open" in unused_methods(tmp_path, body=body, Vault=secret)
+
+
+def unused_next_to_main(tmp_path, main, more):
+    """Unused methods, where every ``Name`` in ``more`` has an ``idle`` one."""
+    classes = {
+        f"{head.split()[0]}.java": (
+            f"package app;\nclass {head} {{\n  {body}\n"
+            "  void idle() { System.out.println(0); }\n}\n"
+        )
+        for head, body in more.items()
+    }
+    source = f"package app;\npublic class Main {main}\n"
+    found = unused(tmp_path, {**classes, "Main.java": source})
+    idle = {f"{head.split()[0]}.idle" for head in more}
+    assert idle <= found
+    return {name for name in found - idle if "." in name}
+
+
+START = "public static void main(String[] args) throws Exception { new Main().go(null); }"
+NODE = "void shut() { System.out.println(1); }"
+EDGE = "void open() { System.out.println(2); }"
+
+
+@pytest.mark.parametrize(
+    "main",
+    [
+        "{ static <Item extends Node> void go(Item a) { a.shut(); }"
+        " public static void main(String[] args) { go(new Node()); } }",
+        "<NodeT extends Node> { NodeT held; void go(NodeT a) { held = a; held.shut(); } "
+        + START
+        + " }",
+        "{ <Item extends Node> void go(Object o) { ((Item) o).shut(); } " + START + " }",
+    ],
+)
+def test_a_type_parameter_stands_for_the_class_it_is_bound_to(tmp_path, main):
+    assert unused_next_to_main(tmp_path, main, {"Node": NODE}) == set()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "for (int i = 0; i < 2; i++) { Edge it = new Edge(); it.open(); } it.shut();",
+        "for (Edge it : new Edge[1]) { it.open(); } it.shut();",
+        "it.shut(); Edge it = new Edge(); it.open();",
+        "try (Edge it = new Edge()) { it.open(); } finally { it.shut(); }",
+        "try (Edge it = new Edge()) { it.open(); } catch (Exception e) { it.shut(); }",
+        "if (o instanceof Edge it) { it.open(); } else { it.shut(); }",
+        "if (!(o instanceof Edge it)) { it.shut(); return; } it.open();",
+        "switch (o) { case Edge it -> it.open(); default -> it.shut(); }",
+        "it.shut(); new Object() { Edge it = new Edge(); void run() { it.open(); } }.run();",
+        "it.shut(); new Object() { Edge it = new Edge(); void run() { this.it.open(); } }.run();",
+    ],
+)
+@pytest.mark.parametrize("inherited", [False, True])
+def test_a_local_hides_a_field_only_where_it_can_be_seen(tmp_path, body, inherited):
+    field = "Node it = new Node();"
+    more = {"Node": NODE, "Edge implements AutoCloseable": EDGE + " public void close() { }"}
+    if inherited:
+        more["Holder"] = field
+    head = "extends Holder {" if inherited else f"{{ {field}"
+    main = f"{head} void go(Object o) throws Exception {{ {body} }} {START} }}"
+    assert unused_next_to_main(tmp_path, main, more) == set()
+
+
+def test_a_local_still_hides_a_field_in_its_own_block(tmp_path):
+    main = "{ Node it = new Node(); void go(Object o) { Edge it = new Edge(); it.open(); } "
+    found = unused_next_to_main(
+        tmp_path, main + START + " }", {"Node": NODE, "Edge": EDGE + " " + NODE}
+    )
+    assert found == {"Node.shut", "Edge.shut"}
+
+
+@pytest.mark.parametrize(
+    ("leaf", "call"),
+    [
+        ("", "leaf.shut();"),
+        ("", "new Leaf().shut();"),
+        ("void use() { super.shut(); }", "leaf.use();"),
+        ("void use() { shut(); }", "leaf.use();"),
+    ],
+)
+@pytest.mark.parametrize("parent", ["Mid", "LeafRecord"])
+def test_a_class_between_that_no_java_file_shows_passes_methods_on(
+    tmp_path, leaf, call, parent
+):
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "Mid.kt").write_text(
+        "package app\nopen class Mid : Node()\n", encoding="utf-8"
+    )
+    more = {"Node": NODE, "Other extends Node": "", "Edge": EDGE}
+    main = (
+        f"{{ static class Leaf extends {parent} {{ {leaf} }}\n"
+        "public static void main(String[] args) { Leaf leaf = new Leaf();"
+        f" {call} System.out.println(leaf); new Other(); new Edge(); new Main().shut(); }}\n"
+        "private void shut() { System.out.println(3); } }"
+    )
+    assert unused_next_to_main(tmp_path, main, more) == {"Edge.open"}
+
+
+def test_a_call_on_a_class_shown_in_full_stays_with_that_class(tmp_path):
+    main = "{ static class Leaf extends Other { } void go(Leaf leaf) { leaf.shut(); new Node(); } "
+    more = {"Node": NODE, "Other": NODE}
+    assert unused_next_to_main(tmp_path, main + START + " }", more) == {"Node.shut"}
+
+
+@pytest.mark.parametrize(
+    ("imported", "call"), [("", "Theme.Dark.css();"), ("import static app.Theme.Dark;", "Dark.css();")]
+)
+def test_a_constant_can_have_the_name_of_a_class(tmp_path, imported, call):
+    theme = (
+        "package app;\nenum Theme {\n  Light, Dark;\n"
+        "  void css() { System.out.println(1); }\n  void idle() { System.out.println(0); }\n}\n"
+    )
+    dark = "package app;\nclass Dark {\n  void hex() { System.out.println(2); }\n}\n"
+    main = (
+        f"package app;\n{imported}\npublic class Main {{\n"
+        f"  public static void main(String[] args) {{ {call} new Dark(); }}\n}}\n"
+    )
+    files = {"Theme.java": theme, "Dark.java": dark, "Main.java": main}
+    assert unused(tmp_path, files) == {"Theme.idle", "Dark.hex"}
+
+
+@pytest.mark.parametrize(
+    ("head", "body", "call"),
+    [
+        ("class Node", "", "new Node() { @Override void draw() { super.shut(); } }.draw();"),
+        ("enum Node", "ONE { @Override void draw() { super.shut(); } };", "Node.ONE.draw();"),
+    ],
+)
+def test_super_in_an_unnamed_class_is_the_class_it_is_made_from(
+    tmp_path, head, body, call
+):
+    node = (
+        f"package app;\n{head} {{\n  {body}\n  void draw() {{ System.out.println(5); }}\n"
+        f"  {NODE}\n  void idle() {{ System.out.println(0); }}\n}}\n"
+    )
+    main = (
+        "package app;\npublic class Main {\n"
+        f"  public static void main(String[] args) {{ {call} }}\n}}\n"
+    )
+    assert unused(tmp_path, {"Node.java": node, "Main.java": main}) == {"Node.idle"}

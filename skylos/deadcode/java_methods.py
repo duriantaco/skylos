@@ -7,7 +7,6 @@ apart by name and number of arguments; classes by simple name.
 
 from __future__ import annotations
 
-import re
 from collections import defaultdict
 
 PREFIX = "~java."
@@ -19,7 +18,6 @@ _SELF = PREFIX + "self:"
 _SUPER = PREFIX + "super:"
 # Marks a capitalised name that may be a class or a constant.
 UNSURE = "?"
-_TYPE_PARAMETER_RE = re.compile(r"[A-Z][A-Z0-9]?")
 
 
 def class_fact(name: str, enclosing: str, bases: list[str]) -> str:
@@ -115,7 +113,7 @@ class JavaMethods:
         if kind == "any":
             return callable_here
         if kind == "super":
-            return self._above(owners.split(","), named)
+            return self._above(owners.split(","), named, callable_here)
         if kind == "type":
             found = self._on_type(owners, named, callable_here)
             return self._imported(owners.removesuffix(UNSURE), found, file)
@@ -135,21 +133,35 @@ class JavaMethods:
     def _on_type(self, type_name: str, named: list, callable_here: list) -> list:
         unsure = type_name.endswith(UNSURE)
         type_name = type_name.removesuffix(UNSURE)
+        found = []
         if type_name in self._classes or type_name in self._derived:
             found = self._among(self._path(type_name), named)
-            if found or type_name not in self._other_languages:
-                return found
-            return callable_here
-        if type_name in self._other_languages or _TYPE_PARAMETER_RE.fullmatch(
-            type_name
-        ):
-            return callable_here
-        # ``REGISTRY.add(item)`` and ``Kind.Open.start()``: perhaps a constant.
-        return callable_here if unsure else []
+        if found:
+            return found
+        # ``REGISTRY.add(item)`` and ``Kind.Open.start()``: perhaps a constant,
+        # even when the project also has a class called ``Open``.
+        undecided = (
+            unsure
+            or type_name in self._other_languages
+            or self._has_unseen_parent(type_name)
+        )
+        return callable_here if undecided else []
 
-    def _above(self, owners: list[str], named: list) -> list:
+    def _has_unseen_parent(self, type_name: str) -> bool:
+        """Whether a project class inherits from a type no Java file declares.
+
+        A Kotlin or generated class in between hides what it inherits itself.
+        """
+        return type_name in self._classes and not (
+            _closure({type_name}, self._bases) <= self._classes
+        )
+
+    def _above(self, owners: list[str], named: list, callable_here: list) -> list:
         above = _closure(set(owners), self._bases) - set(owners[:1])
-        return self._among(above, named)
+        found = self._among(above, named)
+        if found or not any(map(self._has_unseen_parent, owners)):
+            return found
+        return callable_here
 
     def _without_receiver(
         self,
@@ -171,6 +183,8 @@ class JavaMethods:
                     )
                     != caller
                 ]
+            if self._has_unseen_parent(owner):
+                break
         # A static import, or a method of a base class outside the project.
         return callable_here
 

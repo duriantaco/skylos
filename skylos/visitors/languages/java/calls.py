@@ -7,6 +7,9 @@ every class of the project is known.
 
 from __future__ import annotations
 
+from collections import defaultdict
+from typing import NamedTuple
+
 from skylos.deadcode.java_methods import (
     UNSURE,
     call_on_anything,
@@ -28,7 +31,22 @@ CLASS_DECLARATIONS = frozenset(
 _PARAMETER_SCOPES = frozenset(
     {"method_declaration", "constructor_declaration", "lambda_expression"}
 )
-_SCOPES = CLASS_DECLARATIONS | _PARAMETER_SCOPES
+# ``new Shape() { ... }`` declares fields without a class declaration around them.
+_FIELD_SCOPES = CLASS_DECLARATIONS | {"class_body"}
+_SCOPES = _FIELD_SCOPES | _PARAMETER_SCOPES
+# What ends the visibility of a local variable declared inside it.
+_BLOCKS = frozenset(
+    {
+        "block",
+        "catch_clause",
+        "constructor_body",
+        "enhanced_for_statement",
+        "for_statement",
+        "switch_block",
+        "switch_rule",
+        "try_with_resources_statement",
+    }
+)
 _TYPED_DECLARATIONS = frozenset(
     {
         "local_variable_declaration",
@@ -43,6 +61,12 @@ _TYPED_DECLARATIONS = frozenset(
     }
 )
 _UNTYPED_DECLARATIONS = frozenset({"inferred_parameters", "catch_formal_parameter"})
+
+
+class _Variable(NamedTuple):
+    type_name: str | None
+    start: int
+    end: int
 
 
 def parameter_count(method_node) -> tuple[int, bool]:
@@ -79,32 +103,65 @@ def _type_name(node, source: bytes) -> str | None:
     return None if name == "var" else name
 
 
+def _visible_variable(type_name: str | None, node, scope) -> _Variable:
+    """The variable ``node`` declares, visible until the block around it ends.
+
+    ``if (!(o instanceof Cell c)) return;`` declares ``c`` for the rest of the
+    method, while ``else`` can still mean a field ``c``: its type is not clear.
+    """
+    block = node
+    while block != scope and block.type not in _BLOCKS:
+        if block.type == "instanceof_expression":
+            return _Variable(None, scope.start_byte, scope.end_byte)
+        block = block.parent
+    start = scope.start_byte if block == scope else node.start_byte
+    # A resource of ``try`` ends with its block, before ``catch`` and ``finally``.
+    body = block.child_by_field_name("body") or block
+    return _Variable(type_name, start, body.end_byte)
+
+
 class JavaCalls:
     """Call references of one parsed file."""
 
     def __init__(self, root, source: bytes) -> None:
         self._source = source
-        self._declared: dict[int, dict[str, str | None]] = {}
+        self._declared: dict[int, dict[str, list[_Variable]]] = {}
+        # ``Item`` in ``<Item extends Shape>`` can stand for any class.
+        self._type_parameters: set[str] = set()
         self.references: list[str] = []
         # Offsets of names that name a method and never a variable.
         self.method_names: set[int] = set()
+        calls = []
         pending = [root]
         while pending:
             node = pending.pop()
-            if node.type in CLASS_DECLARATIONS:
-                self._class(node)
-            elif node.type == "method_invocation":
-                self._invocation(node)
-            elif node.type == "method_reference":
-                self._method_reference(node)
-            elif node.type == "method_declaration":
-                name = node.child_by_field_name("name")
-                if name is not None:
-                    self.method_names.add(name.start_byte)
+            if node.type in {"method_invocation", "method_reference"}:
+                calls.append(node)
+            else:
+                self._declares(node)
             pending.extend(node.children)
+        for node in calls:
+            if node.type == "method_invocation":
+                self._invocation(node)
+            else:
+                self._method_reference(node)
 
     def _text(self, node) -> str:
         return self._source[node.start_byte : node.end_byte].decode("utf-8", "replace")
+
+    def _declares(self, node) -> None:
+        if node.type in CLASS_DECLARATIONS:
+            self._class(node)
+        elif node.type == "type_parameter":
+            self._type_parameters.update(
+                self._text(child)
+                for child in node.children
+                if child.type == "type_identifier"
+            )
+        elif node.type == "method_declaration":
+            name = node.child_by_field_name("name")
+            if name is not None:
+                self.method_names.add(name.start_byte)
 
     def _class(self, node) -> None:
         name = node.child_by_field_name("name")
@@ -123,7 +180,7 @@ class JavaCalls:
         if node.type == "type_identifier":
             return [self._text(node)]
         if node.type in {"generic_type", "scoped_type_identifier"}:
-            name = self._type_name(node)
+            name = _type_name(node, self._source)
             return [name] if name else []
         return [name for child in node.children for name in self._types_in(child)]
 
@@ -141,9 +198,17 @@ class JavaCalls:
             elif parent.type == "object_creation_expression" and _has_body(parent):
                 name = parent.child_by_field_name("type")
             if name is not None:
-                found.append(self._type_name(name) or self._text(name))
+                found.append(_type_name(name, self._source) or self._text(name))
             parent = parent.parent
         return found
+
+    @staticmethod
+    def _is_in_unnamed_class(node) -> bool:
+        while node is not None and node.type not in CLASS_DECLARATIONS:
+            if node.type == "class_body":
+                return node.parent.type not in CLASS_DECLARATIONS
+            node = node.parent
+        return False
 
     def _enclosing_method(self, node, name: str) -> tuple[int, int]:
         """Line and parameter count of the method around ``node`` if it is ``name``."""
@@ -190,9 +255,13 @@ class JavaCalls:
             )
             return
         if receiver.type == "super" or self._text(receiver).endswith(".super"):
-            self.references.append(
-                super_call(self._enclosing_classes(name_node), name, count)
-            )
+            classes = self._enclosing_classes(name_node)
+            if receiver.type == "super":
+                classes = classes[:1]
+            if self._is_in_unnamed_class(name_node):
+                # In ``new Shape() { ... }`` the class above is ``Shape`` itself.
+                classes = ["", *classes]
+            self.references.append(super_call(classes, name, count))
             return
         type_name = self._receiver_type(receiver)
         self.references.append(
@@ -231,27 +300,48 @@ class JavaCalls:
     def _declaration(
         self, node, name: str, *, fields_only: bool = False
     ) -> tuple[bool, str | None]:
-        """Whether ``name`` is a variable here, and the type it was declared with."""
-        scope = node.parent
-        while scope is not None:
-            if scope.type in _SCOPES and not (
-                fields_only and scope.type in _PARAMETER_SCOPES
-            ):
-                declared = self._declarations_in(scope)
-                if name in declared:
-                    return True, declared[name]
-            scope = scope.parent
+        """Whether ``name`` is a variable here, and the type it was declared with.
+
+        The type is ``None`` when it is not clear.
+        """
+        scopes = self._class_around(node) if fields_only else self._scopes_around(node)
+        for scope in scopes:
+            types = {
+                variable.type_name
+                for variable in self._declarations_in(scope).get(name, ())
+                if variable.start <= node.start_byte < variable.end
+            }
+            if types:
+                return True, types.pop() if len(types) == 1 else None
         return False, None
 
-    def _declarations_in(self, scope) -> dict[str, str | None]:
-        """Types of the variables of one scope; ``None`` when it is not clear."""
+    @staticmethod
+    def _scopes_around(node):
+        scope = node.parent
+        while scope is not None:
+            if scope.type in _SCOPES:
+                yield scope
+            scope = scope.parent
+
+    def _class_around(self, node):
+        """The class whose fields ``this.name`` reads: never one further out."""
+        for scope in self._scopes_around(node):
+            if scope.type in _FIELD_SCOPES:
+                yield scope
+                if scope.parent is None or scope.parent.type not in CLASS_DECLARATIONS:
+                    return
+
+    def _declarations_in(self, scope) -> dict[str, list[_Variable]]:
+        """The variables of one scope by name, and where each can be seen."""
         declared = self._declared.get(scope.id)
         if declared is not None:
             return declared
-        declared = {}
+        declared = defaultdict(list)
         parameters = scope.child_by_field_name("parameters")
         if parameters is not None and parameters.type == "identifier":
-            declared[self._text(parameters)] = None
+            declared[self._text(parameters)].append(
+                _visible_variable(None, parameters, scope)
+            )
         pending = list(scope.children)
         while pending:
             node = pending.pop()
@@ -259,13 +349,14 @@ class JavaCalls:
                 continue
             if node.type in _TYPED_DECLARATIONS:
                 type_name = self._type_name(self._declared_type(node))
+                variable = _visible_variable(type_name, node, scope)
                 for name in self._declared_names(node):
-                    if declared.setdefault(name, type_name) != type_name:
-                        declared[name] = None
+                    declared[name].append(variable)
             elif node.type in _UNTYPED_DECLARATIONS:
+                variable = _visible_variable(None, node, scope)
                 for child in node.named_children:
                     if child.type == "identifier":
-                        declared[self._text(child)] = None
+                        declared[self._text(child)].append(variable)
             pending.extend(node.children)
         self._declared[scope.id] = declared
         return declared
@@ -303,4 +394,5 @@ class JavaCalls:
         return names
 
     def _type_name(self, node) -> str | None:
-        return _type_name(node, self._source)
+        name = _type_name(node, self._source)
+        return None if name in self._type_parameters else name
