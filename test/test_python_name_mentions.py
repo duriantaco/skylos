@@ -149,3 +149,61 @@ def test_comments_and_strings_do_not_use_up_the_search(tmp_path):
     found = unused(tmp_path)
     assert "only_described" in found
     assert "called_late" not in found
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        "globals()[sys.argv[1]]()",
+        "vars()[sys.argv[1]]()",
+        "eval(sys.argv[1])",
+        "getattr(sys.modules[__name__], sys.argv[1])()",
+        "print(__doc__)",
+        "fire.Fire()",
+    ],
+)
+def test_a_documented_command_is_found_by_its_name(tmp_path, lookup):
+    (tmp_path / "tasks.py").write_text(
+        '"""Project tasks.\n\n    python tasks.py build\n"""\n\n'
+        "import sys\n\nimport fire\n\n\ndef build():\n    print('build')\n\n\n"
+        f"def spare():\n    print('spare')\n\n\n{lookup}\n"
+    )
+    assert "build" not in unused(tmp_path)
+
+
+def test_a_documented_function_nobody_looks_up_is_unused(tmp_path):
+    (tmp_path / "tasks.py").write_text(
+        '"""Project tasks.\n\n    python tasks.py build\n"""\n\n\n'
+        "def build():\n    print('build')\n\n\nprint(getattr(build, 'missing', 1) and 2)\n"
+    )
+    (tmp_path / "other.py").write_text(
+        '"""Other tasks.\n\n    python other.py clean\n"""\n\n\n'
+        "def clean():\n    print('clean')\n\n\nprint('ready')\n"
+    )
+    assert "clean" in unused(tmp_path)
+
+
+PROVIDERS = (
+    "class Providers:\n    def settings(self):\n        return 1\n\n"
+    "    def leftover(self):\n        return 2\n"
+)
+
+
+def provided(tmp_path, names):
+    (tmp_path / "providers.py").write_text(PROVIDERS)
+    (tmp_path / "pages.py").write_text("def index(settings):\n    return settings\n")
+    (tmp_path / "app.py").write_text(
+        "import inspect\nfrom pages import index\nfrom providers import Providers\n\n\n"
+        f"def call(fn, source):\n    names = {names}\n"
+        "    return fn(*[getattr(source, name)() for name in names])\n\n\n"
+        "print(call(index, Providers()))\n"
+    )
+    return unused(tmp_path)
+
+
+def test_a_parameter_can_choose_the_method_of_its_name(tmp_path):
+    assert "settings" not in provided(tmp_path, "inspect.signature(fn).parameters")
+
+
+def test_a_parameter_chooses_no_method_without_reading_signatures(tmp_path):
+    assert "settings" in provided(tmp_path, "[]")

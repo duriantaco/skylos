@@ -4,6 +4,8 @@ import json
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from skylos.analyzer import analyze
 from skylos.constants import DEFAULT_EXCLUDE_FOLDERS
 from skylos.core.generated_files import (
@@ -380,3 +382,20 @@ def test_web_root_library_folders_are_vendored(tmp_path):
         ), name
     for name in ("public/js/app.js", "src/lib/helpers.js", "public/libs/tool.py"):
         assert classify_generated_file(tmp_path / name, tmp_path) is None, name
+
+
+@pytest.mark.parametrize(
+    ("comment", "reported"),
+    [
+        ("Generated code. Do not modify.", False),
+        ("GENERATED FILE - DO NOT EDIT", False),
+        ("Hand-written additions to the generated code. Do not edit that file.", True),
+        ("Writes the generated file and puts a do not edit line at its top.", True),
+    ],
+)
+def test_a_comment_about_another_generated_file(tmp_path, comment, reported):
+    (tmp_path / "extras.py").write_text(f"# {comment}\n\n\ndef spare():\n    return 1\n")
+    (tmp_path / "app.py").write_text("print('ready')\n")
+    report = json.loads(analyze(str(tmp_path), conf=60, grep_verify=False))
+    names = {item["name"].rsplit(".", 1)[-1] for item in report["unused_functions"]}
+    assert ("spare" in names) is reported

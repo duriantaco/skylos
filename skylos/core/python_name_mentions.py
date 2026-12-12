@@ -4,7 +4,8 @@ Python decides at compile time which names belong to a function. A name that a
 function assigns is never the module's function, class or constant of the same
 spelling, so such a line is no evidence that the module's one is used. Names a
 function imports, or declares ``global``, do reach outside and stay evidence.
-A docstring only describes code, except for the examples doctest runs.
+A docstring only describes code, except for the examples doctest runs and in a
+file that finds its functions by a name it gets while running.
 """
 
 from __future__ import annotations
@@ -23,6 +24,9 @@ _LINE_END = re.compile(r"\r\n|\r|\n")
 _WORD = re.compile(r"\w+")
 _EXAMPLE = re.compile(r"\s*(?:[rRuU]?(?:\"\"\"|'''))?\s*(?:>>>|\.\.\.)")
 _OWNERS = frozenset({"function", "comprehension"})
+_NAMESPACE_READS = frozenset(
+    {"__doc__", "dir", "eval", "exec", "globals", "locals", "vars"}
+)
 
 
 @dataclass
@@ -60,6 +64,24 @@ class _LineMentions:
     total: int
     own: int
     injectable: int
+
+
+def _finds_names_at_run_time(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in _NAMESPACE_READS:
+            return True
+        if not isinstance(node, ast.Call):
+            continue
+        called = node.func
+        name = called.attr if isinstance(called, ast.Attribute) else None
+        if isinstance(called, ast.Name):
+            name = called.id
+        if name == "getattr" and len(node.args) > 1:
+            if not isinstance(node.args[1], ast.Constant):
+                return True
+        elif name == "Fire" and not node.args and not node.keywords:
+            return True
+    return False
 
 
 class _Reader(ast.NodeVisitor):
@@ -264,5 +286,5 @@ def _name_mentions(file_path: str, _mtime_ns: int, _size: int) -> NameMentions |
     return NameMentions(
         _line_mentions(reader),
         tuple(reader.function_spans),
-        frozenset(reader.described),
+        frozenset() if _finds_names_at_run_time(tree) else frozenset(reader.described),
     )

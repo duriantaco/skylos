@@ -155,6 +155,26 @@ def _hit_file(grep_line: str, project_root: str) -> Path:
     return path if path.is_absolute() else Path(project_root) / path
 
 
+_SIGNATURE_READS = (
+    r"inspect[.]signature|import.*\bsignature\b|\bget(full)?argspec\b"
+    r"|\bco_varnames\b|\bget_type_hints\b|\b__annotations__\b"
+)
+
+
+def _reads_parameter_names(project_root: str) -> bool:
+    """Whether code here could call the method that a parameter is named after."""
+    return bool(
+        _strategy_search(
+            "references",
+            _SIGNATURE_READS,
+            project_root,
+            use_regex=True,
+            include_globs=["*.py"],
+            max_results=_MAX_NAME_HITS,
+        )
+    )
+
+
 def _elsewhere_check(finding: dict, project_root: str):
     """Build ``check(hit)``: the line spells the name but means something else."""
     name = str(finding.get("simple_name") or finding.get("name") or "")
@@ -167,7 +187,10 @@ def _elsewhere_check(finding: dict, project_root: str):
     ):
         # A nested definition is itself one of the function's own names.
         return lambda _hit: False
-    parameters = finding.get("type") != "function"
+    kind = finding.get("type")
+    parameters = kind != "function" and not (
+        kind == "method" and _reads_parameter_names(project_root)
+    )
 
     def check(hit: str) -> bool:
         number = _grep_line_number(hit)

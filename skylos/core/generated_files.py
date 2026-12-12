@@ -103,14 +103,15 @@ _GENERATED_HEADER_RE = re.compile(
     r"@generated\b"
     # The header .NET tools write and the C# compiler itself looks for.
     r"|<auto-?generated\b"
-    r"|\bgenerated\s+(?:file|code)\b[^\n]*\bdo\s+not\s+(?:edit|modify)\b"
+    # At the start of its line: "additions to the generated code" names another.
+    r"|^\W*generated\s+(?:file|code)\b[^\n]*\bdo\s+not\s+(?:edit|modify)\b"
     r"|\bcode\s+generated\b[^\n]*\bdo\s+not\s+edit\b"
     r"|\bthis\s+(?:file|module|code)\s+(?:is|was|has\s+been)\s+"
     r"(?:auto(?:matically)?[-\s]?)?generated\b"
     r"|\bauto[-\s]?generated\s+(?:by|from|file|code|using|with)\b"
     r"|\bautomatically\s+generated\s+(?:by|from|file|code|using|with)\b"
     r"|\bgenerated\s+by\b[^\n]*\bdo\s+not\s+edit\b",
-    re.IGNORECASE,
+    re.IGNORECASE | re.MULTILINE,
 )
 # Directories served as-is to browsers, and the folders inside them that hold
 # copied third-party libraries (BookStack ``public/libs/tinymce``).
