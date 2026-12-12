@@ -670,7 +670,7 @@ def _check_test_namespace_import(def_obj, analyzer, non_library_kind):
 
 def _proven_go_test_helper(def_obj, analyzer, cfg):
     if (
-        not getattr(def_obj, "go_proven_unused_test_helper", False)
+        not getattr(def_obj, "go_proven_unused", False)
         or def_obj.type not in {"function", "method"}
         or def_obj.is_exported
         or not str(def_obj.filename).endswith("_test.go")

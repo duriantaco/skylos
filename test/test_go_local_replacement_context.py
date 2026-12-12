@@ -86,7 +86,7 @@ def test_local_replacement_exposes_dead_cycle_and_preserves_callback(
     "target,required",
     [("./testdata/provider", True), ("./local/provider", False)],
 )
-def test_unresolved_replacements_do_not_create_native_dead_cycle_proof(
+def test_unresolved_replacement_keeps_the_callback_it_receives(
     tmp_path, monkeypatch, target, required
 ):
     monkeypatch.setenv("GOWORK", "off")
@@ -97,5 +97,10 @@ def test_unresolved_replacements_do_not_create_native_dead_cycle_proof(
         for d in native["symbols"]["defs"]
         if Path(d["file"]) == root / "main.go"
     }
-    assert set(states) == {"main", "callback", "alpha", "beta", "orphan"}
-    assert set(states.values()) == {None}
+    assert states == {
+        "main": "reachable",
+        "callback": "reachable",
+        "alpha": "unreachable",
+        "beta": "unreachable",
+        "orphan": "unreachable",
+    }

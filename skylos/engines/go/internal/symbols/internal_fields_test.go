@@ -3,7 +3,7 @@ package symbols
 import "testing"
 
 func TestInternalPackageExportedDeadCode(t *testing.T) {
-	t.Run("module scans preserve internal exports and still prove private dead code", func(t *testing.T) {
+	t.Run("module scans prove unused internal exports and private dead code", func(t *testing.T) {
 		root := t.TempDir()
 		writeTestFile(t, root, "go.mod", "module example.com/app\n\ngo 1.22\n")
 		writeTestFile(t, root, "main.go", `package main
@@ -42,11 +42,10 @@ func TestIt(t *testing.T) { priv.TestedOnly() }
 		for _, d := range res.Defs {
 			defs[d.Name] = d
 		}
-		if d := defs["internal/priv.ExternalEntry"]; !d.IsExported || d.Reachability != "reachable" {
-			t.Errorf("ExternalEntry = %+v, want exported and reachable", d)
-		}
-		if d := defs["internal/priv.externalHelper"]; d.Reachability != "reachable" {
-			t.Errorf("externalHelper = %+v, want reachable through exported API", d)
+		for _, name := range []string{"ExternalEntry", "externalHelper", "LiveSvc.ExternalIfaceMethod"} {
+			if d := defs["internal/priv."+name]; !unused(d) {
+				t.Errorf("%s = %+v, want unused: nothing in the repository calls it", name, d)
+			}
 		}
 		if d := defs["internal/priv.deadChain"]; d.Reachability != "unreachable" {
 			t.Errorf("deadChain = %+v, want unreachable", d)
@@ -65,9 +64,6 @@ func TestIt(t *testing.T) { priv.TestedOnly() }
 		}
 		if d := defs["internal/priv.DeadType"]; !d.IsExported {
 			t.Errorf("DeadType should stay exported inside internal/")
-		}
-		if d := defs["internal/priv.LiveSvc.ExternalIfaceMethod"]; !d.IsExported {
-			t.Errorf("exported method in internal/ must stay conservative for external interfaces: %+v", d)
 		}
 	})
 
@@ -111,8 +107,8 @@ func TrulyDead() int { return 2 }
 		if d := defs["internal/priv.UsedByIncomplete"]; d.Reachability != "reachable" {
 			t.Errorf("UsedByIncomplete = %+v, want reachable when called by incomplete pkg", d)
 		}
-		if d := defs["internal/priv.TrulyDead"]; !d.IsExported || d.Reachability != "reachable" {
-			t.Errorf("TrulyDead = %+v, want conservatively reachable", d)
+		if d := defs["internal/priv.TrulyDead"]; !unused(d) {
+			t.Errorf("TrulyDead = %+v, want unused", d)
 		}
 	})
 }

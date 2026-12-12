@@ -81,7 +81,10 @@ type recorder struct {
 func (r *recorder) WriteHeader(code int) { r.status = code; r.ResponseWriter.WriteHeader(code) }
 func (r *recorder) Flush()               {}
 func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
-func (r *recorder) Spare() int           { return r.status }
+
+type idle struct{}
+
+func (idle) Flush() {}
 
 func main() {
 	files := http.FileServer(http.Dir("."))
@@ -95,7 +98,7 @@ func main() {
 			t.Errorf("net/http may ask for %s: %+v", name, d)
 		}
 	}
-	if d := defs["recorder.Spare"]; !unused(d) {
-		t.Errorf("no standard interface has Spare: %+v", d)
+	if d := defs["idle.Flush"]; !unused(d) {
+		t.Errorf("no idle value exists: %+v", d)
 	}
 }

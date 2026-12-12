@@ -67,7 +67,7 @@ func TestLocalReplacementAllowsIndexedSourceTypeProof(t *testing.T) {
 	}
 }
 
-func TestLocalReplacementKeepsUnknownModuleContextsConservative(t *testing.T) {
+func TestUnresolvedReplacementStillSeparatesUsedAndUnusedFunctions(t *testing.T) {
 	const prefix = "module example.com/application\n\ngo 1.22\n"
 	const required = "require example.com/provider v0.0.0\n"
 	cases := []struct {
@@ -112,7 +112,7 @@ func TestLocalReplacementKeepsUnknownModuleContextsConservative(t *testing.T) {
 			if tc.edit != nil {
 				tc.edit(t, root)
 			}
-			assertLocalReplacementStates(t, root, false)
+			assertLocalReplacementStates(t, root, true)
 		})
 	}
 }
@@ -138,7 +138,7 @@ func TestLocalReplacementCannotReachSiblingSource(t *testing.T) {
 	writeLocalReplacementProject(t, root, "module example.com/application\n\ngo 1.22\nrequire example.com/provider v0.0.0\nreplace example.com/provider => ../outside\n")
 	writeTestFile(t, base, "outside/go.mod", "module example.com/provider\n\ngo 1.22\n")
 	writeTestFile(t, base, "outside/bridge/api.go", "package differentName\nfunc Invoke(callback func()) { callback() }\n")
-	assertLocalReplacementStates(t, root, false)
+	assertLocalReplacementStates(t, root, true)
 }
 
 func TestLocalReplacementRejectsSymlinkMetadataAndSources(t *testing.T) {
@@ -165,7 +165,7 @@ func TestLocalReplacementRejectsSymlinkMetadataAndSources(t *testing.T) {
 			if err := os.Symlink(target, path); err != nil {
 				t.Skipf("symlink unavailable: %v", err)
 			}
-			assertLocalReplacementStates(t, root, false)
+			assertLocalReplacementStates(t, root, name == "go.mod")
 		})
 	}
 }

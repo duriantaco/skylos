@@ -11,26 +11,18 @@ import (
 	"strings"
 )
 
-// Go itself maps these hosts to a repository from the first three path
-// elements, so every module that may import <module>/internal lives in a
-// subdirectory of the scanned module. Any other host can serve such a module
-// from a repository this scan never sees.
-var repositoryHosts = map[string]bool{"github.com": true, "bitbucket.org": true}
-
 const maxMentionFileBytes = 8 << 20
 
 type mentionCount struct {
 	names map[string]int
+	// users holds the names in code that can hold this module's values: files
+	// of the tree left out of the graph, and others that name the module.
+	users map[string]int
 	// complete is false when a Go file in the tree could not be read.
 	complete bool
 }
 
 var goIdentifier = regexp.MustCompile(`[\p{L}_][\p{L}\p{Nd}_]*`)
-
-func importersAreInTree(modulePath string) bool {
-	parts := strings.Split(modulePath, "/")
-	return len(parts) >= 3 && repositoryHosts[parts[0]] && parts[1] != "" && parts[2] != ""
-}
 
 func hasInternalElement(pkgDir string) bool {
 	for _, part := range strings.Split(pkgDir, "/") {
@@ -41,33 +33,54 @@ func hasInternalElement(pkgDir string) bool {
 	return false
 }
 
-// markPrivateExports finds exported functions and methods of internal packages
-// that only code in this tree can import. They still count as public until the
-// reachability proof, or the absence of any other mention, shows otherwise.
-func markPrivateExports(result *Result, files []reachabilityFile, modulePath string, importer *projectSourceImporter) {
-	if !importersAreInTree(modulePath) {
+// markPrivateExports finds exported functions and methods that only code in this
+// tree is expected to use: those of internal packages, and those of the packages
+// that make up an application. Go lets only modules below this one's path import
+// its internal packages, and those live in the same repository. They still count
+// as public until the reachability proof, or the absence of any other mention,
+// shows otherwise.
+func markPrivateExports(result *Result, files []reachabilityFile, root, modulePath string, importer *projectSourceImporter) {
+	candidates := map[string]bool{}
+	defer func() {
+		for i := range result.Defs {
+			def := &result.Defs[i]
+			def.privateExport = candidates[def.File+"\x00"+def.Name]
+		}
+	}()
+	for _, file := range files {
+		if file.file.Name.Name == "main" && !strings.HasSuffix(file.path, "_test.go") {
+			addCandidates(candidates, file, true)
+		}
+	}
+	if modulePath == "" || importedBesideRoot(root, modulePath) {
 		return
 	}
-	candidates := map[string]bool{}
+	program := programPackages(files, root, modulePath, importer)
+	result.privatePackages = map[string]bool{}
 	for _, file := range files {
-		if strings.HasSuffix(file.path, "_test.go") || file.file.Name.Name == "main" || !hasInternalElement(file.pkgDir) {
+		private := hasInternalElement(file.pkgDir)
+		if strings.HasSuffix(file.path, "_test.go") || file.file.Name.Name == "main" || !private && !program[file.pkgDir] {
 			continue
 		}
 		dir := filepath.Dir(file.path)
 		base, _, known := importer.moduleForDirectory(dir)
-		if !known || base != importer.root || packageHasAssembly(dir) || generatedReachabilityFile(file) {
+		if !known || base != importer.root {
 			continue
 		}
-		for _, decl := range file.file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if ok && fn.Body != nil && ast.IsExported(fn.Name.Name) && !hasExportDirective(fn) {
-				candidates[file.path+"\x00"+typedCallerName(fn, file.pkgDir)] = true
-			}
-		}
+		result.privatePackages[file.pkgDir] = true
+		addCandidates(candidates, file, false)
 	}
-	for i := range result.Defs {
-		def := &result.Defs[i]
-		def.privateExport = candidates[def.File+"\x00"+def.Name]
+}
+
+func addCandidates(candidates map[string]bool, file reachabilityFile, methodsOnly bool) {
+	if packageHasAssembly(filepath.Dir(file.path)) || generatedReachabilityFile(file) {
+		return
+	}
+	for _, decl := range file.file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if ok && fn.Body != nil && ast.IsExported(fn.Name.Name) && !calledByTool(fn) && (fn.Recv != nil || !methodsOnly) {
+			candidates[file.path+"\x00"+typedCallerName(fn, file.pkgDir)] = true
+		}
 	}
 }
 
@@ -89,7 +102,7 @@ func settlePrivateExports(result *Result, files []reachabilityFile, root string)
 			continue
 		}
 		if all == nil {
-			all = mentions(root, files, nil)
+			all = mentions(root, "", files, nil)
 		}
 		if all.complete && all.names[simpleName(def.Name)] == 1 {
 			def.IsExported = false
@@ -97,21 +110,28 @@ func settlePrivateExports(result *Result, files []reachabilityFile, root string)
 	}
 }
 
-// privateExportRoots keeps the private exports that code outside the resolved
-// files may use. An interface in unresolved code can ask for any method, so a
-// method needs every package resolved; a function needs only its name unseen.
-func privateExportRoots(result *Result, files []reachabilityFile, root string, precise map[string]bool, methodsProven bool) []string {
+// privateExportRoots keeps the private exports that code outside the graph may
+// use: those it names, and the methods of the values it can get hold of.
+func privateExportRoots(result *Result, files []reachabilityFile, root, modulePath string, precise, loose map[string]bool, exposed exposedTypes, held *runtimeTypes) []string {
 	var roots []string
 	var outside *mentionCount
 	for _, def := range result.Defs {
-		if !def.privateExport || !precise[def.File] {
+		if !def.privateExport || !precise[def.File] && !loose[def.File] {
 			continue
 		}
 		if outside == nil {
-			outside = mentions(root, files, precise)
+			covered := map[string]bool{}
+			for _, files := range []map[string]bool{precise, loose} {
+				for path := range files {
+					covered[path] = true
+				}
+			}
+			outside = mentions(root, modulePath, files, covered)
+			for name := range outside.users {
+				roots = append(roots, exposed.held(name, held)...)
+			}
 		}
-		seen := !outside.complete || outside.names[simpleName(def.Name)] > 0
-		if seen || (def.Type == "method" && !methodsProven) {
+		if !outside.complete || outside.names[simpleName(def.Name)] > 0 {
 			roots = append(roots, def.Name)
 		}
 	}
@@ -125,8 +145,8 @@ func simpleName(name string) string {
 // mentions counts the files' identifiers by name. Files outside the parsed set
 // (other build contexts, testdata, dot folders) are read as plain text, so a
 // name in one of their comments counts as a use too.
-func mentions(root string, files []reachabilityFile, skip map[string]bool) *mentionCount {
-	result := &mentionCount{names: map[string]int{}, complete: true}
+func mentions(root, modulePath string, files []reachabilityFile, skip map[string]bool) *mentionCount {
+	result := &mentionCount{names: map[string]int{}, users: map[string]int{}, complete: true}
 	counts := result.names
 	parsed := map[string]bool{}
 	for _, file := range files {
@@ -140,6 +160,7 @@ func mentions(root string, files []reachabilityFile, skip map[string]bool) *ment
 				return false
 			case *ast.Ident:
 				counts[n.Name]++
+				result.users[n.Name]++
 			case *ast.BasicLit:
 				if n.Kind == token.STRING {
 					if text, err := strconv.Unquote(n.Value); err == nil && token.IsIdentifier(text) {
@@ -182,6 +203,9 @@ func mentions(root string, files []reachabilityFile, skip map[string]bool) *ment
 			return nil
 		}
 		countWords(counts, string(data))
+		if modulePath != "" && strings.Contains(string(data), modulePath) {
+			countWords(result.users, string(data))
+		}
 		return nil
 	})
 	return result

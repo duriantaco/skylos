@@ -52,10 +52,14 @@ func (b *builder) escapeMethods(t types.Type, keep func(string) bool) {
 
 // escapeAllMethods keeps every exported method that reflection can reach from
 // the values in vs: on the values themselves, and on what their exported
-// fields, elements and method results hold.
-func (b *builder) escapeAllMethods(vs *valueSet, state map[tpgNode]*valueSet) {
-	seen := map[string]bool{}
+// fields, elements and method results hold. seen carries over between calls:
+// what one call keeps, the next need not visit again.
+func (b *builder) escapeAllMethods(vs *valueSet, state map[tpgNode]*valueSet, seen map[string]bool) {
 	if vs.top {
+		if seen["top"] {
+			return
+		}
+		seen["top"] = true
 		for _, t := range b.concreteTypes {
 			b.escapeReachable(t, state, seen)
 		}

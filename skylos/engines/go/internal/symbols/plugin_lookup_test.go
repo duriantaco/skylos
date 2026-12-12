@@ -80,3 +80,49 @@ func main() {}
 		}
 	}
 }
+
+func TestMainPackageWithoutMain(t *testing.T) {
+	plugin := `package main
+
+import "reflect"
+
+type greeter struct{}
+
+func (greeter) Greet() string { return helper() }
+func (greeter) spare()        {}
+
+var Plugin greeter
+var kind = reflect.TypeOf(0)
+
+func New() int { return 1 }
+func helper() string { return "" }
+func stale() {}
+`
+	expectStates(t, map[string]string{"plugins/greet/greet.go": plugin}, map[string]string{
+		"plugins/greet.New": "reachable", "plugins/greet.greeter.Greet": "reachable", "plugins/greet.helper": "reachable",
+		"plugins/greet.stale": "unreachable", "plugins/greet.greeter.spare": "unreachable",
+	})
+	expectStates(t, map[string]string{"plugins/greet/greet.go": plugin, "plugins/greet/main.go": "package main\n\nfunc main() {}\n"}, map[string]string{
+		"plugins/greet.New": "unreachable", "plugins/greet.greeter.Greet": "unreachable", "plugins/greet.helper": "unreachable",
+	})
+}
+
+func TestFunctionsNamedLikeStandardMethods(t *testing.T) {
+	expectStates(t, map[string]string{"main.go": `package main
+
+import "reflect"
+
+type file struct{}
+
+func (file) Close() error { return nil }
+
+type other struct{}
+
+func (other) Close() error { return nil }
+
+func Close() {}
+func Open() file { return file{} }
+
+func main() { var v any = Open(); _ = reflect.TypeOf(v) }
+`}, map[string]string{"file.Close": "reachable", "other.Close": "unreachable", "Close": "unreachable"})
+}

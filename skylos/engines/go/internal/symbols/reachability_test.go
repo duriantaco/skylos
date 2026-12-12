@@ -146,15 +146,15 @@ func unused() {}
 			states: map[string]string{"Feature": "reachable", "helper": "reachable", "unused": "unreachable"},
 		},
 		{
-			name: "incompatible alternate builds disable proof",
+			name: "every build of a function keeps what it calls",
 			files: map[string]string{
-				"main.go":    "package demo\nfunc helper() {}\nfunc API() {}\n",
+				"main.go":    "package demo\nfunc helper() {}\nfunc API() {}\nfunc unused() {}\n",
 				"feature.go": "//go:build skylos_not_enabled\n\npackage demo\nfunc API() { helper() }\n",
 			},
-			states: map[string]string{"helper": "", "API": ""},
+			states: map[string]string{"helper": "reachable", "API": "reachable", "unused": "unreachable"},
 		},
 		{
-			name: "missing external imports disable proof",
+			name: "missing external imports keep what they receive",
 			files: map[string]string{"main.go": `package demo
 import "example.invalid/not-installed"
 func API() { notinstalled.Run(helper) }
@@ -162,7 +162,7 @@ func helper() {}
 func staleA() { staleB() }
 func staleB() { staleA() }
 `},
-			states: map[string]string{"API": "", "helper": "", "staleA": "", "staleB": ""},
+			states: map[string]string{"API": "reachable", "helper": "reachable", "staleA": "unreachable", "staleB": "unreachable"},
 		},
 		{
 			name: "valid project imports retain typed callback use",
@@ -173,9 +173,9 @@ func staleB() { staleA() }
 			states: map[string]string{"main": "reachable", "callback": "reachable", "lib.API": "reachable", "lib.unused": "unreachable"},
 		},
 		{
-			name:   "assembly use disables proof",
-			files:  map[string]string{"main.go": "package demo\nfunc helper() {}\n", "entry.s": "// Assembly may refer to helper.\n"},
-			states: map[string]string{"helper": ""},
+			name:   "assembly keeps the functions it names",
+			files:  map[string]string{"main.go": "package demo\nfunc helper() {}\nfunc unused() {}\n", "entry.s": "TEXT ·entry(SB), 0, $0\n\tCALL ·helper(SB)\n\tRET\n"},
+			states: map[string]string{"helper": "reachable", "unused": "unreachable"},
 		},
 		{
 			name:   "linkname retains its callback chain",

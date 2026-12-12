@@ -73,7 +73,9 @@ func TestWorkspaceSourceContextAcceptsExplicitSelectedFile(t *testing.T) {
 	assertWorkspaceStates(t, root, true, false)
 }
 
-func TestWorkspaceSourceContextKeepsUnknownContextsConservative(t *testing.T) {
+// Private functions are reached by name only, so a workspace that does not
+// resolve hides no use of them.
+func TestUnresolvedWorkspaceStillSeparatesUsedAndUnusedFunctions(t *testing.T) {
 	cases := []struct {
 		name string
 		edit func(*testing.T, string)
@@ -142,11 +144,16 @@ func TestWorkspaceSourceContextKeepsUnknownContextsConservative(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("GOWORK", "")
-			root := t.TempDir()
-			writeWorkspaceProject(t, root, false, false)
-			tc.edit(t, root)
-			assertWorkspaceStates(t, root, false, false)
+			for _, liveCycle := range []bool{false, true} {
+				if liveCycle && tc.name == "standard library module collision" {
+					continue
+				}
+				t.Setenv("GOWORK", "")
+				root := t.TempDir()
+				writeWorkspaceProject(t, root, liveCycle, false)
+				tc.edit(t, root)
+				assertWorkspaceStates(t, root, true, liveCycle)
+			}
 		})
 	}
 }

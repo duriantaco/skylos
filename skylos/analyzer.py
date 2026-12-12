@@ -1964,6 +1964,9 @@ def _collect_grep_verify_candidates(
             continue
         if defn.references != 0 or defn.is_exported or defn.confidence <= 0:
             continue
+        if defn.go_proven_unused:
+            # Resolved calls decided this; a name elsewhere adds nothing.
+            continue
         payload = defn.to_dict()
         if attribute_reads_resolved is not None and attribute_reads_resolved(defn):
             payload["attribute_reads_resolved"] = True
@@ -2998,6 +3001,11 @@ class Skylos:
                 killed[key] = rust_report.original_refs[key]
             self.defs[key].references = 0
             dead_set.add(key)
+        for key, defn in self.defs.items():
+            if defn.go_proven_unused and not defn.is_exported:
+                # Another package's function of the same name is not a use.
+                defn.references = 0
+                dead_set.add(key)
         self._transitive_dead_kills = killed
         self._transitive_dead_caller_key = key_for_caller
         self._transitive_dead_class_keys = class_key_by_name_file

@@ -52,25 +52,17 @@ func TestInternalExportsWithoutImporters(t *testing.T) {
 			"internal/store/store.go": storeSource,
 		}
 	}
-	t.Run("repository host", func(t *testing.T) {
-		defs := scanDefs(t, base("github.com/acme/app"))
-		for _, name := range []string{"Orphan", "orphanPart", "Store.Forgotten"} {
-			if d := defs["internal/store."+name]; !unused(d) {
-				t.Errorf("%s should be unused: %+v", name, d)
-			}
-		}
-		for _, name := range []string{"Open", "Store.Count"} {
-			if d := defs["internal/store."+name]; unused(d) {
-				t.Errorf("%s is used: %+v", name, d)
-			}
-		}
-	})
-	for _, module := range []string{"example.com/acme/app", "app", "github.com/acme"} {
-		t.Run("unknown importers "+module, func(t *testing.T) {
+	for _, module := range []string{"github.com/acme/app", "go.acme.dev/app", "app", "backend/app"} {
+		t.Run(module, func(t *testing.T) {
 			defs := scanDefs(t, base(module))
-			for _, name := range []string{"Orphan", "Store.Forgotten"} {
+			for _, name := range []string{"Orphan", "orphanPart", "Store.Forgotten"} {
+				if d := defs["internal/store."+name]; !unused(d) {
+					t.Errorf("%s should be unused: %+v", name, d)
+				}
+			}
+			for _, name := range []string{"Open", "Store.Count"} {
 				if d := defs["internal/store."+name]; unused(d) {
-					t.Errorf("%s may have importers elsewhere: %+v", name, d)
+					t.Errorf("%s is used: %+v", name, d)
 				}
 			}
 		})
@@ -152,13 +144,13 @@ func Shared() { web.Start() }
 `,
 		"main.go": "package main\n\nimport \"github.com/acme/app/internal/api\"\n\nfunc main() { api.Serve() }\n\ntype options struct{ Shared bool }\n",
 	})
-	if d := defs["internal/api.Orphan"]; !unused(d) {
-		t.Errorf("Orphan has no other mention: %+v", d)
-	}
-	for _, name := range []string{"Serve", "Shared"} {
-		if d := defs["internal/api."+name]; unused(d) {
-			t.Errorf("%s is mentioned elsewhere: %+v", name, d)
+	for _, name := range []string{"Orphan", "Shared"} {
+		if d := defs["internal/api."+name]; !unused(d) {
+			t.Errorf("nothing calls %s: %+v", name, d)
 		}
+	}
+	if d := defs["internal/api.Serve"]; unused(d) {
+		t.Errorf("main calls Serve: %+v", d)
 	}
 }
 

@@ -994,7 +994,7 @@ class Definition:
         "references",
         "is_exported",
         "is_private_member",
-        "go_proven_unused_test_helper",
+        "go_proven_unused",
         "in_init",
         "binding_name",
         "node",
@@ -1050,7 +1050,7 @@ class Definition:
         self.references = 0
         self.is_exported = False
         self.is_private_member = False
-        self.go_proven_unused_test_helper = False
+        self.go_proven_unused = False
         self.in_init = "__init__.py" in str(filename)
         self.binding_name = self.simple_name
 

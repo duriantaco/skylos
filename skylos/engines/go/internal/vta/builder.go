@@ -161,6 +161,8 @@ type builder struct {
 	litRet    map[litSlotKey]tpgNode
 
 	concreteTypes map[string]types.Type
+	implemented   map[typedInterface]bool
+	everyTargets  map[interfaceCall][]string
 	inModuleFuncs map[string]*types.Func
 	funcSigs      map[string]*types.Signature
 	funcInfos     map[string]*types.Info
@@ -202,6 +204,7 @@ func Build(fset *token.FileSet, inputs []PackageInput) *Graph {
 		litParam:      map[litSlotKey]tpgNode{},
 		litRet:        map[litSlotKey]tpgNode{},
 		concreteTypes: map[string]types.Type{},
+		implemented:   map[typedInterface]bool{},
 		inModuleFuncs: map[string]*types.Func{},
 		funcSigs:      map[string]*types.Signature{},
 		funcInfos:     map[string]*types.Info{},
@@ -1449,17 +1452,57 @@ func (b *builder) externalIfaceKey(recvType types.Type) string {
 	return pkgPath + "." + named.Obj().Name()
 }
 
-func (b *builder) resolveInterfaceMethods(typeKey string, iface *types.Interface, methodName string, state map[tpgNode]*valueSet, depth int) []string {
-	if depth > 4 {
-		return nil
+type typedInterface struct {
+	typeKey string
+	iface   *types.Interface
+}
+
+func (b *builder) implements(key typedInterface) bool {
+	ct := b.concreteTypes[key.typeKey]
+	if ct == nil || key.iface == nil {
+		return false
 	}
-	ct := b.concreteTypes[typeKey]
-	if ct == nil || iface == nil {
-		return nil
+	known, seen := b.implemented[key]
+	if !seen {
+		known = types.Implements(ct, key.iface)
+		b.implemented[key] = known
 	}
-	if !types.Implements(ct, iface) {
-		return nil
+	return known
+}
+
+// resolveInterfaceMethods finds the methods that a call of methodName on iface
+// can run when the value has the given type. A type that embeds an interface
+// passes the call on to whatever that field holds, and so may the next one.
+func (b *builder) resolveInterfaceMethods(typeKey string, iface *types.Interface, methodName string, state map[tpgNode]*valueSet) []string {
+	var out []string
+	found := map[string]bool{}
+	seen := map[typedInterface]bool{}
+	queue := []typedInterface{{typeKey, iface}}
+	for len(queue) > 0 {
+		key := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		if seen[key] || !b.implements(key) {
+			continue
+		}
+		seen[key] = true
+		ct := b.concreteTypes[key.typeKey]
+		fn := concreteMethod(ct, key.iface, methodName)
+		if fn == nil {
+			continue
+		}
+		if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil && isInterfaceType(sig.Recv().Type()) {
+			queue = append(queue, b.embeddedValues(ct, state)...)
+			continue
+		}
+		if fk := FuncKey(fn); fk != "" && !found[fk] {
+			found[fk] = true
+			out = append(out, fk)
+		}
 	}
+	return out
+}
+
+func concreteMethod(ct types.Type, iface *types.Interface, methodName string) *types.Func {
 	var methodPkg *types.Package
 	for i := 0; i < iface.NumMethods(); i++ {
 		if m := iface.Method(i); m.Name() == methodName {
@@ -1473,54 +1516,39 @@ func (b *builder) resolveInterfaceMethods(typeKey string, iface *types.Interface
 		}
 	}
 	obj, _, _ := types.LookupFieldOrMethod(ct, true, methodPkg, methodName)
-	fn, ok := obj.(*types.Func)
-	if !ok || fn == nil {
+	fn, _ := obj.(*types.Func)
+	return fn
+}
+
+// embeddedValues lists the concrete types that flow into the interface fields
+// embedded in ct.
+func (b *builder) embeddedValues(ct types.Type, state map[tpgNode]*valueSet) []typedInterface {
+	st, ok := derefType(ct).Underlying().(*types.Struct)
+	if !ok || state == nil {
 		return nil
 	}
-	// If the promoted method belongs to an embedded interface field on a struct,
-	// follow concrete types flowing into that embedded interface field.
-	if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil && isInterfaceType(sig.Recv().Type()) {
-		if st, ok := derefType(ct).Underlying().(*types.Struct); ok && state != nil {
-			var out []string
-			seen := map[string]bool{}
-			for i := 0; i < st.NumFields(); i++ {
-				fv := st.Field(i)
-				if !fv.Embedded() {
-					continue
-				}
-				embIface, ok := fv.Type().Underlying().(*types.Interface)
-				if !ok {
-					continue
-				}
-				for _, nodeKey := range []string{fieldKeyOnType(ct, fv), fieldKey(fv)} {
-					if fnNode, exists := b.keyNodes[nodeKey]; exists {
-						if evs := state[fnNode]; evs != nil {
-							for etk := range evs.types {
-								for _, fk := range b.resolveInterfaceMethods(etk, embIface, methodName, state, depth+1) {
-									if !seen[fk] {
-										seen[fk] = true
-										out = append(out, fk)
-									}
-								}
-							}
-						}
-					}
-				}
+	var held []typedInterface
+	for i := 0; i < st.NumFields(); i++ {
+		field := st.Field(i)
+		iface, ok := field.Type().Underlying().(*types.Interface)
+		if !ok || !field.Embedded() {
+			continue
+		}
+		for _, key := range []string{fieldKeyOnType(ct, field), fieldKey(field)} {
+			node, exists := b.keyNodes[key]
+			if !exists || state[node] == nil {
+				continue
 			}
-			if len(out) > 0 {
-				return out
+			for typeKey := range state[node].types {
+				held = append(held, typedInterface{typeKey, iface})
 			}
 		}
-		return nil
 	}
-	if fk := FuncKey(fn); fk != "" {
-		return []string{fk}
-	}
-	return nil
+	return held
 }
 
 func (b *builder) resolveInterfaceMethod(typeKey string, iface *types.Interface, methodName string) string {
-	fks := b.resolveInterfaceMethods(typeKey, iface, methodName, nil, 0)
+	fks := b.resolveInterfaceMethods(typeKey, iface, methodName, nil)
 	if len(fks) == 0 {
 		return ""
 	}
@@ -1532,6 +1560,7 @@ func (b *builder) solveFixedPoint() {
 	converged := false
 	for round := 0; round < maxVTARounds; round++ {
 		state = b.propagateTarjan()
+		b.everyTargets = map[interfaceCall][]string{}
 		addedEdge := false
 
 		for _, mv := range b.methodVals {
@@ -1544,7 +1573,7 @@ func (b *builder) solveFixedPoint() {
 				continue
 			}
 			for tk := range vs.types {
-				for _, fk := range b.resolveInterfaceMethods(tk, mv.iface, mv.methodName, state, 0) {
+				for _, fk := range b.resolveInterfaceMethods(tk, mv.iface, mv.methodName, state) {
 					wk := wiredMValKey{target: mv.targetNode, callee: fk}
 					if !b.wiredMVal[wk] {
 						b.wiredMVal[wk] = true
@@ -1627,30 +1656,37 @@ func (b *builder) solveFixedPoint() {
 		}
 	}
 
+	byName := map[string]bool{}
+	optional := map[string]bool{}
+	escaped := map[typedInterface]bool{}
 	for _, esc := range b.escapes {
 		vs := state[esc.node]
 		if vs == nil || esc.iface == nil {
 			continue
 		}
 		if esc.byName {
-			b.escapeAllMethods(vs, state)
+			b.escapeAllMethods(vs, state, byName)
 		}
 		// The receiver may ask the value for an optional interface:
 		// net/http looks for Flush on a ResponseWriter, io.Copy for WriteTo.
 		for tk := range vs.types {
-			b.escapeMethods(b.concreteTypes[tk], isCommonStdlibInterfaceMethod)
+			if !optional[tk] {
+				optional[tk] = true
+				b.escapeMethods(b.concreteTypes[tk], isCommonStdlibInterfaceMethod)
+			}
 		}
 		if esc.iface.NumMethods() == 0 {
 			continue
 		}
 		for tk := range vs.types {
-			ct := b.concreteTypes[tk]
-			if ct == nil || !types.Implements(ct, esc.iface) {
+			key := typedInterface{tk, esc.iface}
+			if escaped[key] || !b.implements(key) {
 				continue
 			}
+			escaped[key] = true
 			for i := 0; i < esc.iface.NumMethods(); i++ {
 				mName := esc.iface.Method(i).Name()
-				for _, fk := range b.resolveInterfaceMethods(tk, esc.iface, mName, state, 0) {
+				for _, fk := range b.resolveInterfaceMethods(tk, esc.iface, mName, state) {
 					b.graph.EscapedMethods[fk] = true
 				}
 			}
@@ -1749,23 +1785,47 @@ func (b *builder) wireInterfaceCall(site ifaceCallSite, state map[tpgNode]*value
 	if value == nil {
 		return false, false
 	}
-	typeKeys := value.types
+	var targets []string
 	unknown := site.opaquePkg || value.top
 	if unknown {
 		b.graph.TopCalls[site.call] = true
-		typeKeys = make(map[string]bool, len(b.concreteTypes))
-		for key := range b.concreteTypes {
-			typeKeys[key] = true
+		targets = b.everyTarget(site.iface, site.methodName, state)
+	} else {
+		for key := range value.types {
+			targets = append(targets, b.resolveInterfaceMethods(key, site.iface, site.methodName, state)...)
 		}
 	}
-	found, added := false, false
-	for key := range typeKeys {
-		for _, fk := range b.resolveInterfaceMethods(key, site.iface, site.methodName, state, 0) {
-			found = true
-			added = b.wireDynamicFuncCall(site.call, site.caller, site.callerLit, site.pkgPath, fk, site.filePath, site.line, site.argOffset) || added
+	added := false
+	for _, fk := range targets {
+		added = b.wireDynamicFuncCall(site.call, site.caller, site.callerLit, site.pkgPath, fk, site.filePath, site.line, site.argOffset) || added
+	}
+	return len(targets) > 0 && !unknown, added
+}
+
+type interfaceCall struct {
+	iface  *types.Interface
+	method string
+}
+
+// everyTarget lists the methods a call can run when any type may hold the
+// value. Many calls ask the same question, so one round answers it once.
+func (b *builder) everyTarget(iface *types.Interface, method string, state map[tpgNode]*valueSet) []string {
+	call := interfaceCall{iface, method}
+	targets, known := b.everyTargets[call]
+	if known {
+		return targets
+	}
+	seen := map[string]bool{}
+	for key := range b.concreteTypes {
+		for _, fk := range b.resolveInterfaceMethods(key, iface, method, state) {
+			if !seen[fk] {
+				seen[fk] = true
+				targets = append(targets, fk)
+			}
 		}
 	}
-	return found && !unknown, added
+	b.everyTargets[call] = targets
+	return targets
 }
 
 func (b *builder) wireDynamicFuncCall(call *ast.CallExpr, caller string, callerLit *ast.FuncLit, pkgPath, fk, filePath string, line, argOffset int) bool {

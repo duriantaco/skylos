@@ -14,9 +14,13 @@ import (
 
 // projectSourceImporter only loads packages already present in the source scan.
 // A direct local replacement can supply module identity only when its source
-// is already indexed inside the scan. No Go dependency discovery is performed.
+// is already indexed inside the scan.
 type projectSourceImporter struct {
-	host           types.Importer
+	host types.Importer
+	// dependencies is set when third-party packages may be read from disk and
+	// packages with gaps may be used. Every gap is recorded in partial.
+	dependencies   *dependencyImporter
+	partial        map[string]bool
 	fset           *token.FileSet
 	root           string
 	modulePath     string
@@ -31,6 +35,8 @@ type projectSourceImporter struct {
 	remaining      int
 	sourceFiles    map[string]bool
 	incompleteDirs map[string]bool
+	// treeModules are the paths of all modules found around the scanned files.
+	treeModules map[string]bool
 }
 
 func newProjectSourceImporter(root, modulePath string, fset *token.FileSet, files []reachabilityFile, host types.Importer) types.Importer {
@@ -74,6 +80,9 @@ func newProjectSourceImporter(root, modulePath string, fset *token.FileSet, file
 func (i *projectSourceImporter) Import(importPath string) (*types.Package, error) {
 	dir := i.dirs[importPath]
 	if dir == "" && (i.modulePath == "" || (importPath != i.modulePath && !strings.HasPrefix(importPath, i.modulePath+"/"))) {
+		if i.dependencies != nil {
+			return i.dependencies.Import(importPath)
+		}
 		return i.host.Import(importPath)
 	}
 	if pkg := i.cache[importPath]; pkg != nil {
@@ -85,7 +94,7 @@ func (i *projectSourceImporter) Import(importPath string) (*types.Package, error
 	if i.loading[importPath] {
 		return nil, fmt.Errorf("project import cycle through %q", importPath)
 	}
-	if i.remaining <= 0 {
+	if i.remaining <= 0 && i.dependencies == nil {
 		return nil, fmt.Errorf("project import budget exhausted")
 	}
 	if path.Clean(importPath) != importPath || strings.ContainsAny(importPath, "\\\" \t\r\n") {
@@ -100,6 +109,12 @@ func (i *projectSourceImporter) Import(importPath string) (*types.Package, error
 	}
 	if len(files) == 0 || files[0].Name.Name == "main" {
 		return nil, fmt.Errorf("no indexed importable project package %q", importPath)
+	}
+	if i.dependencies != nil {
+		i.loading[importPath] = true
+		defer delete(i.loading, importPath)
+		i.cache[importPath] = i.declarations(importPath, dir, files)
+		return i.cache[importPath], nil
 	}
 	if packageHasAssembly(dir) || opaqueProjectAPI(files) {
 		return nil, fmt.Errorf("project package %q has opaque native consumers", importPath)
@@ -127,6 +142,57 @@ func (i *projectSourceImporter) Import(importPath string) (*types.Package, error
 	return pkg, nil
 }
 
+// declarations type-checks what a package declares. Files for this platform are
+// tried on their own when the whole set contradicts itself. A package that
+// still has gaps is usable, and marked so that nothing is proven from it.
+func (i *projectSourceImporter) declarations(importPath, dir string, files []*ast.File) *types.Package {
+	conf := types.Config{
+		Importer: i, IgnoreFuncBodies: true, FakeImportC: true,
+		Error: func(error) {}, GoVersion: i.languageVersionForDirectory(dir),
+	}
+	pkg, err := conf.Check(importPath, i.fset, files, nil)
+	if err != nil {
+		var host []*ast.File
+		for _, file := range files {
+			if matchesCurrentBuild(i.fset.PositionFor(file.Pos(), false).Filename) {
+				host = append(host, file)
+			}
+		}
+		if len(host) > 0 && len(host) < len(files) {
+			if other, otherErr := conf.Check(importPath, i.fset, host, nil); otherErr == nil {
+				pkg, err = other, nil
+			}
+		}
+	}
+	if err != nil || i.usesPartial(pkg) {
+		i.partial[importPath] = true
+	}
+	pkg.MarkComplete()
+	return pkg
+}
+
+func (i *projectSourceImporter) usesPartial(pkg *types.Package) bool {
+	if i.dependencies == nil {
+		return false
+	}
+	for _, imported := range pkg.Imports() {
+		if i.partial[imported.Path()] || i.dependencies.partial[imported.Path()] {
+			return true
+		}
+	}
+	return false
+}
+
+// useDependencies lets the importer read third-party packages from disk.
+func (i *projectSourceImporter) useDependencies() {
+	dirs := make([]string, 0, len(i.modules))
+	for dir := range i.modules {
+		dirs = append(dirs, dir)
+	}
+	i.partial = map[string]bool{}
+	i.dependencies = newDependencyImporter(i.root, dirs, i.fset, i.host)
+}
+
 func opaqueProjectAPI(files []*ast.File) bool {
 	for _, file := range files {
 		for _, imported := range file.Imports {
@@ -144,6 +210,41 @@ func opaqueProjectAPI(files []*ast.File) bool {
 		}
 	}
 	return false
+}
+
+// outsideTree reports that an import path belongs to none of the modules whose
+// files are scanned.
+func (i *projectSourceImporter) outsideTree(importPath string) bool {
+	if i.modulePath == "" || importPath == "" {
+		return false
+	}
+	for module := range i.treeModules {
+		if importPath == module || strings.HasPrefix(importPath, module+"/") {
+			return false
+		}
+	}
+	return i.dirs[importPath] == ""
+}
+
+// findTreeModules records the module of every folder that holds scanned files.
+func (i *projectSourceImporter) findTreeModules(files []reachabilityFile) {
+	i.treeModules = map[string]bool{i.modulePath: true}
+	for _, prefix := range i.modules {
+		i.treeModules[prefix] = true
+	}
+	seen := map[string]bool{}
+	for _, file := range files {
+		dir := filepath.Dir(file.path)
+		if seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		if base, _, known := i.moduleForDirectory(dir); !known && base != "" {
+			if name := readModulePath(base); name != "" {
+				i.treeModules[name] = true
+			}
+		}
+	}
 }
 
 func (i *projectSourceImporter) sameModule(dir string) bool {

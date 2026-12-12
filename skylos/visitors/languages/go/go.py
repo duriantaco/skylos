@@ -162,7 +162,6 @@ def _get_module_entry(module_root, file_path=None, *, source_files=None):
 
 
 def _convert_file_symbols(raw_defs, raw_refs, file_path):
-    file_str = str(file_path)
     defs = []
     for d in raw_defs:
         defn = Definition(
@@ -172,9 +171,8 @@ def _convert_file_symbols(raw_defs, raw_refs, file_path):
             line=d.get("line", 0),
         )
         defn.is_exported = d.get("is_exported", False)
-        defn.go_proven_unused_test_helper = (
+        defn.go_proven_unused = (
             d["type"] in {"function", "method"}
-            and file_str.endswith("_test.go")
             and not defn.is_exported
             and d.get("reachability") == "unreachable"
         )

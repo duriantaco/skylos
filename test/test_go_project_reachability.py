@@ -114,7 +114,7 @@ def test_only_proven_go_helpers_bypass_default_test_path_suppression(
     tmp_path, relative, proven, kind, exported, config, reported
 ):
     definition = Definition("helper", kind, tmp_path / relative, 1)
-    definition.go_proven_unused_test_helper = proven
+    definition.go_proven_unused = proven
     definition.is_exported = exported
     result = _check_non_library_path(
         definition, SimpleNamespace(_project_root=tmp_path), config
@@ -124,4 +124,4 @@ def test_only_proven_go_helpers_bypass_default_test_path_suppression(
 
 def test_other_definitions_default_to_no_go_test_helper_attestation(tmp_path):
     definition = Definition("helper", "function", tmp_path / "helper_test.go", 1)
-    assert definition.go_proven_unused_test_helper is False
+    assert definition.go_proven_unused is False

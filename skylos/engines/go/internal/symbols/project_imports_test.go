@@ -67,46 +67,46 @@ func beta() { alpha() }
 			states: map[string]string{"main": "reachable", "alpha": "unreachable", "beta": "unreachable", "provider.Box.Reset": "reachable"},
 		},
 		{
-			name: "invalid provider leaves importing package unknown",
+			name: "invalid provider does not hide a private cycle",
 			files: map[string]string{
 				"main.go":              "package main\nimport \"example.com/demo/provider\"\nfunc main() { provider.Touch() }\nfunc alpha() { beta() }\nfunc beta() { alpha() }\n",
 				"provider/provider.go": "package provider\nfunc Touch() { notDefined() }\n",
 			},
-			states: map[string]string{"main": "", "alpha": "", "beta": "", "provider.Touch": ""},
+			states: map[string]string{"main": "reachable", "alpha": "unreachable", "beta": "unreachable", "provider.Touch": "reachable"},
 		},
 		{
-			name: "assembly provider cannot establish a closed project API",
+			name: "assembly elsewhere that names no function keeps none",
 			files: map[string]string{
 				"main.go":          "package main\nimport \"example.com/demo/provider\"\nfunc main() { provider.Touch() }\nfunc alpha() { beta() }\nfunc beta() { alpha() }\n",
 				"provider/api.go":  "package provider\nfunc Touch() {}\n",
 				"provider/entry.s": "// Native assembly may refer to private functions.\n",
 			},
-			states: map[string]string{"main": "", "alpha": "", "beta": ""},
+			states: map[string]string{"main": "reachable", "alpha": "unreachable", "beta": "unreachable"},
 		},
 		{
-			name: "linkname provider cannot establish a closed project API",
+			name: "linkname from another package keeps its target",
 			files: map[string]string{
 				"main.go":         "package main\nimport \"example.com/demo/provider\"\nfunc main() { provider.Touch() }\nfunc alpha() { beta() }\nfunc beta() { alpha() }\n",
 				"provider/api.go": "package provider\n//go:linkname hidden example.com/demo.alpha\nfunc hidden() {}\nfunc Touch() {}\n",
 			},
-			states: map[string]string{"main": "", "alpha": "", "beta": ""},
+			states: map[string]string{"main": "reachable", "alpha": "reachable", "beta": "reachable"},
 		},
 		{
-			name: "unsafe provider cannot establish a closed project API",
+			name: "unsafe in another package hides no call by name",
 			files: map[string]string{
 				"main.go":         "package main\nimport \"example.com/demo/provider\"\nfunc main() { provider.Touch() }\nfunc alpha() { beta() }\nfunc beta() { alpha() }\n",
 				"provider/api.go": "package provider\nimport _ \"unsafe\"\nfunc Touch() {}\n",
 			},
-			states: map[string]string{"main": "", "alpha": "", "beta": ""},
+			states: map[string]string{"main": "reachable", "alpha": "unreachable", "beta": "unreachable"},
 		},
 		{
-			name: "project import cycles are not partial type proofs",
+			name: "project import cycles keep what they call",
 			files: map[string]string{
 				"main.go":       "package main\nimport \"example.com/demo/first\"\nfunc main() { first.Touch() }\nfunc unused() {}\n",
 				"first/api.go":  "package first\nimport \"example.com/demo/second\"\nfunc Touch() { second.Touch() }\n",
 				"second/api.go": "package second\nimport \"example.com/demo/first\"\nfunc Touch() { first.Touch() }\n",
 			},
-			states: map[string]string{"main": "", "unused": "", "first.Touch": "", "second.Touch": ""},
+			states: map[string]string{"main": "reachable", "unused": "unreachable", "first.Touch": "reachable", "second.Touch": "reachable"},
 		},
 		{
 			name: "nested module is not imported as parent module source",
@@ -115,7 +115,7 @@ func beta() { alpha() }
 				"provider/go.mod": "module example.com/separate\n\ngo 1.22\n",
 				"provider/api.go": "package provider\nfunc Touch() {}\n",
 			},
-			states: map[string]string{"main": "", "unused": ""},
+			states: map[string]string{"main": "reachable", "unused": "unreachable"},
 		},
 		{
 			name: "excluded testdata source is not an import proof",
@@ -123,7 +123,7 @@ func beta() { alpha() }
 				"main.go":                "package main\nimport \"example.com/demo/testdata/provider\"\nfunc main() { provider.Touch() }\nfunc unused() {}\n",
 				"testdata/provider/a.go": "package provider\nfunc Touch() {}\n",
 			},
-			states: map[string]string{"main": "", "unused": ""},
+			states: map[string]string{"main": "reachable", "unused": "unreachable"},
 		},
 	}
 	for _, tc := range cases {
@@ -206,24 +206,25 @@ func hookDependency() {}
 	}
 }
 
-func TestUnresolvedTestsAndExternalTestPackagesKeepPriorDefinitionScope(t *testing.T) {
+func TestTestHelpersOfUnresolvedAndExternalTestPackages(t *testing.T) {
 	for _, external := range []bool{false, true} {
-		root := t.TempDir()
-		writeTestFile(t, root, "go.mod", "module example.com/demo\n\ngo 1.22\n")
-		writeTestFile(t, root, "api.go", "package demo\nfunc API() {}\n")
-		source := "package demo\nimport \"example.invalid/framework\"\nfunc helper() { framework.Run() }\n"
+		source := "package demo\nimport (\n\"testing\"\n\"example.invalid/framework\"\n)\nfunc TestIt(t *testing.T) { live() }\nfunc live() { framework.Run() }\nfunc helper() { framework.Run() }\n"
 		if external {
 			source = "package demo_test\nfunc helper() {}\n"
 		}
-		writeTestFile(t, root, "api_test.go", source)
-		result, err := Extract(root)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, def := range result.Defs {
-			if def.Name == "helper" {
-				t.Errorf("unproven/external test helper became a candidate: %+v", def)
+		defs := scanDefs(t, map[string]string{
+			"go.mod":      "module example.com/demo\n\ngo 1.22\n",
+			"api.go":      "package demo\nfunc API() {}\n",
+			"api_test.go": source,
+		})
+		if external {
+			if defs["helper"].Name != "" {
+				t.Errorf("external test helper became a candidate: %+v", defs["helper"])
 			}
+			continue
+		}
+		if defs["helper"].Reachability != "unreachable" || defs["live"].Reachability != "reachable" {
+			t.Errorf("helper %+v, live %+v", defs["helper"], defs["live"])
 		}
 	}
 }
