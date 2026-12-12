@@ -57,6 +57,7 @@ func TestExportsThatOthersMayImport(t *testing.T) {
 			"cmd/app/main.go": "package main\n\nimport \"" + module + "/lib\"\n\nfunc main() { println(lib.Used().Size()) }\n",
 		},
 		"documented in a readme":       {"README.md": "```go\nimport \"" + module + "/lib\"\n```\n"},
+		"shown in a readme":            {"README.md": "go get " + module + "\n\n```go\nbox := lib.Used()\n```\n"},
 		"documented in a github guide": {".github/guide.md": "go get " + module + "/lib.\n"},
 		"documented in a comment":      {"lib/doc.go": "// Package lib is used as\n//\n//\timport \"" + module + "/lib\"\npackage lib\n"},
 		"documented by an example":     {"lib/example_test.go": "package lib_test\n\nimport \"" + module + "/lib\"\n\nfunc ExampleUsed() { lib.Used() }\n"},
@@ -133,5 +134,18 @@ func TestModuleNamedBySiblingInItsRepository(t *testing.T) {
 			}
 			assertSpare(t, defs, test.reported)
 		})
+	}
+}
+
+func TestDocumentsOfAnApplication(t *testing.T) {
+	for _, text := range []string{
+		"go get " + "github.com/acme/app\n",
+		"The lib.Used call is internal.\n",
+		"```go\nfmt.Println(lib.size)\n```\n",
+		"```yaml\nname: lib.Used\n```\n",
+	} {
+		files := programFiles("github.com/acme/app")
+		files["README.md"] = text
+		assertSpare(t, scanDefs(t, files), true)
 	}
 }

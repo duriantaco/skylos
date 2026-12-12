@@ -109,6 +109,7 @@ type funcEscape struct {
 	node    tpgNode
 	caller  string
 	pkgPath string
+	byName  bool
 }
 
 type callSlotKey struct {
@@ -745,6 +746,7 @@ func (b *builder) bindLHS(inp PackageInput, filePath, pkgPath, curFn string, cur
 		}
 		if v := b.identVar(inp.Info, l); v != nil {
 			b.addEdge(rhsNode, b.nodeForVar(v))
+			b.checkExternalVarEscape(v, rhsNode)
 		}
 	case *ast.SelectorExpr:
 		b.walkExpr(inp, filePath, pkgPath, curFn, curLit, l.X, opaque)
@@ -756,6 +758,7 @@ func (b *builder) bindLHS(inp PackageInput, filePath, pkgPath, curFn string, cur
 			}
 		} else if v := b.identVar(inp.Info, l.Sel); v != nil {
 			b.addEdge(rhsNode, b.nodeForVar(v))
+			b.checkExternalVarEscape(v, rhsNode)
 		}
 	case *ast.IndexExpr:
 		b.walkExpr(inp, filePath, pkgPath, curFn, curLit, l.X, opaque)
@@ -977,10 +980,39 @@ func (b *builder) checkExternalFieldEscape(structType types.Type, field *types.V
 	if b.isInModulePkg(named.Obj().Pkg().Path()) {
 		return
 	}
-	if iface, ok := field.Type().Underlying().(*types.Interface); ok {
-		b.escapes = append(b.escapes, ifaceEscape{node: valNode, iface: iface})
-	} else if isFuncType(field.Type()) {
-		b.funcEscapes = append(b.funcEscapes, funcEscape{node: valNode})
+	b.escapeValue(field.Type(), valNode, false, "", "")
+}
+
+// checkExternalVarEscape covers “http.DefaultTransport = tracing“: the
+// package that owns the variable calls what it now holds.
+func (b *builder) checkExternalVarEscape(v *types.Var, valNode tpgNode) {
+	if valNode == 0 || v.Pkg() == nil || b.isInModulePkg(v.Pkg().Path()) {
+		return
+	}
+	b.escapeValue(v.Type(), valNode, false, "", "")
+}
+
+// escapeValue records that outside code receives the value in valNode as target.
+func (b *builder) escapeValue(target types.Type, valNode tpgNode, byName bool, curFn, pkgPath string) {
+	switch u := target.Underlying().(type) {
+	case *types.Interface:
+		b.escapes = append(b.escapes, ifaceEscape{node: valNode, iface: u, byName: byName})
+	case *types.Signature:
+		b.funcEscapes = append(b.funcEscapes, funcEscape{
+			node: valNode, caller: curFn, pkgPath: pkgPath, byName: byName,
+		})
+	case *types.Slice:
+		b.escapeElements(target, u.Elem(), byName, curFn, pkgPath)
+	case *types.Array:
+		b.escapeElements(target, u.Elem(), byName, curFn, pkgPath)
+	case *types.Map:
+		b.escapeElements(target, u.Elem(), byName, curFn, pkgPath)
+	}
+}
+
+func (b *builder) escapeElements(container, element types.Type, byName bool, curFn, pkgPath string) {
+	if isInterfaceType(element) || isFuncType(element) {
+		b.escapeValue(element, b.nodeForKey(elemKey(container)), byName, curFn, pkgPath)
 	}
 }
 
@@ -1093,7 +1125,7 @@ func (b *builder) walkCall(inp PackageInput, filePath, pkgPath, curFn string, cu
 				recvNode := b.walkExpr(inp, filePath, pkgPath, curFn, curLit, sel.X, opaque)
 				if iface, ok := selection.Recv().Underlying().(*types.Interface); ok {
 					if sig, ok := selection.Type().(*types.Signature); ok && b.externalIfaceKey(selection.Recv()) != "" {
-						b.escapeArguments(sig, argNodes, curFn, pkgPath, false)
+						b.escapeArguments(sig, argNodes, call.Ellipsis.IsValid(), curFn, pkgPath, false)
 					}
 					b.ifaceCalls = append(b.ifaceCalls, ifaceCallSite{
 						call:       call,
@@ -1213,7 +1245,7 @@ func (b *builder) handleDirectCall(call *ast.CallExpr, curFn string, curLit *ast
 	if sig == nil {
 		return
 	}
-	b.escapeArguments(sig, argNodes, curFn, pkgPath, callsMethodsByName(fn))
+	b.escapeArguments(sig, argNodes, call.Ellipsis.IsValid(), curFn, pkgPath, callsMethodsByName(fn))
 	results := sig.Results()
 	for i := 0; i < results.Len(); i++ {
 		rt := results.At(i).Type()
@@ -1224,31 +1256,21 @@ func (b *builder) handleDirectCall(call *ast.CallExpr, curFn string, curLit *ast
 }
 
 // escapeArguments records values handed to a function the scan cannot see.
-func (b *builder) escapeArguments(sig *types.Signature, argNodes []tpgNode, curFn, pkgPath string, byName bool) {
+// spread marks a call such as “io.MultiReader(readers...)“.
+func (b *builder) escapeArguments(sig *types.Signature, argNodes []tpgNode, spread bool, curFn, pkgPath string, byName bool) {
 	params := sig.Params()
 	for i, an := range argNodes {
-		if params.Len() == 0 {
-			break
-		}
 		var pType types.Type
 		if sig.Variadic() && i >= params.Len()-1 {
-			last := params.At(params.Len() - 1).Type()
-			if sl, ok := last.(*types.Slice); ok {
+			pType = params.At(params.Len() - 1).Type()
+			if sl, ok := pType.(*types.Slice); ok && !spread {
 				pType = sl.Elem()
 			}
 		} else if i < params.Len() {
 			pType = params.At(i).Type()
 		}
 		if pType != nil {
-			if iface, ok := pType.Underlying().(*types.Interface); ok {
-				b.escapes = append(b.escapes, ifaceEscape{node: an, iface: iface, byName: byName})
-			} else if isFuncType(pType) {
-				b.funcEscapes = append(b.funcEscapes, funcEscape{
-					node:    an,
-					caller:  curFn,
-					pkgPath: pkgPath,
-				})
-			}
+			b.escapeValue(pType, an, byName, curFn, pkgPath)
 		}
 	}
 }
@@ -1656,87 +1678,7 @@ func (b *builder) solveFixedPoint() {
 		}
 	}
 
-	byName := map[string]bool{}
-	optional := map[string]bool{}
-	escaped := map[typedInterface]bool{}
-	for _, esc := range b.escapes {
-		vs := state[esc.node]
-		if vs == nil || esc.iface == nil {
-			continue
-		}
-		if esc.byName {
-			b.escapeAllMethods(vs, state, byName)
-		}
-		// The receiver may ask the value for an optional interface:
-		// net/http looks for Flush on a ResponseWriter, io.Copy for WriteTo.
-		for tk := range vs.types {
-			if !optional[tk] {
-				optional[tk] = true
-				b.escapeMethods(b.concreteTypes[tk], isCommonStdlibInterfaceMethod)
-			}
-		}
-		if esc.iface.NumMethods() == 0 {
-			continue
-		}
-		for tk := range vs.types {
-			key := typedInterface{tk, esc.iface}
-			if escaped[key] || !b.implements(key) {
-				continue
-			}
-			escaped[key] = true
-			for i := 0; i < esc.iface.NumMethods(); i++ {
-				mName := esc.iface.Method(i).Name()
-				for _, fk := range b.resolveInterfaceMethods(tk, esc.iface, mName, state) {
-					b.graph.EscapedMethods[fk] = true
-				}
-			}
-		}
-		// Function values wrapped into an interface adapter (e.g. http.HandlerFunc(fn))
-		// escape alongside the adapter type.
-		for fk := range vs.funcs {
-			b.graph.EscapedMethods[fk] = true
-		}
-		for lit := range vs.lits {
-			for callee := range b.litDirect[lit] {
-				b.graph.EscapedMethods[callee] = true
-			}
-			for extSym, sites := range b.litExtCalls[lit] {
-				owner := b.litOwner[lit]
-				for _, st := range sites {
-					b.graph.addExternalCall(owner, "", extSym, st)
-				}
-			}
-		}
-	}
-
-	for _, fe := range b.funcEscapes {
-		vs := state[fe.node]
-		if vs == nil {
-			continue
-		}
-		for fk := range vs.funcs {
-			if fe.caller != "" {
-				b.graph.addEdge(fe.caller, fk)
-			} else if fe.pkgPath != "" {
-				b.graph.addInitEdge(fe.pkgPath, fk)
-			}
-			b.graph.EscapedMethods[fk] = true
-		}
-		for lit := range vs.lits {
-			for callee := range b.litDirect[lit] {
-				if fe.caller != "" {
-					b.graph.addEdge(fe.caller, callee)
-				} else if fe.pkgPath != "" {
-					b.graph.addInitEdge(fe.pkgPath, callee)
-				}
-			}
-			for extSym, sites := range b.litExtCalls[lit] {
-				for _, st := range sites {
-					b.graph.addExternalCall(fe.caller, fe.pkgPath, extSym, st)
-				}
-			}
-		}
-	}
+	b.followEscapes(state)
 }
 
 func (b *builder) hasUnresolvedCalls() bool {

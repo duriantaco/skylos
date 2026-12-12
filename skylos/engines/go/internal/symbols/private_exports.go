@@ -189,7 +189,7 @@ func mentions(root, modulePath string, files []reachabilityFile, skip map[string
 			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".go") || parsed[path] {
+		if !goSourceSuffixes[filepath.Ext(path)] || parsed[path] {
 			return nil
 		}
 		info, err := entry.Info()
@@ -209,6 +209,12 @@ func mentions(root, modulePath string, files []reachabilityFile, skip map[string
 		return nil
 	})
 	return result
+}
+
+// Go itself, and sources that a generator (templ, quicktemplate, goyacc,
+// ragel) turns into Go: the generated file is often not checked in.
+var goSourceSuffixes = map[string]bool{
+	".go": true, ".templ": true, ".qtpl": true, ".y": true, ".rl": true,
 }
 
 func countWords(counts map[string]int, text string) {

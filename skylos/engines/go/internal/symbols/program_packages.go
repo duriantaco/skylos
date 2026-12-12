@@ -123,8 +123,8 @@ func importedFolders(file reachabilityFile, importer *projectSourceImporter) []s
 }
 
 // offersPackages reports whether a document or a Go comment names the import
-// path of one of the module's importable packages, or a test documents one
-// with an Example.
+// path of one of the module's importable packages, a document shows Go code
+// that uses one, or a test documents one with an Example.
 func offersPackages(files []reachabilityFile, root, modulePath string, library map[string]bool) bool {
 	mention := regexp.MustCompile(regexp.QuoteMeta(modulePath) + `/([\p{L}\p{Nd}_./-]+)`)
 	offers := func(text string) bool {
@@ -164,7 +164,7 @@ func offersPackages(files []reachabilityFile, root, modulePath string, library m
 		if info, err := entry.Info(); err != nil || info.Size() > maxDocumentBytes {
 			return nil
 		}
-		if data, err := os.ReadFile(path); err == nil && offers(string(data)) {
+		if data, err := os.ReadFile(path); err == nil && (offers(string(data)) || showsPackageUse(string(data), library)) {
 			found = true
 			return fs.SkipAll
 		}
@@ -180,6 +180,26 @@ func documentsWithExample(file reachabilityFile) bool {
 	for _, decl := range file.file.Decls {
 		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && strings.HasPrefix(fn.Name.Name, "Example") && fn.Type.Params.NumFields() == 0 {
 			return true
+		}
+	}
+	return false
+}
+
+var (
+	goCodeBlock   = regexp.MustCompile("(?s)```go(?:lang)?[ \\t]*\\r?\\n(.*?)```")
+	qualifiedName = regexp.MustCompile(`\b([\p{L}_][\p{L}\p{Nd}_]*)\.\p{Lu}`)
+)
+
+// showsPackageUse reports whether a Go code block in text uses an importable
+// package, as in “client.New()“.
+func showsPackageUse(text string, library map[string]bool) bool {
+	for _, block := range goCodeBlock.FindAllStringSubmatch(text, -1) {
+		for _, name := range qualifiedName.FindAllStringSubmatch(block[1], -1) {
+			for dir := range library {
+				if filepath.Base(dir) == name[1] && !hasInternalElement(dir) {
+					return true
+				}
+			}
 		}
 	}
 	return false
