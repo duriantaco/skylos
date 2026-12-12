@@ -758,7 +758,9 @@ def scan_file(
         ):
             if in_name is None:
                 in_name = config_name_test(source, display_path, ZERO_WIDTH_CHARS)
-            if not in_name(line_no, column):
+            if not in_name(line_no, column) or _starts_exported_name(
+                source_lines, line_no, column
+            ):
                 continue
         if (
             not is_agent_instruction
@@ -1230,6 +1232,13 @@ def _stray_mark_at(
         _is_word_character(line[run_start - 1 : run_start])
         and _is_word_character(line[run_end : run_end + 1])
     )
+
+
+def _starts_exported_name(lines: list[str], line_no: int, column: int) -> bool:
+    """The byte order mark of a spreadsheet export ends up at the start of its
+    first column's name."""
+    line = lines[line_no - 1]
+    return line[column] == "\ufeff" and line[:column].rstrip()[-1:] in ("", '"', "'")
 
 
 def _is_word_character(char: str) -> bool:

@@ -83,7 +83,7 @@ def _in_toml_name(line: str, column: int, names: set[str]) -> bool:
 
 def _parsed_json(source: str):
     try:
-        return json.loads(source.removeprefix("﻿"))
+        return json.loads(source.removeprefix("\ufeff"))
     except (ValueError, RecursionError):
         return None
 

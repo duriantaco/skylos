@@ -47,6 +47,7 @@ def test_stray_mark_at_a_word_edge_in_data_is_quiet(tmp_path, template, mark, in
         ("guide.rst", f"Guide\n=====\n\nUse the form.{ZWSP}\n"),
         ("strings.yaml", f"title: Hello{BOM}\n"),
         ("strings.toml", f'title = "Hello {WJ}there"\n'),
+        ("data.json", f'{{"{BOM}id": 4}}\n'),
         ("data.json", f'{{"id": "{BOM}4"}}\n'),
         ("he.md", f"# מדריך\n\nהקש (Ctrl + S),{RLM} `Ctrl + Z` כדי לבטל\n"),
     ],
