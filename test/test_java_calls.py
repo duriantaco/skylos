@@ -447,3 +447,85 @@ def test_super_in_an_unnamed_class_is_the_class_it_is_made_from(
         f"  public static void main(String[] args) {{ {call} }}\n}}\n"
     )
     assert unused(tmp_path, {"Node.java": node, "Main.java": main}) == {"Node.idle"}
+
+
+def unused_beside_money(tmp_path, main, imported="", package="app"):
+    """What is reported when ``main`` uses ``MoneyImpl``, which no file declares."""
+    money = (
+        f"package {package};\npublic abstract class Money {{\n"
+        "  int dollars() { return 1; }\n  int cents() { return 2; }\n}\n"
+    )
+    files = {
+        "Money.java": money,
+        "Main.java": f"package {package};\n{imported}\npublic class Main {main}\n",
+    }
+    return unused(tmp_path, files)
+
+
+@pytest.mark.parametrize(
+    "main",
+    [
+        "{ void go(Object o) { MoneyImpl m = null; m.dollars(); } " + START + " }",
+        "{ MoneyImpl m; void go(Object o) { m.dollars(); } " + START + " }",
+        "{ MoneyImpl m; void go(Object o) { this.m.dollars(); } " + START + " }",
+        "{ void go(MoneyImpl m) { m.dollars(); } " + START + " }",
+        "{ void go(Object o) { new MoneyImpl().dollars(); } " + START + " }",
+        "{ void go(Object o) { ((MoneyImpl) o).dollars(); } " + START + " }",
+        "{ void go(MoneyImpl<String> m) { m.dollars(); } " + START + " }",
+        "{ void go(Made.Money_ m) { m.dollars(); } " + START + " }",
+        "{ void go(Made.Record m) { m.dollars(); } " + START + " }",
+        "{ void go(Made<String>.Record m) { m.dollars(); } " + START + " }",
+        "{ void go(app.made.MoneyImpl m) { m.dollars(); } " + START + " }",
+        "{ java.util.function.ToIntFunction<MoneyImpl> f = MoneyImpl::dollars; "
+        + START.replace("new Main().go(null);", "new Main();")
+        + " }",
+        "{ static class Own extends MoneyImpl { } void go(MoneyImpl m) { m.dollars();"
+        " new Own(); } " + START + " }",
+    ],
+)
+def test_a_type_no_file_shows_can_inherit_a_project_method(tmp_path, main):
+    assert unused_beside_money(tmp_path, main) == {"Money.cents"}
+
+
+@pytest.mark.parametrize(
+    ("package", "imported"),
+    [
+        ("app", "import app.made.MoneyImpl;"),
+        ("com.shop.web", "import com.shop.web.made.MoneyImpl;"),
+        ("com.shop.web", "import com.shop.made.MoneyImpl;"),
+        ("com.shop.web", "import org.other.*;"),
+        ("com.shop.web", "import static org.other.Made.MoneyImpl;"),
+    ],
+)
+def test_an_import_that_can_be_a_generated_class_settles_nothing(
+    tmp_path, package, imported
+):
+    main = "{ void go(MoneyImpl m) { m.dollars(); } " + START + " }"
+    found = unused_beside_money(tmp_path, main, imported, package)
+    assert found == {"Money.cents"}
+
+
+@pytest.mark.parametrize(
+    ("imported", "type_name"),
+    [
+        ("import java.util.List;", "List"),
+        ("import java.util.List;", "List<String>"),
+        ("import java.util.Map;", "Map.Entry<String, String>"),
+        ("import org.other.Wallet;", "Wallet"),
+        ("", "java.util.List<String>"),
+        ("", "String"),
+        ("", "Iterable<String>"),
+    ],
+)
+def test_a_call_on_a_library_type_does_not_reach_a_project_method(
+    tmp_path, imported, type_name
+):
+    main = f"{{ void go({type_name} m) {{ m.dollars(); }} {START} }}"
+    found = unused_beside_money(tmp_path, main, imported, "com.shop.web")
+    assert found == {"Money.dollars", "Money.cents"}
+
+
+@pytest.mark.parametrize("package", ["app /* a:b */", "app./* a:b */web"])
+def test_a_comment_in_the_package_line_is_harmless(tmp_path, package):
+    main = "{ void go(MoneyImpl m) { m.dollars(); } " + START + " }"
+    assert unused_beside_money(tmp_path, main, package=package) == {"Money.cents"}

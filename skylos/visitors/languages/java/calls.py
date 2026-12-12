@@ -128,6 +128,17 @@ class JavaCalls:
         self._declared: dict[int, dict[str, list[_Variable]]] = {}
         # ``Item`` in ``<Item extends Shape>`` can stand for any class.
         self._type_parameters: set[str] = set()
+        self._imports: dict[str, str] = {}
+        self._package = next(
+            (
+                self._text(name)
+                for child in root.children
+                if child.type == "package_declaration"
+                for name in child.named_children
+                if name.type in {"identifier", "scoped_identifier"}
+            ),
+            "",
+        )
         self.references: list[str] = []
         # Offsets of names that name a method and never a variable.
         self.method_names: set[int] = set()
@@ -158,6 +169,11 @@ class JavaCalls:
                 for child in node.children
                 if child.type == "type_identifier"
             )
+        elif node.type == "import_declaration":
+            # ``import static`` and ``import app.*`` do not settle what a type is.
+            if [child.type for child in node.children[1:-1]] == ["scoped_identifier"]:
+                imported = self._text(node.children[1])
+                self._imports[imported.rpartition(".")[2]] = imported
         elif node.type == "method_declaration":
             name = node.child_by_field_name("name")
             if name is not None:
@@ -171,10 +187,7 @@ class JavaCalls:
         for child in node.children:
             if child.type in {"superclass", "super_interfaces", "extends_interfaces"}:
                 bases.extend(self._types_in(child))
-        enclosing = self._enclosing_classes(node)
-        self.references.append(
-            class_fact(self._text(name), enclosing[0] if enclosing else "", bases)
-        )
+        self.references.append(class_fact(self._text(name), self._package, bases))
 
     def _types_in(self, node) -> list[str]:
         if node.type == "type_identifier":
@@ -394,5 +407,18 @@ class JavaCalls:
         return names
 
     def _type_name(self, node) -> str | None:
+        """``java.util.List`` for ``List`` when an import tells the package.
+
+        ``?.Builder`` for ``Money.Builder`` when nothing tells what ``Money`` is.
+        """
         name = _type_name(node, self._source)
-        return None if name in self._type_parameters else name
+        if name is None or name in self._type_parameters:
+            return None
+        if node.type == "generic_type":
+            node = node.children[0]
+        first, *rest = self._text(node).split(".")
+        parts = [*self._imports.get(first, first).split("."), *rest]
+        is_nested = len(parts) > 1 and parts[0][:1].isupper()
+        if is_nested or not all(map(str.isidentifier, parts)):
+            return f"{UNSURE}.{name}"
+        return ".".join(parts)
