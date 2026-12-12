@@ -1,0 +1,343 @@
+{
+  "language": "ruby",
+  "finds": "dead_code",
+  "file": "lib/{cell}.rb",
+  "extra_files": {},
+  "program": "class Cell_{cell}\n  def run(on, items)\n{body}\n  end\n\n  private\n\n{define}\nend\n\nputs Cell_{cell}.new.run(true, [1])\n",
+  "indent": "    ",
+  "uses": {
+    "private_method": {
+      "define": [
+        "def target_{cell}(v = 1)",
+        "  v",
+        "end"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "recursive_method": {
+      "define": [
+        "def target_{cell}(v = 1)",
+        "  v.zero? ? v : target_{cell}(v - 1)",
+        "end"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    }
+  },
+  "shapes": {
+    "call": {
+      "report": false,
+      "code": [
+        "<ref>(1)"
+      ]
+    },
+    "bare_call": {
+      "report": false,
+      "code": [
+        "<ref>"
+      ]
+    },
+    "self_call": {
+      "report": false,
+      "code": [
+        "self.<ref>(1)"
+      ]
+    },
+    "command_call": {
+      "report": false,
+      "code": [
+        "puts <ref> 1"
+      ]
+    },
+    "condition": {
+      "report": false,
+      "code": [
+        "return 1 if <ref>(1)"
+      ]
+    },
+    "unless_condition": {
+      "report": false,
+      "code": [
+        "return 1 unless <ref>(1)"
+      ]
+    },
+    "elsif_condition": {
+      "report": false,
+      "code": [
+        "if on",
+        "  1",
+        "elsif <ref>(1)",
+        "  2",
+        "end"
+      ]
+    },
+    "ternary": {
+      "report": false,
+      "code": [
+        "on ? <ref>(1) : 2"
+      ]
+    },
+    "logical": {
+      "report": false,
+      "code": [
+        "on && <ref>(1)"
+      ]
+    },
+    "case_value": {
+      "report": false,
+      "code": [
+        "case <ref>(1)",
+        "when 1 then 1",
+        "end"
+      ]
+    },
+    "case_branch": {
+      "report": false,
+      "code": [
+        "case on",
+        "when true then <ref>(1)",
+        "end"
+      ]
+    },
+    "pattern_guard": {
+      "report": false,
+      "code": [
+        "case items",
+        "in [x] if <ref>(x) then 1",
+        "else 2",
+        "end"
+      ]
+    },
+    "while_test": {
+      "report": false,
+      "code": [
+        "while <ref>(1) > 9",
+        "  break",
+        "end"
+      ]
+    },
+    "block_body": {
+      "report": false,
+      "code": [
+        "items.map { |item| <ref>(item) }"
+      ]
+    },
+    "do_block_body": {
+      "report": false,
+      "code": [
+        "items.each do |item|",
+        "  <ref>(item)",
+        "end"
+      ]
+    },
+    "block_argument": {
+      "report": false,
+      "code": [
+        "items.map(&method(:<name>))"
+      ]
+    },
+    "sent": {
+      "report": false,
+      "code": [
+        "send(:<name>, 1)"
+      ]
+    },
+    "sent_string": {
+      "report": false,
+      "code": [
+        "public_send('<name>', 1)"
+      ]
+    },
+    "responds": {
+      "report": false,
+      "code": [
+        "respond_to?(:<name>, true)"
+      ]
+    },
+    "interpolated": {
+      "report": false,
+      "code": [
+        "\"a#{<ref>(1)}\""
+      ]
+    },
+    "heredoc": {
+      "report": false,
+      "code": [
+        "<<~TEXT",
+        "  #{<ref>(1)}",
+        "TEXT"
+      ]
+    },
+    "begin_body": {
+      "report": false,
+      "code": [
+        "begin",
+        "  <ref>(1)",
+        "rescue StandardError",
+        "  1",
+        "end"
+      ]
+    },
+    "rescue_body": {
+      "report": false,
+      "code": [
+        "begin",
+        "  items.fetch(9)",
+        "rescue IndexError",
+        "  <ref>(1)",
+        "end"
+      ]
+    },
+    "ensure_body": {
+      "report": false,
+      "code": [
+        "begin",
+        "  1",
+        "ensure",
+        "  <ref>(1)",
+        "end"
+      ]
+    },
+    "rescue_modifier": {
+      "report": false,
+      "code": [
+        "items.fetch(9) rescue <ref>(1)"
+      ]
+    },
+    "lambda_body": {
+      "report": false,
+      "code": [
+        "->(v) { <ref>(v) }.call(1)"
+      ]
+    },
+    "array_element": {
+      "report": false,
+      "code": [
+        "[<ref>(1)]"
+      ]
+    },
+    "hash_value": {
+      "report": false,
+      "code": [
+        "{ a: <ref>(1) }"
+      ]
+    },
+    "hash_key": {
+      "report": false,
+      "code": [
+        "{ <ref>(1) => 1 }"
+      ]
+    },
+    "keyword_argument": {
+      "report": false,
+      "code": [
+        "format('%<a>s', a: <ref>(1))"
+      ]
+    },
+    "splat": {
+      "report": false,
+      "code": [
+        "puts(*<ref>(1))"
+      ]
+    },
+    "default_argument": {
+      "report": false,
+      "code": [
+        "inner = ->(v = <ref>(1)) { v }",
+        "inner.call"
+      ]
+    },
+    "conditional_assignment": {
+      "report": false,
+      "code": [
+        "@n ||= <ref>(1)"
+      ]
+    },
+    "index": {
+      "report": false,
+      "code": [
+        "items[<ref>(0)]"
+      ]
+    },
+    "range": {
+      "report": false,
+      "code": [
+        "(0..<ref>(1)).to_a"
+      ]
+    },
+    "negated": {
+      "report": false,
+      "code": [
+        "!<ref>(1)"
+      ]
+    },
+    "multiple_assignment": {
+      "report": false,
+      "code": [
+        "a, b = <ref>(1), 2",
+        "a + b"
+      ]
+    },
+    "safe_navigation": {
+      "report": false,
+      "code": [
+        "<ref>(1)&.to_s"
+      ]
+    },
+    "yielded": {
+      "report": false,
+      "code": [
+        "yield <ref>(1) if block_given?"
+      ]
+    },
+    "raised": {
+      "report": false,
+      "code": [
+        "raise <ref>(1).to_s unless on"
+      ]
+    },
+    "no_mention": {
+      "report": true,
+      "code": [
+        "on"
+      ]
+    },
+    "comment": {
+      "report": true,
+      "code": [
+        "# <name>(1) was here",
+        "on"
+      ]
+    },
+    "string": {
+      "report": true,
+      "code": [
+        "'the <name> is gone'"
+      ]
+    },
+    "own_variable": {
+      "report": true,
+      "code": [
+        "<name> = on",
+        "<name>"
+      ]
+    },
+    "own_block_parameter": {
+      "report": true,
+      "code": [
+        "items.map { |<name>| <name> }"
+      ]
+    },
+    "hash_label": {
+      "report": true,
+      "code": [
+        "{ <name>: 1 }"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [],
+    "false_alarm": []
+  }
+}

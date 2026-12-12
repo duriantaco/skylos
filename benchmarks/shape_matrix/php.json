@@ -1,0 +1,163 @@
+{
+  "language": "php",
+  "file": "{cell}.php",
+  "extra_files": {},
+  "program": "<?php\n\nfunction view($db, $on)\n{\n{body}\n}\n\nview($db, $on);\n",
+  "indent": "    ",
+  "use_prefix": "",
+  "uses": {
+    "read_file": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "readfile($x);"
+    },
+    "include_file": {
+      "rules": [
+        "SKY-D255"
+      ],
+      "code": "include($x);"
+    },
+    "fetch_url": {
+      "rules": [
+        "SKY-D216"
+      ],
+      "code": "$c = curl_init($x); curl_exec($c);"
+    },
+    "run_shell": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "system('ls ' . $x);"
+    },
+    "run_sql": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "mysqli_query($db, \"SELECT * FROM t WHERE n = '\" . $x . \"'\");"
+    },
+    "print_html": {
+      "rules": [
+        "SKY-D226",
+        "SKY-D228"
+      ],
+      "code": "echo '<b>' . $x . '</b>';"
+    }
+  },
+  "shapes": {
+    "direct": {
+      "report": true,
+      "code": [
+        "$x = $_GET['v'];"
+      ]
+    },
+    "coalesce_default": {
+      "report": true,
+      "code": [
+        "$x = $_GET['v'] ?? 'd';"
+      ]
+    },
+    "elvis_default": {
+      "report": true,
+      "code": [
+        "$x = $_GET['v'] ?: 'd';"
+      ]
+    },
+    "ternary_on_presence": {
+      "report": true,
+      "code": [
+        "$x = isset($_GET['v']) ? $_GET['v'] : 'd';"
+      ]
+    },
+    "augmented": {
+      "report": true,
+      "code": [
+        "$x = $_GET['v'];",
+        "$x .= '/b';"
+      ]
+    },
+    "augmented_from_empty": {
+      "report": true,
+      "code": [
+        "$x = '';",
+        "$x .= $_GET['v'];"
+      ]
+    },
+    "default_when_empty": {
+      "report": true,
+      "code": [
+        "$x = $_GET['v'];",
+        "if (!$x) { $x = 'd'; }"
+      ]
+    },
+    "set_in_branch": {
+      "report": true,
+      "code": [
+        "$x = 'd';",
+        "if ($on) { $x = $_GET['v']; }"
+      ]
+    },
+    "trimmed": {
+      "report": true,
+      "code": [
+        "$x = trim($_GET['v']);"
+      ]
+    },
+    "interpolated": {
+      "report": true,
+      "code": [
+        "$v = $_GET['v'];",
+        "$x = \"$v/b\";"
+      ]
+    },
+    "constant": {
+      "report": false,
+      "code": [
+        "$x = 'd';"
+      ]
+    },
+    "overwritten": {
+      "report": false,
+      "code": [
+        "$x = $_GET['v'];",
+        "$x = 'd';"
+      ]
+    },
+    "allowlist_exit": {
+      "report": false,
+      "code": [
+        "$x = $_GET['v'];",
+        "if (!in_array($x, ['a', 'b'], true)) { exit; }"
+      ]
+    },
+    "allowlist_return": {
+      "report": false,
+      "code": [
+        "$x = $_GET['v'];",
+        "if (!in_array($x, ['a', 'b'], true)) { return; }"
+      ]
+    },
+    "ternary_allowlist": {
+      "report": false,
+      "code": [
+        "$x = in_array($_GET['v'], ['a', 'b'], true) ? $_GET['v'] : 'a';"
+      ]
+    },
+    "number": {
+      "report": false,
+      "code": [
+        "$x = (string) (int) $_GET['v'];"
+      ]
+    },
+    "ternary_picks_constants": {
+      "report": false,
+      "code": [
+        "$x = $_GET['v'] === 'z' ? 'a' : 'd';"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [],
+    "false_alarm": []
+  }
+}
