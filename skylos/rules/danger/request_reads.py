@@ -77,6 +77,16 @@ def _split(node: ast.AST) -> tuple[str, str, ast.AST | None] | None:
     return field, key.value, default
 
 
+def request_text_read(node: ast.AST) -> tuple[ast.Name, ast.AST | None] | None:
+    """``(request, default)`` when ``node`` reads a field that Flask keeps as
+    text, such as ``request.args.get("name", "home")``."""
+    parts = _split(node)
+    if parts is None or parts[0] not in {"args", "form", "values", "cookies", "headers"}:
+        return None
+    container = node.value if isinstance(node, ast.Subscript) else node.func.value
+    return container.value, parts[2]
+
+
 def request_read_key(node: ast.AST) -> str | None:
     parts = _split(node)
     return None if parts is None else f"{parts[0]}:{parts[1]}"

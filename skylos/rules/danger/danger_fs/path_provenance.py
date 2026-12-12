@@ -65,6 +65,7 @@ from skylos.rules.danger.module_namespace import (
     module_rebinding,
 )
 from skylos.rules.danger.import_proof import provider_binding_is_stable
+from skylos.rules.danger.request_reads import request_text_read
 from skylos.rules.danger.terminal_prompt import (
     TERMINAL_INPUT_CALLS,
     is_terminal_prompt,
@@ -6083,6 +6084,11 @@ class _Tracer:
                 self._native_string(unit, scope, part, env, active, escapes)
                 for part in node.values
             )
+        read = request_text_read(node)
+        if read is not None and self._is_flask_request(unit, scope, read[0]):
+            return read[1] is None or self._native_string(
+                unit, scope, read[1], env, active, escapes
+            )
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             if node.func.attr in {
                 "strip",
@@ -6171,6 +6177,12 @@ class _Tracer:
                 ):
                     return False
         return True
+
+    def _is_flask_request(self, unit, scope, node):
+        values = self.project.values(unit, scope, node)
+        return bool(values) and all(
+            value.kind == "ext" and value.name == "flask.request" for value in values
+        )
 
     def _hidden_callers(self, unit, sites, route_escape, escapes):
         """Accept callers the project cannot show only when they are importers

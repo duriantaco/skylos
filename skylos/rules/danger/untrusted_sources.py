@@ -566,6 +566,20 @@ def converted_request_read(call: ast.AST) -> tuple[ast.Name, ast.AST | None] | N
     return conversion, default
 
 
+def is_negotiated_choice(node: ast.AST) -> bool:
+    """``request.accept_languages.best_match(LANGUAGES)`` returns one of the
+    values it is given, never text from the header."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "best_match"
+        and isinstance(node.func.value, ast.Attribute)
+        and node.func.value.attr.startswith("accept_")
+        and bool(node.args)
+        and not any(isinstance(arg, ast.Starred) for arg in node.args)
+    )
+
+
 def _call_source(node: ast.Call, cli_parser_names=frozenset()) -> str | None:
     name = _dotted(node.func)
     if name in SOURCE_CALLS:
@@ -619,13 +633,16 @@ def _dotted_call_name(node: ast.AST) -> str | None:
 def is_traversal_safe_value(node: ast.AST) -> bool:
     """A value that cannot contain a path separator or "..": a hash's
     ``hexdigest()``, a UUID (``uuid.uuid4()``, ``.hex``, ``str(uuid...)``),
-    ``secrets.token_hex()`` / ``token_urlsafe()``, or ``int(...)``.
+    ``secrets.token_hex()`` / ``token_urlsafe()``, ``int(...)``, or the program's
+    own value that an ``Accept-*`` header picked.
     ``digest()`` is not one: raw bytes can contain "/"."""
     if isinstance(node, ast.Attribute) and node.attr == "hex":
         return _dotted_call_name(node.value) in _UUID_FACTORIES
     if not isinstance(node, ast.Call):
         return False
     if isinstance(node.func, ast.Attribute) and node.func.attr == "hexdigest":
+        return True
+    if is_negotiated_choice(node):
         return True
     name = _dotted_call_name(node)
     if name in _UUID_FACTORIES or name in _SAFE_TOKEN_CALLS:

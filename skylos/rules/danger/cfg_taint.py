@@ -30,6 +30,7 @@ import ast
 import heapq
 import os
 import re
+import string
 import threading
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
@@ -73,7 +74,9 @@ from skylos.rules.danger.request_reads import (
 from skylos.rules.danger.untrusted_sources import (
     UntrustedSourceIndex,
     converted_request_read,
+    is_negotiated_choice,
 )
+from skylos.rules.danger.value_flow import bound_names
 
 # ---------------------------------------------------------------------------
 # Sink-typed taint bitmask (join = bitwise OR)
@@ -127,6 +130,18 @@ _URLPARSE_QUALIFIED = frozenset({"urllib.parse.urlparse", "urllib.parse.urlsplit
 # Safety flags that constitute a positive proof for a given sink mask.
 _CONSTANT_ARGUMENT_SAFE = SAFE_CONST | SAFE_SCALAR | SAFE_CONSTANT_COMPOSITION
 _UNIVERSAL_SAFE = _CONSTANT_ARGUMENT_SAFE | SAFE_ALLOWLIST | SAFE_IDENTIFIER
+
+_CHARACTER_CLASSES = {
+    f"string.{name}": getattr(string, name)
+    for name in (
+        "ascii_letters",
+        "ascii_lowercase",
+        "ascii_uppercase",
+        "digits",
+        "hexdigits",
+        "octdigits",
+    )
+}
 
 _SCALAR_BUILTINS = frozenset({"int", "float", "bool", "complex", "len", "ord", "id", "hash"})
 _SCALAR_TYPE_NAMES = frozenset(
@@ -309,6 +324,41 @@ def _equal_to(value: object) -> VarFact:
     # SAFE_ALLOWLIST, not SAFE_CONST: the compared name is still the caller's
     # object and may define its own ``__eq__`` and ``__str__``.
     return VarFact(TAINT_NONE, VAL_CONST, value, SAFE_ALLOWLIST | SAFE_FIXED_CHOICE)
+
+
+_CHANGING_METHODS = frozenset(
+    {
+        "append",
+        "extend",
+        "insert",
+        "update",
+        "add",
+        "setdefault",
+        "pop",
+        "popitem",
+        "remove",
+        "clear",
+        "discard",
+    }
+)
+
+
+def _changed_containers(function: ast.AST) -> set[str]:
+    changed = set()
+    for node in ast.walk(function):
+        if isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load):
+            holder = node.value
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in _CHANGING_METHODS
+        ):
+            holder = node.func.value
+        else:
+            continue
+        if isinstance(holder, ast.Name):
+            changed.add(holder.id)
+    return changed
 
 
 def _walrus_names(node: ast.AST) -> list[str]:
@@ -835,6 +885,8 @@ class ModuleCFGTaintEngine:
         self._function_cfgs: dict[int, FunctionCFG] = {}
         self._request_writers: dict[int, bool] = {}
         self._func_local_bindings: dict[int, frozenset[str]] = {}
+        self._changed_by_inner: dict[int, frozenset[str]] = {}
+        self._const_texts: dict[str, str] = {}
         self._module_import_counts: dict[str, int] = {}
         self._stable_builtin_nodes: frozenset[int] = builtin_references(
             tree,
@@ -1036,6 +1088,10 @@ class ModuleCFGTaintEngine:
                 if ok:
                     self._const_scalars[name] = _const_fact(lit)
                     continue
+                text = self._known_characters(value)
+                if text is not None:
+                    self._const_texts[name] = text
+                    continue
                 coll = self._literal_collection_checked(value)
                 if coll is not None:
                     self._const_collections[name] = coll
@@ -1107,6 +1163,45 @@ class ModuleCFGTaintEngine:
 
     def _builtin_node_is_stable(self, func_node: ast.AST) -> bool:
         return id(func_node) in self._stable_builtin_nodes
+
+    def _known_characters(
+        self, node: ast.AST, env: dict[str, VarFact] | None = None
+    ) -> str | None:
+        """The text in ``string.ascii_letters + "-_"``, also inside ``set()``."""
+        if isinstance(node, ast.Constant):
+            return node.value if isinstance(node.value, str) else None
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left = self._known_characters(node.left, env)
+            right = self._known_characters(node.right, env)
+            return None if left is None or right is None else left + right
+        if isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id in {"set", "frozenset"}
+                and len(node.args) == 1
+                and not node.keywords
+                and self._builtin_node_is_stable(node.func)
+            ):
+                return self._known_characters(node.args[0], env)
+            return None
+        dotted = _dotted_name(node)
+        if dotted is None:
+            return None
+        if dotted in self._local_bindings_for(self._active_func):
+            fact = None if env is None else env.get(dotted)
+        else:
+            fact = self._const_scalars.get(dotted)
+        if fact is not None:
+            return fact.val if isinstance(fact.val, str) else None
+        root, _, rest = dotted.partition(".")
+        if root in self._local_bindings_for(self._active_func):
+            return None
+        if not rest and root in self._const_texts:
+            return self._const_texts[root]
+        mapped = self._imports.get(root)
+        if mapped is None or self._is_shadowed_stdlib("string"):
+            return None
+        return _CHARACTER_CLASSES.get(f"{mapped}.{rest}" if rest else mapped)
 
     def _literal_collection_checked(self, node: ast.AST) -> frozenset | None:
         """Extract literal collection, requiring built-in stability for call forms."""
@@ -1811,6 +1906,7 @@ class ModuleCFGTaintEngine:
             env = dict(state_in)
             if blk.header_node is not None:
                 self._apply_header(blk.header_node, env)
+            finished = self._after_last_item(blk.header_node, state_in, env)
             for stmt in blk.stmts:
                 self._apply_stmt(stmt, env)
 
@@ -1834,6 +1930,8 @@ class ModuleCFGTaintEngine:
                         # Constant-condition edge pruning: dead branch stays bottom!
                         continue
                     edge_state = self._narrow_state(env, edge.condition, branch_is_true)
+                elif edge.kind == EDGE_FALSE and finished is not None:
+                    edge_state = finished
                 else:
                     edge_state = env
 
@@ -1875,6 +1973,20 @@ class ModuleCFGTaintEngine:
         elif isinstance(header, ast.ExceptHandler):
             if header.name:
                 env[header.name] = FACT_CLEAN_UNKNOWN
+
+    @staticmethod
+    def _after_last_item(
+        header: ast.AST | None, before: dict[str, VarFact], env: dict[str, VarFact]
+    ) -> dict[str, VarFact] | None:
+        """Where a ``for`` loop ends its variable gets no new item: it keeps
+        what the body last made of it."""
+        if not isinstance(header, (ast.For, ast.AsyncFor)):
+            return None
+        finished = dict(env)
+        for name in bound_names(header.target):
+            if name in before and name in env:
+                finished[name] = join_fact(env[name], before[name])
+        return finished
 
     def _element_fact(self, iterable: ast.AST, env: dict[str, VarFact]) -> VarFact:
         fact = self._eval_expr(iterable, env)
@@ -1949,6 +2061,10 @@ class ModuleCFGTaintEngine:
             # Track in-place container mutations like ``parts.append(tainted)``
             if isinstance(stmt.value, ast.Call):
                 self._apply_inplace_call(stmt.value, env)
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            # ``old = pages.setdefault(key, tainted)`` changes ``pages`` too.
+            if isinstance(stmt.value, ast.Call):
+                self._apply_receiver_change(stmt.value, env)
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             self._invalidate_url_sentinels(stmt.name, env)
             env[stmt.name] = FACT_CLEAN_UNKNOWN
@@ -2005,21 +2121,12 @@ class ModuleCFGTaintEngine:
 
     def _apply_inplace_call(self, call: ast.Call, env: dict[str, VarFact]) -> None:
         self._demote_escaped_containers(call, env)
+        self._apply_receiver_change(call, env)
+
+    def _apply_receiver_change(self, call: ast.Call, env: dict[str, VarFact]) -> None:
         if not isinstance(call.func, ast.Attribute):
             return
-        if call.func.attr not in (
-            "append",
-            "extend",
-            "insert",
-            "update",
-            "add",
-            "setdefault",
-            "pop",
-            "popitem",
-            "remove",
-            "clear",
-            "discard",
-        ):
+        if call.func.attr not in _CHANGING_METHODS:
             return
         if not isinstance(call.func.value, ast.Name):
             return
@@ -2063,11 +2170,34 @@ class ModuleCFGTaintEngine:
             return FACT_SCALAR_SAFE
         return join_fact(FACT_SCALAR_SAFE, self._eval_expr(read[1], env))
 
+    def _inner_function_changes(self, name: str) -> bool:
+        """A function defined inside the current one fills the container."""
+        outer = self._active_func
+        if not isinstance(outer, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        changed = self._changed_by_inner.get(id(outer))
+        if changed is None:
+            changed = frozenset(
+                name
+                for inner in ast.walk(outer)
+                if inner is not outer
+                and isinstance(
+                    inner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+                )
+                for name in _changed_containers(inner)
+            )
+            self._changed_by_inner[id(outer)] = changed
+        return name in changed
+
     def _bind_target(
         self, target: ast.AST, fact: VarFact, env: dict[str, VarFact]
     ) -> None:
         if isinstance(target, ast.Name):
             self._invalidate_url_sentinels(target.id, env)
+            if fact.val_kind in _CONTAINER_KINDS and self._inner_function_changes(
+                target.id
+            ):
+                fact = VarFact(fact.taint, VAL_TOP, None, SAFE_NONE)
             env[target.id] = fact
         elif isinstance(target, (ast.Tuple, ast.List)):
             # Unpacking loses single-element constant identity unless literal tuple
@@ -2377,6 +2507,12 @@ class ModuleCFGTaintEngine:
         converted = self._converted_request_value(call, env)
         if converted is not None:
             return converted
+        if is_negotiated_choice(call):
+            defaults = [*call.args[1:], *(item.value for item in call.keywords)]
+            chosen = self._element_fact(call.args[0], env)
+            for value in defaults or [ast.Constant(None)]:
+                chosen = join_fact(chosen, self._eval_expr(value, env))
+            return chosen
 
         # 1. Explicit untrusted input sources
         if isinstance(call.func, ast.Name) and call.func.id in _UNTRUSTED_CALL_SOURCES:
@@ -2886,6 +3022,12 @@ class ModuleCFGTaintEngine:
                     env.update(joined)
             return
 
+        if isinstance(cond, ast.Name) and not holds:
+            fact = env.get(cond.id)
+            if fact is not None and fact.val_kind not in _CONTAINER_KINDS:
+                env[cond.id] = self._falsy_fact(cond, fact)
+            return
+
         # Comparisons: x in ALLOWED, x not in ALLOWED, x == CONST, x != CONST,
         # commonpath([base, p]) == base, match_obj is not None
         if isinstance(cond, ast.Compare) and len(cond.ops) == 1:
@@ -2907,7 +3049,12 @@ class ModuleCFGTaintEngine:
             # ``x in CONST_COLL`` (holds=True) or ``x not in CONST_COLL`` (holds=False)
             if isinstance(op, (ast.In, ast.NotIn)):
                 in_holds = holds if isinstance(op, ast.In) else (not holds)
-                if in_holds:
+                if not in_holds:
+                    return
+                characters = self._known_characters(right, env)
+                if isinstance(left, ast.Name) and characters is not None:
+                    self._narrow_to_part_of_text(env, left.id, characters)
+                else:
                     coll, is_cross_file = self._resolve_const_collection_with_origin(
                         right, env
                     )
@@ -2966,6 +3113,19 @@ class ModuleCFGTaintEngine:
         # regex fullmatch, is_relative_to, realpath.startswith(base + os.sep)
         if isinstance(cond, ast.Call):
             self._narrow_call_predicate(env, cond)
+
+    @staticmethod
+    def _narrow_to_part_of_text(
+        env: dict[str, VarFact], name: str, text: str
+    ) -> None:
+        """``char in "-_"`` holds only for characters of that text."""
+        if re.fullmatch(r"[A-Za-z0-9_-]+", text):
+            env[name] = FACT_IDENT_SAFE
+        elif "/" not in text and "\\" not in text:
+            fact = env.get(name, FACT_TAINTED_ALL)
+            env[name] = VarFact(
+                fact.taint & ~TAINT_PATH, VAL_TOP, None, SAFE_PATH_SANITIZED
+            )
 
     def _narrow_call_predicate(
         self, env: dict[str, VarFact], call: ast.AST

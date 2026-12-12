@@ -681,7 +681,8 @@ class _XSSFlowChecker(TaintVisitor):
         self.generic_visit(node)
 
     def visit_AugAssign(self, node):
-        self._leave_to_flow(node.target)
+        if self._level(node.value, self._scope()) == RAW:
+            self._leave_to_flow(node.target)
         self.generic_visit(node)
 
     def visit_For(self, node):
