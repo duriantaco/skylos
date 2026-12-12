@@ -180,3 +180,43 @@ def test_calls_in_conditional_and_block_definitions_count(tmp_path):
         "puts Tag.new.start\n"
     )
     assert unused(tmp_path, tag=source) == {"idle", "late"}
+
+
+LIBRARY_CHILD = """class Tree < Lib::Tree
+  def go
+    1
+  end
+
+  private
+
+  def format_time(time)
+    time
+  end
+end
+"""
+PLAIN = "class Plain\n  def go\n    1\n  end\n\n  private\n\n  def idle\n    1\n  end\nend\n"
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "if defined?(Lib)\n%s\nend\n",
+        "unless ENV['SKIP']\n%s\nelse\n  1\nend\n",
+        "begin\n  require 'lib'\n%s\nrescue LoadError\n  1\nend\n",
+        "Lib.setup do\n%s\nend\n",
+        "module App\n  if defined?(Lib)\n%s\n  end\nend\n",
+    ],
+)
+def test_a_library_may_call_a_private_override_defined_under_a_condition(
+    tmp_path, wrapper
+):
+    source = wrapper % (LIBRARY_CHILD + PLAIN)
+    assert unused(tmp_path, app=source, user="Tree.new.go\nPlain.new.go\n") == {"idle"}
+
+
+def test_a_condition_around_one_method_does_not_cover_the_rest(tmp_path):
+    source = (
+        "class Tree < Lib::Tree\n  if defined?(Lib::Time)\n    private def hook\n      1\n    end\n  end\n\n"
+        "  private\n\n  def idle\n    1\n  end\nend\nTree.new\n"
+    )
+    assert unused(tmp_path, app=source) == {"idle"}

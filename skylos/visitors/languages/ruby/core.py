@@ -129,6 +129,9 @@ class RubyCore:
         self._referenced = set()
         self._methods_by_name = defaultdict(list)
         self._method_bodies = {}
+        # Methods defined under a condition or in a block, and their class.
+        self._conditional = False
+        self._conditional_methods = []
 
     def text(self, node):
         return (
@@ -163,6 +166,8 @@ class RubyCore:
             owner and (visibility != "private" or name == "initialize")
         )
         self.defs.append(definition)
+        if self._conditional:
+            self._conditional_methods.append((owner, definition))
         self.methods.setdefault(canonical, []).append(definition)
         body = node.child_by_field_name("body")
         self._method_bodies[canonical] = body
@@ -219,7 +224,9 @@ class RubyCore:
             pending.extend(node.named_children)
         visibility = "public"
         updates = []
+        conditional = self._conditional
         for node in class_statements(body):
+            self._conditional = conditional or node.parent != body
             if node.type in {"class", "module"}:
                 self._add_class(node, owner)
             elif node.type in {"method", "singleton_method"}:
@@ -262,6 +269,7 @@ class RubyCore:
                 self._collect_blocks(node, owner, singleton)
             else:
                 self._collect_blocks(node, owner, singleton)
+        self._conditional = conditional
         for name, mode in updates:
             canonical = self.method_name(
                 owner, name, singleton or mode.endswith("class_method")
@@ -271,6 +279,7 @@ class RubyCore:
 
     def _collect_blocks(self, node, owner, singleton):
         """Definitions inside a block belong to whatever runs the block."""
+        self._conditional = True
         for definition in definitions_in_blocks(node):
             if definition.type in {"class", "module"}:
                 self._add_class(definition, owner)
@@ -348,6 +357,16 @@ class RubyCore:
                 elif base and base not in self.alias_bindings:
                     return True
         return False
+
+    def _keep_conditional_overrides(self):
+        """Under a condition, a private method can stand in for a library's own.
+
+        ``if defined?(Lib); class Tree < Lib::Tree`` patches the library, whose
+        code then calls the method. Nothing here shows which names it calls.
+        """
+        for owner, definition in self._conditional_methods:
+            if self._has_unseen_base(owner):
+                definition.is_exported = True
 
     def _can_run_callbacks(self, receiver, owner, method, singleton):
         """Whether ``method`` may call a method it is given the name of."""
@@ -835,6 +854,7 @@ class RubyCore:
         for scope in self.scopes:
             self._prepare_locals(scope)
             self._walk(scope.body, scope)
+        self._keep_conditional_overrides()
         # Reopened definitions cannot be safely removed in isolation.
         for name, definitions in self.methods.items():
             if len(definitions) > 1:
