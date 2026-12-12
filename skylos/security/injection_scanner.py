@@ -1624,6 +1624,9 @@ def _add_path_homoglyph_findings(
         return
 
 
+_MAX_DISGUISED_LINES = 5
+
+
 def _add_source_homoglyph_findings(
     findings: list[dict],
     filepath: Path,
@@ -1635,7 +1638,7 @@ def _add_source_homoglyph_findings(
     """Lookalike letters that disguise a word. In a translation catalog, a
     lookalike from the script its line is written in (a Greek ``Ο`` typed
     in Greek text) is the translator's keyboard, not a disguise."""
-    seen_lines: set[int] = set()
+    disguised: dict[int, tuple[str, str]] = {}
     source_lines = source.splitlines()
     # HTML punctuation, quotes and escapes separate words. Combining those
     # boundaries can incorrectly treat an ordinary Cyrillic phrase beside an
@@ -1647,9 +1650,7 @@ def _add_source_homoglyph_findings(
     for char, ascii_like, line_no in detect_homoglyphs(
         words, native_scripts=not is_agent_instruction
     ):
-        if len(findings) >= MAX_FINDINGS_PER_FILE:
-            return
-        if line_no in seen_lines:
+        if line_no in disguised:
             continue
         if (
             message_catalog
@@ -1657,7 +1658,14 @@ def _add_source_homoglyph_findings(
             and written_in_script_of(source_lines[line_no - 1], char)
         ):
             continue
-        seen_lines.add(line_no)
+        disguised[line_no] = char, ascii_like
+    # A word list or a spam filter's samples is one thing to look at, not
+    # one per line.
+    repeated = len(disguised) > _MAX_DISGUISED_LINES and not is_agent_instruction
+    more = f" {len(disguised) - 1} more lines in this file do the same."
+    for line_no, (char, ascii_like) in disguised.items():
+        if len(findings) >= MAX_FINDINGS_PER_FILE:
+            return
         char_hex = f"U+{ord(char):04X}"
         findings.append(
             _make_finding(
@@ -1669,10 +1677,13 @@ def _add_source_homoglyph_findings(
                 f"{char}→{ascii_like}",
                 f"Non-ASCII character '{char}' (U+{ord(char):04X}) visually resembles "
                 f"ASCII '{ascii_like}'. Mixed-script text can hide instructions "
-                f"from human reviewers while remaining readable to AI agents.",
+                f"from human reviewers while remaining readable to AI agents."
+                f"{more if repeated else ''}",
                 rule_id=agent_rule_id(is_agent_instruction, RULE_ID),
             )
         )
+        if repeated:
+            return
 
 
 def _adjust_severity(
