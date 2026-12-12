@@ -8,7 +8,8 @@ import pytest
 
 from skylos.analysis.ast_cache import python_ast_cache_session
 from skylos.rules.danger import project_source
-from skylos.rules.danger.project_imports import project_import_context
+from skylos.rules.danger.import_proof import provider_binding_is_stable
+from skylos.rules.danger.project_imports import ProjectImports, project_import_context
 from skylos.rules.danger.source_owned_code import source_owned_code_calls
 
 
@@ -106,6 +107,44 @@ def test_import_contexts_share_read_only_project_indexes(tmp_path):
         assert first.modules.maps[0] is second.modules.maps[0]
         assert first.modules["second"] == {paths[1]}
         assert first.modules["pkg.second"] == {paths[1]}
+
+
+def test_provider_proof_revalidates_a_warm_snapshot_once(tmp_path, monkeypatch):
+    path = _source(tmp_path, "app.py", "import re\npattern = re.compile('sample')\n")
+    tree = ast.parse(path.read_text())
+    is_current = project_source._Snapshot.is_current
+    checks = []
+
+    def track_validation(snapshot, *args):
+        checks.append(snapshot)
+        return is_current(snapshot, *args)
+
+    monkeypatch.setattr(project_source._Snapshot, "is_current", track_validation)
+    with python_ast_cache_session():
+        assert provider_binding_is_stable("re.compile", tree, path, tmp_path)
+        checks.clear()
+        assert provider_binding_is_stable("re.compile", tree, path, tmp_path)
+        assert len(checks) == 1
+
+
+def test_provider_proof_rejects_an_edit_during_import_context_build(
+    tmp_path, monkeypatch
+):
+    path = _source(tmp_path, "app.py", "import helper\nimport re\n")
+    helper = _source(tmp_path, "helper.py", "import re\n# provider intact\n")
+    original = helper.stat()
+    init = ProjectImports.__init__
+
+    def edit_after_build(context, *args):
+        init(context, *args)
+        helper.write_text("import re\nre.compile = None\n")
+        os.utime(helper, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+    monkeypatch.setattr(ProjectImports, "__init__", edit_after_build)
+    with python_ast_cache_session():
+        assert not provider_binding_is_stable(
+            "re.compile", ast.parse(path.read_text()), path, tmp_path
+        )
 
 
 def test_import_context_refreshes_search_roots_without_source_changes(tmp_path):

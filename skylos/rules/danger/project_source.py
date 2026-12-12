@@ -32,13 +32,12 @@ def _stat_stamp(st):
 class _Snapshot:
     trees: dict[Path, ast.AST]
     complete: bool
-    directories: tuple
-    files: tuple
+    stamps: tuple[tuple[str, tuple[int, ...]], ...]
 
-    def is_current(self, root: Path) -> bool:
-        for relative, stamp in (*self.directories, *self.files):
+    def is_current(self) -> bool:
+        for path, stamp in self.stamps:
             try:
-                current = (root / relative).stat(follow_symlinks=False)
+                current = os.stat(path, follow_symlinks=False)
             except (OSError, ValueError):
                 return False
             if _stat_stamp(current) != stamp:
@@ -162,8 +161,11 @@ def _build_project_source_snapshot(root: Path):
             )
         except (OSError, RecursionError):
             return None
-    result = _Snapshot(trees, complete, directories, files)
-    if result.is_current(root):
+    stamps = tuple(
+        (str(root / relative), stamp) for relative, stamp in (*directories, *files)
+    )
+    result = _Snapshot(trees, complete, stamps)
+    if result.is_current():
         return result
     return None
 
@@ -185,7 +187,7 @@ def project_source_snapshot(project_root):
             _MAX_FILE_BYTES, _MAX_TOTAL_BYTES, _MAX_NODES,
         ),
         lambda: _build_project_source_snapshot(root),
-        is_current=lambda value: isinstance(value, _Snapshot) and value.is_current(root),
+        is_current=lambda value: isinstance(value, _Snapshot) and value.is_current(),
     )
     if isinstance(snapshot, _Snapshot):
         return snapshot.trees, snapshot.complete

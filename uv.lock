@@ -2368,7 +2368,7 @@ wheels = [
 
 [[package]]
 name = "skylos"
-version = "5.11.0"
+version = "5.12.0"
 source = { editable = "." }
 dependencies = [
     { name = "ca9" },

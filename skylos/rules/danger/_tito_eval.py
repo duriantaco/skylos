@@ -12,7 +12,6 @@ from skylos.rules.danger._tito_expr import (
     eval_expr,
     merge_items,
 )
-from skylos.rules.danger._path_refute_py_sinks import all_mutated_in_subtree
 from skylos.rules.danger._tito_guards import (
     SIDE_EFFECT_VALIDATORS,
     _extract_compiled_regex,
@@ -72,7 +71,7 @@ def _handle_if_stmt(
     state.local_consts, state.local_regexes = (dict(saved[0]), dict(saved[1]))
     _walk_stmts(stmt.orelse, else_env, else_hops, dict(cur_matches), state)
     state.local_consts, state.local_regexes = saved
-    _invalidate_guard_bindings(all_mutated_in_subtree(stmt), cur_matches, state)
+    _invalidate_guard_bindings(state.index.mutated_names(stmt), cur_matches, state)
     for k in set(then_env) | set(else_env):
         cur_env[k] = then_env.get(k, 0) | else_env.get(k, 0)
     for k in set(then_hops) | set(else_hops):
@@ -225,7 +224,7 @@ def _handle_assign_stmt(
 ) -> None:
     val_mask, val_hops = eval_expr(stmt.value, cur_env, cur_hops, state)
     check_calls_in_node(stmt.value, cur_env, cur_hops, state)
-    changes = all_mutated_in_subtree(stmt)
+    changes = state.index.mutated_names(stmt)
     _invalidate_guard_bindings(changes, cur_matches, state)
     if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
         lhs = stmt.targets[0].id
@@ -348,7 +347,7 @@ def _walk_stmts(
         if isinstance(stmt, ast.Assign):
             _handle_assign_stmt(stmt, cur_env, cur_hops, cur_matches, state)
         elif isinstance(stmt, ast.AugAssign):
-            _invalidate_guard_bindings(all_mutated_in_subtree(stmt), cur_matches, state)
+            _invalidate_guard_bindings(state.index.mutated_names(stmt), cur_matches, state)
             vm, vh = eval_expr(stmt.value, cur_env, cur_hops, state)
             check_calls_in_node(stmt.value, cur_env, cur_hops, state)
             if isinstance(stmt.target, ast.Name):
@@ -356,7 +355,7 @@ def _walk_stmts(
                 if vh:
                     cur_hops[stmt.target.id] = cur_hops.get(stmt.target.id) or vh
         elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-            _invalidate_guard_bindings(all_mutated_in_subtree(stmt), cur_matches, state)
+            _invalidate_guard_bindings(state.index.mutated_names(stmt), cur_matches, state)
             vm, vh = eval_expr(stmt.value, cur_env, cur_hops, state)
             check_calls_in_node(stmt.value, cur_env, cur_hops, state)
             if isinstance(stmt.target, ast.Name):
@@ -367,7 +366,7 @@ def _walk_stmts(
             check_calls_in_node(stmt.value, cur_env, cur_hops, state)
         elif isinstance(stmt, ast.Expr):
             _handle_expr_stmt(stmt, cur_env, cur_hops, state)
-            _invalidate_guard_bindings(all_mutated_in_subtree(stmt), cur_matches, state)
+            _invalidate_guard_bindings(state.index.mutated_names(stmt), cur_matches, state)
 
 
 def run_body_probe(

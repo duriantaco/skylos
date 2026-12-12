@@ -29,6 +29,30 @@
 * **clean:** keep decorators, the comments and blank lines above, and comments that end a function body when `--comment-out` replaces an unused function or import, so uncommenting the block restores the original code.
 * **clean:** stop leaving a trailing comma when the last name of an import without parentheses is removed or commented out. `from os import getcwd, sep` became invalid Python, and `import os, sys` failed to edit.
 
+## [5.12.0](https://github.com/duriantaco/skylos/compare/v5.11.0...v5.12.0) (2026-12-11)
+
+
+### Features
+
+* **scanner:** expand Go, Python, and Rust project analysis ([#1348](https://github.com/duriantaco/skylos/issues/1348)) ([7adf254](https://github.com/duriantaco/skylos/commit/7adf254a4266e451435c5271738d810bbe8384fd))
+* **scanner:** expand Rust and TS project analysis ([#1347](https://github.com/duriantaco/skylos/issues/1347)) ([7212c41](https://github.com/duriantaco/skylos/commit/7212c41d727dc6171671568be9be80f100b6fd00))
+* **scanner:** expand Rust and TS rule coverage ([#1342](https://github.com/duriantaco/skylos/issues/1342)) ([21cc24f](https://github.com/duriantaco/skylos/commit/21cc24fc44fc31042a3524d045246ccc9c7c82f8))
+
+
+### Bug Fixes
+
+* **ci:** stabilize the Skylos self-scan and Linux test setup ([#1352](https://github.com/duriantaco/skylos/issues/1352)) ([6a9e75d](https://github.com/duriantaco/skylos/commit/6a9e75d2b9b5434ab819ec663900e8a1d3275661))
+* **clean:** drop the trailing comma when the last import name is removed ([#1354](https://github.com/duriantaco/skylos/issues/1354)) ([56fe7eb](https://github.com/duriantaco/skylos/commit/56fe7ebe856752a81c359cfb1e2b030ccca66419))
+* **clean:** keep decorators and comments when commenting out code ([#1351](https://github.com/duriantaco/skylos/issues/1351)) ([8a1e3f8](https://github.com/duriantaco/skylos/commit/8a1e3f8fe9a1b4a5899733de5a3726553386ba00))
+* **done:** stop false SKY-A110 findings for shadowed python tests ([#1346](https://github.com/duriantaco/skylos/issues/1346)) ([c986cff](https://github.com/duriantaco/skylos/commit/c986cff3437298624605998210556f75aa70bdc9))
+* **git:** discover non-ASCII changed paths in --changed scopes ([#1339](https://github.com/duriantaco/skylos/issues/1339)) ([ff7cad9](https://github.com/duriantaco/skylos/commit/ff7cad9c9b2cb8776f803089d239fdc0051aaf9c))
+* **scanner:** harden guard and reachability proofs ([#1350](https://github.com/duriantaco/skylos/issues/1350)) ([f6cd0f5](https://github.com/duriantaco/skylos/commit/f6cd0f598f41827b26d94b0404ce24f73ba1c6f7))
+* **scanner:** improve Rust and TS analysis precision ([#1345](https://github.com/duriantaco/skylos/issues/1345)) ([d08c818](https://github.com/duriantaco/skylos/commit/d08c8184ae3e7fe0c9f8b6cbf20cd5aa0698a1db))
+* **scanner:** preserve import liveness and tighten security checks ([#1340](https://github.com/duriantaco/skylos/issues/1340)) ([39c4f11](https://github.com/duriantaco/skylos/commit/39c4f11981a5bf493d01de7ffbc094a0f3641086))
+* **scanner:** reduce repeated Python import checks ([#1355](https://github.com/duriantaco/skylos/issues/1355)) ([9a18493](https://github.com/duriantaco/skylos/commit/9a18493329768f9e90626a29365f1d82441433e9))
+* **typescript:** resolve wildcard tsconfig paths on Windows ([#1343](https://github.com/duriantaco/skylos/issues/1343)) ([aa1abba](https://github.com/duriantaco/skylos/commit/aa1abbab91c873a2ae9a42e9a499771eb0156475))
+* **typescript:** spell directory entry points with native separators on Windows ([#1349](https://github.com/duriantaco/skylos/issues/1349)) ([bdaff6e](https://github.com/duriantaco/skylos/commit/bdaff6ea7014f276df4adb5a53b8d5af4cf8eb4c))
+
 ## [5.11.0](https://github.com/duriantaco/skylos/compare/v5.10.1...v5.11.0) (2026-12-07)
 
 
