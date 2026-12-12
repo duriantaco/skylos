@@ -18,8 +18,8 @@ GENERIC_ARGUMENTS = _nested_generic_arguments(3)
 # ``select total;`` declare nothing.
 _NOT_A_TYPE = (
     r"(?!(?:and|as|ascending|await|break|by|case|continue|default|descending|do|else|"
-    r"equals|from|goto|group|in|into|is|join|let|new|not|on|or|orderby|out|return|"
-    r"select|throw|when|where|yield)\b)"
+    r"equals|fixed|for|foreach|from|goto|group|if|in|into|is|join|let|lock|new|not|on|"
+    r"or|orderby|out|return|select|switch|throw|using|when|where|while|yield)\b)"
 )
 # ``Dictionary<string, List<int>>[]?`` or ``(int left, int right)``.
 TYPE_NAME = (

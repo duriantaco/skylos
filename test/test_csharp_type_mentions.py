@@ -310,3 +310,25 @@ def test_recursion_into_an_overload_in_another_file_is_a_use(tmp_path):
         "Program.cs": "namespace App;\npublic class Program { public static void Main() { D.Walk(1); } }\n",
     }
     assert unused(tmp_path, files) == {"D.Spare"}
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "if (args.Length > 0) Help(args);",
+        "foreach (var item in args) Help(args);",
+        "while (args.Length > 5) Help(args);",
+        "for (var i = 0; i < 2; i++) Help(args);",
+        "lock (args) Help(args);",
+        "using (args as System.IDisposable) Help(args);",
+        "if (args.Length > 9) { } else Help(args);",
+    ],
+)
+def test_a_statement_outside_any_class_calls_and_does_not_declare(tmp_path, statement):
+    source = (
+        f"{statement}\n"
+        "public partial class Program\n{\n"
+        "    static void Help(string[] lines) { System.Console.WriteLine(lines); }\n"
+        "    static void Idle(string[] lines) { System.Console.WriteLine(lines); }\n}\n"
+    )
+    assert unused(tmp_path, {"Program.cs": source}) == {"Program.Idle"}
