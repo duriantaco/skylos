@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import ast
 import bisect
+import io
 import json
 import re
+import tokenize
 import unicodedata
 from collections import Counter
 from pathlib import Path
@@ -21,6 +23,7 @@ from skylos.security.canonicalize import (
 )
 from skylos.constants import DEFAULT_EXCLUDE_FOLDERS
 from skylos.core.message_catalogs import is_message_catalog_path
+from skylos.security.config_names import config_name_test
 from skylos.security.agent_instruction_paths import (
     AGENT_RULE_ID,
     agent_rule_id,
@@ -701,6 +704,7 @@ def scan_file(
         and is_message_catalog_path(str(scan_path or filepath.name))
     )
     hit_columns = _hit_columns(source_lines, zero_width_hits)
+    in_name = None
     # In source code an invisible character can sit in an identifier or a
     # string the program compares: only the strict spelling rules apply.
     source_code = ext in _PYTHON_SOURCE_SUFFIXES
@@ -752,7 +756,10 @@ def scan_file(
             and ext in _TEXT_SUFFIXES
             and _stray_mark_at(source_lines, line_no, column, json_text=ext == ".json")
         ):
-            continue
+            if in_name is None:
+                in_name = config_name_test(source, display_path, ZERO_WIDTH_CHARS)
+            if not in_name(line_no, column):
+                continue
         if (
             not is_agent_instruction
             and not is_reviewer_config
@@ -1639,13 +1646,13 @@ def _add_source_homoglyph_findings(
     lookalike from the script its line is written in (a Greek ``Ο`` typed
     in Greek text) is the translator's keyboard, not a disguise."""
     disguised: dict[int, tuple[str, str]] = {}
-    source_lines = source.splitlines()
+    source_lines = source.split("\n")
     # HTML punctuation, quotes and escapes separate words. Combining those
     # boundaries can incorrectly treat an ordinary Cyrillic phrase beside an
     # ASCII tag or Python expression as one mixed-script identifier.
     words = "\n".join(
         " ".join(re.findall(r"\w+", _ESCAPE_SEQUENCE_RE.sub(" ", line)))
-        for line in source.splitlines()
+        for line in source_lines
     )
     for char, ascii_like, line_no in detect_homoglyphs(
         words, native_scripts=not is_agent_instruction
@@ -1659,11 +1666,16 @@ def _add_source_homoglyph_findings(
         ):
             continue
         disguised[line_no] = char, ascii_like
-    # A word list or a spam filter's samples is one thing to look at, not
-    # one per line.
-    repeated = len(disguised) > _MAX_DISGUISED_LINES and not is_agent_instruction
-    more = f" {len(disguised) - 1} more lines in this file do the same."
+    listed = []
+    if not is_agent_instruction:
+        listed = _word_list_lines(disguised, source, filepath)
+    counted = set(listed[1:])
     for line_no, (char, ascii_like) in disguised.items():
+        if line_no in counted:
+            continue
+        more = ""
+        if line_no in listed[:1]:
+            more = f" {len(counted)} more lines in this file do the same."
         if len(findings) >= MAX_FINDINGS_PER_FILE:
             return
         char_hex = f"U+{ord(char):04X}"
@@ -1678,12 +1690,39 @@ def _add_source_homoglyph_findings(
                 f"Non-ASCII character '{char}' (U+{ord(char):04X}) visually resembles "
                 f"ASCII '{ascii_like}'. Mixed-script text can hide instructions "
                 f"from human reviewers while remaining readable to AI agents."
-                f"{more if repeated else ''}",
+                f"{more}",
                 rule_id=agent_rule_id(is_agent_instruction, RULE_ID),
             )
         )
-        if repeated:
-            return
+
+
+def _word_list_lines(disguised, source: str, filepath: Path) -> list[int]:
+    """A word list or a spam filter's samples is one thing to look at, not one
+    per line. A disguised identifier is a name of its own each time."""
+    if len(disguised) <= _MAX_DISGUISED_LINES:
+        return []
+    identifiers = set()
+    if filepath.suffix.lower() in _PYTHON_SOURCE_SUFFIXES:
+        identifiers = _disguised_identifier_lines(source)
+    listed = [line_no for line_no in disguised if line_no not in identifiers]
+    return listed if len(listed) > _MAX_DISGUISED_LINES else []
+
+
+def _disguised_identifier_lines(source: str) -> set[int]:
+    """Lines whose code, outside strings and comments, has a disguised name.
+    Reading stops where the source is not Python, as running it would."""
+    names: dict[int, list[str]] = {}
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.NAME:
+                names.setdefault(token.start[0], []).append(token.string)
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    last_line = max(names, default=0)
+    words = "\n".join(
+        " ".join(names.get(line_no, ())) for line_no in range(1, last_line + 1)
+    )
+    return {line_no for _char, _ascii_like, line_no in detect_homoglyphs(words)}
 
 
 def _adjust_severity(
