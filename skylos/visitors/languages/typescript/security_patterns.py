@@ -210,9 +210,9 @@ def scan_ts_security_patterns(root_node, source: bytes, file_path: str) -> list[
     findings.extend(scan_dom_redirects(root_node, source, file_path))
     if not any(hint in source for hint in _MODULE_HINTS):
         return findings
-    from .danger import _JsBindings
+    from .danger import js_bindings
 
-    names = JsModuleNames(source, _JsBindings(root_node, source))
+    names = JsModuleNames(source, js_bindings(root_node, source))
     env = _PatternEnv(file_path, names)
     stack = [root_node]
     while stack:

@@ -861,7 +861,7 @@ def scan_portability_advice(root_node, source_bytes, file_path, lang) -> list[di
         if not text.startswith(_INTERNAL_URL_PREFIXES):
             continue
         if bindings is None:
-            bindings = _JsBindings(root_node, source_bytes)
+            bindings = js_bindings(root_node, source_bytes)
         if _internal_url_is_reported(node, source_bytes, bindings):
             findings.append(
                 {
@@ -1192,6 +1192,25 @@ class _JsBindings:
             and self.unbound("Array")
             and not any(_could_access_array_prototype(node) for node in self.nodes)
         )
+
+
+_last_bindings: tuple | None = None
+
+
+def js_bindings(root_node, source_bytes: bytes, file_path: str | None = None):
+    """The names of one file. Its checks run one after another and each needs
+    them, so the last file's index is kept."""
+    global _last_bindings
+    if (
+        _last_bindings is None
+        or _last_bindings[0] != root_node
+        or _last_bindings[1] is not source_bytes
+    ):
+        _last_bindings = root_node, source_bytes, _JsBindings(root_node, source_bytes)
+    bindings = _last_bindings[2]
+    if file_path is not None:
+        bindings.file_path = file_path
+    return bindings
 
 
 def _decode_html_js_piece(text: str) -> str | None:
@@ -5083,7 +5102,7 @@ def scan_danger(
             if cap_name in _HTML_SINK_CAPTURES and in_test_code:
                 break
             if cap_name in _HTML_SINK_CAPTURES and html_bindings is None:
-                html_bindings = _JsBindings(root_node, source_bytes, str(file_path))
+                html_bindings = js_bindings(root_node, source_bytes, str(file_path))
             if cap_name in {"innerHTML", "outerHTML", "innerHTML_aug"} and not (
                 _html_property_capture_requires_finding(node, source_bytes, html_bindings)
             ):
@@ -5110,7 +5129,7 @@ def scan_danger(
                 continue
             if cap_name in {"eval", "new_func"}:
                 if html_bindings is None:
-                    html_bindings = _JsBindings(root_node, source_bytes, str(file_path))
+                    html_bindings = js_bindings(root_node, source_bytes, str(file_path))
                 if _code_arguments_are_constant(node, source_bytes, html_bindings):
                     continue
             findings.append(
@@ -5145,7 +5164,7 @@ def scan_danger(
             continue
         if not is_command_module:
             if exec_bindings is None:
-                exec_bindings = _JsBindings(root_node, source_bytes)
+                exec_bindings = js_bindings(root_node, source_bytes)
             package = _receiver_package(obj_node, source_bytes, exec_bindings)
             if package is not None and _DATABASE_EXEC_PACKAGE_RE.match(package):
                 continue
@@ -5249,7 +5268,7 @@ def scan_danger(
     request_calls = {"fetch_args": [], "axios_args": []}
     if complex_captures.get("fetch_args") or complex_captures.get("axios_args"):
         if not runs_only_on_client(root_node, source_bytes, str(file_path)):
-            url_bindings = _JsBindings(root_node, source_bytes)
+            url_bindings = js_bindings(root_node, source_bytes)
             request_calls["fetch_args"] = complex_captures.get("fetch_args", [])
             request_calls["axios_args"] = [
                 node
@@ -5327,7 +5346,7 @@ def scan_danger(
         if first_arg is None:
             continue
         if environment_bindings is None:
-            environment_bindings = _JsBindings(root_node, source_bytes)
+            environment_bindings = js_bindings(root_node, source_bytes)
         if _redirect_target_is_proven_safe(
             first_arg, source_bytes, environment_bindings
         ):
@@ -5594,7 +5613,7 @@ def scan_danger(
                 root_node,
                 source_bytes,
                 str(file_path),
-                _JsBindings(root_node, source_bytes),
+                js_bindings(root_node, source_bytes),
             )
         )
     request_taint = scan_request_taint(
@@ -14486,7 +14505,7 @@ def _check_timing_comparison(
         source_bytes,
         file_path,
         findings,
-        _JsBindings(root_node, source_bytes),
+        js_bindings(root_node, source_bytes),
         _is_environment_lookup,
     )
 
@@ -14869,7 +14888,7 @@ def _check_hardcoded_signing_secrets(root_node, source_bytes, file_path, finding
         if callee is None:
             continue
         if bindings is None:
-            bindings = _JsBindings(root_node, source_bytes)
+            bindings = js_bindings(root_node, source_bytes)
         target = _module_export(callee, source_bytes, bindings)
         sink = _SIGNING_SECRET_SINKS.get(target) if target else None
         if sink is None:

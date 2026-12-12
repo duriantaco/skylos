@@ -877,9 +877,9 @@ class _FileContext:
 
     @cached_property
     def module_names(self) -> JsModuleNames:
-        from .danger import _JsBindings
+        from .danger import js_bindings
 
-        return JsModuleNames(self.source, _JsBindings(self.root, self.source))
+        return JsModuleNames(self.source, js_bindings(self.root, self.source))
 
     @cached_property
     def helper_sinks(self):
