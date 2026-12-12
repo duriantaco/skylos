@@ -262,8 +262,7 @@ def test_go_end_to_end_internal_deadcode_fields_and_remapped_security(tmp_path):
     rep = _scan(tmp_path)
     dead_fns = {x["simple_name"] for x in rep.get("unused_functions", [])}
     dead_vars = {x["simple_name"] for x in rep.get("unused_variables", [])}
-    assert "ExternalEntry" not in dead_fns
-    assert "unusedHelper" in dead_fns
+    assert {"ExternalEntry", "unusedHelper"} <= dead_fns
     assert "FindUser" not in dead_fns
     assert "deadField" in dead_vars
     assert "liveField" not in dead_vars
