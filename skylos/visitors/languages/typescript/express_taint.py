@@ -2527,8 +2527,12 @@ class _HandlerTaint:
             right = self.taint(node.child_by_field_name("right"), kind)
             if op == "+":
                 return _as_text(_join(left, right))
-            if op in {"||", "??", "&&"}:
+            if op in {"||", "??"}:
                 return _join(left, right)
+            if op == "&&":
+                # The left side is the result only when it is falsy, and an
+                # empty value carries nothing.
+                return right
             return None
         if t == "ternary_expression":
             condition = node.child_by_field_name("condition")
