@@ -62,17 +62,18 @@ def _request(
         (r"__all__.*\bfcntl\b", False, "__all__"),
         # Escape payloads are never literal text.
         (r"\x27Name\x27", False, "Name"),
-        (r"x\x{1F600}yz", False, None),
+        (r"x\x{1F600}yz", False, "yz"),
         (r"name\p{L}tail", False, "name"),
         # Optional or repeated atoms end a run.
         (r"colou?rful", False, "colo"),
-        (r"ab+cd", False, None),
+        (r"ab+cd", False, "ab"),
         # Groups, top-level alternation and flags give no required literal.
         (r"foo(bar)baz", False, "foo"),
         (r"abc|def", False, None),
         (r"(?i)Name", False, None),
         (r"(?x) a b c", False, None),
-        (r"\bab\b", False, None),
+        (r"\bab\b", False, "ab"),
+        (r"\ba\b", False, None),
         ("plain.fixed(text", True, "plain.fixed(text"),
     ],
 )
@@ -459,38 +460,15 @@ def test_a_file_swapped_for_an_outside_symlink_is_not_read(repo, tmp_path):
     assert request not in results
 
 
-def test_a_non_utf8_nonmatch_uses_byte_preserving_fallback(repo, tmp_path):
-    (tmp_path / "repo" / "latin1.py").write_bytes(b"caf\xe9\n")
-    request = _request(r"\bno_such_reference\b", repo)
-    calls = []
-
-    def fake_direct(candidate, **_kwargs):
-        calls.append(candidate)
-        return []
-
-    with (
-        patch("skylos.core.grep_verify_common.shutil.which", side_effect=_no_ripgrep),
-        patch(
-            "skylos.core.grep_verify_common._run_grep_request", side_effect=fake_direct
-        ),
-        grep_verification_scope(repo, []),
-    ):
-        results = execute_grep_batch([request])
-    assert calls == [request]
-    assert results[request] == ()
-
-
 @pytest.mark.parametrize(
-    "source,pattern",
-    [
-        ("x = 'a\u0301word'\n", r"\bword"),
-        ("x = 'a\x1cb'\n", r"a\sb"),
-    ],
+    "pattern,needs_bytes",
+    [(r"\bno_such_reference\b", False), (r"\b[A-Z][0-9]\b", True)],
 )
-def test_engine_sensitive_unicode_uses_exact_subprocess_search(
-    repo, tmp_path, source, pattern
+def test_a_non_utf8_file_only_slows_searches_it_could_match(
+    repo, tmp_path, pattern, needs_bytes
 ):
-    (tmp_path / "repo" / "sensitive.py").write_text(source, encoding="utf-8")
+    """One oddly encoded file must not send every search to its own process."""
+    (tmp_path / "repo" / "latin1.py").write_bytes(b"caf\xe9\n")
     request = _request(pattern, repo)
     calls = []
 
@@ -505,8 +483,67 @@ def test_engine_sensitive_unicode_uses_exact_subprocess_search(
         ),
         grep_verification_scope(repo, []),
     ):
-        execute_grep_batch([request])
-    assert calls == [request]
+        results = execute_grep_batch([request])
+    assert calls == ([request] if needs_bytes else [])
+    assert results[request] == ()
+
+
+ENGINE_SENSITIVE_SOURCE = (
+    "x = 'a\u0301word'\n"
+    "x = '\u0301 word'\n"
+    "x = 'a\x1cb'\n"
+    "x = 'a b'\n"
+    "\u00b2word = 1\n"
+    "\u200dword = 1\n"
+    "\u65e5word = 1\n"
+    "\u2160word = 1\n"
+    "caf\u00e9 word\n"
+)
+ENGINE_SENSITIVE_ANSWERS = [
+    (r"\bword", [2, 5, 9]),
+    (r"\bword\b", [2, 5, 9]),
+    (r"a\sb", [4]),
+    (r"a[[:space:]]b", [4]),
+    (r"\Wword", [2, 5, 9]),
+    (r"\wword", [1, 6, 7, 8]),
+]
+
+
+@pytest.mark.parametrize("pattern,expected", ENGINE_SENSITIVE_ANSWERS)
+@pytest.mark.parametrize("with_ripgrep", [False, True])
+def test_engine_sensitive_characters_give_ripgreps_answer(
+    repo, pattern, expected, with_ripgrep
+):
+    if with_ripgrep and shutil.which("rg") is None:
+        pytest.skip("ripgrep is not installed")
+    (repo / "sensitive.py").write_text(ENGINE_SENSITIVE_SOURCE, encoding="utf-8")
+    request = _request(pattern, repo, globs=("sensitive.py",))
+    which = shutil.which if with_ripgrep else _no_ripgrep
+    with (
+        patch("skylos.core.grep_verify_common.shutil.which", side_effect=which),
+        patch(
+            "skylos.core.grep_verify_common._run_grep_request",
+            side_effect=AssertionError("decided without a process per pattern"),
+        ),
+        grep_verification_scope(repo, []),
+    ):
+        found = execute_grep_batch([request])[request]
+    assert [hit.line_number for hit in found] == expected
+
+
+def test_a_repeated_search_runs_once_per_scan(repo):
+    request = _request(r"\bOdomCalibration\b", repo)
+    with (
+        patch("skylos.core.grep_verify_common.shutil.which", side_effect=_no_ripgrep),
+        patch.object(gc, "_run_python_grep_batch", wraps=gc._run_python_grep_batch) as run,
+    ):
+        with grep_verification_scope(repo, []):
+            first = execute_grep_batch([request])
+            assert execute_grep_batch([request]) == first
+            assert [call.args[0] for call in run.call_args_list] == [[request]]
+        (repo / "app.py").write_text("nothing = 1\n", encoding="utf-8")
+        with grep_verification_scope(repo, []):
+            assert execute_grep_batch([request]) != first
 
 
 @pytest.mark.skipif(

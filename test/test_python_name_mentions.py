@@ -1,0 +1,151 @@
+"""Which lines can refer to a definition, and which only spell its name."""
+
+import json
+import logging
+
+import pytest
+
+from skylos.analyzer import analyze
+from skylos.core.python_name_mentions import name_mentions
+
+
+def elsewhere(tmp_path, source, *, parameters=True):
+    """Lines that spell ``target`` and cannot mean the definition outside."""
+    path = tmp_path / "module.py"
+    path.write_text(source, encoding="utf-8")
+    mentions = name_mentions(str(path))
+    return [
+        number
+        for number, text in enumerate(source.split("\n"), 1)
+        if "target" in text and mentions.elsewhere("target", number, parameters=parameters)
+    ]
+
+
+def body(*lines):
+    return "\n".join(["def run(on, items):", *(f"    {line}" for line in lines), ""])
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["target = on", "return target"],
+        ["target: int = on", "target += 1", "del target"],
+        ["for target in items:", "    print(target)"],
+        ["with on as target:", "    print(target)"],
+        ["try:", "    pass", "except ValueError as target:", "    print(target)"],
+        ["return [target for target in items if target]"],
+        ["if target := on:", "    return target"],
+        ["return [(target := item) for item in items], target"],
+        ["match on:", "    case target:", "        return target"],
+        ["match on:", "    case [*target]:", "        return target"],
+        ["match on:", "    case int() as target:", "        return target"],
+        ["target = on", "def inner():", "    return target", "return inner"],
+        ["def target():", "    return 1", "return target"],
+        ["class target:", "    pass", "return target()"],
+        ["return lambda target: target"],
+        ["target, rest = items", "return target + rest"],
+        ["é = 'é'; target = on", "return é, target"],
+    ],
+)
+def test_a_functions_own_variable_is_not_the_outer_definition(tmp_path, lines):
+    source = body(*lines)
+    spelled = [n for n, text in enumerate(source.split("\n"), 1) if "target" in text]
+    assert elsewhere(tmp_path, source) == spelled
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["return target()"],
+        ["return on.target"],
+        ["global target", "target = on", "return target"],
+        ["from lib import target", "return target"],
+        ["import target", "return target"],
+        ["return [x for x in target()]"],
+        ["def inner(act=target):", "    return act", "return inner"],
+        ["@target", "def inner():", "    return 1", "return inner"],
+        ["return on(target=1)"],
+        ["class Inner:", "    target = 1", "    copy = target", "return Inner"],
+        ["return f'{target()}'"],
+    ],
+)
+def test_names_that_can_reach_outside_stay_evidence(tmp_path, lines):
+    assert elsewhere(tmp_path, body(*lines)) == []
+
+
+def test_one_outside_mention_keeps_the_whole_line(tmp_path):
+    source = body("target = on.target", "return target")
+    assert elsewhere(tmp_path, source) == [3]
+
+
+def test_a_comprehension_reads_its_first_source_outside(tmp_path):
+    assert elsewhere(tmp_path, "done = [target for target in target()]\n") == []
+    assert elsewhere(tmp_path, "done = [target for target in items]\n") == [1]
+
+
+def test_module_level_names_are_never_private(tmp_path):
+    source = "target = 1\nfor target in items:\n    print(target)\n"
+    assert elsewhere(tmp_path, source) == []
+
+
+def test_a_parameter_may_be_filled_by_the_function_of_that_name(tmp_path):
+    source = "def run(target):\n    return target\n"
+    assert elsewhere(tmp_path, source) == [1, 2]
+    assert elsewhere(tmp_path, source, parameters=False) == [2]
+    method = "class Job:\n    def run(self, target):\n        return target\n"
+    assert elsewhere(tmp_path, method, parameters=False) == [2, 3]
+
+
+def test_docstrings_describe_and_examples_run(tmp_path):
+    source = (
+        '"""target is documented.\n\n>>> target(1)\n2\n"""\n'
+        'TEXT = """\ntarget()\n"""\n'
+    )
+    assert elsewhere(tmp_path, source) == [1]
+
+
+def test_form_feeds_do_not_shift_lines(tmp_path):
+    assert elsewhere(tmp_path, "x = 1\n\x0c\n" + body("target = on")) == [4]
+
+
+def unused(folder, *, grep_verify=True):
+    logging.getLogger("Skylos").setLevel(logging.WARNING)
+    report = json.loads(analyze(str(folder), conf=60, grep_verify=grep_verify))
+    return {
+        item["name"].rsplit(".", 1)[-1]
+        for kind in ("functions", "classes", "variables")
+        for item in report[f"unused_{kind}"]
+    }
+
+
+def test_local_variables_do_not_hide_unused_definitions(tmp_path):
+    (tmp_path / "lib.py").write_text(
+        "def settings():\n    return 1\n\n\ndef summary():\n    return 2\n\n\n"
+        "class Report:\n    pass\n\n\nclass Used:\n    def total(self):\n        return 3\n"
+    )
+    (tmp_path / "app.py").write_text(
+        "import lib\n\n\ndef main(items):\n    settings = items\n"
+        "    total = [Report for Report in items]\n"
+        "    return settings, total, lib.summary(), lib.Used()\n\n\nprint(main([]))\n"
+    )
+    found = unused(tmp_path)
+    assert {"settings", "Report", "total"} <= found
+    assert not {"summary", "Used"} & found
+
+
+def test_comments_and_strings_do_not_use_up_the_search(tmp_path):
+    (tmp_path / "a_lib.py").write_text(
+        "def called_late():\n    return 1\n\n\ndef only_described():\n    return 2\n"
+    )
+    for number in range(40):
+        (tmp_path / f"b_{number:02d}.py").write_text(
+            "# called_late and only_described\nprint('called_late only_described')\n"
+        )
+    (tmp_path / "z_app.py").write_text(
+        "from importlib import import_module\n\nparts = {'x': import_module('a_lib')}\n"
+        "print(parts['x'].called_late())\n"
+    )
+    assert unused(tmp_path, grep_verify=False) >= {"only_described"}
+    found = unused(tmp_path)
+    assert "only_described" in found
+    assert "called_late" not in found
