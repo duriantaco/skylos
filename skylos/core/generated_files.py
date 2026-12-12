@@ -101,6 +101,9 @@ _GENERATED_SOURCE_SUFFIXES = (
 # comment that merely mentions generated values elsewhere does not match.
 _GENERATED_HEADER_RE = re.compile(
     r"@generated\b"
+    # The header .NET tools write and the C# compiler itself looks for.
+    r"|<auto-?generated\b"
+    r"|\bgenerated\s+(?:file|code)\b[^\n]*\bdo\s+not\s+(?:edit|modify)\b"
     r"|\bcode\s+generated\b[^\n]*\bdo\s+not\s+edit\b"
     r"|\bthis\s+(?:file|module|code)\s+(?:is|was|has\s+been)\s+"
     r"(?:auto(?:matically)?[-\s]?)?generated\b"

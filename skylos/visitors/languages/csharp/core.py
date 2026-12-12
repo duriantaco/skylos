@@ -8,21 +8,30 @@ from dataclasses import dataclass, field
 
 from skylos.visitors.base import Definition
 from skylos.visitors.languages.csharp._lex import (
+    GENERIC_ARGUMENTS,
+    TYPE_NAME,
     mask_comments_and_strings,
     matching_brace,
 )
+from skylos.visitors.languages.csharp.type_mentions import type_mentions
 from skylos.visitors.languages.csharp.bindings import (
+    enumerator_test,
+    EXPRESSION_MEMBER_PREFIX,
+    SELF_CALL_PREFIX,
     ReferenceContext,
     _build_span_index,
     _paired_ranges,
     _span_index_contains,
     collect_binding_references,
+    follows_expression,
     non_field_ranges,
     reference_expression_mask,
 )
 
 _DECL_START = r"(?m)(?:^|(?<=[;{}]))\s*"
 _ATTRIBUTES = r"(?:\[[^\]\n]*\]\s*)*"
+_FLAT = r"[^;{}()]*"
+_BALANCED = rf"{_FLAT}(?:\({_FLAT}(?:\({_FLAT}\){_FLAT})*\){_FLAT})*"
 _TYPE_RE = re.compile(
     _DECL_START
     + r"(?P<attrs>"
@@ -40,10 +49,20 @@ _METHOD_RE = re.compile(
     + r")"
     + r"(?P<mods>(?:(?:public|private|protected|internal|static|async|virtual|"
     r"override|sealed|abstract|extern|partial|readonly|unsafe|new)\s+)*)"
-    r"(?P<rtype>(?:\([^;{}()]+\)|[A-Za-z_][\w.<>\[\],?]*)\s+)+"
-    r"(?P<name>[A-Za-z_]\w*)\s*(?P<generic><[^;{}()]+>)?\s*"
-    r"\((?P<params>[^;{}]*)\)\s*"
+    r"(?P<rtype>" + TYPE_NAME + r"\s+)+"
+    r"(?P<name>[A-Za-z_]\w*)\s*(?P<generic><[^<>;{}()=]*>)?\s*"
+    r"\((?P<params>" + _BALANCED + r")\)\s*"
     r"(?:where\s+[^{=>]+)?(?:\{|=>)"
+)
+# Declared in an interface, ``abstract``, ``extern``, ``partial`` or a delegate.
+_BODYLESS_METHOD_RE = re.compile(
+    _DECL_START
+    + _ATTRIBUTES
+    + r"(?:(?:public|private|protected|internal|static|async|virtual|delegate|"
+    r"override|sealed|abstract|extern|partial|readonly|unsafe|new)\s+)*"
+    r"(?:" + TYPE_NAME + r"\s+)+"
+    r"(?P<name>[A-Za-z_]\w*)\s*(?:<[^<>;{}()=]*>)?\s*"
+    r"\(" + _BALANCED + r"\)\s*(?:where\s+[^{=>;]+)?;"
 )
 _FIELD_RE = re.compile(
     _DECL_START
@@ -52,7 +71,7 @@ _FIELD_RE = re.compile(
     + r")"
     + r"(?P<mods>(?:(?:public|private|protected|internal|static|readonly|"
     r"volatile|const|unsafe|new)\s+)*)"
-    r"(?P<type>[A-Za-z_][\w.<>\[\],?]*)\s+"
+    r"(?P<type>" + TYPE_NAME + r")\s+"
     r"(?P<name>[A-Za-z_]\w*)\s*(?=[;,]|=(?!>))"
 )
 _PROPERTY_RE = re.compile(
@@ -60,7 +79,7 @@ _PROPERTY_RE = re.compile(
     + _ATTRIBUTES
     + r"(?:(?:public|private|protected|internal|static|virtual|override|"
     r"abstract|sealed|new|required|readonly)\s+)*"
-    r"(?P<type>[A-Za-z_][\w.<>\[\],?]*)\s+"
+    r"(?P<type>" + TYPE_NAME + r")\s+"
     r"(?P<name>[A-Za-z_]\w*)\s*(?:\{|=>)"
 )
 _CONSTRUCTOR_RE = re.compile(
@@ -90,6 +109,12 @@ _NAMESPACE_RE = re.compile(
     + r"namespace\s+(?P<name>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*(?P<end>[;{])"
 )
 _TYPE_TOKEN_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+# C# reads ``Map<string, int>`` as a type when one of these follows it, and
+# ``a < b, c > d`` as two comparisons.
+_GENERIC_USE_RE = re.compile(
+    rf"(?<=\w)\s*{GENERIC_ARGUMENTS}(?=\s*(?:[][(){{}}:;,.?]|[!=]=|$))"
+)
+_GLOBAL_ALIAS_RE = re.compile(r"\bglobal\s*::\s*")
 _GENERIC_ARGS_RE = re.compile(
     r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*<(?P<args>[^<>;{}]+)>"
 )
@@ -176,17 +201,6 @@ _NON_CALL_KEYWORDS = {
     "using",
     "while",
 }
-_NON_TYPE_STATEMENT_WORDS = {
-    "await",
-    "break",
-    "case",
-    "continue",
-    "default",
-    "goto",
-    "return",
-    "throw",
-    "yield",
-}
 
 
 class _TypeScopeIndex:
@@ -265,6 +279,7 @@ class CSharpDefinition(Definition):
         "csharp_interface_methods",
         "csharp_is_extension",
         "csharp_entrypoint_owner",
+        "csharp_run_by_attribute",
     )
 
     def __init__(self, name: str, kind: str, file_path: str, line: int) -> None:
@@ -280,11 +295,43 @@ class CSharpDefinition(Definition):
         self.csharp_interface_methods: frozenset[str] = frozenset()
         self.csharp_is_extension = False
         self.csharp_entrypoint_owner = False
+        self.csharp_run_by_attribute = False
+
+
+class _MethodBodies:
+    """Which declared method an offset is inside of."""
+
+    def __init__(self, masked: str, declared: dict[int, Definition]) -> None:
+        self._spans = []
+        for match in _METHOD_RE.finditer(masked):
+            definition = declared.get(match.start("name"))
+            if definition is None:
+                continue
+            opening = match.end() - 1
+            end = (
+                matching_brace(masked, opening)
+                if masked[opening] == "{"
+                else _declaration_semicolon(masked, opening)
+            )
+            if end is not None and end >= 0:
+                self._spans.append((opening, end, definition))
+        self._starts = [start for start, _, _ in self._spans]
+
+    def at(self, offset: int) -> Definition | None:
+        index = bisect.bisect_right(self._starts, offset) - 1
+        if index < 0 or offset >= self._spans[index][1]:
+            return None
+        return self._spans[index][2]
+
+
+def _is_named(definition: Definition | None, name: str) -> bool:
+    return definition is not None and definition.simple_name == name
 
 
 @dataclass
 class _RefState:
     file_path: str
+    bodies: _MethodBodies
     refs: list[tuple[str, str]] = field(default_factory=list)
     seen: set[tuple[str, int]] = field(default_factory=set)
     context: ReferenceContext | None = None
@@ -301,15 +348,29 @@ def scan_symbols(
     namespace_ranges = _namespace_ranges(masked)
     type_ranges = _type_ranges(masked, namespace_ranges)
     defs = _type_defs(file_path, source, masked, type_ranges, namespace_ranges)
-    methods, method_decl_offsets = _method_defs(file_path, source, masked, type_ranges)
+    interfaces = {item.name for item in defs if item.csharp_type_kind == "interface"}
+    methods, declared, method_decl_offsets = _method_defs(
+        file_path, source, masked, type_ranges, interfaces
+    )
     _mark_reflected_members(masked, methods)
-    reference_mask = reference_expression_mask(source, masked)
+    reference_mask = _GLOBAL_ALIAS_RE.sub(
+        lambda prefix: " " * len(prefix.group()),
+        reference_expression_mask(source, masked),
+    )
     fields = _field_defs(file_path, source, masked, type_ranges, reference_mask)
-    entrypoint_owners = {
-        method.name.rsplit(".", 1)[0]
-        for method in methods
-        if method.simple_name == "Main" and "static" in method.csharp_modifiers
-    }
+    entrypoint_owners: set[str] = set()
+    for method in methods:
+        if method.simple_name == "Main" and "static" in method.csharp_modifiers:
+            entrypoint_owners.add(method.name.rpartition(".")[0])
+        elif (
+            method.csharp_run_by_attribute and "partial" not in method.csharp_modifiers
+        ):
+            # A test runner or host that finds ``[Fact] void Adds()`` builds
+            # the class around it. ``partial`` methods are only written for us.
+            owner = method.name.rpartition(".")[0]
+            while owner:
+                entrypoint_owners.add(owner)
+                owner = owner.rpartition(".")[0]
     for definition in defs:
         if definition.name in entrypoint_owners:
             definition.csharp_entrypoint_owner = True
@@ -319,6 +380,7 @@ def scan_symbols(
         reference_mask,
         type_ranges,
         namespace_ranges,
+        declared,
         method_decl_offsets,
         reference_context,
     )
@@ -422,8 +484,11 @@ def _method_defs(
     source: str,
     masked: str,
     type_ranges: _TypeRanges,
-) -> tuple[list[Definition], set[int]]:
+    interfaces: set[str],
+) -> tuple[list[Definition], dict[int, Definition], set[int]]:
+    """Methods, the same by the offset of their name, and every declared name."""
     defs: list[Definition] = []
+    declared: dict[int, Definition] = {}
     method_decl_offsets: set[int] = set()
     for match in _METHOD_RE.finditer(masked):
         name = match.group("name")
@@ -453,14 +518,29 @@ def _method_defs(
             definition.csharp_min_arity,
             definition.csharp_max_arity,
         ) = _parameter_arity_range(match.group("params"))
-        definition.is_exported = _is_exported(match.group("mods")) or (
-            name == "Main" and "static" in match.group("mods").split()
+        definition.is_exported = (
+            _is_exported(match.group("mods"))
+            or (name == "Main" and "static" in definition.csharp_modifiers)
+            or (
+                owner in interfaces
+                and not definition.csharp_modifiers & {"private", "internal"}
+            )
         )
-        if definition.is_exported or _consumed_by_attribute(match.group("attrs")):
+        definition.csharp_run_by_attribute = _consumed_by_attribute(
+            match.group("attrs")
+        )
+        if definition.is_exported or definition.csharp_run_by_attribute:
             definition.references = 1
         defs.append(definition)
+        declared[match.start("name")] = definition
+    for match in _BODYLESS_METHOD_RE.finditer(masked):
+        owner_range = _containing_type_range(type_ranges, match.start())
+        if owner_range is None or _is_direct_member(
+            masked, owner_range, match.start()
+        ):
+            method_decl_offsets.add(match.start("name"))
     defs.extend(_constructor_defs(file_path, source, masked, type_ranges))
-    return defs, method_decl_offsets
+    return defs, declared, method_decl_offsets
 
 
 def _constructor_defs(
@@ -586,7 +666,6 @@ def _collect_method_local_shadows(
     declarations = sorted(
         (offset, name)
         for declaration in _FIELD_RE.finditer(masked, method_open + 1, method_end)
-        if declaration.group("type") not in _NON_TYPE_STATEMENT_WORDS
         for name, offset in _field_declarators(masked, declaration)
     )
     for offset, name in declarations:
@@ -855,8 +934,6 @@ def _local_shadow_ranges(
         if body_end == -1:
             continue
         for declaration in _FIELD_RE.finditer(masked, body_open + 1, body_end):
-            if declaration.group("type") in _NON_TYPE_STATEMENT_WORDS:
-                continue
             for local_name, offset in _field_declarators(masked, declaration):
                 if local_name != name:
                     continue
@@ -976,7 +1053,9 @@ def _parameter_arity_range(params: str) -> tuple[int, int | None]:
 def _argument_arity(args: str) -> int:
     if not args.strip():
         return 0
-    return len(_split_top_level(args))
+    return len(
+        _split_top_level(_GENERIC_USE_RE.sub(lambda use: " " * len(use.group()), args))
+    )
 
 
 def _argument_arities(args: str) -> tuple[int, ...]:
@@ -991,11 +1070,13 @@ def _refs(
     masked: str,
     type_ranges: _TypeRanges,
     namespace_ranges: list[_NamespaceRange],
+    declared: dict[int, Definition],
     method_decl_offsets: set[int],
     reference_context: dict[str, list[dict]] | None = None,
 ) -> list[tuple[str, str]]:
     state = _RefState(
         file_path=file_path,
+        bodies=_MethodBodies(masked, declared),
         context=ReferenceContext(
             masked, type_ranges, namespace_ranges, reference_context
         ),
@@ -1012,6 +1093,9 @@ def _refs(
     )
     _collect_new_refs(masked, namespace_ranges, state)
     _collect_type_refs(masked, type_ranges, namespace_ranges, state)
+    _collect_type_mentions(
+        masked, type_ranges, namespace_ranges, method_decl_offsets, state
+    )
     collect_binding_references(
         masked, type_ranges, method_decl_offsets, state, _append_ref
     )
@@ -1032,7 +1116,14 @@ def _collect_call_refs(
         if _skip_call_ref(leaf, match.start("name"), method_decl_offsets, type_names):
             continue
         owner = _containing_type_range(type_ranges, match.start())
-        if "." not in name and owner:
+        caller = state.bodies.at(match.start("name"))
+        if follows_expression(masked, match.start("name")):
+            name = EXPRESSION_MEMBER_PREFIX + leaf
+        elif owner and name in (leaf, f"this.{leaf}") and _is_named(caller, leaf):
+            # Resolved against the whole project: an overload this file does
+            # not show may be the method that runs.
+            name = f"{SELF_CALL_PREFIX}{caller.line}:{owner[2]}.{leaf}"
+        elif "." not in name and owner:
             name = f"{owner[2]}.{name}"
         elif name.startswith("this.") and owner:
             name = f"{owner[2]}.{name[5:]}"
@@ -1160,6 +1251,31 @@ def _collect_type_refs(
             namespace_ranges,
             state,
         )
+
+
+def _collect_type_mentions(
+    masked: str,
+    type_ranges: _TypeRanges,
+    namespace_ranges: list[_NamespaceRange],
+    method_decl_offsets: set[int],
+    state: _RefState,
+) -> None:
+    declared = method_decl_offsets | {
+        match.start("name") for match in _TYPE_RE.finditer(masked)
+    }
+    mentioned: set[tuple[str | None, str]] = set()
+    for name, offset in type_mentions(
+        masked,
+        is_declaration=declared.__contains__,
+        is_enumerator=enumerator_test(masked),
+        is_value=state.context.names_a_value,
+    ):
+        owner = _containing_type_range(type_ranges, offset)
+        key = (owner[2] if owner else None, name)
+        if key in mentioned or name in (key[0] or "").split("."):
+            continue
+        mentioned.add(key)
+        _append_type_tokens(name, offset, type_ranges, namespace_ranges, state)
 
 
 def _append_parameter_type_refs(
