@@ -22,6 +22,8 @@ type Def struct {
 	Receiver     string `json:"receiver,omitempty"`
 	Reachability string `json:"reachability,omitempty"`
 	TestHelper   bool   `json:"-"`
+	// privateExport marks an exported name that only this tree can import.
+	privateExport bool
 }
 
 type Ref struct {
@@ -426,9 +428,14 @@ func ExtractScoped(root string, sourceFiles map[string]bool) (*Result, error) {
 		appendUniqueTypedSymbols(result, typedRefs, typedCalls)
 	}
 	// The import-path prefix allowed by internal/ can contain other modules.
-	// Exported symbols remain roots even when every file in this module is scanned.
+	// Exported symbols remain roots unless the module's host puts all of those
+	// modules inside this tree.
 	if proofComplete {
-		markFunctionReachability(result, reachabilityFiles, fset, modulePath, typeImporter)
+		if project, ok := typeImporter.(*projectSourceImporter); ok {
+			markPrivateExports(result, reachabilityFiles, modulePath, project)
+		}
+		markFunctionReachability(result, reachabilityFiles, fset, root, modulePath, typeImporter)
+		settlePrivateExports(result, reachabilityFiles, root)
 		appendUninstantiatedTestMethods(result, reachabilityFiles, fset, incompleteDirs)
 	}
 	markReferencedInterfaceMethods(result, projectInterfaceMethods)

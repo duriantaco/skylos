@@ -101,6 +101,8 @@ type methodExpr struct {
 type ifaceEscape struct {
 	node  tpgNode
 	iface *types.Interface
+	// byName: the receiver can call any exported method it finds by reflection.
+	byName bool
 }
 
 type funcEscape struct {
@@ -811,6 +813,8 @@ func (b *builder) walkExpr(inp PackageInput, filePath, pkgPath, curFn string, cu
 	t := inp.Info.TypeOf(expr)
 	if isConcreteAllocType(t) {
 		b.seedType(en, t)
+	} else if isUnnamedContainer(t) {
+		b.seedContainer(en, t)
 	}
 
 	switch e := expr.(type) {
@@ -1085,6 +1089,9 @@ func (b *builder) walkCall(inp PackageInput, filePath, pkgPath, curFn string, cu
 			if selection.Kind() == types.MethodVal {
 				recvNode := b.walkExpr(inp, filePath, pkgPath, curFn, curLit, sel.X, opaque)
 				if iface, ok := selection.Recv().Underlying().(*types.Interface); ok {
+					if sig, ok := selection.Type().(*types.Signature); ok && b.externalIfaceKey(selection.Recv()) != "" {
+						b.escapeArguments(sig, argNodes, curFn, pkgPath, false)
+					}
 					b.ifaceCalls = append(b.ifaceCalls, ifaceCallSite{
 						call:       call,
 						caller:     curFn,
@@ -1203,6 +1210,18 @@ func (b *builder) handleDirectCall(call *ast.CallExpr, curFn string, curLit *ast
 	if sig == nil {
 		return
 	}
+	b.escapeArguments(sig, argNodes, curFn, pkgPath, callsMethodsByName(fn))
+	results := sig.Results()
+	for i := 0; i < results.Len(); i++ {
+		rt := results.At(i).Type()
+		if isInterfaceType(rt) || isFuncType(rt) {
+			b.seedTop(b.nodeForCallSlot(call, i))
+		}
+	}
+}
+
+// escapeArguments records values handed to a function the scan cannot see.
+func (b *builder) escapeArguments(sig *types.Signature, argNodes []tpgNode, curFn, pkgPath string, byName bool) {
 	params := sig.Params()
 	for i, an := range argNodes {
 		if params.Len() == 0 {
@@ -1219,7 +1238,7 @@ func (b *builder) handleDirectCall(call *ast.CallExpr, curFn string, curLit *ast
 		}
 		if pType != nil {
 			if iface, ok := pType.Underlying().(*types.Interface); ok {
-				b.escapes = append(b.escapes, ifaceEscape{node: an, iface: iface})
+				b.escapes = append(b.escapes, ifaceEscape{node: an, iface: iface, byName: byName})
 			} else if isFuncType(pType) {
 				b.funcEscapes = append(b.funcEscapes, funcEscape{
 					node:    an,
@@ -1227,13 +1246,6 @@ func (b *builder) handleDirectCall(call *ast.CallExpr, curFn string, curLit *ast
 					pkgPath: pkgPath,
 				})
 			}
-		}
-	}
-	results := sig.Results()
-	for i := 0; i < results.Len(); i++ {
-		rt := results.At(i).Type()
-		if isInterfaceType(rt) || isFuncType(rt) {
-			b.seedTop(b.nodeForCallSlot(call, i))
 		}
 	}
 }
@@ -1620,23 +1632,15 @@ func (b *builder) solveFixedPoint() {
 		if vs == nil || esc.iface == nil {
 			continue
 		}
+		if esc.byName {
+			b.escapeAllMethods(vs, state)
+		}
+		// The receiver may ask the value for an optional interface:
+		// net/http looks for Flush on a ResponseWriter, io.Copy for WriteTo.
+		for tk := range vs.types {
+			b.escapeMethods(b.concreteTypes[tk], isCommonStdlibInterfaceMethod)
+		}
 		if esc.iface.NumMethods() == 0 {
-			for tk := range vs.types {
-				ct := b.concreteTypes[tk]
-				if ct == nil {
-					continue
-				}
-				mset := types.NewMethodSet(ct)
-				for i := 0; i < mset.Len(); i++ {
-					if fn, ok := mset.At(i).Obj().(*types.Func); ok {
-						if isCommonStdlibInterfaceMethod(fn.Name()) {
-							if fk := FuncKey(fn); fk != "" {
-								b.graph.EscapedMethods[fk] = true
-							}
-						}
-					}
-				}
-			}
 			continue
 		}
 		for tk := range vs.types {
@@ -1793,7 +1797,14 @@ func isCommonStdlibInterfaceMethod(name string) bool {
 	case "String", "GoString", "Error", "Unwrap", "Is", "As", "Format",
 		"MarshalJSON", "UnmarshalJSON", "MarshalText", "UnmarshalText",
 		"MarshalBinary", "UnmarshalBinary", "Read", "Write", "Close",
-		"ServeHTTP", "Scan", "Value", "Len", "Less", "Swap":
+		"ServeHTTP", "Scan", "Value", "Len", "Less", "Swap",
+		"Flush", "FlushError", "Hijack", "Push", "CloseNotify", "CloseWrite",
+		"SetDeadline", "SetReadDeadline", "SetWriteDeadline", "EnableFullDuplex",
+		"ReadFrom", "WriteTo", "WriteString", "ReadByte", "WriteByte", "UnreadByte",
+		"ReadRune", "UnreadRune", "ReadAt", "WriteAt", "Seek",
+		"ReadDir", "ReadFile", "Stat", "Glob", "Sub", "Open", "Lstat", "ReadLink",
+		"Timeout", "Temporary", "LogValue", "GobEncode", "GobDecode", "IsBoolFlag",
+		"AppendText", "AppendBinary", "AppendFormat":
 		return true
 	}
 	return strings.HasPrefix(name, "Marshal") || strings.HasPrefix(name, "Unmarshal")
