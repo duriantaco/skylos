@@ -67,21 +67,19 @@ class _LineMentions:
 
 
 def _finds_names_at_run_time(tree: ast.Module) -> bool:
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id in _NAMESPACE_READS:
-            return True
-        if not isinstance(node, ast.Call):
-            continue
-        called = node.func
-        name = called.attr if isinstance(called, ast.Attribute) else None
-        if isinstance(called, ast.Name):
-            name = called.id
-        if name == "getattr" and len(node.args) > 1:
-            if not isinstance(node.args[1], ast.Constant):
-                return True
-        elif name == "Fire" and not node.args and not node.keywords:
-            return True
-    return False
+    return any(
+        (isinstance(node, ast.Name) and node.id in _NAMESPACE_READS)
+        or (isinstance(node, ast.Call) and _calls_a_name_found_later(node))
+        for node in ast.walk(tree)
+    )
+
+
+def _calls_a_name_found_later(call: ast.Call) -> bool:
+    """``getattr(module, name)`` and ``fire.Fire()``, which offers them all."""
+    name = getattr(call.func, "attr", getattr(call.func, "id", None))
+    if name == "getattr":
+        return len(call.args) > 1 and not isinstance(call.args[1], ast.Constant)
+    return name == "Fire" and not call.args and not call.keywords
 
 
 class _Reader(ast.NodeVisitor):

@@ -1175,29 +1175,36 @@ class ModuleCFGTaintEngine:
             right = self._known_characters(node.right, env)
             return None if left is None or right is None else left + right
         if isinstance(node, ast.Call):
-            if (
-                isinstance(node.func, ast.Name)
-                and node.func.id in {"set", "frozenset"}
-                and len(node.args) == 1
-                and not node.keywords
-                and self._builtin_node_is_stable(node.func)
-            ):
+            if self._is_set_call(node):
                 return self._known_characters(node.args[0], env)
             return None
-        dotted = _dotted_name(node)
+        return self._named_characters(_dotted_name(node), env)
+
+    def _is_set_call(self, call: ast.Call) -> bool:
+        return (
+            isinstance(call.func, ast.Name)
+            and call.func.id in {"set", "frozenset"}
+            and len(call.args) == 1
+            and not call.keywords
+            and self._builtin_node_is_stable(call.func)
+        )
+
+    def _named_characters(
+        self, dotted: str | None, env: dict[str, VarFact] | None
+    ) -> str | None:
         if dotted is None:
             return None
-        if dotted in self._local_bindings_for(self._active_func):
-            fact = None if env is None else env.get(dotted)
+        root, _, rest = dotted.partition(".")
+        if root in self._local_bindings_for(self._active_func):
+            fact = env.get(dotted) if env is not None else None
         else:
             fact = self._const_scalars.get(dotted)
         if fact is not None:
             return fact.val if isinstance(fact.val, str) else None
-        root, _, rest = dotted.partition(".")
         if root in self._local_bindings_for(self._active_func):
             return None
-        if not rest and root in self._const_texts:
-            return self._const_texts[root]
+        if dotted in self._const_texts:
+            return self._const_texts[dotted]
         mapped = self._imports.get(root)
         if mapped is None or self._is_shadowed_stdlib("string"):
             return None
