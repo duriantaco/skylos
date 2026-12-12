@@ -385,17 +385,15 @@ def test_web_root_library_folders_are_vendored(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("comment", "reported"),
+    ("comment", "generated"),
     [
-        ("Generated code. Do not modify.", False),
-        ("GENERATED FILE - DO NOT EDIT", False),
-        ("Hand-written additions to the generated code. Do not edit that file.", True),
-        ("Writes the generated file and puts a do not edit line at its top.", True),
+        ("Generated code. Do not modify.", True),
+        ("GENERATED FILE - DO NOT EDIT", True),
+        ("Hand-written additions to the generated code. Do not edit that file.", False),
+        ("Writes the generated file and puts a do not edit line at its top.", False),
     ],
 )
-def test_a_comment_about_another_generated_file(tmp_path, comment, reported):
-    (tmp_path / "extras.py").write_text(f"# {comment}\n\n\ndef spare():\n    return 1\n")
-    (tmp_path / "app.py").write_text("print('ready')\n")
-    report = json.loads(analyze(str(tmp_path), conf=60, grep_verify=False))
-    names = {item["name"].rsplit(".", 1)[-1] for item in report["unused_functions"]}
-    assert ("spare" in names) is reported
+def test_a_comment_about_another_generated_file(tmp_path, comment, generated):
+    path = tmp_path / "extras.py"
+    path.write_text(f"# {comment}\n\n\ndef spare():\n    return 1\n")
+    assert (classify_generated_file(path, tmp_path) is not None) is generated
