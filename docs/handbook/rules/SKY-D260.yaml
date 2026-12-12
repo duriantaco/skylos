@@ -160,7 +160,8 @@ how_skylos_decides:
   - >-
     Also reports HIGH for invisible characters (zero-width spaces and
     joiners, direction controls) unless they only join emoji or letters of
-    a script that needs them, and for base64 text that decodes to one of the
+    a script that needs them, or are one stray mark at the edge of a word in
+    a text or data file, and for base64 text that decodes to one of the
     phrases; MEDIUM for a letter from another alphabet that looks like a
     Latin one, in a word or in the file path.
   - >-

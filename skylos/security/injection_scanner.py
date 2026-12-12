@@ -749,6 +749,13 @@ def scan_file(
         if (
             not is_agent_instruction
             and not is_reviewer_config
+            and ext in _TEXT_SUFFIXES
+            and _stray_mark_at(source_lines, line_no, column, json_text=ext == ".json")
+        ):
+            continue
+        if (
+            not is_agent_instruction
+            and not is_reviewer_config
             and char_hex == "U+200D"
             and _only_emoji_joiners(source_lines, line_no)
         ):
@@ -987,6 +994,7 @@ _SHOWN_ZERO_WIDTH = {
     "U+2060": "\u2060",
     "U+FEFF": "\ufeff",
 }
+_JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 _LITERAL_DELIMITERS = frozenset("\"'`")
 _MAX_SHOWN_ZERO_WIDTH_RUN = 2
 _UNSPACED_SCRIPTS = (
@@ -1169,6 +1177,69 @@ def _catalog_spacing_run_at(lines: list[str], line_no: int, column) -> bool:
     before = line[start - 1 : start]
     after = line[end : end + 1]
     return not (before in ZERO_WIDTH_CHARS or after in ZERO_WIDTH_CHARS)
+
+
+_TEXT_SUFFIXES = frozenset({".md", ".rst", ".txt", ".json", ".yaml", ".yml", ".toml"})
+_STRAY_SPACING_CHARACTERS = frozenset(_SHOWN_ZERO_WIDTH.values())
+# One kind of mark at word edges codes at most a bit per word, so this many
+# cannot spell out an instruction.
+_MAX_STRAY_MARKS = 16
+
+
+def _stray_mark_at(
+    lines: list[str], line_no: int, column, *, json_text: bool = False
+) -> bool:
+    """A leftover invisible character in text or data, as copied from a web
+    page or an editor. Hidden text needs a run of invisible characters, two
+    kinds to code with, or a split word. One kind, in runs of at most two at
+    the edge of a word, is none of these. The phrase check reads the text with
+    every invisible character removed, so it still sees a split instruction."""
+    line = _line_at(lines, line_no)
+    if line is None or column is None:
+        return False
+    char = line[column]
+    start, end = _json_string_at(line, column) if json_text else (0, len(line))
+    text = line[start:end]
+    if char in _DIRECTIONAL_MARKS.values():
+        if not any(_is_right_to_left(other) for other in text):
+            return False
+    elif char not in _STRAY_SPACING_CHARACTERS:
+        return False
+    marks = [
+        index
+        for index, other in enumerate(text)
+        if other in ZERO_WIDTH_CHARS
+        and not _orthographic_joiner_at([text], 1, index)
+        and not (
+            other in _DIRECTIONAL_MARKS.values() and _directional_mark_at([text], 1, index)
+        )
+    ]
+    if len(marks) > _MAX_STRAY_MARKS or {text[index] for index in marks} - {char}:
+        return False
+    run_start, run_end = _format_run(line, column, ZERO_WIDTH_CHARS)
+    if run_end - run_start > _MAX_SHOWN_ZERO_WIDTH_RUN:
+        return False
+    return not (
+        _is_word_character(line[run_start - 1 : run_start])
+        and _is_word_character(line[run_end : run_end + 1])
+    )
+
+
+def _is_word_character(char: str) -> bool:
+    return bool(char) and (
+        char.isalnum() or char == "_" or unicodedata.category(char)[0] == "M"
+    )
+
+
+def _json_string_at(line: str, column: int) -> tuple[int, int]:
+    """The bounds of the JSON string around ``column``, or of the whole line
+    when the quotes do not pair up there."""
+    for match in _JSON_STRING.finditer(line):
+        if match.start() < column < match.end():
+            return match.start() + 1, match.end() - 1
+        if match.start() > column:
+            break
+    return 0, len(line)
 
 
 def _is_pictographic(char: str) -> bool:
