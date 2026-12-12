@@ -109,6 +109,7 @@ from skylos.core.git_safety import (
 from skylos.core.safe_cache_io import read_project_text_no_symlink
 from skylos.core.linter import LinterVisitor
 from skylos.core.review_context import build_analysis_review_context
+from skylos.deadcode.java_methods import PREFIX as JAVA_CALL_PREFIX, JavaMethods
 from skylos.deadcode.ruby_inheritance import (
     LINEAGE_PREFIX as RUBY_LINEAGE_PREFIX,
     SELF_CALL_PREFIX as RUBY_SELF_CALL_PREFIX,
@@ -3701,6 +3702,15 @@ class Skylos:
             ],
             [ref for ref, ref_file in self.refs if _source_family(ref_file) == "ruby"],
         )
+        java_methods = JavaMethods(
+            [
+                definition
+                for definition in self.defs.values()
+                if _source_family(definition.filename) == "jvm"
+            ],
+            [ref for ref, _file in self.refs if ref.startswith(JAVA_CALL_PREFIX)],
+            same_name_groups,
+        )
         for definition in php_inheritance.supplied_elsewhere(laravel_decides):
             if definition.references == 0:
                 definition.references = 1
@@ -3819,6 +3829,11 @@ class Skylos:
                         definition.references += 1
                 continue
 
+            if ref.startswith(JAVA_CALL_PREFIX):
+                for definition in java_methods.called(ref, str(ref_file)):
+                    definition.references += 1
+                continue
+
             if ref.startswith(RUBY_LINEAGE_PREFIX):
                 continue
 
@@ -3878,6 +3893,12 @@ class Skylos:
                 for binding in matched_reexports:
                     if str(binding.filename) != str(ref_file):
                         binding.references += 1
+
+            if str(ref_file).endswith(".java"):
+                # Calls arrive as ``~java.``, so this is a class or a variable.
+                same_name = simple_name_lookup.get(ref)
+                if same_name and all(d.type == "method" for d in same_name):
+                    continue
 
             file_key = f"{ref_file}:{ref}"
             group_targets = None
