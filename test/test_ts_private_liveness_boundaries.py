@@ -251,3 +251,71 @@ def test_private_fields_holding_effect_results_are_not_reported(tmp_path):
         "Watcher.#timer",
         "Watcher.#connection",
     }
+
+
+def test_private_fields_holding_plain_builtin_values_are_still_reported(tmp_path):
+    _write(tmp_path, "package.json", {"name": "app", "private": True})
+    _write(
+        tmp_path,
+        "src/store.ts",
+        """
+        export class Store {
+            private cache = new Map<string, number>();
+            private seen = new Set(["a", "b"]);
+            #started = Date.now();
+            private id = Symbol("store");
+            private written = 0;
+            private copied = new Map(initial);
+            private loaded = new Map(load());
+
+            constructor() {
+                this.written = new Date();
+            }
+
+            get(): number {
+                return 1;
+            }
+        }
+
+        declare const initial: Map<string, number>;
+        declare function load(): Array<[string, number]>;
+        """,
+    )
+    _write(
+        tmp_path,
+        "src/shadowed.ts",
+        """
+        import { Map } from "./immutable";
+
+        export class Shadowed {
+            private registry = new Map();
+
+            get(): number {
+                return 1;
+            }
+        }
+        """,
+    )
+    _write(
+        tmp_path,
+        "src/immutable.ts",
+        "export class Map { constructor() { register(this); } }\n"
+        "declare function register(x: unknown): void;\n",
+    )
+    _write(
+        tmp_path,
+        "src/main.ts",
+        "import { Store } from './store';\n"
+        "import { Shadowed } from './shadowed';\n"
+        "new Store().get();\n"
+        "new Shadowed().get();\n",
+    )
+    unused = _unused(_scan(tmp_path), "unused_variables")
+    assert {
+        "Store.cache",
+        "Store.seen",
+        "Store.#started",
+        "Store.id",
+        "Store.written",
+    } <= unused
+    assert not unused & {"Store.copied", "Store.loaded", "Shadowed.registry"}
