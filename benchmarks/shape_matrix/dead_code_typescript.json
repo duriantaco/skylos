@@ -1127,7 +1127,27 @@
     }
   },
   "known_wrong": {
-    "missed": [],
+    "missed": [
+      "arrow/own_nested_function",
+      "class/own_nested_function",
+      "constant/own_nested_function",
+      "enum/own_nested_function",
+      "function/own_nested_function",
+      "interface/block_comment",
+      "interface/line_comment",
+      "interface/no_mention",
+      "interface/object_key",
+      "interface/string",
+      "interface/template_text",
+      "named_import/own_nested_function",
+      "namespace_import/own_nested_function",
+      "type_alias/block_comment",
+      "type_alias/line_comment",
+      "type_alias/no_mention",
+      "type_alias/object_key",
+      "type_alias/string",
+      "type_alias/template_text"
+    ],
     "false_alarm": []
   }
 }

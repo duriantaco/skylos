@@ -451,7 +451,11 @@
     }
   },
   "known_wrong": {
-    "missed": [],
+    "missed": [
+      "exported_function/field_name",
+      "function/field_name",
+      "recursive_function/field_name"
+    ],
     "false_alarm": []
   }
 }

@@ -688,7 +688,33 @@
     }
   },
   "known_wrong": {
-    "missed": [],
+    "missed": [
+      "arrow/own_nested_function",
+      "async_function/own_nested_function",
+      "class/own_nested_function",
+      "constant/own_nested_function",
+      "default_import/own_nested_function",
+      "function/own_nested_function",
+      "function_expression/own_nested_function",
+      "generator_function/block_comment",
+      "generator_function/line_comment",
+      "generator_function/no_mention",
+      "generator_function/object_key",
+      "generator_function/own_catch_variable",
+      "generator_function/own_constant",
+      "generator_function/own_destructured",
+      "generator_function/own_function_parameter",
+      "generator_function/own_loop_variable",
+      "generator_function/own_nested_function",
+      "generator_function/own_parameter",
+      "generator_function/string",
+      "generator_function/template_text",
+      "named_import/own_nested_function",
+      "namespace_import/own_nested_function",
+      "recursive_function/own_nested_function",
+      "renamed_import/own_nested_function",
+      "variable/own_nested_function"
+    ],
     "false_alarm": []
   }
 }

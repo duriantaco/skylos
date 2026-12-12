@@ -59,3 +59,42 @@ jobs:
           if [ "$security_status" -ne 0 ] || [ "$dead_code_status" -ne 0 ]; then
             exit 1
           fi
+
+  # Each check fails on any answer that changed since it was last recorded, so
+  # a fix that breaks something else shows up in the same pull request.
+  regressions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.26.11"
+          cache: false
+
+      - uses: astral-sh/setup-uv@e4db8464a088ece1b920f60402e813ea4de65b8f # v4
+
+      - name: Build repo Go engine
+        run: |
+          mkdir -p /tmp/skylos-go-build /tmp/skylos-go-gopath
+          cd skylos/engines/go
+          GOCACHE=/tmp/skylos-go-build GOPATH=/tmp/skylos-go-gopath go build -o skylos-go ./cmd/skylos-go
+
+      - name: Install Python and test dependencies
+        run: |
+          uv python install 3.12
+          uv venv --python 3.12
+          uv pip install -e ".[test]"
+
+      - name: Test the regression checks themselves
+        run: .venv/bin/python -B -m pytest -q test/test_regression_evals.py
+
+      - name: Every use and value shape gets the recorded answer
+        run: .venv/bin/python -B scripts/shape_matrix.py
+
+      - name: Harmless rewrites of the benchmark code change nothing
+        run: .venv/bin/python -B scripts/rewrite_check.py

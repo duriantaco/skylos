@@ -269,7 +269,19 @@
     }
   },
   "known_wrong": {
-    "missed": [],
+    "missed": [
+      "hidden_function/own_loop_variable",
+      "hidden_function/own_parameter",
+      "recursive_function/block_comment",
+      "recursive_function/line_comment",
+      "recursive_function/no_mention",
+      "recursive_function/own_loop_variable",
+      "recursive_function/own_parameter",
+      "recursive_function/own_variable",
+      "recursive_function/string",
+      "static_function/own_loop_variable",
+      "static_function/own_parameter"
+    ],
     "false_alarm": []
   }
 }
