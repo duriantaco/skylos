@@ -15,6 +15,14 @@ import re
 import string
 
 from .import_proof import provider_binding_is_stable
+from .logging_objects import (
+    ProjectClass,
+    builds_object,
+    names_credential,
+    project_classes,
+    returns_content,
+    writes_out_object,
+)
 from .module_namespace import module_name_for, module_rebinding
 from .untrusted_sources import UntrustedSourceIndex
 
@@ -47,6 +55,7 @@ _BUILTINS = {
     "dict",
     "len",
     "bool",
+    "vars",
 }
 _TRY_NODES = (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
 _HTTP_VERBS = frozenset(
@@ -153,8 +162,22 @@ _CREDENTIAL_FREE_RESULTS = frozenset(
 )
 
 
+# Printing one shows asterisks; ``get_secret_value`` returns the content.
+_MASKED_TYPES = frozenset(
+    {
+        "pydantic.SecretStr",
+        "pydantic.SecretBytes",
+        "pydantic.types.SecretStr",
+        "pydantic.types.SecretBytes",
+    }
+)
+
+
 @dataclass(frozen=True)
 class _Value:
+    """``sources`` show when the value is printed; ``held`` are kept inside an
+    object and show only through one of its members."""
+
     sources: frozenset[str] = frozenset()
     api: str | None = None
     literal: str | int | None = None
@@ -163,6 +186,8 @@ class _Value:
     fields: tuple[tuple[str, _Value], ...] | None = None
     http: str | None = None
     text: bool = False
+    held: frozenset[str] = frozenset()
+    cls: ProjectClass | None = None
 
 
 _UNKNOWN = _Value()
@@ -172,6 +197,22 @@ _HTTP_RESPONSE = "response"
 
 def _combined(values):
     return _Value(sources=frozenset().union(*(v.sources for v in values)))
+
+
+def _carried(values):
+    return frozenset().union(*(v.sources | v.held for v in values))
+
+
+def _fields_of(value):
+    if value.cls is not None:
+        return _mapping(value.fields or ())
+    return _Value(sources=value.sources | value.held)
+
+
+def _element(iterable):
+    """What a loop over ``iterable`` yields. An object built from a credential
+    yields its answers, not the credential."""
+    return _UNKNOWN if iterable.held else _Value(sources=iterable.sources)
 
 
 def _sequence(values):
@@ -203,12 +244,25 @@ def _joined(left, right):
             )
             for name in sorted(left_fields.keys() | right_fields.keys())
         )
-        return _Value(sources=left.sources | right.sources, fields=fields)
+        return _Value(
+            sources=left.sources | right.sources,
+            fields=fields,
+            held=_joined_held(left, right),
+            cls=left.cls if left.cls is right.cls else None,
+        )
     carriers = [value for value in (left, right) if value.sources]
     return _Value(
         sources=left.sources | right.sources,
         text=bool(carriers) and all(value.text for value in carriers),
+        held=_joined_held(left, right),
     )
+
+
+def _joined_held(left, right):
+    """Still an object when neither side can be bare credential text."""
+    if any(value.sources and not value.held for value in (left, right)):
+        return frozenset()
+    return left.held | right.held
 
 
 class _MemberAssignments(ast.NodeTransformer):
@@ -263,8 +317,8 @@ _HELPER_DEPTH = 3
 _FRAGMENT_CHARACTERS = 8
 
 
-def _module_helpers(tree):
-    """Module-level plain functions whose name has no other binding."""
+def _bound_once(tree, kind):
+    """Module-level definitions whose name has no other binding."""
     counts, rebound = {}, set()
     for statement in tree.body:
         names = _LocalNames()
@@ -274,22 +328,27 @@ def _module_helpers(tree):
     for node in ast.walk(tree):
         if isinstance(node, (ast.Global, ast.Nonlocal)):
             rebound.update(node.names)
-    helpers = {}
-    for statement in tree.body:
-        if (
-            isinstance(statement, ast.FunctionDef)
-            and not statement.decorator_list
-            and counts.get(statement.name) == 1
-            and statement.name not in rebound
-            and statement.args.vararg is None
-            and statement.args.kwarg is None
-            and not any(
-                isinstance(node, (ast.Yield, ast.YieldFrom, ast.Await))
-                for node in ast.walk(statement)
-            )
-        ):
-            helpers[statement.name] = statement
-    return helpers
+    return [
+        statement
+        for statement in tree.body
+        if isinstance(statement, kind)
+        and counts.get(statement.name) == 1
+        and statement.name not in rebound
+    ]
+
+
+def _module_helpers(tree):
+    return {
+        statement.name: statement
+        for statement in _bound_once(tree, ast.FunctionDef)
+        if not statement.decorator_list
+        and statement.args.vararg is None
+        and statement.args.kwarg is None
+        and not any(
+            isinstance(node, (ast.Yield, ast.YieldFrom, ast.Await))
+            for node in ast.walk(statement)
+        )
+    }
 
 
 def _fragment_slice(node):
@@ -336,6 +395,7 @@ class _LoggingFlow:
         self.function = None
         self._call_refs = []
         self.helpers = _module_helpers(tree)
+        self.classes = project_classes(_bound_once(tree, ast.ClassDef))
         self._helper_values = {}
         self._helper_stack = []
         self._returns = []
@@ -426,6 +486,8 @@ class _LoggingFlow:
                     _Value(
                         sources=inherited | _combined(fields.values()).sources,
                         fields=tuple(fields.items()),
+                        held=base.held,
+                        cls=base.cls,
                     ),
                 )
         elif isinstance(target, ast.Subscript):
@@ -487,6 +549,8 @@ class _LoggingFlow:
                 )
             if base.pairs is not None and key is not None:
                 return dict(base.pairs).get(key, _UNKNOWN)
+            if base.held:
+                return self._part(base, key if isinstance(key, str) else "")
             return _Value(sources=base.sources)
         if isinstance(node, ast.NamedExpr):
             value = self.expr(node.value)
@@ -515,7 +579,7 @@ class _LoggingFlow:
             saved = self.values.copy()
             for generator in node.generators:
                 iterable = self.expr(generator.iter)
-                self._assign(generator.target, _Value(sources=iterable.sources))
+                self._assign(generator.target, _element(iterable))
                 for condition in generator.ifs:
                     self.expr(condition)
             value = (
@@ -577,15 +641,26 @@ class _LoggingFlow:
             return self.values.get(qualified, _Value(api=qualified))
         if base.http == _HTTP_RESPONSE and name in _RESPONSE_DATA_MEMBERS:
             return _UNKNOWN
-        if base.fields is not None:
-            return dict(base.fields).get(
-                name,
-                _Value(
-                    sources=base.sources
-                    - _combined(value for _, value in base.fields).sources
-                ),
-            )
-        return _Value(sources=base.sources)
+        if name == "__dict__":
+            return _fields_of(base)
+        fields = dict(base.fields or ())
+        if name in fields:
+            return fields[name]
+        if base.cls is not None and name in base.cls.properties:
+            returned = self._method_result(base, base.cls.properties[name], [], [])
+            if returned is not None:
+                return returned
+        return self._part(
+            replace(base, sources=base.sources - _combined(fields.values()).sources),
+            name,
+        )
+
+    @staticmethod
+    def _part(base, name):
+        carried = base.sources | base.held
+        if not base.held or names_credential(name):
+            return _Value(sources=carried)
+        return _Value(held=carried)
 
     def _call_inputs(self, node):
         # Python binds a method before evaluating arguments. Retain that
@@ -657,6 +732,8 @@ class _LoggingFlow:
             return _UNKNOWN
         if api in {"builtins.len", "builtins.bool"} or api in _CREDENTIAL_FREE_RESULTS:
             return _UNKNOWN
+        if api == "builtins.vars" and args:
+            return _fields_of(args[0])
         passed = args + [value for _, value in keyword_args]
         if api in _HTTP_CLIENT_TYPES:
             return _Value(sources=_combined(passed).sources, http=_HTTP_CLIENT)
@@ -687,8 +764,16 @@ class _LoggingFlow:
             return result
         if api in {"builtins.list", "builtins.tuple", "builtins.set"}:
             return _combined(args + list(keywords.values()))
+        if builds_object(node.func, api) and _carried(passed):
+            return self._built_object(node, api, args, keyword_args)
         if isinstance(node.func, ast.Attribute):
             method = node.func.attr
+            if base.cls is not None and method in base.cls.methods:
+                returned = self._method_result(
+                    base, base.cls.methods[method], args, keyword_args
+                )
+                if returned is not None:
+                    return returned
             if base.http == _HTTP_CLIENT and method in _HTTP_CLIENT_METHODS:
                 return _Value(
                     sources=_combined([base] + passed).sources, http=_HTTP_RESPONSE
@@ -771,7 +856,7 @@ class _LoggingFlow:
                 "upper",
             }:
                 return _Value(sources=base.sources, text=base.text)
-            return _combined([base] + args + list(keywords.values()))
+            return _combined([self._answer(base, method)] + passed)
         # A helper called redact(), hash(), or sanitize() is not proof that its
         # result omits the credential. Keep unknown transforms reviewable.
         helper = self._helper(node)
@@ -779,23 +864,65 @@ class _LoggingFlow:
             return self._helper_result(helper, args, keyword_args)
         return _combined(args + list(keywords.values()))
 
-    def _helper(self, node):
-        if not isinstance(node.func, ast.Name) or node.func.id not in self.helpers:
+    @staticmethod
+    def _answer(base, method):
+        """What calling ``method`` on ``base`` says about its credential."""
+        carried = base.sources | base.held
+        if names_credential(method) or writes_out_object(method, bool(base.held)):
+            return _Value(sources=carried)
+        if not base.held and returns_content(method):
+            return base
+        return _UNKNOWN
+
+    def _built_object(self, node, api, args, keyword_args):
+        carried = _carried(args + [value for _, value in keyword_args])
+        if api in _MASKED_TYPES:
+            return _Value(held=carried)
+        fields = {name: value for name, value in keyword_args if name is not None}
+        cls = self._own_definition(node, self.classes)
+        if cls is None:
+            return _Value(sources=carried, held=carried, fields=tuple(fields.items()))
+        fields = {**dict(zip(cls.parameters, args)), **fields}
+        if "__init__" in cls.methods:
+            fresh = _Value(fields=())
+            run = self._run(cls.methods["__init__"], [fresh, *args], keyword_args)
+            if run is not None:
+                fields = dict(run[1].fields or ())
+        shown = carried if cls.prints_fields else frozenset()
+        return _Value(
+            sources=shown, held=carried, fields=tuple(fields.items()), cls=cls
+        )
+
+    def _method_result(self, base, method, args, keyword_args):
+        if method in self._helper_stack or len(self._helper_stack) >= _HELPER_DEPTH:
+            return None
+        run = self._run(method, [base, *args], keyword_args)
+        if run is None:
+            return None
+        return self._narrowed(run[0], [base, *args, *(v for _, v in keyword_args)])
+
+    def _own_definition(self, node, table):
+        """The module's own function or class ``node`` calls, when its name
+        cannot mean anything else."""
+        if not isinstance(node.func, ast.Name) or node.func.id not in table:
             return None
         if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
             keyword.arg is None for keyword in node.keywords
         ):
             return None
         name = node.func.id
-        helper = self.helpers[name]
         if name in self.values:
             if self.values[name] is not self._helper_values.get(name):
                 return None
         elif self.function is None:
             return None
-        if helper in self._helper_stack or len(self._helper_stack) >= _HELPER_DEPTH:
-            return None
         if self._namespace_is_dynamic():
+            return None
+        return table[name]
+
+    def _helper(self, node):
+        helper = self._own_definition(node, self.helpers)
+        if helper in self._helper_stack or len(self._helper_stack) >= _HELPER_DEPTH:
             return None
         return helper
 
@@ -804,13 +931,31 @@ class _LoggingFlow:
         Its own output calls are reported where it is defined, not here. The
         result only narrows what the arguments carry: a credential the helper
         reads by itself is not added to its callers."""
+        passed = args + [value for _, value in keyword_args]
+        run = self._run(helper, args, keyword_args)
+        if run is None:
+            return _combined(passed)
+        return self._narrowed(run[0], passed)
+
+    @staticmethod
+    def _narrowed(returned, passed):
+        if not returned:
+            return _UNKNOWN
+        result, carried = _joined_states(returned), _carried(passed)
+        if result.sources | result.held <= carried:
+            return result
+        return _Value(sources=result.sources & carried, held=result.held & carried)
+
+    def _run(self, helper, args, keyword_args):
+        """The values ``helper`` returns and what its first parameter holds at
+        the end, or ``None`` when these arguments do not fit it."""
         spec = helper.args
         positional = spec.posonlyargs + spec.args
         named = {p.arg for p in spec.args + spec.kwonlyargs}
         if len(args) > len(positional) or any(
             name not in named for name, _ in keyword_args
         ):
-            return _combined(args + [value for _, value in keyword_args])
+            return None
         saved = (self.values, self.symbol, self.function, self.findings)
         base = self.values
         if self.function is not None and self._module_values is not None:
@@ -831,18 +976,12 @@ class _LoggingFlow:
         self._returns.append([])
         try:
             self.block(helper.body)
-            returned = self._returns[-1]
+            first = self.values[positional[0].arg] if positional else _UNKNOWN
+            return self._returns[-1], first
         finally:
             self._returns.pop()
             self._helper_stack.pop()
             self.values, self.symbol, self.function, self.findings = saved
-        if not returned:
-            return _UNKNOWN
-        result = _joined_states(returned)
-        passed = _combined(args + [value for _, value in keyword_args]).sources
-        if result.sources <= passed:
-            return result
-        return _Value(sources=result.sources & passed)
 
     def _mapping_update(self, base, value):
         pairs = value.pairs
@@ -1027,7 +1166,7 @@ class _LoggingFlow:
             if isinstance(node, ast.While):
                 self.expr(node.test)
             else:
-                self._assign(node.target, _Value(sources=self.expr(node.iter).sources))
+                self._assign(node.target, _element(self.expr(node.iter)))
             self.block(node.body)
             for name in self.values.keys() | saved.keys():
                 self.values[name] = _joined(
@@ -1067,6 +1206,9 @@ class _LoggingFlow:
             self.block(node.body)
             self.values, self.symbol = saved, symbol
             self.values[node.name] = _UNKNOWN
+            if self.function is None and node.name in self.classes:
+                marker = self._helper_values.setdefault(node.name, _Value())
+                self.values[node.name] = marker
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
                 value = self.expr(item.context_expr)
