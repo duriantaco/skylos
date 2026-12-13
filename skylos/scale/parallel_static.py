@@ -268,9 +268,13 @@ def _csharp_route_facts(files, project_root, enable_danger):
     csharp_files = [f for f in files if str(f).endswith(".cs")]
     if not csharp_files:
         return {}
+    from skylos.visitors.languages.csharp.request_flow import follow_requests
     from skylos.visitors.languages.csharp.route_project import build_route_handler_index
 
-    return build_route_handler_index(csharp_files, project_root)
+    root = Path(project_root).absolute()
+    return follow_requests(
+        csharp_files, root, build_route_handler_index(csharp_files, root)
+    )
 
 
 def _file_security_options(file, credential_sources, csharp_routes):

@@ -140,9 +140,7 @@ def _raw_literal_end(source: str, opener: re.Match[str], nesting: int = 0) -> in
     return len(source)
 
 
-def _whole_token(
-    source: str, plain: re.Match[str], nesting: int = 0
-) -> _TokenMatch:
+def _whole_token(source: str, plain: re.Match[str], nesting: int = 0) -> _TokenMatch:
     """Extend ``$"{row["id"]}"`` past the quotes inside its holes."""
     literal = interpolated_literal(source, plain.start(), nesting)
     if literal is None:

@@ -312,6 +312,19 @@ def _matching_paren(code: str, open_paren: int, pair: str = "()") -> int:
     return -1
 
 
+def _matching_open(masked: str, close: int) -> int:
+    depth = 0
+    for index in range(close, -1, -1):
+        char = masked[index]
+        if char in ")]":
+            depth += 1
+        elif char in "([":
+            depth -= 1
+            if depth == 0:
+                return index
+    return -1
+
+
 @lru_cache(maxsize=8192)
 def _masked_code(expr: str) -> str:
     """Mask literals, retaining only expressions inside interpolated strings."""

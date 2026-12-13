@@ -216,7 +216,9 @@ how_skylos_decides:
     built from a variable. `os.Args`, flags and environment variables are
     not sources there either. Java, Kotlin, C#, PHP, Ruby, Dart and
     shell scripts have their own checks for outside data reaching a process
-    call.
+    call. The C# check also follows request text that a controller passes to
+    a method in another file of the project, until a method or a full
+    regular expression has checked it.
   - >-
     Rust: `Command::new()` with a non-literal program, or the code of
     `sh -c`/`cmd /C`/`powershell -Command`, is listed only when request data is an actix-web or axum extractor (`Path`, `Query`, `Json`,

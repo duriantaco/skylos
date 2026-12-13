@@ -3,9 +3,9 @@ title: Weak random numbers for security values
 family: security
 severity: MEDIUM
 severity_note: >-
-  Python, TypeScript/JavaScript and Go findings are MEDIUM. Java findings
-  are reported as HIGH.
-languages: [Python, TypeScript/JavaScript, Go, Java]
+  Python, TypeScript/JavaScript and Go findings are MEDIUM. Java and C#
+  findings are reported as HIGH.
+languages: [Python, TypeScript/JavaScript, Go, Java, C#]
 gate:
   full: counted
 cwe: [CWE-330]
@@ -73,6 +73,43 @@ more_examples:
       why: >-
         Neither the statement nor the enclosing function or variable names
         mention a token, session, password or other security term.
+  - flagged:
+      language: csharp
+      filename: src/Accounts/ResetTokens.cs
+      expect_line: 9
+      code: |
+        using System;
+
+        namespace Shop.Accounts;
+
+        public class ResetTokens
+        {
+            public string Create()
+            {
+                var token = Random.Shared.NextInt64().ToString("x");
+                return token;
+            }
+        }
+    not_flagged:
+      language: csharp
+      filename: src/Accounts/RetryDelay.cs
+      code: |
+        using System;
+        using System.Threading.Tasks;
+
+        namespace Shop.Accounts;
+
+        public class RetryDelay
+        {
+            public Task Wait(int attempt)
+            {
+                var jitter = Random.Shared.Next(0, 250);
+                return Task.Delay(attempt * 100 + jitter);
+            }
+        }
+      why: >-
+        The number sets a waiting time. It does not reach a value that is
+        named like a token, password or key.
 
 how_skylos_decides:
   - >-
@@ -119,8 +156,15 @@ how_skylos_decides:
     In Java it reports `Math.random()`, `new Random()` and `next…()` calls on
     a `Random` (not `SecureRandom`) inside a method that mentions a token,
     session or remember-me value or calls `getSession()`.
+  - >-
+    In C# it reports `System.Random` when the drawn value reaches a
+    variable, a member or the result of a method with a name such as
+    `token`, `password`, `apiKey`, `otp` or `sessionId`. Picking an entry
+    from a list, shuffling, lengths and delays are not reported.
 
 source_refs:
+  - path: skylos/visitors/languages/csharp/weak_random.py
+    symbol: "class WeakRandom:"
   - path: skylos/rules/danger/calls.py
     symbol: "_WEAK_RANDOM_FUNCTIONS = ("
   - path: skylos/rules/danger/calls.py

@@ -39,6 +39,9 @@ class RouteFileFacts:
     digest: bytes = b""
     lambdas: tuple[tuple[int, int], ...] = ()
     method_offsets: frozenset[int] = frozenset()
+    # (offset of the method body, rule key, parameter) for parameters that
+    # receive request text from a method in another file.
+    handed: tuple[tuple[int, str, str], ...] = ()
 
     def matches(self, source: str) -> bool:
         return self.digest == _digest(source)

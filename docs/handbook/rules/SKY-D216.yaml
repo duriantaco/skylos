@@ -246,7 +246,9 @@ how_skylos_decides:
     unless a literal prefix fixes the host. The Go engine can follow a
     directly resolved function call into another file in the same buildable
     package. Java, Kotlin, C#, PHP, Dart and shell scripts have their own checks
-    with the same idea.
+    with the same idea. The C# check also follows request text into other
+    files of the project, until a method or a full regular expression has
+    checked it.
   - >-
     Rust: the URL of `reqwest::get`, of `get`/`post`/.../`request(method,
     url)` on a reqwest, reqwest-middleware, awc, ureq, surf, isahc or hyper

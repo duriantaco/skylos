@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
-from dataclasses import dataclass, field
-from functools import lru_cache
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field, replace
+from functools import cached_property, lru_cache, partial
 from pathlib import Path
 
 from skylos.rules.quality.standards import security_cwe_entries
@@ -19,19 +19,44 @@ from skylos.visitors.languages.csharp._statements import (
     _GOTO_RE,
     _always_exits,
     _masked_code,
+    _matching_open,
     _matching_paren,
     _parse_block,
     _parse_statement,
     _Statement,
 )
 from skylos.visitors.languages.csharp.models import Rule
+from skylos.visitors.languages.csharp.private_calls import (
+    PrivateCalls,
+    given_arguments,
+)
+from skylos.visitors.languages.csharp.request_checks import (
+    Checked,
+    Layout,
+    checked_names,
+    without_checked,
+)
+from skylos.visitors.languages.csharp.request_text import (
+    LOOSE_PATH,
+    TEXT_CALLS,
+    OutsideCall,
+    carried_code,
+    is_created,
+    outside_call,
+    request_text,
+)
 from skylos.visitors.languages.csharp.route_project import (
     RouteFileFacts,
     local_route_facts,
 )
+from skylos.visitors.languages.csharp.test_code import is_test_code
+from skylos.visitors.languages.csharp.tls_checks import accepted_certificates
 from skylos.visitors.languages.csharp.values.facts import OPENS_FILE, OPENS_INSIDE, PATH
 from skylos.visitors.languages.csharp.values.program import Program
 from skylos.visitors.languages.csharp.values.scope import ScopeValues
+from skylos.visitors.languages.csharp.weak_hashes import weak_hash_rules
+from skylos.visitors.languages.csharp.weak_random import WeakRandom
+from skylos.visitors.languages.csharp.xml_documents import resolving_loads
 
 _ASSIGN_RE = re.compile(
     r"\b(?:(?P<decl_type>[\w.:<>\[\],?]+)\s+)?"
@@ -135,33 +160,12 @@ _NON_METHOD_NAMES = frozenset(
         "unchecked",
     }
 )
-_TEXT_PRESERVING_CALLS = frozenset(
-    {
-        "Format",
-        "Concat",
-        "Join",
-        "ToString",
-        "Trim",
-        "TrimStart",
-        "TrimEnd",
-        "ToUpper",
-        "ToLower",
-        "ToUpperInvariant",
-        "ToLowerInvariant",
-        "Replace",
-        "Substring",
-        "PadLeft",
-        "PadRight",
-        "Append",
-        "AppendLine",
-        "AppendFormat",
-        "Insert",
-    }
-)
 _TYPE_KEYWORDS = frozenset(
     {"class", "struct", "interface", "record", "enum", "namespace", "delegate"}
 )
-_COMMAND_SINK_RE = re.compile(r"\b(?:Process\.Start|new\s+ProcessStartInfo)\s*\(")
+_COMMAND_SINK_RE = re.compile(
+    r"\b(?:Process\.Start|new\s+(?:[A-Za-z_][\w.:]*\.)?ProcessStartInfo)\s*\("
+)
 _COMMAND_PROPERTY_RE = re.compile(
     r"\b(?P<owner>@?[A-Za-z_]\w*)\.(?:FileName|Arguments)\s*=(?!=)"
 )
@@ -202,16 +206,20 @@ _STATIC_SSRF_RE = re.compile(
     r"\b(?:Http)?WebRequest\s*\.\s*(?:Create|CreateHttp|CreateDefault)\s*\("
 )
 _SSRF_CONSTRUCTOR_RE = re.compile(
-    r"\bnew\s+(?P<type>HttpRequestMessage|RestClient|RestClientOptions|RestRequest)\s*\("
+    r"\bnew\s+(?:[A-Za-z_][\w.:]*\.)?"
+    r"(?P<type>HttpRequestMessage|RestClient|RestClientOptions|RestRequest)\s*\("
 )
 _BASE_ADDRESS_RE = re.compile(r"\.\s*(?:BaseAddress|RequestUri)\s*=(?!=)")
 _SQL_CONSTRUCTOR_RE = re.compile(
-    r"\bnew\s+(?P<type>"
+    r"\bnew\s+(?:[A-Za-z_][\w.:]*\.)?(?P<type>"
     + "|".join(sorted(models.SQL_COMMAND_TYPES | models.SQL_ADAPTER_TYPES))
     + r")\s*\("
 )
 _SQL_COMMAND_TYPE_RE = re.compile(
     r"\b(?:" + "|".join(sorted(models.SQL_COMMAND_TYPES)) + r")\b"
+)
+_CREATED_COMMAND_RE = re.compile(
+    _SQL_COMMAND_TYPE_RE.pattern + r"|\.\s*CreateCommand\s*\("
 )
 _EF_SQL_RE = re.compile(
     r"\b(?P<method>"
@@ -219,12 +227,15 @@ _EF_SQL_RE = re.compile(
     + r")\s*(?:<[^;{}()]*>)?\s*\("
 )
 _OBJECT_INIT_RE = re.compile(
-    r"\bnew\s+(?P<type>ProcessStartInfo|"
+    r"\bnew\s+(?:[A-Za-z_][\w.:]*\.)?(?P<type>ProcessStartInfo|"
     + "|".join(sorted(models.SQL_COMMAND_TYPES))
     + r")\s*(?:\([^{};]*\))?\s*\{$"
 )
 _TARGET_TYPED_INIT_RE = re.compile(r"\bnew\s*\([^{};]*\)\s*\{$")
-_COMMAND_TEXT_RE = re.compile(r"\b(?P<owner>@?[A-Za-z_]\w*)\.CommandText\s*=(?!=)")
+_START_INFO_INIT_RE = re.compile(r"\bStartInfo\s*=\s*\{$")
+_COMMAND_TEXT_RE = re.compile(
+    r"\b(?P<owner>@?[A-Za-z_]\w*)\.CommandText\s*(?P<append>\+?)=(?!=)"
+)
 _REDIRECT_RE = re.compile(
     r"(?<![\w.])(?:this\s*\.\s*)?(?:Redirect|RedirectPermanent|RedirectPreserveMethod|"
     r"RedirectPermanentPreserveMethod)\s*\("
@@ -247,6 +258,9 @@ _BOOL_SUFFIX_RE = re.compile(
 _BOOL_PREFIX_RE = re.compile(r"\s*(?P<value>true|false)\s*(?P<op>==|!=)")
 _EXPRESSION_KEYWORDS = frozenset(
     {"return", "throw", "yield", "else", "case", "when", "in", "do"}
+)
+_SECURITY_VALUE_RE = re.compile(
+    r"\bHashData(?:Async)?\s*\(|\bComputeHash(?:Async)?\s*\(|\.\s*(?:Next\w*|GetItems)\s*[<(]"
 )
 _IF_RE = re.compile(r"\bif\s*\(")
 _PROVIDER_TYPE_TEXT = r"(?:global\s*::\s*)?[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*"
@@ -283,8 +297,7 @@ _ResponseRecord = tuple[
 ]
 _SEVERITY_ORDER = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
 _MAX_ROUNDS = 4
-# Parameters that some call gives a path which may leave its folder.
-_LOOSE_PATH = "loose path"
+_PROGRAM_TEXT = "program text"
 
 
 @dataclass(frozen=True)
@@ -325,6 +338,11 @@ class _Scope:
     attrs: frozenset[str] = frozenset()
     entry: bool = False
     local_names: frozenset[str] | None = None
+    name_offset: int = -1
+
+    @cached_property
+    def masked(self) -> str:
+        return mask_comments_and_strings(self.body)
 
 
 @dataclass
@@ -342,6 +360,14 @@ class _FileContext:
     type_aliases: dict[str, str]
     project_types: frozenset[str]
     program: Program
+    handed: tuple[tuple[int, str, str], ...] = ()
+    # ``strict`` follows only text: what a call returns for a request value is
+    # something else. ``own_sources`` is False to follow handed values alone.
+    strict: bool = False
+    own_sources: bool = True
+    trust_checks: bool = True
+    only: frozenset[int] | None = None
+    in_tests: bool = False
 
 
 @dataclass
@@ -362,6 +388,8 @@ class _ScopeState:
     proof_types: dict[str, set[str]] = field(default_factory=dict)
     values: ScopeValues | None = None
     offset: int = 0
+    strict: bool = False
+    checked: tuple[Checked, ...] = ()
 
     def text(self, statement: str, start: int, end: int, accepted: str = "") -> str:
         """Part of the current statement as a rule should read it: parts that
@@ -369,9 +397,11 @@ class _ScopeState:
         return self.text_at(self.offset + start, statement[start:end], accepted)
 
     def text_at(self, start: int, written: str, accepted: str = "") -> str:
-        if self.values is None:
+        if self.values is not None:
+            written = self.values.text(start, start + len(written), accepted)
+        if not self.strict:
             return written
-        return self.values.text(start, start + len(written), accepted)
+        return request_text(without_checked(written, start, self.checked))
 
 
 @dataclass
@@ -416,28 +446,147 @@ class _Collector:
 def scan_danger(
     file_path: str, source: str, *, route_facts: RouteFileFacts | None = None
 ) -> list[dict]:
-    context = _file_context(source, route_facts)
-    extra: dict[int, dict[str, set[str]]] = {}
+    in_tests = is_test_code(file_path)
+    context = replace(_file_context(source, route_facts), in_tests=in_tests)
     collector = _Collector(file_path)
-    for _ in range(_MAX_ROUNDS):
-        collector = _Collector(file_path)
-        calls: list[tuple[int, str, str]] = []
-        for index, scope in enumerate(context.scopes):
-            _scan_scope(context, index, scope, extra.get(index, {}), collector, calls)
-        changed = False
-        for callee, key, name in calls:
-            bucket = extra.setdefault(callee, {}).setdefault(key, set())
-            if name not in bucket:
-                bucket.add(name)
-                changed = True
-        if not changed:
-            break
+    scans = _proven_scopes(context, {})
+    if context.handed:
+        handed_to = replace(context, strict=True, own_sources=False)
+        scans += _proven_scopes(handed_to, _handed_params(context, context.handed))
+    for scan in scans:
+        for rule, offset in scan.findings:
+            collector.add(rule, source.count("\n", 0, offset) + 1)
     _scan_file_patterns(context, collector)
     _scan_xml_policies(context, collector)
+    if not in_tests:
+        _scan_security_uses(context, collector)
     return collector.findings()
 
 
-def _file_context(source: str, route_facts: RouteFileFacts | None = None) -> _FileContext:
+def _scan_scopes(
+    context: _FileContext, extra: dict[int, dict[str, set[str]]]
+) -> list[_ScopeScan]:
+    """``extra`` names the parameters that receive request data, and grows
+    with those that a method of this file passes it to."""
+    scans: list[_ScopeScan] = []
+    for _ in range(_MAX_ROUNDS):
+        scans = [
+            _scan_scope(context, index, scope, extra.get(index, {}))
+            for index, scope in enumerate(context.scopes)
+            if not context.strict
+            or _may_hold_request_text(context, scope, extra.get(index))
+        ]
+        if not _learn_from_calls(context, scans, extra):
+            break
+    return scans
+
+
+def _may_hold_request_text(
+    context: _FileContext, scope: _Scope, extra: dict[str, set[str]] | None
+) -> bool:
+    if context.only is not None and scope.body_offset not in context.only:
+        return False
+    if extra:
+        return True
+    return context.own_sources and (
+        bool(_request_names(scope, context))
+        or models.SOURCE_HINT_RE.search(scope.body) is not None
+    )
+
+
+def _handed_params(
+    context: _FileContext, handed: Iterable[tuple[int, str, str]]
+) -> dict[int, dict[str, set[str]]]:
+    index_of = {scope.body_offset: i for i, scope in enumerate(context.scopes)}
+    extra: dict[int, dict[str, set[str]]] = {}
+    for offset, key, name in handed:
+        if offset in index_of:
+            extra.setdefault(index_of[offset], {}).setdefault(key, set()).add(name)
+    return extra
+
+
+def _proven_scopes(
+    context: _FileContext, extra: dict[int, dict[str, set[str]]]
+) -> list[_ScopeScan]:
+    """The checks in the code can only take findings away, so a file without
+    any needs no closer look."""
+    quick = replace(context, trust_checks=False)
+    given = {index: {**params} for index, params in extra.items()}
+    if any(scan.findings for scan in _scan_scopes(quick, given)):
+        return _scan_scopes(context, extra)
+    return []
+
+
+@dataclass(frozen=True)
+class MethodReach:
+    """Where request text goes in the method at ``offset``: to methods of this
+    file, to other files, and whether a dangerous call receives it."""
+
+    offset: int
+    callees: frozenset[int]
+    outside: tuple[OutsideCall, ...]
+    is_dangerous: bool
+
+
+def request_reach(
+    context: _FileContext,
+    handed: Iterable[tuple[int, str, str]],
+    *,
+    only: frozenset[int] | None = None,
+) -> list[MethodReach]:
+    """What each method does with request text of its own and with what is
+    ``handed`` to it. ``only`` names the methods that are worth the time to
+    trust the checks in the code; without it every check is taken to fail,
+    which finds at least as much."""
+    reading = replace(context, strict=True, trust_checks=only is not None, only=only)
+    scans = _scan_scopes(reading, _handed_params(context, handed))
+    return [
+        MethodReach(
+            context.scopes[scan.index].body_offset,
+            frozenset(
+                context.scopes[callee].body_offset for callee, _, _ in scan.calls
+            ),
+            tuple(call for call in scan.outside.values() if call.carried),
+            bool(scan.findings),
+        )
+        for scan in scans
+    ]
+
+
+def _learn_from_calls(
+    context: _FileContext,
+    scans: list[_ScopeScan],
+    extra: dict[int, dict[str, set[str]]],
+) -> bool:
+    """Add what the calls tell about parameters to ``extra``; whether any of
+    it is new."""
+    learned = [call for scan in scans for call in scan.calls]
+    if context.trust_checks:
+        learned += _fixed_params(context, scans)
+    changed = False
+    for callee, key, name in learned:
+        bucket = extra.setdefault(callee, {}).setdefault(key, set())
+        changed |= name not in bucket
+        bucket.add(name)
+    return changed
+
+
+def _fixed_params(
+    context: _FileContext, scans: list[_ScopeScan]
+) -> list[tuple[int, str, str]]:
+    private = PrivateCalls(context.scopes, context.masked)
+    for callee, site, given in (item for scan in scans for item in scan.given):
+        private.record(callee, site, given, _masked_code)
+    return [
+        (callee, _PROGRAM_TEXT, name)
+        for callee, names in private.fixed_params().items()
+        for name in names
+    ]
+
+
+def _file_context(
+    source: str, route_facts: RouteFileFacts | None = None
+) -> _FileContext:
     masked = mask_comments_and_strings(source)
     classes = _classes(masked)
     classes_by_name: dict[str, _ClassInfo] = {}
@@ -455,7 +604,8 @@ def _file_context(source: str, route_facts: RouteFileFacts | None = None) -> _Fi
     for scope in scopes:
         if scope.kind in {"method", "local"}:
             scope.entry = (
-                scope.body_offset in route_facts.method_offsets or _is_entry_method(scope)
+                scope.body_offset in route_facts.method_offsets
+                or _is_entry_method(scope)
             )
     scopes.append(
         _Scope(
@@ -492,6 +642,7 @@ def _file_context(source: str, route_facts: RouteFileFacts | None = None) -> _Fi
         type_aliases=type_aliases,
         project_types=project_types,
         program=Program(source, masked, classes, type_aliases, project_types),
+        handed=route_facts.handed,
     )
 
 
@@ -721,6 +872,7 @@ def _member_scopes(
             continue
         owner = _owner_at(classes, match.start("name"))
         direct = owner is not None and _is_direct_member(masked, owner, match.start())
+        kind = "method" if direct else "local"
         if constructor_form:
             if not direct or owner is None or name != owner.name:
                 continue
@@ -736,10 +888,6 @@ def _member_scopes(
                 kind = "constructor"
             elif not return_tokens:
                 continue
-            elif direct:
-                kind = "method"
-            else:
-                kind = "local"
         span = _scope_span(masked, match)
         if span is None:
             continue
@@ -756,6 +904,7 @@ def _member_scopes(
                 params=tuple(_parse_params(match.group("params"))),
                 mods=mods,
                 attrs=_attribute_names(match.group("attrs")),
+                name_offset=match.start("name"),
             )
         )
         spans.append(span)
@@ -945,10 +1094,15 @@ def _severity(rule: Rule) -> int:
 
 @dataclass
 class _ScopeScan:
-    """Findings as (rule, offset in the body) and calls that pass request data."""
+    """Findings as (rule, offset), calls that pass request data as (callee,
+    rule key, parameter), all calls as (callee, place, arguments) and calls to
+    other files by their place."""
 
+    index: int
     findings: list[tuple[Rule, int]] = field(default_factory=list)
     calls: list[tuple[int, str, str]] = field(default_factory=list)
+    given: list[tuple[int, int, dict[str, str]]] = field(default_factory=list)
+    outside: dict[int, OutsideCall] = field(default_factory=dict)
 
     def confirmed_by(self, other: _ScopeScan) -> _ScopeScan:
         """What both scans report, at the lower of the two severities."""
@@ -959,7 +1113,13 @@ class _ScopeScan:
             if (rule.rule_id, position) in found
         ]
         passed = set(other.calls)
-        return _ScopeScan(both, [call for call in self.calls if call in passed])
+        calls = [call for call in self.calls if call in passed]
+        outside = {
+            place: replace(call, carried=call.carried & other.outside[place].carried)
+            for place, call in self.outside.items()
+            if place in other.outside
+        }
+        return _ScopeScan(self.index, both, calls, other.given, outside)
 
 
 def _scan_scope(
@@ -967,33 +1127,34 @@ def _scan_scope(
     index: int,
     scope: _Scope,
     extra: dict[str, set[str]],
-    collector: _Collector,
-    calls: list[tuple[int, str, str]],
-) -> None:
+) -> _ScopeScan:
     """Scan once treating every mention of request data as that data, and only
     if that reports something again with the values the code has checked."""
     state = _scope_state(context, scope, extra)
     scan = _scan_statements(context, index, scope, state)
-    if scan.findings or scan.calls:
+    if context.trust_checks and (scan.findings or scan.calls or scan.outside):
         values = _scope_values(context, scope, state, extra)
         checked = _scope_state(context, scope, extra)
         checked.values = values
         _scan_statements(context, index, scope, checked)
         # The scan reads top to bottom, but a loop also runs bottom to top: a
         # name that holds request data anywhere may hold it at every sink.
-        again = _scope_state(context, scope, checked.tainted_vars)
+        chosen = extra.get(_PROGRAM_TEXT, set())
+        again = _scope_state(
+            context, scope, {**checked.tainted_vars, _PROGRAM_TEXT: chosen}
+        )
         again.param_vars |= checked.param_vars
         again.built_vars |= checked.ever_built
         again.values = values
         scan = scan.confirmed_by(_scan_statements(context, index, scope, again))
-    for rule, position in scan.findings:
-        collector.add(rule, scope.start_line + scope.body.count("\n", 0, position))
-    calls.extend(scan.calls)
+    return scan
 
 
 def _request_names(scope: _Scope, context: _FileContext) -> set[str]:
+    if not context.own_sources:
+        return set()
     if scope.kind == "file":
-        return {"args"}
+        return set() if context.strict else {"args"}
     names = _source_params(scope, context)
     if (
         scope.owner is not None
@@ -1016,19 +1177,27 @@ def _scope_state(
         assigned_vars={param.name for param in scope.params},
         param_vars={
             param.name for param in scope.params if not _is_scalar_param(param, context)
-        },
+        }
+        - extra.get(_PROGRAM_TEXT, set()),
         request_vars={
             param.name
             for param in scope.params
-            if param.type in models.REQUEST_OBJECT_TYPES
+            if context.own_sources and param.type in models.REQUEST_OBJECT_TYPES
         },
+        strict=context.strict,
+        checked=_checked_names(context, scope),
         types={param.name: {param.type} for param in scope.params},
         ef6=context.ef6,
-        response_types=_response_types(
-            scope.body, mask_comments_and_strings(scope.body), scope, context
-        ),
+        response_types=_response_types(scope.body, scope.masked, scope, context),
         proof_types={param.name: {param.raw_type} for param in scope.params},
     )
+
+
+def _checked_names(context: _FileContext, scope: _Scope) -> tuple[Checked, ...]:
+    if not context.strict or not context.trust_checks:
+        return ()
+    layout = Layout(_decided_spans, _enclosing_block, _previous_code_char)
+    return checked_names(scope.body, scope.masked, context.source, layout)
 
 
 def _scope_values(
@@ -1040,12 +1209,12 @@ def _scope_values(
     """``state`` is the one the first scan left: it names everything that may
     hold request data, so a folder outside it is the program's own."""
     tainted = state.tainted_vars[models.PATH.rule_id]
-    contained = extra.get(models.PATH.rule_id, set()) - extra.get(_LOOSE_PATH, set())
+    contained = extra.get(models.PATH.rule_id, set()) - extra.get(LOOSE_PATH, set())
     values = ScopeValues(
         context.program,
         scope.owner,
         scope.body,
-        mask_comments_and_strings(scope.body),
+        scope.masked,
         [(param.name, param.raw_type) for param in scope.params],
     )
     return values.follow(
@@ -1058,9 +1227,9 @@ def _scope_values(
 def _scan_statements(
     context: _FileContext, index: int, scope: _Scope, state: _ScopeState
 ) -> _ScopeScan:
-    scan = _ScopeScan()
+    scan = _ScopeScan(index)
     body = scope.body
-    masked_body = mask_comments_and_strings(body)
+    masked_body = scope.masked
     guard_candidates = _redirect_guards(masked_body)
     initializer_end = -1
     for offset, statement in _iter_statements(body):
@@ -1071,20 +1240,22 @@ def _scan_statements(
             if _is_url_helper(receiver, state, scope, context)
         ]
         scan.findings.extend(
-            (rule, offset + position)
+            (rule, scope.body_offset + offset + position)
             for rule, position in _findings_for_sinks(
                 statement, state, scope, context, guards, offset
             )
         )
-        _record_calls(
-            statement, state, scope, context, guards, offset, scan.calls, index
-        )
+        _record_calls(statement, state, scope, context, guards, offset, scan, index)
         braces = _object_initializer_braces(statement, offset, masked_body)
         if braces is not None:
             initializer_end = braces[1]
             scan.findings.extend(
                 _object_initializer_findings(
-                    body, masked_body, *braces, _object_initializer_type(statement), state
+                    body,
+                    masked_body,
+                    *braces,
+                    _object_initializer_type(statement),
+                    state,
                 )
             )
         if braces is not None or offset >= initializer_end:
@@ -1109,6 +1280,8 @@ def _object_initializer_type(statement: str) -> str | None:
     explicit = _OBJECT_INIT_RE.search(code)
     if explicit:
         return explicit.group("type")
+    if _START_INFO_INIT_RE.search(code):
+        return "ProcessStartInfo"
     if _TARGET_TYPED_INIT_RE.search(code):
         assignment = _ASSIGN_RE.search(code)
         if assignment:
@@ -1145,9 +1318,9 @@ def _object_initializer_findings(
 
     is_process = initializer_type == "ProcessStartInfo"
     if is_process:
-        property_pattern = r"\s*(?P<name>FileName|Arguments)\s*=(?!=)\s*"
+        property_pattern = r"\s*(?P<name>FileName|Arguments)\s*=(?!=)"
     else:
-        property_pattern = r"\s*(?P<name>CommandText)\s*=(?!=)\s*"
+        property_pattern = r"\s*(?P<name>CommandText)\s*=(?!=)"
     matches: list[tuple[Rule, int]] = []
     for start, end in spans:
         match = re.match(property_pattern, code[start:end])
@@ -1213,8 +1386,10 @@ def _handle_assignment(
     _track_typed_variable(
         name, rhs_code, "ProcessStartInfo", state.process_info_vars, declared_type
     )
+    # Tests explain and replay SQL of their own through such commands.
+    command = _SQL_COMMAND_TYPE_RE if context.in_tests else _CREATED_COMMAND_RE
     _track_typed_variable(
-        name, rhs_code, _SQL_COMMAND_TYPE_RE, state.sql_command_vars, declared_type
+        name, rhs_code, command, state.sql_command_vars, declared_type
     )
     _track_types(name, rhs_code, declared_type, state)
     if "." not in lhs:
@@ -1241,7 +1416,8 @@ def _handle_assignment(
 
 
 def _assigned_text(written: str) -> str:
-    return re.sub(r"^\s*=\s*|\s*;?\s*$", "", written)
+    value = written.strip().removesuffix(";").rstrip()
+    return value.removeprefix("=").lstrip()
 
 
 def _is_scalar_conversion(code: str) -> bool:
@@ -1271,9 +1447,7 @@ def _handle_compound_assignment(statement: str, code: str, state: _ScopeState) -
         return False
     name = match.group("lhs").lstrip("@")
     _spread_taint(name, statement, match.span("rhs"), state)
-    if _mentions_as_text(
-        state.text(statement, *match.span("rhs")), state.param_vars
-    ):
+    if _mentions_as_text(state.text(statement, *match.span("rhs")), state.param_vars):
         state.param_vars.add(name)
         state.built_vars.add(name)
         state.ever_built.add(name)
@@ -1394,11 +1568,17 @@ def _command_sinks(
             findings.append((models.COMMAND, match.start()))
     for match in _COMMAND_PROPERTY_RE.finditer(code):
         if match.group("owner").lstrip("@") in state.process_info_vars and _is_tainted(
-            state.text(statement, match.end(), len(statement)), tainted, state.request_vars
+            state.text(statement, match.end(), len(statement)),
+            tainted,
+            state.request_vars,
         ):
             findings.append((models.COMMAND, match.start()))
     for match in _START_INFO_PROPERTY_RE.finditer(code):
-        if _is_tainted(state.text(statement, match.end(), len(statement)), tainted, state.request_vars):
+        if _is_tainted(
+            state.text(statement, match.end(), len(statement)),
+            tainted,
+            state.request_vars,
+        ):
             findings.append((models.COMMAND, match.start()))
     return findings
 
@@ -1425,9 +1605,7 @@ def _path_sinks(statement: str, state: _ScopeState) -> list[tuple[Rule, int]]:
             for arg in relevant
         ):
             findings.append((models.PATH, match.start()))
-    for match, args in _call_arguments(
-        statement, _PATH_CONSTRUCTOR_RE, state, _opens
-    ):
+    for match, args in _call_arguments(statement, _PATH_CONSTRUCTOR_RE, state, _opens):
         if not args:
             continue
         arg = args[0]
@@ -1535,16 +1713,35 @@ def _sql_sinks(
         rule = _sql_rule(_first_argument(args), state)
         if rule is not None:
             findings.append((rule, match.start()))
+    findings.extend(_command_text_sinks(statement, code, state, scope, context))
+    return findings
+
+
+def _command_text_sinks(
+    statement: str,
+    code: str,
+    state: _ScopeState,
+    scope: _Scope,
+    context: _FileContext,
+) -> list[tuple[Rule, int]]:
+    findings = []
     for match in _COMMAND_TEXT_RE.finditer(code):
         owner = match.group("owner").lstrip("@")
-        if owner in state.sql_command_vars or state.types.get(owner, set()) & (
+        types = _receiver_types(owner, state, scope, context)
+        if owner not in state.sql_command_vars and types.isdisjoint(
             models.SQL_COMMAND_TYPES
         ):
-            rule = _sql_rule(
-                state.text(statement, match.end(), len(statement)), state
-            )
-            if rule is not None:
-                findings.append((rule, match.start()))
+            continue
+        text = state.text(statement, match.end(), len(statement))
+        rule = _sql_rule(text, state)
+        if (
+            rule is None
+            and match.group("append")
+            and _mentions_as_text(text, state.param_vars)
+        ):
+            rule = models.SQL_BUILT
+        if rule is not None:
+            findings.append((rule, match.start()))
     return findings
 
 
@@ -1783,40 +1980,114 @@ def _record_calls(
     context: _FileContext,
     guards: list[tuple[str, int, int]],
     offset: int,
-    calls: list[tuple[int, str, str]],
+    scan: _ScopeScan,
     caller: int,
 ) -> None:
     code = _masked_code(statement)
     for match in _CALL_NAME_RE.finditer(code):
-        callees = _callees(match, code, state, scope, context)
-        if not callees:
+        site = scope.body_offset + offset + match.start()
+        callees = [
+            callee
+            for callee in _callees(match, code, state, scope, context)
+            if context.scopes[callee].name_offset != site
+        ]
+        types = _outside_types(match, code, state, scope, context)
+        if not callees and not types:
             continue
-        args = _arguments_at(statement, code, match.end() - 1, state)
-        if args == [""]:
-            args = []
-        count = len(args)
-        carried = {
-            key: _carrying_arguments(key, args, state, guards, offset + match.start())
-            for key in state.tainted_vars
-        }
-        carried[_LOOSE_PATH] = _carrying_arguments(
-            models.PATH.rule_id,
-            _arguments_at(statement, code, match.end() - 1, state, PATH),
-            state,
-            guards,
-            offset,
-        )
+        args = _call_texts(statement, code, match, state)
+        carried = _carried_arguments(statement, match, state, guards, offset)
+        if not callees:
+            call = outside_call(match, types, args, carried)
+            if call.carried:
+                scan.outside[site] = call
         for callee in callees:
             params = context.scopes[callee].params
-            if callee == caller or not _arity_matches(params, count):
+            if not _arity_matches(params, len(args)):
                 continue
-            for key, indexes in carried.items():
-                passed = {params[min(index, len(params) - 1)] for index in indexes}
-                calls.extend(
+            given = given_arguments(params, args, _masked_code)
+            scan.given.append((callee, site, given))
+            if callee != caller:
+                scan.calls.extend(
                     (callee, key, param.name)
-                    for param in params
-                    if param in passed and not _is_scalar_param(param, context)
+                    for key, indexes in carried.items()
+                    for param in _receiving(params, args, indexes, context)
                 )
+
+
+def _outside_types(
+    match: re.Match[str],
+    code: str,
+    state: _ScopeState,
+    scope: _Scope,
+    context: _FileContext,
+) -> tuple[str, ...]:
+    """Types that may declare the called method, when this file does not."""
+    if not state.strict:
+        return ()
+    if is_created(code, match.start()):
+        return (match.group("name"),)
+    before = code[: match.start()].rstrip()
+    if before.endswith("."):
+        receiver = _receiver_before(code, len(before) - 1)
+        if receiver.strip() not in {"this", "base"}:
+            return tuple(sorted(_receiver_types(receiver, state, scope, context)))
+    if scope.owner is None:
+        return ()
+    return (scope.owner.name, *scope.owner.bases)
+
+
+def _call_texts(
+    statement: str,
+    code: str,
+    match: re.Match[str],
+    state: _ScopeState,
+    accepted: str = "",
+) -> list[str]:
+    args = _arguments_at(statement, code, match.end() - 1, state, accepted)
+    return [] if args == [""] else args
+
+
+def _carried_arguments(
+    statement: str,
+    match: re.Match[str],
+    state: _ScopeState,
+    guards: list[tuple[str, int, int]],
+    offset: int,
+) -> dict[str, list[int]]:
+    """Indexes of the arguments that pass request data on, for every rule."""
+    position = offset + match.start()
+    args = _call_texts(statement, match.string, match, state)
+    carried = {
+        key: _carrying_arguments(key, args, state, guards, position)
+        for key in state.tainted_vars
+    }
+    carried[LOOSE_PATH] = _carrying_arguments(
+        models.PATH.rule_id,
+        _call_texts(statement, match.string, match, state, PATH),
+        state,
+        guards,
+        position,
+    )
+    return carried
+
+
+def _receiving(
+    params: tuple[_Param, ...],
+    args: list[str],
+    indexes: list[int],
+    context: _FileContext,
+) -> list[_Param]:
+    passed = given_arguments(
+        params,
+        [arg if i in indexes else "" for i, arg in enumerate(args)],
+        _masked_code,
+    )
+    return [
+        param
+        for param in params
+        if passed.get(param.name, "").strip(", ")
+        and not _is_scalar_param(param, context)
+    ]
 
 
 def _callees(
@@ -2132,11 +2403,8 @@ def _redirect_guards(masked_body: str) -> list[tuple[str, int, int, str]]:
     guards: list[tuple[str, int, int, str]] = []
     for match in _LOCAL_URL_GUARD_RE.finditer(masked_body):
         call = (match.start(), match.end())
-        spans = _ternary_guard_spans(masked_body, call)
-        if not spans:
-            spans = _if_guard_spans(masked_body, call)
         guarded = re.sub(r"\s+", "", match.group("var"))
-        for start, end in spans:
+        for start, end in _decided_spans(masked_body, call):
             guards.append((guarded, start, end, match.group("receiver")))
     return guards
 
@@ -2251,7 +2519,7 @@ def _local_names(scope: _Scope) -> frozenset[str]:
     for match in re.finditer(
         r"(?<![\w.])(?P<type>[A-Za-z_][\w.:<>\[\]?]*)\s+"
         r"@?(?P<name>[A-Za-z_]\w*)\s*(?=[=;,])",
-        mask_comments_and_strings(scope.body),
+        scope.masked,
     ):
         if match.group("type") not in _STATEMENT_WORDS or match.group("type") in {
             "var",
@@ -2327,13 +2595,24 @@ def _response_reference(text, receivers, context) -> bool:
     return expanded in receivers
 
 
-def _ternary_guard_spans(masked: str, call: tuple[int, int]) -> list[tuple[int, int]]:
+def _decided_spans(
+    masked: str, call: tuple[int, int], returned: bool = True
+) -> list[tuple[int, int]]:
+    """Code that runs only when ``call`` returned ``returned``."""
+    return _ternary_guard_spans(masked, call, returned) or _if_guard_spans(
+        masked, call, returned
+    )
+
+
+def _ternary_guard_spans(
+    masked: str, call: tuple[int, int], returned: bool
+) -> list[tuple[int, int]]:
     question = _ternary_question(masked, call[1])
     start = _expression_start(masked, call[0])
     if question < 0 or start < 0:
         return []
     colon = _ternary_colon(masked, question + 1)
-    polarity = _condition_polarity(masked, start, question, call)
+    polarity = _condition_polarity(masked, (start, question), call, returned)
     if colon < 0 or polarity is None:
         return []
     if polarity > 0:
@@ -2341,12 +2620,16 @@ def _ternary_guard_spans(masked: str, call: tuple[int, int]) -> list[tuple[int, 
     return [(colon, _expression_end(masked, colon))]
 
 
-def _if_guard_spans(masked: str, call: tuple[int, int]) -> list[tuple[int, int]]:
+def _if_guard_spans(
+    masked: str, call: tuple[int, int], returned: bool
+) -> list[tuple[int, int]]:
     condition = _enclosing_if(masked, call[0])
     if condition is None:
         return []
     if_start, open_paren, close_paren = condition
-    polarity = _condition_polarity(masked, open_paren + 1, close_paren, call)
+    polarity = _condition_polarity(
+        masked, (open_paren + 1, close_paren), call, returned
+    )
     statement = _parse_statement(masked, if_start, len(masked))
     if polarity is None or statement is None or statement.kind != "if":
         return []
@@ -2372,17 +2655,19 @@ def _if_guard_spans(masked: str, call: tuple[int, int]) -> list[tuple[int, int]]
 
 
 def _condition_polarity(
-    masked: str, start: int, end: int, call: tuple[int, int]
+    masked: str, condition: tuple[int, int], call: tuple[int, int], returned: bool
 ) -> int | None:
-    """1 when the condition being true proves the call returned true, -1 when
-    the condition being false proves it, None when neither is proven."""
-    terms = _condition_terms(masked, start, end)
+    """1 when the condition being true proves that the call gave ``returned``,
+    -1 when its being false proves it, None when neither is proven."""
+    terms = _condition_terms(masked, *condition)
     if terms is None:
         return None
     operator, spans = terms
     for term_start, term_end in spans:
         if term_start <= call[0] and call[1] <= term_end:
-            polarity = _call_polarity(masked, term_start, term_end, call)
+            polarity = _compared_polarity(
+                _call_polarity(masked, term_start, term_end, call), "true", not returned
+            )
             if polarity == 1 and operator != "||":
                 return 1
             if polarity == -1 and operator != "&&":
@@ -2522,19 +2807,6 @@ def _expression_start(masked: str, position: int) -> int:
             continue
         index -= 1
     return 0
-
-
-def _matching_open(masked: str, close: int) -> int:
-    depth = 0
-    for index in range(close, -1, -1):
-        char = masked[index]
-        if char in ")]":
-            depth += 1
-        elif char in "([":
-            depth -= 1
-            if depth == 0:
-                return index
-    return -1
 
 
 def _enclosing_if(masked: str, position: int) -> tuple[int, int, int] | None:
@@ -3011,7 +3283,7 @@ def _scan_xml_policies(context: _FileContext, collector: _Collector) -> None:
     for scope in context.scopes:
         if "Create" not in scope.body or "DtdProcessing" not in scope.body:
             continue
-        body = mask_comments_and_strings(scope.body)
+        body = scope.masked
         states = [_XmlPolicyState()]
         for statement in _parse_block(body, 0, len(body)):
             states = walk(statement, states, scope, body)
@@ -3055,6 +3327,51 @@ def _scan_file_patterns(context: _FileContext, collector: _Collector) -> None:
             collector.add(
                 models.TYPE_RESOLVER, source.count("\n", 0, match.start()) + 1
             )
+
+
+def _scan_security_uses(context: _FileContext, collector: _Collector) -> None:
+    """Rules about how a value is used, whoever it comes from."""
+    masked = context.masked
+    if "Certificate" in masked or "SslStream" in masked:
+        for offset in accepted_certificates(masked, context.scopes):
+            collector.add(models.TLS_OFF, masked.count("\n", 0, offset) + 1)
+    if not re.search(r"\b(?:XmlResolver|Random|MD5\w*|SHA1\w*)\b", masked):
+        return
+    for scope in context.scopes:
+        for rule, position in _security_uses(scope, context):
+            line = scope.start_line + scope.body.count("\n", 0, position)
+            collector.add(rule, line)
+
+
+def _security_uses(scope: _Scope, context: _FileContext) -> Iterator[tuple[Rule, int]]:
+    body = scope.masked
+    params = {param.name: param.type for param in scope.params}
+    fields = scope.owner.member_types if scope.owner is not None else {}
+
+    def is_native(namespace: str, name: str) -> bool:
+        return _provider_type(name, context, frozenset({f"{namespace}.{name}"}))
+
+    if "XmlResolver" in body and is_native("System.Xml", "XmlDocument"):
+        for position in resolving_loads(body, params):
+            yield models.XML_DOCUMENT_RESOLVER, position
+    if not _SECURITY_VALUE_RE.search(body):
+        return
+    statements = list(_iter_statements(scope.body))
+    yield from weak_hash_rules(
+        statements,
+        scope.name,
+        fields,
+        partial(is_native, "System.Security.Cryptography"),
+    )
+    head = context.masked[: scope.body_offset].rstrip()
+    weak = WeakRandom(fields, params)
+    for position in weak.findings(
+        statements,
+        scope.name,
+        partial(is_native, "System"),
+        returns_value=head.endswith("=>"),
+    ):
+        yield models.WEAK_RANDOM, position
 
 
 def _enclosing_block(masked: str, position: int) -> tuple[int, int]:
@@ -3238,16 +3555,8 @@ def _mentions_as_text(expr: str, names: set[str]) -> bool:
     (``Encode(password)``, ``ClauseFor(option)``) returns something else."""
     if not expr or not names:
         return False
-    code = _masked_code(expr)
-    chars = list(code)
-    for match in _CALL_NAME_RE.finditer(code):
-        if match.group("name") in _TEXT_PRESERVING_CALLS:
-            continue
-        close = _matching_paren(code, match.end() - 1)
-        if close < 0:
-            continue
-        chars[match.end() : close] = " " * (close - match.end())
-    return bool(_name_pattern(tuple(sorted(names))).search("".join(chars)))
+    carried = carried_code(_masked_code(expr), TEXT_CALLS)
+    return bool(_name_pattern(tuple(sorted(names))).search(carried))
 
 
 def _uses_request_var(code: str, request_vars: set[str]) -> bool:

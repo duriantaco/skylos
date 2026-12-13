@@ -212,7 +212,11 @@ how_skylos_decides:
     `os.ReadFile`, `os.WriteFile` and similar calls without `filepath.Base`,
     `SecureJoin` or a check on a cleaned path, and archive entry names
     written to disk without a `..` check. Java, Kotlin, C#, PHP, Dart
-    and shell scripts have their own checks with the same idea.
+    and shell scripts have their own checks with the same idea. The C# check
+    also follows request text into other files of the project until a method
+    or a full regular expression has checked it, and accepts a
+    path after `Path.GetFullPath(path).StartsWith(folder)` only when the
+    folder ends with a separator.
   - >-
     Java also follows request data into the methods it is passed to, up to
     four calls deep, in the same file or in other classes of the project. One

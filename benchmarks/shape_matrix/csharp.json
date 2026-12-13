@@ -125,6 +125,38 @@
         "file_name_alone",
         "file_name_below_folder"
       ]
+    },
+    "run_command_text": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "var c = _db.CreateCommand(); c.CommandText = \"SELECT * FROM t WHERE n = '\" + x + \"'\"; return Ok(c.ExecuteScalar());",
+      "not_for": [
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
+      ]
+    },
+    "run_start_info": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "return Ok(Process.Start(new ProcessStartInfo { FileName = \"sh\", Arguments = $\"-c {x}\" }).Id);",
+      "not_for": [
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
+      ]
     }
   },
   "shapes": {
