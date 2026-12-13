@@ -919,6 +919,23 @@ lower_confidence = "boom"
         self.assertIn(2, ignore_lines)
         self.assertIn(3, ignore_lines)
 
+    def test_noqa_skylos_is_blanket_in_every_spelling(self):
+        source = "\n".join(
+            [
+                "a = 1  # noqa: skylos",
+                "b = 2  # noqa:skylos",
+                "c = 3  #noqa: skylos",
+                "d = 4  # NOQA: E501, skylos",
+                "e = 5  # noqa: E501",
+            ]
+        )
+
+        ignore_lines = get_skylos_ignore_lines(source)
+
+        self.assertEqual({1, 2, 3, 4} & ignore_lines, {1, 2, 3, 4})
+        self.assertNotIn(5, ignore_lines)
+        self.assertEqual(ignore_lines.bare_noqa_lines, frozenset())
+
     def test_rule_specific_skylos_ignores_are_not_blanket_lines(self):
         source = "\n".join(
             [

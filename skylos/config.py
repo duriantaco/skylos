@@ -1285,6 +1285,18 @@ class InlineIgnoreLines(set):
         return (type(self), (set(self), self.bare_noqa_lines))
 
 
+def _noqa_names_skylos(match) -> bool:
+    """True for a noqa comment that lists skylos among its codes.
+
+    Linters accept "# noqa:skylos" and "# noqa: E501, skylos" as well as
+    "# noqa: skylos", so match the code list rather than one spelling.
+    """
+    codes = match.group(1) if match else None
+    return (
+        codes is not None and re.search(r"\bskylos\b", codes, re.IGNORECASE) is not None
+    )
+
+
 def _collect_ignore_lines(
     source, *, include_code_specific_noqa: bool
 ) -> InlineIgnoreLines:
@@ -1322,14 +1334,14 @@ def _collect_ignore_lines(
                 ignore_lines.add(i + 1)
             continue
 
-        if "# noqa: skylos" in line_lower or "pragma: no skylos" in line_lower:
+        match = _NOQA_RE.search(line)
+        if "pragma: no skylos" in line_lower or _noqa_names_skylos(match):
             ignore_lines.add(i)
             stripped = line.strip()
             if stripped.startswith("@"):
                 ignore_lines.add(i + 1)
             continue
 
-        match = _NOQA_RE.search(line)
         if not match:
             continue
         if include_code_specific_noqa or match.group(1) is None:
