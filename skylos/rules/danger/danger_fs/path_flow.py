@@ -155,6 +155,7 @@ class _HelperParameterEvidence(dict):
     complete repository scan (``closed_world``)."""
 
 
+_PROVEN_ONLY_METHODS = frozenset({"iterdir", "touch"})
 _FROM_PARAMETER = "the path comes from a function parameter whose callers are not visible"
 
 
@@ -708,8 +709,7 @@ class _PathFlowChecker(TaintVisitor):
         "rmdir",
         "rename",
         "replace",
-        "iterdir",
-        "touch",
+        *_PROVEN_ONLY_METHODS,
     }
     PATHLIB_READ_METHODS = {"read_bytes", "read_text"}
     PATHLIB_WRITE_METHODS = {"write_bytes", "write_text"}
@@ -2493,7 +2493,8 @@ class _PathFlowChecker(TaintVisitor):
         self._attach_receiver_proof(node, finding)
         self.findings.append(finding)
 
-    def _flag_if_tainted_path(self, node, path_expr):
+    def _flag_if_tainted_path(self, node, path_expr, *, proven_only=False):
+        """``proven_only``: the source must be known, a bare parameter is not enough."""
         if self._cfg_expr_proven_safe(path_expr, node):
             return
         is_interp = _is_interpolated_string(path_expr)
@@ -2507,7 +2508,7 @@ class _PathFlowChecker(TaintVisitor):
             return
         sink = "filesystem path operation"
         evidence = self._untrusted_path_evidence(path_expr, sink, traversal=True)
-        if evidence is None:
+        if evidence is None or proven_only and not evidence:
             return
         self._emit_path_traversal(
             node,
@@ -2797,11 +2798,14 @@ class _PathFlowChecker(TaintVisitor):
             and self._is_path_like_expr(node.func.value)
             and (not method_sink or method_operand is not None)
         ):
-            self._flag_if_tainted_path(node, node.func.value)
+            self._flag_if_tainted_path(
+                node, node.func.value, proven_only=node.func.attr in _PROVEN_ONLY_METHODS
+            )
 
-        for path in [first_path, *other_paths]:
-            if path is not None:
-                self._flag_if_tainted_path(node, path)
+        if first_path is not None:
+            self._flag_if_tainted_path(node, first_path)
+        for path in other_paths:
+            self._flag_if_tainted_path(node, path, proven_only=True)
 
         canonical = self._canonical_call_name(node)
         if canonical == "shutil.unpack_archive" and not _unpack_filter_is_safe(node):
