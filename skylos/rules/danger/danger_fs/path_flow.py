@@ -35,6 +35,8 @@ from skylos.rules.danger.danger_fs.filename_match import (
 from skylos.security.receiver_resolution import ReceiverResolver
 from skylos.rules.danger.danger_fs.path_open_modes import PathOpenModes
 from skylos.rules.danger.danger_fs.open_read_evidence import UpdateHandleReads
+from skylos.rules.danger.danger_fs.file_operations import path_arguments
+from skylos.rules.danger.danger_fs.uploaded_files import saved_path
 from skylos.rules.danger.value_flow import (
     bound_names as target_names,
     is_comprehension,
@@ -706,6 +708,8 @@ class _PathFlowChecker(TaintVisitor):
         "rmdir",
         "rename",
         "replace",
+        "iterdir",
+        "touch",
     }
     PATHLIB_READ_METHODS = {"read_bytes", "read_text"}
     PATHLIB_WRITE_METHODS = {"write_bytes", "write_text"}
@@ -2758,6 +2762,13 @@ class _PathFlowChecker(TaintVisitor):
         except Exception:
             return False
 
+    def _path_arguments(self, node, name):
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {"rename", "replace"}:
+            if self._is_path_like_expr(node.func.value):
+                return node.args[:1]
+        function = self.untrusted_sources.resolved_import(self._current_function(), name or "")
+        return path_arguments(node, function)
+
     def visit_Call(self, node: ast.Call):
         qn = _qualified_name(node)
         method_sink = isinstance(node.func, ast.Attribute) and node.func.attr in {
@@ -2771,6 +2782,11 @@ class _PathFlowChecker(TaintVisitor):
         first_path = None
         if qn in FIRST_PATH_PARAMETERS:
             first_path = _bound_argument(node, 0, FIRST_PATH_PARAMETERS[qn])
+        else:
+            first_path = saved_path(node, self._current_function())
+        other_paths = [
+            path for path in self._path_arguments(node, qn) if path is not first_path
+        ]
 
         if archive_method and self._archive_extraction_is_reportable(node):
             self._flag_archive_extract_if_unsafe(node)
@@ -2783,8 +2799,9 @@ class _PathFlowChecker(TaintVisitor):
         ):
             self._flag_if_tainted_path(node, node.func.value)
 
-        if first_path is not None:
-            self._flag_if_tainted_path(node, first_path)
+        for path in [first_path, *other_paths]:
+            if path is not None:
+                self._flag_if_tainted_path(node, path)
 
         canonical = self._canonical_call_name(node)
         if canonical == "shutil.unpack_archive" and not _unpack_filter_is_safe(node):

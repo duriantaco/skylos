@@ -14,11 +14,19 @@ from skylos.rules.danger.route_parameter_types import route_parameter_types
 # ``bleach.linkify`` only adds links and ``cgi.escape`` leaves quotes alone,
 # so neither is listed.
 XSS_SANITIZERS = {
-    "html.escape",
-    "markupsafe.escape",
-    "markupsafe.Markup.escape",
     "Markup.escape",
     "bleach.clean",
+    "django.utils.html.conditional_escape",
+    "django.utils.html.escape",
+    "flask.escape",
+    "html.escape",
+    "jinja2.escape",
+    "markupsafe.Markup.escape",
+    "markupsafe.escape",
+    "nh3.clean",
+    "tornado.escape.xhtml_escape",
+    "werkzeug.utils.escape",
+    "xml.sax.saxutils.escape",
 }
 
 CMD_SANITIZERS = {

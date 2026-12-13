@@ -66,6 +66,7 @@ from skylos.rules.danger.never_returns import (
     NEVER_RETURNING_CALLS,
 )
 from skylos.rules.danger.project_helpers import whole_project_provider_is_stable
+from skylos.rules.danger.taint import XSS_SANITIZERS
 from skylos.rules.danger.project_imports import project_import_context
 from skylos.rules.danger.request_reads import (
     request_read_default,
@@ -206,15 +207,7 @@ _PATH_SANITIZER_CALLS = frozenset(
     }
 )
 _CMD_SANITIZER_CALLS = frozenset({"shlex.quote", "shlex.join"})
-_XSS_SANITIZER_CALLS = frozenset(
-    {
-        "html.escape",
-        "markupsafe.escape",
-        "markupsafe.Markup.escape",
-        "Markup.escape",
-        "bleach.clean",
-    }
-)
+_XSS_SANITIZER_CALLS = frozenset(XSS_SANITIZERS)
 _URL_SANITIZER_CALLS = frozenset({"urllib.parse.quote", "urllib.parse.quote_plus"})
 
 _UNTRUSTED_CALL_SOURCES = frozenset({"input"})

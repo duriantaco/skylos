@@ -58,6 +58,10 @@ def _defaults(func) -> dict[str, ast.AST]:
     return {arg.arg: value for arg, value in (*named, *keyword) if value is not None}
 
 
+def _keyword(call: ast.Call, name: str) -> ast.AST | None:
+    return next((item.value for item in call.keywords if item.arg == name), None)
+
+
 def _changed_names(func: ast.AST) -> set[str]:
     """Names that ``func`` assigns, or whose attributes it can assign."""
     changed = set()
@@ -124,6 +128,28 @@ class RouteParameterTypes:
         self.parameters(func)
         model = self._models.get(id(func), {}).get(name)
         return self._facts.models.field_kind(model, path) if model else None
+
+    def response_classes(self, func: ast.AST) -> list[ast.AST | None] | None:
+        """The ``response_class`` of each route of a FastAPI or Ninja view, or
+        of the app that registers it. None for any other function."""
+        routes = self._routes(func)
+        if not routes or any(framework != "validating" for framework, _ in routes):
+            return None
+        return [self._response_class(call) for _, call in routes]
+
+    def _response_class(self, call: ast.Call) -> ast.AST | None:
+        own = _keyword(call, "response_class")
+        if own is not None:
+            return own
+        binding = self._facts.names.single_binding(call.func.value.id, call)
+        created = getattr(binding, "value", None)
+        is_call = isinstance(created, ast.Call)
+        return _keyword(created, "default_response_class") if is_call else None
+
+    def converts_only(self, func: ast.AST) -> bool:
+        """A Flask or Quart view, which may return ``body, status``."""
+        routes = self._routes(func)
+        return bool(routes) and all(kind == "converting" for kind, _ in routes)
 
     def _enforced(self, func: ast.AST) -> dict[str, str]:
         routes = self._routes(func)
