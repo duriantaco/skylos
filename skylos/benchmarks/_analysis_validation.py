@@ -1,8 +1,24 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
+from subprocess import CompletedProcess
 
 from skylos.analysis.errors import analysis_result_incomplete
+
+
+def validated_cli_report(run: CompletedProcess[str]) -> dict:
+    """Require a complete Skylos scan before comparing checkouts or scanners."""
+    if run.returncode:
+        raise RuntimeError(f"scan exited {run.returncode}: {run.stderr[-400:]}")
+    try:
+        report = json.loads(run.stdout)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"invalid scan output: {run.stderr[-400:]}") from error
+    issues = analysis_issues(report, scanner="skylos")
+    if issues:
+        raise RuntimeError("; ".join(issues))
+    return report
 
 
 def analysis_issues(result: object, *, scanner: str) -> list[str]:

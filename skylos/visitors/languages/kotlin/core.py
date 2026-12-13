@@ -4,9 +4,9 @@ import re
 from dataclasses import dataclass, field
 
 from skylos.visitors.base import Definition
-from skylos.visitors.languages.java.core import (
-    _CLASS_ENTRYPOINT_ANNOTATIONS,
-    _METHOD_ENTRYPOINT_ANNOTATIONS,
+from skylos.visitors.languages.java.annotations import (
+    INERT_ANNOTATIONS,
+    INERT_CLASS_ANNOTATIONS,
 )
 from skylos.visitors.languages.kotlin._lex import KotlinSource, lex
 from skylos.visitors.languages.kotlin._lex import matching_brace
@@ -120,33 +120,6 @@ _SKIPPED_WORDS = frozenset(
         "noinline",
         "crossinline",
         "reified",
-    }
-)
-_ROOT_ANNOTATIONS = frozenset(
-    {
-        *_METHOD_ENTRYPOINT_ANNOTATIONS,
-        "Binds",
-        "BindingAdapter",
-        "BindsInstance",
-        "Composable",
-        "Controller",
-        "InverseBindingAdapter",
-        "JavascriptInterface",
-        "JvmStatic",
-        "OnLifecycleEvent",
-        "Preview",
-        "Provides",
-        "RestController",
-        "Subscribe",
-    }
-)
-_CLASS_ROOT_ANNOTATIONS = frozenset(
-    {
-        *_CLASS_ENTRYPOINT_ANNOTATIONS,
-        "AndroidEntryPoint",
-        "HiltViewModel",
-        "Module",
-        "Serializable",
     }
 )
 _OPERATOR_IMPORT_NAMES = frozenset(
@@ -448,7 +421,7 @@ def _is_function_exported(
     decorators: list[str],
 ) -> bool:
     decorator_names = {decorator.lstrip("@") for decorator in decorators}
-    if decorator_names & _ROOT_ANNOTATIONS:
+    if decorator_names - INERT_ANNOTATIONS:
         return True
     if "Override" in decorator_names:
         return True
@@ -461,7 +434,7 @@ def _is_function_exported(
 
 def _is_type_exported(modifiers: str | None, decorators: list[str]) -> bool:
     decorator_names = {decorator.lstrip("@") for decorator in decorators}
-    if decorator_names & _CLASS_ROOT_ANNOTATIONS:
+    if decorator_names - INERT_CLASS_ANNOTATIONS:
         return True
     if "companion" in (modifiers or "").split():
         return True

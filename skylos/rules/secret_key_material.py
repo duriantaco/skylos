@@ -28,8 +28,8 @@ _OCT_EXACT_PLACEHOLDERS = frozenset(
         "your_secret_key_goes_here",
     }
 )
-_KTY_MARKER = re.compile(r'"(?:k|\\u006[bB])(?:t|\\u0074)(?:y|\\u0079)"\s*:')
-_PRIVATE_MARKER = re.compile(r'"(?:d|k|\\u0064|\\u006[bB])"\s*:')
+_KTY_MARKER = re.compile(r'"(?:k|\\u006[bB])(?:t|\\u0074)(?:y|\\u0079)"\s*:\s*"')
+_PRIVATE_MARKER = re.compile(r'"(?:d|k|\\u0064|\\u006[bB])"\s*:\s*"')
 _PEM = re.compile(
     r"\A\s*-----BEGIN (?P<label>RSA PRIVATE KEY|EC PRIVATE KEY|PRIVATE KEY|"
     r"ENCRYPTED PRIVATE KEY)-----[ \t]*\r?\n"

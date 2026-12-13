@@ -134,7 +134,7 @@ def _is_registration_decorator(
     if not returned_inner_names:
         return False
 
-    for stmt in node.body:
+    for stmt in _iter_function_body_nodes(node):
         if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         if stmt.name not in returned_inner_names:
@@ -173,11 +173,11 @@ def _returned_local_function_names(
 ) -> set[str]:
     local_functions = {
         stmt.name
-        for stmt in node.body
+        for stmt in _iter_function_body_nodes(node)
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
     returned = set()
-    for stmt in node.body:
+    for stmt in _iter_function_body_nodes(node):
         if not isinstance(stmt, ast.Return):
             continue
         if isinstance(stmt.value, ast.Name) and stmt.value.id in local_functions:

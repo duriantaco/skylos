@@ -1,0 +1,6 @@
+[
+  "dead_code/javascript-path-join-literal-files/add_unrelated_function",
+  "dead_code/python-direct-call-parameters/try_around_body",
+  "dead_code/string-named-backend-dispatch/return_through_name",
+  "dead_code/string-named-backend-dispatch/try_around_body"
+]

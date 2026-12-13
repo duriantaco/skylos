@@ -110,9 +110,9 @@ class _ScanEnv:
 
     @cached_property
     def names(self) -> JsModuleNames:
-        from .danger import _JsBindings
+        from .danger import js_bindings
 
-        return JsModuleNames(self.source, _JsBindings(self.root, self.source))
+        return JsModuleNames(self.source, js_bindings(self.root, self.source))
 
 
 def _is_cli_or_test(file_path: str, source: bytes) -> bool:

@@ -234,6 +234,215 @@ func markComparedStructs(t types.Type, mark func(types.Type), seen map[types.Typ
 	}
 }
 
+// A value held in an empty interface can reach reflection (fmt verbs,
+// encoding/binary, reflect.DeepEqual), which reads every field it can reach,
+// including through pointers and containers.
+func markReflectedStructs(t types.Type, mark func(types.Type), seen map[types.Type]bool) {
+	if t == nil || seen[t] {
+		return
+	}
+	seen[t] = true
+	switch underlying := t.Underlying().(type) {
+	case *types.Struct:
+		mark(t)
+		for i := 0; i < underlying.NumFields(); i++ {
+			markReflectedStructs(underlying.Field(i).Type(), mark, seen)
+		}
+	case *types.Pointer:
+		markReflectedStructs(underlying.Elem(), mark, seen)
+	case *types.Array:
+		markReflectedStructs(underlying.Elem(), mark, seen)
+	case *types.Slice:
+		markReflectedStructs(underlying.Elem(), mark, seen)
+	case *types.Map:
+		markReflectedStructs(underlying.Key(), mark, seen)
+		markReflectedStructs(underlying.Elem(), mark, seen)
+	case *types.Chan:
+		markReflectedStructs(underlying.Elem(), mark, seen)
+	}
+}
+
+// visitInterfaceConversions reports each expression assigned, passed, returned,
+// sent or stored where the destination type is an interface or a type
+// parameter, so its concrete value may be compared or reflected on later.
+func visitInterfaceConversions(file *ast.File, info *types.Info, visit func(target types.Type, value ast.Expr)) {
+	var stack []ast.Node
+	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			visitCallConversions(node, info, visit)
+		case *ast.AssignStmt:
+			if node.Tok == token.ASSIGN && len(node.Lhs) == len(node.Rhs) {
+				for i, lhs := range node.Lhs {
+					visit(info.TypeOf(lhs), node.Rhs[i])
+				}
+			}
+		case *ast.ValueSpec:
+			if node.Type != nil {
+				target := info.TypeOf(node.Type)
+				for _, value := range node.Values {
+					visit(target, value)
+				}
+			}
+		case *ast.ReturnStmt:
+			results := enclosingResults(stack, info)
+			if results != nil && results.Len() == len(node.Results) {
+				for i, value := range node.Results {
+					visit(results.At(i).Type(), value)
+				}
+			}
+		case *ast.CompositeLit:
+			visitCompositeConversions(node, info, visit)
+		case *ast.SendStmt:
+			if ch, ok := typeUnderlying(info.TypeOf(node.Chan)).(*types.Chan); ok {
+				visit(ch.Elem(), node.Value)
+			}
+		}
+		stack = append(stack, n)
+		return true
+	})
+}
+
+func typeUnderlying(t types.Type) types.Type {
+	if t == nil {
+		return nil
+	}
+	return t.Underlying()
+}
+
+func enclosingResults(stack []ast.Node, info *types.Info) *types.Tuple {
+	for i := len(stack) - 1; i >= 0; i-- {
+		var sig *types.Signature
+		switch fn := stack[i].(type) {
+		case *ast.FuncLit:
+			sig, _ = typeUnderlying(info.TypeOf(fn)).(*types.Signature)
+		case *ast.FuncDecl:
+			if obj := info.Defs[fn.Name]; obj != nil {
+				sig, _ = obj.Type().(*types.Signature)
+			}
+		default:
+			continue
+		}
+		if sig == nil {
+			return nil
+		}
+		return sig.Results()
+	}
+	return nil
+}
+
+// calleeSignature prefers a generic callee's declared signature, so an argument
+// bound to a type parameter counts as reaching an interface-typed parameter.
+func calleeSignature(call *ast.CallExpr, info *types.Info) *types.Signature {
+	var ident *ast.Ident
+	switch fun := ast.Unparen(call.Fun).(type) {
+	case *ast.Ident:
+		ident = fun
+	case *ast.SelectorExpr:
+		ident = fun.Sel
+	case *ast.IndexExpr:
+		ident = calleeIdent(fun.X)
+	case *ast.IndexListExpr:
+		ident = calleeIdent(fun.X)
+	}
+	if ident != nil {
+		if fn, ok := info.Uses[ident].(*types.Func); ok {
+			if sig, ok := fn.Origin().Type().(*types.Signature); ok {
+				return sig
+			}
+		}
+	}
+	sig, _ := typeUnderlying(info.TypeOf(call.Fun)).(*types.Signature)
+	return sig
+}
+
+func calleeIdent(expr ast.Expr) *ast.Ident {
+	switch fun := ast.Unparen(expr).(type) {
+	case *ast.Ident:
+		return fun
+	case *ast.SelectorExpr:
+		return fun.Sel
+	}
+	return nil
+}
+
+func visitCallConversions(call *ast.CallExpr, info *types.Info, visit func(target types.Type, value ast.Expr)) {
+	if tv, ok := info.Types[call.Fun]; ok && tv.IsType() {
+		if len(call.Args) == 1 {
+			visit(tv.Type, call.Args[0])
+		}
+		return
+	}
+	sig := calleeSignature(call, info)
+	if sig == nil {
+		return
+	}
+	params := sig.Params()
+	count := params.Len()
+	if len(call.Args) == 1 && count > 1 {
+		return
+	}
+	for i, arg := range call.Args {
+		var target types.Type
+		switch {
+		case sig.Variadic() && i >= count-1:
+			last := params.At(count - 1).Type()
+			if call.Ellipsis.IsValid() {
+				target = last
+			} else if slice, ok := last.Underlying().(*types.Slice); ok {
+				target = slice.Elem()
+			} else {
+				target = last
+			}
+		case i < count:
+			target = params.At(i).Type()
+		}
+		if target != nil {
+			visit(target, arg)
+		}
+	}
+}
+
+func visitCompositeConversions(lit *ast.CompositeLit, info *types.Info, visit func(target types.Type, value ast.Expr)) {
+	switch underlying := typeUnderlying(info.TypeOf(lit)).(type) {
+	case *types.Struct:
+		for i, elt := range lit.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				if key, ok := kv.Key.(*ast.Ident); ok {
+					if field, ok := info.Uses[key].(*types.Var); ok {
+						visit(field.Type(), kv.Value)
+					}
+				}
+			} else if i < underlying.NumFields() {
+				visit(underlying.Field(i).Type(), elt)
+			}
+		}
+	case *types.Slice:
+		visitElementConversions(lit, underlying.Elem(), nil, visit)
+	case *types.Array:
+		visitElementConversions(lit, underlying.Elem(), nil, visit)
+	case *types.Map:
+		visitElementConversions(lit, underlying.Elem(), underlying.Key(), visit)
+	}
+}
+
+func visitElementConversions(lit *ast.CompositeLit, elem, key types.Type, visit func(target types.Type, value ast.Expr)) {
+	for _, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			if key != nil {
+				visit(key, kv.Key)
+			}
+			visit(elem, kv.Value)
+		} else {
+			visit(elem, elt)
+		}
+	}
+}
+
 func findUnsafeStructTypes(files []reachabilityFile, info *types.Info, structObjs map[*types.Struct]types.Object) map[*types.Struct]bool {
 	unsafe := map[*types.Struct]bool{}
 	markValue := func(t types.Type) {
@@ -253,6 +462,21 @@ func findUnsafeStructTypes(files []reachabilityFile, info *types.Info, structObj
 	}
 	compared := map[types.Type]bool{}
 	markComparison := func(t types.Type) { markComparedStructs(t, markValue, compared) }
+	reflected := map[types.Type]bool{}
+	markConversion := func(target types.Type, value ast.Expr) {
+		valueType := info.TypeOf(value)
+		if target == nil || incompleteType(valueType) || !types.IsInterface(target) || types.IsInterface(valueType) {
+			return
+		}
+		if iface, ok := target.Underlying().(*types.Interface); ok && iface.NumMethods() == 0 {
+			markReflectedStructs(valueType, markValue, reflected)
+			return
+		}
+		markComparison(valueType)
+	}
+	for _, file := range files {
+		visitInterfaceConversions(file.file, info, markConversion)
+	}
 	for _, file := range files {
 		ast.Inspect(file.file, func(n ast.Node) bool {
 			switch node := n.(type) {

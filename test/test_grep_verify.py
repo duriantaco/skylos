@@ -3009,6 +3009,44 @@ class TestQualifiedReferenceSubstring:
 
 
 class TestAnalyzerIntegration:
+    def test_unused_imports_in_index_files_are_reported_unless_reexported(
+        self, tmp_path
+    ):
+        from skylos.analyzer import analyze
+
+        files = {
+            "package.json": '{"name": "app", "private": true}',
+            "src/b.ts": "export function helperB() { return 1; }\n",
+            "src/lib/c.ts": "export const kept = 1;\nexport const dropped = 2;\n",
+            "src/lib/index.ts": (
+                "import { kept } from './c';\n"
+                "import { dropped } from './c';\n"
+                "export { kept };\n"
+            ),
+            "src/index.ts": (
+                'import { readFileSync } from "fs";\n'
+                'import { helperB } from "./b";\n'
+                'import { kept } from "./lib";\n'
+                "export function main(): number { return kept; }\n"
+            ),
+        }
+        for relative, text in files.items():
+            path = tmp_path / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+
+        result = json.loads(analyze(str(tmp_path), conf=0, grep_verify=True))
+
+        unused = {
+            (Path(item["file"]).relative_to(tmp_path).as_posix(), item["name"])
+            for item in result.get("unused_imports", [])
+        }
+        assert unused == {
+            ("src/index.ts", "readFileSync"),
+            ("src/index.ts", "helperB"),
+            ("src/lib/index.ts", "dropped"),
+        }
+
     def test_exhausted_budget_withholds_unverified_candidates_as_a_coverage_gap(
         self, tmp_path, monkeypatch
     ):
@@ -3731,6 +3769,32 @@ class TestDeterministicSuppressMultiLang:
             "type": "import",
         }
         assert _deterministic_suppress_multilang(finding)
+
+    @pytest.mark.parametrize(
+        ("source", "kept"),
+        [
+            ("import { Button } from './Button';\nexport { Button };\n", True),
+            ("import Button from './Button';\nexport default Button;\n", True),
+            ("import { Button } from './Button';\nexport { Button as B };\n", True),
+            ("import type { Button } from './Button';\nexport type { Button };\n", True),
+            ("const { Button } = require('./B');\nmodule.exports = {\n  Button,\n};\n", True),
+            ("import { Button } from './Button';\nexport * from './Button';\n", False),
+            ("import { Button } from './Button';\nexport { ButtonGroup };\n", False),
+            ("import { Button } from './Button';\nexport function main() { return 1; }\n", False),
+        ],
+    )
+    def test_ts_index_import_is_kept_only_when_reexported(self, tmp_path, source, kept):
+        index = tmp_path / "src" / "components" / "index.ts"
+        index.parent.mkdir(parents=True)
+        index.write_text(source)
+        finding = {"file": str(index), "simple_name": "Button", "type": "import"}
+        assert _deterministic_suppress_multilang(finding) is kept
+
+    def test_ts_import_in_file_ending_with_index_is_not_a_barrel(self, tmp_path):
+        module = tmp_path / "reindex.ts"
+        module.write_text("import { Button } from './Button';\nexport { Button };\n")
+        finding = {"file": str(module), "simple_name": "Button", "type": "import"}
+        assert not _deterministic_suppress_multilang(finding)
 
     def test_go_test_func(self):
         finding = {

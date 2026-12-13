@@ -55,7 +55,7 @@ def _handle_if_stmt(
     cur_matches: dict[str, tuple[str, int]],
     state: ProbeState,
 ) -> None:
-    if _is_exiting_body(stmt.body) and not stmt.orelse:
+    if _is_exiting_body(stmt.body, state.caller.provider) and not stmt.orelse:
         g = state.guard(stmt.test, negated=True, match_vars=cur_matches)
         if g is not None:
             cur_env[g[0]] = cur_env.get(g[0], 0) & ~g[1]

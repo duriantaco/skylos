@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import json
 import math
 from dataclasses import dataclass
@@ -41,6 +42,7 @@ from skylos.visitors.languages.typescript.archive_guard import (
     archive_path_validators,
     archive_startswith_guards,
 )
+from skylos.visitors.languages.typescript.markup_imports import imported_declaration
 from skylos.visitors.languages.typescript.angular_sanitizer import (
     check_angular_sanitizer_bypass,
 )
@@ -859,7 +861,7 @@ def scan_portability_advice(root_node, source_bytes, file_path, lang) -> list[di
         if not text.startswith(_INTERNAL_URL_PREFIXES):
             continue
         if bindings is None:
-            bindings = _JsBindings(root_node, source_bytes)
+            bindings = js_bindings(root_node, source_bytes)
         if _internal_url_is_reported(node, source_bytes, bindings):
             findings.append(
                 {
@@ -979,8 +981,10 @@ class _JsBindings:
     and whether it is ever assigned. A name bound more than once anywhere in
     the file is never resolved, so shadowing cannot hide a value."""
 
-    def __init__(self, root_node, source_bytes: bytes):
+    def __init__(self, root_node, source_bytes: bytes, file_path: str | None = None):
         self.source_bytes = source_bytes
+        self.file_path = file_path
+        self.resolving: set[str] = set()
         self.bindings: dict[str, list[tuple]] = {}
         self.declaration_nodes: dict[str, list] = {}
         self.assigned: set[str] = set()
@@ -1130,8 +1134,22 @@ class _JsBindings:
     def only_binding(self, name: str, use_node=None):
         """(kind, value, source, imported) when ``name`` is bound exactly once
         and never assigned, else None."""
+        return None if name in self.assigned else self.sole_binding(name, use_node)
+
+    def object_binding(self, name: str, use_node):
+        """Like ``only_binding`` for an object whose properties may be set."""
+        if all(
+            _is_receiver_property_write(node)
+            for node in self.assignment_nodes.get(name, ())
+        ):
+            return self.sole_binding(name, use_node)
+        return None
+
+    def sole_binding(self, name: str, use_node=None):
+        """The one declaration of ``name`` that ``use_node`` can see,
+        whatever is assigned to it later."""
         entries = self.bindings.get(name, [])
-        if self.dynamic_scope or len(entries) != 1 or name in self.assigned:
+        if self.dynamic_scope or len(entries) != 1:
             return None
         if use_node is not None:
             declared = self.declaration_nodes[name][0]
@@ -1152,6 +1170,14 @@ class _JsBindings:
                 return None
         return entries[0]
 
+    @cached_property
+    def is_module(self) -> bool:
+        """Other scripts on the page cannot assign a module's variables."""
+        return any(
+            node.type in {"import_statement", "export_statement"}
+            for node in self.nodes
+        )
+
     def unbound(self, name: str) -> bool:
         return name not in self.bindings and name not in self.assigned
 
@@ -1166,6 +1192,25 @@ class _JsBindings:
             and self.unbound("Array")
             and not any(_could_access_array_prototype(node) for node in self.nodes)
         )
+
+
+_last_bindings: tuple | None = None
+
+
+def js_bindings(root_node, source_bytes: bytes, file_path: str | None = None):
+    """The names of one file. Its checks run one after another and each needs
+    them, so the last file's index is kept."""
+    global _last_bindings
+    if (
+        _last_bindings is None
+        or _last_bindings[0] != root_node
+        or _last_bindings[1] is not source_bytes
+    ):
+        _last_bindings = root_node, source_bytes, _JsBindings(root_node, source_bytes)
+    bindings = _last_bindings[2]
+    if file_path is not None:
+        bindings.file_path = file_path
+    return bindings
 
 
 def _decode_html_js_piece(text: str) -> str | None:
@@ -1244,7 +1289,7 @@ def _html_text_values(text: str):
     return [value] if value is not None else None
 
 
-def _html_template_values(node, source_bytes: bytes, bindings, depth: int):
+def _html_static_template_values(node, source_bytes: bytes, bindings, depth: int):
     values = [""]
     for child in node.children:
         if child.type == "`":
@@ -1452,7 +1497,7 @@ def _is_json_stringify_subject(node, source_bytes: bytes) -> bool:
 _NAME_REFERENCE_TYPES = frozenset({"identifier", "shorthand_property_identifier"})
 
 _HTML_VALUE_READERS = {
-    "template_string": _html_template_values,
+    "template_string": _html_static_template_values,
     "binary_expression": _html_concat_values,
     "ternary_expression": _html_ternary_values,
     "identifier": _html_identifier_values,
@@ -1498,19 +1543,95 @@ def _sanitizer_binding_intact(name: str, bindings: _JsBindings) -> bool:
             prop = parent.child_by_field_name("property")
             if owner is None or owner.id != node.id or prop is None:
                 return False
-            if _get_text(bindings.source_bytes, prop) != "sanitize":
+            member = _get_text(bindings.source_bytes, prop)
+            if member in {"isSupported", "version"} and not _is_written(parent):
+                continue
+            if member != "sanitize":
                 return False
             callee = parent
             parent = parent.parent
         if parent is None or parent.type != "call_expression":
             return False
         function = parent.child_by_field_name("function")
-        arguments = _html_call_arguments(parent)
-        if function is None or function.id != callee.id or len(arguments) != 1:
-            return False
-        if arguments[0].type == "spread_element":
+        if function is None or function.id != callee.id:
             return False
     return True
+
+
+def _is_written(node) -> bool:
+    parent = node.parent
+    while parent is not None and parent.type in _TS_EXPRESSION_WRAPPERS:
+        node, parent = parent, parent.parent
+    if parent is None or parent.type in {"update_expression", "unary_expression"}:
+        return parent is None or parent.type == "update_expression" or (
+            parent.children[0].type == "delete"
+        )
+    target = parent.child_by_field_name("left")
+    return target is not None and target.id == node.id and parent.type in {
+        "assignment_expression",
+        "augmented_assignment_expression",
+        "for_in_statement",
+    }
+
+
+# Options of one ``DOMPurify.sanitize`` call that choose what to keep.
+_DOMPURIFY_TAG_OPTIONS = frozenset({"ALLOWED_TAGS", "ADD_TAGS"})
+_DOMPURIFY_ATTRIBUTE_OPTIONS = frozenset({"ALLOWED_ATTR", "ADD_ATTR"})
+_DOMPURIFY_HARMLESS_OPTIONS = frozenset(
+    {
+        "ALLOW_ARIA_ATTR",
+        "ALLOW_DATA_ATTR",
+        "FORBID_ATTR",
+        "FORBID_TAGS",
+        "KEEP_CONTENT",
+        "RETURN_TRUSTED_TYPE",
+        "USE_PROFILES",
+    }
+)
+_PLAIN_TAG_RE = re.compile(
+    r"(?!(?:script|iframe|object|embed|style|base|link|meta|template|noscript|"
+    r"svg|math|foreignobject|annotation-xml|use|set|animate\w*)$)[a-z][a-z0-9]*",
+    re.IGNORECASE,
+)
+_PLAIN_ATTRIBUTE_RE = re.compile(
+    r"(?!on|style$|srcdoc$|formaction$|xlink)[a-z][a-z0-9_-]*", re.IGNORECASE
+)
+
+
+def _sanitizer_options_stay_safe(node, source_bytes: bytes) -> bool:
+    """A literal options object that only narrows the defaults or adds plain
+    tags and attributes."""
+    options = _unwrap_ts_expression(node)
+    if options is None or options.type != "object":
+        return False
+    for option in options.named_children:
+        if option.type == "comment":
+            continue
+        key = option.child_by_field_name("key") if option.type == "pair" else None
+        name = _json_member_key(key, source_bytes)
+        if name in _DOMPURIFY_HARMLESS_OPTIONS:
+            continue
+        if name in _DOMPURIFY_TAG_OPTIONS:
+            allowed = _PLAIN_TAG_RE
+        elif name in _DOMPURIFY_ATTRIBUTE_OPTIONS:
+            allowed = _PLAIN_ATTRIBUTE_RE
+        else:
+            return False
+        if not _lists_only(option.child_by_field_name("value"), allowed, source_bytes):
+            return False
+    return True
+
+
+def _lists_only(node, allowed: re.Pattern, source_bytes: bytes) -> bool:
+    listed = _unwrap_ts_expression(node)
+    return listed is not None and listed.type == "array" and all(
+        child.type == "comment"
+        or (
+            child.type == "string"
+            and allowed.fullmatch(_string_literal_value(child, source_bytes) or "")
+        )
+        for child in listed.named_children
+    )
 
 
 def _required_package(node, bindings: _JsBindings, depth: int = 0) -> str | None:
@@ -1574,12 +1695,16 @@ def _bound_to_package(
 def _is_safe_html_sanitizer_call(
     node, source_bytes: bytes, bindings: _JsBindings
 ) -> bool:
-    """An intact imported sanitizer called with its default configuration."""
+    """An intact imported sanitizer called with its default configuration,
+    or DOMPurify with options that add nothing able to run code."""
     unwrapped = _unwrap_ts_expression(node)
     if unwrapped is None or unwrapped.type != "call_expression":
         return False
     arguments = _html_call_arguments(unwrapped)
-    if len(arguments) != 1 or arguments[0].type == "spread_element":
+    if not 1 <= len(arguments) <= 2 or arguments[0].type == "spread_element":
+        return False
+    configured = len(arguments) == 2
+    if configured and not _sanitizer_options_stay_safe(arguments[1], source_bytes):
         return False
     function = _unwrap_ts_expression(unwrapped.child_by_field_name("function"))
     if function is None:
@@ -1595,12 +1720,41 @@ def _is_safe_html_sanitizer_call(
         return _bound_to_package(name, _DOMPURIFY_PACKAGES, bindings, owner)
     if function.type == "identifier":
         name = _get_text(source_bytes, function)
-        return _bound_to_package(name, _SANITIZE_HTML_PACKAGES, bindings, function) or (
+        return (
+            not configured
+            and _bound_to_package(name, _SANITIZE_HTML_PACKAGES, bindings, function)
+        ) or (
             _bound_to_package(
                 name, _DOMPURIFY_PACKAGES, bindings, function, named="sanitize"
             )
         )
     return False
+
+
+# Foreign-content, CSS and browser raw-text/RCDATA states need models
+# HTMLParser does not supply. Its treatment of apparent tags inside those
+# elements proves nothing, so the text itself must not mention active content.
+_UNMODELLED_ELEMENTS = frozenset(
+    {
+        "iframe", "object", "embed", "style", "svg", "math", "textarea",
+        "title", "xmp", "noscript", "noembed", "noframes", "plaintext",
+        "animate", "set", "animatemotion", "animatetransform", "foreignobject",
+    }
+)  # fmt: skip
+_ESCAPABLE_ELEMENTS = frozenset({"svg", "title", "textarea"})
+_ACTIVE_CONTENT_RE = re.compile(
+    r"<\s*script|(?:^|[^a-z])on[a-z]+\s*=|(?:javascript|vbscript):|srcdoc|data:text",
+    re.IGNORECASE,
+)
+
+
+def _mentions_active_content(value: str) -> bool:
+    """Anything that could run when markup nobody else can change is parsed."""
+    text = html.unescape(value)
+    return any(
+        _ACTIVE_CONTENT_RE.search(form) is not None
+        for form in (value, text, re.sub(r"[\x00-\x20\x7f]", "", text))
+    )
 
 
 class _LiteralHtml(HTMLParser):
@@ -1614,6 +1768,11 @@ class _LiteralHtml(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.executable = False
+        self.unmodelled: list[str] = []
+
+    def handle_endtag(self, tag):
+        if tag in self.unmodelled:
+            self.unmodelled.remove(tag)
 
     def handle_starttag(self, tag, attrs):
         attributes = {}
@@ -1636,30 +1795,8 @@ class _LiteralHtml(HTMLParser):
                 scheme = re.sub(r"[\x00-\x20\x7f]", "", value).lower()
                 if "javascript:" in scheme or "vbscript:" in scheme:
                     self.executable = True
-        if tag in {
-            "iframe",
-            "object",
-            "embed",
-            "style",
-            "svg",
-            "math",
-            "textarea",
-            "title",
-            "xmp",
-            "noscript",
-            "noembed",
-            "noframes",
-            "plaintext",
-            "animate",
-            "set",
-            "animatemotion",
-            "animatetransform",
-            "foreignobject",
-        }:
-            # Foreign-content, CSS and browser raw-text/RCDATA states need
-            # models HTMLParser does not supply. Do not infer inertness from
-            # its treatment of apparent tags inside those elements.
-            self.executable = True
+        if tag in _UNMODELLED_ELEMENTS:
+            self.unmodelled.append(tag)
         if tag == "script":
             script_type = attributes.get("type")
             if not isinstance(script_type, str) or script_type.strip().lower() not in {
@@ -1676,6 +1813,8 @@ class _LiteralHtml(HTMLParser):
 
 
 def _html_literal_can_execute(value: str) -> bool:
+    if _unmodelled_markup_can_execute(value):
+        return True
     # HTMLParser is not an HTML5 tree builder. Do not establish safety for
     # abrupt/nested comments on which its tokenization differs from browsers.
     cursor = 0
@@ -1701,6 +1840,25 @@ def _html_literal_can_execute(value: str) -> bool:
     return parser.executable
 
 
+def _unmodelled_markup_can_execute(value: str) -> bool:
+    elements = set(_UNMODELLED_TAG_RE.findall(value.lower()))
+    if not elements:
+        return False
+    present = [marker for marker in _ESCAPED_PLACEHOLDERS if marker in value]
+    if present and (
+        _DOM_TEXT_ESCAPED in present
+        or _SANITIZED_MARKUP in present
+        or not elements <= _ESCAPABLE_ELEMENTS
+    ):
+        return True
+    return _mentions_active_content(value)
+
+
+_UNMODELLED_TAG_RE = re.compile(
+    r"<\s*(" + "|".join(sorted(_UNMODELLED_ELEMENTS, key=len, reverse=True)) + r")\b"
+)
+
+
 # Placeholders for interpolated values that cannot carry markup. A number
 # (or a string made from one) is digits; an escaped value can still hold the
 # characters its escaper leaves alone, so where it may sit is checked below.
@@ -1709,7 +1867,9 @@ _HTML_ESCAPED = "\ue001"
 _URI_COMPONENT = "\ue002"
 _URI_ENCODED = "\ue003"
 _DOM_TEXT_ESCAPED = "\ue004"
+_SANITIZED_MARKUP = "\ue005"
 _ESCAPED_PLACEHOLDERS = (
+    _SANITIZED_MARKUP,
     _HTML_ESCAPED,
     _URI_COMPONENT,
     _URI_ENCODED,
@@ -1772,6 +1932,8 @@ def _escaper_kind(call, source_bytes: bytes, bindings: _JsBindings, depth: int =
         return None
     if not _html_call_arguments(call):
         return None
+    if _is_safe_html_sanitizer_call(call, source_bytes, bindings):
+        return _SANITIZED_MARKUP
     function = _unwrap_ts_expression(call.child_by_field_name("function"))
     if function is None:
         return None
@@ -1784,11 +1946,15 @@ def _escaper_kind(call, source_bytes: bytes, bindings: _JsBindings, depth: int =
             return None
         kind, _value, source, imported = binding
         if kind == "import":
-            return (
-                _HTML_ESCAPED
-                if imported in _HTML_ESCAPER_IMPORTS.get(source or "", ())
-                else None
-            )
+            if imported in _HTML_ESCAPER_IMPORTS.get(source or "", ()):
+                return _HTML_ESCAPED
+            declared = imported_declaration(bindings, source, imported)
+            if declared is None:
+                return None
+            name, home = declared
+            if home.only_binding(name) is None:
+                return None
+            return _wrapper_escaper_kind(name, home.source_bytes, home, depth)
         if kind in {"declaration", "const"}:
             return _wrapper_escaper_kind(name, source_bytes, bindings, depth)
         return None
@@ -2090,6 +2256,11 @@ def _number_valued(node, source_bytes: bytes, bindings: _JsBindings, depth: int 
         return False
     if function.type == "identifier":
         name = _get_text(source_bytes, function)
+        if name == "String" and bindings.unbound(name):
+            arguments = _html_call_arguments(node)
+            return len(arguments) == 1 and _number_valued(
+                arguments[0], source_bytes, bindings, depth + 1
+            )
         return name in _NUMBER_FUNCTIONS and bindings.unbound(name)
     if function.type != "member_expression":
         return False
@@ -2189,7 +2360,7 @@ def _html_chunk_is_self_contained(value: str) -> bool:
         parser.close()
     except (AssertionError, ValueError, RecursionError):
         return False
-    return not parser.executable
+    return not parser.executable and not parser.unmodelled
 
 
 def _all_chunks_self_contained(values: list[str]) -> bool:
@@ -2332,7 +2503,10 @@ def _html_template_values(node, source_bytes: bytes, bindings: _JsBindings, dept
         return values
     if node.type == "binary_expression":
         operator = node.child_by_field_name("operator")
-        if operator is None or _get_text(source_bytes, operator) != "+":
+        sign = _get_text(source_bytes, operator) if operator is not None else ""
+        if sign in {"||", "??", "&&"}:
+            return _html_either_value(node, sign, source_bytes, bindings, depth)
+        if sign != "+":
             return None
         return _combine_html_values(
             _html_template_values(node.child_by_field_name("left"), source_bytes, bindings, depth + 1),
@@ -2351,12 +2525,267 @@ def _html_template_values(node, source_bytes: bytes, bindings: _JsBindings, dept
         mapped = _map_join_html_values(node, source_bytes, bindings, depth)
         if mapped is not None:
             return mapped
+        return _html_returned_values(node, bindings, depth)
+    if node.type in {"member_expression", "subscript_expression"}:
+        return _html_member_values(node, bindings, depth)
     if node.type == "identifier":
         binding = bindings.only_binding(_get_text(source_bytes, node), node)
         if binding is not None and binding[0] == "const" and binding[1] is not None:
             return _html_template_values(binding[1], source_bytes, bindings, depth + 1)
-        return _local_html_template_values(node, source_bytes, bindings, depth)
+        if binding is not None and binding[0] == "import":
+            return _html_declared_values(
+                imported_declaration(bindings, binding[2], binding[3]), depth
+            )
+        appended = _local_html_template_values(node, source_bytes, bindings, depth)
+        if appended is not None:
+            return appended
+        return _html_assigned_values(node, bindings, depth)
     return None
+
+
+def _html_union(nodes, bindings: _JsBindings, depth: int):
+    """Every value of several expressions, or None when one is unknown."""
+    values: list[str] = []
+    for node in nodes:
+        more = _html_template_values(node, bindings.source_bytes, bindings, depth + 1)
+        if more is None or len(values) + len(more) > _MAX_HTML_VALUES:
+            return None
+        values.extend(more)
+    return values
+
+
+def _html_either_value(node, sign, source_bytes: bytes, bindings, depth: int):
+    """``a || b`` and ``a ?? b`` are one of the two; ``a && b`` is ``b`` or a
+    falsy value, which has no markup."""
+    right = node.child_by_field_name("right")
+    if sign == "&&":
+        values = _html_union([right], bindings, depth)
+        return None if values is None else ["", *values]
+    return _html_union([node.child_by_field_name("left"), right], bindings, depth)
+
+
+def _html_declared_values(declared, depth: int):
+    """The values of a ``const`` another file exports."""
+    if declared is None:
+        return None
+    name, home = declared
+    binding = home.only_binding(name)
+    if binding is None or binding[0] != "const" or binding[1] is None:
+        return None
+    return _html_template_values(binding[1], home.source_bytes, home, depth + 1)
+
+
+def _named_declaration(node, bindings: _JsBindings):
+    """``(name, bindings of its file)`` for ``x``, an imported ``x`` and
+    ``module.x`` of a namespace import."""
+    source_bytes = bindings.source_bytes
+    node = _unwrap_ts_expression(node)
+    if node is None:
+        return None
+    if node.type == "member_expression":
+        owner = _unwrap_ts_expression(node.child_by_field_name("object"))
+        if owner is None or owner.type != "identifier":
+            return None
+        binding = bindings.only_binding(_get_text(source_bytes, owner), owner)
+        if binding is None or binding[0] != "import" or binding[3] != "*":
+            return None
+        member = _get_text(source_bytes, node.child_by_field_name("property"))
+        return imported_declaration(bindings, binding[2], member)
+    if node.type != "identifier":
+        return None
+    name = _get_text(source_bytes, node)
+    binding = bindings.only_binding(name, node)
+    if binding is None:
+        return None
+    if binding[0] == "import":
+        return imported_declaration(bindings, binding[2], binding[3])
+    return name, bindings
+
+
+def _html_returned_values(call, bindings: _JsBindings, depth: int):
+    """What a function of this project returns, when every ``return`` in it is
+    a known value whatever the arguments are."""
+    declared = _named_declaration(call.child_by_field_name("function"), bindings)
+    if declared is None:
+        return None
+    name, home = declared
+    function = _declared_function(name, home)
+    key = f"{name}()"
+    if function is None or key in home.resolving:
+        return None
+    home.resolving.add(key)
+    try:
+        return _html_union(_returned_expressions(function), home, depth) or None
+    finally:
+        home.resolving.discard(key)
+
+
+def _declared_function(name: str, bindings: _JsBindings):
+    if bindings.only_binding(name) is None:
+        return None
+    parent = bindings.declaration_nodes[name][0].parent
+    if parent is None:
+        return None
+    if parent.type == "function_declaration":
+        return parent
+    if parent.type != "variable_declarator":
+        return None
+    value = _unwrap_ts_expression(parent.child_by_field_name("value"))
+    return (
+        value
+        if value is not None
+        and value.type in {"arrow_function", "function_expression", "function"}
+        else None
+    )
+
+
+def _returned_expressions(function) -> list:
+    body = function.child_by_field_name("body")
+    if body is None or body.type != "statement_block":
+        return [body]
+    returned = []
+    stack = [body]
+    while stack:
+        node = stack.pop()
+        if node.type == "return_statement":
+            returned.extend(c for c in node.named_children if c.type != "comment")
+        elif node is body or (
+            node.type not in _FUNCTION_SCOPE_TYPES and node.type != "class_body"
+        ):
+            stack.extend(node.children)
+    return returned
+
+
+def _html_assigned_values(node, bindings: _JsBindings, depth: int):
+    """A variable that only ever holds known values, whichever ran last."""
+    name = _get_text(bindings.source_bytes, node)
+    declarator = _html_name_declarator(name, bindings)
+    if (
+        declarator is None
+        or name in bindings.resolving
+        or bindings.sole_binding(name, node) is None
+    ):
+        return None
+    if _enclosing_function_scope(declarator) is None and not bindings.is_module:
+        return None
+    written = [declarator.child_by_field_name("value")]
+    for write in bindings.assignment_nodes.get(name, ()):
+        target = write.child_by_field_name("left")
+        if (
+            write.type != "assignment_expression"
+            or target is None
+            or target.type != "identifier"
+        ):
+            return None
+        written.append(write.child_by_field_name("right"))
+    bindings.resolving.add(name)
+    try:
+        return _html_union([item for item in written if item], bindings, depth)
+    finally:
+        bindings.resolving.discard(name)
+
+
+def _html_member_values(node, bindings: _JsBindings, depth: int):
+    """``ICONS.close`` and ``ICONS[name]`` of a table of known values, and
+    ``icons.CLOSE`` of a namespace import."""
+    declared = _named_declaration(node, bindings)
+    if declared is not None:
+        return _html_declared_values(declared, depth)
+    declared = _named_declaration(node.child_by_field_name("object"), bindings)
+    if declared is None:
+        return None
+    name, home = declared
+    table = _constant_table(name, home)
+    if table is None:
+        return None
+    key = _table_key(node, bindings.source_bytes)
+    values = [
+        child.child_by_field_name("value")
+        for child in table.named_children
+        if child.type == "pair"
+        and key
+        in {None, _json_member_key(child.child_by_field_name("key"), home.source_bytes)}
+    ]
+    return _html_union(values, home, depth) if values else None
+
+
+def _table_key(node, source_bytes: bytes) -> str | None:
+    if node.type == "member_expression":
+        return _get_text(source_bytes, node.child_by_field_name("property"))
+    index = _unwrap_ts_expression(node.child_by_field_name("index"))
+    if index is None or index.type != "string":
+        return None
+    return _string_literal_value(index, source_bytes)
+
+
+def _constant_table(name: str, bindings: _JsBindings):
+    """The object literal of a ``const`` nothing can change: every use reads a
+    member, and a table other files can reach is frozen or ``as const``."""
+    binding = bindings.only_binding(name)
+    if binding is None or binding[0] != "const":
+        return None
+    value, frozen = _frozen_value(binding[1], bindings)
+    if value is None or value.type != "object":
+        return None
+    if any(child.type not in {"pair", "comment"} for child in value.named_children):
+        return None
+    if any(
+        _json_member_key(child.child_by_field_name("key"), bindings.source_bytes) is None
+        for child in value.named_children
+        if child.type == "pair"
+    ):
+        return None
+    if frozen:
+        return value
+    declared = bindings.declaration_nodes[name][0]
+    if _declaration_is_exported(declared.parent.parent):
+        return None
+    uses = [
+        node
+        for node in bindings.nodes
+        if node.type in _NAME_REFERENCE_TYPES
+        and node.id != declared.id
+        and _get_text(bindings.source_bytes, node) == name
+    ]
+    return value if all(_only_reads_a_member(node) for node in uses) else None
+
+
+def _frozen_value(node, bindings: _JsBindings):
+    """The value, and whether ``Object.freeze`` or ``as const`` fixes it."""
+    wrapper = node
+    while wrapper is not None and wrapper.type in _TS_EXPRESSION_WRAPPERS:
+        if wrapper.type == "as_expression" and wrapper.children[-1].type == "const":
+            return _unwrap_ts_expression(node), True
+        wrapper = next(iter(wrapper.named_children), None)
+    value = _unwrap_ts_expression(node)
+    if value is not None and value.type == "call_expression":
+        callee = value.child_by_field_name("function")
+        arguments = _html_call_arguments(value)
+        if (
+            _get_text(bindings.source_bytes, callee) == "Object.freeze"
+            and bindings.unbound("Object")
+            and len(arguments) == 1
+        ):
+            return _unwrap_ts_expression(arguments[0]), True
+    return value, False
+
+
+def _only_reads_a_member(node) -> bool:
+    member = node.parent
+    while member is not None and member.type in _TS_EXPRESSION_WRAPPERS:
+        node, member = member, member.parent
+    if member is None or member.type in {"type_query", "export_specifier"}:
+        return member is not None and member.type == "type_query"
+    owner = member.child_by_field_name("object")
+    if (
+        member.type not in {"member_expression", "subscript_expression"}
+        or owner is None
+        or owner.id != node.id
+    ):
+        return False
+    parent = member.parent
+    callee = parent.child_by_field_name("function") if parent is not None else None
+    return not _is_written(member) and (callee is None or callee.id != member.id)
 
 
 class _EscapedValuePositions(HTMLParser):
@@ -2378,7 +2807,7 @@ class _EscapedValuePositions(HTMLParser):
                 return
             if value is None or not any(marker in value for marker in _ESCAPED_PLACEHOLDERS):
                 continue
-            if _DOM_TEXT_ESCAPED in value:
+            if _DOM_TEXT_ESCAPED in value or _SANITIZED_MARKUP in value:
                 self.unsafe = True
                 return
             if name.startswith("on") or name in {"style", "srcdoc"}:
@@ -2676,7 +3105,33 @@ def _html_property_capture_requires_finding(
         )
     ):
         return False
+    if prop_node.text == b"innerHTML" and _parses_text_only(prop_node, bindings):
+        return False
     return _html_assignment_rhs_requires_finding(rhs_node, source_bytes, bindings)
+
+
+_TEXT_ONLY_ELEMENTS = frozenset({"style", "textarea", "title"})
+
+
+def _parses_text_only(prop_node, bindings: _JsBindings) -> bool:
+    """``document.createElement('textarea').innerHTML = x`` parses ``x`` as
+    text: no tag in it becomes an element. This is how pages decode entities."""
+    source_bytes = bindings.source_bytes
+    receiver = _unwrap_ts_expression(prop_node.parent.child_by_field_name("object"))
+    if receiver is None or receiver.type != "identifier":
+        return False
+    binding = bindings.object_binding(_get_text(source_bytes, receiver), receiver)
+    if binding is None or bindings.bindings.get("document"):
+        return False
+    created = _unwrap_ts_expression(binding[1])
+    if created is None or created.type != "call_expression":
+        return False
+    callee = _member_obj_prop(created.child_by_field_name("function"), source_bytes)
+    arguments = _html_call_arguments(created)
+    if callee != ("document", "createElement") or len(arguments) != 1:
+        return False
+    tag = _static_string_value(_unwrap_ts_expression(arguments[0]), source_bytes)
+    return tag is not None and tag.lower() in _TEXT_ONLY_ELEMENTS
 
 
 def _document_write_requires_finding(
@@ -4640,10 +5095,14 @@ def scan_danger(
 
     html_bindings = None
     environment_bindings = None
+    # A test builds its own simulated page: nobody else's markup reaches it.
+    in_test_code = is_test_source_file(file_path)
     for cap_name, (rule_id, severity, message) in _SIMPLE_MAP.items():
         for node in simple_captures.get(cap_name, []):
+            if cap_name in _HTML_SINK_CAPTURES and in_test_code:
+                break
             if cap_name in _HTML_SINK_CAPTURES and html_bindings is None:
-                html_bindings = _JsBindings(root_node, source_bytes)
+                html_bindings = js_bindings(root_node, source_bytes, str(file_path))
             if cap_name in {"innerHTML", "outerHTML", "innerHTML_aug"} and not (
                 _html_property_capture_requires_finding(node, source_bytes, html_bindings)
             ):
@@ -4670,7 +5129,7 @@ def scan_danger(
                 continue
             if cap_name in {"eval", "new_func"}:
                 if html_bindings is None:
-                    html_bindings = _JsBindings(root_node, source_bytes)
+                    html_bindings = js_bindings(root_node, source_bytes, str(file_path))
                 if _code_arguments_are_constant(node, source_bytes, html_bindings):
                     continue
             findings.append(
@@ -4705,7 +5164,7 @@ def scan_danger(
             continue
         if not is_command_module:
             if exec_bindings is None:
-                exec_bindings = _JsBindings(root_node, source_bytes)
+                exec_bindings = js_bindings(root_node, source_bytes)
             package = _receiver_package(obj_node, source_bytes, exec_bindings)
             if package is not None and _DATABASE_EXEC_PACKAGE_RE.match(package):
                 continue
@@ -4744,7 +5203,6 @@ def scan_danger(
     # Test code (``*.spec.ts``, ``__tests__/``, Cypress and e2e suites, judged
     # from the nearest package root) follows the secrets scanner's policy for
     # tests: only provider-shaped tokens.
-    in_test_code = is_test_source_file(file_path)
     for cap_name in ("string_node", "template_node"):
         for node in complex_captures.get(cap_name, []):
             text = _get_text(source_bytes, node)
@@ -4810,7 +5268,7 @@ def scan_danger(
     request_calls = {"fetch_args": [], "axios_args": []}
     if complex_captures.get("fetch_args") or complex_captures.get("axios_args"):
         if not runs_only_on_client(root_node, source_bytes, str(file_path)):
-            url_bindings = _JsBindings(root_node, source_bytes)
+            url_bindings = js_bindings(root_node, source_bytes)
             request_calls["fetch_args"] = complex_captures.get("fetch_args", [])
             request_calls["axios_args"] = [
                 node
@@ -4888,7 +5346,7 @@ def scan_danger(
         if first_arg is None:
             continue
         if environment_bindings is None:
-            environment_bindings = _JsBindings(root_node, source_bytes)
+            environment_bindings = js_bindings(root_node, source_bytes)
         if _redirect_target_is_proven_safe(
             first_arg, source_bytes, environment_bindings
         ):
@@ -5155,7 +5613,7 @@ def scan_danger(
                 root_node,
                 source_bytes,
                 str(file_path),
-                _JsBindings(root_node, source_bytes),
+                js_bindings(root_node, source_bytes),
             )
         )
     request_taint = scan_request_taint(
@@ -14047,7 +14505,7 @@ def _check_timing_comparison(
         source_bytes,
         file_path,
         findings,
-        _JsBindings(root_node, source_bytes),
+        js_bindings(root_node, source_bytes),
         _is_environment_lookup,
     )
 
@@ -14430,7 +14888,7 @@ def _check_hardcoded_signing_secrets(root_node, source_bytes, file_path, finding
         if callee is None:
             continue
         if bindings is None:
-            bindings = _JsBindings(root_node, source_bytes)
+            bindings = js_bindings(root_node, source_bytes)
         target = _module_export(callee, source_bytes, bindings)
         sink = _SIGNING_SECRET_SINKS.get(target) if target else None
         if sink is None:

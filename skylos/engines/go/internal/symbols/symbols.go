@@ -22,6 +22,8 @@ type Def struct {
 	Receiver     string `json:"receiver,omitempty"`
 	Reachability string `json:"reachability,omitempty"`
 	TestHelper   bool   `json:"-"`
+	// privateExport marks an exported name that only this tree can import.
+	privateExport bool
 }
 
 type Ref struct {
@@ -39,6 +41,10 @@ type Result struct {
 	Refs      []Ref            `json:"refs"`
 	CallPairs []CallPair       `json:"call_pairs"`
 	Quality   []output.Finding `json:"-"`
+	// privatePackages are the folders whose packages only this tree imports.
+	privatePackages map[string]bool
+	// pluginPackages are the folders of main packages without a main function.
+	pluginPackages map[string]bool
 }
 
 var interfaceMethods = map[string]bool{
@@ -171,7 +177,7 @@ func ExtractScoped(root string, sourceFiles map[string]bool) (*Result, error) {
 				switch d := decl.(type) {
 				case *ast.FuncDecl:
 					testHelper := isTest && isInternalTestHelper(file, d)
-					if isTest && !testHelper {
+					if (isTest && !testHelper) || d.Name.Name == "_" {
 						continue
 					}
 					name := d.Name.Name
@@ -194,7 +200,7 @@ func ExtractScoped(root string, sourceFiles map[string]bool) (*Result, error) {
 					if name == "main" || name == "init" {
 						exported = true
 					}
-					if interfaceMethods[name] {
+					if receiver != "" && interfaceMethods[name] {
 						exported = true
 					}
 
@@ -409,10 +415,13 @@ func ExtractScoped(root string, sourceFiles map[string]bool) (*Result, error) {
 	})
 
 	markPluginLookupSymbols(result, reachabilityFiles)
+	markPluginPackages(result, reachabilityFiles)
 	typeImporter := newProjectSourceImporter(root, modulePath, fset, reachabilityFiles, newHostStdlibImporter(fset))
 	if project, ok := typeImporter.(*projectSourceImporter); ok {
 		project.incompleteDirs = incompleteDirs
 		project.sourceFiles = sourceFiles
+		project.useDependencies()
+		project.findTreeModules(reachabilityFiles)
 		for importPath, dir := range project.dirs {
 			if !project.ambiguous[importPath] {
 				pkgDirs[importPath] = dir
@@ -426,9 +435,14 @@ func ExtractScoped(root string, sourceFiles map[string]bool) (*Result, error) {
 		appendUniqueTypedSymbols(result, typedRefs, typedCalls)
 	}
 	// The import-path prefix allowed by internal/ can contain other modules.
-	// Exported symbols remain roots even when every file in this module is scanned.
+	// Exported symbols remain roots unless the module's host puts all of those
+	// modules inside this tree.
 	if proofComplete {
-		markFunctionReachability(result, reachabilityFiles, fset, modulePath, typeImporter)
+		if project, ok := typeImporter.(*projectSourceImporter); ok {
+			markPrivateExports(result, reachabilityFiles, root, modulePath, project)
+		}
+		markFunctionReachability(result, reachabilityFiles, fset, root, modulePath, typeImporter)
+		settlePrivateExports(result, reachabilityFiles, root)
 		appendUninstantiatedTestMethods(result, reachabilityFiles, fset, incompleteDirs)
 	}
 	markReferencedInterfaceMethods(result, projectInterfaceMethods)

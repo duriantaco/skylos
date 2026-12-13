@@ -1,0 +1,241 @@
+{
+  "language": "swift",
+  "finds": "dead_code",
+  "file": "Sources/{cell}.swift",
+  "extra_files": {
+    "Package.swift": "// swift-tools-version:5.5\nimport PackageDescription\nlet package = Package(name: \"shapes\")\n"
+  },
+  "program": "import Foundation\n\n{define}\n\nprivate func run_{cell}(_ on: Bool, _ items: [Int]) -> Any {\n{body}\n}\n\nlet result_{cell} = run_{cell}(true, [1])\nprint(result_{cell})\n",
+  "indent": "    ",
+  "uses": {
+    "function": {
+      "define": [
+        "private func target_{cell}(_ v: Int) -> Int { return v }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "recursive_function": {
+      "define": [
+        "private func target_{cell}(_ v: Int) -> Int { return v > 0 ? target_{cell}(v - 1) : v }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    }
+  },
+  "shapes": {
+    "call": {
+      "report": false,
+      "code": [
+        "return <ref>(1)"
+      ]
+    },
+    "value": {
+      "report": false,
+      "code": [
+        "return items.map(<ref>)"
+      ]
+    },
+    "alias": {
+      "report": false,
+      "code": [
+        "let act = <ref>",
+        "return act(1)"
+      ]
+    },
+    "condition": {
+      "report": false,
+      "code": [
+        "if <ref>(1) > 0 { return 1 }",
+        "return 2"
+      ]
+    },
+    "guard": {
+      "report": false,
+      "code": [
+        "guard <ref>(1) > 0 else { return 1 }",
+        "return 2"
+      ]
+    },
+    "ternary": {
+      "report": false,
+      "code": [
+        "return on ? <ref>(1) : 2"
+      ]
+    },
+    "switch_value": {
+      "report": false,
+      "code": [
+        "switch <ref>(1) { case 1: return 1; default: return 2 }"
+      ]
+    },
+    "switch_body": {
+      "report": false,
+      "code": [
+        "switch on { case true: return <ref>(1); default: return 2 }"
+      ]
+    },
+    "switch_where": {
+      "report": false,
+      "code": [
+        "switch items.count { case let n where <ref>(n) > 0: return 1; default: return 2 }"
+      ]
+    },
+    "closure_body": {
+      "report": false,
+      "code": [
+        "return items.map { <ref>($0) }"
+      ]
+    },
+    "closure_named": {
+      "report": false,
+      "code": [
+        "return items.map { v in <ref>(v) }"
+      ]
+    },
+    "interpolated": {
+      "report": false,
+      "code": [
+        "return \"a\\(<ref>(1))\""
+      ]
+    },
+    "for_source": {
+      "report": false,
+      "code": [
+        "for i in 0..<<ref>(1) { print(i) }",
+        "return 1"
+      ]
+    },
+    "for_where": {
+      "report": false,
+      "code": [
+        "for i in items where <ref>(i) > 0 { print(i) }",
+        "return 1"
+      ]
+    },
+    "while_test": {
+      "report": false,
+      "code": [
+        "while <ref>(1) < 0 { print(1) }",
+        "return 1"
+      ]
+    },
+    "deferred": {
+      "report": false,
+      "code": [
+        "defer { _ = <ref>(1) }",
+        "return 1"
+      ]
+    },
+    "nested_function": {
+      "report": false,
+      "code": [
+        "func inner() -> Int { return <ref>(1) }",
+        "return inner()"
+      ]
+    },
+    "coalesced": {
+      "report": false,
+      "code": [
+        "return Optional<Int>.none ?? <ref>(1)"
+      ]
+    },
+    "array_element": {
+      "report": false,
+      "code": [
+        "return [<ref>(1)]"
+      ]
+    },
+    "dictionary_value": {
+      "report": false,
+      "code": [
+        "return [\"a\": <ref>(1)]"
+      ]
+    },
+    "tuple": {
+      "report": false,
+      "code": [
+        "return (<ref>(1), 2)"
+      ]
+    },
+    "index": {
+      "report": false,
+      "code": [
+        "return items[<ref>(0)]"
+      ]
+    },
+    "negated": {
+      "report": false,
+      "code": [
+        "return -<ref>(1)"
+      ]
+    },
+    "argument": {
+      "report": false,
+      "code": [
+        "return max(<ref>(1), 2)"
+      ]
+    },
+    "nested_call": {
+      "report": false,
+      "code": [
+        "return <ref>(<ref>(1))"
+      ]
+    },
+    "catch_body": {
+      "report": false,
+      "code": [
+        "do { throw NSError() } catch { return <ref>(1) }"
+      ]
+    },
+    "no_mention": {
+      "report": true,
+      "code": [
+        "return 1"
+      ]
+    },
+    "line_comment": {
+      "report": true,
+      "code": [
+        "// <name>(1) was here",
+        "return 1"
+      ]
+    },
+    "block_comment": {
+      "report": true,
+      "code": [
+        "/* <name>(1) */ return 1"
+      ]
+    },
+    "string": {
+      "report": true,
+      "code": [
+        "return \"the <name> is gone\""
+      ]
+    },
+    "own_variable": {
+      "report": true,
+      "code": [
+        "let <name> = 1",
+        "return <name>"
+      ]
+    },
+    "own_parameter": {
+      "report": true,
+      "code": [
+        "return items.map { <name> in <name> }"
+      ]
+    },
+    "own_loop_variable": {
+      "report": true,
+      "code": [
+        "for <name> in items { print(<name>) }",
+        "return 1"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [],
+    "false_alarm": []
+  }
+}

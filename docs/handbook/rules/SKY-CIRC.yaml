@@ -14,12 +14,11 @@ gate:
     `skylos . --gate --strict` fails on it, as on any finding.
 
 what_it_is: >-
-  A circular dependency is a loop of imports: module A imports B and B
-  imports A, directly or through other modules. SKY-CIRC reports each loop
-  of module-level Python imports and each group of JavaScript or TypeScript
-  files whose load-time imports form loops. JSON and SARIF reports identify
-  the contributing import sites. A diff scan includes the finding when a
-  changed line matches one of those sites.
+  A circular dependency occurs when module A imports B and B imports A,
+  directly or through other modules. SKY-CIRC reports each loop of
+  load-time Python imports and each group of JavaScript or TypeScript
+  files whose load-time imports form loops. JSON and SARIF identify the
+  import sites that determine whether a diff scan includes the finding.
 
 why_it_matters: >-
   Python runs a module while importing it, so in a loop one module is
@@ -111,6 +110,14 @@ how_skylos_decides:
     inside functions, classes, `if TYPE_CHECKING:` blocks or `try` blocks
     are not read.
   - >-
+    Run Skylos on Python 3.15 or newer to parse `lazy import` and
+    `lazy from`. A deferred import counts toward a cycle if the module
+    reads its binding directly during initialization, for example in a
+    function default. A read inside a function body can wait until later.
+    Skylos also recognizes a preceding literal list, tuple or set in
+    `__lazy_modules__`. For `from` imports it matches the absolute name
+    of the module after `from`.
+  - >-
     Keeps imports that resolve to a module of the scanned project. Within
     one top-level package each edge goes to the exact module; an import into
     another top-level package of the project counts as an edge to that
@@ -188,6 +195,10 @@ false_alarms_and_suppression:
       blocks or conditional blocks, and loops that cross from one language
       to another. A JS/TS import whose bindings are used only as types,
       without the `type` keyword, still counts as an edge.
+    - >-
+      Calls during initialization can resolve lazy imports indirectly.
+      Skylos checks direct reads and does not follow those calls or
+      evaluate runtime changes to lazy import settings.
   suppress:
     - check:
         kind: example

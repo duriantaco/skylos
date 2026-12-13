@@ -314,6 +314,61 @@ def test_relevant_marker_beyond_input_cap_is_reported_incomplete(monkeypatch):
     assert result.issues == ("credential_record_text_limit",)
 
 
+@pytest.mark.parametrize(
+    "words",
+    [
+        '"tz": "Asia/Tokyo", "region": "Southeast Asia", "country": "Malaysia"',
+        '"merges": ["akia", "asia", "ASIAN", "AKIAkia"]',
+    ],
+)
+def test_ordinary_words_like_asia_do_not_make_large_text_incomplete(monkeypatch, words):
+    monkeypatch.setattr(credentials, "MAX_RECORD_TEXT", 32)
+    result = credentials.scan_credential_records("{" + words + ', "pad": "' + "a" * 256 + '"}')
+    assert result.matches == ()
+    assert result.issues == ()
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "AKIA" + "Q" * 16,
+        "ASIA" + "Z9" * 8,
+        '"AWS_SECRET_ACCESS_KEY": "x"',
+        '"private_key" : "x"',
+        '\\"secretAccessKey\\": \\"x',
+        "SECRETACCESSKEY = x",
+        "accountkey=x",
+    ],
+)
+def test_a_key_shaped_id_or_credential_field_beyond_the_cap_is_still_incomplete(monkeypatch, marker):
+    monkeypatch.setattr(credentials, "MAX_RECORD_TEXT", 32)
+    result = credentials.scan_credential_records("a" * 256 + " " + marker)
+    assert result.matches == ()
+    assert result.issues == ("credential_record_text_limit",)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        '"private_key": 999, "aws_secret_access_key": 12, "secretAccessKey": null',
+        '"AccountKey": 7, "accountkey": true, "private_key": ["x"]',
+    ],
+)
+def test_credential_field_names_without_string_values_do_not_make_large_text_incomplete(
+    monkeypatch, fields
+):
+    monkeypatch.setattr(credentials, "MAX_RECORD_TEXT", 32)
+    result = credentials.scan_credential_records("{" + fields + ', "pad": "' + "a" * 256 + '"}')
+    assert result.matches == ()
+    assert result.issues == ()
+
+
+def test_every_aws_secret_field_name_is_a_hint_so_no_record_depends_on_the_key_id_hint():
+    for name in credentials._AWS_FIELDS["secret"]:
+        assert credentials._CREDENTIAL_HINT.search(f'"{name}": "value"'), name
+        assert credentials._CREDENTIAL_HINT.search(f"{name} = value"), name
+
+
 def _google(private_key=None, **changes):
     return {
         "type": "service_account",

@@ -84,20 +84,28 @@ def test_workspace_dead_cycle_and_used_callbacks(
     assert all(row["listing"]["listed"] for row in result["unused_functions"])
 
 
-def test_workspace_excluded_provider_does_not_prove_private_cycle(
+# Nothing outside package main can call these, whatever the scan leaves out.
+PRIVATE_AND_UNUSED = {
+    ("application/main.go", "alpha", 5),
+    ("application/main.go", "beta", 6),
+    ("application/main.go", "orphan", 7),
+}
+
+
+def test_workspace_excluded_provider_keeps_the_callback_it_receives(
     tmp_path, monkeypatch
 ):
     monkeypatch.setenv("GOWORK", "")
     root = _workspace(tmp_path / "workspace")
     result = _scan(root, exclude_folders=["provider"])
-    assert _unused(result, root) == {("application/main.go", "orphan", 7)}
+    assert _unused(result, root) == PRIVATE_AND_UNUSED
 
 
 def test_workspace_scan_of_one_module_never_reads_outside_scope(tmp_path, monkeypatch):
     monkeypatch.setenv("GOWORK", "")
     root = _workspace(tmp_path / "workspace")
     result = _scan(root / "application")
-    assert _unused(result, root) == {("application/main.go", "orphan", 7)}
+    assert _unused(result, root) == PRIVATE_AND_UNUSED
 
 
 def test_omitted_package_member_preserves_unknown_consumers(tmp_path, monkeypatch):
@@ -135,8 +143,11 @@ def test_go_source_scope_cache_keeps_full_and_partial_inventories_separate(
     monkeypatch.setenv("GOWORK", "")
     root = _workspace(tmp_path / "workspace")
     main, api = root / "application/main.go", root / "provider/bridge/api.go"
+    sibling = root / "application/sibling.go"
+    sibling.write_text("package main\n")
+    everything = tuple(str(path) for path in (main, sibling, api))
     clear_go_cache()
-    full = scan_go_file(main, {}, go_scan_scope=(str(root), (str(main), str(api))))
+    full = scan_go_file(main, {}, go_scan_scope=(str(root), everything))
     partial = scan_go_file(main, {}, go_scan_scope=(str(root), (str(main),)))
     full_defs, partial_defs = (
         {d.name: d for d in full[0]},

@@ -90,10 +90,10 @@ def _tagging_keys(
     if keys:
         return keys
     nested = {}
-    for stmt in node.body:
+    for stmt in _own_body_nodes(node):
         if isinstance(stmt, _FUNCTION_NODES):
             nested[stmt.name] = stmt
-    for stmt in node.body:
+    for stmt in _own_body_nodes(node):
         if (
             isinstance(stmt, ast.Return)
             and isinstance(stmt.value, ast.Name)

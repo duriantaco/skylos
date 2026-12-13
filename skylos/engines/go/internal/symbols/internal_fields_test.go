@@ -3,7 +3,7 @@ package symbols
 import "testing"
 
 func TestInternalPackageExportedDeadCode(t *testing.T) {
-	t.Run("module scans preserve internal exports and still prove private dead code", func(t *testing.T) {
+	t.Run("module scans prove unused internal exports and private dead code", func(t *testing.T) {
 		root := t.TempDir()
 		writeTestFile(t, root, "go.mod", "module example.com/app\n\ngo 1.22\n")
 		writeTestFile(t, root, "main.go", `package main
@@ -42,11 +42,10 @@ func TestIt(t *testing.T) { priv.TestedOnly() }
 		for _, d := range res.Defs {
 			defs[d.Name] = d
 		}
-		if d := defs["internal/priv.ExternalEntry"]; !d.IsExported || d.Reachability != "reachable" {
-			t.Errorf("ExternalEntry = %+v, want exported and reachable", d)
-		}
-		if d := defs["internal/priv.externalHelper"]; d.Reachability != "reachable" {
-			t.Errorf("externalHelper = %+v, want reachable through exported API", d)
+		for _, name := range []string{"ExternalEntry", "externalHelper", "LiveSvc.ExternalIfaceMethod"} {
+			if d := defs["internal/priv."+name]; !unused(d) {
+				t.Errorf("%s = %+v, want unused: nothing in the repository calls it", name, d)
+			}
 		}
 		if d := defs["internal/priv.deadChain"]; d.Reachability != "unreachable" {
 			t.Errorf("deadChain = %+v, want unreachable", d)
@@ -65,9 +64,6 @@ func TestIt(t *testing.T) { priv.TestedOnly() }
 		}
 		if d := defs["internal/priv.DeadType"]; !d.IsExported {
 			t.Errorf("DeadType should stay exported inside internal/")
-		}
-		if d := defs["internal/priv.LiveSvc.ExternalIfaceMethod"]; !d.IsExported {
-			t.Errorf("exported method in internal/ must stay conservative for external interfaces: %+v", d)
 		}
 	})
 
@@ -111,8 +107,8 @@ func TrulyDead() int { return 2 }
 		if d := defs["internal/priv.UsedByIncomplete"]; d.Reachability != "reachable" {
 			t.Errorf("UsedByIncomplete = %+v, want reachable when called by incomplete pkg", d)
 		}
-		if d := defs["internal/priv.TrulyDead"]; !d.IsExported || d.Reachability != "reachable" {
-			t.Errorf("TrulyDead = %+v, want conservatively reachable", d)
+		if d := defs["internal/priv.TrulyDead"]; !unused(d) {
+			t.Errorf("TrulyDead = %+v, want unused", d)
 		}
 	})
 }
@@ -269,5 +265,93 @@ func main() {
 				t.Errorf("want only box.unread, got %v", fields)
 			}
 		})
+	}
+}
+
+func TestStructFieldsReachingInterfacesStayLive(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "go.mod", "module example.com/fields\n\ngo 1.22\n")
+	writeTestFile(t, root, "main.go", `package main
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+)
+
+type header struct {
+	magic   uint32
+	version uint16
+}
+
+type snapshot struct {
+	user  string
+	stage int
+}
+
+type opError struct {
+	op   string
+	code int
+}
+
+func (e opError) Error() string { return "operation failed" }
+
+var errTimeout error = opError{op: "read", code: 1}
+
+type member struct{ id int }
+
+type wrapped struct{ inner nested }
+type nested struct{ depth int }
+
+type handler struct {
+	served int
+	unread int
+}
+
+func (h *handler) Write(p []byte) (int, error) { h.served++; return len(p), nil }
+
+type tracker struct {
+	count int
+	note  string
+}
+
+func newErr(code int) error { return opError{op: "write", code: code} }
+
+func describe[T any](v T) string { return fmt.Sprint(v) }
+
+func main() {
+	_ = binary.Write(os.Stdout, binary.BigEndian, header{magic: 1, version: 2})
+	fmt.Printf("%+v\n", &snapshot{user: "a", stage: 1})
+	println(errors.Is(newErr(2), errTimeout))
+	println(slices.Contains([]member{{id: 1}}, member{id: 2}))
+	println(describe(wrapped{inner: nested{depth: 1}}))
+	var w io.Writer = &handler{unread: 1}
+	_, _ = w.Write(nil)
+	t := tracker{note: "never read"}
+	t.count++
+	println(t.count)
+}
+`)
+	result, err := Extract(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := map[string]bool{}
+	for _, def := range result.Defs {
+		if def.Type == "variable" && def.Reachability == "unreachable" {
+			fields[def.Name] = true
+		}
+	}
+	want := map[string]bool{"handler.unread": true, "tracker.note": true}
+	if len(fields) != len(want) {
+		t.Errorf("want only %v, got %v", want, fields)
+	}
+	for name := range want {
+		if !fields[name] {
+			t.Errorf("%s should stay reported, got %v", name, fields)
+		}
 	}
 }

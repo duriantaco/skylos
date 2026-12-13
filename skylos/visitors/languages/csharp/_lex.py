@@ -5,6 +5,31 @@ from dataclasses import dataclass
 from typing import Iterator
 
 
+def _nested_generic_arguments(depth: int) -> str:
+    inner = r"[^<>;{}=]*"
+    pattern = rf"<{inner}>"
+    for _ in range(depth):
+        pattern = rf"<{inner}(?:{pattern}{inner})*>"
+    return pattern
+
+
+GENERIC_ARGUMENTS = _nested_generic_arguments(3)
+# Words that start or join statements, patterns and queries: ``or Circle;`` and
+# ``select total;`` declare nothing.
+_NOT_A_TYPE = (
+    r"(?!(?:and|as|ascending|await|break|by|case|continue|default|descending|do|else|"
+    r"equals|fixed|for|foreach|from|goto|group|if|in|into|is|join|let|lock|new|not|on|"
+    r"or|orderby|out|return|select|switch|throw|using|when|where|while|yield)\b)"
+)
+# ``Dictionary<string, List<int>>[]?`` or ``(int left, int right)``.
+TYPE_NAME = (
+    _NOT_A_TYPE
+    + rf"(?:\([^;{{}}()]+\)|[A-Za-z_]\w*(?:{GENERIC_ARGUMENTS})?"
+    + rf"(?:(?:\.|::)[A-Za-z_]\w*(?:{GENERIC_ARGUMENTS})?)*)"
+    + r"(?:\?|\*|\[[,\s]*\])*"
+)
+
+
 _METHOD_RE = re.compile(
     r"(?m)(?:^|(?<=[;{}]))\s*(?P<attrs>(?:\[[^\]\n]+\]\s*)*)"
     r"(?P<mods>(?:(?:public|private|protected|internal|static|async|virtual|override|sealed|abstract|extern|partial|unsafe|new)\s+)*)"
@@ -18,13 +43,17 @@ _PLAIN_TOKEN_RE = re.compile(
     r"""
     //[^\n]*
     |/\*.*?\*/
-    |(?:\$@|@\$|@|\$)?"(?:""|\\.|[^"\\])*"
-    |'(?:\\.|[^'\\])*'
+    |(?:\$@|@\$|@)"(?:""|[^"])*"
+    |\$?"(?:\\.|[^"\\\n])*"
+    |'(?:\\.|[^'\\\n])*'
+    |^[ \t]*\#[ \t]*(?:region|endregion|error|warning|pragma|line)\b[^\n]*
     """,
-    re.DOTALL | re.VERBOSE,
+    re.DOTALL | re.VERBOSE | re.MULTILINE,
 )
 _RAW_START_RE = re.compile(r'(?<!\$)(?P<dollars>\$*)(?P<quotes>"{3,})')
 _MAX_RAW_NESTING = 32
+# ``@event`` is the name ``event``.
+_VERBATIM_NAME_RE = re.compile(r"(?<!\w)@(?=[A-Za-z_])")
 
 
 @dataclass(frozen=True)
@@ -148,7 +177,7 @@ def mask_comments_and_strings(source: str) -> str:
     chars = list(source)
     for token in _TOKEN_RE.finditer(source):
         chars[token.start() : token.end()] = _mask_token(token)
-    return "".join(chars)
+    return _VERBATIM_NAME_RE.sub(" ", "".join(chars))
 
 
 def _mask_token(match: _TokenMatch) -> str:

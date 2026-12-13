@@ -1,0 +1,852 @@
+{
+  "language": "python",
+  "finds": "dead_code",
+  "file": "{cell}.py",
+  "extra_files": {
+    "README.md": "shapes\n"
+  },
+  "program": "import functools\n\n{define}\n\n\ndef run_{cell}(on, items, other):\n{body}\n\n\nprint(run_{cell}(True, [1], None), functools)\n",
+  "indent": "    ",
+  "uses": {
+    "function": {
+      "define": [
+        "def target_{cell}(value=1):",
+        "    return value"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "async_function": {
+      "define": [
+        "async def target_{cell}(value=1):",
+        "    return value"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "recursive_function": {
+      "define": [
+        "def target_{cell}(value=1):",
+        "    return value and target_{cell}(value - 1)"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "decorated_function": {
+      "define": [
+        "@functools.lru_cache(maxsize=None)",
+        "def target_{cell}(value=1):",
+        "    return value"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "class": {
+      "define": [
+        "class Target_{cell}:",
+        "    size = 1",
+        "",
+        "    def __init__(self, value=1):",
+        "        self.value = value"
+      ],
+      "ref": "Target_{cell}",
+      "name": "Target_{cell}"
+    },
+    "method": {
+      "define": [
+        "class Box_{cell}:",
+        "    def target_{cell}(self, value=1):",
+        "        return self, value",
+        "",
+        "",
+        "print(Box_{cell}())"
+      ],
+      "ref": "Box_{cell}().target_{cell}",
+      "name": "target_{cell}",
+      "not_for": [
+        "quoted_hint"
+      ]
+    },
+    "class_method": {
+      "define": [
+        "class Box_{cell}:",
+        "    @classmethod",
+        "    def target_{cell}(cls, value=1):",
+        "        return cls, value",
+        "",
+        "",
+        "print(Box_{cell}())"
+      ],
+      "ref": "Box_{cell}.target_{cell}",
+      "name": "target_{cell}",
+      "not_for": [
+        "quoted_hint"
+      ]
+    },
+    "static_method": {
+      "define": [
+        "class Box_{cell}:",
+        "    @staticmethod",
+        "    def target_{cell}(value=1):",
+        "        return value",
+        "",
+        "",
+        "print(Box_{cell}())"
+      ],
+      "ref": "Box_{cell}.target_{cell}",
+      "name": "target_{cell}",
+      "not_for": [
+        "quoted_hint"
+      ]
+    },
+    "property": {
+      "define": [
+        "class Box_{cell}:",
+        "    @property",
+        "    def target_{cell}(self):",
+        "        return print",
+        "",
+        "",
+        "print(Box_{cell}())"
+      ],
+      "ref": "Box_{cell}().target_{cell}",
+      "name": "target_{cell}",
+      "not_for": [
+        "quoted_hint"
+      ]
+    },
+    "variable": {
+      "define": [
+        "target_{cell} = len"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "constant": {
+      "define": [
+        "TARGET_{cell} = len"
+      ],
+      "ref": "TARGET_{cell}",
+      "name": "TARGET_{cell}"
+    },
+    "import": {
+      "define": [
+        "import json as target_{cell}"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "reported_as": "json"
+    },
+    "from_import": {
+      "define": [
+        "from json import dumps as target_{cell}"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "reported_as": "dumps"
+    },
+    "plain_import": {
+      "define": [
+        "import target_{cell}"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    }
+  },
+  "shapes": {
+    "call": {
+      "report": false,
+      "code": [
+        "return <ref>()"
+      ]
+    },
+    "value": {
+      "report": false,
+      "code": [
+        "return <ref>"
+      ]
+    },
+    "alias": {
+      "report": false,
+      "code": [
+        "act = <ref>",
+        "return act()"
+      ]
+    },
+    "alias_in_branch": {
+      "report": false,
+      "code": [
+        "act = print",
+        "if on:",
+        "    act = <ref>",
+        "return act()"
+      ]
+    },
+    "tuple_assignment": {
+      "report": false,
+      "code": [
+        "act, rest = <ref>, 1",
+        "return act(rest)"
+      ]
+    },
+    "walrus": {
+      "report": false,
+      "code": [
+        "if act := <ref>:",
+        "    return act()",
+        "return None"
+      ]
+    },
+    "condition": {
+      "report": false,
+      "code": [
+        "if <ref>:",
+        "    return 1",
+        "return 2"
+      ]
+    },
+    "elif_condition": {
+      "report": false,
+      "code": [
+        "if on:",
+        "    return 1",
+        "elif <ref>:",
+        "    return 2",
+        "return 3"
+      ]
+    },
+    "while_condition": {
+      "report": false,
+      "code": [
+        "while <ref>():",
+        "    pass"
+      ]
+    },
+    "ternary": {
+      "report": false,
+      "code": [
+        "return (<ref> if on else print)()"
+      ]
+    },
+    "boolean": {
+      "report": false,
+      "code": [
+        "return on and <ref>()"
+      ]
+    },
+    "comparison": {
+      "report": false,
+      "code": [
+        "return other == <ref>"
+      ]
+    },
+    "in_try": {
+      "report": false,
+      "code": [
+        "try:",
+        "    return <ref>()",
+        "except ValueError:",
+        "    raise"
+      ]
+    },
+    "in_except": {
+      "report": false,
+      "code": [
+        "try:",
+        "    return items[9]",
+        "except IndexError:",
+        "    return <ref>()"
+      ]
+    },
+    "in_finally": {
+      "report": false,
+      "code": [
+        "try:",
+        "    return items[9]",
+        "finally:",
+        "    <ref>()"
+      ]
+    },
+    "in_try_else": {
+      "report": false,
+      "code": [
+        "try:",
+        "    items.pop()",
+        "except IndexError:",
+        "    return 1",
+        "else:",
+        "    return <ref>()"
+      ]
+    },
+    "except_type": {
+      "report": false,
+      "code": [
+        "try:",
+        "    return items[9]",
+        "except <ref>:",
+        "    return 1"
+      ]
+    },
+    "in_with": {
+      "report": false,
+      "code": [
+        "with open('x') as handle:",
+        "    return <ref>(handle)"
+      ]
+    },
+    "with_item": {
+      "report": false,
+      "code": [
+        "with <ref>() as handle:",
+        "    return handle"
+      ]
+    },
+    "in_for": {
+      "report": false,
+      "code": [
+        "for item in items:",
+        "    <ref>(item)"
+      ]
+    },
+    "for_iterable": {
+      "report": false,
+      "code": [
+        "for item in <ref>():",
+        "    print(item)"
+      ]
+    },
+    "for_else": {
+      "report": false,
+      "code": [
+        "for item in items:",
+        "    print(item)",
+        "else:",
+        "    <ref>()"
+      ]
+    },
+    "match_subject": {
+      "report": false,
+      "code": [
+        "match <ref>():",
+        "    case 1:",
+        "        return 1"
+      ]
+    },
+    "match_guard": {
+      "report": false,
+      "code": [
+        "match on:",
+        "    case 1 if <ref>():",
+        "        return 1"
+      ]
+    },
+    "match_body": {
+      "report": false,
+      "code": [
+        "match on:",
+        "    case 1:",
+        "        return <ref>()"
+      ]
+    },
+    "list_comprehension": {
+      "report": false,
+      "code": [
+        "return [<ref>(item) for item in items]"
+      ]
+    },
+    "comprehension_filter": {
+      "report": false,
+      "code": [
+        "return [item for item in items if <ref>(item)]"
+      ]
+    },
+    "comprehension_source": {
+      "report": false,
+      "code": [
+        "return {item for item in <ref>()}"
+      ]
+    },
+    "dict_comprehension": {
+      "report": false,
+      "code": [
+        "return {item: <ref>(item) for item in items}"
+      ]
+    },
+    "generator": {
+      "report": false,
+      "code": [
+        "return sum(<ref>(item) for item in items)"
+      ]
+    },
+    "lambda": {
+      "report": false,
+      "code": [
+        "return list(map(lambda item: <ref>(item), items))"
+      ]
+    },
+    "nested_function": {
+      "report": false,
+      "code": [
+        "def inner():",
+        "    return <ref>()",
+        "",
+        "return inner()"
+      ]
+    },
+    "nested_class": {
+      "report": false,
+      "code": [
+        "class Inner:",
+        "    hook = <ref>",
+        "",
+        "return Inner"
+      ]
+    },
+    "nested_class_method": {
+      "report": false,
+      "code": [
+        "class Inner:",
+        "    def run(self):",
+        "        return <ref>()",
+        "",
+        "return Inner().run()"
+      ]
+    },
+    "default_argument": {
+      "report": false,
+      "code": [
+        "def inner(act=<ref>):",
+        "    return act()",
+        "",
+        "return inner()"
+      ]
+    },
+    "lambda_default": {
+      "report": false,
+      "code": [
+        "return (lambda act=<ref>: act())()"
+      ]
+    },
+    "decorator": {
+      "report": false,
+      "code": [
+        "@<ref>",
+        "def inner():",
+        "    return 1",
+        "",
+        "return inner"
+      ]
+    },
+    "decorator_argument": {
+      "report": false,
+      "code": [
+        "@functools.wraps(<ref>)",
+        "def inner():",
+        "    return 1",
+        "",
+        "return inner"
+      ]
+    },
+    "fstring": {
+      "report": false,
+      "code": [
+        "return f'{<ref>()}'"
+      ]
+    },
+    "fstring_nested": {
+      "report": false,
+      "code": [
+        "return f\"{f'{<ref>()}'}\""
+      ]
+    },
+    "fstring_width": {
+      "report": false,
+      "code": [
+        "return f'{on:{<ref>()}}'"
+      ]
+    },
+    "percent_format": {
+      "report": false,
+      "code": [
+        "return '%s' % <ref>()"
+      ]
+    },
+    "in_list": {
+      "report": false,
+      "code": [
+        "return [<ref>][0]()"
+      ]
+    },
+    "in_tuple": {
+      "report": false,
+      "code": [
+        "return (<ref>, 1)[0]()"
+      ]
+    },
+    "in_set": {
+      "report": false,
+      "code": [
+        "return {<ref>}"
+      ]
+    },
+    "dict_value": {
+      "report": false,
+      "code": [
+        "return {'a': <ref>}['a']()"
+      ]
+    },
+    "dict_key": {
+      "report": false,
+      "code": [
+        "return {<ref>: 1}"
+      ]
+    },
+    "index": {
+      "report": false,
+      "code": [
+        "return other[<ref>]"
+      ]
+    },
+    "slice": {
+      "report": false,
+      "code": [
+        "return items[<ref>():]"
+      ]
+    },
+    "starred": {
+      "report": false,
+      "code": [
+        "return print(*<ref>())"
+      ]
+    },
+    "double_starred": {
+      "report": false,
+      "code": [
+        "return dict(**<ref>())"
+      ]
+    },
+    "argument": {
+      "report": false,
+      "code": [
+        "return map(<ref>, items)"
+      ]
+    },
+    "keyword_argument": {
+      "report": false,
+      "code": [
+        "return sorted(items, key=<ref>)"
+      ]
+    },
+    "partial": {
+      "report": false,
+      "code": [
+        "return functools.partial(<ref>, 1)"
+      ]
+    },
+    "attribute_of_it": {
+      "report": false,
+      "code": [
+        "return <ref>.__name__"
+      ]
+    },
+    "stored_on_object": {
+      "report": false,
+      "code": [
+        "other.hook = <ref>"
+      ]
+    },
+    "stored_in_mapping": {
+      "report": false,
+      "code": [
+        "other['x'] = <ref>"
+      ]
+    },
+    "appended": {
+      "report": false,
+      "code": [
+        "items.append(<ref>)",
+        "return items"
+      ]
+    },
+    "yielded": {
+      "report": false,
+      "code": [
+        "yield <ref>"
+      ]
+    },
+    "yield_from": {
+      "report": false,
+      "code": [
+        "yield from <ref>()"
+      ]
+    },
+    "asserted": {
+      "report": false,
+      "code": [
+        "assert <ref>()"
+      ]
+    },
+    "raised": {
+      "report": false,
+      "code": [
+        "raise <ref>()"
+      ]
+    },
+    "raise_cause": {
+      "report": false,
+      "code": [
+        "raise ValueError() from <ref>()"
+      ]
+    },
+    "deleted_item": {
+      "report": false,
+      "code": [
+        "del other[<ref>()]"
+      ]
+    },
+    "augmented": {
+      "report": false,
+      "code": [
+        "on += <ref>()",
+        "return on"
+      ]
+    },
+    "global_statement": {
+      "report": false,
+      "code": [
+        "global other_{cell}",
+        "other_{cell} = <ref>()"
+      ]
+    },
+    "dispatch_table": {
+      "report": false,
+      "code": [
+        "table = {}",
+        "table['a'] = <ref>",
+        "return table[on]()"
+      ]
+    },
+    "awaited_inner": {
+      "report": false,
+      "code": [
+        "async def inner():",
+        "    return await <ref>()",
+        "",
+        "return inner()"
+      ]
+    },
+    "async_for_inner": {
+      "report": false,
+      "code": [
+        "async def inner():",
+        "    async for item in <ref>():",
+        "        print(item)",
+        "",
+        "return inner()"
+      ]
+    },
+    "async_with_inner": {
+      "report": false,
+      "code": [
+        "async def inner():",
+        "    async with <ref>():",
+        "        pass",
+        "",
+        "return inner()"
+      ]
+    },
+    "type_hint": {
+      "report": false,
+      "code": [
+        "def inner(value: <ref>) -> None:",
+        "    return value",
+        "",
+        "return inner(1)"
+      ]
+    },
+    "quoted_hint": {
+      "report": false,
+      "code": [
+        "value: \"<ref>\" = on",
+        "return value"
+      ]
+    },
+    "cast": {
+      "report": false,
+      "code": [
+        "import typing",
+        "",
+        "return typing.cast(<ref>, on)"
+      ]
+    },
+    "subclass": {
+      "report": false,
+      "code": [
+        "class Inner(<ref>):",
+        "    pass",
+        "",
+        "return Inner()"
+      ]
+    },
+    "metaclass_keyword": {
+      "report": false,
+      "code": [
+        "class Inner(metaclass=<ref>):",
+        "    pass",
+        "",
+        "return Inner()"
+      ]
+    },
+    "isinstance": {
+      "report": false,
+      "code": [
+        "return isinstance(on, (int, <ref>))"
+      ]
+    },
+    "no_mention": {
+      "report": true,
+      "code": [
+        "return on"
+      ]
+    },
+    "comment": {
+      "report": true,
+      "code": [
+        "# <name>() was here",
+        "return on"
+      ]
+    },
+    "prose": {
+      "report": true,
+      "code": [
+        "return 'the <name> is gone'"
+      ]
+    },
+    "own_local": {
+      "report": true,
+      "code": [
+        "<name> = on",
+        "return <name>"
+      ]
+    },
+    "own_parameter": {
+      "report": true,
+      "code": [
+        "def inner(<name>):",
+        "    return <name>",
+        "",
+        "return inner(on)"
+      ]
+    },
+    "loop_variable": {
+      "report": true,
+      "code": [
+        "for <name> in items:",
+        "    print(<name>)"
+      ]
+    },
+    "comprehension_variable": {
+      "report": true,
+      "code": [
+        "return [<name> for <name> in items]"
+      ]
+    },
+    "with_variable": {
+      "report": true,
+      "code": [
+        "with open('x') as <name>:",
+        "    return <name>.read()"
+      ]
+    },
+    "except_variable": {
+      "report": true,
+      "code": [
+        "try:",
+        "    return items[9]",
+        "except IndexError as <name>:",
+        "    return str(<name>)"
+      ]
+    },
+    "lambda_parameter": {
+      "report": true,
+      "code": [
+        "return (lambda <name>: <name>)(on)"
+      ]
+    },
+    "own_nested_function": {
+      "report": true,
+      "code": [
+        "def <name>():",
+        "    return 1",
+        "",
+        "return <name>()"
+      ]
+    },
+    "keyword_name": {
+      "report": true,
+      "code": [
+        "return dict(<name>=1)"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [
+      "async_function/keyword_name",
+      "async_function/lambda_parameter",
+      "class/keyword_name",
+      "class/lambda_parameter",
+      "class_method/keyword_name",
+      "class_method/lambda_parameter",
+      "constant/comprehension_variable",
+      "constant/except_variable",
+      "constant/lambda_parameter",
+      "constant/loop_variable",
+      "constant/own_local",
+      "constant/own_nested_function",
+      "constant/own_parameter",
+      "constant/with_variable",
+      "decorated_function/keyword_name",
+      "decorated_function/lambda_parameter",
+      "from_import/lambda_parameter",
+      "function/keyword_name",
+      "function/lambda_parameter",
+      "import/lambda_parameter",
+      "method/keyword_name",
+      "method/lambda_parameter",
+      "method/prose",
+      "plain_import/lambda_parameter",
+      "property/comment",
+      "property/comprehension_variable",
+      "property/except_variable",
+      "property/keyword_name",
+      "property/lambda_parameter",
+      "property/loop_variable",
+      "property/no_mention",
+      "property/own_local",
+      "property/own_nested_function",
+      "property/own_parameter",
+      "property/prose",
+      "property/with_variable",
+      "recursive_function/comprehension_variable",
+      "recursive_function/except_variable",
+      "recursive_function/keyword_name",
+      "recursive_function/lambda_parameter",
+      "recursive_function/loop_variable",
+      "recursive_function/own_local",
+      "recursive_function/own_parameter",
+      "recursive_function/prose",
+      "recursive_function/with_variable",
+      "static_method/keyword_name",
+      "static_method/lambda_parameter",
+      "variable/comprehension_variable",
+      "variable/except_variable",
+      "variable/lambda_parameter",
+      "variable/loop_variable",
+      "variable/own_local",
+      "variable/own_nested_function",
+      "variable/own_parameter",
+      "variable/with_variable"
+    ],
+    "false_alarm": []
+  }
+}

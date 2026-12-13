@@ -1,0 +1,391 @@
+{
+  "language": "php",
+  "finds": "dead_code",
+  "file": "{cell}.php",
+  "extra_files": {},
+  "program": "<?php\n\n{define}\n\nfunction run_{cell}($on, $items) {\n{body}\n}\n\nrun_{cell}(true, [1]);\n",
+  "indent": "    ",
+  "uses": {
+    "function": {
+      "define": [
+        "function target_{cell}($v = 1) { return $v; }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "recursive_function": {
+      "define": [
+        "function target_{cell}($v = 1) { return $v ? target_{cell}($v - 1) : $v; }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    }
+  },
+  "shapes": {
+    "call": {
+      "report": false,
+      "code": [
+        "return <ref>(1);"
+      ]
+    },
+    "statement": {
+      "report": false,
+      "code": [
+        "<ref>(1);"
+      ]
+    },
+    "qualified_call": {
+      "report": false,
+      "code": [
+        "return \\<ref>(1);"
+      ]
+    },
+    "other_case": {
+      "report": false,
+      "code": [
+        "return strtoupper('a') . <ref> (1);"
+      ]
+    },
+    "callable_string": {
+      "report": false,
+      "code": [
+        "return call_user_func('<name>', 1);"
+      ]
+    },
+    "first_class": {
+      "report": false,
+      "code": [
+        "$act = <ref>(...);",
+        "return $act(1);"
+      ]
+    },
+    "mapped_string": {
+      "report": false,
+      "code": [
+        "return array_map('<name>', $items);"
+      ]
+    },
+    "variable_function": {
+      "report": false,
+      "code": [
+        "$act = '<name>';",
+        "return $act(1);"
+      ]
+    },
+    "condition": {
+      "report": false,
+      "code": [
+        "if (<ref>(1)) { return 1; }",
+        "return 2;"
+      ]
+    },
+    "elseif_condition": {
+      "report": false,
+      "code": [
+        "if ($on) { return 1; } elseif (<ref>(1)) { return 2; }",
+        "return 3;"
+      ]
+    },
+    "alternative_syntax": {
+      "report": false,
+      "code": [
+        "if ($on):",
+        "    return <ref>(1);",
+        "endif;"
+      ]
+    },
+    "ternary": {
+      "report": false,
+      "code": [
+        "return $on ? <ref>(1) : 2;"
+      ]
+    },
+    "short_ternary": {
+      "report": false,
+      "code": [
+        "return <ref>(1) ?: 2;"
+      ]
+    },
+    "coalesce": {
+      "report": false,
+      "code": [
+        "return $items['a'] ?? <ref>(1);"
+      ]
+    },
+    "match_value": {
+      "report": false,
+      "code": [
+        "return match (<ref>(1)) { 1 => 1, default => 2 };"
+      ]
+    },
+    "match_arm": {
+      "report": false,
+      "code": [
+        "return match ($on) { true => <ref>(1), default => 2 };"
+      ]
+    },
+    "switch_value": {
+      "report": false,
+      "code": [
+        "switch (<ref>(1)) { case 1: return 1; default: return 2; }"
+      ]
+    },
+    "switch_body": {
+      "report": false,
+      "code": [
+        "switch ($on) { case 1: return <ref>(1); default: return 2; }"
+      ]
+    },
+    "for_start": {
+      "report": false,
+      "code": [
+        "for ($i = <ref>(1); $i < 3; $i++) { echo $i; }"
+      ]
+    },
+    "for_test": {
+      "report": false,
+      "code": [
+        "for ($i = 0; $i < <ref>(1); $i++) { echo $i; }"
+      ]
+    },
+    "foreach_source": {
+      "report": false,
+      "code": [
+        "foreach (<ref>(1) as $item) { echo $item; }"
+      ]
+    },
+    "foreach_body": {
+      "report": false,
+      "code": [
+        "foreach ($items as $item) { <ref>($item); }"
+      ]
+    },
+    "while_test": {
+      "report": false,
+      "code": [
+        "while (<ref>(0)) { echo 1; }"
+      ]
+    },
+    "try_body": {
+      "report": false,
+      "code": [
+        "try { return <ref>(1); } catch (Exception $e) { return 1; }"
+      ]
+    },
+    "catch_body": {
+      "report": false,
+      "code": [
+        "try { return intdiv(1, 0); } catch (Error $e) { return <ref>(1); }"
+      ]
+    },
+    "finally_body": {
+      "report": false,
+      "code": [
+        "try { return 1; } finally { <ref>(1); }"
+      ]
+    },
+    "closure_body": {
+      "report": false,
+      "code": [
+        "$act = function ($v) { return <ref>($v); };",
+        "return $act(1);"
+      ]
+    },
+    "arrow_body": {
+      "report": false,
+      "code": [
+        "return array_map(fn($v) => <ref>($v), $items);"
+      ]
+    },
+    "anonymous_class": {
+      "report": false,
+      "code": [
+        "return (new class { public function go() { return <ref>(1); } })->go();"
+      ]
+    },
+    "argument": {
+      "report": false,
+      "code": [
+        "return strlen(<ref>(1));"
+      ]
+    },
+    "named_argument": {
+      "report": false,
+      "code": [
+        "return str_pad(string: <ref>(1), length: 3);"
+      ]
+    },
+    "spread_argument": {
+      "report": false,
+      "code": [
+        "return max(...<ref>($items));"
+      ]
+    },
+    "array_element": {
+      "report": false,
+      "code": [
+        "return [<ref>(1)];"
+      ]
+    },
+    "array_key": {
+      "report": false,
+      "code": [
+        "return [<ref>(1) => 1];"
+      ]
+    },
+    "index": {
+      "report": false,
+      "code": [
+        "return $items[<ref>(0)];"
+      ]
+    },
+    "echoed": {
+      "report": false,
+      "code": [
+        "echo <ref>(1), 'a';"
+      ]
+    },
+    "printed": {
+      "report": false,
+      "code": [
+        "print <ref>(1);"
+      ]
+    },
+    "concatenation": {
+      "report": false,
+      "code": [
+        "return 'a' . <ref>(1);"
+      ]
+    },
+    "negated": {
+      "report": false,
+      "code": [
+        "return !<ref>(1);"
+      ]
+    },
+    "cast": {
+      "report": false,
+      "code": [
+        "return (int) <ref>(1);"
+      ]
+    },
+    "silenced": {
+      "report": false,
+      "code": [
+        "return @<ref>(1);"
+      ]
+    },
+    "exited": {
+      "report": false,
+      "code": [
+        "if ($on) { exit(<ref>(1)); }"
+      ]
+    },
+    "thrown": {
+      "report": false,
+      "code": [
+        "throw new Exception(<ref>(1));"
+      ]
+    },
+    "static_value": {
+      "report": false,
+      "code": [
+        "static $n = null;",
+        "$n ??= <ref>(1);",
+        "return $n;"
+      ]
+    },
+    "yielded": {
+      "report": false,
+      "code": [
+        "yield <ref>(1);"
+      ]
+    },
+    "generator_delegation": {
+      "report": false,
+      "code": [
+        "yield from <ref>($items);"
+      ]
+    },
+    "nested_call": {
+      "report": false,
+      "code": [
+        "return <ref>(<ref>(1));"
+      ]
+    },
+    "instance_check": {
+      "report": false,
+      "code": [
+        "return <ref>(1) instanceof Countable;"
+      ]
+    },
+    "shutdown_hook": {
+      "report": false,
+      "code": [
+        "register_shutdown_function('<name>');"
+      ]
+    },
+    "no_mention": {
+      "report": true,
+      "code": [
+        "return $on;"
+      ]
+    },
+    "line_comment": {
+      "report": true,
+      "code": [
+        "// <name>(1) was here",
+        "return $on;"
+      ]
+    },
+    "hash_comment": {
+      "report": true,
+      "code": [
+        "# <name>(1) was here",
+        "return $on;"
+      ]
+    },
+    "block_comment": {
+      "report": true,
+      "code": [
+        "/* <name>(1) */ return $on;"
+      ]
+    },
+    "prose": {
+      "report": true,
+      "code": [
+        "return 'the <name> is gone';"
+      ]
+    },
+    "own_variable": {
+      "report": true,
+      "code": [
+        "$<name> = $on;",
+        "return $<name>;"
+      ]
+    },
+    "own_parameter": {
+      "report": true,
+      "code": [
+        "$act = fn($<name>) => $<name>;",
+        "return $act(1);"
+      ]
+    },
+    "own_loop_variable": {
+      "report": true,
+      "code": [
+        "foreach ($items as $<name>) { echo $<name>; }"
+      ]
+    },
+    "method_of_other": {
+      "report": true,
+      "code": [
+        "return $items->counter->run_other();"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [],
+    "false_alarm": []
+  }
+}

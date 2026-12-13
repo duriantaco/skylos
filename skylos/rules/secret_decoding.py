@@ -495,6 +495,7 @@ def decode_provider_views(
     max_decoded_bytes: int = 65_536,
     max_candidate_chars: int = 65_536,
     include_record_escapes: bool = False,
+    min_decoded_chars: int = 0,
 ) -> SecretDecodeResult:
     """Return decoded views that may contain a known provider signature.
 
@@ -529,6 +530,7 @@ def decode_provider_views(
     # Hints only route text to provider validators. Scheme/authority casing
     # must not lose a candidate; exact credential syntax remains their job.
     prefixes = tuple(dict.fromkeys(prefix.casefold() for prefix in prefixes))
+    min_next_chars = max(min(len(prefix) for prefix in prefixes), min_decoded_chars)
 
     queue = deque([DecodedSecretView(text, 0, len(text), (), _source_map=_SourceMap())])
     seen = {((), (0, len(text)), text, True)}
@@ -563,14 +565,14 @@ def decode_provider_views(
                 include_record_escapes
                 and next(_json_string_candidates(decoded), None) is not None
             )
-            if (
-                not has_provider
-                and not _may_have_another_layer(decoded)
-                and not has_json_layer
+            if not has_provider and (
+                len(decoded) <= min_next_chars
+                or (not _may_have_another_layer(decoded) and not has_json_layer)
             ):
                 # Many ordinary HTML strings contain entities. Their direct
                 # decoded prose has no credential signature or remaining
-                # encoding, so it need not enter the recursive work queue.
+                # encoding, and every decoder strictly shortens its input, so
+                # text at or below the shortest match cannot decode to one.
                 continue
             if checked >= max_candidates:
                 incomplete("secret_decode_candidate_count_limit")

@@ -13,6 +13,7 @@ from pathlib import Path
 import tree_sitter_typescript as tsts
 from tree_sitter import Language, Parser
 
+from skylos.constants import get_non_library_dir_kind
 from skylos.core.file_discovery import should_exclude_path
 from skylos.core.js_ast import (
     first_call_argument,
@@ -4020,7 +4021,7 @@ def find_unused_ts_exports(
         fname = str(defn.filename)
         if _is_ts_reachability_root(fname, entry_points):
             continue
-        if _is_ts_example_source(fname, analysis_root):
+        if _is_ts_non_library_source(fname, analysis_root):
             continue
         if defn.type == "method" or is_text_fixture(fname):
             continue
@@ -4049,14 +4050,17 @@ def find_unused_ts_exports(
     return findings
 
 
-def _is_ts_example_source(filename: str, project_root: Path | None) -> bool:
+def _is_ts_non_library_source(filename: str, project_root: Path | None) -> bool:
+    """Examples, demos, tests and benchmarks are not a package's API."""
     if project_root is None:
         return False
     try:
         relative = Path(filename).resolve().relative_to(project_root)
     except (OSError, RuntimeError, ValueError):
         return False
-    return any(
+    if any(
         part.lower() in {"example", "examples", "playground", "demos"}
         for part in relative.parts[:-1]
-    )
+    ):
+        return True
+    return get_non_library_dir_kind(filename, project_root) is not None

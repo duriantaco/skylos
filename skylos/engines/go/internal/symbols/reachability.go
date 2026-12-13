@@ -2,6 +2,7 @@ package symbols
 
 import (
 	"go/ast"
+	"go/build/constraint"
 	"go/token"
 	"go/types"
 	"os"
@@ -33,18 +34,28 @@ type pkgReachability struct {
 	unusedField []Def
 	quality     []output.Finding
 	complete    bool
-	opaque      bool
-	isMain      bool
-	isTestPkg   bool
+	// rest holds the files the complete proof does not cover, with what the
+	// checker could still bind in them. They are files for other platforms when
+	// complete is set, and the whole package when it is not.
+	rest      []reachabilityFile
+	restCheck packageCheck
+	restScope typeScope
+	check     packageCheck
+	scope     typeScope
+	// nodes names the graph node of each declared function and method.
+	nodes     map[*ast.FuncDecl]string
+	opaque    bool
+	isMain    bool
+	isTestPkg bool
 }
 
 // markFunctionReachability adds proof only for packages that fully type-check.
 // The graph follows declaration uses, including function values, across module
 // packages rather than counting text references from dead functions as roots.
 // Local objects with the same spelling as a package function therefore cannot
-// keep that function live. It deliberately keeps legacy reference evidence when
-// imports, build variants or other type errors prevent a complete package proof.
-func markFunctionReachability(result *Result, files []reachabilityFile, fset *token.FileSet, modulePath string, importer types.Importer) {
+// keep that function live. Files that missing imports, other platforms or type
+// errors leave out of that proof go through looseUses instead.
+func markFunctionReachability(result *Result, files []reachabilityFile, fset *token.FileSet, root, modulePath string, importer types.Importer) {
 	packages := map[string][]reachabilityFile{}
 	var order []string
 	for _, file := range files {
@@ -69,6 +80,16 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 	var completed []*pkgReachability
 	var fieldDefs []Def
 
+	link := func(from, to string) {
+		if globalEdges[from] == nil {
+			globalEdges[from] = map[string]bool{}
+		}
+		globalEdges[from][to] = true
+	}
+	held := &runtimeTypes{required: interfaceMethodNames(files), nodes: map[typeView]string{}, link: link}
+	exposed := exposedTypes{}
+	loose := newLooseUses(result, held)
+	looseFiles := map[string]bool{}
 	allComplete := true
 	if project, ok := importer.(*projectSourceImporter); ok {
 		allComplete = len(project.incompleteDirs) == 0
@@ -79,13 +100,7 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 
 	for _, key := range order {
 		pkgFiles := packages[key]
-		packageDefs := map[string]*Def{}
-		for _, file := range pkgFiles {
-			for _, def := range defsByFile[file.path] {
-				packageDefs[def.Name] = def
-			}
-		}
-		pr := analyzePackageReachability(key, packageDefs, pkgFiles, fset, modulePath, importer, allNames)
+		pr := analyzePackageReachability(key, defsByFile, pkgFiles, fset, modulePath, importer, allNames)
 		fieldDefs = append(fieldDefs, pr.unusedField...)
 		result.Quality = append(result.Quality, pr.quality...)
 		if pr.complete {
@@ -93,23 +108,21 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 			if pr.opaque {
 				anyOpaque = true
 			}
-			for _, file := range pkgFiles {
+			for _, file := range pr.files {
 				preciseFiles[file.path] = true
 			}
 			for root := range pr.roots {
 				globalRoots[root] = true
 			}
 			for from, targets := range pr.edges {
-				if globalEdges[from] == nil {
-					globalEdges[from] = map[string]bool{}
-				}
 				for to := range targets {
-					globalEdges[from][to] = true
+					link(from, to)
 				}
 			}
-			filePaths := make(map[*ast.File]string, len(pkgFiles))
-			asts := make([]*ast.File, 0, len(pkgFiles))
-			for _, f := range pkgFiles {
+			exposed.addPackage(pr.check, pr.scope)
+			filePaths := make(map[*ast.File]string, len(pr.files))
+			asts := make([]*ast.File, 0, len(pr.files))
+			for _, f := range pr.files {
 				asts = append(asts, f.file)
 				filePaths[f.file] = f.path
 			}
@@ -128,17 +141,53 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 		} else {
 			allComplete = false
 		}
+		if len(pr.rest) > 0 {
+			exposed.addPackage(pr.restCheck, pr.restScope)
+		}
+		for _, file := range pr.rest {
+			looseFiles[file.path] = true
+			loose.addFile(file, pr.restCheck, pr.restScope)
+		}
+		if !result.privatePackages[pkgFiles[0].pkgDir] {
+			for _, name := range pr.publicTypes(held, result.pluginPackages) {
+				globalRoots[name] = true
+			}
+		}
+	}
+	loose.settleUnbound(exposed)
+	for name := range loose.roots {
+		globalRoots[name] = true
+	}
+	for from, targets := range loose.edges {
+		for to := range targets {
+			link(from, to)
+		}
+	}
+	for name := range mageTargets(files) {
+		globalRoots[name] = true
+	}
+	assembly := assemblyWords(files)
+	for name := range loose.defs {
+		if assembly[simpleName(name)] {
+			globalRoots[name] = true
+		}
 	}
 
-	// Run Variable Type Analysis across all complete packages to resolve
-	// interface method dispatch, function values, closures, and external escapes.
-	if len(vtaInputs) > 0 {
-		vtaGraph := vta.Build(fset, vtaInputs)
-		var resolved map[*ast.SelectorExpr]bool
-		if allComplete && !anyOpaque && !vtaGraph.Incomplete {
-			resolved = resolvedInterfaceSelectors(vtaGraph)
+	// Variable Type Analysis resolves each interface call, function value and
+	// escape when it can see every one of them. Reflection, missing types or one
+	// call it cannot resolve end that proof for the whole tree. What remains
+	// true then is that Go calls a method nothing names only on a value that
+	// live code turned into an interface value.
+	var vtaGraph *vta.Graph
+	if len(vtaInputs) > 0 && allComplete && !anyOpaque {
+		vtaGraph = vta.Build(fset, vtaInputs)
+	}
+	if vtaGraph == nil || vtaGraph.Incomplete {
+		for _, pr := range completed {
+			pr.linkConversions(held, globalRoots)
 		}
-		addInterfaceFallbackRoots(completed, globalRoots, resolved)
+	} else {
+		addInterfaceFallbackRoots(completed, globalRoots, resolvedInterfaceSelectors(vtaGraph))
 		for callerFK, callees := range vtaGraph.Edges {
 			fromNode := vtaKeyToNode[callerFK]
 			if fromNode == "" {
@@ -149,10 +198,7 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 				if toNode == "" {
 					continue
 				}
-				if globalEdges[fromNode] == nil {
-					globalEdges[fromNode] = map[string]bool{}
-				}
-				globalEdges[fromNode][toNode] = true
+				link(fromNode, toNode)
 			}
 		}
 		for _, callees := range vtaGraph.InitEdges {
@@ -167,6 +213,10 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 				globalRoots[toNode] = true
 			}
 		}
+	}
+
+	for _, name := range privateExportRoots(result, files, root, modulePath, preciseFiles, looseFiles, exposed, held) {
+		globalRoots[name] = true
 	}
 
 	// Any package that did not complete type-checking may call into complete
@@ -198,7 +248,7 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 				continue
 			}
 			refs = append(refs, ref)
-			if allNames[ref.Name] {
+			if allNames[ref.Name] && !(looseFiles[ref.File] && loose.governs(loose.defs[ref.Name])) {
 				globalRoots[ref.Name] = true
 			}
 		}
@@ -206,8 +256,8 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 
 	live := map[string]bool{}
 	queue := make([]string, 0, len(globalRoots))
-	for root := range globalRoots {
-		queue = append(queue, root)
+	for name := range globalRoots {
+		queue = append(queue, name)
 	}
 	for len(queue) > 0 {
 		current := queue[len(queue)-1]
@@ -221,6 +271,15 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 		}
 	}
 
+	for i := range result.Defs {
+		def := &result.Defs[i]
+		if looseFiles[def.File] && loose.governs(def) {
+			def.Reachability = "unreachable"
+			if live[def.Name] {
+				def.Reachability = "reachable"
+			}
+		}
+	}
 	for _, pr := range completed {
 		preciseRefs = append(preciseRefs, pr.refs...)
 		for _, name := range pr.owners {
@@ -237,45 +296,142 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 	result.Defs = append(result.Defs, fieldDefs...)
 }
 
-func analyzePackageReachability(pkgKey string, defs map[string]*Def, files []reachabilityFile, fset *token.FileSet, modulePath string, importer types.Importer, allNames map[string]bool) *pkgReachability {
-	pr := &pkgReachability{pkgKey: pkgKey, files: files, defs: defs}
-	if len(files) == 0 || packageHasAssembly(filepath.Dir(files[0].path)) {
+func analyzePackageReachability(pkgKey string, defsByFile map[string][]*Def, files []reachabilityFile, fset *token.FileSet, modulePath string, importer types.Importer, allNames map[string]bool) *pkgReachability {
+	pr := &pkgReachability{pkgKey: pkgKey, files: files}
+	if len(files) == 0 {
 		return pr
 	}
 	if project, ok := importer.(*projectSourceImporter); ok && project.incompleteDirs[filepath.Dir(files[0].path)] {
 		return pr
 	}
-	info := &types.Info{
-		Defs:       map[*ast.Ident]types.Object{},
-		Uses:       map[*ast.Ident]types.Object{},
-		Types:      map[ast.Expr]types.TypeAndValue{},
-		Selections: map[*ast.SelectorExpr]*types.Selection{},
-		Implicits:  map[ast.Node]types.Object{},
-	}
-	conf := types.Config{Importer: importer, Error: func(error) {}}
-	if project, ok := importer.(*projectSourceImporter); ok {
-		conf.GoVersion = project.languageVersionForDirectory(filepath.Dir(files[0].path))
-	}
-	asts := make([]*ast.File, 0, len(files))
-	for _, file := range files {
-		asts = append(asts, file.file)
-	}
 	importPath := packageImportPath(modulePath, files[0].pkgDir, files[0].file.Name.Name)
+	known := true
 	if project, ok := importer.(*projectSourceImporter); ok {
-		var known bool
-		importPath, known = project.packagePath(files[0].pkgDir, files[0].file.Name.Name)
-		if !known {
-			return pr
+		if importPath, known = project.packagePath(files[0].pkgDir, files[0].file.Name.Name); !known {
+			importPath = packageImportPath(modulePath, files[0].pkgDir, files[0].file.Name.Name)
 		}
 	}
-	checkedPkg, err := conf.Check(importPath, fset, asts, info)
-	pr.quality = emptyErrorChecks(files, fset, info)
-	if err != nil {
-		markPartialLiveTestHelpers(defs, files, info)
-		pr.unusedField = collectUnusedStructFields(files, fset, info, true)
+	check := checkPackageFiles(importPath, files, fset, importer)
+	check.complete = check.complete && known
+	pr.quality = emptyErrorChecks(files, fset, check.info)
+	if check.complete {
+		pr.prove(check, definitionsIn(files, defsByFile), fset, modulePath, importer, allNames)
 		return pr
 	}
+	defs := definitionsIn(files, defsByFile)
+	markPartialLiveTestHelpers(defs, files, check.info)
+	pr.unusedField = collectUnusedStructFields(files, fset, check.info, true)
+	pr.rest, pr.restCheck = files, check
+	pr.restScope = newTypeScope(check, files[0].pkgDir, modulePath, importer, allNames)
+	if !known {
+		return pr
+	}
+	if host := hostBuildFiles(files); len(host) > 0 && len(host) < len(files) {
+		if hostCheck := checkPackageFiles(importPath, host, fset, importer); hostCheck.complete {
+			fields := pr.unusedField
+			pr.prove(hostCheck, definitionsIn(host, defsByFile), fset, modulePath, importer, allNames)
+			pr.unusedField = fields
+			pr.rest = withoutFiles(files, host)
+		}
+	}
+	return pr
+}
 
+// graphObjectName is the graph's name for a package-level object or method of
+// the checked package or of any other package in the tree.
+func graphObjectName(object types.Object, checked *types.Package, pkgDir, modulePath string, names map[string]bool, importer types.Importer) string {
+	if fn, ok := object.(*types.Func); ok {
+		object = fn.Origin()
+	}
+	if object == nil || object.Pkg() == nil || object.Pkg() != checked {
+		return projectObjectName(object, modulePath, names, importer)
+	}
+	name := ""
+	if _, receiver := receiverNameFromMethod(object); receiver != "" {
+		name = qname(pkgDir, receiver, object.Name())
+	} else if object.Parent() == checked.Scope() {
+		name = qname(pkgDir, object.Name())
+	}
+	if names[name] {
+		return name
+	}
+	return ""
+}
+
+func newTypeScope(check packageCheck, pkgDir, modulePath string, importer types.Importer, names map[string]bool) typeScope {
+	return typeScope{
+		name: func(object types.Object) string {
+			return graphObjectName(object, check.pkg, pkgDir, modulePath, names, importer)
+		},
+		inTree: func(pkg *types.Package) bool {
+			return pkg == check.pkg || projectDirectory(pkg.Path(), modulePath, importer) != ""
+		},
+		outside: func(path string) bool {
+			project, ok := importer.(*projectSourceImporter)
+			return ok && project.outsideTree(path)
+		},
+	}
+}
+
+// linkConversions ties each function to the types it makes interface values of.
+func (pr *pkgReachability) linkConversions(held *runtimeTypes, roots map[string]bool) {
+	for _, file := range pr.files {
+		for _, decl := range file.file.Decls {
+			fn, _ := decl.(*ast.FuncDecl)
+			conversions{info: pr.info, add: func(t types.Type) {
+				node := held.node(t, false, pr.scope)
+				if node == "" {
+					return
+				}
+				if fn == nil {
+					roots[node] = true
+				} else {
+					held.link(pr.nodes[fn], node)
+				}
+			}}.inDeclaration(decl)
+		}
+	}
+}
+
+// publicTypes lists the types that importers outside the tree get from this
+// package. They may call any exported method of those, even of an internal type.
+func (pr *pkgReachability) publicTypes(held *runtimeTypes, plugins map[string]bool) []string {
+	check, scope, files := pr.check, pr.scope, pr.files
+	if !pr.complete {
+		check, scope, files = pr.restCheck, pr.restScope, pr.rest
+	}
+	if check.pkg == nil || len(files) == 0 || isExternalTest(files) || files[0].file.Name.Name == "main" && !plugins[files[0].pkgDir] {
+		return nil
+	}
+	var nodes []string
+	for _, name := range check.pkg.Scope().Names() {
+		object := check.pkg.Scope().Lookup(name)
+		if !object.Exported() || declaredInTest(object, files) {
+			continue
+		}
+		if node := held.node(object.Type(), true, scope); node != "" {
+			nodes = append(nodes, node)
+		}
+	}
+	return nodes
+}
+
+func declaredInTest(object types.Object, files []reachabilityFile) bool {
+	for _, file := range files {
+		if file.file.FileStart <= object.Pos() && object.Pos() < file.file.FileEnd {
+			return strings.HasSuffix(file.path, "_test.go")
+		}
+	}
+	return false
+}
+
+// prove builds the call graph of files whose every name and type is known.
+func (pr *pkgReachability) prove(check packageCheck, defs map[string]*Def, fset *token.FileSet, modulePath string, importer types.Importer, allNames map[string]bool) {
+	files, info, checkedPkg := check.files, check.info, check.pkg
+	pkgKey := pr.pkgKey
+	pr.files, pr.defs, pr.check = files, defs, check
+	pr.scope = newTypeScope(check, files[0].pkgDir, modulePath, importer, allNames)
+	asts := collectASTs(files)
 	objects := map[types.Object]string{}
 	for _, object := range info.Defs {
 		if object != nil && object.Parent() == checkedPkg.Scope() {
@@ -316,7 +472,7 @@ func analyzePackageReachability(pkgKey string, defs map[string]*Def, files []rea
 					}
 				}
 			}
-			if (isTest && (def == nil || !def.TestHelper)) || generated || fn.Body == nil || fn.Name.Name == "init" || (def != nil && def.IsExported) || hasExportDirective(fn) {
+			if (isTest && (def == nil || !def.TestHelper)) || generated || fn.Body == nil || fn.Name.Name == "init" || (def != nil && def.IsExported && !def.privateExport) || calledByTool(fn) {
 				roots[graphNode] = true
 			}
 		}
@@ -328,6 +484,13 @@ func analyzePackageReachability(pkgKey string, defs map[string]*Def, files []rea
 				fields := strings.Fields(comment.Text)
 				if len(fields) >= 2 && fields[0] == "//go:linkname" {
 					roots[qname(file.pkgDir, fields[1])] = true
+				}
+				if len(fields) >= 3 && fields[0] == "//go:linkname" {
+					for name := range allNames {
+						if simpleName(name) == simpleName(fields[2]) {
+							roots[name] = true
+						}
+					}
 				}
 			}
 		}
@@ -371,6 +534,7 @@ func analyzePackageReachability(pkgKey string, defs map[string]*Def, files []rea
 	pr.pkg = checkedPkg
 	pr.info = info
 	pr.owners = owners
+	pr.nodes = ownerNodeKey
 	pr.vtaToGraph = vtaToGraph
 	pr.roots = roots
 	pr.edges = edges
@@ -380,7 +544,6 @@ func analyzePackageReachability(pkgKey string, defs map[string]*Def, files []rea
 	pr.isMain = files[0].file.Name.Name == "main"
 	pr.isTestPkg = strings.HasSuffix(files[0].file.Name.Name, "_test")
 	pr.complete = true
-	return pr
 }
 
 func resolvedInterfaceSelectors(graph *vta.Graph) map[*ast.SelectorExpr]bool {
@@ -458,16 +621,7 @@ func projectObjectName(object types.Object, modulePath string, names map[string]
 	if object == nil || object.Pkg() == nil {
 		return ""
 	}
-	pkgPath := object.Pkg().Path()
-	dir := ""
-	if project, ok := importer.(*projectSourceImporter); ok {
-		dir = project.objectPackageDirectory(pkgPath)
-	} else if pkgPath == modulePath || strings.HasPrefix(pkgPath, modulePath+"/") {
-		dir = strings.TrimPrefix(strings.TrimPrefix(pkgPath, modulePath), "/")
-		if dir == "" {
-			dir = "."
-		}
-	}
+	dir := projectDirectory(object.Pkg().Path(), modulePath, importer)
 	if dir == "" {
 		return ""
 	}
@@ -483,17 +637,51 @@ func projectObjectName(object types.Object, modulePath string, names map[string]
 	return ""
 }
 
+func projectDirectory(pkgPath, modulePath string, importer types.Importer) string {
+	if project, ok := importer.(*projectSourceImporter); ok {
+		return project.objectPackageDirectory(pkgPath)
+	}
+	if pkgPath == modulePath {
+		return "."
+	}
+	if !strings.HasPrefix(pkgPath, modulePath+"/") {
+		return ""
+	}
+	return strings.TrimPrefix(pkgPath, modulePath+"/")
+}
+
 func packageHasAssembly(dir string) bool {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return true
 	}
 	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), ".s") || strings.HasSuffix(entry.Name(), ".S") {
+		if isAssembly(entry.Name()) {
 			return true
 		}
 	}
 	return false
+}
+
+func isAssembly(name string) bool {
+	return strings.HasSuffix(name, ".s") || strings.HasSuffix(name, ".S")
+}
+
+// assemblyNames are the identifiers in the assembly files of dir.
+func assemblyNames(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, entry := range entries {
+		if isAssembly(entry.Name()) && entry.Type().IsRegular() {
+			if data, err := os.ReadFile(filepath.Join(dir, entry.Name())); err == nil {
+				names = append(names, goIdentifier.FindAllString(string(data), -1)...)
+			}
+		}
+	}
+	return names
 }
 
 func generatedReachabilityFile(file reachabilityFile) bool {
@@ -510,6 +698,71 @@ func generatedReachabilityFile(file reachabilityFile) bool {
 	}
 	prefix := strings.ToLower(string(data))
 	return strings.Contains(prefix, "code generated") && strings.Contains(prefix, "do not edit")
+}
+
+// mageTargets keeps what the mage tool runs by name: the exported functions of a
+// magefile and the exported methods of its namespaces.
+func mageTargets(files []reachabilityFile) map[string]bool {
+	targets := map[string]bool{}
+	for _, file := range files {
+		if file.file.Name.Name != "main" || !isMagefile(file) {
+			continue
+		}
+		for _, decl := range file.file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && ast.IsExported(fn.Name.Name) {
+				targets[typedCallerName(fn, file.pkgDir)] = true
+			}
+		}
+	}
+	return targets
+}
+
+func isMagefile(file reachabilityFile) bool {
+	if filepath.Base(filepath.Dir(file.path)) == "magefiles" {
+		return true
+	}
+	for _, group := range file.file.Comments {
+		if group.Pos() > file.file.Package {
+			break
+		}
+		for _, comment := range group.List {
+			if line, err := constraint.Parse(comment.Text); err == nil && line.Eval(func(tag string) bool { return tag == "mage" }) && !line.Eval(func(string) bool { return false }) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// calledByTool: cgo calls a function with an //export line, go-fuzz calls
+// func Fuzz(data []byte) int by that name and shape, and ruleguard runs every
+// function of a rules file that takes a dsl.Matcher.
+func calledByTool(fn *ast.FuncDecl) bool {
+	if hasExportDirective(fn) || isLintRule(fn) {
+		return true
+	}
+	if fn.Recv != nil || !strings.HasPrefix(fn.Name.Name, "Fuzz") || fn.Type.Results.NumFields() != 1 || fn.Type.Params.NumFields() != 1 {
+		return false
+	}
+	data, ok := fn.Type.Params.List[0].Type.(*ast.ArrayType)
+	if !ok || data.Len != nil {
+		return false
+	}
+	element, isName := data.Elt.(*ast.Ident)
+	result, isInt := fn.Type.Results.List[0].Type.(*ast.Ident)
+	return isName && element.Name == "byte" && isInt && result.Name == "int"
+}
+
+func isLintRule(fn *ast.FuncDecl) bool {
+	if fn.Recv != nil || fn.Type.Params.NumFields() != 1 || fn.Type.Results.NumFields() != 0 {
+		return false
+	}
+	matcher, ok := fn.Type.Params.List[0].Type.(*ast.SelectorExpr)
+	if !ok || matcher.Sel.Name != "Matcher" {
+		return false
+	}
+	pkg, ok := matcher.X.(*ast.Ident)
+	return ok && pkg.Name == "dsl"
 }
 
 func hasExportDirective(fn *ast.FuncDecl) bool {

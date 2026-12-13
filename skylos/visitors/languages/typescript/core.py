@@ -13,6 +13,10 @@ from tree_sitter import Language, Node, Parser, Query, QueryCursor
 from skylos.core.js_ast import first_call_argument
 from skylos.core.source_encoding import decode_ecmascript_source
 from skylos.visitors.base import Definition
+from skylos.visitors.languages.typescript.eager_effects import (
+    assigned_value,
+    has_eager_effect,
+)
 from skylos.visitors.languages.typescript.grammar_gaps import (
     is_typescript_path,
     repair_typescript_grammar_gaps,
@@ -561,6 +565,7 @@ class TypeScriptCore:
         self._self_ref_index: (
             dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None
         ) = None
+        self._bundler_plugin_objects: dict[int, bool] = {}
         self._dependency_bindings: set[str] | None = None
         self._path_bindings: tuple[set[str], set[str]] | None = None
         self._class_bases: dict[str, str] | None = None
@@ -781,6 +786,8 @@ class TypeScriptCore:
             member = declared.setdefault(name, _PrivateMember(name_node, kind))
             if kind == "method" and any(part.type == "set" for part in child.children):
                 member.has_setter = True
+            elif kind == "variable" and has_eager_effect(child.child_by_field_name("value")):
+                member.used = True
         return declared
 
     def _private_member_name(self, node: Node) -> str:
@@ -799,7 +806,11 @@ class TypeScriptCore:
         bindings = active.get(self._private_member_name(node))
         if bindings:
             member = bindings[-1]
-            if member.has_setter or not _private_member_write(node):
+            if (
+                member.has_setter
+                or not _private_member_write(node)
+                or has_eager_effect(assigned_value(node.parent))
+            ):
                 member.used = True
 
     def _emit_unused_private_members(
@@ -1378,6 +1389,13 @@ class TypeScriptCore:
         return None
 
     def _is_bundler_plugin_object(self, object_node) -> bool:
+        known = self._bundler_plugin_objects.get(object_node.id)
+        if known is None:
+            known = self._names_a_bundler_plugin(object_node)
+            self._bundler_plugin_objects[object_node.id] = known
+        return known
+
+    def _names_a_bundler_plugin(self, object_node) -> bool:
         has_name = False
         has_hook = False
 

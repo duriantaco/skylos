@@ -3197,6 +3197,23 @@ def _credential_literal_sources(
     return scan_credential_uses()
 
 
+def _credential_target_name(target):
+    """``app.config["SECRET_KEY"]`` names its setting like ``app.SECRET_KEY``."""
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    if (
+        isinstance(target, ast.Subscript)
+        and isinstance(target.value, ast.Attribute)
+        and target.value.attr == "config"
+        and isinstance(target.slice, ast.Constant)
+        and isinstance(target.slice.value, str)
+    ):
+        return target.slice.value
+    return None
+
+
 class HardcodedCredentialRule(SkylosRule):
     rule_id = "SKY-L014"
     name = "Hardcoded Credential"
@@ -3274,13 +3291,7 @@ class HardcodedCredentialRule(SkylosRule):
             target = node.targets[0]
         else:
             return []
-        var_name = (
-            target.id
-            if isinstance(target, ast.Name)
-            else target.attr
-            if isinstance(target, ast.Attribute)
-            else None
-        )
+        var_name = _credential_target_name(target)
         value = node.value
         if var_name is None or value is None:
             return []
@@ -3365,11 +3376,7 @@ class HardcodedCredentialRule(SkylosRule):
 
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
             target = node.targets[0]
-            var_name = None
-            if isinstance(target, ast.Name):
-                var_name = target.id
-            elif isinstance(target, ast.Attribute):
-                var_name = target.attr
+            var_name = _credential_target_name(target)
 
             if (
                 var_name

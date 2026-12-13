@@ -5,6 +5,7 @@ package analyzer
 import (
 	"go/ast"
 	"go/token"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -62,6 +63,11 @@ func (w *valueGuardWalker) join(left, right valueGuardState) valueGuardState {
 		}
 		for name := range redirects {
 			state.facts["redirect:"+name] = true
+		}
+		for name, value := range state.defs {
+			if !state.facts["outer:"+name] && w.fixedValue(value, state, 0) {
+				state.facts["fixed:"+name] = true
+			}
 		}
 	}
 	return joinValueGuards(left, right)
@@ -188,12 +194,16 @@ type guardFileFacts struct {
 }
 
 // File-wide declaration/mutation evidence is indexed once, in linear passes.
-func (a *Analyzer) guardFileMetadata(file *ast.File) guardFileFacts {
+func (a *Analyzer) guardFileMetadata(file *ast.File, shared packageTables) guardFileFacts {
 	info := guardFileFacts{map[string]ast.Expr{}, map[string]bool{}}
-	parents := map[ast.Node]ast.Node{}
+	// A name declared in another file of the package has no local object.
+	for name, table := range shared {
+		info.globals[name] = table.value
+		info.immutable[name] = true
+	}
+	parents := parentNodes(file)
 	initial := map[string]ast.Expr{}
 	definitions := map[string]ast.Node{}
-	var stack []ast.Node
 	define := func(name *ast.Ident, value ast.Expr) {
 		if _, exists := definitions[simpleGuardName(name)]; exists {
 			info.immutable[simpleGuardName(name)] = false
@@ -204,14 +214,6 @@ func (a *Analyzer) guardFileMetadata(file *ast.File) guardFileFacts {
 		info.immutable[simpleGuardName(name)] = true
 	}
 	ast.Inspect(file, func(n ast.Node) bool {
-		if n == nil {
-			stack = stack[:len(stack)-1]
-			return false
-		}
-		if len(stack) > 0 {
-			parents[n] = stack[len(stack)-1]
-		}
-		stack = append(stack, n)
 		switch d := n.(type) {
 		case *ast.ValueSpec:
 			if len(d.Names) == len(d.Values) {
@@ -235,48 +237,22 @@ func (a *Analyzer) guardFileMetadata(file *ast.File) guardFileFacts {
 		if !ok || !info.immutable[simpleGuardName(id)] || definitions[simpleGuardName(id)] == id {
 			return true
 		}
-		parent := parents[id]
-		if assign, ok := parent.(*ast.AssignStmt); ok {
-			for _, lhs := range assign.Lhs {
-				if lhs == id {
-					info.immutable[simpleGuardName(id)] = false
-				}
-			}
-		}
-		if unary, ok := parent.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+		_, collection := initial[simpleGuardName(id)].(*ast.CompositeLit)
+		if a.mayChange(id, parents, collection) {
 			info.immutable[simpleGuardName(id)] = false
 		}
-		if _, collection := initial[simpleGuardName(id)].(*ast.CompositeLit); !collection {
-			return true
-		}
-		if index, ok := parent.(*ast.IndexExpr); ok && index.X == id {
-			if assign, ok := parents[index].(*ast.AssignStmt); ok {
-				for _, lhs := range assign.Lhs {
-					if lhs == index {
-						info.immutable[simpleGuardName(id)] = false
-					}
-				}
-			}
-			return true
-		}
-		if call, ok := parent.(*ast.CallExpr); ok && len(call.Args) == 2 && call.Args[0] == id && a.isPkgCall(call, "slices", "Contains") {
-			return true
-		}
-		info.immutable[simpleGuardName(id)] = false
 		return true
 	})
 	for _, decl := range file.Decls {
 		if gen, ok := decl.(*ast.GenDecl); ok {
-			// Other source files can write package vars without appearing in
-			// this file's mutation index. Only language-immutable constants may
-			// cross that boundary as safety evidence.
-			if gen.Tok != token.CONST && len(a.dirFiles[filepath.Dir(a.fset.PositionFor(file.Pos(), false).Filename)]) > 1 {
-				continue
-			}
+			singleFile := len(a.dirFiles[filepath.Dir(a.fset.PositionFor(file.Pos(), false).Filename)]) <= 1
 			for _, spec := range gen.Specs {
 				if value, ok := spec.(*ast.ValueSpec); ok && len(value.Names) == len(value.Values) {
 					for i, name := range value.Names {
-						if info.immutable[simpleGuardName(name)] {
+						// Other source files can write package vars without
+						// appearing in this file's mutation index.
+						settled := gen.Tok == token.CONST || singleFile || shared[name.Name].name == name
+						if settled && info.immutable[simpleGuardName(name)] {
 							info.globals[simpleGuardName(name)] = value.Values[i]
 						}
 					}
@@ -287,8 +263,59 @@ func (a *Analyzer) guardFileMetadata(file *ast.File) guardFileFacts {
 	return info
 }
 
+// mayChange reports whether this use of a variable can change it, or hands a
+// collection to code that could.
+func (a *Analyzer) mayChange(id *ast.Ident, parents map[ast.Node]ast.Node, collection bool) bool {
+	switch parent := parents[id].(type) {
+	case *ast.AssignStmt:
+		for _, lhs := range parent.Lhs {
+			if lhs == id {
+				return true
+			}
+		}
+	case *ast.UnaryExpr:
+		if parent.Op == token.AND {
+			return true
+		}
+	case *ast.IncDecStmt:
+		return true
+	case *ast.RangeStmt:
+		if parent.Key == id || parent.Value == id {
+			return true
+		}
+		if parent.X == id {
+			return false
+		}
+	case *ast.IndexExpr:
+		if !collection || parent.X != id {
+			break
+		}
+		switch outer := parents[parent].(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range outer.Lhs {
+				if lhs == parent {
+					return true
+				}
+			}
+		case *ast.UnaryExpr:
+			return outer.Op == token.AND
+		case *ast.IncDecStmt:
+			return true
+		}
+		return false
+	case *ast.CallExpr:
+		if len(parent.Args) == 2 && parent.Args[0] == id && a.isPkgCall(parent, "slices", "Contains") {
+			return false
+		}
+		if fn, ok := parent.Fun.(*ast.Ident); ok && fn.Name == "len" && fn.Obj == nil {
+			return false
+		}
+	}
+	return collection
+}
+
 func (a *Analyzer) collectValueGuards(info guardFileFacts, fd *ast.FuncDecl, ft *funcTaint) {
-	if len(ft.tainted) == 0 && len(ft.pathTainted) == 0 {
+	if len(ft.tainted) == 0 && len(ft.pathTainted) == 0 && !a.readsFixedValues(fd.Body) {
 		return
 	}
 	s := newValueGuardState()
@@ -324,6 +351,9 @@ func (w *valueGuardWalker) constant(expr ast.Expr, s valueGuardState, depth int)
 		return value, true
 	}
 	if id, ok := expr.(*ast.Ident); ok {
+		if s.facts["outer:"+simpleGuardName(id)] {
+			return "", false
+		}
 		return w.constant(s.defs[simpleGuardName(id)], s, depth+1)
 	}
 	if bin, ok := expr.(*ast.BinaryExpr); ok && bin.Op == token.ADD {
@@ -421,9 +451,9 @@ func (w *valueGuardWalker) condition(expr ast.Expr, truth bool, s valueGuardStat
 						facts["nil:"+name] = true
 					}
 				}
-				if literal, ok := stringLiteralValue(pair[1]); ok && equal {
+				if literal, ok := w.constant(pair[1], s, 0); ok && equal {
 					if name := simpleGuardName(pair[0]); name != "" {
-						facts["redirect:"+name] = true
+						facts["fixed:"+name] = true
 					}
 					if sel, ok := pair[0].(*ast.SelectorExpr); ok && literal == "" && (sel.Sel.Name == "Host" || sel.Sel.Name == "Scheme") {
 						if name := simpleGuardName(sel.X); name != "" {
@@ -436,11 +466,17 @@ func (w *valueGuardWalker) condition(expr ast.Expr, truth bool, s valueGuardStat
 	}
 	if index, ok := expr.(*ast.IndexExpr); ok && truth && w.allowlist(index.X, s) {
 		if name := simpleGuardName(index.Index); name != "" {
-			facts["redirect:"+name] = true
+			facts["fixed:"+name] = true
 		}
 	}
 	call, ok := expr.(*ast.CallExpr)
 	if !ok {
+		return facts
+	}
+	if call.Fun == keyPresent {
+		if name := simpleGuardName(call.Args[1]); name != "" && truth && w.hasLiteralKeys(call.Args[0], s) {
+			facts["fixed:"+name] = true
+		}
 		return facts
 	}
 	if w.a.isPkgCall(call, "path/filepath", "IsLocal") && len(call.Args) == 1 && truth {
@@ -450,7 +486,7 @@ func (w *valueGuardWalker) condition(expr ast.Expr, truth bool, s valueGuardStat
 	}
 	if w.a.isPkgCall(call, "slices", "Contains") && len(call.Args) == 2 && truth && w.allowlist(call.Args[0], s) {
 		if name := simpleGuardName(call.Args[1]); name != "" {
-			facts["redirect:"+name] = true
+			facts["fixed:"+name] = true
 		}
 	}
 	if w.a.isPkgCall(call, "strings", "HasPrefix") && len(call.Args) == 2 {
@@ -466,12 +502,47 @@ func (w *valueGuardWalker) condition(expr ast.Expr, truth bool, s valueGuardStat
 			if !truth && prefix == ".." {
 				facts["relative:"+name] = true
 			}
-			if truth && strings.HasSuffix(prefix, "/") && strings.HasPrefix(prefix, "/") && !w.a.isTainted(call.Args[1], w.ft.tainted) && w.clean(call.Args[0], s, 0) {
-				facts["path:"+name] = true
-			}
+		}
+		if root, ok := w.pathPrefix(call.Args[1], s, 0); name != "" && ok && truth && strings.HasSuffix(root, "/") && strings.HasPrefix(root, "/") && !w.a.isTainted(call.Args[1], w.ft.tainted) && w.clean(call.Args[0], s, 0) {
+			facts["path:"+name] = true
 		}
 	}
 	return facts
+}
+
+// pathPrefix evaluates a fixed prefix such as filepath.Clean(root) +
+// string(os.PathSeparator), with the separator read as "/". A check against
+// it holds on every platform, because Join and Clean use the same separator.
+func (w *valueGuardWalker) pathPrefix(expr ast.Expr, s valueGuardState, depth int) (string, bool) {
+	if depth > 8 || expr == nil {
+		return "", false
+	}
+	if value, ok := w.constant(expr, s, 0); ok {
+		return value, true
+	}
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return w.pathPrefix(s.defs[simpleGuardName(e)], s, depth+1)
+	case *ast.ParenExpr:
+		return w.pathPrefix(e.X, s, depth+1)
+	case *ast.BinaryExpr:
+		if e.Op != token.ADD {
+			return "", false
+		}
+		left, lok := w.pathPrefix(e.X, s, depth+1)
+		right, rok := w.pathPrefix(e.Y, s, depth+1)
+		return left + right, lok && rok
+	case *ast.CallExpr:
+		if w.a.isPathSeparatorText(e) {
+			return "/", true
+		}
+		if (w.a.isPkgCall(e, "path/filepath", "Clean") || w.a.isPkgCall(e, "path", "Clean")) && len(e.Args) == 1 {
+			if value, ok := w.pathPrefix(e.Args[0], s, depth+1); ok && value != "" && !strings.Contains(value, "\\") {
+				return path.Clean(value), true
+			}
+		}
+	}
+	return "", false
 }
 
 func (w *valueGuardWalker) prove(s valueGuardState) (map[string]bool, map[string]bool) {
@@ -482,6 +553,9 @@ func (w *valueGuardWalker) prove(s valueGuardState) (map[string]bool, map[string
 		}
 		if strings.HasPrefix(key, "redirect:") {
 			redirects[strings.TrimPrefix(key, "redirect:")] = true
+		}
+		if name, ok := strings.CutPrefix(key, "fixed:"); ok {
+			paths[name], redirects[name] = true, true
 		}
 		if strings.HasPrefix(key, "slash:") {
 			name := strings.TrimPrefix(key, "slash:")
@@ -520,6 +594,7 @@ func (w *valueGuardWalker) record(node ast.Node, s valueGuardState) {
 		if literal, ok := n.(*ast.FuncLit); ok {
 			child := s.clone()
 			child.facts = map[string]bool{}
+			w.leaveOuterScope(child)
 			for _, name := range guardParamNames(literal.Type.Params) {
 				child.forget(name)
 			}
@@ -539,6 +614,8 @@ func (w *valueGuardWalker) record(node ast.Node, s valueGuardState) {
 				}
 				w.ft.guarded[arg.Pos()] = map[string]bool{"value": pathSafe}
 				w.ft.redirectGuarded[arg.Pos()] = map[string]bool{"value": redirectSafe}
+				fixed, seen := w.ft.fixed[arg.Pos()]
+				w.ft.fixed[arg.Pos()] = (fixed || !seen) && w.fixedValue(arg, s, 0)
 			}
 		}
 		return true
@@ -695,6 +772,9 @@ func (w *valueGuardWalker) bind(lhs []ast.Expr, rhs []ast.Expr, s valueGuardStat
 			s.defs[name] = rhs[0]
 			s.errs[name] = errName
 		}
+		if index, ok := rhs[0].(*ast.IndexExpr); ok {
+			w.bindLookup(name, errName, index, changed, s)
+		}
 	}
 }
 
@@ -833,7 +913,11 @@ func (w *valueGuardWalker) block(stmts []ast.Stmt, s valueGuardState) (valueGuar
 			for _, rhs := range node.Rhs {
 				w.invalidateWrites(rhs, s)
 			}
-			w.bind(node.Lhs, node.Rhs, s)
+			if node.Tok == token.ASSIGN || node.Tok == token.DEFINE {
+				w.bind(node.Lhs, node.Rhs, s)
+			} else {
+				w.update(node, s)
+			}
 		case *ast.DeclStmt:
 			w.record(node, s)
 			if gen, ok := node.Decl.(*ast.GenDecl); ok {
@@ -879,11 +963,10 @@ func (w *valueGuardWalker) block(stmts []ast.Stmt, s valueGuardState) (valueGuar
 				s, _ = w.block([]ast.Stmt{node.Init}, s)
 			}
 			w.record(node.Tag, s)
-			w.invalidateWrites(node.Body, s)
-			for _, clause := range node.Body.List {
-				if c, ok := clause.(*ast.CaseClause); ok {
-					w.block(c.Body, s.clone())
-				}
+			var exits bool
+			s, exits = w.switchClauses(node, s)
+			if exits {
+				return s, true
 			}
 		case *ast.TypeSwitchStmt:
 			w.invalidateWrites(node, s)
@@ -895,6 +978,14 @@ func (w *valueGuardWalker) block(stmts []ast.Stmt, s valueGuardState) (valueGuar
 		case *ast.IncDecStmt:
 			w.record(node, s)
 			s.forget(guardRootName(node.X))
+		case *ast.BranchStmt:
+			return s, true
+		case *ast.ExprStmt:
+			w.invalidateWrites(node, s)
+			w.record(node, s)
+			if w.neverReturns(node.X) {
+				return s, true
+			}
 		default:
 			w.invalidateWrites(node, s)
 			w.record(node, s)

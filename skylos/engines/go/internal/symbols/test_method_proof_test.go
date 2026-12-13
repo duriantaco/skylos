@@ -78,7 +78,7 @@ func stale(){}
 			t.Errorf("lost live helper %s: %+v", name, states)
 		}
 	}
-	if _, ok := states["stale"]; ok {
-		t.Fatal("partial type check proved unused helper")
+	if states["stale"] != "unreachable" {
+		t.Errorf("no test calls stale: %+v", states)
 	}
 }

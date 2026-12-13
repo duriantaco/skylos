@@ -12,6 +12,8 @@ except ImportError:
 
 from skylos.visitors.base import Definition
 from skylos.visitors.languages.php.blade import php_string_class_refs
+from skylos.deadcode.php_inheritance import OVERRIDE_PREFIX
+from skylos.visitors.languages.php.callables import CallableNames, SpelledMethods
 
 try:
     PHP_LANG: Language | None = (
@@ -234,6 +236,10 @@ def _is_test_path(file_path: str | Path) -> bool:
     )
 
 
+class PhpClassDefinition(Definition):
+    __slots__ = ("php_abstract",)
+
+
 class PhpCore:
     def __init__(self, file_path: str, source_bytes: bytes) -> None:
         self.file_path: str = file_path
@@ -256,6 +262,7 @@ class PhpCore:
         self._trait_dispatch_calls: set[tuple[str, str]] = set()
         self._private_local_methods: dict[str, set[str]] = {}
         self._private_callable_parameters: dict[tuple[str, str], tuple[int, ...]] = {}
+        self._spelled_methods = SpelledMethods()
         # Methods whose first parameter declares a class type, e.g. a Laravel
         # listener's ``handle(OrderShipped $event)``.
         self.class_typed_first_parameter_methods: set[str] = set()
@@ -475,6 +482,21 @@ class PhpCore:
             current_callable=None,
             class_bases=[],
         )
+        for definition in self.defs:
+            if definition.type == "method" and self._spelled_methods.selects(
+                definition.simple_name
+            ):
+                self._add_ref(definition.name, -1, current_callable=None)
+        CallableNames(
+            self._get_text, self._add_ref, lambda _node: None, self._spelled_methods
+        ).finish(
+            {
+                f"{owner}.{method}"
+                for owner, methods in self._private_local_methods.items()
+                for method in methods
+            },
+            self.refs,
+        )
         self._build_call_graph()
 
     def _scan_block(
@@ -594,7 +616,8 @@ class PhpCore:
             return
         qualified = self._qualified_symbol(class_name, namespace)
         line = name_node.start_point[0] + 1 if name_node else node.start_point[0] + 1
-        class_def = Definition(qualified, "class", self.file_path, line)
+        class_def = PhpClassDefinition(qualified, "class", self.file_path, line)
+        class_def.php_abstract = self._is_abstract(node)
         if node.type == "trait_declaration":
             self._trait_names.add(qualified)
 
@@ -618,10 +641,14 @@ class PhpCore:
             aliases=aliases,
         )
 
+    @staticmethod
+    def _is_abstract(node) -> bool:
+        return any(child.type == "abstract_modifier" for child in node.children)
+
     def _is_phpunit_test_class(self, node, class_name: str, bases: list[str]) -> bool:
         if not self.is_test_file or not class_name.endswith("Test"):
             return False
-        if any(child.type == "abstract_modifier" for child in node.children):
+        if self._is_abstract(node):
             return False
         return any(
             base.rsplit(".", 1)[-1].endswith(("TestCase", "Test")) for base in bases
@@ -1531,6 +1558,34 @@ class PhpCore:
             {"source": source_text, "names": [], "line": node.start_point[0] + 1}
         )
 
+    def _scan_callable_names(
+        self,
+        node,
+        *,
+        namespace: str,
+        current_class: str | None,
+        current_callable: str | None,
+        class_bases: list[str],
+        aliases: dict[tuple[str, str], str],
+    ) -> None:
+        CallableNames(
+            self._get_text,
+            self._add_ref,
+            lambda owner: self._member_owner(
+                owner,
+                namespace=namespace,
+                current_class=current_class,
+                class_bases=class_bases,
+                aliases=aliases,
+            ),
+            self._spelled_methods,
+        ).visit(
+            node,
+            namespace=namespace,
+            current_class=current_class,
+            current_callable=current_callable,
+        )
+
     def _scan_refs_in_node(
         self,
         node,
@@ -1541,6 +1596,14 @@ class PhpCore:
         class_bases: list[str],
         aliases: dict[tuple[str, str], str],
     ) -> None:
+        self._scan_callable_names(
+            node,
+            namespace=namespace,
+            current_class=current_class,
+            current_callable=current_callable,
+            class_bases=class_bases,
+            aliases=aliases,
+        )
         if node.type in {"string", "encapsed_string", "heredoc", "nowdoc"}:
             # ``'App\Services\Foo'`` container keys, config arrays and
             # generated-PHP strings name classes without ``::class``. The whole
@@ -1652,6 +1715,16 @@ class PhpCore:
             initializer_self_reference = (
                 current_callable is None and owner == current_class
             )
+            if owner == current_class and self._get_text(owner_node) in {
+                "static",
+                "$this",
+            }:
+                # The object can be a child that redeclares this member.
+                self._add_ref(
+                    f"{OVERRIDE_PREFIX}{owner}.{member.lstrip('$')}",
+                    node.start_byte,
+                    current_callable=None,
+                )
             if (
                 owner
                 and node.type != "member_access_expression"

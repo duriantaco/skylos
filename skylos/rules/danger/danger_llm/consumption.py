@@ -56,6 +56,11 @@ EMBEDDING_CALL_SUFFIXES = (
 )
 
 
+# These SDKs give up on a request after ten minutes unless told otherwise.
+# Clients that wrap them (LangChain) pass their own, unlimited, default.
+_SDKS_WITH_A_TIMEOUT = ("openai.", "anthropic.")
+
+
 _DICT_READS = frozenset(
     {"copy", "get", "items", "keys", "values", "__contains__", "__getitem__"}
 )
@@ -67,6 +72,7 @@ _SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 class _ClientBounds:
     has_token_limit: bool
     has_timeout: bool
+    times_out_by_default: bool = False
 
 
 class _LLMConsumptionChecker(ast.NodeVisitor):
@@ -514,6 +520,8 @@ class _LLMConsumptionChecker(ast.NodeVisitor):
         return _ClientBounds(
             has_token_limit=_has_bound_keyword(node, TOKEN_LIMIT_KEYWORDS),
             has_timeout=_has_bound_keyword(node, TIMEOUT_KEYWORDS),
+            times_out_by_default=call_name.startswith(_SDKS_WITH_A_TIMEOUT)
+            and not _disables(node, TIMEOUT_KEYWORDS),
         )
 
     def _is_llm_call(self, node: ast.Call, call_name: str | None) -> bool:
@@ -554,13 +562,47 @@ class _LLMConsumptionChecker(ast.NodeVisitor):
         if unpacked is None:
             token_bounded = not _disables(node, TOKEN_LIMIT_KEYWORDS)
             timeout_bounded = not _disables(node, TIMEOUT_KEYWORDS)
-        if self._needs_token_limit(node, call_name, client_bounds) and not token_bounded:
-            issues.append("no max token limit")
-        if self._needs_timeout(node, client_bounds) and not timeout_bounded:
-            issues.append("no request timeout")
+        if self._limits_are_known(call_name, client_bounds):
+            missing = []
+            if (
+                self._needs_token_limit(node, call_name, client_bounds)
+                and not token_bounded
+            ):
+                missing.append("no max token limit")
+            if self._needs_timeout(node, client_bounds) and not timeout_bounded:
+                missing.append("no request timeout")
+            if missing != ["no request timeout"] or not self._times_out_by_default(
+                node, call_name, client_bounds
+            ):
+                issues.extend(missing)
 
         if issues:
             self._append_finding(node, issues)
+
+    def _limits_are_known(
+        self, call_name: str | None, client_bounds: _ClientBounds | None
+    ) -> bool:
+        """A limit can be set where a ``chain`` or ``llm`` that came from
+        somewhere else was built, so its absence here says nothing."""
+        if client_bounds is not None or call_name in DIRECT_LLM_CALLS:
+            return True
+        return (call_name or "").split(".", 1)[0] in self._imported_roots
+
+    @property
+    def _imported_roots(self) -> set[str]:
+        return {target.split(".", 1)[0] for target in self.aliases.values()}
+
+    def _times_out_by_default(
+        self,
+        node: ast.Call,
+        call_name: str | None,
+        client_bounds: _ClientBounds | None,
+    ) -> bool:
+        if _disables(node, TIMEOUT_KEYWORDS):
+            return False
+        if client_bounds is not None:
+            return client_bounds.times_out_by_default
+        return (call_name or "").startswith(_SDKS_WITH_A_TIMEOUT)
 
     def _bounds_for_call(self, node: ast.Call) -> _ClientBounds | None:
         root = root_name(node.func)
@@ -602,7 +644,10 @@ class _LLMConsumptionChecker(ast.NodeVisitor):
         return any(call_name.endswith(suffix) for suffix in AGENT_EXECUTOR_SUFFIXES)
 
     def _check_agent_executor(self, node: ast.Call) -> None:
+        """LangChain stops an agent after 15 steps unless the cap is removed."""
         if _has_bound_keyword(node, AGENT_ITERATION_KEYWORDS):
+            return
+        if not _disables(node, AGENT_ITERATION_KEYWORDS - {"max_execution_time"}):
             return
         self._append_finding(node, ["agent executor has no iteration or time cap"])
 

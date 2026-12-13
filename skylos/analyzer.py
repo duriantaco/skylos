@@ -40,6 +40,11 @@ from skylos.visitors.framework_aware import FrameworkAwareVisitor
 from skylos.visitors.test_aware import TestAwareVisitor
 from skylos.visitors.languages.cpp import CPP_HEADER_EXTS, CPP_SOURCE_EXTS
 from skylos.visitors.languages.php import PHP_SOURCE_EXTS
+from skylos.visitors.languages.php.callables import (
+    CLASS_PATTERN_PREFIX as PHP_CLASS_PATTERN_PREFIX,
+    SPELLED_PREFIX as PHP_SPELLED_PREFIX,
+    class_pattern as php_class_pattern,
+)
 from skylos.visitors.languages.shell import SHELL_SOURCE_EXTS
 from skylos.visitors.languages.typescript.analysis import (
     build_ts_import_graph,
@@ -66,6 +71,7 @@ from skylos.analysis.ast_cache import (
 )
 from skylos.visitors.languages.go import clear_go_cache
 from skylos.visitors.languages.php.drupal import clear_drupal_cache
+from skylos.visitors.languages.php.laravel import laravel_decides
 
 from skylos.rules.secrets import (
     SECRET_CONFIG_SUFFIXES as _SECRET_CONFIG_SUFFIXES,
@@ -103,6 +109,17 @@ from skylos.core.git_safety import (
 from skylos.core.safe_cache_io import read_project_text_no_symlink
 from skylos.core.linter import LinterVisitor
 from skylos.core.review_context import build_analysis_review_context
+from skylos.deadcode.java_methods import PREFIX as JAVA_CALL_PREFIX, JavaMethods
+from skylos.deadcode.ruby_inheritance import (
+    LINEAGE_PREFIX as RUBY_LINEAGE_PREFIX,
+    SELF_CALL_PREFIX as RUBY_SELF_CALL_PREFIX,
+    SUPER_PREFIX as RUBY_SUPER_PREFIX,
+    RubyInheritance,
+)
+from skylos.deadcode.php_inheritance import (
+    OVERRIDE_PREFIX as PHP_OVERRIDE_PREFIX,
+    PhpInheritance,
+)
 from skylos.deadcode.signature_contracts import mark_signature_contract_parameters
 from skylos.deadcode.attribute_receivers import (
     AttributeReceiverEvidence,
@@ -1964,6 +1981,9 @@ def _collect_grep_verify_candidates(
             continue
         if defn.references != 0 or defn.is_exported or defn.confidence <= 0:
             continue
+        if defn.go_proven_unused:
+            # Resolved calls decided this; a name elsewhere adds nothing.
+            continue
         payload = defn.to_dict()
         if attribute_reads_resolved is not None and attribute_reads_resolved(defn):
             payload["attribute_reads_resolved"] = True
@@ -2998,6 +3018,11 @@ class Skylos:
                 killed[key] = rust_report.original_refs[key]
             self.defs[key].references = 0
             dead_set.add(key)
+        for key, defn in self.defs.items():
+            if defn.go_proven_unused and not defn.is_exported:
+                # Another package's function of the same name is not a use.
+                defn.references = 0
+                dead_set.add(key)
         self._transitive_dead_kills = killed
         self._transitive_dead_caller_key = key_for_caller
         self._transitive_dead_class_keys = class_key_by_name_file
@@ -3199,21 +3224,8 @@ class Skylos:
         self._python_reachability_report = report
         self._apply_python_reachability(report)
 
-    def _unnamed_receiver_methods(self, report):
-        unnamed = report.unnamed_receiver_methods()
-        if not unnamed:
-            return unnamed
-        shared = Counter(
-            defn.simple_name for defn in self.defs.values() if defn.type == "method"
-        )
-        return {
-            key
-            for key in unnamed
-            if key in self.defs and shared[self.defs[key].simple_name] == 1
-        }
-
     def _retain_reachability_uncertainty(self, report):
-        unnamed = self._unnamed_receiver_methods(report)
+        unnamed = report.unnamed_receiver_methods()
         for key in report.protected_keys:
             defn = self.defs.get(key)
             if defn is not None and key not in unnamed:
@@ -3672,6 +3684,38 @@ class Skylos:
                     matches.append(definition)
             return matches
 
+        php_definitions = [
+            definition
+            for definition in self.defs.values()
+            if _source_family(definition.filename) == "php"
+        ]
+        php_inheritance = PhpInheritance(php_definitions)
+        php_spelled_targets = defaultdict(list)
+        for definition in php_definitions:
+            if definition.type in {"function", "class"}:
+                php_spelled_targets[definition.name.casefold()].append(definition)
+        ruby_inheritance = RubyInheritance(
+            [
+                definition
+                for definition in self.defs.values()
+                if _source_family(definition.filename) == "ruby"
+            ],
+            [ref for ref, ref_file in self.refs if _source_family(ref_file) == "ruby"],
+        )
+        java_methods = JavaMethods(
+            [
+                definition
+                for definition in self.defs.values()
+                if _source_family(definition.filename) == "jvm"
+            ],
+            [ref for ref, _file in self.refs if ref.startswith(JAVA_CALL_PREFIX)],
+            same_name_groups,
+        )
+        for definition in php_inheritance.supplied_elsewhere(laravel_decides):
+            if definition.references == 0:
+                definition.references = 1
+                definition.heuristic_refs["framework_root"] = 1.0
+
         tick_every = int(os.getenv("SKYLOS_MARKREFS_TICK", str(MARKREFS_TICK_DEFAULT)))
         rust_project = getattr(self, "_rust_project", None)
 
@@ -3768,6 +3812,52 @@ class Skylos:
                 csharp_references.mark_owners(matches, ref, ref_file)
                 continue
 
+            if ref.startswith(PHP_SPELLED_PREFIX):
+                # A PHP string names a function or class exactly; it selects no
+                # method, constant or property of the same spelling.
+                spelled = ref[len(PHP_SPELLED_PREFIX) :].casefold()
+                for definition in php_spelled_targets.get(spelled, ()):
+                    definition.references += 1
+                continue
+
+            if ref.startswith(PHP_CLASS_PATTERN_PREFIX):
+                pattern = php_class_pattern(ref)
+                for definition in php_definitions:
+                    if definition.type == "class" and pattern.fullmatch(
+                        definition.name
+                    ):
+                        definition.references += 1
+                continue
+
+            if ref.startswith(JAVA_CALL_PREFIX):
+                for definition in java_methods.called(ref, str(ref_file)):
+                    definition.references += 1
+                continue
+
+            if ref.startswith(RUBY_LINEAGE_PREFIX):
+                continue
+
+            if ref.startswith((RUBY_SELF_CALL_PREFIX, RUBY_SUPER_PREFIX)):
+                reached = (
+                    ruby_inheritance.above(ref)
+                    if ref.startswith(RUBY_SUPER_PREFIX)
+                    else ruby_inheritance.called(ref)
+                )
+                for definition in reached:
+                    # The file's own analysis already recorded these callers.
+                    if not (
+                        definition.called_by
+                        and str(definition.filename) == str(ref_file)
+                    ):
+                        definition.references += 1
+                continue
+
+            if ref.startswith(PHP_OVERRIDE_PREFIX):
+                member = ref[len(PHP_OVERRIDE_PREFIX) :]
+                for definition in php_inheritance.overrides(member):
+                    definition.references += 1
+                continue
+
             if ref.startswith("~method."):
                 # A proven shadow of a nonescaped TS namespace can dispatch to
                 # object methods, but cannot read that module's free function.
@@ -3803,6 +3893,12 @@ class Skylos:
                 for binding in matched_reexports:
                     if str(binding.filename) != str(ref_file):
                         binding.references += 1
+
+            if str(ref_file).endswith(".java"):
+                # Calls arrive as ``~java.``, so this is a class or a variable.
+                same_name = simple_name_lookup.get(ref)
+                if same_name and all(d.type == "method" for d in same_name):
+                    continue
 
             file_key = f"{ref_file}:{ref}"
             group_targets = None

@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from skylos.analysis.circular_deps import _resolve_from_import_targets
+from skylos.analysis.python_imports import FROM_IMPORT_KINDS
 
 
 def architecture_iad_strict(architecture_cfg) -> bool:
@@ -34,7 +35,7 @@ def expand_reexported_entrypoint_modules(
                 continue
 
             for import_module, _line, import_type, imported_names in raw_imports:
-                if import_type != "from_import":
+                if import_type not in FROM_IMPORT_KINDS:
                     continue
                 if entry_symbol not in imported_names:
                     continue
@@ -58,7 +59,7 @@ def find_package_boundary_modules(
             continue
 
         for import_module, _line, import_type, imported_names in raw_imports:
-            if import_type != "from_import":
+            if import_type not in FROM_IMPORT_KINDS:
                 continue
 
             targets = _resolve_from_import_targets(

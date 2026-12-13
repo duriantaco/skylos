@@ -15,9 +15,9 @@ gate:
     fails a gate where you set one.
 
 what_it_is: >-
-  An import that brings a name into a file which the file never uses. The
-  import still runs, loads the module and adds a dependency, but deleting it
-  changes nothing.
+  An import introduces a name that the file never uses. An eager import
+  can still load the module and run code. A lazy import can stay unresolved
+  if nothing reads the name.
 
 why_it_matters: >-
   Unused imports slow start-up, keep dependencies alive that could be
@@ -122,6 +122,11 @@ how_skylos_decides:
     Counts a binding as used when the file reads the name anywhere,
     including in type annotations. In TypeScript, only a use in the same
     file counts: the same word in another file never keeps an import alive.
+  - >-
+    In Python, listing a module in `__lazy_modules__` does not count as
+    reading it. Eager imports of `readline` and `rlcompleter` can enable
+    interactive features just by loading. A lazy import needs a read
+    before those effects can happen, so Skylos reports an unused one.
   - >-
     Never reports `from __future__` imports, and treats imports in a
     package `__init__.py` as exported API: every public name when there is

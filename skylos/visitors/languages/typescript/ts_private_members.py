@@ -16,6 +16,7 @@ from skylos.visitors.base import Definition
 from ._pattern_imports import node_text as _text
 from .build_configs import _js_unescape
 from .core import _member_write_target
+from .eager_effects import eager_this_write_names, has_eager_effect
 from .namespace_references import _pattern_names
 
 _TS_SUFFIXES = (".ts", ".tsx", ".mts", ".cts")
@@ -170,7 +171,10 @@ def _collect_class_member_reads(body_node, source: bytes) -> set[str]:
     disjoint = _disjoint_parameter_receivers(nodes, source)
     reads: set[str] = set()
     for curr in nodes:
-        if curr.type == "member_expression" and not _member_write_target(curr):
+        if curr.type == "member_expression" and _member_write_target(curr):
+            receiver = _unwrap_expr(curr.child_by_field_name("object"))
+            reads.update(eager_this_write_names(curr, receiver, source))
+        elif curr.type == "member_expression":
             receiver = curr.child_by_field_name("object")
             prop = curr.child_by_field_name("property")
             if prop is None:
@@ -190,8 +194,11 @@ def _private_field_entry(child, source: bytes):
     fname_node = child.child_by_field_name("name")
     if fname_node is None or fname_node.type not in {"property_identifier", "identifier"}:
         return None
-    if child.child_by_field_name("value") is None:
+    value = child.child_by_field_name("value")
+    if value is None:
         return None  # An uninitialized private field can be a type brand.
+    if has_eager_effect(value):
+        return None
     fname = _js_unescape(_text(fname_node, source))
     if not fname or fname.startswith("_"):
         return None

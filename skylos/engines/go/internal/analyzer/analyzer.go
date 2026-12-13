@@ -183,7 +183,7 @@ func (a *Analyzer) analyzeParsedFile(file *ast.File, path string) {
 				a.checkDeferInLoop(node.Body, path)
 				a.checkUnclosedResource(node.Body, path)
 				a.checkLeakedContextCancel(node.Body, path)
-				a.checkArchiveExtraction(node.Body, path)
+				a.checkArchiveExtraction(node, node.Body, path)
 				a.checkDecompression(node.Body, path)
 			}
 		case *ast.FuncLit:
@@ -191,7 +191,7 @@ func (a *Analyzer) analyzeParsedFile(file *ast.File, path string) {
 				a.checkDeferInLoop(node.Body, path)
 				a.checkUnclosedResource(node.Body, path)
 				a.checkLeakedContextCancel(node.Body, path)
-				a.checkArchiveExtraction(node.Body, path)
+				a.checkArchiveExtraction(node, node.Body, path)
 				a.checkDecompression(node.Body, path)
 			}
 		case *ast.CallExpr:
@@ -1535,23 +1535,24 @@ func compositeFieldNames(literal *ast.CompositeLit) []string {
 	return names
 }
 
-func (a *Analyzer) checkArchiveExtraction(body *ast.BlockStmt, path string) {
+func (a *Analyzer) checkArchiveExtraction(scope ast.Node, body *ast.BlockStmt, path string) {
 	if !a.hasImportPath("archive/zip") && !a.hasImportPath("archive/tar") {
 		return
 	}
 
+	fn := newArchiveFunctionFacts(scope)
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch loop := n.(type) {
 		case *ast.RangeStmt:
 			entryVars := a.archiveEntryVarsFromRange(loop)
 			if len(entryVars) > 0 {
-				a.checkArchiveLoopBody(loop.Body, entryVars, path)
+				a.checkArchiveLoopBody(loop, loop.Body, entryVars, fn, path)
 				return false
 			}
 		case *ast.ForStmt:
 			entryVars := a.archiveEntryVarsFromFor(loop)
 			if len(entryVars) > 0 {
-				a.checkArchiveLoopBody(loop.Body, entryVars, path)
+				a.checkArchiveLoopBody(loop, loop.Body, entryVars, fn, path)
 				return false
 			}
 		}
@@ -1608,20 +1609,6 @@ func (a *Analyzer) archiveEntryVarsFromFor(loop *ast.ForStmt) map[string]bool {
 	return entryVars
 }
 
-func (a *Analyzer) checkArchiveLoopBody(body *ast.BlockStmt, entryVars map[string]bool, path string) {
-	if body == nil {
-		return
-	}
-
-	taintedPaths := make(map[string]bool)
-	cleanedPaths := make(map[string]bool)
-	resolvedPaths := make(map[string]bool)
-	relativeSources := make(map[string]string)
-	guardVars := make(map[string]archiveGuardMode)
-	guardedPaths := make(map[string]bool)
-	a.scanArchiveStatements(body.List, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, false, path)
-}
-
 type archiveGuardMode int
 
 const (
@@ -1630,172 +1617,217 @@ const (
 	archiveGuardAllowGood
 )
 
-func (a *Analyzer) scanArchiveStatements(stmts []ast.Stmt, entryVars map[string]bool, taintedPaths map[string]bool, cleanedPaths map[string]bool, resolvedPaths map[string]bool, relativeSources map[string]string, guardVars map[string]archiveGuardMode, guardedPaths map[string]bool, guarded bool, path string) bool {
+func (a *Analyzer) reportArchiveSink(sink *ast.CallExpr, st *archiveScan) {
+	a.addFinding(sink, st.path, "SKY-G305", "HIGH", "Archive Extraction Path Traversal",
+		"Archive entry path is written to disk without validating traversal segments. Reject '..' paths or ensure the cleaned output path stays under the extraction root.")
+}
+
+func (a *Analyzer) recordArchiveAssignment(lhs []ast.Expr, rhs []ast.Expr, st *archiveScan, guarded bool) {
+	for _, expr := range lhs {
+		if ident, ok := expr.(*ast.Ident); ok {
+			st.root.forget(ident.Name)
+		}
+	}
+	a.recordArchiveTaintedPaths(lhs, rhs, st)
+	a.recordArchiveCleanedPaths(lhs, rhs, st)
+	a.recordArchiveJoinedPaths(lhs, rhs, st)
+	a.recordArchiveResolvedPaths(lhs, rhs, st)
+	a.recordArchiveRelativeSources(lhs, rhs, st)
+	a.recordArchiveRelCheck(lhs, rhs, st)
+	a.recordArchiveGuardVars(lhs, rhs, st)
+	a.recordArchiveGuardedPaths(lhs, rhs, st, guarded)
+}
+
+func (a *Analyzer) scanArchiveStatements(stmts []ast.Stmt, st *archiveScan, guarded bool) bool {
 	currentGuarded := guarded
 
 	for _, stmt := range stmts {
 		switch node := stmt.(type) {
 		case *ast.AssignStmt:
-			a.recordArchiveTaintedPaths(node.Lhs, node.Rhs, entryVars, taintedPaths)
-			a.recordArchiveCleanedPaths(node.Lhs, node.Rhs, entryVars, taintedPaths, cleanedPaths)
-			a.recordArchiveResolvedPaths(node.Lhs, node.Rhs, entryVars, taintedPaths, resolvedPaths)
-			a.recordArchiveRelativeSources(node.Lhs, node.Rhs, resolvedPaths, relativeSources)
-			a.recordArchiveGuardVars(node.Lhs, node.Rhs, entryVars, taintedPaths, cleanedPaths, guardVars)
-			a.recordArchiveGuardedPaths(node.Lhs, node.Rhs, entryVars, taintedPaths, cleanedPaths, guardedPaths, currentGuarded)
-			if sink := a.archiveSinkInExprs(node.Rhs, entryVars, taintedPaths, cleanedPaths, guardedPaths, currentGuarded); sink != nil {
-				a.addFinding(sink, path, "SKY-G305", "HIGH", "Archive Extraction Path Traversal",
-					"Archive entry path is written to disk without validating traversal segments. Reject '..' paths or ensure the cleaned output path stays under the extraction root.")
+			a.recordArchiveAssignment(node.Lhs, node.Rhs, st, currentGuarded)
+			if sink := a.archiveSinkInExprs(node.Rhs, st, currentGuarded); sink != nil {
+				a.reportArchiveSink(sink, st)
 				return true
 			}
 		case *ast.DeclStmt:
-			gen, ok := node.Decl.(*ast.GenDecl)
-			if !ok {
-				continue
-			}
-			for _, spec := range gen.Specs {
-				valueSpec, ok := spec.(*ast.ValueSpec)
-				if !ok {
-					continue
-				}
-				lhs := make([]ast.Expr, 0, len(valueSpec.Names))
-				for _, name := range valueSpec.Names {
-					lhs = append(lhs, name)
-				}
-				a.recordArchiveTaintedPaths(lhs, valueSpec.Values, entryVars, taintedPaths)
-				a.recordArchiveCleanedPaths(lhs, valueSpec.Values, entryVars, taintedPaths, cleanedPaths)
-				a.recordArchiveResolvedPaths(lhs, valueSpec.Values, entryVars, taintedPaths, resolvedPaths)
-				a.recordArchiveRelativeSources(lhs, valueSpec.Values, resolvedPaths, relativeSources)
-				a.recordArchiveGuardVars(lhs, valueSpec.Values, entryVars, taintedPaths, cleanedPaths, guardVars)
-				a.recordArchiveGuardedPaths(lhs, valueSpec.Values, entryVars, taintedPaths, cleanedPaths, guardedPaths, currentGuarded)
-				if sink := a.archiveSinkInExprs(valueSpec.Values, entryVars, taintedPaths, cleanedPaths, guardedPaths, currentGuarded); sink != nil {
-					a.addFinding(sink, path, "SKY-G305", "HIGH", "Archive Extraction Path Traversal",
-						"Archive entry path is written to disk without validating traversal segments. Reject '..' paths or ensure the cleaned output path stays under the extraction root.")
-					return true
-				}
+			if a.scanArchiveDecl(node, st, currentGuarded) {
+				return true
 			}
 		case *ast.ExprStmt:
 			call, ok := node.X.(*ast.CallExpr)
-			if ok && a.isArchiveSink(call, entryVars, taintedPaths, cleanedPaths, guardedPaths, currentGuarded) {
-				a.addFinding(call, path, "SKY-G305", "HIGH", "Archive Extraction Path Traversal",
-					"Archive entry path is written to disk without validating traversal segments. Reject '..' paths or ensure the cleaned output path stays under the extraction root.")
+			if ok && a.isArchiveSink(call, st, currentGuarded) {
+				a.reportArchiveSink(call, st)
 				return true
 			}
 		case *ast.IfStmt:
-			if node.Init != nil {
-				if a.scanArchiveStatements([]ast.Stmt{node.Init}, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, currentGuarded, path) {
-					return true
-				}
-			}
-
-			mode := a.archiveGuardModeForExpr(node.Cond, entryVars, taintedPaths, cleanedPaths, guardVars)
-			if mode == archiveGuardRejectBad && a.archiveBlockTerminates(node.Body) {
-				a.markArchiveGuardedPathsFromExpr(node.Cond, cleanedPaths, relativeSources, guardedPaths)
-				if node.Else != nil && a.scanArchiveElse(node.Else, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, true, path) {
-					return true
-				}
-				currentGuarded = true
-				continue
-			}
-
-			if mode == archiveGuardAllowGood {
-				if a.scanArchiveStatements(node.Body.List, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, true, path) {
-					return true
-				}
-				if node.Else != nil && a.scanArchiveElse(node.Else, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, currentGuarded, path) {
-					return true
-				}
-				continue
-			}
-
-			if a.scanArchiveStatements(node.Body.List, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, currentGuarded, path) {
+			found, nowGuarded := a.scanArchiveIf(node, st, currentGuarded)
+			if found {
 				return true
 			}
-			if node.Else != nil && a.scanArchiveElse(node.Else, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, currentGuarded, path) {
+			currentGuarded = nowGuarded
+		case *ast.BlockStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt,
+			*ast.SelectStmt, *ast.CaseClause, *ast.CommClause:
+			if a.scanArchiveScope(node, st, currentGuarded) {
 				return true
 			}
-		case *ast.BlockStmt:
-			if a.scanArchiveStatements(node.List, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, currentGuarded, path) {
-				return true
-			}
-		case *ast.ForStmt:
-			if node.Init != nil {
-				if a.scanArchiveStatements([]ast.Stmt{node.Init}, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, currentGuarded, path) {
-					return true
-				}
-			}
-			if a.scanArchiveStatements(node.Body.List, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, currentGuarded, path) {
-				return true
-			}
-			if node.Post != nil {
-				if a.scanArchiveStatements([]ast.Stmt{node.Post}, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, currentGuarded, path) {
-					return true
-				}
-			}
-		case *ast.RangeStmt:
-			if a.scanArchiveStatements(node.Body.List, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, currentGuarded, path) {
-				return true
-			}
-		case *ast.SwitchStmt:
-			if node.Init != nil {
-				if a.scanArchiveStatements([]ast.Stmt{node.Init}, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, currentGuarded, path) {
-					return true
-				}
-			}
-			if a.scanArchiveStatements(node.Body.List, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, currentGuarded, path) {
-				return true
-			}
-		case *ast.TypeSwitchStmt:
-			if node.Init != nil {
-				if a.scanArchiveStatements([]ast.Stmt{node.Init}, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, currentGuarded, path) {
-					return true
-				}
-			}
-			if a.scanArchiveStatements(node.Body.List, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, currentGuarded, path) {
-				return true
-			}
-		case *ast.SelectStmt:
-			if a.scanArchiveStatements(node.Body.List, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, currentGuarded, path) {
-				return true
-			}
-		case *ast.CaseClause:
-			if a.scanArchiveStatements(node.Body, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, currentGuarded, path) {
-				return true
-			}
-		case *ast.CommClause:
-			if a.scanArchiveStatements(node.Body, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, currentGuarded, path) {
-				return true
-			}
+		default:
+			st.root.forgetAll(archiveAssignedNames(node))
 		}
 	}
 
 	return false
 }
 
-func (a *Analyzer) scanArchiveElse(stmt ast.Stmt, entryVars map[string]bool, taintedPaths map[string]bool, cleanedPaths map[string]bool, resolvedPaths map[string]bool, relativeSources map[string]string, guardVars map[string]archiveGuardMode, guardedPaths map[string]bool, guarded bool, path string) bool {
+func (a *Analyzer) scanArchiveDecl(node *ast.DeclStmt, st *archiveScan, guarded bool) bool {
+	gen, ok := node.Decl.(*ast.GenDecl)
+	if !ok {
+		return false
+	}
+	for _, spec := range gen.Specs {
+		valueSpec, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		lhs := make([]ast.Expr, 0, len(valueSpec.Names))
+		for _, name := range valueSpec.Names {
+			lhs = append(lhs, name)
+		}
+		a.recordArchiveAssignment(lhs, valueSpec.Values, st, guarded)
+		if sink := a.archiveSinkInExprs(valueSpec.Values, st, guarded); sink != nil {
+			a.reportArchiveSink(sink, st)
+			return true
+		}
+	}
+	return false
+}
+
+// scanArchiveScope scans a nested statement. Root-check facts established
+// inside it do not dominate the code after it, so only facts that held before
+// and still hold afterwards are kept. Loops may run their body again after a
+// later write, so names written anywhere in a loop lose their facts first.
+func (a *Analyzer) scanArchiveScope(stmt ast.Stmt, st *archiveScan, guarded bool) bool {
+	switch stmt.(type) {
+	case *ast.ForStmt, *ast.RangeStmt:
+		st.root.forgetAll(archiveAssignedNames(stmt))
+	}
+	before := st.root.clone()
+	found := a.scanArchiveNested(stmt, st, guarded)
+	st.root = before.meet(st.root)
+	return found
+}
+
+func (a *Analyzer) scanArchiveNested(stmt ast.Stmt, st *archiveScan, guarded bool) bool {
+	var parts [][]ast.Stmt
 	switch node := stmt.(type) {
 	case *ast.BlockStmt:
-		return a.scanArchiveStatements(node.List, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, guarded, path)
+		parts = [][]ast.Stmt{node.List}
+	case *ast.ForStmt:
+		parts = [][]ast.Stmt{archiveOptionalStmt(node.Init), node.Body.List, archiveOptionalStmt(node.Post)}
+	case *ast.RangeStmt:
+		parts = [][]ast.Stmt{node.Body.List}
+	case *ast.SwitchStmt:
+		parts = [][]ast.Stmt{archiveOptionalStmt(node.Init), node.Body.List}
+	case *ast.TypeSwitchStmt:
+		parts = [][]ast.Stmt{archiveOptionalStmt(node.Init), node.Body.List}
+	case *ast.SelectStmt:
+		parts = [][]ast.Stmt{node.Body.List}
+	case *ast.CaseClause:
+		parts = [][]ast.Stmt{node.Body}
+	case *ast.CommClause:
+		parts = [][]ast.Stmt{node.Body}
+	}
+	for _, part := range parts {
+		if len(part) > 0 && a.scanArchiveStatements(part, st, guarded) {
+			return true
+		}
+	}
+	return false
+}
+
+func archiveOptionalStmt(stmt ast.Stmt) []ast.Stmt {
+	if stmt == nil {
+		return nil
+	}
+	return []ast.Stmt{stmt}
+}
+
+// scanArchiveIf reports whether a sink was found and whether the statements
+// after the if are guarded by an entry-name check. Names declared in the
+// if's init statement are out of scope afterwards, so their facts revert.
+func (a *Analyzer) scanArchiveIf(node *ast.IfStmt, st *archiveScan, guarded bool) (bool, bool) {
+	before := st.root.clone()
+	if node.Init != nil && a.scanArchiveStatements([]ast.Stmt{node.Init}, st, guarded) {
+		return true, guarded
+	}
+	found, nowGuarded := a.scanArchiveIfBranches(node, st, guarded)
+	st.root.restoreNames(before, archiveDefinedNames(node.Init))
+	return found, nowGuarded
+}
+
+// scanArchiveIfBranches scans the branches of an if. When the body always
+// leaves (return, continue or break), only the else path reaches the code
+// after the if, and there every disjunct of the condition is false.
+func (a *Analyzer) scanArchiveIfBranches(node *ast.IfStmt, st *archiveScan, guarded bool) (bool, bool) {
+	afterInit := st.root.clone()
+	terminates := a.archiveBlockTerminates(node.Body)
+	mode := a.archiveGuardModeForExpr(node.Cond, st)
+	nameRejected := mode == archiveGuardRejectBad && terminates
+
+	if nameRejected {
+		a.markArchiveGuardedPathsFromExpr(node.Cond, st)
+	} else {
+		bodyGuarded := guarded
+		if mode == archiveGuardAllowGood {
+			bodyGuarded = true
+		}
+		if a.scanArchiveStatements(node.Body.List, st, bodyGuarded) {
+			return true, guarded
+		}
+	}
+
+	afterBody := st.root
+	st.root = afterInit.clone()
+	if terminates {
+		a.recordArchiveRootGuards(node.Cond, st)
+	}
+	elseStart := st.root.clone()
+	elseGuarded := guarded || nameRejected
+	if node.Else != nil && a.scanArchiveElse(node.Else, st, elseGuarded) {
+		return true, guarded
+	}
+	if terminates {
+		st.root = elseStart.meet(st.root)
+	} else {
+		st.root = afterBody.meet(st.root)
+	}
+	return false, elseGuarded
+}
+
+func (a *Analyzer) scanArchiveElse(stmt ast.Stmt, st *archiveScan, guarded bool) bool {
+	switch node := stmt.(type) {
+	case *ast.BlockStmt:
+		return a.scanArchiveStatements(node.List, st, guarded)
 	case *ast.IfStmt:
-		return a.scanArchiveStatements([]ast.Stmt{node}, entryVars, taintedPaths, cleanedPaths, resolvedPaths, relativeSources, guardVars, guardedPaths, guarded, path)
+		return a.scanArchiveStatements([]ast.Stmt{node}, st, guarded)
 	default:
 		return false
 	}
 }
 
-func (a *Analyzer) recordArchiveTaintedPaths(lhs []ast.Expr, rhs []ast.Expr, entryVars map[string]bool, taintedPaths map[string]bool) {
+func (a *Analyzer) recordArchiveTaintedPaths(lhs []ast.Expr, rhs []ast.Expr, st *archiveScan) {
 	if len(rhs) == 1 {
 		if call, ok := rhs[0].(*ast.CallExpr); ok {
-			if resultIdxs, handled := a.archiveTaintedResultIndices(call, entryVars, taintedPaths); handled {
+			if resultIdxs, handled := a.archiveTaintedResultIndices(call, st); handled {
 				for idx, expr := range lhs {
 					ident, ok := expr.(*ast.Ident)
 					if !ok || ident.Name == "_" {
 						continue
 					}
 					if resultIdxs[idx] {
-						taintedPaths[ident.Name] = true
+						st.taintedPaths[ident.Name] = true
 						continue
 					}
-					delete(taintedPaths, ident.Name)
+					delete(st.taintedPaths, ident.Name)
 				}
 				return
 			}
@@ -1803,22 +1835,19 @@ func (a *Analyzer) recordArchiveTaintedPaths(lhs []ast.Expr, rhs []ast.Expr, ent
 	}
 
 	for idx := 0; idx < len(lhs); idx++ {
-		if idx >= len(lhs) {
-			break
-		}
 		ident, ok := lhs[idx].(*ast.Ident)
 		if !ok || ident.Name == "_" {
 			continue
 		}
-		if idx < len(rhs) && a.exprUsesArchiveEntry(rhs[idx], entryVars, taintedPaths) {
-			taintedPaths[ident.Name] = true
+		if idx < len(rhs) && a.exprUsesArchiveEntry(rhs[idx], st) {
+			st.taintedPaths[ident.Name] = true
 			continue
 		}
-		delete(taintedPaths, ident.Name)
+		delete(st.taintedPaths, ident.Name)
 	}
 }
 
-func (a *Analyzer) recordArchiveCleanedPaths(lhs []ast.Expr, rhs []ast.Expr, entryVars map[string]bool, taintedPaths map[string]bool, cleanedPaths map[string]bool) {
+func (a *Analyzer) recordArchiveCleanedPaths(lhs []ast.Expr, rhs []ast.Expr, st *archiveScan) {
 	for idx, expr := range rhs {
 		if idx >= len(lhs) {
 			continue
@@ -1829,33 +1858,33 @@ func (a *Analyzer) recordArchiveCleanedPaths(lhs []ast.Expr, rhs []ast.Expr, ent
 		}
 		call, ok := expr.(*ast.CallExpr)
 		if !ok {
-			delete(cleanedPaths, ident.Name)
+			delete(st.cleanedPaths, ident.Name)
 			continue
 		}
 		pkg, fn := a.getFuncInfo(call.Fun)
-		if (pkg == "path/filepath" || pkg == "path") && fn == "Clean" && len(call.Args) >= 1 && a.exprUsesArchiveEntry(call.Args[0], entryVars, taintedPaths) {
-			cleanedPaths[ident.Name] = true
+		if (pkg == "path/filepath" || pkg == "path") && fn == "Clean" && len(call.Args) >= 1 && a.exprUsesArchiveEntry(call.Args[0], st) {
+			st.cleanedPaths[ident.Name] = true
 			continue
 		}
-		delete(cleanedPaths, ident.Name)
+		delete(st.cleanedPaths, ident.Name)
 	}
 }
 
-func (a *Analyzer) recordArchiveResolvedPaths(lhs []ast.Expr, rhs []ast.Expr, entryVars map[string]bool, taintedPaths map[string]bool, resolvedPaths map[string]bool) {
+func (a *Analyzer) recordArchiveResolvedPaths(lhs []ast.Expr, rhs []ast.Expr, st *archiveScan) {
 	if len(rhs) == 1 {
 		if call, ok := rhs[0].(*ast.CallExpr); ok {
 			pkg, fn := a.getFuncInfo(call.Fun)
-			if pkg == "path/filepath" && fn == "EvalSymlinks" && len(call.Args) >= 1 && a.exprUsesArchiveEntry(call.Args[0], entryVars, taintedPaths) {
+			if pkg == "path/filepath" && fn == "EvalSymlinks" && len(call.Args) >= 1 && a.exprUsesArchiveEntry(call.Args[0], st) {
 				for idx, expr := range lhs {
 					ident, ok := expr.(*ast.Ident)
 					if !ok || ident.Name == "_" {
 						continue
 					}
 					if idx == 0 {
-						resolvedPaths[ident.Name] = true
+						st.resolvedPaths[ident.Name] = true
 						continue
 					}
-					delete(resolvedPaths, ident.Name)
+					delete(st.resolvedPaths, ident.Name)
 				}
 				return
 			}
@@ -1867,26 +1896,26 @@ func (a *Analyzer) recordArchiveResolvedPaths(lhs []ast.Expr, rhs []ast.Expr, en
 		if !ok || ident.Name == "_" {
 			continue
 		}
-		delete(resolvedPaths, ident.Name)
+		delete(st.resolvedPaths, ident.Name)
 	}
 }
 
-func (a *Analyzer) recordArchiveRelativeSources(lhs []ast.Expr, rhs []ast.Expr, resolvedPaths map[string]bool, relativeSources map[string]string) {
+func (a *Analyzer) recordArchiveRelativeSources(lhs []ast.Expr, rhs []ast.Expr, st *archiveScan) {
 	if len(rhs) == 1 {
 		if call, ok := rhs[0].(*ast.CallExpr); ok {
 			pkg, fn := a.getFuncInfo(call.Fun)
 			if pkg == "path/filepath" && fn == "Rel" && len(call.Args) >= 2 {
-				if ident, ok := call.Args[1].(*ast.Ident); ok && resolvedPaths[ident.Name] {
+				if ident, ok := call.Args[1].(*ast.Ident); ok && st.resolvedPaths[ident.Name] {
 					for idx, expr := range lhs {
 						name, ok := expr.(*ast.Ident)
 						if !ok || name.Name == "_" {
 							continue
 						}
 						if idx == 0 {
-							relativeSources[name.Name] = ident.Name
+							st.relativeSources[name.Name] = ident.Name
 							continue
 						}
-						delete(relativeSources, name.Name)
+						delete(st.relativeSources, name.Name)
 					}
 					return
 				}
@@ -1899,11 +1928,11 @@ func (a *Analyzer) recordArchiveRelativeSources(lhs []ast.Expr, rhs []ast.Expr, 
 		if !ok || ident.Name == "_" {
 			continue
 		}
-		delete(relativeSources, ident.Name)
+		delete(st.relativeSources, ident.Name)
 	}
 }
 
-func (a *Analyzer) recordArchiveGuardVars(lhs []ast.Expr, rhs []ast.Expr, entryVars map[string]bool, taintedPaths map[string]bool, cleanedPaths map[string]bool, guardVars map[string]archiveGuardMode) {
+func (a *Analyzer) recordArchiveGuardVars(lhs []ast.Expr, rhs []ast.Expr, st *archiveScan) {
 	for idx, expr := range rhs {
 		if idx >= len(lhs) {
 			continue
@@ -1912,29 +1941,29 @@ func (a *Analyzer) recordArchiveGuardVars(lhs []ast.Expr, rhs []ast.Expr, entryV
 		if !ok || ident.Name == "_" {
 			continue
 		}
-		mode := a.archiveGuardModeForExpr(expr, entryVars, taintedPaths, cleanedPaths, guardVars)
+		mode := a.archiveGuardModeForExpr(expr, st)
 		if mode == archiveGuardNone {
-			delete(guardVars, ident.Name)
+			delete(st.guardVars, ident.Name)
 			continue
 		}
-		guardVars[ident.Name] = mode
+		st.guardVars[ident.Name] = mode
 	}
 }
 
-func (a *Analyzer) recordArchiveGuardedPaths(lhs []ast.Expr, rhs []ast.Expr, entryVars map[string]bool, taintedPaths map[string]bool, cleanedPaths map[string]bool, guardedPaths map[string]bool, guarded bool) {
+func (a *Analyzer) recordArchiveGuardedPaths(lhs []ast.Expr, rhs []ast.Expr, st *archiveScan, guarded bool) {
 	if len(rhs) == 1 {
 		if call, ok := rhs[0].(*ast.CallExpr); ok {
-			if resultIdxs, handled := a.archiveGuardedResultIndices(call, entryVars, taintedPaths, cleanedPaths, guardedPaths, guarded); handled {
+			if resultIdxs, handled := a.archiveGuardedResultIndices(call, st, guarded); handled {
 				for idx, expr := range lhs {
 					ident, ok := expr.(*ast.Ident)
 					if !ok || ident.Name == "_" {
 						continue
 					}
 					if resultIdxs[idx] {
-						guardedPaths[ident.Name] = true
+						st.guardedPaths[ident.Name] = true
 						continue
 					}
-					delete(guardedPaths, ident.Name)
+					delete(st.guardedPaths, ident.Name)
 				}
 				return
 			}
@@ -1946,91 +1975,91 @@ func (a *Analyzer) recordArchiveGuardedPaths(lhs []ast.Expr, rhs []ast.Expr, ent
 		if !ok || ident.Name == "_" {
 			continue
 		}
-		if idx >= len(rhs) || !a.exprUsesArchiveEntry(rhs[idx], entryVars, taintedPaths) {
-			delete(guardedPaths, ident.Name)
+		if idx >= len(rhs) || !a.exprUsesArchiveEntry(rhs[idx], st) {
+			delete(st.guardedPaths, ident.Name)
 			continue
 		}
-		if a.archiveExprPreservesGuard(rhs[idx], entryVars, taintedPaths, cleanedPaths, guardedPaths, guarded) {
-			guardedPaths[ident.Name] = true
+		if a.archiveExprPreservesGuard(rhs[idx], st, guarded, false) {
+			st.guardedPaths[ident.Name] = true
 			continue
 		}
-		delete(guardedPaths, ident.Name)
+		delete(st.guardedPaths, ident.Name)
 	}
 }
 
-func (a *Analyzer) archiveTaintedResultIndices(call *ast.CallExpr, entryVars map[string]bool, taintedPaths map[string]bool) (map[int]bool, bool) {
+func (a *Analyzer) archiveTaintedResultIndices(call *ast.CallExpr, st *archiveScan) (map[int]bool, bool) {
 	pkg, fn := a.getFuncInfo(call.Fun)
 	switch {
 	case pkg == "strings" && fn == "Cut":
-		if len(call.Args) >= 1 && a.exprUsesArchiveEntry(call.Args[0], entryVars, taintedPaths) {
+		if len(call.Args) >= 1 && a.exprUsesArchiveEntry(call.Args[0], st) {
 			return map[int]bool{0: true, 1: true}, true
 		}
 	case pkg == "path/filepath" && fn == "EvalSymlinks":
-		if len(call.Args) >= 1 && a.exprUsesArchiveEntry(call.Args[0], entryVars, taintedPaths) {
+		if len(call.Args) >= 1 && a.exprUsesArchiveEntry(call.Args[0], st) {
 			return map[int]bool{0: true}, true
 		}
 	case pkg == "path/filepath" && fn == "Rel":
-		if len(call.Args) >= 2 && a.exprUsesArchiveEntry(call.Args[1], entryVars, taintedPaths) {
+		if len(call.Args) >= 2 && a.exprUsesArchiveEntry(call.Args[1], st) {
 			return map[int]bool{0: true}, true
 		}
 	}
 	return nil, false
 }
 
-func (a *Analyzer) archiveGuardedResultIndices(call *ast.CallExpr, entryVars map[string]bool, taintedPaths map[string]bool, cleanedPaths map[string]bool, guardedPaths map[string]bool, guarded bool) (map[int]bool, bool) {
+func (a *Analyzer) archiveGuardedResultIndices(call *ast.CallExpr, st *archiveScan, guarded bool) (map[int]bool, bool) {
 	pkg, fn := a.getFuncInfo(call.Fun)
 	switch {
 	case pkg == "strings" && fn == "Cut":
-		if len(call.Args) >= 1 && a.archiveExprPreservesGuard(call.Args[0], entryVars, taintedPaths, cleanedPaths, guardedPaths, guarded) {
+		if len(call.Args) >= 1 && a.archiveExprPreservesGuard(call.Args[0], st, guarded, false) {
 			return map[int]bool{0: true, 1: true}, true
 		}
 	}
 	return nil, false
 }
 
-func (a *Analyzer) exprUsesArchiveEntry(expr ast.Expr, entryVars map[string]bool, taintedPaths map[string]bool) bool {
+func (a *Analyzer) exprUsesArchiveEntry(expr ast.Expr, st *archiveScan) bool {
 	switch e := expr.(type) {
 	case *ast.Ident:
-		return entryVars[e.Name] || taintedPaths[e.Name]
+		return st.entryVars[e.Name] || st.taintedPaths[e.Name]
 	case *ast.SelectorExpr:
 		if e.Sel != nil && (e.Sel.Name == "Name" || e.Sel.Name == "Linkname") {
-			if id, ok := e.X.(*ast.Ident); ok && entryVars[id.Name] {
+			if id, ok := e.X.(*ast.Ident); ok && st.entryVars[id.Name] {
 				return true
 			}
 			if inner, ok := e.X.(*ast.SelectorExpr); ok {
-				if id, ok := inner.X.(*ast.Ident); ok && entryVars[id.Name] {
+				if id, ok := inner.X.(*ast.Ident); ok && st.entryVars[id.Name] {
 					return true
 				}
 			}
 		}
-		return a.exprUsesArchiveEntry(e.X, entryVars, taintedPaths)
+		return a.exprUsesArchiveEntry(e.X, st)
 	case *ast.BinaryExpr:
-		return a.exprUsesArchiveEntry(e.X, entryVars, taintedPaths) || a.exprUsesArchiveEntry(e.Y, entryVars, taintedPaths)
+		return a.exprUsesArchiveEntry(e.X, st) || a.exprUsesArchiveEntry(e.Y, st)
 	case *ast.CallExpr:
 		for _, arg := range e.Args {
-			if a.exprUsesArchiveEntry(arg, entryVars, taintedPaths) {
+			if a.exprUsesArchiveEntry(arg, st) {
 				return true
 			}
 		}
 	case *ast.IndexExpr:
-		return a.exprUsesArchiveEntry(e.X, entryVars, taintedPaths) || a.exprUsesArchiveEntry(e.Index, entryVars, taintedPaths)
+		return a.exprUsesArchiveEntry(e.X, st) || a.exprUsesArchiveEntry(e.Index, st)
 	case *ast.ParenExpr:
-		return a.exprUsesArchiveEntry(e.X, entryVars, taintedPaths)
+		return a.exprUsesArchiveEntry(e.X, st)
 	}
 	return false
 }
 
-func (a *Analyzer) archiveGuardModeForExpr(expr ast.Expr, entryVars map[string]bool, taintedPaths map[string]bool, cleanedPaths map[string]bool, guardVars map[string]archiveGuardMode) archiveGuardMode {
+func (a *Analyzer) archiveGuardModeForExpr(expr ast.Expr, st *archiveScan) archiveGuardMode {
 	switch e := expr.(type) {
 	case *ast.Ident:
-		return guardVars[e.Name]
+		return st.guardVars[e.Name]
 	case *ast.ParenExpr:
-		return a.archiveGuardModeForExpr(e.X, entryVars, taintedPaths, cleanedPaths, guardVars)
+		return a.archiveGuardModeForExpr(e.X, st)
 	case *ast.UnaryExpr:
 		if e.Op != token.NOT {
 			return archiveGuardNone
 		}
-		switch a.archiveGuardModeForExpr(e.X, entryVars, taintedPaths, cleanedPaths, guardVars) {
+		switch a.archiveGuardModeForExpr(e.X, st) {
 		case archiveGuardRejectBad:
 			return archiveGuardAllowGood
 		case archiveGuardAllowGood:
@@ -2039,8 +2068,8 @@ func (a *Analyzer) archiveGuardModeForExpr(expr ast.Expr, entryVars map[string]b
 			return archiveGuardNone
 		}
 	case *ast.BinaryExpr:
-		left := a.archiveGuardModeForExpr(e.X, entryVars, taintedPaths, cleanedPaths, guardVars)
-		right := a.archiveGuardModeForExpr(e.Y, entryVars, taintedPaths, cleanedPaths, guardVars)
+		left := a.archiveGuardModeForExpr(e.X, st)
+		right := a.archiveGuardModeForExpr(e.Y, st)
 		switch e.Op {
 		case token.LOR:
 			if left == archiveGuardRejectBad && right == archiveGuardRejectBad {
@@ -2053,71 +2082,81 @@ func (a *Analyzer) archiveGuardModeForExpr(expr ast.Expr, entryVars map[string]b
 		}
 		return archiveGuardNone
 	case *ast.CallExpr:
-		pkg, fn := a.getFuncInfo(e.Fun)
-		switch {
-		case pkg == "strings" && fn == "Contains":
-			if len(e.Args) >= 2 && a.exprUsesArchiveEntry(e.Args[0], entryVars, taintedPaths) {
-				if lit, ok := e.Args[1].(*ast.BasicLit); ok && strings.Contains(lit.Value, "..") {
-					return archiveGuardRejectBad
-				}
-			}
-		case pkg == "strings" && fn == "HasPrefix":
-			if len(e.Args) >= 2 {
-				if lit, ok := e.Args[1].(*ast.BasicLit); ok && strings.Contains(lit.Value, "..") {
-					if ident, ok := e.Args[0].(*ast.Ident); ok && (cleanedPaths[ident.Name] || taintedPaths[ident.Name]) {
-						return archiveGuardRejectBad
-					}
-				}
-				if ident, ok := e.Args[0].(*ast.Ident); ok && cleanedPaths[ident.Name] {
-					return archiveGuardAllowGood
-				}
-			}
-		case pkg == "path/filepath" && fn == "IsLocal":
-			if len(e.Args) >= 1 && a.exprUsesArchiveEntry(e.Args[0], entryVars, taintedPaths) {
-				return archiveGuardAllowGood
-			}
-		}
+		return a.archiveGuardModeForCall(e, st)
 	}
 
 	return archiveGuardNone
 }
 
-func (a *Analyzer) archiveExprPreservesGuard(expr ast.Expr, entryVars map[string]bool, taintedPaths map[string]bool, cleanedPaths map[string]bool, guardedPaths map[string]bool, guarded bool) bool {
+func (a *Analyzer) archiveGuardModeForCall(e *ast.CallExpr, st *archiveScan) archiveGuardMode {
+	pkg, fn := a.getFuncInfo(e.Fun)
+	switch {
+	case pkg == "strings" && fn == "Contains":
+		if len(e.Args) >= 2 && a.exprUsesArchiveEntry(e.Args[0], st) {
+			if lit, ok := e.Args[1].(*ast.BasicLit); ok && strings.Contains(lit.Value, "..") {
+				return archiveGuardRejectBad
+			}
+		}
+	case pkg == "strings" && fn == "HasPrefix":
+		if len(e.Args) >= 2 {
+			if lit, ok := e.Args[1].(*ast.BasicLit); ok && strings.Contains(lit.Value, "..") {
+				if ident, ok := e.Args[0].(*ast.Ident); ok && (st.cleanedPaths[ident.Name] || st.taintedPaths[ident.Name]) {
+					return archiveGuardRejectBad
+				}
+			}
+			if ident, ok := e.Args[0].(*ast.Ident); ok && st.cleanedPaths[ident.Name] {
+				return archiveGuardAllowGood
+			}
+		}
+	case pkg == "path/filepath" && fn == "IsLocal":
+		if len(e.Args) >= 1 && a.exprUsesArchiveEntry(e.Args[0], st) {
+			return archiveGuardAllowGood
+		}
+	}
+	return archiveGuardNone
+}
+
+// archiveExprPreservesGuard reports whether expr is a path proven safe.
+// rootChecked admits paths proven only by a lexical root check.
+func (a *Analyzer) archiveExprPreservesGuard(expr ast.Expr, st *archiveScan, guarded bool, rootChecked bool) bool {
 	switch e := expr.(type) {
 	case *ast.Ident:
-		if entryVars[e.Name] {
+		if st.entryVars[e.Name] {
 			return guarded
 		}
-		if guarded && cleanedPaths[e.Name] {
+		if guarded && st.cleanedPaths[e.Name] {
 			return true
 		}
-		return guardedPaths[e.Name]
+		return st.guardedPaths[e.Name] || (rootChecked && st.root.rootGuarded[e.Name])
 	case *ast.SelectorExpr:
 		if e.Sel != nil && e.Sel.Name == "Name" {
-			if id, ok := e.X.(*ast.Ident); ok && entryVars[id.Name] {
+			if id, ok := e.X.(*ast.Ident); ok && st.entryVars[id.Name] {
 				return guarded
 			}
 			if inner, ok := e.X.(*ast.SelectorExpr); ok {
-				if id, ok := inner.X.(*ast.Ident); ok && entryVars[id.Name] {
+				if id, ok := inner.X.(*ast.Ident); ok && st.entryVars[id.Name] {
 					return guarded
 				}
 			}
 		}
 		return false
 	case *ast.ParenExpr:
-		return a.archiveExprPreservesGuard(e.X, entryVars, taintedPaths, cleanedPaths, guardedPaths, guarded)
+		return a.archiveExprPreservesGuard(e.X, st, guarded, rootChecked)
 	case *ast.CallExpr:
 		pkg, fn := a.getFuncInfo(e.Fun)
-		if (pkg != "path/filepath" && pkg != "path") || (fn != "Join" && fn != "Clean") {
+		if (pkg != "path/filepath" && pkg != "path") || (fn != "Join" && fn != "Clean" && fn != "Dir") {
 			return false
+		}
+		if fn == "Join" && rootChecked && a.archiveJoinsRootGuardedPath(e, st) {
+			return true
 		}
 		usesArchive := false
 		for _, arg := range e.Args {
-			if !a.exprUsesArchiveEntry(arg, entryVars, taintedPaths) {
+			if !a.exprUsesArchiveEntry(arg, st) {
 				continue
 			}
 			usesArchive = true
-			if !a.archiveExprPreservesGuard(arg, entryVars, taintedPaths, cleanedPaths, guardedPaths, guarded) {
+			if !a.archiveExprPreservesGuard(arg, st, guarded, rootChecked && fn != "Join") {
 				return false
 			}
 		}
@@ -2127,13 +2166,13 @@ func (a *Analyzer) archiveExprPreservesGuard(expr ast.Expr, entryVars map[string
 	}
 }
 
-func (a *Analyzer) markArchiveGuardedPathsFromExpr(expr ast.Expr, cleanedPaths map[string]bool, relativeSources map[string]string, guardedPaths map[string]bool) {
+func (a *Analyzer) markArchiveGuardedPathsFromExpr(expr ast.Expr, st *archiveScan) {
 	switch e := expr.(type) {
 	case *ast.ParenExpr:
-		a.markArchiveGuardedPathsFromExpr(e.X, cleanedPaths, relativeSources, guardedPaths)
+		a.markArchiveGuardedPathsFromExpr(e.X, st)
 	case *ast.BinaryExpr:
-		a.markArchiveGuardedPathsFromExpr(e.X, cleanedPaths, relativeSources, guardedPaths)
-		a.markArchiveGuardedPathsFromExpr(e.Y, cleanedPaths, relativeSources, guardedPaths)
+		a.markArchiveGuardedPathsFromExpr(e.X, st)
+		a.markArchiveGuardedPathsFromExpr(e.Y, st)
 	case *ast.CallExpr:
 		pkg, fn := a.getFuncInfo(e.Fun)
 		if pkg != "strings" || fn != "HasPrefix" || len(e.Args) < 2 {
@@ -2147,11 +2186,11 @@ func (a *Analyzer) markArchiveGuardedPathsFromExpr(expr ast.Expr, cleanedPaths m
 		if !ok {
 			return
 		}
-		if !cleanedPaths[ident.Name] && relativeSources[ident.Name] == "" {
+		if !st.cleanedPaths[ident.Name] && st.relativeSources[ident.Name] == "" {
 			return
 		}
-		if source := relativeSources[ident.Name]; source != "" {
-			guardedPaths[source] = true
+		if source := st.relativeSources[ident.Name]; source != "" {
+			st.guardedPaths[source] = true
 		}
 	}
 }
@@ -2172,7 +2211,7 @@ func (a *Analyzer) archiveBlockTerminates(body *ast.BlockStmt) bool {
 	return false
 }
 
-func (a *Analyzer) archiveSinkInExprs(exprs []ast.Expr, entryVars map[string]bool, taintedPaths map[string]bool, cleanedPaths map[string]bool, guardedPaths map[string]bool, guarded bool) *ast.CallExpr {
+func (a *Analyzer) archiveSinkInExprs(exprs []ast.Expr, st *archiveScan, guarded bool) *ast.CallExpr {
 	for _, expr := range exprs {
 		var sink *ast.CallExpr
 		ast.Inspect(expr, func(n ast.Node) bool {
@@ -2183,7 +2222,7 @@ func (a *Analyzer) archiveSinkInExprs(exprs []ast.Expr, entryVars map[string]boo
 			if !ok {
 				return true
 			}
-			if a.isArchiveSink(call, entryVars, taintedPaths, cleanedPaths, guardedPaths, guarded) {
+			if a.isArchiveSink(call, st, guarded) {
 				sink = call
 				return false
 			}
@@ -2196,14 +2235,14 @@ func (a *Analyzer) archiveSinkInExprs(exprs []ast.Expr, entryVars map[string]boo
 	return nil
 }
 
-func (a *Analyzer) isArchiveSink(call *ast.CallExpr, entryVars map[string]bool, taintedPaths map[string]bool, cleanedPaths map[string]bool, guardedPaths map[string]bool, guarded bool) bool {
+func (a *Analyzer) archiveArgUnsafe(arg ast.Expr, st *archiveScan, guarded bool, rootChecked bool) bool {
+	return a.exprUsesArchiveEntry(arg, st) && !a.archiveExprPreservesGuard(arg, st, guarded, rootChecked)
+}
+
+func (a *Analyzer) isArchiveSink(call *ast.CallExpr, st *archiveScan, guarded bool) bool {
 	pkg, fn := a.getFuncInfo(call.Fun)
 	if pkg == "os" && fn == "Symlink" && len(call.Args) >= 2 {
-		linkTargetUnsafe := a.exprUsesArchiveEntry(call.Args[0], entryVars, taintedPaths) &&
-			!a.archiveExprPreservesGuard(call.Args[0], entryVars, taintedPaths, cleanedPaths, guardedPaths, guarded)
-		linkPathUnsafe := a.exprUsesArchiveEntry(call.Args[1], entryVars, taintedPaths) &&
-			!a.archiveExprPreservesGuard(call.Args[1], entryVars, taintedPaths, cleanedPaths, guardedPaths, guarded)
-		return linkTargetUnsafe || linkPathUnsafe
+		return a.archiveArgUnsafe(call.Args[0], st, guarded, false) || a.archiveArgUnsafe(call.Args[1], st, guarded, true)
 	}
 
 	if !contains([]string{"os", "io/ioutil"}, pkg) {
@@ -2220,8 +2259,7 @@ func (a *Analyzer) isArchiveSink(call *ast.CallExpr, entryVars map[string]bool, 
 		return false
 	}
 
-	return a.exprUsesArchiveEntry(call.Args[0], entryVars, taintedPaths) &&
-		!a.archiveExprPreservesGuard(call.Args[0], entryVars, taintedPaths, cleanedPaths, guardedPaths, guarded)
+	return a.archiveArgUnsafe(call.Args[0], st, guarded, true)
 }
 
 func (a *Analyzer) hasImportPath(path string) bool {

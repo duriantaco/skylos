@@ -2,13 +2,13 @@ id: SKY-D388
 title: Symmetric key embedded in source
 family: security
 severity: HIGH
-languages: [Rust]
+languages: [Rust, Python]
 cwe: [CWE-321]
 gate:
   full: counted
 
 what_it_is: >-
-  A jsonwebtoken HMAC signing key comes from a source literal. The rule also checks AES-GCM initializers that receive a fixed, repeated-byte key.
+  A jsonwebtoken HMAC signing key comes from a source literal. The rule also checks AES-GCM initializers that receive a fixed, repeated-byte key. In Python, a PyJWT or python-jose `jwt.encode`/`jwt.decode` key that is a string or bytes literal, directly or through a module-level name bound once, is reported.
 why_it_matters: >-
   Anyone who obtains a shared signing key may be able to issue tokens that the application trusts.
 
@@ -33,14 +33,48 @@ not_flagged_example:
   why: >-
     The key is supplied by the caller.
 
+more_examples:
+  - flagged:
+      language: python
+      filename: app/auth.py
+      expect_line: 5
+      code: |
+        import jwt
+
+
+        def issue(user_id: str) -> str:
+            return jwt.encode({"sub": user_id}, "mysecret", algorithm="HS256")
+    not_flagged:
+      language: python
+      filename: app/auth.py
+      code: |
+        import os
+
+        import jwt
+
+
+        def issue(user_id: str) -> str:
+            return jwt.encode({"sub": user_id}, os.environ["JWT_SECRET"], algorithm="HS256")
+      why: >-
+        The key comes from the environment.
+
 how_skylos_decides:
   - >-
     Skylos resolves EncodingKey and its HMAC constructors.
+  - >-
+    Python: `jwt.encode`/`jwt.decode` must resolve to PyJWT or python-jose
+    through imports. The key is a nonempty string or bytes literal, or a
+    module-level name assigned that literal once and never rebound. PEM and
+    JWK text (a fixed public key), algorithm lists without an `HS*`
+    algorithm, decodes with signature checking off (SKY-D232 covers those)
+    and test modules are not reported. The diagnostic omits the key.
   - >-
     For the base64 constructors the literal must decode to nonempty key material. The diagnostic omits the key.
 source_refs:
   - path: skylos/visitors/languages/rust/sensitive.py
     symbol: 'def literal_signing_key('
+  - path: skylos/rules/danger/danger_jwt/jwt_flow.py
+    symbol: 'def _check_fixed_key('
 fix:
   explanation: >-
     Load key material from secret storage and rotate any key that has been deployed.

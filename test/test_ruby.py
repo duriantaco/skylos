@@ -110,6 +110,27 @@ def test_ruby_native_analyzer_with_default_grep(tmp_path, fixture, expected):
 
 
 @pytest.mark.parametrize(
+    ("load_time_call", "expected"),
+    [
+        ("", {"unused_workflow", "prepare"}),
+        ("\nprepare()\n", {"unused_workflow"}),
+        ("\nclass Boot\n  prepare()\nend\n", {"unused_workflow"}),
+        ("\n[1].each { prepare() }\n", {"unused_workflow"}),
+        ("\ndef other_unused\n  prepare()\nend\n", {"unused_workflow", "other_unused", "prepare"}),
+    ],
+)
+def test_ruby_load_time_call_survives_dead_caller(tmp_path, load_time_call, expected):
+    from skylos.analyzer import analyze
+
+    source = "def prepare\n  1\nend\n\ndef unused_workflow\n  prepare()\nend\n"
+    (tmp_path / "workflow.rb").write_text(source + load_time_call, encoding="utf-8")
+
+    result = json.loads(analyze(str(tmp_path), conf=0, grep_verify=False))
+    assert not result["analysis_errors"]
+    assert {f["full_name"] for f in result["unused_functions"]} == expected
+
+
+@pytest.mark.parametrize(
     "source",
     [
         'payload = ARGV[0]\nKernel.exec("sh", "-c", payload)\n',

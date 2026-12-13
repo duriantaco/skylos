@@ -1,0 +1,497 @@
+{
+  "language": "rust",
+  "finds": "dead_code",
+  "file": "src/bin/{cell}.rs",
+  "extra_files": {
+    "Cargo.toml": "[package]\nname = \"shapes\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+  },
+  "program": "#![allow(non_snake_case, non_upper_case_globals, non_camel_case_types, unused_unsafe)]\n\n{define}\n\nfn run_{cell}(on: bool, items: &[i32]) -> i32 {\n{body}\n}\n\nfn main() {\n    run_{cell}(true, &[1]);\n}\n",
+  "indent": "    ",
+  "uses": {
+    "function": {
+      "define": [
+        "fn target_{cell}(v: i32) -> i32 { v }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "recursive_function": {
+      "define": [
+        "fn target_{cell}(v: i32) -> i32 { if v > 0 { target_{cell}(v - 1) } else { v } }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "module_function": {
+      "define": [
+        "mod parts_{cell} {",
+        "    pub fn target_{cell}(v: i32) -> i32 { v }",
+        "}"
+      ],
+      "ref": "parts_{cell}::target_{cell}",
+      "name": "target_{cell}"
+    },
+    "associated_function": {
+      "define": [
+        "struct Box_{cell};",
+        "",
+        "impl Box_{cell} {",
+        "    fn new() -> Self { Box_{cell} }",
+        "    fn target_{cell}(v: i32) -> i32 { v }",
+        "}",
+        "",
+        "static KEPT_{cell}: Box_{cell} = Box_{cell};",
+        "",
+        "impl Drop for Box_{cell} {",
+        "    fn drop(&mut self) { let _ = (Box_{cell}::new(), &KEPT_{cell}); }",
+        "}"
+      ],
+      "ref": "Box_{cell}::target_{cell}",
+      "name": "target_{cell}"
+    },
+    "constant": {
+      "define": [
+        "const TARGET_{cell}: fn(i32) -> i32 = i32::abs;"
+      ],
+      "ref": "TARGET_{cell}",
+      "name": "TARGET_{cell}",
+      "not_for": [
+        "own_variable",
+        "own_parameter",
+        "own_loop_variable",
+        "own_match_variable",
+        "own_function"
+      ]
+    },
+    "static_item": {
+      "define": [
+        "static TARGET_{cell}: fn(i32) -> i32 = i32::abs;"
+      ],
+      "ref": "TARGET_{cell}",
+      "name": "TARGET_{cell}",
+      "not_for": [
+        "own_variable",
+        "own_parameter",
+        "own_loop_variable",
+        "own_match_variable",
+        "own_function"
+      ]
+    }
+  },
+  "shapes": {
+    "call": {
+      "report": false,
+      "code": [
+        "<ref>(1)"
+      ]
+    },
+    "returned": {
+      "report": false,
+      "code": [
+        "return <ref>(1);"
+      ]
+    },
+    "alias": {
+      "report": false,
+      "code": [
+        "let act = <ref>;",
+        "act(1)"
+      ]
+    },
+    "alias_in_branch": {
+      "report": false,
+      "code": [
+        "let act: fn(i32) -> i32 = if on { <ref> } else { i32::abs };",
+        "act(1)"
+      ]
+    },
+    "tuple": {
+      "report": false,
+      "code": [
+        "let (act, rest) = (<ref>, 1);",
+        "act(rest)"
+      ]
+    },
+    "condition": {
+      "report": false,
+      "code": [
+        "if <ref>(1) > 0 { 1 } else { 2 }"
+      ]
+    },
+    "if_let": {
+      "report": false,
+      "code": [
+        "if let 1 = <ref>(1) { 1 } else { 2 }"
+      ]
+    },
+    "let_else": {
+      "report": false,
+      "code": [
+        "let Some(v) = Some(<ref>(1)) else { return 2 };",
+        "v"
+      ]
+    },
+    "while_test": {
+      "report": false,
+      "code": [
+        "while <ref>(1) < 0 {}",
+        "1"
+      ]
+    },
+    "while_let": {
+      "report": false,
+      "code": [
+        "while let 5 = <ref>(1) {}",
+        "1"
+      ]
+    },
+    "for_source": {
+      "report": false,
+      "code": [
+        "for i in 0..<ref>(1) { println!(\"{}\", i); }",
+        "1"
+      ]
+    },
+    "for_body": {
+      "report": false,
+      "code": [
+        "for i in items { <ref>(*i); }",
+        "1"
+      ]
+    },
+    "loop_body": {
+      "report": false,
+      "code": [
+        "loop { break <ref>(1); }"
+      ]
+    },
+    "match_value": {
+      "report": false,
+      "code": [
+        "match <ref>(1) { 1 => 1, _ => 2 }"
+      ]
+    },
+    "match_guard": {
+      "report": false,
+      "code": [
+        "match items.len() { n if <ref>(1) == n as i32 => 1, _ => 2 }"
+      ]
+    },
+    "match_body": {
+      "report": false,
+      "code": [
+        "match on { true => <ref>(1), false => 2 }"
+      ]
+    },
+    "closure_body": {
+      "report": false,
+      "code": [
+        "let act = |v| <ref>(v);",
+        "act(1)"
+      ]
+    },
+    "closure_block": {
+      "report": false,
+      "code": [
+        "let act = move |v: i32| { <ref>(v) };",
+        "act(1)"
+      ]
+    },
+    "mapped": {
+      "report": false,
+      "code": [
+        "items.iter().copied().map(<ref>).sum()"
+      ]
+    },
+    "method_argument": {
+      "report": false,
+      "code": [
+        "items.iter().map(|v| <ref>(*v)).sum()"
+      ]
+    },
+    "formatted": {
+      "report": false,
+      "code": [
+        "println!(\"{}\", <ref>(1));",
+        "1"
+      ]
+    },
+    "format_macro": {
+      "report": false,
+      "code": [
+        "format!(\"{:?}\", <ref>(1)).len() as i32"
+      ]
+    },
+    "vec_macro": {
+      "report": false,
+      "code": [
+        "vec![<ref>(1)].len() as i32"
+      ]
+    },
+    "assertion": {
+      "report": false,
+      "code": [
+        "assert_eq!(<ref>(1), 1);",
+        "1"
+      ]
+    },
+    "debug_assertion": {
+      "report": false,
+      "code": [
+        "debug_assert!(<ref>(1) == 1, \"bad\");",
+        "1"
+      ]
+    },
+    "matches_macro": {
+      "report": false,
+      "code": [
+        "matches!(<ref>(1), 1) as i32"
+      ]
+    },
+    "nested_macro": {
+      "report": false,
+      "code": [
+        "println!(\"{}\", format!(\"{}\", <ref>(1)));",
+        "1"
+      ]
+    },
+    "array": {
+      "report": false,
+      "code": [
+        "[<ref>][0](1)"
+      ]
+    },
+    "struct_field": {
+      "report": false,
+      "code": [
+        "struct Held { act: fn(i32) -> i32 }",
+        "(Held { act: <ref> }.act)(1)"
+      ]
+    },
+    "boxed": {
+      "report": false,
+      "code": [
+        "let act: Box<dyn Fn(i32) -> i32> = Box::new(<ref>);",
+        "act(1)"
+      ]
+    },
+    "cast": {
+      "report": false,
+      "code": [
+        "(<ref> as fn(i32) -> i32)(1)"
+      ]
+    },
+    "reference": {
+      "report": false,
+      "code": [
+        "let act = &<ref>;",
+        "act(1)"
+      ]
+    },
+    "index": {
+      "report": false,
+      "code": [
+        "items[<ref>(0) as usize]"
+      ]
+    },
+    "range": {
+      "report": false,
+      "code": [
+        "items[..<ref>(1) as usize].len() as i32"
+      ]
+    },
+    "arithmetic": {
+      "report": false,
+      "code": [
+        "1 + <ref>(1) * 2"
+      ]
+    },
+    "negated": {
+      "report": false,
+      "code": [
+        "-<ref>(1)"
+      ]
+    },
+    "nested_function": {
+      "report": false,
+      "code": [
+        "fn inner() -> i32 { <ref>(1) }",
+        "inner()"
+      ]
+    },
+    "nested_impl": {
+      "report": false,
+      "code": [
+        "struct Inner;",
+        "impl Inner { fn go(&self) -> i32 { <ref>(1) } }",
+        "Inner.go()"
+      ]
+    },
+    "nested_constant": {
+      "report": false,
+      "code": [
+        "const STEP: fn(i32) -> i32 = <ref>;",
+        "STEP(1)"
+      ]
+    },
+    "unsafe_block": {
+      "report": false,
+      "code": [
+        "unsafe { <ref>(1) }"
+      ]
+    },
+    "labelled_block": {
+      "report": false,
+      "code": [
+        "'out: { break 'out <ref>(1) }"
+      ]
+    },
+    "async_block": {
+      "report": false,
+      "code": [
+        "let _later = async { <ref>(1) };",
+        "1"
+      ]
+    },
+    "question_mark": {
+      "report": false,
+      "code": [
+        "fn inner() -> Option<i32> { Some(Some(<ref>(1))?) }",
+        "inner().unwrap_or(0)"
+      ]
+    },
+    "generic_argument": {
+      "report": false,
+      "code": [
+        "std::convert::identity(<ref>)(1)"
+      ]
+    },
+    "turbofish_argument": {
+      "report": false,
+      "code": [
+        "std::convert::identity::<fn(i32) -> i32>(<ref>)(1)"
+      ]
+    },
+    "no_mention": {
+      "report": true,
+      "code": [
+        "on as i32"
+      ]
+    },
+    "line_comment": {
+      "report": true,
+      "code": [
+        "// <name>(1) was here",
+        "on as i32"
+      ]
+    },
+    "block_comment": {
+      "report": true,
+      "code": [
+        "/* <name>(1) */ on as i32"
+      ]
+    },
+    "string": {
+      "report": true,
+      "code": [
+        "\"the <name> is gone\".len() as i32"
+      ]
+    },
+    "own_variable": {
+      "report": true,
+      "code": [
+        "let <name> = on as i32;",
+        "<name>"
+      ]
+    },
+    "own_parameter": {
+      "report": true,
+      "code": [
+        "let act = |<name>: i32| <name>;",
+        "act(1)"
+      ]
+    },
+    "own_loop_variable": {
+      "report": true,
+      "code": [
+        "for <name> in items { println!(\"{}\", <name>); }",
+        "1"
+      ]
+    },
+    "own_match_variable": {
+      "report": true,
+      "code": [
+        "match items.len() { <name> => <name> as i32 }"
+      ]
+    },
+    "own_function": {
+      "report": true,
+      "code": [
+        "fn <name>() -> i32 { 1 }",
+        "<name>()"
+      ]
+    },
+    "field_name": {
+      "report": true,
+      "code": [
+        "struct Inner { <name>: i32 }",
+        "Inner { <name>: 1 }.<name>"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [
+      "associated_function/block_comment",
+      "associated_function/field_name",
+      "associated_function/line_comment",
+      "associated_function/no_mention",
+      "associated_function/own_function",
+      "associated_function/own_loop_variable",
+      "associated_function/own_match_variable",
+      "associated_function/own_parameter",
+      "associated_function/own_variable",
+      "associated_function/string",
+      "constant/block_comment",
+      "constant/field_name",
+      "constant/line_comment",
+      "constant/no_mention",
+      "constant/string",
+      "function/block_comment",
+      "function/field_name",
+      "function/line_comment",
+      "function/no_mention",
+      "function/own_function",
+      "function/own_loop_variable",
+      "function/own_match_variable",
+      "function/own_parameter",
+      "function/own_variable",
+      "function/string",
+      "module_function/block_comment",
+      "module_function/field_name",
+      "module_function/line_comment",
+      "module_function/no_mention",
+      "module_function/own_function",
+      "module_function/own_loop_variable",
+      "module_function/own_match_variable",
+      "module_function/own_parameter",
+      "module_function/own_variable",
+      "module_function/string",
+      "recursive_function/block_comment",
+      "recursive_function/field_name",
+      "recursive_function/line_comment",
+      "recursive_function/no_mention",
+      "recursive_function/own_function",
+      "recursive_function/own_loop_variable",
+      "recursive_function/own_match_variable",
+      "recursive_function/own_parameter",
+      "recursive_function/own_variable",
+      "recursive_function/string",
+      "static_item/block_comment",
+      "static_item/field_name",
+      "static_item/line_comment",
+      "static_item/no_mention",
+      "static_item/string"
+    ],
+    "false_alarm": []
+  }
+}

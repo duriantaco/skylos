@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .web_model import REQUEST_EXTRACTORS, REQUEST_OBJECTS, ROCKET_ROUTE_ATTRIBUTES
+from .web_model import (
+    REQUEST_EXTRACTORS,
+    REQUEST_OBJECTS,
+    ROCKET_ROUTE_ATTRIBUTES,
+    ROCKET_SEGMENT_RE,
+)
 
 _COMMENTS = frozenset({"line_comment", "block_comment"})
 _LITERAL_TYPES = frozenset(
@@ -146,22 +151,28 @@ def _extract_pattern_idents(node, source: bytes) -> set[str]:
     return names
 
 
-def _has_route_attribute(func_node, source: bytes) -> bool:
+def _route_segment_names(func_node, source: bytes) -> frozenset[str] | None:
+    """Names bound by ``<name>``, ``<name..>``, ``?<name>`` and ``data =
+    "<name>"`` in a Rocket route attribute, or None when there is none. Other
+    route parameters are request guards such as ``&State<T>``."""
+    names: set[str] = set()
+    is_route = False
     prev = func_node.prev_named_sibling
     while prev is not None and prev.type in {"attribute_item", *_COMMENTS}:
         if prev.type == "attribute_item":
             attr_text = node_text(prev, source)
             if any(f"[{v}(" in attr_text or f"::{v}(" in attr_text for v in ROCKET_ROUTE_ATTRIBUTES):
-                return True
+                is_route = True
+                names.update(ROCKET_SEGMENT_RE.findall(attr_text))
         prev = prev.prev_named_sibling
-    return False
+    return frozenset(names) if is_route else None
 
 
 def handler_param_names(func_node, source: bytes, imports: dict[str, str]) -> frozenset[str]:
     params = func_node.child_by_field_name("parameters")
     if params is None:
         return frozenset()
-    is_route = _has_route_attribute(func_node, source)
+    segments = _route_segment_names(func_node, source)
     tainted: set[str] = set()
     for param in params.named_children:
         if param.type != "parameter":
@@ -172,8 +183,9 @@ def handler_param_names(func_node, source: bytes, imports: dict[str, str]) -> fr
             continue
         head = node_text(typ, source).split("<", 1)[0].strip().lstrip("&").replace("mut ", "").strip() if typ else ""
         resolved = resolve_path(head, imports)
-        if is_route or resolved in REQUEST_EXTRACTORS or resolved in REQUEST_OBJECTS:
-            tainted.update(_extract_pattern_idents(pat, source))
+        idents = _extract_pattern_idents(pat, source)
+        if (segments is not None and idents & segments) or resolved in REQUEST_EXTRACTORS or resolved in REQUEST_OBJECTS:
+            tainted.update(idents)
     return frozenset(tainted)
 
 

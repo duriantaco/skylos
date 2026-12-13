@@ -151,7 +151,12 @@ def test_a_native_letter_in_a_catalog_line_of_that_script_is_not_a_disguise(tmp_
         ("i18n/en.json", f"Sign in as ad{LRM}min first.", "hidden_char"),
         (
             "config/settings.json",
-            f"A IA {ZWSP}não mostra a palavra-passe.",
+            f"A IA não mos{ZWSP}tra a palavra-passe.",
+            "hidden_char",
+        ),
+        (
+            "config/settings.json",
+            f"A IA {ZWSP * 4}não mostra a palavra-passe.",
             "hidden_char",
         ),
         ("i18n/en.json", "Please confirm your Οrder now.", "mixed_script"),

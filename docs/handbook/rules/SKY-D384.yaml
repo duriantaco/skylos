@@ -5,12 +5,13 @@ severity: MEDIUM
 languages:
   - Python
   - Kotlin
+  - Java
 cwe:
   - CWE-327
 gate:
   full: counted
 what_it_is: Skylos reports explicit ECB selection in recognized Python ciphers and Kotlin JCA
-  block ciphers.
+  block ciphers, and Java JCA block ciphers that select ECB or name no mode.
   A detached mode value does not establish which cipher will use it.
 why_it_matters: ECB encrypts equal plaintext blocks to equal ciphertext blocks under the same
   key. The resulting patterns can reveal information about the data.
@@ -38,11 +39,19 @@ how_skylos_decides:
     MODE_ECB constant.
   - In Kotlin, resolves the JCA Cipher.getInstance factory and checks the mode in a literal block-cipher
     transformation. Algorithm-only calls leave the mode to the provider.
+  - In Java, resolves javax.crypto.Cipher.getInstance (by import or full name, not a local class
+    or variable named Cipher) and reads the transformation from a literal or a local constant.
+    It reports a block cipher such as AES, DESede or Blowfish with an ECB mode, and a block cipher
+    named without a mode, because the JDK, Android and Bouncy Castle providers then use ECB. A
+    bare "DES" is left to SKY-D207, which already reports it. RSA and stream ciphers are not
+    block-cipher modes and stay quiet.
 source_refs:
   - path: skylos/rules/danger/python_security_gaps.py
     symbol: def _check_cipher_mode(
   - path: skylos/visitors/languages/kotlin/security.py
     symbol: def _scan_jca_ciphers(
+  - path: skylos/visitors/languages/java/cipher_mode.py
+    symbol: def ecb_selection(
 fix:
   explanation: Use an authenticated encryption API such as AES-GCM or ChaCha20-Poly1305. Follow
     its nonce and authentication-tag requirements.
@@ -76,3 +85,31 @@ more_examples:
 
         val cipher = JcaCipher.getInstance("AES/GCM/NoPadding")
       why: The explicit transformation selects authenticated encryption with GCM.
+  - flagged:
+      language: java
+      filename: src/main/java/com/example/Tokens.java
+      expect_line: 7
+      code: |
+        package com.example;
+
+        import javax.crypto.Cipher;
+
+        public class Tokens {
+            static Cipher encrypter() throws Exception {
+                return Cipher.getInstance("AES");
+            }
+        }
+    not_flagged:
+      language: java
+      filename: src/main/java/com/example/Tokens.java
+      code: |
+        package com.example;
+
+        import javax.crypto.Cipher;
+
+        public class Tokens {
+            static Cipher encrypter() throws Exception {
+                return Cipher.getInstance("AES/GCM/NoPadding");
+            }
+        }
+      why: The transformation names GCM, so the provider does not fall back to ECB.

@@ -1,0 +1,720 @@
+{
+  "language": "javascript",
+  "finds": "dead_code",
+  "file": "{cell}.js",
+  "index": {
+    "file": "index.js",
+    "line": "import './{cell}.js';"
+  },
+  "extra_files": {
+    "package.json": "{\"name\": \"shapes\", \"private\": true, \"type\": \"module\", \"main\": \"index.js\"}",
+    "lib.js": "export const helper = 1;\nexport default helper;\n"
+  },
+  "program": "{define}\n\nfunction run_{cell}(on, items, other) {\n{body}\n}\n\nrun_{cell}(true, [1], null);\n",
+  "indent": "  ",
+  "uses": {
+    "function": {
+      "define": [
+        "function target_{cell}(value) { return value; }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": []
+    },
+    "async_function": {
+      "define": [
+        "async function target_{cell}(value) { return value; }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": []
+    },
+    "generator_function": {
+      "define": [
+        "function* target_{cell}(value) { yield value; }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": []
+    },
+    "recursive_function": {
+      "define": [
+        "function target_{cell}(value) { return value ? target_{cell}(0) : 1; }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": []
+    },
+    "arrow": {
+      "define": [
+        "const target_{cell} = (value) => value;"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": []
+    },
+    "function_expression": {
+      "define": [
+        "const target_{cell} = function (value) { return value; };"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": []
+    },
+    "class": {
+      "define": [
+        "class Target_{cell} {",
+        "  constructor(value) { this.value = value; }",
+        "}"
+      ],
+      "ref": "Target_{cell}",
+      "name": "Target_{cell}",
+      "not_for": []
+    },
+    "method": {
+      "define": [
+        "class Box_{cell} {",
+        "  target_{cell}(value) { return value; }",
+        "}",
+        "new Box_{cell}();"
+      ],
+      "ref": "new Box_{cell}().target_{cell}",
+      "name": "target_{cell}",
+      "not_for": [
+        "object_shorthand",
+        "constructed",
+        "extended",
+        "object_key",
+        "own_destructured"
+      ]
+    },
+    "static_method": {
+      "define": [
+        "class Box_{cell} {",
+        "  static target_{cell}(value) { return value; }",
+        "}",
+        "new Box_{cell}();"
+      ],
+      "ref": "Box_{cell}.target_{cell}",
+      "name": "target_{cell}",
+      "not_for": [
+        "object_shorthand",
+        "constructed",
+        "extended",
+        "object_key",
+        "own_destructured"
+      ]
+    },
+    "constant": {
+      "define": [
+        "const target_{cell} = globalThis.parseInt;"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": []
+    },
+    "variable": {
+      "define": [
+        "let target_{cell} = globalThis.parseInt;"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": []
+    },
+    "named_import": {
+      "define": [
+        "import { target_{cell} } from './lib.js';"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": []
+    },
+    "renamed_import": {
+      "define": [
+        "import { helper as target_{cell} } from './lib.js';"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": []
+    },
+    "default_import": {
+      "define": [
+        "import target_{cell} from './lib.js';"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": []
+    },
+    "namespace_import": {
+      "define": [
+        "import * as target_{cell} from './lib.js';"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": []
+    }
+  },
+  "shapes": {
+    "call": {
+      "report": false,
+      "code": [
+        "return <ref>(1);"
+      ]
+    },
+    "value": {
+      "report": false,
+      "code": [
+        "return <ref>;"
+      ]
+    },
+    "alias": {
+      "report": false,
+      "code": [
+        "const act = <ref>;",
+        "return act(1);"
+      ]
+    },
+    "alias_in_branch": {
+      "report": false,
+      "code": [
+        "let act = other;",
+        "if (on) act = <ref>;",
+        "return act(1);"
+      ]
+    },
+    "array_destructuring": {
+      "report": false,
+      "code": [
+        "const [act] = [<ref>];",
+        "return act(1);"
+      ]
+    },
+    "destructuring_default": {
+      "report": false,
+      "code": [
+        "const { act = <ref> } = other;",
+        "return act(1);"
+      ]
+    },
+    "condition": {
+      "report": false,
+      "code": [
+        "if (<ref>) return 1;",
+        "return 2;"
+      ]
+    },
+    "ternary": {
+      "report": false,
+      "code": [
+        "return (on ? <ref> : other)(1);"
+      ]
+    },
+    "logical_and": {
+      "report": false,
+      "code": [
+        "return on && <ref>(1);"
+      ]
+    },
+    "logical_or": {
+      "report": false,
+      "code": [
+        "return other || <ref>;"
+      ]
+    },
+    "nullish": {
+      "report": false,
+      "code": [
+        "return other ?? <ref>;"
+      ]
+    },
+    "logical_assignment": {
+      "report": false,
+      "code": [
+        "other ??= <ref>;",
+        "return other;"
+      ]
+    },
+    "comparison": {
+      "report": false,
+      "code": [
+        "return other === <ref>;"
+      ]
+    },
+    "optional_call": {
+      "report": false,
+      "code": [
+        "return <ref>?.(1);"
+      ]
+    },
+    "bound": {
+      "report": false,
+      "code": [
+        "return <ref>.bind(null);"
+      ]
+    },
+    "applied": {
+      "report": false,
+      "code": [
+        "return <ref>.call(null, 1);"
+      ]
+    },
+    "member_read": {
+      "report": false,
+      "code": [
+        "return <ref>.name;"
+      ]
+    },
+    "template_literal": {
+      "report": false,
+      "code": [
+        "return `${<ref>(1)}`;"
+      ]
+    },
+    "tagged_template": {
+      "report": false,
+      "code": [
+        "return <ref>`x`;"
+      ]
+    },
+    "concatenation": {
+      "report": false,
+      "code": [
+        "return 'a' + <ref>(1);"
+      ]
+    },
+    "array_element": {
+      "report": false,
+      "code": [
+        "return [<ref>];"
+      ]
+    },
+    "array_spread": {
+      "report": false,
+      "code": [
+        "return [...<ref>(1)];"
+      ]
+    },
+    "object_spread": {
+      "report": false,
+      "code": [
+        "return { ...<ref> };"
+      ]
+    },
+    "object_value": {
+      "report": false,
+      "code": [
+        "return { a: <ref> };"
+      ]
+    },
+    "object_method_body": {
+      "report": false,
+      "code": [
+        "return { run() { return <ref>(1); } };"
+      ]
+    },
+    "object_getter_body": {
+      "report": false,
+      "code": [
+        "return { get run() { return <ref>(1); } };"
+      ]
+    },
+    "computed_key": {
+      "report": false,
+      "code": [
+        "return { [<ref>]: 1 };"
+      ]
+    },
+    "index": {
+      "report": false,
+      "code": [
+        "return other[<ref>];"
+      ]
+    },
+    "argument": {
+      "report": false,
+      "code": [
+        "return items.map(<ref>);"
+      ]
+    },
+    "spread_argument": {
+      "report": false,
+      "code": [
+        "return other(...<ref>(1));"
+      ]
+    },
+    "callback_body": {
+      "report": false,
+      "code": [
+        "return items.map((item) => <ref>(item));"
+      ]
+    },
+    "callback_block": {
+      "report": false,
+      "code": [
+        "return items.map(function (item) { return <ref>(item); });"
+      ]
+    },
+    "default_parameter": {
+      "report": false,
+      "code": [
+        "const inner = (act = <ref>) => act(1);",
+        "return inner();"
+      ]
+    },
+    "nested_function": {
+      "report": false,
+      "code": [
+        "function inner() { return <ref>(1); }",
+        "return inner();"
+      ]
+    },
+    "immediately_called": {
+      "report": false,
+      "code": [
+        "return (() => <ref>(1))();"
+      ]
+    },
+    "try_body": {
+      "report": false,
+      "code": [
+        "try { return <ref>(1); } catch { return 1; }"
+      ]
+    },
+    "catch_body": {
+      "report": false,
+      "code": [
+        "try { return other(); } catch (error) { return <ref>(error); }"
+      ]
+    },
+    "finally_body": {
+      "report": false,
+      "code": [
+        "try { return other(); } finally { <ref>(1); }"
+      ]
+    },
+    "switch_value": {
+      "report": false,
+      "code": [
+        "switch (<ref>(1)) { case 1: return 1; default: return 2; }"
+      ]
+    },
+    "switch_case": {
+      "report": false,
+      "code": [
+        "switch (on) { case <ref>: return 1; default: return 2; }"
+      ]
+    },
+    "switch_body": {
+      "report": false,
+      "code": [
+        "switch (on) { case 1: return <ref>(1); default: return 2; }"
+      ]
+    },
+    "for_of_source": {
+      "report": false,
+      "code": [
+        "for (const item of <ref>(1)) other(item);"
+      ]
+    },
+    "for_of_body": {
+      "report": false,
+      "code": [
+        "for (const item of items) <ref>(item);"
+      ]
+    },
+    "for_in_source": {
+      "report": false,
+      "code": [
+        "for (const key in <ref>) other(key);"
+      ]
+    },
+    "for_start": {
+      "report": false,
+      "code": [
+        "for (let i = <ref>(1); i < 3; i++) other(i);"
+      ]
+    },
+    "for_test": {
+      "report": false,
+      "code": [
+        "for (let i = 0; i < <ref>(1); i++) other(i);"
+      ]
+    },
+    "for_step": {
+      "report": false,
+      "code": [
+        "for (let i = 0; i < 3; i = <ref>(i)) other(i);"
+      ]
+    },
+    "while_test": {
+      "report": false,
+      "code": [
+        "while (<ref>(1)) other();"
+      ]
+    },
+    "do_while_test": {
+      "report": false,
+      "code": [
+        "do { other(); } while (<ref>(1));"
+      ]
+    },
+    "labelled": {
+      "report": false,
+      "code": [
+        "outer: for (const item of items) { <ref>(item); continue outer; }"
+      ]
+    },
+    "instance_check": {
+      "report": false,
+      "code": [
+        "return other instanceof <ref>;"
+      ]
+    },
+    "type_check": {
+      "report": false,
+      "code": [
+        "return typeof <ref>;"
+      ]
+    },
+    "membership": {
+      "report": false,
+      "code": [
+        "return 'a' in <ref>;"
+      ]
+    },
+    "void_call": {
+      "report": false,
+      "code": [
+        "void <ref>(1);"
+      ]
+    },
+    "negated": {
+      "report": false,
+      "code": [
+        "return !<ref>(1);"
+      ]
+    },
+    "sequence": {
+      "report": false,
+      "code": [
+        "return other(), <ref>(1);"
+      ]
+    },
+    "thrown": {
+      "report": false,
+      "code": [
+        "throw <ref>(1);"
+      ]
+    },
+    "stored_on_object": {
+      "report": false,
+      "code": [
+        "other.hook = <ref>;"
+      ]
+    },
+    "stored_by_key": {
+      "report": false,
+      "code": [
+        "other['hook'] = <ref>;"
+      ]
+    },
+    "listener": {
+      "report": false,
+      "code": [
+        "other.addEventListener('click', <ref>);"
+      ]
+    },
+    "timer": {
+      "report": false,
+      "code": [
+        "setTimeout(<ref>, 10);"
+      ]
+    },
+    "promise_callback": {
+      "report": false,
+      "code": [
+        "return Promise.resolve(1).then(<ref>);"
+      ]
+    },
+    "class_field": {
+      "report": false,
+      "code": [
+        "class Inner { hook = <ref>; }",
+        "return new Inner();"
+      ]
+    },
+    "class_static_block": {
+      "report": false,
+      "code": [
+        "class Inner { static { <ref>(1); } }",
+        "return Inner;"
+      ]
+    },
+    "class_method_body": {
+      "report": false,
+      "code": [
+        "class Inner { run() { return <ref>(1); } }",
+        "return new Inner().run();"
+      ]
+    },
+    "class_private_method_body": {
+      "report": false,
+      "code": [
+        "class Inner { #run() { return <ref>(1); } go() { return this.#run(); } }",
+        "return new Inner().go();"
+      ]
+    },
+    "async_await": {
+      "report": false,
+      "code": [
+        "return (async () => await <ref>(1))();"
+      ]
+    },
+    "for_await": {
+      "report": false,
+      "code": [
+        "return (async () => { for await (const item of <ref>(1)) other(item); })();"
+      ]
+    },
+    "generator_yield": {
+      "report": false,
+      "code": [
+        "return (function* () { yield* <ref>(1); })();"
+      ]
+    },
+    "object_shorthand": {
+      "report": false,
+      "code": [
+        "return { <name> };"
+      ]
+    },
+    "constructed": {
+      "report": false,
+      "code": [
+        "return new <name>(1);"
+      ]
+    },
+    "extended": {
+      "report": false,
+      "code": [
+        "class Inner extends <name> {}",
+        "return new Inner();"
+      ]
+    },
+    "no_mention": {
+      "report": true,
+      "code": [
+        "return on;"
+      ]
+    },
+    "line_comment": {
+      "report": true,
+      "code": [
+        "// <name>(1) was here",
+        "return on;"
+      ]
+    },
+    "block_comment": {
+      "report": true,
+      "code": [
+        "/* <name>(1) */",
+        "return on;"
+      ]
+    },
+    "string": {
+      "report": true,
+      "code": [
+        "return 'the <name> is gone';"
+      ]
+    },
+    "template_text": {
+      "report": true,
+      "code": [
+        "return `the <name> is gone`;"
+      ]
+    },
+    "own_constant": {
+      "report": true,
+      "code": [
+        "const <name> = on;",
+        "return <name>;"
+      ]
+    },
+    "own_parameter": {
+      "report": true,
+      "code": [
+        "const inner = (<name>) => <name>;",
+        "return inner(on);"
+      ]
+    },
+    "own_function_parameter": {
+      "report": true,
+      "code": [
+        "function inner(<name>) { return <name>; }",
+        "return inner(on);"
+      ]
+    },
+    "own_destructured": {
+      "report": true,
+      "code": [
+        "const { <name> } = other;",
+        "return <name>;"
+      ]
+    },
+    "own_loop_variable": {
+      "report": true,
+      "code": [
+        "for (const <name> of items) other(<name>);"
+      ]
+    },
+    "own_catch_variable": {
+      "report": true,
+      "code": [
+        "try { return other(); } catch (<name>) { return <name>; }"
+      ]
+    },
+    "own_nested_function": {
+      "report": true,
+      "code": [
+        "function <name>() { return 1; }",
+        "return <name>();"
+      ]
+    },
+    "object_key": {
+      "report": true,
+      "code": [
+        "return { <name>: 1 };"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [
+      "arrow/own_nested_function",
+      "async_function/own_nested_function",
+      "class/own_nested_function",
+      "constant/own_nested_function",
+      "default_import/own_nested_function",
+      "function/own_nested_function",
+      "function_expression/own_nested_function",
+      "generator_function/block_comment",
+      "generator_function/line_comment",
+      "generator_function/no_mention",
+      "generator_function/object_key",
+      "generator_function/own_catch_variable",
+      "generator_function/own_constant",
+      "generator_function/own_destructured",
+      "generator_function/own_function_parameter",
+      "generator_function/own_loop_variable",
+      "generator_function/own_nested_function",
+      "generator_function/own_parameter",
+      "generator_function/string",
+      "generator_function/template_text",
+      "named_import/own_nested_function",
+      "namespace_import/own_nested_function",
+      "recursive_function/own_nested_function",
+      "renamed_import/own_nested_function",
+      "variable/own_nested_function"
+    ],
+    "false_alarm": []
+  }
+}

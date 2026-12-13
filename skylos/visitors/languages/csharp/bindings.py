@@ -9,27 +9,45 @@ from __future__ import annotations
 import bisect
 import re
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from itertools import accumulate, chain
 
-from ._lex import matching_brace
+from ._lex import TYPE_NAME, matching_brace
 
 _IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
 _SPACE = re.compile(r"\s*")
-_VALUE_DELIM = re.compile(r"\s*[,);}]")
+_VALUE_DELIM = re.compile(r"\s*(?:[],);}]|\?\?)")
 _VAR_NEW_INIT = re.compile(r"=\s*new\s+(?P<type>[^();={}]+)\s*\(")
-_VALUE_BEFORE = re.compile(r"(?:[=(,]|=>|\breturn|[(,]\s*[A-Za-z_]\w*\s*:)\s*$")
+_VALUE_BEFORE = re.compile(
+    r"(?:[=(,)\[{&]|=>|\?\?|\s\?|\?[^;{}]*:|\breturn|[(,]\s*[A-Za-z_]\w*\s*:)\s*$"
+)
+_ENUMERATOR_BEFORE = re.compile(r"[{,\]]\s*\Z")
+_ENUM_BODY = re.compile(r"\benum\s+[A-Za-z_]\w*[^;{}]*(?P<open>\{)")
+EXPRESSION_MEMBER_PREFIX = "@expression:"
+SELF_CALL_PREFIX = "@self:"
 _INTERPOLATED_START = re.compile(r'(?:\$@|@\$|\$)"')
 _LOCAL_DECLARATION = re.compile(
     r"(?m)(?:^|(?<=[;{}]))\s*(?:const\s+)?"
-    r"(?P<type>[A-Za-z_][\w.<>\[\],?\s]*)\s+"
+    r"(?P<type>" + TYPE_NAME + r")\s+"
     r"(?P<name>[A-Za-z_]\w*)\s*(?=[=;,])"
+)
+_LOOP_VARIABLE = re.compile(
+    r"\b(?:foreach|for)\s*(?P<open>\()\s*(?:ref\s+|readonly\s+)*"
+    r"(?P<type>" + TYPE_NAME + r")\s+(?P<name>[A-Za-z_]\w*)\s*(?:\bin\b|=)"
 )
 _USING = re.compile(
     r"(?m)(?:^|(?<=[;{}]))\s*(?:global\s+)?using\s+"
     r"(?:(?P<alias>[A-Za-z_]\w*)\s*=\s*|(?P<static>static)\s+)?"
     r"(?P<name>(?:global::)?[A-Za-z_]\w*(?:(?:\.|::)[A-Za-z_]\w*)*)\s*;"
 )
+
+
+def follows_expression(masked: str, start: int) -> bool:
+    """``Make().Name``, ``items[0].Name``, ``cell!.Name``: no receiver name."""
+    before = masked[:start].rstrip() if start < 80 else masked[start - 80 : start].rstrip()
+    if not before.endswith("."):
+        return False
+    return before[:-1].rstrip().endswith((")", "]", ">", "!", "?", "}", '"'))
 
 
 def reference_expression_mask(source: str, masked: str, nesting: int = 0) -> str:
@@ -300,6 +318,19 @@ class ReferenceContext:
                 yield name, lo, hi
             idx -= 1
 
+    def names_a_value(self, name: str, offset: int, *, receiver: bool) -> bool:
+        """Whether a local, or a member for ``Name.Other``, hides the type ``Name``.
+
+        A switch arm ``Circle => 1`` reads as a lambda that declares ``Circle``,
+        so a name never hides itself.
+        """
+        if receiver:
+            return any(lo <= offset < hi for lo, hi in self._shadows_by_name.get(name, ()))
+        return any(
+            found == name and lo < offset
+            for found, lo, _ in self._local_shadows_at(offset)
+        )
+
     def _shadow_scopes_at(self, offset: int) -> dict[str, tuple[int, int]]:
         member_shadows = (
             (name, lo, hi)
@@ -429,7 +460,6 @@ def _shadows(
         _METHOD_RE,
         _parameter_names,
         _declaration_semicolon,
-        _NON_TYPE_STATEMENT_WORDS,
     )
 
     shadows = []
@@ -456,9 +486,7 @@ def _shadows(
         block_stack = [opening] if masked[opening] == "{" else []
         cursor = opening + 1
         for local in _LOCAL_DECLARATION.finditer(masked, opening + 1, end):
-            if local.group("type").split()[0] in _NON_TYPE_STATEMENT_WORDS or _span_index_contains(
-                parentheses_index, local.start("name")
-            ):
+            if _span_index_contains(parentheses_index, local.start("name")):
                 continue
             # Restrict a local's shadow to its enclosing block, not the rest of
             # the type. Explicit qualified type names are resolved separately.
@@ -492,6 +520,16 @@ def _shadows(
                     receiver_types.append(
                         (local.group("name"), type_name, local.start("name"), scope_end)
                     )
+    for loop in _LOOP_VARIABLE.finditer(masked):
+        end = _loop_end(masked, loop.start("open"))
+        if end is None:
+            continue
+        shadows.append((loop.group("name"), loop.start("name"), end))
+        type_name = _type_spelling(loop.group("type"))
+        if receiver_types is not None and type_name and type_name != "var":
+            receiver_types.append(
+                (loop.group("name"), type_name, loop.start("name"), end)
+            )
     for function in re.finditer(
         r"(?P<params>\([^;{}()]*\)|\b[A-Za-z_]\w*)\s*=>", masked
     ):
@@ -510,6 +548,22 @@ def _shadows(
         if end >= 0:
             shadows.extend((name, function.start("params"), end) for name in names)
     return shadows
+
+
+def _loop_end(masked: str, opening: int) -> int | None:
+    """The end of the statement that ``for (...)`` or ``foreach (...)`` repeats."""
+    from .core import _matching_paren
+
+    closing = _matching_paren(masked, opening)
+    if closing is None:
+        return None
+    body = re.compile(r"[{;]").search(masked, closing)
+    if body is None:
+        return None
+    if body.group() == ";":
+        return body.start()
+    end = matching_brace(masked, body.start())
+    return end if end >= 0 else None
 
 
 def _expression_end(masked: str, start: int) -> int:
@@ -599,6 +653,7 @@ def collect_binding_references(masked, type_ranges, declarations, state, append_
                 )
 
     attribute_index = _build_span_index(attribute_ranges)
+    is_enumerator = enumerator_test(masked)
     types_by_simple: dict[str, set[str]] = defaultdict(set)
     for item in type_ranges:
         types_by_simple[item[2].rsplit(".", 1)[-1]].add(item[2])
@@ -611,12 +666,13 @@ def collect_binding_references(masked, type_ranges, declarations, state, append_
         if _span_index_contains(ignored_index, start):
             continue
         before = masked[max(0, start - 80) : start].rstrip()
-        if before.endswith(".") or before.endswith("::"):
-            continue
         name = token.group()
-        name_shadows = shadows_by_name.get(name)
-        if name_shadows and any(lo <= start < hi for lo, hi in name_shadows):
+        if before.endswith((".", "::")):
+            called = masked.startswith("(", _SPACE.match(masked, token.end()).end())
+            if follows_expression(masked, start) and not called:
+                append_ref(EXPRESSION_MEMBER_PREFIX + name, start, state, spelling=name)
             continue
+        shadowed = any(lo <= start < hi for lo, hi in shadows_by_name.get(name, ()))
         if _span_index_contains(attribute_index, start):
             continue
         names = [name]
@@ -633,11 +689,17 @@ def collect_binding_references(masked, type_ranges, declarations, state, append_
                 position = _SPACE.match(masked, position).end()
             if position >= len(masked) or masked[position] != ".":
                 break
-            next_name = _IDENTIFIER.match(masked, position + 1)
+            next_name = _IDENTIFIER.match(
+                masked, _SPACE.match(masked, position + 1).end()
+            )
             if next_name is None:
                 break
             names.append(next_name.group())
             position = next_name.end()
+        if shadowed:
+            # The value's own members still count, its name does not.
+            if len(names) == 1 or masked.startswith("(", position):
+                continue
         consumed = position
         if len(names) > 1:
             spelling = ".".join(names)
@@ -663,12 +725,37 @@ def collect_binding_references(masked, type_ranges, declarations, state, append_
             # Bare names in value positions may be method-group conversions.
             # The project binder still requires an exact enclosing type or a
             # proven using-static provider; locals and parameters were removed.
-            if _VALUE_BEFORE.search(before) and _VALUE_DELIM.match(masked, position):
+            if _is_bare_value(before, masked, position) and not is_enumerator(start):
                 if not any(
                     _looks_like_signature(masked, lo, hi)
                     for lo, hi in _matching_spans(signatures_index, start)
                 ):
                     append_ref("@member:" + name, start, state, spelling=name)
+
+
+def enumerator_test(masked: str) -> Callable[[int], bool]:
+    """A test for ``Circle`` in ``enum Kind { Circle, Square = 2 }``."""
+    bodies = _build_span_index(
+        [
+            (body.start("open"), matching_brace(masked, body.start("open")) + 1)
+            for body in _ENUM_BODY.finditer(masked)
+        ]
+    )
+
+    def is_enumerator(offset: int) -> bool:
+        return _span_index_contains(bodies, offset) and _ENUMERATOR_BEFORE.search(
+            masked, max(0, offset - 200), offset
+        ) is not None
+
+    return is_enumerator
+
+
+def _is_bare_value(before: str, masked: str, end: int) -> bool:
+    if not _VALUE_BEFORE.search(before):
+        return False
+    if _VALUE_DELIM.match(masked, end):
+        return True
+    return before.endswith("?") and masked.startswith(":", _SPACE.match(masked, end).end())
 
 
 def _looks_like_signature(masked: str, start: int, end: int) -> bool:

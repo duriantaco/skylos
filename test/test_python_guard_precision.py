@@ -39,11 +39,12 @@ def test_tito_only_proves_providers_used_by_its_models(tmp_path, monkeypatch):
     path.write_text(
         "from html import escape as escaped\n"
         "from os.path import isdir as exists\n"
+        "from werkzeug.utils import secure_filename as cleaned\n"
         "from pathlib import Path\n"
         "base = Path('assets')\n"
         "def display(label):\n"
         "    exists(label)\n"
-        "    return escaped(label)\n",
+        "    return cleaned(escaped(label))\n",
         encoding="utf-8",
     )
     proof = _tito_bindings.provider_binding_is_stable
@@ -57,9 +58,9 @@ def test_tito_only_proves_providers_used_by_its_models(tmp_path, monkeypatch):
     _, index = scan_python_tito_sinks([path], tmp_path)
 
     mask = next(iter(index.summaries.values())).ret_from_param[0]
-    assert mask & TAINT_PATH
-    assert not mask & TAINT_XSS
-    assert checked == ["html.escape"]
+    assert mask & TAINT_XSS
+    assert not mask & TAINT_PATH
+    assert checked == ["werkzeug.utils.secure_filename"]
 
 
 def test_tito_evaluates_neutral_attribute_inputs_once(monkeypatch):

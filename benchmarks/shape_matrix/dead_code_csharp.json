@@ -1,0 +1,369 @@
+{
+  "language": "csharp",
+  "finds": "dead_code",
+  "file": "Cell_{cell}.cs",
+  "extra_files": {},
+  "program": "using System;\nusing System.Linq;\n\npublic class Cell_{cell}\n{\n{define}\n\n    static object Run(bool on, int[] items)\n    {\n{body}\n    }\n\n    public static void Main()\n    {\n        Console.WriteLine(Run(true, new[] { 1 }));\n        Console.WriteLine(new Cell_{cell}());\n    }\n}\n",
+  "indent": "        ",
+  "uses": {
+    "static_method": {
+      "define": [
+        "private static int target_{cell}(int v) { return v; }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "recursive_method": {
+      "define": [
+        "private static int target_{cell}(int v) { return v > 0 ? target_{cell}(v - 1) : v; }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "expression_method": {
+      "define": [
+        "private static int target_{cell}(int v) => v;"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "instance_method": {
+      "define": [
+        "private int target_{cell}(int v) { return v; }"
+      ],
+      "ref": "new Cell_{cell}().target_{cell}",
+      "name": "target_{cell}",
+      "not_for": [
+        "class_qualified",
+        "name_of"
+      ]
+    }
+  },
+  "shapes": {
+    "call": {
+      "report": false,
+      "code": [
+        "return <ref>(1);"
+      ]
+    },
+    "statement": {
+      "report": false,
+      "code": [
+        "<ref>(1);",
+        "return 1;"
+      ]
+    },
+    "condition": {
+      "report": false,
+      "code": [
+        "if (<ref>(1) > 0) return 1;",
+        "return 2;"
+      ]
+    },
+    "ternary": {
+      "report": false,
+      "code": [
+        "return on ? <ref>(1) : 2;"
+      ]
+    },
+    "logical": {
+      "report": false,
+      "code": [
+        "return on && <ref>(1) > 0;"
+      ]
+    },
+    "switch_value": {
+      "report": false,
+      "code": [
+        "switch (<ref>(1)) { case 1: return 1; default: return 2; }"
+      ]
+    },
+    "switch_body": {
+      "report": false,
+      "code": [
+        "switch (items.length) { case 1: return <ref>(1); default: return 2; }"
+      ]
+    },
+    "index": {
+      "report": false,
+      "code": [
+        "return items[<ref>(0)];"
+      ]
+    },
+    "cast": {
+      "report": false,
+      "code": [
+        "return (long) <ref>(1);"
+      ]
+    },
+    "negated": {
+      "report": false,
+      "code": [
+        "return -<ref>(1);"
+      ]
+    },
+    "arithmetic": {
+      "report": false,
+      "code": [
+        "return 1 + <ref>(1) * 2;"
+      ]
+    },
+    "compound_assignment": {
+      "report": false,
+      "code": [
+        "int n = 1;",
+        "n += <ref>(1);",
+        "return n;"
+      ]
+    },
+    "nested_call": {
+      "report": false,
+      "code": [
+        "return <ref>(<ref>(1));"
+      ]
+    },
+    "concatenation": {
+      "report": false,
+      "code": [
+        "return \"a\" + <ref>(1);"
+      ]
+    },
+    "method_group": {
+      "report": false,
+      "code": [
+        "Func<int, int> act = <ref>;",
+        "return act(1);"
+      ]
+    },
+    "method_group_argument": {
+      "report": false,
+      "code": [
+        "return items.Select(<ref>).Sum();"
+      ]
+    },
+    "lambda_body": {
+      "report": false,
+      "code": [
+        "return items.Select(v => <ref>(v)).Sum();"
+      ]
+    },
+    "lambda_block": {
+      "report": false,
+      "code": [
+        "return items.Select(v => { return <ref>(v); }).Sum();"
+      ]
+    },
+    "query_expression": {
+      "report": false,
+      "code": [
+        "return (from item in items where <ref>(item) > 0 select <ref>(item)).Sum();"
+      ]
+    },
+    "local_function": {
+      "report": false,
+      "code": [
+        "int Inner() { return <ref>(1); }",
+        "return Inner();"
+      ]
+    },
+    "local_expression_function": {
+      "report": false,
+      "code": [
+        "int Inner() => <ref>(1);",
+        "return Inner();"
+      ]
+    },
+    "foreach_body": {
+      "report": false,
+      "code": [
+        "foreach (var item in items) <ref>(item);",
+        "return 1;"
+      ]
+    },
+    "for_test": {
+      "report": false,
+      "code": [
+        "for (var i = 0; i < <ref>(1); i++) Console.WriteLine(i);",
+        "return 1;"
+      ]
+    },
+    "while_test": {
+      "report": false,
+      "code": [
+        "while (<ref>(1) < 0) Console.WriteLine(1);",
+        "return 1;"
+      ]
+    },
+    "do_while_test": {
+      "report": false,
+      "code": [
+        "do { Console.WriteLine(1); } while (<ref>(1) < 0);",
+        "return 1;"
+      ]
+    },
+    "switch_expression": {
+      "report": false,
+      "code": [
+        "return items.Length switch { 1 => <ref>(1), _ => 2 };"
+      ]
+    },
+    "switch_guard": {
+      "report": false,
+      "code": [
+        "return items.Length switch { var n when <ref>(n) > 0 => 1, _ => 2 };"
+      ]
+    },
+    "try_body": {
+      "report": false,
+      "code": [
+        "try { return <ref>(1); } catch (Exception) { return 1; }"
+      ]
+    },
+    "catch_filter": {
+      "report": false,
+      "code": [
+        "try { return items[9]; } catch (Exception) when (<ref>(1) > 0) { return 1; }"
+      ]
+    },
+    "finally_body": {
+      "report": false,
+      "code": [
+        "try { return items[9]; } finally { <ref>(1); }"
+      ]
+    },
+    "lock_body": {
+      "report": false,
+      "code": [
+        "lock (items) { return <ref>(1); }"
+      ]
+    },
+    "interpolated": {
+      "report": false,
+      "code": [
+        "return $\"a{<ref>(1)}\";"
+      ]
+    },
+    "interpolated_format": {
+      "report": false,
+      "code": [
+        "return $\"a{<ref>(1):D2}\";"
+      ]
+    },
+    "verbatim_interpolated": {
+      "report": false,
+      "code": [
+        "return $@\"a{<ref>(1)}\";"
+      ]
+    },
+    "argument": {
+      "report": false,
+      "code": [
+        "return Math.Abs(<ref>(1));"
+      ]
+    },
+    "named_argument": {
+      "report": false,
+      "code": [
+        "return Math.Round(d: <ref>(1), decimals: 1);"
+      ]
+    },
+    "array_element": {
+      "report": false,
+      "code": [
+        "return new[] { <ref>(1) };"
+      ]
+    },
+    "initializer": {
+      "report": false,
+      "code": [
+        "return new { a = <ref>(1) };"
+      ]
+    },
+    "coalesced": {
+      "report": false,
+      "code": [
+        "return (int?)null ?? <ref>(1);"
+      ]
+    },
+    "tuple": {
+      "report": false,
+      "code": [
+        "return (<ref>(1), 2);"
+      ]
+    },
+    "thrown": {
+      "report": false,
+      "code": [
+        "throw new Exception(\"a\" + <ref>(1));"
+      ]
+    },
+    "name_of": {
+      "report": false,
+      "code": [
+        "return nameof(<ref>);"
+      ]
+    },
+    "class_qualified": {
+      "report": false,
+      "code": [
+        "return Cell_{cell}.<name>(1);"
+      ]
+    },
+    "no_mention": {
+      "report": true,
+      "code": [
+        "return 1;"
+      ]
+    },
+    "line_comment": {
+      "report": true,
+      "code": [
+        "// <name>(1) was here",
+        "return 1;"
+      ]
+    },
+    "block_comment": {
+      "report": true,
+      "code": [
+        "/* <name>(1) */ return 1;"
+      ]
+    },
+    "string": {
+      "report": true,
+      "code": [
+        "return \"the <name> is gone\";"
+      ]
+    },
+    "verbatim_string": {
+      "report": true,
+      "code": [
+        "return @\"the <name>(1) is gone\";"
+      ]
+    },
+    "own_variable": {
+      "report": true,
+      "code": [
+        "var <name> = 1;",
+        "return <name>;"
+      ]
+    },
+    "own_parameter": {
+      "report": true,
+      "code": [
+        "Func<int, int> act = <name> => <name>;",
+        "return act(1);"
+      ]
+    },
+    "own_loop_variable": {
+      "report": true,
+      "code": [
+        "foreach (var <name> in items) Console.WriteLine(<name>);",
+        "return 1;"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [],
+    "false_alarm": []
+  }
+}

@@ -28,7 +28,6 @@ from skylos.rules.danger._tito_guards import (
     TAINT_PATH,
     TAINT_SQL,
     TAINT_SSRF,
-    TAINT_XSS,
     XSS_SANITIZERS,
     _extract_compiled_regex,
     _extract_const_set,
@@ -151,7 +150,7 @@ def _and_bits(nodes, ctx: PyRefuteCtx) -> int:
 def _builtin_call_cleared_bits(call: ast.Call, fn: str, ctx: PyRefuteCtx) -> int | None:
     if fn in SAFE_FULL_SANITIZERS:
         return TAINT_ALL
-    if fn in {"str", "repr", "bytes"}:
+    if fn in {"str", "repr", "bytes"} or fn in XSS_SANITIZERS:
         return _expr_cleared_bits(call.args[0], ctx) if call.args else TAINT_ALL
     if qbit := _quote_bit_for_caller(fn, ctx.caller_summary):
         if qbit == TAINT_CMD and not ctx.proves_shell_data(call):
@@ -160,7 +159,6 @@ def _builtin_call_cleared_bits(call: ast.Call, fn: str, ctx: PyRefuteCtx) -> int
         return inner | qbit
     single_groups = (
         (fn in PATH_SANITIZERS, TAINT_PATH),
-        (fn in XSS_SANITIZERS, TAINT_XSS),
         (fn in SQL_IDENT_SANITIZERS, TAINT_SQL),
     )
     for matches, bit in single_groups:
@@ -405,7 +403,7 @@ def _apply_guard(ctx, test, *, negated):
 
 def _step_preceding_stmt(stmt: ast.stmt, ctx: PyRefuteCtx) -> None:
     if isinstance(stmt, ast.If):
-        if _is_exiting_body(stmt.body) and not stmt.orelse:
+        if _is_exiting_body(stmt.body, ctx.resolve) and not stmt.orelse:
             _apply_guard(ctx, stmt.test, negated=True)
             return
         _invalidate_mutated(_all_mutated_in_subtree(stmt), ctx)
@@ -708,12 +706,7 @@ def python_path_refutes(
     providers = python_guard_bindings(
         tree, file_path, project_root=tito_index.root if tito_index else None
     )
-    local_names = providers.locals_for(target_fn)
-    scalars = {
-        name: value.value
-        for name, value in providers.stable_module_bindings().items()
-        if isinstance(value, ast.Constant) and name not in local_names
-    }
+    scalars = providers.stable_module_scalars(target_fn)
     ctx = PyRefuteCtx(
         tito_index,
         caller_summary,

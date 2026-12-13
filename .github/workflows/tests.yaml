@@ -240,13 +240,16 @@ jobs:
         run: |
           mkdir -p /tmp/skylos-python315-syntax
           cat > /tmp/skylos-python315-syntax/example.py <<'PY'
+          lazy import readline
+          lazy from json import dumps
+
           def flatten(chunks):
               return [*chunk for chunk in chunks]
 
           def stale_helper():
               return flatten([[1], [2]])
 
-          print(flatten([[3], [4]]))
+          print(dumps(flatten([[3], [4]])))
           PY
           docker run --rm \
             -v "/tmp/skylos-python315-syntax:/work" \
@@ -262,6 +265,7 @@ jobs:
           unused = {finding["name"] for finding in report.get("unused_functions", [])}
           assert "stale_helper" in unused, report
           assert "flatten" not in unused, report
+          assert [item["name"] for item in report["unused_imports"]] == ["readline"], report
           PY
 
   image_action_smoke:

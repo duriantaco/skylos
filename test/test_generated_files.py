@@ -4,6 +4,8 @@ import json
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from skylos.analyzer import analyze
 from skylos.constants import DEFAULT_EXCLUDE_FOLDERS
 from skylos.core.generated_files import (
@@ -380,3 +382,18 @@ def test_web_root_library_folders_are_vendored(tmp_path):
         ), name
     for name in ("public/js/app.js", "src/lib/helpers.js", "public/libs/tool.py"):
         assert classify_generated_file(tmp_path / name, tmp_path) is None, name
+
+
+@pytest.mark.parametrize(
+    ("comment", "generated"),
+    [
+        ("Generated code. Do not modify.", True),
+        ("GENERATED FILE - DO NOT EDIT", True),
+        ("Hand-written additions to the generated code. Do not edit that file.", False),
+        ("Writes the generated file and puts a do not edit line at its top.", False),
+    ],
+)
+def test_a_comment_about_another_generated_file(tmp_path, comment, generated):
+    path = tmp_path / "extras.py"
+    path.write_text(f"# {comment}\n\n\ndef spare():\n    return 1\n")
+    assert (classify_generated_file(path, tmp_path) is not None) is generated

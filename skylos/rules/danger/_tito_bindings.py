@@ -14,14 +14,14 @@ from skylos.rules.danger._cross_file_target import (
     module_import_map,
 )
 from skylos.rules.danger._literal_tables import LiteralTables
-from skylos.rules.danger._tito_guards import SAFE_FULL_SANITIZERS
+from skylos.rules.danger._tito_guards import SAFE_BUILTINS
 from skylos.rules.danger.builtin_bindings import builtin_references
 from skylos.rules.danger.danger_cmd.cmd_flow import shell_data_calls
 from skylos.rules.danger.import_proof import provider_binding_is_stable
 from skylos.rules.danger.module_namespace import module_name_for, module_rebinding
 from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
 
-_BUILTINS = SAFE_FULL_SANITIZERS | {"str", "repr", "bytes", "open", "frozenset"}
+_BUILTINS = SAFE_BUILTINS | {"str", "repr", "bytes", "open", "frozenset"}
 _NATIVE_ROOTS = frozenset(
     {
         "builtins",
@@ -48,6 +48,11 @@ _NATIVE_ROOTS = frozenset(
         "tornado",
         "tempfile",
         "ipaddress",
+        "sys",
+        "uuid",
+        "bottle",
+        "flask_restful",
+        "flask_restx",
     }
 )
 
@@ -72,6 +77,15 @@ class PythonGuardBindings:
     @cached_property
     def module_writes(self):
         return module_rebinding(self.tree, module_name_for(self.path))
+
+    @cached_property
+    def declared_globals(self):
+        return frozenset(
+            name
+            for node in ast.walk(self.tree)
+            if isinstance(node, ast.Global)
+            for name in node.names
+        )
 
     @cached_property
     def shell_data_calls(self):
@@ -111,7 +125,18 @@ class PythonGuardBindings:
         return {
             name: value[0]
             for name, value in _module_bindings(self.tree).items()
-            if len(value) == 1 and value[0] is not None and name not in rebound
+            if len(value) == 1
+            and value[0] is not None
+            and name not in rebound
+            and name not in self.declared_globals
+        }
+
+    def stable_module_scalars(self, func=None):
+        local_names = self.locals_for(func) if func is not None else {}
+        return {
+            name: value.value
+            for name, value in self.stable_module_bindings().items()
+            if isinstance(value, ast.Constant) and name not in local_names
         }
 
     def can_use_read_only_value(self, owner, name):

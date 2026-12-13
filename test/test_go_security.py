@@ -221,7 +221,10 @@ func main(){ _, _ = newDroplets(), newDatabases() }
     assert "databases.refresh" not in unused
 
 
-def test_go_cumulative_flag_parser_hook_is_live(tmp_path):
+@pytest.mark.parametrize("registered", [True, False])
+def test_go_cumulative_flag_parser_hook_is_live(tmp_path, registered):
+    use = "kingpin.Flag(\"x\", \"\").SetValue(newParser())" if registered else "_ = newParser()"
+    imports = "import \"github.com/alecthomas/kingpin/v2\"\n\n" if registered else ""
     write_fixture(
         tmp_path,
         (tmp_path / "go.mod").relative_to(tmp_path),
@@ -231,15 +234,15 @@ def test_go_cumulative_flag_parser_hook_is_live(tmp_path):
     write_fixture(
         tmp_path,
         (tmp_path / "main.go").relative_to(tmp_path),
-        """package main
+        f"""package main
 
-type parser struct{}
+{imports}type parser struct{{}}
 
-func newParser() any { return &parser{} }
+func newParser() any {{ return &parser{{}} }}
 
-func (*parser) IsCumulative() bool { return true }
+func (*parser) IsCumulative() bool {{ return true }}
 
-func main(){ _ = newParser() }
+func main(){{ {use} }}
 """,
         overwrite=True,
     )
@@ -248,7 +251,7 @@ func main(){ _ = newParser() }
     result = __import__("json").loads(analyze(str(tmp_path), conf=0, grep_verify=False))
 
     unused = {item["full_name"] for item in result.get("unused_functions", [])}
-    assert "parser.IsCumulative" not in unused
+    assert ("parser.IsCumulative" not in unused) is registered
 
 
 def test_go_unsafe_package_usage_reports_once_per_line(tmp_path):

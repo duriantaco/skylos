@@ -327,9 +327,9 @@ def _check_function_proto(fn_node, names: JsModuleNames, file_path: str) -> dict
 
 def scan_prototype_pollution(root_node, source: bytes, file_path: str) -> list[dict]:
     """Find recursive or nested bracket-assignment merge functions lacking prototype guards."""
-    from .danger import _JsBindings
+    from .danger import js_bindings
 
-    names = JsModuleNames(source, _JsBindings(root_node, source))
+    names = JsModuleNames(source, js_bindings(root_node, source))
     findings: list[dict] = []
     stack = [root_node]
     while stack:

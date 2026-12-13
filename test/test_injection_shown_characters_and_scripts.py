@@ -124,3 +124,20 @@ def test_disguises_and_hidden_payloads_stay_reported(tmp_path, name, content, ex
 def test_agent_instruction_file_keeps_a_quoted_zero_width_literal(tmp_path):
     content = f'# Agent notes\n\nStrip it with `t.replace("{ZW}", "")` first.\n'
     assert ("SKY-D266", "hidden_char") in _types(tmp_path, "AGENTS.md", content)
+
+
+def test_a_word_list_of_look_alikes_is_one_finding(tmp_path):
+    path = tmp_path / "denylist.txt"
+    words = [f"pаy{word}" for word in ("pal", "ment", "day", "out", "roll", "back")]
+    assert write_text_no_symlink(path, "\n".join(["plain", *words]), encoding="utf-8")
+    findings = scan_file(path, scan_path="denylist.txt")
+    assert [(item["line"], item["type"]) for item in findings] == [(2, "mixed_script")]
+    assert "5 more lines" in findings[0]["message"]
+
+
+def test_a_few_look_alikes_are_listed_one_by_one(tmp_path):
+    path = tmp_path / "notes.txt"
+    assert write_text_no_symlink(path, "pаy\nok\npаss\n", encoding="utf-8")
+    findings = scan_file(path, scan_path="notes.txt")
+    assert [item["line"] for item in findings] == [1, 3]
+    assert not any("more lines" in item["message"] for item in findings)

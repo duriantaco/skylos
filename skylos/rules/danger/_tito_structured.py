@@ -237,7 +237,7 @@ def _node_is_explicit_sanitizer(
             is not None
         )
     if isinstance(node, ast.If):
-        if _is_exiting_body(node.body) and not node.orelse:
+        if _is_exiting_body(node.body, summary.provider) and not node.orelse:
             return (
                 _guarded_var_and_bits(
                     node.test,

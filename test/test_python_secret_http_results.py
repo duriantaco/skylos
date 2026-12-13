@@ -101,6 +101,18 @@ SERVER_DATA_ONLY = {
             again = stripe.Webhook.construct_event(payload, sig_header, secret=endpoint_secret)
             logger.info("event %s", again["id"])
     """,
+    "requests_name_rebound_to_a_project_client": """
+        import logging
+        import os
+
+        import requests
+
+        from app.http import Client
+
+        requests = Client(token=os.getenv("SERVICE_API_TOKEN"))
+        reply = requests.post("https://api.example.test")
+        logging.info("reply %s", reply.text)
+    """,
     "jwt_claims_and_signature_check": """
         import hmac
         import logging
@@ -248,18 +260,6 @@ STILL_REPORTED = {
 
         token = os.getenv("SERVICE_API_TOKEN")
         reply = requests.post("https://api.example.test", data={"token": token})
-        logging.info("reply %s", reply.text)
-    """,
-    "requests_name_rebound_to_a_project_client": """
-        import logging
-        import os
-
-        import requests
-
-        from app.http import Client
-
-        requests = Client(token=os.getenv("SERVICE_API_TOKEN"))
-        reply = requests.post("https://api.example.test")
         logging.info("reply %s", reply.text)
     """,
     "complete_decode_keeps_the_signed_token": """

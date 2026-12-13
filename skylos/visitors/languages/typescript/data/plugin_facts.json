@@ -5569,7 +5569,18 @@
    "source": [
     "https://vercel.com/docs/project-configuration",
     "https://vercel.com/docs/functions/runtimes/node-js"
-   ]
+   ],
+   "skylos": {
+    "enable_files": [
+     "vercel.{json,toml,ts}"
+    ],
+    "extra_entry": [
+     "api/**/*.{js,cjs,mjs,ts}"
+    ],
+    "extra_production": [
+     "api/**/*.{js,cjs,mjs,ts}"
+    ]
+   }
   },
   {
    "name": "vike",

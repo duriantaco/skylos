@@ -3,9 +3,10 @@
 import ast
 
 from .danger_fs.prefix_separator import scope_bindings
-from .import_proof import _effects, _provider_effects, provider_is_unshadowed
+from .import_proof import _effects, provider_is_unshadowed
 from .module_namespace import _dotted, attribute_write_names
 from .project_imports import project_import_context
+from .provider_replacement import project_leaves_provider_alone
 
 
 def plain_text_input(value, owner, tree, path, root, imports):
@@ -66,12 +67,10 @@ def whole_project_provider_is_stable(context, qualified):
         return False
     key = ("all provider effects", qualified)
     if key not in context.provider_results:
-        names = context.qualified_names(qualified)
-        context.provider_results[key] = all(
-            _provider_effects(names, parsed, context.local_symbols(path, names))
-            for path, parsed in context.trees.items()
+        context.provider_results[key] = project_leaves_provider_alone(
+            context, context.qualified_names(qualified)
         )
-    return context.provider_results[key] and _effects_complete(context)
+    return context.provider_results[key]
 
 
 def _effects_complete(context):

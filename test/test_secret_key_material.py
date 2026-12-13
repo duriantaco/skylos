@@ -240,6 +240,17 @@ def test_irrelevant_or_public_only_large_inputs_never_enter_record_parser(monkey
     assert material.scan_private_jwk_objects(json.dumps(public)) == material.KeyScan(())
 
 
+def test_jwk_member_names_with_non_string_values_never_enter_record_parser(monkeypatch):
+    from skylos.rules import secret_credentials
+
+    def forbidden(_text):
+        raise AssertionError("token ids must not enter the bounded JSON parser")
+
+    monkeypatch.setattr(secret_credentials, "iter_json_string_records", forbidden)
+    vocab = json.dumps({"kty": 91827, "d": 67, "k": [1], "token": 1})
+    assert material.scan_private_jwk_objects(vocab) == material.KeyScan(())
+
+
 def test_unicode_escaped_jwk_member_names_remain_eligible():
     source = (
         json.dumps(_okp())

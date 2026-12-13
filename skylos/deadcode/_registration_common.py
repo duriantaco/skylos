@@ -36,6 +36,22 @@ def _own_body_nodes(node: ast.FunctionDef | ast.AsyncFunctionDef):
         stack.extend(reversed(list(ast.iter_child_nodes(current))))
 
 
+def _module_level_statements(statements):
+    """Statements that run at import time, including nested blocks."""
+    for statement in statements:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        yield statement
+        for name in ("body", "orelse", "finalbody"):
+            children = getattr(statement, name, None)
+            if isinstance(children, list):
+                yield from _module_level_statements(children)
+        for handler in getattr(statement, "handlers", None) or ():
+            yield from _module_level_statements(handler.body)
+        for case in getattr(statement, "cases", None) or ():
+            yield from _module_level_statements(case.body)
+
+
 def _package_base(module: str, path: Path, level: int) -> str | None:
     if module:
         parts = module.split(".")
@@ -53,10 +69,14 @@ def _package_base(module: str, path: Path, level: int) -> str | None:
 def _import_aliases(
     tree: ast.Module, module: str | None, path: Path
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """Module-level ``from X import N as A`` and ``import X as A`` bindings."""
+    """Module-level ``from X import N as A`` and ``import X as A`` bindings.
+
+    A name bound both unconditionally and inside ``if TYPE_CHECKING:`` or
+    ``try:`` keeps its unconditional meaning.
+    """
     names: dict[str, str] = {}
     modules: dict[str, str] = {}
-    for stmt in tree.body:
+    for stmt in [*reversed([*_module_level_statements(tree.body)]), *tree.body]:
         if isinstance(stmt, ast.ImportFrom):
             source = stmt.module or ""
             if stmt.level:

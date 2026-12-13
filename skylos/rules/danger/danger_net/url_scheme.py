@@ -14,6 +14,8 @@ from skylos.rules.danger.module_namespace import (
     has_mock_api_patching,
 )
 
+URLLIB_OPENERS = frozenset({"urllib.request.urlopen", "urllib.request.urlretrieve"})
+
 
 def _text(node):
     return (
@@ -495,7 +497,7 @@ def audit_urlopen(checker, node):
         or checker.untrusted_sources.resolved_import(
             checker._current_function(), qualified
         )
-        != "urllib.request.urlopen"
+        not in URLLIB_OPENERS
     ):
         return
     raw = checker._urlopen_argument(node)

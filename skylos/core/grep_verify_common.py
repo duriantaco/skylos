@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import codecs
 import fnmatch
+import functools
 import io
 import json
 import locale
@@ -18,7 +19,7 @@ import time
 import tokenize
 import unicodedata
 from bisect import bisect_right
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
@@ -165,6 +166,15 @@ _UNESCAPED_ALTERNATION_PATTERN = re.compile(r"(?<!\\)(?:\\\\)*\|")
 # Python's re \s matches U+001C-U+001F; ripgrep's Unicode White_Space \s does
 # not. Those four characters are the complete divergence in both directions.
 _ENGINE_DIVERGENT_SPACE_CHARS = ("\x1c", "\x1d", "\x1e", "\x1f")
+_ENGINE_SENSITIVE_BYTES = re.compile(rb"[^\x00-\x1b\x20-\x7f]+")
+_GREP_MEMO_MAX_LINES = 200_000
+# Circled and squared letters: symbols Unicode also calls alphabetic.
+_LETTERLIKE_SYMBOLS = (
+    ("\u24b6", "\u24e9"),
+    ("\U0001f130", "\U0001f149"),
+    ("\U0001f150", "\U0001f169"),
+    ("\U0001f170", "\U0001f189"),
+)
 _MAX_GREP_LINE_NUMBER = 999_999_999
 _MAX_GREP_LINE_CANDIDATES = 256
 _GREP_LINE_NUMBER = re.compile(r":([1-9][0-9]{0,8}):")
@@ -295,6 +305,24 @@ class _GrepBatchResults(dict[GrepRequest, tuple[str, ...]]):
         self.incomplete_requests.update(getattr(other, "incomplete_requests", ()))
 
 
+@dataclass(slots=True)
+class _GrepMemo:
+    """Finished searches of one scan: many candidates ask the same question."""
+
+    results: dict[GrepRequest, tuple[str, ...]] = field(default_factory=dict)
+    readers: dict[Callable, Callable] = field(default_factory=dict)
+    lines: int = 0
+
+    def remember(self, batch: _GrepBatchResults) -> None:
+        for request, found in batch.items():
+            if request in batch.incomplete_requests:
+                continue
+            if self.lines + len(found) <= _GREP_MEMO_MAX_LINES:
+                self.results[request] = found
+                self.lines += len(found)
+
+
+_GREP_MEMO: ContextVar[_GrepMemo | None] = ContextVar("grep_memo", default=None)
 _GREP_REQUEST_RECORDER: ContextVar[list[GrepRequest] | None] = ContextVar(
     "grep_request_recorder", default=None
 )
@@ -650,6 +678,27 @@ def _prune_names(
     )
 
 
+def grep_file_cache(*, maxsize: int):
+    """Keep parsed file evidence only for the scan that read those files."""
+
+    def decorate(read):
+        @functools.wraps(read)
+        def cached(file_path):
+            memo = _GREP_MEMO.get()
+            if memo is None:
+                return read(file_path)
+            reader = memo.readers.get(read)
+            if reader is None:
+                reader = memo.readers.setdefault(
+                    read, functools.lru_cache(maxsize=maxsize)(read)
+                )
+            return reader(file_path)
+
+        return cached
+
+    return decorate
+
+
 @contextmanager
 def grep_verification_scope(
     project_root: str | Path,
@@ -672,10 +721,12 @@ def grep_verification_scope(
     )
     token = _GREP_SCOPE.set(scope)
     cache_token = _PYTHON_GREP_CACHES.set({})
+    memo_token = _GREP_MEMO.set(_GrepMemo())
     try:
         yield
     finally:
         # Drop file text with the scope: the next scan reads fresh files.
+        _GREP_MEMO.reset(memo_token)
         _PYTHON_GREP_CACHES.reset(cache_token)
         _GREP_SCOPE.reset(token)
 
@@ -1699,17 +1750,19 @@ def _rust_and_python_word_classes_can_differ(
             )
         if character.isascii():
             continue
-        category = unicodedata.category(character)
-        python_word = character.isalnum() or character == "_"
-        rust_word = (
-            category[0] in {"L", "M"}
-            or category == "Nd"
-            or category == "Pc"
-            or character in {"\u200c", "\u200d"}
-        )
-        if python_word != rust_word:
+        if (character.isalnum() or character == "_") != _is_rust_word(character):
             return True
     return False
+
+
+def _is_rust_word(character: str) -> bool:
+    category = unicodedata.category(character)
+    return (
+        category[0] in {"L", "M"}
+        or category in {"Nd", "Nl", "Pc"}
+        or character in {"\u200c", "\u200d"}
+        or any(first <= character <= last for first, last in _LETTERLIKE_SYMBOLS)
+    )
 
 
 def _word_divergent_lines(
@@ -2075,7 +2128,7 @@ def _grep_request_chunks(
 # keep the one-pattern subprocess path.
 # ---------------------------------------------------------------------------
 
-_PY_BACKEND_MIN_ANCHOR = 3
+_PY_BACKEND_MIN_ANCHOR = 2
 _PY_BACKEND_DEADLINE_STRIDE = 64
 # Most text the in-process backend will hold for one scan (all glob sets).
 _PY_BACKEND_DEFAULT_MAX_BYTES = 512 * 1024 * 1024
@@ -2248,12 +2301,14 @@ class _PythonGrepCorpus:
     """Text of the files one glob set selects, read once per scan."""
 
     paths: list[str]
-    blob: str
+    blob: bytes
     line_starts: list[int]
     line_paths: list[int]
     line_numbers: list[int]
-    has_non_utf8: bool = False
+    non_utf8: list[bytes] = field(default_factory=list)
+    non_utf8_hits: dict[str, bool] = field(default_factory=dict)
     anchor_hits: dict[str, list[int]] = field(default_factory=dict)
+    engine_sensitive_lines: frozenset[int] | None = None
 
 
 _PYTHON_GREP_CACHE_LOCK = threading.Lock()
@@ -2265,7 +2320,7 @@ class _PythonGrepCache:
     target: str
     lock: threading.Lock = field(default_factory=threading.Lock)
     loaded_bytes: int = 0
-    materialized_chars: int = 0
+    materialized_bytes: int = 0
     # Set once the memory cap is hit: later requests skip straight to the
     # subprocess path instead of re-reading files until the cap trips again.
     disabled: bool = False
@@ -2274,8 +2329,9 @@ class _PythonGrepCache:
     # Files that are not valid UTF-8. ripgrep reports their lines as raw bytes,
     # which the batch path never trusts as evidence; requests matching there
     # keep the one-pattern subprocess path so both backends agree.
-    non_utf8: set[str] = field(default_factory=set)
+    non_utf8: dict[str, bytes] = field(default_factory=dict)
     corpora: dict[tuple[str, ...], _PythonGrepCorpus] = field(default_factory=dict)
+    tree: list[tuple[str, str, list[str]]] | None = None
 
 
 # One cache per verification scope, carried in the context (worker threads
@@ -2337,8 +2393,28 @@ def _python_grep_files(
     if not os.path.isdir(target):
         # ripgrep exits with an error for a missing root: never "no matches".
         raise OSError(f"search root is not a directory: {target}")
-    prune_names = _scope_prune_names()
     files: list[str] = []
+    for directory, relative_dir, filenames in _python_grep_tree(target, deadline):
+        for name in filenames:
+            relative = f"{relative_dir}/{name}" if relative_dir else name
+            if not _matches_any_glob(name, relative, globs):
+                continue
+            path = os.path.join(directory, name)
+            if os.path.islink(path) or _is_ignored_grep_path(path):
+                continue
+            files.append(path)
+    return sorted(files, key=lambda path: path.replace("\\", "/"))
+
+
+def _python_grep_tree(
+    target: str, deadline: float | None
+) -> list[tuple[str, str, list[str]]]:
+    """(directory, relative directory, file names), listed once per scan."""
+    cache = _python_grep_cache(target)
+    if cache.tree is not None:
+        return cache.tree
+    prune_names = _scope_prune_names()
+    tree: list[tuple[str, str, list[str]]] = []
 
     def unreadable(error: OSError) -> None:
         # A directory ripgrep would report as an error makes the search incomplete.
@@ -2357,15 +2433,9 @@ def _python_grep_files(
             if not _excluded_walk_directory(name, child, prune_names):
                 kept.append(name)
         dirnames[:] = sorted(kept)
-        for name in filenames:
-            relative = f"{relative_dir}/{name}" if relative_dir else name
-            if not _matches_any_glob(name, relative, globs):
-                continue
-            path = os.path.join(directory, name)
-            if os.path.islink(path) or _is_ignored_grep_path(path):
-                continue
-            files.append(path)
-    return sorted(files, key=lambda path: path.replace("\\", "/"))
+        tree.append((directory, relative_dir, filenames))
+    cache.tree = tree
+    return tree
 
 
 def _read_python_grep_bytes(
@@ -2449,7 +2519,7 @@ def _read_python_grep_text(
                 # A replacement character can change a regex verdict. The
                 # request must use the byte-preserving subprocess path.
                 text = None
-                cache.non_utf8.add(path)
+                cache.non_utf8[path] = data
     cache.file_text[path] = text
     return text
 
@@ -2473,18 +2543,19 @@ def _build_python_grep_corpus(
     deadline: float | None,
 ) -> _PythonGrepCorpus:
     paths: list[str] = []
-    pieces: list[str] = []
+    pieces: list[bytes] = []
     line_starts: list[int] = []
     line_paths: list[int] = []
     line_numbers: list[int] = []
     offset = 0
-    has_non_utf8 = False
+    non_utf8: list[bytes] = []
     for path in _python_grep_files(cache.target, globs, deadline):
         if _deadline_expired(deadline):
             raise _GrepDeadlineExceeded("deadline exceeded while building grep corpus")
         text = _read_python_grep_text(cache, path, deadline)
         if text is None:
-            has_non_utf8 |= path in cache.non_utf8
+            if path in cache.non_utf8:
+                non_utf8.append(cache.non_utf8[path])
             continue
         path_index = len(paths)
         paths.append(path)
@@ -2496,29 +2567,28 @@ def _build_python_grep_corpus(
                 raise _GrepDeadlineExceeded(
                     "deadline exceeded while building grep corpus"
                 )
-            if line.endswith("\r"):
-                line = line[:-1]
+            encoded = line.removesuffix("\r").encode("utf-8")
             line_starts.append(offset)
             line_paths.append(path_index)
             line_numbers.append(number)
-            pieces.append(line)
-            offset += len(line) + 1
+            pieces.append(encoded)
+            offset += len(encoded) + 1
             if (
-                cache.loaded_bytes + cache.materialized_chars + offset
+                cache.loaded_bytes + cache.materialized_bytes + offset
                 > _PY_BACKEND_MAX_TOTAL_BYTES
             ):
                 raise _PythonCorpusTooLarge(
                     "in-process grep corpus exceeds its byte cap"
                 )
-    blob = "\n".join(pieces)
-    cache.materialized_chars += offset
+    blob = b"\n".join(pieces)
+    cache.materialized_bytes += offset
     return _PythonGrepCorpus(
         paths=paths,
         blob=blob,
         line_starts=line_starts,
         line_paths=line_paths,
         line_numbers=line_numbers,
-        has_non_utf8=has_non_utf8,
+        non_utf8=non_utf8,
     )
 
 
@@ -2534,7 +2604,8 @@ def _python_grep_candidate_lines(
     # Computed outside the lock (pure function of immutable text); the
     # last writer wins with an identical list.
     blob = corpus.blob
-    position = blob.find(anchor)
+    needle = anchor.encode("utf-8")
+    position = blob.find(needle)
     examined = 0
     while position != -1:
         if examined % 256 == 0 and _deadline_expired(deadline):
@@ -2549,8 +2620,24 @@ def _python_grep_candidate_lines(
             if line_index + 1 < len(corpus.line_starts)
             else len(blob)
         )
-        position = blob.find(anchor, next_start)
+        position = blob.find(needle, next_start)
     corpus.anchor_hits[anchor] = found
+    return found
+
+
+def _may_match_non_utf8(corpus: _PythonGrepCorpus, anchor: str | None) -> bool:
+    """Whether a file that cannot be decoded could hold a match.
+
+    Batched patterns are ASCII, and every match contains the anchor, so a file
+    whose raw bytes lack it cannot match whatever its encoding is.
+    """
+    if not corpus.non_utf8 or anchor is None:
+        return bool(corpus.non_utf8)
+    found = corpus.non_utf8_hits.get(anchor)
+    if found is None:
+        raw = anchor.encode("ascii")
+        found = any(raw in data for data in corpus.non_utf8)
+        corpus.non_utf8_hits[anchor] = found
     return found
 
 
@@ -2560,37 +2647,84 @@ def _python_grep_line(corpus: _PythonGrepCorpus, line_index: int) -> str:
         if line_index + 1 < len(corpus.line_starts)
         else len(corpus.blob)
     )
-    return corpus.blob[corpus.line_starts[line_index] : end]
+    return corpus.blob[corpus.line_starts[line_index] : end].decode("utf-8")
+
+
+def _engine_sensitive_lines(corpus: _PythonGrepCorpus) -> frozenset[int]:
+    """Lines with a character ripgrep and Python may classify differently."""
+    if corpus.engine_sensitive_lines is None:
+        corpus.engine_sensitive_lines = frozenset(
+            bisect_right(corpus.line_starts, found.start()) - 1
+            for found in _ENGINE_SENSITIVE_BYTES.finditer(corpus.blob)
+        )
+    return corpus.engine_sensitive_lines
 
 
 def _python_grep_needs_exact_search(
     request: GrepRequest,
     corpus: _PythonGrepCorpus,
     candidates: Sequence[int],
-    deadline: float | None,
 ) -> bool:
+    """Case folding of other alphabets is the one difference not modelled."""
     if request.fixed_string:
         return False
-    check_case = bool(_UNICODE_CASE_INSENSITIVE_PATTERN.search(request.pattern))
-    check_word = bool(_UNICODE_WORD_PATTERN.search(request.pattern))
-    check_space = bool(_ENGINE_SENSITIVE_SPACE_PATTERN.search(request.pattern))
-    if not (check_case or check_word or check_space):
+    if any(char in request.pattern for char in _ENGINE_DIVERGENT_SPACE_CHARS):
+        return True
+    if not _UNICODE_CASE_INSENSITIVE_PATTERN.search(request.pattern):
         return False
+    sensitive_lines = _engine_sensitive_lines(corpus)
+    return any(line_index in sensitive_lines for line_index in candidates)
+
+
+def _as_ripgrep_reads(content: str) -> str:
+    """Swap characters the engines classify differently for ones they agree on.
+
+    Patterns here are ASCII, so they tell other characters apart only by class.
+    """
+    return "".join(
+        _ripgrep_equivalent(character)
+        if not character.isascii() or character in _ENGINE_DIVERGENT_SPACE_CHARS
+        else character
+        for character in content
+    )
+
+
+@functools.lru_cache(maxsize=4096)
+def _ripgrep_equivalent(character: str) -> str:
+    if character in _ENGINE_DIVERGENT_SPACE_CHARS:
+        return "\x01"
+    rust_word = _is_rust_word(character)
+    if (character.isalnum() or character == "_") == rust_word:
+        return character
+    return "\u00e9" if rust_word else "\u00a7"
+
+
+def _python_grep_evidence(
+    request: GrepRequest,
+    corpus: _PythonGrepCorpus,
+    candidates: Sequence[int],
+    deadline: float | None,
+) -> tuple[str, ...]:
+    if request.max_results <= 0:
+        return ()
+    regex = None if request.fixed_string else _python_regex(request.pattern)
+    limit = max(request.max_results, _GREP_BATCH_RESULT_FLOOR)
+    sensitive_lines = _engine_sensitive_lines(corpus)
+    found: list[str] = []
     for index, line_index in enumerate(candidates):
         if index % 256 == 0 and _deadline_expired(deadline):
-            raise _GrepDeadlineExceeded("deadline exceeded checking grep semantics")
-        line = _python_grep_line(corpus, line_index)
-        if check_space and _contains_engine_divergent_space(line):
-            return True
-        if check_case and not line.isascii():
-            return True
-        if (
-            check_word
-            and not line.isascii()
-            and _rust_and_python_word_classes_can_differ(line, deadline=deadline)
-        ):
-            return True
-    return False
+            raise _GrepDeadlineExceeded("deadline exceeded while classifying grep")
+        content = _python_grep_line(corpus, line_index)
+        searched = content
+        if line_index in sensitive_lines and regex is not None:
+            searched = _as_ripgrep_reads(content)
+        if not _request_matches_line(request, regex, searched):
+            continue
+        path = corpus.paths[corpus.line_paths[line_index]]
+        found.append(_GrepEvidence(path, corpus.line_numbers[line_index], content))
+        if len(found) >= limit:
+            break
+    return tuple(found)
 
 
 def _run_python_grep_batch(
@@ -2618,28 +2752,18 @@ def _run_python_grep_batch(
             continue
         try:
             corpus = _python_grep_corpus(cache, request.include_globs, deadline)
-            if corpus.has_non_utf8:
+            anchor = _required_literal(request)
+            if _may_match_non_utf8(corpus, anchor):
                 direct.append(request)
                 continue
-            candidates = _python_grep_candidate_lines(
-                corpus, _required_literal(request), deadline
-            )
-            if _python_grep_needs_exact_search(request, corpus, candidates, deadline):
+            candidates = _python_grep_candidate_lines(corpus, anchor, deadline)
+            if _python_grep_needs_exact_search(request, corpus, candidates):
                 direct.append(request)
                 continue
 
-            def matches() -> Iterator[_GrepMatch]:
-                for line_index in candidates:
-                    yield _GrepMatch(
-                        path=corpus.paths[corpus.line_paths[line_index]],
-                        line_number=corpus.line_numbers[line_index],
-                        content=_python_grep_line(corpus, line_index),
-                    )
-
-            classified = _classify_grep_request(
-                request, matches(), None, deadline=deadline
+            results[request] = _python_grep_evidence(
+                request, corpus, candidates, deadline
             )
-            results[request] = classified
         except _GrepDeadlineExceeded:
             return results
         except (_GrepExecutionIncomplete, OSError) as exc:
@@ -2679,7 +2803,25 @@ def execute_grep_batch(
     request means bounded verification could not complete and must not be
     cached as a negative result.
     """
-    unique_requests = list(dict.fromkeys(requests))
+    memo = _GREP_MEMO.get()
+    if memo is None:
+        return _execute_unique_requests(list(dict.fromkeys(requests)), deadline)
+    known = _GrepBatchResults()
+    unknown = []
+    for request in dict.fromkeys(requests):
+        if request in memo.results:
+            known[request] = memo.results[request]
+        else:
+            unknown.append(request)
+    fresh = _execute_unique_requests(unknown, deadline)
+    memo.remember(fresh)
+    known.merge(fresh)
+    return known
+
+
+def _execute_unique_requests(
+    unique_requests: list[GrepRequest], deadline: float | None
+) -> _GrepBatchResults:
     if not unique_requests:
         return _GrepBatchResults()
 

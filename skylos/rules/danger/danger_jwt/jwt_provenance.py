@@ -216,18 +216,23 @@ class JWTImportVisitor(ast.NodeVisitor):
             scope = scope.parent
         return None
 
-    def is_jwt_decode(self, node):
-        func = node.func
+    def qualified(self, node):
+        """The imported dotted name ``node`` reads, or None."""
         attributes = []
-        while isinstance(func, ast.Attribute):
-            attributes.append(func.attr)
-            func = func.value
-        if not isinstance(func, ast.Name):
-            return False
-        binding = self._lookup(func.id)
+        while isinstance(node, ast.Attribute):
+            attributes.append(node.attr)
+            node = node.value
+        if not isinstance(node, ast.Name):
+            return None
+        binding = self._lookup(node.id)
         if binding is None:
+            return None
+        return ".".join([binding, *reversed(attributes)])
+
+    def is_jwt_decode(self, node):
+        qualified = self.qualified(node.func)
+        if qualified is None:
             return False
-        qualified = ".".join([binding, *reversed(attributes)])
         return qualified == "jose.jwt.decode" or (
             qualified.startswith("jwt.") and qualified.endswith(".decode")
         )
