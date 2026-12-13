@@ -41,6 +41,7 @@ from .value_facts import (
     allowed,
     computed,
     fixed,
+    inserted_host,
     joined_path,
     leading_text,
     literal_folder,
@@ -1828,13 +1829,8 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
         prefix = leading_text(parts)
         if not parts or fixes_host(prefix) or fixes_relative_origin(prefix):
             host = UNKNOWN
-        elif not parts[0][0]:
-            following = parts[1][0] if len(parts) > 1 else tail
-            # ``format!("{base}/path/{x}")``: only the leading value can
-            # choose the host, as for a setting followed by a separator.
-            host = parts[0][1] if following[:1] in {"/", "?", "#"} else None
         else:
-            host = None
+            host = inserted_host(parts, tail)
         if parts and HTML_MARKUP_RE.search(template):
             self.sink(
                 _D228,

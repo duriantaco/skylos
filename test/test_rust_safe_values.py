@@ -494,6 +494,28 @@ def test_constant_base_decides_the_host_of_a_url(base, url, rules):
     assert found & _HOST == rules
 
 
+_SETTINGS = "fn base() -> String { std::fs::read_to_string(\"base.txt\").unwrap() }"
+
+
+@pytest.mark.parametrize(
+    "url, rules",
+    [
+        ('format!("{}internal/purge?alias={}", base(), v)', set()),
+        ('format!("{}search?q={v}", base())', set()),
+        ('format!("https://{}/items/{}", base(), v)', set()),
+        ('base() + "internal/purge?alias=" + &v', set()),
+        ('format!("{}://{}/items", base(), v)', _HOST),
+        ('format!("{}//{}/items", base(), v)', _HOST),
+        ('format!("https://{}/items/{}", v, base())', _HOST),
+        ('format!("https://{}.{}/items", base(), v)', _HOST),
+        ('format!("{}items?next={}", v, base())', _HOST),
+        ('base() + "://" + &v', _HOST),
+    ],
+)
+def test_data_after_the_path_starts_does_not_choose_the_host(url, rules):
+    assert _rules(f"let x = {url};", _SETTINGS) & _HOST == rules
+
+
 _HELPERS = {
     "checks": ("if !ALLOWED.contains(&x) { return; }", "&str", "&v", set()),
     "only_logs": (

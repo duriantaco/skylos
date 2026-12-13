@@ -25,7 +25,7 @@ from ._security_bindings import (
 )
 from .request_patterns import SIZE
 from .tls import BOOLEAN, PARAMETER
-from .web_model import fixes_host, fixes_relative_origin
+from .web_model import ends_host, fixes_host, fixes_relative_origin
 
 _HOST_RULES = frozenset({"SKY-D216", "SKY-D230"})
 # Digits cannot leave a quoted string, a path segment or a shell word. They can
@@ -179,6 +179,18 @@ def url_authority(value):
     return part
 
 
+def inserted_host(parts, tail):
+    """The inserted values of a format string that can choose a URL's host, or
+    None when its text never leaves the host."""
+    texts = [text for text, _value in parts[1:]] + [tail]
+    for count, text in enumerate(texts, start=1):
+        if ends_host(text):
+            host = joined([value for _text, value in parts[:count]])
+            # After ``http://`` a number is an address, not just digits.
+            return replace(host, kind=None) if parts[0][0] or count > 1 else host
+    return None
+
+
 def _leading_host(text, added):
     if text.host is not None:
         return text.host
@@ -186,7 +198,7 @@ def _leading_host(text, added):
         settled = fixes_host(text.literal) or fixes_relative_origin(text.literal)
         return UNKNOWN if settled else None
     following = added[0].literal if added else None
-    return text if following and following[0] in "/?#" else None
+    return text if following and ends_host(following) else None
 
 
 def appended(text, added):

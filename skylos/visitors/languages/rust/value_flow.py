@@ -151,7 +151,7 @@ class ValueFlow(CallValues, MacroValues, Narrowing):
         kinds = {value.kind for value in values}
         if NUMBER in kinds and kinds <= {NUMBER, FIXED}:
             return number(joined(values))
-        if operator == "+" and values[0].kind in STRING_KINDS and not values[0].items:
+        if operator == "+" and kinds & STRING_KINDS and not values[0].items:
             return appended(values[0], values[1:])
         return self.unmodelled(values)
 

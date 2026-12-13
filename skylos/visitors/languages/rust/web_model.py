@@ -261,6 +261,7 @@ _HTML_TAGS = (
 HTML_MARKUP_RE = re.compile(
     rf"<(?:{_HTML_TAGS})(?:\s[^<>]*)?/?>|</(?:{_HTML_TAGS})\s*>", re.IGNORECASE
 )
+_HOST_END_RE = re.compile(r"(?<![:/])/(?!/)|[?#]")
 _FIXED_HOST_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#{}\s]+[/?#]")
 
 
@@ -330,6 +331,12 @@ def fixes_host(prefix: str) -> bool:
     """A literal ``scheme://host`` followed by ``/``, ``?`` or ``#``: text
     appended later cannot change the host."""
     return bool(_FIXED_HOST_RE.match(prefix))
+
+
+def ends_host(text: str) -> bool:
+    """Whether ``text`` after a value leaves the host of a URL behind: it starts
+    a path, query or fragment. The slashes of ``://`` come before the host."""
+    return bool(_HOST_END_RE.search(text))
 
 
 def fixes_relative_origin(prefix: str) -> bool:
