@@ -195,3 +195,127 @@ def test_examples_export_filter_is_relative_to_project(tmp_path):
         "export function demo() { return 2; } console.log(demo());",
     )
     assert _unused(_scan(root), "unused_exports") == {"localHelper"}
+
+
+def test_private_fields_holding_effect_results_are_not_reported(tmp_path):
+    _write(tmp_path, "package.json", {"name": "app", "private": True})
+    _write(
+        tmp_path,
+        "src/watcher.ts",
+        """
+        import { effect } from '@angular/core';
+        import { fromEvent } from 'rxjs';
+
+        export class Watcher {
+            private loggingEffect = effect(() => console.log('tick'));
+            #subscription = fromEvent(window, 'resize').subscribe(() => this.width());
+            private worker = new Worker('job.js');
+            #timer = 0;
+            #connection = null;
+            private unusedLabel = 'never read';
+            private handler = () => this.width();
+            #count = 0;
+            #plain = 1;
+
+            constructor() {
+                this.#timer = setInterval(() => this.width(), 1000);
+                this.#plain = 2;
+            }
+
+            async open(): Promise<void> {
+                this.#connection = await connect();
+            }
+
+            width(): number {
+                return 1;
+            }
+        }
+        """,
+    )
+    _write(
+        tmp_path,
+        "src/main.ts",
+        "import { Watcher } from './watcher';\nnew Watcher().open();\n",
+    )
+    unused = _unused(_scan(tmp_path), "unused_variables")
+    assert {
+        "Watcher.unusedLabel",
+        "Watcher.handler",
+        "Watcher.#count",
+        "Watcher.#plain",
+    } <= unused
+    assert not unused & {
+        "Watcher.loggingEffect",
+        "Watcher.#subscription",
+        "Watcher.worker",
+        "Watcher.#timer",
+        "Watcher.#connection",
+    }
+
+
+def test_private_fields_holding_plain_builtin_values_are_still_reported(tmp_path):
+    _write(tmp_path, "package.json", {"name": "app", "private": True})
+    _write(
+        tmp_path,
+        "src/store.ts",
+        """
+        export class Store {
+            private cache = new Map<string, number>();
+            private seen = new Set(["a", "b"]);
+            #started = Date.now();
+            private id = Symbol("store");
+            private written = 0;
+            private copied = new Map(initial);
+            private loaded = new Map(load());
+
+            constructor() {
+                this.written = new Date();
+            }
+
+            get(): number {
+                return 1;
+            }
+        }
+
+        declare const initial: Map<string, number>;
+        declare function load(): Array<[string, number]>;
+        """,
+    )
+    _write(
+        tmp_path,
+        "src/shadowed.ts",
+        """
+        import { Map } from "./immutable";
+
+        export class Shadowed {
+            private registry = new Map();
+
+            get(): number {
+                return 1;
+            }
+        }
+        """,
+    )
+    _write(
+        tmp_path,
+        "src/immutable.ts",
+        "export class Map { constructor() { register(this); } }\n"
+        "declare function register(x: unknown): void;\n",
+    )
+    _write(
+        tmp_path,
+        "src/main.ts",
+        "import { Store } from './store';\n"
+        "import { Shadowed } from './shadowed';\n"
+        "new Store().get();\n"
+        "new Shadowed().get();\n",
+    )
+    unused = _unused(_scan(tmp_path), "unused_variables")
+    assert {
+        "Store.cache",
+        "Store.seen",
+        "Store.#started",
+        "Store.id",
+        "Store.written",
+    } <= unused
+    assert not unused & {"Store.copied", "Store.loaded", "Shadowed.registry"}

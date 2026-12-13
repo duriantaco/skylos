@@ -225,3 +225,45 @@ def test_cargo_reads_supported_doctest_sources_and_abstains_on_missing_docs(
     assert _dependency_keys(tmp_path) == {(name, "dev-dependencies") for name in expected}
     if included:
         assert _dependency_keys(tmp_path, exclude_folders=["README.md"]) == set()
+
+
+def test_fields_read_only_inside_a_macro_definition_are_kept(tmp_path):
+    _package(tmp_path, "sample")
+    _write(
+        tmp_path,
+        "src/main.rs",
+        """\
+        macro_rules! secret_of {
+            ($s:expr) => {
+                $s.secret
+            };
+        }
+        struct Vault { secret: u32, label: u32 }
+        fn show(v: &Vault) -> u32 { secret_of!(v) }
+        fn main() {
+            let v = Vault { secret: 7, label: 1 };
+            std::process::exit(show(&v) as i32);
+        }
+        """,
+    )
+    assert _fields(tmp_path) == {"Vault.label"}
+
+
+def test_fields_read_only_inside_an_attribute_are_kept(tmp_path):
+    _package(tmp_path, "sample")
+    _write(
+        tmp_path,
+        "src/main.rs",
+        """\
+        struct Job { id: u32, note: u32 }
+        impl Job {
+            #[tracing::instrument(skip(self), fields(job = %self.id))]
+            fn run(&self) {}
+        }
+        fn main() {
+            let job = Job { id: 1, note: 2 };
+            job.run();
+        }
+        """,
+    )
+    assert _fields(tmp_path) == {"Job.note"}

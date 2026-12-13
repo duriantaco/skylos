@@ -877,9 +877,9 @@ class _FileContext:
 
     @cached_property
     def module_names(self) -> JsModuleNames:
-        from .danger import _JsBindings
+        from .danger import js_bindings
 
-        return JsModuleNames(self.source, _JsBindings(self.root, self.source))
+        return JsModuleNames(self.source, js_bindings(self.root, self.source))
 
     @cached_property
     def helper_sinks(self):
@@ -2527,8 +2527,12 @@ class _HandlerTaint:
             right = self.taint(node.child_by_field_name("right"), kind)
             if op == "+":
                 return _as_text(_join(left, right))
-            if op in {"||", "??", "&&"}:
+            if op in {"||", "??"}:
                 return _join(left, right)
+            if op == "&&":
+                # The left side is the result only when it is falsy, and an
+                # empty value carries nothing.
+                return right
             return None
         if t == "ternary_expression":
             condition = node.child_by_field_name("condition")

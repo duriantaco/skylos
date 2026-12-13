@@ -188,7 +188,10 @@ how_skylos_decides:
     visible"): it is not listed by default and does not fail a gate.
   - >-
     Does not report paths whose only source is the person running the
-    program: command-line arguments and environment variables.
+    program: command-line arguments, environment variables and, in Python, a
+    line typed at a visible prompt (`input("File: ")`). `input()` without a
+    prompt, a replaced `input()` and a prompt fed by another process stay
+    untrusted.
   - >-
     Accepts values that cannot carry `/` or `..`: `os.path.basename()`,
     `Path(...).name`, werkzeug `secure_filename()`, `safe_join()` with a

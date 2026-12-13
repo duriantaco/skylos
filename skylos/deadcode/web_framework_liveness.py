@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from skylos.analysis.progress import start_phase
+from skylos.deadcode._registration_common import _module_level_statements
 from skylos.deadcode.django_framework_liveness import find_django_targets
 from skylos.deadcode.django_setting_bindings import collect_setting_bindings
 from skylos.deadcode.django_template_liveness import _path_expression
@@ -1192,22 +1193,6 @@ def _setting_mutations(statement):
                 name = _setting_root(target)
                 if name:
                     yield name, value
-
-
-def _module_level_statements(statements):
-    """Statements that run at import time, including nested blocks."""
-    for statement in statements:
-        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        yield statement
-        for name in ("body", "orelse", "finalbody"):
-            children = getattr(statement, name, None)
-            if isinstance(children, list):
-                yield from _module_level_statements(children)
-        for handler in getattr(statement, "handlers", None) or ():
-            yield from _module_level_statements(handler.body)
-        for case in getattr(statement, "cases", None) or ():
-            yield from _module_level_statements(case.body)
 
 
 def _resolve_from_module(statement, package):

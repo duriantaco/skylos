@@ -3,6 +3,7 @@ import bisect
 import re
 from pathlib import Path
 from .weak_random_context import private_model_slug_evidence
+from .weak_random_count import only_sizes_secure_draws
 from skylos.rules.base import SkylosRule
 from .pickle_provenance import safe_pickle_loads
 from .source_owned_code import source_owned_code_calls
@@ -3124,11 +3125,25 @@ def _weak_random_value_reaches_security_use(
         return False
 
 
+def _weak_random_only_sizes_secure_draws(node: ast.Call) -> bool:
+    module, function, imports = _yaml_import_context(node)
+    if module is None or function is None or imports is None:
+        return False
+
+    def resolve(expression: ast.AST) -> str | None:
+        dotted = _dotted_name(expression)
+        return imports.resolved_import(function, dotted) if dotted else None
+
+    return only_sizes_secure_draws(node, module, function, resolve)
+
+
 def _weak_random_has_security_context(
     node: ast.Call, current_symbol: str | None = None
 ) -> bool:
     if private_model_slug_evidence(node):
         return True
+    if _weak_random_only_sizes_secure_draws(node):
+        return False
     if _name_looks_security_sensitive(current_symbol):
         return True
 

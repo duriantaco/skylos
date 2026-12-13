@@ -1,0 +1,1153 @@
+{
+  "language": "typescript",
+  "finds": "dead_code",
+  "file": "{cell}.ts",
+  "index": {
+    "file": "index.ts",
+    "line": "import './{cell}';"
+  },
+  "extra_files": {
+    "package.json": "{\"name\": \"shapes\", \"private\": true, \"type\": \"module\", \"main\": \"index.ts\"}",
+    "tsconfig.json": "{\"compilerOptions\": {\"strict\": true}}",
+    "lib.ts": "export const helper = 1;\nexport default helper;\n"
+  },
+  "program": "{define}\n\nfunction run_{cell}(on: any, items: any[], other: any): any {\n{body}\n}\n\nrun_{cell}(true, [1], null);\n",
+  "indent": "  ",
+  "uses": {
+    "function": {
+      "define": [
+        "function target_{cell}(value) { return value; }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": [
+        "annotation",
+        "cast",
+        "satisfied",
+        "generic_argument",
+        "array_type",
+        "union_type",
+        "parameter_type",
+        "return_type",
+        "type_guard",
+        "indexed_type",
+        "keyof_type",
+        "generic_bound",
+        "mapped_type",
+        "conditional_type",
+        "function_type"
+      ]
+    },
+    "arrow": {
+      "define": [
+        "const target_{cell} = (value) => value;"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": [
+        "annotation",
+        "cast",
+        "satisfied",
+        "generic_argument",
+        "array_type",
+        "union_type",
+        "parameter_type",
+        "return_type",
+        "type_guard",
+        "indexed_type",
+        "keyof_type",
+        "generic_bound",
+        "mapped_type",
+        "conditional_type",
+        "function_type"
+      ]
+    },
+    "class": {
+      "define": [
+        "class Target_{cell} {",
+        "  constructor(value) { this.value = value; }",
+        "}"
+      ],
+      "ref": "Target_{cell}",
+      "name": "Target_{cell}",
+      "not_for": []
+    },
+    "method": {
+      "define": [
+        "class Box_{cell} {",
+        "  target_{cell}(value) { return value; }",
+        "}",
+        "new Box_{cell}();"
+      ],
+      "ref": "new Box_{cell}().target_{cell}",
+      "name": "target_{cell}",
+      "not_for": [
+        "object_shorthand",
+        "constructed",
+        "extended",
+        "object_key",
+        "own_destructured",
+        "annotation",
+        "cast",
+        "satisfied",
+        "generic_argument",
+        "array_type",
+        "union_type",
+        "parameter_type",
+        "return_type",
+        "type_guard",
+        "indexed_type",
+        "keyof_type",
+        "generic_bound",
+        "mapped_type",
+        "conditional_type",
+        "function_type"
+      ]
+    },
+    "static_method": {
+      "define": [
+        "class Box_{cell} {",
+        "  static target_{cell}(value) { return value; }",
+        "}",
+        "new Box_{cell}();"
+      ],
+      "ref": "Box_{cell}.target_{cell}",
+      "name": "target_{cell}",
+      "not_for": [
+        "object_shorthand",
+        "constructed",
+        "extended",
+        "object_key",
+        "own_destructured",
+        "annotation",
+        "cast",
+        "satisfied",
+        "generic_argument",
+        "array_type",
+        "union_type",
+        "parameter_type",
+        "return_type",
+        "type_guard",
+        "indexed_type",
+        "keyof_type",
+        "generic_bound",
+        "mapped_type",
+        "conditional_type",
+        "function_type"
+      ]
+    },
+    "constant": {
+      "define": [
+        "const target_{cell} = globalThis.parseInt;"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": [
+        "annotation",
+        "cast",
+        "satisfied",
+        "generic_argument",
+        "array_type",
+        "union_type",
+        "parameter_type",
+        "return_type",
+        "type_guard",
+        "indexed_type",
+        "keyof_type",
+        "generic_bound",
+        "mapped_type",
+        "conditional_type",
+        "function_type"
+      ]
+    },
+    "named_import": {
+      "define": [
+        "import { target_{cell} } from './lib';"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": [
+        "annotation",
+        "cast",
+        "satisfied",
+        "generic_argument",
+        "array_type",
+        "union_type",
+        "parameter_type",
+        "return_type",
+        "type_guard",
+        "indexed_type",
+        "keyof_type",
+        "generic_bound",
+        "mapped_type",
+        "conditional_type",
+        "function_type"
+      ]
+    },
+    "namespace_import": {
+      "define": [
+        "import * as target_{cell} from './lib';"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}",
+      "not_for": [
+        "annotation",
+        "cast",
+        "satisfied",
+        "generic_argument",
+        "array_type",
+        "union_type",
+        "parameter_type",
+        "return_type",
+        "type_guard",
+        "indexed_type",
+        "keyof_type",
+        "generic_bound",
+        "mapped_type",
+        "conditional_type",
+        "function_type"
+      ]
+    },
+    "interface": {
+      "define": [
+        "interface Target_{cell} { a: number }"
+      ],
+      "ref": "Target_{cell}",
+      "name": "Target_{cell}",
+      "not_for": [
+        "call",
+        "value",
+        "alias",
+        "alias_in_branch",
+        "array_destructuring",
+        "destructuring_default",
+        "condition",
+        "ternary",
+        "logical_and",
+        "logical_or",
+        "nullish",
+        "logical_assignment",
+        "comparison",
+        "optional_call",
+        "bound",
+        "applied",
+        "member_read",
+        "template_literal",
+        "tagged_template",
+        "concatenation",
+        "array_element",
+        "array_spread",
+        "object_spread",
+        "object_value",
+        "object_method_body",
+        "object_getter_body",
+        "computed_key",
+        "index",
+        "argument",
+        "spread_argument",
+        "callback_body",
+        "callback_block",
+        "default_parameter",
+        "nested_function",
+        "immediately_called",
+        "try_body",
+        "catch_body",
+        "finally_body",
+        "switch_value",
+        "switch_case",
+        "switch_body",
+        "for_of_source",
+        "for_of_body",
+        "for_in_source",
+        "for_start",
+        "for_test",
+        "for_step",
+        "while_test",
+        "do_while_test",
+        "labelled",
+        "instance_check",
+        "type_check",
+        "membership",
+        "void_call",
+        "negated",
+        "sequence",
+        "thrown",
+        "stored_on_object",
+        "stored_by_key",
+        "listener",
+        "timer",
+        "promise_callback",
+        "class_field",
+        "class_static_block",
+        "class_method_body",
+        "class_private_method_body",
+        "async_await",
+        "for_await",
+        "generator_yield",
+        "object_shorthand",
+        "constructed",
+        "extended",
+        "own_constant",
+        "own_parameter",
+        "own_function_parameter",
+        "own_destructured",
+        "own_loop_variable",
+        "own_catch_variable",
+        "own_nested_function"
+      ]
+    },
+    "type_alias": {
+      "define": [
+        "type Target_{cell} = { a: number };"
+      ],
+      "ref": "Target_{cell}",
+      "name": "Target_{cell}",
+      "not_for": [
+        "call",
+        "value",
+        "alias",
+        "alias_in_branch",
+        "array_destructuring",
+        "destructuring_default",
+        "condition",
+        "ternary",
+        "logical_and",
+        "logical_or",
+        "nullish",
+        "logical_assignment",
+        "comparison",
+        "optional_call",
+        "bound",
+        "applied",
+        "member_read",
+        "template_literal",
+        "tagged_template",
+        "concatenation",
+        "array_element",
+        "array_spread",
+        "object_spread",
+        "object_value",
+        "object_method_body",
+        "object_getter_body",
+        "computed_key",
+        "index",
+        "argument",
+        "spread_argument",
+        "callback_body",
+        "callback_block",
+        "default_parameter",
+        "nested_function",
+        "immediately_called",
+        "try_body",
+        "catch_body",
+        "finally_body",
+        "switch_value",
+        "switch_case",
+        "switch_body",
+        "for_of_source",
+        "for_of_body",
+        "for_in_source",
+        "for_start",
+        "for_test",
+        "for_step",
+        "while_test",
+        "do_while_test",
+        "labelled",
+        "instance_check",
+        "type_check",
+        "membership",
+        "void_call",
+        "negated",
+        "sequence",
+        "thrown",
+        "stored_on_object",
+        "stored_by_key",
+        "listener",
+        "timer",
+        "promise_callback",
+        "class_field",
+        "class_static_block",
+        "class_method_body",
+        "class_private_method_body",
+        "async_await",
+        "for_await",
+        "generator_yield",
+        "object_shorthand",
+        "constructed",
+        "extended",
+        "own_constant",
+        "own_parameter",
+        "own_function_parameter",
+        "own_destructured",
+        "own_loop_variable",
+        "own_catch_variable",
+        "own_nested_function"
+      ]
+    },
+    "enum": {
+      "define": [
+        "enum Target_{cell} { a, b }"
+      ],
+      "ref": "Target_{cell}",
+      "name": "Target_{cell}",
+      "not_for": [
+        "constructed",
+        "extended",
+        "call",
+        "tagged_template",
+        "bound",
+        "applied"
+      ]
+    },
+    "type_import": {
+      "define": [
+        "import type { Target_{cell} } from './lib';"
+      ],
+      "ref": "Target_{cell}",
+      "name": "Target_{cell}",
+      "not_for": [
+        "call",
+        "value",
+        "alias",
+        "alias_in_branch",
+        "array_destructuring",
+        "destructuring_default",
+        "condition",
+        "ternary",
+        "logical_and",
+        "logical_or",
+        "nullish",
+        "logical_assignment",
+        "comparison",
+        "optional_call",
+        "bound",
+        "applied",
+        "member_read",
+        "template_literal",
+        "tagged_template",
+        "concatenation",
+        "array_element",
+        "array_spread",
+        "object_spread",
+        "object_value",
+        "object_method_body",
+        "object_getter_body",
+        "computed_key",
+        "index",
+        "argument",
+        "spread_argument",
+        "callback_body",
+        "callback_block",
+        "default_parameter",
+        "nested_function",
+        "immediately_called",
+        "try_body",
+        "catch_body",
+        "finally_body",
+        "switch_value",
+        "switch_case",
+        "switch_body",
+        "for_of_source",
+        "for_of_body",
+        "for_in_source",
+        "for_start",
+        "for_test",
+        "for_step",
+        "while_test",
+        "do_while_test",
+        "labelled",
+        "instance_check",
+        "type_check",
+        "membership",
+        "void_call",
+        "negated",
+        "sequence",
+        "thrown",
+        "stored_on_object",
+        "stored_by_key",
+        "listener",
+        "timer",
+        "promise_callback",
+        "class_field",
+        "class_static_block",
+        "class_method_body",
+        "class_private_method_body",
+        "async_await",
+        "for_await",
+        "generator_yield",
+        "object_shorthand",
+        "constructed",
+        "extended",
+        "own_constant",
+        "own_parameter",
+        "own_function_parameter",
+        "own_destructured",
+        "own_loop_variable",
+        "own_catch_variable",
+        "own_nested_function"
+      ]
+    }
+  },
+  "shapes": {
+    "call": {
+      "report": false,
+      "code": [
+        "return <ref>(1);"
+      ]
+    },
+    "value": {
+      "report": false,
+      "code": [
+        "return <ref>;"
+      ]
+    },
+    "alias": {
+      "report": false,
+      "code": [
+        "const act = <ref>;",
+        "return act(1);"
+      ]
+    },
+    "alias_in_branch": {
+      "report": false,
+      "code": [
+        "let act = other;",
+        "if (on) act = <ref>;",
+        "return act(1);"
+      ]
+    },
+    "array_destructuring": {
+      "report": false,
+      "code": [
+        "const [act] = [<ref>];",
+        "return act(1);"
+      ]
+    },
+    "destructuring_default": {
+      "report": false,
+      "code": [
+        "const { act = <ref> } = other;",
+        "return act(1);"
+      ]
+    },
+    "condition": {
+      "report": false,
+      "code": [
+        "if (<ref>) return 1;",
+        "return 2;"
+      ]
+    },
+    "ternary": {
+      "report": false,
+      "code": [
+        "return (on ? <ref> : other)(1);"
+      ]
+    },
+    "logical_and": {
+      "report": false,
+      "code": [
+        "return on && <ref>(1);"
+      ]
+    },
+    "logical_or": {
+      "report": false,
+      "code": [
+        "return other || <ref>;"
+      ]
+    },
+    "nullish": {
+      "report": false,
+      "code": [
+        "return other ?? <ref>;"
+      ]
+    },
+    "logical_assignment": {
+      "report": false,
+      "code": [
+        "other ??= <ref>;",
+        "return other;"
+      ]
+    },
+    "comparison": {
+      "report": false,
+      "code": [
+        "return other === <ref>;"
+      ]
+    },
+    "optional_call": {
+      "report": false,
+      "code": [
+        "return <ref>?.(1);"
+      ]
+    },
+    "bound": {
+      "report": false,
+      "code": [
+        "return <ref>.bind(null);"
+      ]
+    },
+    "applied": {
+      "report": false,
+      "code": [
+        "return <ref>.call(null, 1);"
+      ]
+    },
+    "member_read": {
+      "report": false,
+      "code": [
+        "return <ref>.name;"
+      ]
+    },
+    "template_literal": {
+      "report": false,
+      "code": [
+        "return `${<ref>(1)}`;"
+      ]
+    },
+    "tagged_template": {
+      "report": false,
+      "code": [
+        "return <ref>`x`;"
+      ]
+    },
+    "concatenation": {
+      "report": false,
+      "code": [
+        "return 'a' + <ref>(1);"
+      ]
+    },
+    "array_element": {
+      "report": false,
+      "code": [
+        "return [<ref>];"
+      ]
+    },
+    "array_spread": {
+      "report": false,
+      "code": [
+        "return [...<ref>(1)];"
+      ]
+    },
+    "object_spread": {
+      "report": false,
+      "code": [
+        "return { ...<ref> };"
+      ]
+    },
+    "object_value": {
+      "report": false,
+      "code": [
+        "return { a: <ref> };"
+      ]
+    },
+    "object_method_body": {
+      "report": false,
+      "code": [
+        "return { run() { return <ref>(1); } };"
+      ]
+    },
+    "object_getter_body": {
+      "report": false,
+      "code": [
+        "return { get run() { return <ref>(1); } };"
+      ]
+    },
+    "computed_key": {
+      "report": false,
+      "code": [
+        "return { [<ref>]: 1 };"
+      ]
+    },
+    "index": {
+      "report": false,
+      "code": [
+        "return other[<ref>];"
+      ]
+    },
+    "argument": {
+      "report": false,
+      "code": [
+        "return items.map(<ref>);"
+      ]
+    },
+    "spread_argument": {
+      "report": false,
+      "code": [
+        "return other(...<ref>(1));"
+      ]
+    },
+    "callback_body": {
+      "report": false,
+      "code": [
+        "return items.map((item) => <ref>(item));"
+      ]
+    },
+    "callback_block": {
+      "report": false,
+      "code": [
+        "return items.map(function (item) { return <ref>(item); });"
+      ]
+    },
+    "default_parameter": {
+      "report": false,
+      "code": [
+        "const inner = (act = <ref>) => act(1);",
+        "return inner();"
+      ]
+    },
+    "nested_function": {
+      "report": false,
+      "code": [
+        "function inner() { return <ref>(1); }",
+        "return inner();"
+      ]
+    },
+    "immediately_called": {
+      "report": false,
+      "code": [
+        "return (() => <ref>(1))();"
+      ]
+    },
+    "try_body": {
+      "report": false,
+      "code": [
+        "try { return <ref>(1); } catch { return 1; }"
+      ]
+    },
+    "catch_body": {
+      "report": false,
+      "code": [
+        "try { return other(); } catch (error) { return <ref>(error); }"
+      ]
+    },
+    "finally_body": {
+      "report": false,
+      "code": [
+        "try { return other(); } finally { <ref>(1); }"
+      ]
+    },
+    "switch_value": {
+      "report": false,
+      "code": [
+        "switch (<ref>(1)) { case 1: return 1; default: return 2; }"
+      ]
+    },
+    "switch_case": {
+      "report": false,
+      "code": [
+        "switch (on) { case <ref>: return 1; default: return 2; }"
+      ]
+    },
+    "switch_body": {
+      "report": false,
+      "code": [
+        "switch (on) { case 1: return <ref>(1); default: return 2; }"
+      ]
+    },
+    "for_of_source": {
+      "report": false,
+      "code": [
+        "for (const item of <ref>(1)) other(item);"
+      ]
+    },
+    "for_of_body": {
+      "report": false,
+      "code": [
+        "for (const item of items) <ref>(item);"
+      ]
+    },
+    "for_in_source": {
+      "report": false,
+      "code": [
+        "for (const key in <ref>) other(key);"
+      ]
+    },
+    "for_start": {
+      "report": false,
+      "code": [
+        "for (let i = <ref>(1); i < 3; i++) other(i);"
+      ]
+    },
+    "for_test": {
+      "report": false,
+      "code": [
+        "for (let i = 0; i < <ref>(1); i++) other(i);"
+      ]
+    },
+    "for_step": {
+      "report": false,
+      "code": [
+        "for (let i = 0; i < 3; i = <ref>(i)) other(i);"
+      ]
+    },
+    "while_test": {
+      "report": false,
+      "code": [
+        "while (<ref>(1)) other();"
+      ]
+    },
+    "do_while_test": {
+      "report": false,
+      "code": [
+        "do { other(); } while (<ref>(1));"
+      ]
+    },
+    "labelled": {
+      "report": false,
+      "code": [
+        "outer: for (const item of items) { <ref>(item); continue outer; }"
+      ]
+    },
+    "instance_check": {
+      "report": false,
+      "code": [
+        "return other instanceof <ref>;"
+      ]
+    },
+    "type_check": {
+      "report": false,
+      "code": [
+        "return typeof <ref>;"
+      ]
+    },
+    "membership": {
+      "report": false,
+      "code": [
+        "return 'a' in <ref>;"
+      ]
+    },
+    "void_call": {
+      "report": false,
+      "code": [
+        "void <ref>(1);"
+      ]
+    },
+    "negated": {
+      "report": false,
+      "code": [
+        "return !<ref>(1);"
+      ]
+    },
+    "sequence": {
+      "report": false,
+      "code": [
+        "return other(), <ref>(1);"
+      ]
+    },
+    "thrown": {
+      "report": false,
+      "code": [
+        "throw <ref>(1);"
+      ]
+    },
+    "stored_on_object": {
+      "report": false,
+      "code": [
+        "other.hook = <ref>;"
+      ]
+    },
+    "stored_by_key": {
+      "report": false,
+      "code": [
+        "other['hook'] = <ref>;"
+      ]
+    },
+    "listener": {
+      "report": false,
+      "code": [
+        "other.addEventListener('click', <ref>);"
+      ]
+    },
+    "timer": {
+      "report": false,
+      "code": [
+        "setTimeout(<ref>, 10);"
+      ]
+    },
+    "promise_callback": {
+      "report": false,
+      "code": [
+        "return Promise.resolve(1).then(<ref>);"
+      ]
+    },
+    "class_field": {
+      "report": false,
+      "code": [
+        "class Inner { hook = <ref>; }",
+        "return new Inner();"
+      ]
+    },
+    "class_static_block": {
+      "report": false,
+      "code": [
+        "class Inner { static { <ref>(1); } }",
+        "return Inner;"
+      ]
+    },
+    "class_method_body": {
+      "report": false,
+      "code": [
+        "class Inner { run() { return <ref>(1); } }",
+        "return new Inner().run();"
+      ]
+    },
+    "class_private_method_body": {
+      "report": false,
+      "code": [
+        "class Inner { #run() { return <ref>(1); } go() { return this.#run(); } }",
+        "return new Inner().go();"
+      ]
+    },
+    "async_await": {
+      "report": false,
+      "code": [
+        "return (async () => await <ref>(1))();"
+      ]
+    },
+    "for_await": {
+      "report": false,
+      "code": [
+        "return (async () => { for await (const item of <ref>(1)) other(item); })();"
+      ]
+    },
+    "generator_yield": {
+      "report": false,
+      "code": [
+        "return (function* () { yield* <ref>(1); })();"
+      ]
+    },
+    "object_shorthand": {
+      "report": false,
+      "code": [
+        "return { <name> };"
+      ]
+    },
+    "constructed": {
+      "report": false,
+      "code": [
+        "return new <name>(1);"
+      ]
+    },
+    "extended": {
+      "report": false,
+      "code": [
+        "class Inner extends <name> {}",
+        "return new Inner();"
+      ]
+    },
+    "no_mention": {
+      "report": true,
+      "code": [
+        "return on;"
+      ]
+    },
+    "line_comment": {
+      "report": true,
+      "code": [
+        "// <name>(1) was here",
+        "return on;"
+      ]
+    },
+    "block_comment": {
+      "report": true,
+      "code": [
+        "/* <name>(1) */",
+        "return on;"
+      ]
+    },
+    "string": {
+      "report": true,
+      "code": [
+        "return 'the <name> is gone';"
+      ]
+    },
+    "template_text": {
+      "report": true,
+      "code": [
+        "return `the <name> is gone`;"
+      ]
+    },
+    "own_constant": {
+      "report": true,
+      "code": [
+        "const <name> = on;",
+        "return <name>;"
+      ]
+    },
+    "own_parameter": {
+      "report": true,
+      "code": [
+        "const inner = (<name>) => <name>;",
+        "return inner(on);"
+      ]
+    },
+    "own_function_parameter": {
+      "report": true,
+      "code": [
+        "function inner(<name>) { return <name>; }",
+        "return inner(on);"
+      ]
+    },
+    "own_destructured": {
+      "report": true,
+      "code": [
+        "const { <name> } = other;",
+        "return <name>;"
+      ]
+    },
+    "own_loop_variable": {
+      "report": true,
+      "code": [
+        "for (const <name> of items) other(<name>);"
+      ]
+    },
+    "own_catch_variable": {
+      "report": true,
+      "code": [
+        "try { return other(); } catch (<name>) { return <name>; }"
+      ]
+    },
+    "own_nested_function": {
+      "report": true,
+      "code": [
+        "function <name>() { return 1; }",
+        "return <name>();"
+      ]
+    },
+    "object_key": {
+      "report": true,
+      "code": [
+        "return { <name>: 1 };"
+      ]
+    },
+    "annotation": {
+      "report": false,
+      "code": [
+        "const value: <ref> = other;",
+        "return value;"
+      ]
+    },
+    "cast": {
+      "report": false,
+      "code": [
+        "return other as <ref>;"
+      ]
+    },
+    "satisfied": {
+      "report": false,
+      "code": [
+        "return other satisfies <ref>;"
+      ]
+    },
+    "generic_argument": {
+      "report": false,
+      "code": [
+        "return new Map<string, <ref>>();"
+      ]
+    },
+    "array_type": {
+      "report": false,
+      "code": [
+        "const value: <ref>[] = [];",
+        "return value;"
+      ]
+    },
+    "union_type": {
+      "report": false,
+      "code": [
+        "const value: string | <ref> = other;",
+        "return value;"
+      ]
+    },
+    "parameter_type": {
+      "report": false,
+      "code": [
+        "const inner = (value: <ref>) => value;",
+        "return inner(other);"
+      ]
+    },
+    "return_type": {
+      "report": false,
+      "code": [
+        "const inner = (): <ref> => other;",
+        "return inner();"
+      ]
+    },
+    "type_guard": {
+      "report": false,
+      "code": [
+        "const inner = (value: any): value is <ref> => true;",
+        "return inner(other);"
+      ]
+    },
+    "indexed_type": {
+      "report": false,
+      "code": [
+        "const value: <ref>['a'] = other;",
+        "return value;"
+      ]
+    },
+    "keyof_type": {
+      "report": false,
+      "code": [
+        "const value: keyof <ref> = other;",
+        "return value;"
+      ]
+    },
+    "generic_bound": {
+      "report": false,
+      "code": [
+        "const inner = <T extends <ref>>(value: T) => value;",
+        "return inner(other);"
+      ]
+    },
+    "mapped_type": {
+      "report": false,
+      "code": [
+        "type Inner = { [K in keyof <ref>]: 1 };",
+        "const value: Inner = other;",
+        "return value;"
+      ]
+    },
+    "conditional_type": {
+      "report": false,
+      "code": [
+        "type Inner<T> = T extends <ref> ? 1 : 2;",
+        "const value: Inner<string> = other;",
+        "return value;"
+      ]
+    },
+    "function_type": {
+      "report": false,
+      "code": [
+        "type Inner = (value: <ref>) => void;",
+        "const value: Inner = other;",
+        "return value;"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [
+      "arrow/own_nested_function",
+      "class/own_nested_function",
+      "constant/own_nested_function",
+      "enum/own_nested_function",
+      "function/own_nested_function",
+      "interface/block_comment",
+      "interface/line_comment",
+      "interface/no_mention",
+      "interface/object_key",
+      "interface/string",
+      "interface/template_text",
+      "named_import/own_nested_function",
+      "namespace_import/own_nested_function",
+      "type_alias/block_comment",
+      "type_alias/line_comment",
+      "type_alias/no_mention",
+      "type_alias/object_key",
+      "type_alias/string",
+      "type_alias/template_text"
+    ],
+    "false_alarm": []
+  }
+}

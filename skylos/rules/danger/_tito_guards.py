@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import re
 
+from skylos.rules.danger.never_returns import NEVER_RETURNING_CALLS
+
 TAINT_SQL = 1 << 0
 TAINT_CMD = 1 << 1
 TAINT_SSRF = 1 << 2
@@ -20,7 +22,8 @@ XSS_SANITIZERS = frozenset(
 PATH_SANITIZERS = frozenset({"werkzeug.utils.secure_filename"})
 SQL_IDENT_SANITIZERS = frozenset({"psycopg2.sql.Identifier", "psycopg.sql.Identifier"})
 URL_QUOTE_SANITIZERS = frozenset()
-SAFE_FULL_SANITIZERS = frozenset({"int", "float", "bool", "len", "abs", "round"})
+SAFE_BUILTINS = frozenset({"int", "float", "bool", "len", "abs", "round"})
+SAFE_FULL_SANITIZERS = SAFE_BUILTINS | {"uuid.UUID"}
 SIDE_EFFECT_VALIDATORS = frozenset()
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_-]+\Z")
@@ -183,8 +186,13 @@ def _is_const_value_mapping(node: ast.AST) -> bool:
     return False
 
 
-def _is_exiting_body(stmts: list[ast.stmt]) -> bool:
-    return bool(stmts) and isinstance(stmts[-1], (ast.Return, ast.Raise))
+def _is_exiting_body(stmts: list[ast.stmt], resolve) -> bool:
+    if not stmts:
+        return False
+    last = stmts[-1]
+    if isinstance(last, ast.Expr) and isinstance(last.value, ast.Call):
+        return resolve(last.value.func) in NEVER_RETURNING_CALLS
+    return isinstance(last, (ast.Return, ast.Raise))
 
 
 def _is_fixed_host_string(node: ast.AST) -> bool:

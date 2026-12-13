@@ -1042,3 +1042,25 @@ router.get('/p', async (req, res) => {
     assert [(f["severity"], bool(f.get("security_evidence"))) for f in hits] == [
         ("HIGH", True)
     ]
+
+
+@pytest.mark.parametrize(
+    ("value", "reported"),
+    [
+        ("req.query.raw && 'convert a.png b.png'", False),
+        ("req.query.raw && req.query.command", True),
+        ("ready && req.query.command", True),
+        ("req.query.command || 'convert a.png b.png'", True),
+        ("req.query.command ?? 'convert a.png b.png'", True),
+    ],
+)
+def test_and_returns_its_right_side_unless_the_left_is_empty(value, reported):
+    findings = _scan(
+        f"""
+        app.get('/run', (req, res) => {{
+          const command = {value};
+          exec(command, () => res.end());
+        }});
+        """
+    )
+    assert bool(_hits(findings, "SKY-D212")) is reported

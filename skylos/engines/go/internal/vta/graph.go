@@ -235,6 +235,17 @@ func derefType(t types.Type) types.Type {
 	return t
 }
 
+// Interface keys can hold concrete values unrelated to a map's elements.
+func mapKeySlot(t types.Type) string {
+	if t == nil {
+		return ""
+	}
+	if m, ok := t.Underlying().(*types.Map); ok && isInterfaceType(m.Key()) {
+		return "mapkey:" + TypeKey(m)
+	}
+	return ""
+}
+
 func elemKey(t types.Type) string {
 	if t == nil {
 		return ""

@@ -1,0 +1,287 @@
+{
+  "language": "cpp",
+  "finds": "dead_code",
+  "file": "src/{cell}.cpp",
+  "extra_files": {},
+  "program": "#include <cassert>\n#include <cstdio>\n#include <cstdlib>\n\n{define}\n\nstatic int apply_{cell}(int (*act)(int)) { return act(1); }\n\nstatic int run_{cell}(bool on, int *items) {\n{body}\n}\n\nint main() {\n    int items[] = {1};\n    return run_{cell}(true, items) + apply_{cell}(abs);\n}\n",
+  "indent": "    ",
+  "uses": {
+    "static_function": {
+      "define": [
+        "static int target_{cell}(int v) { return v; }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "recursive_function": {
+      "define": [
+        "static int target_{cell}(int v) { return v > 0 ? target_{cell}(v - 1) : v; }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "hidden_function": {
+      "define": [
+        "namespace {",
+        "int target_{cell}(int v) { return v; }",
+        "}"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    }
+  },
+  "shapes": {
+    "call": {
+      "report": false,
+      "code": [
+        "return <ref>(1);"
+      ]
+    },
+    "value": {
+      "report": false,
+      "code": [
+        "auto act = <ref>;",
+        "return act(1);"
+      ]
+    },
+    "address": {
+      "report": false,
+      "code": [
+        "auto act = &<ref>;",
+        "return act(1);"
+      ]
+    },
+    "pointer": {
+      "report": false,
+      "code": [
+        "int (*act)(int) = <ref>;",
+        "return act(1);"
+      ]
+    },
+    "condition": {
+      "report": false,
+      "code": [
+        "if (<ref>(1)) return 1;",
+        "return 2;"
+      ]
+    },
+    "condition_header": {
+      "report": false,
+      "code": [
+        "if (int n = <ref>(1); n > 0) return n;",
+        "return 2;"
+      ]
+    },
+    "ternary": {
+      "report": false,
+      "code": [
+        "return on ? <ref>(1) : 2;"
+      ]
+    },
+    "for_start": {
+      "report": false,
+      "code": [
+        "for (int i = <ref>(1); i < 3; i++) printf(\"%d\", i);",
+        "return 1;"
+      ]
+    },
+    "for_test": {
+      "report": false,
+      "code": [
+        "for (int i = 0; i < <ref>(1); i++) printf(\"%d\", i);",
+        "return 1;"
+      ]
+    },
+    "while_test": {
+      "report": false,
+      "code": [
+        "while (<ref>(1) < 0) printf(\"a\");",
+        "return 1;"
+      ]
+    },
+    "switch_value": {
+      "report": false,
+      "code": [
+        "switch (<ref>(1)) { case 1: return 1; default: return 2; }"
+      ]
+    },
+    "switch_body": {
+      "report": false,
+      "code": [
+        "switch (items[0]) { case 1: return <ref>(1); default: return 2; }"
+      ]
+    },
+    "try_body": {
+      "report": false,
+      "code": [
+        "try { return <ref>(1); } catch (...) { return 1; }"
+      ]
+    },
+    "catch_body": {
+      "report": false,
+      "code": [
+        "try { throw 1; } catch (...) { return <ref>(1); }"
+      ]
+    },
+    "lambda_body": {
+      "report": false,
+      "code": [
+        "auto act = [](int v) { return <ref>(v); };",
+        "return act(1);"
+      ]
+    },
+    "argument": {
+      "report": false,
+      "code": [
+        "return abs(<ref>(1));"
+      ]
+    },
+    "callback": {
+      "report": false,
+      "code": [
+        "return apply_{cell}(<ref>);"
+      ]
+    },
+    "array_element": {
+      "report": false,
+      "code": [
+        "int (*acts[])(int) = { <ref> };",
+        "return acts[0](1);"
+      ]
+    },
+    "index": {
+      "report": false,
+      "code": [
+        "return items[<ref>(0)];"
+      ]
+    },
+    "cast": {
+      "report": false,
+      "code": [
+        "return static_cast<int>(<ref>(1));"
+      ]
+    },
+    "c_cast": {
+      "report": false,
+      "code": [
+        "return (int) <ref>(1);"
+      ]
+    },
+    "local_struct": {
+      "report": false,
+      "code": [
+        "struct Inner { int go() { return <ref>(1); } };",
+        "return Inner().go();"
+      ]
+    },
+    "negated": {
+      "report": false,
+      "code": [
+        "return -<ref>(1);"
+      ]
+    },
+    "comma": {
+      "report": false,
+      "code": [
+        "return (printf(\"a\"), <ref>(1));"
+      ]
+    },
+    "nested_call": {
+      "report": false,
+      "code": [
+        "return <ref>(<ref>(1));"
+      ]
+    },
+    "constructor_argument": {
+      "report": false,
+      "code": [
+        "int n(<ref>(1));",
+        "return n;"
+      ]
+    },
+    "brace_initializer": {
+      "report": false,
+      "code": [
+        "int n{<ref>(1)};",
+        "return n;"
+      ]
+    },
+    "decltype": {
+      "report": false,
+      "code": [
+        "decltype(<ref>(1)) n = 1;",
+        "return n;"
+      ]
+    },
+    "macro_argument": {
+      "report": false,
+      "code": [
+        "assert(<ref>(1) == 1);",
+        "return 1;"
+      ]
+    },
+    "no_mention": {
+      "report": true,
+      "code": [
+        "return 1;"
+      ]
+    },
+    "line_comment": {
+      "report": true,
+      "code": [
+        "// <name>(1) was here",
+        "return 1;"
+      ]
+    },
+    "block_comment": {
+      "report": true,
+      "code": [
+        "/* <name>(1) */ return 1;"
+      ]
+    },
+    "string": {
+      "report": true,
+      "code": [
+        "printf(\"the <name> is gone\");",
+        "return 1;"
+      ]
+    },
+    "own_variable": {
+      "report": true,
+      "code": [
+        "int <name> = 1;",
+        "return <name>;"
+      ]
+    },
+    "own_parameter": {
+      "report": true,
+      "code": [
+        "auto act = [](int <name>) { return <name>; };",
+        "return act(1);"
+      ]
+    },
+    "own_loop_variable": {
+      "report": true,
+      "code": [
+        "for (int <name> = 0; <name> < 3; <name>++) printf(\"a\");",
+        "return 1;"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [
+      "hidden_function/own_loop_variable",
+      "hidden_function/own_parameter",
+      "recursive_function/block_comment",
+      "recursive_function/line_comment",
+      "recursive_function/no_mention",
+      "recursive_function/own_loop_variable",
+      "recursive_function/own_parameter",
+      "recursive_function/own_variable",
+      "recursive_function/string",
+      "static_function/own_loop_variable",
+      "static_function/own_parameter"
+    ],
+    "false_alarm": []
+  }
+}

@@ -1,0 +1,658 @@
+{
+  "language": "python",
+  "file": "{cell}.py",
+  "extra_files": {
+    "pyproject.toml": "[project]\nname = \"app\"\n"
+  },
+  "program": "import os, re, shutil, sqlite3, sys, uuid\nfrom pathlib import Path\n\nimport requests\nfrom flask import Flask, abort, redirect, render_template_string, request, send_file\nfrom markupsafe import Markup\n\napp = Flask(__name__)\nALLOWED = {\"a\", \"b\"}\n\n\ndef tidy(text):\n    return text.strip()\n\n\n@app.get(\"/{cell}\")\ndef view():\n{body}\n",
+  "indent": "    ",
+  "use_prefix": "return ",
+  "uses": {
+    "read_file": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "open(x).read()"
+    },
+    "read_in_folder": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "open(os.path.join('/srv', x)).read()"
+    },
+    "read_with_pathlib": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "(Path('/srv') / x).read_text()"
+    },
+    "remove_folder": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "str(shutil.rmtree(x))"
+    },
+    "send_file": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "send_file(x)"
+    },
+    "redirect": {
+      "rules": [
+        "SKY-D230"
+      ],
+      "code": "redirect(x)"
+    },
+    "fetch_url": {
+      "rules": [
+        "SKY-D216"
+      ],
+      "code": "requests.get(x).text"
+    },
+    "run_shell": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "str(os.system('ls ' + x))"
+    },
+    "run_sql": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "str(sqlite3.connect('d').execute('SELECT ' + x))"
+    },
+    "mark_html_safe": {
+      "rules": [
+        "SKY-D226"
+      ],
+      "code": "Markup('<b>' + x + '</b>')"
+    },
+    "render_template": {
+      "rules": [
+        "SKY-D349"
+      ],
+      "code": "render_template_string(x)"
+    },
+    "return_html": {
+      "rules": [
+        "SKY-D228"
+      ],
+      "code": "'<b>%s</b>' % x"
+    }
+  },
+  "shapes": {
+    "direct": {
+      "report": true,
+      "code": [
+        "x = request.args['v']"
+      ]
+    },
+    "or_default": {
+      "report": true,
+      "code": [
+        "x = request.args.get('v') or 'd'"
+      ]
+    },
+    "or_default_then_strip": {
+      "report": true,
+      "code": [
+        "x = (request.args.get('v') or 'd').strip()"
+      ]
+    },
+    "str_of_or_default": {
+      "report": true,
+      "code": [
+        "x = str(request.args.get('v') or 'd')"
+      ]
+    },
+    "ternary_on_other_fact": {
+      "report": true,
+      "code": [
+        "x = request.args['v'] if app.debug else 'd'"
+      ]
+    },
+    "ternary_on_presence": {
+      "report": true,
+      "code": [
+        "x = request.args['v'] if 'v' in request.args else 'd'"
+      ]
+    },
+    "ternary_wrong_way_round": {
+      "report": true,
+      "code": [
+        "v = request.args['v']",
+        "x = v if v not in ALLOWED else 'a'"
+      ]
+    },
+    "and_keeps_last": {
+      "report": true,
+      "code": [
+        "v = request.args['v']",
+        "x = v and v.strip()"
+      ]
+    },
+    "walrus": {
+      "report": true,
+      "code": [
+        "if (x := request.args.get('v')):",
+        "    @",
+        "return ''"
+      ]
+    },
+    "fstring": {
+      "report": true,
+      "code": [
+        "x = f\"{request.args['v']}/b\""
+      ]
+    },
+    "format_call": {
+      "report": true,
+      "code": [
+        "x = '{}/b'.format(request.args['v'])"
+      ]
+    },
+    "percent_format": {
+      "report": true,
+      "code": [
+        "x = '%s/b' % request.args['v']"
+      ]
+    },
+    "join_list": {
+      "report": true,
+      "code": [
+        "x = '/'.join([request.args['v'], 'b'])"
+      ]
+    },
+    "replace": {
+      "report": true,
+      "code": [
+        "x = request.args['v'].replace('x', 'y')"
+      ]
+    },
+    "split_first": {
+      "report": true,
+      "code": [
+        "x = request.args['v'].split(',')[0]"
+      ]
+    },
+    "helper_returns_it": {
+      "report": true,
+      "code": [
+        "x = tidy(request.args['v'])"
+      ]
+    },
+    "item_of_list": {
+      "report": true,
+      "code": [
+        "x = ['a', request.args['v']][1]"
+      ]
+    },
+    "loop_over_values": {
+      "report": true,
+      "code": [
+        "for x in request.args.getlist('v'):",
+        "    @"
+      ]
+    },
+    "loop_over_mixed_list": {
+      "report": true,
+      "code": [
+        "for x in ['a', request.args['v']]:",
+        "    @"
+      ]
+    },
+    "augmented": {
+      "report": true,
+      "code": [
+        "x = request.args['v']",
+        "x += '/b'"
+      ]
+    },
+    "augmented_from_empty": {
+      "report": true,
+      "code": [
+        "x = ''",
+        "x += request.args['v']"
+      ]
+    },
+    "unpacked_pair": {
+      "report": true,
+      "code": [
+        "x, y = request.args['v'], 'b'"
+      ]
+    },
+    "unpacked_split": {
+      "report": true,
+      "code": [
+        "y, x = request.args['v'].split(',')"
+      ]
+    },
+    "unpacked_star": {
+      "report": true,
+      "code": [
+        "y, *rest = request.args['v'].split(',')",
+        "x = rest[0]"
+      ]
+    },
+    "set_in_branch": {
+      "report": true,
+      "code": [
+        "if app.debug:",
+        "    x = request.args['v']",
+        "else:",
+        "    x = 'd'"
+      ]
+    },
+    "set_in_try": {
+      "report": true,
+      "code": [
+        "try:",
+        "    x = request.args['v']",
+        "except KeyError:",
+        "    x = 'd'"
+      ]
+    },
+    "default_when_empty": {
+      "report": true,
+      "code": [
+        "x = request.args.get('v')",
+        "if not x:",
+        "    x = 'd'"
+      ]
+    },
+    "default_when_none": {
+      "report": true,
+      "code": [
+        "x = request.args.get('v')",
+        "if x is None:",
+        "    x = 'd'"
+      ]
+    },
+    "appended_then_joined": {
+      "report": true,
+      "code": [
+        "parts = []",
+        "parts.append(request.args['v'])",
+        "x = '/'.join(parts)"
+      ]
+    },
+    "dict_literal_item": {
+      "report": true,
+      "code": [
+        "box = {'k': request.args['v']}",
+        "x = box['k']"
+      ]
+    },
+    "dict_item_set": {
+      "report": true,
+      "code": [
+        "box = {}",
+        "box['k'] = request.args['v']",
+        "x = box['k']"
+      ]
+    },
+    "while_loop": {
+      "report": true,
+      "code": [
+        "x = ''",
+        "while not x:",
+        "    x = request.args['v']"
+      ]
+    },
+    "first_of_comprehension": {
+      "report": true,
+      "code": [
+        "x = [part.strip() for part in request.args.getlist('v')][0]"
+      ]
+    },
+    "used_in_inner_function": {
+      "report": true,
+      "code": [
+        "x = request.args['v']",
+        "def inner():",
+        "    @",
+        "return inner()"
+      ]
+    },
+    "lookup_falls_back_to_input": {
+      "report": true,
+      "code": [
+        "v = request.args['v']",
+        "x = {'a': '1'}.get(v, v)"
+      ]
+    },
+    "check_without_effect": {
+      "report": true,
+      "code": [
+        "x = request.args['v']",
+        "if x in ALLOWED:",
+        "    pass"
+      ]
+    },
+    "check_only_logs": {
+      "report": true,
+      "code": [
+        "x = request.args['v']",
+        "if x not in ALLOWED:",
+        "    print('unexpected')"
+      ]
+    },
+    "check_uses_other_branch": {
+      "report": true,
+      "code": [
+        "x = request.args['v']",
+        "if x not in ALLOWED:",
+        "    @",
+        "return ''"
+      ]
+    },
+    "check_or_bypass": {
+      "report": true,
+      "code": [
+        "x = request.args['v']",
+        "if x in ALLOWED or app.debug:",
+        "    @",
+        "return ''"
+      ]
+    },
+    "check_then_read_again": {
+      "report": true,
+      "code": [
+        "x = request.args['v']",
+        "if x not in ALLOWED:",
+        "    abort(400)",
+        "x = request.args['other']"
+      ]
+    },
+    "check_on_other_field": {
+      "report": true,
+      "code": [
+        "if request.args['other'] not in ALLOWED:",
+        "    abort(400)",
+        "x = request.args['v']"
+      ]
+    },
+    "check_with_renamed_abort": {
+      "report": true,
+      "code": [
+        "abort = print",
+        "x = request.args['v']",
+        "if x not in ALLOWED:",
+        "    abort(400)"
+      ]
+    },
+    "check_after_use_of_old_value": {
+      "report": true,
+      "code": [
+        "x = request.args['v']",
+        "checked = 'a'",
+        "if checked not in ALLOWED:",
+        "    abort(400)"
+      ]
+    },
+    "partial_regex": {
+      "report": true,
+      "code": [
+        "x = request.args['v']",
+        "if not re.match(r'[a-z]', x):",
+        "    abort(400)"
+      ]
+    },
+    "constant": {
+      "report": false,
+      "code": [
+        "x = 'd'"
+      ]
+    },
+    "overwritten": {
+      "report": false,
+      "code": [
+        "x = request.args['v']",
+        "x = 'd'"
+      ]
+    },
+    "other_variable": {
+      "report": false,
+      "code": [
+        "v = request.args['v']",
+        "x = 'd'",
+        "print(len(v))"
+      ]
+    },
+    "allowlist_abort": {
+      "report": false,
+      "code": [
+        "x = request.args['v']",
+        "if x not in ALLOWED:",
+        "    abort(400)"
+      ]
+    },
+    "allowlist_raise": {
+      "report": false,
+      "code": [
+        "x = request.args['v']",
+        "if x not in ALLOWED:",
+        "    raise ValueError('bad')"
+      ]
+    },
+    "allowlist_return": {
+      "report": false,
+      "code": [
+        "x = request.args['v']",
+        "if x not in ALLOWED:",
+        "    return 'bad'"
+      ]
+    },
+    "allowlist_exit": {
+      "report": false,
+      "code": [
+        "x = request.args['v']",
+        "if x not in ALLOWED:",
+        "    sys.exit(1)"
+      ]
+    },
+    "allowlist_inside": {
+      "report": false,
+      "code": [
+        "x = request.args['v']",
+        "if x in ALLOWED:",
+        "    @",
+        "return ''"
+      ]
+    },
+    "allowlist_default": {
+      "report": false,
+      "code": [
+        "x = request.args['v']",
+        "if x not in ALLOWED:",
+        "    x = 'a'"
+      ]
+    },
+    "allowlist_or_default": {
+      "report": false,
+      "code": [
+        "x = request.args.get('v') or 'a'",
+        "if x not in ALLOWED:",
+        "    abort(400)"
+      ]
+    },
+    "allowlist_walrus": {
+      "report": false,
+      "code": [
+        "if (x := request.args.get('v')) in ALLOWED:",
+        "    @",
+        "return ''"
+      ]
+    },
+    "allowlist_both_sides": {
+      "report": false,
+      "code": [
+        "v = request.args['v']",
+        "if v in ALLOWED:",
+        "    x = v",
+        "else:",
+        "    x = 'a'"
+      ]
+    },
+    "equals_one_value": {
+      "report": false,
+      "code": [
+        "x = request.args['v']",
+        "if x == 'a':",
+        "    @",
+        "return ''"
+      ]
+    },
+    "ternary_allowlist": {
+      "report": false,
+      "code": [
+        "v = request.args['v']",
+        "x = v if v in ALLOWED else 'a'"
+      ]
+    },
+    "ternary_allowlist_rereads": {
+      "report": false,
+      "code": [
+        "x = request.args['v'] if request.args['v'] in ALLOWED else 'a'"
+      ]
+    },
+    "ternary_allowlist_rereads_get": {
+      "report": false,
+      "code": [
+        "x = request.args.get('v') if request.args.get('v') in ALLOWED else 'a'"
+      ]
+    },
+    "allowlist_on_field_then_read": {
+      "report": false,
+      "code": [
+        "if request.args['v'] not in ALLOWED:",
+        "    abort(400)",
+        "x = request.args['v']"
+      ]
+    },
+    "and_or_allowlist": {
+      "report": false,
+      "code": [
+        "v = request.args['v']",
+        "x = v in ALLOWED and v or 'a'"
+      ]
+    },
+    "and_constant": {
+      "report": false,
+      "code": [
+        "x = request.args['v'] and 'd'"
+      ]
+    },
+    "ternary_picks_constants": {
+      "report": false,
+      "code": [
+        "x = 'a' if request.args['v'] == 'z' else 'd'"
+      ]
+    },
+    "lookup_with_default": {
+      "report": false,
+      "code": [
+        "x = {'a': '1'}.get(request.args['v'], '2')"
+      ]
+    },
+    "lookup_by_index": {
+      "report": false,
+      "code": [
+        "x = {'a': '1'}[request.args['v']]"
+      ]
+    },
+    "number": {
+      "report": false,
+      "code": [
+        "x = str(int(request.args['v']))"
+      ]
+    },
+    "uuid": {
+      "report": false,
+      "code": [
+        "x = str(uuid.UUID(request.args['v']))"
+      ]
+    },
+    "length": {
+      "report": false,
+      "code": [
+        "x = str(len(request.args['v']))"
+      ]
+    },
+    "full_regex": {
+      "report": false,
+      "code": [
+        "x = request.args['v']",
+        "if not re.fullmatch(r'[a-z]+', x):",
+        "    abort(400)"
+      ]
+    },
+    "loop_over_allowlist": {
+      "report": false,
+      "code": [
+        "x = 'a'",
+        "for choice in ALLOWED:",
+        "    if choice == request.args['v']:",
+        "        x = choice"
+      ]
+    },
+    "next_over_allowlist": {
+      "report": false,
+      "code": [
+        "x = next((choice for choice in ALLOWED if choice == request.args['v']), 'a')"
+      ]
+    },
+    "comprehension_over_allowlist": {
+      "report": false,
+      "code": [
+        "x = [choice for choice in ALLOWED if choice == request.args['v']][0]"
+      ]
+    },
+    "fstring_of_allowlisted": {
+      "report": false,
+      "code": [
+        "v = request.args['v']",
+        "x = f\"{v if v in ALLOWED else 'a'}\""
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [
+      "mark_html_safe/dict_item_set",
+      "mark_html_safe/dict_literal_item",
+      "mark_html_safe/first_of_comprehension",
+      "mark_html_safe/item_of_list",
+      "mark_html_safe/walrus",
+      "read_file/dict_item_set",
+      "read_file/dict_literal_item",
+      "read_in_folder/dict_item_set",
+      "read_in_folder/dict_literal_item",
+      "read_with_pathlib/dict_item_set",
+      "read_with_pathlib/dict_literal_item",
+      "redirect/appended_then_joined",
+      "redirect/augmented_from_empty",
+      "redirect/dict_item_set",
+      "redirect/dict_literal_item",
+      "redirect/first_of_comprehension",
+      "redirect/item_of_list",
+      "redirect/join_list",
+      "redirect/loop_over_mixed_list",
+      "redirect/unpacked_pair",
+      "redirect/unpacked_split",
+      "redirect/unpacked_star",
+      "remove_folder/dict_item_set",
+      "remove_folder/dict_literal_item",
+      "render_template/used_in_inner_function",
+      "return_html/dict_item_set",
+      "return_html/dict_literal_item",
+      "return_html/first_of_comprehension",
+      "return_html/item_of_list",
+      "return_html/walrus",
+      "run_sql/used_in_inner_function",
+      "send_file/dict_item_set",
+      "send_file/dict_literal_item"
+    ],
+    "false_alarm": []
+  }
+}

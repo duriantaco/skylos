@@ -30,6 +30,8 @@ type funcTaint struct {
 	paramTainted map[string]bool
 	// names a same-origin check covers (G220)
 	redirectGuarded map[token.Pos]map[string]bool
+	// call arguments that can only hold the program's own constants
+	fixed map[token.Pos]bool
 	// names carrying untrusted data that is not HTML-escaped (G226/G228)
 	xss map[string]bool
 	// declared types of parameters, receivers and typed vars
@@ -529,7 +531,7 @@ func collectDefs(body ast.Node) map[string][]ast.Expr {
 func emptyFuncTaint() *funcTaint {
 	return &funcTaint{
 		tainted: map[string]bool{}, pathTainted: map[string]bool{}, defs: map[string][]ast.Expr{}, guarded: map[token.Pos]map[string]bool{},
-		paramTainted: map[string]bool{}, redirectGuarded: map[token.Pos]map[string]bool{}, xss: map[string]bool{},
+		paramTainted: map[string]bool{}, redirectGuarded: map[token.Pos]map[string]bool{}, fixed: map[token.Pos]bool{}, xss: map[string]bool{},
 		declTypes: map[string]ast.Expr{}, multiDefs: map[string][]ast.Expr{},
 		responseWrites: map[string][]respWrite{}, urlAssigned: map[string]bool{},
 		fixedHostArgs: map[string]string{}, variableHostArgs: map[string]bool{},
@@ -618,7 +620,7 @@ func (a *Analyzer) hasFixedHost(expr ast.Expr, ft *funcTaint) bool {
 
 // isSSRFURL: the URL is untrusted and can choose the host.
 func (a *Analyzer) isSSRFURL(expr ast.Expr, ft *funcTaint) bool {
-	return a.isTainted(expr, ft.tainted) && !a.hasFixedHost(expr, ft)
+	return a.isTainted(expr, ft.tainted) && !ft.fixed[expr.Pos()] && !a.hasFixedHost(expr, ft)
 }
 
 // execCommandSeverity returns "" (no finding), "HIGH" (a shell runs a
@@ -638,7 +640,7 @@ func (a *Analyzer) execCommandSeverity(call *ast.CallExpr, funcName string, ft *
 	t := ft.tainted
 	commandName, ok := stringLiteralValue(args[0])
 	if !ok {
-		if a.isTainted(args[0], t) {
+		if a.isTainted(args[0], t) && !ft.fixed[args[0].Pos()] {
 			return "CRITICAL", "The program path comes from request or network input. Run a fixed program and validate its arguments."
 		}
 		return "", "" // the program's own binary, config or a flag: argv, no shell
@@ -659,12 +661,14 @@ func (a *Analyzer) execCommandSeverity(call *ast.CallExpr, funcName string, ft *
 		}
 		candidates = args[1:]
 	}
+	allFixed := true
 	for _, candidate := range candidates {
-		if a.isTainted(candidate, t) {
+		allFixed = allFixed && ft.fixed[candidate.Pos()]
+		if a.isTainted(candidate, t) && !ft.fixed[candidate.Pos()] {
 			return "CRITICAL", "Shell command built from request or network input. Pass arguments to a fixed program without a shell."
 		}
 	}
-	if ft != nil && ft.deadIfaceImpl {
+	if allFixed || ft.deadIfaceImpl {
 		return "", ""
 	}
 	return "HIGH", "Shell command built from a non-constant value. If any part comes from outside the program this is command injection; pass arguments to a fixed program without a shell."
@@ -749,7 +753,7 @@ func (a *Analyzer) isUntrustedPath(expr ast.Expr, ft *funcTaint) bool {
 	if !a.taintedIn(expr, ft.pathTainted, taintPath) {
 		return false
 	}
-	return !ft.guarded[expr.Pos()]["value"]
+	return !ft.guarded[expr.Pos()]["value"] && !ft.fixed[expr.Pos()]
 }
 
 // Open redirect (SKY-G220): untrusted input must be able to choose where the
@@ -860,7 +864,7 @@ func (a *Analyzer) isOpenRedirectTarget(expr ast.Expr, ft *funcTaint) bool {
 	if !a.originTainted(expr, ft) {
 		return false
 	}
-	return !ft.redirectGuarded[expr.Pos()]["value"]
+	return !ft.redirectGuarded[expr.Pos()]["value"] && !ft.fixed[expr.Pos()]
 }
 
 // sqlQuerySeverity (SKY-G211): CRITICAL when request or network input reaches
@@ -875,13 +879,13 @@ func (a *Analyzer) sqlQuerySeverity(query ast.Expr, ft *funcTaint, stringOnly bo
 	if stringOnly && a.isNonStringTyped(query, ft) {
 		return "", ""
 	}
-	if a.isTainted(query, ft.tainted) {
+	if a.isTainted(query, ft.tainted) && !ft.fixed[query.Pos()] {
 		return "CRITICAL", "SQL query text comes from request or network input. Use parameterized queries instead."
 	}
 	if ft != nil && ft.deadIfaceImpl {
 		return "", ""
 	}
-	if a.isStringBuiltQuery(query, ft) && !a.isFixedSQLText(query, ft) {
+	if a.isStringBuiltQuery(query, ft) && !a.isFixedSQLText(query, ft) && !ft.fixed[query.Pos()] {
 		return "HIGH", "SQL query built with string concatenation or formatting from a non-constant value. Use parameterized queries instead."
 	}
 	return "", ""

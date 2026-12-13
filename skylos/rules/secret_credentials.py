@@ -463,8 +463,13 @@ def _azure_records(text):
 
 
 _GOOGLE_EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.iam\.gserviceaccount\.com\Z")
+# Records only read string values: a field name must be followed by a JSON
+# string or an INI/connection-string assignment to start a record.
 _CREDENTIAL_HINT = re.compile(
-    r"AccountKey|aws_secret_access_key|secretAccessKey|private_key|AKIA|ASIA", re.I
+    r"(?i:AccountKey\s*=|"
+    r"(?:aws_secret_access_key|secretAccessKey|private_key)"
+    r"(?:['\"\\]*\s*:\s*\\?['\"]|\s*=\s*\S))"
+    r"|(?:AKIA|ASIA)[A-Z0-9]{16}"
 )
 
 

@@ -3548,3 +3548,34 @@ class TestStaleMock:
         )
         l024 = [f for f in findings if f["rule_id"] == "SKY-L024"]
         assert len(l024) == 0
+
+
+@pytest.mark.parametrize(
+    ("code", "severity"),
+    [
+        ('app.config["SECRET_KEY"] = "dev-secret-123"\n', "HIGH"),
+        ('app.config["SECRET_KEY"] = "changeme"\n', "MEDIUM"),
+        ('current_app.config["JWT_SECRET_KEY"] = "s3cr3t-value"\n', "HIGH"),
+        ('app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-secret")\n', "HIGH"),
+    ],
+)
+def test_flask_config_item_credential_matches_attribute_form(code, severity):
+    findings = check_code(HardcodedCredentialRule(), code, filename="app.py")
+    assert [f["severity"] for f in findings if f["rule_id"] == "SKY-L014"] == [
+        severity
+    ]
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'app.config["SECRET_KEY"] = os.environ["SECRET_KEY"]\n',
+        'app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///app.db"\n',
+        'app.config["SECRET_KEY"] = ""\n',
+        'record["password"] = "********"\n',
+        'app.config[name] = "dev-secret-123"\n',
+    ],
+)
+def test_config_items_without_a_literal_credential_are_quiet(code):
+    findings = check_code(HardcodedCredentialRule(), code, filename="app.py")
+    assert [f for f in findings if f["rule_id"] == "SKY-L014"] == []

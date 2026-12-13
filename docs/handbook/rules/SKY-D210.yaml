@@ -143,6 +143,36 @@ more_examples:
         `testing.TB`. The Go engine treats such files like tests and does not
         report `InsecureSkipVerify` there.
   - flagged:
+      language: python
+      filename: app/feeds.py
+      expect_line: 6
+      code: |
+        import ssl
+        import urllib.request
+
+
+        def fetch_feed(url: str) -> bytes:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            with urllib.request.urlopen(url, context=ctx, timeout=10) as response:
+                return response.read()
+    not_flagged:
+      language: python
+      filename: app/feeds.py
+      code: |
+        import ssl
+        import urllib.request
+
+
+        def fetch_feed(url: str) -> bytes:
+            ctx = ssl.create_default_context()
+            with urllib.request.urlopen(url, context=ctx, timeout=10) as response:
+                return response.read()
+      why: >-
+        The default context checks the certificate chain and the host name,
+        and nothing after it turns either check off.
+  - flagged:
       language: rust
       filename: src/client.rs
       expect_line: 4
@@ -162,6 +192,37 @@ more_examples:
             client.ssl_verify_peer(true)
         }
       why: The curl client checks the server's certificate chain.
+  - flagged:
+      language: java
+      filename: src/main/java/com/example/billing/BillingClient.java
+      expect_line: 7
+      code: |
+        package com.example.billing;
+
+        import javax.net.ssl.HttpsURLConnection;
+
+        public class BillingClient {
+            public static void configure() {
+                HttpsURLConnection.setDefaultHostnameVerifier((host, session) -> true);
+            }
+        }
+    not_flagged:
+      language: java
+      filename: src/main/java/com/example/billing/BillingClient.java
+      code: |
+        package com.example.billing;
+
+        import javax.net.ssl.HttpsURLConnection;
+
+        public class BillingClient {
+            public static void configure() {
+                HttpsURLConnection.setDefaultHostnameVerifier(
+                        (host, session) -> host.equals("billing.example.com"));
+            }
+        }
+      why: >-
+        The verifier compares the host name instead of accepting every host,
+        so Skylos cannot prove it is switched off.
 
 how_skylos_decides:
   - >-
@@ -176,6 +237,20 @@ how_skylos_decides:
     its defaults, or a context that the following code sets to
     `verify_mode = ssl.CERT_REQUIRED` and `check_hostname = True` before a
     client uses it. A protocol held in an unknown variable is not reported.
+  - >-
+    `ssl.create_default_context()` verifies by default. It is reported only
+    when a statement after it in the same block sets `check_hostname = False`
+    while no own CA was loaded (`cafile`, `capath`, `cadata` or
+    `load_verify_locations`), or sets `verify_mode = ssl.CERT_NONE` after a
+    `check_hostname = False` write. Without that write Python raises
+    `ValueError` for `CERT_NONE`, so the context never stops verifying. A write
+    inside an `if` is a configured choice and stays quiet, like
+    `verify=settings.VERIFY_TLS`. A `Purpose.CLIENT_AUTH` context is a server
+    context and is not checked.
+  - >-
+    aiohttp calls with the literal `ssl=False` or `verify_ssl=False`
+    (session requests and `TCPConnector`) and urllib3 pools with
+    `cert_reqs="CERT_NONE"` or `cert_reqs=ssl.CERT_NONE` are reported.
   - >-
     Only the literal values count: `verify=settings.VERIFY_TLS` is not
     reported, and neither is `session.verify = False` set as an attribute.
@@ -219,6 +294,16 @@ how_skylos_decides:
     certificate checks that return without validating. The finding points to
     the method. It does not establish whether a client uses that manager.
   - >-
+    In Java it also reports a hostname verifier that accepts every host when
+    it is installed with `setDefaultHostnameVerifier`, `setHostnameVerifier`,
+    `setSSLHostnameVerifier` or OkHttp's `hostnameVerifier`, or passed to an
+    Apache `SSLConnectionSocketFactory`: a two-argument lambda or an anonymous
+    `HostnameVerifier` whose only `verify` method returns `true`, and Apache's
+    `NoopHostnameVerifier`, `AllowAllHostnameVerifier` and
+    `ALLOW_ALL_HOSTNAME_VERIFIER`. A local assigned once or a `final` field
+    holding one of these counts; any other verifier, or a mutable field, is
+    not judged. Hostname verifiers in a `test` or `tests` folder are skipped.
+  - >-
     In Dart, checks a resolved `dart:io` HttpClient whose effective
     `badCertificateCallback` accepts every certificate within the tracked scope.
   - >-
@@ -228,6 +313,8 @@ how_skylos_decides:
 source_refs:
   - path: skylos/visitors/languages/java/transport_policy.py
     symbol: "def scan_trust_managers("
+  - path: skylos/visitors/languages/java/transport_policy.py
+    symbol: "def check_hostname_verifier("
   - path: skylos/visitors/languages/dart/tls.py
     symbol: "def scan_bad_certificate_callbacks("
   - path: skylos/visitors/languages/php/curl_tls.py
@@ -286,10 +373,9 @@ false_alarms_and_suppression:
       literal, including options that never reach a TLS connection.
     - >-
       Missed: `session.verify = False`, a verification flag read from
-      settings, and `ssl.create_default_context()` followed by
-      `check_hostname = False` and `verify_mode = ssl.CERT_NONE`. In Go, a
-      flag that is not the literal `true` (`InsecureSkipVerify: cfg.Insecure`)
-      is missed.
+      settings, and a default context whose verification is turned off
+      inside an `if` or in another function. In Go, a flag that is not the
+      literal `true` (`InsecureSkipVerify: cfg.Insecure`) is missed.
   suppress:
     - check: inline
       text: >-

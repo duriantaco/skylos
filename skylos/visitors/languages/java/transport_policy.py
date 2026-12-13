@@ -1,4 +1,7 @@
-"""Checks for typed Java trust managers and Spring Security configuration."""
+"""Checks for typed Java trust managers, hostname verifiers and Spring Security
+configuration."""
+
+from skylos.constants import get_non_library_dir_kind
 
 _TRUST_MANAGER = "javax.net.ssl.X509TrustManager"
 _EXTENDED_MANAGER = "javax.net.ssl.X509ExtendedTrustManager"
@@ -9,6 +12,36 @@ _HTTP_SECURITY = (
 _CSRF_CONFIGURERS = (
     "org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer",
     "org.springframework.security.config.annotation.web.configurers.CsrfConfigurer",
+)
+_HOSTNAME_VERIFIER = "javax.net.ssl.HostnameVerifier"
+_HOSTNAME_VERIFIER_SETTERS = frozenset(
+    {
+        "setDefaultHostnameVerifier",
+        "setHostnameVerifier",
+        "setSSLHostnameVerifier",
+        "hostnameVerifier",
+    }
+)
+_SOCKET_FACTORIES = (
+    "org.apache.http.conn.ssl.SSLConnectionSocketFactory",
+    "org.apache.hc.client5.http.ssl.SSLConnectionSocketFactory",
+)
+_ALLOW_ALL_VERIFIER_TYPES = (
+    "org.apache.http.conn.ssl.NoopHostnameVerifier",
+    "org.apache.http.conn.ssl.AllowAllHostnameVerifier",
+    "org.apache.hc.client5.http.ssl.NoopHostnameVerifier",
+)
+_ALLOW_ALL_VERIFIER_FIELDS = (
+    *((owner, "INSTANCE") for owner in _ALLOW_ALL_VERIFIER_TYPES),
+    (
+        "org.apache.http.conn.ssl.SSLConnectionSocketFactory",
+        "ALLOW_ALL_HOSTNAME_VERIFIER",
+    ),
+    ("org.apache.http.conn.ssl.SSLSocketFactory", "ALLOW_ALL_HOSTNAME_VERIFIER"),
+)
+_HOSTNAME_MESSAGE = (
+    "Hostname verification is turned off: the verifier accepts every host, so "
+    "any valid certificate passes for this server. Keep the default verifier."
 )
 _COMMENTS = {"line_comment", "block_comment"}
 _FLUENT_CONFIGURERS = {
@@ -234,3 +267,143 @@ def check_spring_csrf(analyzer, call, state):
             category="csrf_configuration",
             cwe="CWE-352",
         )
+
+
+def single_binding(analyzer, scope, name, before):
+    """The initializer of the only binding of ``name`` in ``scope``, provided
+    it precedes ``before`` and nothing in the scope assigns the name again."""
+    value = None
+    for node in analyzer._iter_nodes(scope):
+        if node.type == "variable_declarator":
+            if analyzer._text(node.child_by_field_name("name")) != name:
+                continue
+            if value is not None or node.start_byte > before:
+                return None
+            value = node.child_by_field_name("value")
+        elif node.type == "assignment_expression":
+            target = node.child_by_field_name("left")
+            if analyzer._assignment_target_name(target) == name:
+                return None
+    return value
+
+
+def _returns_only_true(body):
+    if body is None:
+        return False
+    if body.type == "true":
+        return True
+    if body.type != "block" or body.has_error:
+        return False
+    statements = _named(body)
+    if len(statements) != 1 or statements[0].type != "return_statement":
+        return False
+    values = _named(statements[0])
+    return len(values) == 1 and values[0].type == "true"
+
+
+def _accepting_lambda(node):
+    parameters = node.child_by_field_name("parameters")
+    return (
+        parameters is not None
+        and len(_named(parameters)) == 2
+        and _returns_only_true(node.child_by_field_name("body"))
+    )
+
+
+def _accepting_anonymous_verifier(analyzer, node):
+    body = next((child for child in node.children if child.type == "class_body"), None)
+    if body is None or not _type_matches(
+        analyzer, node.child_by_field_name("type"), _HOSTNAME_VERIFIER
+    ):
+        return False
+    members = _named(body)
+    return (
+        len(members) == 1
+        and members[0].type == "method_declaration"
+        and analyzer._method_name(members[0]) == "verify"
+        and len(analyzer._formal_parameters(members[0])) == 2
+        and _returns_only_true(members[0].child_by_field_name("body"))
+    )
+
+
+def _allow_all_verifier_value(analyzer, node):
+    if node.type == "lambda_expression":
+        return _accepting_lambda(node)
+    if node.type == "field_access":
+        owner = analyzer._text(node.child_by_field_name("object"))
+        field = analyzer._text(node.child_by_field_name("field"))
+        return any(
+            field == name and analyzer._resolves_to(owner, qualified)
+            for qualified, name in _ALLOW_ALL_VERIFIER_FIELDS
+        )
+    if node.type != "object_creation_expression":
+        return False
+    if any(child.type == "class_body" for child in node.children):
+        return _accepting_anonymous_verifier(analyzer, node)
+    return any(
+        _type_matches(analyzer, node.child_by_field_name("type"), qualified)
+        for qualified in _ALLOW_ALL_VERIFIER_TYPES
+    )
+
+
+def _final_field_value(analyzer, node, name):
+    owner = analyzer._enclosing_class(node)
+    body = owner.child_by_field_name("body") if owner is not None else None
+    for field in _named(body):
+        if field.type != "field_declaration":
+            continue
+        modifiers = next((c for c in field.children if c.type == "modifiers"), None)
+        if modifiers is None or "final" not in analyzer._text(modifiers).split():
+            continue
+        for declarator in field.children_by_field_name("declarator"):
+            if analyzer._text(declarator.child_by_field_name("name")) == name:
+                return declarator.child_by_field_name("value")
+    return None
+
+
+def _allows_every_host(analyzer, node):
+    node = analyzer._strip_parentheses(node)
+    if node is None:
+        return False
+    if node.type == "identifier":
+        name = analyzer._text(node)
+        method = analyzer._enclosing_method(node)
+        value = None
+        if method is not None and analyzer._is_local_name(node, name):
+            value = single_binding(analyzer, method, name, node.start_byte)
+        elif analyzer._field_type(node, name) is not None:
+            value = _final_field_value(analyzer, node, name)
+        node = analyzer._strip_parentheses(value)
+        if node is None or node.type == "identifier":
+            return False
+    return _allow_all_verifier_value(analyzer, node)
+
+
+def check_hostname_verifier(analyzer, node):
+    """Report an installed hostname verifier that accepts every host.
+
+    Like TLS verification in the other languages, test code is skipped: test
+    clients often talk to local servers with throwaway certificates."""
+    if node.type == "method_invocation":
+        if analyzer._call_name(node) not in _HOSTNAME_VERIFIER_SETTERS:
+            return
+        candidates = analyzer._call_args(node)[:1]
+    elif any(
+        _type_matches(analyzer, node.child_by_field_name("type"), factory)
+        for factory in _SOCKET_FACTORIES
+    ):
+        candidates = analyzer._object_creation_args(node)
+    else:
+        return
+    if not any(_allows_every_host(analyzer, value) for value in candidates):
+        return
+    if get_non_library_dir_kind(analyzer.file_path) == "test":
+        return
+    analyzer._add_finding(
+        "SKY-D210",
+        "HIGH",
+        _HOSTNAME_MESSAGE,
+        analyzer._line(node),
+        category="tls_hostname_verification",
+        cwe="CWE-295",
+    )

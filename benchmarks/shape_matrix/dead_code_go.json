@@ -1,0 +1,461 @@
+{
+  "language": "go",
+  "finds": "dead_code",
+  "file": "cmd/{cell}/main.go",
+  "extra_files": {
+    "go.mod": "module example.com/shapes\n\ngo 1.22\n"
+  },
+  "program": "package main\n\n{define}\n\nfunc apply_{cell}(act func(int) int) int { return act(1) }\n\nfunc pass_{cell}[T any](value T) T { return value }\n\nfunc run_{cell}(on bool, items []int, other any) any {\n{body}\n}\n\nfunc main() {\n\tprintln(run_{cell}(true, []int{1}, nil), apply_{cell}(nil), pass_{cell}(1))\n}\n",
+  "indent": "\t",
+  "uses": {
+    "function": {
+      "define": [
+        "func target_{cell}(v int) int { return v }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "recursive_function": {
+      "define": [
+        "func target_{cell}(v int) int {",
+        "\tif v > 0 {",
+        "\t\treturn target_{cell}(v - 1)",
+        "\t}",
+        "\treturn v",
+        "}"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "exported_function": {
+      "define": [
+        "func Target_{cell}(v int) int { return v }"
+      ],
+      "ref": "Target_{cell}",
+      "name": "Target_{cell}"
+    },
+    "function_variable": {
+      "define": [
+        "var target_{cell} = func(v int) int { return v }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "method": {
+      "define": [
+        "type box_{cell} struct{ n int }",
+        "",
+        "func (b box_{cell}) target_{cell}(v int) int { return v + b.n }",
+        "",
+        "var kept_{cell} = box_{cell}{n: 1}",
+        "",
+        "func init() { println(kept_{cell}.n) }"
+      ],
+      "ref": "kept_{cell}.target_{cell}",
+      "name": "target_{cell}"
+    },
+    "pointer_method": {
+      "define": [
+        "type box_{cell} struct{ n int }",
+        "",
+        "func (b *box_{cell}) target_{cell}(v int) int { return v + b.n }",
+        "",
+        "var kept_{cell} = &box_{cell}{n: 1}",
+        "",
+        "func init() { println(kept_{cell}.n) }"
+      ],
+      "ref": "kept_{cell}.target_{cell}",
+      "name": "target_{cell}"
+    }
+  },
+  "shapes": {
+    "call": {
+      "report": false,
+      "code": [
+        "return <ref>(1)"
+      ]
+    },
+    "value": {
+      "report": false,
+      "code": [
+        "return <ref>"
+      ]
+    },
+    "alias": {
+      "report": false,
+      "code": [
+        "act := <ref>",
+        "return act(1)"
+      ]
+    },
+    "alias_in_branch": {
+      "report": false,
+      "code": [
+        "act := func(v int) int { return v }",
+        "if on {",
+        "\tact = <ref>",
+        "}",
+        "return act(1)"
+      ]
+    },
+    "multiple_assignment": {
+      "report": false,
+      "code": [
+        "act, rest := <ref>, 1",
+        "return act(rest)"
+      ]
+    },
+    "var_declaration": {
+      "report": false,
+      "code": [
+        "var act func(int) int = <ref>",
+        "return act(1)"
+      ]
+    },
+    "condition": {
+      "report": false,
+      "code": [
+        "if <ref>(1) > 0 {",
+        "\treturn 1",
+        "}",
+        "return 2"
+      ]
+    },
+    "condition_header": {
+      "report": false,
+      "code": [
+        "if n := <ref>(1); n > 0 {",
+        "\treturn n",
+        "}",
+        "return 2"
+      ]
+    },
+    "else_branch": {
+      "report": false,
+      "code": [
+        "if on {",
+        "\treturn 1",
+        "} else {",
+        "\treturn <ref>(1)",
+        "}"
+      ]
+    },
+    "loop_start": {
+      "report": false,
+      "code": [
+        "for i := <ref>(1); i < 3; i++ {",
+        "\tprintln(i)",
+        "}",
+        "return nil"
+      ]
+    },
+    "loop_test": {
+      "report": false,
+      "code": [
+        "for i := 0; i < <ref>(1); i++ {",
+        "\tprintln(i)",
+        "}",
+        "return nil"
+      ]
+    },
+    "loop_step": {
+      "report": false,
+      "code": [
+        "for i := 0; i < 3; i += <ref>(1) {",
+        "\tprintln(i)",
+        "}",
+        "return nil"
+      ]
+    },
+    "loop_body": {
+      "report": false,
+      "code": [
+        "for _, item := range items {",
+        "\tprintln(<ref>(item))",
+        "}",
+        "return nil"
+      ]
+    },
+    "switch_value": {
+      "report": false,
+      "code": [
+        "switch <ref>(1) {",
+        "case 1:",
+        "\treturn 1",
+        "}",
+        "return 2"
+      ]
+    },
+    "switch_case": {
+      "report": false,
+      "code": [
+        "switch {",
+        "case <ref>(1) > 0:",
+        "\treturn 1",
+        "}",
+        "return 2"
+      ]
+    },
+    "switch_body": {
+      "report": false,
+      "code": [
+        "switch on {",
+        "case true:",
+        "\treturn <ref>(1)",
+        "}",
+        "return 2"
+      ]
+    },
+    "type_switch_body": {
+      "report": false,
+      "code": [
+        "switch other.(type) {",
+        "case int:",
+        "\treturn <ref>(1)",
+        "}",
+        "return 2"
+      ]
+    },
+    "select_body": {
+      "report": false,
+      "code": [
+        "ready := make(chan int, 1)",
+        "ready <- 1",
+        "select {",
+        "case v := <-ready:",
+        "\treturn <ref>(v)",
+        "default:",
+        "}",
+        "return 2"
+      ]
+    },
+    "goroutine": {
+      "report": false,
+      "code": [
+        "go <ref>(1)",
+        "return nil"
+      ]
+    },
+    "deferred": {
+      "report": false,
+      "code": [
+        "defer <ref>(1)",
+        "return nil"
+      ]
+    },
+    "deferred_closure": {
+      "report": false,
+      "code": [
+        "defer func() { println(<ref>(1)) }()",
+        "return nil"
+      ]
+    },
+    "closure_body": {
+      "report": false,
+      "code": [
+        "act := func() int { return <ref>(1) }",
+        "return act()"
+      ]
+    },
+    "nested_closure": {
+      "report": false,
+      "code": [
+        "return func() func() int { return func() int { return <ref>(1) } }()()"
+      ]
+    },
+    "argument": {
+      "report": false,
+      "code": [
+        "return apply_{cell}(<ref>)"
+      ]
+    },
+    "boxed": {
+      "report": false,
+      "code": [
+        "return any(<ref>)"
+      ]
+    },
+    "converted": {
+      "report": false,
+      "code": [
+        "type step func(int) int",
+        "return step(<ref>)"
+      ]
+    },
+    "slice_element": {
+      "report": false,
+      "code": [
+        "return []func(int) int{<ref>}[0](1)"
+      ]
+    },
+    "map_value": {
+      "report": false,
+      "code": [
+        "return map[string]func(int) int{\"a\": <ref>}[\"a\"](1)"
+      ]
+    },
+    "struct_field": {
+      "report": false,
+      "code": [
+        "return struct{ act func(int) int }{act: <ref>}.act(1)"
+      ]
+    },
+    "nested_literal": {
+      "report": false,
+      "code": [
+        "return []struct{ act func(int) int }{{act: <ref>}}[0].act(1)"
+      ]
+    },
+    "appended": {
+      "report": false,
+      "code": [
+        "acts := []func(int) int{}",
+        "acts = append(acts, <ref>)",
+        "return acts"
+      ]
+    },
+    "sent_on_channel": {
+      "report": false,
+      "code": [
+        "pipe := make(chan func(int) int, 1)",
+        "pipe <- <ref>",
+        "return pipe"
+      ]
+    },
+    "index": {
+      "report": false,
+      "code": [
+        "return items[<ref>(0)]"
+      ]
+    },
+    "slice_bound": {
+      "report": false,
+      "code": [
+        "return items[<ref>(0):]"
+      ]
+    },
+    "arithmetic": {
+      "report": false,
+      "code": [
+        "return 1 + <ref>(1)*2"
+      ]
+    },
+    "negated": {
+      "report": false,
+      "code": [
+        "return -<ref>(1)"
+      ]
+    },
+    "nested_call": {
+      "report": false,
+      "code": [
+        "return <ref>(<ref>(1))"
+      ]
+    },
+    "panicked": {
+      "report": false,
+      "code": [
+        "panic(<ref>(1))"
+      ]
+    },
+    "labelled_loop": {
+      "report": false,
+      "code": [
+        "outer:",
+        "for _, item := range items {",
+        "\tprintln(<ref>(item))",
+        "\tcontinue outer",
+        "}",
+        "return nil"
+      ]
+    },
+    "block": {
+      "report": false,
+      "code": [
+        "{",
+        "\tprintln(<ref>(1))",
+        "}",
+        "return nil"
+      ]
+    },
+    "generic_argument": {
+      "report": false,
+      "code": [
+        "return pass_{cell}(<ref>)(1)"
+      ]
+    },
+    "no_mention": {
+      "report": true,
+      "code": [
+        "return on"
+      ]
+    },
+    "comment": {
+      "report": true,
+      "code": [
+        "// <name>(1) was here",
+        "return on"
+      ]
+    },
+    "string": {
+      "report": true,
+      "code": [
+        "return \"the <name> is gone\""
+      ]
+    },
+    "own_variable": {
+      "report": true,
+      "code": [
+        "<name> := on",
+        "return <name>"
+      ]
+    },
+    "own_loop_variable": {
+      "report": true,
+      "code": [
+        "for _, <name> := range items {",
+        "\tprintln(<name>)",
+        "}",
+        "return nil"
+      ]
+    },
+    "own_parameter": {
+      "report": true,
+      "code": [
+        "act := func(<name> int) int { return <name> }",
+        "return act(1)"
+      ]
+    },
+    "own_function": {
+      "report": true,
+      "code": [
+        "<name> := func() int { return 1 }",
+        "return <name>()"
+      ]
+    },
+    "field_name": {
+      "report": true,
+      "code": [
+        "return struct{ <name> int }{<name>: 1}.<name>"
+      ]
+    },
+    "label": {
+      "report": true,
+      "code": [
+        "<name>:",
+        "for range items {",
+        "\tbreak <name>",
+        "}",
+        "return nil"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [
+      "exported_function/field_name",
+      "function/field_name",
+      "recursive_function/field_name"
+    ],
+    "false_alarm": []
+  }
+}

@@ -3,9 +3,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from . import models
+from .call_policy import check_call_policies
 from .properties import JavaPropertyResources
 from .source_helpers import JavaSourceHelpers
-from .transport_policy import check_spring_csrf, scan_trust_managers
+from .transport_policy import (
+    check_hostname_verifier,
+    check_spring_csrf,
+    scan_trust_managers,
+)
 
 
 REQUEST_SOURCE_METHODS = {
@@ -1184,6 +1189,7 @@ class JavaSecurityFlowAnalyzer:
         line = self._line(call)
         if method in {"csrf", "disable"}:
             check_spring_csrf(self, call, state)
+        check_call_policies(self, call, method, state)
 
         if (
             method == "getInstance"
@@ -1403,6 +1409,7 @@ class JavaSecurityFlowAnalyzer:
         self._process_weak_random(call, state)
 
     def _process_constructor_sinks(self, node, state: JavaFlowState) -> None:
+        check_hostname_verifier(self, node)
         class_name = self._object_creation_type(node)
         args = self._object_creation_args(node)
         if class_name in PATH_CONSTRUCTOR_TYPES and self._path_sink_tainted(

@@ -1,0 +1,182 @@
+{
+  "language": "go",
+  "file": "{cell}/view.go",
+  "extra_files": {
+    "go.mod": "module example.com/app\n\ngo 1.22\n"
+  },
+  "program": "package view\n\nimport (\n\t\"database/sql\"\n\t\"net/http\"\n\t\"os\"\n\t\"os/exec\"\n\t\"path/filepath\"\n\t\"strconv\"\n\t\"strings\"\n)\n\nvar db *sql.DB\nvar on bool\nvar allowed = map[string]bool{\"a\": true, \"b\": true}\nvar _ = []any{os.ReadFile, exec.Command, filepath.Join, strconv.Atoi, strings.TrimSpace}\n\nfunc View(w http.ResponseWriter, r *http.Request) {\n{body}\n}\n",
+  "indent": "\t",
+  "use_prefix": "",
+  "uses": {
+    "read_file": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "_, _ = os.ReadFile(x)"
+    },
+    "read_in_folder": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "_, _ = os.ReadFile(filepath.Join(\"/srv\", x))"
+    },
+    "redirect": {
+      "rules": [
+        "SKY-D230"
+      ],
+      "code": "http.Redirect(w, r, x, http.StatusFound)"
+    },
+    "fetch_url": {
+      "rules": [
+        "SKY-D216"
+      ],
+      "code": "_, _ = http.Get(x)"
+    },
+    "run_shell": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "_ = exec.Command(\"sh\", \"-c\", x).Run()"
+    },
+    "run_sql": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "_, _ = db.Query(\"SELECT * FROM t WHERE n = '\" + x + \"'\")"
+    }
+  },
+  "shapes": {
+    "direct": {
+      "report": true,
+      "code": [
+        "x := r.URL.Query().Get(\"v\")"
+      ]
+    },
+    "default_when_empty": {
+      "report": true,
+      "code": [
+        "x := r.URL.Query().Get(\"v\")",
+        "if x == \"\" {",
+        "\tx = \"d\"",
+        "}"
+      ]
+    },
+    "set_in_branch": {
+      "report": true,
+      "code": [
+        "x := \"d\"",
+        "if on {",
+        "\tx = r.URL.Query().Get(\"v\")",
+        "}"
+      ]
+    },
+    "set_in_if_header": {
+      "report": true,
+      "code": [
+        "x := \"d\"",
+        "if v := r.URL.Query().Get(\"v\"); v != \"\" {",
+        "\tx = v",
+        "}"
+      ]
+    },
+    "augmented": {
+      "report": true,
+      "code": [
+        "x := r.URL.Query().Get(\"v\")",
+        "x += \"/b\""
+      ]
+    },
+    "augmented_from_empty": {
+      "report": true,
+      "code": [
+        "x := \"\"",
+        "x += r.URL.Query().Get(\"v\")"
+      ]
+    },
+    "concatenated": {
+      "report": true,
+      "code": [
+        "x := r.URL.Query().Get(\"v\") + \"/b\""
+      ]
+    },
+    "trimmed": {
+      "report": true,
+      "code": [
+        "x := strings.TrimSpace(r.URL.Query().Get(\"v\"))"
+      ]
+    },
+    "loop_over_values": {
+      "report": true,
+      "code": [
+        "for _, x := range r.URL.Query()[\"v\"] {",
+        "\t@",
+        "}"
+      ]
+    },
+    "split_first": {
+      "report": true,
+      "code": [
+        "x := strings.Split(r.URL.Query().Get(\"v\"), \",\")[0]"
+      ]
+    },
+    "check_only_logs": {
+      "report": true,
+      "code": [
+        "x := r.URL.Query().Get(\"v\")",
+        "if !allowed[x] {",
+        "\tprintln(\"unexpected\")",
+        "}"
+      ]
+    },
+    "constant": {
+      "report": false,
+      "code": [
+        "x := \"d\""
+      ]
+    },
+    "overwritten": {
+      "report": false,
+      "code": [
+        "x := r.URL.Query().Get(\"v\")",
+        "x = \"d\""
+      ]
+    },
+    "allowlist_return": {
+      "report": false,
+      "code": [
+        "x := r.URL.Query().Get(\"v\")",
+        "if !allowed[x] {",
+        "\treturn",
+        "}"
+      ]
+    },
+    "allowlist_switch": {
+      "report": false,
+      "code": [
+        "x := r.URL.Query().Get(\"v\")",
+        "switch x {",
+        "case \"a\", \"b\":",
+        "default:",
+        "\treturn",
+        "}"
+      ]
+    },
+    "lookup": {
+      "report": false,
+      "code": [
+        "x := map[string]string{\"a\": \"1\"}[r.URL.Query().Get(\"v\")]"
+      ]
+    },
+    "number": {
+      "report": false,
+      "code": [
+        "n, _ := strconv.Atoi(r.URL.Query().Get(\"v\"))",
+        "x := strconv.Itoa(n)"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [],
+    "false_alarm": []
+  }
+}

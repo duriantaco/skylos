@@ -19,6 +19,8 @@ import ast
 from typing import Any
 from weakref import WeakKeyDictionary
 
+from skylos.rules.danger.value_flow import list_addition
+
 _MODULE_SHARED_CACHE: WeakKeyDictionary[ast.AST, dict[str, Any]] = WeakKeyDictionary()
 
 ROUTE_DECORATOR_NAMES = frozenset(
@@ -158,6 +160,10 @@ def _assign_parts(node: ast.AST) -> tuple[ast.AST | None, list[str]]:
         return node.context_expr, _target_names(targets)
     if isinstance(node, ast.NamedExpr):
         return node.value, _target_names([node.target])
+    added = list_addition(node)
+    if added is not None:
+        name, values = added
+        return values[0], [name]
     return None, []
 
 
@@ -537,6 +543,43 @@ def _plain_parser_factory(func, bindings, module_values):
     return True
 
 
+def converted_request_read(call: ast.AST) -> tuple[ast.Name, ast.AST | None] | None:
+    """``request.args.get("page", 1, type=int)`` gives a number, or its default
+    when the text does not convert. Returns the conversion and the default; the
+    caller checks that the conversion is the builtin."""
+    if not isinstance(call, ast.Call) or len(call.args) > 2:
+        return None
+    parts = _dotted(call.func).split(".")
+    if len(parts) != 3 or parts[0] != "request" or parts[2] != "get":
+        return None
+    options = {keyword.arg: keyword.value for keyword in call.keywords}
+    conversion = options.get("type")
+    if (
+        parts[1] not in {"args", "form", "values", "cookies", "headers"}
+        or set(options) - {"type", "default"}
+        or any(isinstance(arg, ast.Starred) for arg in call.args)
+        or not isinstance(conversion, ast.Name)
+        or conversion.id not in {"int", "float", "bool"}
+    ):
+        return None
+    default = call.args[1] if len(call.args) == 2 else options.get("default")
+    return conversion, default
+
+
+def is_negotiated_choice(node: ast.AST) -> bool:
+    """``request.accept_languages.best_match(LANGUAGES)`` returns one of the
+    values it is given, never text from the header."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "best_match"
+        and isinstance(node.func.value, ast.Attribute)
+        and node.func.value.attr.startswith("accept_")
+        and bool(node.args)
+        and not any(isinstance(arg, ast.Starred) for arg in node.args)
+    )
+
+
 def _call_source(node: ast.Call, cli_parser_names=frozenset()) -> str | None:
     name = _dotted(node.func)
     if name in SOURCE_CALLS:
@@ -590,13 +633,16 @@ def _dotted_call_name(node: ast.AST) -> str | None:
 def is_traversal_safe_value(node: ast.AST) -> bool:
     """A value that cannot contain a path separator or "..": a hash's
     ``hexdigest()``, a UUID (``uuid.uuid4()``, ``.hex``, ``str(uuid...)``),
-    ``secrets.token_hex()`` / ``token_urlsafe()``, or ``int(...)``.
+    ``secrets.token_hex()`` / ``token_urlsafe()``, ``int(...)``, or the program's
+    own value that an ``Accept-*`` header picked.
     ``digest()`` is not one: raw bytes can contain "/"."""
     if isinstance(node, ast.Attribute) and node.attr == "hex":
         return _dotted_call_name(node.value) in _UUID_FACTORIES
     if not isinstance(node, ast.Call):
         return False
     if isinstance(node.func, ast.Attribute) and node.func.attr == "hexdigest":
+        return True
+    if is_negotiated_choice(node):
         return True
     name = _dotted_call_name(node)
     if name in _UUID_FACTORIES or name in _SAFE_TOKEN_CALLS:

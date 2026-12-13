@@ -7,6 +7,7 @@ from typing import Any, Sequence
 from skylos.deadcode.python_ast import ParsedPythonFile
 from skylos.deadcode._registration_common import (
     _FUNCTION_NODES,
+    _own_body_nodes,
     _resolved,
     _is_signature_stub,
     _is_static,
@@ -145,10 +146,17 @@ def _returns_registering_closure(method, scope, flow: _RegistrationFlow) -> bool
     """Whether every return hands back a nested function that stores its argument."""
     nested = {
         statement.name: statement
-        for statement in method.body
+        for statement in _own_body_nodes(method)
         if isinstance(statement, _FUNCTION_NODES)
     }
     returned = [node.value for node in _own_returns(method)]
+    # Applying a decorator that came back as None raises, so it decorates nothing.
+    returned = [
+        value
+        for value in returned
+        if value is not None
+        and not (isinstance(value, ast.Constant) and value.value is None)
+    ]
     if not returned:
         return False
     for value in returned:

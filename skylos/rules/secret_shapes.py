@@ -1955,3 +1955,29 @@ def private_key_header_material(
     if _PLACEHOLDER_MATERIAL_RE.match(material):
         return "documentation"
     return "unknown"
+
+
+_PARAMETERIZED_SQL_RE = re.compile(
+    r"^\s*(?:"
+    r"SELECT\b.+\bFROM\b"
+    r"|UPDATE\s+[A-Za-z_][A-Za-z0-9_.\"`\[\]]*\s+SET\b"
+    r"|INSERT\s+(?:OR\s+\w+\s+|IGNORE\s+)?INTO\s+[A-Za-z_][A-Za-z0-9_.\"`\[\]]*\b.+\bVALUES\b"
+    r"|DELETE\s+FROM\s+[A-Za-z_][A-Za-z0-9_.\"`\[\]]*\b"
+    r"|CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX|VIEW)\b"
+    r"|ALTER\s+TABLE\s+[A-Za-z_][A-Za-z0-9_.\"`\[\]]*\b"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
+_SQL_BIND_PLACEHOLDER_RE = re.compile(
+    r"(?:\$[0-9]+|\?|:[A-Za-z_][A-Za-z0-9_]*|%s|@[A-Za-z_][A-Za-z0-9_]*)"
+)
+
+
+def is_parameterized_sql_statement(token: str) -> bool:
+    """A parameterized SQL statement without embedded string literals cannot
+    hold a hardcoded credential even when bound to a ``*_PASSWORD`` constant."""
+    if not token or "'" in token or '"' in token:
+        return False
+    if not _PARAMETERIZED_SQL_RE.match(token):
+        return False
+    return bool(_SQL_BIND_PLACEHOLDER_RE.search(token))

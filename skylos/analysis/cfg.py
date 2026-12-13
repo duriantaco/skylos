@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass, field
-from typing import Iterable
+from typing import Callable, Iterable
 
 from skylos.analysis.ast_cache import register_dependent_clear
 
@@ -321,8 +321,13 @@ class _TryContext:
 class _CFGBuilder:
     """Single-pass linear Python AST -> BasicBlock CFG builder."""
 
-    def __init__(self, root: ast.AST) -> None:
+    def __init__(
+        self,
+        root: ast.AST,
+        never_returns: Callable[[ast.Call], bool] | None = None,
+    ) -> None:
         self.root = root
+        self._never_returns = never_returns
         self.blocks: list[BasicBlock] = []
         self.stmt_to_block: dict[int, int] = {}
         self.entry_id = self._new_block(is_entry=True)
@@ -442,7 +447,7 @@ class _CFGBuilder:
             cur = self._emit_stmt(cur, stmt)
             self._jump_to_exit(cur, EDGE_JUMP)
             return None
-        if isinstance(stmt, ast.Raise):
+        if isinstance(stmt, ast.Raise) or self._is_never_returning(stmt):
             cur = self._emit_stmt(cur, stmt)
             if self._try_stack:
                 self._add_except_edges_from(cur)
@@ -468,6 +473,14 @@ class _CFGBuilder:
         # Simple statements (Assign, AnnAssign, AugAssign, Expr, Import,
         # FunctionDef, ClassDef, Pass, Delete, Global, Nonlocal, TypeAlias...)
         return self._emit_stmt(cur, stmt)
+
+    def _is_never_returning(self, stmt: ast.stmt) -> bool:
+        return (
+            self._never_returns is not None
+            and isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and self._never_returns(stmt.value)
+        )
 
     def _jump_to_exit(self, src: int, kind: str) -> None:
         # If enclosed in a try-finally, route through finally before exiting.
@@ -701,8 +714,19 @@ class _CFGBuilder:
         return merge
 
 
-def build_function_cfg(node: ast.AST, *, use_cache: bool = True) -> FunctionCFG:
-    """Build or retrieve cached ``FunctionCFG`` for a function or module."""
+def build_function_cfg(
+    node: ast.AST,
+    *,
+    use_cache: bool = True,
+    never_returns: Callable[[ast.Call], bool] | None = None,
+) -> FunctionCFG:
+    """Build or retrieve cached ``FunctionCFG`` for a function or module.
+
+    ``never_returns`` names the calls that always raise or exit, so control
+    leaves the block there as it does at ``raise``. Such a graph depends on the
+    caller's proof and is never shared through the cache."""
+    if never_returns is not None:
+        return _CFGBuilder(node, never_returns).build()
     if use_cache:
         key = id(node)
         cached = _CFG_CACHE.get(key)

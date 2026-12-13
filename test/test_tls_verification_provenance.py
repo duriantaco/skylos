@@ -196,3 +196,139 @@ def test_native_report_lists_unsafe_context_and_fails_zero_security_gate(tmp_pat
     passed, reasons = check_gate(result, {"gate": {"max_security": 0, "max_high": 0}})
     assert passed is False
     assert any("security issue" in reason for reason in reasons)
+
+
+@pytest.mark.parametrize(
+    "source,line",
+    [
+        (
+            "import ssl\nimport urllib.request\ndef fetch(url):\n    ctx = ssl.create_default_context()\n    ctx.check_hostname = False\n    ctx.verify_mode = ssl.CERT_NONE\n    return urllib.request.urlopen(url, context=ctx).read()\n",
+            4,
+        ),
+        (
+            "from ssl import create_default_context, CERT_NONE\nCTX = create_default_context()\nCTX.check_hostname = False\nCTX.verify_mode = CERT_NONE\n",
+            2,
+        ),
+        (
+            "import ssl\ndef context():\n    ctx: ssl.SSLContext = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)\n    ctx.check_hostname = False\n    return ctx\n",
+            3,
+        ),
+        (
+            "import ssl\ndef context():\n    ctx = ssl.create_default_context(cafile='ca.pem')\n    ctx.check_hostname = False\n    ctx.verify_mode = 0\n    return ctx\n",
+            3,
+        ),
+        (
+            "import ssl\ndef context(strict):\n    ctx = ssl.create_default_context()\n    if not strict:\n        ctx.check_hostname = False\n    ctx.verify_mode = ssl.CERT_NONE\n    return ctx\n",
+            3,
+        ),
+    ],
+)
+def test_default_context_with_verification_written_off_is_reported(
+    tmp_path, source, line
+):
+    for findings in _both(tmp_path, source):
+        assert [(row["line"], row["severity"]) for row in findings] == [(line, "HIGH")]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return ctx",
+        "smtp = smtplib.SMTP_SSL('mail.example.test', context=ctx)\n    configure(ctx)\n    return smtp",
+        "if insecure:\n        ctx.check_hostname = False\n        ctx.verify_mode = ssl.CERT_NONE\n    return ctx",
+        "ctx.load_verify_locations('internal-ca.pem')\n    ctx.check_hostname = False\n    return ctx",
+        "ctx.check_hostname = False\n    ctx.check_hostname = True\n    return ctx",
+        "ctx = other\n    ctx.check_hostname = False\n    ctx.verify_mode = ssl.CERT_NONE\n    return ctx",
+        "ctx.check_hostname = verify_hosts\n    return ctx",
+        "ctx.verify_mode = ssl.CERT_NONE\n    return ctx",
+    ],
+)
+def test_default_context_without_unconditional_disabling_write_is_quiet(
+    tmp_path, body
+):
+    source = (
+        "import ssl\nimport smtplib\n"
+        "def client(insecure=False, other=None, verify_hosts=True):\n"
+        "    ctx = ssl.create_default_context()\n"
+        f"    {body}\n"
+    )
+    assert _both(tmp_path, source) == [[], []]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "ssl.create_default_context(cafile='internal-ca.pem')",
+        "ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)",
+        "ssl.create_default_context(purpose=ssl.Purpose.CLIENT_AUTH)",
+    ],
+)
+def test_default_context_with_own_trust_or_server_purpose_is_quiet(tmp_path, call):
+    source = (
+        "import ssl\ndef context():\n"
+        f"    ctx = {call}\n"
+        "    ctx.check_hostname = False\n"
+        "    return ctx\n"
+    )
+    assert _both(tmp_path, source) == [[], []]
+
+
+@pytest.mark.parametrize(
+    "source,line",
+    [
+        (
+            "import aiohttp\nasync def fetch(url):\n    async with aiohttp.ClientSession() as session:\n        async with session.get(url, ssl=False) as response:\n            return await response.text()\n",
+            4,
+        ),
+        (
+            "import aiohttp\nasync def fetch(url):\n    session = aiohttp.ClientSession()\n    return await session.post(url, verify_ssl=False)\n",
+            4,
+        ),
+        (
+            "import aiohttp\ndef session():\n    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False))\n",
+            3,
+        ),
+        (
+            "import urllib3\ndef fetch(url):\n    return urllib3.PoolManager(cert_reqs='CERT_NONE').request('GET', url)\n",
+            3,
+        ),
+        (
+            "import ssl\nimport urllib3\nPOOL = urllib3.HTTPSConnectionPool('api.example.test', cert_reqs=ssl.CERT_NONE)\n",
+            3,
+        ),
+    ],
+)
+def test_async_and_pool_clients_with_verification_off_are_reported(
+    tmp_path, source, line
+):
+    for findings in _both(tmp_path, source):
+        assert [(row["line"], row["severity"]) for row in findings] == [(line, "HIGH")]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import aiohttp\nasync def fetch(url):\n    async with aiohttp.ClientSession() as session:\n        async with session.get(url) as response:\n            return await response.text()\n",
+        "import aiohttp\nimport ssl\nasync def fetch(url):\n    ctx = ssl.create_default_context()\n    async with aiohttp.ClientSession() as session:\n        return await session.get(url, ssl=ctx)\n",
+        "import aiohttp\ndef connector(verify):\n    return aiohttp.TCPConnector(ssl=verify)\n",
+        "import urllib3\ndef fetch(url):\n    return urllib3.PoolManager(cert_reqs='CERT_REQUIRED').request('GET', url)\n",
+        "import urllib3\ndef fetch(url):\n    return urllib3.PoolManager().request('GET', url)\n",
+        "def fetch(client, url):\n    return client.get(url, ssl=False)\n",
+    ],
+)
+def test_verifying_or_unproven_async_and_pool_clients_are_quiet(tmp_path, source):
+    assert _both(tmp_path, source) == [[], []]
+
+
+def test_default_context_disabled_in_test_module_is_quiet(tmp_path):
+    root = tmp_path.resolve() / "tests"
+    root.mkdir()
+    path = root / "test_client.py"
+    source = (
+        "import ssl\ndef test_context():\n    ctx = ssl.create_default_context()\n"
+        "    ctx.check_hostname = False\n    ctx.verify_mode = ssl.CERT_NONE\n"
+    )
+    path.write_text(source)
+    assert [
+        row for row in scan_ctx(tmp_path.resolve(), [path]) if row["rule_id"] == "SKY-D210"
+    ] == []

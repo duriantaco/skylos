@@ -130,6 +130,7 @@ class _ModuleFacts:
     def __init__(self, path: str, source: bytes, root):
         self.path = path
         self.source = source
+        self.root = root
         self.imports: dict[str, tuple[str, str]] = {}
         self.functions: dict[str, object] = {}
         self.instances: dict[str, tuple[str, str]] = {}

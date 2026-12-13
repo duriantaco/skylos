@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import ast
 import re
 from pathlib import Path
 
 from skylos.core.grep_search_state import grep_evidence_strategy, limit_grep_evidence
-from skylos.core.safe_cache_io import read_text_no_symlink
-from skylos.core.notebook_sources import is_notebook, notebook_tree
+from skylos.core.python_name_mentions import name_mentions
 from skylos.core.python_local_bindings import local_binding_reads, module_binding_reads
+from skylos.core.python_reference_index import reference_index
 
 from skylos.core.grep_verify_common import (
     _deduplicate_grep_results,
@@ -96,50 +95,30 @@ def _parameter_contract_search(
     return _deduplicate_grep_results(results)
 
 
-_MAX_IMPORTER_BYTES = 512 * 1024
+_MAX_NAME_HITS = 2000
 _MAX_IMPORTER_FILES = 500
 
 
-def _parsed_hit_files(hits: list[str], project_root: str):
-    seen: set[str] = set()
-    for hit in hits:
-        path = _grep_line_path(hit)
-        if not path or path in seen:
+def _indexed_hit_files(hits: list[str], project_root: str):
+    for path in dict.fromkeys(_grep_line_path(hit) for hit in hits):
+        if not path:
             continue
-        seen.add(path)
         file_path = Path(path)
         if not file_path.is_absolute():
             file_path = Path(project_root) / file_path
-        source = read_text_no_symlink(
-            file_path, max_bytes=_MAX_IMPORTER_BYTES, encoding="utf-8", errors="ignore"
-        )
-        if not source:
-            continue
-        if is_notebook(file_path):
-            tree = notebook_tree(source)
-            if tree is not None:
-                yield path, tree
-            continue
-        try:
-            tree = ast.parse(source)
-        except (SyntaxError, ValueError, RecursionError):
-            continue
-        yield path, tree
+        index = reference_index(file_path)
+        if index is not None:
+            yield path, index
 
 
 def _confirmed_from_imports(
     hits: list[str], project_root: str, module_name: str, name: str
 ) -> list[str]:
     confirmed: list[str] = []
-    for path, tree in _parsed_hit_files(hits, project_root):
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.ImportFrom)
-                and node.level == 0
-                and node.module == module_name
-                and any(alias.name == name for alias in node.names)
-            ):
-                confirmed.append(f"{path}:{node.lineno}: from {module_name} import {name}")
+    for path, index in _indexed_hit_files(hits, project_root):
+        for found in index.imports.get(name, ()):
+            if found.level == 0 and found.module == module_name:
+                confirmed.append(f"{path}:{found.line}: from {module_name} import {name}")
                 break
     return confirmed
 
@@ -147,15 +126,11 @@ def _confirmed_from_imports(
 def _confirmed_qualified_references(
     hits: list[str], project_root: str, qualified: str
 ) -> list[str]:
-    confirmed: list[str] = []
-    for path, tree in _parsed_hit_files(hits, project_root):
-        for node in ast.walk(tree):
-            if _dotted_name(node) == qualified or (
-                isinstance(node, ast.Constant) and node.value == qualified
-            ):
-                confirmed.append(f"{path}:{node.lineno}: {qualified}")
-                break
-    return confirmed
+    return [
+        f"{path}:{index.dotted[qualified]}: {qualified}"
+        for path, index in _indexed_hit_files(hits, project_root)
+        if qualified in index.dotted
+    ]
 
 
 def _runs_file_as_main(grep_line: str, rel_file: str, simple_name: str) -> bool:
@@ -175,6 +150,108 @@ def _runs_file_as_main(grep_line: str, rel_file: str, simple_name: str) -> bool:
     return re.search(pattern, content) is not None
 
 
+def _hit_file(grep_line: str, project_root: str) -> Path:
+    path = Path(_grep_line_path(grep_line))
+    return path if path.is_absolute() else Path(project_root) / path
+
+
+_SIGNATURE_READS = (
+    r"inspect[.]signature|import.*\bsignature\b|\bget(full)?argspec\b"
+    r"|\bco_varnames\b|\bget_type_hints\b|\b__annotations__\b"
+)
+_INSPECT_ALIAS = r"\binspect\s+as\s+(\w+)"
+
+
+def _reads_parameter_names(project_root: str) -> bool:
+    """Whether code here could call the method that a parameter is named after."""
+    hits = _strategy_search(
+        "references",
+        f"{_SIGNATURE_READS}|{_INSPECT_ALIAS}",
+        project_root,
+        use_regex=True,
+        include_globs=["*.py"],
+        max_results=_MAX_NAME_HITS,
+    )
+    for hit in hits:
+        content = _grep_line_content(hit)
+        if re.search(_SIGNATURE_READS, content):
+            return True
+        alias = re.search(_INSPECT_ALIAS, content)
+        if alias:
+            index = reference_index(_hit_file(hit, project_root))
+            if index is None or f"{alias[1]}.signature" in index.dotted:
+                return True
+    return False
+
+
+def _elsewhere_check(finding: dict, project_root: str):
+    """Build ``check(hit)``: the line spells the name but means something else."""
+    name = str(finding.get("simple_name") or finding.get("name") or "")
+    own_file = name_mentions(str(finding.get("file") or ""))
+    line = finding.get("line")
+    if (
+        own_file is None
+        or not isinstance(line, int)
+        or own_file.inside_function(line)
+    ):
+        # A nested definition is itself one of the function's own names.
+        return lambda _hit: False
+    kind = finding.get("type")
+    reads_signatures = kind == "method" and _reads_parameter_names(project_root)
+
+    def check(hit: str) -> bool:
+        number = _grep_line_number(hit)
+        path = _hit_file(hit, project_root)
+        if number is None or path.suffix.lower() not in (".py", ".pyi"):
+            return False
+        mentions = name_mentions(str(path))
+        return mentions is not None and mentions.elsewhere(
+            name, number, parameters=kind != "function", reads_signatures=reads_signatures
+        )
+
+    return check
+
+
+def _usages_of_name(
+    hits: list[str], finding: dict, project_root: str, limit: int
+) -> tuple[bool, list[str]]:
+    """Whether only definitions were found, and at most ``limit + 1`` usages."""
+    definitions, candidates = filter_grep_results(hits, finding)
+    means_something_else = _elsewhere_check(finding, project_root)
+    usages = []
+    for hit in candidates:
+        if means_something_else(hit):
+            continue
+        usages.append(hit)
+        if len(usages) > limit:
+            break
+    return bool(definitions) and not usages, usages
+
+
+def _name_references(
+    finding: dict, project_root: str, simple_name: str, limit: int
+) -> tuple[bool, list[str]]:
+    """Code that uses the name, however many comments and strings spell it."""
+    hits = _strategy_search(
+        "references",
+        rf"\b{simple_name}\b",
+        project_root,
+        use_regex=True,
+        include_globs=_PYTHON_REFERENCE_GLOBS,
+        max_results=_MAX_NAME_HITS,
+    )
+    hits = [
+        hit
+        for hit in hits or []
+        if not is_substring_match(hit, simple_name)
+        and _is_python_source_reference(hit, simple_name)
+    ]
+    hits = _filter_other_owner_same_method_calls(hits, finding)
+    if finding.get("attribute_reads_resolved"):
+        hits = [hit for hit in hits if not _only_attribute_reads(hit, simple_name)]
+    return _usages_of_name(hits, finding, project_root, limit)
+
+
 def _only_attribute_reads(grep_line: str, simple_name: str) -> bool:
     """Every occurrence on this analysed source line is ``something.NAME``.
 
@@ -191,17 +268,6 @@ def _only_attribute_reads(grep_line: str, simple_name: str) -> bool:
         if not content[: match.start()].rstrip().endswith("."):
             return False
     return found
-
-
-def _dotted_name(node: ast.AST) -> str | None:
-    parts: list[str] = []
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    if not parts or not isinstance(node, ast.Name):
-        return None
-    parts.append(node.id)
-    return ".".join(reversed(parts))
 
 
 def _local_variable_evidence(
@@ -294,19 +360,15 @@ def _confirmed_name_imports(
     tails = {candidate.rsplit(".", 1)[-1] for candidate in module_names}
     confirmed: list[str] = []
     parsed: set[str] = set()
-    for path, tree in _parsed_hit_files(hits, project_root):
+    for path, index in _indexed_hit_files(hits, project_root):
         parsed.add(path)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.ImportFrom):
-                continue
-            if not any(alias.name == name for alias in node.names):
-                continue
-            if node.module is None:
+        for found in index.imports.get(name, ()):
+            if found.module is None:
                 if not is_package:
                     continue
-            elif node.module.rsplit(".", 1)[-1] not in tails:
+            elif found.module.rsplit(".", 1)[-1] not in tails:
                 continue
-            confirmed.append(f"{path}:{node.lineno}: import {name}")
+            confirmed.append(f"{path}:{found.line}: import {name}")
             break
     confirmed.extend(hit for hit in hits if _grep_line_path(hit) not in parsed)
     return confirmed
@@ -441,7 +503,6 @@ def multi_strategy_search(
     if kind == "variable" and file_path and finding.get("module_scoped_name"):
         module_reads = module_binding_reads(file_path, simple_name)
 
-    boundary_pattern = rf"\b{simple_name}\b"
     if module_reads is not None:
         usages = _module_scoped_references(
             finding,
@@ -456,35 +517,17 @@ def multi_strategy_search(
                 usages, max_per_strategy, strategy="references"
             )
     elif kind != "import":
-        refs = _strategy_search(
-            "references",
-            boundary_pattern,
-            project_root,
-            use_regex=True,
-            include_globs=_PYTHON_REFERENCE_GLOBS,
-            max_results=max_per_strategy * 2,
+        only_defined, usages = _name_references(
+            finding, project_root, simple_name, max_per_strategy
         )
-        if refs:
-            refs = [
-                r
-                for r in refs
-                if not is_substring_match(r, simple_name)
-                and _is_python_source_reference(r, simple_name)
+        if usages:
+            results["references"] = limit_grep_evidence(
+                usages, max_per_strategy, strategy="references"
+            )
+        elif only_defined:
+            results["references_definition_only"] = [
+                "(only the definition itself found, no usages)"
             ]
-            refs = _filter_other_owner_same_method_calls(refs, finding)
-            if finding.get("attribute_reads_resolved"):
-                refs = [
-                    ref for ref in refs if not _only_attribute_reads(ref, simple_name)
-                ]
-            _defs, usages = filter_grep_results(refs, finding)
-            if usages:
-                results["references"] = limit_grep_evidence(
-                    usages, max_per_strategy, strategy="references"
-                )
-            elif _defs:
-                results["references_definition_only"] = [
-                    "(only the definition itself found, no usages)"
-                ]
 
     if _should_early_exit():
         return _deduplicate_grep_results(results)

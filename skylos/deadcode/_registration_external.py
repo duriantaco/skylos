@@ -311,7 +311,7 @@ def _registers_parameter(
     if param is None:
         return False
     carriers = {param}
-    for stmt in node.body:
+    for stmt in _own_body_nodes(node):
         if isinstance(stmt, _FUNCTION_NODES) and _mentions(stmt, {param}):
             carriers.add(stmt.name)
             for decorator in stmt.decorator_list:
@@ -341,7 +341,7 @@ def _forwards_registration(
     if _registers_parameter(node, scope, state):
         return True
     returned = _returned_local_function_names(node)
-    for stmt in node.body:
+    for stmt in _own_body_nodes(node):
         if isinstance(stmt, _FUNCTION_NODES) and stmt.name in returned:
             if _registers_parameter(stmt, scope, state):
                 return True

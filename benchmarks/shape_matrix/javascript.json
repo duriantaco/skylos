@@ -1,0 +1,233 @@
+{
+  "language": "javascript",
+  "file": "{cell}.js",
+  "extra_files": {
+    "package.json": "{\"name\": \"app\"}\n"
+  },
+  "program": "const express = require('express');\nconst fs = require('fs');\nconst path = require('path');\nconst axios = require('axios');\nconst mysql = require('mysql2');\nconst { exec } = require('child_process');\n\nconst app = express();\nconst db = mysql.createConnection({});\nconst ALLOWED = ['a', 'b'];\n\napp.get('/{cell}', (req, res) => {\n{body}\n});\n",
+  "indent": "  ",
+  "use_prefix": "",
+  "uses": {
+    "read_file": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "res.send(fs.readFileSync(x));"
+    },
+    "read_in_folder": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "res.send(fs.readFileSync(path.join('/srv', x)));"
+    },
+    "redirect": {
+      "rules": [
+        "SKY-D230"
+      ],
+      "code": "res.redirect(x);"
+    },
+    "fetch_url": {
+      "rules": [
+        "SKY-D216"
+      ],
+      "code": "axios.get(x).then((r) => res.send(r.data));"
+    },
+    "run_shell": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "exec('ls ' + x);"
+    },
+    "run_sql": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "db.query(\"SELECT * FROM t WHERE n = '\" + x + \"'\");"
+    }
+  },
+  "shapes": {
+    "direct": {
+      "report": true,
+      "code": [
+        "const x = req.query.v;"
+      ]
+    },
+    "or_default": {
+      "report": true,
+      "code": [
+        "const x = req.query.v || 'd';"
+      ]
+    },
+    "nullish_default": {
+      "report": true,
+      "code": [
+        "const x = req.query.v ?? 'd';"
+      ]
+    },
+    "ternary_on_other_fact": {
+      "report": true,
+      "code": [
+        "const x = app.locals.on ? req.query.v : 'd';"
+      ]
+    },
+    "ternary_wrong_way_round": {
+      "report": true,
+      "code": [
+        "const v = req.query.v;",
+        "const x = !ALLOWED.includes(v) ? v : 'a';"
+      ]
+    },
+    "destructured": {
+      "report": true,
+      "code": [
+        "const { v: x } = req.query;"
+      ]
+    },
+    "destructured_default": {
+      "report": true,
+      "code": [
+        "const { v: x = 'd' } = req.query;"
+      ]
+    },
+    "augmented": {
+      "report": true,
+      "code": [
+        "let x = req.query.v;",
+        "x += '/b';"
+      ]
+    },
+    "augmented_from_empty": {
+      "report": true,
+      "code": [
+        "let x = '';",
+        "x += req.query.v;"
+      ]
+    },
+    "default_when_empty": {
+      "report": true,
+      "code": [
+        "let x = req.query.v;",
+        "if (!x) { x = 'd'; }"
+      ]
+    },
+    "set_in_branch": {
+      "report": true,
+      "code": [
+        "let x = 'd';",
+        "if (app.locals.on) { x = req.query.v; }"
+      ]
+    },
+    "set_in_try": {
+      "report": true,
+      "code": [
+        "let x;",
+        "try { x = req.query.v; } catch (e) { x = 'd'; }"
+      ]
+    },
+    "template_literal": {
+      "report": true,
+      "code": [
+        "const x = `${req.query.v}/b`;"
+      ]
+    },
+    "string_of_default": {
+      "report": true,
+      "code": [
+        "const x = String(req.query.v || 'd');"
+      ]
+    },
+    "default_then_trim": {
+      "report": true,
+      "code": [
+        "const x = (req.query.v || 'd').trim();"
+      ]
+    },
+    "check_only_logs": {
+      "report": true,
+      "code": [
+        "const x = req.query.v;",
+        "if (!ALLOWED.includes(x)) { console.log('unexpected'); }"
+      ]
+    },
+    "check_uses_other_branch": {
+      "report": true,
+      "code": [
+        "const x = req.query.v;",
+        "if (!ALLOWED.includes(x)) {",
+        "  @",
+        "}"
+      ]
+    },
+    "constant": {
+      "report": false,
+      "code": [
+        "const x = 'd';"
+      ]
+    },
+    "overwritten": {
+      "report": false,
+      "code": [
+        "let x = req.query.v;",
+        "x = 'd';"
+      ]
+    },
+    "allowlist_return": {
+      "report": false,
+      "code": [
+        "const x = req.query.v;",
+        "if (!ALLOWED.includes(x)) { return res.status(400).end(); }"
+      ]
+    },
+    "allowlist_throw": {
+      "report": false,
+      "code": [
+        "const x = req.query.v;",
+        "if (!ALLOWED.includes(x)) { throw new Error('bad'); }"
+      ]
+    },
+    "allowlist_inside": {
+      "report": false,
+      "code": [
+        "const x = req.query.v;",
+        "if (ALLOWED.includes(x)) {",
+        "  @",
+        "}"
+      ]
+    },
+    "ternary_allowlist": {
+      "report": false,
+      "code": [
+        "const v = req.query.v;",
+        "const x = ALLOWED.includes(v) ? v : 'a';"
+      ]
+    },
+    "and_constant": {
+      "report": false,
+      "code": [
+        "const x = req.query.v && 'd';"
+      ]
+    },
+    "lookup_with_default": {
+      "report": false,
+      "code": [
+        "const x = { a: '1' }[req.query.v] || '2';"
+      ]
+    },
+    "number": {
+      "report": false,
+      "code": [
+        "const x = String(Number(req.query.v));"
+      ]
+    },
+    "ternary_picks_constants": {
+      "report": false,
+      "code": [
+        "const x = req.query.v === 'z' ? 'a' : 'd';"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [],
+    "false_alarm": []
+  }
+}

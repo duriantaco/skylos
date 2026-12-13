@@ -85,6 +85,14 @@ _TIMING_SECRET_NAME_RE = re.compile(
     r"(?:hmac|webhook_sig|expected_sig|expected_mac|expected_token|api_?key|auth_token|csrf_token|bearer_token|secret_token|secret_key|signing_secret|client_secret|password_hash|session_token|verify_token|\bsignature\b)",
     re.I,
 )
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# A secret's identifier, count, length or kind is not the secret itself.
+_NON_SECRET_LAST_SEGMENTS = frozenset(
+    {"id", "ids", "count", "kind", "len", "length", "type", "name", "idx", "index", "version", "num"}
+)
+_INTEGER_TYPES = frozenset(
+    {"u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"}
+)
 _NON_SECRET_SIG_RE = re.compile(
     r"(?:fn|func|function|type|method|abi|file|magic|call|header|ast|ir|wasm|elf|pe)_signature|(?:checksum|file_hash|content_hash|actual_hash|upload_hash)",
     re.I,
@@ -172,6 +180,58 @@ def _is_non_timing_operand(node, source: bytes) -> bool:
     return bool(_NON_SECRET_SIG_RE.search(text))
 
 
+def _names_timing_secret(text: str) -> bool:
+    """A secret name must start an identifier or one of its ``_`` segments,
+    and the identifier must not end in an id, count, length or kind segment:
+    ``api_key_id`` and ``myhmac`` are not secrets, ``expected_hmac`` is."""
+    for ident in _IDENT_RE.findall(text):
+        if ident.lower().rsplit("_", 1)[-1] in _NON_SECRET_LAST_SEGMENTS:
+            continue
+        for match in _TIMING_SECRET_NAME_RE.finditer(ident):
+            if match.start() == 0 or ident[match.start() - 1] == "_":
+                return True
+    return False
+
+
+def _integer_parameter(node, source: bytes) -> bool:
+    """An operand that is a parameter of the enclosing function declared with
+    an integer type holds a number, not secret bytes or text."""
+    if node is None or node.type != "identifier":
+        return False
+    func = node.parent
+    while func is not None and func.type != "function_item":
+        func = func.parent
+    if func is None:
+        return False
+    name = node_text(node, source)
+    if _rebinds(func.child_by_field_name("body"), name, source):
+        return False
+    return _parameter_type(func, name, source) in _INTEGER_TYPES
+
+
+def _parameter_type(func, name: str, source: bytes) -> str:
+    params = func.child_by_field_name("parameters")
+    for param in params.named_children if params is not None else ():
+        pattern = param.child_by_field_name("pattern")
+        type_node = param.child_by_field_name("type")
+        if pattern is not None and type_node is not None and node_text(pattern, source) == name:
+            return node_text(type_node, source).strip()
+    return ""
+
+
+def _rebinds(body, name: str, source: bytes) -> bool:
+    stack = [body] if body is not None else []
+    while stack:
+        curr = stack.pop()
+        if curr.type in {"let_declaration", "closure_parameters", "match_arm", "for_expression", "if_let_expression", "let_condition"}:
+            pattern = curr.child_by_field_name("pattern")
+            scope = pattern if pattern is not None else curr
+            if name in _IDENT_RE.findall(node_text(scope, source)):
+                return True
+        stack.extend(curr.named_children)
+    return False
+
+
 def _check_timing_compare(node, fctx: FileCtx, fn_ctx: FnCtx) -> dict | None:
     op = node.child_by_field_name("operator")
     if op is None or node_text(op, fctx.source) not in {"==", "!="}:
@@ -180,7 +240,9 @@ def _check_timing_compare(node, fctx: FileCtx, fn_ctx: FnCtx) -> dict | None:
     right = node.child_by_field_name("right")
     if _is_non_timing_operand(left, fctx.source) or _is_non_timing_operand(right, fctx.source):
         return None
-    if _TIMING_SECRET_NAME_RE.search(node_text(left, fctx.source)) or _TIMING_SECRET_NAME_RE.search(node_text(right, fctx.source)):
+    if _integer_parameter(left, fctx.source) or _integer_parameter(right, fctx.source):
+        return None
+    if _names_timing_secret(node_text(left, fctx.source)) or _names_timing_secret(node_text(right, fctx.source)):
         return make_finding(
             "SKY-D253",
             "MEDIUM",

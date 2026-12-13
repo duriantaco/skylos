@@ -5,10 +5,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from skylos.rules.danger._path_refute_py_sinks import (
-    match_pattern_is_const,
-    module_const_scalars,
-)
+from skylos.rules.danger._path_refute_py_sinks import match_pattern_is_const
 from skylos.rules.danger.tito_summaries import ProjectTITOIndex
 from skylos.rules.danger._tito_guards import TAINT_ALL, TAINT_CMD
 from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
@@ -178,12 +175,7 @@ def _caller_ctx_at_line(
         lc,
         dict(caller.module_consts),
         dict(caller.compiled_regexes),
-        consts={
-            name: value.value
-            for name, value in caller.bindings.stable_module_bindings().items()
-            if isinstance(value, ast.Constant)
-            and name not in caller.bindings.locals_for(caller.func)
-        },
+        consts=caller.bindings.stable_module_scalars(caller.func),
         function=caller.func,
         providers=caller.bindings,
         local_modules=tito_index.local_modules,
@@ -193,6 +185,17 @@ def _caller_ctx_at_line(
     ):
         return cctx
     return None
+
+
+def _bound_only_as_parameter(caller, name: str) -> bool:
+    if name not in caller.params:
+        return False
+    if len(caller.bindings.locals_for(caller.func).get(name, ())) != 1:
+        return False
+    return not any(
+        isinstance(node, ast.Nonlocal) and name in node.names
+        for node in ast.walk(caller.func)
+    )
 
 
 def _arg_safe_or_recursive(
@@ -228,7 +231,7 @@ def _arg_safe_or_recursive(
     if (
         not isinstance(arg, ast.Name)
         or not non_const
-        or not all(n in caller.params for n in non_const)
+        or not all(_bound_only_as_parameter(caller, n) for n in non_const)
     ):
         return False
     pidxs = sorted({caller.params.index(n) for n in non_const})
@@ -474,7 +477,9 @@ def _backtrack_helper_sink_params(helper, line: int, arg: ast.AST) -> list[int]:
                         ):
                             mutated.add(nm)
                             local_deps.pop(nm, None)
-    mod_consts = set(helper.module_consts) | set(module_const_scalars(helper.tree))
+    mod_consts = set(helper.module_consts) | set(
+        helper.bindings.stable_module_scalars(helper.func)
+    )
     raw_vars = {
         s.id
         for s in ast.walk(arg)

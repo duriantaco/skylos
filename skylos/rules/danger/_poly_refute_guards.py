@@ -9,7 +9,7 @@ from pathlib import Path
 
 from skylos.core.source_encoding import read_ecmascript_source_no_symlink
 from skylos.visitors.languages.typescript.core import TypeScriptCore
-from skylos.visitors.languages.typescript.danger import _JsBindings
+from skylos.visitors.languages.typescript.danger import js_bindings
 from skylos.visitors.languages.typescript.js_module_names import (
     JsModuleNames,
     call_arguments,
@@ -78,7 +78,7 @@ def literal_fragment(names, node):
 class TsSqlProof:
     def __init__(self, source, root):
         self.root = root
-        self.names = JsModuleNames(source, _JsBindings(root, source))
+        self.names = JsModuleNames(source, js_bindings(root, source))
         self._readonly_sets = {}
 
     @classmethod

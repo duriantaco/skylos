@@ -14,7 +14,10 @@ from skylos.rules.danger.danger_sql.write_only_collections import (
     WriteOnlyReceiver,
     write_only_methods,
 )
-from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
+from skylos.rules.danger.untrusted_sources import (
+    UntrustedSourceIndex,
+    converted_request_read,
+)
 from skylos.security.receiver_resolution import ReceiverResolver
 from skylos.rules.danger.danger_sql.class_sql_constants import project_class_constants
 
@@ -90,6 +93,29 @@ _SQL_KEYWORD_RE = re.compile(
     r"create|drop|alter|truncate|returning|limit)\b",
     re.IGNORECASE,
 )
+
+
+def _is_cursor_call(node: ast.AST) -> bool:
+    """``<connection>.cursor()`` returns a DB-API cursor, whatever its name."""
+    if isinstance(node, ast.Await):
+        node = node.value
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "cursor"
+    )
+
+
+def _entered_value(node: ast.AST) -> ast.AST:
+    """``with closing(x) as y`` binds ``x`` itself to ``y``."""
+    if (
+        isinstance(node, ast.Call)
+        and len(node.args) == 1
+        and not node.keywords
+        and _qualified_name_from_expr(node.func) in {"closing", "contextlib.closing"}
+    ):
+        return node.args[0]
+    return node
 
 
 def _constant_text_parts(node: ast.AST) -> list[str]:
@@ -1033,6 +1059,12 @@ class _SQLFlowChecker(TaintVisitor):
     def _is_numeric_call(self, node: ast.Call) -> bool:
         if self._builtin_called(node) in _NUMERIC_CALLS:
             return True
+        read = converted_request_read(node)
+        if read is not None:
+            conversion, default = read
+            return id(conversion) in self.builtin_names and (
+                default is None or self._is_sql_safe_text(default)
+            )
         return self._resolved_call_name(node.func) in _NUMERIC_MODULE_CALLS
 
     def _is_identifier_quote_call(self, node: ast.Call) -> bool:
@@ -1448,7 +1480,9 @@ class _SQLFlowChecker(TaintVisitor):
         return self._is_known_db_receiver_name(root)
 
     def _track_db_receiver_aliases(self, targets, value: ast.AST | None) -> None:
-        if value is None or not self._is_db_reference(value):
+        if value is None or not (
+            self._is_db_reference(value) or _is_cursor_call(value)
+        ):
             return
 
         for target in targets:
@@ -1987,6 +2021,16 @@ class _SQLFlowChecker(TaintVisitor):
         self._invalidate_branch_sql_bindings([node])
 
     visit_TryStar = visit_Try
+
+    def visit_With(self, node):
+        for item in node.items:
+            if isinstance(item.optional_vars, ast.Name):
+                self._track_db_receiver_aliases(
+                    [item.optional_vars], _entered_value(item.context_expr)
+                )
+        self.generic_visit(node)
+
+    visit_AsyncWith = visit_With
 
     def visit_Assign(self, node):
         self._track_db_receiver_aliases(node.targets, node.value)

@@ -688,3 +688,33 @@ def test_same_named_member_import_is_not_a_module_identity_proof(
         for row in report.get("unused_imports", [])
         if Path(row["file"]) == tmp_path / "provider.py"
     ]
+
+
+@pytest.mark.parametrize(
+    ("body", "used"),
+    [
+        ("try:\n        return config.STORAGE\n    except KeyError:\n        return None", True),
+        ("try:\n        pass\n    except config.Missing:\n        return None", True),
+        ("try:\n        pass\n    finally:\n        print(config.STORAGE)", True),
+        ("for _ in range(3):\n        print(config.STORAGE)", True),
+        ("for part in config.PARTS:\n        print(part)", True),
+        ("while True:\n        return config.STORAGE", True),
+        ("with open(config.STORAGE) as handle:\n        return handle.read()", True),
+        ("match config.STORAGE:\n        case _:\n            return 1", True),
+        ("for _ in range(3):\n        pass\n    return config.STORAGE", True),
+        ("for config in range(3):\n        print(config)", False),
+        ("try:\n        config = 1\n    finally:\n        print(config)", False),
+        ("with open('x') as config:\n        return config.read()", False),
+    ],
+)
+def test_reads_inside_a_functions_compound_statements(tmp_path, body, used):
+    (tmp_path / "storage").mkdir()
+    (tmp_path / "settings.py").write_text("STORAGE = 'x'\nPARTS = []\n")
+    (tmp_path / "storage/_implementation.py").write_text("import settings as config\n")
+    (tmp_path / "storage/__init__.py").write_text(
+        f"from ._implementation import *\n\n\ndef choose():\n    {body}\n"
+    )
+    (tmp_path / "app.py").write_text("from storage import choose\n\nprint(choose())\n")
+    report = json.loads(analyze(str(tmp_path), conf=60, grep_cache=False))
+    unused = {Path(item["file"]).name for item in report["unused_imports"]}
+    assert ("_implementation.py" not in unused) is used

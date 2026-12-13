@@ -7,7 +7,7 @@ severity_note: >-
   module has state-changing routes that nothing authenticates: MEDIUM, or
   HIGH when one of those routes performs a privileged action. Every other
   finding is HIGH.
-languages: [Python]
+languages: [Python, Java]
 gate:
   full: counted
 cwe: [CWE-942]
@@ -60,6 +60,60 @@ not_flagged_example:
     wildcard is used without `allow_credentials=True`, so browsers send no
     cookies, and the app has no state-changing route a page could call.
 
+more_examples:
+  - flagged:
+      language: java
+      filename: src/main/java/com/example/web/CorsFilter.java
+      expect_line: 14
+      code: |
+        package com.example.web;
+
+        import java.io.IOException;
+        import javax.servlet.*;
+        import javax.servlet.http.HttpServletRequest;
+        import javax.servlet.http.HttpServletResponse;
+
+        public class CorsFilter implements Filter {
+            public void doFilter(ServletRequest request, ServletResponse response,
+                    FilterChain chain) throws IOException, ServletException {
+                HttpServletRequest req = (HttpServletRequest) request;
+                HttpServletResponse resp = (HttpServletResponse) response;
+                resp.setHeader("Access-Control-Allow-Credentials", "true");
+                resp.setHeader("Access-Control-Allow-Origin", req.getHeader("Origin"));
+                chain.doFilter(request, response);
+            }
+        }
+    not_flagged:
+      language: java
+      filename: src/main/java/com/example/web/CorsFilter.java
+      code: |
+        package com.example.web;
+
+        import java.io.IOException;
+        import java.util.Set;
+        import javax.servlet.*;
+        import javax.servlet.http.HttpServletRequest;
+        import javax.servlet.http.HttpServletResponse;
+
+        public class CorsFilter implements Filter {
+            private static final Set<String> ALLOWED = Set.of("https://app.example.com");
+
+            public void doFilter(ServletRequest request, ServletResponse response,
+                    FilterChain chain) throws IOException, ServletException {
+                HttpServletRequest req = (HttpServletRequest) request;
+                HttpServletResponse resp = (HttpServletResponse) response;
+                String origin = req.getHeader("Origin");
+                if (ALLOWED.contains(origin)) {
+                    resp.setHeader("Access-Control-Allow-Origin", origin);
+                    resp.setHeader("Access-Control-Allow-Credentials", "true");
+                }
+                chain.doFilter(request, response);
+            }
+        }
+      why: >-
+        The Origin is echoed only after it is found in a fixed allowlist, so
+        other sites never get credentialed access.
+
 how_skylos_decides:
   - >-
     Runs with `--danger` on Python files that mention `cors`, `origins` or
@@ -91,8 +145,19 @@ how_skylos_decides:
     in `test`, `tests` or `corpus` folders, and `test_*.py` or `*_test.py`
     files, are not searched for such routes.
     TypeScript and JavaScript `cors({ origin: "*" })` is SKY-D247.
+  - >-
+    In Java it reports a servlet response (a variable declared as
+    `HttpServletResponse`) whose `setHeader` or `addHeader` writes
+    `Access-Control-Allow-Origin` with the request's `Origin` header, read
+    directly or through a local assigned once, when the same method sets
+    `Access-Control-Allow-Credentials` to `"true"`. Any other read of the
+    Origin or of that local in the method (an allowlist lookup, a prefix
+    test, a reset) keeps it quiet, as does an echo without credentials.
+    Spring `CorsConfiguration` and `@CrossOrigin` are not checked.
 
 source_refs:
+  - path: skylos/visitors/languages/java/cors_policy.py
+    symbol: "def check_reflected_cors("
   - path: skylos/rules/danger/danger_cors/cors_flow.py
     symbol: "def _check_reflected_origin"
   - path: skylos/rules/danger/danger_cors/cors_flow.py

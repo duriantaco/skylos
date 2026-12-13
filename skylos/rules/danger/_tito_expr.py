@@ -18,9 +18,7 @@ from skylos.rules.danger._tito_guards import (
     TAINT_SQL,
     TAINT_SSRF,
     TAINT_SSTI,
-    TAINT_XSS,
     URL_QUOTE_SANITIZERS,
-    XSS_SANITIZERS,
     _guarded_var_and_bits,
     _is_fixed_host_string,
     negated_strip_regex_cleared_bits,
@@ -137,7 +135,6 @@ _CALL_PROVIDERS = (
     SAFE_FULL_SANITIZERS
     | PATH_SANITIZERS
     | URL_QUOTE_SANITIZERS
-    | XSS_SANITIZERS
     | SQL_IDENT_SANITIZERS
     | _PATH_WRAP_FUNCS
     | _PASSTHROUGH_BUILTINS
@@ -242,7 +239,6 @@ def _eval_builtin_sanitizer(
         (fn_name in {"shlex.quote", "shlex.join"}, TAINT_CMD),
         (fn_name in PATH_SANITIZERS, TAINT_PATH),
         (fn_name in URL_QUOTE_SANITIZERS, TAINT_SSRF),
-        (fn_name in XSS_SANITIZERS, TAINT_XSS),
         (fn_name in SQL_IDENT_SANITIZERS, TAINT_SQL),
     )
     for matches, bit in single_clear:

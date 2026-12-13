@@ -103,21 +103,87 @@ def answer(question):
     assert "SKY-D267" not in _rule_ids(findings)
 
 
-def test_agent_executor_without_iteration_cap_flags_d267(tmp_path):
-    findings = _scan_one(
-        tmp_path,
-        "agent_no_iteration_cap.py",
-        """
-from langchain.agents import initialize_agent
+def test_agent_executor_flags_d267_only_when_its_cap_is_removed(tmp_path):
+    """LangChain's ``AgentExecutor.max_iterations`` defaults to 15."""
+    code = """
+from langchain.agents import AgentExecutor, initialize_agent
 
-def build_agent(tools, llm):
+def default(tools, llm):
     return initialize_agent(tools, llm)
-""",
-    )
 
-    d267 = _d267_findings(findings)
-    assert d267
+def removed(tools, llm):
+    return initialize_agent(tools, llm, max_iterations=None)
+
+def removed_but_timed(agent, tools):
+    return AgentExecutor(agent=agent, tools=tools, max_iterations=None, max_execution_time=60)
+"""
+    d267 = _d267_findings(_scan_one(tmp_path, "agent_caps.py", code))
+    assert [item["line"] for item in d267] == [8]
     assert "no iteration or time cap" in d267[0]["message"]
+
+
+SDK_TIMEOUTS = """
+import anthropic
+from langchain_openai import ChatOpenAI
+from litellm import completion
+from openai import OpenAI
+
+claude = anthropic.Anthropic()
+gpt = OpenAI(timeout=None)
+wrapped = ChatOpenAI(max_tokens=300)
+
+def by_default(messages):
+    return claude.messages.create(model="m", max_tokens=100, messages=messages)
+
+def call_without(messages):
+    return claude.messages.create(model="m", max_tokens=100, messages=messages, timeout=None)
+
+def client_without(messages):
+    return gpt.chat.completions.create(model="m", max_tokens=100, messages=messages)
+
+def other_sdk(messages):
+    return completion(model="m", max_tokens=100, messages=messages)
+
+def through_langchain(question):
+    return wrapped.invoke(question)
+
+def no_tokens(messages):
+    return OpenAI().responses.create(model="m", input=messages) or claude.messages.create(model="m", messages=messages)
+"""
+
+
+def test_a_missing_timeout_counts_only_when_the_sdk_has_no_default(tmp_path):
+    found = _d267_findings(_scan_one(tmp_path, "sdk.py", SDK_TIMEOUTS))
+    assert sorted(item["line"] for item in found) == [15, 18, 21, 24, 27]
+
+
+def test_limits_of_a_client_built_elsewhere_are_not_claimed_missing(tmp_path):
+    code = """
+import langchain
+
+def answer(chain, llm, question):
+    return chain.invoke(question), llm.invoke(question)
+
+def poll(llm):
+    while True:
+        llm.invoke("next")
+"""
+    found = _d267_findings(_scan_one(tmp_path, "given.py", code))
+    assert [item["line"] for item in found] == [9]
+    assert "unbounded loop" in found[0]["message"]
+    assert "no max token limit" not in found[0]["message"]
+
+
+def test_running_cost_is_not_a_risk_of_test_code(tmp_path):
+    code = """
+from litellm import completion
+
+def test_answer():
+    assert completion(model="m", messages=[])
+"""
+    (tmp_path / "tests").mkdir()
+    assert _d267_findings(_scan_one(tmp_path, "tests/test_answer.py", code)) == []
+    assert _d267_findings(_scan_one(tmp_path, "answer.py", code))
 
 
 def test_agent_executor_with_iteration_cap_is_not_d267(tmp_path):

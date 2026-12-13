@@ -50,7 +50,10 @@ from skylos.rules.danger.danger_fs.closed_world import (
     _is_python_source,
     is_helper_parameter_finding,
 )
+from skylos.rules.danger.danger_fs.filename_match import names_when
 from skylos.rules.danger.danger_fs.path_flow import (
+    HTTP_HANDLER_ATTRS,
+    HTTP_HANDLER_BASES,
     _allowlist_names,
     polarity_names,
     _commonpath_elements,
@@ -62,6 +65,12 @@ from skylos.rules.danger.module_namespace import (
     module_rebinding,
 )
 from skylos.rules.danger.import_proof import provider_binding_is_stable
+from skylos.rules.danger.request_reads import request_text_read
+from skylos.rules.danger.terminal_prompt import (
+    TERMINAL_INPUT_CALLS,
+    is_terminal_prompt,
+    replaces_terminal_input,
+)
 from skylos.rules.danger.untrusted_sources import (
     REQUEST_ANNOTATIONS,
     REQUEST_NAMES,
@@ -88,6 +97,10 @@ TRAVERSAL_RULE = "SKY-D215"
 ALLOWLIST_CHECK = "is checked against a constant allowlist"
 CONTAINMENT_CHECK = "is checked to stay inside a base directory"
 PATTERN_CHECK = "fully matches a pattern of filename characters"
+CHARACTER_CHECK = "passes a letters-and-digits test"
+# str predicates that are False for "" and for any text holding a separator,
+# a dot or a drive colon.
+_FILENAME_CHARACTER_TESTS = frozenset({"isalnum", "isalpha", "isdigit", "isdecimal", "isnumeric", "isidentifier"})
 _PATH_CONSTRUCTORS = frozenset({"pathlib.Path", "pathlib.PosixPath", "pathlib.WindowsPath"})
 _REALPATH_FUNCTIONS = frozenset({"os.path.realpath", "posixpath.realpath", "ntpath.realpath"})
 _COMMONPATH_FUNCTIONS = frozenset({"os.path.commonpath", "posixpath.commonpath", "ntpath.commonpath"})
@@ -183,12 +196,6 @@ _ARCHIVE_TYPES = frozenset(
 _ARCHIVE_MEMBER_METHODS = frozenset(
     {"namelist", "infolist", "getinfo", "getmembers", "getnames", "getmember", "next"}
 )
-_HTTP_HANDLER_BASES = frozenset(
-    {"http.server.BaseHTTPRequestHandler", "http.server.SimpleHTTPRequestHandler",
-     "http.server.CGIHTTPRequestHandler", "socketserver.BaseRequestHandler",
-     "socketserver.StreamRequestHandler", "socketserver.DatagramRequestHandler"}
-)  # fmt: skip
-_HTTP_HANDLER_ATTRS = frozenset({"path", "headers", "rfile", "requestline", "raw_requestline", "request"})
 _TORNADO_HANDLER_BASES = frozenset({"tornado.web.RequestHandler"})
 _TORNADO_ARGUMENT_METHODS = frozenset(
     {"get_argument", "get_arguments", "get_query_argument", "get_query_arguments",
@@ -698,12 +705,41 @@ class _Scope:
         self.binds.setdefault(name, []).append(bind)
 
 
+def _stable_text(item):
+    """Text naming ``item`` by source file, location and spelling, never by
+    memory address or the interpreter's per-process string hash seed."""
+    if isinstance(item, _V):
+        return item._stable_text
+    if item is None or isinstance(item, (bool, int, str)):
+        return repr(item)
+    if isinstance(item, ast.AST):
+        return (
+            f"{type(item).__name__}@{getattr(item, 'lineno', '')}:"
+            f"{getattr(item, 'col_offset', '')}-{getattr(item, 'end_lineno', '')}:"
+            f"{getattr(item, 'end_col_offset', '')}"
+        )
+    if isinstance(item, tuple):
+        return "(" + ",".join(_stable_text(part) for part in item) + ")"
+    if isinstance(item, frozenset):
+        return "{" + ",".join(sorted(_stable_text(part) for part in item)) + "}"
+    rel = getattr(item, "rel", None)
+    if isinstance(rel, str):
+        return "unit:" + rel
+    return type(item).__name__
+
+
 @dataclass(frozen=True)
 class _V:
     """A value a receiver or callee may hold: a project function (``fn``),
     class (``cls``), instance (``inst``), module (``mod``), partial
     (``partial``), the ``super()`` proxy, or an external dotted name
-    (``ext``, ``extinst`` for a call result, ``extattr`` for its attribute)."""
+    (``ext``, ``extinst`` for a call result, ``extattr`` for its attribute).
+
+    Equality keeps object identity for units and nodes. The hash comes from
+    source locations and names instead, so a set of values iterates in the
+    same order in every run: tracing visits these sets under work budgets
+    and keeps the first chains it finds, and an address- or seed-dependent
+    order made verdicts and reported sources differ between runs."""
 
     kind: str
     unit: object = None
@@ -711,6 +747,17 @@ class _V:
     name: str = ""
     bound: bool = False
     extra: tuple = ()
+    _stable_text: str = field(default="", init=False, repr=False, compare=False)
+    _stable_hash: int = field(default=0, init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        text = _stable_text((self.kind, self.unit, self.node, self.name, self.bound, self.extra))
+        digest = hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=8).digest()
+        object.__setattr__(self, "_stable_text", text)
+        object.__setattr__(self, "_stable_hash", int.from_bytes(digest, "big"))
+
+    def __hash__(self):
+        return self._stable_hash
 
 
 @dataclass(eq=False)
@@ -958,6 +1005,53 @@ def _filename_allowlist_value(value):
         and value not in {"", ".", ".."}
         and not any(char in value for char in "/\\:\x00")
     )
+
+
+def _character_test_subject(call):
+    """The name a call like ``name.isalnum()`` or
+    ``name.replace("_", "").isalnum()`` tests, or None. Only ``-`` and ``_``
+    may be removed before the test, so every character of ``name`` is a
+    letter, a digit, ``-`` or ``_`` when it returns True."""
+    if (
+        not isinstance(call, ast.Call)
+        or not isinstance(call.func, ast.Attribute)
+        or call.func.attr not in _FILENAME_CHARACTER_TESTS
+        or call.args
+        or call.keywords
+    ):
+        return None
+    subject = call.func.value
+    while isinstance(subject, ast.Call):
+        func = subject.func
+        if (
+            not isinstance(func, ast.Attribute)
+            or func.attr != "replace"
+            or subject.keywords
+            or len(subject.args) != 2
+            or not all(isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in subject.args)
+            or not subject.args[0].value
+            or not set(subject.args[0].value) <= {"-", "_"}
+            or subject.args[1].value
+        ):
+            return None
+        subject = func.value
+    return subject if isinstance(subject, ast.Name) else None
+
+
+def _int_literal(node):
+    """The value of an int literal such as ``2`` or ``-1``, else None."""
+    sign = 1
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        sign, node = -1, node.operand
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return sign * node.value
+    return None
+
+
+def _guards_body(unit, statement, node):
+    """``node`` runs inside the body of the ``if`` ``statement``."""
+    body = {id(item) for item in getattr(statement, "body", ())}
+    return any(id(ancestor) in body for ancestor in unit.ancestors(node)) or id(node) in body
 
 
 def _mutable_literal(node):
@@ -1254,6 +1348,7 @@ class _Project:
         self._import_maps = {}
         self._launch = None
         self._operator_stdin = None
+        self._operator_prompts = None
         self._constant_tables = {}
         self._store_cache = {}
         self._returned = {}
@@ -1937,8 +2032,23 @@ class _Project:
                 result |= values
             return frozenset(result)
         if level:
-            return None
+            return self._namespace_submodule(unit, module, member, level)
         return frozenset({_V("ext", name=f"{module}.{member}")})
+
+    def _namespace_submodule(self, unit, module, member, level):
+        """``from . import views`` in a folder without ``__init__.py`` (an
+        implicit namespace package) can only import the submodule itself."""
+        package = unit.path.parent
+        for _ in range(level - 1):
+            package = package.parent
+        if module:
+            package = package.joinpath(*module.split("."))
+        if (package / "__init__.py").exists() or package.with_name(package.name + ".py").exists():
+            return None
+        submodules = self._units_at(package / member)
+        if not submodules:
+            return None
+        return frozenset(_V("mod", sub) for sub in submodules)
 
     def module_member(self, target, name, depth):
         if depth > _MAX_VALUE_DEPTH:
@@ -3173,7 +3283,10 @@ class _Project:
                 continue
             for call, scope in unit.calls:
                 values = self.values(unit, scope, call.func)
-                if not values or not any(value.kind == "ext" and value.name in _PROCESS_LAUNCHES for value in values):
+                if not _feeds_process_input(call) and not any(
+                    value.kind == "ext" and value.name in _PROCESS_LAUNCHES
+                    for value in values or ()
+                ):
                     continue
                 for argument in [*call.args, *[keyword.value for keyword in call.keywords]]:
                     tracer.work = 0
@@ -3351,6 +3464,26 @@ class _Project:
                     return False
         self._operator_stdin = True
         return True
+
+    def operator_prompts(self):
+        """``input("File: ")`` is answered by whoever runs the program.
+
+        The web or tool entry points that make a bare stdin read ambiguous do
+        not matter here: a remote caller never sees the terminal. Replaced
+        input, or a launch that feeds untrusted data to another program,
+        leaves the source untrusted."""
+        if self._operator_prompts is None:
+            self._operator_prompts = (
+                self.complete
+                and not self.truncated
+                and not any(
+                    replaces_terminal_input(unit.tree)
+                    for unit in self.units
+                    if not unit.is_test
+                )
+                and not self.launches_with_untrusted_arguments()
+            )
+        return self._operator_prompts
 
     def _cli_decorator(self, unit, fn, decorator):
         """A ``@<group>.command`` decorator is a command line when the group
@@ -3837,6 +3970,9 @@ class _Tracer:
                 "passes a body-proven filename check": self._filename_equality_guard,
                 PATTERN_CHECK: self._filename_pattern_guard,
                 ALLOWLIST_CHECK: self._filename_allowlist_guard,
+                CHARACTER_CHECK: lambda u, s, statement, n: self._filename_character_guard(
+                    u, s, statement, n, _guards_body(u, statement, node)
+                ),
             }
             if guard is not None and guard[1][0] in proofs:
                 if not any(
@@ -4220,6 +4356,12 @@ class _Tracer:
                 check = self._branch_check(unit, scope, node.test, name)
                 if check is not None:
                     return node, check
+                if (
+                    self.filename_proofs
+                    and self._filename_character_guard(unit, scope, node, name, True)
+                    is not None
+                ):
+                    return node, (CHARACTER_CHECK, SAFE)
             for block in ("body", "orelse", "finalbody"):
                 statements = getattr(node, block, None)
                 if isinstance(statements, list) and child in statements:
@@ -4264,6 +4406,12 @@ class _Tracer:
                 is not None
             ):
                 return PATTERN_CHECK, SAFE
+            if (
+                self.filename_proofs
+                and self._filename_character_guard(unit, scope, statement, name, False)
+                is not None
+            ):
+                return CHARACTER_CHECK, SAFE
             if name in self._allowlisted(unit, scope, statement.test, False):
                 return ALLOWLIST_CHECK, SAFE
             status = self._contained(unit, scope, statement.test, False, name)
@@ -4953,7 +5101,7 @@ class _Tracer:
         base = node.value
         owner_class = self._self_class(unit, scope, base)
         if owner_class is not None:
-            if node.attr in _HTTP_HANDLER_ATTRS and self.project._class_extends(owner_class, _HTTP_HANDLER_BASES):
+            if node.attr in HTTP_HANDLER_ATTRS and self.project._class_extends(owner_class, HTTP_HANDLER_BASES):
                 return UNTRUSTED, f"HTTP request `self.{node.attr}` of `{owner_class.name}`"
             if node.attr in {"path_args", "path_kwargs"} and self.project._class_extends(owner_class, _TORNADO_HANDLER_BASES):
                 return UNTRUSTED, f"URL arguments `self.{node.attr}` of `{owner_class.name}`"
@@ -4967,8 +5115,60 @@ class _Tracer:
             return self._environment(unit, node, node.slice)
         if self.project.constant_table(unit, scope, node.value):
             return _Facts.leaf(SAFE, _step(unit, node, f"entry of constant table `{_describe(node.value)}`"))
+        if self.rule == TRAVERSAL_RULE and self._posix_final_segment(unit, scope, node):
+            return _Facts.leaf(SAFE, _step(unit, node, f"`{_describe(node)}` keeps only the final path component"))
         base = self._gateway_item(unit, node, self.trace(unit, scope, node.value, env), node.slice)
         return base.then(_step(unit, node, f"item of `{_describe(node.value)}`"))
+
+    def _dict_display(self, unit, scope, expr):
+        """``expr`` is a dict display, a constant module table, or a
+        function-local name that every binding sets to a dict display."""
+        if isinstance(expr, (ast.Dict, ast.DictComp)) or self.project.constant_table(unit, scope, expr):
+            return True
+        if not isinstance(expr, ast.Name):
+            return False
+        found = unit.lookup(scope, expr.id)
+        if found is None:
+            return False
+        owner, binds = found
+        return (
+            owner.kind == "function"
+            and bool(binds)
+            and all(
+                bind.kind == "assign" and isinstance(bind.value, (ast.Dict, ast.DictComp))
+                for bind in binds
+            )
+        )
+
+    def _posix_final_segment(self, unit, scope, node):
+        """``text.split("/")[-1]``, ``text.rsplit("/", 1)[-1]`` or
+        ``text.rpartition("/")[2]``: the text after the last ``/``, which is
+        what ``posixpath.basename`` returns and is trusted the same way."""
+        call = node.value
+        if (
+            not isinstance(call, ast.Call)
+            or not isinstance(call.func, ast.Attribute)
+            or call.keywords
+            or not call.args
+            or not isinstance(call.args[0], ast.Constant)
+            or call.args[0].value != "/"
+        ):
+            return False
+        index = _int_literal(node.slice)
+        values = self.project.values(unit, scope, call.func)
+        if index is None or (values and any(value.kind == "fn" for value in values)):
+            return False
+        method, extra = call.func.attr, call.args[1:]
+        if method == "rpartition":
+            return not extra and index in {2, -1}
+        if index != -1:
+            return False
+        if method == "split":
+            return not extra
+        if method == "rsplit":
+            limit = _int_literal(extra[0]) if len(extra) == 1 else None
+            return not extra or (limit is not None and (limit >= 1 or limit == -1))
+        return False
 
     def _gateway_item(self, unit, node, facts, key):
         """Keep an item of a WSGI ``environ`` or ASGI ``scope`` untrusted only
@@ -5049,6 +5249,21 @@ class _Tracer:
                 if not arguments:
                     return _Facts.leaf(SAFE, _step(unit, node, f"`.{func.attr}()` formats a date or time"))
                 return self._union(unit, scope, arguments, env).then(_step(unit, node, f"`.{func.attr}()` formats a date or time"))
+            if (
+                func.attr == "get"
+                and 1 <= len(node.args) <= 2
+                and not node.keywords
+                and not any(isinstance(argument, ast.Starred) for argument in node.args)
+                and self._dict_display(unit, scope, func.value)
+            ):
+                # dict.get returns one of the dict's values or the default,
+                # never the key, exactly like a subscript of the same dict.
+                if self.project.constant_table(unit, scope, func.value):
+                    receiver = _Facts.leaf(SAFE, _step(unit, node, f"entry of constant table `{_describe(func.value)}`"))
+                facts = _Facts().add(receiver.then(_step(unit, node, f"value of `{_describe(func.value)}` looked up by `.get()`")))
+                if len(node.args) == 2:
+                    facts.add(self.trace(unit, scope, node.args[1], env))
+                return facts
             if func.attr in {"get", "pop", "setdefault"} and node.args:
                 receiver = self._gateway_item(unit, node, receiver, node.args[0])
             if func.attr in _TRANSPARENT_METHODS and not (values and any(value.kind == "fn" for value in values)):
@@ -5301,6 +5516,14 @@ class _Tracer:
         func = node.func
         for name in names:
             if name in _STDIN_CALLS:
+                if (
+                    name in TERMINAL_INPUT_CALLS
+                    and is_terminal_prompt(node)
+                    and self.project.operator_prompts()
+                ):
+                    return _Facts.leaf(
+                        OPERATOR, _step(unit, node, f"terminal prompt `{name}()`")
+                    )
                 if not self._native_stdin(unit, name):
                     return _Facts.leaf(
                         UNTRUSTED,
@@ -5861,6 +6084,11 @@ class _Tracer:
                 self._native_string(unit, scope, part, env, active, escapes)
                 for part in node.values
             )
+        read = request_text_read(node)
+        if read is not None and self._is_flask_request(unit, scope, read[0]):
+            return read[1] is None or self._native_string(
+                unit, scope, read[1], env, active, escapes
+            )
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             if node.func.attr in {
                 "strip",
@@ -5949,6 +6177,12 @@ class _Tracer:
                 ):
                     return False
         return True
+
+    def _is_flask_request(self, unit, scope, node):
+        values = self.project.values(unit, scope, node)
+        return bool(values) and all(
+            value.kind == "ext" and value.name == "flask.request" for value in values
+        )
 
     def _hidden_callers(self, unit, sites, route_escape, escapes):
         """Accept callers the project cannot show only when they are importers
@@ -7699,6 +7933,33 @@ class _Tracer:
             return None
         return tuple(dict.fromkeys(escapes))
 
+    def _filename_character_guard(self, unit, scope, statement, name, holds):
+        """Hidden-caller steps (possibly none) when the ``if`` ``statement``
+        proves the native string ``name`` is non-empty letters, digits and
+        ``-``/``_``: inside its body when ``holds``, or after a body that
+        always leaves when not. Else None."""
+        if not isinstance(statement, ast.If) or not self.project.complete:
+            return None
+        if not holds and not self._guard_terminates(unit, scope, statement.body):
+            return None
+        subjects = {}
+
+        def tested(call):
+            subject = _character_test_subject(call)
+            if subject is None:
+                return set()
+            subjects.setdefault(subject.id, subject)
+            return {subject.id}
+
+        if name not in names_when(statement.test, holds, tested):
+            return None
+        if not self._filename_runtime_is_stable((unit,)):
+            return None
+        escapes = []
+        if not self._native_string(unit, scope, subjects[name], None, frozenset(), escapes):
+            return None
+        return tuple(dict.fromkeys(escapes))
+
     def _pattern_subject(self, unit, scope, call):
         """The value ``call`` fully matches against a filename-only pattern."""
         func = call.func
@@ -8085,6 +8346,18 @@ def _evidence(chain, finding):
     }
 
 
+def _feeds_process_input(call):
+    """``proc.communicate(data)`` or ``proc.stdin.write(data)``."""
+    func = call.func
+    if not isinstance(func, ast.Attribute):
+        return False
+    return func.attr == "communicate" or (
+        func.attr in {"write", "writelines"}
+        and isinstance(func.value, ast.Attribute)
+        and func.value.attr == "stdin"
+    )
+
+
 def _scan_root(scan_path, project_root):
     if project_root is not None:
         return Path(project_root), None, True
@@ -8118,6 +8391,7 @@ _CONVENTION_SOURCES = (
 _STANDALONE_STDIN_SOURCE = re.compile(
     r"^(?:standard input|`?(?:input|raw_input|sys\.stdin)(?:`|\.|\())"
 )
+_PROMPT_SOURCE = re.compile(r"^`(?:raw_)?input\(\)`$")
 PATH_RULES_TRACED = frozenset({"SKY-D215", "SKY-D324", "SKY-D325"})
 
 
@@ -8127,6 +8401,13 @@ def _convention_finding(finding):
     bot?), a parameter called ``request``/``req``, or ``x.parse_args()`` on a
     parser the file alone cannot type (argparse reads the command line, a
     ``reqparse`` parser reads the HTTP request)."""
+    patterns = _CONVENTION_SOURCES
+    if finding.get("symbol") in {None, "<module>"}:
+        patterns += (_STANDALONE_STDIN_SOURCE,)
+    return _sources_match(finding, patterns)
+
+
+def _sources_match(finding, patterns):
     if finding.get("rule_id") not in PATH_RULES_TRACED:
         return False
     metadata = finding.get("metadata")
@@ -8137,12 +8418,7 @@ def _convention_finding(finding):
         return False
     sources = evidence.get("sources") or [evidence.get("source")]
     sources = [source for source in sources if source]
-    if not sources:
-        return False
-    patterns = _CONVENTION_SOURCES
-    if finding.get("symbol") in {None, "<module>"}:
-        patterns += (_STANDALONE_STDIN_SOURCE,)
-    return all(
+    return bool(sources) and all(
         isinstance(source, str) and any(pattern.match(source) for pattern in patterns)
         for source in sources
     )
@@ -8159,11 +8435,39 @@ def _unsourced_finding(finding):
     return not metadata.get("security_evidence") and not metadata.get("path_source")
 
 
+def _prompt_candidate(finding):
+    """A path finding inside a function whose only sources are ``input()``
+    calls. The file check cannot tell a terminal prompt from a piped read, so
+    the finding stays as it is unless ``_only_prompted`` refutes that source."""
+    return finding.get("symbol") not in {None, "<module>"} and _sources_match(
+        finding, (_PROMPT_SOURCE,)
+    )
+
+
+def _only_prompted(project, finding, status):
+    """The file check names sources from its own file only, so when each
+    ``input()`` there is a terminal prompt, none of them is untrusted."""
+    if status != SAFE or not project.operator_prompts():
+        return False
+    unit = project.by_path.get(Path(str(finding.get("file", ""))).resolve())
+    return unit is not None and all(
+        is_terminal_prompt(node)
+        for node in ast.walk(unit.tree)
+        if isinstance(node, ast.Call) and _callee_leaf(node) in {"input", "raw_input"}
+    )
+
+
+def _callee_leaf(call):
+    func = call.func
+    return func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+
+
 def needs_provenance(finding):
     return (
         is_helper_parameter_finding(finding)
         or _convention_finding(finding)
         or _unsourced_finding(finding)
+        or _prompt_candidate(finding)
     )
 
 
@@ -8210,7 +8514,10 @@ def _resolve(findings, root, files, complete, suppressed):
                 verdict = _failed_verdict(finding, project, resolution_error)
             except (RecursionError, MemoryError, ValueError, TypeError, AttributeError, KeyError, IndexError) as error:
                 verdict = _failed_verdict(finding, project, type(error).__name__)
-        if verdict is None:
+        if verdict is None or (
+            _prompt_candidate(finding)
+            and not _only_prompted(project, finding, verdict[0])
+        ):
             kept.append(finding)
             continue
         status, record, chain = verdict
@@ -8358,6 +8665,7 @@ _COMPONENT_PROOFS = (
     "produces only filename-component characters",
     "passes a body-proven filename check",
     PATTERN_CHECK,
+    CHARACTER_CHECK,
     ALLOWLIST_CHECK,
 )
 SHARED_TEMP_REASON = "Predictable name in a shared temporary directory"

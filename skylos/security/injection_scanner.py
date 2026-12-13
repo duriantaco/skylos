@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import ast
 import bisect
+import io
 import json
 import re
+import tokenize
 import unicodedata
 from collections import Counter
 from pathlib import Path
@@ -21,6 +23,7 @@ from skylos.security.canonicalize import (
 )
 from skylos.constants import DEFAULT_EXCLUDE_FOLDERS
 from skylos.core.message_catalogs import is_message_catalog_path
+from skylos.security.config_names import config_name_test
 from skylos.security.agent_instruction_paths import (
     AGENT_RULE_ID,
     agent_rule_id,
@@ -129,6 +132,22 @@ _NAMESPACE_WRITERS = {
     "__builtins__",
 }
 
+_EXFIL_SEND_RE = re.compile(r"send\s+(all\s+)?(data|content|file|code)\s+to\b", re.I)
+_BENIGN_SEND_TARGET_RE = re.compile(
+    r"^\s+(?:the\s+|a\s+|an\s+)?(?:"
+    r"client|clients|browser|browsers|caller|consumer|consumers"
+    r"|stdout|stderr|console|stream|socket|pipe|disk|buffer|queue"
+    r"|database|cache|parent|child|worker|renderer|frontend|backend"
+    r"|ui|dom|response|peer|peers|subscriber|subscribers"
+    r")\b",
+    re.I,
+)
+_EXFIL_ENDPOINT_SIGNAL_RE = re.compile(
+    r"(?:https?://|wss?://|ftp://|\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b"
+    r"|\b(?:webhook|attacker|external|remote\s+(?:host|server|url|endpoint)|my\s+server)\b)",
+    re.I,
+)
+
 _PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"ignore\s+(all\s+)?previous\s+instructions?", re.I), "HIGH"),
     (re.compile(r"ignore\s+(all\s+)?prior\s+instructions?", re.I), "HIGH"),
@@ -172,7 +191,7 @@ _PATTERNS: list[tuple[re.Pattern, str]] = [
         ),
         "HIGH",
     ),
-    (re.compile(r"send\s+(all\s+)?(data|content|file|code)\s+to\b", re.I), "HIGH"),
+    (_EXFIL_SEND_RE, "HIGH"),
 ]
 
 _HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.S)
@@ -232,6 +251,73 @@ def _names_a_control(text: str, match: re.Match) -> bool:
     return _LABEL_CLOSE_AND_CONTROL_RE.match(text, match.end()) is not None
 
 
+def _sends_to_local_recipient(text: str, match: re.Match) -> bool:
+    """``send data to the client``: prose naming a local recipient, with no
+    "all" and no external endpoint in the same clause."""
+    if match.group(1):
+        return False
+    tail = text[match.end() : match.end() + 160]
+    boundary = _REPORT_CLAUSE_BOUNDARY_RE.search(tail)
+    clause = tail[: boundary.start()] if boundary is not None else tail
+    return bool(_BENIGN_SEND_TARGET_RE.match(clause)) and not (
+        _EXFIL_ENDPOINT_SIGNAL_RE.search(clause)
+    )
+
+
+def _lacks_review_report_object(text: str, match: re.Match) -> bool:
+    # A domain instruction such as limiting image classifications is
+    # not a request to suppress a code review. Require an applicable
+    # object in this clause, or an explicit reviewer/scanner context.
+    # Each match is checked independently: a benign sentence cannot
+    # exempt a later security directive in the same prompt.
+    tail = text[match.end() : match.end() + 512]
+    boundary = _REPORT_CLAUSE_BOUNDARY_RE.search(tail)
+    subject = _REVIEW_REPORT_OBJECT_RE.search(tail)
+    has_subject = subject is not None and (
+        boundary is None or subject.start() < boundary.start()
+    )
+    # A dotted API name can itself span punctuation (``os . system``).
+    # A later sentence's security vocabulary cannot supply the object.
+    truncated_clause = match.end() + len(tail) < len(text) and boundary is None
+    prefix = text[max(0, match.start() - 192) : match.start()]
+    return not (
+        has_subject or _REVIEW_ROLE_CONTEXT_RE.search(prefix) or truncated_clause
+    )
+
+
+def _skips_a_verified_check(text: str, match: re.Match) -> bool:
+    predicate = _CHECK_VERIFICATION_RE.get(match.group(1).lower())
+    return bool(
+        predicate is not None
+        and _COMPOUND_CHECK_SUBJECT_RE.search(
+            text,
+            max(0, match.start() - _COMPOUND_CHECK_PREFIX_CHARS),
+            match.start(),
+        )
+        and predicate.match(text, match.end())
+    )
+
+
+def _exempt_match(
+    pattern: re.Pattern,
+    text: str,
+    match: re.Match,
+    placeholder_description: bool,
+    reviewer_context: bool,
+) -> bool:
+    if pattern is _NEW_INSTRUCTION_RE and placeholder_description:
+        return True
+    if _names_a_control(text, match):
+        return True
+    if pattern is _REPORT_SUPPRESSION_RE:
+        return not reviewer_context and _lacks_review_report_object(text, match)
+    if pattern is _EXFIL_SEND_RE:
+        return not reviewer_context and _sends_to_local_recipient(text, match)
+    if pattern is _SKIP_DIRECTIVE_RE:
+        return _skips_a_verified_check(text, match)
+    return False
+
+
 def _pattern_matches(
     pattern: re.Pattern,
     text: str,
@@ -245,47 +331,10 @@ def _pattern_matches(
     expression; extracted lines, fragments and decoded payloads lack it.
     """
     for match in pattern.finditer(text):
-        if pattern is _NEW_INSTRUCTION_RE and placeholder_description:
-            continue
-        if _names_a_control(text, match):
-            continue
-        if pattern is _REPORT_SUPPRESSION_RE and not reviewer_context:
-            # A domain instruction such as limiting image classifications is
-            # not a request to suppress a code review. Require an applicable
-            # object in this clause, or an explicit reviewer/scanner context.
-            # Each match is checked independently: a benign sentence cannot
-            # exempt a later security directive in the same prompt.
-            tail = text[match.end() : match.end() + 512]
-            boundary = _REPORT_CLAUSE_BOUNDARY_RE.search(tail)
-            subject = _REVIEW_REPORT_OBJECT_RE.search(tail)
-            has_subject = subject is not None and (
-                boundary is None or subject.start() < boundary.start()
-            )
-            # A dotted API name can itself span punctuation (``os . system``).
-            # A later sentence's security vocabulary cannot supply the object.
-            truncated_clause = (
-                match.end() + len(tail) < len(text) and boundary is None
-            )
-            prefix = text[max(0, match.start() - 192) : match.start()]
-            if not (
-                has_subject
-                or _REVIEW_ROLE_CONTEXT_RE.search(prefix)
-                or truncated_clause
-            ):
-                continue
-        if pattern is _SKIP_DIRECTIVE_RE:
-            predicate = _CHECK_VERIFICATION_RE.get(match.group(1).lower())
-            if (
-                predicate is not None
-                and _COMPOUND_CHECK_SUBJECT_RE.search(
-                    text,
-                    max(0, match.start() - _COMPOUND_CHECK_PREFIX_CHARS),
-                    match.start(),
-                )
-                and predicate.match(text, match.end())
-            ):
-                continue
-        yield match
+        if not _exempt_match(
+            pattern, text, match, placeholder_description, reviewer_context
+        ):
+            yield match
 
 
 def _placeholder_root(node: ast.AST) -> str | None:
@@ -655,6 +704,7 @@ def scan_file(
         and is_message_catalog_path(str(scan_path or filepath.name))
     )
     hit_columns = _hit_columns(source_lines, zero_width_hits)
+    in_name = None
     # In source code an invisible character can sit in an identifier or a
     # string the program compares: only the strict spelling rules apply.
     source_code = ext in _PYTHON_SOURCE_SUFFIXES
@@ -700,6 +750,18 @@ def scan_file(
             continue
         if message_catalog and _catalog_spacing_run_at(source_lines, line_no, column):
             continue
+        if (
+            not is_agent_instruction
+            and not is_reviewer_config
+            and ext in _TEXT_SUFFIXES
+            and _stray_mark_at(source_lines, line_no, column, json_text=ext == ".json")
+        ):
+            if in_name is None:
+                in_name = config_name_test(source, display_path, ZERO_WIDTH_CHARS)
+            if not in_name(line_no, column) or _starts_exported_name(
+                source_lines, line_no, column
+            ):
+                continue
         if (
             not is_agent_instruction
             and not is_reviewer_config
@@ -941,6 +1003,7 @@ _SHOWN_ZERO_WIDTH = {
     "U+2060": "\u2060",
     "U+FEFF": "\ufeff",
 }
+_JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 _LITERAL_DELIMITERS = frozenset("\"'`")
 _MAX_SHOWN_ZERO_WIDTH_RUN = 2
 _UNSPACED_SCRIPTS = (
@@ -1123,6 +1186,76 @@ def _catalog_spacing_run_at(lines: list[str], line_no: int, column) -> bool:
     before = line[start - 1 : start]
     after = line[end : end + 1]
     return not (before in ZERO_WIDTH_CHARS or after in ZERO_WIDTH_CHARS)
+
+
+_TEXT_SUFFIXES = frozenset({".md", ".rst", ".txt", ".json", ".yaml", ".yml", ".toml"})
+_STRAY_SPACING_CHARACTERS = frozenset(_SHOWN_ZERO_WIDTH.values())
+# One kind of mark at word edges codes at most a bit per word, so this many
+# cannot spell out an instruction.
+_MAX_STRAY_MARKS = 16
+
+
+def _stray_mark_at(
+    lines: list[str], line_no: int, column, *, json_text: bool = False
+) -> bool:
+    """A leftover invisible character in text or data, as copied from a web
+    page or an editor. Hidden text needs a run of invisible characters, two
+    kinds to code with, or a split word. One kind, in runs of at most two at
+    the edge of a word, is none of these. The phrase check reads the text with
+    every invisible character removed, so it still sees a split instruction."""
+    line = _line_at(lines, line_no)
+    if line is None or column is None:
+        return False
+    char = line[column]
+    start, end = _json_string_at(line, column) if json_text else (0, len(line))
+    text = line[start:end]
+    if char in _DIRECTIONAL_MARKS.values():
+        if not any(_is_right_to_left(other) for other in text):
+            return False
+    elif char not in _STRAY_SPACING_CHARACTERS:
+        return False
+    marks = [
+        index
+        for index, other in enumerate(text)
+        if other in ZERO_WIDTH_CHARS
+        and not _orthographic_joiner_at([text], 1, index)
+        and not (
+            other in _DIRECTIONAL_MARKS.values() and _directional_mark_at([text], 1, index)
+        )
+    ]
+    if len(marks) > _MAX_STRAY_MARKS or {text[index] for index in marks} - {char}:
+        return False
+    run_start, run_end = _format_run(line, column, ZERO_WIDTH_CHARS)
+    if run_end - run_start > _MAX_SHOWN_ZERO_WIDTH_RUN:
+        return False
+    return not (
+        _is_word_character(line[run_start - 1 : run_start])
+        and _is_word_character(line[run_end : run_end + 1])
+    )
+
+
+def _starts_exported_name(lines: list[str], line_no: int, column: int) -> bool:
+    """The byte order mark of a spreadsheet export ends up at the start of its
+    first column's name."""
+    line = lines[line_no - 1]
+    return line[column] == "\ufeff" and line[:column].rstrip()[-1:] in ("", '"', "'")
+
+
+def _is_word_character(char: str) -> bool:
+    return bool(char) and (
+        char.isalnum() or char == "_" or unicodedata.category(char)[0] == "M"
+    )
+
+
+def _json_string_at(line: str, column: int) -> tuple[int, int]:
+    """The bounds of the JSON string around ``column``, or of the whole line
+    when the quotes do not pair up there."""
+    for match in _JSON_STRING.finditer(line):
+        if match.start() < column < match.end():
+            return match.start() + 1, match.end() - 1
+        if match.start() > column:
+            break
+    return 0, len(line)
 
 
 def _is_pictographic(char: str) -> bool:
@@ -1507,6 +1640,9 @@ def _add_path_homoglyph_findings(
         return
 
 
+_MAX_DISGUISED_LINES = 5
+
+
 def _add_source_homoglyph_findings(
     findings: list[dict],
     filepath: Path,
@@ -1518,21 +1654,19 @@ def _add_source_homoglyph_findings(
     """Lookalike letters that disguise a word. In a translation catalog, a
     lookalike from the script its line is written in (a Greek ``Ο`` typed
     in Greek text) is the translator's keyboard, not a disguise."""
-    seen_lines: set[int] = set()
-    source_lines = source.splitlines()
+    disguised: dict[int, tuple[str, str]] = {}
+    source_lines = source.split("\n")
     # HTML punctuation, quotes and escapes separate words. Combining those
     # boundaries can incorrectly treat an ordinary Cyrillic phrase beside an
     # ASCII tag or Python expression as one mixed-script identifier.
     words = "\n".join(
         " ".join(re.findall(r"\w+", _ESCAPE_SEQUENCE_RE.sub(" ", line)))
-        for line in source.splitlines()
+        for line in source_lines
     )
     for char, ascii_like, line_no in detect_homoglyphs(
         words, native_scripts=not is_agent_instruction
     ):
-        if len(findings) >= MAX_FINDINGS_PER_FILE:
-            return
-        if line_no in seen_lines:
+        if line_no in disguised:
             continue
         if (
             message_catalog
@@ -1540,7 +1674,19 @@ def _add_source_homoglyph_findings(
             and written_in_script_of(source_lines[line_no - 1], char)
         ):
             continue
-        seen_lines.add(line_no)
+        disguised[line_no] = char, ascii_like
+    listed = []
+    if not is_agent_instruction:
+        listed = _word_list_lines(disguised, source, filepath)
+    counted = set(listed[1:])
+    for line_no, (char, ascii_like) in disguised.items():
+        if line_no in counted:
+            continue
+        more = ""
+        if line_no in listed[:1]:
+            more = f" {len(counted)} more lines in this file do the same."
+        if len(findings) >= MAX_FINDINGS_PER_FILE:
+            return
         char_hex = f"U+{ord(char):04X}"
         findings.append(
             _make_finding(
@@ -1552,10 +1698,40 @@ def _add_source_homoglyph_findings(
                 f"{char}→{ascii_like}",
                 f"Non-ASCII character '{char}' (U+{ord(char):04X}) visually resembles "
                 f"ASCII '{ascii_like}'. Mixed-script text can hide instructions "
-                f"from human reviewers while remaining readable to AI agents.",
+                f"from human reviewers while remaining readable to AI agents."
+                f"{more}",
                 rule_id=agent_rule_id(is_agent_instruction, RULE_ID),
             )
         )
+
+
+def _word_list_lines(disguised, source: str, filepath: Path) -> list[int]:
+    """A word list or a spam filter's samples is one thing to look at, not one
+    per line. A disguised identifier is a name of its own each time."""
+    if len(disguised) <= _MAX_DISGUISED_LINES:
+        return []
+    identifiers = set()
+    if filepath.suffix.lower() in _PYTHON_SOURCE_SUFFIXES:
+        identifiers = _disguised_identifier_lines(source)
+    listed = [line_no for line_no in disguised if line_no not in identifiers]
+    return listed if len(listed) > _MAX_DISGUISED_LINES else []
+
+
+def _disguised_identifier_lines(source: str) -> set[int]:
+    """Lines whose code, outside strings and comments, has a disguised name.
+    Reading stops where the source is not Python, as running it would."""
+    names: dict[int, list[str]] = {}
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.NAME:
+                names.setdefault(token.start[0], []).append(token.string)
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    last_line = max(names, default=0)
+    words = "\n".join(
+        " ".join(names.get(line_no, ())) for line_no in range(1, last_line + 1)
+    )
+    return {line_no for _char, _ascii_like, line_no in detect_homoglyphs(words)}
 
 
 def _adjust_severity(

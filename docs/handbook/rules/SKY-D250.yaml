@@ -98,6 +98,12 @@ how_skylos_decides:
     value, returned from a security-named function, or compared with a
     request cookie.
   - >-
+    A Python value used only as the count of a `range()` loop that draws
+    from `secrets`, `os.urandom` or `SystemRandom` on every pass, and whose
+    loop variable is unused, is not reported: it sets how many secure
+    characters a password or token has, not what they are. It is reported
+    again if the value or the loop variable also goes into the result.
+  - >-
     In TypeScript and JavaScript it reports `Math.random()` when the
     statement around it, the variable it initializes, or the name of its
     nearest enclosing function, method or variable contains a security term

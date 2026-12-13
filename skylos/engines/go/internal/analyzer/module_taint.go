@@ -360,13 +360,14 @@ func (a *Analyzer) finishPackageAnalysis(u *pkgUnit) {
 	a.funcScopes = u.scopes
 
 	metadata := map[*ast.File]guardFileFacts{}
+	shared := a.sharedPackageTables(u)
 	for _, fd := range u.funcs {
 		file := u.owners[fd]
 		a.imports = u.imports[file]
 		a.facts = u.facts[file]
 		guardMetadata, exists := metadata[file]
 		if !exists {
-			guardMetadata = a.guardFileMetadata(file)
+			guardMetadata = a.guardFileMetadata(file, shared)
 			metadata[file] = guardMetadata
 		}
 		ft := u.scopes[fd]

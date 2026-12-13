@@ -84,3 +84,39 @@ func importsStandardPlugin(file *ast.File) bool {
 	}
 	return false
 }
+
+// markPluginPackages keeps the exported functions and variables of each main
+// package that has no main function. Go can build such a package only as a
+// plugin or a C library, and the program that loads it finds them by name.
+func markPluginPackages(result *Result, files []reachabilityFile) {
+	started := map[string]bool{}
+	for _, file := range files {
+		if file.file.Name.Name != "main" || strings.HasSuffix(file.path, "_test.go") {
+			continue
+		}
+		started[file.pkgDir] = started[file.pkgDir] || declaresMain(file.file)
+	}
+	result.pluginPackages = map[string]bool{}
+	pluginFiles := map[string]bool{}
+	for _, file := range files {
+		if hasMain, found := started[file.pkgDir]; found && !hasMain && file.file.Name.Name == "main" && !strings.HasSuffix(file.path, "_test.go") {
+			result.pluginPackages[file.pkgDir] = true
+			pluginFiles[file.path] = true
+		}
+	}
+	for i := range result.Defs {
+		def := &result.Defs[i]
+		if pluginFiles[def.File] && def.Receiver == "" && (def.Type == "function" || def.Type == "variable") && ast.IsExported(simpleName(def.Name)) {
+			def.IsExported = true
+		}
+	}
+}
+
+func declaresMain(file *ast.File) bool {
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "main" {
+			return true
+		}
+	}
+	return false
+}
