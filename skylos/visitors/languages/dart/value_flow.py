@@ -10,7 +10,7 @@ from .fixed_values import (
     first_child,
     text,
 )
-from .value_levels import CLEAN, TEXT
+from .rule_levels import CLEAN, TEXT
 from .value_scopes import Variables, merged
 from .value_syntax import receiver_of
 
@@ -143,7 +143,7 @@ class Flow(Variables):
         if not target or not value:
             return True
         operator = text(node.child_by_field_name("operator"))
-        before = env.get(target) if operator != "=" else None
+        before = env.get(target, CLEAN) if operator != "=" else None
         self.assign(target, value, env, before=before)
         return True
 
@@ -278,7 +278,7 @@ class Flow(Variables):
         self.children(condition, state)
         name = header.child_by_field_name("name")
         if name is not None:
-            self.rename(text(name), state)
+            self.item(text(name), header.children_by_field_name("value"), state)
         inside = state
         if node.type != "do_statement":
             inside = dict(self.levels.narrowed(condition, True, state))
@@ -289,11 +289,9 @@ class Flow(Variables):
         self.children(header.children_by_field_name("update"), state)
 
     def closure(self, node, env):
-        """Code that can run later, when a variable this function assigns
-        again may hold another value."""
         state = dict(env)
         self.scopes.append({})
-        for name in self.names.assigned & state.keys():
+        for name in self.outdated(state):
             self.set(name, TEXT, state)
         self._parameters(node, env, state)
         jumps, self.jumps = self.jumps, []

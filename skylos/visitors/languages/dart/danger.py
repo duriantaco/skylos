@@ -6,25 +6,32 @@ import re
 from pathlib import Path
 
 from .fixed_values import FunctionNames, Library, descendants, first_child, text
-from .sinks import COMMAND, MESSAGES, PATH, SINK_WORDS, URL, sinks
+from .request_flow import RequestFlow, checked_later, decisive
+from .request_levels import RequestLevels
+from .request_reads import RequestReads
+from .request_types import RequestTypes
+from .rule_levels import COMMAND, DIGITS, HOSTED, NORMAL, PATH, ROOTED, ROUTED, TEXT, URL
+from .sinks import MESSAGES, SINK_WORDS, sinks
 from .value_flow import Flow
-from .value_levels import DIGITS, HOSTED, TEXT, Levels
+from .value_levels import Levels
 
 _TAINT_NAME_RE = re.compile(
     r"(arg|cmd|command|file|filename|input|name|path|payload|request|url|uri)",
     re.I,
 )
 _SIGNATURES = frozenset({"function_signature", "method_signature"})
+_ANY_TEXT = frozenset({HOSTED, ROUTED, ROOTED, NORMAL, TEXT})
 # Digits cannot leave a folder or a shell word, but they can be an address.
 _DANGEROUS = {
-    COMMAND: frozenset({HOSTED, TEXT}),
-    PATH: frozenset({HOSTED, TEXT}),
-    URL: frozenset({DIGITS, TEXT}),
+    COMMAND: _ANY_TEXT,
+    PATH: _ANY_TEXT,
+    URL: _ANY_TEXT - {HOSTED} | {DIGITS},
 }
 
 
 def _functions(root):
-    """(signature, body) of every function and method outside another one."""
+    """(signature, body) of every function outside another one, and of every
+    getter, constructor and closure with the functions inside it."""
     pending = [root]
     while pending:
         node = pending.pop()
@@ -32,7 +39,12 @@ def _functions(root):
         signature = _function_signature(previous) if previous is not None else None
         if node.type == "function_body" and signature is not None:
             yield signature, node
-        elif node.type not in _SIGNATURES:
+            continue
+        if node.type == "function_body" and previous is not None:
+            yield previous, node
+        elif node.type == "function_expression":
+            yield node, node.child_by_field_name("body")
+        if node.type not in _SIGNATURES:
             pending.extend(node.children)
 
 
@@ -52,6 +64,10 @@ def _tainted_parameters(signature):
     return {name for name in names if _TAINT_NAME_RE.search(name)}
 
 
+def _reached(levels, arguments, env):
+    return any(levels.chain([node], env) in _DANGEROUS[levels.rule] for node in arguments)
+
+
 class _FileScan:
     def __init__(self, root, file_path):
         self.root = root
@@ -60,27 +76,56 @@ class _FileScan:
 
     def run(self):
         functions = [
-            (signature, body)
+            (signature, body, rules)
             for signature, body in _functions(self.root)
-            if SINK_WORDS.search(body.text)
+            if (rules := [r for r in MESSAGES if SINK_WORDS[r].search(body.text)])
         ]
-        library = Library(self.root) if functions else None
-        for signature, body in functions:
-            names = FunctionNames(library, signature, body)
-            levels = Levels(names)
-            flow = Flow(names, levels, self._reporter(levels))
-            env = dict.fromkeys(_tainted_parameters(signature), TEXT)
-            flow.run(body, env)
+        if functions:
+            library = Library(self.root)
+            types = RequestTypes(self.root, library.classes)
+            for signature, body, rules in functions:
+                names = FunctionNames(library, signature, body)
+                self._scan_function(names, types, (signature, body), rules)
         return list(self.findings.values())
 
-    def _reporter(self, levels):
+    def _scan_function(self, names, types, function, rules):
+        signature, body = function
+        parts = [*descendants(signature), *descendants(body)]
+        reads = RequestReads(types, names, parts)
+        for rule in rules:
+            if signature.type == "function_signature":
+                self._follow_names(Levels(names, reads, rule), signature, body)
+            if reads.names:
+                self._follow_requests(RequestLevels(names, reads, rule), signature, body)
+
+    def _follow_names(self, levels, signature, body):
+        """Parameters whose name says that they come from outside."""
+
         def report(statement, nodes, env):
-            for rule, arguments in sinks(nodes):
-                reached = {levels.chain([node], env) for node in arguments}
-                if reached & _DANGEROUS[rule]:
+            for rule, arguments, state in sinks(nodes, env, levels):
+                if rule == levels.rule and _reached(levels, arguments, state):
                     self._add(rule, statement)
 
-        return report
+        env = dict.fromkeys(_tainted_parameters(signature), TEXT)
+        routed = levels.reads.parameters(signature, levels.rule)
+        env.update({name: level for name, level in routed.items() if name in env})
+        Flow(levels.names, levels, report).run(body, env)
+
+    def _follow_requests(self, levels, signature, body):
+        """Parameters and variables that hold a request by their type."""
+
+        def report(statement, nodes, env):
+            for rule, arguments, state in sinks(nodes, env, levels):
+                if (
+                    rule == levels.rule
+                    and _reached(levels, decisive(rule, arguments), state)
+                    and not checked_later(statement, body)
+                ):
+                    self._add(rule, statement)
+
+        values = levels.reads.parameters(signature, levels.rule)
+        env = {name: level for name, level in values.items() if level}
+        RequestFlow(levels.names, levels, report).run(body, env)
 
     def _add(self, rule, node):
         line = node.start_point[0] + 1

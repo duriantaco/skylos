@@ -1,0 +1,187 @@
+{
+  "language": "dart",
+  "file": "lib/{cell}.dart",
+  "extra_files": {
+    "pubspec.yaml": "name: app\ndependencies:\n  http: ^1.0.0\n  shelf: ^1.0.0\n"
+  },
+  "program": "import 'dart:convert';\nimport 'dart:io';\n\nimport 'package:http/http.dart' as http;\nimport 'package:shelf/shelf.dart';\n\nconst allowed = {'a', 'b'};\nconst columns = {'a': 'name', 'b': 'age'};\n\nFuture<Response> view(Request req, bool on) async {\n{body}\n  return Response.ok('done');\n}\n",
+  "indent": "  ",
+  "use_prefix": "",
+  "uses": {
+    "read_file": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "print(File(x).readAsStringSync());"
+    },
+    "read_in_folder": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "print(File('/srv/$x').readAsStringSync());"
+    },
+    "fetch_url": {
+      "rules": [
+        "SKY-D216"
+      ],
+      "code": "print(await http.get(Uri.parse(x)));"
+    },
+    "run_shell": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "await Process.run('sh', ['-c', x]);"
+    }
+  },
+  "shapes": {
+    "direct": {
+      "report": true,
+      "code": [
+        "final x = req.url.queryParameters['v']!;"
+      ]
+    },
+    "null_default": {
+      "report": true,
+      "code": [
+        "final x = req.url.queryParameters['v'] ?? 'd';"
+      ]
+    },
+    "set_in_branch": {
+      "report": true,
+      "code": [
+        "var x = 'd';",
+        "if (on) x = req.url.queryParameters['v']!;"
+      ]
+    },
+    "interpolated": {
+      "report": true,
+      "code": [
+        "final x = '${req.url.queryParameters['v']}/b';"
+      ]
+    },
+    "trimmed": {
+      "report": true,
+      "code": [
+        "final x = req.url.queryParameters['v']!.trim();"
+      ]
+    },
+    "constant": {
+      "report": false,
+      "code": [
+        "final x = 'd';"
+      ]
+    },
+    "overwritten": {
+      "report": false,
+      "code": [
+        "var x = req.url.queryParameters['v']!;",
+        "x = 'd';"
+      ]
+    },
+    "allowlist_return": {
+      "report": false,
+      "code": [
+        "final x = req.url.queryParameters['v']!;",
+        "if (!allowed.contains(x)) return Response.badRequest();"
+      ]
+    },
+    "ternary_allowlist": {
+      "report": false,
+      "code": [
+        "final v = req.url.queryParameters['v']!;",
+        "final x = allowed.contains(v) ? v : 'a';"
+      ]
+    },
+    "lookup_with_default": {
+      "report": false,
+      "code": [
+        "final x = columns[req.url.queryParameters['v']] ?? 'name';"
+      ]
+    },
+    "number": {
+      "report": false,
+      "code": [
+        "final x = int.parse(req.url.queryParameters['v']!).toString();"
+      ]
+    },
+    "ternary_picks_constants": {
+      "report": false,
+      "code": [
+        "final x = req.url.queryParameters['v'] == 'z' ? 'a' : 'd';"
+      ]
+    },
+    "header": {
+      "report": true,
+      "code": [
+        "final x = req.headers['v']!;"
+      ]
+    },
+    "body": {
+      "report": true,
+      "code": [
+        "final x = await req.readAsString();"
+      ]
+    },
+    "json_body": {
+      "report": true,
+      "code": [
+        "final data = jsonDecode(await req.readAsString());",
+        "final x = data['v'];"
+      ]
+    },
+    "checked_elsewhere": {
+      "report": false,
+      "code": [
+        "final x = req.url.queryParameters['v']!;",
+        "if (!isAllowed(x)) return Response.badRequest();"
+      ]
+    },
+    "checked_by_pattern": {
+      "report": false,
+      "code": [
+        "final x = req.url.queryParameters['v']!;",
+        "if (!RegExp(r'^[a-z]+$').hasMatch(x)) return Response.badRequest();"
+      ]
+    },
+    "stopped_by_call": {
+      "report": false,
+      "code": [
+        "final x = req.url.queryParameters['v']!;",
+        "ensureAllowed(x);"
+      ]
+    },
+    "only_logged": {
+      "report": true,
+      "code": [
+        "final x = req.url.queryParameters['v']!;",
+        "print(x);"
+      ]
+    },
+    "only_tested_for_empty": {
+      "report": true,
+      "code": [
+        "final x = req.url.queryParameters['v'];",
+        "if (x == null || x.isEmpty) return Response.badRequest();"
+      ]
+    },
+    "checked_on_one_path": {
+      "report": true,
+      "code": [
+        "final x = req.url.queryParameters['v']!;",
+        "if (on) {",
+        "  if (!isAllowed(x)) return Response.badRequest();",
+        "}"
+      ]
+    },
+    "from_helper_result": {
+      "report": false,
+      "code": [
+        "final x = folderOf(req.url.queryParameters['v']);"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [],
+    "false_alarm": []
+  }
+}

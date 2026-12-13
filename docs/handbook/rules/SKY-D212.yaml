@@ -245,8 +245,17 @@ how_skylos_decides:
     `cookies` in a Rails controller action or a Sinatra route. Skylos follows
     it through helpers, objects, models, concerns and `before_action` methods
     of the project. Separate arguments and `Shellwords` escapes are safe.
+  - >-
+    Dart: reports request data that is the program to run, or part of a
+    command for a shell, in `Process.run` and `Process.start`. Request data
+    means a shelf `Request` or a `dart:io` `HttpRequest`: its address,
+    headers, cookies and body, and values that a shelf_router route matches.
+    Arguments of a fixed program without a shell are safe. A value stays quiet
+    after a check, also when the code of that check is not read.
 
 source_refs:
+  - path: skylos/visitors/languages/dart/request_reads.py
+    symbol: "class RequestReads:"
   - path: skylos/visitors/languages/ruby/flow/library.py
     symbol: "COMMAND_LIBRARIES = {"
   - path: skylos/rules/danger/danger_cmd/cmd_flow.py

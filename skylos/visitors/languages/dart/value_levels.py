@@ -17,12 +17,20 @@ from .fixed_values import (
     first_child,
     text,
 )
+from .rule_levels import (
+    CLEAN,
+    DIGITS,
+    NUMBER,
+    PATH,
+    ROOTED,
+    ROUTED,
+    SETTLED,
+    TEXT,
+    placed,
+)
 from .value_guards import Guards, ternary
 from .value_syntax import flatten, operands
 
-# A constant of the program, a whole number, text in which only the digits are
-# chosen, any text behind a fixed host, any text.
-CLEAN, NUMBER, DIGITS, HOSTED, TEXT = range(5)
 NUMBER_TYPES = frozenset({"double", "int", "num"})
 _SOURCE_HINTS = (
     "Platform.environment",
@@ -32,7 +40,7 @@ _SOURCE_HINTS = (
 )
 _SANITIZER_HINTS = ("basename(", "path.basename", "Uri.https(")
 # Nodes that hold values without computing a new one from them.
-_TRANSPARENT = frozenset(
+TRANSPARENT = frozenset(
     {
         "argument",
         "argument_part",
@@ -61,7 +69,7 @@ _TRUTHS = frozenset(
 )
 _TRUTH_METHODS = frozenset({"contains", "containsKey", "endsWith", "startsWith"})
 _TRUTH_MEMBERS = frozenset({"isEmpty", "isNotEmpty"})
-_SAME_TEXT = frozenset(
+SAME_TEXT = frozenset(
     {"toLowerCase", "toString", "toUpperCase", "trim", "trimLeft", "trimRight"}
 )
 _SAME_NUMBER = frozenset(
@@ -82,20 +90,13 @@ _PARSERS = frozenset({"parse", "tryParse"})
 _PARSED_TYPES = NUMBER_TYPES | {"Uri", "bool"}
 _ITEM_VIEWS = frozenset({"entries", "keys", "toList", "toSet", "values"})
 _ONE_ITEM = frozenset({"elementAt", "firstWhere", "lastWhere", "singleWhere"})
+_ADDRESS_PATHS = frozenset({ROOTED, ROUTED})
 _LITERALS = frozenset({"decimal_floating_point_literal", "decimal_integer_literal"})
 _QUOTES = re.compile(r"""r?('{3}|"{3}|'|")""")
-# Stands for a value the request does not choose, such as a configured address.
-_SETTLED = "\0"
-_FIXED_HOST = re.compile(
-    rf"[a-z][a-z0-9+.-]*://[^/?#\\]+[/?#]"
-    rf"|{_SETTLED}[{_SETTLED}\w.-]*(?::[{_SETTLED}\d]+)?(?:[?#]|/(?!/))"
-    r"|/(?![/\\])",
-    re.I,
-)
 
 
 @lru_cache(maxsize=256)
-def _names_pattern(names):
+def names_pattern(names):
     return re.compile(rf"\b(?:{'|'.join(re.escape(name) for name in sorted(names))})\b")
 
 
@@ -109,15 +110,17 @@ def mentions_request_data(expression, names):
         return False
     if any(hint in expression for hint in _SOURCE_HINTS):
         return True
-    return bool(names) and _names_pattern(frozenset(names)).search(expression) is not None
+    return bool(names) and names_pattern(frozenset(names)).search(expression) is not None
 
 
 class Levels(Guards):
-    """Evaluates expressions. ``env`` maps the names that carry request data
-    to the level their value is proven to have."""
+    """Evaluates expressions for one rule. ``env`` maps the names that carry
+    request data to the level their value is proven to have."""
 
-    def __init__(self, names):
+    def __init__(self, names, reads, rule):
         self.names = names
+        self.reads = reads
+        self.rule = rule
 
     # --- collections of constants ---------------------------------------------
 
@@ -166,8 +169,8 @@ class Levels(Guards):
         base, operations = flatten(nodes)
         if _is_source(base, operations):
             return TEXT
-        level = self.primary(base, env)
-        for index, (kind, name, node) in enumerate(operations):
+        level, read = self.start(base, operations, env)
+        for index, (kind, name, node) in enumerate(operations[read:], read):
             if kind == "member":
                 level = self.member(level, name, env)
             elif kind == "call":
@@ -177,8 +180,21 @@ class Levels(Guards):
             elif kind == "index" and self.fixed_collection(base, operations[:index]):
                 level = CLEAN
             else:
-                level = _opaque(max(level, self.combined(node, env)))
+                level = self.indexed(level, node, env)
         return level
+
+    def indexed(self, level, node, env):
+        """``value[key]``, and operations this module does not know."""
+        return _opaque(max(level, self.combined(node, env)))
+
+    def start(self, base, operations, env):
+        """The level of the base, and how many of its operations it covers."""
+        level = self.primary(base, env)
+        if level and operations:
+            address = self.reads.address(text(base), operations[0], self.rule)
+            if address is not None:
+                return address, 1
+        return level, 0
 
     @staticmethod
     def mentioned(nodes, env):
@@ -208,12 +224,14 @@ class Levels(Guards):
         if not node.children:
             return TEXT if self.mentioned([node], env) else CLEAN
         level = self.combined(node, env)
-        return level if kind in _TRANSPARENT else _opaque(level)
+        return level if kind in TRANSPARENT else _opaque(level)
 
     @staticmethod
     def member(level, name, env):
         if name in env:
             return TEXT
+        if name == "path" and level in _ADDRESS_PATHS:
+            return level
         if name == "length" and level:
             return NUMBER
         return CLEAN if name in _TRUTH_MEMBERS else _opaque(level)
@@ -231,7 +249,7 @@ class Levels(Guards):
     def method(level, name, arguments, env):
         if name in _TRUTH_METHODS:
             return CLEAN
-        if name in _SAME_TEXT and not arguments:
+        if name in SAME_TEXT and not arguments:
             return level
         if name in _SAME_NUMBER and max(level, arguments) == NUMBER:
             return NUMBER
@@ -275,7 +293,7 @@ class Levels(Guards):
 
     def sum(self, node, env):
         """``a + b``, for numbers and for text."""
-        parts = operands(node.children)
+        parts = _summands(node)
         levels = [self.chain(part, env) for part in parts]
         highest = max(levels, default=CLEAN)
         if highest == NUMBER and all(
@@ -283,19 +301,7 @@ class Levels(Guards):
             for level, part in zip(levels, parts)
         ):
             return NUMBER
-        return _placed(highest, self._leading_text(node, env))
-
-    def _leading_text(self, node, env):
-        """What a sum of strings starts with, up to the first chosen value."""
-        known = []
-        for part in _summands(node):
-            if len(part) == 1 and constant_text(part[0]):
-                known.append(_content(part[0]))
-            elif self.chain(part, env) == CLEAN:
-                known.append(_SETTLED)
-            else:
-                break
-        return "".join(known)
+        return placed(self.rule, levels, _leading_text(parts, levels))
 
     def string(self, node, env):
         """Text with inserted values. A number behind a fixed host is only a
@@ -305,19 +311,21 @@ class Levels(Guards):
             for child in node.children
             if child.type == "template_substitution"
         ]
-        highest = max((level for _child, level in inserted), default=CLEAN)
+        levels = [level for _child, level in inserted]
         if len(inserted) == 1 and _content(node) == text(inserted[0][0]):
-            return highest
-        return _placed(highest, _prefix(node, inserted))
+            return levels[0]
+        return placed(self.rule, levels, _prefix(node, inserted))
 
 
-def _placed(level, leading):
-    """The level of text that starts with ``leading`` and then holds a value."""
-    if level == CLEAN:
-        return CLEAN
-    if _FIXED_HOST.match(leading):
-        return HOSTED if level > DIGITS else CLEAN
-    return TEXT if level > DIGITS else DIGITS
+def _leading_text(parts, levels):
+    """What a sum of strings starts with, up to the first chosen value."""
+    known = []
+    for part, level in zip(parts, levels):
+        if level:
+            break
+        constant = len(part) == 1 and constant_text(part[0])
+        known.append(_content(part[0]) if constant else SETTLED)
+    return "".join(known)
 
 
 def _opaque(level):
@@ -344,7 +352,7 @@ def _prefix(node, inserted):
         pieces.append(raw[position : child.start_byte - node.start_byte])
         if level:
             break
-        pieces.append(_SETTLED.encode())
+        pieces.append(SETTLED.encode())
         position = child.end_byte - node.start_byte
     leading = b"".join(pieces).decode("utf-8", "ignore")
     return leading[len(_opening(node)) :]

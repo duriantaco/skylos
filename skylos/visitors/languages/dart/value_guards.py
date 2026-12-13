@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from .fixed_values import assigned_name, descendants, text
+from .rule_checks import RuleChecks
+from .rule_levels import FIXED, after
 from .value_syntax import flatten, operands
 
 _MEMBERSHIP = frozenset({"contains", "containsKey", "containsValue"})
@@ -20,7 +22,7 @@ def condition_of(node):
     return node.children[:mark]
 
 
-def _alternatives(node):
+def alternatives(node):
     """The operands of ``a && b || c`` as ``[[a, b], [c]]``. The parser ignores
     that ``&&`` binds tighter, so the nesting of the nodes says nothing."""
     groups = [[]]
@@ -39,6 +41,13 @@ def _alternatives(node):
     return groups
 
 
+def condition_nodes(node):
+    """All nodes of the condition that ``ternary(node)`` depends on."""
+    if node.type != "conditional_expression" and node.type not in _LOGICAL:
+        return node.children[:-1]
+    return [n for group in alternatives(node) for part in group for n in part]
+
+
 def ternary(node):
     """The ``? b : c`` part of a conditional expression, or None. The parser
     attaches it to the last operand of a condition such as ``x || a``."""
@@ -51,34 +60,60 @@ def _is_not(node):
     return node.type == "unary_expression" and text(node).startswith("!")
 
 
-class Guards:
+class Guards(RuleChecks):
     """Checks, for an evaluator that supplies ``chain``, ``constant`` and
     ``fixed_collection``."""
 
     def narrowed(self, condition, truth, env):
         """``env`` where the condition is known to be ``truth``."""
-        return self._unchanged(self.proven(condition, truth), condition, env)
+        return self._unchanged(self.proven(condition, truth, env), condition, env)
 
     def chosen(self, node, truth, env):
         """``env`` in one of the two results of a conditional expression."""
-        names = self.proven_by_ternary(node, truth)
-        return self._unchanged(names, [node], env)
+        proofs = self.proven_by_ternary(node, truth, env)
+        return self._unchanged(proofs, [node], env)
 
-    def _unchanged(self, names, condition, env):
-        for node in condition:
-            names -= {assigned_name(part) for part in descendants(node)}
-        return self.settled(names, env)
+    def branches(self, node, env):
+        """The expressions in ``node``, each with what is known where it runs."""
+        results = ternary(node)
+        if results is None:
+            return [(node.children, env)]
+        chosen, other = map(
+            results.children_by_field_name, ("consequence", "alternative")
+        )
+        return [
+            (condition_nodes(node), env),
+            (chosen, self.chosen(node, True, env)),
+            (other, self.chosen(node, False, env)),
+        ]
 
-    def settled(self, names, env):
-        safe = {name for name in names if name in env and self._checkable(name)}
-        return {**env, **dict.fromkeys(safe, 0)} if safe else env
+    def _unchanged(self, proofs, condition, env):
+        written = {assigned_name(part) for node in condition for part in descendants(node)}
+        return self.settled({p for p in proofs if p[0] not in written}, env)
 
-    def _checkable(self, name):
+    def settled(self, proofs, env):
+        """``env`` with what is proven about its variables."""
+        shown = {}
+        for name, proof in proofs:
+            if self._checkable(name, proof):
+                shown.setdefault(name, set()).add(proof)
+        known = {name: self.held(name, env) for name in shown}
+        changed = {name: after(known[name], shown[name]) for name in known if known[name]}
+        return {**env, **changed} if changed else env
+
+    def held(self, name, env):
+        return env.get(name)
+
+    def named(self, base, operations):
+        """The variable that an expression reads as it is, or None."""
+        return text(base) if base.type == "identifier" and not operations else None
+
+    def _checkable(self, name, proof):
         """Only this function's own code can change the variable."""
         return (
             name in self.names.declared
             and name not in self.names.captured_writes
-            and self.names.types.get(name) in _PLAIN_TYPES
+            and (proof != FIXED or self.names.types.get(name) in _PLAIN_TYPES)
         )
 
     def matched(self, subject, pattern, env):
@@ -88,7 +123,7 @@ class Guards:
         alternatives = [child for child in pattern[:guard] if child.is_named]
         alternatives = [c for c in alternatives if c.type != "logical_or_operator"]
         if alternatives and all(map(self._constant_pattern, alternatives)):
-            env = self.settled({self.subject(subject)}, env)
+            env = self.settled({(self.subject(subject), FIXED)}, env)
         else:
             env = {**env, **self._bound(subject, alternatives, env)}
         return self.narrowed(pattern[guard + 1 :], True, env)
@@ -108,34 +143,36 @@ class Guards:
     def _constant_pattern(self, node):
         return node.type == "constant_pattern" and self.constant(node.children)
 
-    def proven(self, nodes, truth):
-        """Variables that hold a constant whenever the condition is ``truth``."""
+    def proven(self, nodes, truth, env):
+        """(variable, proof) pairs that hold whenever the condition is ``truth``."""
         groups = operands(nodes)
         if len(groups) != 1:
             return set()
         node = groups[0][0]
         if len(groups[0]) > 1 or node.type == "method_invocation":
-            return self._member(groups[0]) if truth else set()
+            proofs = self.rule_proofs(groups[0], truth, env)
+            return proofs | self._member(groups[0]) if truth else proofs
         if node.type == "parenthesized_expression":
-            return self.proven(node.children, truth)
+            return self.proven(node.children, truth, env)
         if _is_not(node):
-            return self.proven(node.children[1:], not truth)
+            return self.proven(node.children[1:], not truth, env)
         if node.type == "equality_expression":
             return self._equal(node, truth)
         if node.type in _LOGICAL and ternary(node) is None:
-            return self._both(node, truth)
+            return self._both(node, truth, env)
         return set()
 
-    def proven_by_ternary(self, node, truth):
+    def proven_by_ternary(self, node, truth, env):
         """The same for the whole condition of a conditional expression."""
         if node.type == "conditional_expression":
-            return self.proven(condition_of(node), truth)
-        return self._both(node, truth) if node.type in _LOGICAL else set()
+            return self.proven(condition_of(node), truth, env)
+        return self._both(node, truth, env) if node.type in _LOGICAL else set()
 
-    def _both(self, node, truth):
+    def _both(self, node, truth, env):
         """``a && b || c``: all of one group hold, or none of them does."""
         groups = [
-            [self.proven(part, truth) for part in group] for group in _alternatives(node)
+            [self.proven(part, truth, env) for part in group]
+            for group in alternatives(node)
         ]
         if truth:
             return set.intersection(*(set().union(*group) for group in groups))
@@ -149,9 +186,10 @@ class Guards:
         if (text(operators[0]) == "==") != truth:
             return set()
         left, right = parts
+        proofs = self.compared_hosts(parts)
         if self.constant(right):
-            return {self.subject(left)}
-        return {self.subject(right)} if self.constant(left) else set()
+            return proofs | {(self.subject(left), FIXED)}
+        return proofs | {(self.subject(right), FIXED)} if self.constant(left) else proofs
 
     def _member(self, nodes):
         """``x`` in ``allowed.contains(x)``."""
@@ -162,7 +200,9 @@ class Guards:
         if not self.fixed_collection(base, operations[:-1]):
             return set()
         arguments = node.named_children[-1].named_children
-        return {self.subject(arguments[0])} if len(arguments) == 1 else set()
+        if len(arguments) != 1:
+            return set()
+        return self.listed_host(arguments[0]) | {(self.subject(arguments[0]), FIXED)}
 
     def subject(self, nodes):
         """The variable whose whole text an expression reads, or None."""
@@ -173,5 +213,6 @@ class Guards:
                 return None
             nodes = groups[0]
         base, operations = flatten(nodes)
-        whole = all(name == "toString" for _kind, name, _node in operations)
-        return text(base) if whole and base.type == "identifier" else None
+        while operations and operations[-1][1] == "toString":
+            operations = operations[:-1]
+        return self.named(base, operations)

@@ -237,8 +237,18 @@ how_skylos_decides:
     is not listed and does not fail a gate. A path checked with
     `starts_with` after `canonicalize`, or by a `-> bool` validator that
     rejects it with an early return, is not reported.
+  - >-
+    Dart: reports request data in the path of a `File` or `Directory`. Request
+    data means a shelf `Request` or a `dart:io` `HttpRequest`: its address,
+    headers, cookies and body, and values that a shelf_router route matches.
+    The path of the address behind a fixed folder is safe, because the server
+    has already removed its `..` steps; a decoded path or a query value is
+    not. `p.isWithin`, a prefix test on a normalized path, and `p.basename`
+    make a path safe.
 
 source_refs:
+  - path: skylos/visitors/languages/dart/request_reads.py
+    symbol: "class RequestReads:"
   - path: skylos/rules/danger/danger_fs/path_flow.py
     symbol: "class _PathFlowChecker"
     note: Python detector; `visit_Call` holds the sink list.

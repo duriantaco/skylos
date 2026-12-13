@@ -275,8 +275,16 @@ how_skylos_decides:
     objects, models, concerns and `before_action` methods of the project. A
     fixed host in front of the data, or a check of the parsed host, makes the
     address safe.
+  - >-
+    Dart: reports request data that chooses the host for `http`, `Dio` and
+    `HttpClient` calls. Request data means a shelf `Request` or a `dart:io`
+    `HttpRequest`: its address, headers, cookies and body, and values that a
+    shelf_router route matches. A fixed host in front of the data, or a check
+    of the parsed host, makes the address safe.
 
 source_refs:
+  - path: skylos/visitors/languages/dart/request_reads.py
+    symbol: "class RequestReads:"
   - path: skylos/visitors/languages/ruby/flow/library.py
     symbol: "URL_LIBRARIES = {"
   - path: skylos/rules/danger/danger_net/ssrf_flow.py

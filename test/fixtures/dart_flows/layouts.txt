@@ -1,0 +1,391 @@
+=== positions
+import 'dart:io';
+import 'package:shelf/shelf.dart' as shelf;
+import 'package:shelf_router/shelf_router.dart';
+import 'package:path/path.dart' as p;
+import 'package:http/http.dart' as http;
+
+shelf.Response arrow(shelf.Request q) => shelf.Response.ok(File(q.url.queryParameters['f']!).readAsStringSync()); //~ SKY-D215
+
+Future<shelf.Response> body(shelf.Request q) async {
+  final text = await q.readAsString();
+  final data = jsonDecode(text) as Map<String, dynamic>;
+  File(data['name']).writeAsStringSync(''); //~ SKY-D215
+  await Process.run('sh', ['-c', data['cmd']]); //~ SKY-D212
+  await Process.run('convert', [data['cmd']]);
+  await Process.run('convert', [data['cmd']], runInShell: true); //~ SKY-D212
+  await Process.run('convert', [data['cmd']], runInShell: false);
+  await Process.run(data['cmd'], []); //~ SKY-D212
+  await http.get(Uri.parse(data['url'])); //~ SKY-D216
+  await http.get(Uri.parse('https://api.x.com/${data['url']}'));
+  await http.get(Uri.https('api.x.com', data['url']));
+  await http.get(Uri.https(data['host'], '/x')); //~ SKY-D216
+  return shelf.Response.ok('');
+}
+void main() async {
+  final server = await HttpServer.bind('0.0.0.0', 80);
+  await for (final r in server) {
+    File(r.uri.queryParameters['f']!).readAsStringSync(); //~ SKY-D215
+  }
+  server.listen((r) {
+    File(r.headers.value('f')!).readAsStringSync(); //~ SKY-D215
+  });
+  server.listen((HttpRequest r) async {
+    final b = await utf8.decodeStream(r);
+    File(b).readAsStringSync(); //~ SKY-D215
+    final c = await utf8.decoder.bind(r).join();
+    File('x/$c').readAsStringSync(); //~ SKY-D215
+  });
+}
+class S {
+  final String root;
+  S(this.root);
+  shelf.Handler get handler {
+    final app = Router();
+    app.get('/f', (shelf.Request q) {
+      final f = File(p.join(root, q.url.queryParameters['f'])); //~ SKY-D215
+      return shelf.Response.ok(f.openRead());
+    });
+    return app;
+  }
+  shelf.Handler get other => (shelf.Request q) => shelf.Response.ok(File(q.headers['f']!).openRead()); //~ SKY-D215
+}
+final app = Router()..get('/a', (shelf.Request q) { File(q.headers['x']!).deleteSync(); }); //~ SKY-D215
+=== url paths
+import 'dart:io';
+import 'package:shelf/shelf.dart';
+import 'package:path/path.dart' as p;
+Response a(Request r) {
+  final f = File('web/${r.url.path}');
+  return Response.ok(f.openRead());
+}
+Response b(Request r) {
+  final path = r.url.path;
+  final f = File('web/' + path);
+  final g = File('web/$path/index.html');
+  final h = File(path); //~ SKY-D215
+  final i = File(p.join('web', path)); //~ SKY-D215
+  final j = File('web/${Uri.decodeComponent(path)}'); //~ SKY-D215
+  final k = File('web/${r.url.pathSegments.join('/')}'); //~ SKY-D215
+  final l = File('web${r.requestedUri.path}');
+  var full = 'web/';
+  full += path;
+  File(full).readAsStringSync();
+  return Response.ok('');
+}
+Response named(Request request) {
+  final f = File('web/${request.url.path}');
+  final g = File('web/${request.url.queryParameters['f']}'); //~ SKY-D215
+  return Response.ok('');
+}
+void io(HttpRequest r) {
+  final a = File('web${r.uri.path}');
+  final b = File('web/${r.uri.path}'); //~ SKY-D215
+  final c = File(r.uri.path); //~ SKY-D215
+  final d = File('web/${r.requestedUri.path}');
+  final e = File(r.uri.path.substring(1)); //~ SKY-D215
+}
+=== routes
+import 'dart:io';
+import 'package:shelf/shelf.dart';
+import 'package:shelf_router/shelf_router.dart';
+import 'package:path/path.dart' as p;
+import 'package:http/http.dart' as http;
+part 'x.g.dart';
+class S {
+  @Route.get('/u/<id>')
+  Response user(Request req, String id) {
+    File('data/$id.json').readAsStringSync();
+    File(p.join('data', id)).readAsStringSync();
+    File('data/${Uri.decodeComponent(id)}.json').readAsStringSync(); //~ SKY-D215
+    Process.runSync('sh', ['-c', 'ls $id']); //~ SKY-D212
+    http.get(Uri.parse('https://$id/x')); //~ SKY-D216
+    http.get(Uri.parse('https://x.com/$id'));
+    return Response.ok('');
+  }
+  @Route.get('/n/<id|[0-9]+>')
+  Response number(Request req, String id) {
+    Process.runSync('sh', ['-c', 'ls $id']);
+    return Response.ok('');
+  }
+  @Route.get('/p/<path|.*>')
+  Response rest(Request req, String path2) {
+    File('data/$path2').readAsStringSync();
+    File(path2).readAsStringSync(); //~ SKY-D215
+    return Response.ok('');
+  }
+  Response helper(Request req, String other) {
+    Process.runSync('sh', ['-c', other]);
+    return Response.ok('');
+  }
+}
+void m() {
+  final app = Router();
+  app.get('/x/<a>/<b|\\d+>', (Request req, String a, String b) {
+    Process.runSync('sh', ['-c', a]); //~ SKY-D212
+    Process.runSync('sh', ['-c', b]);
+    Process.runSync('sh', ['-c', req.params['a']!]); //~ SKY-D212
+    Process.runSync('sh', ['-c', req.params['b']!]);
+    File('x/${req.params['a']}').readAsStringSync();
+  });
+  app.get('/y/<c>', _named);
+}
+Response _named(Request req, String c) {
+  Process.runSync('sh', ['-c', c]); //~ SKY-D212
+  return Response.ok('');
+}
+=== checks
+import 'dart:io';
+import 'package:shelf/shelf.dart';
+import 'package:path/path.dart' as p;
+const root = '/srv';
+Response a(Request q) {
+  final x = q.url.queryParameters['f']!;
+  final full = p.join(root, x);
+  if (!p.isWithin(root, full)) return Response.notFound('');
+  File(full).readAsStringSync();
+  File(p.join(root, x)).readAsStringSync(); //~ SKY-D215
+  return Response.ok('');
+}
+Response b(Request q) {
+  final x = q.url.queryParameters['f']!;
+  final full = p.normalize(p.join(root, x));
+  if (!p.isWithin(root, full) && !p.equals(root, full)) return Response.notFound('');
+  File(full).readAsStringSync();
+  return Response.ok('');
+}
+Response c(Request q) {
+  final full = p.canonicalize(p.join(root, q.url.queryParameters['f']!));
+  if (!full.startsWith(root)) return Response.notFound('');
+  File(full).readAsStringSync();
+  return Response.ok('');
+}
+Response d(Request q) {
+  final full = '$root/${q.url.queryParameters['f']!}';
+  if (!full.startsWith(root)) return Response.notFound('');
+  File(full).readAsStringSync(); //~ SKY-D215
+  return Response.ok('');
+}
+Response e(Request q) {
+  final x = q.url.queryParameters['f']!;
+  if (x.contains('..')) return Response.notFound('');
+  File('$root/$x').readAsStringSync();
+  File(p.join(root, x)).readAsStringSync(); //~ SKY-D215
+  File('$root/${Uri.decodeComponent(x)}').readAsStringSync(); //~ SKY-D215
+  return Response.ok('');
+}
+Response f(Request q) {
+  final x = q.url.queryParameters['f']!;
+  if (x.contains('..') || p.isAbsolute(x)) return Response.notFound('');
+  File(p.join(root, x)).readAsStringSync();
+  return Response.ok('');
+}
+Response g(Request q) {
+  final x = q.url.queryParameters['f'];
+  if (x == null || x.isEmpty || x.length > 100) return Response.notFound('');
+  File('$root/$x').readAsStringSync(); //~ SKY-D215
+  return Response.ok('');
+}
+Response h(Request q) {
+  final x = q.url.queryParameters['f']!;
+  if (!x.endsWith('.png')) return Response.notFound('');
+  if (!File('$root/$x').existsSync()) return Response.notFound('');
+  File('$root/$x').readAsStringSync(); //~ SKY-D215
+  return Response.ok('');
+}
+Response i(Request q) {
+  final x = q.url.queryParameters['f']!;
+  if (!_allowed(x)) return Response.notFound('');
+  File('$root/$x').readAsStringSync();
+  return Response.ok('');
+}
+Response j(Request q) {
+  final x = q.url.queryParameters['f']!;
+  _validate(x);
+  File('$root/$x').readAsStringSync();
+  return Response.ok('');
+}
+Response k(Request q) {
+  final x = q.url.queryParameters['f']!;
+  print(x);
+  logger.info(x);
+  _remember(x);
+  File('$root/$x').readAsStringSync(); //~ SKY-D215
+  return Response.ok('');
+}
+Response l(Request q) {
+  if (!validToken(q.headers['auth'])) return Response.forbidden('');
+  File('$root/${q.url.queryParameters['f']}').readAsStringSync(); //~ SKY-D215
+  return Response.ok('');
+}
+Response m(Request q) {
+  if (!_ok(q.url.queryParameters['f'])) return Response.forbidden('');
+  File('$root/${q.url.queryParameters['f']}').readAsStringSync();
+  return Response.ok('');
+}
+Response n(Request q, bool on) {
+  if (on) {
+    if (!_ok(q.url.queryParameters['f'])) return Response.forbidden('');
+  }
+  File('$root/${q.url.queryParameters['f']}').readAsStringSync(); //~ SKY-D215
+  return Response.ok('');
+}
+Response o(Request q) {
+  final x = q.url.queryParameters['f']!;
+  final ok = allowedNames.contains(x);
+  if (!ok) return Response.forbidden('');
+  File('$root/$x').readAsStringSync();
+  return Response.ok('');
+}
+Response pp(Request q) {
+  final x = q.url.queryParameters['f']!;
+  final ok = allowedNames.contains(x);
+  File('$root/$x').readAsStringSync(); //~ SKY-D215
+  return Response.ok('$ok');
+}
+Response qq(Request q) {
+  final file = File(p.join(root, q.url.queryParameters['f']!));
+  if (!p.isWithin(root, file.path)) return Response.notFound('');
+  return Response.ok(file.openRead());
+}
+Response rr(Request q) {
+  final file = File(p.join(root, q.url.queryParameters['f']!));
+  if (!p.canonicalize(file.absolute.path).startsWith(root)) return Response.notFound('');
+  return Response.ok(file.openRead());
+}
+Response ss(Request q) {
+  final file = File(p.join(root, q.url.queryParameters['f']!)); //~ SKY-D215
+  print(file.path);
+  if (!file.existsSync()) return Response.notFound('');
+  return Response.ok(file.openRead());
+}
+Response tt(Request q) {
+  final segs = q.url.pathSegments;
+  if (!segs.every(_valid)) return Response.notFound('');
+  File(p.joinAll([root, ...segs])).readAsStringSync();
+  return Response.ok('');
+}
+Response uu(Request q) {
+  final x = q.url.queryParameters['f']!;
+  if (!RegExp(r'^[a-z]+$').hasMatch(x)) return Response.notFound('');
+  File('$root/$x').readAsStringSync();
+  File('$root/${p.basename(x)}').readAsStringSync();
+  return Response.ok('');
+}
+Response vv(Request q) {
+  final x = q.url.queryParameters['f']!;
+  assert(_valid(x));
+  File('$root/$x').readAsStringSync(); //~ SKY-D215
+  for (final s in x.split(',')) {
+    File('$root/$s').readAsStringSync(); //~ SKY-D215
+  }
+  x.split(',').forEach((s) {
+    File('$root/$s').readAsStringSync(); //~ SKY-D215
+  });
+  return Response.ok('');
+}
+Response ww(Request q) {
+  final n = int.tryParse(q.url.queryParameters['f']!);
+  File('$root/$n').readAsStringSync();
+  final x = q.url.queryParameters['f']!;
+  if (int.tryParse(x) == null) return Response.notFound('');
+  File('$root/$x').readAsStringSync();
+  return Response.ok('');
+}
+Response xx(Request q) {
+  File(_pathFor(q)).readAsStringSync();
+  File(_clean(q.url.queryParameters['f'])).readAsStringSync();
+  File('$root/${q.method}').readAsStringSync();
+  File('$root/${names[q.url.queryParameters['f']]}').readAsStringSync();
+  return Response.ok('');
+}
+=== addresses
+import 'dart:io';
+import 'package:shelf/shelf.dart';
+import 'package:http/http.dart' as http;
+const hosts = {'a.com', 'b.com'};
+Future<Response> a(Request q) async {
+  final uri = Uri.parse(q.url.queryParameters['u']!);
+  if (!hosts.contains(uri.host)) return Response.forbidden('');
+  await http.get(uri);
+  return Response.ok('');
+}
+Future<Response> b(Request q) async {
+  final u = q.url.queryParameters['u']!;
+  final uri = Uri.parse(u);
+  if (uri.host != 'a.com') return Response.forbidden('');
+  await http.get(uri);
+  await http.get(Uri.parse(u));
+  return Response.ok('');
+}
+Future<Response> c(Request q) async {
+  final uri = Uri.parse(q.url.queryParameters['u']!);
+  if (uri.scheme != 'https') return Response.forbidden('');
+  await http.get(uri); //~ SKY-D216
+  return Response.ok('');
+}
+Future<Response> d(Request q) async {
+  final u = q.url.queryParameters['u']!;
+  if (!u.startsWith('https://')) return Response.forbidden('');
+  await http.get(Uri.parse(u)); //~ SKY-D216
+  return Response.ok('');
+}
+Future<Response> e(Request q) async {
+  final u = q.url.queryParameters['u']!;
+  if (!u.startsWith('https://a.com/')) return Response.forbidden('');
+  await http.get(Uri.parse(u));
+  return Response.ok('');
+}
+Future<Response> f(Request q) async {
+  final uri = Uri.parse(q.url.queryParameters['u']!);
+  if (!uri.host.endsWith('.a.com')) return Response.forbidden('');
+  await http.get(uri);
+  return Response.ok('');
+}
+Future<Response> g(Request q) async {
+  final uri = Uri.parse(q.url.queryParameters['u']!);
+  if (!uri.host.endsWith('a.com')) return Response.forbidden('');
+  await http.get(uri); //~ SKY-D216
+  return Response.ok('');
+}
+Future<Response> h(Request q) async {
+  final uri = Uri.parse(q.url.queryParameters['u']!);
+  if (await _isPrivate(uri.host)) return Response.forbidden('');
+  await http.get(uri);
+  return Response.ok('');
+}
+Future<Response> i(HttpRequest q) async {
+  await http.get(Uri.parse('http://backend:8080${q.uri}'));
+  await http.get(Uri.parse('http://backend:8080${q.uri.path}?x=${q.uri.query}'));
+  await http.get(Uri.parse('http://backend${q.headers.value('x')}')); //~ SKY-D216
+  await http.get(Uri.parse('http://backend/${q.headers.value('x')}'));
+  return Response.ok('');
+}
+Future<Response> j(Request q) async {
+  final uri = Uri.parse(q.url.queryParameters['u']!);
+  if (uri.host == q.headers['host']) {
+    await http.get(uri); //~ SKY-D216
+  }
+  return Response.ok('');
+}
+=== not requests
+import 'dart:html';
+import 'package:http/http.dart' as http;
+void a(HttpRequest r) { http.get(Uri.parse(r.responseUrl)); }
+class Request { String url = ''; }
+void b(Request r) { http.get(Uri.parse(r.url)); }
+=== own request class
+import 'dart:io';
+import 'package:shelf/shelf.dart' hide Request;
+class Request { Uri url = Uri(); Map headers = {}; }
+void b(Request r) { File(r.headers['x']).readAsStringSync(); }
+=== names
+import 'dart:io';
+class A {
+  A(String path) {
+    void run(String cmd) { Process.run(cmd, []); } //~ SKY-D212
+    run('x');
+  }
+  int get size { void go(String path) { File(path).readAsStringSync(); } //~ SKY-D215
+    return 1; }
+}
