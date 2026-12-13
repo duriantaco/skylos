@@ -5,9 +5,10 @@ from __future__ import annotations
 import re
 
 from .fixed_values import text
+from .named_checks import call_chains
 from .rule_checks import content
 from .rule_levels import COMMAND, TEXT
-from .unread_checks import CHECKS, call_chains
+from .unread_checks import CHECKS
 from .value_flow import Flow
 from .value_syntax import flatten, operands
 

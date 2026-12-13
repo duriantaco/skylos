@@ -203,6 +203,13 @@ class Levels(Guards):
         written = parent.text[start - parent.start_byte : end - parent.start_byte]
         return mentions_request_data(written.decode("utf-8", "ignore"), env)
 
+    def carried(self, nodes, env):
+        """Whether a variable that is set to this value is followed. One that is
+        set to a plain read of the environment, such as
+        ``Platform.environment['X']``, is not."""
+        written = " ".join(text(node) for node in nodes)
+        return mentions_request_data(written, env)
+
     def primary(self, node, env):
         kind = node.type
         if kind in {"identifier", "identifier_dollar_escaped"}:

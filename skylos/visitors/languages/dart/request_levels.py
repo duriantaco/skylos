@@ -49,6 +49,9 @@ class RequestLevels(UnreadChecks, Levels):
         written = parent.text[start:end].decode("utf-8", "ignore")
         return bool(names) and names_pattern(frozenset(names)).search(written) is not None
 
+    def carried(self, nodes, env):
+        return self.mentioned(nodes, env)
+
     # --- reads of a request ---------------------------------------------------
 
     def start(self, base, operations, env):

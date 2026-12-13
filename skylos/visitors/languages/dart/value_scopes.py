@@ -68,7 +68,7 @@ class Variables:
         if not written:
             return
         level = None
-        if self.levels.mentioned(value, env):
+        if self.levels.carried(value, env):
             level = self.levels.chain(value, env)
         if before is not None:
             level = self._added(name, before, level or CLEAN)

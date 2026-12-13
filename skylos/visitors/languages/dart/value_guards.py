@@ -5,6 +5,7 @@ from __future__ import annotations
 from .fixed_values import assigned_name, descendants, text
 from .rule_checks import RuleChecks
 from .rule_levels import FIXED, after
+from .named_checks import NamedChecks
 from .value_syntax import flatten, operands
 
 _MEMBERSHIP = frozenset({"contains", "containsKey", "containsValue"})
@@ -60,7 +61,7 @@ def _is_not(node):
     return node.type == "unary_expression" and text(node).startswith("!")
 
 
-class Guards(RuleChecks):
+class Guards(NamedChecks, RuleChecks):
     """Checks, for an evaluator that supplies ``chain``, ``constant`` and
     ``fixed_collection``."""
 
@@ -151,6 +152,7 @@ class Guards(RuleChecks):
         node = groups[0][0]
         if len(groups[0]) > 1 or node.type == "method_invocation":
             proofs = self.rule_proofs(groups[0], truth, env)
+            proofs |= self.named_checks(groups[0], truth)
             return proofs | self._member(groups[0]) if truth else proofs
         if node.type == "parenthesized_expression":
             return self.proven(node.children, truth, env)

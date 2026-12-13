@@ -109,6 +109,22 @@
       "code": [
         "final x = request.url.queryParameters['v'] == 'z' ? 'a' : 'd';"
       ]
+    },
+    "checked_elsewhere": {
+      "report": false,
+      "code": [
+        "final x = request.url.queryParameters['v']!;",
+        "if (!isAllowed(x)) return Response.badRequest();"
+      ]
+    },
+    "checked_on_one_path": {
+      "report": true,
+      "code": [
+        "final x = request.url.queryParameters['v']!;",
+        "if (on) {",
+        "  if (!isAllowed(x)) return Response.badRequest();",
+        "}"
+      ]
     }
   },
   "known_wrong": {

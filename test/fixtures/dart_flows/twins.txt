@@ -164,8 +164,56 @@ Response w(Request q) {
 Response y(Request request) {
   final name = request.url.queryParameters['f']!;
   if (!allowed(name)) return Response.forbidden('');
-  File('$root/$name').readAsStringSync(); //~ SKY-D215
+  File('$root/$name').readAsStringSync();
   return Response.ok('');
+}
+=== visible functions that check nothing
+import 'dart:io';
+import 'package:shelf/shelf.dart';
+bool isValid(String x) => x.isNotEmpty;
+bool isValidLength(String x) { return x != null && x.length < 10; }
+bool isValidName(String x) => RegExp(r'^[a-z]+$').hasMatch(x);
+bool isValidChoice(String x) => x == 'a' || x == 'b';
+Response a(Request q) {
+  final x = q.url.queryParameters['f']!;
+  if (!isValid(x)) return Response.notFound('');
+  File(x).readAsStringSync(); //~ SKY-D215
+  if (!isValidName(x)) return Response.notFound('');
+  File(x).readAsStringSync();
+  return Response.ok('');
+}
+void b(String path) {
+  if (!isValid(path) || !isValidLength(path)) return;
+  File(path).readAsStringSync(); //~ SKY-D215
+  if (!isValidChoice(path)) return;
+  File(path).readAsStringSync();
+}
+=== checks whose code is in another file
+import 'dart:io';
+void a(String path) {
+  if (!Names.isValidFile(path)) {
+    File(path).readAsStringSync(); //~ SKY-D215
+    return;
+  }
+  File(path).readAsStringSync();
+}
+void b(String path, String name, bool quiet) {
+  if (!Names.isValidFile(name)) return;
+  File(path).readAsStringSync(); //~ SKY-D215
+  if (!Names.isValidFile(path) && quiet) return;
+  File(path).readAsStringSync(); //~ SKY-D215
+  if (!Names.isValidFile(path)) print('odd name');
+  File(path).readAsStringSync(); //~ SKY-D215
+  if (!Names.isValidFile(path.trim())) return;
+  File(path).readAsStringSync(); //~ SKY-D215
+  if (Names.isInvalidFile(path)) return;
+  File(path).readAsStringSync();
+  path = name.toLowerCase() + quiet.toString() + other;
+  File(path).readAsStringSync();
+}
+void c(String path) {
+  File(Names.isSafeFile(path) ? path : 'a').readAsStringSync();
+  File(Names.isSafeFile(path) ? 'a' : path).readAsStringSync(); //~ SKY-D215
 }
 === calls that only sound like a check
 import 'dart:io';

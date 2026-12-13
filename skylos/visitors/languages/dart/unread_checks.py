@@ -9,9 +9,10 @@ from __future__ import annotations
 import re
 
 from .fixed_values import constant_text, descendants, first_child, text
+from .named_checks import call_chains, empty_checks
 from .rule_levels import CLEAN, HOST, PATH
 from .value_guards import condition_nodes
-from .value_syntax import flatten, operands
+from .value_syntax import operands
 
 CHECKS = re.compile(
     r"allow|assert|auth(?!ors?\b)|check|ensure|forbid|guard|permit|prevent|reject"
@@ -31,15 +32,6 @@ _FILE_TESTS = frozenset(
 _WORDS = frozenset({"false", "null_literal", "true"})
 _ITEM_TESTS = frozenset({"any", "every", "where"})
 _TEXT_TESTS = frozenset({"allMatches", "contains", "endsWith", "startsWith"})
-
-
-def call_chains(nodes):
-    """(base, operations) of every expression in sibling nodes."""
-    for group in operands(nodes):
-        base, operations = flatten(group)
-        yield base, operations
-        for part in (base, *(node for _kind, _name, node in operations)):
-            yield from call_chains(part.children)
 
 
 class UnreadChecks:
@@ -95,6 +87,8 @@ class UnreadChecks:
         owner = text(base)
         if before:
             return name in _SAY_NOTHING
+        if (name or owner) in empty_checks(self.names.library):
+            return True
         if self.reads.path_function(base, [("call", name, node)]) is not None:
             return True
         return (name or owner) in _SAY_NOTHING or owner in _FILE_TESTS
@@ -124,7 +118,10 @@ class UnreadChecks:
         found = set()
         for base, operations in call_chains(statement.children):
             for kind, name, node in operations:
-                if kind == "call" and CHECKS.search(name or text(base)):
+                called = name or text(base)
+                if kind != "call" or called in empty_checks(self.names.library):
+                    continue
+                if CHECKS.search(called):
                     found |= self._handed(node)
         return found
 
