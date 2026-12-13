@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Iterable
 
+from .limited_text import KINDS
+
 
 @dataclass(frozen=True)
 class JavaTaint:
@@ -85,6 +87,7 @@ MARKS = (
     "guarded_redirect_vars",
     "fixed_host_vars",
     "host_prefix_vars",
+    *KINDS,
 )
 
 

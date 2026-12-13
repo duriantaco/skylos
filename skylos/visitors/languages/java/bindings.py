@@ -207,9 +207,7 @@ class _FileIndex:
             self.embedded_targets.append(target)
 
     def _in_value_switch(self, node) -> bool:
-        return any(
-            start <= node.start_byte < end for start, end in self.value_switches
-        )
+        return any(start <= node.start_byte < end for start, end in self.value_switches)
 
     def _index_update(self, node, parent, scope) -> None:
         for target in node.named_children:
@@ -234,7 +232,6 @@ class _FileIndex:
             Mention(node, parent, name_node)
         )
 
-
     def _text(self, node) -> str:
         return self._source[node.start_byte : node.end_byte].decode(
             "utf-8", errors="replace"
@@ -246,7 +243,7 @@ class JavaBindings:
         self._source = source
         self._file = _FileIndex(source)
         self._embedded_keys: set[int] | None = None
-        self._assigned_names: set[str] | None = None
+        self._assignments: dict[str, list] | None = None
         if root_node is not None and not root_node.has_error:
             self._file.add(root_node)
         self.type_parameters = self._file.type_parameters
@@ -305,11 +302,16 @@ class JavaBindings:
 
     def is_assigned(self, binding: Binding) -> bool:
         """Whether an assignment in the file may change ``binding``."""
-        if self._assigned_names is None:
-            self._assigned_names = {
-                self._text(target) for target in self._file.assigned_targets
-            }
-        return binding.name in self._assigned_names
+        if self._assignments is None:
+            self._assignments = {}
+            for target in self._file.assigned_targets:
+                self._assignments.setdefault(self._text(target), []).append(target)
+        targets = self._assignments.get(binding.name, [])
+        if binding.is_field:
+            # ``other.name = value`` does not tell whose field that is.
+            return bool(targets)
+        found = map(self.binding, targets)
+        return any(target is None or target.key == binding.key for target in found)
 
     def assigned_in_expression(self, binding: Binding) -> bool:
         """Whether the variable is assigned inside a larger expression, where

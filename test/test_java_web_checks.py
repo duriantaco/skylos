@@ -212,7 +212,8 @@ def marks(source):
 
 
 @pytest.mark.parametrize(
-    "project, name", [(project, name) for project in PROJECTS for name in PROJECTS[project]]
+    "project, name",
+    [(project, name) for project in PROJECTS for name in PROJECTS[project]],
 )
 def test_findings_are_on_the_marked_lines(tmp_path, project, name):
     path = tmp_path / name

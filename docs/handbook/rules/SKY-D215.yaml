@@ -214,6 +214,14 @@ how_skylos_decides:
     written to disk without a `..` check. Java, Kotlin, C#, PHP, Dart
     and shell scripts have their own checks with the same idea.
   - >-
+    Java also follows request data into the methods it is passed to, up to
+    four calls deep, in the same file or in other classes of the project. One
+    file name (`FilenameUtils.getName(x)`, `new File(x).getName()`,
+    `Path.getFileName()`), a value from a fixed list, and text that matched an
+    expression of only letters, digits, `_` and `-` cannot leave a folder and
+    are not reported. Two file names in one path are, since the first one can
+    be `..`.
+  - >-
     Rust: `std::fs`, `tokio::fs` and `async_std::fs` reads, writes, copies,
     renames and removals, `File::open`/`create`, and `PathBuf::push` are
     listed only when request data is an actix-web or axum extractor (`Path`, `Query`, `Json`,

@@ -2,7 +2,7 @@
 
 ``ALLOWED.contains(x)`` leaves ``x`` equal to a text the program chose. Checks
 that only resemble this prove nothing here: ``equalsIgnoreCase`` also accepts
-other characters, and a regular expression may be too wide.
+other characters, and most regular expressions are too wide (see ``regex_text``).
 
 A proof is the key of a variable that holds fixed text, or a mark and the name of
 a variable that was checked for one kind of sink (see ``value_checks``).
@@ -12,7 +12,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from . import regex_text
+from .limited_text import WORDS
+from .pattern_checks import PatternChecks
 from .value_checks import ValueChecks
+
+_NUMBER = "number"
 
 
 class Narrowing:
@@ -20,14 +25,15 @@ class Narrowing:
         self._analyzer = analyzer
         self._values = values
         self._checks = ValueChecks(analyzer)
+        self._patterns = PatternChecks(analyzer, values)
 
-    def assume(self, condition, outcome: bool, state) -> None:
+    def assume(self, condition, state, *, outcome: bool) -> None:
         """Record in ``state`` what ``condition`` having ``outcome`` proves."""
-        self._add(self.proven(condition, outcome, state), state)
+        self._add(self.proven(condition, state, outcome=outcome), state)
 
-    def view(self, condition, outcome: bool, state):
+    def view(self, condition, state, *, outcome: bool):
         """``state`` as it is seen where ``condition`` has ``outcome``."""
-        return self._view(self.proven(condition, outcome, state), state)
+        return self._view(self.proven(condition, state, outcome=outcome), state)
 
     def assume_case(self, subject, labels: list, state) -> None:
         self._add(self._proven_by_case(subject, labels, state), state)
@@ -45,11 +51,11 @@ class Narrowing:
                 (condition, state),
                 (
                     node.child_by_field_name("consequence"),
-                    self.view(condition, True, state),
+                    self.view(condition, state, outcome=True),
                 ),
                 (
                     node.child_by_field_name("alternative"),
-                    self.view(condition, False, state),
+                    self.view(condition, state, outcome=False),
                 ),
             ]
             return [(operand, view) for operand, view in views if operand is not None]
@@ -59,12 +65,12 @@ class Narrowing:
         if operator not in {"&&", "||"}:
             return None
         views = []
-        for operand in self._operands(node, operator):
+        for operand in self.operands(node, operator):
             views.append((operand, state))
-            state = self.view(operand, operator == "&&", state)
+            state = self.view(operand, state, outcome=operator == "&&")
         return views
 
-    def proven(self, condition, outcome: bool, state) -> set:
+    def proven(self, condition, state, *, outcome: bool) -> set:
         condition = self._analyzer._strip_parentheses(condition)
         if condition is None:
             return set()
@@ -74,16 +80,25 @@ class Narrowing:
             return self._proven_by_operator(condition, outcome, state)
         if condition.type != "method_invocation":
             return set()
-        if self._analyzer._call_name(condition) == "startsWith":
-            return self._checks.by_prefix(condition, outcome, state)
-        return self._proven_by_call(condition, state) if outcome else set()
+        method = self._analyzer._call_name(condition)
+        if method == "startsWith":
+            return self._checks.by_prefix(condition, state, outcome=outcome)
+        if not outcome:
+            return set()
+        if method == "matches":
+            return self._proven_by_pattern(condition, state)
+        return self._proven_by_call(condition, state)
 
     def _add(self, proofs: set, state) -> None:
         keys = {proof for proof in proofs if isinstance(proof, int)}
         if keys:
             state.fixed_locals = state.fixed_locals | keys
             state.request_numbers = state.request_numbers - keys
-        for mark, name in self._checks.complete(proofs - keys):
+        numbers = {proof for proof in proofs - keys if proof[0] == _NUMBER}
+        for _, key in numbers:
+            state.request_numbers = state.request_numbers | ({key} - state.fixed_locals)
+            state.fixed_locals = state.fixed_locals | {key}
+        for mark, name in self._checks.complete(proofs - keys - numbers):
             setattr(state, mark, getattr(state, mark) | {name})
 
     def _view(self, proofs: set, state):
@@ -97,14 +112,14 @@ class Narrowing:
         if self._analyzer._binary_operator(condition) != "!":
             return set()
         operand = condition.child_by_field_name("operand")
-        return self.proven(operand, not outcome, state)
+        return self.proven(operand, state, outcome=not outcome)
 
     def _proven_by_operator(self, condition, outcome, state) -> set:
         operator = self._analyzer._binary_operator(condition)
         if operator in {"&&", "||"}:
             proofs = [
-                self.proven(operand, outcome, state)
-                for operand in self._operands(condition, operator)
+                self.proven(operand, state, outcome=outcome)
+                for operand in self.operands(condition, operator)
             ]
             all_held = outcome == (operator == "&&")
             return set.union(*proofs) if all_held else set.intersection(*proofs)
@@ -115,10 +130,12 @@ class Narrowing:
         equal = outcome == (operator == "==")
         for check, literal in ((left, right), (right, left)):
             if literal.type in {"true", "false"}:
-                return self.proven(check, equal == (literal.type == "true"), state)
+                return self.proven(
+                    check, state, outcome=equal == (literal.type == "true")
+                )
         return self._proven_equal(left, right, state) if equal else set()
 
-    def _operands(self, node, operator: str) -> list:
+    def operands(self, node, operator: str) -> list:
         """``[a, b, c]`` for ``a && b && c``"""
         operands = []
         stack = [node]
@@ -152,6 +169,17 @@ class Narrowing:
         if method in {"contains", "containsKey", "containsValue"}:
             if self._values.collections.holds(receiver):
                 return self._subject(args[0]) | self._checks.by_host(args[0], state)
+        return set()
+
+    def _proven_by_pattern(self, call, state) -> set:
+        checked, kind = self._patterns.matched(call, state)
+        keys = self._subject(checked)
+        if kind == regex_text.FIXED:
+            return keys | self._checks.by_host(checked, state)
+        if kind == regex_text.DIGITS:
+            return {(_NUMBER, key) for key in keys}
+        if kind == regex_text.WORDS and keys:
+            return {(WORDS, self._analyzer._text(checked))}
         return set()
 
     def _proven_equal(self, left, right, state) -> set:

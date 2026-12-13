@@ -95,7 +95,12 @@ class SafeValues:
             return ""
         return self._analyzer._text(binding.declaration.child_by_field_name("type"))
 
-    def may_search(self, state, tainted: bool) -> bool:
+    def is_text_parameter(self, binding) -> bool:
+        """Whether callers pick the text that the variable holds."""
+        is_parameter = binding.declaration.type.endswith("_parameter")
+        return is_parameter and not self.types.is_scalar(self.declared_type(binding))
+
+    def may_search(self, state, *, tainted: bool) -> bool:
         """Whether the answer is worth reading other files of the project for.
         A helper's summary is not: its callers know the facts of what they pass."""
         return state.search_project or (tainted and not self._analyzer.summarizing)
@@ -112,7 +117,7 @@ class SafeValues:
         return None if binding is None else self.binding_facts(binding, state)
 
     def binding_facts(self, binding, state) -> JavaTaint | None:
-        search = self.may_search(state, binding.name in state.tainted_vars)
+        search = self.may_search(state, tainted=binding.name in state.tainted_vars)
         picked = binding.key in state.request_numbers
         if binding.key in state.fixed_locals:
             return JavaTaint(fixed=True, request_number=picked)

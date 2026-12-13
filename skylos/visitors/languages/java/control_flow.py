@@ -42,12 +42,12 @@ class ControlFlow:
             "while_statement": loops.while_loop,
         }
 
-    def process(self, statement, state, collect: bool) -> bool:
+    def process(self, statement, state, *, collect: bool) -> bool:
         """Walk ``statement`` if it is one of the statements modeled here."""
         handler = self._handlers.get(statement.type)
         if handler is None:
             return False
-        handler(statement, state, collect)
+        handler(statement, state, collect=collect)
         return True
 
     def _jump(self, statement, state, collect: bool) -> None:
@@ -58,7 +58,7 @@ class ControlFlow:
         )
         is_break = statement.type == "break_statement"
         for target in reversed(self._walk.targets):
-            if target.accepts(label, is_break):
+            if target.accepts(label, is_break=is_break):
                 points = target.breaks if is_break else target.continues
                 points.append(ValueSnapshot.of(state))
                 break
@@ -69,11 +69,11 @@ class ControlFlow:
         label = self._walk.analyzer._text(name)
         if body.type in _LABELED_JUMPS:
             self._walk.label = label
-            self._walk.process(body, state, collect)
+            self._walk.process(body, state, collect=collect)
             return
         target = Target(label, "block")
         self._walk.targets.append(target)
-        self._walk.process(body, state, collect)
+        self._walk.process(body, state, collect=collect)
         self._walk.targets.pop()
         self._walk.go_on(state, target.breaks)
 
@@ -93,19 +93,23 @@ class ControlFlow:
                 self._walk.analyzer._process_resource(
                     resource, state, collect_findings=collect
                 )
-        self._walk.process(node.child_by_field_name("body"), state, collect)
+        self._walk.process(node.child_by_field_name("body"), state, collect=collect)
         self._close_try(state)
         exits = [] if state.exited else [ValueSnapshot.of(state)]
         for clause in parts["catch_clause"]:
             in_body[0].restore(state)
             state.exited = False
-            self._walk.process(clause.child_by_field_name("body"), state, collect)
+            self._walk.process(
+                clause.child_by_field_name("body"), state, collect=collect
+            )
             exits += [] if state.exited else [ValueSnapshot.of(state)]
         self._close_try(state)
         state.exited = True
         self._walk.go_on(state, exits)
         for clause in parts["finally_clause"]:
-            self._finally(clause.named_children[-1], everywhere[0], jumps, state, collect)
+            self._finally(
+                clause.named_children[-1], everywhere[0], jumps, state, collect
+            )
 
     def _open_try(self, state) -> list[ValueSnapshot]:
         points = [ValueSnapshot.of(state)]
@@ -122,7 +126,7 @@ class ControlFlow:
         normal = state.copy()
         anywhere.restore(state)
         state.exited = False
-        self._walk.process(block, state, collect)
+        self._walk.process(block, state, collect=collect)
         normal.exited = normal.exited or state.exited
         if self._writes(block):
             after = ValueSnapshot.of(state)
@@ -131,7 +135,7 @@ class ControlFlow:
                     ValueSnapshot.join([point, after]) for point in points[start:]
                 ]
             is_repeated = not self._walk.in_trial and self._walk.repeat(
-                lambda: self._walk.process(block, normal, False)
+                lambda: self._walk.process(block, normal, collect=False)
             )
             if not is_repeated:
                 after.restore(normal)

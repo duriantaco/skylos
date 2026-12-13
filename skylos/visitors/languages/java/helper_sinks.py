@@ -64,7 +64,9 @@ class HelperSinks:
             for index, arg in enumerate(args)
             if analyzer._expr_facts(arg, state).tainted
         ]
-        owner, method = self._target(call, positions, state) if positions else (self, None)
+        owner, method = (
+            self._target(call, positions, state) if positions else (self, None)
+        )
         if method is None:
             return
         for position in positions:
@@ -172,6 +174,10 @@ class HelperSinks:
     def _reaches(self, rule_id: str, args: list, position: int, state) -> bool:
         """Whether the value was not made safe for this kind of call before."""
         analyzer = self._analyzer
+        if rule_id == "SKY-D211" and analyzer.limited.is_safe_query(
+            args[position], state
+        ):
+            return False
         is_open = {
             "SKY-D215": analyzer._path_sink_tainted,
             "SKY-D216": analyzer._url_sink_args_tainted,

@@ -20,7 +20,7 @@ class Target:
     breaks: list[ValueSnapshot] = field(default_factory=list)
     continues: list[ValueSnapshot] = field(default_factory=list)
 
-    def accepts(self, label: str, is_break: bool) -> bool:
+    def accepts(self, label: str, *, is_break: bool) -> bool:
         if label:
             return label == self.label
         return self.kind == "loop" or (is_break and self.kind == "switch")
@@ -37,10 +37,10 @@ class PathWalk:
         self.in_trial = False
         self._repeats = 0
 
-    def process(self, statement, state, collect: bool) -> None:
+    def process(self, statement, state, *, collect: bool) -> None:
         self.analyzer._process_statement(statement, state, collect_findings=collect)
 
-    def evaluate(self, expression, state, collect: bool) -> None:
+    def evaluate(self, expression, state, *, collect: bool) -> None:
         self.analyzer._scan_expression_effects(
             expression, state, collect_findings=collect
         )

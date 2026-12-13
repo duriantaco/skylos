@@ -50,21 +50,30 @@ def _check(analyzer, node, args):
 def _is_written_out(analyzer, node) -> bool:
     """Whether the bytes or the text of ``node`` are in the source."""
     node = analyzer._strip_parentheses(node)
+    while node is not None and node.type in {
+        "array_creation_expression",
+        "method_invocation",
+    }:
+        node = _origin(analyzer, node)
+    if node is None:
+        return False
     if node.type == "string_literal":
         return bool(analyzer._string_literal_value(node))
-    if node.type == "method_invocation":
-        method = analyzer._call_name(node)
-        if method in _TEXT_METHODS:
-            owner = node.child_by_field_name("object")
-            return owner is not None and _is_written_out(analyzer, owner)
-        args = analyzer._call_args(node)
-        return method in _DECODERS and bool(args) and _is_written_out(analyzer, args[0])
-    if node.type == "array_creation_expression":
-        node = node.child_by_field_name("value")
-        return node is not None and _is_written_out(analyzer, node)
     if node.type == "array_initializer":
         return _has_only_literals(node)
     return node.type == "identifier" and _is_constant(analyzer, node)
+
+
+def _origin(analyzer, node):
+    """The text or the array that the bytes of ``node`` are made from."""
+    if node.type == "array_creation_expression":
+        return node.child_by_field_name("value")
+    method = analyzer._call_name(node)
+    if method in _TEXT_METHODS:
+        return analyzer._strip_parentheses(node.child_by_field_name("object"))
+    args = analyzer._call_args(node)
+    is_decoder = method in _DECODERS and args
+    return analyzer._strip_parentheses(args[0]) if is_decoder else None
 
 
 def _has_only_literals(initializer) -> bool:

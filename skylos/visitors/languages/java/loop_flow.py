@@ -24,7 +24,7 @@ class LoopFlow:
     def __init__(self, walk: PathWalk) -> None:
         self._walk = walk
 
-    def while_loop(self, node, state, collect: bool) -> None:
+    def while_loop(self, node, state, *, collect: bool) -> None:
         loop = _Loop(
             self._walk.take_label(),
             node.child_by_field_name("body"),
@@ -33,7 +33,7 @@ class LoopFlow:
         )
         self._run_loop(loop, state, collect)
 
-    def for_loop(self, node, state, collect: bool) -> None:
+    def for_loop(self, node, state, *, collect: bool) -> None:
         loop = _Loop(
             self._walk.take_label(),
             node.child_by_field_name("body"),
@@ -42,22 +42,22 @@ class LoopFlow:
         )
         for init in node.children_by_field_name("init"):
             if init.type == "local_variable_declaration":
-                self._walk.process(init, state, collect)
+                self._walk.process(init, state, collect=collect)
             else:
-                self._walk.evaluate(init, state, collect)
+                self._walk.evaluate(init, state, collect=collect)
         self._run_loop(loop, state, collect)
 
-    def for_each(self, node, state, collect: bool) -> None:
+    def for_each(self, node, state, *, collect: bool) -> None:
         label = self._walk.take_label()
-        self._walk.evaluate(node.child_by_field_name("value"), state, collect)
+        self._walk.evaluate(node.child_by_field_name("value"), state, collect=collect)
         loop = _Loop(label, node.child_by_field_name("body"), element=node)
         self._run_loop(loop, state, collect)
 
     def _run_loop(self, loop: _Loop, state, collect: bool) -> None:
         self._loop_head(loop, state).restore(state)
-        exits = self._iterate(loop, state, collect)
+        exits = self._iterate(loop, state, collect=collect)
         if self._walk.in_trial and not state.exited:
-            exits += self._enter(loop, state, False)
+            exits += self._enter(loop, state, collect=False)
         state.exited = True
         self._walk.go_on(state, exits)
 
@@ -86,7 +86,7 @@ class LoopFlow:
         for _ in range(_MAX_LOOP_PASSES):
             trial = state.copy()
             head.restore(trial)
-            self._iterate(loop, trial, False)
+            self._iterate(loop, trial, collect=False)
             if trial.exited:
                 return head, True
             joined = ValueSnapshot.join([head, ValueSnapshot.of(trial)])
@@ -114,7 +114,9 @@ class LoopFlow:
                     keys.add(None)
                 elif not self._outlives_iteration(binding, loop):
                     continue
-                elif not self._walk.values.has_fixed_type(binding, search_project=False):
+                elif not self._walk.values.has_fixed_type(
+                    binding, search_project=False
+                ):
                     keys.add(binding.key)
                 names.add(self._walk.analyzer._assignment_target_name(target))
         return names, keys
@@ -123,22 +125,22 @@ class LoopFlow:
     def _outlives_iteration(binding, loop: _Loop) -> bool:
         return not loop.body.start_byte <= binding.key < loop.body.end_byte
 
-    def _iterate(self, loop: _Loop, state, collect: bool) -> list[ValueSnapshot]:
+    def _iterate(self, loop: _Loop, state, *, collect: bool) -> list[ValueSnapshot]:
         """Walk one iteration up to its end, where ``state`` is exited if the
         loop cannot repeat. Returns the values at each way out of the loop."""
         target = Target(loop.label, "loop")
-        exits = self._enter(loop, state, collect)
+        exits = self._enter(loop, state, collect=collect)
         self._walk.targets.append(target)
-        self._walk.process(loop.body, state, collect)
+        self._walk.process(loop.body, state, collect=collect)
         self._walk.targets.pop()
         self._walk.go_on(state, target.continues)
         for update in loop.updates:
-            self._walk.evaluate(update, state, collect)
+            self._walk.evaluate(update, state, collect=collect)
         if loop.runs_before_test:
             exits += self._test(loop.condition, state, collect)
         return exits + target.breaks
 
-    def _enter(self, loop: _Loop, state, collect: bool) -> list[ValueSnapshot]:
+    def _enter(self, loop: _Loop, state, *, collect: bool) -> list[ValueSnapshot]:
         """Go from the head of the loop into its body, or out of the loop."""
         if loop.runs_before_test:
             return []
@@ -152,13 +154,13 @@ class LoopFlow:
         """Evaluate a loop condition and go on as if it held."""
         if condition is None:
             return []
-        self._walk.evaluate(condition, state, collect)
+        self._walk.evaluate(condition, state, collect=collect)
         test = self._walk.analyzer._strip_parentheses(condition)
         if state.exited or test.type == "true":
             return []
         narrowing = self._walk.values.narrowing
-        end = ValueSnapshot.of(narrowing.view(condition, False, state))
-        narrowing.assume(condition, True, state)
+        end = ValueSnapshot.of(narrowing.view(condition, state, outcome=False))
+        narrowing.assume(condition, state, outcome=True)
         return [end]
 
     def _bind_element(self, node, state) -> None:

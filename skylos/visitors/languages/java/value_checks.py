@@ -21,7 +21,7 @@ class ValueChecks:
     def __init__(self, analyzer) -> None:
         self._analyzer = analyzer
 
-    def by_prefix(self, call, outcome: bool, state) -> set[tuple[str, str]]:
+    def by_prefix(self, call, state, *, outcome: bool) -> set[tuple[str, str]]:
         """``path.startsWith(folder)`` and ``target.startsWith("/")``"""
         args = self._analyzer._call_args(call)
         if len(args) != 1:

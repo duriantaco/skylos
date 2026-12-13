@@ -41,6 +41,14 @@ NON_INPUT_PARAM_ANNOTATIONS = frozenset(
     }
 )
 
+# These say how a value is read or checked, not where it comes from.
+BINDING_PARAM_ANNOTATIONS = frozenset(
+    """
+    DateTimeFormat Digits Email JsonFormat Length Max Min NonNull NotBlank NotEmpty
+    NotNull Nullable NumberFormat Parameter Pattern Positive Range Size Valid Validated
+    """.split()
+)
+
 NON_INPUT_PARAM_TYPES = frozenset(
     {
         "WebRequest",
@@ -136,6 +144,7 @@ KNOWN_TYPE_PACKAGES = {
     **dict.fromkeys(("Enum", "Math", "String"), "java.lang"),
     **dict.fromkeys(LIST_AND_SET_TYPES | MAP_TYPES, "java.util"),
     **dict.fromkeys(("Arrays", "Collections", "Objects"), "java.util"),
+    "Pattern": "java.util.regex",
     **dict.fromkeys(("Collectors", "Stream"), "java.util.stream"),
     **dict.fromkeys(
         ("ImmutableList", "ImmutableMap", "ImmutableSet"), "com.google.common.collect"

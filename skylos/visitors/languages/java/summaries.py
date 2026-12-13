@@ -74,8 +74,10 @@ class HelperSummaries:
     def _summarize(
         self, method, params: list[str], request_fields: set[str]
     ) -> JavaHelperSummary:
-        own = self._results(method, [], request_fields)
         given = self._results(method, params, set())
+        own = given
+        if params or request_fields:
+            own = self._results(method, [], request_fields)
         tainted = [result.marks for result in given if result.facts.tainted]
         facts = JavaTaint.combine_text([result.facts for result in given])
         return JavaHelperSummary(
@@ -90,6 +92,8 @@ class HelperSummaries:
         self, method, tainted: list[str], request_fields: set[str]
     ) -> list[Result]:
         """Every value that ``method`` can return."""
+        if method.child_by_field_name("type").type == "void_type":
+            return []
         analyzer = self._analyzer
         state = analyzer._initial_state(method)
         state.request_vars.update(request_fields)
@@ -120,9 +124,7 @@ class HelperSummaries:
 
         analyzer = self._analyzer
         fields: dict[str | None, set[str]] = {}
-        for declaration in analyzer._iter_nodes(analyzer.root_node):
-            if declaration.type != "field_declaration":
-                continue
+        for declaration in analyzer._declarations("field_declaration"):
             type_node = declaration.child_by_field_name("type")
             if analyzer._simple_name(analyzer._text(type_node)) not in REQUEST_TYPES:
                 continue

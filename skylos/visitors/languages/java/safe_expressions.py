@@ -70,7 +70,9 @@ class ExpressionFacts:
         while stack:
             current = analyzer._strip_parentheses(stack.pop())
             if current.type == "binary_expression" and not analyzer._is_concat(current):
-                stack += [current.child_by_field_name(side) for side in ("right", "left")]
+                stack += [
+                    current.child_by_field_name(side) for side in ("right", "left")
+                ]
             else:
                 operands.append(current)
         return JavaTaint.number_from(self._values.all_facts(operands, state))
@@ -124,13 +126,15 @@ class ExpressionFacts:
         decided = False
         while node is not None and node.type == "ternary_expression":
             condition = node.child_by_field_name("condition")
-            view = self._values.narrowing.view(condition, True, state)
-            results.append(self._values.facts_of(node.child_by_field_name("consequence"), view))
+            view = self._values.narrowing.view(condition, state, outcome=True)
+            results.append(
+                self._values.facts_of(node.child_by_field_name("consequence"), view)
+            )
             selected = self._analyzer._eval_condition(condition, state)
             if not decided and selected is not False:
                 likely.append(results[-1])
             decided = decided or selected is True
-            state = self._values.narrowing.view(condition, False, state)
+            state = self._values.narrowing.view(condition, state, outcome=False)
             node = self._analyzer._strip_parentheses(
                 node.child_by_field_name("alternative")
             )
@@ -148,7 +152,11 @@ class ExpressionFacts:
             return facts
         owner = node.child_by_field_name("object")
         if analyzer._text(node.child_by_field_name("field")) == "length":
-            array = self._values.bindings.binding(owner) if owner.type == "identifier" else None
+            array = (
+                self._values.bindings.binding(owner)
+                if owner.type == "identifier"
+                else None
+            )
             if array is not None and array.is_array:
                 return FIXED
         if self._values.types.is_scalar(self._values.types.named_type(owner)):
@@ -191,7 +199,9 @@ class ExpressionFacts:
     @staticmethod
     def _has_pattern(labels) -> bool:
         return any(
-            value.type in _PATTERNS for label in labels for value in label.named_children
+            value.type in _PATTERNS
+            for label in labels
+            for value in label.named_children
         )
 
     def _rule_results(self, result, state) -> list[JavaTaint]:

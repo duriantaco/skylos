@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import models
+from .accessor_types import accessor_type, declares_name
 
 _NOT_FOUND = (None, b"")
 
@@ -40,6 +41,22 @@ class JavaTypeNames:
         return (
             raw in models.PRIMITIVE_SCALARS
             or self.known_type(raw) in models.JDK_SCALAR_PACKAGES
+        )
+
+    def has_scalar_accessor(self, raw: str, name: str, *, search_project: bool) -> bool:
+        """Whether ``name()`` of the project type ``raw`` returns a scalar."""
+        raw = raw.split("<", 1)[0].strip()
+        declaration, source = self._declaration(raw, search_project)
+        if declaration is None:
+            return False
+        result = accessor_type(declaration, source, name)
+        if source is self._analyzer.source:
+            return self.is_scalar(result)
+        if models.JDK_SCALAR_PACKAGES.get(result) != "java.lang":
+            return result in models.PRIMITIVE_SCALARS
+        return not (
+            declares_name(declaration, source, result)
+            or self._analyzer.source_helpers.has_neighbour(raw, result)
         )
 
     def is_enum(self, raw: str, *, search_project: bool) -> bool:

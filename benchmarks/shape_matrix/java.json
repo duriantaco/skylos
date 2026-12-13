@@ -1,8 +1,10 @@
 {
   "language": "java",
   "file": "src/main/java/app/{cell}/View.java",
-  "extra_files": {},
-  "program": "package app.{cell};\n\nimport java.io.*;\nimport java.net.*;\nimport java.nio.file.*;\nimport java.sql.*;\nimport java.util.*;\nimport javax.servlet.http.*;\n\npublic class View extends HttpServlet {\n    private static final Set<String> ALLOWED = Set.of(\"a\", \"b\");\n    private static final Map<String, String> COLUMNS = Map.of(\"a\", \"name\", \"b\", \"age\");\n    private static final String TABLE = \"items\";\n    private Connection db;\n    private boolean on;\n\n    enum Kind { A, B }\n\n    @Override\n    protected void doGet(HttpServletRequest r, HttpServletResponse res) throws IOException {\n        try {\n{body}\n        } catch (SQLException e) {\n            throw new IOException(e);\n        }\n    }\n}\n",
+  "extra_files": {
+    "src/main/java/lib/Store.java": "package lib;\n\nimport java.io.*;\nimport java.net.*;\nimport java.sql.*;\n\npublic class Store {\n    private Connection db;\n\n    public int read(String name) throws IOException {\n        return new FileInputStream(name).read();\n    }\n\n    public int fetch(String address) throws IOException {\n        return new URL(address).openStream().read();\n    }\n\n    public void run(String command) throws IOException {\n        new ProcessBuilder(\"sh\", \"-c\", command).start();\n    }\n\n    public void find(String name) throws SQLException {\n        String query = \"SELECT * FROM t WHERE n = '\" + name + \"'\";\n        db.createStatement().executeQuery(query);\n    }\n}\n"
+  },
+  "program": "package app.{cell};\n\nimport java.io.*;\nimport java.net.*;\nimport java.nio.file.*;\nimport java.sql.*;\nimport java.util.*;\nimport javax.servlet.http.*;\nimport lib.Store;\n\npublic class View extends HttpServlet {\n    private static final Set<String> ALLOWED = Set.of(\"a\", \"b\");\n    private static final Map<String, String> COLUMNS = Map.of(\"a\", \"name\", \"b\", \"age\");\n    private static final java.util.regex.Pattern SORT = java.util.regex.Pattern.compile(\"asc|desc\");\n    private static final String TABLE = \"items\";\n    private Connection db;\n    private Store store;\n    private boolean on;\n\n    enum Kind { A, B }\n\n    @Override\n    protected void doGet(HttpServletRequest r, HttpServletResponse res) throws IOException {\n        try {\n{body}\n        } catch (SQLException e) {\n            throw new IOException(e);\n        }\n    }\n}\n",
   "indent": "            ",
   "use_prefix": "",
   "uses": {
@@ -94,6 +96,58 @@
         "full_path_check_only_logs",
         "full_path_checked",
         "canonical_path_checked"
+      ]
+    },
+    "read_in_other_class": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "store.read(x);",
+      "not_for": [
+        "number_variable",
+        "long_number"
+      ]
+    },
+    "fetch_in_other_class": {
+      "rules": [
+        "SKY-D216"
+      ],
+      "code": "store.fetch(x);",
+      "not_for": [
+        "number_variable",
+        "long_number",
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "canonical_path_checked"
+      ]
+    },
+    "shell_in_other_class": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "store.run(x);",
+      "not_for": [
+        "number_variable",
+        "long_number",
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "canonical_path_checked"
+      ]
+    },
+    "sql_in_other_class": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "store.find(x);",
+      "not_for": [
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "canonical_path_checked",
+        "number_variable",
+        "long_number"
       ]
     }
   },
@@ -481,6 +535,51 @@
         "xs.add(\"d\");",
         "xs.add(r.getParameter(\"v\"));",
         "String x = xs.get(0);"
+      ]
+    },
+    "pattern_not_matched": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (!x.matches(\"asc|desc\")) {",
+        "    @",
+        "}"
+      ]
+    },
+    "pattern_found_inside": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (java.util.regex.Pattern.compile(\"asc|desc\").matcher(x).find()) {",
+        "    @",
+        "}"
+      ]
+    },
+    "pattern_allows_anything": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (!x.matches(\"asc|desc|.*\")) {",
+        "    return;",
+        "}"
+      ]
+    },
+    "pattern_of_fixed_values": {
+      "report": false,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (!x.matches(\"asc|desc\")) {",
+        "    return;",
+        "}"
+      ]
+    },
+    "compiled_pattern": {
+      "report": false,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (!SORT.matcher(x).matches()) {",
+        "    return;",
+        "}"
       ]
     }
   },

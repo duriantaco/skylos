@@ -19,11 +19,11 @@ class SwitchFlow:
     def __init__(self, walk: PathWalk) -> None:
         self._walk = walk
 
-    def switch(self, node, state, collect: bool) -> None:
+    def switch(self, node, state, *, collect: bool) -> None:
         subject = node.child_by_field_name("condition")
         cases = self._cases(node.child_by_field_name("body"))
         target = Target(self._walk.take_label(), "switch")
-        self._walk.evaluate(subject, state, collect)
+        self._walk.evaluate(subject, state, collect=collect)
         selected = self._selected_case(subject, cases, state)
         self._walk.targets.append(target)
         exits = []
@@ -33,7 +33,7 @@ class SwitchFlow:
             )
         )
         if not is_known:
-            exits = self._run_cases(subject, cases, state, collect)
+            exits = self._run_cases(subject, cases, state, collect=collect)
         self._walk.targets.pop()
         state.exited = True
         self._walk.go_on(state, exits + target.breaks)
@@ -50,7 +50,9 @@ class SwitchFlow:
             cases.append(_Case(labels, statements, node.type != "switch_rule"))
         return cases
 
-    def _run_cases(self, subject, cases, state, collect: bool) -> list[ValueSnapshot]:
+    def _run_cases(
+        self, subject, cases, state, *, collect: bool
+    ) -> list[ValueSnapshot]:
         entry = state.copy()
         branches = []
         exits = []
@@ -60,7 +62,7 @@ class SwitchFlow:
             self._walk.values.narrowing.assume_case(subject, case.labels, branch)
             self._walk.go_on(branch, fallen)
             for statement in case.statements:
-                self._walk.process(statement, branch, collect)
+                self._walk.process(statement, branch, collect=collect)
             ends = [] if branch.exited else [ValueSnapshot.of(branch)]
             fallen = ends if case.falls_through else []
             exits += [] if case.falls_through else ends
@@ -78,10 +80,10 @@ class SwitchFlow:
         """Run the case of a constant, with the other cases as doubtful ones."""
         doubtful = state.copy()
         doubtful.doubtful = True
-        exits = self._run_cases(subject, cases, doubtful, False)
+        exits = self._run_cases(subject, cases, doubtful, collect=False)
         for case in cases[selected:]:
             for statement in case.statements:
-                self._walk.process(statement, state, collect)
+                self._walk.process(statement, state, collect=collect)
             if state.exited or not case.falls_through:
                 break
         return exits if state.exited else [*exits, ValueSnapshot.of(state)]

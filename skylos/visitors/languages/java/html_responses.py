@@ -47,25 +47,30 @@ def check_html_result(analyzer, statement, state):
 
 def _handler_of(analyzer, statement):
     """The handler method that ``statement`` returns text from."""
-    current = statement.parent
-    while current is not None and current.type != "method_declaration":
-        if current.type in {"lambda_expression", "constructor_declaration"}:
+    method = statement.parent
+    while method is not None and method.type != "method_declaration":
+        if method.type in {"lambda_expression", "constructor_declaration"}:
             return None
-        current = current.parent
-    if current is None or not _returns_text(analyzer, current):
+        method = method.parent
+    if method is None or not _returns_text(analyzer, method):
         return None
-    annotations = analyzer._annotation_names(current)
-    if annotations & _JAXRS:
-        return current if _declared_as_html(analyzer, current) else None
-    owner = analyzer._enclosing_class(current)
+    if analyzer._annotation_names(method) & _JAXRS:
+        return method if _declared_as_html(analyzer, method) else None
+    return method if _writes_result(analyzer, method) else None
+
+
+def _writes_result(analyzer, method) -> bool:
+    """Whether Spring writes what the method returns to the response. A
+    ``String`` from any other handler is the name of a view."""
+    annotations = analyzer._annotation_names(method)
+    owner = analyzer._enclosing_class(method)
     if not annotations & _MAPPINGS or owner is None:
-        return None
+        return False
     on_class = analyzer._annotation_names(owner)
     if {"ResponseBody", "RestController"} & (annotations | on_class):
-        return current
+        return True
     # ``ResponseEntity`` is written to the response in every controller.
-    is_entity = _wrapper(analyzer, current) is not None
-    return current if is_entity and "Controller" in on_class else None
+    return "Controller" in on_class and _wrapper(analyzer, method) is not None
 
 
 def _wrapper(analyzer, method) -> str | None:
@@ -132,21 +137,28 @@ def _response_body(analyzer, value) -> tuple:
         args = analyzer._object_creation_args(value)
         # Headers can carry any content type.
         return (args[0], None) if 0 < len(args) < 3 else (None, None)
-    links = {}
-    call = value
-    while call is not None and call.type == "method_invocation":
-        links.setdefault(analyzer._call_name(call), analyzer._call_args(call))
-        call = call.child_by_field_name("object")
-    if not links or call is None or analyzer._text(call) != "ResponseEntity":
+    links = _entity_links(analyzer, value)
+    if not links:
         return value, None
     if "headers" in links or "header" in links:
         return None, None
-    args = links.get("body") or links.get("ok")
     is_html = None
     if links.get("contentType"):
         declared = analyzer._text(links["contentType"][0])
         is_html = _HTML_TYPE.search(declared) is not None
+    args = links.get("body") or links.get("ok")
     return (args[0] if args else None), is_html
+
+
+def _entity_links(analyzer, call) -> dict[str, list]:
+    """The arguments of each call in ``ResponseEntity.ok().body(x)``, by name."""
+    links = {}
+    while call is not None and call.type == "method_invocation":
+        links.setdefault(analyzer._call_name(call), analyzer._call_args(call))
+        call = call.child_by_field_name("object")
+    return (
+        links if call is not None and analyzer._text(call) == "ResponseEntity" else {}
+    )
 
 
 def _returns_markup(analyzer, method, body) -> bool:

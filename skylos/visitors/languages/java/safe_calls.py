@@ -125,7 +125,7 @@ class CallFacts:
         elif known is not None or len(args) != 1:
             return None
         facts = self._values.facts_of(args[-1], state)
-        search = self._values.may_search(state, facts.tainted)
+        search = self._values.may_search(state, tainted=facts.tainted)
         if self._values.types.is_plain_enum(owner, search_project=search):
             return FIXED
         is_enum = self._values.types.is_enum(owner, search_project=search)
@@ -139,10 +139,13 @@ class CallFacts:
             if self._values.collections.holds(receiver):
                 defaults = self._values.all_facts(args[1:], state)
                 return JavaTaint.combine_text([FIXED, *defaults])
-        if method in {"name", "ordinal"} and not args:
-            return FIXED if self._is_enum(receiver, state) else None
+        read = None if args else self._read_value(receiver, method, state)
+        if read is not None:
+            return read
         if self._returns_number(method, args, receiver):
-            return JavaTaint.number_from(self._values.all_facts([receiver, *args], state))
+            return JavaTaint.number_from(
+                self._values.all_facts([receiver, *args], state)
+            )
         if method == "collect":
             return self._joined_stream(call, args, state)
         if method == "formatted":
@@ -179,11 +182,28 @@ class CallFacts:
             return JavaTaint()
         return JavaTaint.combine_text([facts, *added])
 
+    def _read_value(self, receiver, method, state) -> JavaTaint | None:
+        """``kind.name()`` of an enum, and ``form.getAge()`` of a project class
+        that declares ``int getAge()``"""
+        if method in {"name", "ordinal"} and self._is_enum(receiver, state):
+            return FIXED
+        if receiver.type != "identifier":
+            return None
+        binding = self._values.bindings.binding(receiver)
+        raw = "" if binding is None else self._values.declared_type(binding)
+        search = self._values.may_search(
+            state, tainted=self._analyzer._text(receiver) in state.tainted_vars
+        )
+        is_scalar = bool(raw) and self._values.types.has_scalar_accessor(
+            raw, method, search_project=search
+        )
+        return JavaTaint(fixed=True, request_number=True) if is_scalar else None
+
     def _is_enum(self, node, state) -> bool:
         if node.type == "identifier":
             binding = self._values.bindings.binding(node)
             search = self._values.may_search(
-                state, self._analyzer._text(node) in state.tainted_vars
+                state, tainted=self._analyzer._text(node) in state.tainted_vars
             )
             raw = "" if binding is None else self._values.declared_type(binding)
             return bool(raw) and self._values.types.is_enum(raw, search_project=search)
@@ -211,7 +231,10 @@ class CallFacts:
         binding = self._values.bindings.binding(receiver)
         if binding is None:
             return False
-        return self._values.types.known_type(self._values.declared_type(binding)) in _SIZED_TYPES
+        return (
+            self._values.types.known_type(self._values.declared_type(binding))
+            in _SIZED_TYPES
+        )
 
     def _joined_stream(self, call, args, state) -> JavaTaint | None:
         """``ids.stream().map(id -> "?").collect(Collectors.joining(","))``"""
@@ -231,4 +254,6 @@ class CallFacts:
             return None
         element = functions[0].child_by_field_name("body")
         parts = [element, *analyzer._call_args(args[0])]
-        return only_if_fixed(JavaTaint.combine_text(self._values.all_facts(parts, state)))
+        return only_if_fixed(
+            JavaTaint.combine_text(self._values.all_facts(parts, state))
+        )

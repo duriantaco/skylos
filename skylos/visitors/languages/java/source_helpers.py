@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 
 MAX_HELPER_FILES = 32
+MAX_KEPT_SUMMARIES = 128
 MAX_HELPER_SOURCE_BYTES = 256 * 1024
 MAX_HELPER_TOTAL_BYTES = 2 * 1024 * 1024
 MAX_HELPER_METHODS = 256
@@ -33,6 +34,7 @@ MAX_QUALIFIED_NAME_CHARS = 1024
 MAX_PACKAGE_SEGMENTS = 64
 MAX_SOURCE_ROOT_ANCESTORS = 64
 
+_FILE_SUMMARIES: dict[tuple[Path, int, bytes], dict] = {}
 _IDENTIFIER = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*\Z")
 _TYPE_DECLARATIONS = {
     "class_declaration",
@@ -137,6 +139,7 @@ class JavaSourceHelpers:
         self._cache: dict[str, dict[tuple[str, int], JavaHelperSummary]] = {}
         self._declarations: dict[str, tuple] = {}
         self._declaration_bytes_read = 0
+        self._boundaries: dict[Path, Path | None] = {}
         self._names_valid = False
         if root_node is None or root_node.has_error:
             return
@@ -220,7 +223,7 @@ class JavaSourceHelpers:
             analyzers[qualified_name] = None
             try:
                 analyzers[qualified_name] = self._load_analyzer(qualified_name)
-            except (RecursionError, UnicodeError, ValueError):
+            except (OSError, RecursionError, UnicodeError, ValueError):
                 return None
         return analyzers[qualified_name]
 
@@ -238,6 +241,12 @@ class JavaSourceHelpers:
                 return missing
             self._declarations[qualified_name] = self._load_declaration(qualified_name)
         return self._declarations[qualified_name]
+
+    def has_neighbour(self, raw_type: str, name: str) -> bool:
+        """Whether the package of a project type may declare the type ``name``."""
+        qualified_name = self._project_type(raw_type)
+        path = self._helper_path(_qualified_parts(qualified_name or ""))
+        return path is None or path.with_name(f"{name}.java").is_file()
 
     def _project_type(self, raw_type: str) -> str | None:
         if self._root is None:
@@ -363,7 +372,10 @@ class JavaSourceHelpers:
         candidate = self._root.joinpath(*parts[:-1], f"{parts[-1]}.java")
         if candidate == self._caller_path:
             return None
-        boundary = self._source_boundary(candidate.parent)
+        folder = candidate.parent
+        if folder not in self._boundaries:
+            self._boundaries[folder] = self._source_boundary(folder)
+        boundary = self._boundaries[folder]
         if boundary is not None:
             try:
                 self._root.relative_to(boundary)
@@ -430,7 +442,14 @@ class JavaSourceHelpers:
         analyzer = JavaSecurityFlowAnalyzer(
             root_node, str(candidate), source, enable_source_helpers=False
         )
-        analyzer.helper_summaries = HelperSummaries(analyzer).collect()
+        # What the methods of a file return depends on its text and on the types
+        # that its package declares, so the next scanned file can use it again.
+        key = (candidate, candidate.parent.stat().st_mtime_ns, source)
+        if key not in _FILE_SUMMARIES:
+            if len(_FILE_SUMMARIES) >= MAX_KEPT_SUMMARIES:
+                _FILE_SUMMARIES.clear()
+            _FILE_SUMMARIES[key] = HelperSummaries(analyzer).collect()
+        analyzer.helper_summaries = _FILE_SUMMARIES[key]
         sources = JavaSourceHelpers(root_node, str(candidate), source, self.files)
         analyzer.helper_sinks = HelperSinks(analyzer, sources)
         return analyzer
