@@ -7,7 +7,7 @@ severity_note: >-
   is CRITICAL for request or network data, HIGH otherwise and MEDIUM when a
   class filter is set. PHP `unserialize()` is reported (CRITICAL) only for
   request data without an `allowed_classes` restriction.
-languages: [Python, Java, Kotlin, PHP]
+languages: [Python, Java, Kotlin, PHP, Ruby]
 gate:
   full: critical_blocks
 cwe: [CWE-502]
@@ -16,7 +16,7 @@ what_it_is: >-
   Python's pickle format stores instructions for rebuilding objects, and
   loading a pickle carries them out, including calls to any importable
   function. SKY-D204 reports code that loads a pickle from a file or stream,
-  and the matching object loaders in Java, Kotlin and PHP.
+  and the matching object loaders in Java, Kotlin, PHP and Ruby.
 
 why_it_matters: >-
   A crafted pickle file runs `os.system(...)` the moment it is loaded, with
@@ -112,8 +112,15 @@ how_skylos_decides:
   - >-
     PHP: reports `unserialize()` of request data (CRITICAL) unless the
     second argument sets `allowed_classes` to `false` or to an array.
+  - >-
+    Ruby: reports `Marshal.load()` of request data as CRITICAL. Request data
+    means `params`, `request` and `cookies` in a Rails controller action or a
+    Sinatra route. Skylos follows it through helpers, objects, models,
+    concerns and `before_action` methods of the project.
 
 source_refs:
+  - path: skylos/visitors/languages/ruby/flow/library.py
+    symbol: "OBJECT_LOADERS = frozenset("
   - path: skylos/rules/danger/calls.py
     symbol: "DANGEROUS_CALLS = {"
     note: "`pickle.load`, `pickle.Unpickler.load`, `cloudpickle.load` and `pandas.read_pickle`."

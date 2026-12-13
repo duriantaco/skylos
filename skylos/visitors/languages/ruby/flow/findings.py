@@ -56,7 +56,7 @@ _RULES = {
         "text or sanitize allowed markup.",
     ),
     REDIRECT: (
-        "MEDIUM",
+        "HIGH",
         "CWE-601",
         "Request data selects the address of a redirect. Redirect to a path of "
         "this application or to a listed host.",

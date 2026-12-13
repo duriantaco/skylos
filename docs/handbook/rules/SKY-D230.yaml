@@ -2,7 +2,7 @@ id: SKY-D230
 title: Open redirect
 family: security
 severity: HIGH
-languages: [Python, TypeScript/JavaScript, Go, Java, Kotlin, C#, Rust]
+languages: [Python, TypeScript/JavaScript, Go, Java, Kotlin, C#, Rust, Ruby]
 gate:
   full: counted
   note: >-
@@ -190,8 +190,20 @@ how_skylos_decides:
     status for its `Location` header to count. Fixed URL origins and literal
     relative path prefixes can keep request data from choosing the host,
     including when the destination flows through a local helper.
+  - >-
+    Ruby: reports request data that chooses the host of `redirect_to` or of
+    Sinatra's `redirect`. Since Rails 7 `redirect_to` raises for another host,
+    so it is reported only with `allow_other_host: true` or when the app's
+    `config/application.rb` loads older defaults. Request data means `params`,
+    `request` and `cookies` in a Rails controller action or a Sinatra route.
+    Skylos follows it through helpers, objects, models, concerns and
+    `before_action` methods of the project.
 
 source_refs:
+  - path: skylos/visitors/languages/ruby/flow/settings.py
+    symbol: "def allow_open_redirects("
+  - path: skylos/visitors/languages/ruby/flow/web_calls.py
+    symbol: "def _redirect("
   - path: skylos/rules/danger/danger_redirect/redirect_flow.py
     symbol: "def _check_legacy_redirect"
     note: "`redirect()` and the Django redirect classes."

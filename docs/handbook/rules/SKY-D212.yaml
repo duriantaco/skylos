@@ -238,8 +238,17 @@ how_skylos_decides:
     them. In a command text (`"ls " + x`), one word of letters, digits and
     `_` is accepted as an argument. SKY-D203 still lists each `Runtime.exec()`
     call.
+  - >-
+    Ruby: reports request data, `ARGV` or standard input in a command line for
+    `system`, `exec`, `spawn`, backticks, `Open3`, `IO.popen` or `sh -c`, or
+    as the program to run. Request data means `params`, `request` and
+    `cookies` in a Rails controller action or a Sinatra route. Skylos follows
+    it through helpers, objects, models, concerns and `before_action` methods
+    of the project. Separate arguments and `Shellwords` escapes are safe.
 
 source_refs:
+  - path: skylos/visitors/languages/ruby/flow/library.py
+    symbol: "COMMAND_LIBRARIES = {"
   - path: skylos/rules/danger/danger_cmd/cmd_flow.py
     symbol: "class _CmdFlowChecker"
     note: Python detector; `_check_call` holds the sink list.
