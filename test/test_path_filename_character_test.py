@@ -110,4 +110,3 @@ def test_character_test_needs_a_native_string(tmp_path):
     helper = "def checked(raw):\n    if raw.isalnum():\n        return raw\n    return 'default'\n"
     traversal, _, _ = _scan(tmp_path, helper, annotation="")
     assert [f["metadata"]["path_provenance"]["status"] for f in traversal] == ["untrusted"]
-

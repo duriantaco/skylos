@@ -452,4 +452,3 @@ def match_pattern_is_const(pat: ast.pattern) -> bool:
             match_pattern_is_const(p) for p in pat.patterns
         )
     return False
-

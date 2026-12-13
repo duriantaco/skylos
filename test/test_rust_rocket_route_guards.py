@@ -55,4 +55,3 @@ fn raw({param}, hbs: &State<Handlebars<'static>>) -> String {{
 }}
 """
     assert len(_danger_lines(tmp_path, code, "SKY-D349")) == 1
-
