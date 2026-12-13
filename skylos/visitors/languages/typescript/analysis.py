@@ -174,10 +174,17 @@ def canonical_module_path(path: str, importer: str) -> str:
 
 def resolve_ts_module(source: str, importer: str, monorepo_resolver=None) -> str | None:
     """Resolve an import to a project file, symlinks resolved once here."""
+    if "?" in source or "!" in source:
+        source = _without_loader(source)
     resolved = _resolve_ts_module_spelling(source, importer, monorepo_resolver)
     if resolved is None:
         return None
     return canonical_module_path(resolved, importer)
+
+
+def _without_loader(source: str) -> str:
+    """``./text.js`` of ``raw-loader!./text.js`` and of ``./text.js?raw``."""
+    return source.rpartition("!")[2].partition("?")[0]
 
 
 def _resolve_ts_module_spelling(

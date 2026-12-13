@@ -57,12 +57,14 @@ from skylos.visitors.languages.typescript.analysis import (
     prune_dead_ts_import_consumers,
     find_unused_ts_exports,
     mark_package_api_ts_exports_consumed,
+    resolve_ts_module,
 )
 from skylos.visitors.languages.typescript.build_configs import (
     JestMappedResolver,
     apply_ts_module_substitutions,
 )
 from skylos.visitors.languages.typescript.framework import is_framework_loaded_file
+from skylos.visitors.languages.typescript.pattern_imports import expand_pattern_imports
 from skylos.analysis.ast_cache import (
     MODE_IGNORE,
     load_python_module,
@@ -7489,6 +7491,11 @@ class Skylos:
                         if str(f).endswith(_TS_JS_SOURCE_EXTS)
                     },
                 )
+            expand_pattern_imports(
+                ts_raw_imports,
+                files,
+                lambda name, importer: resolve_ts_module(name, importer, graph_resolver),
+            )
             self._ts_all_raw_imports = ts_raw_imports
             self._build_ts_import_graph(
                 ts_raw_imports, graph_resolver, credit_references=False
