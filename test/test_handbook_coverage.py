@@ -59,6 +59,13 @@ def pending(builder, catalog):
     return builder.load_pending(catalog)
 
 
+def test_rule_pages_have_unique_top_level_keys():
+    for path in sorted(RULES_DIR.glob("*.yaml")):
+        page = yaml.compose(path.read_text(encoding="utf-8"), Loader=yaml.SafeLoader)
+        keys = [key.value for key, _ in page.value]
+        assert len(keys) == len(set(keys)), f"Duplicate field in {path.name}"
+
+
 def test_every_catalog_rule_has_a_page_or_a_pending_entry(
     catalog, aliases, pages, pending
 ):

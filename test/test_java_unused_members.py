@@ -523,6 +523,28 @@ def test_an_uncalled_method_of_an_application_is_unused(tmp_path):
     assert ("Page.java", 2) in unused(tmp_path)
 
 
+def test_method_reference_evaluates_its_receiver_immediately(tmp_path):
+    files = {
+        "Main.java": """\
+public class Main {
+  private static final Runnable bound = register()::run;
+  private static final Runnable created = new Job()::run;
+  private static final Runnable deferred = () -> register().run(); //~DEAD
+  private static final Runnable plain = Main::later; //~DEAD
+  static Job register() { return new Job(); }
+  static void later() {}
+  static class Job {
+    Job() { System.out.println("registered"); }
+    void run() {}
+  }
+  public static void main(String[] args) {}
+}
+"""
+    }
+    write(tmp_path, files)
+    assert unused(tmp_path) == marks(files)
+
+
 def test_a_scan_of_one_folder_does_not_show_who_calls(tmp_path):
     write(tmp_path, APPLICATION)
     assert ("Page.java", 2) not in unused(tmp_path, tmp_path / "src/main/java/a")

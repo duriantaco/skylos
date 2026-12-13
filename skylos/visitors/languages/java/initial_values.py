@@ -6,8 +6,8 @@ nothing reads ``P``.
 
 from __future__ import annotations
 
-# The body of these runs later, if at all.
-_DEFERRED = frozenset({"lambda_expression", "method_reference", "class_literal"})
+# A bound method reference evaluates its receiver now, as in register()::run.
+_DEFERRED = frozenset({"lambda_expression", "class_literal"})
 _EFFECTS = frozenset(
     {
         "assignment_expression",

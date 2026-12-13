@@ -134,7 +134,7 @@ def _module_of(folder: Path) -> Path | None:
 def _names_elsewhere(
     roots: set[Path], scanned: Iterable[str | Path], exclude_folders
 ) -> set[str] | None:
-    """Names in files whose references are unknown, None when those are too many.
+    """Names in other files, or None when the search is incomplete.
 
     A scan of one file or folder leaves out Kotlin files that can see its
     ``internal`` code.
@@ -153,7 +153,10 @@ def _names_elsewhere(
     if len(paths) > _MAX_FILES:
         return None
     for root, path in paths:
-        words = _WORD_RE.findall(_text(root, path) or "")
+        source = _text(root, path)
+        if source is None:
+            return None
+        words = _WORD_RE.findall(source)
         names.update(words)
         for accessor in filter(None, map(_ACCESSOR_RE.fullmatch, words)):
             names.add(accessor.group("first").lower() + accessor.group("rest"))

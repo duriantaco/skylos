@@ -5,6 +5,11 @@ import json
 import pytest
 
 from skylos.analyzer import analyze
+from skylos.visitors.languages.typescript.computed_imports import (
+    ModuleIndex,
+    expand_computed_imports,
+)
+from skylos.visitors.languages.typescript.core import TypeScriptCore
 
 _MODULE = "export default function load() { return 1; }\n"
 _COMMON = "module.exports = 1;\n"
@@ -101,3 +106,87 @@ def test_names_that_fit_no_file_prove_nothing(tmp_path, main):
 )
 def test_bundler_prefix_and_query(tmp_path, main):
     assert _unused(tmp_path, main, ["src/one.js", "src/two.js"]) == {"src/two.js"}
+
+
+@pytest.mark.parametrize(
+    ("call", "unused"),
+    [
+        (r"require.context('./panels', false, /\.js$/)", {"two.ts", "three.jsx", "old/index.js"}),
+        ("import.meta.glob('/src/panels/*.js')", {"two.ts", "three.jsx", "old/index.js"}),
+        ("import.meta.glob('/src/panels/*.{js,ts}')", {"three.jsx", "old/index.js"}),
+        ("import(`./panels/${n}.ts`)", {"one.js", "three.jsx", "old/index.js"}),
+    ],
+)
+def test_only_the_named_files_are_loaded(tmp_path, call, unused):
+    (tmp_path / "package.json").write_text("{}", encoding="utf-8")
+    folder = tmp_path / "src" / "panels"
+    files = [folder / f for f in ("one.js", "two.ts", "three.jsx", "old/index.js")]
+    owner = str(tmp_path / "src" / "main.js")
+    core = TypeScriptCore(owner, f"export const f = (n) => {call};\n".encode())
+    core.scan()
+    imports = {owner: core.raw_imports}
+    expand_computed_imports(imports, files, lambda *_: None)
+    loaded = {edge["resolved_file"] for edge in imports[owner]}
+    assert loaded == {str(file) for file in files} - {str(folder / f) for f in unused}
+
+
+def test_computed_import_directly_below_an_alias(tmp_path):
+    config = '{"compilerOptions": {"paths": {"@panels/*": ["src/panels/*"]}}}'
+    main = "export const f = (n) => import(`@panels/${n}.js`);\n"
+    files = ["src/panels/one.js", "src/other/one.js", "src/other/two.js"]
+    assert _unused(tmp_path, main, files, {"tsconfig.json": config}) == set(files[1:])
+
+
+def test_computed_import_uses_the_visible_constant(tmp_path):
+    main = (
+        "const base = './old';\n"
+        "export function load(n) { const base = './panels'; return import(`${base}/${n}.js`); }\n"
+    )
+    files = ["src/panels/one.js", "src/old/one.js"]
+    assert _unused(tmp_path, main, files) == {"src/old/one.js"}
+
+
+def test_computed_import_uses_the_declaring_components_directory(tmp_path):
+    owner = str(tmp_path / "main.ts")
+    component = str(tmp_path / "src" / "Panel.vue")
+    target = str(tmp_path / "src" / "local" / "display.ts")
+    other = str(tmp_path / "local" / "display.ts")
+    edge = {
+        "source": "./local/*.ts",
+        "names": ["*"],
+        "line": 7,
+        "consume_all_exports": True,
+        "component_file": component,
+    }
+    imports = {owner: [{**edge, "pattern": edge["source"]}]}
+    expand_computed_imports(imports, [target, other], lambda *_: None)
+    assert imports[owner] == [{**edge, "resolved_file": target}]
+
+
+def test_component_patterns_only_match_the_named_component_extension(tmp_path):
+    from skylos.deadcode.component_imports import COMPONENT_SUFFIXES
+
+    owner = str(tmp_path / "main.ts")
+    target = str(tmp_path / "local" / "Panel.vue")
+    files = [target, str(tmp_path / "local" / "Card.astro"), target + ".js"]
+    item = {"pattern": "./local/*.vue"}
+    assert ModuleIndex(files, None).matching(item, owner) == []
+    modules = ModuleIndex(files, None, extensions=COMPONENT_SUFFIXES)
+    assert modules.matching(item, owner) == [target]
+
+
+def test_package_glob_only_keeps_included_paths(tmp_path):
+    (tmp_path / "package.json").write_text("{}", encoding="utf-8")
+    owner = str(tmp_path / "src" / "main.ts")
+    chosen = str(tmp_path / "src" / "panels" / "chosen.ts")
+    ignored = str(tmp_path / "src" / "panels" / "ignored.ts")
+    plain = {"source": "/src/panels/*.ts", "names": ["*"], "line": 3, "consume_all_exports": True}
+    item = {
+        **plain,
+        "pattern": plain["source"],
+        "is_glob": True,
+        "glob_excludes": ["/src/panels/ignored.*"],
+    }
+    imports = {owner: [item]}
+    expand_computed_imports(imports, [chosen, ignored], lambda *_: None)
+    assert imports[owner] == [{**plain, "resolved_file": chosen}]

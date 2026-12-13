@@ -286,3 +286,183 @@ def test_a_package_component_is_not_a_missing_project_file(tmp_path):
 def test_a_stale_generated_declaration_is_not_a_missing_component(tmp_path):
     _project(tmp_path, {"components.d.ts": ""})
     assert _expand(tmp_path, "./src/Gone.vue", "components.d.ts")[1]["complete"] is True
+
+
+@pytest.mark.parametrize(
+    "other_scope",
+    [
+        {"include": ["api"]},
+        {"files": ["api/main.ts"]},
+        {"include": ["**/*"], "exclude": ["web"]},
+    ],
+)
+def test_a_reference_cannot_supply_an_alias_outside_its_scope(tmp_path, other_scope):
+    _project(tmp_path, {
+        "web/main.ts": "",
+        "web/u.ts": "",
+        "api/main.ts": "",
+        "api/u.ts": "",
+        "tsconfig.json": {"files": [], "references": [{"path": "./tsconfig.api.json"}]},
+        "tsconfig.api.json": {
+            **other_scope, "compilerOptions": {"paths": {"@/*": ["./api/*"]}},
+        },
+        "vite.config.ts": 'export default { resolve: { alias: { "@": "/web" } } };',
+    })
+    assert _resolve(tmp_path, importer="web/main.ts") == "web/u.ts"
+    assert _resolve(tmp_path, importer="api/main.ts") == "api/u.ts"
+
+
+def test_broken_config_does_not_prevent_bundler_resolution(tmp_path):
+    _project(tmp_path, {
+        **SOURCES, "jsconfig.json": {"compilerOptions": None},
+        "vite.config.js": 'export default { resolve: { alias: { "@": "/src" } } };',
+    })
+    assert _resolve(tmp_path) == "src/u.js"
+
+
+@pytest.mark.parametrize("config", ["jsconfig.json", "vite.config.js"])
+def test_a_javascript_import_through_an_alias_can_name_typescript(tmp_path, config):
+    value = (
+        {"compilerOptions": {"paths": {"@/*": ["./src/*"]}}}
+        if config == "jsconfig.json"
+        else 'export default { resolve: { alias: { "@": "/src" } } };'
+    )
+    _project(tmp_path, {"src/main.js": "", "src/u.ts": "", config: value})
+    assert _resolve(tmp_path, "@/u.js") == "src/u.ts"
+
+
+@pytest.mark.parametrize("config", ["jsconfig.json", "vite.config.js"])
+def test_an_alias_cannot_follow_a_link_outside_the_project(tmp_path, config):
+    value = (
+        {"compilerOptions": {"paths": {"@/*": ["./linked/*"]}}}
+        if config == "jsconfig.json"
+        else 'export default { resolve: { alias: { "@": "./linked" } } };'
+    )
+    app = tmp_path / "app"
+    _project(tmp_path, {"app/src/main.js": "", "outside/u.js": "", f"app/{config}": value})
+    try:
+        (app / "linked").symlink_to(tmp_path / "outside", target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory links unavailable")
+    assert _resolve(app) is None
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "name => import(`./panels/${name}.vue`)",
+        "import.meta.glob('./panels/*.vue')",
+        "import.meta.glob('@/panels/*.vue')",
+        "import.meta.glob('/src/panels/*.vue')",
+    ],
+)
+def test_computed_components_load_their_own_imports(tmp_path, expression):
+    _project(tmp_path, {
+        "package.json": VITE_PACKAGE,
+        "index.html": '<script type="module" src="/src/main.js"></script>',
+        "vite.config.js": 'export default { resolve: { alias: { "@": "/src" } } };',
+        "src/main.js": f"const pages = {expression};\nconsole.log(pages);\n",
+        "src/panels/Index.vue": '<script setup>import { live } from "../helpers"; live();</script>',
+        "src/helpers.ts": "export function live() { return 1; }\nexport function dead() { return 2; }\n",
+        "src/panels/spare.js": "export const spare = 2;\n",
+    })
+    report = _scan(tmp_path)
+    assert not report.get("analysis_errors")
+    assert [os.path.basename(item["file"]) for item in report["unused_files"]] == ["spare.js"]
+    assert [item["simple_name"] for item in report["unused_functions"]] == ["dead"]
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "import.meta.glob(['./panels/*.vue', '!./panels/Hidden.vue'])",
+        "import.meta.glob(['@/panels/*.vue', '!@/panels/Hidden.vue'])",
+        "import.meta.glob('./panels/Visible.vue')",
+    ],
+)
+def test_glob_in_a_component_only_reaches_selected_siblings(tmp_path, expression):
+    _project(tmp_path, {
+        "src/main.ts": "",
+        "vite.config.ts": 'export default { resolve: { alias: { "@": "/src/widgets" } } };',
+        "src/widgets/App.vue": f"<script setup>const panels = {expression};</script>",
+        "src/widgets/panels/Visible.vue": '<script setup>import { show } from "../../helpers";</script>',
+        "src/widgets/panels/Hidden.vue": '<script setup>import { hide } from "../../helpers";</script>',
+        "src/helpers.ts": "",
+    })
+    extras, receipt = _expand(tmp_path, "./widgets/App.vue")
+    assert receipt["complete"]
+    assert receipt["component_count"] == 2
+    assert [item["names"] for item in extras[tmp_path / "src/main.ts"]] == [["show"]]
+
+
+def test_raw_vue_glob_only_reads_text(tmp_path):
+    _project(tmp_path, {
+        "src/main.ts": "",
+        "src/App.vue": """<script setup>
+            const text = import.meta.glob('./panels/*.vue', { query: '?raw' });
+            </script>""",
+        "src/panels/View.vue": '<script setup>import { show } from "../helpers";</script>',
+        "src/helpers.ts": "",
+    })
+    extras, receipt = _expand(tmp_path, "./App.vue")
+    assert receipt["complete"]
+    assert receipt["component_count"] == 1
+    assert not extras
+
+
+@pytest.mark.parametrize("base_url", [None, "."])
+def test_referenced_paths_use_an_explicit_base_or_the_declaring_directory(tmp_path, base_url):
+    options = {"strict": True}
+    if base_url is not None:
+        options["baseUrl"] = base_url
+    _project(tmp_path, {
+        **SOURCES, "configs/src/u.js": "",
+        "tsconfig.json": {"files": [], "references": [{"path": "./tsconfig.app.json"}]},
+        "tsconfig.app.json": {
+            "extends": "./configs/shared.json",
+            "compilerOptions": {"paths": {"@/*": ["./src/*"]}},
+        },
+        "configs/shared.json": {"compilerOptions": options},
+    })
+    assert _resolve(tmp_path) == ("src/u.js" if base_url is None else "configs/src/u.js")
+
+
+def test_a_define_key_is_not_a_vite_alias(tmp_path):
+    _project(tmp_path, {
+        **SOURCES, "lib/u.js": "",
+        "vite.config.js": 'export default { define: { alias: { "@": "/lib" } },'
+        ' resolve: { alias: { "@": "/src" } } };',
+    })
+    assert _resolve(tmp_path) == "src/u.js"
+
+
+def test_a_bundler_alias_sees_a_new_source_directory(tmp_path):
+    _project(tmp_path, {
+        "entry.js": "",
+        "vite.config.js": 'export default { resolve: { alias: { "@": "/src" } } };',
+    })
+    assert _resolve(tmp_path, importer="entry.js") is None
+    _project(tmp_path, {"src/u.js": ""})
+    assert _resolve(tmp_path, importer="entry.js") == "src/u.js"
+
+
+def test_snapshot_shares_alias_results_only_within_the_same_project(tmp_path, monkeypatch):
+    _project(tmp_path, {
+        "src/web.ts": "", "src/ui.ts": "", "src/api.ts": "",
+        "web/u.ts": "", "api/u.ts": "",
+        "tsconfig.json": {"files": [], "references": [{"path": "./web.json"}, {"path": "./api.json"}]},
+        "web.json": {"files": ["src/web.ts", "src/ui.ts"], "compilerOptions": {"paths": {"@/*": ["web/*"]}}},
+        "api.json": {"files": ["src/api.ts"], "compilerOptions": {"paths": {"@/*": ["api/*"]}}},
+    })
+    resolver = MonorepoResolver(str(tmp_path), snapshot=True)
+    lookups = []
+    resolve = resolver._resolve_via_other_configs
+
+    def record(source, scope):
+        lookups.append(source)
+        return resolve(source, scope)
+
+    monkeypatch.setattr(resolver, "_resolve_via_other_configs", record)
+    for name, target in (("web", "web"), ("api", "api"), ("ui", "web")):
+        assert resolver.resolve("@/u", str(tmp_path / f"src/{name}.ts")) == str(tmp_path / target / "u.ts")
+    assert lookups == ["@/u", "@/u"]

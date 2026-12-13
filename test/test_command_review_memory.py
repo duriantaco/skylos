@@ -335,6 +335,8 @@ def test_main_scan_projects_before_baseline_and_keeps_review_audit_for_upload(
     monkeypatch.setattr(cli, "run_analyze", lambda *args, **kwargs: json.dumps(raw))
     monkeypatch.setattr(cli, "load_config", lambda *args, **kwargs: {})
     monkeypatch.setattr(cli, "upload_report", fake_upload)
+    connected = Mock(return_value=True)
+    monkeypatch.setattr("skylos.commands.cloud_cmd._connected", connected)
     monkeypatch.setattr(
         "skylos.cloud.sync.load_custom_rules",
         lambda: {"rules": [], "status": "not_connected"},
@@ -359,6 +361,7 @@ def test_main_scan_projects_before_baseline_and_keeps_review_audit_for_upload(
         cli_module=cli,
     )
 
+    connected.assert_called_once_with(cli, project.resolve())
     assert events == ["project", "baseline", "upload"]
     assert uploaded["danger"] == []
     assert uploaded["reviewed_findings"] == projected["reviewed_findings"]

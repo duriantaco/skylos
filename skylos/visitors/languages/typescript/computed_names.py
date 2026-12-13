@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 
 from .file_references import _is_path_join_call, _node_text, path_module_bindings
+from .js_module_names import JsModuleNames, call_arguments
 
 HOLE = "*"
 _MAX_DEPTH = 6
@@ -27,7 +28,7 @@ class ModulePatterns:
         self._source = source
         self._root = root
         self._paths: tuple[set[str], set[str]] | None = None
-        self._constants: dict[str, object] | None = None
+        self._names: JsModuleNames | None = None
 
     def pattern(self, node) -> str | None:
         """The files that ``node`` can name; None when they can be anywhere."""
@@ -76,7 +77,12 @@ class ModulePatterns:
         name = _node_text(self._source, node)
         if name in _MODULE_FOLDERS:
             return "."
-        return self._text(self._declared(name), depth)
+        if self._names is None:
+            from .danger import js_bindings
+
+            self._names = JsModuleNames(self._source, js_bindings(self._root, self._source))
+        binding = self._names.binding(node)
+        return self._text(binding[1], depth) if binding and binding[0] == "const" else HOLE
 
     def _of_member(self, node, depth: int) -> str:
         if _node_text(self._source, node) in _MODULE_FOLDERS:
@@ -93,40 +99,17 @@ class ModulePatterns:
         if text == "process.cwd()":
             return ""
         function = node.child_by_field_name("function")
-        arguments = node.child_by_field_name("arguments")
-        given = arguments.named_children if arguments is not None else []
+        given = call_arguments(node)
         if self._is_join(node):
             return "/".join(self._text(argument, depth) for argument in given)
-        if function is not None and given:
-            if _node_text(self._source, function) in _URL_FUNCTIONS:
-                return self._text(given[0], depth)
+        if function is not None and given and _node_text(self._source, function) in _URL_FUNCTIONS:
+            return self._text(given[0], depth)
         return self._of_member(function, depth) if _is_member(function) else HOLE
 
     def _is_join(self, node) -> bool:
         if self._paths is None:
             self._paths = path_module_bindings(self._source, self._root)
         return _is_path_join_call(self._source, node, *self._paths)
-
-    def _declared(self, name: str):
-        """The value of the only ``const`` of this name in the file."""
-        if self._constants is None:
-            self._constants = {}
-            for declared, value in self._declarations():
-                is_known = declared in self._constants
-                self._constants[declared] = None if is_known else value
-        return self._constants.get(name)
-
-    def _declarations(self):
-        pending = [self._root]
-        while pending:
-            node = pending.pop()
-            pending.extend(node.named_children)
-            if node.type == "variable_declarator":
-                name = node.child_by_field_name("name")
-                if name is not None and name.type == "identifier":
-                    is_fixed = node.parent.children[0].type == "const"
-                    value = node.child_by_field_name("value") if is_fixed else None
-                    yield _node_text(self._source, name), value
 
 
 def _is_member(node) -> bool:

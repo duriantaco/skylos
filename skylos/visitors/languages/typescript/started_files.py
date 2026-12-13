@@ -10,16 +10,21 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable, Iterator
+from functools import cached_property
 
 from .glob_patterns import GlobSet
+from .js_module_names import JsModuleNames, call_arguments
 
 _EXTENSIONS = (".js", ".ts", ".mjs", ".mts", ".cjs", ".cts", ".jsx", ".tsx")
 _STRINGS = frozenset({"string", "template_string"})
 _OWN_FOLDER = frozenset({"__dirname", "import.meta.dirname"})
 _PROCESS_MODULE_RE = re.compile(r"[\"'](?:node:)?(?:child_process|cluster|execa|cross-spawn)[\"']")
-_PROCESS_CALLS = frozenset(
-    {"execFile", "execFileSync", "execa", "execaNode", "execaSync", "fork", "spawn", "spawnSync"}
-)
+_PROCESS_CALLS = {
+    "child_process": {"execFile", "execFileSync", "fork", "spawn", "spawnSync"},
+    "cluster": {"setupMaster", "setupPrimary"},
+    "execa": {"*", "execa", "execaNode", "execaSync"},
+    "cross-spawn": {"*", "spawn", "sync"},
+}
 _RUNTIMES = frozenset({"bun", "deno", "node", "process.execPath", "process.argv0", "ts-node", "tsx"})
 # The folder settings of each library, whose files it loads itself.
 _FOLDER_KEYS = {
@@ -98,7 +103,14 @@ class StartedFiles:
         self.found: set[str] = set()
         self.exports: set[tuple[str, str]] = set()
 
+    @cached_property
+    def names(self) -> JsModuleNames:
+        from .danger import js_bindings
+
+        return JsModuleNames(self.source, js_bindings(self._root, self.source))
+
     def read(self, root) -> set[str]:
+        self._root = root
         pending = [root]
         while pending:
             node = pending.pop()
@@ -142,18 +154,42 @@ class StartedFiles:
                 return
 
     def _read_call(self, node) -> None:
-        arguments = node.child_by_field_name("arguments")
-        values = arguments.named_children if arguments is not None else []
-        name = self._text(node.child_by_field_name("function")).rpartition(".")[2]
+        values = call_arguments(node)
         if not values:
             return
-        if self.starts_processes:
-            self._add_all(self._started(name, values), folders=False)
+        callee = node.child_by_field_name("function")
+        name = self._text(callee).rpartition(".")[2]
         if self.bundles and name == "src" and not self._is_checked(node):
             self._add_all(values[0], folders=False)
-        elif self.loads_folders:
+        if not (self.starts_processes or self.loads_folders):
+            return
+        module, member = self._target(callee)
+        if member in _PROCESS_CALLS.get(module.removeprefix("node:"), ()):
+            self._add_all(self._started(member, values), folders=False)
+        if module in _FOLDER_LOADERS or self._loader_chain(callee, name):
             for value in values:
                 self._add_all(self._option(value, "dir") or value, folders=True)
+        elif name == "register" and len(values) >= 2 and self._target(values[0])[0] in _FOLDER_LOADERS:
+            self._add_all(self._option(values[1], "dir"), folders=True)
+
+    def _target(self, node) -> tuple[str, str]:
+        target = self.names.invoked_member(node) or self.names.required_member(node)
+        if target is None and node is not None and node.type == "identifier":
+            target = self.names.invoked_member(self._constant(node))
+        return target or ("", "")
+
+    def _loader_chain(self, callee, name: str) -> bool:
+        """``consign().include('routes').then('models')``."""
+        if not self.loads_folders or name not in {"include", "then", "also"}:
+            return False
+        while callee is not None and callee.type == "member_expression":
+            receiver = callee.child_by_field_name("object")
+            if receiver is None or receiver.type != "call_expression":
+                return False
+            callee = receiver.child_by_field_name("function")
+            if self._target(callee)[0] in {"consign", "express-load"}:
+                return True
+        return False
 
     def _started(self, name: str, values: list):
         """The script operand: ``fork(script)`` or ``spawn("node", [script])``."""
@@ -161,11 +197,11 @@ class StartedFiles:
             return values[0]
         if name in {"setupMaster", "setupPrimary"}:
             return self._option(values[0], "exec")
-        if name not in _PROCESS_CALLS or len(values) < 2 or values[1].type != "array":
+        if len(values) < 2 or values[1].type != "array":
             return None
         if self._text(values[0]).strip("\"'`") not in _RUNTIMES:
             return None
-        words = values[1].named_children
+        words = (word for word in values[1].named_children if word.type != "comment")
         return next((word for word in words if not self._text(word).strip("\"'`").startswith("-")), None)
 
     def _option(self, node, name: str):
@@ -210,21 +246,10 @@ class StartedFiles:
         )
 
     def _constant(self, node):
-        """The value of a name that one ``const`` declares."""
         if node is None or node.type != "identifier":
             return node
-        name = self._text(node)
-        root = node
-        while root.parent is not None:
-            root = root.parent
-        values = [
-            declaration.child_by_field_name("value")
-            for statement in root.named_children
-            if statement.type == "lexical_declaration" and statement.children[0].type == "const"
-            for declaration in statement.named_children
-            if self._text(declaration.child_by_field_name("name")) == name
-        ]
-        return values[0] if len(values) == 1 else None
+        binding = self.names.binding(node)
+        return binding[1] if binding and binding[0] == "const" else None
 
     def _places(self, node) -> Iterator[str]:
         if own := self._own_place(node):

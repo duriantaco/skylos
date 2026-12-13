@@ -195,4 +195,3 @@ def read_key(base, operations):
         if kind != "member":
             written.append(text(node))
     return "".join("".join(written).split()).replace('"', "'")
-

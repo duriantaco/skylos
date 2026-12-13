@@ -216,7 +216,7 @@ class _ConfigReader(ConfigNames):
         values = [self.evaluate(item, scope, depth + 1) for item in arguments]
         if None in values:
             return None
-        return self.evaluate(result, dict(zip(parameters, values)), depth + 1)
+        return self.evaluate(result, dict(zip(parameters, values, strict=True)), depth + 1)
 
     def alias_entries(self, node, depth: int = 0):
         """``(find, value node)`` pairs of an alias object or array."""
@@ -313,6 +313,8 @@ def _config_entries(reader: _ConfigReader, root):
         node = pending.pop()
         if node.type == "pair":
             key = key_name(reader.source, node.child_by_field_name("key"))
+            if key == "define":
+                continue
             if key == "alias":
                 yield from reader.alias_entries(node.child_by_field_name("value"))
                 continue
@@ -350,7 +352,8 @@ def _inside(path: str, directory: str) -> bool:
 
 
 @lru_cache(maxsize=512)
-def _read_config(path: str, _stamp: tuple[int, int]) -> tuple[Alias, ...]:
+def _read_config(path: str, _stamp: tuple[int, ...]) -> tuple[tuple[str, str], ...]:
+    """Cache config expressions only. The project files may change independently."""
     from .analysis import _entry_parser_for_path, _parse_entry_source
 
     parser = _entry_parser_for_path(path)
@@ -364,10 +367,8 @@ def _read_config(path: str, _stamp: tuple[int, int]) -> tuple[Alias, ...]:
     reader = _ConfigReader(path, source, root)
     aliases = []
     for find, node in _config_entries(reader, root):
-        value = reader.evaluate(node)
-        alias = _alias(find, value, reader.directory) if value else None
-        if alias is not None:
-            aliases.append(alias)
+        if value := reader.evaluate(node):
+            aliases.append((find, value))
     return tuple(dict.fromkeys(aliases))
 
 
@@ -383,7 +384,10 @@ def _configured_aliases(directory: str) -> list[Alias]:
         path = os.path.join(directory, name)
         try:
             stat = os.lstat(path)
-            aliases.extend(_read_config(path, (stat.st_mtime_ns, stat.st_size)))
+            stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+            for find, value in _read_config(path, stamp):
+                if alias := _alias(find, value, directory):
+                    aliases.append(alias)
         except (OSError, UnicodeError, ValueError):
             continue
     return aliases
@@ -409,7 +413,7 @@ def _framework_aliases(directory: str) -> list[Alias]:
 
 def directory_aliases(directory: str) -> tuple[Alias, ...]:
     """Aliases the configs in ``directory`` declare, the explicit ones first."""
-    return tuple([*_configured_aliases(directory), *_framework_aliases(directory)])
+    return (*_configured_aliases(directory), *_framework_aliases(directory))
 
 
 def enclosing_directories(importer: str, project_root: str) -> list[str]:
@@ -425,13 +429,10 @@ def enclosing_directories(importer: str, project_root: str) -> list[str]:
     return folders
 
 
-def project_file(target: str, project_root: str, suffixes) -> str | None:
-    """``target`` as an existing source file of the project, or ``None``."""
+def in_project(target: str, project_root: str) -> bool:
+    """Check both the alias spelling and its final location after following links."""
     root = os.path.realpath(project_root)
-    if not _inside(os.path.normpath(target), root):
-        return None
-    for suffix in ("", *suffixes):
-        candidate = target + suffix
-        if os.path.isfile(candidate) and "node_modules" not in Path(candidate).parts:
-            return candidate
-    return None
+    return all(
+        _inside(path, root) and "node_modules" not in Path(path).parts
+        for path in (os.path.normpath(target), os.path.realpath(target))
+    )

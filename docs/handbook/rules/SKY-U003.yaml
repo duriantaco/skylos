@@ -8,8 +8,7 @@ severity_note: >-
   score from 0 to 100 decides whether they are listed (60 or more by
   default): 100 for a local variable, at most 90 for a public module-level
   name and 80 for a class attribute.
-languages: [Python, TypeScript/JavaScript (top-level declarations), PHP (properties), C# (fields), Java (private fields), Swift (private properties), Dart]
-languages: [Python, TypeScript/JavaScript (top-level declarations), PHP (properties), C# (fields), Swift (private properties), Kotlin (private properties), Dart]
+languages: [Python, TypeScript/JavaScript (top-level declarations), PHP (properties), C# (fields), Java (private fields), Swift (private properties), Kotlin (private properties), Dart]
 gate:
   full: counted
   note: >-

@@ -2,8 +2,7 @@ id: SKY-D230
 title: Open redirect
 family: security
 severity: HIGH
-languages: [Python, TypeScript/JavaScript, Go, Java, Kotlin, C#, Rust, Ruby]
-languages: [Python, TypeScript/JavaScript, Go, Java, Kotlin, C#, PHP, Rust]
+languages: [Python, TypeScript/JavaScript, Go, Java, Kotlin, C#, PHP, Rust, Ruby]
 gate:
   full: counted
   note: >-

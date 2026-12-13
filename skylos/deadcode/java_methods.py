@@ -123,7 +123,10 @@ class JavaMethods:
                     self._other_languages.add(definition.simple_name)
             if definition.type == "method":
                 self._methods[definition.simple_name].append(definition)
-            elif definition.is_private_member:
+            elif definition.is_private_member or (
+                definition.type == "variable"
+                and str(definition.filename).endswith((".kt", ".kts"))
+            ):
                 self._private_fields[definition.simple_name].append(definition)
         self._classes = set()
         self._packages = set()

@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 from skylos.core.file_discovery import discover_source_files
 from skylos.core.safe_cache_io import read_text_no_symlink
 from skylos.deadcode.script_names import used_names
+from skylos.deadcode.server_page_scripts import page_script_files, script_index
 from skylos.deadcode.server_pages import (
     PAGE_SUFFIXES,
     as_javascript,
@@ -19,7 +20,6 @@ from skylos.deadcode.server_pages import (
     is_composed,
     without_comments,
 )
-from skylos.deadcode.server_page_scripts import page_script_files, script_index
 
 _JS_SOURCE_SUFFIXES = {
     ".ts",
@@ -413,9 +413,9 @@ def _page_function_refs(project: _PageScripts, pages, templates):
     that defines it may be the one that the layout loads."""
     uses = [*_server_page_uses(project, pages), *_html_page_uses(project, templates)]
     if uses:
-        globals_of = _classic_script_globals(project)
+        scripts_by_name = _classic_scripts_by_name(project)
         for names, loaded, is_part in uses:
-            yield from _owned_names(names, loaded, is_part, globals_of)
+            yield from _owned_names(names, loaded, is_part, scripts_by_name)
 
 
 def _server_page_uses(project: _PageScripts, pages):
@@ -437,23 +437,28 @@ def _html_page_uses(project: _PageScripts, templates):
             yield names, project.of_whole_page(page), is_part
 
 
-def _owned_names(names, loaded, is_part, globals_of):
-    owned = {name for path in loaded for name in globals_of.get(path, ())}
-    for script, defined in globals_of.items():
-        wanted = names - owned if is_part else set()
-        for name in sorted(defined & (names if script in loaded else wanted)):
+def _owned_names(names, loaded, is_part, scripts_by_name):
+    for name in sorted(names):
+        scripts = scripts_by_name.get(name)
+        if not scripts:
+            continue
+        owners = scripts & loaded
+        if not owners and is_part:
+            owners = scripts
+        for script in sorted(owners):
             yield name, script
 
 
-def _classic_script_globals(project: _PageScripts) -> dict[Path, set[str]]:
-    found = {}
-    for script in sorted(project.scripts):
+def _classic_scripts_by_name(project: _PageScripts) -> dict[str, set[Path]]:
+    found: dict[str, set[Path]] = {}
+    for script in project.scripts:
         source = _read_text(project.root, script, project.source_cache)
         if source is None or script.suffix.lower() in _MODULE_ONLY_SUFFIXES:
             continue
         if _is_classic_script(source):
-            found[script] = _top_level_browser_names(source)
-    return {script: names for script, names in found.items() if names}
+            for name in _top_level_browser_names(source):
+                found.setdefault(name, set()).add(script)
+    return found
 
 
 def _page_names(source: str, *, has_inline_code: bool) -> set[str]:
@@ -527,7 +532,7 @@ def _python_string_browser_names(
         )
 
         proof = _PythonReferenceProof(tree, root, file_path)
-        for scope, bindings in proof.contexts():
+        for scope, _bindings in proof.contexts():
             for template in _python_string_templates(scope):
                 parser = _PythonBrowserCode()
                 try:

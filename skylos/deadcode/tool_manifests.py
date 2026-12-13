@@ -60,7 +60,10 @@ def _extension_scripts(manifest: dict) -> Iterator[str]:
         yield from texts(background.get("service_worker"))
         yield from texts(background.get("scripts"))
     for key, field in (("content_scripts", "js"), ("web_accessible_resources", "resources")):
-        for entry in manifest.get(key) or ():
+        entries = manifest.get(key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
             yield from texts(entry.get(field) if isinstance(entry, dict) else entry)
 
 

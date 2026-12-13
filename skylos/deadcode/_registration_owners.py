@@ -8,7 +8,6 @@ wraps, such as ``@cache.memoize``, says nothing about who calls the function.
 from __future__ import annotations
 
 import ast
-from collections import defaultdict
 from collections.abc import Callable
 
 from skylos.deadcode._registration_common import _FUNCTION_NODES
@@ -33,52 +32,70 @@ def only_wraps(name: str) -> bool:
     return bool(_WRAPPER_WORDS.intersection(words)) or name.lower().endswith("property")
 
 
-class DecoratorOwners:
-    """Finds where the object in ``@object.method`` comes from.
+class _Bindings:
+    def __init__(self, parent: _Bindings | None = None, *, class_body=False):
+        self.parent = parent
+        self.class_body = class_body
+        self.values: dict[str, list[ast.expr | None]] = {}
 
-    ``origin(node)`` gives the dotted import path of a name or attribute."""
+    def lookup(self, name: str) -> _Bindings | None:
+        scope = self
+        while scope is not None and name not in scope.values:
+            scope = scope.parent
+        return scope
+
+    def child(self, node) -> _Bindings:
+        # Decorators run in the class body, but method bodies do not close over it.
+        return _Bindings(
+            self.parent if self.class_body else self,
+            class_body=isinstance(node, ast.ClassDef),
+        )
+
+
+class DecoratorOwners:
+    """Find the bindings visible where each decorator is evaluated."""
 
     def __init__(self, tree: ast.Module, origin: Callable[[ast.AST], str | None]):
         self._origin = origin
-        self._values: dict[str, list[ast.expr | None]] = defaultdict(list)
-        self._parameters: dict[int, frozenset[str]] = {}
-        self._read(tree, frozenset())
+        self._module = _Bindings()
+        self._decorators: dict[ast.AST, _Bindings] = {}
+        self._read(tree)
 
-    def _read(self, parent: ast.AST, parameters: frozenset[str]) -> None:
-        pending = [(parent, parameters)]
+    def _read(self, tree: ast.Module) -> None:
+        pending = [(tree, self._module)]
         while pending:
-            node, names = pending.pop()
+            node, scope = pending.pop()
+            if isinstance(node, (*_FUNCTION_NODES, ast.ClassDef, ast.Lambda)):
+                if getattr(node, "decorator_list", None):
+                    self._decorators[node] = scope
+                scope = scope.child(node)
+            if isinstance(node, ast.arg):
+                scope.values.setdefault(node.arg, []).append(None)
             for target, value in _assignments(node):
-                self._values[target].append(value)
-            if isinstance(node, _FUNCTION_NODES):
-                self._parameters[id(node)] = names
-                arguments = node.args
-                names = names | {
-                    argument.arg
-                    for argument in (
-                        *arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs
-                    )
-                }  # fmt: skip
-            pending.extend((child, names) for child in ast.iter_child_nodes(node))
+                scope.values.setdefault(target, []).append(value)
+            pending.extend((child, scope) for child in ast.iter_child_nodes(node))
 
     def sources(self, root: str, function: ast.AST) -> list[str | None]:
-        """The import path of every value that ``root`` may hold, ``None`` for
-        a value that the file does not explain; empty for any other name."""
-        if root in self._parameters.get(id(function), ()):
-            return [None]
-        return [self._source(value, _MAX_HOPS) for value in self._values.get(root, ())]
+        """Follow aliases from the scope in which each assignment happened."""
+        scope = self._decorators.get(function, self._module).lookup(root)
+        if scope is None:
+            return []
+        return [self._source(value, scope, _MAX_HOPS) for value in scope.values[root]]
 
-    def _source(self, value: ast.expr | None, hops: int) -> str | None:
+    def _source(
+        self, value: ast.expr | None, scope: _Bindings, hops: int
+    ) -> str | None:
         maker = _maker(value)
         if maker is None or not hops:
             return None
-        if path := self._origin(maker):
-            return path
         root = maker
         while isinstance(root, ast.Attribute):
             root = root.value
-        values = self._values.get(root.id, ()) if isinstance(root, ast.Name) else ()
-        return self._source(values[0], hops - 1) if len(values) == 1 else None
+        owner = scope.lookup(root.id) if isinstance(root, ast.Name) else None
+        if owner is None:
+            return self._origin(maker)
+        values = owner.values[root.id]
+        return self._source(values[0], owner, hops - 1) if len(values) == 1 else None
 
 
 def _maker(value: ast.expr | None) -> ast.expr | None:

@@ -60,13 +60,14 @@ _USED_WITHOUT_NAME = frozenset(
 )
 _REFLECTED_NAMES = frozenset({"serialVersionUID"})
 _UNUSED_ON_PURPOSE_RE = re.compile(r"_|.*(?:unused|ignored)", re.IGNORECASE)
-_CALL_RE = re.compile(rf"(?P<name>{IDENT})\s*(?:{GENERIC}\s*)?(?P<open>[({{])|\{{")
+_EFFECT_RE = re.compile(rf"(?P<name>{IDENT})\s*(?:{GENERIC}\s*)?[({{]|\{{|\+\+|--")
 _CONTROL_WORDS = frozenset(
     {"catch", "do", "else", "finally", "for", "if", "try", "when", "while"}
 )
-_LOGGER_CALLS = frozenset({"getLogger", "logger"})
 _PURE_CALLS = frozenset(
     """
+    ArrayList HashMap HashSet LinkedHashMap LinkedHashSet Pair Regex String
+    StringBuilder Triple getLogger logger
     arrayListOf arrayOf booleanArrayOf byteArrayOf charArrayOf doubleArrayOf emptyArray
     emptyList emptyMap emptySequence emptySet floatArrayOf hashMapOf hashSetOf intArrayOf
     linkedMapOf linkedSetOf listOf listOfNotNull longArrayOf lowercase mapOf maxOf minOf
@@ -75,9 +76,8 @@ _PURE_CALLS = frozenset(
     trimMargin uppercase
     """.split()
 )
-_PLAIN_NAME_RE = re.compile(r"(?<![\w.:`])(?P<name>[a-z_]\w*)(?!\s*=(?!=))(?!\s*[({])")
-_LITERAL_WORDS = frozenset({"true", "false", "null", "to"})
-_LAMBDA_OPENERS = frozenset("=(,>")
+_LAMBDA_OPENERS = frozenset("=(,")
+_CALLED_IMMEDIATELY = re.compile(r"(?:\s*\))*\s*\(")
 _LAZY_RE = re.compile(r"lazy\b")
 _SUPERTYPE_RE = re.compile(r"\s*:")
 _TEST_SOURCES_RE = re.compile(r"/src/(?:test\w*|\w*Test\w*)/|/test/")
@@ -255,7 +255,7 @@ class HiddenDeclarations:
                 return self._is_pure(offset + 1, self._end_of_value(offset + 1))
             if token == "by":
                 start = skip_space(code, offset + len("by"))
-                return _LAZY_RE.match(code, start) is not None
+                return self._is_lazy_value(start)
             if token in {"}", ";", "get"}:
                 return True
             if token == "\n":
@@ -267,33 +267,38 @@ class HiddenDeclarations:
     def _end_of_value(self, start: int) -> int:
         return expression_tail_end(self.lexed.code, start, len(self.lexed.code))
 
+    def _is_lazy_value(self, start: int) -> bool:
+        """The initializer runs later, but a lock argument runs immediately."""
+        code = self.lexed.code
+        lazy = _LAZY_RE.match(code, start)
+        if not lazy:
+            return False
+        opening = skip_space(code, lazy.end())
+        if code.startswith("(", opening):
+            closing = self.lexed.close_of(opening)
+            if closing == -1 or not self._is_pure(opening + 1, closing):
+                return False
+            opening = skip_space(code, closing + 1)
+        if not code.startswith("{", opening):
+            return False
+        closing = self.lexed.close_of(opening)
+        return (
+            closing != -1 and not code[closing + 1 : self._end_of_value(start)].strip()
+        )
+
     def _is_pure(self, start: int, end: int) -> bool:
         """Whether an expression only builds a value from constants."""
-        while call := _CALL_RE.search(self.lexed.code, start, end):
-            start = self._after_pure_call(call)
-            if start == -1:
+        code = self.lexed.code
+        while match := _EFFECT_RE.search(code, start, end):
+            start = match.end()
+            name = match.group("name")
+            if name:
+                if name not in _PURE_CALLS and name not in _CONTROL_WORDS:
+                    return False
+            elif match.group() != "{":
                 return False
+            elif code[: match.start()].rstrip()[-1:] in _LAMBDA_OPENERS:
+                start = self.lexed.close_of(match.start()) + 1
+                if not start or _CALLED_IMMEDIATELY.match(code, start, end):
+                    return False
         return True
-
-    def _after_pure_call(self, call: re.Match) -> int:
-        """Where to read on, past code that does not run now; -1 for an effect."""
-        opening = call.end() - 1
-        closing = self.lexed.close_of(opening)
-        name = call.group("name")
-        if name is None:
-            before = self.lexed.code[:opening].rstrip()[-1:]
-            return closing if before in _LAMBDA_OPENERS else call.end()
-        if name in _LOGGER_CALLS:
-            return closing
-        if name[:1].isupper():
-            if call.group("open") == "{":
-                return closing
-            return -1 if self._uses_other_objects(opening + 1, closing) else call.end()
-        return call.end() if name in _PURE_CALLS | _CONTROL_WORDS else -1
-
-    def _uses_other_objects(self, start: int, end: int) -> bool:
-        """Whether a constructor gets an object that it could register itself with."""
-        return any(
-            match.group("name") not in _LITERAL_WORDS
-            for match in _PLAIN_NAME_RE.finditer(self.lexed.code, start, end)
-        )

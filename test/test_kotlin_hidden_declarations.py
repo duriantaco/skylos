@@ -41,6 +41,8 @@ SOURCE = "src/main/kotlin/A.kt"
         "private val x = 1 // x",
         "private val x get() = compute()",
         "private val x by lazy { compute() }",
+        "private val x by lazy(LazyThreadSafetyMode.NONE) { compute() }",
+        "private val x = { counter++ }",
         "private val x = { a: Int -> compute(a) }",
         'private val x = Regex("a+")',
         "private val x = LoggerFactory.getLogger(A::class.java)",
@@ -66,6 +68,14 @@ def test_unused_hidden_property_is_reported(tmp_path, member):
         ("private val x by option()", "1"),
         ("private val x = scope.launch { go() }", "1"),
         ("private val x = Binder(registry)", "1"),
+        ("private val x = Binder()", "1"),
+        ("private val x = counter++", "1"),
+        ("private val x = listOf(--counter)", "1"),
+        ("private val x = LoggerFactory.getLogger(register())", "1"),
+        ("private val x by lazy(createLock()) { compute() }", "1"),
+        ("private val x by lazy { 1 }.also { register() }", "1"),
+        ("private val x = ({ register() })()", "1"),
+        ("private val x = when (on) { true -> { register() }; else -> 1 }", "1"),
         ("private val x = if (on) start() else 1", "1"),
         ("@Inject private lateinit var x: B", "1"),
         ("@field:Inject\n    private lateinit var x: B", "1"),
@@ -153,6 +163,21 @@ def test_internal_declaration_named_in_another_file_is_live(tmp_path, name, text
     assert not {"target", "Target"} & unused(tmp_path, files)
 
 
+def test_partial_config_scan_cannot_prove_internal_code_is_unused(
+    tmp_path, monkeypatch
+):
+    from skylos.deadcode import kotlin_hidden_names
+
+    monkeypatch.setattr(kotlin_hidden_names, "_MAX_FILE_BYTES", 120)
+    files = {
+        SOURCE: "package a\ninternal fun target() = 1\nprivate val other = 1\n",
+        "src/main/resources/application.conf": "#"
+        + " " * 120
+        + "\nmodules = [ a.AKt.target ]\n",
+    }
+    assert unused(tmp_path, files) == {"other"}
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -217,6 +242,34 @@ def test_private_property_that_shares_its_name_is_live_where_it_is_used(tmp_path
         "src/main/kotlin/C.kt": "package c\n\nfun main() { println(a.b()) }\n",
     }
     assert "tag" not in unused(tmp_path, files)
+
+
+@pytest.mark.parametrize(
+    ("path", "code"),
+    [
+        (
+            "src/main/java/Reflect.java",
+            (
+                "package a; public class Reflect { public Object field() throws Exception "
+                '{ return A.class.getDeclaredField("kept"); } }'
+            ),
+        ),
+        (
+            "src/main/kotlin/Reflect.kt",
+            (
+                'package a\nfun field() = A::class.java.getDeclaredField("kept")\n'
+                'fun other() = A::class.java.getDeclaredField("gone" + "Suffix")\n'
+                'fun description() = "gone"\n'
+            ),
+        ),
+    ],
+)
+def test_private_property_read_by_reflection_from_another_file(tmp_path, path, code):
+    files = {
+        SOURCE: in_class("private val kept = 1\n    private val gone = 2"),
+        path: code,
+    }
+    assert unused(tmp_path, files) == {"gone"}
 
 
 @pytest.mark.parametrize("scanned", ["", "src/main/kotlin/a", "src/main/kotlin/a/A.kt"])

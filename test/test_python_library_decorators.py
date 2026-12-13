@@ -30,6 +30,16 @@ REGISTERED = {
     "bare-method": _method("import marimo\napp = marimo.App()", "app.cell"),
     "built-in-steps": _method("import marimo\napp = marimo.App().setup()", "app.cell"),
     "second-name": _method("import modal\na = modal.App()\napp = a", "app.function()"),
+    "local-shadow": _method(
+        "import modal\napp = modal.App()\n"
+        "def helper():\n    app = object()\n    return app",
+        "app.function()",
+    ),
+    "class-shadow": _method(
+        "import modal\noriginal = modal.App()\napp = original\n"
+        "class Settings:\n    original = None",
+        "app.function()",
+    ),
     "member-class": _method(
         "import discord\nc = discord.Client()\ntree = discord.app_commands.CommandTree(c)",
         "tree.context_menu()",
@@ -52,6 +62,11 @@ ONLY_WRAPPED = {
     "measured": _method("import labkit", "labkit.timer()"),
     "own-function": _method("def keep(f):\n    return f", "keep"),
     "own-object": _method("class D:\n    def keep(self, f):\n        return f\nd = D()", "d.keep"),
+    "local-library-only": _method(
+        "import modal\nclass D:\n    def keep(self, f):\n        return f\n"
+        "app = D()\ndef helper():\n    app = modal.App()\n    return app",
+        "app.keep",
+    ),
 }
 
 

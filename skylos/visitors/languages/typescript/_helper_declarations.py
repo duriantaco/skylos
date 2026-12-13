@@ -125,5 +125,3 @@ def resolve_callable(ctx, target: ProjectCallable):
     if decl.type == "object" and not target.instance:
         return find_object_method(decl, target.method, source)
     return None
-
-

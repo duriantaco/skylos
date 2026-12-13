@@ -32,13 +32,17 @@ _COMPOSED_RE = re.compile(
     r"\{%-?\s*(?:extends|block|include|embed|import|from|load|if|for)\b|\{\{|\{!!"
     r"|\bth:[a-z]|\blayout:[a-z]|<\?(?:php|=)|<%"
 )
-_SCRIPT_RE = re.compile(r"<script\b", re.IGNORECASE)
+_SCRIPT_RE = re.compile(r"<script(?=[\s>])", re.IGNORECASE)
 _SCRIPT_END_RE = re.compile(r"</script", re.IGNORECASE)
 _TAG_STOP_RE = re.compile(r">|<\?|<%|\{\{|<[a-z]+:")
 _STOP_ENDS = {"<?": "?>", "<%": "%>", "{{": "}}"}
 _SOURCE_ATTRIBUTE_RE = re.compile(r"(?:^|[\s:])src\s*=", re.IGNORECASE)
+_TEMPLATE_VALUE_RE = re.compile(rf"{_OUTPUT_RE.pattern}|{_STATEMENT_RE.pattern}|<[a-z]+:[^>]*>")
+_ATTRIBUTE_RE = re.compile(
+    r"""(?:^|\s)(?P<name>[\w:.-]+)\s*=\s*(?:"(?P<double>[^"]*)"|'(?P<single>[^']*)'|(?P<bare>[^\s'"]+))"""
+)
 _TYPE_ATTRIBUTE_RE = re.compile(r"""(?:^|\s)type\s*=\s*["']?([^"'\s>]+)""", re.IGNORECASE)
-_SCRIPT_PATH_RE = re.compile(r"[\w@~+.\-/]+\.(?:[cm]?[jt]s|[jt]sx)\b")
+_SCRIPT_PATH_RE = re.compile(r"[\w@~+.\-/]+\.(?:[cm]?[jt]s|[jt]sx)(?![\w./-])")
 _QUOTED_RE = re.compile(r"""(["'])([^"'\n]*)\1""")
 # ``onclick: "go()"`` and ``"onclick" => "go()"`` of HAML, Slim and Rails.
 _EVENT_OPTION_RE = re.compile(
@@ -115,18 +119,16 @@ def script_paths(source: str) -> Iterator[tuple[str, bool]]:
                 yield text, True
 
 
-def _source_paths(attributes: str) -> list[str]:
-    value = _SOURCE_ATTRIBUTE_RE.search(attributes)
-    if value is None or _is_prose(attributes[value.end() :]):
-        return []
-    return _SCRIPT_PATH_RE.findall(attributes, value.end())
-
-
-def _is_prose(attribute: str) -> bool:
-    """``"app.js was deleted"`` is text with spaces, so it names no file."""
-    literal = _STATEMENT_RE.sub("", _OUTPUT_RE.sub("0", attribute))
-    value = _QUOTED_RE.match(literal.lstrip())
-    return value is not None and len(value.group(2).split()) > 1
+def _source_paths(attributes: str) -> Iterator[str]:
+    """Hide quotes inside server expressions while locating src in the original tag."""
+    masked = _TEMPLATE_VALUE_RE.sub(lambda m: "_" * len(m[0]), attributes)
+    for attribute in _ATTRIBUTE_RE.finditer(masked):
+        if attribute["name"].lower().split(":")[-1] != "src":
+            continue
+        start, end = attribute.span(attribute.lastgroup)
+        value = re.split(r"[?#]", masked[start:end], maxsplit=1)[0]
+        if len(value.split()) == 1:
+            yield from _SCRIPT_PATH_RE.findall(attributes[start : start + len(value)])
 
 
 def _arguments(source: str, start: int) -> str:

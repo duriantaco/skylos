@@ -4,6 +4,7 @@ import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
+from skylos.deadcode.java_methods import field_named_in_text
 from skylos.visitors.base import Definition
 from skylos.visitors.languages.java.annotations import (
     INERT_ANNOTATIONS,
@@ -45,6 +46,9 @@ _IMPORT_RE = re.compile(
 _DIRECTIVE_RE = re.compile(r"(?m)^[ \t]*(?:package|import)\b[^\n;]*")
 _IDENT_TOKEN_RE = re.compile(_IDENT)
 _CLASS_IN_TEXT_RE = re.compile(r"[a-z_][\w.]*[.$](?P<name>[A-Z]\w*)")
+_FIELD_LOOKUP_RE = re.compile(
+    r'\bgetDeclaredField\s*\(\s*(?P<field>"{1,3} *"{1,3})\s*\)'
+)
 _LOCAL_DECL_RE = re.compile(
     rf"\b(?:val|var|typealias)\s+(?:{_GENERIC}\s*)?"
     rf"(?:{_IDENT}(?:{_GENERIC})?\??\s*\.\s*)?(?P<name>{_IDENT})"
@@ -189,7 +193,7 @@ def scan_symbols(
     matches = list(_TYPE_RE.finditer(masked))
     shapes = [type_shape(lexed, match) for match in matches]
     hidden = HiddenDeclarations(file_path, lexed, shapes)
-    type_defs = _type_defs(file_path, lexed, zip(matches, shapes), hidden)
+    type_defs = _type_defs(file_path, lexed, zip(matches, shapes, strict=True), hidden)
     function_defs, declaration_offsets = _function_defs(
         file_path, lexed, type_ranges, hidden
     )
@@ -316,6 +320,7 @@ def _refs(
     named = [
         *_imported_originals(masked),
         *_classes_in_text(lexed),
+        *_fields_in_text(lexed),
         *_imports_in_kdoc(lexed, {definition.name for definition in import_defs}),
     ]
     state.refs.extend((name, file_path) for name in named)
@@ -344,6 +349,14 @@ def _classes_in_text(lexed: KotlinSource) -> Iterator[str]:
         named = _CLASS_IN_TEXT_RE.fullmatch(literal.literal_text)
         if named:
             yield named.group("name")
+
+
+def _fields_in_text(lexed: KotlinSource) -> Iterator[str]:
+    """A JVM field may be named only by a reflective lookup in a different file."""
+    for match in _FIELD_LOOKUP_RE.finditer(lexed.code):
+        literal = lexed.string_at(match.start("field"))
+        if literal and literal.is_constant and literal.literal_text.isidentifier():
+            yield field_named_in_text(literal.literal_text)
 
 
 def _imports_in_kdoc(lexed: KotlinSource, imported: set[str]) -> Iterator[str]:

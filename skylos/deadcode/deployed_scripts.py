@@ -10,10 +10,10 @@ from __future__ import annotations
 import json
 import os
 import re
-import tomllib
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
+import tomllib
 import yaml
 
 from skylos.core.file_discovery import discover_source_files
@@ -34,6 +34,7 @@ _PLACEHOLDER_FOLDER_RE = re.compile(r"^\$\{[^}]*\}/")
 _MODULE_KEYS = frozenset({"code", "entry", "entrypoint", "server"})
 _HANDLER_EXTENSIONS = (".py", ".rb")
 _EXPORT_SUFFIXES = (".json", ".jsonc", ".tf", ".toml", ".yaml", ".yml")
+_TERRAFORM_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*"|#[^\n]*|//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)')
 _TERRAFORM_HANDLER_RE = re.compile(r"\bhandler\s*=\s*\"(?P<handler>[^\"\n]+)\"")
 _TERRAFORM_FOLDER_RE = re.compile(
     r"\b(?P<key>source_dir|source_file|source_path)\s*=\s*\"(?P<path>[^\"\n]+)\""
@@ -69,9 +70,7 @@ def deployed_files(
 
     ``commands(text)`` gives the script operands of a shell command."""
     folders = (os.path.dirname(os.path.realpath(path)), root)
-    names = {name for name, _export in _exports_in(path, source)}
-    if path.suffix != ".tf":
-        names.update(_command_scripts(path, source, commands))
+    names = set(_deployed_names(path, source, commands))
     found: set[str] = set()
     for name in names:
         found |= _files_named(_PLACEHOLDER_FOLDER_RE.sub("", name), folders, files)
@@ -139,12 +138,17 @@ def _function_files(folder: str, files: set[str]) -> set[str]:
     }
 
 
-def _command_scripts(path: Path, source: str, commands: Callable) -> Iterator[str]:
+def _deployed_names(path: Path, source: str, commands: Callable) -> Iterator[str]:
+    if path.suffix == ".tf":
+        yield from (name for name, _ in _terraform_handlers(source))
+        return
     if path.suffix == ".service":
         for match in _SERVICE_COMMAND_RE.finditer(source):
             yield from commands(match.group("command"))
         return
-    for value in _nested_values(_documents(path, source)):
+    documents = _documents(path, source)
+    yield from (name for name, _ in _loaded_exports(documents, path))
+    for value in _nested_values(documents):
         if isinstance(value, str):
             yield from commands(value)
             yield from (match.group("path") for match in _LOAD_IN_TEXT_RE.finditer(value))
@@ -175,6 +179,9 @@ def _exports_of(settings: dict) -> Iterator[tuple[str, str]]:
 
 def _terraform_handlers(source: str) -> Iterator[tuple[str, str]]:
     """``handler = "orders.create"`` with the folder of an ``archive_file``."""
+    source = _TERRAFORM_TOKEN_RE.sub(
+        lambda match: match[0] if match[0].startswith('"') else " ", source
+    )
     folders = {
         os.path.dirname(match.group("path")) if match.group("key").endswith("file") else match.group("path")
         for match in _TERRAFORM_FOLDER_RE.finditer(source)
@@ -260,11 +267,16 @@ def _below(folder, name: str) -> str:
 
 
 def _arguments(settings: dict, commands: Callable) -> Iterator[str]:
-    """``command: ["node"]`` with ``args: ["server.js"]``."""
-    start = settings.get("command", settings.get("entrypoint"))
-    rest = settings.get("args", settings.get("command"))
-    if isinstance(start, list) and isinstance(rest, list) and start is not rest:
-        yield from _command_list([*start, *rest], commands)
+    """Combine a Kubernetes command with args, or a Compose entrypoint with command."""
+    entry = settings.get("entrypoint")
+    command = settings.get("command")
+    for start, rest in ((entry, command), (command or entry, settings.get("args"))):
+        if isinstance(start, str):
+            start = [start]
+        if isinstance(rest, str):
+            rest = [rest]
+        if isinstance(start, list) and isinstance(rest, list):
+            yield from _command_list([*start, *rest], commands)
 
 
 def _command_list(words: list, commands: Callable) -> Iterator[str]:

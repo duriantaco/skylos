@@ -76,6 +76,14 @@ SETTINGS = {
         {"docker-compose.yml": "services:\n  a:\n    command: node srv/s.js\n"},
         {"srv/s.js": SCRIPT},
     ),
+    "compose-entrypoint": (
+        {"compose.yml": "services:\n  a:\n    entrypoint: [node]\n    command: [srv/s.js]\n"},
+        {"srv/s.js": SCRIPT},
+    ),
+    "compose-text-entrypoint": (
+        {"compose.yml": "services:\n  a:\n    entrypoint: node\n    command: [srv/s.js]\n"},
+        {"srv/s.js": SCRIPT},
+    ),
     "kubernetes": (
         {"k.yaml": "a: 1\n---\nspec:\n  - command: [node]\n    args: [/app/srv/s.js]\n"},
         {"srv/s.js": SCRIPT},
@@ -108,6 +116,7 @@ NOT_A_START = {
     "list-of-paths": {"owners.yml": "owners:\n  - srv/s.js\n"},
     "publish-folder": {"netlify.toml": '[build]\n  publish = "srv"\n'},
     "other-handler": {"serverless.yml": "functions:\n  a:\n    handler: src/o.create\n"},
+    "commented-handler": {"main.tf": '# handler = "srv/s.create"\n'},
     "broken-yaml": {"a.yml": "a: [node srv/s.js\n  b: }\n"},
 }
 
@@ -155,3 +164,16 @@ def test_aliases_in_yaml_do_not_multiply_the_work(tmp_path):
     files = {**PACKAGE, "bomb.yml": "\n".join(levels) + "\nhandler: src/o.create\n"}
     found = _scan(tmp_path, {**files, "src/o.js": HANDLER, **ORPHAN})
     assert found["files"] == {"lib/orphan.js"}
+
+
+def test_invalid_extension_settings_do_not_interrupt_other_manifest_entries(tmp_path):
+    settings = {
+        "manifest_version": 3,
+        "content_scripts": True,
+        "background": {"service_worker": "svc/worker.js"},
+    }
+    found = _scan(
+        tmp_path,
+        {**PACKAGE, "manifest.json": json.dumps(settings), "svc/worker.js": SCRIPT, **ORPHAN},
+    )
+    assert found == {"files": {"lib/orphan.js"}, "names": set()}

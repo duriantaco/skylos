@@ -2403,10 +2403,28 @@ class TypeScriptCore:
                 found = self._glob_import_sources(first_arg, options)
                 for source_path in found:
                     self._append_raw_import(source_path, line, consume_all_exports=True)
-                patterns = [] if found else self._string_sources_from_node(first_arg)
-                for pattern in patterns:
-                    if not pattern.startswith(("./", "!")):
-                        self._append_pattern({"pattern": pattern, "is_glob": True}, line)
+                self._append_glob_patterns(first_arg, options, line, bool(found))
+
+    def _append_glob_patterns(self, node, options, line: int, found: bool) -> None:
+        from skylos.deadcode.component_imports import COMPONENT_SUFFIXES
+
+        patterns = self._string_sources_from_node(node)
+        excludes = [value[1:] for value in patterns if value.startswith("!")]
+        for pattern in patterns:
+            if pattern.startswith("!"):
+                continue
+            # The file glob above only enumerates JS and TS. Components are
+            # discovered separately and carry their own script imports.
+            if pattern.endswith(tuple(COMPONENT_SUFFIXES)):
+                if options is not None and re.search(
+                    r"""\bquery['"]?\s*:\s*['"]\?(?:raw|url)\b""", self._get_text(options)
+                ):
+                    continue
+            elif found or pattern.startswith("./"):
+                continue
+            self._append_pattern(
+                {"pattern": pattern, "is_glob": True, "glob_excludes": excludes}, line
+            )
 
     def _append_pattern_import(self, node, line: int) -> None:
         """``import(`./pages/${name}.js`)``: the analyzer finds the files."""

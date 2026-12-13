@@ -207,3 +207,27 @@ def test_playwright_config_names_only_its_tests(tmp_path, name):
         **dict.fromkeys(("src/o.ts", "e2e/a.spec.ts", "e2e/b.e2e.ts", "e2e/help.ts"), SCRIPT),
     }
     assert _scan(tmp_path, files)[0] == unused
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import load from 'require-dir';\nload('./tasks');\nconsole.log('./old');",
+        "require('require-dir')('./tasks');\nconsole.log('./old');",
+        "const load = require('consign');\nload().include('./tasks').into(app);\nlog('./old');",
+        PROCESS + "cp.fork('./tasks/run.js');\ngit.fork('./old/run.js');",
+        "import { fork as launch } from 'node:child_process';\nlaunch('./tasks/run.js');",
+        PROCESS + "cp.fork(/* worker */ './tasks/run.js');",
+        PROCESS + "const fork = cp.fork;\nfork('./tasks/run.js');",
+        PROCESS + "const file = './old/run.js';\n"
+        "function run() { const file = './tasks/run.js'; cp.fork(file); }\nrun();",
+    ],
+)
+def test_only_the_loader_can_start_a_file(tmp_path, code):
+    files = {
+        **_package("a.js"),
+        "a.js": code,
+        "tasks/run.js": SCRIPT,
+        "old/run.js": SCRIPT,
+    }
+    assert _scan(tmp_path, files)[0] == {"old/run.js"}
