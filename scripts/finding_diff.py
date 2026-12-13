@@ -19,6 +19,10 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 SKIPPED = shutil.ignore_patterns(
     ".git",
     ".hg",
@@ -68,7 +72,7 @@ def reported_findings(value, target, group=""):
         path = str(value.get("file", ""))
         if os.path.isabs(path):
             path = os.path.relpath(os.path.realpath(path), target)
-        name = str(value.get("name") or "") if rule == group else ""
+        name = str(value.get("name") or "") if group else ""
         found.add((rule, path, int(line), name))
         return found
     for key, item in value.items():
@@ -79,6 +83,8 @@ def reported_findings(value, target, group=""):
 
 
 def scan(checkout, target, flags, python, timeout):
+    from skylos.benchmarks._analysis_validation import validated_cli_report
+
     shutil.rmtree(Path(target) / ".skylos", ignore_errors=True)
     command = [python, "-c", RUN, str(checkout), str(target), *flags, "--format", "json"]
     environment = {**os.environ, "PYTHONPATH": str(checkout)}
@@ -89,12 +95,9 @@ def scan(checkout, target, flags, python, timeout):
         capture_output=True,
         text=True,
         timeout=timeout,
+        check=False,
     )
-    try:
-        payload = json.loads(result.stdout)
-    except json.JSONDecodeError as error:
-        raise RuntimeError(f"scan failed: {result.stderr[-400:]}") from error
-    return reported_findings(payload, os.path.realpath(target))
+    return reported_findings(validated_cli_report(result), os.path.realpath(target))
 
 
 def source_line(target, finding):

@@ -10,7 +10,7 @@ import ast
 from collections.abc import Callable
 
 _SLASH_COMMENTS = frozenset(
-    ".cs .dart .go .java .js .jsx .kt .mjs .cjs .rs .swift .ts .tsx .mts .cts".split()
+    ".cpp .cs .dart .go .java .js .jsx .kt .mjs .cjs .rs .swift .ts .tsx .mts .cts".split()
 )
 _HASH_COMMENTS = frozenset(".py .rb .sh .yaml .yml".split())
 _SUPPRESSIONS = ("skylos:", "noqa", "nosec", "pragma", "type: ignore")

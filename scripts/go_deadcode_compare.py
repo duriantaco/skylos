@@ -19,12 +19,20 @@ import subprocess
 import sys
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 SKYLOS = "from skylos.cli import main; main()"
 
 
 def reference(root: Path, tool: str) -> dict[tuple[str, int], str]:
     run = subprocess.run(
-        [tool, "-test", "-json", "./..."], cwd=root, capture_output=True, text=True
+        [tool, "-test", "-json", "./..."],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if run.returncode:
         raise SystemExit(f"{tool} could not load {root}:\n{run.stderr.strip()[-1000:]}")
@@ -36,15 +44,23 @@ def reference(root: Path, tool: str) -> dict[tuple[str, int], str]:
 
 
 def reported(root: Path) -> dict[tuple[str, int], str]:
+    from skylos.benchmarks._analysis_validation import validated_cli_report
+
     run = subprocess.run(
         [sys.executable, "-c", SKYLOS, str(root), "--format", "json"],
-        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)},
+        cwd=REPO_ROOT,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
         capture_output=True,
         text=True,
+        check=False,
     )
+    try:
+        report = validated_cli_report(run)
+    except RuntimeError as error:
+        raise SystemExit(f"Skylos could not scan {root}: {error}") from error
     return {
         place(root, item["file"], item["line"]): item["name"]
-        for item in json.loads(run.stdout)["unused_functions"]
+        for item in report.get("unused_functions", [])
         if item["file"].endswith(".go")
     }
 

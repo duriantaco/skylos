@@ -98,6 +98,11 @@ python scripts/finding_diff.py --before ../skylos-main --after . ~/code/app
 - `finding_diff.py` scans real folders with two checkouts and lists every
   finding that appeared or disappeared, for you to read. Nothing is uploaded.
 
+The rewrite check needs at least one edit per case and a complete scan of
+the original and each edited copy. It exits with code 2 if a case cannot be
+checked and leaves the recorded differences untouched. The checkout comparison
+also exits with code 2 when a scan fails or returns an incomplete report.
+
 A changed answer fails the first two, also when it is now right. Read the list,
 then record it with `--update` and review that diff like code: `known_wrong` in
 a matrix and `benchmarks/rewrite_known_differences.json` are the misses accepted

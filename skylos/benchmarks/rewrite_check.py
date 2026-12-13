@@ -50,7 +50,7 @@ def _scan(suite: str, folder: Path, case: dict[str, Any]) -> Findings:
     else:
         report = dead_code._scan_case(folder, case)
         found = Counter(
-            (kind, Path(item["file"]).name, item.get("name"))
+            (kind, dead_code._norm_rel_path(item["file"], folder), item.get("name"))
             for kind, items in report.items()
             if kind.startswith("unused_") and isinstance(items, list)
             for item in items
@@ -81,11 +81,12 @@ def _edit_folder(folder: Path, edit: str) -> bool:
 def check_case(
     root: str, suite: str, case: dict[str, Any]
 ) -> list[Difference] | None:
-    """None when the case itself cannot be scanned completely."""
+    """Return None if no rewrite applies or a required scan is incomplete."""
     source = (Path(root) / SUITES[suite]).parent / case["path"]
     if not source.is_dir():
         return None
     differences = []
+    compared = False
     with tempfile.TemporaryDirectory(prefix="skylos-rewrite-") as scratch:
 
         def copy(label: str) -> Path:
@@ -103,17 +104,15 @@ def check_case(
                 continue
             try:
                 after = _scan(suite, folder, case)
-            except RuntimeError as error:
-                differences.append(
-                    Difference(suite, case["id"], edit, f"not scanned: {error}")
-                )
-                continue
+            except RuntimeError:
+                return None
+            compared = True
             if after != before:
                 lost = sorted(map(str, (before - after).elements()))
                 gained = sorted(map(str, (after - before).elements()))
                 detail = f"lost {lost}, gained {gained}"
                 differences.append(Difference(suite, case["id"], edit, detail))
-    return differences
+    return differences if compared else None
 
 
 def load_cases(root: Path, suite: str) -> list[dict[str, Any]]:

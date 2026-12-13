@@ -30,6 +30,8 @@ def main() -> int:
         help="Record the current wrong cells as known. Review the diff before committing.",
     )
     args = parser.parse_args()
+    if not languages:
+        parser.error(f"no matrices found in {FOLDER}")
     changed = False
     for language in args.language or languages:
         path = FOLDER / f"{language}.json"

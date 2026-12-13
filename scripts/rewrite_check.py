@@ -44,10 +44,15 @@ def main() -> int:
     ]
     if not selected:
         parser.error("no case matches")
+    missing = set(args.case or ()) - {case["id"] for _, case in selected}
+    if missing:
+        parser.error(f"unknown cases: {sorted(missing)}")
     differences, skipped = check_cases(REPO_ROOT, selected, args.jobs)
     found = {item.key: item for item in differences}
     for case in skipped:
-        print(f"not checked, the case does not scan completely: {case}")
+        print(f"not checked, incomplete scan or no applicable edit: {case}")
+    if skipped:
+        return 2
     if args.update:
         KNOWN.write_text(json.dumps(sorted(found), indent=2) + "\n", encoding="utf-8")
         print(f"{len(selected)} cases, {len(found)} differences recorded")
@@ -57,7 +62,7 @@ def main() -> int:
     known = {
         key
         for key in json.loads(KNOWN.read_text(encoding="utf-8"))
-        if key[: key.rindex("/") + 1] in checked
+        if not (args.suite or args.case) or key[: key.rindex("/") + 1] in checked
     }
     for key in sorted(found.keys() - known):
         print(f"new difference: {key}: {found[key].detail}")

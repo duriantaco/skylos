@@ -48,12 +48,18 @@ class MatrixResult:
 
 def load_matrix(path: str | Path) -> dict[str, Any]:
     matrix = json.loads(Path(path).read_text(encoding="utf-8"))
-    cells = set(_cells(matrix))
+    cells = _cells(matrix)
+    paths = {
+        Path(matrix["file"].replace("{cell}", f"{use}__{shape}"))
+        for use, shape in cells.values()
+    }
+    if len(paths) != len(cells):
+        raise ValueError(f"{path}: each cell needs a distinct program file")
     for kind in WRONG_KINDS:
-        unknown = set(matrix["known_wrong"][kind]) - cells
+        unknown = set(matrix["known_wrong"][kind]) - cells.keys()
         if unknown:
             raise ValueError(f"{path}: unknown cells: {sorted(unknown)}")
-    reports = {shape["report"] for shape in matrix["shapes"].values()}
+    reports = {matrix["shapes"][shape]["report"] for _, shape in cells.values()}
     if reports != {True, False}:
         raise ValueError(f"{path}: needs shapes to report and shapes to leave alone")
     return matrix
