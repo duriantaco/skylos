@@ -173,7 +173,7 @@ class Levels(Guards):
             elif kind == "call":
                 fixed = self.fixed_collection(base, operations[:index])
                 target = base if index == 0 else None
-                level = self.called(target, fixed, level, name, node, env)
+                level = self.called((target, fixed, level), name, node, env)
             elif kind == "index" and self.fixed_collection(base, operations[:index]):
                 level = CLEAN
             else:
@@ -218,8 +218,9 @@ class Levels(Guards):
             return NUMBER
         return CLEAN if name in _TRUTH_MEMBERS else _opaque(level)
 
-    def called(self, target, fixed, level, name, node, env):
+    def called(self, receiver, name, node, env):
         """A call on a type such as ``int``, on fixed items, or on any value."""
+        target, fixed, level = receiver
         if name in _PARSERS and text(target) in _PARSED_TYPES - self.names.classes:
             return _parsed(text(target), self.combined(node, env))
         if fixed and name in _ONE_ITEM | _ITEM_VIEWS:

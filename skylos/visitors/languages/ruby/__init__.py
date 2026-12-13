@@ -8,8 +8,7 @@ from skylos.core.safe_cache_io import read_text_no_symlink
 from skylos.core.inline_directives import directive_ignores
 
 from .core import RubyCore, descendants
-from .rails_security import RailsScan
-from .security import scan_commands
+from .flow.findings import file_findings
 
 MAX_RUBY_SOURCE_BYTES = 2_000_000
 
@@ -133,16 +132,9 @@ def scan_ruby_file(
         "unresolved": core.dynamic_dispatch,
         "unsupported": ["runtime_route_evaluation", "cross_file_method_dispatch"],
     }
-    danger, coverage = (
-        scan_commands(core)
-        if enable_danger_rules
-        else ([], {"status": "disabled", "unresolved": []})
-    )
-    if enable_danger_rules:
-        by_site = {(row["rule_id"], row["line"], row["col"]): row for row in danger}
-        for row in RailsScan(core, coverage).scan():
-            by_site[row["rule_id"], row["line"], row["col"]] = row
-        danger = list(by_site.values())
+    danger, coverage = [], {"status": "disabled", "unresolved": []}
+    if enable_danger_rules and core.root_node is not None:
+        danger, coverage = file_findings(str(path), core.source, core.root_node)
     visitor.security_coverage = coverage
     comments = (
         [

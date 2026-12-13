@@ -8052,6 +8052,29 @@ class Skylos:
                 all_dangers=all_dangers,
                 all_suppressed=all_suppressed,
             )
+        if enable_danger:
+            from skylos.rules.danger.request_flows import (
+                only_new,
+                request_flow_findings,
+                without_weaker,
+            )
+
+            flow_findings = request_flow_findings(
+                {
+                    str(file): frozenset(cfg.get("ignore", ()))
+                    for _, _, _, file, _, cfg in file_contexts
+                },
+                project_root,
+            )
+            all_dangers = without_weaker(all_dangers, flow_findings)
+            _extend_unsuppressed_danger_findings(
+                only_new(flow_findings, [*all_dangers, *all_suppressed]),
+                project_ignore=project_ignore,
+                per_file_ignore_lines=per_file_ignore_lines,
+                per_file_ignore_rules=per_file_ignore_rules,
+                all_dangers=all_dangers,
+                all_suppressed=all_suppressed,
+            )
         complete_project_scope = (
             scans_repository_root
             and requested_changed_files is None
