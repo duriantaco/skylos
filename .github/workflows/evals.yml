@@ -88,7 +88,7 @@ jobs:
         run: |
           uv python install 3.12
           uv venv --python 3.12
-          uv pip install -e ".[test]"
+          uv pip install -e ".[test,dart]"
 
       - name: Test the regression checks themselves
         run: .venv/bin/python -B -m pytest -q test/test_regression_evals.py

@@ -80,9 +80,12 @@ run twice after every small edit.
 ## Checks that a fix broke nothing else
 
 Three checks compare answers, not code. CI runs the first two on every pull
-request (`regressions` in `.github/workflows/evals.yml`).
+request (`regressions` in `.github/workflows/evals.yml`). For the full rewrite
+check, install the Dart parser and build the Go engine first.
 
 ```bash
+pip install -e ".[test,dart]"
+(cd skylos/engines/go && go build -trimpath -o skylos-go ./cmd/skylos-go)
 python scripts/shape_matrix.py                       # about two minutes
 python scripts/shape_matrix.py --language dead_code_java
 python scripts/rewrite_check.py                      # about ten minutes
