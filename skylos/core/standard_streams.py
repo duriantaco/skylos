@@ -14,6 +14,9 @@ import sys
 from typing import Any
 
 _ERROR_HANDLER = "skylos_plain_text"
+# Python picks the second one for redirected output on Windows. Both raise for
+# a character the code page does not have.
+_DEFAULT_ERROR_HANDLERS = {"strict", "surrogateescape"}
 _PLAIN = {
     "✓": "OK",
     "✔": "OK",
@@ -41,7 +44,7 @@ def prepare_standard_streams() -> None:
     codecs.register_error(_ERROR_HANDLER, _plain_text)
     if not os.environ.get("PYTHONIOENCODING") and _is_piped(sys.stdin):
         _reconfigure(sys.stdin, encoding="utf-8")
-    if getattr(sys.stdout, "errors", None) == "strict":
+    if getattr(sys.stdout, "errors", None) in _DEFAULT_ERROR_HANDLERS:
         _reconfigure(sys.stdout, errors=_ERROR_HANDLER)
 
 
