@@ -251,7 +251,8 @@ how_skylos_decides:
     means a shelf `Request` or a `dart:io` `HttpRequest`: its address,
     headers, cookies and body, and values that a shelf_router route matches.
     Arguments of a fixed program without a shell are safe. A value stays quiet
-    after a check, also when the code of that check is not read.
+    after a check such as `isAllowed(value)`, also when the code of that check
+    is in another file and not read.
 
 source_refs:
   - path: skylos/visitors/languages/dart/request_reads.py

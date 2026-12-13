@@ -280,7 +280,9 @@ how_skylos_decides:
     `HttpClient` calls. Request data means a shelf `Request` or a `dart:io`
     `HttpRequest`: its address, headers, cookies and body, and values that a
     shelf_router route matches. A fixed host in front of the data, or a check
-    of the parsed host, makes the address safe.
+    of the parsed host, makes the address safe. A value stays quiet after a
+    check such as `isAllowed(url)`, also when the code of that check is in
+    another file and not read.
 
 source_refs:
   - path: skylos/visitors/languages/dart/request_reads.py

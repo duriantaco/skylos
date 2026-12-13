@@ -244,7 +244,9 @@ how_skylos_decides:
     The path of the address behind a fixed folder is safe, because the server
     has already removed its `..` steps; a decoded path or a query value is
     not. `p.isWithin`, a prefix test on a normalized path, and `p.basename`
-    make a path safe.
+    make a path safe. A value stays quiet after a check such as
+    `isAllowed(path)`, also when the code of that check is in another file
+    and not read.
 
 source_refs:
   - path: skylos/visitors/languages/dart/request_reads.py
