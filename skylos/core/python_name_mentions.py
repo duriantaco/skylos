@@ -11,11 +11,11 @@ file that finds its functions by a name it gets while running.
 from __future__ import annotations
 
 import ast
-import functools
 import re
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from pathlib import Path
 
+from skylos.core.grep_verify_common import grep_file_cache
 from skylos.core.safe_cache_io import read_text_no_symlink
 
 _MAX_SOURCE_BYTES = 2_000_000
@@ -56,6 +56,7 @@ class _Mention:
     line: int
     column: int
     scope: _Scope
+    parameter: bool = False
     injectable: bool = False
 
 
@@ -63,7 +64,8 @@ class _Mention:
 class _LineMentions:
     total: int
     own: int
-    injectable: int
+    injectable: bool
+    parameter: bool
 
 
 def _finds_names_at_run_time(tree: ast.Module) -> bool:
@@ -165,6 +167,7 @@ class _Reader(ast.NodeVisitor):
                 argument.arg,
                 argument.lineno,
                 argument.col_offset,
+                parameter=True,
                 injectable=injectable,
             )
         self._visit_all(node.body if named else [node.body])
@@ -216,24 +219,29 @@ class _Reader(ast.NodeVisitor):
 
 
 def _line_mentions(reader: _Reader) -> dict[tuple[str, int], _LineMentions]:
-    found: dict[tuple[str, int], dict[int, bool]] = {}
+    by_line: dict[int, list[_Mention]] = defaultdict(list)
     for mention in reader.mentions:
-        encoded = mention.name.encode("utf-8")
-        text = reader.lines[mention.line - 1 : mention.line]
-        written = "".join(text).encode("utf-8")[mention.column :]
-        # Older Pythons give names inside an f-string a position elsewhere.
-        if not written.startswith(encoded) or not mention.scope.owns(mention.name):
-            continue
-        columns = found.setdefault((mention.name, mention.line), {})
-        columns[mention.column] = mention.injectable
-    return {
-        (name, line): _LineMentions(
-            total=_WORD.findall(reader.lines[line - 1]).count(name),
-            own=len(columns),
-            injectable=sum(columns.values()),
-        )
-        for (name, line), columns in found.items()
-    }
+        if mention.scope.owns(mention.name):
+            by_line[mention.line].append(mention)
+
+    found = {}
+    for line, mentions in by_line.items():
+        text = reader.lines[line - 1]
+        encoded = text.encode("utf-8")
+        words = Counter(_WORD.findall(text))
+        by_name: dict[str, dict[int, _Mention]] = defaultdict(dict)
+        for mention in mentions:
+            # Older Pythons give names inside an f-string a position elsewhere.
+            if encoded.startswith(mention.name.encode("utf-8"), mention.column):
+                by_name[mention.name][mention.column] = mention
+        for name, columns in by_name.items():
+            found[name, line] = _LineMentions(
+                total=words[name],
+                own=len(columns),
+                injectable=any(m.injectable for m in columns.values()),
+                parameter=any(m.parameter for m in columns.values()),
+            )
+    return found
 
 
 @dataclass(frozen=True)
@@ -242,18 +250,23 @@ class NameMentions:
     function_spans: tuple[tuple[int, int], ...]
     described: frozenset[int]
 
-    def elsewhere(self, name: str, line: int, *, parameters: bool) -> bool:
+    def elsewhere(
+        self, name: str, line: int, *, parameters: bool, reads_signatures: bool = False
+    ) -> bool:
         """``line`` spells ``name`` but cannot mean a definition outside.
 
         Every mention is a function's own variable, or the line is part of a
         docstring. With ``parameters`` false, a parameter of a module-level
         function does not count as its own: some frameworks fill it with the
-        function of that name.
+        function of that name. Signature readers can supply arguments to
+        any callable, including bound methods and nested functions.
         """
         if line in self.described:
             return True
         mentions = self.lines.get((name, line))
         if mentions is None or mentions.own != mentions.total:
+            return False
+        if reads_signatures and mentions.parameter:
             return False
         return parameters or not mentions.injectable
 
@@ -261,17 +274,9 @@ class NameMentions:
         return any(first < line <= last for first, last in self.function_spans)
 
 
+@grep_file_cache(maxsize=2048)
 def name_mentions(file_path: str) -> NameMentions | None:
     """None when the file cannot be read or parsed."""
-    try:
-        status = Path(file_path).stat()
-    except OSError:
-        return None
-    return _name_mentions(str(file_path), status.st_mtime_ns, status.st_size)
-
-
-@functools.lru_cache(maxsize=2048)
-def _name_mentions(file_path: str, _mtime_ns: int, _size: int) -> NameMentions | None:
     source = read_text_no_symlink(file_path, max_bytes=_MAX_SOURCE_BYTES)
     if source is None:
         return None

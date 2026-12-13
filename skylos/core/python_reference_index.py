@@ -7,11 +7,11 @@ same files, so each file is parsed and walked once.
 from __future__ import annotations
 
 import ast
-import functools
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from skylos.core.grep_verify_common import grep_file_cache
 from skylos.core.notebook_sources import is_notebook, notebook_tree
 from skylos.core.safe_cache_io import read_text_no_symlink
 
@@ -43,19 +43,9 @@ def dotted_name(node: ast.AST) -> str | None:
     return ".".join(reversed(parts))
 
 
+@grep_file_cache(maxsize=8192)
 def reference_index(file_path: Path) -> ReferenceIndex | None:
     """None when the file cannot be read or parsed."""
-    try:
-        status = file_path.stat()
-    except OSError:
-        return None
-    return _reference_index(str(file_path), status.st_mtime_ns, status.st_size)
-
-
-@functools.lru_cache(maxsize=8192)
-def _reference_index(
-    file_path: str, _mtime_ns: int, _size: int
-) -> ReferenceIndex | None:
     source = read_text_no_symlink(
         Path(file_path), max_bytes=_MAX_SOURCE_BYTES, encoding="utf-8", errors="ignore"
     )

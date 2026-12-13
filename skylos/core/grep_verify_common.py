@@ -16,7 +16,7 @@ import time
 import tokenize
 import unicodedata
 from bisect import bisect_right
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
@@ -307,6 +307,7 @@ class _GrepMemo:
     """Finished searches of one scan: many candidates ask the same question."""
 
     results: dict[GrepRequest, tuple[str, ...]] = field(default_factory=dict)
+    readers: dict[Callable, Callable] = field(default_factory=dict)
     lines: int = 0
 
     def remember(self, batch: _GrepBatchResults) -> None:
@@ -672,6 +673,27 @@ def _prune_names(
             and _GLOB_METACHARACTERS.isdisjoint(name)
         )
     )
+
+
+def grep_file_cache(*, maxsize: int):
+    """Keep parsed file evidence only for the scan that read those files."""
+
+    def decorate(read):
+        @functools.wraps(read)
+        def cached(file_path):
+            memo = _GREP_MEMO.get()
+            if memo is None:
+                return read(file_path)
+            reader = memo.readers.get(read)
+            if reader is None:
+                reader = memo.readers.setdefault(
+                    read, functools.lru_cache(maxsize=maxsize)(read)
+                )
+            return reader(file_path)
+
+        return cached
+
+    return decorate
 
 
 @contextmanager

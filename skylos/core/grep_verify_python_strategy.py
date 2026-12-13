@@ -159,20 +159,29 @@ _SIGNATURE_READS = (
     r"inspect[.]signature|import.*\bsignature\b|\bget(full)?argspec\b"
     r"|\bco_varnames\b|\bget_type_hints\b|\b__annotations__\b"
 )
+_INSPECT_ALIAS = r"\binspect\s+as\s+(\w+)"
 
 
 def _reads_parameter_names(project_root: str) -> bool:
     """Whether code here could call the method that a parameter is named after."""
-    return bool(
-        _strategy_search(
-            "references",
-            _SIGNATURE_READS,
-            project_root,
-            use_regex=True,
-            include_globs=["*.py"],
-            max_results=_MAX_NAME_HITS,
-        )
+    hits = _strategy_search(
+        "references",
+        f"{_SIGNATURE_READS}|{_INSPECT_ALIAS}",
+        project_root,
+        use_regex=True,
+        include_globs=["*.py"],
+        max_results=_MAX_NAME_HITS,
     )
+    for hit in hits:
+        content = _grep_line_content(hit)
+        if re.search(_SIGNATURE_READS, content):
+            return True
+        alias = re.search(_INSPECT_ALIAS, content)
+        if alias:
+            index = reference_index(_hit_file(hit, project_root))
+            if index is None or f"{alias[1]}.signature" in index.dotted:
+                return True
+    return False
 
 
 def _elsewhere_check(finding: dict, project_root: str):
@@ -188,9 +197,7 @@ def _elsewhere_check(finding: dict, project_root: str):
         # A nested definition is itself one of the function's own names.
         return lambda _hit: False
     kind = finding.get("type")
-    parameters = kind != "function" and not (
-        kind == "method" and _reads_parameter_names(project_root)
-    )
+    reads_signatures = kind == "method" and _reads_parameter_names(project_root)
 
     def check(hit: str) -> bool:
         number = _grep_line_number(hit)
@@ -199,7 +206,7 @@ def _elsewhere_check(finding: dict, project_root: str):
             return False
         mentions = name_mentions(str(path))
         return mentions is not None and mentions.elsewhere(
-            name, number, parameters=parameters
+            name, number, parameters=kind != "function", reads_signatures=reads_signatures
         )
 
     return check

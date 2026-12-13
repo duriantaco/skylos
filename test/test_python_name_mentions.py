@@ -2,11 +2,16 @@
 
 import json
 import logging
+import os
+from unittest.mock import call, patch
 
 import pytest
 
 from skylos.analyzer import analyze
+from skylos.core import python_name_mentions
+from skylos.core.grep_verify_common import grep_verification_scope
 from skylos.core.python_name_mentions import name_mentions
+from skylos.core.python_reference_index import reference_index
 
 
 def elsewhere(tmp_path, source, *, parameters=True):
@@ -207,3 +212,80 @@ def test_a_parameter_can_choose_the_method_of_its_name(tmp_path):
 
 def test_a_parameter_chooses_no_method_without_reading_signatures(tmp_path):
     assert "settings" in provided(tmp_path, "[]")
+
+
+def test_unrelated_signature_call_does_not_select_provider_methods(tmp_path):
+    (tmp_path / "documents.py").write_text(
+        "import inspect as ins\n\ndef stamp(document):\n"
+        "    return ins.getdoc(document), document.signature()\n"
+    )
+    assert "settings" in provided(tmp_path, "[]")
+
+
+@pytest.mark.parametrize(
+    ("page", "handler", "inspector"),
+    [
+        (
+            "class Page:\n    def index(self, settings):\n        return settings\n",
+            "Page().index",
+            "inspect",
+        ),
+        (
+            "def make():\n    def index(settings):\n        return settings\n    return index\n",
+            "make()",
+            "inspect",
+        ),
+        ("def index(settings):\n    return settings\n", "index", "ins"),
+    ],
+)
+def test_signature_dispatch_on_callables(tmp_path, page, handler, inspector):
+    (tmp_path / "providers.py").write_text(PROVIDERS)
+    (tmp_path / "pages.py").write_text(page)
+    app = tmp_path / "app.py"
+    statement = "import inspect" if inspector == "inspect" else f"import inspect as {inspector}"
+    app.write_text(
+        f"{statement}\nimport pages\nfrom providers import Providers\n\n"
+        "def call(fn, source):\n"
+        f"    names = {inspector}.signature(fn).parameters\n"
+        "    return fn(*(getattr(source, name)() for name in names))\n\n"
+        f"print(call(pages.{handler}, Providers()))\n"
+    )
+    found = unused(tmp_path)
+    assert "settings" not in found
+    assert "leftover" in found
+
+    app.write_text(
+        f"import pages\nfrom providers import Providers\nprint(pages.{handler}(1), Providers())\n"
+    )
+    assert {"settings", "leftover"} <= unused(tmp_path)
+
+
+def test_same_size_replacements_refresh_both_indexes(tmp_path):
+    path = tmp_path / "app.py"
+    for module, name in [("proxy", "first"), ("model", "other")]:
+        incoming = tmp_path / "incoming.py"
+        incoming.write_text(
+            f"from {module} import fetch\n{module}.fetch()\n"
+            f"def run({name}):\n    return {name}\n"
+        )
+        os.utime(incoming, (1_700_000_000, 1_700_000_000))
+        incoming.replace(path)
+        with grep_verification_scope(tmp_path, []):
+            index = reference_index(path)
+            mentions = name_mentions(str(path))
+            assert index.imports["fetch"][0].module == module
+            assert index.dotted == {f"{module}.fetch": 2}
+            assert mentions.elsewhere(name, 4, parameters=True)
+            assert reference_index(path) is index
+            assert name_mentions(str(path)) is mentions
+
+
+def test_one_word_count_per_source_line(tmp_path):
+    path = tmp_path / "unpack.py"
+    names = [f"item_{index}" for index in range(80)]
+    assignment = f"    {', '.join(names)} = values"
+    path.write_text(f"def convert(values):\n{assignment}\n    return item_0\n")
+    with patch.object(python_name_mentions, "_WORD", wraps=python_name_mentions._WORD) as words:
+        mentions = name_mentions(str(path))
+    assert all(mentions.elsewhere(name, 2, parameters=True) for name in names)
+    assert words.findall.call_args_list.count(call(assignment)) == 1
