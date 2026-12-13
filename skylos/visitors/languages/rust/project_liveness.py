@@ -527,6 +527,13 @@ def _members_unreached(definition, members, project, writer=None):
     return not (macros & project_macros)
 
 
+def _trait_unused(definition, item, members, project, writer=None):
+    """Neither the import's scope nor a module below it reaches the trait."""
+    return _members_unreached(
+        definition, members, project, writer
+    ) and not may_reach_children(item, members, project)
+
+
 def _import_reportable(definition, items, project):
     """An unread import is reported only when it cannot be a trait used
     through its methods: a module, function, macro or constant; a project
@@ -558,16 +565,11 @@ def _import_reportable(definition, items, project):
                 if target[0] == "item" and target[1].kind == "trait"
             ]
             members = set().union(*(trait.members for trait in traits))
-            return not members or (
-                _members_unreached(definition, members, project)
-                and not may_reach_children(item, members, project)
-            )
+            return not members or _trait_unused(definition, item, members, project)
         normalized = _std_path(path)
         if normalized[:1] != ("std",):
             # An external or unresolved item of unknown kind.
-            return _members_unreached(
-                definition, None, project
-            ) and not may_reach_children(item, None, project)
+            return _trait_unused(definition, item, None, project)
         joined = "::".join(normalized)
         if normalized[-1] in _STD_NON_TRAITS.get("::".join(normalized[:-1]), ()):
             return True
@@ -583,13 +585,13 @@ def _import_reportable(definition, items, project):
             minimum = None
         if minimum is not None and _edition_at_least(edition, minimum):
             return True
-        members = _STD_TRAIT_MEMBERS.get(joined)
-        return _members_unreached(
+        return _trait_unused(
             definition,
-            members,
+            item,
+            _STD_TRAIT_MEMBERS.get(joined),
             project,
             writer={"std::io::Write": "io", "std::fmt::Write": "fmt"}.get(joined),
-        ) and not may_reach_children(item, members, project)
+        )
     return False
 
 
