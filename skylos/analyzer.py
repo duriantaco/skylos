@@ -64,7 +64,7 @@ from skylos.visitors.languages.typescript.build_configs import (
     apply_ts_module_substitutions,
 )
 from skylos.visitors.languages.typescript.framework import is_framework_loaded_file
-from skylos.visitors.languages.typescript.pattern_imports import expand_pattern_imports
+from skylos.visitors.languages.typescript.computed_imports import expand_computed_imports
 from skylos.analysis.ast_cache import (
     MODE_IGNORE,
     load_python_module,
@@ -2776,6 +2776,7 @@ class Skylos:
             importers_of=getattr(self, "_ts_importers_of", {}),
             complete_scope=complete_scope,
         )
+        self._consume_deployed_exports()
         lifecycle_entry_points = _discover_ts_vscode_lifecycle_entry_files(
             files or [],
             project_root=str(self._project_root),
@@ -2795,6 +2796,20 @@ class Skylos:
             bundle_entry_points=bundle_entry_points,
             framework_bindings=framework_bindings,
         )
+
+    def _consume_deployed_exports(self):
+        """A deployment or a tool reads these exports, no import shows it."""
+        from skylos.deadcode.deployed_scripts import ALL_EXPORTS
+
+        deployed = defaultdict(set)
+        for name, file in getattr(self, "_deployed_exports", ()):
+            deployed[file].add(name)
+        for defn in self.defs.values():
+            names = deployed.get(str(defn.filename), ())
+            if defn.simple_name in names or ALL_EXPORTS in names:
+                self.ts_consumed_exports.setdefault(str(defn.filename), set()).add(
+                    defn.simple_name
+                )
 
     def _collect_ts_module_requests(
         self,
@@ -7491,7 +7506,7 @@ class Skylos:
                         if str(f).endswith(_TS_JS_SOURCE_EXTS)
                     },
                 )
-            expand_pattern_imports(
+            expand_computed_imports(
                 ts_raw_imports,
                 files,
                 lambda name, importer: resolve_ts_module(name, importer, graph_resolver),
@@ -7616,6 +7631,20 @@ class Skylos:
             except Exception:
                 if os.getenv("SKYLOS_DEBUG"):
                     logger.error("Java FXML liveness scan failed", exc_info=True)
+
+            try:
+                from skylos.deadcode.deployed_scripts import deployed_exports
+                from skylos.visitors.languages.typescript.file_references import (
+                    loaded_exports,
+                )
+
+                self._deployed_exports = deployed_exports(
+                    Path(root), files, exclude_folders
+                ) | loaded_exports(str(root), files)
+                self.refs.extend(sorted(self._deployed_exports))
+            except Exception:
+                if os.getenv("SKYLOS_DEBUG"):
+                    logger.error("Deployed function scan failed", exc_info=True)
 
             try:
                 from skylos.deadcode.browser_refs import (

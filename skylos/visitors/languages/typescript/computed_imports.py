@@ -20,7 +20,7 @@ _MAGIC = frozenset("*?[{(!")
 _PACKAGE_FILES = ("package.json", "vite.config.js", "vite.config.ts")
 
 
-def expand_pattern_imports(raw_imports: dict, files, resolve) -> None:
+def expand_computed_imports(raw_imports: dict, files, resolve) -> None:
     """Replace the pattern entries of ``raw_imports`` in place.
 
     ``resolve(name, importer)`` gives the file that a plain import loads."""
@@ -49,7 +49,7 @@ class _Modules:
 
     def matching(self, item: dict, importer: str) -> list[str]:
         pattern, is_glob = item["pattern"], bool(item.get("is_glob"))
-        files = _FilePattern.of(
+        files = FilePattern.of(
             pattern, is_glob=is_glob, name_filter=item.get("name_filter")
         )
         if files is None:
@@ -61,7 +61,7 @@ class _Modules:
             return self._below_package(files, importer)
         return self._through_alias(files, importer)
 
-    def _below(self, folder: str, files: _FilePattern) -> list[str]:
+    def _below(self, folder: str, files: FilePattern) -> list[str]:
         start = folder.rstrip(os.sep) + os.sep
         first = bisect_left(self._files, start)
         last = bisect_left(self._files, start[:-1] + chr(ord(os.sep) + 1))
@@ -71,7 +71,7 @@ class _Modules:
             if files.fits(file[len(start) :].replace(os.sep, "/"))
         ]
 
-    def _below_package(self, files: _FilePattern, importer: str) -> list[str]:
+    def _below_package(self, files: FilePattern, importer: str) -> list[str]:
         """``/src/pages/*.js`` counts from the folder of the package."""
         folder = os.path.dirname(importer)
         while folder != os.path.dirname(folder):
@@ -82,7 +82,7 @@ class _Modules:
             folder = os.path.dirname(folder)
         return []
 
-    def _through_alias(self, files: _FilePattern, importer: str) -> list[str]:
+    def _through_alias(self, files: FilePattern, importer: str) -> list[str]:
         _, separator, folder = files.folder.partition("/")
         if not separator:
             return []
@@ -97,7 +97,7 @@ class _Modules:
 
 
 @dataclass(frozen=True, slots=True)
-class _FilePattern:
+class FilePattern:
     folder: str
     regex: re.Pattern
     name_filter: re.Pattern | None

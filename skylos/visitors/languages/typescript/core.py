@@ -2410,7 +2410,7 @@ class TypeScriptCore:
 
     def _append_pattern_import(self, node, line: int) -> None:
         """``import(`./pages/${name}.js`)``: the analyzer finds the files."""
-        from .module_patterns import ModulePatterns
+        from .computed_names import ModulePatterns
 
         if self._module_patterns is None:
             self._module_patterns = ModulePatterns(self.source, self.root_node)
@@ -2419,7 +2419,7 @@ class TypeScriptCore:
             self._append_pattern({"pattern": pattern}, line)
 
     def _append_context_import(self, arguments_node, line: int) -> None:
-        from .module_patterns import context_pattern
+        from .computed_names import context_pattern
 
         found = context_pattern(self.source, call_arguments(arguments_node))
         if found is not None:
