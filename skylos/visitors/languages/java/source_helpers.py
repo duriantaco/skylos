@@ -9,12 +9,15 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 import re
+import stat
 from typing import TYPE_CHECKING
 
 from skylos.core.safe_cache_io import read_project_text_no_symlink
 from skylos.visitors.languages.java.core import JAVA_LANG, _get_parser
+from skylos.visitors.languages.java.tree_nodes import tree_nodes
 
 if TYPE_CHECKING:
     from skylos.visitors.languages.java.helper_sinks import HelperSinks
@@ -51,6 +54,14 @@ _PROJECT_MARKERS = (
     "settings.gradle",
     "settings.gradle.kts",
 )
+
+
+def _is_file_or_folder(path: Path) -> bool:
+    try:
+        mode = path.stat().st_mode
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISREG(mode) or stat.S_ISDIR(mode)
 
 
 def _qualified_parts(name: str) -> tuple[str, ...] | None:
@@ -95,16 +106,11 @@ def _is_in_package(root_node, source: bytes, package: tuple[str, ...]) -> bool:
     return not root_node.has_error and declared == ".".join(package)
 
 
-def _bounded_nodes(root_node):
-    stack = [root_node]
-    count = 0
-    while stack:
-        node = stack.pop()
-        count += 1
-        if count > MAX_HELPER_NODES:
-            raise ValueError("Java helper node limit exceeded")
-        yield node
-        stack.extend(reversed(node.named_children))
+def _bounded_nodes(root_node) -> list:
+    nodes = [node for node in tree_nodes(root_node).all if node.is_named]
+    if len(nodes) > MAX_HELPER_NODES:
+        raise ValueError("Java helper node limit exceeded")
+    return nodes
 
 
 @dataclass
@@ -117,6 +123,37 @@ class HelperFiles:
     # See ``HelperSinks``.
     depth: int = 0
     walks: int = 0
+    _boundaries: dict[Path, Path | None] = field(default_factory=dict)
+    _marked: dict[Path, bool] = field(default_factory=dict)
+
+    def boundary_of(self, folder: Path) -> Path | None:
+        """The nearest folder above that holds the sources of a project."""
+        if folder not in self._boundaries:
+            self._boundaries[folder] = self._find_boundary(folder)
+        return self._boundaries[folder]
+
+    def _find_boundary(self, folder: Path) -> Path | None:
+        current = folder
+        for _ in range(MAX_SOURCE_ROOT_ANCESTORS):
+            if (
+                current.name == "java"
+                and current.parent.name in {"main", "test"}
+                and current.parent.parent.name == "src"
+            ):
+                return current
+            if self._has_project_marker(current):
+                return current
+            if current.parent == current:
+                return None
+            current = current.parent
+        return None
+
+    def _has_project_marker(self, folder: Path) -> bool:
+        if folder not in self._marked:
+            self._marked[folder] = any(
+                _is_file_or_folder(folder / marker) for marker in _PROJECT_MARKERS
+            )
+        return self._marked[folder]
 
 
 class JavaSourceHelpers:
@@ -139,7 +176,6 @@ class JavaSourceHelpers:
         self._cache: dict[str, dict[tuple[str, int], JavaHelperSummary]] = {}
         self._declarations: dict[str, tuple] = {}
         self._declaration_bytes_read = 0
-        self._boundaries: dict[Path, Path | None] = {}
         self._files: dict[str, bool] = {}
         self._names_valid = False
         if root_node is None or root_node.has_error:
@@ -323,7 +359,7 @@ class JavaSourceHelpers:
         if current.is_symlink() or current.parent == current:
             return None, None
         root = current.resolve(strict=True)
-        boundary = self._source_boundary(caller.parent)
+        boundary = self.files.boundary_of(caller.parent)
         if boundary is not None:
             try:
                 root.relative_to(boundary.resolve(strict=True))
@@ -334,26 +370,6 @@ class JavaSourceHelpers:
         # are eligible. Default-package helpers likewise stay in one directory.
         self._same_package_only = boundary is None or not self.package_name
         return root, root.joinpath(*package_parts, caller.name)
-
-    @staticmethod
-    def _source_boundary(directory: Path) -> Path | None:
-        current = directory
-        for _ in range(MAX_SOURCE_ROOT_ANCESTORS):
-            if (
-                current.name == "java"
-                and current.parent.name in {"main", "test"}
-                and current.parent.parent.name == "src"
-            ):
-                return current
-            if any(
-                (current / marker).is_file() or (current / marker).is_dir()
-                for marker in _PROJECT_MARKERS
-            ):
-                return current
-            if current.parent == current:
-                return None
-            current = current.parent
-        return None
 
     def _resolve_type(self, raw_type: str) -> str | None:
         parts = _qualified_parts(raw_type)
@@ -381,10 +397,7 @@ class JavaSourceHelpers:
         candidate = self._root.joinpath(*parts[:-1], f"{parts[-1]}.java")
         if candidate == self._caller_path:
             return None
-        folder = candidate.parent
-        if folder not in self._boundaries:
-            self._boundaries[folder] = self._source_boundary(folder)
-        boundary = self._boundaries[folder]
+        boundary = self.files.boundary_of(candidate.parent)
         if boundary is not None:
             try:
                 self._root.relative_to(boundary)
@@ -393,6 +406,9 @@ class JavaSourceHelpers:
         return candidate
 
     def _read_helper(self, candidate: Path, remaining: int) -> str | None:
+        # Most names belong to a library, and the safe way to open a file is slow.
+        if not os.path.lexists(candidate):
+            return None
         return read_project_text_no_symlink(
             self._root,
             candidate,
@@ -446,11 +462,11 @@ class JavaSourceHelpers:
         root_node = _get_parser(JAVA_LANG).parse(source).root_node
         if not _is_in_package(root_node, source, parts[:-1]):
             return None
-        if not self._valid_helper(root_node, source, parts[-1]):
-            return None
         analyzer = JavaSecurityFlowAnalyzer(
             root_node, str(candidate), source, enable_source_helpers=False
         )
+        if not self._valid_helper(root_node, source, parts[-1]):
+            return None
         sources = JavaSourceHelpers(root_node, str(candidate), source, self.files)
         analyzer.helper_sinks = HelperSinks(analyzer, sources)
         # What the methods of a file return depends on its text and on the types

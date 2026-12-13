@@ -17,6 +17,7 @@ from skylos.rules import secret_shapes
 from skylos.rules.secrets import encodes_public_text
 from skylos.visitors.languages.statement_scan import iter_semicolon_assignments
 from skylos.visitors.languages.java.flow import scan_java_security_flows
+from skylos.visitors.languages.java.tree_nodes import tree_nodes
 
 try:
     JAVA_LANG: Language | None = Language(tsj.language())
@@ -311,14 +312,6 @@ def _run_batch(root_node, lang: Language, key: str, pattern: str) -> dict[str, l
         return cursor.captures(root_node)
     except Exception:
         return {}
-
-
-def _iter_nodes(root_node):
-    stack = [root_node]
-    while stack:
-        node = stack.pop()
-        yield node
-        stack.extend(reversed(node.children))
 
 
 def _names_in_line(line: str, names: set[str]) -> set[str]:
@@ -951,7 +944,7 @@ def _collect_java_helper_summaries(
     root_node, source_bytes: bytes
 ) -> dict[tuple[str | None, str, int], tuple[bool, bool]]:
     summaries: dict[tuple[str | None, str, int], tuple[bool, bool]] = {}
-    for node in _iter_nodes(root_node):
+    for node in tree_nodes(root_node).all:
         if node.type != "method_declaration":
             continue
         method_text = _get_text(source_bytes, node)
@@ -1053,7 +1046,7 @@ def _scan_archive_extraction(
     findings: list[dict] = []
     seen_lines: set[int] = set()
 
-    for node in _iter_nodes(root_node):
+    for node in tree_nodes(root_node).all:
         if node.type not in {"method_declaration", "constructor_declaration"}:
             continue
 
@@ -1137,7 +1130,7 @@ def _scan_request_path_traversal(
     findings: list[dict] = []
     seen_lines: set[int] = set()
 
-    for node in _iter_nodes(root_node):
+    for node in tree_nodes(root_node).all:
         if node.type not in {"method_declaration", "constructor_declaration"}:
             continue
 
@@ -1227,7 +1220,7 @@ def _scan_servlet_security_flows(
     findings: list[dict] = []
     seen: set[tuple[str, int, str]] = set()
 
-    for node in _iter_nodes(root_node):
+    for node in tree_nodes(root_node).all:
         if node.type not in {"method_declaration", "constructor_declaration"}:
             continue
 
@@ -1755,7 +1748,7 @@ def _runtime_declared_names(call, source_bytes: bytes) -> set[str]:
     names = set()
     if scope is None:
         scope = call
-    for child in _iter_nodes(scope):
+    for child in tree_nodes(scope).all:
         if child.type not in {
             "local_variable_declaration",
             "field_declaration",
@@ -1837,7 +1830,7 @@ def _json_type_info_findings(
     root_node, file_path: str, source_bytes: bytes
 ) -> list[dict]:
     findings = []
-    for node in _iter_nodes(root_node):
+    for node in tree_nodes(root_node).all:
         if node.type != "annotation":
             continue
         name = node.child_by_field_name("name")

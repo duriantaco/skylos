@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 
 from .annotations import BEAN_ANNOTATIONS, FIELDLESS_ANNOTATIONS
-from .bindings import JavaBindings
+from .bindings import JavaBindings, java_bindings
 from .initial_values import has_no_effect
 from .members import (
     CLASSES,
@@ -39,12 +39,14 @@ class UnusedNames:
         self._captures = captures
         self._bindings: JavaBindings | None = None
         self._words_in_strings: set[str] | None = None
+        # Where the unused names start.
+        self.offsets: set[int] = set()
 
-    def offsets(self, imports, fields) -> set[int]:
-        """Where the unused ones among these name nodes start."""
+    def find(self, imports, fields) -> None:
+        """Note which of these name nodes are unused."""
         unused = self._unused_imports(imports)
         unused += [node for node in fields if self._is_unused_field(node)]
-        return {node.start_byte for node in unused}
+        self.offsets = {node.start_byte for node in unused}
 
     def _text(self, node) -> str:
         return self._source[node.start_byte : node.end_byte].decode("utf-8", "replace")
@@ -103,7 +105,7 @@ class UnusedNames:
 
     def _is_named(self, name_node) -> bool:
         if self._bindings is None:
-            self._bindings = JavaBindings(self._root, self._source)
+            self._bindings = java_bindings(self._root, self._source)
         binding = self._bindings.binding(name_node)
         return binding is None or any(
             mention.name_node.start_byte != name_node.start_byte

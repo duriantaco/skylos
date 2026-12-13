@@ -7,7 +7,7 @@ taint analysis, which keeps reporting it.
 
 from __future__ import annotations
 
-from .bindings import JavaBindings
+from .bindings import java_bindings
 from .constant_collections import ConstantCollections, is_never_reassigned
 from .narrowing import Narrowing
 from .safe_calls import CallFacts
@@ -24,7 +24,7 @@ class SafeValues:
     def __init__(self, analyzer, constants_state) -> None:
         self._analyzer = analyzer
         self._constants_state = constants_state
-        self.bindings = JavaBindings(analyzer.root_node, analyzer.source)
+        self.bindings = java_bindings(analyzer.root_node, analyzer.source)
         self.types = JavaTypeNames(analyzer, self.bindings)
         self.collections = ConstantCollections(
             analyzer, self.bindings, self.types, self.is_constant

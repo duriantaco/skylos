@@ -15,6 +15,7 @@ from skylos.visitors.languages.java.calls import (
     parameter_count,
 )
 from skylos.visitors.languages.java.public_methods import public_method_reach
+from skylos.visitors.languages.java.tree_nodes import tree_nodes
 from skylos.visitors.languages.java.unused_names import UnusedNames
 
 try:
@@ -142,11 +143,8 @@ class JavaCore:
         self.lang: Language | None = JAVA_LANG
 
         if self.lang:
-            self.parser = _get_parser(self.lang)
-            self.tree = self.parser.parse(source_bytes)
-            self.root_node = self.tree.root_node
+            self.root_node = _get_parser(self.lang).parse(source_bytes).root_node
         else:
-            self.tree = None
             self.root_node = None
 
     def _get_text(self, node) -> str:
@@ -180,6 +178,8 @@ class JavaCore:
     }
 
     def _is_self_ref(self, node, name: str) -> bool:
+        if name not in self._container_names:
+            return False
         current = node.parent
         while current:
             if current.type in self._SELF_REF_CONTAINERS:
@@ -300,12 +300,8 @@ class JavaCore:
             return False
         return "[]" in normalized or "..." in normalized
 
-    def _walk_nodes(self, node):
-        stack = [node]
-        while stack:
-            current = stack.pop()
-            yield current
-            stack.extend(reversed(current.children))
+    def _walk_nodes(self, node) -> list:
+        return self._nodes.below(node)
 
     def _find_child_by_type(self, node, type_name: str):
         for child in node.children:
@@ -425,9 +421,15 @@ class JavaCore:
         self._defs_captures = self._run_batch("defs", _DEFS_PATTERN)
         self._refs_captures = self._run_batch("refs", _REFS_PATTERN)
 
-        self._unused = UnusedNames(
-            self.root_node, self.source, self._refs_captures
-        ).offsets(
+        self._nodes = tree_nodes(self.root_node)
+        self._container_names = {
+            self._get_text(name)
+            for node in self._nodes.all
+            if node.type in self._SELF_REF_CONTAINERS
+            and (name := node.child_by_field_name("name"))
+        }
+        self._unused = UnusedNames(self.root_node, self.source, self._refs_captures)
+        self._unused.find(
             self._defs_captures.get("import_name", []),
             self._defs_captures.get("field_def", []),
         )
@@ -478,7 +480,7 @@ class JavaCore:
             if class_name:
                 name = f"{class_name}.{name}"
 
-        is_unused_field = type_name == "variable" and node.start_byte in self._unused
+        is_unused_field = type_name == "variable" and node.start_byte in self._unused.offsets
         if is_unused_field:
             name = f"{self._find_containing_class(node)}.{name}"
 
@@ -515,7 +517,7 @@ class JavaCore:
 
         calls = JavaCalls(self.root_node, self.source)
         self.refs.extend((call, self.file_path) for call in calls.references)
-        not_a_use = calls.method_names | self._unused
+        not_a_use = calls.method_names | self._unused.offsets
 
         for node in c.get("ref", []):
             name = self._get_text(node)
@@ -554,7 +556,7 @@ class JavaCore:
         if self.root_node is None:
             return
 
-        for node in self._walk_nodes(self.root_node):
+        for node in self._nodes.all:
             if node.type in {"annotation", "method_invocation"}:
                 self._scan_names_in_text(node)
             if node.type != "method_invocation":

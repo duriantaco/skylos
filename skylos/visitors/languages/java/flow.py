@@ -31,6 +31,7 @@ from .transport_policy import (
     check_spring_csrf,
     scan_trust_managers,
 )
+from .tree_nodes import tree_nodes
 from .value_facts import FIXED, MARKS, JavaTaint, ValueSnapshot
 
 
@@ -493,6 +494,7 @@ class JavaSecurityFlowAnalyzer:
         enable_source_helpers: bool = True,
     ) -> None:
         self.root_node = root_node
+        self._nodes = tree_nodes(root_node) if root_node is not None else None
         self.file_path = file_path
         self.source = source_bytes
         self.findings: list[dict] = []
@@ -519,6 +521,13 @@ class JavaSecurityFlowAnalyzer:
         # The results of the method that is being summarized.
         self.results: list[Result] | None = None
         self._known_facts: dict[tuple, tuple] | None = None
+        self._tracers = {
+            "identifier": self._name_facts,
+            "field_access": self._access_facts,
+            "method_invocation": self._method_call_facts,
+            "object_creation_expression": self._creation_facts,
+        }
+        self._call_names: dict[int, str] = {}
         self.values = SafeValues(self, JavaFlowState(only_constants=True))
         self.control = ControlFlow(self, self.values)
         self.stored = StoredValues(self)
@@ -531,10 +540,11 @@ class JavaSecurityFlowAnalyzer:
 
     def scan(self) -> list[dict]:
         self.summarizing = True
-        self.helper_summaries = HelperSummaries(self).collect()
+        summaries = HelperSummaries(self)
+        self.helper_summaries = summaries.collect()
         if any(summary.marks for summary in self.helper_summaries.values()):
             # Now for the helpers that return the result of one of these.
-            self.helper_summaries = HelperSummaries(self).collect()
+            self.helper_summaries = summaries.collect()
         self.summarizing = False
         methods = self._method_nodes()
         scan_trust_managers(self, methods)
@@ -2812,12 +2822,7 @@ class JavaSecurityFlowAnalyzer:
         if key not in self._known_facts:
             facts = self.values.facts(node, state)
             if facts is None:
-                trace = {
-                    "identifier": self._name_facts,
-                    "field_access": self._access_facts,
-                    "method_invocation": self._method_call_facts,
-                    "object_creation_expression": self._creation_facts,
-                }.get(node.type, self._combined_facts)
+                trace = self._tracers.get(node.type, self._combined_facts)
                 facts = trace(node, state)
             if facts.tainted and self._is_only_a_guess(node, state):
                 facts = JavaTaint()
@@ -3633,16 +3638,12 @@ class JavaSecurityFlowAnalyzer:
         if self._declared_nodes is None:
             known = (*_TYPE_NODES, *_VARIABLE_NODES, *_MEMBER_NODES)
             self._declared_nodes = [
-                node for node in self._iter_nodes(self.root_node) if node.type in known
+                node for node in self._nodes.all if node.type in known
             ]
         return [node for node in self._declared_nodes if node.type in types]
 
-    def _iter_nodes(self, node):
-        stack = [node]
-        while stack:
-            current = stack.pop()
-            yield current
-            stack.extend(reversed(current.children))
+    def _iter_nodes(self, node) -> list:
+        return self._nodes.below(node)
 
     def _block_statements(self, block_node) -> list:
         return [child for child in block_node.children if child.is_named]
@@ -3707,8 +3708,11 @@ class JavaSecurityFlowAnalyzer:
         return None
 
     def _call_name(self, call) -> str:
-        name = call.child_by_field_name("name")
-        return self._text(name) if name is not None else ""
+        known = self._call_names.get(call.id)
+        if known is None:
+            known = self._text(call.child_by_field_name("name"))
+            self._call_names[call.id] = known
+        return known
 
     def _receiver_text(self, call) -> str:
         receiver = call.child_by_field_name("object")

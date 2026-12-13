@@ -147,6 +147,8 @@ class ValueSnapshot:
 
     def _marked_with(self, other: "ValueSnapshot", mark: str) -> set[str]:
         mine, theirs = self.marks[mark], other.marks[mark]
+        if not mine and not theirs:
+            return set()
         if mark == "host_prefix_vars":
             # An untainted value may be empty, and then what follows it in a
             # concatenation picks the host.

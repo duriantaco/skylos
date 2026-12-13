@@ -51,9 +51,14 @@ class JavaHelperSummary:
 class HelperSummaries:
     def __init__(self, analyzer) -> None:
         self._analyzer = analyzer
+        # The summary of each method, by the id of its node.
+        self._known: dict[int, JavaHelperSummary] = {}
 
     def collect(self) -> dict[tuple[str | None, str, int], JavaHelperSummary]:
+        """Summarize the methods of the file. A second call finds more: then the
+        analyzer knows what the methods that a method calls return."""
         analyzer = self._analyzer
+        called_names = {name for _, name, _ in analyzer.helper_summaries}
         summaries: dict[tuple[str | None, str, int], JavaHelperSummary] = {}
         request_fields = self._request_fields()
         for method in analyzer._method_nodes():
@@ -66,19 +71,29 @@ class HelperSummaries:
                 continue
             owner = analyzer._class_name_for_node(method)
             params = self._parameter_names(method)
-            summary = self._summarize(method, params, request_fields.get(owner, set()))
+            summary = self._known.get(method.id)
+            if summary is None or self._calls_one_of(method, called_names):
+                fields = request_fields.get(owner, set())
+                summary = self._summarize(method, params, fields)
+            self._known[method.id] = summary
             key = (owner, name, len(params))
             summaries[key] = summary.joined_with(summaries.get(key))
         return summaries
+
+    def _calls_one_of(self, method, names: set[str]) -> bool:
+        analyzer = self._analyzer
+        calls = analyzer._method_calls(method)
+        return any(analyzer._call_name(call) in names for call in calls)
 
     def _summarize(
         self, method, params: list[str], request_fields: set[str]
     ) -> JavaHelperSummary:
         given = self._results(method, params, set())
-        own = given
-        if params or request_fields:
-            own = self._results(method, [], request_fields)
         tainted = [result.marks for result in given if result.facts.tainted]
+        own = given
+        # With less request data, fewer results can hold some.
+        if request_fields or (params and tainted):
+            own = self._results(method, [], request_fields)
         facts = JavaTaint.combine_text([result.facts for result in given])
         return JavaHelperSummary(
             returns_request_source=any(result.facts.tainted for result in own),

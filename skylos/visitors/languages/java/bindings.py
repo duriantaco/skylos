@@ -9,6 +9,7 @@ pattern variable, or a file that does not parse.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from weakref import WeakValueDictionary
 
 _NO_LIMIT = 1 << 62
 
@@ -36,6 +37,7 @@ _LOCAL_SCOPES = frozenset(
         "try_with_resources_statement",
     }
 )
+_OPENS_SCOPE = TYPE_DECLARATIONS | _LOCAL_SCOPES | {"class_body"}
 _STATEMENT_PARENTS = frozenset(
     {
         "block",
@@ -101,13 +103,16 @@ class _FileIndex:
         stack = [(root_node, None, None)]
         while stack:
             node, parent, scope = stack.pop()
-            scope = self._scope_for(node, parent, scope)
-            if node.type == "switch_expression" and not _is_statement(node, parent):
+            kind = node.type
+            if kind in _OPENS_SCOPE:
+                scope = self._scope_for(node, parent, scope)
+            elif kind == "switch_expression" and not _is_statement(node, parent):
                 self.value_switches.append((node.start_byte, node.end_byte))
-            handler = _INDEXERS.get(node.type)
+            handler = _INDEXERS.get(kind)
             if handler is not None:
                 handler(self, node, parent, scope)
-            stack.extend((child, node, scope) for child in node.named_children)
+            for child in node.named_children:
+                stack.append((child, node, scope))
 
     def _scope_for(self, node, parent, scope: _Scope | None) -> _Scope | None:
         if node.type in TYPE_DECLARATIONS:
@@ -236,6 +241,19 @@ class _FileIndex:
         return self._source[node.start_byte : node.end_byte].decode(
             "utf-8", errors="replace"
         )
+
+
+# The index of a file, while a scan of the file holds on to it.
+_KNOWN: WeakValueDictionary = WeakValueDictionary()
+
+
+def java_bindings(root_node, source: bytes) -> JavaBindings:
+    if root_node is None:
+        return JavaBindings(root_node, source)
+    known = _KNOWN.get(root_node)
+    if known is None:
+        known = _KNOWN[root_node] = JavaBindings(root_node, source)
+    return known
 
 
 class JavaBindings:
