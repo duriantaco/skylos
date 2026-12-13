@@ -1,12 +1,14 @@
 import json
 from unittest.mock import Mock, patch
 
+import pytest
+
 from skylos.commands import clean_cmd
 
 
 def test_clean_command_remove_import_uses_source_and_line(tmp_path):
     target = tmp_path / "sample.py"
-    target.write_text("import os\nimport sys\n", encoding="utf-8")
+    target.write_bytes(b"import os\nimport sys\n")
     result = {
         "unused_imports": [
             {
@@ -40,6 +42,7 @@ def test_clean_command_comment_out_function_uses_source_and_line(tmp_path):
     target.write_text(
         "def unused():\n    return 1\n\ndef used():\n    return 2\n",
         encoding="utf-8",
+        newline="",
     )
     result = {
         "unused_functions": [
@@ -113,6 +116,7 @@ def test_clean_command_skips_unsupported_findings_from_prompt(tmp_path):
     target.write_text(
         "def unused():\n    return 1\n\nvalue = 1\n",
         encoding="utf-8",
+        newline="",
     )
     result = {
         "unused_functions": [
@@ -234,9 +238,12 @@ def test_clean_command_merges_config_and_cli_excludes(tmp_path):
     }
 
 
-def test_clean_command_apply_removes_without_prompt(tmp_path):
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_clean_command_apply_removes_without_prompt_and_preserves_newlines(
+    tmp_path, newline
+):
     target = tmp_path / "sample.py"
-    target.write_text("import os\nimport sys\n", encoding="utf-8")
+    target.write_bytes(b"import os" + newline + b"import sys" + newline)
     result = {
         "unused_imports": [
             {
@@ -257,7 +264,7 @@ def test_clean_command_apply_removes_without_prompt(tmp_path):
         exit_code = clean_cmd.run_clean_command([str(tmp_path), "--apply"])
 
     assert exit_code == 0
-    assert target.read_text(encoding="utf-8") == "import sys\n"
+    assert target.read_bytes() == b"import sys" + newline
 
 
 def test_clean_command_apply_filters_by_confidence(tmp_path):
@@ -334,7 +341,7 @@ def test_clean_command_apply_filters_by_type(tmp_path):
 def test_clean_command_apply_comment_out_uses_comment_transform(tmp_path):
     target = tmp_path / "sample.py"
     original = "def unused():\n    return 1\n"
-    target.write_text(original, encoding="utf-8")
+    target.write_text(original, encoding="utf-8", newline="")
     result = {
         "unused_functions": [
             {
