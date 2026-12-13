@@ -58,5 +58,15 @@ jobs:
           # The proposed merge is input data. Install the scanner from its trusted base.
           python -I -m venv "$RUNNER_TEMP/skylos-postgres"
           PYTHON="$RUNNER_TEMP/skylos-postgres/bin/python"
-          "$PYTHON" -I -m pip install "skylos[postgres] @ git+https://github.com/duriantaco/skylos.git@$BASE_SHA"
+          # pip does not resume a download whose connection drops halfway.
+          for attempt in 1 2 3; do
+            if "$PYTHON" -I -m pip install "skylos[postgres] @ git+https://github.com/duriantaco/skylos.git@$BASE_SHA"; then
+              break
+            fi
+            if [[ "$attempt" == "3" ]]; then
+              echo "Installing Skylos failed after $attempt attempts" >&2
+              exit 1
+            fi
+            sleep "$((attempt * 10))"
+          done
           "$PYTHON" -I -m skylos.cli cicd postgres-check --base "$BASE_SHA" --head "$HEAD_SHA"
