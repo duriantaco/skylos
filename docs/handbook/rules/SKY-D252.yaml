@@ -4,11 +4,14 @@ family: security
 severity: MEDIUM
 severity_note: >-
   Python, TypeScript/JavaScript and Go findings are MEDIUM, as in the
-  catalog. Java findings are reported as HIGH.
+  catalog. In Java, `setSecure(false)` is HIGH, and a session cookie that
+  never calls `setSecure()` is MEDIUM.
 languages: [Python, TypeScript/JavaScript, Java, Go, Rust]
 gate:
   full: counted
-  note: Java findings are HIGH, so they also count toward `max_high`.
+  note: >-
+    Java `setSecure(false)` findings are HIGH, so they also count toward
+    `max_high`.
 cwe: [CWE-614]
 
 what_it_is: >-
@@ -140,8 +143,9 @@ more_examples:
         }
       why: >-
         A theme cookie that page scripts read needs `HttpOnly` off, and it
-        holds nothing secret. The Java check reports only cookies whose
-        `setSecure()` call says `false`.
+        holds nothing secret. The Java check reports cookies whose
+        `setSecure()` call says `false`, and session cookies without that
+        call.
   - flagged:
       language: go
       filename: session.go
@@ -231,7 +235,10 @@ how_skylos_decides:
     Java: follows a `Cookie` made with `new Cookie(...)`. When
     `setSecure(...)` receives a value known to be `false` (a literal or a
     constant) and the cookie is then passed to `addCookie()`, it reports
-    HIGH. `setHttpOnly` is not checked.
+    HIGH. It reports MEDIUM when a cookie named like a session or login token
+    is added and the method never calls `setSecure` or hands the cookie to
+    other code. Cookies that are being deleted are skipped. `setHttpOnly` is
+    not checked.
   - >-
     Go: the Go engine reports a `net/http` `Cookie{...}` literal when either
     `HttpOnly` or `Secure` is absent or proven false, including bounded
@@ -257,6 +264,9 @@ source_refs:
     note: text fallback used only when the Java flow analysis fails.
   - path: skylos/visitors/languages/java/flow.py
     symbol: 'if method == "addCookie" and self._args_mention_names('
+  - path: skylos/visitors/languages/java/cookie_flags.py
+    symbol: "def check_session_cookie("
+    note: session cookies that never set the flag.
   - path: skylos/engines/go/internal/analyzer/analyzer.go
     symbol: "// SKY-G221: Insecure Cookie"
   - path: skylos/visitors/languages/go/go.py

@@ -113,6 +113,12 @@ how_skylos_decides:
     and Ktor `respondText()` with an HTML content type in Kotlin, `Html.Raw`,
     `HtmlString` and `MarkupString` in C#, Drupal `Markup::create()` and
     Blade `{!! !!}` in PHP.
+  - >-
+    Java also covers text that a Spring `@ResponseBody`, `@RestController` or
+    `ResponseEntity` handler, or a JAX-RS method, returns as HTML. Spring
+    answers count when the handler declares `text/html`, or declares no type
+    and the returned text itself contains a tag; JAX-RS answers count only
+    with `@Produces` HTML. Plain text, JSON and view names are not reported.
 
 source_refs:
   - path: skylos/visitors/languages/typescript/danger.py
@@ -127,6 +133,9 @@ source_refs:
   - path: skylos/rules/danger/danger_web/xss_flow.py
     symbol: "SKY-D226"
     note: the Python check.
+  - path: skylos/visitors/languages/java/html_responses.py
+    symbol: "SKY-D226"
+    note: the Java handlers that return HTML.
   - path: test/test_ts_innerhtml_values.py
     symbol: "def test_inert_or_proven_sanitized_values_are_quiet"
 

@@ -1874,9 +1874,9 @@ def _json_type_info_findings(
     return findings
 
 
-def _string_built_sql(root_node, file_path: str, lang: Language) -> dict[int, dict]:
-    """Findings for queries that are concatenated in place, by their position."""
-    findings = {}
+def _concatenated_queries(root_node, lang: Language) -> list:
+    """The SQL texts that are put together in the call that runs them."""
+    queries = []
     sql_captures = _run_batch(root_node, lang, "danger_sql", _SQL_PATTERN)
     for args_node in sql_captures.get("sql_args", []):
         child = next(iter(args_node.named_children), None)
@@ -1884,16 +1884,44 @@ def _string_built_sql(root_node, file_path: str, lang: Language) -> dict[int, di
             continue
         text = _get_text(root_node.text, child).upper()
         if any(kw in text for kw in _SQL_KEYWORDS):
-            findings[child.start_byte] = {
-                "rule_id": "SKY-D211",
-                "severity": "HIGH",
-                "message": "SQL query built with string concatenation — risk of SQL injection. Use PreparedStatement with parameterized queries.",
-                "file": str(file_path),
-                "line": child.start_point[0] + 1,
-                "col": 0,
-                "cwe": "CWE-89",
-            }
-    return findings
+            queries.append(child)
+    return queries
+
+
+def _string_built_sql(root_node, file_path: str, lang: Language) -> dict[int, dict]:
+    """Findings for queries that are concatenated in place, by their position."""
+    return {
+        query.start_byte: {
+            "rule_id": "SKY-D211",
+            "severity": "HIGH",
+            "message": "SQL query built with string concatenation — risk of SQL injection. Use PreparedStatement with parameterized queries.",
+            "file": str(file_path),
+            "line": query.start_point[0] + 1,
+            "col": 0,
+            "cwe": "CWE-89",
+        }
+        for query in _concatenated_queries(root_node, lang)
+    }
+
+
+def _runtime_exec_calls(root_node, lang: Language) -> list:
+    captures = _run_batch(root_node, lang, "danger_simple", _SIMPLE_PATTERN)
+    return [
+        node.parent
+        for node in captures.get("exec_method", [])
+        if node.parent is not None and _is_runtime_receiver(node.parent, root_node.text)
+    ]
+
+
+def untraced_sinks(root_node) -> set[tuple[str, int]]:
+    """The rule and line of the calls that ``scan_danger`` reports on their own,
+    wherever their arguments come from."""
+    calls = [("SKY-D212", call) for call in _runtime_exec_calls(root_node, JAVA_LANG)]
+    calls += [
+        ("SKY-D211", query.parent.parent)
+        for query in _concatenated_queries(root_node, JAVA_LANG)
+    ]
+    return {(rule_id, call.start_point[0] + 1) for rule_id, call in calls}
 
 
 def scan_danger(root_node, file_path: str, lang: Language | None = None) -> list[dict]:
@@ -1904,12 +1932,7 @@ def scan_danger(root_node, file_path: str, lang: Language | None = None) -> list
         return []
 
     source_bytes: bytes = root_node.text
-    simple_captures = _run_batch(root_node, lang, "danger_simple", _SIMPLE_PATTERN)
-
-    for node in simple_captures.get("exec_method", []):
-        call = node.parent
-        if call is None or not _is_runtime_receiver(call, source_bytes):
-            continue
+    for call in _runtime_exec_calls(root_node, lang):
         finding = {
             "rule_id": "SKY-D203",
             "severity": "HIGH",

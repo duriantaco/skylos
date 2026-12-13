@@ -160,6 +160,8 @@ SQL_RECEIVER_TYPES = frozenset(
         "StatelessSession",
         "SharedSessionContract",
         "QueryRunner",
+        "JdbcClient",
+        "DatabaseClient",
     }
 )
 
@@ -209,6 +211,7 @@ SQL_TYPED_SINKS = {
     "createQuery": (0,),
     "createSelectionQuery": (0,),
     "createMutationQuery": (0,),
+    "sql": (0,),
 }
 
 LDAP_SEARCH_SINKS = {

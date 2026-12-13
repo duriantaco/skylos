@@ -7,6 +7,9 @@ from .call_policy import check_call_policies
 from .constant_values import JavaChar, apply_operator
 from .control_flow import ControlFlow
 from .properties import JavaPropertyResources
+from .embedded_keys import check_key_creation
+from .helper_sinks import HelperSinks, describe_places
+from .html_responses import check_html_result
 from .safe_expressions import number_picks_host
 from .safe_values import SafeValues
 from .source_helpers import JavaSourceHelpers
@@ -92,9 +95,16 @@ XSS_WRITER_METHODS = {"print", "println", "printf", "format", "write"}
 XSS_SANITIZER_METHODS = {
     "encodeForHTML",
     "encodeForHtml",
-    "forHtml",
+    "encodeForHTMLAttribute",
     "escapeHtml",
+    "escapeHtml3",
+    "escapeHtml4",
+    "forHtml",
+    "forHtmlAttribute",
+    "forHtmlContent",
     "htmlEscape",
+    "htmlEscapeDecimal",
+    "htmlEscapeHex",
 }
 
 URL_NETWORK_METHODS = {
@@ -140,6 +150,8 @@ PATH_CONSTRUCTOR_TYPES = {
     "FileInputStream": (0,),
     "FileReader": (0,),
     "FileOutputStream": (0,),
+    "FileSystemResource": (0,),
+    "PathResource": (0,),
 }
 
 XSTREAM_PERMISSION_METHODS = frozenset(
@@ -472,6 +484,7 @@ class JavaSecurityFlowAnalyzer:
         self.values = SafeValues(self, JavaFlowState(only_constants=True))
         self.control = ControlFlow(self, self.values)
         self.stored = StoredValues(self)
+        self.helper_sinks = HelperSinks(self, self.source_helpers)
         # Concatenated queries by position, and whether all parts are fixed.
         self.fixed_queries: dict[int, bool] = {}
 
@@ -485,16 +498,34 @@ class JavaSecurityFlowAnalyzer:
             # A method inside another one is walked with what it captures.
             if self._enclosing_method(method) is None:
                 self._scan_method(method)
-        return self.findings
+        return describe_places(self.findings)
 
-    def _scan_method(self, method_node) -> None:
+    def _scan_method(self, method_node, tainted: str | None = None) -> None:
         state = self._initial_state(method_node)
+        if tainted is not None:
+            state.tainted_vars.add(tainted)
         body = method_node.child_by_field_name("body")
         if body is None:
             return
         for statement in self._block_statements(body):
             self._process_statement(statement, state)
         self._flush_pending_path_objects(state)
+
+    def findings_if_tainted(self, method_node, parameter: str | None) -> list[dict]:
+        """What a walk of ``method_node`` reports if ``parameter`` holds request
+        data. This may run in the middle of the walk of another method."""
+        outer = (self.findings, self.seen, self.control, self.results)
+        known_facts, self._known_facts = self._known_facts, None
+        self.findings, self.seen, self.results = [], set(), None
+        self.control = ControlFlow(self, self.values)
+        try:
+            self._scan_method(method_node, parameter)
+            return self.findings
+        except RecursionError:
+            return []
+        finally:
+            self.findings, self.seen, self.control, self.results = outer
+            self._known_facts = known_facts
 
     def _initial_state(self, method_node) -> JavaFlowState:
         state = JavaFlowState()
@@ -572,6 +603,7 @@ class JavaSecurityFlowAnalyzer:
             if collect_findings:
                 self._scan_expression_effects(statement, state)
                 self._process_return_redirect(statement, state)
+                check_html_result(self, statement, state)
             self._note_result(statement, state)
             state.exited = True
             return
@@ -1253,6 +1285,7 @@ class JavaSecurityFlowAnalyzer:
                 )
 
         self._process_weak_random(call, state)
+        self.helper_sinks.report(call, state)
 
     def _note_query(self, method: str, args: list, state: JavaFlowState) -> None:
         if method not in models.SQL_TEXT_METHODS or not args:
@@ -1266,6 +1299,7 @@ class JavaSecurityFlowAnalyzer:
 
     def _process_constructor_sinks(self, node, state: JavaFlowState) -> None:
         check_hostname_verifier(self, node)
+        check_key_creation(self, node)
         class_name = self._object_creation_type(node)
         args = self._object_creation_args(node)
         if class_name in PATH_CONSTRUCTOR_TYPES and self._path_sink_tainted(
@@ -2284,6 +2318,16 @@ class JavaSecurityFlowAnalyzer:
             receiver_text = self._text(receiver)
             if receiver_text != "this" and receiver_text != class_name:
                 return None
+        matches = self.methods_of(
+            class_name, self._call_name(call), len(self._call_args(call))
+        )
+        if len(matches) != 1:
+            return None
+        return matches[0]
+
+    def methods_of(self, class_name: str | None, name: str, arity: int) -> list:
+        """The methods that the file declares under this name in this type, or in
+        a class without a name inside of it."""
         if self._methods_by_name is None:
             self._methods_by_name = {}
             for method in self._method_nodes():
@@ -2295,12 +2339,20 @@ class JavaSecurityFlowAnalyzer:
                     len(self._formal_parameters(method)),
                 )
                 self._methods_by_name.setdefault(key, []).append(method)
-        matches = self._methods_by_name.get(
-            (class_name, self._call_name(call), len(self._call_args(call))), []
+        return self._methods_by_name.get((class_name, name, arity), [])
+
+    def declared_type(self, name: str):
+        return self.values.bindings.type_declaration(name)
+
+    def implements(self, class_name: str, interface: str) -> bool:
+        declaration = self.declared_type(class_name)
+        if declaration is None or declaration.type != "class_declaration":
+            return False
+        interfaces = declaration.child_by_field_name("interfaces")
+        return interfaces is not None and any(
+            node.type == "type_identifier" and self._text(node) == interface
+            for node in self._iter_nodes(interfaces)
         )
-        if len(matches) != 1:
-            return None
-        return matches[0]
 
     def _xml_setting_key(self, node, state: JavaFlowState) -> str | None:
         node = self._strip_parentheses(node)
@@ -3290,7 +3342,10 @@ class JavaSecurityFlowAnalyzer:
         if node is None:
             return None
         if node.type == "identifier":
-            value = state.crypto_constants.get(self._text(node))
+            name = self._text(node)
+            value = state.crypto_constants.get(name)
+            if value is None:
+                value = self._class_string_constant(node, name)
             if value is not None:
                 return value
         if node.type == "method_invocation" and self._call_name(node) == "getProperty":
@@ -3658,7 +3713,10 @@ class JavaSecurityFlowAnalyzer:
         *,
         category: str | None = None,
         cwe: str | None = None,
+        place: str = "",
     ) -> None:
+        """``place`` is the method with the dangerous call if the finding is not
+        on that call itself."""
         key = (rule_id, line, category or "")
         if key in self.seen:
             return
@@ -3675,6 +3733,8 @@ class JavaSecurityFlowAnalyzer:
             finding["category"] = category
         if cwe:
             finding["cwe"] = cwe
+        if place:
+            finding["place"] = place
         self.findings.append(finding)
 
 

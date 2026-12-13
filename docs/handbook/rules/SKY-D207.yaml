@@ -152,7 +152,8 @@ how_skylos_decides:
     In Java it reports any `getInstance("MD5")` call with that literal
     string, and `MessageDigest.getInstance(name)` when `name` is a constant
     holding `MD5`. A literal `"DES"` passed to `getInstance()` is reported
-    here as well, as HIGH.
+    here as well, as HIGH, and so is DES with a mode other than ECB
+    (`"DES/CBC/PKCS5Padding"`). DES in ECB mode is SKY-D384.
 
 source_refs:
   - path: skylos/rules/danger/calls.py
@@ -178,6 +179,8 @@ source_refs:
     symbol: "Weak cipher DES. Use AES-256 instead."
   - path: skylos/visitors/languages/java/flow.py
     symbol: '"java.security.MessageDigest"'
+  - path: skylos/visitors/languages/java/cipher_mode.py
+    symbol: "def check_cipher_mode("
 
 fix:
   explanation: >-

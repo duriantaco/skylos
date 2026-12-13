@@ -7,6 +7,8 @@ package-verified source root are considered. Unknown helpers never prove safety.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING
@@ -15,6 +17,7 @@ from skylos.core.safe_cache_io import read_project_text_no_symlink
 from skylos.visitors.languages.java.core import JAVA_LANG, _get_parser
 
 if TYPE_CHECKING:
+    from skylos.visitors.languages.java.helper_sinks import HelperSinks
     from skylos.visitors.languages.java.summaries import JavaHelperSummary
 
 
@@ -102,8 +105,27 @@ def _bounded_nodes(root_node):
         stack.extend(reversed(node.named_children))
 
 
+@dataclass
+class HelperFiles:
+    """The other files that one scan has looked into, and what that took."""
+
+    analyzers: dict[str, object] = field(default_factory=dict)
+    bytes_read: int = 0
+    limit_reached: bool = False
+    # See ``HelperSinks``.
+    depth: int = 0
+    walks: int = 0
+
+
 class JavaSourceHelpers:
-    def __init__(self, root_node, file_path: str, source_bytes: bytes) -> None:
+    def __init__(
+        self,
+        root_node,
+        file_path: str,
+        source_bytes: bytes,
+        files: HelperFiles | None = None,
+    ) -> None:
+        self.files = files or HelperFiles()
         self.package_name: str | None = None
         self._root: Path | None = None
         self._caller_path: Path | None = None
@@ -113,10 +135,8 @@ class JavaSourceHelpers:
         self._local_types: Counter[str] = Counter()
         self._top_level_types: set[str] = set()
         self._cache: dict[str, dict[tuple[str, int], JavaHelperSummary]] = {}
-        self._bytes_read = 0
         self._declarations: dict[str, tuple] = {}
         self._declaration_bytes_read = 0
-        self.limit_reached = False
         self._names_valid = False
         if root_node is None or root_node.has_error:
             return
@@ -166,13 +186,43 @@ class JavaSourceHelpers:
         if qualified_name is None:
             return None
         if qualified_name not in self._cache:
-            if len(self._cache) >= MAX_HELPER_FILES:
-                self.limit_reached = True
-                return None
-            # Cache failed lookups as well, and never recursively resolve helpers.
-            self._cache[qualified_name] = {}
             self._cache[qualified_name] = self._load_summaries(qualified_name)
         return self._cache[qualified_name].get((method, arity))
+
+    @property
+    def limit_reached(self) -> bool:
+        return self.files.limit_reached
+
+    def sink_owners(self, raw_type: str) -> Iterator[tuple[HelperSinks, str]]:
+        """Where the methods of a project type are: its own file, and for an
+        interface also the class that is named after it and implements it."""
+        qualified_name = self._project_type(raw_type)
+        analyzer = self._analyzer_for(qualified_name) if qualified_name else None
+        if analyzer is None:
+            return
+        package, _, name = qualified_name.rpartition(".")
+        yield analyzer.helper_sinks, name
+        if analyzer.declared_type(name).type != "interface_declaration":
+            return
+        for candidate in (f"{package}.impl.{name}Impl", f"{package}.{name}Impl"):
+            analyzer = None
+            if not self._same_package_only or candidate.rpartition(".")[0] == package:
+                analyzer = self._analyzer_for(candidate)
+            if analyzer is not None and analyzer.implements(f"{name}Impl", name):
+                yield analyzer.helper_sinks, f"{name}Impl"
+
+    def _analyzer_for(self, qualified_name: str):
+        analyzers = self.files.analyzers
+        if qualified_name not in analyzers:
+            if len(analyzers) >= MAX_HELPER_FILES:
+                self.files.limit_reached = True
+                return None
+            analyzers[qualified_name] = None
+            try:
+                analyzers[qualified_name] = self._load_analyzer(qualified_name)
+            except (RecursionError, UnicodeError, ValueError):
+                return None
+        return analyzers[qualified_name]
 
     def type_declaration(self, raw_type: str) -> tuple:
         """Return the declaration node and source bytes of a project type.
@@ -352,59 +402,54 @@ class JavaSourceHelpers:
         ]
         return (declared[0], source) if declared else missing
 
-    def _load_summaries(self, qualified_name: str) -> dict:
+    def _load_analyzer(self, qualified_name: str):
+        """Read and summarize one other file. It gets no summaries of the files
+        that it uses itself, but the search for dangerous calls can go on there."""
+        from skylos.visitors.languages.java.flow import JavaSecurityFlowAnalyzer
+        from skylos.visitors.languages.java.helper_sinks import HelperSinks
+        from skylos.visitors.languages.java.summaries import HelperSummaries
+
         parts = _qualified_parts(qualified_name)
         candidate = self._helper_path(parts)
         if candidate is None:
-            return {}
-        remaining = MAX_HELPER_TOTAL_BYTES - self._bytes_read
+            return None
+        remaining = MAX_HELPER_TOTAL_BYTES - self.files.bytes_read
         if remaining <= 0:
-            self.limit_reached = True
-            return {}
+            self.files.limit_reached = True
+            return None
         source_text = self._read_helper(candidate, remaining)
         if source_text is None:
-            return {}
+            return None
         source = source_text.encode("utf-8")
-        self._bytes_read += len(source)
-        try:
-            root_node = _get_parser(JAVA_LANG).parse(source).root_node
-            if root_node.has_error or _package_name(root_node, source) != ".".join(
-                parts[:-1]
-            ):
-                return {}
-            if not self._valid_helper(root_node, source, parts[-1]):
-                return {}
-            from skylos.visitors.languages.java.flow import JavaSecurityFlowAnalyzer
-            from skylos.visitors.languages.java.summaries import HelperSummaries
+        self.files.bytes_read += len(source)
+        root_node = _get_parser(JAVA_LANG).parse(source).root_node
+        if not _is_in_package(root_node, source, parts[:-1]):
+            return None
+        if not self._valid_helper(root_node, source, parts[-1]):
+            return None
+        analyzer = JavaSecurityFlowAnalyzer(
+            root_node, str(candidate), source, enable_source_helpers=False
+        )
+        analyzer.helper_summaries = HelperSummaries(analyzer).collect()
+        sources = JavaSourceHelpers(root_node, str(candidate), source, self.files)
+        analyzer.helper_sinks = HelperSinks(analyzer, sources)
+        return analyzer
 
-            analyzer = JavaSecurityFlowAnalyzer(
-                root_node, str(candidate), source, enable_source_helpers=False
-            )
-            signatures: Counter[tuple[str, int]] = Counter()
-            for method_node in analyzer._method_nodes():
-                if (
-                    method_node.type != "method_declaration"
-                    or analyzer._class_name_for_node(method_node) != parts[-1]
-                ):
-                    continue
-                method_name = analyzer._method_name(method_node)
-                if method_name:
-                    signatures[
-                        (method_name, len(analyzer._formal_parameters(method_node)))
-                    ] += 1
-            summaries = HelperSummaries(analyzer).collect()
-            # Argument-only propagation is already covered by the normal call
-            # fallback. Returning such a summary would discard receiver taint
-            # and could turn this source lookup into an unintended safety proof.
-            return {
-                (method, arity): summary
-                for (class_name, method, arity), summary in summaries.items()
-                if class_name == parts[-1]
-                and signatures[(method, arity)] == 1
-                and summary.returns_request_source
-            }
-        except (RecursionError, UnicodeError, ValueError):
+    def _load_summaries(self, qualified_name: str) -> dict:
+        analyzer = self._analyzer_for(qualified_name)
+        if analyzer is None:
             return {}
+        name = qualified_name.rpartition(".")[2]
+        # Argument-only propagation is already covered by the normal call
+        # fallback. Returning such a summary would discard receiver taint
+        # and could turn this source lookup into an unintended safety proof.
+        return {
+            (method, arity): summary
+            for (owner, method, arity), summary in analyzer.helper_summaries.items()
+            if owner == name
+            and len(analyzer.methods_of(name, method, arity)) == 1
+            and summary.returns_request_source
+        }
 
     @staticmethod
     def _valid_helper(root_node, source: bytes, expected_name: str) -> bool:
