@@ -113,27 +113,6 @@
   },
   "known_wrong": {
     "missed": [],
-    "false_alarm": [
-      "fetch_url/allowlist_return",
-      "fetch_url/lookup_with_default",
-      "fetch_url/number",
-      "fetch_url/ternary_allowlist",
-      "fetch_url/ternary_picks_constants",
-      "read_file/allowlist_return",
-      "read_file/lookup_with_default",
-      "read_file/number",
-      "read_file/ternary_allowlist",
-      "read_file/ternary_picks_constants",
-      "read_in_folder/allowlist_return",
-      "read_in_folder/lookup_with_default",
-      "read_in_folder/number",
-      "read_in_folder/ternary_allowlist",
-      "read_in_folder/ternary_picks_constants",
-      "run_shell/allowlist_return",
-      "run_shell/lookup_with_default",
-      "run_shell/number",
-      "run_shell/ternary_allowlist",
-      "run_shell/ternary_picks_constants"
-    ]
+    "false_alarm": []
   }
 }

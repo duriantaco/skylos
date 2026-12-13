@@ -68,7 +68,7 @@ def scan_dart_file(
     )
     visitor.dart_bindings = core.binding_metadata
     findings = (
-        scan_danger(core.root_node, str(path), source) if enable_danger_rules else []
+        scan_danger(core.root_node, str(path)) if enable_danger_rules else []
     )
     if enable_danger_rules:
         findings.extend(scan_bad_certificate_callbacks(core))
