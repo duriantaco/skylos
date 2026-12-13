@@ -21,17 +21,40 @@ from . import (
     unbounded_input,
 )
 from ._security_bindings import (
+    FIXED_ITEMS,
+    NUMBER,
+    NUMBER_TEXT,
     SYMBOLIC,
     UNKNOWN,
     State,
     Value,
     bind_http_return,
     joined,
+    merged,
     unwrap,
     use_bindings,
 )
 from .core import RUST_LANG, _get_parser, _is_test_path
 from .syntax import parse_rust_source
+from .value_facts import (
+    allowed,
+    computed,
+    fixed,
+    joined_path,
+    leading_text,
+    literal_folder,
+    lone_number,
+    matched,
+    number,
+    pattern_part,
+    proven,
+    released,
+    url_authority,
+)
+from .value_flow import ValueFlow
+from .value_guards import literal_pattern, settled_conditions
+from .value_macros import defined_macros
+from .value_types import declared_number
 from .web_model import (
     ACTIX_REDIRECT_BUILDERS,
     GLOB_EXPORTS,
@@ -404,7 +427,7 @@ class _ScopeAttributes:
             guards, unsupported = frozenset(), False
 
 
-class _SecurityFlow(_ScopeAttributes):
+class _SecurityFlow(ValueFlow, _ScopeAttributes):
     def __init__(
         self,
         root,
@@ -449,7 +472,10 @@ class _SecurityFlow(_ScopeAttributes):
             for key, params in self.summaries_in.items()
         }
         self.functions = []
+        self.loop_exits = []
+        self.local_macros = defined_macros(root) if b"macro_rules!" in source else set()
         self.local_functions = {}
+        self.trait_signatures = set()
         self.index_functions(root, None)
 
     def field(self, node, name):
@@ -467,6 +493,8 @@ class _SecurityFlow(_ScopeAttributes):
                 body = self.field(child, "body")
                 if body is not None:
                     self.index_functions(body, None)
+            elif child.type == "function_signature_item":
+                self.trait_signatures.add(self.text(self.field(child, "name")))
             elif child.type == "impl_item":
                 body = self.field(child, "body")
                 if body is not None:
@@ -575,6 +603,7 @@ class _SecurityFlow(_ScopeAttributes):
     def declarations(self, node, state):
         # Rust items (including use declarations) apply throughout their scope.
         local_names = set()
+        constants = {}
         structs = {}
         for child, conditional in self.scope_statements(node):
             if child.type in _ITEMS:
@@ -596,16 +625,20 @@ class _SecurityFlow(_ScopeAttributes):
                         value = Value(kind="local_struct")
                         structs[ident] = child
                     elif (
-                        child.type == "const_item"
+                        child.type in {"const_item", "static_item"}
                         and not conditional
                         and ident not in local_names
                     ):
                         initializer = self.field(child, "value")
                         if (
-                            initializer is not None
+                            child.type == "const_item"
+                            and initializer is not None
                             and initializer.type == "boolean_literal"
                         ):
                             value = tls.literal(initializer)
+                        else:
+                            value = Value(kind="local_constant")
+                            constants[ident] = child
                     state.bind(ident, value)
                     local_names.add(ident)
         if self.siblings and node == self.root:
@@ -658,6 +691,7 @@ class _SecurityFlow(_ScopeAttributes):
         for name, apis in provided.items():
             api = next(iter(apis)) if len(apis) == 1 else None
             state.bind(name, Value(api=api) if api else UNKNOWN)
+        self.bind_constants(constants, state)
         self.bind_struct_path_fields(structs, state)
 
     def bind_struct_path_fields(self, structs, state):
@@ -859,17 +893,13 @@ class _SecurityFlow(_ScopeAttributes):
                 if api in {"reqwest::Client", "reqwest::blocking::Client"}
                 else None
             )
-            state.bind_value(
-                name,
-                Value(
-                    sources=sources | symbolic,
-                    kind=kind,
-                    cleared=(
-                        frozenset({_D211}) if api in _SQL_SAFE_PRIMITIVES else frozenset()
-                    ),
-                    http_transport=http_transport,
-                ),
+            value = Value(
+                sources=sources | symbolic, kind=kind, http_transport=http_transport
             )
+            number_prefix = declared_number(type_node, state)
+            if number_prefix is not None or api in _SQL_SAFE_PRIMITIVES:
+                value = number(value, number_prefix or "")
+            state.bind_value(name, value)
         self.return_values.append([])
         self.functions.append(node)
         self.deferred_effects.append(None)
@@ -1095,14 +1125,7 @@ class _SecurityFlow(_ScopeAttributes):
         if node.type == "tuple_pattern" and value.kind == sql.POSTGRES_CONNECTION_PAIR:
             self._bind_postgres_connection(node, value, state)
             return
-        if node.type == "tuple_struct_pattern":
-            type_node = self.field(node, "type")
-            if (
-                value.kind == "path_component"
-                and type_node is not None
-                and state.resolve(self.text(type_node)) == "std::path::Component::Normal"
-            ):
-                value = replace(value, kind="basename", contained=True)
+        value = self._taken_apart(node, value, state)
         for index, child in enumerate(node.children):
             if child.is_named and node.field_name_for_child(index) not in {
                 "type",
@@ -1110,6 +1133,21 @@ class _SecurityFlow(_ScopeAttributes):
                 "name",
             }:
                 self.bind_pattern(child, value, state)
+
+    def _taken_apart(self, node, value, state):
+        """What the parts of a pattern hold when ``node`` matches ``value``."""
+        if node.type == "captured_pattern" and literal_pattern(node.named_children[-1]):
+            return allowed(value)
+        if node.type != "tuple_struct_pattern":
+            return value
+        variant = self.text(self.field(node, "type"))
+        value = pattern_part(value, variant)
+        if (
+            value.kind == "path_component"
+            and state.resolve(variant) == "std::path::Component::Normal"
+        ):
+            return replace(value, kind="basename", contained=True)
+        return value
 
     def _bind_postgres_connection(self, node, value, state):
         fields = [
@@ -1141,7 +1179,7 @@ class _SecurityFlow(_ScopeAttributes):
                     for index, frame in enumerate(state.frames):
                         for name, after in frame.items():
                             prior = before.frames[index].get(name, before.get(name))
-                            frame[name] = joined([prior, after])
+                            frame[name] = merged([prior, after])
                 else:
                     state.frames = before.frames
                 # The statement can be absent in another feature selection.
@@ -1161,6 +1199,7 @@ class _SecurityFlow(_ScopeAttributes):
             value = self.expression(initializer, state)
             type_node = self.field(node, "type")
             if type_node is not None:
+                value = self.declared_value(value, type_node, state)
                 fs_kind = self.fs_type_kind(type_node, state)
                 if fs_kind or value.kind in permissions.FS_TYPES:
                     value = replace(value, kind=fs_kind)
@@ -1192,12 +1231,15 @@ class _SecurityFlow(_ScopeAttributes):
             return value, True
         if kind == "assignment_expression":
             value = self.expression(self.field(node, "right"), state)
-            left = self.field(node, "left")
-            if left is not None and left.type == "identifier":
-                state.assign(self.text(left), replace(value, kind=None) if (value.kind or "").startswith("rust_fixed_bytes_") else value)
-            else:
-                self.assign_request_url(left, value, state)
+            self.assign_value(self.field(node, "left"), value, state)
             return value, True
+        if kind == "compound_assignment_expr":
+            return self.compound_assignment(node, state), True
+        if kind in {"break_expression", "continue_expression"}:
+            value = joined(
+                self.expression(child, state) for child in node.named_children
+            )
+            return value, not self.jumps(node, state)
         if kind == "return_expression":
             value = joined(
                 self.expression(child, state) for child in node.named_children
@@ -1212,39 +1254,48 @@ class _SecurityFlow(_ScopeAttributes):
         if kind == "match_expression":
             return self.match(node, state)
         if kind in {"while_expression", "for_expression", "loop_expression"}:
-            before, branch = state.copy(), state.copy()
-            condition = self.expression(self.field(node, "condition"), branch)
-            if kind == "while_expression" and condition == tls.FALSE:
-                return UNKNOWN, True
-            value = self.expression(self.field(node, "value"), branch)
-            if (
-                kind == "for_expression"
-                and value.kind == sql.MAPPED_ROWS
-                and not value.items
-            ):
-                self.sql_result(node, replace(value, kind=sql.EXECUTED + sql.MAPPED_ROWS + "::next"), branch)
-            branch.frames.append({})
-            self.bind_pattern(
-                self.field(node, "pattern"),
-                replace(
-                    value,
-                    kind="path_component" if value.kind == "path_components" else None,
-                    api=None,
-                    canonical=False,
-                    contained=False,
-                ),
-                branch,
-            )
-            self.block(self.field(node, "body"), branch)
-            branch.frames.pop()
-            state.merge([before, branch])
+            self.loop(node, state)
             return UNKNOWN, True
         if kind == "function_item":
             self.function(node, state)
             return UNKNOWN, True
         if kind in _ITEMS or kind == "use_declaration":
             return UNKNOWN, True
-        return self.expression(node, state), True
+        return self.expression(node, state), not self.never_returns(node, state)
+
+    def loop_pass(self, node, state):
+        """Run a loop body once. Returns whether its end is reached, or None for
+        a condition that is always false."""
+        condition = self.field(node, "condition")
+        bound = self.bound_conditions(condition, state)
+        if not bound and self.expression(condition, state) == tls.FALSE:
+            return None
+        value = self.expression(self.field(node, "value"), state)
+        if (
+            node.type == "for_expression"
+            and value.kind == sql.MAPPED_ROWS
+            and not value.items
+        ):
+            rows = replace(value, kind=sql.EXECUTED + sql.MAPPED_ROWS + "::next")
+            self.sql_result(node, rows, state)
+        state.frames.append({})
+        self.bind_pattern(self.field(node, "pattern"), self.loop_item(value), state)
+        for pattern, part in bound:
+            self.bind_pattern(pattern, matched(part), state)
+        self.narrow(condition, True, state)
+        _value, continuing = self.block(self.field(node, "body"), state)
+        state.frames.pop()
+        return continuing
+
+    def bound_conditions(self, condition, state):
+        """(pattern, value) of every ``let`` in a condition."""
+        return [
+            (
+                self.field(item, "pattern"),
+                self.expression(self.field(item, "value"), state),
+            )
+            for item in self.let_conditions(condition)
+        ]
 
     def let_conditions(self, condition):
         """``if let P = v`` and ``if let P = v && let Q = w`` conditions."""
@@ -1266,13 +1317,7 @@ class _SecurityFlow(_ScopeAttributes):
             ):
                 tokens = next((child for child in condition.named_children if child.type == "token_tree"), None)
                 unix_condition = permissions.unix_cfg(self.cfg_key(tokens)[1:-1])
-        bound = [
-            (
-                self.field(item, "pattern"),
-                self.expression(self.field(item, "value"), state),
-            )
-            for item in self.let_conditions(condition)
-        ]
+        bound = self.bound_conditions(condition, state)
         condition_value = UNKNOWN if bound else self.expression(condition, state)
         alternatives, values = [], []
         for truth, body in [
@@ -1297,18 +1342,9 @@ class _SecurityFlow(_ScopeAttributes):
             if truth and bound:
                 branch.frames.append({})
                 for pattern, value in bound:
-                    self.bind_pattern(
-                        pattern,
-                        replace(
-                            value,
-                            kind=value.kind if value.kind == "path_component" else None,
-                            api=None,
-                            canonical=False,
-                            contained=False,
-                        ),
-                        branch,
-                    )
+                    self.bind_pattern(pattern, matched(value), branch)
             self.containment(condition, truth, branch)
+            self.narrow(condition, truth, branch)
             if body is not None and body.type == "else_clause":
                 body = body.named_children[-1] if body.named_children else None
             value, continuing = (
@@ -1321,10 +1357,11 @@ class _SecurityFlow(_ScopeAttributes):
                 values.append(value)
         if alternatives:
             state.merge(alternatives)
-        return sql.join_strings(values), bool(alternatives)
+        return merged(values), bool(alternatives)
 
     def match(self, node, state):
-        subject = self.expression(self.field(node, "value"), state)
+        subject_node = self.field(node, "value")
+        subject = matched(self.expression(subject_node, state))
         body = self.field(node, "body")
         alternatives, values = [], []
         for arm in body.named_children if body is not None else ():
@@ -1333,18 +1370,8 @@ class _SecurityFlow(_ScopeAttributes):
             branch = state.copy()
             branch.frames.append({})
             pattern = self.field(arm, "pattern")
-            self.bind_pattern(
-                pattern,
-                replace(
-                    subject,
-                    kind=subject.kind if subject.kind == "path_component" else None,
-                    api=None,
-                    canonical=False,
-                    contained=False,
-                ),
-                branch,
-            )
-            self.expression(self.field(pattern, "condition"), branch)
+            self.bind_pattern(pattern, subject, branch)
+            self.narrow_arm(subject_node, pattern, branch)
             value, continuing = self.statement(self.field(arm, "value"), branch)
             branch.frames.pop()
             if continuing:
@@ -1352,7 +1379,7 @@ class _SecurityFlow(_ScopeAttributes):
                 values.append(value)
         if alternatives:
             state.merge(alternatives)
-        return sql.join_strings(values), bool(alternatives)
+        return merged(values), bool(alternatives)
 
     def invalidate_path(self, node, state):
         # Invalidating at the escape point also covers a subsequently stored
@@ -1376,6 +1403,8 @@ class _SecurityFlow(_ScopeAttributes):
                 state.assign(self.text(node), replace(old, kind=None))
             if sql.mutable_sql_value(old):
                 state.assign(self.text(node), replace(old, kind=None, password_write=None))
+            elif proven(old) and old.kind not in {tls.BOOLEAN, tls.PARAMETER}:
+                state.assign(self.text(node), released(old))
             if old.kind == "path":
                 state.assign(
                     self.text(node),
@@ -1427,35 +1456,24 @@ class _SecurityFlow(_ScopeAttributes):
         if node.type == "unary_expression" and self.text(node).lstrip().startswith("!"):
             self.containment(node.named_children[-1], not truth, state)
             return
-        callee = self.field(node, "function")
-        if truth and node.type == "call_expression" and self.validator(callee):
-            # ``if !is_valid_domain(domain) { return ..; }``: past the guard,
-            # the checked values passed a predicate the project wrote for them.
-            arguments = self.field(node, "arguments")
-            for argument in arguments.named_children if arguments is not None else ():
-                while argument.type in {
-                    "reference_expression",
-                    "parenthesized_expression",
-                }:
-                    inner = self.field(argument, "value") or next(
-                        iter(argument.named_children), None
-                    )
-                    if inner is None:
-                        break
-                    argument = inner
-                if argument.type == "identifier":
-                    name = self.text(argument)
-                    value = state.get(name)
-                    state.assign(
-                        name, replace(value, cleared=value.cleared | _VALIDATED)
-                    )
+        if node.type == "binary_expression":
+            # Both sides of ``a && b`` hold when it is true, and neither side
+            # of ``a || b`` holds when it is false.
+            if self.text(self.field(node, "operator")) == ("&&" if truth else "||"):
+                self.containment(self.field(node, "left"), truth, state)
+                self.containment(self.field(node, "right"), truth, state)
             return
-        if (
-            not truth
-            or node.type != "call_expression"
-            or callee is None
-            or callee.type != "field_expression"
-        ):
+        if node.type == "let_chain" and truth:
+            for part in settled_conditions(node):
+                self.containment(part, True, state)
+            return
+        if not truth or node.type != "call_expression":
+            return
+        callee = self.field(node, "function")
+        if self.validator(callee):
+            self.accept_arguments(node, state)
+            return
+        if callee is None or callee.type != "field_expression":
             return
         receiver = self.field(callee, "value")
         arguments = self.field(node, "arguments")
@@ -1472,9 +1490,19 @@ class _SecurityFlow(_ScopeAttributes):
         if value.kind == "path" and value.canonical and self.trusted_root(root):
             state.assign(name, replace(value, contained=True))
 
+    def accept_arguments(self, node, state):
+        """``if !is_valid_domain(domain) { return ..; }``: past the guard, the
+        checked values passed a predicate the project wrote for them."""
+        for argument in self.argument_nodes(node):
+            argument = self._unwrap_ref_or_paren(argument)
+            if argument.type == "identifier":
+                name = self.text(argument)
+                value = state.get(name)
+                state.assign(name, replace(value, cleared=value.cleared | _VALIDATED))
+
     @staticmethod
     def trusted_root(root):
-        return (
+        return literal_folder(root) or (
             root.kind == "path"
             and root.canonical
             and not root.sources
@@ -1516,9 +1544,20 @@ class _SecurityFlow(_ScopeAttributes):
             if operand.kind == tls.BOOLEAN:
                 return tls.inverted(operand)
             return replace(operand, kind=None, api=None, literal=None, canonical=False, contained=False)
+        if kind == "unary_expression":
+            return self.unary_value(node, state)
         if kind == "async_block":
             body = next((c for c in node.named_children if c.type == "block"), None)
-            return self.deferred_body(body, state.copy())
+            captured = state.copy()
+            future = self.deferred_body(body, captured)
+            self.absorb(captured, state)
+            return future
+        if kind in {"integer_literal", "float_literal", "char_literal"}:
+            return self.literal(node)
+        if kind == "tuple_expression":
+            return self.tuple_value(node, state)
+        if kind == "type_cast_expression":
+            return self.cast(node, state)
         if kind == "identifier":
             return state.get(self.text(node))
         if kind == "scoped_identifier":
@@ -1547,28 +1586,18 @@ class _SecurityFlow(_ScopeAttributes):
             "if_expression",
             "match_expression",
             "assignment_expression",
+            "compound_assignment_expr",
         }:
             return self.statement(node, state)[0]
-        if (
-            kind == "binary_expression"
-            and self.text(self.field(node, "operator")) == "+"
-        ):
-            left = self.expression(self.field(node, "left"), state)
-            right = self.expression(self.field(node, "right"), state)
-            combined = sql.join_strings([left, right])
-            return replace(
-                combined,
-                kind=combined.kind if combined.kind in sql.TEXT_KINDS else None,
-                api=None,
-                literal=None,
-                canonical=False,
-                contained=False,
-            )
+        if kind == "binary_expression":
+            return self.operation(node, state)
         if kind == "array_expression":
             items = tuple(
                 self.expression(child, state) for child in node.named_children
             )
-            return replace(joined(items), items=items)
+            value = replace(joined(items), items=items)
+            listed = bool(items) and all(fixed(item) for item in items)
+            return replace(value, kind=FIXED_ITEMS) if listed else value
         if kind == "closure_expression":
             # A definition is not execution. Captured values remain available
             # for checking its body, but writes cannot alter the outer state.
@@ -1581,6 +1610,7 @@ class _SecurityFlow(_ScopeAttributes):
             body = self.field(node, "body")
             if params is not None and not params.named_children:
                 future = self.deferred_body(body, closure)
+                self.absorb(closure, state)
                 is_async = any(token.type == "async" for token in node.children)
                 return replace(
                     future,
@@ -1606,6 +1636,7 @@ class _SecurityFlow(_ScopeAttributes):
                 returned = joined([tail, *self.return_values[-1]])
             finally:
                 self.return_values.pop()
+            self.absorb(closure, state)
             # A bounded source summary is not a path restriction, provider
             # identity, or authorization to apply the closure's writes outside.
             return Value(kind="closure", return_sources=returned.sources)
@@ -1620,6 +1651,10 @@ class _SecurityFlow(_ScopeAttributes):
             for index in indexes:
                 self.expression(index, state)
             value = self.expression(base, state)
+            if len(indexes) == 1 and self.text(indexes[0]) == "..":
+                return value
+            if fixed(value):
+                return self.loop_item(value)
             return replace(
                 value,
                 kind=sql.TEXT if value.kind == _STRING_MAP else None,
@@ -1649,17 +1684,11 @@ class _SecurityFlow(_ScopeAttributes):
                 and field in owner.path_fields
             ):
                 return Value(kind="path", server_path=True)
-            value = joined((owner, UNKNOWN))
-        else:
-            value = joined(self.expression(child, state) for child in node.named_children)
-        return replace(
-            value,
-            kind=None,
-            api=None,
-            literal=None,
-            canonical=False,
-            contained=False,
-            server_path=False,
+            if fixed(owner):
+                return owner
+            return self.unmodelled([owner, UNKNOWN])
+        return self.unmodelled(
+            [self.expression(child, state) for child in node.named_children]
         )
 
     _FORMAT_MACROS = frozenset({"std::format", "std::format_args"})
@@ -1669,6 +1698,9 @@ class _SecurityFlow(_ScopeAttributes):
         value = joined(self.expression(child, state) for child in node.named_children)
         api = state.resolve(self.text(self.field(node, "macro")))
         tokens = next((c for c in node.named_children if c.type == "token_tree"), None)
+        items = self.fixed_list(node, state)
+        if items is not None:
+            return items
         if tokens is not None and api in sensitive.LOG_MACROS:
             if sensitive.logs_secret(api, tokens, state):
                 self.sensitive_finding(
@@ -1690,16 +1722,33 @@ class _SecurityFlow(_ScopeAttributes):
                         f"{api}! displays decoded request text directly in a log message. Escape line breaks before writing a text log.",
                     ),
                 )
-        if tokens is not None and api in self._FORMAT_MACROS | self._WRITE_MACROS:
+        formatted = None
+        if tokens is not None:
+            formatted = self.macro_text(node, api, tokens, value, state)
+        return formatted or replace(
+            computed(value, [value]),
+            kind=None,
+            api=None,
+            canonical=False,
+            contained=False,
+        )
+
+    def macro_text(self, node, api, tokens, value, state):
+        """The string of ``format!``, or None after the effects of any other
+        macro."""
+        writer = api in self._WRITE_MACROS
+        if writer or api in self._FORMAT_MACROS:
             formatted = self.formatted(
-                node, tokens.children[1:-1], state, writer=api in self._WRITE_MACROS
+                node, tokens.children[1:-1], state, writer=writer
             )
-            if formatted is not None and api in self._FORMAT_MACROS:
+            if not writer:
                 return formatted
-        elif tokens is not None:
-            # ``json!({"d": format!(..)})``: formats inside other macros.
-            self.token_value(tokens.children[1:-1], state)
-        return replace(value, kind=None, api=None, canonical=False, contained=False)
+            self.write_into(tokens, formatted or value, state)
+            return None
+        # ``json!({"d": format!(..)})``: formats inside other macros.
+        self.token_value(tokens.children[1:-1], state)
+        self.macro_changes(node, tokens, state)
+        return None
 
     def formatted(self, node, tokens, state, *, writer=False):
         """The string a ``format!``-family macro builds, and its sinks: HTML
@@ -1765,8 +1814,11 @@ class _SecurityFlow(_ScopeAttributes):
                 value = state.get(name)
             else:
                 value = UNKNOWN
-            if format_spec and value.kind in sql.TEXT_KINDS:
-                value = replace(value, kind=None)
+            if format_spec:
+                changed = value.kind in sql.TEXT_KINDS | {NUMBER, NUMBER_TEXT}
+                value = replace(
+                    value, kind=None if changed else value.kind, literal=None
+                )
             if format_spec and value.kind == sensitive.EXPOSED:
                 value = replace(value, kind=None)
             parts.append(("".join(literal), value))
@@ -1774,7 +1826,8 @@ class _SecurityFlow(_ScopeAttributes):
             index = end + 1
         tail = "".join(literal)
         inserted = joined(value for _text, value in parts) if parts else UNKNOWN
-        if not parts or fixes_host(parts[0][0]) or fixes_relative_origin(parts[0][0]):
+        prefix = leading_text(parts)
+        if not parts or fixes_host(prefix) or fixes_relative_origin(prefix):
             host = UNKNOWN
         elif not parts[0][0]:
             following = parts[1][0] if len(parts) > 1 else tail
@@ -1795,7 +1848,9 @@ class _SecurityFlow(_ScopeAttributes):
             )
         return replace(
             inserted,
-            kind=sql.formatted_kind(parts, inserted),
+            kind=NUMBER_TEXT
+            if lone_number(parts, tail)
+            else sql.formatted_kind(parts),
             secret_in_url=transport.exposed_url(parts),
             interpolated_request_pattern=(
                 bool(parts)
@@ -1809,10 +1864,6 @@ class _SecurityFlow(_ScopeAttributes):
             contained=False,
             host=host,
         )
-
-    @staticmethod
-    def rendered_string_length(value):
-        return Value(sources=value.sources, cleared=value.cleared | {_D211, _D228})
 
     def format_argument(self, tokens, state):
         # Macro arguments arrive as flat tokens. Only the entire expression
@@ -1831,7 +1882,10 @@ class _SecurityFlow(_ScopeAttributes):
         ):
             receiver = state.get(self.text(tokens[0]))
             if receiver.kind in sql.TEXT_KINDS and not receiver.items:
-                return self.rendered_string_length(receiver)
+                return number(receiver)
+        computed_number = self.number_argument(tokens, state)
+        if computed_number is not None:
+            return computed_number
         value = self.token_value(tokens, state)
         if value.kind in {sensitive.SECRET, sensitive.EXPOSED}:
             return replace(
@@ -1885,7 +1939,9 @@ class _SecurityFlow(_ScopeAttributes):
                     index = end + 1
                     continue
                 if len(names) == 1:
-                    values.append(state.get(names[0]))
+                    values.append(
+                        self.argument_source(names[0], state, alone=count == 1)
+                    )
                 index = end
                 continue
             if token.type == "token_tree":
@@ -2042,7 +2098,7 @@ class _SecurityFlow(_ScopeAttributes):
     def redirect_sink(self, node, value, description, state):
         """An HTTP redirect destination (D230). Only the part that chooses the
         redirect origin/host counts."""
-        target = value.host if value.host is not None else value
+        target = url_authority(value)
         self.sink(
             _D230,
             f"Request data controls an HTTP redirect destination ({description}); "
@@ -2136,7 +2192,7 @@ class _SecurityFlow(_ScopeAttributes):
         """The URL of an outbound HTTP request (D216). Only the part that
         chooses the host counts: request data after a fixed
         ``scheme://host/`` is not server-side request forgery."""
-        url = value.host if value.host is not None else value
+        url = url_authority(value)
         self.sink(
             _D216,
             f"Request data chooses the URL of an outbound HTTP request "
@@ -2495,7 +2551,7 @@ class _SecurityFlow(_ScopeAttributes):
                 source = self.expression(self.field(member, "value"), state)
                 if source.kind == tls.INPUT_LINE and not source.items:
                     return Value(kind="result_" + tls.BOOLEAN)
-                return replace(
+                return self.parsed_value(source, type_args, state) or replace(
                     source,
                     kind=None,
                     api=None,
@@ -2514,6 +2570,12 @@ class _SecurityFlow(_ScopeAttributes):
                     return config
             buffer = tls.stdin_buffer(receiver, method, arg_nodes, state)
             args = [self.expression(arg, state) for arg in arg_nodes]
+            if method == "parse" and not args:
+                parsed = self.parsed_value(receiver, type_args, state)
+                if parsed is not None:
+                    return parsed
+            if method == "collect" and not args:
+                receiver = self.collected_value(receiver, type_args, state)
             if receiver.kind in _bincode.OPTION_KINDS:
                 bincode_options = _bincode.options_method(receiver, method, args, arg_nodes)
                 if bincode_options is not None:
@@ -2532,6 +2594,9 @@ class _SecurityFlow(_ScopeAttributes):
             targets = self.local_targets(callee, True, state)
             if targets:
                 returned = self.local_call(node, targets, args, state)
+                if returned is not None:
+                    return returned
+                returned = self.helper_number(targets, args, state)
                 if returned is not None:
                     return returned
             return self.method(node, receiver_node, receiver, method, args, state)
@@ -2594,8 +2659,14 @@ class _SecurityFlow(_ScopeAttributes):
                 returned = self.local_call(node, targets, args, state)
                 if returned is not None:
                     return returned
+                returned = self.helper_number(targets, args, state)
+                if returned is not None:
+                    return returned
         else:
             self.library_calls.add((node.start_byte, node.end_byte))
+        built = self.constructed_value(callee, api, args, state)
+        if built is not None:
+            return built
         response = self._response_builder(api, arg_nodes, state)
         if response is not None:
             return response
@@ -2791,7 +2862,8 @@ class _SecurityFlow(_ScopeAttributes):
                 server_path=combined.kind == "path" and combined.server_path,
             )
         if api == "std::string::String::from":
-            return combined if combined.kind in sql.TEXT_KINDS else replace(combined, kind="string")
+            kept = sql.TEXT_KINDS | {NUMBER_TEXT}
+            return combined if combined.kind in kept else replace(combined, kind="string")
         if self.stored_data(self.text(callee), arg_nodes):
             return UNKNOWN
         # Unknown calls may mutate a borrowed path after its guard.
@@ -2812,7 +2884,7 @@ class _SecurityFlow(_ScopeAttributes):
                         ),
                     )
         return replace(
-            combined,
+            computed(combined, args),
             kind=None,
             api=None,
             literal=None,
@@ -3301,17 +3373,10 @@ class _SecurityFlow(_ScopeAttributes):
                 )
         if sql_result is not None:
             return self.sql_result(node, sql_result, state)
+        result = self.method_value(receiver_node, receiver, name, args, state)
+        if result is not None and not self.stored_data(name, self.argument_nodes(node)):
+            return result
         if receiver.kind in sql.TEXT_KINDS:
-            if name == "len" and not args and not receiver.items:
-                return self.rendered_string_length(receiver)
-            if not args and name in {
-                "as_str",
-                "as_ref",
-                "to_string",
-                "to_owned",
-                "clone",
-            }:
-                return receiver
             if receiver_node.type == "identifier" and name not in {
                 "len",
                 "is_empty",
@@ -3425,8 +3490,6 @@ class _SecurityFlow(_ScopeAttributes):
             and receiver.kind.startswith(("result_", "option_"))
         ):
             return unwrap(receiver)
-        if name == "map_err" and receiver.kind == "result_path" and len(args) == 1:
-            return receiver
         if receiver.kind in {cookies.ACTIX, _HTTP_RESPONSE_BUILDER}:
             result = self._response_method(node, receiver_node, receiver, name, arg_nodes, state)
             if result is not None:
@@ -3510,6 +3573,9 @@ class _SecurityFlow(_ScopeAttributes):
                 return replace(
                     combined, kind="path", canonical=False, contained=restricted,
                     server_path=False,
+                    literal=joined_path(receiver, args[0])
+                    if name == "join" and args
+                    else None,
                 )
             if name in {"push", "set_file_name", "set_extension"}:
                 if args:
@@ -3578,7 +3644,7 @@ class _SecurityFlow(_ScopeAttributes):
             if name in {"spawn", "output", "status"}:
                 return UNKNOWN
         if (
-            receiver.kind in {"string", "basename"}
+            receiver.kind == "basename"
             and name in {"as_str", "to_string", "to_owned", "clone"}
             and not args
         ):
@@ -3586,7 +3652,7 @@ class _SecurityFlow(_ScopeAttributes):
         if self.stored_data(name, arg_nodes):
             return UNKNOWN
         return replace(
-            combined,
+            computed(combined, [receiver, *args]),
             kind=None,
             api=None,
             literal=None,
@@ -3858,11 +3924,13 @@ def drop_non_unix_permission_reviews(findings, project, scope, errors):
 
 
 def _dedupe_findings(findings: list[dict]) -> list[dict]:
-    seen = set()
-    result = []
+    """One finding per rule and line. Request data that reaches a sink on a
+    later pass of a loop replaces the review item of an earlier pass."""
+    kept = {}
     for finding in findings:
         key = (finding["rule_id"], finding["file"], finding["line"])
-        if key not in seen:
-            seen.add(key)
-            result.append(finding)
-    return result
+        if key not in kept or (
+            "review_item" in kept[key] and "review_item" not in finding
+        ):
+            kept[key] = finding
+    return list(kept.values())

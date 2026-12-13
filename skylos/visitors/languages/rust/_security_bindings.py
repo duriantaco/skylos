@@ -62,6 +62,15 @@ class Value:
 SYMBOLIC = "param#"
 REQUEST = "request:"
 REQUEST_TEXT = "rust_request_string"
+REMOTE_TEXT = "reqwest_response_text"
+EMPTY_TEXT = "rust_empty_string_buffer"
+STRING = "string"
+# Content fixed when the program was written: one item, or a collection of them.
+FIXED = "rust_fixed"
+FIXED_ITEMS = "rust_fixed_items"
+NUMBER = "rust_number"
+NUMBER_TEXT = "rust_number_text"
+STRING_KINDS = frozenset({REQUEST_TEXT, REMOTE_TEXT, EMPTY_TEXT, STRING, NUMBER_TEXT})
 UNKNOWN = Value()
 
 
@@ -130,6 +139,28 @@ def joined(values):
         shell_switch=any(v.shell_switch for v in values),
         items=items,
     )
+
+
+def string_kind(values):
+    """The kind of a string made from ``values``, keeping the least trusted
+    text any of them can contribute."""
+    kinds = {value.kind for value in values}
+    for kind in (REMOTE_TEXT, REQUEST_TEXT):
+        if kind in kinds:
+            return kind
+    return STRING
+
+
+def merged(values):
+    """What a variable holds where the branches that set it meet. All of them
+    have one type, so text stays text when only some branches know its origin."""
+    values = tuple(values)
+    result = joined(values)
+    if result.kind is None and all(
+        value.kind in STRING_KINDS | {FIXED} and not value.items for value in values
+    ):
+        return replace(result, kind=string_kind(values))
+    return result
 
 
 def bind_http_return(template, function_key, arguments, *, use_host=True):
@@ -236,6 +267,11 @@ KNOWN_CRATES = frozenset(
         "serde_json",
         "log",
         "tracing",
+        "phf",
+        "once_cell",
+        "anyhow",
+        "eyre",
+        "color_eyre",
         "md5",
         "digest",
         "aes_gcm",
@@ -362,7 +398,7 @@ class State:
     def merge(self, branches):
         for index, frame in enumerate(self.frames):
             for name in frame:
-                frame[name] = joined(
+                frame[name] = merged(
                     branch.frames[index].get(name, UNKNOWN) for branch in branches
                 )
 

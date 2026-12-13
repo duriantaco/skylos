@@ -4,6 +4,7 @@ from dataclasses import replace
 
 from . import transport
 from ._security_bindings import Value
+from .value_facts import url_authority
 from .web_model import HTTP_VERBS
 
 TYPES = {
@@ -109,7 +110,7 @@ def has_dispatch(via):
 def destination(value, kind):
     # Project onto the authority when the string formatter identified it.
     # Request bodies, headers and query parameters never contribute URL facts.
-    host = value.host if value.host is not None else value
+    host = url_authority(value)
     secret = value.secret_in_url and value.kind in (
         REQUESTS | REQUEST_BUILDERS | {"string"}
     )

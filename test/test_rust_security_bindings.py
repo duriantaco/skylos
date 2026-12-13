@@ -315,13 +315,19 @@ def test_only_unmodified_exact_guarded_path_is_restricted(tmp_path, change, expe
     assert (("SKY-D215", 7) in identities) == expected
 
 
+def test_literal_folder_contains_a_canonical_path(tmp_path):
+    guard = 'let root = Path::new("/srv/data"); if !selected.starts_with(&root) { return; }'
+    findings = scan(tmp_path, guarded_source("", guard))
+    assert "SKY-D215" not in {finding["rule_id"] for finding in findings}
+
+
 @pytest.mark.parametrize(
     "guard",
     [
         'if !selected.starts_with(&root) { let _ = "ignored"; }',
         "if flag { if !selected.starts_with(&root) { return; } }",
         "if !Path::new(&input).starts_with(&root) { return; }",
-        'let root = Path::new("/srv/data"); if !selected.starts_with(&root) { return; }',
+        'let root = Path::new("/"); if !selected.starts_with(&root) { return; }',
         "let root = std::fs::canonicalize(&input).unwrap(); if !selected.starts_with(&root) { return; }",
     ],
 )

@@ -174,39 +174,7 @@
     }
   },
   "known_wrong": {
-    "missed": [
-      "run_sql/pushed",
-      "run_sql/set_in_branch",
-      "run_sql/trimmed"
-    ],
-    "false_alarm": [
-      "fetch_url/allowlist_inside",
-      "fetch_url/allowlist_return",
-      "fetch_url/lookup_with_default",
-      "fetch_url/number",
-      "fetch_url/number_or_return",
-      "read_file/allowlist_inside",
-      "read_file/allowlist_return",
-      "read_file/lookup_with_default",
-      "read_file/number",
-      "read_file/number_or_return",
-      "read_in_folder/allowlist_inside",
-      "read_in_folder/allowlist_return",
-      "read_in_folder/lookup_with_default",
-      "read_in_folder/number",
-      "read_in_folder/number_or_return",
-      "redirect/allowlist_inside",
-      "redirect/allowlist_return",
-      "redirect/lookup_with_default",
-      "redirect/number",
-      "redirect/number_or_return",
-      "run_shell/allowlist_inside",
-      "run_shell/allowlist_return",
-      "run_shell/lookup_with_default",
-      "run_shell/number",
-      "run_shell/number_or_return",
-      "run_sql/allowlist_inside",
-      "run_sql/allowlist_return"
-    ]
+    "missed": [],
+    "false_alarm": []
   }
 }
