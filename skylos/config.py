@@ -1224,6 +1224,9 @@ def printable_text(value) -> str:
 
 
 _NOQA_RE = re.compile(r"#\s*noqa\b(?::\s*([^#]+))?", re.IGNORECASE)
+_NOQA_SKYLOS_CODES_RE = re.compile(
+    r"(?:[A-Z]+\d+\s*,\s*)*skylos(?=[\s,]|$)", re.IGNORECASE
+)
 _SKYLOS_IGNORE_RE = re.compile(
     r"#\s*skylos\s*:\s*ignore\b(?:\s*\[([^\]]*)\]|(?!\s*\[))",
     re.IGNORECASE,
@@ -1285,23 +1288,12 @@ class InlineIgnoreLines(set):
         return (type(self), (set(self), self.bare_noqa_lines))
 
 
-def _noqa_names_skylos(match) -> bool:
-    """True for a noqa comment that lists skylos among its codes.
-
-    Linters accept "# noqa:skylos" and "# noqa: E501, skylos" as well as
-    "# noqa: skylos", so read the leading code list rather than one spelling.
-    The list ends at the first token that is not a code, so prose after it
-    ("# noqa: BLE001 - Skylos flags this") does not count.
-    """
-    codes = match.group(1) if match else None
-    if codes is None:
-        return False
-    for token in re.split(r"[\s,]+", codes.strip()):
-        if token.lower() == "skylos":
-            return True
-        if not re.fullmatch(r"[A-Za-z]+\d+", token):
-            return False
-    return False
+def _noqa_names_skylos(line: str) -> bool:
+    """A space can start a reason, so only a comma continues a noqa code list."""
+    return any(
+        _NOQA_SKYLOS_CODES_RE.match(match.group(1) or "")
+        for match in _NOQA_RE.finditer(line)
+    )
 
 
 def _collect_ignore_lines(
@@ -1341,14 +1333,16 @@ def _collect_ignore_lines(
                 ignore_lines.add(i + 1)
             continue
 
-        match = _NOQA_RE.search(line)
-        if "pragma: no skylos" in line_lower or _noqa_names_skylos(match):
+        if "skylos" in line_lower and (
+            "pragma: no skylos" in line_lower or _noqa_names_skylos(line)
+        ):
             ignore_lines.add(i)
             stripped = line.strip()
             if stripped.startswith("@"):
                 ignore_lines.add(i + 1)
             continue
 
+        match = _NOQA_RE.search(line)
         if not match:
             continue
         if include_code_specific_noqa or match.group(1) is None:
