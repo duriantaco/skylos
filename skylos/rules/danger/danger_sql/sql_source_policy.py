@@ -52,7 +52,7 @@ class RedirectSourceTracer(graph._Tracer):
         super().__init__(project, "SKY-D230")
 
     def _guarded(self, site, expr):
-        return None
+        return self._checked_by_caller(site, expr)
 
 
 class SqlSourceTracer(graph._Tracer):
@@ -62,9 +62,8 @@ class SqlSourceTracer(graph._Tracer):
         super().__init__(project, "SKY-D211")
 
     def _guarded(self, site, expr):
-        # Path containment is unrelated to SQL syntax. SQL-specific literal
-        # and bound-parameter proofs run in the local SQL detector instead.
-        return None
+        # Path containment is unrelated to SQL syntax.
+        return self._checked_by_caller(site, expr)
 
     @staticmethod
     def _input_facts(facts):

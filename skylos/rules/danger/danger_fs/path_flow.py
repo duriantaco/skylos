@@ -143,6 +143,10 @@ _OPERATOR_SOURCE_MARKERS = (
 )
 
 
+# Expressions that can hold a whole path.
+_PATH_VALUES = (ast.Name, ast.Call, ast.Attribute, ast.BinOp, ast.JoinedStr)
+
+
 class _HelperParameterEvidence(dict):
     """No source evidence: the path comes from a helper parameter whose
     callers may be in another module. The analyzer can prove otherwise for a
@@ -2827,6 +2831,42 @@ class _PathFlowChecker(TaintVisitor):
 
         self._record_safety_tokens(node)
         self.generic_visit(node)
+
+
+class _CheckedPathRecorder(_PathFlowChecker):
+    """Notes which arguments are proven paths where each call runs."""
+
+    def __init__(self, file_path):
+        super().__init__(file_path, [], sanitizers=PATH_SANITIZERS)
+        self.checked = set()
+
+    def visit_Call(self, node):
+        for argument in (*node.args, *(keyword.value for keyword in node.keywords)):
+            for part in ast.walk(argument):
+                if isinstance(part, _PATH_VALUES) and self._is_checked_path(part, node):
+                    self.checked.add(id(part))
+        super().visit_Call(node)
+
+    def _is_cleaned_call(self, call):
+        return self._is_sanitizer_call(call) or self._is_filename_validator_call(call)
+
+    def _is_checked_path(self, value, call):
+        return (
+            is_traversal_safe_value(value)
+            or self._is_basename_sanitized_expr(value)
+            or (isinstance(value, ast.Call) and self._is_cleaned_call(value))
+            or self._path_is_contained(value)
+            or self._cfg_expr_proven_safe(value, call)
+        )
+
+
+def checked_path_values(tree, file_path, project_root=None):
+    """Ids of the call arguments, and parts of them, that stay inside a folder
+    the program chose."""
+    recorder = _CheckedPathRecorder(file_path)
+    recorder.project_root = project_root
+    recorder.visit(tree)
+    return recorder.checked
 
 
 class _ContainmentProbeChecker(_PathFlowChecker):

@@ -29,6 +29,7 @@ from skylos.rules.danger._cross_file_target import (
 )
 from skylos.rules.danger._literal_tables import LiteralTables
 from skylos.rules.danger.cfg_taint import _dotted_name, get_module_cfg_taint_engine
+from skylos.rules.danger.checked_arguments import CheckedArguments
 from skylos.rules.danger.project_imports import project_import_context
 from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
 
@@ -135,6 +136,43 @@ class _HelperScan:
         self.file_proofs = {}
         self.function_proofs = {}
         self.taint_flows = {}
+        self.checked = {}
+
+    def argument_is_checked(self, caller, rule_id, call, argument, carries_input):
+        """``caller`` is ``(tree, path, func)``."""
+        tree, path, func = caller
+        return self.checks_of(tree, path).proves(
+            rule_id, func, call, argument, carries_input
+        )
+
+    def checks_of(self, tree, path):
+        if tree not in self.checked:
+            self.checked[tree] = CheckedArguments(tree, path, self.context.root)
+        return self.checked[tree]
+
+    def trace_call(self, caller, target, call, is_tainted, reach):
+        """Sinks behind ``call`` that an unchecked argument reaches. A check
+        counts only for the rule it answers, so each rule follows the
+        arguments that stay open for it."""
+        visited, depth = reach
+        params = _bind_tainted_params(target, call, is_tainted)
+        hits = self.trace_target(target, params, visited, depth)
+        kept = []
+        for rule_id in dict.fromkeys(hit.rule_id for hit in hits):
+            open_params = _bind_tainted_params(
+                target,
+                call,
+                lambda argument, rule=rule_id: is_tainted(argument)
+                and not self.argument_is_checked(
+                    caller, rule, call, argument, is_tainted
+                ),
+            )
+            if open_params != params:
+                rule_hits = self.trace_target(target, open_params, visited, depth)
+            else:
+                rule_hits = hits
+            kept.extend(hit for hit in rule_hits if hit.rule_id == rule_id)
+        return kept
 
     def _file_facts(self, tree, path):
         if tree not in self.file_proofs:
@@ -182,6 +220,7 @@ class _HelperScan:
                     target.path,
                     self.context.root,
                     self.context.modules,
+                    self.checks_of(target.tree, target.path),
                 )
             self.taint_flows[key] = state
         return self.taint_flows[key]
@@ -209,13 +248,14 @@ class _HelperScan:
         nested = self.resolve_target(target.path, target.tree, target.func, node)
         if nested is None:
             return []
-        params = _bind_tainted_params(
-            nested, node, lambda expr: state.tainted(expr, node)
+        hits = self.trace_call(
+            (target.tree, target.path, target.func),
+            nested,
+            node,
+            lambda expr: state.tainted(expr, node),
+            (visited, depth + 1),
         )
-        return [
-            _sink_chain(hit, target.display)
-            for hit in self.trace_target(nested, params, visited, depth + 1)
-        ]
+        return [_sink_chain(hit, target.display) for hit in hits]
 
 
 def _caller_arg_tainted(
@@ -393,10 +433,11 @@ def _scan_function_calls(helper_scan, source_path, tree, func, findings):
                 return True
             return False
 
-        tainted_params = _bind_tainted_params(target, node, _is_arg_tainted)
-        if not tainted_params or not evidences:
+        hits = helper_scan.trace_call(
+            (tree, source_path, func), target, node, _is_arg_tainted, (frozenset(), 1)
+        )
+        if not evidences:
             continue
-        hits = helper_scan.trace_target(target, tainted_params, frozenset(), 1)
         site = _CallSiteCtx(node, func.name, source_path, evidences[0])
         _emit_cross_file_hits(site, hits, seen_hits, findings)
 

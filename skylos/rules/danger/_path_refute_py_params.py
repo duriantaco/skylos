@@ -7,9 +7,21 @@ from pathlib import Path
 
 from skylos.rules.danger._path_refute_py_sinks import match_pattern_is_const
 from skylos.rules.danger.tito_summaries import ProjectTITOIndex
-from skylos.rules.danger._tito_guards import TAINT_ALL, TAINT_CMD
+from skylos.rules.danger._tito_guards import (
+    TAINT_ALL,
+    TAINT_CMD,
+    TAINT_PATH,
+    TAINT_SQL,
+    TAINT_SSRF,
+)
 from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
 
+_RULE_FOR_BIT = {
+    TAINT_SQL: "SKY-D211",
+    TAINT_CMD: "SKY-D212",
+    TAINT_PATH: "SKY-D215",
+    TAINT_SSRF: "SKY-D216",
+}
 _ROUTE_DEC_HINTS = (
     "route",
     "get",
@@ -302,6 +314,10 @@ def _check_func_callsites(
                 return False, count
             for pidx in param_indices:
                 arg = tito_index._arg_for_param(node, helper, pidx)
+                if arg is not None and tito_index.checked_arguments(caller).proves(
+                    _RULE_FOR_BIT.get(req_bit), caller.func, node, arg
+                ):
+                    continue
                 if not _arg_safe_or_recursive(
                     arg,
                     caller,

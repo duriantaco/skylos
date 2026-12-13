@@ -58,6 +58,7 @@ from skylos.rules.danger.danger_fs.path_flow import (
     polarity_names,
     _commonpath_elements,
 )
+from skylos.rules.danger.checked_arguments import CheckedArguments
 from skylos.rules.danger.module_namespace import (
     attribute_write_names,
     has_mock_api_patching,
@@ -98,6 +99,7 @@ ALLOWLIST_CHECK = "is checked against a constant allowlist"
 CONTAINMENT_CHECK = "is checked to stay inside a base directory"
 PATTERN_CHECK = "fully matches a pattern of filename characters"
 CHARACTER_CHECK = "passes a letters-and-digits test"
+CALLER_CHECK = "is proven harmless in its function"
 # str predicates that are False for "" and for any text holding a separator,
 # a dot or a drive colon.
 _FILENAME_CHARACTER_TESTS = frozenset({"isalnum", "isalpha", "isdigit", "isdecimal", "isnumeric", "isidentifier"})
@@ -3695,6 +3697,7 @@ class _Tracer:
         self.dirty = False
         self.active_params = []
         self.param_memo = {}
+        self.checked_arguments = {}
         self.attr_memo = {}
         self.global_memo = {}
         self.import_memo = {}
@@ -4308,6 +4311,22 @@ class _Tracer:
         ``if not path.is_relative_to(base): return``), and not rebound between
         the check and the call, so the checked value is the one that reaches
         it."""
+        return self._checked_by_name(site, expr) or self._checked_by_caller(site, expr)
+
+    def _checked_by_caller(self, site, expr):
+        """The flow analysis proves ``expr`` harmless where the call runs."""
+        unit = site.unit
+        if id(unit) not in self.checked_arguments:
+            self.checked_arguments[id(unit)] = CheckedArguments(
+                unit.tree, unit.path, self.project.root
+            )
+        if isinstance(site.call, ast.Call) and self.checked_arguments[id(unit)].proves_value(
+            self.rule, site.scope.node, site.call, expr
+        ):
+            return CALLER_CHECK, SAFE
+        return None
+
+    def _checked_by_name(self, site, expr):
         if not isinstance(expr, ast.Name):
             return None
         unit = site.unit

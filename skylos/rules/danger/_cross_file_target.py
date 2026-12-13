@@ -12,6 +12,7 @@ from ._literal_tables import LiteralTables
 from .cfg_taint import _dotted_name as dotted_name
 from .danger_fs.prefix_separator import scope_bindings
 from .module_namespace import attribute_write_names, module_name_for, module_rebinding
+from .receiver_classes import receiver_classes
 
 
 @dataclass(frozen=True)
@@ -210,23 +211,79 @@ def _declared_method(cls, name, caller_tree):
     return method if len(_module_bindings(cls).get(name, ())) == 1 else None
 
 
+def _imported_instance_class(ctx, scope, receiver):
+    """``from .services import client``: the class ``client`` was made from in
+    the module that defines it."""
+    spec = (
+        scope.imports.get(receiver.id) if isinstance(receiver, ast.Name) else None
+    )
+    if spec is None or spec[2] is None:
+        return None
+    path = _resolve_module_path(ctx, scope.path, spec[0], spec[1])
+    tree = ctx.trees.get(path) if path else None
+    if not isinstance(tree, ast.Module):
+        return None
+    name = receiver_classes(tree).name_for(None, ast.Name(spec[2], ast.Load()))
+    return _resolve_symbol_in_file(ctx, path, name) if name else None
+
+
+def _receiver_class(ctx, scope, receiver):
+    """``(path, tree, class)`` of the object a method is called on."""
+    tree = scope.tables.tree
+    classes = receiver_classes(tree)
+    owner = classes.owner_of(scope.func, receiver)
+    if owner is not None:
+        return scope.path, tree, owner
+    name = _receiver_class_expr(
+        receiver, scope.func, scope.tables
+    ) or classes.name_for(scope.func, receiver)
+    if name is None:
+        return _imported_instance_class(ctx, scope, receiver)
+    return resolve_imported_symbol(ctx, scope.path, scope.imports, name)
+
+
+def _inherited_method(ctx, symbol, name, caller_tree, seen):
+    """``(path, tree, class, method)`` for ``name``, in the class or the first
+    base of the project that has it."""
+    if symbol is None or not isinstance(symbol[2], ast.ClassDef) or symbol[2] in seen:
+        return None
+    path, tree, cls = symbol
+    seen.add(cls)
+    if name in _module_bindings(cls):
+        method = _declared_method(cls, name, caller_tree)
+        return (path, tree, cls, method) if method is not None else None
+    for base in cls.bases:
+        base_name = dotted_name(base)
+        if base_name is None:
+            return None
+        found = _inherited_method(
+            ctx,
+            _resolve_symbol_in_file(ctx, path, base_name)
+            or resolve_imported_symbol(
+                ctx, path, module_import_map(tree, path), base_name
+            ),
+            name,
+            caller_tree,
+            seen,
+        )
+        if found is not None:
+            return found
+    return None
+
+
 def _resolve_method_target(ctx, scope, call) -> ResolvedTarget | None:
     if not isinstance(call.func, ast.Attribute):
         return None
-    class_expr = _receiver_class_expr(call.func.value, scope.func, scope.tables)
-    if class_expr is None:
+    found = _inherited_method(
+        ctx,
+        _receiver_class(ctx, scope, call.func.value),
+        call.func.attr,
+        scope.tables.tree,
+        set(),
+    )
+    if found is None or found[0] == scope.path:
         return None
-    symbol = resolve_imported_symbol(ctx, scope.path, scope.imports, class_expr)
-    if (
-        symbol is None
-        or symbol[0] == scope.path
-        or not isinstance(symbol[2], ast.ClassDef)
-    ):
-        return None
-    path, tree, cls = symbol
-    method = _declared_method(cls, call.func.attr, scope.tables.tree)
-    if method is None:
-        return None
+    path, tree, cls, method = found
     return ResolvedTarget(
         path, tree, method, cls.name, f"{path.name}:{cls.name}.{method.name}"
     )

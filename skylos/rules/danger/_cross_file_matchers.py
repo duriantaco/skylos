@@ -19,6 +19,7 @@ from skylos.rules.danger.cfg_taint import (
     TAINT_SSRF,
     FunctionTaintResult,
 )
+from skylos.rules.danger.checked_arguments import CheckedArguments
 from skylos.rules.danger.danger_net.ssrf_flow import (
     _HTTP_CONTEXT_CLIENTS,
     _literal_url_prefix,
@@ -112,6 +113,7 @@ class FuncState:
     path: Path
     project_root: Path
     project_modules: dict
+    checked_arguments: CheckedArguments
 
     @cached_property
     def receiver_resolver(self):
@@ -254,6 +256,8 @@ def _is_unpinned_ssrf_url(arg, call, state):
         return False
     prefix, _ = _literal_url_prefix(arg)
     if _FIXED_HOST_RE.match(prefix):
+        return False
+    if state.checked_arguments.proves("SKY-D216", state.func, call, arg):
         return False
     fact = state.flow.expr_fact_at(arg, call)
     return fact is not None and (
