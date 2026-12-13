@@ -1233,8 +1233,12 @@ def test_names_used_from_templates_or_config_are_not_judged(tmp_path):
                   pollJobStatus(1);
                 </script>
             """,
-            "app/hooks.py": "def on_refund(event):\n    return event\n",
+            "app/hooks.py": (
+                "def on_refund(event):\n    return event\n\n\n"
+                "def on_dispute(event):\n    return event\n"
+            ),
             "hooks.yaml": "refund: app.hooks.on_refund\n",
+            "hooks.json": '{"dispute": "app.hooks.on_dispute"}\n',
         },
     )
 
