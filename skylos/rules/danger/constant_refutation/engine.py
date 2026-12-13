@@ -56,6 +56,9 @@ import string
 import warnings
 from pathlib import Path
 
+from skylos.rules.danger.checked_annotations import CHOICE, SCALAR
+from skylos.rules.danger.route_parameter_types import route_parameter_types
+
 MAX_SET = 32
 MAX_LEN = 10000
 MAX_DEPTH = 3
@@ -2768,6 +2771,8 @@ class Interp:
         return TOP
 
     def attribute(self, node, env):
+        if route_parameter_types(self.tree).field(self.func, node) in {SCALAR, CHOICE}:
+            return OPAQUE
         base = self.ev(node.value, env)
         return self.attr_of(base, node.attr)
 
@@ -3159,6 +3164,17 @@ _STEP_CALL = re.compile(r"^(?P<file>.+?):(?P<line>\d+) call `(?P<recv>[A-Za-z_][
 _STEP_ANY = re.compile(r"^(?P<file>.+?\.py):(?P<line>\d+) ")
 
 
+def _unknown_arguments(tree, func):
+    a = func.args
+    enforced = route_parameter_types(tree).scalars(func)
+    env = {
+        arg.arg: OPAQUE if arg.arg in enforced else TOP
+        for arg in a.posonlyargs + a.args + a.kwonlyargs
+    }
+    env.update({arg.arg: TOP for arg in (a.vararg, a.kwarg) if arg})
+    return env
+
+
 class Engine:
     def __init__(self, repo, cfg, log, *, project=None):
         self.cfg = cfg
@@ -3192,17 +3208,7 @@ class Engine:
             if mi is None or mi.star or mi.dyn:
                 return None
         it = Interp(self, rel, tree, scope, depth=depth, watch=watch, module_mode=module_mode)
-        env = {}
-        if not module_mode:
-            a = scope.args
-            for arg in a.posonlyargs + a.args + a.kwonlyargs:
-                env[arg.arg] = TOP
-            if a.vararg:
-                env[a.vararg.arg] = TOP
-            if a.kwarg:
-                env[a.kwarg.arg] = TOP
-            if env0:
-                env.update(env0)
+        env = {} if module_mode else {**_unknown_arguments(tree, scope), **(env0 or {})}
         try:
             it.exec_block(scope.body, env)
         except (RecursionError, _Abort, MemoryError):
