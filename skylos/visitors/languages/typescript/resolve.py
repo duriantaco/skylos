@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+import re
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from pathlib import Path
@@ -213,6 +214,68 @@ def _parse_tsconfig_references(tsconfig_path: str) -> list[str]:
             results.append(resolved_root)
 
     return results
+
+
+def _parse_tsconfig_reference_configs(tsconfig_path: str) -> list[str]:
+    """Config files named by ``references``, also through nested solutions.
+
+    A solution-style ``tsconfig.json`` (Vite's and Vue's templates) only lists
+    ``tsconfig.app.json`` and others, and the listed file holds ``paths``.
+    """
+    found: list[str] = []
+    pending, seen = [tsconfig_path], {os.path.realpath(tsconfig_path)}
+    while pending and len(seen) <= 64:
+        current = pending.pop(0)
+        references = _load_jsonc(Path(current)).get("references")
+        for reference in references if isinstance(references, list) else ():
+            spelled = reference.get("path") if isinstance(reference, dict) else None
+            if not isinstance(spelled, str) or not spelled:
+                continue
+            target = os.path.normpath(os.path.join(os.path.dirname(current), spelled))
+            for candidate in (
+                target,
+                target + ".json",
+                os.path.join(target, "tsconfig.json"),
+            ):
+                if os.path.isfile(candidate):
+                    if os.path.realpath(candidate) not in seen:
+                        seen.add(os.path.realpath(candidate))
+                        found.append(candidate)
+                        pending.append(candidate)
+                    break
+    return found
+
+
+def _tsconfig_includes(tsconfig_path: str, importer: str) -> bool:
+    """Whether ``files`` or ``include`` of this config names the importer."""
+    data = _load_jsonc(Path(tsconfig_path))
+    directory = os.path.dirname(tsconfig_path)
+    files, include = data.get("files"), data.get("include")
+    if files is None and include is None:
+        return True
+    relative = os.path.relpath(importer, directory).replace(os.sep, "/")
+    if relative in {
+        posixpath.normpath(item)
+        for item in (files if isinstance(files, list) else ())
+        if isinstance(item, str)
+    }:
+        return True
+    return any(
+        _include_pattern(item).fullmatch(relative) is not None
+        for item in (include if isinstance(include, list) else ())
+        if isinstance(item, str)
+    )
+
+
+@lru_cache(maxsize=1024)
+def _include_pattern(pattern: str) -> re.Pattern[str]:
+    pattern = posixpath.normpath(pattern)
+    last = pattern.rsplit("/", 1)[-1]
+    if "*" not in last and "?" not in last and "." not in last.strip("."):
+        pattern += "/**/*"  # A folder stands for everything below it.
+    expression = re.escape(pattern).replace(r"\*\*/", "(?:[^/]+/)*")
+    expression = expression.replace(r"\*\*", ".*").replace(r"\*", "[^/]*")
+    return re.compile(expression.replace(r"\?", "[^/]"))
 
 
 def _build_package_map(project_root: str) -> dict[str, str]:
@@ -587,6 +650,9 @@ class MonorepoResolver:
         self._bare_resolve_cache: dict[tuple[str, str | None], str | None] = {}
         self._dir_resolve_cache: dict[tuple[str, str], str | None] = {}
         self._ref_pkg_name_cache: dict[str, str | None] = {}
+        self._directory_aliases: dict[str, tuple] = {}
+        self._extra_configs: dict[str, tuple[list[str], list[str]]] = {}
+        self._extra_resolve_cache: dict[tuple[str, str], str | None] = {}
 
     def _nearest_tsconfig(self, importer: str) -> str | None:
         if not self._snapshot:
@@ -694,7 +760,101 @@ class MonorepoResolver:
             from .framework_aliases import resolve_sveltekit_alias
 
             return resolve_sveltekit_alias(source, importer)
+        return self._resolve_configured_alias(source, importer)
+
+    def _resolve_configured_alias(self, source: str, importer: str) -> str | None:
+        """Aliases the nearest ``tsconfig.json`` does not spell itself.
+
+        Asked last, so an import that resolves without them never changes.
+        """
+        if not self.project_root:
+            return None
+        key = (source, os.path.realpath(importer))
+        if key not in self._extra_resolve_cache:
+            result = self._resolve_via_other_configs(source, importer)
+            if result is None:
+                result = self._resolve_via_bundler(source, importer)
+            if not self._snapshot:
+                return result
+            self._extra_resolve_cache[key] = result
+        return self._extra_resolve_cache[key]
+
+    def _other_configs(self, importer: str) -> tuple[list[str], list[str]]:
+        """``tsconfig`` references and the ``jsconfig.json`` files above."""
+        from .bundler_aliases import enclosing_directories
+
+        directory = os.path.dirname(os.path.realpath(importer))
+        if directory in self._extra_configs:
+            return self._extra_configs[directory]
+        tsconfig = self._nearest_tsconfig(importer)
+        references = _parse_tsconfig_reference_configs(tsconfig) if tsconfig else []
+        jsconfigs = [
+            path
+            for folder in enclosing_directories(importer, self.project_root)
+            if os.path.isfile(path := os.path.join(folder, "jsconfig.json"))
+        ]
+        if self._snapshot:
+            self._extra_configs[directory] = (references, jsconfigs[:1])
+        return references, jsconfigs[:1]
+
+    def _resolve_via_other_configs(self, source: str, importer: str) -> str | None:
+        references, jsconfigs = self._other_configs(importer)
+        targets: dict[str, str] = {}
+        for config in references:
+            base_url, paths, _references = self._tsconfig_context(config)
+            target = self._resolve_via_tsconfig(source, base_url, paths)
+            if target is not None:
+                targets[config] = target
+        if len(set(targets.values())) > 1:
+            # Two listed projects disagree: the one that compiles the importer.
+            targets = {
+                config: target
+                for config, target in targets.items()
+                if _tsconfig_includes(config, os.path.realpath(importer))
+            }
+        if len(set(targets.values())) == 1:
+            return next(iter(targets.values()))
+        for config in jsconfigs:
+            base_url, paths, _references = self._tsconfig_context(config)
+            target = self._resolve_via_tsconfig(source, base_url, paths)
+            if target is not None:
+                return target
         return None
+
+    def _bundler_targets(self, source: str, importer: str):
+        """Paths the bundler aliases above the importer give, nearest first."""
+        from .bundler_aliases import directory_aliases, enclosing_directories
+
+        for folder in enclosing_directories(importer, self.project_root):
+            aliases = self._directory_aliases.get(folder)
+            if aliases is None:
+                aliases = directory_aliases(folder)
+                if self._snapshot:
+                    self._directory_aliases[folder] = aliases
+            for alias in aliases:
+                target = alias.apply(source)
+                if target is not None:
+                    yield target
+
+    def _resolve_via_bundler(self, source: str, importer: str) -> str | None:
+        from .bundler_aliases import project_file
+
+        for target in self._bundler_targets(source, importer):
+            resolved = project_file(target, self.project_root, _SOURCE_FILE_SUFFIXES)
+            if resolved is not None:
+                return resolved
+        return None
+
+    def claims_alias(self, source: str, importer: str) -> bool:
+        """Whether any project configuration maps this bare specifier."""
+        if self.claims_local_source(source, importer):
+            return True
+        references, jsconfigs = self._other_configs(importer)
+        return any(
+            pattern != "*" and fnmatchcase(source, pattern)
+            for config in (*references, *jsconfigs)
+            for pattern in self._tsconfig_context(config)[1]
+        ) or any(True for _ in self._bundler_targets(source, importer))
 
     def _resolve_scoped_alias(self, source: str, importer: str) -> str | None:
         key = (source, os.path.dirname(importer))
