@@ -8,12 +8,14 @@ On Linux the locale also changes how file names are read, so it is left out.
 import functools
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from skylos.core import grep_verify_common
 from skylos.engines.go_runner import get_go_engine_status
 from test.test_hook_cmd import SECRET_FILE
 
@@ -185,3 +187,30 @@ def test_hook_blocks_secrets_behind_any_file_name(project, code_page, event, nam
     result = _run(project, ["hook", event, "--client", "claude"], code_page, data)
     answer = json.loads(result.stdout)["hookSpecificOutput"]
     assert answer["permissionDecision"] == "deny"
+
+
+@pytest.mark.skipif(shutil.which("grep") is None, reason="needs grep")
+@pytest.mark.parametrize(
+    "pattern",
+    [r"\bpay_order\b", r"""getattr\([^,]+,[[:space:]]*["']pay_order["']""", "付款"],
+)
+def test_search_without_ripgrep_finds_quoted_names(tmp_path, monkeypatch, pattern):
+    find = grep_verify_common._trusted_which
+    monkeypatch.setattr(
+        grep_verify_common,
+        "_trusted_which",
+        lambda name, roots=(): None if name == "rg" else find(name, roots),
+    )
+    source = tmp_path / "app.py"
+    source.write_text('getattr(shop, "pay_order")  # 付款\n', encoding="utf-8")
+    request = grep_verify_common.GrepRequest(
+        pattern=pattern,
+        project_root=str(tmp_path),
+        use_regex=True,
+        include_globs=("*.py",),
+        fixed_string=False,
+        max_results=5,
+    )
+    found = grep_verify_common._run_grep_request(request, require_complete=True)
+    assert len(found) == 1
+    assert 'getattr(shop, "pay_order")' in found[0]

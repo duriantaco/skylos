@@ -966,11 +966,15 @@ def _grep_fallback_command(
         *grep_flags,
         *includes,
         *excludes,
-        "-e",
-        request.pattern,
+        *(("-f", "-") if _grep_reads_pattern_from_input() else ("-e", request.pattern)),
         "--",
         target,
     ]
+
+
+def _grep_reads_pattern_from_input() -> bool:
+    """Git's ``grep`` for Windows takes quotes in an argument as its own syntax."""
+    return os.name == "nt"
 
 
 def _direct_grep_command(request: GrepRequest) -> tuple[list[str], bool]:
@@ -1015,9 +1019,10 @@ def _run_grep_request(
 ) -> list[str]:
     try:
         cmd, used_ripgrep = _direct_grep_command(request)
+        from_input = not used_ripgrep and _grep_reads_pattern_from_input()
         result = _run_bounded_subprocess(
             cmd,
-            input_text="",
+            input_text=f"{request.pattern}\n" if from_input else "",
             timeout=_remaining_timeout(deadline, _GREP_REQUEST_TIMEOUT_SECONDS),
         )
         return _direct_grep_results(
