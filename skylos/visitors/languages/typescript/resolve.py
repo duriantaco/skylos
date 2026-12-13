@@ -225,25 +225,25 @@ def _parse_tsconfig_reference_configs(tsconfig_path: str) -> list[str]:
     found: list[str] = []
     pending, seen = [tsconfig_path], {os.path.realpath(tsconfig_path)}
     while pending and len(seen) <= 64:
-        current = pending.pop(0)
-        references = _load_jsonc(Path(current)).get("references")
-        for reference in references if isinstance(references, list) else ():
-            spelled = reference.get("path") if isinstance(reference, dict) else None
-            if not isinstance(spelled, str) or not spelled:
-                continue
-            target = os.path.normpath(os.path.join(os.path.dirname(current), spelled))
-            for candidate in (
-                target,
-                target + ".json",
-                os.path.join(target, "tsconfig.json"),
-            ):
-                if os.path.isfile(candidate):
-                    if os.path.realpath(candidate) not in seen:
-                        seen.add(os.path.realpath(candidate))
-                        found.append(candidate)
-                        pending.append(candidate)
-                    break
+        for config in _referenced_configs(pending.pop(0)):
+            if os.path.realpath(config) not in seen:
+                seen.add(os.path.realpath(config))
+                found.append(config)
+                pending.append(config)
     return found
+
+
+def _referenced_configs(tsconfig_path: str):
+    references = _load_jsonc(Path(tsconfig_path)).get("references")
+    directory = os.path.dirname(tsconfig_path)
+    for reference in references if isinstance(references, list) else ():
+        spelled = reference.get("path") if isinstance(reference, dict) else None
+        if isinstance(spelled, str) and spelled:
+            target = os.path.normpath(os.path.join(directory, spelled))
+            spellings = (target, f"{target}.json", os.path.join(target, "tsconfig.json"))
+            config = next(filter(os.path.isfile, spellings), None)
+            if config is not None:
+                yield config
 
 
 def _tsconfig_includes(tsconfig_path: str, importer: str) -> bool:

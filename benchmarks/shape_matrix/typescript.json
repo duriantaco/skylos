@@ -270,35 +270,6 @@
   },
   "known_wrong": {
     "missed": [],
-    "false_alarm": [
-      "run_sql_order/allowlist_return",
-      "run_sql_order/constant",
-      "run_sql_order/equals_one_value",
-      "run_sql_order/lookup_with_default",
-      "run_sql_order/module_constant",
-      "run_sql_order/number",
-      "run_sql_order/number_default",
-      "run_sql_order/number_math",
-      "run_sql_order/overwritten",
-      "run_sql_order/parse_int",
-      "run_sql_order/set_allowlist_return",
-      "run_sql_order/ternary_allowlist",
-      "run_sql_order/ternary_picks_constants",
-      "run_sql_order/ternary_set_allowlist",
-      "run_sql_template/allowlist_return",
-      "run_sql_template/constant",
-      "run_sql_template/equals_one_value",
-      "run_sql_template/lookup_with_default",
-      "run_sql_template/module_constant",
-      "run_sql_template/number",
-      "run_sql_template/number_default",
-      "run_sql_template/number_math",
-      "run_sql_template/overwritten",
-      "run_sql_template/parse_int",
-      "run_sql_template/set_allowlist_return",
-      "run_sql_template/ternary_allowlist",
-      "run_sql_template/ternary_picks_constants",
-      "run_sql_template/ternary_set_allowlist"
-    ]
+    "false_alarm": []
   }
 }

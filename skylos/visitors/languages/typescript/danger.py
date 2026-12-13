@@ -46,6 +46,8 @@ from skylos.visitors.languages.typescript.markup_imports import imported_declara
 from skylos.visitors.languages.typescript.angular_sanitizer import (
     check_angular_sanitizer_bypass,
 )
+from skylos.visitors.languages.typescript.fixed_values import FixedValueProof
+from skylos.rules.danger.path_refutation import FIXED_ARGUMENT
 from skylos.visitors.languages.typescript.library_sinks import check_library_sinks
 from skylos.visitors.languages.typescript.temp_paths import check_temp_paths
 from skylos.visitors.languages.typescript.browser_messages import (
@@ -5144,6 +5146,7 @@ def scan_danger(
             )
 
     exec_bindings = None
+    command_values: FixedValueProof | None = None
     for prop_node in exec_prop_nodes:
         member_node = prop_node.parent
         if member_node is None:
@@ -5196,6 +5199,20 @@ def scan_danger(
                 "reason": "constant-argument",
                 "detail": "the command is a string literal",
             }
+        else:
+            if command_values is None:
+                command_values = FixedValueProof(
+                    source_bytes, root_node, str(file_path), sql=False
+                )
+            arguments = call_expr.child_by_field_name("arguments")
+            if arguments is not None and command_values.is_fixed(
+                _first_real_arg(arguments), call_expr
+            ):
+                exec_finding["low_risk_context"] = {
+                    "reason": "constant-argument",
+                    "detail": "the command holds only fixed text, numbers and "
+                    "values from a fixed list",
+                }
         findings.append(exec_finding)
 
     # (SKY-S101) via batched string captures
@@ -5400,6 +5417,7 @@ def scan_danger(
             }
         )
     seen_sql_templates: set[tuple[int, int]] = set()
+    sql_values: FixedValueProof | None = None
     for node in sql_templates:
         template_span = (node.start_byte, node.end_byte)
         if template_span in seen_sql_templates:
@@ -5419,17 +5437,22 @@ def scan_danger(
         call = arguments.parent if arguments is not None else None
         if call is None or call.type != "call_expression":
             continue
-        findings.append(
-            {
-                "rule_id": "SKY-D211",
-                "severity": "CRITICAL",
-                "message": "SQL query built with template literal — risk of SQL injection. Use parameterized queries.",
-                "file": str(file_path),
-                "line": node.start_point[0] + 1,
-                "col": node.start_point[1],
-                "_ts_sql_sink_span": (call.start_byte, call.end_byte),
-            }
-        )
+        if sql_values is None:
+            sql_values = FixedValueProof(
+                source_bytes, root_node, str(file_path), sql=True
+            )
+        sql_finding = {
+            "rule_id": "SKY-D211",
+            "severity": "CRITICAL",
+            "message": "SQL query built with template literal — risk of SQL injection. Use parameterized queries.",
+            "file": str(file_path),
+            "line": node.start_point[0] + 1,
+            "col": node.start_point[1],
+            "_ts_sql_sink_span": (call.start_byte, call.end_byte),
+        }
+        if sql_values.is_fixed(node, call):
+            sql_finding[FIXED_ARGUMENT] = True
+        findings.append(sql_finding)
 
     # --- require() with variable (SKY-D245) ---
     for node in complex_captures.get("require_var_arg", []):

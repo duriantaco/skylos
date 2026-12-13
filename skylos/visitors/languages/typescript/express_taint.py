@@ -375,6 +375,7 @@ _IN_LIST_SAFE_KINDS = frozenset(
 _NUMERIC_CALLS = frozenset(
     {"Number", "parseInt", "parseFloat", "Boolean", "BigInt", "isNaN", "isFinite"}
 )
+_COLLECTION_WRITERS = frozenset({"push", "unshift", "splice", "add", "fill"})
 _PASSTHROUGH_CALLS = frozenset({"String", "decodeURIComponent", "decodeURI", "unescape"})
 _GLOBAL_ENCODERS = {
     "encodeURIComponent": frozenset({"xss", "path", "cmd", "redirect", "ssrf"}),
@@ -859,6 +860,7 @@ class _FileContext:
         self.const_values: dict[str, Any] = {}
         self.assigned: set[str] = set()
         self.mutated: set[str] = set()
+        self.extended: set[str] = set()
         self.axios_instances: set[str] = set()
         self.http_service_props: set[str] = set()
         self.mongo = False
@@ -1122,6 +1124,7 @@ class _FileContext:
         if path is None:
             return
         text = ".".join(path)
+        self._extension(path, _call_args(node))
         if text == "mongoose.set":
             args = _call_args(node)
             if (
@@ -1135,6 +1138,17 @@ class _FileContext:
             "express-mongo-sanitize"
         ):
             self.mongo_sanitized = True
+
+    def _extension(self, path: list[str], args: list) -> None:
+        """``KNOWN.push(value)``, ``KNOWN.add(value)`` and ``Object.assign(KNOWN,
+        value)`` put text in a collection that its declaration does not show."""
+        if path in (["Object", "assign"], ["Object", "defineProperty"]):
+            target = _unwrap(args[0]) if len(args) > 1 else None
+            if target is not None and target.type == "identifier":
+                self.extended.add(_text(self.source, target))
+        elif len(path) == 2 and path[1] in _COLLECTION_WRITERS:
+            if any(_string_value(self.source, argument) is None for argument in args):
+                self.extended.add(path[0])
 
     def module_of(self, name: str) -> str | None:
         binding = self.imports.get(name)
@@ -1284,7 +1298,7 @@ class _FileContext:
             return None
         if node.type == "identifier":
             name = _text(self.source, node)
-            if name in self.mutated or name in self.assigned:
+            if name in self.mutated or name in self.assigned or name in self.extended:
                 return None
             value = self.const_values.get(name)
             if value is None:
@@ -2920,10 +2934,14 @@ class _HandlerTaint:
                 continue
             guarded = False
             if _contains(consequence, sink):
-                facts.extend(self._condition_facts(condition, True, node.end_byte))
+                facts.extend(
+                    self._condition_facts(condition, True, consequence.start_byte)
+                )
                 guarded = True
             elif alternative is not None and _contains(alternative, sink):
-                facts.extend(self._condition_facts(condition, False, node.end_byte))
+                facts.extend(
+                    self._condition_facts(condition, False, alternative.start_byte)
+                )
                 guarded = True
             elif (
                 node.end_byte <= sink.start_byte
