@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from ._security_bindings import REQUEST_TEXT, SYMBOLIC, UNKNOWN, Value
+from ._security_bindings import REQUEST_TEXT, UNKNOWN, Value
 from .project_types import PROJECT, outer_type, reads_as_written, return_sources
 from .value_facts import number
 from .value_types import NUMERIC_TYPES

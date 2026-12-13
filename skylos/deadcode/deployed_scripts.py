@@ -11,7 +11,6 @@ import json
 import os
 import re
 import tomllib
-from collections import defaultdict
 from collections.abc import Callable, Iterator
 from pathlib import Path
 

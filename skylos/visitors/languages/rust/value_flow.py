@@ -21,7 +21,6 @@ from .value_facts import (
     appended,
     computed,
     fixed,
-    fixed_collection,
     number,
     one_of,
     proven,

@@ -19,9 +19,7 @@ from .fixed_values import (
 )
 from .rule_levels import (
     CLEAN,
-    DIGITS,
     NUMBER,
-    PATH,
     ROOTED,
     ROUTED,
     SETTLED,
