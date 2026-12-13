@@ -378,6 +378,19 @@ def test_a_local_still_hides_a_field_in_its_own_block(tmp_path):
     assert found == {"Node.shut", "Edge.shut"}
 
 
+@pytest.mark.parametrize("body", ["item.open();", "{ item.open(); }"])
+def test_enhanced_for_evaluates_the_iterable_before_binding_the_item(tmp_path, body):
+    main = (
+        "{ Catalog item = new Catalog(); void go(Object o) { "
+        f"for (Item item : item.entries()) {body} }} {START} }}"
+    )
+    classes = {
+        "Catalog": "Item[] entries() { return new Item[0]; } void open() { }",
+        "Item": "void open() { } Item[] entries() { return new Item[0]; }",
+    }
+    assert unused_next_to_main(tmp_path, main, classes) == {"Catalog.open", "Item.entries"}
+
+
 @pytest.mark.parametrize(
     ("leaf", "call"),
     [

@@ -117,6 +117,9 @@ def _visible_variable(type_name: str | None, node, scope) -> _Variable:
     start = scope.start_byte if block == scope else node.start_byte
     # A resource of ``try`` ends with its block, before ``catch`` and ``finally``.
     body = block.child_by_field_name("body") or block
+    # In ``for (Item item : item.entries())`` the iterable still reads the field.
+    if node.type == "enhanced_for_statement":
+        start = body.start_byte
     return _Variable(type_name, start, body.end_byte)
 
 
