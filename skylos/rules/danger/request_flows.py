@@ -24,7 +24,13 @@ def _ruby(paths: list[str], texts: Callable[[str], str | None]) -> list[dict]:
     return project_findings(paths, texts)
 
 
-_LANGUAGES = {".rb": _ruby}
+def _kotlin(paths: list[str], texts: Callable[[str], str | None]) -> list[dict]:
+    from skylos.visitors.languages.kotlin.request_flows import kotlin_request_flows
+
+    return kotlin_request_flows(paths, texts)
+
+
+_LANGUAGES = {".kt": _kotlin, ".rb": _ruby}
 
 
 def request_flow_findings(

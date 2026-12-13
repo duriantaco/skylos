@@ -42,6 +42,7 @@ from skylos.visitors.languages.kotlin._conditions import (
     Scope,
     names_proven,
 )
+from skylos.visitors.languages.kotlin._encoders import HtmlEncoders
 from skylos.visitors.languages.kotlin._fixed import FixedValues
 from skylos.visitors.languages.kotlin._forms import (
     Form,
@@ -110,29 +111,6 @@ _SERVER_REQUEST_METHODS = (
     "awaitBody|awaitBodyOrNull|formData|awaitFormData|multipartData|"
     "awaitMultipartData|headers|cookies"
 )
-_HTML_ENCODER_OWNERS = {
-    "escapeHtml4": frozenset(
-        {
-            "org.apache.commons.text.StringEscapeUtils",
-            "org.apache.commons.lang3.StringEscapeUtils",
-        }
-    ),
-    "escapeHtml": frozenset({"org.apache.commons.lang.StringEscapeUtils"}),
-    "escapeXml": frozenset(
-        {
-            "org.apache.commons.lang3.StringEscapeUtils",
-            "org.apache.commons.lang.StringEscapeUtils",
-        }
-    ),
-    "htmlEscape": frozenset({"org.springframework.web.util.HtmlUtils"}),
-    "forHtml": frozenset({"org.owasp.encoder.Encode"}),
-    "forHtmlAttribute": frozenset({"org.owasp.encoder.Encode"}),
-    "forHtmlContent": frozenset({"org.owasp.encoder.Encode"}),
-}
-_ESAPI_CLASS = "org.owasp.esapi.ESAPI"
-_ESAPI_ENCODER_METHODS = frozenset({"encodeForHTML"})
-_ESAPI_RECEIVER_RE = re.compile(r"(?P<root>[\w.]+)\.encoder\(\)")
-_TEXT_ONLY_ENCODERS = frozenset({"forHtmlContent"})
 _HTML_RAW = "html_raw"
 _HTML_JOINERS = " \t\r\n+()"
 _KOTLIN_ESCAPE_RE = re.compile(r"\\(u[0-9A-Fa-f]{4}|.)")
@@ -433,10 +411,7 @@ class KotlinSecurityScanner:
         self.assignments = Assignments(lexed)
         self.functions = self._functions()
         imports = Imports(self.code)
-        self.imports = list(imports.bindings.values()) + sorted(imports.packages)
-        self.import_bindings = imports.bindings
-        self.star_imports = imports.packages
-        self.bindings = Bindings(
+        bindings = Bindings(
             lexed,
             [(item.start, item.end) for item in self.classes],
             [
@@ -445,15 +420,14 @@ class KotlinSecurityScanner:
                 for param in function.params
             ],
         )
-        self.origins = Origins(self.code, imports, self.bindings)
+        self.origins = Origins(self.code, imports, bindings)
         self.values = FixedValues(lexed, self.origins, self.classes)
         self.conditions = self._condition_reader()
         self.reader = ValueReader(
             lexed, self.origins, self.values, self.conditions, self.assignments
         )
         self.function_end = len(self.code)
-        self.encoder_call_re = self._encoder_call_pattern()
-        self.encoder_methods: dict[int, str | None] = {}
+        self.encoders = HtmlEncoders(lexed, self.origins)
         self.words: dict[Span, set[str]] = {}
 
     def _condition_reader(self) -> ConditionReader:
@@ -598,7 +572,7 @@ class KotlinSecurityScanner:
         owner = function.owner
         if owner is not None:
             for name, type_name in owner.field_types.items():
-                binding = self.bindings.visible(name, function.start)
+                binding = self.origins.bindings.visible(name, function.start)
                 declared = (binding.type if binding else None) or ""
                 state.types[name] = _simple_type(declared) or type_name
                 if self._is_scalar_type(declared):
@@ -636,7 +610,7 @@ class KotlinSecurityScanner:
         outside |= self.assignments.between(function.end, len(self.code))
         found = []
         for name in outside:
-            binding = self.bindings.visible(name, function.start)
+            binding = self.origins.bindings.visible(name, function.start)
             if binding is not None and binding.member:
                 found.append(Write(name))
         return found
@@ -876,7 +850,7 @@ class KotlinSecurityScanner:
         window = code[max(0, start - 200) : start]
         before = window.rstrip()
         call = _SCOPE_CALL_RE.search(before)
-        groups = self.bindings.parameters.get(start, [])
+        groups = self.origins.bindings.parameters.get(start, [])
         self._declare_parameters(groups, state)
         if call is None:
             return
@@ -1630,7 +1604,7 @@ class KotlinSecurityScanner:
         if receiver_type is None:
             return
         needed = _EXPRESSION_TYPES_NEEDING_IMPORT.get(receiver_type)
-        if needed and not any(item.startswith(needed) for item in self.imports):
+        if needed and not self.origins.imports.reach(needed):
             return
         positions = models.EXPRESSION_SINKS.get(receiver_type, {}).get(call.name, ())
         if not positions:
@@ -1678,7 +1652,7 @@ class KotlinSecurityScanner:
             return normalized
         if normalized in self.origins.types:
             return ""
-        return self.import_bindings.get(normalized, "")
+        return self.origins.imports.bindings.get(normalized, "")
 
     def _scan_jca_ciphers(self) -> None:
         if "getInstance" not in self.code or "javax.crypto" not in self.code:
@@ -1691,15 +1665,16 @@ class KotlinSecurityScanner:
                 if (
                     call.name != "getInstance"
                     or self._qualified_native(receiver) != _JCA_CIPHER
-                    or self._encoder_shadowed(
+                    or self.origins.is_shadowed(
                         receiver.split(".")[0], call.receiver_start
                     )
                 ):
                     continue
             elif (
-                self.import_bindings.get(call.name) != _JCA_CIPHER + ".getInstance"
+                self.origins.imports.bindings.get(call.name)
+                != _JCA_CIPHER + ".getInstance"
                 or call.name in self.origins.functions
-                or self._encoder_shadowed(call.name, call.name_start)
+                or self.origins.is_shadowed(call.name, call.name_start)
             ):
                 continue
             transformation = self._literal_value(*call.args[0])
@@ -1815,7 +1790,7 @@ class KotlinSecurityScanner:
             if owner not in _SERVLET_COOKIES:
                 continue
             root = re.sub(r"[\s`]", "", spelling).split(".")[0]
-            if self._encoder_shadowed(root, call.receiver_start):
+            if self.origins.is_shadowed(root, call.receiver_start):
                 continue
             if (
                 _sensitive_cookie(self._literal_value(*call.args[0]))
@@ -2175,87 +2150,6 @@ class KotlinSecurityScanner:
             holes.append((hole_start, hole_end, _html_kind(level)))
         return holes
 
-    def _encoder_call_pattern(self) -> re.Pattern:
-        names = set(_HTML_ENCODER_OWNERS) | _ESAPI_ENCODER_METHODS
-        for bound, path in self.import_bindings.items():
-            if _imported_encoder(path) is not None:
-                names.add(bound)
-        alternatives = "|".join(sorted(re.escape(name) for name in names))
-        return re.compile(rf"\b(?P<name>{alternatives})\s*\(")
-
-    def _encoder_shadowed(self, name: str, position: int) -> bool:
-        return self.bindings.visible(name, position) is not None
-
-    def _html_encoder_method(self, match: re.Match) -> str | None:
-        if match.start() not in self.encoder_methods:
-            self.encoder_methods[match.start()] = self._resolve_html_encoder(match)
-        return self.encoder_methods[match.start()]
-
-    def _resolve_html_encoder(self, match: re.Match) -> str | None:
-        name = match.group("name")
-        code = self.code
-        index = match.start() - 1
-        while index >= 0 and code[index] in " \t\r\n":
-            index -= 1
-        if index < 0 or code[index] != "." or (index > 0 and code[index - 1] == "."):
-            return self._unqualified_encoder(name, match.start())
-        receiver_end = index
-        if index > 0 and code[index - 1] == "?":
-            receiver_end = index - 1
-        receiver_start = chain_start(code, receiver_end - 1, self.lexed)
-        receiver = re.sub(r"\s+", "", code[receiver_start:receiver_end])
-        if name in _ESAPI_ENCODER_METHODS:
-            return self._esapi_encoder(name, receiver, match.start())
-        root = receiver.split(".", 1)[0]
-        if self._encoder_shadowed(root, match.start()):
-            return None
-        owners = _HTML_ENCODER_OWNERS.get(name)
-        if owners is None:
-            return None
-        if receiver in owners:
-            return name
-        if receiver in self.origins.types:
-            return None
-        if self.import_bindings.get(receiver) in owners:
-            return name
-        return None
-
-    def _unqualified_encoder(self, name: str, position: int) -> str | None:
-        if name in self.origins.functions or self._encoder_shadowed(name, position):
-            return None
-        path = self.import_bindings.get(name)
-        if path is None:
-            return None
-        return _imported_encoder(path)
-
-    def _esapi_encoder(self, name: str, receiver: str, position: int) -> str | None:
-        match = _ESAPI_RECEIVER_RE.fullmatch(receiver)
-        if match:
-            root = match.group("root")
-            if self._encoder_shadowed(root.split(".", 1)[0], position):
-                return None
-            if root == _ESAPI_CLASS:
-                return name
-            if (
-                self.import_bindings.get(root) == _ESAPI_CLASS
-                and root not in self.origins.types
-            ):
-                return name
-            return None
-        if IDENT_RE.fullmatch(receiver):
-            binding = self.bindings.visible(receiver, position)
-            if binding:
-                start = binding.start
-                type_name = (binding.type or "").rstrip("?")
-                resolved = self.import_bindings.get(type_name, type_name)
-                if resolved == "org.owasp.esapi.Encoder":
-                    return name
-                root, _, method = type_name.rpartition(".")
-                if method == "encoder" and not self._encoder_shadowed(root, start):
-                    if self.import_bindings.get(root, root) == _ESAPI_CLASS:
-                        return name
-        return None
-
     def _tainted_names(
         self, start: int, end: int, state: State, kind: str | None = None
     ) -> set[str]:
@@ -2303,14 +2197,14 @@ class KotlinSecurityScanner:
     def _property_type(self, type_name: str, name: str) -> str | None:
         """The declared type of a property, when this file declares the class."""
         found = [item for item in self.classes if item.name == type_name]
-        if len(found) != 1 or type_name in self.import_bindings:
+        if len(found) != 1 or type_name in self.origins.imports.bindings:
             return None
         return self._declared_property(found[0], name)
 
     def _declared_property(self, owner: _Class, name: str) -> str | None:
         if name in owner.properties:
             return owner.properties[name]
-        binding = self.bindings.member((owner.start, owner.end), name)
+        binding = self.origins.bindings.member((owner.start, owner.end), name)
         return binding.type if binding else None
 
     def _has_source(self, text: str, state: State) -> bool:
@@ -2365,19 +2259,10 @@ class KotlinSecurityScanner:
             *self._scalar_properties(start, end, state),
         ]
         if kind in ("xss", "xss_attr"):
-            harmless.extend(self._encoded(start, end, kind))
+            harmless.extend(self.encoders.encoded(start, end, kind))
         if kind == UNDER_ROOT:
             harmless.extend(self._plain_names(start, end, state))
         return _blanked(self.code, start, end, harmless)
-
-    def _encoded(self, start: int, end: int, kind: str) -> Iterator[Span]:
-        for match in self.encoder_call_re.finditer(self.code, start, end):
-            method = self._html_encoder_method(match)
-            if method is None or (kind == "xss_attr" and method in _TEXT_ONLY_ENCODERS):
-                continue
-            close = self.lexed.close_of(match.end() - 1)
-            if close != -1:
-                yield match.start(), close + 1
 
     def _plain_names(self, start: int, end: int, state: State) -> Iterator[Span]:
         """Yield paths proven to stay under a root, and file names without a path."""
@@ -2578,13 +2463,6 @@ def _is_request_parameter(param: Param, type_name: str, function: _Function) -> 
 
 def scan_kotlin_security(lexed: KotlinSource, file_path: str) -> list[dict]:
     return KotlinSecurityScanner(lexed, file_path).scan()
-
-
-def _imported_encoder(path: str) -> str | None:
-    owner, _, method = path.rpartition(".")
-    if owner in _HTML_ENCODER_OWNERS.get(method, ()):
-        return method
-    return None
 
 
 def _html_kind(level: int) -> str:

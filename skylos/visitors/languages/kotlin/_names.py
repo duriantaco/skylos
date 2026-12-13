@@ -139,6 +139,13 @@ class Imports:
             bound = match.group("alias") or path.rpartition(".")[2]
             self.bindings[bound.strip("`")] = path
 
+    def reach(self, prefix: str) -> bool:
+        """Whether anything from below ``prefix`` is imported."""
+        return any(
+            path.startswith(prefix)
+            for path in (*self.bindings.values(), *self.packages)
+        )
+
 
 class _Blocks:
     """Brace blocks with a fast innermost lookup."""
@@ -400,12 +407,15 @@ class Origins:
             match.group("name").strip("`") for match in CLASS_RE.finditer(code)
         ]
 
+    def is_shadowed(self, name: str, position: int) -> bool:
+        return self.bindings.visible(name, position) is not None
+
     def is_library_function(self, name: str, position: int) -> bool:
         return (
             name not in self.functions
             and name not in self.types
             and self.imports.bindings.get(name, _STDLIB).startswith(_STDLIB)
-            and self.bindings.visible(name, position) is None
+            and not self.is_shadowed(name, position)
         )
 
     def is_library_member(self, name: str) -> bool:
@@ -415,10 +425,7 @@ class Origins:
     def never_returns(self, name: str, position: int) -> bool:
         if name in _NEVER_RETURNS:
             return self.is_library_function(name, position)
-        return (
-            name in self._never_returns
-            and self.bindings.visible(name, position) is None
-        )
+        return name in self._never_returns and not self.is_shadowed(name, position)
 
     def is_library_type(self, name: str, packages: tuple[str, ...] = ()) -> bool:
         """Whether ``name`` is imported from ``packages`` or visible by default."""
