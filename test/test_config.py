@@ -919,6 +919,43 @@ lower_confidence = "boom"
         self.assertIn(2, ignore_lines)
         self.assertIn(3, ignore_lines)
 
+    def test_noqa_skylos_is_blanket_in_every_spelling(self):
+        source = (
+            "a = 1  # noqa: skylos\n"
+            "b = 2  # noqa:skylos\n"
+            "c = 3  #noqa: skylos\n"
+            "d = 4  # NOQA: E501, skylos\n"
+            "e = 5  # noqa: E501\n"
+            "f = 6  # noqa: BLE001 - Skylos flags this"
+        )
+
+        ignore_lines = get_skylos_ignore_lines(source)
+
+        self.assertEqual(ignore_lines, {1, 2, 3, 4})
+        self.assertEqual(ignore_lines.bare_noqa_lines, frozenset())
+
+    def test_noqa_requires_a_comma_before_another_code(self):
+        source = (
+            "a = 1  # noqa: E501 Skylos generated this file\n"
+            "b = 2  # noqa: E501 reason, skylos\n"
+            "c = 3  # noqa: E501, skylos_extra\n"
+            "d = 4  # noqa: E501, F401, SKYLOS generated file"
+        )
+
+        self.assertEqual(get_skylos_ignore_lines(source), {4})
+
+    def test_explicit_skylos_marker_after_another_noqa(self):
+        source = (
+            "a = 1  # noqa: E501  # noqa: skylos\n"
+            "b = 2  # noqa  #noqa:skylos\n"
+            "c = 3  # noqa  # noqa: E501\n"
+            "d = 4  # noqa: E501  # noqa: F401"
+        )
+
+        ignore_lines = get_skylos_ignore_lines(source)
+        self.assertEqual(ignore_lines, {1, 2, 3})
+        self.assertEqual(ignore_lines.bare_noqa_lines, {3})
+
     def test_rule_specific_skylos_ignores_are_not_blanket_lines(self):
         source = "\n".join(
             [

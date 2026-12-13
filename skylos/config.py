@@ -1224,6 +1224,9 @@ def printable_text(value) -> str:
 
 
 _NOQA_RE = re.compile(r"#\s*noqa\b(?::\s*([^#]+))?", re.IGNORECASE)
+_NOQA_SKYLOS_CODES_RE = re.compile(
+    r"(?:[A-Z]+\d+\s*,\s*)*skylos(?=[\s,]|$)", re.IGNORECASE
+)
 _SKYLOS_IGNORE_RE = re.compile(
     r"#\s*skylos\s*:\s*ignore\b(?:\s*\[([^\]]*)\]|(?!\s*\[))",
     re.IGNORECASE,
@@ -1285,6 +1288,14 @@ class InlineIgnoreLines(set):
         return (type(self), (set(self), self.bare_noqa_lines))
 
 
+def _noqa_names_skylos(line: str) -> bool:
+    """A space can start a reason, so only a comma continues a noqa code list."""
+    return any(
+        _NOQA_SKYLOS_CODES_RE.match(match.group(1) or "")
+        for match in _NOQA_RE.finditer(line)
+    )
+
+
 def _collect_ignore_lines(
     source, *, include_code_specific_noqa: bool
 ) -> InlineIgnoreLines:
@@ -1322,7 +1333,9 @@ def _collect_ignore_lines(
                 ignore_lines.add(i + 1)
             continue
 
-        if "# noqa: skylos" in line_lower or "pragma: no skylos" in line_lower:
+        if "skylos" in line_lower and (
+            "pragma: no skylos" in line_lower or _noqa_names_skylos(line)
+        ):
             ignore_lines.add(i)
             stripped = line.strip()
             if stripped.startswith("@"):
