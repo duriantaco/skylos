@@ -238,8 +238,7 @@ def _demote_project_symbols(definitions, config_type_names: set[str]) -> None:
             if (
                 owner is None
                 or owner_name in protected_types
-                or getattr(definition, "csharp_has_attributes", False)
-                or getattr(definition, "csharp_is_extension", False)
+                or _is_used_without_reference(definition)
                 or getattr(definition, "csharp_modifiers", frozenset())
                 & {"override", "abstract", "virtual", "extern"}
                 or (
@@ -259,6 +258,17 @@ def _demote_project_symbols(definitions, config_type_names: set[str]) -> None:
         definition.why_unused.append(
             "no local references in a complete C# application project scan"
         )
+
+
+def _is_used_without_reference(definition) -> bool:
+    return any(
+        getattr(definition, name, False)
+        for name in (
+            "csharp_has_attributes",
+            "csharp_is_extension",
+            "csharp_called_by_convention",
+        )
+    )
 
 
 def _resolve_base_type(definition, base: str, types: dict[str, object]):
