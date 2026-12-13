@@ -4,18 +4,17 @@ from __future__ import annotations
 
 from ._helper_targets import _enclosing_class_body
 from .js_module_names import unwrap
-
-_FUNCTIONS = frozenset(
-    {
-        "arrow_function",
-        "function",
-        "function_declaration",
-        "function_expression",
-        "generator_function",
-        "generator_function_declaration",
-    }
+from .member_lookup import (
+    CALLED_TYPES,
+    CLASS_TYPES,
+    FUNCTION_TYPES,
+    MAY_BE_REPLACED,
+    find_class_method,
+    find_object_method,
+    literal_property,
 )
-_CLASSES = frozenset({"abstract_class_declaration", "class", "class_declaration"})
+
+_OWN_THIS = CALLED_TYPES - {"arrow_function"}
 
 
 def declared_value(names, ident):
@@ -30,52 +29,76 @@ def declared_value(names, ident):
     return unwrap(value) if kind in {"const", "let", "var"} else None
 
 
-def local_callable(names, callee):
+def local_callable(ctx, callee):
     """``(function node, label)`` of a same-file callee, or None."""
+    names = ctx.module_names
     if callee.type == "identifier":
         function = declared_value(names, callee)
-        if function is None or function.type not in _FUNCTIONS:
-            return None
-        return function, names.text(callee)
+        is_function = function is not None and function.type in FUNCTION_TYPES
+        return (function, names.text(callee)) if is_function else None
     if callee.type != "member_expression":
         return None
     owner = unwrap(callee.child_by_field_name("object"))
     prop = callee.child_by_field_name("property")
     if owner is None or prop is None:
         return None
-    function = _method(names, owner, callee, names.text(prop))
+    method = names.text(prop)
+    function = _method(names, owner, callee, method)
+    if function is None:
+        function = _own_export(ctx, owner, method)
     return None if function is None else (function, names.text(callee))
 
 
-def _method(names, owner, callee, method: str):
-    from .helper_sinks import _find_class_method, _find_object_method
+def _own_export(ctx, owner, name: str):
+    """``exports.read(...)`` inside the file that exports ``read``."""
+    if not ctx.commonjs.is_module_object(owner):
+        return None
+    exported = ctx.commonjs.find(name)
+    if exported is None or exported.node is None:
+        return None
+    return exported.node if exported.node.type in CALLED_TYPES else None
 
+
+def _method(names, owner, callee, method: str):
     if owner.type == "this":
         body = _enclosing_class_body(callee)
         if body is None:
-            return None
-        return _find_class_method(body.parent, method, names.source, instance=True)
+            literal = _enclosing_object(callee)
+            return literal and find_object_method(literal, method, names.source)
+        return find_class_method(body.parent, method, names.source, instance=True)
     value = declared_value(names, owner) if owner.type == "identifier" else owner
     if value is None:
         return None
     if value.type == "object":
-        return _find_object_method(value, method, names.source)
-    if value.type in _CLASSES:
-        return _find_class_method(value, method, names.source, instance=False)
-    created = _created_class(names, value)
+        return find_object_method(value, method, names.source)
+    if value.type in CLASS_TYPES:
+        return find_class_method(value, method, names.source, instance=False)
+    created = created_class(names, value)
     if created is None:
         return None
-    return _find_class_method(created, method, names.source, instance=True)
+    return find_class_method(created, method, names.source, instance=True)
 
 
-def _created_class(names, value):
+def _enclosing_object(node):
+    """The object literal whose method ``this`` is used in."""
+    while node is not None and node.type not in _OWN_THIS:
+        node = node.parent
+    if node is None or node.type == "method_definition":
+        owner = node.parent if node is not None else None
+    else:
+        owner = node.parent.parent if node.parent.type == "pair" else None
+    return owner if owner is not None and owner.type == "object" else None
+
+
+def created_class(names, value):
+    """``Service`` of ``new Service()``, declared in this file."""
     if value.type != "new_expression":
         return None
     constructor = unwrap(value.child_by_field_name("constructor"))
     if constructor is None or constructor.type != "identifier":
         return None
     declared = declared_value(names, constructor)
-    return declared if declared is not None and declared.type in _CLASSES else None
+    return declared if declared is not None and declared.type in CLASS_TYPES else None
 
 
 def passed_value(ctx, arg, field: str | None):
@@ -86,19 +109,8 @@ def passed_value(ctx, arg, field: str | None):
     literal = _object_literal(ctx, unwrap(arg))
     if literal is None:
         return arg
-    for child in reversed(literal.named_children):
-        if child.type == "spread_element":
-            return arg
-        if child.type == "shorthand_property_identifier":
-            if ctx.module_names.text(child) == field:
-                return child
-        elif child.type == "pair":
-            key = child.child_by_field_name("key")
-            if key is None or key.type == "computed_property_name":
-                return arg
-            if ctx.module_names.text(key).strip("'\"") == field:
-                return child.child_by_field_name("value")
-    return None
+    value = literal_property(ctx.module_names, literal, field)
+    return arg if value is MAY_BE_REPLACED else value
 
 
 def _object_literal(ctx, node):

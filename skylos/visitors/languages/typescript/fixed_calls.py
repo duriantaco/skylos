@@ -29,7 +29,7 @@ class FixedCalls:
         callee = _unwrap(node.child_by_field_name("function"))
         args = _call_args(node)
         if callee.type == "identifier":
-            return self._function_call(_text(self.source, callee), args, at)
+            return self._function_call(callee, args, at)
         return callee.type == "member_expression" and self._method_call(callee, args, at)
 
     def _method_call(self, callee, args, at) -> bool:
@@ -41,19 +41,23 @@ class FixedCalls:
         if method in _SAME_TEXT_METHODS:
             return self.proof.value(owner, at)
         if method in _SQL_QUOTING_METHODS:
-            return self.proof.sql and self.ctx.object_method(owner_name, method) is None
+            return self.proof.sql and self.ctx.object_method(owner, method) is None
         if method == "join":
             return (not args or self.proof.value(args[0], at)) and self.proof.items(owner, at)
-        return self.ctx.is_global(owner_name) and (
+        return self._is_global_object(owner) and (
             owner_name in _NUMBER_OWNERS or (owner_name, method) == ("Date", "now")
         )
 
-    def _function_call(self, name: str, args, at) -> bool:
-        if self.ctx.is_global(name):
+    def _is_global_object(self, owner) -> bool:
+        return owner.type == "identifier" and self.ctx.is_global(owner)
+
+    def _function_call(self, callee, args, at) -> bool:
+        name = _text(self.source, callee)
+        if self.ctx.is_global(callee):
             return name in _NUMBER_FUNCTIONS or (
                 name == "String" and len(args) == 1 and self.proof.value(args[0], at)
             )
-        function = self.ctx.functions.get(name)
+        function = self.ctx.function_at(callee)
         if function is None:
             return False
         return self.returns_fixed(

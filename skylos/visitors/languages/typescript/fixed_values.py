@@ -17,6 +17,7 @@ from .constant_objects import ConstantObjects
 from .declared_types import DeclaredTypes
 from .express_taint import (
     _FileContext,
+    _chain_root,
     _member_path,
     _subject,
     _text,
@@ -171,17 +172,17 @@ class FixedValueProof:
         binding = self.scopes.binding(node, name)
         if binding is not None and (binding.function.id, name) in at.env:
             return at.env[binding.function.id, name]
-        value = self.ctx.const_values.get(name)
+        value = self.ctx.constant_at(node)
         if value is not None and name not in self.ctx.assigned:
             return self.value(value, replace(at, sink=value))
         if binding is None:
-            return self._is_imported_constant(name)
+            return self._is_imported_constant(node)
         if binding.parameter is not None:
             return self.parameters.is_fixed(binding, name)
         return self.names.is_always_assigned_fixed(binding.function, name, node, at)
 
-    def _is_imported_constant(self, name: str) -> bool:
-        binding = self.ctx.named_import(name)
+    def _is_imported_constant(self, node) -> bool:
+        binding = self.ctx.named_import(node)
         if binding is None or binding[1] in {"default", "*"}:
             return False
         from .project_helpers import exported_constant_string, nearest_project_root
@@ -201,8 +202,9 @@ class FixedValueProof:
         path = _member_path(self.source, node)
         if path is None:
             return False
-        if path[:2] == ["process", "env"] and self.ctx.is_global("process"):
-            return self.sql
+        if path[:2] == ["process", "env"]:
+            if self.ctx.is_global(_chain_root(self.source, node)):
+                return self.sql
         if self.names.is_checked(node, path[0], at.sink):
             return True
         if len(path) != 2:

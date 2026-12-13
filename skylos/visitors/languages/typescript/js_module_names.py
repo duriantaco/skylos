@@ -172,10 +172,31 @@ class JsModuleNames:
         """(kind, value, source, imported, declared) for the one declaration
         of an identifier visible at its use, or None when that is unsure."""
         name = self.text(ident)
-        table = self.bindings
-        if table.dynamic_scope or (name in table.assigned and not allow_assigned):
+        if self.bindings.dynamic_scope:
             return None
-        return self._visible_binding(ident, name)
+        found = self._visible_binding(ident, name)
+        if found is None or allow_assigned or not self._is_written(name, found):
+            return found
+        return None
+
+    def _is_written(self, name: str, found) -> bool:
+        """An assignment to the same name in a scope of its own is no write."""
+        for node in self.bindings.assignment_nodes.get(name, ()):
+            target = self._visible_binding(node, name)
+            if target is None or target[-1] == found[-1]:
+                return True
+        return False
+
+    def is_top_level(self, ident) -> bool:
+        """Whether an identifier refers to a variable of the file itself."""
+        found = self._visible_binding(ident, self.text(ident))
+        return found is not None and _scope(found[0], found[-1]).type == "program"
+
+    def is_same_binding(self, one, other) -> bool:
+        """Whether two uses of a name surely or possibly mean one variable."""
+        ours = self._visible_binding(one, self.text(one))
+        theirs = self._visible_binding(other, self.text(other))
+        return ours is None or theirs is None or ours[-1] == theirs[-1]
 
     def _visible_binding(self, ident, name: str):
         table = self.bindings
@@ -214,12 +235,9 @@ class JsModuleNames:
         return True
 
     def _global_reassigned(self, name: str, allow_member_writes: bool) -> bool:
-        if name not in self.bindings.assigned:
-            return False
-        if not allow_member_writes:
-            return True
         return any(
-            not _writes_member(node)
+            self._visible_binding(node, name) is None
+            and not (allow_member_writes and _writes_member(node))
             for node in self.bindings.assignment_nodes.get(name, ())
         )
 
@@ -251,7 +269,7 @@ class JsModuleNames:
             return None
         return self.string(args[0])
 
-    def _required_member(self, value) -> tuple[str, str] | None:
+    def required_member(self, value) -> tuple[str, str] | None:
         value = unwrap(value)
         member = "*"
         if value is not None and value.type == "member_expression":
@@ -303,7 +321,7 @@ class JsModuleNames:
         if kind not in _VARIABLES:
             return None
         if value is not None:
-            return self._required_member(value)
+            return self.required_member(value)
         return self._destructured_member(declared, ident)
 
     def module_member(self, ident) -> tuple[str, str] | None:

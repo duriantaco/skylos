@@ -507,17 +507,18 @@ class ShellProcessCalls:
         scripts = []
         for value, _, _ in self._values(args[1]):
             if value is not None and value.type == "array":
-                scripts.extend(self._after_command_flag(self._args(value)))
+                items = self._args(value)
+                scripts.extend(_script_after_flag(items, map(self._string, items)))
         return scripts
 
-    def _after_command_flag(self, items) -> list:
-        for flag, script in zip(items, items[1:]):
-            text = self._string(flag)
-            if text is None or not text.startswith(("-", "/")):
-                return []
-            if text.lower() in _SCRIPT_FLAGS or _POSIX_SCRIPT_FLAG.fullmatch(text):
-                return [script]
-        return []
+
+def _script_after_flag(items, texts) -> list:
+    for text, script in zip(texts, items[1:]):
+        if text is None or not text.startswith(("-", "/")):
+            return []
+        if text.lower() in _SCRIPT_FLAGS or _POSIX_SCRIPT_FLAG.fullmatch(text):
+            return [script]
+    return []
 
 
 def _is_shell(program: str | None) -> bool:

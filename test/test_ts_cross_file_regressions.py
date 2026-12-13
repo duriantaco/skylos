@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 
-from skylos.visitors.languages.typescript import helper_sinks
+from skylos.visitors.languages.typescript import _helper_declarations, helper_sinks
 from skylos.visitors.languages.typescript.core import TypeScriptCore
 from skylos.visitors.languages.typescript.express_taint import (
     _FileContext,
@@ -28,10 +28,10 @@ def test_helper_summary_depth_and_dependencies_are_scoped_to_the_scan(
         )
     leaf = tmp_path / "leaf.ts"
     leaf.write_text("export function leaf(value) { return value.trim(); }")
-    targets = {name: helper_sinks._Callable(f"./{name}", name) for name in chain}
+    targets = {name: _helper_declarations.ProjectCallable(f"./{name}", name) for name in chain}
     children = dict(zip(chain, (targets[name] for name in chain[1:])))
 
-    def summarize(ctx, _fn, label, ancestry):
+    def summarize(ctx, _fn, label, ancestry, _handed):
         if label in children:
             return ctx.helper_sinks.summaries(ctx.file_path, children[label], ancestry)
         return (label,) if b".trim()" in ctx.source else ()
@@ -79,9 +79,7 @@ def test_cross_file_dispatch_distinguishes_static_instance_and_shadowed_names(tm
     assert not static.instance
     assert instance.instance
     for target, expected in ((static, b'"static"'), (instance, b'"instance"')):
-        method = helper_sinks._resolve_target_callable(
-            service.root, service.source, target
-        )
+        method = _helper_declarations.resolve_callable(service, target)
         assert expected in method.text
 
 

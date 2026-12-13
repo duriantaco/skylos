@@ -54,7 +54,7 @@ class FixedLists:
 
     def _named(self, node, at) -> bool:
         name = _text(self.source, node)
-        value = self.ctx.const_values.get(name)
+        value = self.ctx.constant_at(node)
         if value is None or name in self.ctx.assigned:
             binding = self.proof.scopes.binding(node, name)
             return (
@@ -91,7 +91,7 @@ class FixedLists:
         callee = _unwrap(node.child_by_field_name("function"))
         args = _call_args(node)
         if callee.type == "identifier":
-            return _text(self.source, callee) == "Array" and self.ctx.is_global("Array")
+            return _text(self.source, callee) == "Array" and self.ctx.is_global(callee)
         if callee.type != "member_expression":
             return False
         method = _text(self.source, callee.child_by_field_name("property"))
@@ -121,7 +121,7 @@ class FixedLists:
         """``xs.map((x, i) => `$${i + 1}`)``: the index is always a number."""
         function = _unwrap(callback)
         if function.type == "identifier":
-            return self.ctx.is_global("Number") and _text(self.source, function) == "Number"
+            return self.ctx.is_global(function) and _text(self.source, function) == "Number"
         if function.type not in _FUNCTION_TYPES:
             return False
         known = {}
