@@ -23,7 +23,11 @@
         "full_path_not_checked",
         "full_path_check_only_logs",
         "full_path_checked",
-        "full_path_inside"
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
       ]
     },
     "redirect": {
@@ -35,7 +39,11 @@
         "full_path_not_checked",
         "full_path_check_only_logs",
         "full_path_checked",
-        "full_path_inside"
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
       ]
     },
     "fetch_url": {
@@ -47,7 +55,11 @@
         "full_path_not_checked",
         "full_path_check_only_logs",
         "full_path_checked",
-        "full_path_inside"
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
       ]
     },
     "run_shell": {
@@ -59,7 +71,11 @@
         "full_path_not_checked",
         "full_path_check_only_logs",
         "full_path_checked",
-        "full_path_inside"
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
       ]
     },
     "run_sql": {
@@ -71,7 +87,11 @@
         "full_path_not_checked",
         "full_path_check_only_logs",
         "full_path_checked",
-        "full_path_inside"
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
       ]
     },
     "run_sql_template": {
@@ -83,7 +103,11 @@
         "full_path_not_checked",
         "full_path_check_only_logs",
         "full_path_checked",
-        "full_path_inside"
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
       ]
     },
     "run_sql_order": {
@@ -95,7 +119,11 @@
         "full_path_not_checked",
         "full_path_check_only_logs",
         "full_path_checked",
-        "full_path_inside"
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
       ]
     }
   },
@@ -203,6 +231,27 @@
         "{",
         "    Console.WriteLine(\"unexpected\");",
         "}"
+      ]
+    },
+    "full_path_without_separator": {
+      "report": true,
+      "code": [
+        "var x = Path.GetFullPath(Path.Combine(\"/srv\", Request.Query[\"v\"].ToString()));",
+        "if (!x.StartsWith(\"/srv\")) return BadRequest();"
+      ]
+    },
+    "full_path_in_application_folder": {
+      "report": true,
+      "code": [
+        "var root = Directory.GetCurrentDirectory() + \"/\";",
+        "var x = Path.GetFullPath(Path.Combine(root, Request.Query[\"v\"].ToString()));",
+        "if (!x.StartsWith(root)) return BadRequest();"
+      ]
+    },
+    "file_name_alone": {
+      "report": true,
+      "code": [
+        "var x = Path.GetFileName(Request.Query[\"v\"].ToString());"
       ]
     },
     "switch_keeps_input": {
@@ -334,102 +383,17 @@
         "}",
         "return BadRequest();"
       ]
+    },
+    "file_name_below_folder": {
+      "report": false,
+      "code": [
+        "var leaf = Path.GetFileName(Request.Query[\"v\"].ToString());",
+        "var x = Path.Combine(\"/srv/files\", leaf);"
+      ]
     }
   },
   "known_wrong": {
-    "missed": [
-      "fetch_url/interpolated",
-      "read_file/interpolated",
-      "read_in_folder/interpolated",
-      "redirect/interpolated",
-      "run_shell/interpolated",
-      "run_sql/interpolated",
-      "run_sql_order/interpolated",
-      "run_sql_template/interpolated"
-    ],
-    "false_alarm": [
-      "fetch_url/allowlist_inside",
-      "fetch_url/allowlist_return",
-      "fetch_url/allowlist_throw",
-      "fetch_url/enum_value",
-      "fetch_url/equals_one_value",
-      "fetch_url/lookup_with_default",
-      "fetch_url/overwritten",
-      "fetch_url/switch_expression",
-      "fetch_url/ternary_allowlist",
-      "fetch_url/ternary_picks_constants",
-      "read_file/allowlist_inside",
-      "read_file/allowlist_return",
-      "read_file/allowlist_throw",
-      "read_file/enum_value",
-      "read_file/equals_one_value",
-      "read_file/full_path_checked",
-      "read_file/full_path_inside",
-      "read_file/lookup_with_default",
-      "read_file/overwritten",
-      "read_file/switch_expression",
-      "read_file/ternary_allowlist",
-      "read_file/ternary_picks_constants",
-      "read_in_folder/allowlist_inside",
-      "read_in_folder/allowlist_return",
-      "read_in_folder/allowlist_throw",
-      "read_in_folder/enum_value",
-      "read_in_folder/equals_one_value",
-      "read_in_folder/lookup_with_default",
-      "read_in_folder/overwritten",
-      "read_in_folder/switch_expression",
-      "read_in_folder/ternary_allowlist",
-      "read_in_folder/ternary_picks_constants",
-      "redirect/allowlist_inside",
-      "redirect/allowlist_return",
-      "redirect/allowlist_throw",
-      "redirect/enum_value",
-      "redirect/equals_one_value",
-      "redirect/lookup_with_default",
-      "redirect/overwritten",
-      "redirect/switch_expression",
-      "redirect/ternary_allowlist",
-      "redirect/ternary_picks_constants",
-      "run_shell/allowlist_inside",
-      "run_shell/allowlist_return",
-      "run_shell/allowlist_throw",
-      "run_shell/enum_value",
-      "run_shell/equals_one_value",
-      "run_shell/lookup_with_default",
-      "run_shell/overwritten",
-      "run_shell/switch_expression",
-      "run_shell/ternary_allowlist",
-      "run_shell/ternary_picks_constants",
-      "run_sql/allowlist_inside",
-      "run_sql/allowlist_return",
-      "run_sql/allowlist_throw",
-      "run_sql/enum_value",
-      "run_sql/equals_one_value",
-      "run_sql/lookup_with_default",
-      "run_sql/overwritten",
-      "run_sql/switch_expression",
-      "run_sql/ternary_allowlist",
-      "run_sql/ternary_picks_constants",
-      "run_sql_order/allowlist_inside",
-      "run_sql_order/allowlist_return",
-      "run_sql_order/allowlist_throw",
-      "run_sql_order/enum_value",
-      "run_sql_order/equals_one_value",
-      "run_sql_order/lookup_with_default",
-      "run_sql_order/overwritten",
-      "run_sql_order/switch_expression",
-      "run_sql_order/ternary_allowlist",
-      "run_sql_order/ternary_picks_constants",
-      "run_sql_template/allowlist_inside",
-      "run_sql_template/allowlist_return",
-      "run_sql_template/allowlist_throw",
-      "run_sql_template/enum_value",
-      "run_sql_template/equals_one_value",
-      "run_sql_template/lookup_with_default",
-      "run_sql_template/overwritten",
-      "run_sql_template/switch_expression",
-      "run_sql_template/ternary_allowlist",
-      "run_sql_template/ternary_picks_constants"
-    ]
+    "missed": [],
+    "false_alarm": []
   }
 }

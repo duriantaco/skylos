@@ -115,7 +115,7 @@ _PATH_TRAVERSAL = {
     "shell": "Strip directories with basename, resolve with realpath, and require the result under the base dir.",
     "go": "Clean the path with filepath.Clean/filepath.Rel against the base and reject results outside it.",
     "java": "Normalize with base.resolve(name).normalize() and require startsWith(base).",
-    "csharp": "Use Path.Combine(baseDir, Path.GetFileName(name)), or check Path.GetFullPath(path) starts with the base directory.",
+    "csharp": "Use Path.Combine(baseDir, Path.GetFileName(name)), or check Path.GetFullPath(path) starts with the base directory plus Path.DirectorySeparatorChar.",
 }
 _SQL = {
     "default": "Use parameterized queries; never build SQL from string concatenation or formatting.",

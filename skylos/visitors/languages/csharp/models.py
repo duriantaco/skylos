@@ -36,7 +36,8 @@ PATH = Rule(
     "SKY-D215",
     "HIGH",
     "Request-controlled path reaches a filesystem API. Join Path.GetFileName(...) "
-    "to a fixed directory or check the full path stays inside it.",
+    "to a fixed directory, or check that Path.GetFullPath(...) starts with that "
+    "directory plus a separator.",
 )
 SSRF = Rule(
     "SKY-D216",
