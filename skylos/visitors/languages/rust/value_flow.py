@@ -18,7 +18,6 @@ from ._security_bindings import (
 from .value_calls import CallValues
 from .value_facts import (
     INJECTION_RULES,
-    allowed,
     appended,
     computed,
     fixed,
@@ -29,8 +28,8 @@ from .value_facts import (
     released,
     truth,
 )
-from .value_guards import literal_pattern, proven_names, subject
 from .value_macros import PANICS, MacroValues
+from .value_narrowing import Narrowing
 from .value_types import (
     constant_item,
     declared_number,
@@ -112,7 +111,7 @@ def _assign_variable(name, value, state):
     state.assign(name, value)
 
 
-class ValueFlow(CallValues, MacroValues):
+class ValueFlow(CallValues, MacroValues, Narrowing):
     """The value model of ``_SecurityFlow``; it supplies ``expression``."""
 
     def bind_constants(self, items, state):
@@ -135,29 +134,6 @@ class ValueFlow(CallValues, MacroValues):
                 after = inner.frames[index].get(name, UNKNOWN)
                 if after is not value and after != value and proven(value):
                     frame[name] = merged((value, after))
-
-    def narrow(self, condition, truth_value, state):
-        for name in proven_names(self, condition, truth_value, state):
-            self.settle(name, state)
-
-    @staticmethod
-    def settle(name, state):
-        """Other types can have an equality that ignores part of the value."""
-        value = state.get(name)
-        if value.kind in STRING_KINDS | {None, FIXED, NUMBER}:
-            state.assign(name, allowed(value))
-
-    def narrow_arm(self, subject_node, pattern, state):
-        """Inside a match arm for literals, the subject is one of them."""
-        if self.text(pattern) in {"true", "false"}:
-            self.narrow(subject_node, self.text(pattern) == "true", state)
-        if literal_pattern(pattern):
-            name = subject(self, subject_node)
-            if name is not None:
-                self.settle(name, state)
-        guard = self.field(pattern, "condition")
-        self.expression(guard, state)
-        self.narrow(guard, True, state)
 
     def literal(self, node):
         if node.type == "char_literal":
@@ -268,6 +244,8 @@ class ValueFlow(CallValues, MacroValues):
             "bool" in frame for frame in state.frames
         ):
             return replace(value, cleared=value.cleared | INJECTION_RULES)
+        if value.kind is None:
+            return replace(value, kind=self.project_kind(type_node, state))
         kept = is_container_type(type_node, state)
         return value if kept or value.kind not in _FIXED else released(value)
 

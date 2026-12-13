@@ -5,6 +5,7 @@ from __future__ import annotations
 from ._security_bindings import UNKNOWN
 from .value_facts import fixed, fixed_collection
 from .value_methods import TEXT_READS, VIEWS
+from .value_places import place_name, token_path
 
 _COMMENTS = frozenset({"line_comment", "block_comment"})
 _LITERALS = frozenset(
@@ -89,11 +90,12 @@ def _viewed(flow, node):
 
 
 def subject(flow, node):
-    """The variable whose whole text ``node`` reads, such as ``&x.as_str()``."""
+    """The variable or field path whose whole text ``node`` reads, such as
+    ``&x.as_str()``."""
     node = _unwrapped(node)
-    while node is not None and node.type != "identifier":
+    while node is not None and place_name(node) is None:
         node = _unwrapped(_viewed(flow, node))
-    return _text(node) if node is not None else None
+    return place_name(node)
 
 
 class _Condition:
@@ -213,15 +215,15 @@ def _token_subject(tokens):
         tokens = tokens[1:]
     if not tokens or tokens[0].type != "identifier":
         return None
-    if len(tokens) == 1:
-        return _text(tokens[0])
+    names, end = token_path(tokens, 0)
+    rest = tokens[end:]
     view = (
-        len(tokens) == 4
-        and tokens[1].type == "."
-        and _text(tokens[2]) in VIEWS
-        and not _children(tokens[3])
+        len(rest) == 3
+        and rest[0].type == "."
+        and _text(rest[1]) in VIEWS
+        and not _children(rest[2])
     )
-    return _text(tokens[0]) if view else None
+    return ".".join(map(_text, names)) if view or not rest else None
 
 
 def _may_change(node, names, flow):
@@ -233,8 +235,7 @@ def _may_change(node, names, flow):
     if node.type != _CALL:
         return False
     receiver, name, _arguments = _method_call(node)
-    receiver = _unwrapped(receiver)
-    if receiver is None or _text(receiver) not in names:
+    if place_name(_unwrapped(receiver)) not in names:
         return False
     return name not in TEXT_READS or not flow.standard_method(name)
 

@@ -108,7 +108,7 @@ class CallValues:
         """What a function of this file returns when its type is a number."""
         if len(targets) != 1:
             return None
-        declared = self.field(targets[0][0], "return_type")
+        declared = self.field(targets[0], "return_type")
         prefix = declared_number(declared, state)
         return None if prefix is None else number(joined(args), prefix)
 

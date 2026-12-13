@@ -251,6 +251,7 @@ _CLOSURE_RESULTS = frozenset(
 )
 _TEXT_KINDS = frozenset({REQUEST_TEXT, REMOTE_TEXT, STRING, NUMBER_TEXT})
 _WRAPPED_NUMBERS = frozenset({"option_" + NUMBER, "result_" + NUMBER})
+_WRAPPED_TEXT = frozenset({"option_" + REQUEST_TEXT, "result_" + REQUEST_TEXT})
 _CHECKED_FIXED = "result_" + FIXED
 _MODELLED = _WRAPPED_NUMBERS | {NUMBER, NUMBER_TEXT, STRING, FIXED, FIXED_ITEMS}
 
@@ -388,6 +389,24 @@ def _wrapped_number(receiver, name, args):
     return None
 
 
+def _wrapped_text(receiver, name, args):
+    """Request text inside ``Option`` or ``Result``."""
+    if not args:
+        if name in {"unwrap", "expect", "unwrap_or_default"}:
+            return unwrap(receiver), receiver
+        if name in {"as_deref", "as_ref", "clone", "cloned", "ok"}:
+            return replace(receiver, kind="option_" + REQUEST_TEXT), receiver
+    if len(args) != 1:
+        return None
+    if name in {"unwrap_or", "unwrap_or_else"}:
+        other = Value(sources=args[0].sources | args[0].return_sources)
+        text = joined((unwrap(receiver), replace(other, kind=REQUEST_TEXT)))
+        return text, receiver
+    if name in {"map_err", "ok_or", "ok_or_else"}:
+        return replace(receiver, kind="result_" + REQUEST_TEXT), receiver
+    return None
+
+
 def _wrapped_path(receiver, name, args):
     """A file path inside ``Option`` or ``Result``."""
     if name == "ok" and not args:
@@ -429,6 +448,7 @@ def _family(receiver):
         NUMBER: _number,
         **dict.fromkeys(_WRAPPED_NUMBERS, _wrapped_number),
         **dict.fromkeys(WRAPPED_PATHS, _wrapped_path),
+        **dict.fromkeys(_WRAPPED_TEXT, _wrapped_text),
     }.get(receiver.kind)
 
 

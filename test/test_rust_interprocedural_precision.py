@@ -105,21 +105,25 @@ def test_helper_rounds_read_only_the_previous_snapshot(monkeypatch):
     }
     project = SimpleNamespace(
         files={name: name for name in "abcdef"},
-        source_tree=lambda path: SimpleNamespace(text=b""),
+        source_tree=lambda path: None,
+        source_bytes=lambda path: b"",
     )
     idx = SimpleNamespace(
         project=project, roots={caller: {} for caller in ordered}, reexport_aliases={}
     )
 
+    types = SimpleNamespace(idx=idx, returned=lambda entry: None)
     results = []
     for sequence in (ordered, ordered[::-1]):
         summaries = {"f": ({}, {0: {0: {("SKY-D211", "abstract effect")}}})}
         callers = {caller: targets[caller] for caller in sequence}
-        pending = project_security._one_helper_round(idx, callers, summaries, {})
+        pending = project_security._one_helper_round(
+            idx, callers, summaries, {}, types
+        )
         assert {file for file, _, _ in pending} == {"e"}
         assert set(summaries) == {"f"}
         project_security._extend_helper_summaries(
-            idx, callers, summaries
+            idx, callers, summaries, types
         )
         results.append(summaries)
     assert results[0] == results[1]

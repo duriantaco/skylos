@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .danger import _INERT_ATTRIBUTES, _ScopeAttributes
 
@@ -23,6 +23,7 @@ _SINK_FILE_HINTS = (
     b"Html",
     b"HttpResponse",
 )
+_SQL_HINTS = (b"sqlx", b"diesel", b"rusqlite", b"postgres", b"mysql")
 _SAME_CRATE_VIS = frozenset({b"pub", b"pub(crate)", b"pub(super)"})
 
 
@@ -35,6 +36,7 @@ class ExportEntry:
     public: bool
     crate: object
     file: object
+    owner_api: str | None = None
 
 
 @dataclass
@@ -47,6 +49,11 @@ class ProjectIndex:
     sink_hint_files: set
     reexport_aliases: dict
     reexport_names: set
+    # Structs by path, and the other paths of re-exported ones.
+    structs: dict = field(default_factory=dict)
+    struct_items: dict = field(default_factory=dict)
+    struct_names: set = field(default_factory=set)
+    type_aliases: dict = field(default_factory=dict)
 
 
 def _crate_prefix(crate, crate_ids: dict) -> str:
@@ -54,7 +61,7 @@ def _crate_prefix(crate, crate_ids: dict) -> str:
     return f"@crate#{cid}"
 
 
-def _module_api(module, crate_ids: dict) -> str:
+def module_api(module, crate_ids: dict) -> str:
     return "::".join((_crate_prefix(module.crate, crate_ids), *module.path))
 
 
@@ -111,7 +118,7 @@ def _record_mod_decl(node, module, bases: dict, pending: list, idx: ProjectIndex
     target = items[0].target
     possible = {module.directory / f"{name}.rs", module.directory / name / "mod.rs"}
     if target is not None and {p for p in possible if p in idx.project.files} == {target.file}:
-        bases[name] = _module_api(target, idx.crate_ids)
+        bases[name] = module_api(target, idx.crate_ids)
         pending.append(target)
 
 
@@ -127,7 +134,7 @@ def _record_exported_fn(node, module, idx: ProjectIndex) -> None:
     if len(items) != 1:
         return
     item = items[0]
-    api = f"{_module_api(module, idx.crate_ids)}::{name}"
+    api = f"{module_api(module, idx.crate_ids)}::{name}"
     idx.fn_exports[item] = ExportEntry(
         item=item,
         node=node,
@@ -183,6 +190,7 @@ def _build_method_entry(child, owner_item, owner_api: str, module, idx: ProjectI
         public=(vis == b"pub" and owner_item.public),
         crate=module.crate,
         file=module.file,
+        owner_api=owner_api,
     )
 
 
@@ -191,13 +199,23 @@ def _record_impl_methods(node, module, idx: ProjectIndex) -> None:
     owner_item = _resolve_impl_owner(node, module, idx) if body is not None else None
     if owner_item is None or body is None:
         return
-    owner_api = f"{_module_api(owner_item.module, idx.crate_ids)}::{owner_item.name}"
+    owner_api = f"{module_api(owner_item.module, idx.crate_ids)}::{owner_item.name}"
     for child in _ordinary_items(body, idx.project.source_bytes(module.file)):
         if child.type != "function_item":
             continue
         entry = _build_method_entry(child, owner_item, owner_api, module, idx)
         if entry is not None:
             idx.type_methods.setdefault(owner_item, []).append(entry)
+
+
+def _record_struct(node, module, idx: ProjectIndex) -> None:
+    name = node.child_by_field_name("name").text.decode("utf-8", "replace")
+    items = module.items.get(name, ())
+    if len(items) == 1:
+        api = f"{module_api(module, idx.crate_ids)}::{name}"
+        idx.structs[api] = (node, module)
+        idx.struct_items[items[0]] = api
+        idx.struct_names.add(name)
 
 
 def _load_clean_module_root(project, module, selected, roots):
@@ -221,9 +239,9 @@ def _base_scope_for_module(project, module, crate_ids: dict) -> dict[str, str]:
         if lib_root is not None and lib_root.crate is not module.crate:
             bases[lib_name] = _crate_prefix(lib_root.crate, crate_ids)
     bases["crate"] = _crate_prefix(module.crate, crate_ids)
-    bases["self"] = _module_api(module, crate_ids)
+    bases["self"] = module_api(module, crate_ids)
     if module.parent:
-        bases["super"] = _module_api(module.parent, crate_ids)
+        bases["super"] = module_api(module.parent, crate_ids)
     return bases
 
 
@@ -237,15 +255,26 @@ def _index_module_items(root, module, bases: dict, pending: list, idx: ProjectIn
             _record_impl_methods(node, module, idx)
 
 
+def _index_structs(root, module, idx: ProjectIndex) -> None:
+    reader = _ScopeAttributes(idx.project.source_bytes(module.file))
+    for node, conditional, _, _ in reader.scope_entries(root):
+        if node.type == "struct_item" and not conditional:
+            _record_struct(node, module, idx)
+
+
 def _record_reexport_target(idx: ProjectIndex, module, alias: str, item) -> None:
-    alias_api = f"{_module_api(module, idx.crate_ids)}::{alias}"
+    alias_api = f"{module_api(module, idx.crate_ids)}::{alias}"
     if item in idx.fn_exports:
         idx.reexport_aliases.setdefault(item, set()).add(alias_api)
     for entry in idx.type_methods.get(item, ()):
         idx.reexport_aliases.setdefault(entry.item, set()).add(
             f"{alias_api}::{entry.item.name}"
         )
-    idx.reexport_names.add(alias)
+    if item in idx.struct_items:
+        idx.type_aliases[alias_api] = idx.struct_items[item]
+        idx.struct_names.add(alias)
+    if item in idx.fn_exports or item in idx.type_methods:
+        idx.reexport_names.add(alias)
 
 
 def _public_uses(idx: ProjectIndex):
@@ -274,7 +303,8 @@ def _proven_public_binding(project, module, name, item) -> bool:
 
 
 def _index_reexports(idx: ProjectIndex) -> None:
-    exports = {item for item in idx.fn_exports.keys() | idx.type_methods.keys() if item.public}
+    named = idx.fn_exports.keys() | idx.type_methods.keys() | idx.struct_items.keys()
+    exports = {item for item in named if item.public}
     pending = deque()
     glob_importers = _public_use_edges(idx, exports, pending)
     pending.extend(
@@ -307,6 +337,7 @@ def index_project(project, selected) -> ProjectIndex:
         if any(hint in root.text for hint in _SINK_FILE_HINTS):
             idx.sink_hint_files.add(module.file)
         _index_module_items(root, module, bases, pending, idx)
+        _index_structs(root, module, idx)
     _index_reexports(idx)
     return idx
 
@@ -350,3 +381,32 @@ def resolve_caller_targets(idx: ProjectIndex) -> dict[object, set[ExportEntry]]:
         for entry in _accessible_entries(caller, resolved[0][1], idx):
             targets[caller].add(entry)
     return targets
+
+
+def struct_users(idx: ProjectIndex) -> set:
+    """Modules that build SQL text and use a struct of another file."""
+    callers = {
+        module
+        for module in idx.roots
+        if _builds_sql(idx.project.source_bytes(module.file))
+    }
+    users = set()
+    for caller, segments, local in _iter_caller_refs(idx.project):
+        named = segments and segments[-1] in idx.struct_names
+        if named and caller in callers - users:
+            resolved = idx.project.resolve(caller, segments, local=local)
+            if any(_foreign_struct(found, caller, idx) for found in resolved):
+                users.add(caller)
+    return users
+
+
+def _foreign_struct(found, caller, idx: ProjectIndex) -> bool:
+    return (
+        found[0] == "item"
+        and found[1] in idx.struct_items
+        and found[1].file != caller.file
+    )
+
+
+def _builds_sql(source) -> bool:
+    return b"format!" in source and any(hint in source for hint in _SQL_HINTS)

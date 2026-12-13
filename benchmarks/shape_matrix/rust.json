@@ -4,7 +4,7 @@
   "extra_files": {
     "Cargo.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\naxum = \"0.7\"\nreqwest = \"0.12\"\nsqlx = \"0.8\"\n"
   },
-  "program": "use axum::extract::Path;\nuse axum::response::Redirect;\nuse std::collections::HashMap;\nuse std::process::Command;\n\nconst ALLOWED: [&str; 2] = [\"a\", \"b\"];\n\npub async fn view(Path(v): Path<String>, db: &sqlx::PgPool, on: bool) -> Option<Redirect> {\n{body}\n    None\n}\n",
+  "program": "use axum::extract::{Path, Query};\nuse axum::response::Redirect;\nuse std::collections::HashMap;\nuse std::process::Command;\n\nconst ALLOWED: [&str; 2] = [\"a\", \"b\"];\n\n#[derive(serde::Deserialize)]\npub struct Filter {\n    name: String,\n    id: i64,\n    sort: Option<String>,\n}\n\npub async fn view(Path(v): Path<String>, Query(q): Query<Filter>, db: &sqlx::PgPool, on: bool) -> Option<Redirect> {\n{body}\n    None\n}\n",
   "indent": "    ",
   "use_prefix": "",
   "uses": {
@@ -170,6 +170,42 @@
       "report": false,
       "code": [
         "let x = if v == \"z\" { \"a\" } else { \"d\" }.to_string();"
+      ]
+    },
+    "query_field": {
+      "report": true,
+      "code": [
+        "let x = q.name;"
+      ]
+    },
+    "optional_query_field": {
+      "report": true,
+      "code": [
+        "let x = q.sort.unwrap_or_default();"
+      ]
+    },
+    "check_of_other_field": {
+      "report": true,
+      "code": [
+        "if !ALLOWED.contains(&q.name.as_str()) {",
+        "    return None;",
+        "}",
+        "let x = q.sort.unwrap_or_default();"
+      ]
+    },
+    "query_field_allowlist": {
+      "report": false,
+      "code": [
+        "if !ALLOWED.contains(&q.name.as_str()) {",
+        "    return None;",
+        "}",
+        "let x = q.name.clone();"
+      ]
+    },
+    "query_field_number": {
+      "report": false,
+      "code": [
+        "let x = q.id.to_string();"
       ]
     }
   },

@@ -58,6 +58,16 @@ REQUEST_EXTRACTORS = frozenset(
     }
 )
 
+# Calls that open the file they are given and send it to the client.
+FILE_RESPONSES = frozenset(
+    {
+        "actix_files::NamedFile::open",
+        "actix_files::NamedFile::open_async",
+        "rocket::fs::NamedFile::open",
+        "rocket::response::NamedFile::open",
+    }
+)
+
 # Request objects: only these methods return request data.
 REQUEST_OBJECTS = frozenset(
     {

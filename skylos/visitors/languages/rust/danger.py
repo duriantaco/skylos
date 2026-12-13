@@ -35,6 +35,7 @@ from ._security_bindings import (
     use_bindings,
 )
 from .core import RUST_LANG, _get_parser, _is_test_path
+from .project_types import LOCAL, PROJECT, TUPLE, ProjectTypes
 from .syntax import parse_rust_source
 from .value_facts import (
     allowed,
@@ -54,9 +55,11 @@ from .value_facts import (
 from .value_flow import ValueFlow
 from .value_guards import literal_pattern, settled_conditions
 from .value_macros import defined_macros
-from .value_types import declared_number
+from .value_places import token_path
+from .value_types import TYPE_ITEMS, declared_number
 from .web_model import (
     ACTIX_REDIRECT_BUILDERS,
+    FILE_RESPONSES,
     GLOB_EXPORTS,
     HTML_ESCAPERS,
     HTML_MARKUP_RE,
@@ -427,7 +430,7 @@ class _ScopeAttributes:
             guards, unsupported = frozenset(), False
 
 
-class _SecurityFlow(ValueFlow, _ScopeAttributes):
+class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
     def __init__(
         self,
         root,
@@ -475,6 +478,9 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
         self.loop_exits = []
         self.local_macros = defined_macros(root) if b"macro_rules!" in source else set()
         self.local_functions = {}
+        self.impl_types = {}
+        self.field_values = {}
+        self.changed_in = {}
         self.trait_signatures = set()
         self.index_functions(root, None)
 
@@ -483,6 +489,7 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
 
     def index_functions(self, node, impl):
         """Name -> function items of this file, for calls to local helpers."""
+        self.index_types(node)
         for child in node.named_children:
             if child.type == "function_item":
                 name = self.field(child, "name")
@@ -618,11 +625,11 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
                     ):
                         value = Value(local_function=child.start_byte)
                     elif (
-                        child.type == "struct_item"
+                        child.type in TYPE_ITEMS
                         and not conditional
                         and ident not in local_names
                     ):
-                        value = Value(kind="local_struct")
+                        value = Value(kind=LOCAL, local_type=child.start_byte)
                         structs[ident] = child
                     elif (
                         child.type in {"const_item", "static_item"}
@@ -693,10 +700,11 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
             state.bind(name, Value(api=api) if api else UNKNOWN)
         self.bind_constants(constants, state)
         self.bind_struct_path_fields(structs, state)
+        self.bind_fields(structs, state)
 
     def bind_struct_path_fields(self, structs, state):
         for name, struct in structs.items():
-            if state.get(name).kind != "local_struct":
+            if state.get(name).local_type is None:
                 continue
             if any(
                 attribute not in _INERT_ATTRIBUTES | {"derive"}
@@ -714,7 +722,7 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
                 and state.resolve(self.text(self.field(field, "type"))) in _PATH_TYPES
             )
             if paths:
-                state.bind(name, Value(kind="local_struct", path_fields=paths))
+                state.bind(name, replace(state.get(name), path_fields=paths))
 
     def scope_statements(self, node):
         for child, conditional, _guards, _complete in self.scope_entries(node):
@@ -732,6 +740,7 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
             elif child.type in {"impl_item", "mod_item", "trait_item"}:
                 if child.type == "impl_item":
                     self.certificate_verifier(child, context)
+                    context.bind("Self", self.impl_type(child, context))
                 body = self.field(child, "body")
                 if body is not None:
                     self.module(body, context)
@@ -829,53 +838,20 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
                 if inner not in NON_TEXT_TYPES:
                     sources = frozenset({request_label(f"extractor {api}")})
                 kind = self._extractor_parameter_kind(pattern, type_node, inner, state)
-                self.bind_pattern(
-                    pattern, Value(sources=sources | symbolic, kind=kind), state
-                )
+                read = self._unwrap_extractor_type_arg(type_node)
+                value = self.extracted(read, Value(sources=sources | symbolic), state)
+                value = replace(value, kind=kind) if kind else value
+                self.bind_pattern(pattern, value, state)
                 continue
+            if self.injected(type_node, state):
+                symbolic = frozenset()
             if pattern is None or pattern.type != "identifier":
-                state_kind = self._project_type_kind(self.field(param, "type"), state)
+                state_kind = self.project_kind(self.field(param, "type"), state)
                 self.bind_pattern(pattern, Value(sources=symbolic, kind=state_kind), state)
                 continue
             name = self.text(pattern)
             sources = frozenset()
-            kind = "path" if api in _PATH_TYPES else None
-            if kind is None and api and api.startswith("@crate"):
-                kind = f"project_type:{api}"
-            if api in {"str", "std::string::String"}:
-                kind = sql.TEXT
-            if api in {sensitive.SECRET, unbounded_input.SOCKET}:
-                kind = api
-            if api in permissions.FS_TYPES:
-                kind = self.fs_type_kind(self.field(param, "type"), state)
-            if api in REQUEST_OBJECTS:
-                kind = (
-                    "actix_http_request"
-                    if api in {"actix_web::HttpRequest", "actix_web::web::HttpRequest"}
-                    else "http_request"
-                )
-            elif api in reqwest.TYPES:
-                kind = reqwest.TYPES[api]
-            elif api in cookies.RECEIVERS:
-                kind = api
-            elif api in sql.EXECUTOR_TYPES:
-                kind = sql.executor_type(api, inner, state)
-            elif api in _ZIP_ARCHIVES:
-                kind = "zip_archive"
-            elif api in _TAR_ARCHIVES:
-                kind = api
-            elif api == _ZIP_ENTRY:
-                kind = _ZIP_ENTRY
-            elif (
-                api == sql.CONNECTION
-                or api == _JWT_VALIDATION
-                or api in sql.MYSQL_TYPES
-                or api in sql.POSTGRES_TYPES
-                or api in tls.HANDLE_TYPES
-            ):
-                kind = api
-            elif api in HTTP_CLIENT_TYPES:
-                kind = "http_client"
+            kind = self.declared_kind(type_node, state)
             if self.text(self.field(param, "type")) == "bool":
                 kind = tls.PARAMETER
             if name in route_params:
@@ -1034,9 +1010,26 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
             return _unsafe_request.BYTE_VECTOR
         return _STRING_MAP if self._extractor_string_map(type_node, state) else None
 
-    def _project_type_kind(self, type_node, state):
-        if type_node is None or not self.siblings:
-            return None
+    def injected(self, type_node, state):
+        """A parameter such as ``State(app): State<App>``."""
+        while type_node is not None and type_node.type == "reference_type":
+            type_node = self.field(type_node, "type")
+        if type_node is None or type_node.type != "generic_type":
+            return False
+        outer = self.text(self.field(type_node, "type"))
+        return state.resolve(outer) in _STATE_EXTRACTORS
+
+    def declared_kind(self, type_node, state):
+        """The kind of every value of a declared type."""
+        api, inner = self.parameter_type(type_node, state)
+        if api in permissions.FS_TYPES:
+            return self.fs_type_kind(type_node, state)
+        if api in sql.EXECUTOR_TYPES:
+            return sql.executor_type(api, inner, state)
+        return _TYPE_KINDS.get(api) or self.project_kind(type_node, state)
+
+    def project_kind(self, type_node, state):
+        """The kind of a value whose type the project defines."""
         node = type_node
         while node is not None:
             if node.type in {"reference_type", "pointer_type"}:
@@ -1055,8 +1048,10 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
             break
         if node is None:
             return None
-        resolved = state.resolve(self.text(node))
-        return f"project_type:{resolved}" if resolved and resolved.startswith("@crate") else None
+        name = self.text(node)
+        root = state.path_root(name)
+        owner = root if root.local_type is not None else Value(api=state.resolve(name))
+        return self.instance_kind(owner)
 
     def fs_type_kind(self, node, state):
         if node is not None and node.type == "reference_type":
@@ -1119,11 +1114,12 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
             state.bind_value(self.text(node), value)
             return
         if node.type == "field_pattern":
-            target = node.child_by_field_name("pattern") or node.child_by_field_name("name")
-            self.bind_pattern(target, value, state)
+            name = self.field(node, "name")
+            part = self.pattern_field(value, self.text(name))
+            self.bind_pattern(self.field(node, "pattern") or name, part, state)
             return
-        if node.type == "tuple_pattern" and value.kind == sql.POSTGRES_CONNECTION_PAIR:
-            self._bind_postgres_connection(node, value, state)
+        if node.type == "tuple_pattern" and value.kind in _TUPLES:
+            self._bind_tuple(node, value, state)
             return
         value = self._taken_apart(node, value, state)
         for index, child in enumerate(node.children):
@@ -1141,7 +1137,7 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
         if node.type != "tuple_struct_pattern":
             return value
         variant = self.text(self.field(node, "type"))
-        value = pattern_part(value, variant)
+        value = self.variant_part(pattern_part(value, variant), variant, state)
         if (
             value.kind == "path_component"
             and state.resolve(variant) == "std::path::Component::Normal"
@@ -1149,14 +1145,15 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
             return replace(value, kind="basename", contained=True)
         return value
 
-    def _bind_postgres_connection(self, node, value, state):
+    def _bind_tuple(self, node, value, state):
         fields = [
             child for child in node.children
             if child.type not in {"(", ")", ",", "line_comment", "block_comment"}
         ]
         items = value.items
         if len(fields) != len(items) or any(c.type == "remaining_field_pattern" for c in fields):
-            items = (UNKNOWN,) * len(fields)
+            rest = UNKNOWN if value.kind != TUPLE else replace(joined(items), items=())
+            items = (rest,) * len(fields)
         for child, item in zip(fields, items):
             self.bind_pattern(child, item, state)
 
@@ -1182,6 +1179,7 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
                             frame[name] = merged([prior, after])
                 else:
                     state.frames = before.frames
+                state.places = before.places
                 # The statement can be absent in another feature selection.
                 value, continuing = joined([UNKNOWN, value]), True
         state.frames.pop()
@@ -1560,6 +1558,8 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
             return self.cast(node, state)
         if kind == "identifier":
             return state.get(self.text(node))
+        if kind == "self":
+            return Value(kind=self.instance_kind(state.path_root("Self")))
         if kind == "scoped_identifier":
             return Value(api=state.resolve(self.text(node)))
         if kind == "await_expression":
@@ -1664,32 +1664,33 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
                 contained=False,
             )
         if kind == "struct_expression":
-            sname = self.field(node, "name")
-            resolved = state.resolve(self.text(sname)) if sname is not None else None
-            if resolved and resolved.startswith("@crate"):
-                for child in node.named_children:
-                    self.expression(child, state)
-                return Value(kind=f"project_type:{resolved}")
+            built = self.unmodelled(
+                [self.expression(child, state) for child in node.named_children]
+            )
+            return replace(built, kind=self.project_kind(self.field(node, "name"), state))
         if kind == "field_expression":
+            known = self.path_value(node, state)
+            if known is not None:
+                return known
             owner = self.expression(self.field(node, "value"), state)
-            field = self.text(self.field(node, "field"))
-            if (
-                owner.kind == sql.POSTGRES_CONNECTION_PAIR
-                and len(owner.items) == 2
-                and field in {"0", "1"}
-            ):
-                return owner.items[int(field)]
-            if (
-                owner.kind == "actix_app_data"
-                and field in owner.path_fields
-            ):
-                return Value(kind="path", server_path=True)
-            if fixed(owner):
-                return owner
-            return self.unmodelled([owner, UNKNOWN])
+            return self.part(owner, self.text(self.field(node, "field")))
         return self.unmodelled(
             [self.expression(child, state) for child in node.named_children]
         )
+
+    def part(self, owner, field):
+        """``owner.field``."""
+        if (
+            owner.kind == sql.POSTGRES_CONNECTION_PAIR
+            and len(owner.items) == 2
+            and field in {"0", "1"}
+        ):
+            return owner.items[int(field)]
+        if owner.kind == "actix_app_data" and field in owner.path_fields:
+            return Value(kind="path", server_path=True)
+        if fixed(owner):
+            return owner
+        return self.field_value(owner, field)
 
     _FORMAT_MACROS = frozenset({"std::format", "std::format_args"})
     _WRITE_MACROS = frozenset({"std::write", "std::writeln"})
@@ -1777,11 +1778,9 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
                 and group[0].type == "identifier"
                 and group[1].type == "="
             ):
-                value = self.format_argument(group[2:], state)
-                named[self.text(group[0])] = sql.format_argument(value, group[2:])
+                named[self.text(group[0])] = self.format_argument(group[2:], state)
             else:
-                value = self.format_argument(group, state)
-                positional.append(sql.format_argument(value, group))
+                positional.append(self.format_argument(group, state))
         parts, literal, index, next_position = [], [], 0, 0
         while index < len(template):
             if template.startswith(("{{", "}}"), index):
@@ -1866,24 +1865,15 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
         )
 
     def format_argument(self, tokens, state):
-        # Macro arguments arrive as flat tokens. Only the entire expression
-        # `known_string.len()` gives a byte count with no input text.
-        if (
-            len(tokens) == 4
-            and tokens[0].type == "identifier"
-            and tokens[1].type == "."
-            and tokens[2].text == b"len"
-            and tokens[3].type == "token_tree"
-            and tokens[3].children[0].type == "("
-            and not any(
-                child.type not in {"line_comment", "block_comment"}
-                for child in tokens[3].named_children
-            )
-        ):
-            receiver = state.get(self.text(tokens[0]))
-            if receiver.kind in sql.TEXT_KINDS and not receiver.items:
-                return number(receiver)
-        computed_number = self.number_argument(tokens, state)
+        value = self.chained_argument(tokens, state)
+        if value is None:
+            value = sql.format_argument(self.token_argument(tokens, state), tokens)
+        return value
+
+    def token_argument(self, tokens, state):
+        computed_number = self.length_argument(tokens, state)
+        if computed_number is None:
+            computed_number = self.number_argument(tokens, state)
         if computed_number is not None:
             return computed_number
         value = self.token_value(tokens, state)
@@ -1921,12 +1911,7 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
                     and tokens[end].type == "!"
                     and tokens[end + 1].type == "token_tree"
                 ):
-                    inner_tokens = tokens[end + 1].children[1:-1]
-                    api = state.resolve(path)
-                    result = None
-                    if api in self._FORMAT_MACROS:
-                        result = self.formatted(tokens[end + 1], inner_tokens, state)
-                    values.append(result or self.token_value(inner_tokens, state))
+                    values.append(self.nested_macro(path, tokens[end + 1], state))
                     index = end + 2
                     continue
                 if (
@@ -1935,19 +1920,38 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
                     and self.text(tokens[end]).startswith("(")
                 ):
                     inner = self.token_value(tokens[end].children[1:-1], state)
-                    values.append(self.encoded(state.resolve(path), inner))
+                    api = state.resolve(path)
+                    self.digest_argument(tokens[end], api, state)
+                    values.append(self.encoded(api, inner))
                     index = end + 1
                     continue
                 if len(names) == 1:
-                    values.append(
-                        self.argument_source(names[0], state, alone=count == 1)
-                    )
+                    names, end = token_path(tokens, index)
+                    names = [self.text(part) for part in names]
+                    alone = end - index == count
+                    values.append(self.argument_source(names, state, alone=alone))
                 index = end
                 continue
             if token.type == "token_tree":
                 values.append(self.token_value(token.children[1:-1], state))
             index += 1
         return joined(values) if values else UNKNOWN
+
+    def nested_macro(self, path, tree, state):
+        tokens = tree.children[1:-1]
+        result = None
+        if state.resolve(path) in self._FORMAT_MACROS:
+            result = self.formatted(tree, tokens, state)
+        return result or self.token_value(tokens, state)
+
+    def digest_argument(self, tree, api, state):
+        """``format!("{:x}", md5::compute(secret.expose_secret()))``."""
+        tokens = [t for t in tree.children[1:-1] if t.type != "&"]
+        if api and sensitive.exposed_argument(tokens, state):
+            exposed = Value(kind=sensitive.EXPOSED)
+            finding = sensitive.call_finding(api, [exposed], state)
+            if finding:
+                self.sensitive_finding(tree, state, finding)
 
     @staticmethod
     def encoded(api, value):
@@ -1957,61 +1961,18 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
             return replace(value, cleared=value.cleared | {_D228}, host=None)
         return value
 
-    def local_targets(self, callee, method_style, state):
-        """Function items of this file a call can reach, and whether its first
-        argument is the receiver. Only unambiguous helpers count."""
-        enclosing_impl = None
-        owner = self.owner()
-        if owner is not None:
-            parent = owner.parent
-            while parent is not None and parent.type not in {
-                "impl_item",
-                "source_file",
-            }:
-                parent = parent.parent
-            if parent is not None and parent.type == "impl_item":
-                enclosing_impl = parent
-        if method_style:
-            receiver = self.field(callee, "value")
-            if receiver is None or receiver.type != "self":
-                return []
-            name = self.text(self.field(callee, "field"))
-            return [
-                (node, False)
-                for node, impl in self.local_functions.get(name, ())
-                if impl is not None and impl == enclosing_impl
-            ]
-        if callee.type == "identifier":
-            binding = state.get(self.text(callee)).local_function
-            found = [
-                (node, False)
-                for node, impl in self.local_functions.get(self.text(callee), ())
-                if impl is None and node.start_byte == binding
-            ]
-            return found if len(found) == 1 else []
-        if callee.type == "scoped_identifier":
-            path = self.field(callee, "path")
-            name = self.field(callee, "name")
-            if path is None or name is None or self.text(path) != "Self":
-                return []
-            return [
-                (node, True)
-                for node, impl in self.local_functions.get(self.text(name), ())
-                if impl is not None and impl == enclosing_impl
-            ]
-        return []
-
     def local_call(self, node, targets, args, state):
         """Request data passed to a local helper whose parameter reaches a sink
         is reported here, at the call that hands it over."""
         if len(targets) != 1:
             return None
-        target, receiver_first = targets[0]
+        target = targets[0]
         params = self.field(target, "parameters")
         has_self = params is not None and any(
             part.type == "self_parameter" for part in params.named_children
         )
-        values = args[1:] if receiver_first and has_self else args
+        by_path = self.field(node, "function").type == "scoped_identifier"
+        values = args[1:] if by_path and has_self else args
         if (
             self.tls_callers is not None
             and not self.harness_file
@@ -2038,7 +1999,8 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
             values,
             state,
             self.summaries_in.get(target.start_byte, {}),
-            self.http_returns_in.get(target.start_byte),
+            self.http_returns_in.get(target.start_byte)
+            or self.declared_return(target, state),
             is_async_function(target),
         )
 
@@ -2076,6 +2038,17 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
                 else Value(sources=joined(values).sources),
             )
         return result
+
+    def file_sink(self, node, value, api, state):
+        self.sink(
+            _D215,
+            "Request data reaches a filesystem operation without "
+            "a proven path restriction.",
+            node,
+            value,
+            state,
+            via=f"{api}()",
+        )
 
     def helper_sink(self, node, rule, via, value, state):
         message = _CALL_SITE_MESSAGES[rule].format(chain=via)
@@ -2529,7 +2502,7 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
         if target is None or target.type != "type_identifier":
             return None
         struct = state.path_root(self.text(target))
-        if struct.kind == "local_struct" and struct.path_fields:
+        if struct.local_type is not None and struct.path_fields:
             return Value(kind="option_actix_app_data", path_fields=struct.path_fields)
         return None
 
@@ -2591,7 +2564,7 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
                 if offset is not None:
                     state.assign(self.text(network_buffer), Value(kind=unbounded_input.READ_BUFFERS[method], network_read_statement=offset))
             self.record_call(node, args)
-            targets = self.local_targets(callee, True, state)
+            targets = self.method_targets(callee, receiver)
             if targets:
                 returned = self.local_call(node, targets, args, state)
                 if returned is not None:
@@ -2654,7 +2627,7 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
                 return self.apply_helper(node, name, key, args, state, sinks, returned, is_async) or UNKNOWN
         if api is None:
             self.record_call(node, args)
-            targets = self.local_targets(callee, False, state)
+            targets = self.function_targets(callee, state)
             if targets:
                 returned = self.local_call(node, targets, args, state)
                 if returned is not None:
@@ -2831,6 +2804,9 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
             return replace(
                 executable, kind="command", shell=executable.literal in _SHELLS
             )
+        if api in FILE_RESPONSES and args:
+            self.file_sink(node, args[0], api, state)
+            return UNKNOWN
         filesystem = next(
             (prefix for prefix in _FILESYSTEMS if api and api.startswith(prefix)), None
         )
@@ -2840,15 +2816,7 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
                 operation = ""  # Not part of async-std's File API.
             for index in _FILE_PATH_ARGS.get(operation, ()):
                 if index < len(args):
-                    self.sink(
-                        _D215,
-                        "Request data reaches a filesystem operation without "
-                        "a proven path restriction.",
-                        node,
-                        args[index],
-                        state,
-                        via=f"{api}()",
-                    )
+                    self.file_sink(node, args[index], api, state)
             if filesystem == "std::fs::" and operation == "canonicalize":
                 return replace(
                     combined, kind="result_path", canonical=True, contained=False,
@@ -3519,14 +3487,11 @@ class _SecurityFlow(ValueFlow, _ScopeAttributes):
                 and (receiver.http_transport or receiver.secret_in_url)
             ):
                 state.assign(self.text(receiver_node), replace(receiver, http_transport=None, secret_in_url=False))
-        if (
-            self.siblings
-            and receiver.kind
-            and receiver.kind.startswith("project_type:")
-        ):
-            if name in {"clone", "as_ref", "deref"} and not args:
-                return receiver
-            method_api = f"{receiver.kind.removeprefix('project_type:')}::{name}"
+        if self.same_value(receiver, name, args):
+            return receiver
+        project_kind = self.instance_kind(receiver) if self.siblings else None
+        if project_kind is not None:
+            method_api = f"{project_kind.removeprefix(PROJECT)}::{name}"
             if method_api in self.siblings.helpers:
                 hname, key, sinks, returned, is_async = self.siblings.helpers[method_api]
                 return (
@@ -3715,6 +3680,35 @@ def is_async_function(node):
     )
 
 
+_TUPLES = frozenset({TUPLE, sql.POSTGRES_CONNECTION_PAIR})
+# What a value of a library type is, from the least to the most specific.
+_TYPE_KINDS = {
+    **dict.fromkeys(HTTP_CLIENT_TYPES, "http_client"),
+    **{
+        api: api
+        for api in {
+            sensitive.SECRET,
+            unbounded_input.SOCKET,
+            sql.CONNECTION,
+            _JWT_VALIDATION,
+            _ZIP_ENTRY,
+            *_TAR_ARCHIVES,
+            *cookies.RECEIVERS,
+            *sql.MYSQL_TYPES,
+            *sql.POSTGRES_TYPES,
+            *tls.HANDLE_TYPES,
+        }
+    },
+    **dict.fromkeys(_ZIP_ARCHIVES, "zip_archive"),
+    **reqwest.TYPES,
+    **dict.fromkeys(REQUEST_OBJECTS, "http_request"),
+    "actix_web::HttpRequest": "actix_http_request",
+    "actix_web::web::HttpRequest": "actix_http_request",
+    **dict.fromkeys(_PATH_TYPES, "path"),
+    "str": sql.TEXT,
+    "std::string::String": sql.TEXT,
+}
+# Parameters the framework fills with what the program registered at startup.
 _STATE_EXTRACTORS = frozenset(
     {
         "axum::extract::State",
@@ -3788,11 +3782,11 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
     return _dedupe_findings(findings)
 
 
-def _module_source_guards(root):
+def _module_source_guards(root, source):
     """Index cfg on ordinary mod declarations. Unresolved source selection abstains."""
     if root is None or root.has_error:
         return None
-    reader = _ScopeAttributes(root.text)
+    reader = _ScopeAttributes(source)
     guards = {}
     doc_comment_import = False
     doctest_calls = set()
@@ -3902,7 +3896,9 @@ def drop_non_unix_permission_reviews(findings, project, scope, errors):
         if module is None:
             return findings
         if module.file not in guards:
-            file_guards = _module_source_guards(project.source_tree(module.file))
+            file_guards = _module_source_guards(
+                project.source_tree(module.file), project.source_bytes(module.file)
+            )
             if file_guards is None:
                 return findings
             guards[module.file] = file_guards

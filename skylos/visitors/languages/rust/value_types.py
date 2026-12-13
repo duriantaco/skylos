@@ -5,6 +5,7 @@ from __future__ import annotations
 from ._security_bindings import FIXED, FIXED_ITEMS, UNKNOWN, Value
 from .web_model import NON_TEXT_TYPES
 
+TYPE_ITEMS = frozenset({"enum_item", "struct_item", "union_item"})
 NUMERIC_TYPES = NON_TEXT_TYPES - {"bool", "char"}
 _OUTER_TYPES = {"Option": "option_", "Result": "result_"}
 _COMMENTS = frozenset({"line_comment", "block_comment"})

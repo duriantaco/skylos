@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from . import sql, value_methods
 from ._security_bindings import (
     FIXED_ITEMS,
     NUMBER,
@@ -11,6 +12,7 @@ from ._security_bindings import (
     joined,
 )
 from .value_facts import appended, computed, fixed, number, proven, released
+from .value_places import token_path
 from .value_types import is_numeric_type
 
 _COMMENTS = frozenset({"line_comment", "block_comment"})
@@ -67,6 +69,15 @@ def defined_macros(root):
             names.add(node.child_by_field_name("name").text.decode("utf-8", "replace"))
         pending.extend(node.named_children)
     return names
+
+
+def _method_names(tokens):
+    """The names in ``.trim().to_string()``; None stands for anything else."""
+    for index in range(0, len(tokens), 3):
+        dot, name, arguments = (*tokens[index : index + 3], None, None)[:3]
+        called = arguments is not None and not _tokens(arguments)
+        plain = dot.type == "." and called and name.type == _NAME
+        yield name if plain else None
 
 
 def _tokens(tree):
@@ -127,18 +138,56 @@ class MacroValues:
         tokens = [token for token in tokens if token.type != "&"]
         if [token.type for token in tokens[:5]] == _PARSE_CALL:
             return self._parsed_argument(tokens, state)
-        values = [
-            self._operand(token, state)
-            for token in tokens
-            if token.type not in _ARITHMETIC
-        ]
+        values = list(self._operands(tokens, state))
         if not values or any(value.kind != NUMBER for value in values):
             return None
         return number(joined(values))
 
-    def _operand(self, token, state):
-        value = state.get(self.text(token)) if token.type == _NAME else UNKNOWN
-        return UNKNOWN if value.items else value
+    def chained_argument(self, tokens, state):
+        """``&query.name`` or ``query.name.trim()`` as text, or None."""
+        tokens = [t for t in tokens if t.type not in _COMMENTS | {"&"}]
+        if not tokens or tokens[0].type != _NAME:
+            return None
+        names, end = token_path(tokens, 0)
+        value = self.named_path([self.text(name) for name in names], state)
+        for call in _method_names(tokens[end:]):
+            value = self.text_method(value, call and self.text(call), state)
+        return value if value.kind in STRING_KINDS and not value.items else None
+
+    def length_argument(self, tokens, state):
+        """``text.len()``: a byte count with no input text in it."""
+        calls = list(_method_names(tokens[1:]))
+        named = bool(tokens) and tokens[0].type == _NAME
+        if not named or len(calls) != 1 or not calls[0] or self.text(calls[0]) != "len":
+            return None
+        receiver = state.get(self.text(tokens[0]))
+        known = receiver.kind in sql.TEXT_KINDS and not receiver.items
+        return number(receiver) if known else None
+
+    def text_method(self, value, name, state):
+        """``value.name()`` for a library function that returns text."""
+        if name is None or value.items or not self.standard_method(name):
+            return UNKNOWN
+        if self.same_value(value, name, ()):
+            return value
+        known = sql.method(value, name, (), state)
+        if known is None:
+            known = value_methods.call(value, name, ())
+            known = known and known[0]
+        return known or UNKNOWN
+
+    def _operands(self, tokens, state):
+        index = 0
+        while index < len(tokens):
+            token, start = tokens[index], index
+            index += 1
+            if token.type in _ARITHMETIC:
+                continue
+            value = UNKNOWN
+            if token.type == _NAME:
+                names, index = token_path(tokens, start)
+                value = self.named_path([self.text(name) for name in names], state)
+            yield UNKNOWN if value.items else value
 
     def _parsed_argument(self, tokens, state):
         source = state.get(self.text(tokens[0]))
@@ -156,8 +205,8 @@ class MacroValues:
         ]
         return number(source) if _AFTER_PARSE.issuperset(after) else None
 
-    def argument_source(self, name, state, *, alone):
+    def argument_source(self, names, state, *, alone):
         """A variable used in a macro argument. Inside a longer expression a
         number can select text, as in ``char::from(n)``."""
-        value = state.get(name)
+        value = self.named_path(names, state)
         return value if alone else computed(value, [value])
