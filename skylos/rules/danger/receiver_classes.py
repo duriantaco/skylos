@@ -18,23 +18,34 @@ _WRAPPERS = frozenset({"Annotated", "Optional"})
 def _annotated_class(node):
     """``S`` in ``S``, ``"S"``, ``S | None``, ``Optional[S]`` and
     ``Annotated[S, Depends()]``."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        try:
-            node = ast.parse(node.value, mode="eval").body
-        except (SyntaxError, ValueError):
-            return None
+    node = _written_annotation(node)
+    if isinstance(node, (ast.Name, ast.Attribute)):
+        return dotted_name(node)
+    inner = None
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
         sides = [side for side in (node.left, node.right) if not _is_none(side)]
-        return _annotated_class(sides[0]) if len(sides) == 1 else None
-    if isinstance(node, ast.Subscript):
-        wrapper = (dotted_name(node.value) or "").rsplit(".", 1)[-1]
-        if wrapper not in _WRAPPERS:
-            return None
-        inner = node.slice
-        if isinstance(inner, ast.Tuple):
-            inner = inner.elts[0] if inner.elts else None
-        return _annotated_class(inner)
-    return dotted_name(node) if isinstance(node, (ast.Name, ast.Attribute)) else None
+        inner = sides[0] if len(sides) == 1 else None
+    elif isinstance(node, ast.Subscript):
+        inner = _wrapped_annotation(node)
+    return None if inner is None else _annotated_class(inner)
+
+
+def _written_annotation(node):
+    if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+        return node
+    try:
+        return ast.parse(node.value, mode="eval").body
+    except (SyntaxError, ValueError):
+        return None
+
+
+def _wrapped_annotation(node):
+    wrapper = (dotted_name(node.value) or "").rsplit(".", 1)[-1]
+    if wrapper not in _WRAPPERS:
+        return None
+    if not isinstance(node.slice, ast.Tuple):
+        return node.slice
+    return node.slice.elts[0] if node.slice.elts else None
 
 
 def _is_none(node):
@@ -76,23 +87,25 @@ class _Scope:
             self.shared.update(node.names)
         elif isinstance(node, ast.alias):
             self._add(node.asname or node.name.split(".", 1)[0], None)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                if isinstance(target, ast.Name):
-                    plain.add(id(target))
-                    self._add(target.id, node.value)
-        elif (
-            isinstance(node, ast.Name)
-            and not isinstance(node.ctx, ast.Load)
-            and id(node) not in plain
-        ):
-            self._add(node.id, None)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            for target in _assigned_names(node):
+                plain.add(id(target))
+                self._add(target.id, node.value)
+        elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            if id(node) not in plain:
+                self._add(node.id, None)
 
     def binds(self, name):
         return name not in self.shared and (
             name in self.values or name in self.annotations
         )
+
+
+def _assigned_names(node):
+    if node.value is None:
+        return []
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+    return [target for target in targets if isinstance(target, ast.Name)]
 
 
 class ReceiverClasses:
@@ -191,19 +204,14 @@ class ReceiverClasses:
         if owner is None or owner in seen:
             return None
         seen.add(owner)
-        found = [
-            node
-            for node in owner.body
-            if isinstance(node, _FUNCTIONS) and node.name == method
-        ]
-        if found:
-            return found[0] if len(found) == 1 else None
-        for base in owner.bases:
-            name = dotted_name(base)
-            found = name and self._inherited(self._own_class(name), method, seen)
-            if found:
-                return found
-        return None
+        own = _methods_named(owner, method)
+        if own:
+            return own[0] if len(own) == 1 else None
+        names = [name for name in map(dotted_name, owner.bases) if name]
+        inherited = (
+            self._inherited(self._own_class(name), method, seen) for name in names
+        )
+        return next((found for found in inherited if found is not None), None)
 
     @staticmethod
     def _self_name(function):
@@ -244,43 +252,52 @@ class ReceiverClasses:
         return self._attributes[key]
 
     def _stored_class(self, owner, attribute, depth):
-        classes = set()
-        for function, holder in self._owners.items():
-            if holder is not owner:
-                continue
-            own_name = self._self_name(function)
-            for node in ast.walk(function):
-                for target, value in _attribute_stores(node):
-                    if (
-                        target.attr == attribute
-                        and isinstance(target.value, ast.Name)
-                        and target.value.id == own_name
-                        and not (value is not None and _is_none(value))
-                    ):
-                        classes.add(
-                            value and self.name_for(function, value, depth + 1)
-                        )
+        classes = {
+            None if value is None else self.name_for(function, value, depth + 1)
+            for function, holder in self._owners.items()
+            if holder is owner
+            for value in self._values_of_attribute(function, attribute)
+        }
         return classes.pop() if len(classes) == 1 else None
 
+    def _values_of_attribute(self, function, attribute):
+        own_name = self._self_name(function)
+        for target, value in _attribute_stores(function):
+            if (
+                target.attr == attribute
+                and isinstance(target.value, ast.Name)
+                and target.value.id == own_name
+                and not _is_none(value)
+            ):
+                yield value
 
-def _attribute_stores(node):
-    """Each ``x.name`` that ``node`` assigns and the value it gets, None when
-    the value is not written out."""
-    if isinstance(node, ast.Assign):
-        for target in node.targets:
+
+def _methods_named(owner, method):
+    return [
+        node
+        for node in owner.body
+        if isinstance(node, _FUNCTIONS) and node.name == method
+    ]
+
+
+def _attribute_stores(function):
+    """Each ``x.name`` that ``function`` assigns and the value it gets, None
+    when the value is not written out."""
+    for node in ast.walk(function):
+        for target, value in _assignments(node):
             if isinstance(target, ast.Attribute):
-                yield target, node.value
+                yield target, value
             elif isinstance(target, (ast.Tuple, ast.List)):
-                for part in ast.walk(target):
-                    if isinstance(part, ast.Attribute):
-                        yield part, None
-    elif isinstance(node, (ast.AnnAssign, ast.AugAssign)) and isinstance(
-        node.target, ast.Attribute
-    ):
-        if isinstance(node, ast.AugAssign):
-            yield node.target, None
-        elif node.value is not None:
-            yield node.target, node.value
+                parts = ast.walk(target)
+                yield from ((p, None) for p in parts if isinstance(p, ast.Attribute))
+
+
+def _assignments(node):
+    if isinstance(node, ast.Assign):
+        return [(target, node.value) for target in node.targets]
+    if isinstance(node, ast.AnnAssign) and node.value is not None:
+        return [(node.target, node.value)]
+    return [(node.target, None)] if isinstance(node, ast.AugAssign) else []
 
 
 def receiver_classes(module) -> ReceiverClasses:

@@ -682,17 +682,15 @@ def _scope_info(scope: ast.AST) -> _ScopeInfo:
             for name in _bound_names(node, scope):
                 bindings.setdefault(name, []).append(node)
     if isinstance(scope, _FUNCTION_SCOPES):
-        args = scope.args
-        for arg in (
-            *args.posonlyargs,
-            *args.args,
-            args.vararg,
-            *args.kwonlyargs,
-            args.kwarg,
-        ):
-            if arg is not None:
-                bindings.setdefault(arg.arg, []).append(arg)
+        for arg in _all_parameters(scope):
+            bindings.setdefault(arg.arg, []).append(arg)
     return _ScopeInfo(bindings, frozenset(global_names), frozenset(nonlocal_names))
+
+
+def _all_parameters(func) -> list[ast.arg]:
+    args = func.args
+    listed = (*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg)
+    return [arg for arg in listed if arg is not None]
 
 
 def _bound_names_of_statement(statement: ast.AST):
@@ -2372,15 +2370,7 @@ class _SSRFFlowChecker(TaintVisitor):
         if not isinstance(url_arg, ast.Name) or func is None:
             return False
         name = url_arg.id
-        args = func.args
-        params = (
-            *args.posonlyargs,
-            *args.args,
-            *args.kwonlyargs,
-            args.vararg,
-            args.kwarg,
-        )
-        if any(arg is not None and arg.arg == name for arg in params):
+        if any(arg.arg == name for arg in _all_parameters(func)):
             return False  # a path that skips the assignments keeps the argument
         if self._binding_scope(name, url_arg) is not func:
             return False  # bound by a lambda or comprehension around the sink

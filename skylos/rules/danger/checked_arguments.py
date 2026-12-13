@@ -180,13 +180,16 @@ class CheckedArguments:
             ]
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Div)):
             return [node.left, node.right]
-        if not isinstance(node, ast.Call) or node.keywords:
-            return None
-        name = _dotted_name(node.func)
-        if name is None or any(isinstance(arg, ast.Starred) for arg in node.args):
-            return None
-        if self._imports.resolved_import(function, name) in _PATH_BUILDERS or (
-            name == "str" and self._engine()._builtin_node_is_stable(node.func)
-        ):
+        if isinstance(node, ast.Call) and self._builds_path(node, function):
             return node.args
         return None
+
+    def _builds_path(self, node, function):
+        name = _dotted_name(node.func)
+        if name is None or node.keywords:
+            return False
+        if any(isinstance(arg, ast.Starred) for arg in node.args):
+            return False
+        if name == "str":
+            return self._engine()._builtin_node_is_stable(node.func)
+        return self._imports.resolved_import(function, name) in _PATH_BUILDERS
