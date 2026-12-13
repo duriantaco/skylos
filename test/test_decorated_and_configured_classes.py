@@ -66,6 +66,43 @@ def stores(target):
     return target
 
 
+def stores_global(target):
+    global ACTIVE
+    ACTIVE = target
+    return target
+
+
+def stores_attribute(target):
+    setattr(MODELS, "active", target)
+    return target
+
+
+def stores_alias(target):
+    candidate = target
+    KNOWN["active"] = candidate
+    return target
+
+
+def stores_conditionally(target):
+    if SEEN:
+        target = SEEN[0]
+    SEEN.append(target)
+    return target
+
+
+def replaces_local(target):
+    candidate = target
+    candidate = object()
+    SEEN.append(candidate)
+    return target
+
+
+def uses_local(target):
+    candidate = target
+    candidate.label = "example"
+    return candidate
+
+
 def stores_by_name(name):
     def wrap(target):
         KNOWN[name] = target
@@ -164,6 +201,10 @@ def _decorated(tmp_path, decorator, imports="from shop import registry"):
         "@registry.MODELS.add('hf')",
         "@registry.MODELS.plain",
         "@registry.stores",
+        "@registry.stores_global",
+        "@registry.stores_attribute",
+        "@registry.stores_alias",
+        "@registry.stores_conditionally",
         "@registry.stores_by_name('hf')",
         "@registry.stores_in_lambda('hf')",
         "@registry.stores_with_options",
@@ -193,6 +234,8 @@ def test_class_given_to_unseen_code_is_used(tmp_path, imports, decorator):
     ("imports", "decorator"),
     [
         ("from shop import registry", "@registry.returns_it"),
+        ("from shop import registry", "@registry.uses_local"),
+        ("from shop import registry", "@registry.replaces_local"),
         ("from shop import registry", "@registry.names_it"),
         ("from shop import registry", "@registry.labels('hf')"),
         ("from shop import registry", "@registry.shapes"),
@@ -258,3 +301,42 @@ def test_full_path_in_a_config_file_uses_the_class(tmp_path, name, text, used):
     assert before & (names - {"Exported"}) == names - {"Exported"}
     assert (before - after) & names == used & before
     assert "Spare" in after
+
+
+def test_delegating_factory_does_not_interrupt_other_liveness_checks(tmp_path):
+    root = _project(
+        tmp_path,
+        {
+            "models.py": """
+                from plugins import active
+
+                class Adapter:
+                    def register(self, registry):
+                        return registry.register(self)
+
+                def wrap(registry):
+                    return registry.register("item")
+
+                @wrap(active)
+                class Registered:
+                    pass
+
+                class Configured:
+                    pass
+
+                class Unused:
+                    pass
+            """,
+            "app.yaml": "model: models.Configured\n",
+        },
+    )
+    unused = _unused(root)
+    assert unused.isdisjoint({"Registered", "Configured"})
+    assert "Unused" in unused
+
+
+def test_excluded_config_cannot_keep_an_unused_class_alive(tmp_path):
+    root = _configured(tmp_path, "archive/old.yaml", "model: shop.nn.layers.Named\n")
+    assert "Named" not in _unused(root)
+    result = json.loads(analyze(str(root), exclude_folders=["archive"], grep_verify=True))
+    assert "Named" in {item["name"] for item in result["unused_classes"]}

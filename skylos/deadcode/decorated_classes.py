@@ -11,9 +11,10 @@ import ast
 import re
 import sys
 from collections import defaultdict
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any
 
 from skylos.constants import DEFAULT_EXCLUDE_FOLDERS
 from skylos.core.file_discovery import discover_source_files
@@ -26,12 +27,12 @@ from skylos.deadcode._registration_common import (
 )
 from skylos.deadcode._registration_external import (
     _WRAPPER_LIBRARIES,
-    _Scope,
-    _State,
     _attribute_chain,
     _module_local_names,
     _project_tops,
     _qualified_reference,
+    _Scope,
+    _State,
 )
 from skylos.deadcode.python_ast import ParsedPythonFile
 
@@ -165,13 +166,18 @@ class _Decorators:
         if function is None:
             return True
         parameters = function.parameters()
-        return not parameters or self._stores(function, parameters[0], depth)
+        return not parameters or self._stores(function, {parameters[0]}, depth)
 
     def _factory_keeps(self, function: _Function | None, depth: int) -> bool:
-        if function is None:
+        # A factory can delegate to a method of the same name on its argument.
+        if function is None or depth > _MAX_DEPTH:
             return True
-        applied = list(self._applied_later(function, depth))
-        return not applied or any(applied)
+        unknown = True
+        for keeps in self._applied_later(function, depth):
+            if keeps:
+                return True
+            unknown = False
+        return unknown
 
     def _applied_later(self, function: _Function, depth: int) -> Iterator[bool]:
         """One answer for each thing a decorator factory can return."""
@@ -206,22 +212,32 @@ class _Decorators:
             return self.may_keep(call.args[0], function.scope, depth + 1)
         return self.may_keep(call, function.scope, depth + 1)
 
-    def _stores(self, function: _Function, name: str, depth: int) -> bool:
+    def _stores(self, function: _Function, aliases: set[str], depth: int) -> bool:
+        direct = set() if isinstance(function.node, ast.Lambda) else set(function.node.body)
+        outer = set()
         for node in function.body():
-            if isinstance(node, (ast.Assign, ast.AnnAssign)):
-                if _stored_outside(node, name):
+            if isinstance(node, (ast.Global, ast.Nonlocal)):
+                outer.update(node.names)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                if _stores_assignment(node, aliases, outer, direct=node in direct):
                     return True
-            elif isinstance(node, ast.Call) and _receives(node, name):
-                if self._call_stores(node, name, function.scope, depth):
-                    return True
+            elif (
+                isinstance(node, ast.Call)
+                and _receives(node, aliases)
+                and self._call_stores(node, aliases, function.scope, depth)
+            ):
+                return True
         return False
 
     def _call_stores(
-        self, call: ast.Call, name: str, scope: _Scope, depth: int
+        self, call: ast.Call, aliases: set[str], scope: _Scope, depth: int
     ) -> bool:
         root, attrs = _attribute_chain(call.func)
         if root is None:
             return self.may_keep(call.func, scope, depth + 1)
+        if not attrs and root == "setattr" and len(call.args) == 3:
+            owner, _, value = call.args
+            return not _is_alias(owner, aliases) and _mentions_value(value, aliases)
         if not attrs and root in _READING_BUILTINS:
             return False
         qualified = _qualified_reference(call.func, scope)
@@ -230,45 +246,61 @@ class _Decorators:
         if self._only_shapes(qualified):
             return False
         return any(
-            self._stores_argument(function, call, name, depth)
+            self._stores_argument(function, call, aliases, depth)
             for function in self._named(call.func, qualified)
         )
 
     def _stores_argument(
-        self, function: _Function | None, call: ast.Call, name: str, depth: int
+        self, function: _Function | None, call: ast.Call, aliases: set[str], depth: int
     ) -> bool:
         if function is None:
             return True
-        for argument, parameter in zip(call.args, function.parameters()):
-            if isinstance(argument, ast.Name) and argument.id == name:
-                return self._stores(function, parameter, depth + 1)
-        return True
+        passed = {
+            parameter
+            for argument, parameter in zip(call.args, function.parameters())
+            if _is_alias(argument, aliases)
+        }
+        return not passed or self._stores(function, passed, depth + 1)
 
 
-def _mentions_value(node: ast.AST | None, name: str) -> bool:
+def _is_alias(node: ast.AST, aliases: set[str]) -> bool:
+    return isinstance(node, ast.Name) and node.id in aliases
+
+
+def _mentions_value(node: ast.AST | None, aliases: set[str]) -> bool:
     """Whether the object itself is used, not just something read from it."""
     if node is None:
         return False
     if isinstance(node, ast.Name):
-        return node.id == name
+        return node.id in aliases
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
         return False
-    return any(_mentions_value(child, name) for child in ast.iter_child_nodes(node))
+    return any(_mentions_value(child, aliases) for child in ast.iter_child_nodes(node))
 
 
-def _receives(call: ast.Call, name: str) -> bool:
-    return any(_mentions_value(argument, name) for argument in call.args) or any(
-        _mentions_value(keyword.value, name) for keyword in call.keywords
+def _receives(call: ast.Call, aliases: set[str]) -> bool:
+    return any(_mentions_value(argument, aliases) for argument in call.args) or any(
+        _mentions_value(keyword.value, aliases) for keyword in call.keywords
     )
 
 
-def _stored_outside(node: ast.Assign | ast.AnnAssign, name: str) -> bool:
-    if not _mentions_value(node.value, name):
+def _stores_assignment(
+    node: ast.Assign | ast.AnnAssign, aliases: set[str], outer: set[str], *, direct: bool
+) -> bool:
+    if node.value is None:
         return False
     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-    return any(
+    local = {target.id for target in targets if isinstance(target, ast.Name)}
+    if not _mentions_value(node.value, aliases):
+        # A conditional reassignment can leave the original class in place.
+        if direct:
+            aliases.difference_update(local)
+        return False
+    if _is_alias(node.value, aliases):
+        aliases.update(local)
+    return bool(local & outer) or any(
         isinstance(target, (ast.Subscript, ast.Attribute))
-        and _attribute_chain(target)[0] != name
+        and _attribute_chain(target)[0] not in aliases
         for target in targets
     )
 
@@ -337,13 +369,16 @@ def find_config_named_targets(
     definitions: dict[str, Any],
     module_names: dict[str, str] | None,
     root: Path,
+    *,
+    exclude_folders: Iterable[str] | None = None,
 ) -> list[Any]:
     """Top-level classes and functions whose full dotted path a config gives."""
     if not module_names:
         return []
     modules = {name for name in module_names.values() if name}
     packages: dict[str, set[str]] = defaultdict(set)
-    for path in _config_paths(root, {name.split(".", 1)[0] for name in modules}):
+    tops = {name.split(".", 1)[0] for name in modules}
+    for path in _config_paths(root, tops, exclude_folders):
         package, _, name = path.rpartition(".")
         packages[name].add(package)
     return [
@@ -365,9 +400,12 @@ def _is_named(
     )
 
 
-def _config_paths(root: Path, tops: set[str]) -> set[str]:
+def _config_paths(
+    root: Path, tops: set[str], exclude_folders: Iterable[str] | None
+) -> set[str]:
+    excluded = set(DEFAULT_EXCLUDE_FOLDERS).union(exclude_folders or ())
     files = discover_source_files(
-        root, _CONFIG_SUFFIXES, exclude_folders=sorted(DEFAULT_EXCLUDE_FOLDERS)
+        root, _CONFIG_SUFFIXES, exclude_folders=sorted(excluded)
     )
     paths = set()
     for path in files[:_MAX_CONFIG_FILES]:

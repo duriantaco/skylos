@@ -225,7 +225,9 @@ def apply_dead_code_liveness(
         _mark(target, "registered_by_decorator", report)
     for target in find_kept_classes(definitions, parsed_files, module_names, root):
         _mark(target, "registered_by_decorator", report)
-    for target in find_config_named_targets(definitions, module_names, root):
+    for target in find_config_named_targets(
+        definitions, module_names, root, exclude_folders=exclude_folders
+    ):
         _mark(target, "named_in_config", report)
     for target in find_method_registered_targets(definitions, parsed_files):
         _mark(target, "registered_by_decorator", report)
