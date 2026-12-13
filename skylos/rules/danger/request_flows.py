@@ -30,7 +30,14 @@ def _kotlin(paths: list[str], texts: Callable[[str], str | None]) -> list[dict]:
     return kotlin_request_flows(paths, texts)
 
 
-_LANGUAGES = {".kt": _kotlin, ".rb": _ruby}
+def _php(paths: list[str], texts: Callable[[str], str | None]) -> list[dict]:
+    from skylos.visitors.languages.php.request_flows import php_request_flows
+
+    return php_request_flows(paths, texts)
+
+
+_PHP_SUFFIXES = (".php", ".module", ".install", ".inc", ".theme", ".profile", ".engine")
+_LANGUAGES = {(".kt",): _kotlin, (".rb",): _ruby, _PHP_SUFFIXES: _php}
 
 
 def request_flow_findings(
@@ -45,11 +52,11 @@ def request_flow_findings(
         )
 
     found = []
-    for suffix, follow in _LANGUAGES.items():
+    for suffixes, follow in _LANGUAGES.items():
         paths = [
             path
             for path in ignored_rules
-            if path.lower().endswith(suffix)
+            if path.lower().endswith(suffixes)
             and not is_test_code_path(path, project_root)
         ]
         if paths:

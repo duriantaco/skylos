@@ -52,7 +52,9 @@ how_skylos_decides:
     Runs PHP's flow-sensitive taint check over each function or file:
     request data starts at `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`, the
     name and type of uploaded files, and the request objects of common
-    frameworks, and follows assignments, string building and branches.
+    frameworks, and follows assignments, string building and branches. A
+    value passed to another function, method or file of the project is
+    followed up to four calls deep when the called code is certain.
   - >-
     Finds `include`, `include_once`, `require` and `require_once` and checks
     the path expression after the keyword.
@@ -69,8 +71,8 @@ source_refs:
   - path: skylos/visitors/languages/php/danger.py
     symbol: "File inclusion: a request-controlled path reaches include/require"
   - path: skylos/visitors/languages/php/danger.py
-    symbol: "def match_values(node) -> list:"
-  - path: skylos/visitors/languages/php/danger.py
+    symbol: "def match_values(node, tainted_vars) -> list:"
+  - path: skylos/visitors/languages/php/_guards.py
     symbol: "if name in {\"in_array\", \"array_key_exists\"}:"
 
 fix:

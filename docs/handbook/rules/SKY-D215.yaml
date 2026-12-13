@@ -226,6 +226,12 @@ how_skylos_decides:
     are not reported. Two file names in one path are, since the first one can
     be `..`.
   - >-
+    Kotlin and PHP also follow request data into a function of the project,
+    in the same or another file, and report the line that opens the path. In
+    PHP an upload stored with `move_uploaded_file()` under the client's own
+    file name is reported too, when nothing in that function looks at the
+    upload.
+  - >-
     Rust: `std::fs`, `tokio::fs` and `async_std::fs` reads, writes, copies,
     renames and removals, `File::open`/`create`, and `PathBuf::push` are
     listed only when request data is an actix-web or axum extractor (`Path`, `Query`, `Json`,

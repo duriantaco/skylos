@@ -7,7 +7,7 @@ severity_note: >-
   findings for explicitly enabled external entity processing and C# XML
   reader and `XmlDocument` findings are HIGH. dom4j
   `DocumentHelper.parseText()` is MEDIUM, or HIGH with request data.
-languages: [Java, Kotlin, TypeScript/JavaScript, Python, C#]
+languages: [Java, Kotlin, TypeScript/JavaScript, Python, C#, PHP]
 gate:
   full: critical_blocks
   note: >-
@@ -189,6 +189,11 @@ how_skylos_decides:
     effective at the call. Prohibiting DTDs or keeping the resolver null
     clears this check. It also reports an `XmlDocument` that was given an
     `XmlUrlResolver` and then loads a stream or text from outside the method.
+    clears this check.
+  - >-
+    PHP: request XML parsed by `simplexml_load_string()`, `loadXML()` or
+    `new SimpleXMLElement()` with `LIBXML_NOENT`: HIGH. The default options
+    do not load external entities and are not reported.
 
 source_refs:
   - path: skylos/visitors/languages/csharp/danger.py
@@ -203,6 +208,8 @@ source_refs:
     symbol: "DISALLOW_DOCTYPE = \"disallow-doctype-decl\""
   - path: skylos/visitors/languages/kotlin/security.py
     symbol: "parses XML with DTDs and external entities enabled (XXE)."
+  - path: skylos/visitors/languages/php/_sinks.py
+    symbol: "def _entities("
   - path: skylos/visitors/languages/typescript/library_sinks.py
     symbol: "def check_library_sinks("
 

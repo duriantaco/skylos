@@ -3,6 +3,7 @@ title: Open redirect
 family: security
 severity: HIGH
 languages: [Python, TypeScript/JavaScript, Go, Java, Kotlin, C#, Rust, Ruby]
+languages: [Python, TypeScript/JavaScript, Go, Java, Kotlin, C#, PHP, Rust]
 gate:
   full: counted
   note: >-
@@ -185,6 +186,13 @@ how_skylos_decides:
     its variants or `Response.Redirect()`, unless guarded by
     `Url.IsLocalUrl()`.
   - >-
+    PHP: `$_GET`, `$_POST` or framework request input that chooses the site
+    in `header("Location: …")`, `redirect()`, `redirect()->to()`,
+    `new RedirectResponse()` or `wp_redirect()`. A fixed path or base in
+    front, a host compared with a fixed one, `urlencode()` and
+    `wp_safe_redirect()` are fine. Cookies and headers such as `Referer` do
+    not count, because another site cannot choose them for the visitor.
+  - >-
     Rust traces request data into redirect calls from Actix, Axum, Rocket,
     and Warp. A supported HTTP response builder must have a known redirect
     status for its `Location` header to count. Fixed URL origins and literal
@@ -226,6 +234,11 @@ source_refs:
     symbol: "def _report_spring_redirect"
   - path: skylos/visitors/languages/kotlin/security.py
     symbol: "def _process_redirect_call"
+  - path: skylos/visitors/languages/php/_sinks.py
+    symbol: "def _redirect("
+  - path: skylos/visitors/languages/php/_addresses.py
+    symbol: "class Addresses"
+    note: decides whether request data names the site.
   - path: skylos/visitors/languages/rust/web_model.py
     symbol: REDIRECT_FUNCTIONS
     note: Supported Rust redirect calls and their destination arguments.

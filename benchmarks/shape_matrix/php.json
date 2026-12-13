@@ -10,38 +10,105 @@
       "rules": [
         "SKY-D215"
       ],
-      "code": "readfile($x);"
+      "code": "readfile($x);",
+      "not_for": [
+        "words_only",
+        "words_kept",
+        "file_name_only",
+        "host_checked"
+      ]
     },
     "include_file": {
       "rules": [
         "SKY-D255"
       ],
-      "code": "include($x);"
+      "code": "include($x);",
+      "not_for": [
+        "words_only",
+        "words_kept",
+        "file_name_only",
+        "host_checked"
+      ]
     },
     "fetch_url": {
       "rules": [
         "SKY-D216"
       ],
-      "code": "$c = curl_init($x); curl_exec($c);"
+      "code": "$c = curl_init($x); curl_exec($c);",
+      "not_for": [
+        "words_only",
+        "words_kept",
+        "file_name_only",
+        "full_path_checked"
+      ]
     },
     "run_shell": {
       "rules": [
         "SKY-D212"
       ],
-      "code": "system('ls ' . $x);"
+      "code": "system('ls ' . $x);",
+      "not_for": [
+        "file_name_only",
+        "full_path_checked",
+        "host_checked"
+      ]
     },
     "run_sql": {
       "rules": [
         "SKY-D211"
       ],
-      "code": "mysqli_query($db, \"SELECT * FROM t WHERE n = '\" . $x . \"'\");"
+      "code": "mysqli_query($db, \"SELECT * FROM t WHERE n = '\" . $x . \"'\");",
+      "not_for": [
+        "file_name_only",
+        "full_path_checked",
+        "host_checked"
+      ]
     },
     "print_html": {
       "rules": [
         "SKY-D226",
         "SKY-D228"
       ],
-      "code": "echo '<b>' . $x . '</b>';"
+      "code": "echo '<b>' . $x . '</b>';",
+      "not_for": [
+        "file_name_only",
+        "full_path_checked",
+        "host_checked"
+      ]
+    },
+    "read_in_folder": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "readfile('/srv/data/' . $x);",
+      "not_for": [
+        "full_path_checked",
+        "host_checked"
+      ]
+    },
+    "redirect": {
+      "rules": [
+        "SKY-D230"
+      ],
+      "code": "header('Location: ' . $x);",
+      "not_for": [
+        "words_only",
+        "words_kept",
+        "file_name_only",
+        "full_path_checked",
+        "full_path_not_checked"
+      ]
+    },
+    "run_sql_order": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "mysqli_query($db, 'SELECT * FROM t ORDER BY ' . $x);",
+      "not_for": [
+        "file_name_only",
+        "full_path_checked",
+        "host_checked"
+      ]
     }
   },
   "shapes": {
@@ -153,6 +220,169 @@
       "report": false,
       "code": [
         "$x = $_GET['v'] === 'z' ? 'a' : 'd';"
+      ]
+    },
+    "loop_over_values": {
+      "report": true,
+      "code": [
+        "foreach ($_GET['v'] as $x) { @ }"
+      ]
+    },
+    "check_only_logs": {
+      "report": true,
+      "code": [
+        "$x = $_GET['v'];",
+        "if (!in_array($x, ['a', 'b'], true)) { error_log('bad'); }"
+      ]
+    },
+    "check_of_other_value": {
+      "report": true,
+      "code": [
+        "$x = $_GET['v'];",
+        "if (!in_array($_GET['w'], ['a', 'b'], true)) { exit; }"
+      ]
+    },
+    "check_uses_other_branch": {
+      "report": true,
+      "code": [
+        "$x = $_GET['v'];",
+        "if (in_array($x, ['a', 'b'], true)) { exit; }"
+      ]
+    },
+    "check_before_new_value": {
+      "report": true,
+      "code": [
+        "$x = $_GET['v'];",
+        "if (!ctype_digit($x)) { exit; }",
+        "$x = $_GET['w'];"
+      ]
+    },
+    "ternary_wrong_way_round": {
+      "report": true,
+      "code": [
+        "$x = $_GET['v'];",
+        "$x = ctype_digit($x) ? '1' : $x;"
+      ]
+    },
+    "full_path_not_checked": {
+      "report": true,
+      "code": [
+        "$x = realpath('/srv/data/' . $_GET['v']);"
+      ]
+    },
+    "match_keeps_input": {
+      "report": true,
+      "code": [
+        "$x = $_GET['v'];",
+        "$x = match ($x) { 'a' => 'b', default => $x };"
+      ]
+    },
+    "allowlist_throw": {
+      "report": false,
+      "code": [
+        "$x = $_GET['v'];",
+        "if (!in_array($x, ['a', 'b'], true)) { throw new RuntimeException('v'); }"
+      ]
+    },
+    "allowlist_or_die": {
+      "report": false,
+      "code": [
+        "$x = $_GET['v'];",
+        "in_array($x, ['a', 'b'], true) or die();"
+      ]
+    },
+    "allowlist_inside": {
+      "report": false,
+      "code": [
+        "$x = $_GET['v'];",
+        "if (in_array($x, ['a', 'b'], true)) { @ }"
+      ]
+    },
+    "allowlist_stored": {
+      "report": false,
+      "code": [
+        "$x = $_GET['v'];",
+        "$ok = in_array($x, ['a', 'b'], true);",
+        "if (!$ok) { exit; }"
+      ]
+    },
+    "digits_exit": {
+      "report": false,
+      "code": [
+        "$x = $_GET['v'];",
+        "if (!ctype_digit($x)) { exit; }"
+      ]
+    },
+    "digits_ternary": {
+      "report": false,
+      "code": [
+        "$x = $_GET['v'];",
+        "$x = ctype_digit($x) ? $x : '1';"
+      ]
+    },
+    "number_filter": {
+      "report": false,
+      "code": [
+        "$x = filter_input(INPUT_GET, 'v', FILTER_VALIDATE_INT);"
+      ]
+    },
+    "lookup_with_default": {
+      "report": false,
+      "code": [
+        "$m = ['a' => 'x', 'b' => 'y'];",
+        "$x = $m[$_GET['v']] ?? 'x';"
+      ]
+    },
+    "match_to_constants": {
+      "report": false,
+      "code": [
+        "$x = match ($_GET['v']) { 'a' => 'x', default => 'y' };"
+      ]
+    },
+    "switch_to_constants": {
+      "report": false,
+      "code": [
+        "switch ($_GET['v']) { case 'a': $x = 'x'; break; default: $x = 'y'; }"
+      ]
+    },
+    "equals_one_value": {
+      "report": false,
+      "code": [
+        "$x = $_GET['v'];",
+        "if ($x !== 'a') { exit; }"
+      ]
+    },
+    "words_only": {
+      "report": false,
+      "code": [
+        "$x = $_GET['v'];",
+        "if (!preg_match('/^[a-z0-9_]+$/', $x)) { exit; }"
+      ]
+    },
+    "words_kept": {
+      "report": false,
+      "code": [
+        "$x = preg_replace('/[^a-z0-9_]/', '', $_GET['v']);"
+      ]
+    },
+    "file_name_only": {
+      "report": false,
+      "code": [
+        "$x = basename($_GET['v']);"
+      ]
+    },
+    "full_path_checked": {
+      "report": false,
+      "code": [
+        "$x = realpath('/srv/data/' . $_GET['v']);",
+        "if (!$x || strpos($x, '/srv/data/') !== 0) { exit; }"
+      ]
+    },
+    "host_checked": {
+      "report": false,
+      "code": [
+        "$x = $_GET['v'];",
+        "if (parse_url($x, PHP_URL_HOST) !== 'a.example') { exit; }"
       ]
     }
   },
