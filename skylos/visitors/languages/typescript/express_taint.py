@@ -43,6 +43,11 @@ from skylos.core.test_paths import is_test_source_file
 from skylos.visitors.languages.typescript._helper_targets import runtime_invocation
 from skylos.visitors.languages.typescript.child_process_shell import ShellProcessCalls
 from skylos.visitors.languages.typescript.js_module_names import JsModuleNames
+from skylos.visitors.languages.typescript.parameter_labels import (
+    destructured_field,
+    field_label,
+    joined_label,
+)
 from skylos.visitors.languages.typescript.request_regex import (
     LOOKUP_FACT,
     REGEX_KIND,
@@ -807,9 +812,10 @@ def _join(left: _Taint | None, right: _Taint | None) -> _Taint | None:
         return right
     if right is None:
         return left
+    label = joined_label(left.label, right.label)
     if left.shape == OBJECT or right.shape == OBJECT:
-        return _Taint(left.label, OBJECT)
-    return left
+        return _Taint(label, OBJECT)
+    return _Taint(label, left.shape)
 
 
 def _as_text(taint: _Taint | None) -> _Taint | None:
@@ -2422,7 +2428,11 @@ class _HandlerTaint:
         if not strong and name in self.spec.seeded:
             result = self.spec.seeded[name]
         for event in selected:
-            result = _join(result, self._event_taint(event, kind))
+            taint = self._event_taint(event, kind)
+            if taint is not None and event.mode == "destructure":
+                bound = destructured_field(self.source, event.node, name)
+                taint = _Taint(field_label(taint.label, bound), taint.shape)
+            result = _join(result, taint)
         return result
 
     def _source_taint(self, node) -> _Taint | None:
@@ -2520,6 +2530,9 @@ class _HandlerTaint:
                 prop = node.child_by_field_name("property")
                 if prop is not None and _text(self.source, prop) == "length":
                     return None
+                if prop is not None:
+                    label = field_label(inner.label, _text(self.source, prop))
+                    return _Taint(label, inner.shape)
             return inner
         if t == "call_expression":
             return self._call_taint(node, kind)
@@ -2795,6 +2808,7 @@ class _HandlerTaint:
     def _summary_taint(self, function, args, kind: str) -> _Taint | None:
         params = _param_nodes(function)
         seeded: dict[str, _Taint] = {}
+        requests: dict[str, str] = {}
         first_label = None
         shapes = []
         for index, param in enumerate(params):
@@ -2803,6 +2817,12 @@ class _HandlerTaint:
             pattern = _param_pattern(param)
             if pattern is None or pattern.type != "identifier":
                 continue
+            framework = self._request_object(args[index])
+            if framework is not None:
+                requests[_text(self.source, pattern)] = framework
+                shapes.append((index, framework))
+                first_label = first_label or _label(self.source, args[index])
+                continue
             arg_taint = self.taint(args[index], kind)
             if arg_taint is None:
                 continue
@@ -2810,7 +2830,7 @@ class _HandlerTaint:
             shapes.append((index, arg_taint.shape))
             if first_label is None:
                 first_label = arg_taint.label
-        if not seeded or self.depth >= _MAX_SUMMARY_DEPTH:
+        if not (seeded or requests) or self.depth >= _MAX_SUMMARY_DEPTH:
             return None
         key = (function.id, tuple(shapes), kind)
         if key in self.ctx.summary_memo:
@@ -2822,7 +2842,9 @@ class _HandlerTaint:
             return None
         self.ctx.summary_active.add(function.id)
         try:
-            spec = _HandlerSpec(func=function, framework="helper", seeded=seeded)
+            spec = _HandlerSpec(
+                func=function, framework="helper", request_names=requests, seeded=seeded
+            )
             helper = _HandlerTaint(self.ctx, spec, self.depth + 1)
             result = None
             for expr in helper.return_values():
@@ -2836,6 +2858,14 @@ class _HandlerTaint:
         if shape is None:
             return None
         return _Taint(first_label, shape)
+
+    def _request_object(self, node) -> str | None:
+        """The framework of a request object that is passed on as a whole."""
+        node = _unwrap(node)
+        if node is None or node.type != "identifier":
+            return None
+        name = _text(self.source, node)
+        return None if self._shadowed(node, name) else self.spec.request_names.get(name)
 
     def return_values(self) -> list:
         body = self.body

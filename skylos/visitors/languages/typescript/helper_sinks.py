@@ -9,7 +9,6 @@ helper by reusing `express_taint`'s full taint/sanitizer/sink engine.
 from __future__ import annotations
 
 import os
-import re
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +23,8 @@ from ._helper_targets import (
 )
 from .core import TypeScriptCore
 from .js_module_names import unwrap
+from .local_helpers import local_callable, passed_value
+from .parameter_labels import PARAMETER, field_of, is_parameter
 from .project_helpers import _is_project_module, _resolve, nearest_project_root
 
 _MAX_FILE_BYTES = 256 * 1024
@@ -31,7 +32,6 @@ _CACHE_LIMIT = 256
 _MAX_DEPTH = 4
 _BARREL_DEPTH = 3
 _BARREL_WORK_LIMIT = 256
-_PARAM_PREFIX = "@param#"
 _FUNC_TYPES = frozenset(
     {
         "arrow_function",
@@ -45,7 +45,7 @@ _FUNC_TYPES = frozenset(
 _CLASS_TYPES = frozenset({"class_declaration", "abstract_class_declaration", "class"})
 _DEFAULT_EXPORT = "default"
 _IDENT = "identifier"
-_PARAM_LABEL = re.compile(r"@param#([0-9]+)")
+_DEFAULTED = frozenset({"assignment_pattern", "object_assignment_pattern"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,46 +75,55 @@ class HelperSinkSummary:
     helper_file: str
     helper_line: int
     helper_name: str
+    param_field: str | None
+    node: object = field(compare=False, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _Seed:
+    index: int
+    field: str | None
+    name: str
 
 
 def _node_text(source: bytes, node) -> str:
     return source[node.start_byte : node.end_byte].decode("utf-8", "replace")
 
 
-def _record_object_pattern_seeds(
-    pat, idx: int, source: bytes, seeds: dict[str, int]
-) -> None:
-    for prop in pat.named_children:
-        if prop.type == "shorthand_property_identifier_pattern":
-            seeds[_node_text(source, prop)] = idx
+def _bound_name(pattern):
+    """The name a parameter or field pattern binds, without its default."""
+    if pattern is not None and pattern.type in _DEFAULTED:
+        pattern = pattern.child_by_field_name("left")
+    return pattern
+
+
+def _object_pattern_seeds(pattern, index: int, source: bytes):
+    for prop in pattern.named_children:
+        bound = _bound_name(prop)
+        if bound is not None and bound.type == "shorthand_property_identifier_pattern":
+            yield _Seed(index, _node_text(source, bound), _node_text(source, bound))
         elif prop.type == "pair_pattern":
-            val = prop.child_by_field_name("value")
-            if val is not None and val.type == _IDENT:
-                seeds[_node_text(source, val)] = idx
+            key = prop.child_by_field_name("key")
+            value = _bound_name(prop.child_by_field_name("value"))
+            if key is not None and value is not None and value.type == _IDENT:
+                yield _Seed(index, _node_text(source, key), _node_text(source, value))
 
 
-def _extract_param_seeds(fn_node, source: bytes) -> dict[str, int]:
-    """Map parameter identifier names (including 1-level destructuring) -> positional index."""
+def _parameter_seeds(fn_node, source: bytes):
+    """Names the parameters bind, including one level of destructuring."""
     single = fn_node.child_by_field_name("parameter")
-    if single is not None:
-        return {_node_text(source, single): 0} if single.type == _IDENT else {}
     params = fn_node.child_by_field_name("parameters")
-    if params is None:
-        return {}
-    seeds: dict[str, int] = {}
-    for idx, child in enumerate(params.named_children):
-        pat = (
-            child.child_by_field_name("pattern")
-            if child.type in {"required_parameter", "optional_parameter"}
-            else child
-        )
-        if pat is None:
+    nodes = [single] if single is not None else getattr(params, "named_children", ())
+    nodes = [child for child in nodes if child.type != "comment"]
+    for index, child in enumerate(nodes):
+        typed = child.type in {"required_parameter", "optional_parameter"}
+        pattern = _bound_name(child.child_by_field_name("pattern") if typed else child)
+        if pattern is None:
             continue
-        if pat.type == _IDENT:
-            seeds[_node_text(source, pat)] = idx
-        elif pat.type == "object_pattern":
-            _record_object_pattern_seeds(pat, idx, source, seeds)
-    return seeds
+        if pattern.type == _IDENT:
+            yield _Seed(index, None, _node_text(source, pattern))
+        elif pattern.type == "object_pattern":
+            yield from _object_pattern_seeds(pattern, index, source)
 
 
 def _member_callable(member, method_name: str, source: bytes):
@@ -304,8 +313,21 @@ class HelperSinkAnalysis:
         if identity in ancestry:
             return ()
         chain = (*ancestry, identity)
+        return self._cached(chain, lambda: self._summaries(path, target, chain))
+
+    def local_summaries(self, ctx, function, name: str, ancestry: tuple):
+        """Like ``summaries``, for a function of the calling file itself."""
+        identity = (os.path.realpath(ctx.file_path), function.start_byte)
+        if len(ancestry) >= _MAX_DEPTH or identity in ancestry:
+            return ()
+        chain = (*ancestry, identity)
+        return self._cached(
+            chain, lambda: _summarize_callable(ctx, function, name, chain)
+        )
+
+    def _cached(self, chain: tuple, summarise):
         if chain not in self.cache:
-            self.cache[chain] = self._summaries(path, target, chain)
+            self.cache[chain] = summarise()
         self.cache.move_to_end(chain)
         result = self.cache[chain]
         if len(self.cache) > _CACHE_LIMIT:
@@ -396,29 +418,24 @@ class HelperSinkAnalysis:
 def _summarize_callable(
     ctx, fn_node, helper_label: str, ancestry: tuple
 ) -> tuple[HelperSinkSummary, ...]:
-    seeds = _extract_param_seeds(fn_node, ctx.source)
-    if not seeds:
-        return ()
-    from .express_taint import TEXT, _HandlerSpec, _HandlerTaint, _SinkChecker, _Taint
-
-    spec = _HandlerSpec(
-        func=fn_node,
-        framework="helper",
-        seeded={
-            name: _Taint(f"{_PARAM_PREFIX}{idx}", TEXT) for name, idx in seeds.items()
-        },
-    )
-    taint = _HandlerTaint(ctx, spec)
+    """The sinks each parameter reaches. One parameter is followed at a time,
+    so every item names the argument that a caller has to answer for."""
     recorded: list[HelperSinkSummary] = []
+    for seed in _parameter_seeds(fn_node, ctx.source):
+        _record_parameter_sinks(ctx, fn_node, seed, helper_label, ancestry, recorded)
+    return tuple(recorded)
+
+
+def _record_parameter_sinks(ctx, fn_node, seed, helper_label, ancestry, recorded):
+    from .express_taint import TEXT, _HandlerSpec, _HandlerTaint, _SinkChecker, _Taint
 
     class _SummaryChecker(_SinkChecker):
         def _report(self, *report_args):
             node, rule_id, severity, _msg, _expr, label, kind, sink, guard = report_args
-            idx = _param_index_from_label(label)
-            if idx is not None:
+            if is_parameter(label):
                 recorded.append(
                     HelperSinkSummary(
-                        param_idx=idx,
+                        param_idx=seed.index,
                         rule_id=rule_id,
                         severity=severity,
                         kind=kind,
@@ -427,16 +444,18 @@ def _summarize_callable(
                         helper_file=ctx.file_path,
                         helper_line=node.start_point[0] + 1,
                         helper_name=helper_label,
+                        param_field=seed.field or field_of(label),
+                        node=node,
                     )
                 )
 
+    spec = _HandlerSpec(
+        func=fn_node,
+        framework="helper",
+        seeded={seed.name: _Taint(PARAMETER, TEXT)},
+    )
+    taint = _HandlerTaint(ctx, spec)
     _SummaryChecker(ctx, taint, ctx.file_path, helper_ancestry=ancestry).run()
-    return tuple(recorded)
-
-
-def _param_index_from_label(label: str) -> int | None:
-    match = _PARAM_LABEL.search(label) if label else None
-    return int(match[1]) if match is not None else None
 
 
 def _resolve_ctor_member(names, obj, method: str) -> _Callable | None:
@@ -483,37 +502,68 @@ def _resolve_callee_target(checker, callee) -> _Callable | None:
     return None
 
 
+def _tainted_arguments(checker, args) -> dict[int, object]:
+    """Arguments with request data, up to a spread that hides the positions."""
+    tainted = {}
+    for index, arg in enumerate(args):
+        if arg.type == "spread_element":
+            break
+        if checker.taint.taint(arg, "raw") is not None:
+            tainted[index] = arg
+    return tainted
+
+
 def check_project_helper_sink(checker, node, callee, args) -> None:
-    """Propagate request taint through imported project functions and class methods."""
-    importer = checker.file_path
-    if not importer or not checker.ctx.imports:
+    """Propagate request taint through project functions and class methods."""
+    if not checker.file_path:
+        return
+    passed = _tainted_arguments(checker, args)
+    if not passed:
+        return
+    local = local_callable(checker.ctx.module_names, callee)
+    if local is not None:
+        _check_local_helper(checker, node, local, passed)
         return
     resolved = _resolve_callee_target(checker, callee)
     if resolved is None or not _is_project_module(resolved.module):
         return
     summaries = checker.ctx.helper_sinks.summaries(
-        importer, resolved, checker.helper_ancestry
+        checker.file_path, resolved, checker.helper_ancestry
     )
+    for item, arg, label in _reached(checker, node, summaries, passed):
+        place = f"{Path(item.helper_file).name}:{item.helper_name}()"
+        message = (
+            f"Request data reaches {item.sink} via {place} (line {item.helper_line})."
+        )
+        _report_helper(checker, node, item, message, arg, label, place)
+
+
+def _check_local_helper(checker, node, local, passed) -> None:
+    """The dangerous line is in this file, so the finding is put there."""
+    function, name = local
+    summaries = checker.ctx.helper_sinks.local_summaries(
+        checker.ctx, function, name, checker.helper_ancestry
+    )
+    for item, arg, label in _reached(checker, node, summaries, passed):
+        message = (
+            f"Request data reaches {item.sink} through {name}(), "
+            f"called on line {node.start_point[0] + 1}."
+        )
+        _report_helper(checker, item.node, item, message, arg, label, f"{name}()")
+
+
+def _reached(checker, node, summaries, passed):
     for item in summaries:
-        if item.param_idx >= len(args):
-            continue
-        arg = args[item.param_idx]
-        found = checker._unguarded(arg, item.kind, node)
-        if found is None:
-            continue
-        helper_base = Path(item.helper_file).name
-        msg = (
-            f"Request data reaches {item.sink} via "
-            f"{helper_base}:{item.helper_name}() (line {item.helper_line})."
-        )
-        checker._report(
-            node,
-            item.rule_id,
-            item.severity,
-            msg,
-            arg,
-            found.label,
-            item.kind,
-            f"{helper_base}:{item.helper_name}() -> {item.sink}",
-            item.guard,
-        )
+        arg = passed.get(item.param_idx)
+        if arg is not None:
+            arg = passed_value(checker.ctx, arg, item.param_field)
+        found = checker._unguarded(arg, item.kind, node) if arg is not None else None
+        if found is not None:
+            yield item, arg, found.label
+
+
+def _report_helper(checker, node, item, message, arg, label, place) -> None:
+    sink = f"{place} -> {item.sink}"
+    checker._report(
+        node, item.rule_id, item.severity, message, arg, label, item.kind, sink, item.guard
+    )
