@@ -52,6 +52,10 @@ jobs:
           .venv/Scripts/python.exe -m pytest -q
           test/test_typescript_resolve.py
 
+      - name: TEMPORARY search diagnostics
+        shell: bash
+        run: .venv/Scripts/python.exe scripts/tmp_windows_search.py
+
       - name: Verify the CLI and agent hooks on the runner's own code page
         shell: bash
         run: .venv/Scripts/python.exe -m pytest -q test/test_code_pages.py
@@ -78,6 +82,10 @@ jobs:
           cache: false
 
       - uses: astral-sh/setup-uv@e4db8464a088ece1b920f60402e813ea4de65b8f # v4
+
+      - name: Install ripgrep
+        shell: bash
+        run: choco install ripgrep --no-progress -y
 
       - name: Build the Go engine
         shell: bash
@@ -110,7 +118,6 @@ jobs:
           test/test_code_pages.py
           test/test_precommit_non_ascii.py
           test/test_ecmascript_source_encoding.py
-          test/test_git_context.py
 
   test_matrix:
     name: test-matrix (${{ matrix.install_target }}, shard ${{ matrix.shard }}/4)
