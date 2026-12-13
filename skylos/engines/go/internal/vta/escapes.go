@@ -150,7 +150,11 @@ func (w *escapeWalk) reach(t types.Type, byName bool) {
 			w.fields(base, u, byName)
 		}
 	case *types.Map:
-		w.reach(u.Key(), byName)
+		if slot := mapKeySlot(u); slot != "" {
+			w.holder(u.Key(), w.b.nodeForKey(slot), byName)
+		} else {
+			w.reach(u.Key(), byName)
+		}
 		w.element(t, u.Elem(), byName)
 	case *types.Slice:
 		w.element(t, u.Elem(), byName)

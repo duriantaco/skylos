@@ -421,17 +421,11 @@ func (b *builder) indexDeclarations() {
 					b.registerConcreteType(o.Type())
 				}
 			case *types.Var:
-				if o.Parent() == inp.Pkg.Scope() {
-					if isPublicLib && o.Exported() {
-						if iface, ok := o.Type().Underlying().(*types.Interface); ok {
-							b.escapes = append(b.escapes, ifaceEscape{
-								node:  b.nodeForVar(o),
-								iface: iface,
-							})
-							b.seedTop(b.nodeForVar(o))
-						} else if isFuncType(o.Type()) {
-							b.seedTop(b.nodeForVar(o))
-						}
+				if isPublicLib && o.Exported() && o.Parent() == inp.Pkg.Scope() {
+					node := b.nodeForVar(o)
+					b.escapeValue(o.Type(), node, false, "", "")
+					if isInterfaceType(o.Type()) || isFuncType(o.Type()) {
+						b.seedTop(node)
 					}
 				}
 			}
@@ -499,11 +493,7 @@ func (b *builder) wireFuncSignature(fnKey string, sig *types.Signature, publicEx
 			b.addEdge(b.nodeForVar(r), rn)
 		}
 		if publicExported {
-			if iface, ok := r.Type().Underlying().(*types.Interface); ok {
-				b.escapes = append(b.escapes, ifaceEscape{node: rn, iface: iface})
-			} else if isFuncType(r.Type()) {
-				b.funcEscapes = append(b.funcEscapes, funcEscape{node: rn, caller: fnKey})
-			}
+			b.escapeValue(r.Type(), rn, false, fnKey, "")
 		}
 	}
 }
@@ -632,6 +622,11 @@ func (b *builder) walkStmt(inp PackageInput, filePath, pkgPath, curFn string, cu
 		b.walkBlock(inp, filePath, pkgPath, curFn, curLit, s.Body, opaque)
 	case *ast.RangeStmt:
 		b.walkExpr(inp, filePath, pkgPath, curFn, curLit, s.X, opaque)
+		if s.Key != nil {
+			if slot := mapKeySlot(inp.Info.TypeOf(s.X)); slot != "" {
+				b.bindLHS(inp, filePath, pkgPath, curFn, curLit, s.Key, b.nodeForKey(slot), opaque)
+			}
+		}
 		if s.Value != nil {
 			if ek := elemKey(inp.Info.TypeOf(s.X)); ek != "" {
 				b.bindLHS(inp, filePath, pkgPath, curFn, curLit, s.Value, b.nodeForKey(ek), opaque)
@@ -762,7 +757,10 @@ func (b *builder) bindLHS(inp PackageInput, filePath, pkgPath, curFn string, cur
 		}
 	case *ast.IndexExpr:
 		b.walkExpr(inp, filePath, pkgPath, curFn, curLit, l.X, opaque)
-		b.walkExpr(inp, filePath, pkgPath, curFn, curLit, l.Index, opaque)
+		key := b.walkExpr(inp, filePath, pkgPath, curFn, curLit, l.Index, opaque)
+		if slot := mapKeySlot(inp.Info.TypeOf(l.X)); slot != "" {
+			b.addEdge(key, b.nodeForKey(slot))
+		}
 		if ek := elemKey(inp.Info.TypeOf(l.X)); ek != "" {
 			b.addEdge(rhsNode, b.nodeForKey(ek))
 		}
@@ -952,9 +950,13 @@ func (b *builder) walkCompositeLit(inp PackageInput, filePath, pkgPath, curFn st
 		}
 	case *types.Map:
 		ek := elemKey(litType)
+		slot := mapKeySlot(u)
 		for _, elt := range lit.Elts {
 			if kv, ok := elt.(*ast.KeyValueExpr); ok {
-				b.walkExpr(inp, filePath, pkgPath, curFn, curLit, kv.Key, opaque)
+				key := b.walkExpr(inp, filePath, pkgPath, curFn, curLit, kv.Key, opaque)
+				if slot != "" {
+					b.addEdge(key, b.nodeForKey(slot))
+				}
 				vn := b.walkExpr(inp, filePath, pkgPath, curFn, curLit, kv.Value, opaque)
 				if ek != "" {
 					b.addEdge(vn, b.nodeForKey(ek))
@@ -1006,6 +1008,9 @@ func (b *builder) escapeValue(target types.Type, valNode tpgNode, byName bool, c
 	case *types.Array:
 		b.escapeElements(target, u.Elem(), byName, curFn, pkgPath)
 	case *types.Map:
+		if slot := mapKeySlot(u); slot != "" {
+			b.escapeValue(u.Key(), b.nodeForKey(slot), byName, curFn, pkgPath)
+		}
 		b.escapeElements(target, u.Elem(), byName, curFn, pkgPath)
 	}
 }
