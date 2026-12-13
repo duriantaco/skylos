@@ -122,7 +122,7 @@ class Sinks:
         """A backtick command."""
         self._inspect(COMMAND, node, _whole(parts), "unresolved backtick input")
 
-    def command(self, node, arguments: list[Value], complete: bool) -> None:
+    def command(self, node, arguments: list[Value], *, complete: bool) -> None:
         """A process started from a command line or a program and its arguments."""
         arguments = [value for value in arguments if value.kind != "hash"]
         if len(arguments) == 1 and arguments[0].kind == "list":

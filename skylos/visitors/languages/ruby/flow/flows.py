@@ -42,7 +42,7 @@ class RubyFlows:
 
     def own_method(self, unit: Unit, name: str) -> Method | None:
         if unit.owner:
-            method = self.project.method(unit.owner, name, unit.singleton)
+            method = self.project.method(unit.owner, name, singleton=unit.singleton)
             if method is not None:
                 return method
         return self.project.function(unit.file.path, name)
@@ -92,7 +92,7 @@ class RubyFlows:
             return ""
         singleton = bool(library)
         for owner in _KERNEL_OWNERS:
-            if self.project.defines(owner, name, singleton):
+            if self.project.defines(owner, name, singleton=singleton):
                 return "visible Kernel provider override"
         return ""
 
@@ -205,7 +205,7 @@ class RubyFlows:
         hits = []
         for callback in self._callbacks(info.name, action):
             for name in callback.names:
-                method = self.project.method(info.name, name, False)
+                method = self.project.method(info.name, name, singleton=False)
                 if method is None:
                     continue
                 summary = self.summary(method, callback=True)

@@ -119,7 +119,7 @@ class RubyProject(RubySources):
         for name in self.lineage(owner).names:
             yield from self.pieces(name)
 
-    def method(self, owner: str, name: str, singleton: bool) -> Method | None:
+    def method(self, owner: str, name: str, *, singleton: bool) -> Method | None:
         """The one definition that a call of ``name`` on ``owner`` runs."""
         found: list[Method] = []
         for info in self.ancestors(owner):
@@ -129,7 +129,7 @@ class RubyProject(RubySources):
         one_file = len({method.file.path for method in found}) == 1
         return found[-1] if one_file else None
 
-    def defines(self, owner: str, name: str, singleton: bool) -> bool:
+    def defines(self, owner: str, name: str, *, singleton: bool) -> bool:
         return any(_defined(info, name, singleton) for info in self.ancestors(owner))
 
     def function(self, path: str, name: str) -> Method | None:

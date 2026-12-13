@@ -115,7 +115,7 @@ class ClassReader:
         self.file = file
         self.classes: dict[str, ClassInfo] = {}
 
-    def read(self) -> dict[str, ClassInfo]:
+    def class_table(self) -> dict[str, ClassInfo]:
         info = self._info("", module=False)
         self._body(info, self.file.root)
         return self.classes
@@ -123,7 +123,7 @@ class ClassReader:
     def _info(self, name: str, *, module: bool) -> ClassInfo:
         return self.classes.setdefault(name, ClassInfo(name, self.file, module))
 
-    def _body(self, info: ClassInfo, body, singleton: bool = False) -> None:
+    def _body(self, info: ClassInfo, body, *, singleton: bool = False) -> None:
         if body is None:
             return
         if not singleton:
@@ -143,7 +143,7 @@ class ClassReader:
             self._method(info, node, singleton)
         elif node.type == "singleton_class":
             if self.file.text(node.child_by_field_name("value")) == "self":
-                self._body(info, node.child_by_field_name("body"), True)
+                self._body(info, node.child_by_field_name("body"), singleton=True)
         elif node.type == "assignment":
             self._constant(info, node)
         elif node.type == "call":
@@ -224,7 +224,7 @@ class ClassReader:
         if call.block is None:
             return
         if call.name in _INHERITED_BODIES:
-            self._body(info, call.block.child_by_field_name("body"), singleton)
+            self._body(info, call.block.child_by_field_name("body"), singleton=singleton)
         else:
             self._block_definitions(info, call.node, call.name == "class_methods")
 

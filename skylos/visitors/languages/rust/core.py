@@ -871,13 +871,13 @@ class RustCore:
         """`write!(buffer, ..)` calls `buffer.write_fmt(..)`: `write_fmt@io`
         for a byte buffer, `write_fmt@fmt` for a String, nothing for a local
         type's inherent `write_fmt`, else `write_fmt`."""
-        if self._semantic_import_uses is None:
-            from .import_uses import SemanticImportUses
+        from .import_uses import SemanticImportUses, token_groups
 
+        if self._semantic_import_uses is None:
             self._semantic_import_uses = SemanticImportUses(self)
         uses = self._semantic_import_uses
         tree = self._child_by_type(node, "token_tree")
-        groups = uses._groups(tree) if tree is not None else []
+        groups = token_groups(tree) if tree is not None else []
         target = [
             token
             for token in (groups[0] if groups else ())

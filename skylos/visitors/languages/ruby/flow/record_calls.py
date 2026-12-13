@@ -42,7 +42,7 @@ class RecordCalls:
     def _relation_call(self, call, owner: str, arguments, state) -> Value | None:
         if call.name in RECORD_CONNECTIONS:
             return Value(kind="connection")
-        method = self.flows.project.method(owner, call.name, True) if owner else None
+        method = self.flows.project.method(owner, call.name, singleton=True) if owner else None
         if method is not None:
             return self.invoke(method, call, arguments, state)
         if call.name in SQL_METHODS:

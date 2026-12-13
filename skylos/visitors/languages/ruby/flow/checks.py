@@ -47,7 +47,7 @@ def is_pattern(value: Value) -> bool:
     return value.kind.startswith("regex:")
 
 
-def limits_characters(pattern: str, extended: bool = False) -> bool:
+def limits_characters(pattern: str, *, extended: bool = False) -> bool:
     """Whether matched text cannot hold quotes or shell operators."""
     if _OPEN_CLASS.search(pattern):
         return False
@@ -70,7 +70,7 @@ def pattern_rules(pattern: Value) -> frozenset[str]:
     text = pattern.literal.strip()
     if not text.startswith(r"\A"):
         return frozenset()
-    if text.endswith((r"\z", r"\Z")) and limits_characters(text, "x" in pattern.kind):
+    if text.endswith((r"\z", r"\Z")) and limits_characters(text, extended="x" in pattern.kind):
         return ANYTHING
     return URL_RULES if _HOST_PATTERN.match(text[2:].lstrip("(?:")) else frozenset()
 

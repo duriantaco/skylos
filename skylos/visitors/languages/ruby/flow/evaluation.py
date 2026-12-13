@@ -227,7 +227,7 @@ class Evaluation(Literals, Variables, Assignments, Branches, Blocks, Calls, Sink
         for hit in summary.hits:
             self._add_bound_hit(hit, binding)
         returned = binding.value(summary.returns)
-        self._apply_effects(summary, binding, state, shared)
+        self._apply_effects(summary, binding, state, shared=shared)
         state.live = state.live and summary.live
         return returned
 
@@ -236,7 +236,7 @@ class Evaluation(Literals, Variables, Assignments, Branches, Blocks, Calls, Sink
         binding = bound(method, dict(summary.defaults), arguments)
         for hit in summary.hits:
             self._add_bound_hit(hit, binding)
-        self._apply_effects(summary, binding, state, False)
+        self._apply_effects(summary, binding, state, shared=False)
         return tuple(
             (name, binding.value(value).plain())
             for name, value in summary.values
@@ -249,7 +249,7 @@ class Evaluation(Literals, Variables, Assignments, Branches, Blocks, Calls, Sink
         if taints:
             self.add_hit(replace(hit, taints=taints))
 
-    def _apply_effects(self, summary: Summary, binding, state, shared: bool) -> None:
+    def _apply_effects(self, summary: Summary, binding, state, *, shared: bool) -> None:
         for name, value in summary.values:
             own = name.startswith(("@", "params["))
             if own and shared:

@@ -43,7 +43,7 @@ class RubySources:
     def classes(self, path: str) -> dict[str, ClassInfo]:
         if path not in self._classes:
             file = self.file(path)
-            self._classes[path] = ClassReader(file).read() if file.readable else {}
+            self._classes[path] = ClassReader(file).class_table() if file.readable else {}
         return self._classes[path]
 
     @cached_property

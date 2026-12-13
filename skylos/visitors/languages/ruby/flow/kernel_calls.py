@@ -50,7 +50,7 @@ class KernelCalls:
             self.coverage.sink(call.node)
             self.coverage.unresolved(call.node, reason)
         else:
-            self.command(call.node, arguments.positional, not arguments.rest)
+            self.command(call.node, arguments.positional, complete=not arguments.rest)
 
     def _number_of(self, call, arguments, state) -> Value:
         """``Integer(x)`` raises unless ``x`` is a number."""

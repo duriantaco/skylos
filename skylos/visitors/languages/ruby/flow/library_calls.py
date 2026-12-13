@@ -79,7 +79,7 @@ class LibraryCalls:
         if f"{prefix}{separator}" not in {CLASS, INSTANCE}:
             return None
         singleton = f"{prefix}{separator}" == CLASS
-        method = self.flows.project.method(owner, call.name, singleton)
+        method = self.flows.project.method(owner, call.name, singleton=singleton)
         if method is not None:
             if owner == "Kernel" and call.name in KERNEL_COMMANDS:
                 self.coverage.unresolved(call.node, "visible Kernel provider override")
@@ -94,7 +94,7 @@ class LibraryCalls:
     def _class_call(self, call, owner: str, arguments, state) -> Value | None:
         project = self.flows.project
         if call.name in _JOB_STARTS:
-            method = project.method(owner, "perform", False)
+            method = project.method(owner, "perform", singleton=False)
             if method is not None:
                 return self.invoke(method, call, arguments, state)
         if call.name == "new" and not project.is_record(owner):
@@ -103,7 +103,7 @@ class LibraryCalls:
 
     def _new_object(self, call, owner: str, arguments, state) -> Value:
         """A new object with the instance variables that ``initialize`` sets."""
-        method = self.flows.project.method(owner, "initialize", False)
+        method = self.flows.project.method(owner, "initialize", singleton=False)
         fields = None
         if method is not None:
             fields = self.invoke_constructor(method, call, arguments, state)
