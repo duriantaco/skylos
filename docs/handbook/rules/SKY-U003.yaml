@@ -9,6 +9,7 @@ severity_note: >-
   default): 100 for a local variable, at most 90 for a public module-level
   name and 80 for a class attribute.
 languages: [Python, TypeScript/JavaScript (top-level declarations), PHP (properties), C# (fields), Java (private fields), Swift (private properties), Dart]
+languages: [Python, TypeScript/JavaScript (top-level declarations), PHP (properties), C# (fields), Swift (private properties), Kotlin (private properties), Dart]
 gate:
   full: counted
   note: >-
@@ -107,8 +108,8 @@ how_skylos_decides:
     target is a definition: module-level names, class attributes and local
     variables. In TypeScript and JavaScript only top-level `const`, `let`
     and `var` declarations count (a top-level arrow function counts as a
-    function); PHP properties, C# fields, Dart variables and Swift private
-    properties are read too.
+    function); PHP properties, C# fields, Dart variables and Swift and
+    Kotlin private properties are read too.
   - >-
     In Java only private fields are checked, since other code can read the
     rest. A field is reported when nothing in its file names it, it has no

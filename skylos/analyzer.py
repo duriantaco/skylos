@@ -7853,6 +7853,9 @@ class Skylos:
             self._mark_exports()
 
             from skylos.deadcode.csharp_markup_refs import credit_csharp_markup_names
+            from skylos.deadcode.kotlin_hidden_names import (
+                credit_kotlin_hidden_names,
+            )
             from skylos.visitors.languages.csharp.reachability import (
                 demote_application_public_symbols,
             )
@@ -7862,6 +7865,13 @@ class Skylos:
 
             credit_csharp_markup_names(
                 self.defs.values(), project_root, files, exclude_folders=exclude_folders
+            )
+            credit_kotlin_hidden_names(
+                self.defs.values(),
+                self.refs,
+                project_root,
+                files,
+                exclude_folders=exclude_folders,
             )
             demote_application_public_symbols(
                 self.defs.values(),

@@ -7,7 +7,7 @@ severity_note: >-
   them as LOW, SARIF as level `note` and GitLab as `minor`. A confidence
   score from 0 to 100 decides whether they are listed (60 or more by
   default).
-languages: [Python, TypeScript/JavaScript, Java, PHP, Dart, Go, Ruby (partial), C# (partial), C++ (file-local functions), Kotlin (private functions), Swift (private and fileprivate functions), Rust (hidden below the default threshold)]
+languages: [Python, TypeScript/JavaScript, Java, PHP, Dart, Go, Ruby (partial), C# (partial), C++ (file-local functions), Kotlin (private and internal functions), Swift (private and fileprivate functions), Rust (hidden below the default threshold)]
 gate:
   full: counted
   note: >-

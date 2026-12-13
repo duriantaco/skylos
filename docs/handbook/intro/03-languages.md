@@ -37,8 +37,10 @@ Terraform files have their own rules.
 - **Rust** dead code is experimental: its findings are capped at confidence
   40, below the default threshold of 60, so they appear only with
   `--confidence 40` or lower.
-- **Kotlin** dead code reports only `private` declarations and unused
-  imports; every non-private declaration counts as used.
+- **Kotlin** dead code reports only unused imports, `private` declarations
+  and `internal` declarations that nothing in the project names, including
+  Java, XML and configuration files. Public code counts as used, and so does
+  code that a framework reaches.
 - **C#** security checks follow ASP.NET Core Minimal API registrations to
   inline handlers and uniquely identified static handlers in another file
   of the same SDK project. Scan the project directory so Skylos sees the

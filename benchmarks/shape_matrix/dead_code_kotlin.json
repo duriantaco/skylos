@@ -26,6 +26,20 @@
       ],
       "ref": "target_{cell}",
       "name": "target_{cell}"
+    },
+    "private_property": {
+      "define": [
+        "private val target_{cell}: (Int) -> Int = { v -> v }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
+    },
+    "internal_function": {
+      "define": [
+        "internal fun target_{cell}(v: Int): Int { return v }"
+      ],
+      "ref": "target_{cell}",
+      "name": "target_{cell}"
     }
   },
   "shapes": {
@@ -278,6 +292,12 @@
       "function/own_loop_variable",
       "function/own_parameter",
       "function/own_variable",
+      "internal_function/own_loop_variable",
+      "internal_function/own_parameter",
+      "internal_function/own_variable",
+      "private_property/own_loop_variable",
+      "private_property/own_parameter",
+      "private_property/own_variable",
       "recursive_function/block_comment",
       "recursive_function/line_comment",
       "recursive_function/no_mention",
