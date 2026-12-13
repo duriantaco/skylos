@@ -52,6 +52,66 @@ jobs:
           .venv/Scripts/python.exe -m pytest -q
           test/test_typescript_resolve.py
 
+      - name: Verify the CLI and agent hooks on the runner's own code page
+        shell: bash
+        run: .venv/Scripts/python.exe -m pytest -q test/test_code_pages.py
+
+  windows_code_pages:
+    name: windows-code-page (${{ matrix.encoding }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - locale_name: zh-TW
+            encoding: cp950
+          - locale_name: zh-CN
+            encoding: cp936
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.26.11"
+          cache: false
+
+      - uses: astral-sh/setup-uv@e4db8464a088ece1b920f60402e813ea4de65b8f # v4
+
+      - name: Build the Go engine
+        shell: bash
+        working-directory: skylos/engines/go
+        run: go build -o skylos-go.exe ./cmd/skylos-go
+
+      - name: Install Python and focused test dependencies
+        shell: bash
+        run: |
+          uv python install 3.11
+          uv venv --python 3.11 --python-preference only-managed
+          uv pip install --python .venv/Scripts/python.exe -e . pytest
+
+      - name: Run Python on ${{ matrix.encoding }}
+        shell: bash
+        env:
+          LOCALE_NAME: ${{ matrix.locale_name }}
+          EXPECTED: ${{ matrix.encoding }}
+        run: |
+          interpreter="$(.venv/Scripts/python.exe -c 'import sys; print(sys._base_executable)' | tr -d '\r')"
+          python scripts/set_windows_code_page.py "$interpreter" "$LOCALE_NAME"
+          actual="$(.venv/Scripts/python.exe -c 'import locale; print(locale.getencoding())' | tr -d '\r')"
+          echo "Python in the test environment uses $actual"
+          test "$actual" = "$EXPECTED"
+
+      - name: Verify text handling on ${{ matrix.encoding }}
+        shell: bash
+        run: >-
+          .venv/Scripts/python.exe -m pytest -q -rs
+          test/test_code_pages.py
+          test/test_precommit_non_ascii.py
+          test/test_ecmascript_source_encoding.py
+          test/test_git_context.py
+
   test_matrix:
     name: test-matrix (${{ matrix.install_target }}, shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
@@ -265,7 +325,7 @@ jobs:
   test:
     name: test
     runs-on: ubuntu-latest
-    needs: [test_matrix, docker_smoke, windows_verify]
+    needs: [test_matrix, docker_smoke, windows_verify, windows_code_pages]
     if: ${{ always() }}
 
     steps:
@@ -273,9 +333,11 @@ jobs:
         run: |
           if [ "${{ needs.test_matrix.result }}" != "success" ] ||
              [ "${{ needs.docker_smoke.result }}" != "success" ] ||
-             [ "${{ needs.windows_verify.result }}" != "success" ]; then
+             [ "${{ needs.windows_verify.result }}" != "success" ] ||
+             [ "${{ needs.windows_code_pages.result }}" != "success" ]; then
             echo "test_matrix result: ${{ needs.test_matrix.result }}"
             echo "docker_smoke result: ${{ needs.docker_smoke.result }}"
             echo "windows_verify result: ${{ needs.windows_verify.result }}"
+            echo "windows_code_pages result: ${{ needs.windows_code_pages.result }}"
             exit 1
           fi
