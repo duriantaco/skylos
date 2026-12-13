@@ -927,6 +927,7 @@ lower_confidence = "boom"
                 "c = 3  #noqa: skylos",
                 "d = 4  # NOQA: E501, skylos",
                 "e = 5  # noqa: E501",
+                "f = 6  # noqa: BLE001 - Skylos flags this",
             ]
         )
 
@@ -934,6 +935,7 @@ lower_confidence = "boom"
 
         self.assertEqual({1, 2, 3, 4} & ignore_lines, {1, 2, 3, 4})
         self.assertNotIn(5, ignore_lines)
+        self.assertNotIn(6, ignore_lines)
         self.assertEqual(ignore_lines.bare_noqa_lines, frozenset())
 
     def test_rule_specific_skylos_ignores_are_not_blanket_lines(self):

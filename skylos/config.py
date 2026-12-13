@@ -1289,12 +1289,19 @@ def _noqa_names_skylos(match) -> bool:
     """True for a noqa comment that lists skylos among its codes.
 
     Linters accept "# noqa:skylos" and "# noqa: E501, skylos" as well as
-    "# noqa: skylos", so match the code list rather than one spelling.
+    "# noqa: skylos", so read the leading code list rather than one spelling.
+    The list ends at the first token that is not a code, so prose after it
+    ("# noqa: BLE001 - Skylos flags this") does not count.
     """
     codes = match.group(1) if match else None
-    return (
-        codes is not None and re.search(r"\bskylos\b", codes, re.IGNORECASE) is not None
-    )
+    if codes is None:
+        return False
+    for token in re.split(r"[\s,]+", codes.strip()):
+        if token.lower() == "skylos":
+            return True
+        if not re.fullmatch(r"[A-Za-z]+\d+", token):
+            return False
+    return False
 
 
 def _collect_ignore_lines(
