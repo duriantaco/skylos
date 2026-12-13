@@ -14,8 +14,8 @@ from .value_guards import condition_nodes
 from .value_syntax import flatten, operands
 
 CHECKS = re.compile(
-    r"allow|assert|auth|check|ensure|forbid|guard|permit|prevent|reject|require"
-    r"|safe|sanit|valid|verif|within",
+    r"allow|assert|auth(?!ors?\b)|check|ensure|forbid|guard|permit|prevent|reject"
+    r"|require|safe|sanit|(?<!in)valid|verif|within",
     re.I,
 )
 # Calls that use a value without judging it.
