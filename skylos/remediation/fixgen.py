@@ -106,6 +106,8 @@ def _validate_with_tempfile(
             command + [tmp_path],
             capture_output=True,
             text=True,
+            encoding="locale",
+            errors="replace",
             timeout=SUBPROCESS_TIMEOUT,
         )
         if result.returncode != 0:

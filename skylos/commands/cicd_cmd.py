@@ -46,7 +46,7 @@ def _report_load_error(console_factory, message: str, *, gate: bool) -> None:
 def _cicd_load_results(args, *, console_factory, load_config_func, gate=False):
     if getattr(args, "input_file", None):
         try:
-            with open(args.input_file) as f:
+            with open(args.input_file, encoding="utf-8") as f:
                 return json.load(f), 0
         except (OSError, UnicodeError, json.JSONDecodeError) as e:
             _report_load_error(
@@ -1116,7 +1116,7 @@ def run_cicd_command(
         llm_findings = None
         if getattr(cicd_args, "llm_input", None):
             try:
-                llm_findings = json.loads(Path(cicd_args.llm_input).read_text())
+                llm_findings = json.loads(Path(cicd_args.llm_input).read_text(encoding="utf-8"))
             except Exception as e:
                 console.print(f"[yellow]Could not read LLM results: {e}[/yellow]")
 

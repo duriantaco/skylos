@@ -481,6 +481,7 @@ def _git_context(
             ),
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
             timeout=3,
             env=read_only_git_environment(),
         ).strip()
@@ -491,6 +492,7 @@ def _git_context(
                 ),
                 stderr=subprocess.DEVNULL,
                 text=True,
+                encoding="utf-8",
                 timeout=3,
                 env=read_only_git_environment(),
             ).strip()
@@ -525,6 +527,7 @@ def _git_context(
             ),
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
             timeout=3,
             env=read_only_git_environment(),
         ).strip()

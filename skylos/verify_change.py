@@ -423,6 +423,7 @@ def _run_git(cwd: Path, args: list[str]) -> str | None:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=60,
             check=False,
             env=read_only_git_environment(),

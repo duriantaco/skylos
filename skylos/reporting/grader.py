@@ -86,7 +86,7 @@ def count_lines_of_code(files: list[Path] | list[str]) -> int:
         p = Path(f)
         prefix = _COMMENT_PREFIXES.get(p.suffix)
         try:
-            text = p.read_text(errors="replace")
+            text = p.read_text(errors="replace", encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
         for line in text.splitlines():

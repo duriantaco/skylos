@@ -59,6 +59,7 @@ def run_case(
             cwd=repo_root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=60,
             check=False,
             env=tool_environment(),

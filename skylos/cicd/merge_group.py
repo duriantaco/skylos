@@ -284,6 +284,7 @@ def _segment_vetoes(path: str | Path, segment: Segment, config_sha: str) -> list
                 read_only_git_command(list(args), config_overrides=filter_overrides),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 timeout=_WORKTREE_TIMEOUT_SECONDS,
                 cwd=str(context.root),
                 env=context.env,

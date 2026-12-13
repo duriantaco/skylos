@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import codecs
 import fnmatch
 import io
 import json
+import locale
 import logging
 import ntpath
 import os
@@ -10,6 +12,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 import tokenize
@@ -748,6 +751,14 @@ def _terminate_process(process: subprocess.Popen[bytes]) -> None:
             pass
 
 
+def _search_environment() -> dict[str, str] | None:
+    """``grep`` reads patterns and files in the locale's encoding; ours are UTF-8."""
+    if codecs.lookup(locale.getencoding()).name == "utf-8":
+        return None
+    utf8_locale = "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"
+    return {**os.environ, "LC_ALL": utf8_locale}
+
+
 def _open_grep_process(cmd: Sequence[str]) -> subprocess.Popen[bytes]:
     executable = Path(cmd[0])
     if not executable.is_absolute():
@@ -760,6 +771,7 @@ def _open_grep_process(cmd: Sequence[str]) -> subprocess.Popen[bytes]:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         cwd=str(executable.parent),
+        env=_search_environment(),
     )
 
 

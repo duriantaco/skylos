@@ -362,7 +362,7 @@ def load_community_rules() -> list[dict]:
         try:
             import yaml
 
-            data = yaml.safe_load(f.read_text())
+            data = yaml.safe_load(f.read_text(encoding="utf-8"))
             if data and "rules" in data:
                 for rule_def in data["rules"]:
                     all_rules.append(

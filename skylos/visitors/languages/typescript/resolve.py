@@ -554,7 +554,7 @@ def _resolve_from_pkg_dir(pkg_dir: str, subpath: str | None = None) -> str | Non
     pkg_json = os.path.join(pkg_dir, "package.json")
     if os.path.isfile(pkg_json):
         try:
-            with open(pkg_json) as f:
+            with open(pkg_json, encoding="utf-8") as f:
                 data = json.load(f)
             for field in ("source", "module", "main", "types"):
                 val = data.get(field)

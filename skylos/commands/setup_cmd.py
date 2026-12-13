@@ -109,7 +109,8 @@ def build_parser() -> argparse.ArgumentParser:
 def _git(root: Path, *args: str, strip: bool = True) -> str:
     try:
         result = subprocess.run(
-            ["git", *args], cwd=root, capture_output=True, text=True, timeout=20, check=False
+            ["git", *args], cwd=root, capture_output=True, text=True,
+            encoding="utf-8", timeout=20, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -289,7 +290,10 @@ def skylos_command() -> str:
 
 def _run_quiet(args: list[str]) -> subprocess.CompletedProcess | None:
     try:
-        return subprocess.run(args, capture_output=True, text=True, timeout=60, check=False)
+        return subprocess.run(
+            args, capture_output=True, text=True, encoding="locale",
+            errors="replace", timeout=60, check=False,
+        )
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -534,7 +538,8 @@ def write_ci(root: Path, args, out: Console, connected: bool) -> Step:
 def _gh(root: Path, args: list[str], input: str | None = None) -> subprocess.CompletedProcess | None:
     try:
         return subprocess.run(
-            ["gh", *args], cwd=root, input=input, capture_output=True, text=True, timeout=60, check=False
+            ["gh", *args], cwd=root, input=input, capture_output=True, text=True,
+            encoding="utf-8", timeout=60, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None

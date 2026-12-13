@@ -672,7 +672,7 @@ class SkylosLLM(AgentReviewRoutingMixin):
         if format == "json":
             output = json.dumps(result.to_dict(), indent=2)
             if output_file:
-                Path(output_file).write_text(output)
+                Path(output_file).write_text(output, encoding="utf-8")
             elif not self.config.quiet:
                 print(output)
             return
@@ -680,7 +680,7 @@ class SkylosLLM(AgentReviewRoutingMixin):
         if format == "sarif":
             output = json.dumps(result.to_sarif(), indent=2)
             if output_file:
-                Path(output_file).write_text(output)
+                Path(output_file).write_text(output, encoding="utf-8")
             elif not self.config.quiet:
                 print(output)
             return

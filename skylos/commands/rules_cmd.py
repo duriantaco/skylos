@@ -247,7 +247,7 @@ def install_rules(console, rules_dir, pack_or_url):
         console.print(f"[red]Invalid YAML: {e}[/red]")
         return 1
 
-    dest.write_text(content)
+    dest.write_text(content, encoding="utf-8")
     console.print(f"[green]Installed {rule_count} rule(s) to {dest}[/green]")
     return 0
 
@@ -472,7 +472,7 @@ def validate_rules(console, path_str):
         return 1
 
     try:
-        data = yaml.safe_load(rule_path.read_text())
+        data = yaml.safe_load(rule_path.read_text(encoding="utf-8"))
     except yaml.YAMLError as e:
         console.print(f"[red]YAML parse error: {e}[/red]")
         return 1

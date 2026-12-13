@@ -581,6 +581,7 @@ def _scan_vulture_case(case_path: Path, case: dict[str, Any]) -> dict[str, Any]:
         cwd=str(case_path),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=float((case.get("budget") or {}).get("max_seconds", 30.0)) + 5.0,
     )
     if completed.returncode not in (0, 3):
@@ -635,6 +636,7 @@ def _scan_ruff_case(case_path: Path, case: dict[str, Any]) -> dict[str, Any]:
         cwd=str(case_path),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=float((case.get("budget") or {}).get("max_seconds", 30.0)) + 5.0,
     )
     if completed.returncode not in (0, 1):

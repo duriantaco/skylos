@@ -207,6 +207,7 @@ def git_hooks_dir(cwd: Path) -> Path | None:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=3,
             check=False,
             env=read_only_git_environment(),

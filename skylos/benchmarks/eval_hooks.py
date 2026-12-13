@@ -115,6 +115,7 @@ def _validate_repo(repo: Path, event: dict) -> None:
     result = subprocess.run(
         ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
         text=True,
+        encoding="utf-8",
         capture_output=True,
         check=False,
     )
@@ -147,6 +148,7 @@ def _validate_repo(repo: Path, event: dict) -> None:
                 target_root = subprocess.run(
                     ["git", "-C", str(probe), "rev-parse", "--show-toplevel"],
                     text=True,
+                    encoding="utf-8",
                     capture_output=True,
                     check=False,
                 )
@@ -181,7 +183,8 @@ def _save(directory: Path, state: dict) -> None:
         if path.is_symlink():
             raise HookError("hook state files must not be symlinks")
     temporary.write_text(
-        json.dumps(state, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        json.dumps(state, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
     )
     temporary.replace(directory / "state.json")
 
@@ -197,7 +200,7 @@ def _new_episode(state: dict, event: dict, signature: dict, directory: Path) -> 
         target = history / (str(state["episode"]) + ".json")
         if target.is_symlink():
             raise HookError("hook episode history file must not be a symlink")
-        target.write_text(json.dumps(state, indent=2) + "\n")
+        target.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     return {
         "schema_version": 1,
         "episode": str(time.time_ns()),
@@ -246,7 +249,7 @@ def _invoke(
     else:
         command += ["--baseline", str(baseline)]
     process = subprocess.run(
-        command, cwd=repo, capture_output=True, text=True, timeout=120, check=False
+        command, cwd=repo, capture_output=True, text=True, encoding="utf-8", timeout=120, check=False
     )
     return process.returncode, process.stdout, process.stderr
 
@@ -317,8 +320,8 @@ def _run_checks(
         output.parent.mkdir(parents=True, exist_ok=True)
         baseline = Path(state["baselines"][suite]) if action == "candidate" else None
         code, stdout, stderr = _invoke(repo, action, suite, output, baseline)
-        (output.parent / (output.name + ".stdout.txt")).write_text(stdout)
-        (output.parent / (output.name + ".stderr.txt")).write_text(stderr)
+        (output.parent / (output.name + ".stdout.txt")).write_text(stdout, encoding="utf-8")
+        (output.parent / (output.name + ".stderr.txt")).write_text(stderr, encoding="utf-8")
         if code not in (0, 1):
             raise HookError(f"{suite} {action} command failed; inspect {output.parent}")
         receipt = _load(output)
@@ -513,12 +516,12 @@ def handle_event(event: dict, *, client: str, repo: Path = ROOT) -> dict:
         lock = directory / "lock"
         if lock.is_symlink():
             raise HookError("hook lock must not be a symlink")
-        with lock.open("a+") as stream:
+        with lock.open("a+", encoding="utf-8") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX)
             saved = directory / "state.json"
             if saved.is_symlink():
                 raise HookError("hook state must not be a symlink")
-            state = json.loads(saved.read_text()) if saved.exists() else {}
+            state = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else {}
             if not isinstance(state, dict):
                 state = {}
                 raise HookError("hook state must be an object")

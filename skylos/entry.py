@@ -17,6 +17,8 @@ import os
 import sys
 from types import TracebackType
 
+from skylos.core.standard_streams import prepare_standard_streams
+
 CRASH_HINT = (
     "Skylos hit an internal error ({where}). Report it: skylos feedback "
     "(opens a prefilled form to review before sending)"
@@ -24,6 +26,7 @@ CRASH_HINT = (
 
 
 def main() -> None:
+    prepare_standard_streams()
     argv = sys.argv[1:]
     if argv and argv[0] == "hook" and not _is_help(argv):
         from skylos.commands.hook_cmd import run_hook_command

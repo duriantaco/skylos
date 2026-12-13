@@ -69,6 +69,7 @@ def _run_skylos_go_reachability(repo_path: Path, targets: list[dict]) -> list[di
             argv,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=_TIMEOUT_SECONDS,
             check=False,
         )

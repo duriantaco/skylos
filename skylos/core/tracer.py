@@ -96,7 +96,8 @@ class CallTracer:
         }
 
         Path(filepath).write_text(
-            json.dumps(data, indent=2)
+            json.dumps(data, indent=2),
+            encoding="utf-8",
         )  # skylos: ignore[SKY-D215] caller-selected trace output
         print(f"Saved {len(self.called_functions)} traced function calls to {filepath}")
 
@@ -108,7 +109,7 @@ class CallTracer:
 
         try:
             data = json.loads(
-                path.read_text()
+                path.read_text(encoding="utf-8")
             )  # skylos: ignore[SKY-D215] caller-selected trace input
             calls = set()
             for item in data.get("calls", []):

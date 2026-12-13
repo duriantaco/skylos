@@ -633,7 +633,8 @@ def scan_file(
         if filepath.stat().st_size > MAX_SCANNABLE_FILE_BYTES:
             return []
         source = filepath.read_text(
-            errors="replace"
+            errors="replace",
+            encoding="utf-8",
         )  # skylos: ignore[SKY-D215] scanner reads discovered source files
     except OSError:
         return []

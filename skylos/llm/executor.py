@@ -212,6 +212,8 @@ class RemediationExecutor:
                 shell=False,
                 capture_output=True,
                 text=True,
+                encoding="locale",
+                errors="replace",
                 timeout=timeout,
                 cwd=str(self.project_root),
             )
@@ -486,6 +488,7 @@ class RemediationExecutor:
                 cwd=str(self.project_root),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=True,
             )
             return result.stdout.strip()

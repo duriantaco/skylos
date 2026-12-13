@@ -119,7 +119,7 @@ class GateReason(str):
 
 def run_cmd(cmd_list, error_msg="Git command failed"):
     try:
-        result = subprocess.run(cmd_list, check=True, capture_output=True, text=True)
+        result = subprocess.run(cmd_list, check=True, capture_output=True, text=True, encoding="utf-8")
         return result.stdout.strip()
     except subprocess.CalledProcessError as e:
         console.print(
@@ -1958,7 +1958,7 @@ def write_github_summary(markdown):
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
         try:
-            with open(summary_path, "a") as f:
+            with open(summary_path, "a", encoding="utf-8") as f:
                 f.write(markdown + "\n")
         except OSError as e:
             console.print(

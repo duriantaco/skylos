@@ -719,6 +719,7 @@ def _create_fix_branch(
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
         )
         apply_patches(patches, project_root, dry_run=False)
         subprocess.run(
@@ -727,6 +728,7 @@ def _create_fix_branch(
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
         )
         commit_msg = (
             f"fix: remove {summary['total_patches']} dead code items "
@@ -738,6 +740,7 @@ def _create_fix_branch(
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
         )
         _print_pr_guidance(console, branch_name, commit_msg)
     except subprocess.CalledProcessError as exc:

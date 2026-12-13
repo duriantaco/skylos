@@ -342,7 +342,7 @@ def _read_context_around_match(grep_line: str, context_lines: int = 8) -> str | 
         if not file_path or line_num is None:
             return None
 
-        with open(file_path, "r", errors="replace") as f:
+        with open(file_path, "r", errors="replace", encoding="utf-8") as f:
             all_lines = f.readlines()
 
         start = max(0, line_num - context_lines - 1)
@@ -865,6 +865,7 @@ def _find_string_dispatch(
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 timeout=10,
             )
             for line in result.stdout.strip().splitlines():
