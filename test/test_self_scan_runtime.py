@@ -13,7 +13,6 @@ import yaml
 
 from test.fixture_paths import write_fixture
 
-
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/skylos.yaml"
 
 
@@ -144,7 +143,8 @@ from pathlib import Path
 Path(os.environ["SCAN_TIMEOUT_INVOCATION"]).write_text(json.dumps(sys.argv[1:]))
 # This fault injector replaces only the external GNU timeout utility. It runs
 # the workflow's actual isolated Python command, then models its exit status.
-result = subprocess.run(sys.argv[4:], check=False)
+command_start = sys.argv.index(".venv/bin/python")
+result = subprocess.run(sys.argv[command_start:], check=False)
 override = os.environ.get("SCAN_TIMEOUT_STATUS")
 raise SystemExit(int(override) if override else result.returncode)
 """
@@ -272,10 +272,11 @@ def test_actual_isolated_entry_preserves_security_flags_and_diff_scope(
     assert "Skylos is still scanning; main thread stack:" in result.stderr
     assert invocation["provider"] in result.stderr
     watchdog = json.loads((tmp_path / "timeout.json").read_text())
-    assert watchdog[:6] == [
+    assert watchdog[:7] == [
+        "--verbose",
         "--signal=INT",
         "--kill-after=30s",
-        "35m",
+        "50m",
         ".venv/bin/python",
         "-I",
         "-c",
@@ -307,8 +308,8 @@ def test_isolation_control_rejects_the_same_checkout_import_without_I(
 
 def test_workflow_reserves_time_for_report_processing_without_weakening_security():
     job = _steps()
-    assert job["timeout-minutes"] == 45
-    assert _step("Run Skylos")["timeout-minutes"] == 40
+    assert job["timeout-minutes"] == 60
+    assert _step("Run Skylos")["timeout-minutes"] == 55
     assert _step("Run Skylos")["env"]["SKYLOS_GREP_BUDGET"] == "120"
     steps = job["steps"]
     preserve = _step("Preserve Skylos scan exit code")
