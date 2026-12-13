@@ -15,7 +15,7 @@ from skylos.core.safe_cache_io import read_project_text_no_symlink
 from skylos.visitors.languages.java.core import JAVA_LANG, _get_parser
 
 if TYPE_CHECKING:
-    from skylos.visitors.languages.java.flow import JavaHelperSummary
+    from skylos.visitors.languages.java.summaries import JavaHelperSummary
 
 
 MAX_HELPER_FILES = 32
@@ -82,6 +82,14 @@ def _package_name(root_node, source: bytes) -> str | None:
     return name if _qualified_parts(name) is not None else None
 
 
+def _is_in_package(root_node, source: bytes, package: tuple[str, ...]) -> bool:
+    try:
+        declared = _package_name(root_node, source)
+    except UnicodeError:
+        return False
+    return not root_node.has_error and declared == ".".join(package)
+
+
 def _bounded_nodes(root_node):
     stack = [root_node]
     count = 0
@@ -106,6 +114,8 @@ class JavaSourceHelpers:
         self._top_level_types: set[str] = set()
         self._cache: dict[str, dict[tuple[str, int], JavaHelperSummary]] = {}
         self._bytes_read = 0
+        self._declarations: dict[str, tuple] = {}
+        self._declaration_bytes_read = 0
         self.limit_reached = False
         self._names_valid = False
         if root_node is None or root_node.has_error:
@@ -150,15 +160,10 @@ class JavaSourceHelpers:
         self, raw_type: str, method: str, arity: int
     ) -> JavaHelperSummary | None:
         """Return positive local-source evidence, never an external safety proof."""
-        if self._root is None or arity < 0 or _IDENTIFIER.fullmatch(method) is None:
+        if arity < 0 or _IDENTIFIER.fullmatch(method) is None:
             return None
-        qualified_name = self._resolve_type(raw_type)
+        qualified_name = self._project_type(raw_type)
         if qualified_name is None:
-            return None
-        if (
-            self._same_package_only
-            and qualified_name.rpartition(".")[0] != self.package_name
-        ):
             return None
         if qualified_name not in self._cache:
             if len(self._cache) >= MAX_HELPER_FILES:
@@ -168,6 +173,34 @@ class JavaSourceHelpers:
             self._cache[qualified_name] = {}
             self._cache[qualified_name] = self._load_summaries(qualified_name)
         return self._cache[qualified_name].get((method, arity))
+
+    def type_declaration(self, raw_type: str) -> tuple:
+        """Return the declaration node and source bytes of a project type.
+
+        This has its own read budget, so looking up types cannot use up the one
+        for helper summaries."""
+        missing = (None, b"")
+        qualified_name = self._project_type(raw_type)
+        if qualified_name is None:
+            return missing
+        if qualified_name not in self._declarations:
+            if len(self._declarations) >= MAX_HELPER_FILES:
+                return missing
+            self._declarations[qualified_name] = self._load_declaration(qualified_name)
+        return self._declarations[qualified_name]
+
+    def _project_type(self, raw_type: str) -> str | None:
+        if self._root is None:
+            return None
+        qualified_name = self._resolve_type(raw_type)
+        if qualified_name is None:
+            return None
+        if (
+            self._same_package_only
+            and qualified_name.rpartition(".")[0] != self.package_name
+        ):
+            return None
+        return qualified_name
 
     def _collect_names(self, root_node, source: bytes) -> None:
         import_count = 0
@@ -274,29 +307,61 @@ class JavaSourceHelpers:
             f"{self.package_name}.{simple_name}" if self.package_name else simple_name
         )
 
-    def _load_summaries(self, qualified_name: str) -> dict:
-        parts = _qualified_parts(qualified_name)
+    def _helper_path(self, parts: tuple[str, ...] | None) -> Path | None:
         if parts is None or self._root is None or JAVA_LANG is None:
-            return {}
+            return None
         candidate = self._root.joinpath(*parts[:-1], f"{parts[-1]}.java")
         if candidate == self._caller_path:
-            return {}
+            return None
         boundary = self._source_boundary(candidate.parent)
         if boundary is not None:
             try:
                 self._root.relative_to(boundary)
             except ValueError:
-                return {}
-        remaining = MAX_HELPER_TOTAL_BYTES - self._bytes_read
-        if remaining <= 0:
-            self.limit_reached = True
-            return {}
-        source_text = read_project_text_no_symlink(
+                return None
+        return candidate
+
+    def _read_helper(self, candidate: Path, remaining: int) -> str | None:
+        return read_project_text_no_symlink(
             self._root,
             candidate,
             max_bytes=min(MAX_HELPER_SOURCE_BYTES, remaining),
             encoding="utf-8",
         )
+
+    def _load_declaration(self, qualified_name: str) -> tuple:
+        missing = (None, b"")
+        parts = _qualified_parts(qualified_name)
+        candidate = self._helper_path(parts)
+        remaining = MAX_HELPER_TOTAL_BYTES - self._declaration_bytes_read
+        if candidate is None or remaining <= 0:
+            return missing
+        text = self._read_helper(candidate, remaining)
+        if text is None:
+            return missing
+        source = text.encode("utf-8")
+        self._declaration_bytes_read += len(source)
+        root_node = _get_parser(JAVA_LANG).parse(source).root_node
+        if not _is_in_package(root_node, source, parts[:-1]):
+            return missing
+        declared = [
+            node
+            for node in root_node.named_children
+            if node.type in _TYPE_DECLARATIONS
+            and _text(source, node.child_by_field_name("name")) == parts[-1]
+        ]
+        return (declared[0], source) if declared else missing
+
+    def _load_summaries(self, qualified_name: str) -> dict:
+        parts = _qualified_parts(qualified_name)
+        candidate = self._helper_path(parts)
+        if candidate is None:
+            return {}
+        remaining = MAX_HELPER_TOTAL_BYTES - self._bytes_read
+        if remaining <= 0:
+            self.limit_reached = True
+            return {}
+        source_text = self._read_helper(candidate, remaining)
         if source_text is None:
             return {}
         source = source_text.encode("utf-8")
@@ -310,6 +375,7 @@ class JavaSourceHelpers:
             if not self._valid_helper(root_node, source, parts[-1]):
                 return {}
             from skylos.visitors.languages.java.flow import JavaSecurityFlowAnalyzer
+            from skylos.visitors.languages.java.summaries import HelperSummaries
 
             analyzer = JavaSecurityFlowAnalyzer(
                 root_node, str(candidate), source, enable_source_helpers=False
@@ -326,7 +392,7 @@ class JavaSourceHelpers:
                     signatures[
                         (method_name, len(analyzer._formal_parameters(method_node)))
                     ] += 1
-            summaries = analyzer._collect_helper_summaries()
+            summaries = HelperSummaries(analyzer).collect()
             # Argument-only propagation is already covered by the normal call
             # fallback. Returning such a summary would discard receiver taint
             # and could turn this source lookup into an unintended safety proof.

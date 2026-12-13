@@ -1874,6 +1874,28 @@ def _json_type_info_findings(
     return findings
 
 
+def _string_built_sql(root_node, file_path: str, lang: Language) -> dict[int, dict]:
+    """Findings for queries that are concatenated in place, by their position."""
+    findings = {}
+    sql_captures = _run_batch(root_node, lang, "danger_sql", _SQL_PATTERN)
+    for args_node in sql_captures.get("sql_args", []):
+        child = next(iter(args_node.named_children), None)
+        if child is None or child.type != "binary_expression":
+            continue
+        text = _get_text(root_node.text, child).upper()
+        if any(kw in text for kw in _SQL_KEYWORDS):
+            findings[child.start_byte] = {
+                "rule_id": "SKY-D211",
+                "severity": "HIGH",
+                "message": "SQL query built with string concatenation — risk of SQL injection. Use PreparedStatement with parameterized queries.",
+                "file": str(file_path),
+                "line": child.start_point[0] + 1,
+                "col": 0,
+                "cwe": "CWE-89",
+            }
+    return findings
+
+
 def scan_danger(root_node, file_path: str, lang: Language | None = None) -> list[dict]:
     findings: list[dict] = []
     if lang is None:
@@ -1905,28 +1927,7 @@ def scan_danger(root_node, file_path: str, lang: Language | None = None) -> list
             }
         findings.append(finding)
 
-    sql_captures = _run_batch(root_node, lang, "danger_sql", _SQL_PATTERN)
-    string_built_sql: list[dict] = []
-    for args_node in sql_captures.get("sql_args", []):
-        for child in args_node.children:
-            if child.type in ("(", ")", ","):
-                continue
-            if child.type == "binary_expression":
-                text = _get_text(source_bytes, child).upper()
-                if any(kw in text for kw in _SQL_KEYWORDS):
-                    string_built_sql.append(
-                        {
-                            "rule_id": "SKY-D211",
-                            "severity": "HIGH",
-                            "message": "SQL query built with string concatenation — risk of SQL injection. Use PreparedStatement with parameterized queries.",
-                            "file": str(file_path),
-                            "line": child.start_point[0] + 1,
-                            "col": 0,
-                            "cwe": "CWE-89",
-                        }
-                    )
-            break
-
+    string_built_sql = _string_built_sql(root_node, file_path, lang)
     crypto_captures = _run_batch(root_node, lang, "danger_crypto", _CRYPTO_PATTERN)
     for node in crypto_captures.get("algo_str", []):
         text = _get_text(source_bytes, node).strip('"')
@@ -1977,10 +1978,13 @@ def scan_danger(root_node, file_path: str, lang: Language | None = None) -> list
     findings.extend(_json_type_info_findings(root_node, file_path, source_bytes))
 
     findings.extend(_scan_archive_extraction(root_node, file_path, source_bytes))
+    fixed_queries: set[int] = set()
     try:
         _extend_unique_findings(
             findings,
-            scan_java_security_flows(root_node, file_path, source_bytes),
+            scan_java_security_flows(
+                root_node, file_path, source_bytes, fixed_queries=fixed_queries
+            ),
         )
     except Exception:
         # Compatibility fallback only: keep the previous text scanners available
@@ -2003,7 +2007,14 @@ def scan_danger(root_node, file_path: str, lang: Language | None = None) -> list
             ),
         )
 
-    _extend_unique_findings(findings, string_built_sql)
+    _extend_unique_findings(
+        findings,
+        [
+            finding
+            for start, finding in string_built_sql.items()
+            if start not in fixed_queries
+        ],
+    )
 
     is_test_file = get_non_library_dir_kind(file_path) == "test"
     string_captures = _run_batch(root_node, lang, "danger_strings", _STRING_PATTERN)
