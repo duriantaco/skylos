@@ -6,9 +6,9 @@ import ast
 from collections import defaultdict
 from pathlib import Path
 
-from skylos.analysis.circular_deps import _absolute_from_module
 from skylos.analysis.errors import analysis_error_payload
 from skylos.analysis.file_worker import _parse_python_source, _read_python_source
+from skylos.analysis.python_imports import absolute_from_module
 from skylos.config import load_config
 from skylos.rules.quality.logic_security import (
     HardcodedCredentialRule,
@@ -89,7 +89,7 @@ def collect_project_credential_sources(
                 if isinstance(statement, ast.Import):
                     origin = alias.name if alias.asname else alias.name.split(".")[0]
                 else:
-                    origin = _absolute_from_module(statement, module_name, file)
+                    origin = absolute_from_module(statement, module_name, file)
                     if not origin:
                         continue
                     origin = f"{origin}.{alias.name}"

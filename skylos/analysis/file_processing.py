@@ -8,6 +8,7 @@ import traceback
 from pathlib import Path
 
 from skylos.analysis.finding_filter import partition_inline_ignored_findings
+from skylos.analysis.python_imports import PythonImports
 from skylos.core.inline_directives import inline_ignores
 from skylos.core.linter import LinterVisitor
 from skylos.core.safe_cache_io import read_project_text_no_symlink, read_text_no_symlink
@@ -757,59 +758,8 @@ def scan_non_python_file(
     return None
 
 
-def _current_package(file, mod: str | None) -> str:
-    if Path(file).name == "__init__.py":
-        return mod or ""
-    return mod.rsplit(".", 1)[0] if mod and "." in mod else (mod or "")
-
-
-def _absolute_imports(node: ast.Import):
-    return [
-        (
-            alias.name,
-            node.lineno,
-            "import",
-            [alias.asname or alias.name],
-        )
-        for alias in node.names
-    ]
-
-
-def _absolute_from_import(node: ast.ImportFrom):
-    names = [a.name for a in node.names if a.name != "*"]
-    return [(node.module, node.lineno, "from_import", names)]
-
-
-def _relative_from_import(node: ast.ImportFrom, cur_pkg: str):
-    parts = cur_pkg.split(".") if cur_pkg else []
-    up = node.level - 1
-    if up > len(parts):
-        return []
-
-    base = ".".join(parts[: len(parts) - up])
-    resolved = f"{base}.{node.module}" if node.module and base else node.module or base
-    if not resolved:
-        return []
-
-    names = [a.name for a in node.names if a.name != "*"]
-    return [(resolved, node.lineno, "from_import", names)]
-
-
-def _raw_imports_for_node(node: ast.AST, cur_pkg: str):
-    if isinstance(node, ast.Import):
-        return _absolute_imports(node)
-    if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-        return _absolute_from_import(node)
-    if isinstance(node, ast.ImportFrom) and node.level and node.level > 0:
-        return _relative_from_import(node, cur_pkg)
-    return []
-
-
 def collect_python_raw_imports(tree: ast.AST, file, mod: str | None):
-    raw_imports = []
-    cur_pkg = _current_package(file, mod)
-
-    for node in ast.iter_child_nodes(tree):
-        raw_imports.extend(_raw_imports_for_node(node, cur_pkg))
-
-    return raw_imports
+    imports = PythonImports(tree, file, mod or "")
+    return [
+        record for node in ast.iter_child_nodes(tree) for record in imports.records(node)
+    ]
