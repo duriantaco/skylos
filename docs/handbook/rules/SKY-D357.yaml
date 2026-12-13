@@ -73,7 +73,8 @@ how_skylos_decides:
   - >-
     Ruby: reports `constantize`, `safe_constantize` and `Object.const_get`
     when request data is the whole name. A name with a fixed part, such as
-    `"#{kind}Report"`, stays quiet. Request data means `params`, `request` and
+    `"#{kind}Report"`, stays quiet, and so does a class that is compared with
+    a base class before its first use. Request data means `params`, `request` and
     `cookies` in a Rails controller action or a Sinatra route. Skylos follows
     it through helpers, objects, models, concerns and `before_action` methods
     of the project.

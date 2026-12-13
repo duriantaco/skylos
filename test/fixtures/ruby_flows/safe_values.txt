@@ -287,3 +287,53 @@ class Admin::BaseController < ApplicationController
     params[:a] = params[:a].to_i
   end
 end
+=== class compared with a base class before its first use
+--- app/controllers/c_controller.rb
+class CController < ApplicationController
+  def a
+    klass = begin
+      Object.const_get(params[:t].camelcase)
+    rescue StandardError
+      nil
+    end
+    return unless klass && Class === klass
+    return unless klass < ApplicationRecord
+    klass.find(params[:id])
+  end
+  def b
+    type = params[:t].constantize rescue nil
+    type && type <= Import ? type.new : nil
+  end
+  def c
+    kind = params[:t].safe_constantize
+    return kind.new if kind < Import
+    head :ok
+  end
+  def d
+    kind = params[:t].constantize
+    head(:bad_request) unless kind.ancestors.include?(Import)
+    other = params[:t].constantize
+    head(:bad_request) unless KINDS.include?(other)
+  end
+  def e
+    kind = params[:t].constantize #~ SKY-D357
+    kind.new if kind.respond_to?(:import)
+  end
+  def f
+    kind = params[:t].constantize #~ SKY-D357
+    record = kind.new
+    record.save if kind < Import
+  end
+  def g
+    kind = params[:t].constantize #~ SKY-D357
+    return unless kind
+    kind.new if params[:n].to_i < 3
+  end
+  def h
+    if params[:t].constantize < Import
+      head :ok
+    end
+    kind = params[:t].constantize #~ SKY-D357
+    kind.new if other < Import
+  end
+end

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
+from .class_tests import class_is_tested
 from .library import SHELL_FLAGS, SHELLS
 from .values import (
     CLASS_LOOKUP,
@@ -101,7 +102,10 @@ class Sinks:
         self._inspect(HTML, node, value, "unresolved HTML output")
 
     def class_name(self, node, value: Value) -> None:
-        self._inspect(CLASS_LOOKUP, node, value, "unresolved class name")
+        if class_is_tested(self.file, node):
+            self.coverage.sink(node)
+        else:
+            self._inspect(CLASS_LOOKUP, node, value, "unresolved class name")
 
     def objects(self, node, value: Value) -> None:
         self._inspect(OBJECTS, node, value, "unresolved serialized data")
