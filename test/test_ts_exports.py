@@ -18,6 +18,7 @@ from skylos.visitors.languages.typescript.analysis import (
     find_unused_ts_exports,
     mark_package_api_ts_exports_consumed,
 )
+from skylos.visitors.languages.typescript.computed_imports import expand_computed_imports
 from skylos.visitors.languages.typescript.workspace import (
     discover_workspace_inventory,
 )
@@ -819,6 +820,13 @@ import * as pluginApi from "./pluginApi";
         assert defs[f"{api_file}:usePluginToast"].references >= 1
 
 
+def _globbed_files(importer, scanned, **options):
+    """The scanned files that the glob imports of ``importer`` load."""
+    imports = {str(importer): scan_typescript_file(str(importer), **options)[12]}
+    expand_computed_imports(imports, scanned, lambda name, importer: None)
+    return [edge["resolved_file"] for edge in imports[str(importer)]]
+
+
 class TestTypeScriptDeadFiles:
     def test_main_tsx_is_treated_as_entrypoint(self, tmp_path):
         main_file = tmp_path / "src" / "main.tsx"
@@ -1159,6 +1167,7 @@ import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
   testDir: "../browser",
+  testMatch: "**/*.ts",
 });
 """,
             encoding="utf-8",
@@ -1384,8 +1393,7 @@ export default defineConfig({
         entry.write_text("import.meta.glob('/routes/*.ts');", encoding="utf-8")
         route.write_text("export const route = true;", encoding="utf-8")
 
-        raw_imports = scan_typescript_file(str(entry), project_root=tmp_path)[12]
-        assert raw_imports == []
+        assert _globbed_files(entry, [entry, route], project_root=tmp_path) == []
 
     def test_import_meta_glob_ignores_absolute_outside_file_root(self, tmp_path):
         app_file = tmp_path / "src" / "main.ts"
@@ -1399,9 +1407,7 @@ export default defineConfig({
             encoding="utf-8",
         )
 
-        raw_imports = scan_typescript_file(str(app_file))[12]
-
-        assert raw_imports == []
+        assert _globbed_files(app_file, [app_file, outside_file]) == []
 
     def test_import_meta_glob_ignores_parent_traversal(self, tmp_path):
         app_file = tmp_path / "src" / "main.ts"
@@ -1415,9 +1421,7 @@ export default defineConfig({
             encoding="utf-8",
         )
 
-        raw_imports = scan_typescript_file(str(app_file))[12]
-
-        assert raw_imports == []
+        assert _globbed_files(app_file, [app_file]) == []
 
     def test_vitest_config_root_cannot_escape_project_root(self, tmp_path):
         project_root = tmp_path / "project"

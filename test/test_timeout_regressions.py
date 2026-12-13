@@ -14,7 +14,7 @@ from skylos.rules.secret_shapes import (
 )
 from skylos.visitors.languages.dart.bindings import apply_dart_project_bindings
 from skylos.visitors.languages.kotlin.core import _FUNCTION_RE, _TYPE_RE
-from skylos.visitors.languages.php.danger import _SAFE_PATTERN_BODY
+from skylos.visitors.languages.php._patterns import match_clears
 from skylos.visitors.languages.php import laravel as php_laravel
 from skylos.visitors.languages.rust.project_model import build_project
 from skylos.visitors.languages.typescript.danger import _archive_code
@@ -50,12 +50,12 @@ def test_typescript_template_text_regex_is_linear_on_unclosed_backtick():
 
 
 def test_php_safe_pattern_regex_is_linear_on_long_char_class():
-    bad = "^[" + "a-z" * 40 + "!]$"
-    good = "^[A-Za-z0-9_-]+$"
+    bad = "/^[" + "a-z" * 4_000 + "!]$/"
+    good = "/^[A-Za-z0-9_-]+$/"
 
     started = time.perf_counter()
-    assert _SAFE_PATTERN_BODY.fullmatch(bad) is None
-    assert _SAFE_PATTERN_BODY.fullmatch(good) is not None
+    assert not match_clears(bad)
+    assert match_clears(good)
     elapsed = time.perf_counter() - started
 
     assert elapsed < 0.5
@@ -185,7 +185,9 @@ def test_php_laravel_cyclic_bases_terminate_fast(monkeypatch):
     monkeypatch.setattr(
         php_laravel,
         "_project_class",
-        lambda _root, base: (("B", "A"), ()) if base == "A" else (("A", "B"), ()),
+        lambda _root, base: php_laravel._ClassSummary(
+            ("B", "A") if base == "A" else ("A", "B"), traits=(), handles_event=False
+        ),
     )
 
     started = time.perf_counter()

@@ -15,12 +15,12 @@ from skylos.deadcode._registration_common import _FUNCTION_NODES
 
 _WRAPPER_WORDS = frozenset(
     """
-    allow atomic auth cache cached capture catch check contextmanager count
+    allow atomic auth cache cached capture catch check classmethod contextmanager count
     decorator deprecated doc exempt expect final handle_exceptions inject
     instrument jit limit limits lock log logged login marshal measure memo
     memoize memoized njit observe override overload patch permission permissions
     profile property rate ratelimit reify require required requires response
-    retry span synchronized throttle time timed timeit timeout trace traced
+    retry span staticmethod synchronized throttle time timed timeit timeout trace traced
     transaction transactional validate with wrap wrapper wraps
     """.split()
 )

@@ -1248,7 +1248,7 @@ def test_names_used_from_templates_or_config_are_not_judged(tmp_path):
     assert result.evidence["not_judged"] == 2
 
 
-def test_symbols_a_decorator_may_register_are_not_judged(tmp_path):
+def test_symbols_a_library_decorator_registers_are_not_reported(tmp_path):
     root = _repo(tmp_path, {**PY_BASE, **JAVA_BASE})
     _change(
         root,
@@ -1284,7 +1284,7 @@ def test_symbols_a_decorator_may_register_are_not_judged(tmp_path):
     result = _check(root)
 
     assert _found(result) == []
-    assert result.evidence["not_judged"] >= 1
+    assert result.evidence["new_unused"] == result.evidence["made_unused"] == 0
 
 
 def test_a_doctest_or_recursive_call_does_not_count_as_a_caller(tmp_path):

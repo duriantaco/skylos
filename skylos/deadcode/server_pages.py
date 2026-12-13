@@ -18,7 +18,7 @@ PAGE_SUFFIXES = frozenset(
 )  # fmt: skip
 
 _COMMENT_RE = re.compile(
-    r"<!--(?!\[if)[\s\S]*?-->|<%--[\s\S]*?--%>|<%#[\s\S]*?%>|\{\{!?--[\s\S]*?--\}\}"
+    r"<!--(?!\[if[^\]>]*\]>)[\s\S]*?-->|<%--[\s\S]*?--%>|<%#[\s\S]*?%>|\{\{!?--[\s\S]*?--\}\}"
     r"|\{#[\s\S]*?#\}|@\*[\s\S]*?\*@"
     r"|\{%-?\s*comment\b[^%]*%\}[\s\S]*?\{%-?\s*endcomment\s*-?%\}"
 )
@@ -108,14 +108,25 @@ def script_paths(source: str) -> Iterator[tuple[str, bool]]:
     """The script files that the page names, and whether the name may leave
     out its extension."""
     for attributes, _ in script_tags(source):
-        value = _SOURCE_ATTRIBUTE_RE.search(attributes)
-        if value is not None:
-            for path in _SCRIPT_PATH_RE.findall(attributes, value.end()):
-                yield path, False
+        yield from ((path, False) for path in _source_paths(attributes))
     for loader in _LOADER_RE.finditer(source):
         for _, text in _QUOTED_RE.findall(_arguments(source, loader.end())):
             if _SCRIPT_PATH_RE.fullmatch(text) or loader.group("bare"):
                 yield text, True
+
+
+def _source_paths(attributes: str) -> list[str]:
+    value = _SOURCE_ATTRIBUTE_RE.search(attributes)
+    if value is None or _is_prose(attributes[value.end() :]):
+        return []
+    return _SCRIPT_PATH_RE.findall(attributes, value.end())
+
+
+def _is_prose(attribute: str) -> bool:
+    """``"app.js was deleted"`` is text with spaces, so it names no file."""
+    literal = _STATEMENT_RE.sub("", _OUTPUT_RE.sub("0", attribute))
+    value = _QUOTED_RE.match(literal.lstrip())
+    return value is not None and len(value.group(2).split()) > 1
 
 
 def _arguments(source: str, start: int) -> str:
