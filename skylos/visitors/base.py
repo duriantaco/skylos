@@ -17,6 +17,7 @@ from skylos.analysis.implicit_refs import (
     is_specific_name_pattern,
     pattern_tracker,
 )
+from skylos.analysis.python_imports import is_lazy_import, lazy_module_settings
 from skylos.visitors.registration_decorators import (
     collect_local_registration_decorators,
 )
@@ -1196,6 +1197,7 @@ class Visitor(ast.NodeVisitor):
         self._class_body_depths: list[int] = []
         self._shadowed_module_aliases = {}
         self._alternative_import_names: set[str] = set()
+        self._lazy_modules: dict[ast.AST, frozenset[str]] = {}
         self._module_import_bindings: dict[str, set[str]] = {}
         self._module_import_loads: list[tuple[str, str, int, tuple]] = []
         self._module_binding_path: list = []
@@ -1393,6 +1395,7 @@ class Visitor(ast.NodeVisitor):
         self._type_checking_function_ids = type_checking_function_ids(node)
         self._module_shadows_getattr = _module_binds_name(node, "getattr")
         self._alternative_import_names = _module_alternative_import_names(node)
+        self._lazy_modules = lazy_module_settings(node)
         self._module_wrapper_names = _module_wrapper_names(node)
         for stmt in node.body:
             if (
@@ -1815,7 +1818,9 @@ class Visitor(ast.NodeVisitor):
                     getattr(node, "end_lineno", line),
                 },
             )
-            if full in _IMPORT_EFFECT_STDLIB_MODULES:
+            if full in _IMPORT_EFFECT_STDLIB_MODULES and not is_lazy_import(
+                node, full, self._lazy_modules
+            ):
                 scope = self._current_function_qname
                 if alias_name in self._global_names:
                     scope = None
@@ -2971,7 +2976,7 @@ class Visitor(ast.NodeVisitor):
         ):
             return True
         if (
-            name_simple == "__all__"
+            name_simple in {"__all__", "__lazy_modules__"}
             and not self.current_function_scope
             and not self.cls
         ):

@@ -1,9 +1,10 @@
 from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Dict, List, Set, Tuple, Any
 from collections import defaultdict
+
+from skylos.analysis.python_imports import FROM_IMPORT_KINDS, PythonImports
 
 try:
     from skylos_fast import (
@@ -79,7 +80,7 @@ def _resolve_from_import_targets(
 def _import_targets(
     import_module: str, import_type: str, names: List[str], known_modules: Set[str]
 ) -> Dict[str, List[str]]:
-    if import_type == "from_import":
+    if import_type in FROM_IMPORT_KINDS:
         return _resolve_from_import_targets(import_module, names, known_modules)
     target = _resolve_known_module(import_module, known_modules)
     return {target: names} if target else {}
@@ -90,6 +91,7 @@ def _circular_import_targets(
     import_module: str,
     names: List[str],
     targets: Dict[str, List[str]],
+    import_type: str,
 ) -> Dict[str, List[str]]:
     """Preserve same-package identities without changing cross-package reports.
 
@@ -101,30 +103,12 @@ def _circular_import_targets(
     Keep fallbacks into sibling packages because importing them can execute the
     sibling package initializer.
     """
-    if not targets:
+    if not targets or import_type.startswith("lazy_"):
         return {}
     root = _module_root(import_module)
     if _module_root(from_module) == root:
         return _without_ancestor_fallbacks(from_module, import_module, targets)
     return {root: names}
-
-
-def _absolute_from_module(
-    node: ast.ImportFrom, module_name: str, file_path: str
-) -> str | None:
-    if node.level == 0:
-        return node.module
-    # Match the package context used by collect_python_raw_imports so the AST
-    # and worker-tuple paths resolve ordinary relative imports identically.
-    package = module_name
-    if Path(file_path).name != "__init__.py" and "." in module_name:
-        package = module_name.rsplit(".", 1)[0]
-    parts = package.split(".") if package else []
-    up = node.level - 1
-    if up > len(parts):
-        return None
-    base = ".".join(parts[: len(parts) - up])
-    return f"{base}.{node.module}" if node.module and base else node.module or base
 
 
 CIRCULAR_DEPENDENCY_SEVERITY = "LOW"
@@ -163,6 +147,7 @@ class DependencyGraphBuilder(ast.NodeVisitor):
         self.module_name = module_name
         self.file_path = file_path
         self.known_modules = known_modules
+        self._imports = None
         self.dependencies: List[ModuleDependency] = []
         self.architecture_dependencies: List[ModuleDependency] = []
         self.architecture_imports: list[ModuleDependency] = []
@@ -171,17 +156,16 @@ class DependencyGraphBuilder(ast.NodeVisitor):
         for child in ast.iter_child_nodes(node):
             self.visit(child)
 
-    def visit_Import(self, node: ast.Import):
-        for alias in node.names:
-            self._record_import(
-                alias.name, node.lineno, "import", [alias.asname or alias.name]
-            )
+    def visit_Module(self, node: ast.Module):
+        self._imports = PythonImports(node, self.file_path, self.module_name)
+        self.generic_visit(node)
 
-    def visit_ImportFrom(self, node: ast.ImportFrom):
-        module = _absolute_from_module(node, self.module_name, self.file_path)
-        if module:
-            names = [a.name for a in node.names if a.name != "*"]
-            self._record_import(module, node.lineno, "from_import", names)
+    def visit_Import(self, node: ast.Import | ast.ImportFrom):
+        imports = self._imports or PythonImports(node, self.file_path, self.module_name)
+        for record in imports.records(node):
+            self._record_import(*record)
+
+    visit_ImportFrom = visit_Import
 
     def _record_import(self, module, line, import_type, names):
         targets = _import_targets(module, import_type, names, self.known_modules)
@@ -189,7 +173,7 @@ class DependencyGraphBuilder(ast.NodeVisitor):
             self.module_name, module, targets
         )
         circular_targets = _circular_import_targets(
-            self.module_name, module, names, targets
+            self.module_name, module, names, targets, import_type
         )
         for graph, graph_targets in (
             (self.dependencies, circular_targets),
@@ -240,7 +224,7 @@ class CircularDependencyAnalyzer:
                     module_name, import_module, targets
                 )
                 circular_targets = _circular_import_targets(
-                    module_name, import_module, names, targets
+                    module_name, import_module, names, targets, import_type
                 )
                 for target, target_names in circular_targets.items():
                     dep = ModuleDependency(

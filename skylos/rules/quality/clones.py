@@ -17,6 +17,7 @@ except ImportError:
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+from skylos.analysis.python_imports import FROM_IMPORT_KINDS
 from skylos.rules.quality._test_code import (
     is_python_golden_fixture,
     is_python_test_file,
@@ -1086,7 +1087,7 @@ def python_imports_outside_tests(
             if not module:
                 continue
             names.add(module)
-            if kind == "from_import":
+            if kind in FROM_IMPORT_KINDS:
                 names.update(f"{module}.{name}" for name in imported_names)
         return names
 

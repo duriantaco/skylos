@@ -350,6 +350,25 @@ def _module_scoped_imports(
     )
 
 
+def _own_import_dispatch(
+    hits: list[str], file_path: str, project_root: str
+) -> list[str]:
+    own = Path(file_path).resolve()
+    matches = []
+    for hit in hits:
+        path = Path(_grep_line_path(hit))
+        if (Path(project_root) / path).resolve() != own and path.resolve() != own:
+            continue
+        # A singleton list in PEP 810 metadata can look like a dictionary lookup.
+        if re.fullmatch(
+            r"""\s*__lazy_modules__\s*(?::[^=]+)?=\s*\[["'][^"']+["']\]\s*(?:#.*)?""",
+            _grep_line_content(hit),
+        ):
+            continue
+        matches.append(hit)
+    return matches
+
+
 def multi_strategy_search(
     finding: dict,
     project_root: str,
@@ -607,13 +626,7 @@ def multi_strategy_search(
             max_results=max_per_strategy,
         )
         if dp_refs and own_module_only and index:
-            own = str(Path(file_path).resolve())
-            dp_refs = [
-                r
-                for r in dp_refs
-                if str((Path(project_root) / _grep_line_path(r)).resolve()) == own
-                or str(Path(_grep_line_path(r)).resolve()) == own
-            ]
+            dp_refs = _own_import_dispatch(dp_refs, file_path, project_root)
         if dp_refs:
             dp_refs = [
                 r
