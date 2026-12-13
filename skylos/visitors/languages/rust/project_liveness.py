@@ -209,7 +209,7 @@ _STD_NON_TRAITS = {
 
 # Standard macros expand to standard-library code only (`write!`/`writeln!`
 # are recorded as a `write_fmt` call by the visitor).
-_STD_MACROS = frozenset(
+STD_MACROS = frozenset(
     {
         "assert",
         "assert_eq",
@@ -517,7 +517,7 @@ def _members_unreached(definition, members, project, writer=None):
         # `write!` on a String reaches fmt::Write, on a byte buffer io::Write.
         if not kind or writer is None or kind == writer:
             names.add(member)
-    macros = {name[:-1] for name in scope if name.endswith("!")} - _STD_MACROS
+    macros = {name[:-1] for name in scope if name.endswith("!")} - STD_MACROS
     if members is None:
         return not names and not macros
     if set(members) & names:

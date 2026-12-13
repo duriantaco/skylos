@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from functools import cached_property
+
 from .local_traits import source_value_binding
+from .project_liveness import STD_MACROS
+from .quoted_names import macro_string_words
 
 
 _BUILTIN_ATTRIBUTES = frozenset(
@@ -42,6 +46,12 @@ class SemanticImportUses:
                 for member in body.named_children
             )
             for node in core._iter_nodes(self.root)
+        )
+
+    @cached_property
+    def _quoted_words(self):
+        return macro_string_words(
+            self.core._iter_nodes(self.root), self.core._get_text, STD_MACROS
         )
 
     def _groups(self, tree):
@@ -460,6 +470,13 @@ class SemanticImportUses:
                 break
             scope = scope.parent
         return None
+
+    def import_used_by_macro(self, import_node, source, original_name, local_name):
+        """`write!` needs its trait; other macros can name an import in text."""
+        return (
+            local_name in self._quoted_words
+            or self.writer_macro_used(import_node, source, original_name)
+        )
 
     def writer_macro_used(self, import_node, source, original_name):
         if original_name != "Write" or self._local_writer_trait:
