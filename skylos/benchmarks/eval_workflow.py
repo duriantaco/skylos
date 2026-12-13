@@ -276,7 +276,7 @@ def _worker(suite: str, manifest: Path, output: Path) -> int:
     from importlib import import_module
 
     module = import_module("skylos.benchmarks." + SUITES[suite])
-    manifest_cases = json.loads(manifest.read_text())["cases"]
+    manifest_cases = json.loads(manifest.read_text(encoding="utf-8"))["cases"]
     numbers = {case["id"]: i for i, case in enumerate(manifest_cases)}
 
     def capture(case_id: str, result: object) -> None:
@@ -292,7 +292,7 @@ def _worker(suite: str, manifest: Path, output: Path) -> int:
 
 def _case_reports(dataset: dict, output: Path) -> tuple[list, list[str]]:
     try:
-        summary = json.loads((output / "summary.json").read_text())
+        summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
         summaries = summary["cases"]
         if not isinstance(summaries, list):
             raise ValueError("summary cases must be a list")
@@ -336,7 +336,7 @@ def _case_reports(dataset: dict, output: Path) -> tuple[list, list[str]]:
             issues.append("case was not completely analyzed and scored")
         try:
             raw = json.loads(
-                (output / "cases" / str(number) / "actual.raw.json").read_text()
+                (output / "cases" / str(number) / "actual.raw.json").read_text(encoding="utf-8")
             )
             issues.extend(analysis_issues(raw, scanner="skylos"))
             findings, finding_issues = _findings(raw, dataset["suite"], entry)
@@ -379,7 +379,7 @@ def load_receipt(path: Path) -> dict:
     seal = path.with_suffix(".sha256")
     if (
         not seal.is_file()
-        or seal.read_text().strip() != hashlib.sha256(receipt_bytes).hexdigest()
+        or seal.read_text(encoding="utf-8").strip() != hashlib.sha256(receipt_bytes).hexdigest()
     ):
         raise ValueError("receipt checksum is missing or changed")
     report = json.loads(receipt_bytes)
@@ -457,8 +457,8 @@ def run_evaluation(
     env = _worker_environment(repo)
     exit_code = None
     with (
-        (output / "stdout.txt").open("x") as stdout,
-        (output / "stderr.txt").open("x") as stderr,
+        (output / "stdout.txt").open("x", encoding="utf-8") as stdout,
+        (output / "stderr.txt").open("x", encoding="utf-8") as stderr,
     ):
         try:
             process = subprocess.run(

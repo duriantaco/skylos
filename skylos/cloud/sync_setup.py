@@ -32,7 +32,7 @@ repos:
         stages: [pre-commit]
 """
 
-    precommit_path.write_text(config_content)
+    precommit_path.write_text(config_content, encoding="utf-8")
     print("  ✓ Created .pre-commit-config.yaml")
     return True
 

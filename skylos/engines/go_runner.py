@@ -83,6 +83,7 @@ def _is_runnable_go_engine(candidate: Path) -> bool:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
             timeout=5,
             check=False,
         )
@@ -185,6 +186,7 @@ def run_go_engine_for_module(module_root, timeout_s=60, *, source_files=None):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
                 timeout=timeout_s,
                 check=False,
             )

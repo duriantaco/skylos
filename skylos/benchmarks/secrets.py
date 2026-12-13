@@ -148,7 +148,7 @@ def fixture_content(recipe: str, *, seed: str = "default") -> bytes:
 def load_manifest(
     path: Path, *, selected_cases: set[str] | None = None, track: str = "all"
 ) -> list[dict]:
-    document = json.loads(path.read_text())
+    document = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(document, dict) or document.get("version") != 1:
         raise ValueError("expected a version 1 secrets manifest")
     cases = document.get("cases")
@@ -251,6 +251,7 @@ def source_identity(source: Path) -> dict:
         env=_worker_environment(),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     return {
@@ -468,8 +469,8 @@ def _run_scanner(
     metadata["command"] = command
     try:
         with (
-            (directory / "stdout.txt").open("x") as stdout,
-            (directory / "stderr.txt").open("x") as stderr,
+            (directory / "stdout.txt").open("x", encoding="utf-8") as stdout,
+            (directory / "stderr.txt").open("x", encoding="utf-8") as stderr,
         ):
             process = subprocess.run(
                 command,
@@ -484,7 +485,7 @@ def _run_scanner(
         if process.returncode:
             errors.append(f"scanner exited with status {process.returncode}")
         if scanner == "skylos":
-            native = json.loads((directory / "native.json").read_text())
+            native = json.loads((directory / "native.json").read_text(encoding="utf-8"))
             errors.extend(native["errors"])
             metadata.update(
                 {
@@ -500,7 +501,7 @@ def _run_scanner(
             raw = native["raw"]
             metadata["native_analysis_summary"] = raw.get("analysis_summary", {})
         else:
-            for line in (directory / "stderr.txt").read_text().splitlines():
+            for line in (directory / "stderr.txt").read_text(encoding="utf-8").splitlines():
                 try:
                     record = json.loads(line)
                 except ValueError:
@@ -511,7 +512,7 @@ def _run_scanner(
                     errors.append("TruffleHog reported an error in its stderr log")
             raw = [
                 json.loads(line)
-                for line in (directory / "stdout.txt").read_text().splitlines()
+                for line in (directory / "stdout.txt").read_text(encoding="utf-8").splitlines()
                 if line.strip()
             ]
             _write(directory / "native.json", raw)
@@ -581,6 +582,7 @@ def run_manifest(
             [str(trufflehog), "--no-update", "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
             timeout=30,
         )

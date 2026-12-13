@@ -12,7 +12,7 @@ def cloud_origin_identity(repo: str | Path = ".") -> str | None:
     """Read only the provider and repository path that Cloud can safely bind."""
     result = subprocess.run(
         read_only_git_command(["-C", str(repo), "remote", "get-url", "origin"]),
-        capture_output=True, text=True, errors="replace", timeout=5,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
         env=read_only_git_environment(), check=False,
     )
     if result.returncode != 0 or not result.stdout.strip():

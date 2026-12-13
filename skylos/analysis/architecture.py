@@ -348,7 +348,8 @@ def analyze_architecture(
         elif file_path:
             try:
                 text = Path(file_path).read_text(
-                    errors="replace"
+                    errors="replace",
+                    encoding="utf-8",
                 )  # skylos: ignore[SKY-D215] analyzer reads discovered source files
                 metrics.loc = sum(
                     1

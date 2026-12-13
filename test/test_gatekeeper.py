@@ -19,10 +19,11 @@ def _silence_console(monkeypatch):
 def test_run_cmd_success(monkeypatch):
     _silence_console(monkeypatch)
 
-    def fake_run(cmd_list, check, capture_output, text):
+    def fake_run(cmd_list, check, capture_output, text, encoding):
         assert check is True
         assert capture_output is True
         assert text is True
+        assert encoding == "utf-8"
         return DummyCompleted(stdout=" ok \n")
 
     monkeypatch.setattr(subprocess, "run", fake_run)

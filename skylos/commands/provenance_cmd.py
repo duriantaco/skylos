@@ -79,7 +79,7 @@ def run_provenance_command(
             out_dict["risk_intersection"] = risk_data.to_dict()
         output = json.dumps(out_dict, indent=2)
         if prov_args.output_file:
-            Path(prov_args.output_file).write_text(output)
+            Path(prov_args.output_file).write_text(output, encoding="utf-8")
             console.print(f"[green]Written to {prov_args.output_file}[/green]")
         else:
             print(output)
@@ -224,5 +224,5 @@ def _write_report_file(console, output_file, report, risk_data):
     out_dict = report.to_dict()
     if risk_data:
         out_dict["risk_intersection"] = risk_data.to_dict()
-    Path(output_file).write_text(json.dumps(out_dict, indent=2))
+    Path(output_file).write_text(json.dumps(out_dict, indent=2), encoding="utf-8")
     console.print(f"\n[green]Written to {output_file}[/green]")

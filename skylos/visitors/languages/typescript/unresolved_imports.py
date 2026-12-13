@@ -787,6 +787,7 @@ def _git_ignored(root: str, findings: list[dict], targets: dict[int, list[str]])
             input="\0".join(candidates) + "\0",
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=10,
             cwd=root,
             env=read_only_git_environment(),

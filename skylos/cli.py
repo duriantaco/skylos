@@ -41,6 +41,7 @@ from skylos.core.result_cache import (
     write_trace_payload,
 )
 from skylos.core.safe_cache_io import write_text_no_symlink
+from skylos.core.standard_streams import prepare_standard_streams
 from skylos.remediation.safety import resolve_remediation_path
 
 from pathlib import Path
@@ -1023,7 +1024,7 @@ def setup_logger(output_file=None, *, stderr=False, log_to_stderr=False):
 
     if output_file:
         file_formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
-        file_handler = logging.FileHandler(output_file)
+        file_handler = logging.FileHandler(output_file, encoding="utf-8")
         file_handler.setFormatter(file_formatter)
         logger.addHandler(file_handler)
 
@@ -3663,6 +3664,8 @@ def _run_pre_analysis_steps(args, project_root, console):
                 cwd=project_root,
                 capture_output=True,
                 text=True,
+                encoding="locale",
+                errors="replace",
             )
 
             trace_payload = read_trace_payload(trace_file)
@@ -3731,6 +3734,8 @@ def _run_pre_analysis_steps(args, project_root, console):
             cwd=project_root,
             capture_output=True,
             text=True,
+            encoding="locale",
+            errors="replace",
             env=env,
         )
 
@@ -3798,6 +3803,7 @@ def _run_pre_analysis_steps(args, project_root, console):
                 cwd=diff_root,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 env=read_only_git_environment(),
             )
             merge_base = (
@@ -4687,6 +4693,7 @@ def main() -> None:
 
     Called from: pyproject.toml skylos; skylos/cli.py __main__.
     """
+    prepare_standard_streams()
     dispatch_result = _dispatch_early_command(sys.argv[1:])
     if dispatch_result is not None:
         sys.exit(dispatch_result)
@@ -6125,7 +6132,7 @@ def main() -> None:
             if agent_args.format == "json":
                 output = json.dumps(merged_findings, indent=2, default=str)
                 if agent_args.output:
-                    pathlib.Path(agent_args.output).write_text(output)
+                    pathlib.Path(agent_args.output).write_text(output, encoding="utf-8")
                 else:
                     print(output)
             else:

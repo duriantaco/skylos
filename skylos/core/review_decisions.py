@@ -310,6 +310,7 @@ def _git_remote_identity(git_root: Path) -> str | None:
             env=read_only_git_environment(),
             timeout=5,
             text=True,
+            encoding="utf-8",
         )
     except (OSError, subprocess.SubprocessError):
         return None

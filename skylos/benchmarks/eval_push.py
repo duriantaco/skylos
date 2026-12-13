@@ -84,6 +84,7 @@ def _git(repo: Path, *args: str) -> str:
         env=git_environment(),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
         timeout=120,
     )
@@ -144,7 +145,7 @@ def harness_identity() -> dict:
     for suite, ids in SMOKE_CASES.items():
         module_name = "security" if suite == "security" else "dead_code"
         manifest = HARNESS_ROOT / "benchmarks" / module_name / "manifest.json"
-        document = json.loads(manifest.read_text())
+        document = json.loads(manifest.read_text(encoding="utf-8"))
         cases = document.get("cases")
         if not isinstance(cases, list):
             raise ValueError("pinned smoke manifest has no case inventory")
@@ -303,10 +304,11 @@ def check_commit(repo: Path, revision: dict, output: Path) -> dict:
                 env=git_environment(),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 timeout=120,
             )
-            (output / "clone.stdout.txt").write_text(clone.stdout)
-            (output / "clone.stderr.txt").write_text(clone.stderr)
+            (output / "clone.stdout.txt").write_text(clone.stdout, encoding="utf-8")
+            (output / "clone.stderr.txt").write_text(clone.stderr, encoding="utf-8")
             if clone.returncode:
                 raise ValueError(
                     "could not create an isolated snapshot of the pushed commit"
@@ -344,8 +346,8 @@ def check_commit(repo: Path, revision: dict, output: Path) -> dict:
                 PYTHONHASHSEED="0",
             )
             with (
-                (output / "stdout.txt").open("x") as stdout,
-                (output / "stderr.txt").open("x") as stderr,
+                (output / "stdout.txt").open("x", encoding="utf-8") as stdout,
+                (output / "stderr.txt").open("x", encoding="utf-8") as stderr,
             ):
                 process = subprocess.run(
                     command,
@@ -358,7 +360,7 @@ def check_commit(repo: Path, revision: dict, output: Path) -> dict:
                 )
             receipt["worker_exit_code"] = process.returncode
             worker_receipt = json.loads(
-                (output / "checks/worker-receipt.json").read_text()
+                (output / "checks/worker-receipt.json").read_text(encoding="utf-8")
             )
             receipt["worker"] = worker_receipt
             if process.returncode != 0 or worker_receipt.get("passed") is not True:

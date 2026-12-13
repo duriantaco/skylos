@@ -420,6 +420,8 @@ def probe_hook_support(command: Sequence[str]) -> str | None:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="locale",
+            errors="replace",
             timeout=PROBE_TIMEOUT_SECONDS,
             check=False,
         )
@@ -437,6 +439,8 @@ def probe_hook_support(command: Sequence[str]) -> str | None:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="locale",
+            errors="replace",
             timeout=PROBE_TIMEOUT_SECONDS,
             check=False,
         ).stdout

@@ -94,6 +94,7 @@ def _git(args: list[str], cwd: Path) -> str | None:
             cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=30,
             env=read_only_git_environment(),
         )

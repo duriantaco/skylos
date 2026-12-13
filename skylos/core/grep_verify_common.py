@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import codecs
 import fnmatch
 import functools
 import io
 import json
+import locale
 import logging
 import ntpath
 import os
@@ -11,6 +13,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 import tokenize
@@ -799,6 +802,14 @@ def _terminate_process(process: subprocess.Popen[bytes]) -> None:
             pass
 
 
+def _search_environment() -> dict[str, str] | None:
+    """``grep`` reads patterns and files in the locale's encoding; ours are UTF-8."""
+    if codecs.lookup(locale.getencoding()).name == "utf-8":
+        return None
+    utf8_locale = "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"
+    return {**os.environ, "LC_ALL": utf8_locale}
+
+
 def _open_grep_process(cmd: Sequence[str]) -> subprocess.Popen[bytes]:
     executable = Path(cmd[0])
     if not executable.is_absolute():
@@ -811,6 +822,7 @@ def _open_grep_process(cmd: Sequence[str]) -> subprocess.Popen[bytes]:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         cwd=str(executable.parent),
+        env=_search_environment(),
     )
 
 
@@ -1005,11 +1017,15 @@ def _grep_fallback_command(
         *grep_flags,
         *includes,
         *excludes,
-        "-e",
-        request.pattern,
+        *(("-f", "-") if _grep_reads_pattern_from_input() else ("-e", request.pattern)),
         "--",
         target,
     ]
+
+
+def _grep_reads_pattern_from_input() -> bool:
+    """Git's ``grep`` for Windows takes quotes in an argument as its own syntax."""
+    return os.name == "nt"
 
 
 def _direct_grep_command(request: GrepRequest) -> tuple[list[str], bool]:
@@ -1054,9 +1070,10 @@ def _run_grep_request(
 ) -> list[str]:
     try:
         cmd, used_ripgrep = _direct_grep_command(request)
+        from_input = not used_ripgrep and _grep_reads_pattern_from_input()
         result = _run_bounded_subprocess(
             cmd,
-            input_text="",
+            input_text=f"{request.pattern}\n" if from_input else "",
             timeout=_remaining_timeout(deadline, _GREP_REQUEST_TIMEOUT_SECONDS),
         )
         return _direct_grep_results(

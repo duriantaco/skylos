@@ -161,7 +161,7 @@ class TestSetupLogger:
 
         assert logger.name == "skylos"
         mock_rich_handler.assert_called_once()
-        mock_file_handler.assert_called_once_with("output.log")
+        mock_file_handler.assert_called_once_with("output.log", encoding="utf-8")
 
     def test_setup_logger_can_keep_logs_off_stdout(self, capsys):
         logger = setup_logger(log_to_stderr=True)

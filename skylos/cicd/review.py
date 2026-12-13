@@ -301,6 +301,7 @@ def _merge_base(base_ref: str, cwd) -> str | None:
         cwd=cwd,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         env=read_only_git_environment(),
     )
     if result.returncode != 0:
@@ -1339,6 +1340,7 @@ def _to_relative_path(filepath: str) -> str:
             read_only_git_command(["rev-parse", "--show-toplevel"]),
             capture_output=True,
             text=True,
+            encoding="utf-8",
             env=read_only_git_environment(),
         )
         if result.returncode == 0:
@@ -1398,6 +1400,7 @@ def _gh_write(args: list[str], payload: dict | None = None):
         input=json.dumps(payload) if payload is not None else None,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
         timeout=_GH_TIMEOUT_SECONDS,
     )
@@ -1412,6 +1415,7 @@ def _gh_list(endpoint: str) -> tuple[list[dict] | None, str]:
                 ["gh", "api", f"{endpoint}?per_page={_GH_PAGE_SIZE}&page={page}"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=True,
                 timeout=_GH_TIMEOUT_SECONDS,
             )
@@ -1444,6 +1448,7 @@ class _TokenIdentity:
                     ["gh", "api", "/user"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
                     check=True,
                     timeout=_GH_TIMEOUT_SECONDS,
                 )

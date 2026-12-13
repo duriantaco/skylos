@@ -1907,7 +1907,7 @@ class StaleMockRule(SkylosRule):
         bindings = StaleMockRule._parse_cache.get(cache_key)
         if bindings is None:
             try:
-                source = module_file.read_text(errors="replace")
+                source = module_file.read_text(errors="replace", encoding="utf-8")
                 tree = ast.parse(source)
             except (OSError, SyntaxError):
                 StaleMockRule._parse_cache[cache_key] = (frozenset(), True)

@@ -358,7 +358,7 @@ def _verify_security_findings(
     def read_source(path: str) -> str:
         file_path = Path(path)
         return (file_path if file_path.is_absolute() else root / file_path).read_text(
-            encoding="utf-8"
+            encoding="utf-8",
         )
 
     findings = [item for item in (result.get("danger") or []) if isinstance(item, dict)]
@@ -2937,6 +2937,8 @@ def _run_scan_command(
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
+                    encoding="locale",
+                    errors="replace",
                     bufsize=1,
                 )
 

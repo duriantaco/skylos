@@ -88,6 +88,7 @@ class CheckRunner:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="locale",
                 errors="replace",
             )
         except OSError as exc:

@@ -722,6 +722,7 @@ def _git_ignored(directory: Path, paths: list[Path]) -> set[Path]:
             input="\0".join(str(path) for path in paths) + "\0",
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=5,
             cwd=str(directory),
         )

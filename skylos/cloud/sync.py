@@ -65,7 +65,7 @@ def _load_creds() -> dict[str, Any]:
     if not GLOBAL_CREDS_FILE.exists():
         return {}
     try:
-        return json.loads(GLOBAL_CREDS_FILE.read_text() or "{}")
+        return json.loads(GLOBAL_CREDS_FILE.read_text(encoding="utf-8") or "{}")
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
 
@@ -136,7 +136,7 @@ def _read_link(repo_root: Path) -> dict[str, Any]:
     if not p.exists():
         return {}
     try:
-        return json.loads(p.read_text() or "{}")
+        return json.loads(p.read_text(encoding="utf-8") or "{}")
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
 

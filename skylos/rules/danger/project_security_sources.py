@@ -305,7 +305,7 @@ def wheel_source_roots(root):
     try:
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 131072:
             return ()
-        config = tomllib.loads(path.read_text())
+        config = tomllib.loads(path.read_text(encoding="utf-8"))
         for key in ("tool", "hatch", "build", "targets", "wheel", "sources"):
             if not isinstance(config, dict):
                 return ()
