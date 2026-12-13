@@ -60,6 +60,13 @@ import yaml
 from skylos.core.file_discovery import discover_source_files
 from skylos.core.js_ast import call_arguments
 from skylos.deadcode.python_source_proofs import _PythonReferenceProof, _scope_nodes
+from skylos.deadcode.server_page_scripts import (
+    ScriptIndex,
+    directive_files,
+    page_script_files,
+    rails_script_files,
+)
+from skylos.deadcode.server_pages import PAGE_SUFFIXES
 from skylos.core.safe_cache_io import read_text_no_symlink
 
 _JS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
@@ -100,7 +107,9 @@ _REFERENCE_SUFFIXES = (
     *_TEMPLATE_SUFFIXES,
     *_PYTHON_SUFFIXES,
     *_MARKDOWN_SUFFIXES,
+    *sorted(PAGE_SUFFIXES),
 )
+_PAGE_SUFFIXES = PAGE_SUFFIXES | {".html", ".htm"}
 _MARKDOWN_SHELL_BLOCKS = frozenset(
     {
         "",
@@ -225,32 +234,6 @@ except Exception:  # pragma: no cover - grammar packages ship with skylos
     _TSX_PARSER = None
 
 
-class _FileIndex:
-    """Scanned JS/TS files by name, for resolving references to them."""
-
-    def __init__(self, project_root: str, js_files: set[str]) -> None:
-        self.root = project_root
-        self.by_basename: dict[str, list[tuple[str, str]]] = defaultdict(list)
-        for real_path in js_files:
-            try:
-                relative = os.path.relpath(real_path, project_root)
-            except ValueError:
-                continue
-            relative = relative.replace(os.sep, "/")
-            if relative.startswith("../"):
-                continue
-            self.by_basename[os.path.basename(real_path)].append((relative, real_path))
-
-    def unique_suffix_match(self, suffix: str) -> str | None:
-        basename = suffix.rsplit("/", 1)[-1]
-        matches = [
-            real_path
-            for relative, real_path in self.by_basename.get(basename, ())
-            if relative == suffix or relative.endswith("/" + suffix)
-        ]
-        return matches[0] if len(matches) == 1 else None
-
-
 def _inside(path: str, root: str) -> bool:
     try:
         return os.path.commonpath([path, root]) == root
@@ -272,7 +255,7 @@ def _exact_candidates(base_dir: str, relative: str, has_extension: bool):
 def _resolve_token(
     token: str,
     ref_dir: str,
-    index: _FileIndex,
+    index: ScriptIndex,
     targets: set[str],
     *,
     allow_bare_name: bool,
@@ -1397,7 +1380,7 @@ def collect_ts_path_references(
     if not root_path.is_dir():
         return roots, edges
     root = str(root_path)
-    index = _FileIndex(root, js_files)
+    index = ScriptIndex(root, js_files)
     names = _target_names(targets)
 
     # Direct script tags often account for all entrypoints in Python projects.
@@ -1420,6 +1403,8 @@ def collect_ts_path_references(
         ref_dir = os.path.dirname(os.path.realpath(file_path))
         if not any(name in source for name in names):
             continue
+        if file_path.suffix.lower() in _PAGE_SUFFIXES:
+            roots |= page_script_files(source, str(file_path), index) & targets
         for text in _reference_texts(file_path, source):
             for token in _tokens(text, names):
                 target = _resolve_token(
@@ -1447,6 +1432,7 @@ def collect_ts_path_references(
     if roots != targets:
         roots.update(_rust_asset_roots(root_path, targets, exclude_folders))
 
+    roots |= rails_script_files(root_path, index, js_files) & targets
     for js_file in sorted(js_files):
         source = read_text_no_symlink(
             js_file,
@@ -1454,6 +1440,9 @@ def collect_ts_path_references(
             encoding="utf-8",
             errors="ignore",
         )
+        for target in directive_files(source or "", js_file, index, js_files) & targets:
+            if target != js_file:
+                edges[target].add(js_file)
         if not source or not any(name in source for name in names):
             continue
         ref_dir = os.path.dirname(js_file)
