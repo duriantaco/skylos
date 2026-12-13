@@ -663,8 +663,11 @@ func (a *Analyzer) execCommandSeverity(call *ast.CallExpr, funcName string, ft *
 	}
 	allFixed := true
 	for _, candidate := range candidates {
-		allFixed = allFixed && ft.fixed[candidate.Pos()]
-		if a.isTainted(candidate, t) && !ft.fixed[candidate.Pos()] {
+		if a.isFixedCommandText(candidate, ft) {
+			continue
+		}
+		allFixed = false
+		if a.isTainted(candidate, t) {
 			return "CRITICAL", "Shell command built from request or network input. Pass arguments to a fixed program without a shell."
 		}
 	}
@@ -672,6 +675,13 @@ func (a *Analyzer) execCommandSeverity(call *ast.CallExpr, funcName string, ft *
 		return "", ""
 	}
 	return "HIGH", "Shell command built from a non-constant value. If any part comes from outside the program this is command injection; pass arguments to a fixed program without a shell."
+}
+
+// isFixedCommandText: the program wrote every part of this text, or the part
+// is a number, boolean, UUID or time, none of which a shell can run. What
+// makes query text fixed (sqltext.go) holds for a command line as well.
+func (a *Analyzer) isFixedCommandText(expr ast.Expr, ft *funcTaint) bool {
+	return ft.fixed[expr.Pos()] || a.isFixedSQLText(expr, ft)
 }
 
 // Path traversal (SKY-G215): a file path is a finding only when untrusted

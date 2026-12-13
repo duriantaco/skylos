@@ -93,7 +93,7 @@ func TestUntrustedInputReachesSSRFAndCommandSinks(t *testing.T) {
 			"func main() {\n\thttp.HandleFunc(\"/\", func(w http.ResponseWriter, r *http.Request) {\n\t\thttp.Get(r.Header.Get(\"X-Target\"))\n\t})\n}\n",
 			"SKY-G216", "CRITICAL"},
 		"N7 untainted variable in a shell": {
-			"func run() { exec.Command(\"sh\", \"-c\", \"echo \"+cfg.Name).Run() }\n",
+			"func run(data []byte) {\n\tjson.Unmarshal(data, &cfg)\n\texec.Command(\"sh\", \"-c\", \"echo \"+cfg.Name).Run()\n}\n",
 			"SKY-G212", "HIGH"},
 	}
 	for name, tc := range cases {
