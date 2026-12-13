@@ -7856,6 +7856,9 @@ class Skylos:
             from skylos.visitors.languages.csharp.reachability import (
                 demote_application_public_symbols,
             )
+            from skylos.visitors.languages.java.reachability import (
+                demote_unreachable_public_methods,
+            )
 
             credit_csharp_markup_names(
                 self.defs.values(), project_root, files, exclude_folders=exclude_folders
@@ -7864,6 +7867,14 @@ class Skylos:
                 self.defs.values(),
                 project_root,
                 files,
+                analysis_scope=self._analysis_scope,
+                analysis_errors=analysis_errors,
+                exclude_folders=exclude_folders,
+            )
+            demote_unreachable_public_methods(
+                self.defs.values(),
+                self.refs,
+                project_root,
                 analysis_scope=self._analysis_scope,
                 analysis_errors=analysis_errors,
                 exclude_folders=exclude_folders,

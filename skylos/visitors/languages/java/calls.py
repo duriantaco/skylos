@@ -72,6 +72,9 @@ class _Variable(NamedTuple):
 def parameter_count(method_node) -> tuple[int, bool]:
     """Required parameters of a method, and whether it takes more of the last."""
     parameters = method_node.child_by_field_name("parameters")
+    if parameters is not None and parameters.has_error:
+        # The grammar does not know ``String @Nullable ... names``.
+        return 0, True
     kinds = [child.type for child in parameters.children] if parameters else []
     return kinds.count("formal_parameter"), "spread_parameter" in kinds
 

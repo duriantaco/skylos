@@ -46,3 +46,19 @@ _DATA_MEMBER_ANNOTATIONS = frozenset(
     """.split()
 )
 INERT_FOR_OWNER = INERT_ANNOTATIONS | _DATA_MEMBER_ANNOTATIONS
+# A container creates these objects and never stores or sends their fields.
+BEAN_ANNOTATIONS = frozenset(
+    """
+    Aspect Component Configuration Controller ControllerAdvice Repository
+    RestController RestControllerAdvice Service SpringBootApplication
+    """.split()
+)
+# Annotations that may stand next to those and do not read fields either.
+FIELDLESS_ANNOTATIONS = BEAN_ANNOTATIONS | frozenset(
+    """
+    CommonsLog CrossOrigin Deprecated DependsOn EnableAsync EnableAspectJAutoProxy
+    EnableCaching EnableScheduling EnableTransactionManagement EnableWebMvc
+    EnableWebSecurity Lazy Log Log4j Log4j2 Order Primary Profile PropertySource
+    RequestMapping Scope Slf4j SuppressWarnings Transactional Validated
+    """.split()
+)
