@@ -156,6 +156,13 @@ how_skylos_decides:
     variable stays quiet. Calls inside closures or nested async blocks and
     database wrappers outside the source file can require separate analysis.
 
+  - >-
+    Java also follows request data into the methods it is passed to, up to
+    four calls deep, in the same file or in other classes of the project. A
+    value from a fixed list, and text that a check or a replacement limits to
+    letters, digits, `_` and `-` (`x.matches("[a-z_]+")`,
+    `x.replaceAll("[^a-z_]", "")`), cannot change a statement and are not
+    reported. Text whose quotes were removed still is.
 source_refs:
   - path: skylos/visitors/languages/rust/danger.py
     symbol: "def sql_result"
@@ -212,7 +219,8 @@ false_alarms_and_suppression:
     - >-
       A table or column name checked against an allowlist is still reported,
       even when the check sits just above the query: the SQL check does not
-      recognise allowlist tests.
+      recognise allowlist tests. Java is an exception: there a value that
+      passed a check against a fixed list or a word pattern is accepted.
     - >-
       A non-database object named like one (for example an SSH `session`)
       whose `.execute()` receives a built string can be reported.

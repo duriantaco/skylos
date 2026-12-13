@@ -140,6 +140,7 @@ class JavaSourceHelpers:
         self._declarations: dict[str, tuple] = {}
         self._declaration_bytes_read = 0
         self._boundaries: dict[Path, Path | None] = {}
+        self._files: dict[str, bool] = {}
         self._names_valid = False
         if root_node is None or root_node.has_error:
             return
@@ -241,6 +242,14 @@ class JavaSourceHelpers:
                 return missing
             self._declarations[qualified_name] = self._load_declaration(qualified_name)
         return self._declarations[qualified_name]
+
+    def has_file(self, raw_type: str) -> bool:
+        """Whether a type of this name is declared in another project file."""
+        if raw_type not in self._files:
+            qualified_name = self._project_type(raw_type)
+            path = self._helper_path(_qualified_parts(qualified_name or ""))
+            self._files[raw_type] = path is not None and path.is_file()
+        return self._files[raw_type]
 
     def has_neighbour(self, raw_type: str, name: str) -> bool:
         """Whether the package of a project type may declare the type ``name``."""
@@ -442,16 +451,18 @@ class JavaSourceHelpers:
         analyzer = JavaSecurityFlowAnalyzer(
             root_node, str(candidate), source, enable_source_helpers=False
         )
+        sources = JavaSourceHelpers(root_node, str(candidate), source, self.files)
+        analyzer.helper_sinks = HelperSinks(analyzer, sources)
         # What the methods of a file return depends on its text and on the types
-        # that its package declares, so the next scanned file can use it again.
+        # that the project declares, so the next scanned file can use it again.
         key = (candidate, candidate.parent.stat().st_mtime_ns, source)
         if key not in _FILE_SUMMARIES:
             if len(_FILE_SUMMARIES) >= MAX_KEPT_SUMMARIES:
                 _FILE_SUMMARIES.clear()
+            analyzer.summarizing = True
             _FILE_SUMMARIES[key] = HelperSummaries(analyzer).collect()
+            analyzer.summarizing = False
         analyzer.helper_summaries = _FILE_SUMMARIES[key]
-        sources = JavaSourceHelpers(root_node, str(candidate), source, self.files)
-        analyzer.helper_sinks = HelperSinks(analyzer, sources)
         return analyzer
 
     def _load_summaries(self, qualified_name: str) -> dict:

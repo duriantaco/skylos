@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Iterable
 
-from .limited_text import KINDS
+from .text_kinds import KINDS
 
 
 @dataclass(frozen=True)

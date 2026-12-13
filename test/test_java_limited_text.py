@@ -15,6 +15,7 @@ from skylos.visitors.languages.java import flow, scan_java_file, value_facts
 from skylos.visitors.languages.java.regex_text import (
     DIGITS,
     FIXED,
+    PLAIN,
     WORDS,
     matched_text,
 )
@@ -61,7 +62,7 @@ public class R {
   @GetMapping("/21") void c1(@RequestParam String x) throws Exception { if (x.matches("[a-z]+")) { new URL("http://" + x + "/").openStream(); } } //~D216
   @GetMapping("/22") void c2(@RequestParam String x) throws Exception { if (x.matches("[a-z]+")) { new FileInputStream("/d/" + x); } }
   @GetMapping("/23") void c3(@RequestParam String x) throws Exception { if (x.matches("[a-z/.]+")) { new FileInputStream("/d/" + x); } } //~D215
-  @GetMapping("/24") void c4(@RequestParam String x) throws Exception { if (x.matches("[a-z]+")) { st.execute("select * from " + x); } } //~D211
+  @GetMapping("/24") void c4(@RequestParam String x) throws Exception { if (x.matches("[a-z]+")) { st.execute("select * from " + x); } }
   @GetMapping("/25") void c5(@RequestParam String x) throws Exception { if (NAME.matcher(x).matches()) { run(x); } }
   @GetMapping("/26") void c6(@RequestParam String x) throws Exception { run2(x); }
   @GetMapping("/27") void c7(@RequestParam String x) throws Exception { run3(x); }
@@ -480,7 +481,7 @@ def test_findings_are_on_the_marked_lines(tmp_path, name):
         (r"\\d+", DIGITS),
         ("[0-9]{1,5}", DIGITS),
         (r"[\\w-]+", WORDS),
-        ("[a-zA-Z_][a-zA-Z0-9_]*", WORDS),
+        ("[a-zA-Z_][a-zA-Z0-9_]*", PLAIN),
         (".*", None),
         ("[^/]+", None),
         ("a|.*", None),

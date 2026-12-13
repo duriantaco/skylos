@@ -20,6 +20,32 @@ class PatternChecks:
         source = self._analyzer._crypto_algorithm(pattern, state)
         return checked, regex_text.matched_text(source) if source else None
 
+    def left_by(self, call, state) -> str | None:
+        """The kind of text that ``x.replaceAll(R, "")`` leaves, also written as
+        ``COMPILED.matcher(x).replaceAll("")``."""
+        analyzer = self._analyzer
+        if analyzer._call_name(call) != "replaceAll":
+            return None
+        args = analyzer._call_args(call)
+        receiver = analyzer._strip_parentheses(call.child_by_field_name("object"))
+        if len(args) == 2:
+            args = args if self._is_text(receiver) else []
+        elif args:
+            args = [self._of_matcher(receiver)[0], *args]
+        if len(args) != 2 or args[0] is None:
+            return None
+        texts = [analyzer._crypto_algorithm(arg, state) for arg in args]
+        if any(text is None for text in texts):
+            return None
+        return regex_text.left_text(*texts)
+
+    def _is_text(self, receiver) -> bool:
+        if receiver is None or receiver.type != "identifier":
+            return receiver is not None
+        binding = self._values.bindings.binding(receiver)
+        raw = "" if binding is None else self._values.declared_type(binding)
+        return raw in {"", "var"} or self._values.types.known_type(raw) == "String"
+
     def _operands(self, call) -> tuple:
         """The expression and the text in ``x.matches(R)``,
         ``Pattern.matches(R, x)`` and ``COMPILED.matcher(x).matches()``"""

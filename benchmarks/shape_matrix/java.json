@@ -4,7 +4,7 @@
   "extra_files": {
     "src/main/java/lib/Store.java": "package lib;\n\nimport java.io.*;\nimport java.net.*;\nimport java.sql.*;\n\npublic class Store {\n    private Connection db;\n\n    public int read(String name) throws IOException {\n        return new FileInputStream(name).read();\n    }\n\n    public int fetch(String address) throws IOException {\n        return new URL(address).openStream().read();\n    }\n\n    public void run(String command) throws IOException {\n        new ProcessBuilder(\"sh\", \"-c\", command).start();\n    }\n\n    public void find(String name) throws SQLException {\n        String query = \"SELECT * FROM t WHERE n = '\" + name + \"'\";\n        db.createStatement().executeQuery(query);\n    }\n}\n"
   },
-  "program": "package app.{cell};\n\nimport java.io.*;\nimport java.net.*;\nimport java.nio.file.*;\nimport java.sql.*;\nimport java.util.*;\nimport javax.servlet.http.*;\nimport lib.Store;\n\npublic class View extends HttpServlet {\n    private static final Set<String> ALLOWED = Set.of(\"a\", \"b\");\n    private static final Map<String, String> COLUMNS = Map.of(\"a\", \"name\", \"b\", \"age\");\n    private static final java.util.regex.Pattern SORT = java.util.regex.Pattern.compile(\"asc|desc\");\n    private static final String TABLE = \"items\";\n    private Connection db;\n    private Store store;\n    private boolean on;\n\n    enum Kind { A, B }\n\n    @Override\n    protected void doGet(HttpServletRequest r, HttpServletResponse res) throws IOException {\n        try {\n{body}\n        } catch (SQLException e) {\n            throw new IOException(e);\n        }\n    }\n}\n",
+  "program": "package app.{cell};\n\nimport java.io.*;\nimport java.net.*;\nimport java.nio.file.*;\nimport java.sql.*;\nimport java.util.*;\nimport javax.servlet.http.*;\nimport lib.Store;\n\npublic class View extends HttpServlet {\n    private static final Set<String> ALLOWED = Set.of(\"a\", \"b\");\n    private static final Map<String, String> COLUMNS = Map.of(\"a\", \"name\", \"b\", \"age\");\n    private static final java.util.regex.Pattern SORT = java.util.regex.Pattern.compile(\"asc|desc\");\n    private static final String TABLE = \"items\";\n    private Connection db;\n    private Store store;\n    private boolean on;\n\n    enum Kind { A, B }\n\n    private void requireWord(String text) {\n        if (!text.matches(\"[a-z_]+\")) {\n            throw new IllegalArgumentException();\n        }\n    }\n\n    @Override\n    protected void doGet(HttpServletRequest r, HttpServletResponse res) throws IOException {\n        try {\n{body}\n        } catch (SQLException e) {\n            throw new IOException(e);\n        }\n    }\n}\n",
   "indent": "            ",
   "use_prefix": "",
   "uses": {
@@ -43,7 +43,10 @@
         "full_path_not_checked",
         "full_path_check_only_logs",
         "full_path_checked",
-        "canonical_path_checked"
+        "canonical_path_checked",
+        "word_checked",
+        "word_checked_by_method",
+        "other_characters_removed"
       ]
     },
     "fetch_url": {
@@ -57,7 +60,10 @@
         "full_path_not_checked",
         "full_path_check_only_logs",
         "full_path_checked",
-        "canonical_path_checked"
+        "canonical_path_checked",
+        "word_checked",
+        "word_checked_by_method",
+        "other_characters_removed"
       ]
     },
     "run_shell": {
@@ -71,7 +77,10 @@
         "full_path_not_checked",
         "full_path_check_only_logs",
         "full_path_checked",
-        "canonical_path_checked"
+        "canonical_path_checked",
+        "word_checked",
+        "word_checked_by_method",
+        "other_characters_removed"
       ]
     },
     "run_sql": {
@@ -83,7 +92,8 @@
         "full_path_not_checked",
         "full_path_check_only_logs",
         "full_path_checked",
-        "canonical_path_checked"
+        "canonical_path_checked",
+        "quotes_removed"
       ]
     },
     "run_sql_order": {
@@ -119,7 +129,10 @@
         "full_path_not_checked",
         "full_path_check_only_logs",
         "full_path_checked",
-        "canonical_path_checked"
+        "canonical_path_checked",
+        "word_checked",
+        "word_checked_by_method",
+        "other_characters_removed"
       ]
     },
     "shell_in_other_class": {
@@ -133,7 +146,10 @@
         "full_path_not_checked",
         "full_path_check_only_logs",
         "full_path_checked",
-        "canonical_path_checked"
+        "canonical_path_checked",
+        "word_checked",
+        "word_checked_by_method",
+        "other_characters_removed"
       ]
     },
     "sql_in_other_class": {
@@ -147,7 +163,39 @@
         "full_path_checked",
         "canonical_path_checked",
         "number_variable",
-        "long_number"
+        "long_number",
+        "quotes_removed"
+      ]
+    },
+    "run_picked_program": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "new ProcessBuilder(x).start();",
+      "not_for": [
+        "number_variable",
+        "long_number",
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "canonical_path_checked",
+        "word_checked",
+        "word_checked_by_method",
+        "other_characters_removed"
+      ]
+    },
+    "run_command_text": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "Runtime.getRuntime().exec(\"ls \" + x);",
+      "not_for": [
+        "number_variable",
+        "long_number",
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "canonical_path_checked"
       ]
     }
   },
@@ -580,6 +628,47 @@
         "if (!SORT.matcher(x).matches()) {",
         "    return;",
         "}"
+      ]
+    },
+    "word_checked": {
+      "report": false,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (!x.matches(\"[a-z_]+\")) {",
+        "    return;",
+        "}"
+      ]
+    },
+    "word_checked_by_method": {
+      "report": false,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "requireWord(x);"
+      ]
+    },
+    "other_characters_removed": {
+      "report": false,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "x = x.replaceAll(\"[^a-z_]\", \"\");"
+      ]
+    },
+    "word_check_swallowed": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "try {",
+        "    requireWord(x);",
+        "} catch (IllegalArgumentException e) {",
+        "    log(\"not a word\");",
+        "}"
+      ]
+    },
+    "quotes_removed": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "x = x.replaceAll(\"'\", \"\");"
       ]
     }
   },

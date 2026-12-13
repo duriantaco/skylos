@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from .check_methods import CheckMethods
 from .source_helpers import HelperFiles, JavaSourceHelpers
 
 _RULES = frozenset({"SKY-D211", "SKY-D212", "SKY-D215", "SKY-D216"})
@@ -48,41 +49,49 @@ def describe_places(findings: list[dict]) -> list[dict]:
 
 class HelperSinks:
     def __init__(self, analyzer, sources: JavaSourceHelpers | None) -> None:
-        self._analyzer = analyzer
-        self._sources = sources
+        self.analyzer = analyzer
+        self.sources = sources
         self._files = sources.files if sources else HelperFiles()
-        self._walked: dict[tuple[int, str | None], tuple[SinkHit, ...]] = {}
+        self.checks = CheckMethods(analyzer)
+        self._walked: dict[tuple, tuple[SinkHit, ...]] = {}
         self._reported_anyway: set[tuple[str, int]] | None = None
 
     def report(self, call, state) -> None:
         """Report what the project method that ``call`` runs does with the
         request data it is given."""
-        analyzer = self._analyzer
+        analyzer = self.analyzer
         args = analyzer._call_args(call)
         positions = [
             index
             for index, arg in enumerate(args)
             if analyzer._expr_facts(arg, state).tainted
+            and not analyzer.limited.is_guessed(arg, state)
         ]
-        owner, method = (
-            self._target(call, positions, state) if positions else (self, None)
-        )
-        if method is None:
+        if not positions:
             return
-        for position in positions:
-            for hit in owner.hits(method, position):
-                if not self._reaches(hit.rule_id, args, position, state):
-                    continue
+        owner, method = self.target(call, positions, state)
+        for position in positions if method is not None else []:
+            for hit in self._reached_hits(owner, method, args, position, state):
                 if owner is self:
                     self._add(hit, hit.line, hit.place)
                 elif not owner.is_reported_anyway(hit):
                     self._add(hit, analyzer._line(call), owner.place_of(method, hit))
 
-    def hits(self, method, position: int) -> list[SinkHit]:
-        """The dangerous calls that the parameter at ``position`` gets to."""
-        analyzer = self._analyzer
+    def _reached_hits(self, owner, method, args, position: int, state) -> list[SinkHit]:
+        is_word = self.analyzer.limited.is_plain_word(args[position], state)
+        return [
+            hit
+            for hit in owner.hits(method, position, is_word=is_word)
+            if self._reaches(hit.rule_id, args, position, state)
+        ]
+
+    def hits(self, method, position: int, *, is_word: bool) -> list[SinkHit]:
+        """The dangerous calls that the parameter at ``position`` gets to.
+        ``is_word`` says that it can only be one plain word."""
+        analyzer = self.analyzer
         name = analyzer._param_name(analyzer._formal_parameters(method)[position])
-        hits = [hit for hit in self._walk(method, name) if hit.rule_id in _RULES]
+        found = self._walk(method, name, is_word=is_word)
+        hits = [hit for hit in found if hit.rule_id in _RULES]
         if not hits:
             return []
         without = {(hit.rule_id, hit.line) for hit in self._walk(method, None)}
@@ -92,7 +101,7 @@ class HelperSinks:
         """The method of a type in this file that takes request data there."""
         methods = [
             method
-            for method in self._analyzer.methods_of(class_name, name, arity)
+            for method in self.analyzer.methods_of(class_name, name, arity)
             if method.child_by_field_name("body") is not None
             and method.parent.parent.type in _TYPES
             and self._takes_text(method, positions)
@@ -105,34 +114,34 @@ class HelperSinks:
         from .danger import untraced_sinks
 
         if self._reported_anyway is None:
-            self._reported_anyway = untraced_sinks(self._analyzer.root_node)
+            self._reported_anyway = untraced_sinks(self.analyzer.root_node)
         return not hit.place and (hit.rule_id, hit.line) in self._reported_anyway
 
     def place_of(self, method, hit: SinkHit) -> str:
         if hit.place:
             return hit.place
-        analyzer = self._analyzer
+        analyzer = self.analyzer
         owner = analyzer._class_name_for_node(method)
         file_name = Path(analyzer.file_path).name
         return f"{owner}.{analyzer._method_name(method)} ({file_name}:{hit.line})"
 
     def _add(self, hit: SinkHit, line: int, place: str) -> None:
-        self._analyzer._add_finding(
+        self.analyzer._add_finding(
             hit.rule_id, hit.severity, hit.message, line, cwe=hit.cwe, place=place
         )
 
     def _takes_text(self, method, positions: list[int]) -> bool:
         """Request text cannot go to an overload for numbers."""
-        analyzer = self._analyzer
+        analyzer = self.analyzer
         parameters = analyzer._formal_parameters(method)
         return not any(
             analyzer.values.types.is_scalar(analyzer._param_type(parameters[index]))
             for index in positions
         )
 
-    def _target(self, call, positions: list[int], state) -> tuple:
+    def target(self, call, positions: list[int], state) -> tuple:
         """The ``HelperSinks`` of a file, and the method in it that ``call`` runs."""
-        analyzer = self._analyzer
+        analyzer = self.analyzer
         wanted = (analyzer._call_name(call), len(analyzer._call_args(call)), positions)
         receiver = call.child_by_field_name("object")
         if receiver is None or receiver.type == "this":
@@ -141,20 +150,20 @@ class HelperSinks:
                 if method is not None:
                     return self, method
             return self, None
-        raw_type = self._receiver_type(call, receiver, state).partition("<")[0]
-        if not raw_type or self._sources is None:
+        raw_type = self.receiver_type(call, receiver, state).partition("<")[0]
+        if not raw_type or self.sources is None:
             return self, None
-        local_name = self._sources.local_type_name(raw_type)
+        local_name = self.sources.local_type_name(raw_type)
         if local_name is not None:
             return self, self.method(local_name, *wanted)
-        for owner, name in self._sources.sink_owners(raw_type):
+        for owner, name in self.sources.sink_owners(raw_type):
             method = owner.method(name, *wanted)
             if method is not None:
                 return owner, method
         return self, None
 
-    def _receiver_type(self, call, receiver, state) -> str:
-        analyzer = self._analyzer
+    def receiver_type(self, call, receiver, state) -> str:
+        analyzer = self.analyzer
         values = analyzer.values
         if receiver.type == "object_creation_expression":
             return analyzer._text(receiver.child_by_field_name("type"))
@@ -173,7 +182,7 @@ class HelperSinks:
 
     def _reaches(self, rule_id: str, args: list, position: int, state) -> bool:
         """Whether the value was not made safe for this kind of call before."""
-        analyzer = self._analyzer
+        analyzer = self.analyzer
         if rule_id == "SKY-D211" and analyzer.limited.is_safe_query(
             args[position], state
         ):
@@ -184,15 +193,19 @@ class HelperSinks:
         }.get(rule_id, analyzer._sink_args_tainted)
         return is_open(args, (position,), state)
 
-    def _walk(self, method, parameter: str | None) -> tuple[SinkHit, ...]:
+    def _walk(
+        self, method, parameter: str | None, *, is_word: bool = False
+    ) -> tuple[SinkHit, ...]:
         """The findings in ``method`` if ``parameter`` holds request data."""
-        key = (method.id, parameter)
+        key = (method.id, parameter, is_word)
         if key not in self._walked:
             self._walked[key] = ()
             if self._files.depth < _MAX_DEPTH and self._files.walks < _MAX_WALKS:
                 self._files.walks += 1
                 self._files.depth += 1
-                found = self._analyzer.findings_if_tainted(method, parameter)
+                found = self.analyzer.findings_if_tainted(
+                    method, parameter, is_word=is_word
+                )
                 self._files.depth -= 1
                 self._walked[key] = tuple(map(_hit, found))
         return self._walked[key]

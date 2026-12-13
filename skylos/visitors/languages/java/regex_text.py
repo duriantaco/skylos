@@ -12,12 +12,19 @@ import string
 # Every text it matches is written in the expression: ``asc|desc``.
 FIXED = "fixed"
 DIGITS = "digits"
-# Letters, digits, "_" and "-".
+# Letters, digits and "_".
+PLAIN = "plain"
+# The same and "-", so it can look like the option of a command.
 WORDS = "words"
 
 _DIGIT = frozenset(string.digits)
 _WORD = frozenset(string.ascii_letters + string.digits + "_-")
-_CLASSES = {"d": _DIGIT, "w": _WORD - {"-"}}
+_PLAIN = _WORD - {"-"}
+_KINDS = ((DIGITS, _DIGIT), (PLAIN, _PLAIN), (WORDS, _WORD))
+_CLASSES = {"d": _DIGIT, "w": _PLAIN}
+# One character that is not in the class, or a run of them.
+_NOT_IN_CLASS = re.compile(r"\[\^(?P<kept>[^\[\]]+)\](?:\+[+?]?|\*\+?)?", re.DOTALL)
+_NO_WORD = re.compile(r"\\W(?:\+[+?]?|\*\+?)?")
 _QUANTIFIER = re.compile(r"(?:[*+?]|\{\d+(?:,\d*)?\})[?+]?")
 _RANGE = re.compile(r"(.)-([^\]\\])")
 _MAX_LENGTH = 500
@@ -36,9 +43,28 @@ def matched_text(source: str) -> str | None:
         return None
     if not reader.repeats:
         return FIXED
-    if reader.characters <= _DIGIT:
-        return DIGITS
-    return WORDS if reader.characters <= _WORD else None
+    return _kind_of(reader.characters)
+
+
+def left_text(source: str, replacement: str) -> str | None:
+    """What ``x.replaceAll(source, replacement)`` can consist of, if ``source``
+    matches every character that is not in a class."""
+    pattern = _unescaped(source)
+    if pattern is None or len(pattern) > _MAX_LENGTH or {"$", "\\"} & {*replacement}:
+        return None
+    if _NO_WORD.fullmatch(pattern):
+        return _kind_of(_PLAIN | {*replacement})
+    found = _NOT_IN_CLASS.fullmatch(pattern)
+    if found is None:
+        return None
+    reader = _Reader(f"[{found['kept']}]")
+    return (
+        _kind_of(reader.characters | {*replacement}) if reader.understands() else None
+    )
+
+
+def _kind_of(characters: frozenset | set) -> str | None:
+    return next((kind for kind, known in _KINDS if characters <= known), None)
 
 
 def _unescaped(source: str) -> str | None:

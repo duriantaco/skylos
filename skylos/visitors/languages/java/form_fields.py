@@ -14,8 +14,9 @@ _ERRORS = frozenset({"BindingResult", "Errors"})
 _EXITS = frozenset({"return_statement", "throw_statement"})
 
 
-def is_checked_field(analyzer, call) -> bool:
-    """``form.getName()`` of a ``@Valid`` form with ``@Pattern`` on ``name``"""
+def is_checked_field(analyzer, call, kinds: frozenset[str]) -> bool:
+    """``form.getName()`` of a ``@Valid`` form with ``@Pattern`` on ``name``, if
+    the pattern only matches one of these kinds of text (see ``regex_text``)."""
     form = analyzer._strip_parentheses(call.child_by_field_name("object"))
     if form is None or form.type != "identifier" or analyzer._call_args(call):
         return False
@@ -28,7 +29,7 @@ def is_checked_field(analyzer, call) -> bool:
     declaration, source = analyzer.source_helpers.type_declaration(raw_type)
     return (
         declaration is not None
-        and _reads_limited_field(declaration, reader(source), call=name)
+        and _pattern_of_field(declaration, reader(source), call=name) in kinds
         and not _is_changed(analyzer, form, f"set{name}")
         and _errors_are_handled(analyzer, handler, call)
     )
@@ -99,20 +100,21 @@ def _has_operand(analyzer, statement, operator: str, wanted: set[str]) -> bool:
     return any(analyzer._text(operand) in wanted for operand in operands)
 
 
-def _reads_limited_field(declaration, text, *, call: str) -> bool:
+def _pattern_of_field(declaration, text, *, call: str) -> str | None:
     field = call[:1].lower() + call[1:]
     body = declaration.child_by_field_name("body")
-    limited = False
+    kind = None
     for member in body.named_children if body is not None else []:
         if member.type == "field_declaration":
             declarator = member.child_by_field_name("declarator")
             if text(declarator.child_by_field_name("name")) == field:
-                limited = any(_limits_text(node, text) for node in annotations(member))
+                kinds = [_matched_kind(node, text) for node in annotations(member)]
+                kind = next(filter(None, kinds), None)
         elif member.type == "method_declaration":
             name = text(member.child_by_field_name("name"))
             if name in {call, f"get{call}"} and not _returns(member, text, field):
-                return False
-    return limited
+                return None
+    return kind
 
 
 def _returns(method, text, field: str) -> bool:
@@ -120,10 +122,10 @@ def _returns(method, text, field: str) -> bool:
     return body in {f"{{return{field};}}", f"{{returnthis.{field};}}"}
 
 
-def _limits_text(annotation, text) -> bool:
+def _matched_kind(annotation, text) -> str | None:
     """``@Pattern(regexp = "[a-z]+")``, checked in every group"""
     if annotation_name(annotation, text) != "Pattern":
-        return False
+        return None
     values = {}
     for pair in annotation.child_by_field_name("arguments").named_children:
         if pair.type == "element_value_pair":
@@ -131,6 +133,6 @@ def _limits_text(annotation, text) -> bool:
             values[key] = pair.child_by_field_name("value")
     expression = values.get("regexp")
     if expression is None or "groups" in values or "flags" in values:
-        return False
+        return None
     is_text = expression.type == "string_literal"
-    return is_text and matched_text(text(expression)[1:-1]) is not None
+    return matched_text(text(expression)[1:-1]) if is_text else None

@@ -13,11 +13,12 @@ from __future__ import annotations
 from dataclasses import replace
 
 from . import regex_text
-from .limited_text import WORDS
+from .text_kinds import PLAIN_WORD, WORDS
 from .pattern_checks import PatternChecks
 from .value_checks import ValueChecks
 
 _NUMBER = "number"
+_FIXED = "fixed"
 
 
 class Narrowing:
@@ -25,7 +26,7 @@ class Narrowing:
         self._analyzer = analyzer
         self._values = values
         self._checks = ValueChecks(analyzer)
-        self._patterns = PatternChecks(analyzer, values)
+        self.patterns = PatternChecks(analyzer, values)
 
     def assume(self, condition, state, *, outcome: bool) -> None:
         """Record in ``state`` what ``condition`` having ``outcome`` proves."""
@@ -88,6 +89,23 @@ class Narrowing:
         if method == "matches":
             return self._proven_by_pattern(condition, state)
         return self._proven_by_call(condition, state)
+
+    def about(self, binding, condition, state, *, outcome: bool) -> set[str]:
+        """What ``condition`` having ``outcome`` proves about one variable, in the
+        form that ``hand_over`` takes."""
+        proofs = self._checks.complete(self.proven(condition, state, outcome=outcome))
+        found = {
+            proof[0] for proof in proofs - {binding.key} if proof[1] == binding.name
+        }
+        found |= {_NUMBER} if (_NUMBER, binding.key) in proofs else set()
+        return found | ({_FIXED} if binding.key in proofs else set())
+
+    def hand_over(self, proofs: frozenset[str], argument, state) -> None:
+        """Record in ``state`` that the variable ``argument`` has these proofs."""
+        for key in self._subject(argument):
+            name = self._analyzer._text(argument)
+            keyed = {_FIXED: key, _NUMBER: (_NUMBER, key)}
+            self._add({keyed.get(proof, (proof, name)) for proof in proofs}, state)
 
     def _add(self, proofs: set, state) -> None:
         keys = {proof for proof in proofs if isinstance(proof, int)}
@@ -172,15 +190,16 @@ class Narrowing:
         return set()
 
     def _proven_by_pattern(self, call, state) -> set:
-        checked, kind = self._patterns.matched(call, state)
+        checked, kind = self.patterns.matched(call, state)
         keys = self._subject(checked)
         if kind == regex_text.FIXED:
             return keys | self._checks.by_host(checked, state)
         if kind == regex_text.DIGITS:
             return {(_NUMBER, key) for key in keys}
-        if kind == regex_text.WORDS and keys:
-            return {(WORDS, self._analyzer._text(checked))}
-        return set()
+        marks = {regex_text.PLAIN: (PLAIN_WORD, WORDS), regex_text.WORDS: (WORDS,)}
+        if not keys:
+            return set()
+        return {(mark, self._analyzer._text(checked)) for mark in marks.get(kind, ())}
 
     def _proven_equal(self, left, right, state) -> set:
         proofs = self._same_host(left, right, state)

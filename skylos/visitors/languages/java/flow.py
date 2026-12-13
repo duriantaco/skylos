@@ -5,13 +5,15 @@ from dataclasses import dataclass, field, replace
 
 from . import models
 from .call_policy import check_call_policies, check_creation_policies
+from .commands import Commands
 from .constant_values import JavaChar, apply_operator
 from .control_flow import ControlFlow
 from .properties import JavaPropertyResources
+from .guesses import Guesses
 from .helper_sinks import HelperSinks, describe_places
 from .html_responses import check_html_result
 from .members import annotation_name, annotations as annotations_of, reader
-from .limited_text import FILE_NAME, KINDS, LimitedText
+from .limited_text import LimitedText
 from .safe_expressions import number_picks_host
 from .safe_values import SafeValues
 from .source_helpers import JavaSourceHelpers
@@ -24,6 +26,7 @@ from .summaries import (
     JavaHelperSummary,
     Result,
 )
+from .text_kinds import FILE_NAME, KINDS, PLAIN_WORD, WORDS
 from .transport_policy import (
     check_spring_csrf,
     scan_trust_managers,
@@ -310,6 +313,9 @@ class JavaFlowState:
     quoted_vars: set[str] = field(default_factory=set)
     file_name_vars: set[str] = field(default_factory=set)
     composed_vars: set[str] = field(default_factory=set)
+    plain_word_vars: set[str] = field(default_factory=set)
+    command_vars: set[str] = field(default_factory=set)
+    guessed_vars: set[str] = field(default_factory=set)
     xml_objects: dict[str, tuple[str, tuple]] = field(default_factory=dict)
     deser_objects: dict[str, str] = field(default_factory=dict)
 
@@ -357,6 +363,9 @@ class JavaFlowState:
             quoted_vars=set(self.quoted_vars),
             file_name_vars=set(self.file_name_vars),
             composed_vars=set(self.composed_vars),
+            plain_word_vars=set(self.plain_word_vars),
+            command_vars=set(self.command_vars),
+            guessed_vars=set(self.guessed_vars),
             xml_objects=dict(self.xml_objects),
             deser_objects=dict(self.deser_objects),
         )
@@ -509,13 +518,15 @@ class JavaSecurityFlowAnalyzer:
         self._declared_nodes: list | None = None
         # The results of the method that is being summarized.
         self.results: list[Result] | None = None
-        self._known_facts: dict[tuple[int, int], tuple] | None = None
+        self._known_facts: dict[tuple, tuple] | None = None
         self.values = SafeValues(self, JavaFlowState(only_constants=True))
         self.control = ControlFlow(self, self.values)
         self.stored = StoredValues(self)
         self.limited = LimitedText(self)
+        self.commands = Commands(self)
+        self.guesses = Guesses(self)
         self.helper_sinks = HelperSinks(self, self.source_helpers)
-        # Concatenated queries by position, and whether all parts are fixed.
+        # Concatenated queries by position, and whether no part can change them.
         self.fixed_queries: dict[int, bool] = {}
 
     def scan(self) -> list[dict]:
@@ -533,10 +544,14 @@ class JavaSecurityFlowAnalyzer:
                 self._scan_method(method)
         return describe_places(self.findings)
 
-    def _scan_method(self, method_node, tainted: str | None = None) -> None:
+    def _scan_method(
+        self, method_node, tainted: str | None = None, marks: tuple[str, ...] = ()
+    ) -> None:
         state = self._initial_state(method_node)
         if tainted is not None:
             state.tainted_vars.add(tainted)
+        for mark in marks:
+            getattr(state, mark).add(tainted)
         body = method_node.child_by_field_name("body")
         if body is None:
             return
@@ -544,7 +559,9 @@ class JavaSecurityFlowAnalyzer:
             self._process_statement(statement, state)
         self._flush_pending_path_objects(state)
 
-    def findings_if_tainted(self, method_node, parameter: str | None) -> list[dict]:
+    def findings_if_tainted(
+        self, method_node, parameter: str | None, *, is_word: bool
+    ) -> list[dict]:
         """What a walk of ``method_node`` reports if ``parameter`` holds request
         data. This may run in the middle of the walk of another method."""
         outer = (self.findings, self.seen, self.control, self.results)
@@ -553,7 +570,8 @@ class JavaSecurityFlowAnalyzer:
         self.findings, self.seen, self.results = [], set(), None
         self.control = ControlFlow(self, self.values)
         try:
-            self._scan_method(method_node, parameter)
+            marks = (PLAIN_WORD, WORDS) if is_word else ()
+            self._scan_method(method_node, parameter, marks)
             return self.findings
         except RecursionError:
             return []
@@ -685,7 +703,7 @@ class JavaSecurityFlowAnalyzer:
         value = self._first_expression_child(statement)
         if self.results is None or value is None:
             return
-        with self._remembered_facts():
+        with self.remembered_facts():
             facts = self._expr_facts(value, state)
             if state.doubtful and facts.tainted:
                 facts = JavaTaint()
@@ -863,7 +881,7 @@ class JavaSecurityFlowAnalyzer:
         state.guarded_redirect_vars.discard(name)
         state.pending_path_objects.pop(name, None)
 
-        with self._remembered_facts():
+        with self.remembered_facts():
             facts = self._expr_facts(value_node, state)
             fixes_host = self._url_value_fixes_host(value_node, state)
             redirects = self._redirect_view_tainted(value_node, state)
@@ -903,7 +921,7 @@ class JavaSecurityFlowAnalyzer:
             if object_type == "Cookie":
                 state.cookie_vars.add(name)
             object_args = self._object_creation_args(value_node)
-            if object_type == "ProcessBuilder" and self._args_tainted(
+            if object_type == "ProcessBuilder" and self.commands.is_open_builder(
                 object_args, state
             ):
                 state.tainted_process_builders.add(name)
@@ -1058,6 +1076,7 @@ class JavaSecurityFlowAnalyzer:
         self.results = results
         # What it appended to a list or a string builder stays there.
         state.tainted_vars |= inner.tainted_vars
+        state.word_vars &= inner.word_vars
 
     def _bind_parameters(self, node, state: JavaFlowState) -> None:
         if node.type != "lambda_expression":
@@ -1113,9 +1132,12 @@ class JavaSecurityFlowAnalyzer:
                 state.insecure_cookie_vars.discard(receiver)
             return
 
-        if method == "command" and receiver and self._args_tainted(args, state):
-            state.tainted_process_builders.add(receiver)
+        if method == "command" and receiver:
+            if self.commands.is_open_builder(args, state):
+                state.tainted_process_builders.add(receiver)
             return
+
+        self.helper_sinks.checks.apply(call, state)
 
     def _process_method_sinks(self, call, state: JavaFlowState) -> None:
         method = self._call_name(call)
@@ -1170,7 +1192,7 @@ class JavaSecurityFlowAnalyzer:
                 cwe="CWE-78",
             )
 
-        if method == "exec" and self._args_tainted(args, state):
+        if method == "exec" and self.commands.is_open_exec(args, state):
             self._add_finding(
                 "SKY-D212",
                 "CRITICAL",
@@ -1343,10 +1365,11 @@ class JavaSecurityFlowAnalyzer:
         if method not in models.SQL_TEXT_METHODS or not args:
             return
         if self._is_concat(args[0]):
-            facts = self._expr_facts(args[0], replace(state, search_project=True))
             start = args[0].start_byte
-            self.fixed_queries[start] = facts.fixed and self.fixed_queries.get(
+            self.fixed_queries[start] = self.fixed_queries.get(
                 start, True
+            ) and self.limited.is_safe_concatenation(
+                args[0], replace(state, search_project=True)
             )
 
     def _process_constructor_sinks(self, node, state: JavaFlowState) -> None:
@@ -1449,11 +1472,13 @@ class JavaSecurityFlowAnalyzer:
             if node.type == "object_creation_expression":
                 if self._object_creation_type(node) != "ProcessBuilder":
                     return False
-                return self._args_tainted(self._object_creation_args(node), state)
+                return self.commands.is_open_builder(
+                    self._object_creation_args(node), state
+                )
             if node.type != "method_invocation":
                 return False
             if self._call_name(node) == "command":
-                if self._args_tainted(self._call_args(node), state):
+                if self.commands.is_open_builder(self._call_args(node), state):
                     return True
             node = self._strip_parentheses(node.child_by_field_name("object"))
         return False
@@ -2761,14 +2786,14 @@ class JavaSecurityFlowAnalyzer:
         )
 
     @contextmanager
-    def _remembered_facts(self):
+    def remembered_facts(self):
         """Find the facts of each expression once. No state may change meanwhile."""
         if self._known_facts is not None:
-            yield
+            yield self._known_facts
             return
         self._known_facts = {}
         try:
-            yield
+            yield self._known_facts
         finally:
             self._known_facts = None
 
@@ -2777,7 +2802,7 @@ class JavaSecurityFlowAnalyzer:
         if node is None:
             return JavaTaint()
         if self._known_facts is None:
-            with self._remembered_facts():
+            with self.remembered_facts():
                 return self._expr_facts(node, state)
 
         # One evaluation may ask about the same operand more than once, and at
@@ -2794,10 +2819,16 @@ class JavaSecurityFlowAnalyzer:
                     "object_creation_expression": self._creation_facts,
                 }.get(node.type, self._combined_facts)
                 facts = trace(node, state)
+            if facts.tainted and self._is_only_a_guess(node, state):
+                facts = JavaTaint()
             if state.only_constants and not facts.fixed:
                 facts = JavaTaint(tainted=True)
             self._known_facts[key] = (facts, state)
         return self._known_facts[key][0]
+
+    def _is_only_a_guess(self, node, state: JavaFlowState) -> bool:
+        """Whether this walk needs more to take ``node`` for request data."""
+        return self.follows_parameter and self.guesses.is_guess(node, state)
 
     def _name_facts(self, node, state: JavaFlowState) -> JavaTaint:
         name = self._text(node)
@@ -3140,11 +3171,12 @@ class JavaSecurityFlowAnalyzer:
         )
 
     def _is_open_text(self, arg, state: JavaFlowState) -> bool:
-        """Whether request data can change the query ``arg``. Where the data is
-        read in the same method, any text in the query is reported."""
+        """Whether request data can change the query ``arg``."""
         if not self._expr_facts(arg, state).tainted:
             return False
-        return not (self.follows_parameter and self.limited.is_safe_query(arg, state))
+        if self.follows_parameter:
+            return not self.limited.is_safe_query(arg, state)
+        return self.limited.is_open_query(arg, state)
 
     def _args_tainted(self, args: list, state: JavaFlowState) -> bool:
         return any(self._expr_facts(arg, state).tainted for arg in args)

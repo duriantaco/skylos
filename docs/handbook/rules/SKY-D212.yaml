@@ -227,6 +227,15 @@ how_skylos_decides:
     function's parameter stays in the report as a review item that is not
     listed and does not fail a gate. A request value passed to a helper in
     the same file is reported at that call.
+  - >-
+    Java: `Runtime.exec()` and `ProcessBuilder` are reported when request
+    data is the program, is code for a shell or an interpreter
+    (`sh -c`, `cmd /c`, `python -c`), or reaches a program that runs its
+    arguments (`ssh`, `xargs`, `find -exec`). Further arguments of a fixed
+    program (`new ProcessBuilder("ls", x)`) are not, since no shell reads
+    them. In a command text (`"ls " + x`), one word of letters, digits and
+    `_` is accepted as an argument. SKY-D203 still lists each `Runtime.exec()`
+    call.
 
 source_refs:
   - path: skylos/rules/danger/danger_cmd/cmd_flow.py
@@ -253,6 +262,8 @@ source_refs:
     symbol: "_GO_RULE_REMAP"
   - path: test/test_cmd_injection.py
     symbol: "def test_exec_family_flags_tainted_program_or_shell_script"
+  - path: skylos/visitors/languages/java/commands.py
+    symbol: "class Commands"
   - path: skylos/visitors/languages/rust/danger.py
     symbol: "_REVIEW_MESSAGES = {"
     note: Rust operator input becomes an unlisted review item.

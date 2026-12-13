@@ -116,11 +116,33 @@ class StoredValues:
 
     def _append(self, name: str, call, state) -> None:
         analyzer = self._analyzer
-        if not analyzer._args_tainted(analyzer._call_args(call), state):
+        args = analyzer._call_args(call)
+        if not analyzer._args_tainted(args, state):
             return
+        is_limited = name in state.word_vars or name not in state.tainted_vars
+        adds_words = all(analyzer.limited.is_made_of_words(arg, state) for arg in args)
+        if is_limited and adds_words and self._is_only_built_here(call):
+            state.word_vars.add(name)
+        else:
+            state.word_vars.discard(name)
         self._taint(name, state)
         if analyzer._call_name(call) == "insert":
             state.fixed_host_vars.discard(name)
+
+    def _is_only_built_here(self, call) -> bool:
+        """Whether no other code gets the builder and could add to it."""
+        node = call
+        while node.type == "method_invocation":
+            node = self._analyzer._strip_parentheses(node.child_by_field_name("object"))
+        bindings = self._analyzer.values.bindings
+        binding = bindings.binding(node)
+        return binding is not None and all(
+            mention.parent.type == "method_invocation"
+            and self._analyzer._same_node(
+                mention.parent.child_by_field_name("object"), mention.node
+            )
+            for mention in bindings.mentions(binding)
+        )
 
     def _taint(self, name: str, state) -> None:
         state.tainted_vars.add(name)
