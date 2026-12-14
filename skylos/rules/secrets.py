@@ -427,6 +427,9 @@ _MAX_SECRET_DECODE_CANDIDATES = 4_096
 # shorter decoded layer cannot decode further into one.
 _MIN_DECODED_SIGNATURE_CHARS = 12
 _MAX_SECRET_DECODE_BYTES = 2 * 1024 * 1024
+# Minified assets can put an entire document on one line. Allow a long
+# line up to one eighth of the file budget without raising the file cap.
+_MAX_SECRET_DECODE_LINE_BYTES = _MAX_SECRET_DECODE_BYTES // 8
 _AWS_SECRET_LITERAL = re.compile(
     r"(?<![A-Za-z0-9_])(?P<key_quote>['\"]?)"
     r"(?i:aws_secret_access_key)(?P=key_quote)\s*[:=]\s*"
@@ -5466,12 +5469,14 @@ def scan_ctx(
             decode_candidates_left > 0
             or "secret_decode_candidate_count_limit" not in decode_diagnostics
         ):
+            line_limit = min(_MAX_SECRET_DECODE_LINE_BYTES, max(65_536, len(line_content)))
             decoded = decode_provider_views(
                 line_content,
                 provider_prefixes=_DECODE_PROVIDER_PREFIXES,
                 include_record_escapes=True,
                 max_candidates=min(128, decode_candidates_left),
-                max_decoded_bytes=min(65_536, decode_bytes_left),
+                max_candidate_chars=line_limit,
+                max_decoded_bytes=min(line_limit, decode_bytes_left),
                 min_decoded_chars=_MIN_DECODED_SIGNATURE_CHARS,
             )
             decode_candidates_left = max(
