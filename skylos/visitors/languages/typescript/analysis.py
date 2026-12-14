@@ -52,6 +52,7 @@ from skylos.deadcode.confidence import (
     file_finding_confidence,
 )
 
+from .claude_plugins import plugin_hook_modules
 from .conventions import convention_reason, is_dev_convention_file
 from .site_generators import (
     docusaurus_site_root,
@@ -2039,6 +2040,19 @@ def _iter_entry_discoveries(
             )
         )
 
+    if project_root:
+        for entry_file in sorted(plugin_hook_modules(ts_files, project_root)):
+            if entry_file in ts_files:
+                reason = "plugin-hook-module"
+                discoveries.append(
+                    _TsEntryDiscovery(
+                        entry_file,
+                        "config",
+                        reason,
+                        _classify_entry_scope(entry_file, "config", reason),
+                    )
+                )
+
     if not project_root and workspace_inventory is None:
         return discoveries
 
@@ -2716,7 +2730,7 @@ def discover_ts_bundle_entry_files(
     workspace_inventory=None,
     exclude_folders=None,
 ) -> set[str]:
-    """Files a package script's esbuild build names as entry points."""
+    """Files an esbuild script bundles or a plugin hooks file loads by name."""
     exclude_root = _resolve_exclude_root(files, project_root)
     ts_files = {
         os.path.realpath(str(f))
@@ -2734,7 +2748,8 @@ def discover_ts_bundle_entry_files(
             workspace_inventory=workspace_inventory,
             exclude_folders=exclude_folders,
         )
-        if discovery.reason == "esbuild-derived-root" and discovery.file in ts_files
+        if discovery.reason in {"esbuild-derived-root", "plugin-hook-module"}
+        and discovery.file in ts_files
     }
 
 
