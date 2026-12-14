@@ -122,6 +122,12 @@ def test_local_type_exported_by_a_specifier_is_reported_on_the_specifier(tmp_pat
         'import { type Wanted } from "./lib";\nlet w: Wanted;\nconsole.log(w);\n',
         'import * as lib from "./lib";\nlet w: lib.Wanted;\nconsole.log(w);\n',
         'type W = import("./lib").Wanted;\nlet w: W;\nconsole.log(w);\n',
+        'export const value = "text" as /* check */ import("./lib").Wanted;\n',
+        'export const value = "text" satisfies import("./lib").Wanted;\n',
+        'export function check(x: unknown): x is import("./lib").Wanted { return typeof x === "string"; }\n',
+        'declare const Factory: new () => import("./lib").Wanted;\nconsole.log(new Factory());\n',
+        'const counts: { [key in import("./lib").Wanted]: number } = {};\nconsole.log(counts);\n',
+        'const names: { [key in string as import("./lib").Wanted]: number } = {};\nconsole.log(names);\n',
     ],
 )
 def test_requested_type_is_not_reported(tmp_path, consumer):
@@ -136,10 +142,27 @@ def test_requested_type_is_not_reported(tmp_path, consumer):
     assert _types(_scan(tmp_path)) == {("lib.ts", 2, "Spare")}
 
 
+def test_inline_type_and_runtime_import_of_same_module_on_one_line(tmp_path):
+    _project(
+        tmp_path,
+        {
+            "src/lib.ts": (
+                "export interface Api { count: number }\n"
+                "export type Spare = number;\n"
+                "export const count = 1;\n"
+            ),
+            "src/main.ts": 'export async function load() { return await import("./lib") as import("./lib").Api; }\n',
+        },
+    )
+    assert _types(_scan(tmp_path)) == {("lib.ts", 2, "Spare")}
+
+
 @pytest.mark.parametrize(
     "consumer",
     [
         'import("./lib").then((module) => console.log(module));\n',
+        'export const then = import("./lib").then as unknown;\n',
+        'export const then = import("./lib").then satisfies Function;\n',
         'import * as lib from "./lib";\ndeclare function register(value: object): void;\nregister(lib);\n',
         'const lib = require("./lib");\nconsole.log(lib);\n',
     ],

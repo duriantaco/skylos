@@ -375,3 +375,65 @@ def test_local_export_binding_shadows_forwarded_binding(tmp_path):
         "export function chosen() {}\nexport function spare() {}",
     )
     assert _provider_unused(_scan(tmp_path), "library.mjs") == {"chosen", "spare"}
+
+
+@pytest.mark.parametrize("extension", ["js", "ts"])
+@pytest.mark.parametrize(
+    ("consumer", "forward"),
+    [
+        ('import {"active" as start} from "./library"; start();', None),
+        (
+            'import {start} from "./barrel"; start();',
+            'export {"active" as start, retired} from "./library";',
+        ),
+        (
+            'import {"start" as launch} from "./barrel"; launch();',
+            "export {active as 'start', retired} from './library';",
+        ),
+    ],
+)
+def test_quoted_module_names_select_the_source_binding(
+    tmp_path, extension, consumer, forward
+):
+    _write(tmp_path, "package.json", '{"private":true,"type":"module"}')
+    _write(tmp_path, f"index.{extension}", consumer)
+    if forward:
+        _write(tmp_path, f"barrel.{extension}", forward)
+    _write(
+        tmp_path,
+        f"library.{extension}",
+        "export function active() {}\nexport function retired() {}\n",
+    )
+    result = _scan(tmp_path)
+    assert _provider_unused(result, f"library.{extension}") == {"retired"}
+    if forward:
+        assert _provider_unused(result, f"barrel.{extension}") == {"retired"}
+
+
+def test_quoted_module_name_is_not_a_wildcard(tmp_path):
+    _write(tmp_path, "package.json", '{"private":true,"type":"module"}')
+    _write(tmp_path, "index.js", 'import {"*" as pick} from "./library"; pick();')
+    _write(
+        tmp_path,
+        "library.js",
+        'function active() {} export {active as "*"}; export function retired() {}',
+    )
+    assert _provider_unused(_scan(tmp_path), "library.js") == {"retired"}
+
+
+@pytest.mark.parametrize(
+    "annotation", ["Live", "Live[]", "Promise<Live>", "Live | null", "{value: Live}"]
+)
+def test_quoted_jsdoc_type_is_not_a_dead_import(tmp_path, annotation):
+    _write(tmp_path, "package.json", '{"private":true,"type":"module"}')
+    _write(
+        tmp_path,
+        "index.js",
+        'import {"Active" as Live} from "./library.js";\n'
+        f"/** @type {{{annotation}}} */\n"
+        "export let current;\n",
+    )
+    _write(tmp_path, "library.js", "export class Active {}\nexport class Spare {}\n")
+    result = _scan(tmp_path)
+    assert not result["unused_imports"]
+    assert _provider_unused(result, "library.js") == {"Spare"}

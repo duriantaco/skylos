@@ -10,7 +10,7 @@ from pathlib import Path
 import tree_sitter_typescript as tsts
 from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
-from skylos.core.js_ast import call_arguments, first_call_argument
+from skylos.core.js_ast import call_arguments, first_call_argument, string_literal_value
 from skylos.core.source_encoding import decode_ecmascript_source
 from skylos.visitors.base import Definition
 from skylos.visitors.languages.typescript.eager_effects import (
@@ -1697,6 +1697,15 @@ class TypeScriptCore:
             )
         return self._namespace_reads
 
+    def _module_export_name(self, node) -> str:
+        # ModuleExportName accepts quoted identifiers. Preserve arbitrary
+        # strings that would collide with the graph's "*" or " as " syntax.
+        if node.type == "string":
+            name = string_literal_value(self.source, node)
+            if name and name.replace("$", "_").isidentifier():
+                return name
+        return self._get_text(node)
+
     def _extract_import_names_from_stmt(self, import_stmt) -> list[str]:
         names = []
         for child in import_stmt.children:
@@ -1708,9 +1717,9 @@ class TypeScriptCore:
                                 name_node = spec.child_by_field_name("name")
                                 alias_node = spec.child_by_field_name("alias")
                                 if name_node:
-                                    name_text = self._get_text(name_node)
+                                    name_text = self._module_export_name(name_node)
                                     if alias_node:
-                                        alias_text = self._get_text(alias_node)
+                                        alias_text = self._module_export_name(alias_node)
                                         names.append(f"{name_text} as {alias_text}")
                                     else:
                                         names.append(name_text)
@@ -1751,9 +1760,9 @@ class TypeScriptCore:
                         name_node = spec.child_by_field_name("name")
                         alias_node = spec.child_by_field_name("alias")
                         if name_node:
-                            name_text = self._get_text(name_node)
+                            name_text = self._module_export_name(name_node)
                             if alias_node:
-                                alias_text = self._get_text(alias_node)
+                                alias_text = self._module_export_name(alias_node)
                                 names.append(f"{name_text} as {alias_text}")
                             else:
                                 names.append(name_text)

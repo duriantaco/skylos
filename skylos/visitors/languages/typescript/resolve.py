@@ -387,45 +387,26 @@ def _candidate_package_targets(target: str) -> list[str]:
     )
 
 
-def _package_target_variants(base_target: str) -> list[str]:
-    candidates = [base_target]
+# Matching TypeScript sources and, separately, cross-format fallbacks.
+_JS_SOURCE_VARIANTS = {
+    ".js": ((".ts", ".tsx"), (".mts", ".cts", ".jsx")),
+    ".jsx": ((".tsx",), (".js",)),
+    ".mjs": ((".mts",), (".cts", ".ts", ".tsx", ".js", ".jsx")),
+    ".cjs": ((".cts",), (".mts", ".ts", ".tsx", ".js", ".jsx")),
+}
 
+
+def _package_target_variants(base_target: str, *, source_first=False) -> list[str]:
     if base_target.endswith(".d.ts"):
-        base_no_dts = base_target[: -len(".d.ts")]
-        candidates.extend(
-            [
-                base_no_dts + ".ts",
-                base_no_dts + ".tsx",
-                base_no_dts + ".js",
-                base_no_dts + ".jsx",
-            ]
-        )
-    elif base_target.endswith(".js"):
-        candidates.extend(
-            [
-                base_target[:-3] + ".ts",
-                base_target[:-3] + ".tsx",
-                base_target[:-3] + ".mts",
-                base_target[:-3] + ".cts",
-                base_target[:-3] + ".jsx",
-            ]
-        )
-    elif base_target.endswith(".jsx"):
-        candidates.extend([base_target[:-4] + ".tsx", base_target[:-4] + ".js"])
-    elif base_target.endswith(".mjs") or base_target.endswith(".cjs"):
-        base_no_ext = base_target.rsplit(".", 1)[0]
-        candidates.extend(
-            [
-                base_no_ext + ".mts",
-                base_no_ext + ".cts",
-                base_no_ext + ".ts",
-                base_no_ext + ".tsx",
-                base_no_ext + ".js",
-                base_no_ext + ".jsx",
-            ]
-        )
+        stem = base_target[:-5]
+        return [base_target, *(stem + ext for ext in (".ts", ".tsx", ".js", ".jsx"))]
 
-    return candidates
+    stem, extension = os.path.splitext(base_target)
+    if extension not in _JS_SOURCE_VARIANTS:
+        return [base_target]
+    sources, fallbacks = _JS_SOURCE_VARIANTS[extension]
+    preferred = (*sources, extension) if source_first else (extension, *sources)
+    return [stem + ext for ext in (*preferred, *fallbacks)]
 
 
 def _resolve_path_target(base_dir: str, target: str) -> str | None:

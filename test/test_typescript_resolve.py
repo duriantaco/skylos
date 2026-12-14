@@ -1023,3 +1023,35 @@ def test_tsconfig_extends_supports_node_modules_package_paths(tmp_path):
     resolver = MonorepoResolver(str(tmp_path))
 
     assert resolver.resolve("@shared/utils/format", str(importer)) == str(target)
+
+
+@pytest.mark.parametrize(
+    ("requested", "selected", "sibling"),
+    [
+        ("helpers.cjs", "helpers.cts", "helpers.mts"),
+        ("helpers.mjs", "helpers.mts", "helpers.cts"),
+        ("helpers.cjs", "helpers.cjs", "helpers.js"),
+        ("helpers.mjs", "helpers.mjs", "helpers.js"),
+        ("helpers.js", "helpers.js", "helpers.mts"),
+        ("helpers.jsx", "helpers.jsx", "helpers.js"),
+    ],
+)
+@pytest.mark.parametrize("alias", [False, True])
+def test_module_format_distinguishes_same_stem_files(
+    tmp_path, requested, selected, sibling, alias
+):
+    entry = tmp_path / "index.ts"
+    specifier = f"@app/{requested}" if alias else f"./{requested}"
+    _write(entry, f'import {{ run }} from "{specifier}"; run();')
+    if alias:
+        _write_alias(tmp_path / "tsconfig.json", "@app/*", "./*")
+    for filename in (selected, sibling):
+        _write(tmp_path / filename, "export function run() {}")
+
+    imports = {str(entry): [{"source": specifier, "names": ["run"], "line": 1}]}
+    consumed, _, importers = build_ts_import_graph(
+        imports, {}, MonorepoResolver(str(tmp_path))
+    )
+
+    assert consumed == {str(tmp_path / selected): {"run"}}
+    assert importers == {str(tmp_path / selected): {str(entry)}}
