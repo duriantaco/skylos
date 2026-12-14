@@ -414,3 +414,67 @@ def test_comparison_rejects_swapped_passing_labels(kind, tmp_path, monkeypatch):
     before = report("first")
     assert compare(kind, before, before)[0]
     assert not compare(kind, before, report("second"))[0]
+
+
+@pytest.mark.parametrize("kind", ["dead_code", "security"])
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("case_count", True),
+        ("scored_case_count", 1.0),
+        ("unscored_case_count", False),
+        ("skipped_case_count", False),
+        ("pass_count", 1.0),
+        ("failure_count", False),
+        ("scanner", None),
+        ("scanner", " "),
+        ("metrics_scoped_to_scored_cases", False),
+    ],
+)
+def test_invalid_summary_rejected_even_when_both_sides_match(kind, key, value):
+    report = _summary(kind, _case(kind, "one"))
+    report[key] = value
+    assert not compare(kind, report, report)[0]
+
+
+@pytest.mark.parametrize("kind", ["dead_code", "security"])
+def test_exact_aggregate_counts_and_nonblank_case_identity(kind):
+    case = _case(kind, "one")
+    base = _summary(kind, case)
+    current = _summary(kind, case)
+    current["metrics_scoped_to_scored_cases"] = True
+    assert compare(kind, base, current)[0]
+    current["counts"]["false_negatives"] = False
+    assert not compare(kind, base, current)[0]
+    assert not compare(kind, current, base)[0]
+    invalid = _summary(kind, {**case, "expectation_digest": " "})
+    assert not compare(kind, invalid, invalid)[0]
+
+
+@pytest.mark.parametrize(
+    "changes", [{"unlabeled_finding_count": False}, {"unlabeled_findings": ["extra"]}]
+)
+def test_strict_label_coverage_matches_reported_count(changes):
+    case = _case("dead_code", "one")
+    base = _summary("dead_code", case)
+    other = _summary("dead_code", {**case, **changes})
+    assert not compare("dead_code", base, other)[0]
+    assert not compare("dead_code", other, base)[0]
+
+
+@pytest.mark.parametrize(
+    ("kind", "wrong_field"),
+    [("security", "findings_by_kind"), ("dead_code", "findings_by_category")],
+)
+def test_case_from_other_benchmark_does_not_pass_with_equal_totals(kind, wrong_field):
+    case = {**_case(kind, "one"), wrong_field: {}}
+    report = _summary(kind, case)
+    assert not compare(kind, report, report)[0]
+
+
+def test_strict_label_sample_can_be_shorter_than_the_total():
+    extra = [f"example{i}" for i in range(51)]
+    case = _case("dead_code", "one", extra=extra)
+    case["unlabeled_findings"] = extra[:50]
+    report = _summary("dead_code", case)
+    assert compare("dead_code", report, report)[0]

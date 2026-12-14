@@ -368,14 +368,25 @@ def _failure_keys(case, kind, strict):
         or modes[unexpected] + modes["strict_labels"] != case["false_positives"]
     ):
         raise ValueError(f"failure counts disagree for {case['id']}")
-    if strict and modes["strict_labels"] != case["unlabeled_finding_count"]:
-        raise ValueError(f"incomplete strict labels for {case['id']}")
+    if strict:
+        count = case["unlabeled_finding_count"]
+        if type(count) is not int or count != modes["strict_labels"]:
+            raise ValueError(f"incomplete strict labels for {case['id']}")
+        if "unlabeled_findings" in case:
+            # The runner keeps a bounded sample even when more items were scored.
+            extras = case["unlabeled_findings"]
+            if not isinstance(extras, list) or len(extras) > count:
+                raise ValueError(f"inconsistent unlabeled count for {case['id']}")
     return keys, modes["strict_labels"]
 
 
 def _check_summary(summary, kind, cases):
     if not isinstance(cases, list) or not cases:
         raise ValueError("no cases")
+    if not isinstance(summary["scanner"], str) or not summary["scanner"].strip():
+        raise ValueError("missing scanner identity")
+    if summary.get("metrics_scoped_to_scored_cases", True) is not True:
+        raise ValueError("metrics are not scoped to scored cases")
     if kind == "dead_code" and type(summary["strict_labels"]) is not bool:
         raise ValueError("missing strict label setting")
     if kind == "security" and "strict_labels" in summary:
@@ -391,21 +402,26 @@ def _check_summary(summary, kind, cases):
         "pass_count": sum(not c["failures"] for c in cases),
         "counts": {k: sum(c[k] for c in cases) for k in _COUNTS},
     }
+    # JSON booleans and floats can compare equal to integer totals in Python.
     for key, expected in required.items():
-        if summary[key] != expected:
+        if type(summary[key]) is not type(expected) or summary[key] != expected:
             raise ValueError(f"incomplete or inconsistent {kind} summary ({key})")
+    if any(type(summary["counts"][key]) is not int for key in _COUNTS):
+        raise ValueError(f"invalid aggregate counts in {kind} summary")
 
 
 def _scored_cases(summary, kind):
     cases = summary["cases"]
     _check_summary(summary, kind, cases)
     indexed = {}
+    wrong_field = "findings_by_kind" if kind == "security" else "findings_by_category"
     for case in cases:
         name = case["id"]
         if not isinstance(name, str) or not name.strip() or name in indexed:
             raise ValueError(f"invalid or duplicate case {name}")
         if (
-            case["analysis_status"] != "complete"
+            wrong_field in case
+            or case["analysis_status"] != "complete"
             or case["scored"] is not True
             or case["analysis_issues"] != []
             or not isinstance(case["failures"], list)
@@ -421,7 +437,7 @@ def _scored_cases(summary, kind):
         if not any(labels):
             raise ValueError(f"no scored labels for {name}")
         digest = case["expectation_digest"]
-        if not isinstance(digest, str) or not digest:
+        if not isinstance(digest, str) or not digest.strip():
             raise ValueError(f"missing expectation digest for {name}")
         indexed[name] = (labels, keys, case.get("symbol_identity"), digest)
     return indexed
