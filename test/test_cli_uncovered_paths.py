@@ -1,7 +1,7 @@
 import json
 import sys
 import pytest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, mock_open, patch
 from rich.panel import Panel
 
 import skylos.cli as cli
@@ -730,7 +730,7 @@ def test_main_trace_runs_python_c_script(tmp_path, monkeypatch):
 
 def test_remove_unused_import_returns_false_when_no_change():
     with (
-        patch("pathlib.Path.read_text", return_value="import os\n"),
+        patch("pathlib.Path.open", mock_open(read_data="import os\n")),
         patch("pathlib.Path.write_text") as mock_write,
         patch("skylos.cli.remove_unused_import_cst", return_value=("SAME", False)),
     ):
@@ -742,7 +742,7 @@ def test_remove_unused_import_returns_false_when_no_change():
 
 def test_remove_unused_function_returns_false_when_no_change():
     with (
-        patch("pathlib.Path.read_text", return_value="def f():\n    pass\n"),
+        patch("pathlib.Path.open", mock_open(read_data="def f():\n    pass\n")),
         patch("pathlib.Path.write_text") as mock_write,
         patch("skylos.cli.remove_unused_function_cst", return_value=("SAME", False)),
     ):
@@ -754,7 +754,7 @@ def test_remove_unused_function_returns_false_when_no_change():
 
 def test_comment_out_unused_import_returns_false_when_no_change():
     with (
-        patch("pathlib.Path.read_text", return_value="import os\n"),
+        patch("pathlib.Path.open", mock_open(read_data="import os\n")),
         patch("pathlib.Path.write_text") as mock_write,
         patch("skylos.cli.comment_out_unused_import_cst", return_value=("SAME", False)),
     ):
@@ -766,19 +766,19 @@ def test_comment_out_unused_import_returns_false_when_no_change():
 
 def test_comment_out_unused_import_writes_when_changed():
     with (
-        patch("pathlib.Path.read_text", return_value="import os\n"),
+        patch("pathlib.Path.open", mock_open(read_data="import os\n")),
         patch("pathlib.Path.write_text") as mock_write,
         patch("skylos.cli.comment_out_unused_import_cst", return_value=("NEW", True)),
     ):
         ok = cli.comment_out_unused_import("x.py", "os", 1, marker="M")
 
     assert ok is True
-    mock_write.assert_called_once_with("NEW", encoding="utf-8")
+    mock_write.assert_called_once_with("NEW", encoding="utf-8", newline="")
 
 
 def test_comment_out_unused_function_returns_false_when_no_change():
     with (
-        patch("pathlib.Path.read_text", return_value="def f():\n    pass\n"),
+        patch("pathlib.Path.open", mock_open(read_data="def f():\n    pass\n")),
         patch("pathlib.Path.write_text") as mock_write,
         patch(
             "skylos.cli.comment_out_unused_function_cst", return_value=("SAME", False)
@@ -792,14 +792,14 @@ def test_comment_out_unused_function_returns_false_when_no_change():
 
 def test_comment_out_unused_function_writes_when_changed():
     with (
-        patch("pathlib.Path.read_text", return_value="def f():\n    pass\n"),
+        patch("pathlib.Path.open", mock_open(read_data="def f():\n    pass\n")),
         patch("pathlib.Path.write_text") as mock_write,
         patch("skylos.cli.comment_out_unused_function_cst", return_value=("NEW", True)),
     ):
         ok = cli.comment_out_unused_function("x.py", "f", 1, marker="M")
 
     assert ok is True
-    mock_write.assert_called_once_with("NEW", encoding="utf-8")
+    mock_write.assert_called_once_with("NEW", encoding="utf-8", newline="")
 
 
 @pytest.fixture

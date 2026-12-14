@@ -6,7 +6,7 @@ from copy import deepcopy
 import pytest
 import json
 import logging
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, mock_open, patch
 import sys
 import types
 from rich.console import Console
@@ -194,7 +194,7 @@ def main():
 """
 
         with (
-            patch("pathlib.Path.read_text", return_value=content) as mock_read,
+            patch("pathlib.Path.open", mock_open(read_data=content)) as mock_read,
             patch("pathlib.Path.write_text") as mock_write,
             patch(
                 "skylos.cli.remove_unused_import_cst", return_value=("NEW_CODE", True)
@@ -205,13 +205,13 @@ def main():
             assert result is True
             mock_read.assert_called_once()
             mock_codemod.assert_called_once()
-            mock_write.assert_called_once_with("NEW_CODE", encoding="utf-8")
+            mock_write.assert_called_once_with("NEW_CODE", encoding="utf-8", newline="")
 
     def test_remove_from_multi_import(self):
         content = "import os, sys, json\n"
 
         with (
-            patch("pathlib.Path.read_text", return_value=content),
+            patch("pathlib.Path.open", mock_open(read_data=content)),
             patch("pathlib.Path.write_text") as mock_write,
             patch("skylos.cli.remove_unused_import_cst", return_value=("X", True)),
         ):
@@ -224,7 +224,7 @@ def main():
         content = "from collections import defaultdict, Counter\n"
 
         with (
-            patch("pathlib.Path.read_text", return_value=content),
+            patch("pathlib.Path.open", mock_open(read_data=content)),
             patch("pathlib.Path.write_text") as mock_write,
             patch("skylos.cli.remove_unused_import_cst", return_value=("X", True)),
         ):
@@ -237,19 +237,19 @@ def main():
         content = "from collections import defaultdict\n"
 
         with (
-            patch("pathlib.Path.read_text", return_value=content),
+            patch("pathlib.Path.open", mock_open(read_data=content)),
             patch("pathlib.Path.write_text") as mock_write,
             patch("skylos.cli.remove_unused_import_cst", return_value=("", True)),
         ):
             result = remove_unused_import("test.py", "defaultdict", 1)
 
             assert result is True
-            mock_write.assert_called_once_with("", encoding="utf-8")
+            mock_write.assert_called_once_with("", encoding="utf-8", newline="")
 
     def test_remove_import_file_error(self):
         """handling file errors when removing imports."""
         with patch(
-            "pathlib.Path.read_text", side_effect=FileNotFoundError("File not found")
+            "pathlib.Path.open", side_effect=FileNotFoundError("File not found")
         ):
             result = remove_unused_import("nonexistent.py", "os", 1)
             assert result is False
@@ -269,7 +269,7 @@ def another_function():
 """
 
         with (
-            patch("pathlib.Path.read_text", return_value=content),
+            patch("pathlib.Path.open", mock_open(read_data=content)),
             patch("pathlib.Path.write_text") as mock_write,
             patch(
                 "skylos.cli.remove_unused_function_cst",
@@ -279,7 +279,9 @@ def another_function():
             result = remove_unused_function("test.py", "unused_function", 4)
 
         assert result is True
-        mock_write.assert_called_once_with("NEW_FUNC_CODE", encoding="utf-8")
+        mock_write.assert_called_once_with(
+            "NEW_FUNC_CODE", encoding="utf-8", newline=""
+        )
 
     def test_remove_function_with_decorators(self):
         """removing function with decorators."""
@@ -290,7 +292,7 @@ def unused_function():
 """
 
         with (
-            patch("pathlib.Path.read_text", return_value=content),
+            patch("pathlib.Path.open", mock_open(read_data=content)),
             patch("pathlib.Path.write_text") as mock_write,
             patch("skylos.cli.remove_unused_function_cst", return_value=("X", True)),
         ):
@@ -301,13 +303,13 @@ def unused_function():
 
     def test_remove_function_file_error(self):
         with patch(
-            "pathlib.Path.read_text", side_effect=FileNotFoundError("File not found")
+            "pathlib.Path.open", side_effect=FileNotFoundError("File not found")
         ):
             result = remove_unused_function("nonexistent.py", "func", 1)
             assert result is False
 
     def test_remove_function_parse_error(self):
-        with patch("pathlib.Path.read_text", side_effect=SyntaxError("Invalid syntax")):
+        with patch("pathlib.Path.open", side_effect=SyntaxError("Invalid syntax")):
             result = remove_unused_function("test.py", "func", 1)
             assert result is False
 
@@ -1395,7 +1397,7 @@ def test_main_unknown_selected_rule_exits_two(monkeypatch, capsys):
 
 def test_comment_out_unused_import_handles_exception_and_returns_false():
     with (
-        patch("pathlib.Path.read_text", return_value="import os\n"),
+        patch("pathlib.Path.open", mock_open(read_data="import os\n")),
         patch(
             "skylos.cli.comment_out_unused_import_cst", side_effect=RuntimeError("boom")
         ),
@@ -1411,7 +1413,7 @@ def test_comment_out_unused_import_handles_exception_and_returns_false():
 
 def test_comment_out_unused_function_handles_exception_and_returns_false():
     with (
-        patch("pathlib.Path.read_text", return_value="def f():\n    pass\n"),
+        patch("pathlib.Path.open", mock_open(read_data="def f():\n    pass\n")),
         patch(
             "skylos.cli.comment_out_unused_function_cst",
             side_effect=RuntimeError("boom"),
@@ -1450,6 +1452,28 @@ def test_remove_unused_import_refuses_file_outside_root(tmp_path):
 
     assert ok is False
     assert outside.read_text(encoding="utf-8") == "import os\n"
+
+
+@pytest.mark.parametrize(
+    ("edit", "name", "line"),
+    [
+        (cli.remove_unused_import, "os", 1),
+        (cli.comment_out_unused_import, "os", 1),
+        (cli.remove_unused_function, "old", 4),
+        (cli.comment_out_unused_function, "old", 4),
+    ],
+)
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_dead_code_edits_keep_line_endings(tmp_path, edit, name, line, newline):
+    target = tmp_path / "sample.py"
+    lines = [b"import os", b"import sys", b"", b"def old():", b"    return 1", b""]
+    target.write_bytes(newline.join(lines))
+
+    assert edit(target, name, line, root_path=tmp_path) is True
+
+    written = target.read_bytes()
+    assert b"import sys" + newline in written
+    assert written.count(b"\n") == written.count(newline)
 
 
 def test_generate_llm_report_formats_findings_and_defaults_dead_code(tmp_path):
