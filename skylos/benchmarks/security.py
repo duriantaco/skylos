@@ -13,8 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from skylos.analyzer import analyze
-from skylos.benchmarks._analysis_validation import analysis_issues
-
+from skylos.benchmarks._analysis_validation import analysis_issues, expectation_digest
 
 SECURITY_TAXONOMY: dict[str, str] = {
     "sql_injection": "Untrusted data reaches SQL construction or execution.",
@@ -797,6 +796,7 @@ def run_case(
         "analysis_status": "complete",
         "analysis_issues": [],
         "scored": True,
+        "expectation_digest": expectation_digest(case),
         "findings_by_category": findings_by_category,
         "true_positives": tp,
         "false_positives": fp,

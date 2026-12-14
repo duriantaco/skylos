@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from subprocess import CompletedProcess
 
 from skylos.analysis.errors import analysis_result_incomplete
+
+
+def expectation_digest(case: Mapping) -> str:
+    """Bind a comparison to the labels, including expectations that passed."""
+    labels = json.dumps(case.get("expect", {}), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(labels.encode("utf-8")).hexdigest()
 
 
 def validated_cli_report(run: CompletedProcess[str]) -> dict:

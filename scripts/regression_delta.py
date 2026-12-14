@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -147,9 +148,7 @@ def _append_agent_review_new_failures(
     for case_id, failures in sorted(added.items()):
         for failure in sorted(failures):
             failure_type, category, mode, expected = failure
-            lines.append(
-                f"- {case_id}: {failure_type} {mode} {category} -> {expected}"
-            )
+            lines.append(f"- {case_id}: {failure_type} {mode} {category} -> {expected}")
     return True
 
 
@@ -320,9 +319,144 @@ def compare_quality(
     return not failed, lines
 
 
+_COUNTS = ("true_positives", "false_positives", "false_negatives", "true_negatives")
+_MODES = {"dead_code": ("unused", "used"), "security": ("present", "absent")}
+
+
+def _failure_identity(failure, case_id, kind, strict):
+    missed, unexpected = _MODES[kind]
+    mode = failure["mode"]
+    category = failure["category"] if kind == "security" else ""
+    expected = failure["expected"]
+    found = failure["found"]
+    if (
+        failure["case_id"] != case_id
+        or not isinstance(expected, (str, dict))
+        or not expected
+        or not isinstance(found, list)
+        or not all(isinstance(item, str) and item for item in found)
+    ):
+        raise ValueError(f"invalid failure for {case_id}")
+    failure_type = failure["failure_type"]
+    if (failure_type, mode) == ("budget", "max_seconds"):
+        found = []  # The elapsed time varies between runs.
+    elif (failure_type, mode) == ("unlabeled", "strict_labels") and strict:
+        if len(found) != 1:
+            raise ValueError(f"invalid unlabeled finding for {case_id}")
+    elif (
+        failure_type != "expectation"
+        or mode not in (missed, unexpected)
+        or bool(found) != (mode == unexpected)
+    ):
+        raise ValueError(f"invalid failure mode for {case_id}")
+    key = json.dumps([failure_type, category, mode, expected], sort_keys=True)
+    return mode, key, found
+
+
+def _failure_keys(case, kind, strict):
+    """Count failed expectations and individual matches, including duplicates."""
+    missed, unexpected = _MODES[kind]
+    keys = Counter()
+    modes = Counter()
+    for failure in case["failures"]:
+        mode, key, found = _failure_identity(failure, case["id"], kind, strict)
+        modes[mode] += 1
+        keys[key] += 1
+        keys.update(f"{key} matched {item}" for item in found)
+    if (
+        modes[missed] != case["false_negatives"]
+        or modes[unexpected] + modes["strict_labels"] != case["false_positives"]
+    ):
+        raise ValueError(f"failure counts disagree for {case['id']}")
+    if strict and modes["strict_labels"] != case["unlabeled_finding_count"]:
+        raise ValueError(f"incomplete strict labels for {case['id']}")
+    return keys, modes["strict_labels"]
+
+
+def _check_summary(summary, kind, cases):
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("no cases")
+    if kind == "dead_code" and type(summary["strict_labels"]) is not bool:
+        raise ValueError("missing strict label setting")
+    if kind == "security" and "strict_labels" in summary:
+        raise ValueError("expected security summary")
+    required = {
+        "analysis_status": "complete",
+        "case_count": len(cases),
+        "scored_case_count": len(cases),
+        "unscored_case_count": 0,
+        "skipped_case_count": 0,
+        "skipped_cases": [],
+        "failure_count": sum(len(c["failures"]) for c in cases),
+        "pass_count": sum(not c["failures"] for c in cases),
+        "counts": {k: sum(c[k] for c in cases) for k in _COUNTS},
+    }
+    for key, expected in required.items():
+        if summary[key] != expected:
+            raise ValueError(f"incomplete or inconsistent {kind} summary ({key})")
+
+
+def _scored_cases(summary, kind):
+    cases = summary["cases"]
+    _check_summary(summary, kind, cases)
+    indexed = {}
+    for case in cases:
+        name = case["id"]
+        if not isinstance(name, str) or not name.strip() or name in indexed:
+            raise ValueError(f"invalid or duplicate case {name}")
+        if (
+            case["analysis_status"] != "complete"
+            or case["scored"] is not True
+            or case["analysis_issues"] != []
+            or not isinstance(case["failures"], list)
+            or any(type(case[k]) is not int or case[k] < 0 for k in _COUNTS)
+        ):
+            raise ValueError(f"invalid or incomplete case {name}")
+        keys, unlabeled = _failure_keys(case, kind, summary.get("strict_labels"))
+        # Strict extras are false positives but are not negative labels.
+        labels = (
+            case["true_positives"] + case["false_negatives"],
+            case["true_negatives"] + case["false_positives"] - unlabeled,
+        )
+        if not any(labels):
+            raise ValueError(f"no scored labels for {name}")
+        digest = case["expectation_digest"]
+        if not isinstance(digest, str) or not digest:
+            raise ValueError(f"missing expectation digest for {name}")
+        indexed[name] = (labels, keys, case.get("symbol_identity"), digest)
+    return indexed
+
+
+def compare_scored(kind, base, head):
+    try:
+        before = _scored_cases(base, kind)
+        after = _scored_cases(head, kind)
+        if base["scanner"] != head["scanner"] or (
+            kind == "dead_code" and base["strict_labels"] != head["strict_labels"]
+        ):
+            raise ValueError("scanner or strict label setting changed")
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        return False, [f"Cannot compare {kind} summaries. {exc}"]
+    lines = [
+        f"Case set changed for {name}" for name in sorted(before.keys() ^ after.keys())
+    ]
+    for name in sorted(before.keys() & after.keys()):
+        labels, failures, identity, digest = before[name]
+        current, remaining, new_identity, new_digest = after[name]
+        if digest != new_digest or labels != current or identity != new_identity:
+            lines.append(f"Changed labels or symbol identity for {name}")
+        for key, count in sorted((remaining - failures).items()):
+            lines.append(f"Regression in {name} (+{count}) {key}")
+    return not lines, lines or [
+        f"No {kind} regression detected in {len(before)} cases."
+    ]
+
+
 def compare(
     kind: str, base: dict[str, Any], head: dict[str, Any]
 ) -> tuple[bool, list[str]]:
+    if kind in _MODES:
+        return compare_scored(kind, base, head)
     if kind == "agent_review":
         return compare_agent_review(base, head)
     if kind == "corpus":
@@ -337,7 +471,7 @@ def main() -> int:
         description="Compare base and head benchmark JSON outputs for regressions."
     )
     parser.add_argument(
-        "--kind", choices=("agent_review", "corpus", "quality"), required=True
+        "--kind", choices=("agent_review", "corpus", "quality", *_MODES), required=True
     )
     parser.add_argument("--base", required=True, help="Base branch JSON summary.")
     parser.add_argument("--head", required=True, help="Head branch JSON summary.")
