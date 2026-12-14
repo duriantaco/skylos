@@ -39,6 +39,7 @@ from .nextjs import (
 from .resolve import (
     MonorepoResolver,
     _find_nearest_tsconfig,
+    _package_target_variants,
     _parse_tsconfig_references,
     _resolve_path_target,
 )
@@ -214,35 +215,11 @@ def _resolve_ts_module_spelling(
         if resolved is not None:
             return resolved
 
-    candidates: list[str] = []
-    if target.endswith(".js"):
-        candidates.extend(
-            [
-                target[:-3] + ".ts",
-                target[:-3] + ".tsx",
-                target[:-3] + ".mts",
-                target[:-3] + ".cts",
-                target,
-                target[:-3] + ".jsx",
-            ]
-        )
-    elif target.endswith(".jsx"):
-        candidates.extend([target[:-4] + ".tsx", target[:-4] + ".js", target])
-    elif target.endswith((".mjs", ".cjs")):
-        base_no_ext = target.rsplit(".", 1)[0]
-        candidates.extend(
-            [
-                base_no_ext + ".mts",
-                base_no_ext + ".cts",
-                base_no_ext + ".ts",
-                base_no_ext + ".tsx",
-                base_no_ext + ".js",
-                base_no_ext + ".jsx",
-                target,
-            ]
-        )
-    else:
-        candidates.append(target)
+    candidates = (
+        _package_target_variants(target, source_first=True)
+        if target.endswith((".js", ".jsx", ".mjs", ".cjs"))
+        else [target]
+    )
 
     for suffix in _TS_JS_ENTRY_SUFFIXES:
         candidate = target + suffix

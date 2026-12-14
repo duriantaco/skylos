@@ -142,6 +142,7 @@ class SourceVisitor(ast.NodeVisitor):
         self.outside_consumer = False
         self.ignored_load_sites = ignored_load_sites
         self.attribute_names = self._attribute_assignments(module.tree.body, {})
+        self._external_containers: set[ast.AST] = set()
 
     def _protect_binding(
         self, binding: Binding | None, *, retain_class: bool = False
@@ -160,7 +161,31 @@ class SourceVisitor(ast.NodeVisitor):
             )
             destination.update(targets)
 
-    def _protect_value(self, expression: ast.AST, *, retain_class: bool = True) -> None:
+    def _record_external_container(self, value: ast.AST) -> None:
+        """External code may dispatch on a stored instance without spelling a name."""
+        if isinstance(value, ast.Call):
+            value = value.func
+        while isinstance(value, (ast.Attribute, ast.Subscript)):
+            value = value.value
+        if not isinstance(value, ast.Name):
+            return
+        data = self._attribute_expression(value)
+        if not isinstance(data, (ast.List, ast.Dict, ast.Tuple, ast.Set)):
+            return
+        if data in self._external_containers:
+            return
+        self._external_containers.add(data)
+        for item in ast.walk(data):
+            if isinstance(item, ast.Name):
+                binding = self.index.resolve(item, self.module, self.local)
+                if binding and binding[0] in RECEIVER_BINDINGS:
+                    self.graph.external_container_members.update(
+                        self.index.escaped_symbols(binding)
+                    )
+
+    def _protect_value(
+        self, expression: ast.AST, *, retain_class: bool = True, stored: bool = False
+    ) -> None:
         # Result-carrying expressions can hide instances: conditionals,
         # comprehensions, boolean expressions, and callbacks all escape their
         # possible receiver constituents when the whole value escapes.
@@ -172,12 +197,18 @@ class SourceVisitor(ast.NodeVisitor):
             ) in self.ignored_load_sites:
                 continue
             binding = self.index.resolve(part, self.module, self.local)
+            if self.outside_consumer:
+                self._record_external_container(part)
             unbound_method = self._unbound_method(part)
             if unbound_method is not None:
                 # A consumer of an unbound method supplies its own receiver.
                 # Its first parameter is no longer known to be this class.
                 self._unknown_method_receiver(unbound_method)
             if binding and binding[0] in RECEIVER_BINDINGS:
+                if stored:
+                    self.graph.external_container_members.update(
+                        self.index.escaped_symbols(binding)
+                    )
                 self._protect_binding(binding, retain_class=retain_class)
             if isinstance(part, ast.Call):
                 # Calling a method does not by itself pass its receiver as the
@@ -366,8 +397,12 @@ class SourceVisitor(ast.NodeVisitor):
         self._protect_namespace_lookup(node)
         self._mark_unknown_call_receivers(node)
         self.outside_consumer = self._hands_arguments_outside(node.func)
+        # A later mutation is absent from the container's literal initializer.
+        stored = (
+            isinstance(node.func, ast.Attribute) and node.func.attr in _STORING_METHODS
+        )
         for argument in [*node.args, *(kw.value for kw in node.keywords)]:
-            self._protect_value(argument)
+            self._protect_value(argument, stored=stored)
         self.outside_consumer = False
         constructor = self.index.resolve(node.func, self.module, self.local)
         if constructor and constructor[0] == CLASS_BINDING:
@@ -836,9 +871,14 @@ class SourceVisitor(ast.NodeVisitor):
         if value is None:
             return False
         binding = self.index.resolve(value, self.module, self.local)
+        stored = any(isinstance(target, ast.Subscript) for target in targets)
         if not binding or binding[0] not in RECEIVER_BINDINGS:
-            self._protect_value(value, retain_class=False)
+            self._protect_value(value, retain_class=False, stored=stored)
             return False
+        if stored:
+            self.graph.external_container_members.update(
+                self.index.escaped_symbols(binding)
+            )
         # Only stable, direct aliases avoid an escape. Container/attribute
         # storage and unresolved/reassigned targets retain every possible member.
         if not all(

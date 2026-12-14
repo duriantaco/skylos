@@ -24,6 +24,7 @@ type Def struct {
 	TestHelper   bool   `json:"-"`
 	// privateExport marks an exported name that only this tree can import.
 	privateExport bool
+	resultCount   int
 }
 
 type Ref struct {
@@ -207,13 +208,14 @@ func ExtractScoped(root string, sourceFiles map[string]bool) (*Result, error) {
 					}
 
 					result.Defs = append(result.Defs, Def{
-						Name:       qn,
-						Type:       defType,
-						File:       path,
-						Line:       fset.Position(d.Pos()).Line,
-						IsExported: exported,
-						Receiver:   receiver,
-						TestHelper: testHelper,
+						Name:        qn,
+						Type:        defType,
+						File:        path,
+						Line:        fset.Position(d.Pos()).Line,
+						IsExported:  exported,
+						Receiver:    receiver,
+						TestHelper:  testHelper,
+						resultCount: d.Type.Results.NumFields(),
 					})
 
 				case *ast.GenDecl:
