@@ -7,6 +7,7 @@ This helper resolves values only; the handler analyzer supplies request taint.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 
@@ -40,6 +41,9 @@ _WRAPPERS = frozenset(
         "type_assertion",
     }
 )
+_SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "cmd", "powershell", "pwsh"})
+_SCRIPT_FLAGS = frozenset({"/c", "/k", "-command"})
+_POSIX_SCRIPT_FLAG = re.compile(r"-[a-z]*c")
 _UNKNOWN = object()
 _ABSENT = object()
 _COLLECTION_LIMIT = 200_000
@@ -473,19 +477,50 @@ class ShellProcessCalls:
         if not methods:
             return None
         args = self._args(call.child_by_field_name("arguments"))
-        if len(args) < 2:
+        if not args:
             return None
-        second = self._values(args[1])
+        method = sorted(methods)[0]
+        shell_text = self._text_of_enabled_shell(args)
+        return method, shell_text or [args[0], *self._shell_script(args)]
+
+    def _text_of_enabled_shell(self, args) -> list:
+        """Every argument before ``{ shell: true }``, or none without it."""
+        second = self._values(args[1]) if len(args) > 1 else []
         options_at = (
             1
             if second
             and all(v is not None and v.type == "object" for v, _, _ in second)
             else 2
         )
-        if options_at >= len(args):
-            return None
         # Unknown objects alone do not prove an optional shell. A known true
         # or nonempty shell path does; a later explicit false removes it.
-        if True not in self._shell(args[options_at]):
-            return None
-        return sorted(methods)[0], args[:options_at]
+        if options_at >= len(args) or True not in self._shell(args[options_at]):
+            return []
+        return args[:options_at]
+
+    def _shell_script(self, args) -> list:
+        """``ls`` of ``spawn("sh", ["-c", "ls"])``. What follows it is handed to
+        the script as ``$0``, ``$1``, ... and is not run."""
+        programs = [self._string(value) for value, _, _ in self._values(args[0])]
+        if len(args) < 2 or not any(_is_shell(program) for program in programs):
+            return []
+        scripts = []
+        for value, _, _ in self._values(args[1]):
+            if value is not None and value.type == "array":
+                items = self._args(value)
+                scripts.extend(_script_after_flag(items, map(self._string, items)))
+        return scripts
+
+
+def _script_after_flag(items, texts) -> list:
+    for text, script in zip(texts, items[1:]):
+        if text is None or not text.startswith(("-", "/")):
+            return []
+        if text.lower() in _SCRIPT_FLAGS or _POSIX_SCRIPT_FLAG.fullmatch(text):
+            return [script]
+    return []
+
+
+def _is_shell(program: str | None) -> bool:
+    name = re.split(r"[/\\]", program or "")[-1].lower()
+    return name.removesuffix(".exe") in _SHELLS

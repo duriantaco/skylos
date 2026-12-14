@@ -2,7 +2,7 @@ id: SKY-D234
 title: Form or serializer accepts every model field
 family: security
 severity: HIGH
-languages: [Python]
+languages: [Python, PHP]
 gate:
   full: counted
 cwe: [CWE-915]
@@ -11,7 +11,8 @@ what_it_is: >-
   Mass assignment means copying every field a client sends straight onto a
   database record. In Django and Django REST Framework, `fields = "__all__"`
   in a form's or serializer's `Meta` class does exactly that. SKY-D234
-  reports that line.
+  reports that line. In PHP it reports `extract($_GET)`, which turns every
+  request field into a variable.
 
 why_it_matters: >-
   The client chooses which fields to send. A user editing their own profile
@@ -110,6 +111,10 @@ how_skylos_decides:
     `ModelSerializer` or any other class with such a `Meta` is reported.
     `exclude = [...]`, a list such as `fields = ["__all__"]`, an annotated
     assignment and other mass-assignment shapes are not.
+  - >-
+    PHP: `extract()` of a whole `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE` or
+    `$request->all()`, unless `EXTR_SKIP` or a prefix flag keeps the existing
+    variables.
 
 source_refs:
   - path: skylos/rules/danger/danger_access/access_flow.py
@@ -119,6 +124,9 @@ source_refs:
   - path: skylos/rules/danger/danger.py
     symbol: 'if "fields" in source_lower and "__all__" in source_lower:'
     note: the text prefilter that decides whether the check runs.
+
+  - path: skylos/visitors/languages/php/_sinks.py
+    symbol: "def _extract("
 
 fix:
   explanation: >-

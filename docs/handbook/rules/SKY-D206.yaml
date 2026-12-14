@@ -83,10 +83,15 @@ how_skylos_decides:
     In Ruby, reports a resolved `unsafe_load` call with proven input as HIGH
     and a nonliteral value with unknown provenance as a MEDIUM review.
     Literal data and lookalike receivers stay quiet.
+  - >-
+    A Ruby load of `params` in a Rails controller or Sinatra route counts as
+    proven input, also when a helper or another class of the project does the
+    load.
 
 source_refs:
-  - path: skylos/visitors/languages/ruby/security.py
-    symbol: '"rule_id": "SKY-D206"'
+  - path: skylos/visitors/languages/ruby/flow/findings.py
+    symbol: "def _review("
+    note: an unsafe load whose input is not known.
   - path: skylos/rules/danger/calls.py
     symbol: "DANGEROUS_CALLS = {"
     note: the YAML entries.

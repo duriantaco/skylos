@@ -7,7 +7,7 @@ severity_note: >-
   them as LOW, SARIF as level `note` and GitLab as `minor`. A confidence
   score from 0 to 100 decides whether they are listed (60 or more by
   default); a public module-level Python class is capped at 90.
-languages: [Python, TypeScript/JavaScript, Java, Go (types), PHP, Kotlin (private classes), Swift (private and fileprivate types), C#, Dart]
+languages: [Python, TypeScript/JavaScript, Java, Go (types), PHP, Kotlin (private and internal classes), Swift (private and fileprivate types), C#, Dart]
 gate:
   full: counted
   note: >-

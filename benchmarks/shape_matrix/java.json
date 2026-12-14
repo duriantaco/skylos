@@ -1,0 +1,682 @@
+{
+  "language": "java",
+  "file": "src/main/java/app/{cell}/View.java",
+  "extra_files": {
+    "src/main/java/lib/Store.java": "package lib;\n\nimport java.io.*;\nimport java.net.*;\nimport java.sql.*;\n\npublic class Store {\n    private Connection db;\n\n    public int read(String name) throws IOException {\n        return new FileInputStream(name).read();\n    }\n\n    public int fetch(String address) throws IOException {\n        return new URL(address).openStream().read();\n    }\n\n    public void run(String command) throws IOException {\n        new ProcessBuilder(\"sh\", \"-c\", command).start();\n    }\n\n    public void find(String name) throws SQLException {\n        String query = \"SELECT * FROM t WHERE n = '\" + name + \"'\";\n        db.createStatement().executeQuery(query);\n    }\n}\n"
+  },
+  "program": "package app.{cell};\n\nimport java.io.*;\nimport java.net.*;\nimport java.nio.file.*;\nimport java.sql.*;\nimport java.util.*;\nimport javax.servlet.http.*;\nimport lib.Store;\n\npublic class View extends HttpServlet {\n    private static final Set<String> ALLOWED = Set.of(\"a\", \"b\");\n    private static final Map<String, String> COLUMNS = Map.of(\"a\", \"name\", \"b\", \"age\");\n    private static final java.util.regex.Pattern SORT = java.util.regex.Pattern.compile(\"asc|desc\");\n    private static final String TABLE = \"items\";\n    private Connection db;\n    private Store store;\n    private boolean on;\n\n    enum Kind { A, B }\n\n    private void requireWord(String text) {\n        if (!text.matches(\"[a-z_]+\")) {\n            throw new IllegalArgumentException();\n        }\n    }\n\n    @Override\n    protected void doGet(HttpServletRequest r, HttpServletResponse res) throws IOException {\n        try {\n{body}\n        } catch (SQLException e) {\n            throw new IOException(e);\n        }\n    }\n}\n",
+  "indent": "            ",
+  "use_prefix": "",
+  "uses": {
+    "read_file": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "res.getWriter().print(new FileInputStream(x).read());",
+      "not_for": [
+        "number_variable",
+        "long_number"
+      ]
+    },
+    "read_in_folder": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "res.getWriter().print(Files.readString(Paths.get(\"/srv\", x)));",
+      "not_for": [
+        "number_variable",
+        "long_number",
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "canonical_path_checked"
+      ]
+    },
+    "redirect": {
+      "rules": [
+        "SKY-D230"
+      ],
+      "code": "res.sendRedirect(x);",
+      "not_for": [
+        "number_variable",
+        "long_number",
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "canonical_path_checked",
+        "word_checked",
+        "word_checked_by_method",
+        "other_characters_removed"
+      ]
+    },
+    "fetch_url": {
+      "rules": [
+        "SKY-D216"
+      ],
+      "code": "res.getWriter().print(new URL(x).openStream().read());",
+      "not_for": [
+        "number_variable",
+        "long_number",
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "canonical_path_checked",
+        "word_checked",
+        "word_checked_by_method",
+        "other_characters_removed"
+      ]
+    },
+    "run_shell": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "Runtime.getRuntime().exec(new String[] {\"sh\", \"-c\", x});",
+      "not_for": [
+        "number_variable",
+        "long_number",
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "canonical_path_checked",
+        "word_checked",
+        "word_checked_by_method",
+        "other_characters_removed"
+      ]
+    },
+    "run_sql": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "db.createStatement().executeQuery(\"SELECT * FROM t WHERE n = '\" + x + \"'\");",
+      "not_for": [
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "canonical_path_checked",
+        "quotes_removed"
+      ]
+    },
+    "run_sql_order": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "db.createStatement().executeQuery(\"SELECT * FROM t ORDER BY \" + x);",
+      "not_for": [
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "canonical_path_checked"
+      ]
+    },
+    "read_in_other_class": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "store.read(x);",
+      "not_for": [
+        "number_variable",
+        "long_number"
+      ]
+    },
+    "fetch_in_other_class": {
+      "rules": [
+        "SKY-D216"
+      ],
+      "code": "store.fetch(x);",
+      "not_for": [
+        "number_variable",
+        "long_number",
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "canonical_path_checked",
+        "word_checked",
+        "word_checked_by_method",
+        "other_characters_removed"
+      ]
+    },
+    "shell_in_other_class": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "store.run(x);",
+      "not_for": [
+        "number_variable",
+        "long_number",
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "canonical_path_checked",
+        "word_checked",
+        "word_checked_by_method",
+        "other_characters_removed"
+      ]
+    },
+    "sql_in_other_class": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "store.find(x);",
+      "not_for": [
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "canonical_path_checked",
+        "number_variable",
+        "long_number",
+        "quotes_removed"
+      ]
+    },
+    "run_picked_program": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "new ProcessBuilder(x).start();",
+      "not_for": [
+        "number_variable",
+        "long_number",
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "canonical_path_checked",
+        "word_checked",
+        "word_checked_by_method",
+        "other_characters_removed"
+      ]
+    },
+    "run_command_text": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "Runtime.getRuntime().exec(\"ls \" + x);",
+      "not_for": [
+        "number_variable",
+        "long_number",
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "canonical_path_checked"
+      ]
+    }
+  },
+  "shapes": {
+    "direct": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");"
+      ]
+    },
+    "default_when_null": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (x == null) {",
+        "    x = \"d\";",
+        "}"
+      ]
+    },
+    "ternary_default": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\") != null ? r.getParameter(\"v\") : \"d\";"
+      ]
+    },
+    "ternary_on_other_fact": {
+      "report": true,
+      "code": [
+        "String x = on ? r.getParameter(\"v\") : \"d\";"
+      ]
+    },
+    "ternary_wrong_way_round": {
+      "report": true,
+      "code": [
+        "String v = r.getParameter(\"v\");",
+        "String x = !ALLOWED.contains(v) ? v : \"a\";"
+      ]
+    },
+    "set_in_branch": {
+      "report": true,
+      "code": [
+        "String x = \"d\";",
+        "if (on) {",
+        "    x = r.getParameter(\"v\");",
+        "}"
+      ]
+    },
+    "augmented": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "x += \"/b\";"
+      ]
+    },
+    "concatenated": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\") + \"/b\";"
+      ]
+    },
+    "trimmed": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\").trim();"
+      ]
+    },
+    "formatted": {
+      "report": true,
+      "code": [
+        "String x = String.format(\"%s/b\", r.getParameter(\"v\"));"
+      ]
+    },
+    "builder": {
+      "report": true,
+      "code": [
+        "String x = new StringBuilder().append(r.getParameter(\"v\")).append(\"/b\").toString();"
+      ]
+    },
+    "loop_over_values": {
+      "report": true,
+      "code": [
+        "for (String x : r.getParameterValues(\"v\")) {",
+        "    @",
+        "}"
+      ]
+    },
+    "check_only_logs": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (!ALLOWED.contains(x)) {",
+        "    System.out.println(\"unexpected\");",
+        "}"
+      ]
+    },
+    "check_uses_other_branch": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (!ALLOWED.contains(x)) {",
+        "    @",
+        "}"
+      ]
+    },
+    "check_of_other_value": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "String y = r.getParameter(\"w\");",
+        "if (!ALLOWED.contains(y)) {",
+        "    return;",
+        "}"
+      ]
+    },
+    "full_path_not_checked": {
+      "report": true,
+      "code": [
+        "String x = Paths.get(\"/srv\").resolve(r.getParameter(\"v\")).normalize().toString();"
+      ]
+    },
+    "full_path_check_only_logs": {
+      "report": true,
+      "code": [
+        "Path p = Paths.get(\"/srv\").resolve(r.getParameter(\"v\")).normalize();",
+        "if (!p.startsWith(\"/srv\")) {",
+        "    System.out.println(\"unexpected\");",
+        "}",
+        "String x = p.toString();"
+      ]
+    },
+    "switch_keeps_input": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "switch (x) {",
+        "    case \"a\":",
+        "        x = \"name\";",
+        "        break;",
+        "    default:",
+        "        break;",
+        "}"
+      ]
+    },
+    "constant": {
+      "report": false,
+      "code": [
+        "String x = \"d\";"
+      ]
+    },
+    "field_constant": {
+      "report": false,
+      "code": [
+        "String x = TABLE;"
+      ]
+    },
+    "overwritten": {
+      "report": false,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "x = \"d\";"
+      ]
+    },
+    "allowlist_return": {
+      "report": false,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (!ALLOWED.contains(x)) {",
+        "    return;",
+        "}"
+      ]
+    },
+    "allowlist_throw": {
+      "report": false,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (!ALLOWED.contains(x)) {",
+        "    throw new IllegalArgumentException(\"bad\");",
+        "}"
+      ]
+    },
+    "allowlist_inside": {
+      "report": false,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (ALLOWED.contains(x)) {",
+        "    @",
+        "}"
+      ]
+    },
+    "ternary_allowlist": {
+      "report": false,
+      "code": [
+        "String v = r.getParameter(\"v\");",
+        "String x = ALLOWED.contains(v) ? v : \"a\";"
+      ]
+    },
+    "lookup_with_default": {
+      "report": false,
+      "code": [
+        "String x = COLUMNS.getOrDefault(r.getParameter(\"v\"), \"name\");"
+      ]
+    },
+    "switch_to_constants": {
+      "report": false,
+      "code": [
+        "String x;",
+        "switch (r.getParameter(\"v\")) {",
+        "    case \"a\":",
+        "        x = \"name\";",
+        "        break;",
+        "    default:",
+        "        x = \"age\";",
+        "        break;",
+        "}"
+      ]
+    },
+    "switch_expression": {
+      "report": false,
+      "code": [
+        "String x = switch (r.getParameter(\"v\")) {",
+        "    case \"a\" -> \"name\";",
+        "    default -> \"age\";",
+        "};"
+      ]
+    },
+    "number": {
+      "report": false,
+      "code": [
+        "String x = String.valueOf(Integer.parseInt(r.getParameter(\"v\")));"
+      ]
+    },
+    "number_variable": {
+      "report": false,
+      "code": [
+        "int x = Integer.parseInt(r.getParameter(\"v\"));"
+      ]
+    },
+    "long_number": {
+      "report": false,
+      "code": [
+        "long x = Long.parseLong(r.getParameter(\"v\"));"
+      ]
+    },
+    "enum_value": {
+      "report": false,
+      "code": [
+        "String x = Kind.valueOf(r.getParameter(\"v\")).name();"
+      ]
+    },
+    "full_path_checked": {
+      "report": false,
+      "code": [
+        "Path p = Paths.get(\"/srv\").resolve(r.getParameter(\"v\")).normalize();",
+        "if (!p.startsWith(\"/srv\")) {",
+        "    return;",
+        "}",
+        "String x = p.toString();"
+      ]
+    },
+    "canonical_path_checked": {
+      "report": false,
+      "code": [
+        "String x = new File(\"/srv\", r.getParameter(\"v\")).getCanonicalPath();",
+        "if (!x.startsWith(\"/srv/\")) {",
+        "    throw new SecurityException(\"bad\");",
+        "}"
+      ]
+    },
+    "uuid": {
+      "report": false,
+      "code": [
+        "String x = UUID.fromString(r.getParameter(\"v\")).toString();"
+      ]
+    },
+    "ternary_picks_constants": {
+      "report": false,
+      "code": [
+        "String x = \"z\".equals(r.getParameter(\"v\")) ? \"a\" : \"d\";"
+      ]
+    },
+    "equals_one_value": {
+      "report": false,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (\"a\".equals(x)) {",
+        "    @",
+        "}"
+      ]
+    },
+    "set_later_in_loop": {
+      "report": true,
+      "code": [
+        "String x = \"d\";",
+        "while (on) {",
+        "    @",
+        "    x = r.getParameter(\"v\");",
+        "}"
+      ]
+    },
+    "set_in_finally": {
+      "report": true,
+      "code": [
+        "String x = \"d\";",
+        "try {",
+        "    System.out.println(x);",
+        "} finally {",
+        "    x = r.getParameter(\"v\");",
+        "}"
+      ]
+    },
+    "set_in_argument": {
+      "report": true,
+      "code": [
+        "String x = \"d\";",
+        "System.out.println(x = r.getParameter(\"v\"));"
+      ]
+    },
+    "break_before_check": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "while (true) {",
+        "    if (on) {",
+        "        break;",
+        "    }",
+        "    if (!ALLOWED.contains(x)) {",
+        "        return;",
+        "    }",
+        "}"
+      ]
+    },
+    "list_element": {
+      "report": true,
+      "code": [
+        "List<String> xs = new ArrayList<>();",
+        "xs.add(r.getParameter(\"v\"));",
+        "String x = xs.get(0);"
+      ]
+    },
+    "array_element": {
+      "report": true,
+      "code": [
+        "String[] xs = new String[1];",
+        "xs[0] = r.getParameter(\"v\");",
+        "String x = xs[0];"
+      ]
+    },
+    "checked_in_lambda": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "Runnable check = () -> {",
+        "    if (!ALLOWED.contains(x)) {",
+        "        return;",
+        "    }",
+        "};"
+      ]
+    },
+    "loop_checks_each_value": {
+      "report": false,
+      "code": [
+        "for (String x : r.getParameterValues(\"v\")) {",
+        "    if (!ALLOWED.contains(x)) {",
+        "        continue;",
+        "    }",
+        "    @",
+        "}"
+      ]
+    },
+    "replaced_in_finally": {
+      "report": false,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "try {",
+        "    System.out.println(x);",
+        "} finally {",
+        "    x = \"d\";",
+        "}"
+      ]
+    },
+    "other_list_element": {
+      "report": false,
+      "code": [
+        "List<String> xs = new ArrayList<>();",
+        "xs.add(\"d\");",
+        "xs.add(r.getParameter(\"v\"));",
+        "String x = xs.get(0);"
+      ]
+    },
+    "pattern_not_matched": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (!x.matches(\"asc|desc\")) {",
+        "    @",
+        "}"
+      ]
+    },
+    "pattern_found_inside": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (java.util.regex.Pattern.compile(\"asc|desc\").matcher(x).find()) {",
+        "    @",
+        "}"
+      ]
+    },
+    "pattern_allows_anything": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (!x.matches(\"asc|desc|.*\")) {",
+        "    return;",
+        "}"
+      ]
+    },
+    "pattern_of_fixed_values": {
+      "report": false,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (!x.matches(\"asc|desc\")) {",
+        "    return;",
+        "}"
+      ]
+    },
+    "compiled_pattern": {
+      "report": false,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (!SORT.matcher(x).matches()) {",
+        "    return;",
+        "}"
+      ]
+    },
+    "word_checked": {
+      "report": false,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "if (!x.matches(\"[a-z_]+\")) {",
+        "    return;",
+        "}"
+      ]
+    },
+    "word_checked_by_method": {
+      "report": false,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "requireWord(x);"
+      ]
+    },
+    "other_characters_removed": {
+      "report": false,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "x = x.replaceAll(\"[^a-z_]\", \"\");"
+      ]
+    },
+    "word_check_swallowed": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "try {",
+        "    requireWord(x);",
+        "} catch (IllegalArgumentException e) {",
+        "    log(\"not a word\");",
+        "}"
+      ]
+    },
+    "quotes_removed": {
+      "report": true,
+      "code": [
+        "String x = r.getParameter(\"v\");",
+        "x = x.replaceAll(\"'\", \"\");"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [],
+    "false_alarm": [
+      "run_sql/other_list_element",
+      "run_sql_order/other_list_element"
+    ]
+  }
+}

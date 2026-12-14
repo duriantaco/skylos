@@ -1,8 +1,8 @@
 id: SKY-D357
-title: Untrusted dynamic Python import
+title: Untrusted dynamic import or class lookup
 family: security
 severity: HIGH
-languages: [Python]
+languages: [Python, Ruby]
 gate:
   full: counted
 
@@ -11,7 +11,7 @@ what_it_is: >-
   at run time, and importing a module runs its top-level code. SKY-D357
   reports these calls when the module name comes from an identified input
   source, such as a route argument or request data, instead of from your own
-  code.
+  code. In Ruby it reports a class looked up by a name from the request.
 
 why_it_matters: >-
   A route like `/jobs/<name>` that imports `name` lets a visitor load any
@@ -70,8 +70,18 @@ how_skylos_decides:
   - >-
     Leaves names that come only from your own code alone, such as a
     constant list of plugins. Unknown values are not treated as input.
+  - >-
+    Ruby: reports `constantize`, `safe_constantize` and `Object.const_get`
+    when request data is the whole name. A name with a fixed part, such as
+    `"#{kind}Report"`, stays quiet, and so does a class that is compared with
+    a base class before its first use. Request data means `params`, `request` and
+    `cookies` in a Rails controller action or a Sinatra route. Skylos follows
+    it through helpers, objects, models, concerns and `before_action` methods
+    of the project.
 
 source_refs:
+  - path: skylos/visitors/languages/ruby/flow/library.py
+    symbol: "CLASS_LOOKUPS = frozenset("
   - path: skylos/rules/danger/python_security_gaps.py
     symbol: "Untrusted input selects a Python module to import;"
   - path: skylos/rules/danger/python_security_gaps.py

@@ -13,6 +13,10 @@ from skylos.visitors.languages.csharp._lex import (
     mask_comments_and_strings,
     matching_brace,
 )
+from skylos.visitors.languages.csharp.conventions import (
+    mark_conventional_members,
+    mark_reflected_members,
+)
 from skylos.visitors.languages.csharp.type_mentions import type_mentions
 from skylos.visitors.languages.csharp.bindings import (
     enumerator_test,
@@ -176,12 +180,6 @@ _INERT_ATTRIBUTES = frozenset(
         "UnsupportedOSPlatform",
     }
 )
-_REFLECTED_MEMBERS_RE = re.compile(
-    r"\btypeof\s*\(\s*(?:[A-Za-z_]\w*\s*\.\s*)*(?P<name>[A-Za-z_]\w*)\s*\)\s*"
-    r"(?:\.\s*GetTypeInfo\s*\(\s*\)\s*)?\.\s*"
-    r"(?:GetMethods|GetRuntimeMethods|GetMembers|GetDeclaredMethods|"
-    r"DeclaredMethods|DeclaredMembers)\b"
-)
 _GLOBAL_USINGS_KEY = "@global-usings"
 _TypeRange = tuple[int, int, str, bool]
 _NamespaceRange = tuple[int, int, str]
@@ -280,6 +278,7 @@ class CSharpDefinition(Definition):
         "csharp_is_extension",
         "csharp_entrypoint_owner",
         "csharp_run_by_attribute",
+        "csharp_called_by_convention",
     )
 
     def __init__(self, name: str, kind: str, file_path: str, line: int) -> None:
@@ -296,6 +295,7 @@ class CSharpDefinition(Definition):
         self.csharp_is_extension = False
         self.csharp_entrypoint_owner = False
         self.csharp_run_by_attribute = False
+        self.csharp_called_by_convention = False
 
 
 class _MethodBodies:
@@ -352,7 +352,8 @@ def scan_symbols(
     methods, declared, method_decl_offsets = _method_defs(
         file_path, source, masked, type_ranges, interfaces
     )
-    _mark_reflected_members(masked, methods)
+    mark_reflected_members(masked, methods)
+    mark_conventional_members(masked, defs, methods)
     reference_mask = _GLOBAL_ALIAS_RE.sub(
         lambda prefix: " " * len(prefix.group()),
         reference_expression_mask(source, masked),
@@ -440,18 +441,6 @@ def _consumed_by_attribute(attrs: str) -> bool:
     return bool(_attribute_names(attrs) - _INERT_ATTRIBUTES)
 
 
-def _mark_reflected_members(masked: str, methods: list[Definition]) -> None:
-    reflected = {
-        match.group("name") for match in _REFLECTED_MEMBERS_RE.finditer(masked)
-    }
-    if not reflected:
-        return
-    for method in methods:
-        owner = method.name.rpartition(".")[0].rsplit(".", 1)[-1]
-        if owner in reflected:
-            method.references = max(1, method.references)
-
-
 def _type_defs(
     file_path: str,
     source: str,
@@ -501,6 +490,8 @@ def _method_defs(
             continue
         method_decl_offsets.add(match.start("name"))
         if owner_range and name == owner_range[2].rsplit(".", 1)[-1]:
+            continue
+        if match.group("rtype").strip() == "operator":
             continue
         line = _line_for_offset(source, match.start("name"))
         owner = owner_range[2] if owner_range else None

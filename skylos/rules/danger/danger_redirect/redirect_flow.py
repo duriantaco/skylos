@@ -2,9 +2,11 @@ from __future__ import annotations
 import ast
 import hashlib
 from collections import Counter
+from functools import cached_property
 import sys
 from skylos.rules.danger.taint import TaintVisitor
 from skylos.rules.danger import import_proof
+from skylos.rules.danger.checked_arguments import CheckedArguments
 from skylos.rules.danger.danger_redirect import NATIVE_URL_BUILDERS
 from skylos.rules.danger.untrusted_sources import (
     REQUEST_NAMES,
@@ -210,7 +212,11 @@ class _RedirectFlowChecker(TaintVisitor):
         self._loop_states = []
         self.untrusted_sources = UntrustedSourceIndex(tree)
         self.redirect_evidence_sources = UntrustedSourceIndex(
-            tree, follow_local_calls=True
+            tree,
+            follow_local_calls=True,
+            argument_is_checked=lambda *site: self._checked_arguments.proves(
+                "SKY-D230", *site
+            ),
         )
         self._classes = _stable_module_classes(tree)
         self._class_stack = []
@@ -245,6 +251,12 @@ class _RedirectFlowChecker(TaintVisitor):
                 member = node.args[1]
                 name = member.value if isinstance(member, ast.Constant) else None
                 self._reader_writes.setdefault(name, set()).add(node.args[0].id)
+
+    @cached_property
+    def _checked_arguments(self):
+        return CheckedArguments(
+            self.tree, self.file_path, getattr(self, "project_root", None)
+        )
 
     def _reader_replaced(self, klass, name):
         key = klass, name

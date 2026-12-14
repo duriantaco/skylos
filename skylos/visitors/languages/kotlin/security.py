@@ -2,15 +2,18 @@
 
 Kotlin has no parser in Skylos, so this module reads the comment/string-masked
 code view from ``_lex``: functions and lambdas are brace ranges, statements are
-depth-0 lines, and an expression is tainted when it contains a request source
-or a tainted name. Source, sink and XML-hardening tables are the Java ones
-(``java/models.py`` and ``java/flow.py``) because Kotlin calls the same JVM APIs.
+depth-0 lines, and an expression is tainted when a request source or a tainted
+name can end up in its value (``_values``). ``_state`` holds what checks and
+assignments proved on the way to a statement. Source, sink and XML-hardening
+tables are the Java ones (``java/models.py`` and ``java/flow.py``) because Kotlin
+calls the same JVM APIs.
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, replace
 
 from skylos.rules.danger.danger_web.html_context import (
     ATTR_SAFE,
@@ -31,38 +34,69 @@ from skylos.visitors.languages.java.flow import (
     URL_NETWORK_METHODS,
     XSS_WRITER_METHODS,
 )
-from skylos.visitors.languages.kotlin._lex import KotlinSource, matching_close
-
-_IDENT = r"(?:`[^`\n]+`|[A-Za-z_]\w*)"
-_GENERIC = r"<(?:[^<>\n]|<(?:[^<>\n]|<[^<>\n]*>)*>)*>"
-_IDENT_RE = re.compile(_IDENT)
-_FUN_RE = re.compile(
-    rf"\bfun\s+(?:{_GENERIC}\s*)?"
-    rf"(?:{_IDENT}(?:\s*\.\s*{_IDENT})*(?:{_GENERIC})?\??\s*\.\s*)?"
-    rf"(?P<name>{_IDENT})\s*\("
+from skylos.visitors.languages.kotlin._chains import chain_start
+from skylos.visitors.languages.kotlin._conditions import (
+    UNDER_ROOT,
+    ConditionReader,
+    Facts,
+    Scope,
+    names_proven,
 )
-_CLASS_RE = re.compile(rf"\b(?:class|object|interface)\s+(?P<name>{_IDENT})")
-_ANNOTATION_NAME_RE = re.compile(r"@(?:[A-Za-z_]\w*:)?(?P<name>[A-Za-z_][\w.]*)")
-_CALL_RE = re.compile(rf"(?P<name>{_IDENT})\s*(?:{_GENERIC})?\s*\(")
+from skylos.visitors.languages.kotlin._encoders import HtmlEncoders
+from skylos.visitors.languages.kotlin._fixed import FixedValues
+from skylos.visitors.languages.kotlin._forms import (
+    Form,
+    IfForm,
+    LoopForm,
+    TryForm,
+    WhenForm,
+    form_at,
+)
+from skylos.visitors.languages.kotlin._lex import KotlinSource, matching_close
+from skylos.visitors.languages.kotlin._names import (
+    ANNOTATION_NAME_RE,
+    CLASS_RE,
+    FIELD_RE,
+    FUN_RE,
+    Assignments,
+    Bindings,
+    Imports,
+    Origins,
+    Param,
+    parse_param,
+)
+from skylos.visitors.languages.kotlin._state import State, Write, Xml
+from skylos.visitors.languages.kotlin._syntax import (
+    GENERIC,
+    IDENT,
+    IDENT_RE,
+    Span,
+    body_brace,
+    expression_tail_end,
+    function_body,
+    matching_open,
+    names_in,
+    occurrences,
+    skip_space,
+    split_spans,
+    split_top_level,
+    statement_rest,
+    statements,
+    trim,
+)
+from skylos.visitors.languages.kotlin._values import ValueReader
+
+_CALL_RE = re.compile(rf"(?P<name>{IDENT})\s*(?:{GENERIC})?\s*\(")
 _DECL_RE = re.compile(
     rf"^\s*(?:(?:private|public|internal|protected|override|lateinit|const|open)\s+)*"
-    rf"(?:val|var)\s+(?P<name>{_IDENT})\s*(?::\s*(?P<type>[^=\n]+?))?\s*(?:=|\bby\b)"
+    rf"(?:val|var)\s+(?P<name>{IDENT})\s*(?::\s*(?P<type>[^=\n]+?))?\s*(?:=|\bby\b)"
 )
 _DESTRUCTURE_RE = re.compile(r"^\s*(?:val|var)\s*\((?P<names>[^()]*)\)\s*=")
 _REASSIGN_RE = re.compile(
-    rf"^\s*(?:this\s*\.\s*)?(?P<name>{_IDENT})\s*(?P<op>\+=|=)(?![=>])"
+    rf"^\s*(?:this\s*\.\s*)?(?P<name>{IDENT})\s*(?P<op>\+=|=)(?![=>])"
 )
-_PARAM_RE = re.compile(
-    rf"^\s*(?P<annotations>(?:@[^\s(]+(?:\([^)]*\))?\s*)*)"
-    rf"(?:(?:private|public|internal|protected|override|vararg|val|var|crossinline|noinline)\s+)*"
-    rf"(?P<name>{_IDENT})\s*:\s*(?P<type>.+?)\s*(?:=.*)?$",
-    re.DOTALL,
-)
-_FIELD_RE = re.compile(
-    rf"\b(?:val|var)\s+(?P<name>{_IDENT})\s*(?::\s*(?P<type>[\w.]+))?\s*(?:=\s*(?P<ctor>[A-Z][\w.]*)\s*[(<])?"
-)
-_CONST_RE = re.compile(rf"\bconst\s+val\s+(?P<name>{_IDENT})")
-_LITERAL_VAL_RE = re.compile(rf"\bval\s+(?P<name>{_IDENT})\s*(?::\s*String\s*)?=\s*\"")
+_CONST_RE = re.compile(rf"\bconst\s+val\s+(?P<name>{IDENT})")
+_LITERAL_VAL_RE = re.compile(rf"\bval\s+(?P<name>{IDENT})\s*(?::\s*String\s*)?=\s*\"")
 
 _KTOR_SOURCE_RE = re.compile(
     r"\bcall\s*\.\s*(?:"
@@ -77,41 +111,6 @@ _SERVER_REQUEST_METHODS = (
     "awaitBody|awaitBodyOrNull|formData|awaitFormData|multipartData|"
     "awaitMultipartData|headers|cookies"
 )
-_NUMERIC_CONVERSION_RE = re.compile(
-    r"(?:\?\s*)?\.\s*(?:toInt|toLong|toShort|toByte|toDouble|toFloat|toBoolean|"
-    r"toBigDecimal|toBigInteger|toUInt|toULong)(?:OrNull)?\s*\(\s*\)"
-)
-_STATIC_SCALAR_RE = re.compile(
-    r"\b(?:java\s*\.\s*lang\s*\.\s*)?(?:Integer|Long|Short|Byte|Double|Float|Boolean|UUID)"
-    r"\s*\.\s*(?:parseInt|parseLong|parseShort|parseByte|parseDouble|parseFloat|"
-    r"parseBoolean|valueOf|fromString)\s*\("
-)
-_HTML_ENCODER_OWNERS = {
-    "escapeHtml4": frozenset(
-        {
-            "org.apache.commons.text.StringEscapeUtils",
-            "org.apache.commons.lang3.StringEscapeUtils",
-        }
-    ),
-    "escapeHtml": frozenset({"org.apache.commons.lang.StringEscapeUtils"}),
-    "escapeXml": frozenset(
-        {
-            "org.apache.commons.lang3.StringEscapeUtils",
-            "org.apache.commons.lang.StringEscapeUtils",
-        }
-    ),
-    "htmlEscape": frozenset({"org.springframework.web.util.HtmlUtils"}),
-    "forHtml": frozenset({"org.owasp.encoder.Encode"}),
-    "forHtmlAttribute": frozenset({"org.owasp.encoder.Encode"}),
-    "forHtmlContent": frozenset({"org.owasp.encoder.Encode"}),
-}
-_ESAPI_CLASS = "org.owasp.esapi.ESAPI"
-_ESAPI_ENCODER_METHODS = frozenset({"encodeForHTML"})
-_ESAPI_RECEIVER_RE = re.compile(r"(?P<root>[\w.]+)\.encoder\(\)")
-_TEXT_ONLY_ENCODERS = frozenset({"forHtmlContent"})
-_IMPORT_BINDING_RE = re.compile(
-    r"(?m)^\s*import\s+(?P<path>[\w.`]+)(?:\s+as\s+(?P<alias>[\w`]+))?"
-)
 _HTML_RAW = "html_raw"
 _HTML_JOINERS = " \t\r\n+()"
 _KOTLIN_ESCAPE_RE = re.compile(r"\\(u[0-9A-Fa-f]{4}|.)")
@@ -124,23 +123,60 @@ _PATH_STRING_ONLY_RE = re.compile(
     r"toString\s*\(\s*\)|toURI\s*\(\s*\)|toUri\s*\(\s*\)))+(?!\s*(?:\?|!!)?\s*\.)"
 )
 _BASENAME_CALL_RE = re.compile(r"\b(?:FilenameUtils|FileNameUtils)\s*\.\s*getName\s*\(")
-_NORMALIZER_RE = re.compile(
-    r"\b(?:normalize|toRealPath|getCanonicalPath|getCanonicalFile|canonicalPath|canonicalFile)\b"
-)
+_FILE_OF_RE = re.compile(r"\b(?:File|Paths\s*\.\s*get|Path\s*\.\s*of)\s*\(")
 _PATH_READ_ACCESSORS = re.compile(
     r"^\s*(?:\.\s*(?:canonicalFile|canonicalPath|absoluteFile|absolutePath|normalize\s*\(\s*\)|"
     r"toPath\s*\(\s*\)|toAbsolutePath\s*\(\s*\)|getCanonicalFile\s*\(\s*\)|getCanonicalPath\s*\(\s*\)))*\s*$"
 )
 _SQL_KEYWORD_RE = re.compile(r"\b(?:SELECT|INSERT|UPDATE|DELETE|DROP)\b", re.IGNORECASE)
-_GUARD_START_RE = re.compile(
-    r"^\s*(?:\}\s*)?(?:else\s+)?(?:if|require|check|when|assert|while)\b"
-)
 _HTML_CONTENT_TYPE_RE = re.compile(r"ContentType\s*\.\s*Text\s*\.\s*Html\b")
-_LAMBDA_PARAMS_RE = re.compile(rf"^\s*(?P<params>{_IDENT}(?:\s*,\s*{_IDENT})*)\s*->")
+_BREAK_RE = re.compile(r"\bbreak\b")
+_PROPERTY_RE = re.compile(rf"\s*(?:\?|!!)?\s*\.\s*(?P<name>{IDENT})(?!\w)(?!\s*[({{<])")
+_PROPERTY_ROOT_RE = re.compile(rf"(?<![\w.`])(?P<name>{IDENT})(?=\s*(?:\?|!!)?\s*\.)")
+_NOT_CALLS = {"if", "when", "while", "for", "catch", "fun", "return", "super", "this"}
+_DECLARES_RE = re.compile(r"\bfun\s+(?:\S+\s*\.\s*)?$")
+_LABEL_RE = re.compile(rf"\s*{IDENT}\s*=(?![=>])")
+_SHELL_WORDS = {
+    "sh",
+    "bash",
+    "/bin/sh",
+    "/bin/bash",
+    "cmd",
+    "cmd.exe",
+    "-c",
+    "/c",
+}
+_COUNTS = {"length", "size", "lastIndex"}
+_COUNTED_TYPES = {"String", "CharSequence", "Array", "List", "Map", "Set"}
+_BODY_AS_RE = re.compile(
+    r"\.\s*(?:receive|receiveNullable|awaitBody|awaitBodyOrNull)"
+    r"\s*<\s*(?P<type>[A-Z]\w*)\s*\??\s*>\s*\(\s*\)$"
+)
+_TYPE_PARAMETERS_RE = re.compile(rf"[ \t]*(?:{GENERIC})?")
+_CONSTRUCTOR_OPEN_RE = re.compile(
+    r"\s*(?:(?:@\w+\s*)*(?:private|internal|protected|public)?\s*constructor\s*)?\("
+)
+_PROPERTY_PARAM_RE = re.compile(rf"\b(?:val|var)\s+{IDENT}\s*:")
+_OPENS_FILE_RE = re.compile(
+    r"\s*(?:\?|!!)?\s*\.\s*(?:appendBytes|appendText|bufferedReader|bufferedWriter|"
+    r"copyRecursively|copyTo|createNewFile|delete|deleteRecursively|forEachLine|"
+    r"inputStream|listFiles|outputStream|printWriter|readBytes|readLines|readText|"
+    r"reader|renameTo|useLines|writeBytes|writeText|writer)\s*[({]"
+)
+_ANNOTATION_HEAD_RE = re.compile(
+    r"\s*@(?:[a-z]+\s*:\s*)?(?:(?P<list>\[)|[A-Za-z_][\w.]*)"
+)
+_NUMBERED_RE = re.compile(r"\.\s*withIndex\s*\(\s*\)\s*$")
 _SCOPE_CALL_RE = re.compile(
-    r"(?:\?|!!)?\s*\.\s*(?:let|also|run|apply|use|map|mapNotNull|flatMap|forEach|"
+    r"(?:\?|!!)?\s*\.\s*(?P<name>let|also|run|apply|use|map|mapNotNull|flatMap|forEach|"
     r"forEachIndexed|filter|filterNot|onEach|takeIf|takeUnless|first|firstOrNull|"
     r"find|any|all|associate|associateWith|associateBy|ifEmpty|ifBlank)\s*$"
+)
+_IMMEDIATE_CALL_RE = re.compile(
+    r"(?P<member>\.\s*)?\b(?P<name>let|also|run|apply|use|map|mapNotNull|flatMap|"
+    r"forEach|forEachIndexed|filter|filterNot|onEach|takeIf|takeUnless|first|"
+    r"firstOrNull|find|any|all|associate|associateWith|associateBy|ifEmpty|ifBlank|"
+    r"fold|repeat|runCatching|synchronized|with)\s*$"
 )
 _JS_ENABLED_RE = re.compile(
     r"\bjavaScriptEnabled\s*=\s*true\b|\bsetJavaScriptEnabled\s*\(\s*true\s*\)"
@@ -152,6 +188,58 @@ _FILE_URL_ACCESS_RE = re.compile(
 )
 _KRYO_OPEN_RE = re.compile(
     r"\bisRegistrationRequired\s*=\s*false\b|\bsetRegistrationRequired\s*\(\s*false\s*\)"
+)
+
+_STRUCTURE_RE = re.compile(r"(?<![\w.@])(?:if|when|try|for|while|do)\b|\{")
+_REQUIREMENT_RE = re.compile(r"\s*(?P<name>require|check)\s*\(")
+_CONTAINER_RE = re.compile(
+    r"(?:(?:Mutable)?(?:Collection|Iterable|List|Set)|Array)\s*<\s*(?:out\s+)?(?P<item>.+)>"
+)
+_PRIMITIVE_ARRAY_RE = re.compile(r"(?:Int|Long|Short|Byte|Double|Float|Boolean)Array")
+_IMPORTED_SCALARS = frozenset(
+    {
+        "BigDecimal",
+        "BigInteger",
+        "Instant",
+        "LocalDate",
+        "LocalDateTime",
+        "LocalTime",
+        "OffsetDateTime",
+        "UUID",
+        "ZonedDateTime",
+    }
+)
+_SCALAR_PACKAGES = ("java.", "kotlin.", "kotlinx.", "org.joda.")
+_FILLING_METHODS = frozenset({"add", "addAll", "plusAssign", "put", "putAll", "set"})
+_LITERAL_WORDS = frozenset({"true", "false", "null"})
+_PURE_MEMBERS = frozenset(
+    {
+        "absoluteValue",
+        "coerceAtLeast",
+        "coerceAtMost",
+        "coerceIn",
+        "joinToString",
+        "length",
+        "lowercase",
+        "name",
+        "ordinal",
+        "padStart",
+        "plus",
+        "replace",
+        "size",
+        "substring",
+        "toDouble",
+        "toFloat",
+        "toInt",
+        "toLong",
+        "toString",
+        "toUpperCase",
+        "toLowerCase",
+        "trim",
+        "trimIndent",
+        "trimMargin",
+        "uppercase",
+    }
 )
 
 _KINDS = ("sql", "cmd", "path", "url", "redirect", "xss", "xss_attr", "code")
@@ -170,6 +258,7 @@ _SERVLET_PROPERTIES = {
     if method.startswith("get") and len(method) > 3
 }
 _REQUEST_NAMES = {"request", "req"}
+_SOURCE_WORDS = _REQUEST_NAMES | {"call"}
 _RESPONSE_NAMES = {"response", "resp", "res", "httpResponse", "servletResponse"}
 _SPRING_CONTROLLERS = {"Controller", "RestController"}
 _HTTP_CLIENT_METHODS = {
@@ -231,7 +320,7 @@ _MODIFIER_WORDS = frozenset(
         "tailrec",
     }
 )
-_SEVERITY_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
+SEVERITY_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
 _UNKNOWN = object()
 _JCA_CIPHER = "javax.crypto.Cipher"
 _JCA_BLOCK_CIPHERS = frozenset(
@@ -274,37 +363,27 @@ _SENSITIVE_COOKIE_NAMES = {
 _COOKIE_FLAG_SETTERS = {"setSecure": "secure", "setHttpOnly": "httpOnly"}
 
 
-@dataclass
-class _Param:
-    name: str
-    type: str
-    annotations: set[str]
-
-
-@dataclass
+@dataclass(eq=False)
 class _Class:
     name: str
     start: int
     end: int
     annotations: set[str]
     field_types: dict[str, str]
+    properties: dict[str, str]
+    header: str
 
 
-@dataclass
+@dataclass(eq=False)
 class _Function:
     keyword: int
     start: int
     end: int
-    params: list[_Param]
+    params: list[Param]
     annotations: set[str]
     owner: _Class | None
-
-
-@dataclass
-class _Xml:
-    kind: str
-    settings: dict
-    root_kind: str
+    name: str
+    receiver: str
 
 
 @dataclass
@@ -319,25 +398,6 @@ class _Call:
     after: str
 
 
-@dataclass
-class _State:
-    tainted: dict[str, frozenset[str]] = field(default_factory=dict)
-    decl_depth: dict[str, int] = field(default_factory=dict)
-    types: dict[str, str] = field(default_factory=dict)
-    request_vars: set[str] = field(default_factory=set)
-    server_request_vars: set[str] = field(default_factory=set)
-    response_vars: set[str] = field(default_factory=set)
-    constants: set[str] = field(default_factory=set)
-    fixed_host: set[str] = field(default_factory=set)
-    pending_paths: dict[str, int] = field(default_factory=dict)
-    normalized: set[str] = field(default_factory=set)
-    derived: dict[str, set[str]] = field(default_factory=dict)
-    guarded_path: set[str] = field(default_factory=set)
-    guarded_redirect: set[str] = field(default_factory=set)
-    xml: dict[str, _Xml] = field(default_factory=dict)
-    xml_unknown: set[str] = field(default_factory=set)
-
-
 class KotlinSecurityScanner:
     def __init__(self, lexed: KotlinSource, file_path: str) -> None:
         self.lexed = lexed
@@ -348,21 +408,33 @@ class KotlinSecurityScanner:
         self.file_constants = {
             match.group("name") for match in _CONST_RE.finditer(self.code)
         } | {match.group("name") for match in _LITERAL_VAL_RE.finditer(self.code)}
-        self.imports = re.findall(r"(?m)^\s*import\s+([\w.`]+)", self.code)
-        self.import_bindings = _import_bindings(self.code)
-        self.declared_functions = {
-            match.group("name").strip("`") for match in _FUN_RE.finditer(self.code)
-        }
-        self.declared_types = {
-            match.group("name").strip("`") for match in _CLASS_RE.finditer(self.code)
-        }
-        self.encoder_binding_types: dict[str, list[tuple[int, int, str | None]]] = {}
-        self.encoder_bindings = self._encoder_binding_ranges()
-        self.encoder_call_re = self._encoder_call_pattern()
-        self.encoder_methods: dict[int, str | None] = {}
+        self.assignments = Assignments(lexed)
+        self.functions = self._functions()
+        imports = Imports(self.code)
+        bindings = Bindings(
+            lexed,
+            [(item.start, item.end) for item in self.classes],
+            [
+                (param, (function.start, function.end))
+                for function in self.functions
+                for param in function.params
+            ],
+        )
+        self.origins = Origins(self.code, imports, bindings)
+        self.values = FixedValues(lexed, self.origins, self.classes)
+        self.conditions = self._condition_reader()
+        self.reader = ValueReader(
+            lexed, self.origins, self.values, self.conditions, self.assignments
+        )
+        self.function_end = len(self.code)
+        self.encoders = HtmlEncoders(lexed, self.origins)
+        self.words: dict[Span, set[str]] = {}
+
+    def _condition_reader(self) -> ConditionReader:
+        return ConditionReader(self.lexed, self.values, self.assignments)
 
     def scan(self) -> list[dict]:
-        for function in self._functions():
+        for function in self.functions:
             self._scan_function(function)
         self._scan_android()
         self._scan_file_patterns()
@@ -385,10 +457,7 @@ class KotlinSecurityScanner:
         line = self.lexed.line_for(offset)
         key = (rule_id, line)
         existing = self.findings.get(key)
-        if (
-            existing
-            and _SEVERITY_RANK[existing["severity"]] >= _SEVERITY_RANK[severity]
-        ):
+        if existing and SEVERITY_RANK[existing["severity"]] >= SEVERITY_RANK[severity]:
             return
         finding = {
             "rule_id": rule_id,
@@ -406,57 +475,49 @@ class KotlinSecurityScanner:
         self.findings[key] = finding
 
     def _classes(self) -> list[_Class]:
-        classes = []
+        return [self._class(match) for match in CLASS_RE.finditer(self.code)]
+
+    def _class(self, match: re.Match) -> _Class:
         code = self.code
-        for match in _CLASS_RE.finditer(code):
-            index = match.end()
-            constructor = ""
-            while index < len(code) and code[index] in " \t":
-                index += 1
-            if code.startswith("<", index):
-                generic = re.match(_GENERIC, code[index:])
-                if generic:
-                    index += generic.end()
-            ctor_match = re.match(
-                r"\s*(?:(?:@\w+\s*)*(?:private|internal|protected|public)?\s*constructor\s*)?\(",
-                code[index:],
-            )
-            if ctor_match:
-                open_paren = index + ctor_match.end() - 1
-                close_paren = self.lexed.close_of(open_paren)
-                if close_paren != -1:
-                    constructor = code[open_paren + 1 : close_paren]
-                    index = close_paren + 1
-            brace = _body_brace(code, index)
-            if brace == -1:
-                start = end = match.start()
-            else:
-                start = brace
-                end = self.lexed.close_of(brace)
-                if end == -1:
-                    end = len(code)
-            field_types = {}
-            for param in _split_top_level(constructor):
-                parsed = _parse_param(param)
-                if parsed:
-                    field_types[parsed.name] = parsed.type
-            if brace != -1:
-                for field_match in _FIELD_RE.finditer(code, start, end):
-                    field_type = field_match.group("type") or field_match.group("ctor")
-                    if field_type:
-                        field_types.setdefault(
-                            field_match.group("name"), _simple_type(field_type)
-                        )
-            classes.append(
-                _Class(
-                    name=match.group("name"),
-                    start=start,
-                    end=end,
-                    annotations=_annotations_before(code, match.start()),
-                    field_types=field_types,
-                )
-            )
-        return classes
+        constructor, index = self._primary_constructor(match.end())
+        brace = body_brace(code, index)
+        start = end = match.start()
+        header_end = _line_end(code, index)
+        if brace != -1:
+            start = header_end = brace
+            end = self.lexed.close_of(brace)
+            end = end if end != -1 else len(code)
+        field_types = {}
+        properties = {}
+        for param in split_top_level(constructor):
+            parsed = parse_param(param)
+            if parsed:
+                field_types[parsed.name] = parsed.type
+                if _PROPERTY_PARAM_RE.search(param):
+                    properties[parsed.name] = parsed.type
+        for field in FIELD_RE.finditer(code, start, end):
+            field_type = field.group("type") or field.group("ctor")
+            if field_type:
+                field_types.setdefault(field.group("name"), _simple_type(field_type))
+        return _Class(
+            name=match.group("name"),
+            start=start,
+            end=end,
+            annotations=_annotations_before(code, match.start()),
+            field_types=field_types,
+            properties=properties,
+            header=code[index:header_end],
+        )
+
+    def _primary_constructor(self, index: int) -> tuple[str, int]:
+        """The parameter text after a class name, and where the header goes on."""
+        generic = _TYPE_PARAMETERS_RE.match(self.code, index)
+        index = generic.end() if generic else index
+        opening = _CONSTRUCTOR_OPEN_RE.match(self.code, index)
+        closing = self.lexed.close_of(opening.end() - 1) if opening else -1
+        if closing == -1:
+            return "", index
+        return self.code[opening.end() : closing], closing + 1
 
     def _owner(self, offset: int) -> _Class | None:
         best = None
@@ -470,7 +531,7 @@ class KotlinSecurityScanner:
     def _functions(self) -> list[_Function]:
         functions = []
         code = self.code
-        for match in _FUN_RE.finditer(code):
+        for match in FUN_RE.finditer(code):
             open_paren = match.end() - 1
             close_paren = self.lexed.close_of(open_paren)
             if close_paren == -1:
@@ -478,12 +539,12 @@ class KotlinSecurityScanner:
             params = [
                 parsed
                 for parsed in (
-                    _parse_param(text)
-                    for text in _split_top_level(code[open_paren + 1 : close_paren])
+                    parse_param(text)
+                    for text in split_top_level(code[open_paren + 1 : close_paren])
                 )
                 if parsed
             ]
-            body = _function_body(self.lexed, close_paren + 1)
+            body = function_body(self.lexed, close_paren + 1)
             if body is None:
                 continue
             functions.append(
@@ -494,243 +555,500 @@ class KotlinSecurityScanner:
                     params=params,
                     annotations=_annotations_before(code, match.start()),
                     owner=self._owner(match.start()),
+                    name=match.group("name").strip("`"),
+                    receiver=_simple_type(match.group("receiver")),
                 )
             )
         return functions
 
-    def _scan_function(self, function: _Function) -> None:
+    def _scan_function(
+        self, function: _Function, handed: tuple[Write, ...] = ()
+    ) -> None:
+        """Check a function; ``handed`` are arguments that carry request data."""
         if "addCookie" in self.code or ".cookies" in self.code:
             self._scan_cookie_flags(function)
-        state = _State()
-        state.constants = set(self.file_constants)
+        state = State(constants=set(self.file_constants))
+        self.function_end = function.end
         owner = function.owner
         if owner is not None:
             for name, type_name in owner.field_types.items():
-                state.types[name] = type_name
-        handler = bool(
-            function.annotations & models.SPRING_HANDLER_ANNOTATIONS
-        ) and bool(owner is not None and owner.annotations & _SPRING_CONTROLLERS)
-        jaxrs = bool(function.annotations & models.JAXRS_HANDLER_ANNOTATIONS)
+                binding = self.origins.bindings.visible(name, function.start)
+                declared = (binding.type if binding else None) or ""
+                state.types[name] = _simple_type(declared) or type_name
+                if self._is_scalar_type(declared):
+                    state.declare(Write(name), numeric=True)
         for param in function.params:
-            type_name = _simple_type(param.type)
-            state.types[param.name] = type_name
-            if type_name in REQUEST_TYPES:
-                state.request_vars.add(param.name)
-                continue
-            if type_name == "ServerRequest":
-                state.server_request_vars.add(param.name)
-                continue
-            if type_name in RESPONSE_TYPES:
-                state.response_vars.add(param.name)
-                continue
-            if type_name in _SCALAR_TYPES:
-                state.constants.add(param.name)
-                continue
-            if param.annotations & models.NON_INPUT_PARAM_ANNOTATIONS:
-                continue
-            explicit = bool(param.annotations & REQUEST_PARAM_ANNOTATIONS)
-            implicit = (
-                handler or jaxrs
-            ) and type_name not in models.NON_INPUT_PARAM_TYPES
-            if explicit or implicit or type_name in models.UPLOAD_PARAM_TYPES:
-                state.tainted[param.name] = frozenset()
-                state.decl_depth[param.name] = 0
-        self._process_block(function.start, function.end, state, 0)
+            self._bind_parameter(param, function, state)
+        for write in handed:
+            if write.name not in state.numeric:
+                state.declare(write)
+        state.capture(self._outside_writes(function))
+        self._run_statements(function.start, function.end, state)
         for name, offset in sorted(
             state.pending_paths.items(), key=lambda item: item[1]
         ):
             self._add("SKY-D215", "HIGH", _PATH_MESSAGE, offset, cwe="CWE-22")
 
-    def _process_block(self, start: int, end: int, state: _State, depth: int) -> None:
-        for stmt_start, stmt_end in _statements(self.lexed, start, end):
-            self._process_statement(stmt_start, stmt_end, state, depth)
+    def _bind_parameter(self, param: Param, function: _Function, state: State) -> None:
+        type_name = _simple_type(param.type)
+        state.declare(Write(param.name))
+        state.types[param.name] = type_name
+        if type_name in REQUEST_TYPES:
+            state.request_vars.add(param.name)
+        elif type_name == "ServerRequest":
+            state.server_request_vars.add(param.name)
+        elif type_name in RESPONSE_TYPES:
+            state.response_vars.add(param.name)
+        elif self._is_scalar_type(param.type):
+            state.declare(Write(param.name), numeric=True)
+        elif _is_request_parameter(param, type_name, function):
+            state.declare(Write(param.name, frozenset()))
 
-    def _process_statement(
-        self, start: int, end: int, state: _State, depth: int
-    ) -> None:
-        code = self.code
-        blocks = _top_blocks(self.lexed, start, end)
-        header = list(code[start:end])
-        for block_start, block_end in blocks:
-            for index in range(block_start + 1, block_end):
+    def _outside_writes(self, function: _Function) -> list[Write]:
+        """Writes that other functions can make to what this one sees."""
+        outside = self.assignments.between(0, function.start)
+        outside |= self.assignments.between(function.end, len(self.code))
+        found = []
+        for name in outside:
+            binding = self.origins.bindings.visible(name, function.start)
+            if binding is not None and binding.member:
+                found.append(Write(name))
+        return found
+
+    def _is_scalar_type(self, type_text: str) -> bool:
+        """Whether values of a type are numbers, dates, ids or enum entries."""
+        text = type_text.strip().rstrip("?")
+        container = _CONTAINER_RE.fullmatch(text)
+        if container:
+            item = container.group("item")
+            return item.strip() != "Char" and self._is_scalar_type(item)
+        name = _simple_type(text)
+        if self.origins.is_enum(name) or _PRIMITIVE_ARRAY_RE.fullmatch(text):
+            return True
+        if name not in _SCALAR_TYPES:
+            return False
+        if "." in text:
+            return text.startswith(_SCALAR_PACKAGES)
+        packages = _SCALAR_PACKAGES if name in _IMPORTED_SCALARS else ()
+        return self.origins.is_library_type(name, packages)
+
+    def _run_statements(self, start: int, end: int, state: State) -> None:
+        for stmt_start, stmt_end in statements(self.lexed, start, end):
+            self._process_statement(stmt_start, stmt_end, state)
+
+    def _run_body(self, body: Span, state: State) -> None:
+        """Run a branch or loop body, then end the scope of its own names."""
+        start, end = body
+        if self.code.startswith("{", start):
+            start, end = start + 1, end - 1
+        outer = state.branch()
+        declared, state.declared = state.declared, set()
+        first_write = len(state.writes)
+        self._run_statements(start, end, state)
+        self._end_scope(state, outer, first_write)
+        state.declared = declared
+
+    def _end_scope(self, state: State, outer: State, first_write: int) -> None:
+        state.restore(state.declared, outer)
+        state.writes[first_write:] = [
+            write
+            for write in state.writes[first_write:]
+            if write.name not in state.declared
+        ]
+
+    def _process_statement(self, start: int, end: int, state: State) -> None:
+        start, end = trim(self.code, start, end)
+        if start >= end:
+            return
+        header = self._visit(start, end, state)
+        self._process_assignment(header, start, end, state)
+        self._process_requirement(start, end, state)
+        if self.reader.leaves(start):
+            state.dead = True
+
+    def _visit(self, start: int, end: int, state: State) -> str:
+        """Check an expression's calls, then run its branches and lambdas."""
+        header, parts = self._outline(start, end)
+        for call in self._calls(header, start):
+            self._process_call(call, start, end, state)
+        self._process_redirect_strings(start, end, header, state)
+        for part in parts:
+            pending = dict(state.pending_paths)
+            if isinstance(part, tuple):
+                self._run_lambda(*part, state)
+                self._settle_paths(state, pending, part[1])
+            else:
+                self._run_form(part, state)
+                self._settle_paths(state, pending, part.end)
+        return header
+
+    def _outline(self, start: int, end: int) -> tuple[str, list[Form | Span]]:
+        """Split code into its own text and the branches and lambdas inside it."""
+        header = list(self.code[start:end])
+        parts: list[Form | Span] = []
+        position = start
+        while match := _STRUCTURE_RE.search(self.code, position, end):
+            position = match.end()
+            part, hidden = self._part_at(match.start(), end)
+            if part is None:
+                continue
+            parts.append(part)
+            for index in range(*hidden):
                 if header[index - start] not in "\n\r":
                     header[index - start] = " "
-        header_text = "".join(header)
-        if not header_text.strip():
-            return
-        self._process_guards(header_text, start, state)
-        self._process_assignment(header_text, start, end, state, depth)
-        for call in self._calls(header_text, start):
-            self._process_call(call, start, end, state)
-        self._process_redirect_strings(start, end, header_text, state)
-        for block_start, block_end in blocks:
-            saved = self._bind_lambda(block_start, block_end, state)
-            self._process_block(block_start + 1, block_end, state, depth + 1)
-            for name, value in saved.items():
-                if value is None:
-                    state.tainted.pop(name, None)
-                else:
-                    state.tainted[name] = value
+            position = hidden[1]
+        return "".join(header), parts
 
-    def _bind_lambda(self, block_start: int, block_end: int, state: _State) -> dict:
-        code = self.code
-        before = code[max(0, block_start - 200) : block_start].rstrip()
-        scope = _SCOPE_CALL_RE.search(before)
-        params_match = _LAMBDA_PARAMS_RE.match(code[block_start + 1 : block_end])
-        names = ["it"]
-        if params_match:
-            names = [part.strip() for part in params_match.group("params").split(",")]
-        saved = {}
-        for name in names:
-            saved[name] = state.tainted.get(name)
-        if scope is None:
-            for name in names:
-                if params_match:
-                    state.tainted.pop(name, None)
-            return saved
-        receiver_end = (
-            block_start
-            - (len(code[max(0, block_start - 200) : block_start]) - len(before))
-            - len(scope.group(0))
-        )
-        receiver_start = _chain_start(code, receiver_end - 1, self.lexed)
-        kinds = self._taint_kinds(receiver_start, receiver_end, state)
-        for name in names[:1]:
-            if kinds is None:
-                state.tainted.pop(name, None)
-            else:
-                state.tainted[name] = kinds
-        return saved
+    def _part_at(self, position: int, end: int) -> tuple[Form | Span | None, Span]:
+        """The structure or lambda at ``position`` and the text to leave to it."""
+        if self.code[position] != "{":
+            form = form_at(self.lexed, position, self.lexed.template_end(position, end))
+            return form, (form.start, form.end) if form else (position, position)
+        closing = self.lexed.close_of(position)
+        if not position < closing < end:
+            return None, (position, position)
+        return (position, closing), (position + 1, closing)
 
-    def _process_guards(self, header: str, base: int, state: _State) -> None:
-        if not _GUARD_START_RE.match(header) and ".takeIf" not in header:
-            return
-        prefixes_by_root: dict[str, set[str]] = {}
-        for match in re.finditer(r"\.\s*startsWith\s*\(", header):
-            receiver_end = base + match.start()
-            receiver_start = _chain_start(self.code, receiver_end - 1, self.lexed)
-            chain = self.code[receiver_start:receiver_end]
-            root = _root_name(chain)
-            if not root:
-                continue
-            if root in state.normalized or _NORMALIZER_RE.search(chain):
-                guarded = {root} | state.derived.get(root, set())
-                state.guarded_path.update(guarded)
-                for name in guarded:
-                    state.pending_paths.pop(name, None)
-            arg_open = base + match.end() - 1
-            literal = self._literal_value(arg_open + 1, self.lexed.close_of(arg_open))
-            if literal is not None:
-                prefixes_by_root.setdefault(root, set()).add(literal)
-        for root, prefixes in prefixes_by_root.items():
-            if root in state.tainted and {"/", "//"} <= prefixes:
-                state.guarded_redirect.add(root)
-        for match in re.finditer(rf"(?P<name>{_IDENT})\s*!?in\b", header):
-            if match.group("name") in state.tainted:
-                state.guarded_redirect.add(match.group("name"))
-        for match in re.finditer(
-            rf"\.\s*contains\s*\(\s*(?P<name>{_IDENT})\s*\)", header
+    def _run_form(self, form: Form, state: State) -> None:
+        if isinstance(form, IfForm):
+            self._run_if(form, state)
+        elif isinstance(form, WhenForm):
+            self._run_when(form, state)
+        elif isinstance(form, TryForm):
+            self._run_try(form, state)
+        else:
+            self._run_loop(form, state)
+
+    def _run_if(self, form: IfForm, state: State) -> None:
+        """Run an ``if`` and its ``else if`` chain, in a loop so it can be long."""
+        paths = []
+        failed = state.branch()
+        while True:
+            self._visit(*form.condition, failed)
+            outcome = self.conditions.read(*form.condition, self._scope(failed))
+            passed = failed.branch()
+            self._assume(outcome.holds, form.then, passed)
+            self._run_body(form.then, passed)
+            paths.append(passed)
+            self._assume(outcome.fails, form.other or (form.end, form.end), failed)
+            chained = form_at(self.lexed, *form.other) if form.other else None
+            if not isinstance(chained, IfForm) or chained.end != form.end:
+                break
+            form = chained
+        if form.other:
+            self._run_body(form.other, failed)
+        state.merge([*paths, failed])
+
+    def _run_when(self, form: WhenForm, state: State) -> None:
+        unmatched = state.branch()
+        if form.subject:
+            self._visit(*form.subject, state)
+            unmatched = state.branch()
+            if form.subject_name:
+                kinds = self._taint_kinds(*form.subject, state)
+                unmatched.declare(Write(form.subject_name, kinds))
+        paths = []
+        for entry in form.entries:
+            branch = unmatched.branch()
+            if not entry.is_else:
+                self._visit(*entry.head, unmatched)
+                outcome = self.conditions.read_entry(
+                    form, entry, self._scope(unmatched)
+                )
+                self._assume(outcome.holds, entry.body, branch)
+                self._assume(outcome.fails, (form.end, form.end), unmatched)
+            self._run_body(entry.body, branch)
+            paths.append(branch)
+        if not any(entry.is_else for entry in form.entries):
+            paths.append(unmatched)
+        if form.subject_name:
+            for path in paths:
+                path.restore([form.subject_name], state)
+        state.merge(paths)
+
+    def _run_loop(self, form: LoopForm, state: State) -> None:
+        turn = state.branch()
+        turn.forget_checks(self.assignments.between(form.start, form.end))
+        first_write = len(state.writes)
+        self._visit(*form.condition, turn)
+        if form.keyword == "while":
+            outcome = self.conditions.read(*form.condition, self._scope(turn))
+            self._assume(outcome.holds, form.body, turn)
+        if form.names:
+            self._declare_items(form.names, form.condition, turn)
+            if not self._holds_request_data(form.condition, state):
+                for name in form.names:
+                    turn.tainted.pop(name, None)
+        self._run_body(form.body, turn)
+        self._end_scope(turn, state, first_write)
+        self._join_optional(turn, first_write, state)
+        if form.keyword != "for" and not _BREAK_RE.search(
+            self.code, form.start, form.end
         ):
-            if match.group("name") in state.tainted:
-                state.guarded_redirect.add(match.group("name"))
+            outcome = self.conditions.read(*form.condition, self._scope(state))
+            self._assume(outcome.fails, (form.end, form.end), state)
+
+    def _run_lambda(self, start: int, end: int, state: State) -> None:
+        inner = state.branch()
+        inner.forget_checks(self.assignments.between(start, self.function_end))
+        first_write = len(state.writes)
+        self._bind_lambda(start, end, inner)
+        self._run_statements(start + 1, end, inner)
+        self._end_scope(inner, state, first_write)
+        self._join_optional(inner, first_write, state)
+        if not self._runs_at_once(start):
+            state.capture(state.writes[first_write:])
+
+    def _runs_at_once(self, start: int) -> bool:
+        """Whether a block belongs to a library call that runs it before returning."""
+        end = trim(self.code, 0, start)[1]
+        if self.code[end - 1] == ")":
+            end = max(0, matching_open(self.code, end - 1))
+        call = _IMMEDIATE_CALL_RE.search(self.code, max(0, end - 80), end)
+        if call is None:
+            return False
+        name = call.group("name")
+        if call.group("member"):
+            return self.origins.is_library_member(name)
+        return self.origins.is_library_function(name, call.start("name"))
+
+    def _join_optional(self, inner: State, first_write: int, state: State) -> None:
+        """Continue after code that may run never, once or many times."""
+        was_dead = state.dead
+        skipped = state.branch()
+        skipped.dead = False
+        state.merge([skipped, inner])
+        state.weaken(state.writes[first_write:])
+        state.dead = was_dead
+
+    def _run_try(self, form: TryForm, state: State) -> None:
+        first_write = len(state.writes)
+        body = state.branch()
+        self._run_body(form.body, body)
+        interrupted = state.branch()
+        self._join_optional(body, first_write, interrupted)
+        paths = [body]
+        for parameter, block in form.catches:
+            handler = interrupted.branch()
+            name = IDENT_RE.search(self.code, *parameter)
+            if name:
+                handler.declare(Write(name.group(0)))
+            self._run_body(block, handler)
+            if name:
+                handler.restore([name.group(0)], interrupted)
+            paths.append(handler)
+        state.merge(paths)
+        if form.last:
+            first_write = len(state.writes)
+            last = interrupted.branch()
+            self._run_body(form.last, last)
+            state.weaken(state.writes[first_write:])
+            state.dead = state.dead or last.dead
+
+    def _bind_lambda(self, start: int, end: int, state: State) -> None:
+        code = self.code
+        window = code[max(0, start - 200) : start]
+        before = window.rstrip()
+        call = _SCOPE_CALL_RE.search(before)
+        groups = self.origins.bindings.parameters.get(start, [])
+        self._declare_parameters(groups, state)
+        if call is None:
+            return
+        receiver_end = start - (len(window) - len(before)) - len(call.group(0))
+        receiver = (chain_start(code, receiver_end - 1, self.lexed), receiver_end)
+        if call.group("name") == "forEachIndexed" and groups:
+            state.declare(Write(groups[0][0].name), numeric=True)
+            groups = groups[1:]
+        elif call.group("name") != "forEach":
+            groups = groups[:1]
+        names = [param.name for group in groups for param in group]
+        self._declare_items(tuple(names) or ("it",), receiver, state)
+
+    def _declare_parameters(self, groups: list, state: State) -> None:
+        for param in (param for group in groups for param in group):
+            numeric = self._is_scalar_type(param.type)
+            state.declare(Write(param.name), numeric=numeric)
+
+    def _declare_items(
+        self, names: tuple[str, ...], source: Span, state: State
+    ) -> None:
+        """Declare loop or lambda names that are taken from ``source``."""
+        start, end = source
+        numbered = _NUMBERED_RE.search(self.code, start, end)
+        if numbered and len(names) > 1:
+            state.declare(Write(names[0]), numeric=True)
+            names, end = names[1:], numbered.start()
+        numeric = self.reader.counts(start, end, state.numeric)
+        item = Write(
+            "",
+            self._taint_kinds(start, end, state),
+            constant=self.values.is_fixed(start, end),
+            normalized=self.reader.is_canonical(start, end, state.normalized),
+        )
+        for name in names:
+            state.declare(replace(item, name=name), numeric=numeric)
+
+    def _holds_request_data(self, source: Span, state: State) -> bool:
+        """Whether request data is in a value, not only used to look it up."""
+        text = self._sanitized(*source, "code", state)
+        text = self._without_lookups(text, *source)
+        return self._has_source(text, state) or bool(
+            self._tainted_names_in_text(text, None, state)
+        )
+
+    def _without_lookups(self, text: str, start: int, end: int) -> str:
+        lookups = [
+            (first - start, last - start)
+            for first, last in self.reader.looked_up_by(start, end)
+        ]
+        return _blanked(text, 0, len(text), lookups)
+
+    def _scope(self, state: State) -> Scope:
+        def is_request_data(start: int, end: int, kind: str) -> bool:
+            return self._is_tainted(start, end, kind, state) or self._mentions(
+                state.filled, (start, end)
+            )
+
+        return Scope(state.normalized, is_request_data)
+
+    def _assume(self, facts: Facts, region: Span, state: State) -> None:
+        rooted = state.assume(facts) if facts else set()
+        if self._mentions(rooted, region):
+            for name in rooted:
+                state.pending_paths.pop(name, None)
+
+    def _settle_paths(self, state: State, before: dict[str, int], end: int) -> None:
+        """Drop pending paths that every way out of a check has proven.
+
+        A check that only some ways go through settles nothing for a file that is
+        opened after ``end``.
+        """
+        for name, offset in {**state.pending_paths, **before}.items():
+            kinds = state.tainted.get(name)
+            if name in state.unchecked and (kinds is None or "path" in kinds):
+                state.pending_paths.pop(name, None)
+            elif self._is_opened(name, end):
+                state.pending_paths[name] = offset
+
+    def _is_opened(self, name: str, position: int) -> bool:
+        return any(
+            _OPENS_FILE_RE.match(self.code, end)
+            for _, end in occurrences(self.lexed, {name}, (position, self.function_end))
+        )
+
+    def _mentions(self, names: set[str], span: Span) -> bool:
+        return any(occurrences(self.lexed, names, span))
+
+    def _process_requirement(self, start: int, end: int, state: State) -> None:
+        match = _REQUIREMENT_RE.match(self.code, start, end)
+        if not match or not self.origins.is_library_function(
+            match.group("name"), match.start("name")
+        ):
+            return
+        closing = self.lexed.close_of(match.end() - 1)
+        arguments = split_spans(self.code, match.end(), closing)
+        if arguments:
+            outcome = self.conditions.read(*arguments[0], self._scope(state))
+            self._assume(outcome.holds, (end, end), state)
+            self._settle_paths(state, {}, end)
 
     def _process_assignment(
-        self, header: str, start: int, end: int, state: _State, depth: int
+        self, header: str, start: int, end: int, state: State
     ) -> None:
-        code = self.code
-        names: list[str] = []
-        declared_type = None
-        declaration = False
-        match = _DECL_RE.match(header)
-        if match:
-            names = [match.group("name").strip("`")]
-            declared_type = match.group("type")
-            declaration = True
-        else:
-            destructure = _DESTRUCTURE_RE.match(header)
-            if destructure:
-                names = [
-                    part.split(":")[0].strip()
-                    for part in destructure.group("names").split(",")
-                    if part.strip() and part.strip() != "_"
-                ]
-                match = destructure
-                declaration = True
-            else:
-                match = _REASSIGN_RE.match(header)
-                if match:
-                    names = [match.group("name").strip("`")]
-        if not match or not names:
+        declaration = _DECL_RE.match(header)
+        if declaration:
+            value = (start + declaration.end(), end)
+            name = declaration.group("name").strip("`")
+            type_text = declaration.group("type")
+            self._declare(name, type_text, value, state)
             return
-        rhs_start = start + match.end()
-        rhs_end = end
-        kinds = self._taint_kinds(rhs_start, rhs_end, state)
-        rhs_text = code[rhs_start:rhs_end]
-        for name in names:
-            if kinds is not None:
-                if (
-                    match.re is _REASSIGN_RE
-                    and match.group("op") == "+="
-                    and name in state.tainted
-                ):
-                    state.tainted[name] = state.tainted[name] & kinds
-                else:
-                    state.tainted[name] = kinds
-                if declaration:
-                    state.decl_depth[name] = depth
-            elif declaration or state.decl_depth.get(name, depth) == depth:
-                if not (match.re is _REASSIGN_RE and match.group("op") == "+="):
-                    state.tainted.pop(name, None)
-                if declaration:
-                    state.decl_depth[name] = depth
-            if declaration:
-                self._remember_value(
-                    name, declared_type, rhs_start, rhs_end, rhs_text, state
-                )
+        destructured = _DESTRUCTURE_RE.match(header)
+        if destructured:
+            value = (start + destructured.end(), end)
+            for part in destructured.group("names").split(","):
+                name, _, type_text = part.partition(":")
+                if name.strip() not in {"", "_"}:
+                    self._declare(name.strip(), type_text, value, state)
+            return
+        assignment = _REASSIGN_RE.match(header)
+        if assignment:
+            self._assign(
+                assignment.group("name").strip("`"),
+                (start + assignment.end(), end),
+                state,
+                appended=assignment.group("op") == "+=",
+            )
+
+    def _declare(
+        self, name: str, type_text: str | None, value: Span, state: State
+    ) -> None:
+        if type_text and type_text.strip():
+            numeric = self._is_scalar_type(type_text)
+        else:
+            numeric = self.reader.is_number(*value, state.numeric)
+        write = self._write(name, value, state)
+        file = self._file_of(value, state)
+        state.declare(write, numeric=numeric)
+        self._remember_value(name, type_text, value, state)
+        self._remember_file(name, file, value, state)
+
+    def _assign(self, name: str, value: Span, state: State, *, appended: bool) -> None:
+        write = self._write(name, value, state)
+        file = None if appended else self._file_of(value, state)
+        if appended:
+            write = self._append(write, state)
+        state.assign(write)
+        self._remember_file(name, file, value, state)
+
+    def _write(self, name: str, value: Span, state: State) -> Write:
+        kinds = self._taint_kinds(*value, state)
+        return Write(
+            name,
+            kinds,
+            constant=(kinds is None or "sql" in kinds)
+            and self._is_program_value(*value, state),
+            fixed_host=self._fixes_host(*value, state),
+            normalized=self.reader.is_canonical(*value, state.normalized),
+        )
+
+    def _append(self, added: Write, state: State) -> Write:
+        known = state.tainted.get(added.name)
+        kinds = added.kinds
+        if known is not None:
+            kinds = known if kinds is None else known & kinds
+        return Write(
+            added.name,
+            kinds,
+            constant=added.constant and added.name in state.constants,
+            fixed_host=added.name in state.fixed_host,
+        )
+
+    def _file_of(self, value: Span, state: State) -> str | None:
+        results = self.reader.results(*value)
+        return self.conditions.paths.file_of(*results[0]) if len(results) == 1 else None
+
+    def _remember_file(
+        self, name: str, file: str | None, value: Span, state: State
+    ) -> None:
+        if file is not None and not names_in(file) & {name}:
+            state.derived[name] = file
+        path_call = self._pending_path_call(*value, state)
+        if path_call is not None:
+            state.pending_paths[name] = path_call.name_start
 
     def _remember_value(
-        self,
-        name: str,
-        declared_type: str | None,
-        rhs_start: int,
-        rhs_end: int,
-        rhs_text: str,
-        state: _State,
+        self, name: str, declared_type: str | None, value: Span, state: State
     ) -> None:
-        stripped = rhs_text.strip()
-        value_type = None
-        if declared_type:
-            value_type = _simple_type(declared_type)
-        inferred = self._expression_type(rhs_start, rhs_end, state)
-        if inferred:
-            value_type = inferred
+        value_type = self._expression_type(*value, state) or _simple_type(declared_type)
         if value_type:
             state.types[name] = value_type
         else:
             state.types.pop(name, None)
         if value_type in REQUEST_TYPES:
             state.request_vars.add(name)
-        if re.fullmatch(r"\"[^\n]*\"", stripped) and not self._string_has_exprs(
-            rhs_start, rhs_end
-        ):
-            state.constants.add(name)
-        elif re.fullmatch(r"-?\d[\d_]*[lLuU]?", stripped):
-            state.constants.add(name)
-        else:
-            state.constants.discard(name)
-        if self._fixes_host(rhs_start, rhs_end, state):
-            state.fixed_host.add(name)
-        else:
-            state.fixed_host.discard(name)
-        if _NORMALIZER_RE.search(rhs_text):
-            state.normalized.add(name)
-        state.derived[name] = self._tainted_names(rhs_start, rhs_end, state)
-        self._remember_xml(name, rhs_start, rhs_end, state)
-        path_call = self._pending_path_call(rhs_start, rhs_end, state)
-        if path_call is not None:
-            state.pending_paths[name] = path_call.name_start
+        self._remember_xml(name, *value, state)
 
-    def _remember_xml(self, name: str, start: int, end: int, state: _State) -> None:
+    def _remember_xml(self, name: str, start: int, end: int, state: State) -> None:
         xml = self._xml_for_chain(start, end, state)
         if xml is None:
             state.xml.pop(name, None)
@@ -738,67 +1056,54 @@ class KotlinSecurityScanner:
         state.xml[name] = xml
         state.types[name] = xml.kind
 
-    def _calls(self, header: str, base: int) -> list[_Call]:
-        calls = []
-        code = self.code
+    def _calls(self, header: str, base: int) -> Iterator[_Call]:
         for match in _CALL_RE.finditer(header):
             name = match.group("name").strip("`")
-            if name in {
-                "if",
-                "when",
-                "while",
-                "for",
-                "catch",
-                "fun",
-                "return",
-                "super",
-                "this",
-            }:
+            if name in _NOT_CALLS:
                 continue
             before = header[max(0, match.start() - 40) : match.start()]
-            if re.search(r"\bfun\s+(?:\S+\s*\.\s*)?$", before):
+            if "fun" in before and _DECLARES_RE.search(before):
                 continue
             open_paren = base + match.end() - 1
             close_paren = self.lexed.close_of(open_paren)
-            if close_paren == -1:
-                continue
-            name_start = base + match.start("name")
-            receiver_start = name_start
-            receiver = ""
-            index = name_start - 1
-            while index >= 0 and code[index] in " \t\n":
-                index -= 1
-            if index >= 0 and code[index] == ".":
-                dot = index
-                if dot > 0 and code[dot - 1] == "?":
-                    dot -= 1
-                receiver_start = _chain_start(code, dot - 1, self.lexed)
-                receiver = code[receiver_start:dot].strip()
-            args = []
-            for arg_start, arg_end in _split_spans(code, open_paren + 1, close_paren):
-                label = re.match(rf"\s*{_IDENT}\s*=(?![=>])", code[arg_start:arg_end])
-                if label:
-                    arg_start += label.end()
-                args.append((arg_start, arg_end))
-            after_end = min(len(code), close_paren + 160)
-            calls.append(
-                _Call(
-                    name=name,
-                    name_start=name_start,
-                    open_paren=open_paren,
-                    close_paren=close_paren,
-                    receiver=receiver,
-                    receiver_start=receiver_start,
-                    args=args,
-                    after=code[close_paren + 1 : after_end],
-                )
-            )
-        return calls
+            if close_paren != -1:
+                name_start = base + match.start("name")
+                yield self._call(name, name_start, open_paren, close_paren)
+
+    def _call(
+        self, name: str, name_start: int, open_paren: int, close_paren: int
+    ) -> _Call:
+        code = self.code
+        receiver_start = name_start
+        receiver = ""
+        dot = name_start - 1
+        while dot >= 0 and code[dot] in " \t\n":
+            dot -= 1
+        if dot >= 0 and code[dot] == ".":
+            if dot > 0 and code[dot - 1] == "?":
+                dot -= 1
+            receiver_start = chain_start(code, dot - 1, self.lexed)
+            receiver = code[receiver_start:dot].strip()
+        args = []
+        for start, end in split_spans(code, open_paren + 1, close_paren):
+            label = _LABEL_RE.match(code, start, end)
+            args.append((label.end() if label else start, end))
+        return _Call(
+            name=name,
+            name_start=name_start,
+            open_paren=open_paren,
+            close_paren=close_paren,
+            receiver=receiver,
+            receiver_start=receiver_start,
+            args=args,
+            after=code[close_paren + 1 : close_paren + 160],
+        )
 
     def _process_call(
-        self, call: _Call, stmt_start: int, stmt_end: int, state: _State
+        self, call: _Call, stmt_start: int, stmt_end: int, state: State
     ) -> None:
         receiver_type = self._receiver_type(call, state)
+        self._remember_filling(call, state)
         self._process_command(call, receiver_type, state)
         self._process_sql(call, receiver_type, state)
         self._process_path(call, receiver_type, stmt_start, state)
@@ -809,8 +1114,17 @@ class KotlinSecurityScanner:
         self._process_xml(call, receiver_type, state)
         self._process_expression(call, receiver_type, state)
 
+    def _remember_filling(self, call: _Call, state: State) -> None:
+        root = _root_name(call.receiver)
+        if (
+            root
+            and call.name in _FILLING_METHODS
+            and self._any_arg_tainted(call.args, "redirect", state)
+        ):
+            state.filled.add(root)
+
     def _process_command(
-        self, call: _Call, receiver_type: str | None, state: _State
+        self, call: _Call, receiver_type: str | None, state: State
     ) -> None:
         if call.name == "exec" and (
             receiver_type == "Runtime"
@@ -862,18 +1176,14 @@ class KotlinSecurityScanner:
                 # printf's fixed %s treats every following argv element as
                 # data; no shell, dynamic program or dynamic format is used.
                 return
-            shell = any(
-                self._literal_value(s, e)
-                in {"sh", "bash", "/bin/sh", "/bin/bash", "cmd", "cmd.exe", "-c", "/c"}
-                for s, e in self._flatten_args(call.args)
-            )
+            shell = any(self._literal_value(*item) in _SHELL_WORDS for item in argv)
             message = "Process execution uses request-controlled data. Use fixed argv elements and validate inputs."
             if shell:
                 message = "ProcessBuilder starts a shell command built from request-controlled data. Use fixed argv elements and validate inputs."
             self._add("SKY-D212", "CRITICAL", message, call.name_start, cwe="CWE-78")
 
     def _process_sql(
-        self, call: _Call, receiver_type: str | None, state: _State
+        self, call: _Call, receiver_type: str | None, state: State
     ) -> None:
         name = call.name
         if name in models.SQL_DISTINCT_SINKS:
@@ -909,7 +1219,7 @@ class KotlinSecurityScanner:
         )
 
     def _process_path(
-        self, call: _Call, receiver_type: str | None, stmt_start: int, state: _State
+        self, call: _Call, receiver_type: str | None, stmt_start: int, state: State
     ) -> None:
         positions: tuple[int, ...] = ()
         creation = False
@@ -936,9 +1246,7 @@ class KotlinSecurityScanner:
             call.args[position]
             for position in positions
             if position < len(call.args)
-            and self._is_tainted(
-                call.args[position][0], call.args[position][1], "path", state
-            )
+            and self._is_tainted(*call.args[position], "path", state)
         ]
         if not tainted_args:
             return
@@ -947,14 +1255,29 @@ class KotlinSecurityScanner:
             or _PATH_STRING_ONLY_RE.match(call.after)
         ):
             return
-        names = set()
-        for start, end in tainted_args:
-            names |= self._tainted_names(start, end, state)
-        if names and names <= (state.guarded_path | set(state.pending_paths)):
+        if creation and self._is_checked_later(call, tainted_args, stmt_start, state):
             return
-        if creation and self._assigned_root(call, stmt_start):
+        if not creation and self._are_pending(tainted_args, state):
             return
         self._add("SKY-D215", "HIGH", _PATH_MESSAGE, call.name_start, cwe="CWE-22")
+
+    def _are_pending(self, args: list[Span], state: State) -> bool:
+        names = set()
+        for arg in args:
+            names |= self._tainted_names(*arg, state, UNDER_ROOT)
+        return bool(names) and names <= set(state.pending_paths)
+
+    def _is_checked_later(
+        self, call: _Call, args: list[Span], stmt_start: int, state: State
+    ) -> bool:
+        """Whether a new path is already proven, or held back until it is checked."""
+        start = call.receiver_start if call.receiver else call.name_start
+        file = self.conditions.paths.file_of(start, call.close_paren + 1)
+        return (
+            file in names_proven(state.facts, UNDER_ROOT)
+            or self._are_pending(args, state)
+            or self._assigned_root(call, stmt_start)
+        )
 
     def _assigned_root(self, call: _Call, stmt_start: int) -> bool:
         call_start = call.name_start
@@ -963,9 +1286,9 @@ class KotlinSecurityScanner:
         prefix = self.code[stmt_start:call_start]
         if not re.search(r"(?:\b(?:val|var)\s+[^=]+|^\s*[\w.]+\s*)=\s*$", prefix):
             return False
-        return bool(_PATH_READ_ACCESSORS.match(_statement_rest(call.after)))
+        return bool(_PATH_READ_ACCESSORS.match(statement_rest(call.after)))
 
-    def _pending_path_call(self, start: int, end: int, state: _State) -> _Call | None:
+    def _pending_path_call(self, start: int, end: int, state: State) -> _Call | None:
         text = self.code[start:end]
         stripped_offset = len(text) - len(text.lstrip())
         for call in self._calls(text, start):
@@ -982,26 +1305,21 @@ class KotlinSecurityScanner:
             )
             if not is_creation:
                 return None
-            if not _PATH_READ_ACCESSORS.match(_statement_rest(call.after)):
+            if not _PATH_READ_ACCESSORS.match(statement_rest(call.after)):
                 return None
             positions = _PATH_CONSTRUCTORS.get(call.name, tuple(range(len(call.args))))
             if call.name in {"get", "of"}:
                 positions = tuple(range(len(call.args)))
-            names = set()
-            tainted = False
-            for position in positions:
-                if position < len(call.args):
-                    arg = call.args[position]
-                    if self._is_tainted(arg[0], arg[1], "path", state):
-                        tainted = True
-                        names |= self._tainted_names(arg[0], arg[1], state)
-            if not tainted or (names and names <= state.guarded_path):
-                return None
-            return call
+            tainted = any(
+                self._is_tainted(*call.args[position], "path", state)
+                for position in positions
+                if position < len(call.args)
+            )
+            return call if tainted else None
         return None
 
     def _process_ssrf(
-        self, call: _Call, receiver_type: str | None, state: _State
+        self, call: _Call, receiver_type: str | None, state: State
     ) -> None:
         positions: tuple[int, ...] = ()
         if call.name in _URL_READ_METHODS:
@@ -1051,7 +1369,7 @@ class KotlinSecurityScanner:
                 return
 
     def _process_url_read(
-        self, call: _Call, receiver_type: str | None, state: _State
+        self, call: _Call, receiver_type: str | None, state: State
     ) -> None:
         receiver = call.receiver
         if not receiver:
@@ -1062,7 +1380,7 @@ class KotlinSecurityScanner:
         if ctor:
             open_paren = call.receiver_start + receiver.find("(", ctor.start("type"))
             close_paren = self.lexed.close_of(open_paren)
-            spans = _split_spans(self.code, open_paren + 1, close_paren)
+            spans = split_spans(self.code, open_paren + 1, close_paren)
             if (
                 spans
                 and self._is_tainted(spans[0][0], spans[0][1], "url", state)
@@ -1085,7 +1403,7 @@ class KotlinSecurityScanner:
             )
 
     def _process_redirect_call(
-        self, call: _Call, receiver_type: str | None, state: _State
+        self, call: _Call, receiver_type: str | None, state: State
     ) -> None:
         target = None
         if _is_constructor(call) and call.name == "RedirectView" and call.args:
@@ -1101,23 +1419,18 @@ class KotlinSecurityScanner:
             target = call.args[0]
         elif call.name == "respondRedirect" and call.args:
             target = call.args[0]
-        if target is None:
-            return
-        if self._redirect_tainted(target[0], target[1], state):
+        if target is not None and self._redirect_tainted(*target, state):
             self._add(
                 "SKY-D230", "HIGH", _REDIRECT_MESSAGE, call.name_start, cwe="CWE-601"
             )
 
-    def _redirect_tainted(self, start: int, end: int, state: _State) -> bool:
-        if not self._is_tainted(start, end, "redirect", state):
-            return False
-        names = self._tainted_names(start, end, state)
-        if names and names <= state.guarded_redirect:
-            return False
-        return not self._fixes_host(start, end, state)
+    def _redirect_tainted(self, start: int, end: int, state: State) -> bool:
+        return self._is_tainted(start, end, "redirect", state) and not self._fixes_host(
+            start, end, state
+        )
 
     def _process_redirect_strings(
-        self, start: int, end: int, header: str, state: _State
+        self, start: int, end: int, header: str, state: State
     ) -> None:
         for literal in self.lexed.strings_in(start, end):
             if header[literal.start - start] != '"':
@@ -1132,30 +1445,24 @@ class KotlinSecurityScanner:
             if models.url_prefix_fixes_host(rest):
                 continue
             tainted = any(
-                self._redirect_names_tainted(expr_start, expr_end, state)
+                self._is_tainted(expr_start, expr_end, "redirect", state)
                 for expr_start, expr_end in literal.exprs
             )
             if not tainted and not literal.exprs:
                 plus = re.match(r"\s*\+", self.code[literal.end : end])
                 if plus:
-                    tail_end = _expression_tail_end(
+                    tail_end = expression_tail_end(
                         self.code, literal.end + plus.end(), end
                     )
-                    tainted = self._redirect_names_tainted(
-                        literal.end + plus.end(), tail_end, state
+                    tainted = self._is_tainted(
+                        literal.end + plus.end(), tail_end, "redirect", state
                     )
             if tainted:
                 self._add(
                     "SKY-D230", "HIGH", _REDIRECT_MESSAGE, literal.start, cwe="CWE-601"
                 )
 
-    def _redirect_names_tainted(self, start: int, end: int, state: _State) -> bool:
-        if not self._is_tainted(start, end, "redirect", state):
-            return False
-        names = self._tainted_names(start, end, state)
-        return not (names and names <= state.guarded_redirect)
-
-    def _process_xss(self, call: _Call, state: _State) -> None:
+    def _process_xss(self, call: _Call, state: State) -> None:
         if call.name in XSS_WRITER_METHODS | {"append"} and re.search(
             r"(?:\bwriter|\bgetWriter\s*\(\s*\))\s*$", call.receiver
         ):
@@ -1184,7 +1491,7 @@ class KotlinSecurityScanner:
                     cwe="CWE-79",
                 )
 
-    def _process_deserialization(self, call: _Call, state: _State) -> None:
+    def _process_deserialization(self, call: _Call, state: State) -> None:
         if not _is_constructor(call) or not call.args:
             return
         if call.name == "ObjectInputStream":
@@ -1224,7 +1531,7 @@ class KotlinSecurityScanner:
             return
         if call.name == "XMLDecoder":
             start, end = call.args[0]
-            if self.lexed.string_at(_skip_space(self.code, start)) is not None:
+            if self.lexed.string_at(skip_space(self.code, start)) is not None:
                 return
             severity = "HIGH"
             if self._is_tainted(start, end, "code", state) or self._is_network_stream(
@@ -1240,7 +1547,7 @@ class KotlinSecurityScanner:
             )
 
     def _process_xml(
-        self, call: _Call, receiver_type: str | None, state: _State
+        self, call: _Call, receiver_type: str | None, state: State
     ) -> None:
         root = _root_name(call.receiver)
         if call.name in models.XML_UNKNOWN_CONFIG_METHODS and root in state.xml:
@@ -1292,12 +1599,12 @@ class KotlinSecurityScanner:
         )
 
     def _process_expression(
-        self, call: _Call, receiver_type: str | None, state: _State
+        self, call: _Call, receiver_type: str | None, state: State
     ) -> None:
         if receiver_type is None:
             return
         needed = _EXPRESSION_TYPES_NEEDING_IMPORT.get(receiver_type)
-        if needed and not any(item.startswith(needed) for item in self.imports):
+        if needed and not self.origins.imports.reach(needed):
             return
         positions = models.EXPRESSION_SINKS.get(receiver_type, {}).get(call.name, ())
         if not positions:
@@ -1343,9 +1650,9 @@ class KotlinSecurityScanner:
         normalized = re.sub(r"[\s`]", "", spelling)
         if "." in normalized:
             return normalized
-        if normalized in self.declared_types:
+        if normalized in self.origins.types:
             return ""
-        return self.import_bindings.get(normalized, "")
+        return self.origins.imports.bindings.get(normalized, "")
 
     def _scan_jca_ciphers(self) -> None:
         if "getInstance" not in self.code or "javax.crypto" not in self.code:
@@ -1358,15 +1665,16 @@ class KotlinSecurityScanner:
                 if (
                     call.name != "getInstance"
                     or self._qualified_native(receiver) != _JCA_CIPHER
-                    or self._encoder_shadowed(
+                    or self.origins.is_shadowed(
                         receiver.split(".")[0], call.receiver_start
                     )
                 ):
                     continue
             elif (
-                self.import_bindings.get(call.name) != _JCA_CIPHER + ".getInstance"
-                or call.name in self.declared_functions
-                or self._encoder_shadowed(call.name, call.name_start)
+                self.origins.imports.bindings.get(call.name)
+                != _JCA_CIPHER + ".getInstance"
+                or call.name in self.origins.functions
+                or self.origins.is_shadowed(call.name, call.name_start)
             ):
                 continue
             transformation = self._literal_value(*call.args[0])
@@ -1404,11 +1712,11 @@ class KotlinSecurityScanner:
             param.name: self._qualified_native(param.type) for param in function.params
         }
         cookies: dict[str, tuple[str, dict]] = {}
-        for start, end in _statements(self.lexed, function.start, function.end):
+        for start, end in statements(self.lexed, function.start, function.end):
             statement = self.code[start:end]
             declaration = _DECL_RE.match(statement)
-            calls = self._calls(statement, start)
-            statement_start = _skip_space(self.code, start)
+            calls = list(self._calls(statement, start))
+            statement_start = skip_space(self.code, start)
             outer = next(
                 (
                     call
@@ -1446,7 +1754,7 @@ class KotlinSecurityScanner:
                     )
                     continue
             assignment = re.fullmatch(
-                rf"\s*(?P<name>{_IDENT})\s*\.\s*(?P<flag>secure|isHttpOnly)\s*=\s*(?P<value>.*?)\s*",
+                rf"\s*(?P<name>{IDENT})\s*\.\s*(?P<flag>secure|isHttpOnly)\s*=\s*(?P<value>.*?)\s*",
                 statement,
                 re.DOTALL,
             )
@@ -1458,7 +1766,7 @@ class KotlinSecurityScanner:
                 continue
             # An unmodelled use can alias, mutate or expire the cookie before
             # the response is written. Discard its previous known options.
-            for identifier in _IDENT_RE.findall(statement):
+            for identifier in IDENT_RE.findall(statement):
                 cookies.pop(identifier.strip("`"), None)
             if declaration is not None:
                 name = declaration.group("name").strip("`")
@@ -1468,7 +1776,7 @@ class KotlinSecurityScanner:
                     cookies[name] = cookie
 
     def _constructed_cookie(self, calls: list[_Call], start: int, end: int):
-        start = _skip_space(self.code, start)
+        start = skip_space(self.code, start)
         for call in calls:
             if (
                 call.receiver_start != start
@@ -1482,7 +1790,7 @@ class KotlinSecurityScanner:
             if owner not in _SERVLET_COOKIES:
                 continue
             root = re.sub(r"[\s`]", "", spelling).split(".")[0]
-            if self._encoder_shadowed(root, call.receiver_start):
+            if self.origins.is_shadowed(root, call.receiver_start):
                 continue
             if (
                 _sensitive_cookie(self._literal_value(*call.args[0]))
@@ -1505,9 +1813,9 @@ class KotlinSecurityScanner:
         )
         arguments = {}
         for index, (raw_start, end) in enumerate(
-            _split_spans(self.code, call.open_paren + 1, call.close_paren)
+            split_spans(self.code, call.open_paren + 1, call.close_paren)
         ):
-            label = re.match(rf"\s*({_IDENT})\s*=(?![=>])", self.code[raw_start:end])
+            label = re.match(rf"\s*({IDENT})\s*=(?![=>])", self.code[raw_start:end])
             if label:
                 arguments[label.group(1)] = (raw_start + label.end(), end)
             elif index < len(positions):
@@ -1596,13 +1904,13 @@ class KotlinSecurityScanner:
             return -1
         return owner.start
 
-    def _receiver_type(self, call: _Call, state: _State) -> str | None:
+    def _receiver_type(self, call: _Call, state: State) -> str | None:
         receiver = call.receiver.strip()
         if not receiver:
             return None
         if re.fullmatch(r"Runtime\s*\.\s*getRuntime\s*\(\s*\)", receiver):
             return "Runtime"
-        if re.fullmatch(_IDENT, receiver):
+        if re.fullmatch(IDENT, receiver):
             name = receiver.strip("`")
             if name in state.types:
                 return state.types[name]
@@ -1611,7 +1919,7 @@ class KotlinSecurityScanner:
             call.receiver_start, call.receiver_start + len(call.receiver), state
         )
 
-    def _chain_root_type(self, receiver: str, state: _State) -> str | None:
+    def _chain_root_type(self, receiver: str, state: State) -> str | None:
         root = _root_name(receiver)
         if root and root in state.types:
             return state.types[root]
@@ -1622,7 +1930,7 @@ class KotlinSecurityScanner:
             return ctor.group("type")
         return None
 
-    def _expression_type(self, start: int, end: int, state: _State) -> str | None:
+    def _expression_type(self, start: int, end: int, state: State) -> str | None:
         text = self.code[start:end].strip()
         if not text:
             return None
@@ -1635,24 +1943,21 @@ class KotlinSecurityScanner:
         if re.fullmatch(r"Runtime\s*\.\s*getRuntime\s*\(\s*\)", text):
             return "Runtime"
         ctor = re.fullmatch(
-            rf"(?:[a-z_][\w]*\s*\.\s*)*(?P<type>[A-Z]\w*)(?:\s*\.\s*(?P<inner>[A-Z]\w*))?\s*(?:{_GENERIC})?\s*\((?P<rest>[\s\S]*)\)",
+            rf"(?:[a-z_][\w]*\s*\.\s*)*(?P<type>[A-Z]\w*)(?:\s*\.\s*(?P<inner>[A-Z]\w*))?\s*(?:{GENERIC})?\s*\((?P<rest>[\s\S]*)\)",
             text,
         )
         if ctor and self._balanced_tail(text, ctor.start("rest") - 1):
             if ctor.group("inner"):
                 return f"{ctor.group('type')}.{ctor.group('inner')}"
             return ctor.group("type")
-        last = re.search(rf"\.\s*(?P<method>{_IDENT})\s*\([^()]*\)\s*$", text)
-        if last and last.group("method") in models.CALL_RESULT_TYPES:
-            return models.CALL_RESULT_TYPES[last.group("method")]
-        if re.fullmatch(_IDENT, text) and text in state.types:
+        if re.fullmatch(IDENT, text) and text in state.types:
             return state.types[text]
-        return None
+        return _call_result_type(text)
 
     def _balanced_tail(self, text: str, open_index: int) -> bool:
         return matching_close(text, open_index, "(", ")") == len(text) - 1
 
-    def _xml_for_chain(self, start: int, end: int, state: _State) -> _Xml | None:
+    def _xml_for_chain(self, start: int, end: int, state: State) -> Xml | None:
         text = self.code[start:end].strip()
         if not text:
             return None
@@ -1668,16 +1973,16 @@ class KotlinSecurityScanner:
             and root_match.group("method") in models.XML_FACTORY_METHODS
         ):
             kind = models.XML_FACTORY_TYPES[root_match.group("factory")]
-            xml = _Xml(kind=kind, settings={}, root_kind=kind)
+            xml = Xml(kind=kind, settings={}, root_kind=kind)
             rest = text[root_match.end() :]
         else:
             ctor = re.match(r"^(?P<type>[A-Z]\w*)\s*\(\s*\)", text)
             if ctor and ctor.group("type") in models.XML_PARSER_CONSTRUCTORS:
                 kind = models.XML_PARSER_CONSTRUCTORS[ctor.group("type")]
-                xml = _Xml(kind=kind, settings={}, root_kind=kind)
+                xml = Xml(kind=kind, settings={}, root_kind=kind)
                 rest = text[ctor.end() :]
             else:
-                var = re.match(rf"^(?P<name>{_IDENT})", text)
+                var = re.match(rf"^(?P<name>{IDENT})", text)
                 if var and var.group("name") in state.xml:
                     if var.group("name") in state.xml_unknown:
                         return None
@@ -1694,7 +1999,7 @@ class KotlinSecurityScanner:
                 if rest[step.end() :].strip():
                     return None
                 break
-            xml = _Xml(kind=derived, settings=xml.settings, root_kind=xml.root_kind)
+            xml = Xml(kind=derived, settings=xml.settings, root_kind=xml.root_kind)
         if rest.strip() and not re.fullmatch(
             r"(?:\s*\.\s*\w+\s*(?:\(\s*\))?)*\s*", rest
         ):
@@ -1740,13 +2045,13 @@ class KotlinSecurityScanner:
         close_paren = self.lexed.close_of(open_paren)
         return all(
             self._is_constant_value(s, e)
-            for s, e in _split_spans(self.code, open_paren + 1, close_paren)
+            for s, e in split_spans(self.code, open_paren + 1, close_paren)
         )
 
-    def _is_network_stream(self, start: int, end: int, state: _State) -> bool:
+    def _is_network_stream(self, start: int, end: int, state: State) -> bool:
         text = self.code[start:end]
         for match in re.finditer(
-            rf"(?P<name>{_IDENT})\s*\.\s*(?:getInputStream\s*\(\s*\)|inputStream\b)",
+            rf"(?P<name>{IDENT})\s*\.\s*(?:getInputStream\s*\(\s*\)|inputStream\b)",
             text,
         ):
             name = match.group("name")
@@ -1757,32 +2062,43 @@ class KotlinSecurityScanner:
                 return True
         return bool(re.search(r"\bcall\s*\.\s*receive(?:Stream|Channel)\b", text))
 
-    def _taint_kinds(
-        self, start: int, end: int, state: _State
-    ) -> frozenset[str] | None:
-        tainted_any = False
-        safe = set()
-        for kind in _KINDS:
-            if self._is_tainted(start, end, kind, state):
-                tainted_any = True
-            else:
-                safe.add(kind)
-        if not tainted_any:
+    def _taint_kinds(self, start: int, end: int, state: State) -> frozenset[str] | None:
+        if not self._can_hold_request_data(start, end, state):
             return None
-        return frozenset(safe)
+        safe = frozenset(
+            kind for kind in _KINDS if not self._is_tainted(start, end, kind, state)
+        )
+        return safe if len(safe) < len(_KINDS) else None
 
-    def _is_tainted(self, start: int, end: int, kind: str, state: _State) -> bool:
-        if start >= end:
+    def _can_hold_request_data(self, start: int, end: int, state: State) -> bool:
+        """A quick test: whether a name that stands for request data is used at all."""
+        words = self.words.get((start, end))
+        if words is None:
+            words = self.words[start, end] = names_in(self.code[start:end])
+        return any(
+            not words.isdisjoint(names)
+            for names in (
+                _SOURCE_WORDS,
+                state.tainted,
+                state.request_vars,
+                state.server_request_vars,
+            )
+        )
+
+    def _is_tainted(self, start: int, end: int, kind: str, state: State) -> bool:
+        if not self._can_hold_request_data(start, end, state):
             return False
         if kind == "xss":
             return any(
-                self._hole_tainted(hole_start, hole_end, hole_kind, state)
-                for hole_start, hole_end, hole_kind in self._html_holes(start, end)
+                self._hole_tainted(*hole, hole_kind, state, (start, end))
+                for *hole, hole_kind in self._html_holes(start, end)
             )
-        return self._hole_tainted(start, end, kind, state)
+        return self._hole_tainted(start, end, kind, state, (start, end))
 
-    def _hole_tainted(self, start: int, end: int, kind: str, state: _State) -> bool:
-        text = self._sanitized(start, end, kind)
+    def _hole_tainted(
+        self, start: int, end: int, kind: str, state: State, expression: Span
+    ) -> bool:
+        text = self._sanitized(start, end, kind, state, expression)
         if self._has_source(text, state):
             return True
         name_kind = kind
@@ -1834,189 +2150,20 @@ class KotlinSecurityScanner:
             holes.append((hole_start, hole_end, _html_kind(level)))
         return holes
 
-    def _encoder_call_pattern(self) -> re.Pattern:
-        names = set(_HTML_ENCODER_OWNERS) | _ESAPI_ENCODER_METHODS
-        for bound, path in self.import_bindings.items():
-            if _imported_encoder(path) is not None:
-                names.add(bound)
-        alternatives = "|".join(sorted(re.escape(name) for name in names))
-        return re.compile(rf"\b(?P<name>{alternatives})\s*\(")
-
-    def _encoder_binding_ranges(self) -> dict[str, list[tuple[int, int]]]:
-        """Record lexical bindings that take precedence over an encoder import."""
-        code = self.code
-        blocks = [
-            (index, self.lexed.close_of(index))
-            for index, char in enumerate(code)
-            if char == "{" and self.lexed.close_of(index) != -1
-        ]
-        class_headers = []
-        for match, owner in zip(_CLASS_RE.finditer(code), self.classes):
-            header_end = owner.start
-            if header_end == match.start():
-                header_end = code.find("\n", match.end())
-                if header_end == -1:
-                    header_end = len(code)
-                opening = code.find("(", match.end(), header_end)
-                if opening != -1:
-                    header_end = max(header_end, self.lexed.close_of(opening) + 1)
-            class_headers.append((match.start(), header_end, owner))
-        bindings: dict[str, list[tuple[int, int]]] = {}
-
-        def add(name: str, start: int, end: int, type_name: str | None = None) -> None:
-            name = name.strip("`")
-            bindings.setdefault(name, []).append((start, end))
-            self.encoder_binding_types.setdefault(name, []).append(
-                (start, end, type_name)
-            )
-
-        def declaration(name: str, position: int, type_name: str | None = None) -> None:
-            for keyword, header_end, owner in reversed(class_headers):
-                if keyword < position < header_end:
-                    if owner.end > owner.start:
-                        add(name, owner.start, owner.end, type_name)
-                    return
-            enclosing = [span for span in blocks if span[0] < position < span[1]]
-            if not enclosing:
-                add(name, 0, len(code), type_name)
-                return
-            start, end = max(enclosing)
-            # Members are visible throughout their class; locals start at their declaration.
-            if not any(owner.start == start for owner in self.classes):
-                start = position
-            add(name, start, end, type_name)
-
-        for function in self._functions():
-            for param in function.params:
-                add(param.name, function.start, function.end, param.type)
-        for match in _FIELD_RE.finditer(code):
-            declaration(
-                match.group("name"),
-                match.start(),
-                match.group("type") or match.group("ctor"),
-            )
-        for match in re.finditer(r"\b(?:val|var)\s*\(([^()]*)\)", code):
-            for name in match.group(1).split(","):
-                name = name.split(":", 1)[0].strip()
-                if _IDENT_RE.fullmatch(name):
-                    declaration(name, match.start())
-        for start, end in blocks:
-            match = re.match(r"\s*([^{}\n]+?)\s*->", code[start + 1 : end])
-            if not match or re.search(r"\b(?:val|var)\b", match.group(1)):
-                continue
-            for text in _split_top_level(match.group(1).strip().strip("()")):
-                param = _parse_param(text)
-                name = param.name if param else text.strip()
-                if _IDENT_RE.fullmatch(name):
-                    add(name, start, end, param.type if param else None)
-        for match in re.finditer(
-            rf"\b(?:for|catch)\s*\(\s*(?P<name>{_IDENT})\s*(?:in\b|:)", code
-        ):
-            opening = code.find("(", match.start(), match.end())
-            closing = self.lexed.close_of(opening)
-            if closing == -1:
-                continue
-            body = closing + 1
-            while body < len(code) and code[body].isspace():
-                body += 1
-            if body < len(code) and code[body] == "{":
-                add(match.group("name"), body, self.lexed.close_of(body))
-        return bindings
-
-    def _encoder_shadowed(self, name: str, position: int) -> bool:
-        return any(
-            start <= position < end
-            for start, end in self.encoder_bindings.get(name, ())
-        )
-
-    def _html_encoder_method(self, match: re.Match) -> str | None:
-        if match.start() not in self.encoder_methods:
-            self.encoder_methods[match.start()] = self._resolve_html_encoder(match)
-        return self.encoder_methods[match.start()]
-
-    def _resolve_html_encoder(self, match: re.Match) -> str | None:
-        name = match.group("name")
-        code = self.code
-        index = match.start() - 1
-        while index >= 0 and code[index] in " \t\r\n":
-            index -= 1
-        if index < 0 or code[index] != "." or (index > 0 and code[index - 1] == "."):
-            return self._unqualified_encoder(name, match.start())
-        receiver_end = index
-        if index > 0 and code[index - 1] == "?":
-            receiver_end = index - 1
-        receiver_start = _chain_start(code, receiver_end - 1, self.lexed)
-        receiver = re.sub(r"\s+", "", code[receiver_start:receiver_end])
-        if name in _ESAPI_ENCODER_METHODS:
-            return self._esapi_encoder(name, receiver, match.start())
-        root = receiver.split(".", 1)[0]
-        if self._encoder_shadowed(root, match.start()):
-            return None
-        owners = _HTML_ENCODER_OWNERS.get(name)
-        if owners is None:
-            return None
-        if receiver in owners:
-            return name
-        if receiver in self.declared_types:
-            return None
-        if self.import_bindings.get(receiver) in owners:
-            return name
-        return None
-
-    def _unqualified_encoder(self, name: str, position: int) -> str | None:
-        if name in self.declared_functions or self._encoder_shadowed(name, position):
-            return None
-        path = self.import_bindings.get(name)
-        if path is None:
-            return None
-        return _imported_encoder(path)
-
-    def _esapi_encoder(self, name: str, receiver: str, position: int) -> str | None:
-        match = _ESAPI_RECEIVER_RE.fullmatch(receiver)
-        if match:
-            root = match.group("root")
-            if self._encoder_shadowed(root.split(".", 1)[0], position):
-                return None
-            if root == _ESAPI_CLASS:
-                return name
-            if (
-                self.import_bindings.get(root) == _ESAPI_CLASS
-                and root not in self.declared_types
-            ):
-                return name
-            return None
-        if _IDENT_RE.fullmatch(receiver):
-            bindings = [
-                binding
-                for binding in self.encoder_binding_types.get(receiver, ())
-                if binding[0] <= position < binding[1]
-            ]
-            if bindings:
-                start, _, type_name = max(
-                    bindings, key=lambda item: (item[0], -item[1])
-                )
-                type_name = (type_name or "").rstrip("?")
-                resolved = self.import_bindings.get(type_name, type_name)
-                if resolved == "org.owasp.esapi.Encoder":
-                    return name
-                root, _, method = type_name.rpartition(".")
-                if method == "encoder" and not self._encoder_shadowed(root, start):
-                    if self.import_bindings.get(root, root) == _ESAPI_CLASS:
-                        return name
-        return None
-
-    def _tainted_names(self, start: int, end: int, state: _State) -> set[str]:
+    def _tainted_names(
+        self, start: int, end: int, state: State, kind: str | None = None
+    ) -> set[str]:
         if start >= end:
             return set()
         return self._tainted_names_in_text(
-            self._sanitized(start, end, "path"), None, state
+            self._sanitized(start, end, "path", state), kind, state
         )
 
     def _tainted_names_in_text(
-        self, text: str, kind: str | None, state: _State
+        self, text: str, kind: str | None, state: State
     ) -> set[str]:
         names = set()
-        for match in _IDENT_RE.finditer(text):
+        for match in IDENT_RE.finditer(text):
             name = match.group(0).strip("`")
             safe_kinds = state.tainted.get(name)
             if safe_kinds is None or (kind is not None and kind in safe_kinds):
@@ -2032,12 +2179,40 @@ class KotlinSecurityScanner:
             names.add(name)
         return names
 
-    def _has_source(self, text: str, state: _State) -> bool:
+    def _scalar_properties(self, start: int, end: int, state: State) -> Iterator[Span]:
+        """Yield reads such as ``order.owner.id`` that end in a number or id."""
+        for match in _PROPERTY_ROOT_RE.finditer(self.code, start, end):
+            type_name = state.types.get(match.group("name").strip("`"))
+            position = match.end()
+            while type_name and (step := _PROPERTY_RE.match(self.code, position, end)):
+                member = step.group("name").strip("`")
+                declared = self._property_type(type_name, member)
+                position = step.end()
+                counted = type_name in _COUNTED_TYPES and member in _COUNTS
+                if counted or (declared and self._is_scalar_type(declared)):
+                    yield match.start(), position
+                    break
+                type_name = _simple_type(declared)
+
+    def _property_type(self, type_name: str, name: str) -> str | None:
+        """The declared type of a property, when this file declares the class."""
+        found = [item for item in self.classes if item.name == type_name]
+        if len(found) != 1 or type_name in self.origins.imports.bindings:
+            return None
+        return self._declared_property(found[0], name)
+
+    def _declared_property(self, owner: _Class, name: str) -> str | None:
+        if name in owner.properties:
+            return owner.properties[name]
+        binding = self.origins.bindings.member((owner.start, owner.end), name)
+        return binding.type if binding else None
+
+    def _has_source(self, text: str, state: State) -> bool:
         if _KTOR_SOURCE_RE.search(text):
             return True
         request_names = state.request_vars | _REQUEST_NAMES
         for match in re.finditer(
-            rf"(?P<name>{_IDENT})\s*(?:\?|!!)?\s*\.\s*(?P<member>\w+)", text
+            rf"(?P<name>{IDENT})\s*(?:\?|!!)?\s*\.\s*(?P<member>\w+)", text
         ):
             name = match.group("name")
             member = match.group("member")
@@ -2066,51 +2241,44 @@ class KotlinSecurityScanner:
                 return True
         return False
 
-    def _sanitized(self, start: int, end: int, kind: str) -> str:
+    def _sanitized(
+        self,
+        start: int,
+        end: int,
+        kind: str,
+        state: State,
+        expression: Span | None = None,
+    ) -> str:
+        """Blank every part of ``code[start:end]`` that is harmless for ``kind``.
+
+        ``expression`` is the whole expression the part belongs to.
+        """
+        whole = expression or (start, end)
+        harmless = [
+            *self.reader.ignored(*whole, kind, self._scope(state)),
+            *self._scalar_properties(start, end, state),
+        ]
+        if kind in ("xss", "xss_attr"):
+            harmless.extend(self.encoders.encoded(start, end, kind))
+        if kind == UNDER_ROOT:
+            harmless.extend(self._plain_names(start, end, state))
+        return _blanked(self.code, start, end, harmless)
+
+    def _plain_names(self, start: int, end: int, state: State) -> Iterator[Span]:
+        """Yield paths proven to stay under a root, and file names without a path."""
         code = self.code
-        chars = list(code[start:end])
-
-        def blank(lo: int, hi: int) -> None:
-            for index in range(max(lo, start), min(hi, end)):
-                if chars[index - start] not in "\n\r":
-                    chars[index - start] = " "
-
-        for match in _NUMERIC_CONVERSION_RE.finditer(code, start, end):
-            chain_start = _chain_start(code, match.start() - 1, self.lexed)
-            blank(chain_start, match.end())
-        for match in _STATIC_SCALAR_RE.finditer(code, start, end):
+        proven = names_proven(state.facts, UNDER_ROOT)
+        yield from occurrences(self.lexed, proven, (start, end))
+        for match in _BASENAME_CALL_RE.finditer(code, start, end):
             close = self.lexed.close_of(match.end() - 1)
             if close != -1:
-                blank(match.start(), close + 1)
-        if kind in ("xss", "xss_attr"):
-            for match in self.encoder_call_re.finditer(code, start, end):
-                method = self._html_encoder_method(match)
-                if method is None:
-                    continue
-                if kind == "xss_attr" and method in _TEXT_ONLY_ENCODERS:
-                    continue
-                close = self.lexed.close_of(match.end() - 1)
-                if close != -1:
-                    blank(match.start(), close + 1)
-        if kind == "path":
-            for match in _BASENAME_CALL_RE.finditer(code, start, end):
-                close = self.lexed.close_of(match.end() - 1)
-                if close != -1:
-                    blank(match.start(), close + 1)
-            for match in re.finditer(
-                r"\b(?:File|Paths\s*\.\s*get|Path\s*\.\s*of)\s*\(", code[start:end]
-            ):
-                open_paren = start + match.end() - 1
-                close = self.lexed.close_of(open_paren)
-                if (
-                    close != -1
-                    and close < end
-                    and _BASENAME_AFTER_RE.match(code[close + 1 : end])
-                ):
-                    blank(start + match.start(), close + 1)
-        return "".join(chars)
+                yield match.start(), close + 1
+        for match in _FILE_OF_RE.finditer(code, start, end):
+            close = self.lexed.close_of(match.end() - 1)
+            if -1 < close < end and _BASENAME_AFTER_RE.match(code[close + 1 : end]):
+                yield match.start(), close + 1
 
-    def _is_string_built_sql(self, start: int, end: int, state: _State) -> bool:
+    def _is_string_built_sql(self, start: int, end: int, state: State) -> bool:
         literals = self.lexed.strings_in(start, end)
         if not literals:
             return False
@@ -2133,16 +2301,16 @@ class KotlinSecurityScanner:
         return not self._is_constant_expression(start, end, state, ignore_strings=True)
 
     def _is_constant_expression(
-        self, start: int, end: int, state: _State, *, ignore_strings: bool = False
+        self, start: int, end: int, state: State, *, ignore_strings: bool = False
     ) -> bool:
-        text = self._sanitized(start, end, "sql")
+        text = self._sanitized(start, end, "sql", state)
         if ignore_strings:
             chars = list(text)
             for literal in self.lexed.strings_in(start, end):
                 for index in range(literal.start, literal.end):
                     chars[index - start] = " "
             text = "".join(chars)
-        for match in _IDENT_RE.finditer(text):
+        for match in IDENT_RE.finditer(text):
             name = match.group(0)
             before = text[: match.start()].rstrip()
             if before.endswith("."):
@@ -2158,6 +2326,21 @@ class KotlinSecurityScanner:
             return False
         return True
 
+    def _is_program_value(self, start: int, end: int, state: State) -> bool:
+        """Whether an assigned value is built from fixed text and numbers only."""
+        text = self._sanitized(start, end, "sql", state)
+        for match in IDENT_RE.finditer(text):
+            name = match.group(0).strip("`")
+            before = text[: match.start()].rstrip()
+            if before.endswith(".") and not before.endswith(".."):
+                if name not in _PURE_MEMBERS or not self.origins.is_library_member(
+                    name
+                ):
+                    return False
+            elif name not in state.constants and name not in _LITERAL_WORDS:
+                return False
+        return True
+
     def _is_constant_value(self, start: int, end: int) -> bool:
         text = self.code[start:end]
         for literal in self.lexed.strings_in(start, end):
@@ -2171,9 +2354,6 @@ class KotlinSecurityScanner:
             r"[A-Za-z_]", re.sub(r"<[^>]*>", "", stripped)
         )
 
-    def _string_has_exprs(self, start: int, end: int) -> bool:
-        return any(literal.exprs for literal in self.lexed.strings_in(start, end))
-
     def _literal_value(self, start: int, end: int) -> str | None:
         if end == -1 or start >= end:
             return None
@@ -2186,13 +2366,13 @@ class KotlinSecurityScanner:
             return None
         return literal.literal_text
 
-    def _fixes_host(self, start: int, end: int, state: _State) -> bool:
+    def _fixes_host(self, start: int, end: int, state: State) -> bool:
         text = self.code[start:end].strip()
         if not text:
             return False
-        if re.fullmatch(_IDENT, text) and text in state.fixed_host:
+        if re.fullmatch(IDENT, text) and text in state.fixed_host:
             return True
-        offset = _skip_space(self.code, start)
+        offset = skip_space(self.code, start)
         literal = self.lexed.string_at(offset)
         if literal is not None:
             prefix = literal.prefix
@@ -2206,13 +2386,13 @@ class KotlinSecurityScanner:
         if wrapper:
             open_paren = start + wrapper.end() - 1
             close = self.lexed.close_of(open_paren)
-            spans = _split_spans(self.code, open_paren + 1, close)
+            spans = split_spans(self.code, open_paren + 1, close)
             if spans:
                 return self._fixes_host(spans[0][0], spans[0][1], state)
         return False
 
     def _any_arg_tainted(
-        self, args: list[tuple[int, int]], kind: str, state: _State
+        self, args: list[tuple[int, int]], kind: str, state: State
     ) -> bool:
         return any(self._is_tainted(start, end, kind, state) for start, end in args)
 
@@ -2225,10 +2405,33 @@ class KotlinSecurityScanner:
             if inner:
                 open_paren = start + inner.end() - 1
                 close = self.lexed.close_of(open_paren)
-                flat.extend(_split_spans(self.code, open_paren + 1, close))
+                flat.extend(split_spans(self.code, open_paren + 1, close))
             else:
                 flat.append((start, end))
         return flat
+
+
+def _call_result_type(text: str) -> str | None:
+    body = _BODY_AS_RE.search(text)
+    if body:
+        return body.group("type")
+    last = re.search(rf"\.\s*(?P<method>{IDENT})\s*\([^()]*\)\s*$", text)
+    return models.CALL_RESULT_TYPES.get(last.group("method")) if last else None
+
+
+def _blanked(code: str, start: int, end: int, spans: Iterable[Span]) -> str:
+    """``code[start:end]`` with spaces in place of ``spans``, lines kept."""
+    chars = list(code[start:end])
+    for first, last in spans:
+        for index in range(max(first, start) - start, min(last, end) - start):
+            if chars[index] not in "\n\r":
+                chars[index] = " "
+    return "".join(chars)
+
+
+def _line_end(code: str, index: int) -> int:
+    end = code.find("\n", index)
+    return end if end != -1 else len(code)
 
 
 def _literal_bool(text: str) -> bool | None:
@@ -2236,33 +2439,30 @@ def _literal_bool(text: str) -> bool | None:
 
 
 def _sensitive_cookie(name: str | None) -> bool:
-    return name is not None and re.sub(r"[^a-z0-9]", "", name.lower()) in _SENSITIVE_COOKIE_NAMES
+    return (
+        name is not None
+        and re.sub(r"[^a-z0-9]", "", name.lower()) in _SENSITIVE_COOKIE_NAMES
+    )
+
+
+def _is_request_parameter(param: Param, type_name: str, function: _Function) -> bool:
+    if param.annotations & models.NON_INPUT_PARAM_ANNOTATIONS:
+        return False
+    if param.annotations & REQUEST_PARAM_ANNOTATIONS:
+        return True
+    owner = function.owner
+    handles_requests = (
+        owner is not None
+        and function.annotations & models.SPRING_HANDLER_ANNOTATIONS
+        and owner.annotations & _SPRING_CONTROLLERS
+    ) or function.annotations & models.JAXRS_HANDLER_ANNOTATIONS
+    return type_name in models.UPLOAD_PARAM_TYPES or bool(
+        handles_requests and type_name not in models.NON_INPUT_PARAM_TYPES
+    )
 
 
 def scan_kotlin_security(lexed: KotlinSource, file_path: str) -> list[dict]:
     return KotlinSecurityScanner(lexed, file_path).scan()
-
-
-def _import_bindings(code: str) -> dict[str, str]:
-    bindings = {}
-    for match in _IMPORT_BINDING_RE.finditer(code):
-        path = match.group("path").replace("`", "")
-        if path.endswith("."):
-            continue
-        bound = match.group("alias")
-        if bound:
-            bound = bound.strip("`")
-        else:
-            bound = path.rpartition(".")[2]
-        bindings[bound] = path
-    return bindings
-
-
-def _imported_encoder(path: str) -> str | None:
-    owner, _, method = path.rpartition(".")
-    if owner in _HTML_ENCODER_OWNERS.get(method, ()):
-        return method
-    return None
 
 
 def _html_kind(level: int) -> str:
@@ -2300,7 +2500,7 @@ def _simple_type(type_text: str | None) -> str:
     if not type_text:
         return ""
     text = type_text.strip().rstrip("?").strip()
-    text = re.sub(_GENERIC, "", text)
+    text = re.sub(GENERIC, "", text)
     text = text.split("=")[0].strip().rstrip("?")
     if "." in text:
         parts = text.split(".")
@@ -2318,25 +2518,10 @@ def _last_segment(receiver: str) -> str:
 
 
 def _root_name(chain: str) -> str | None:
-    match = re.match(rf"\s*(?:this\s*\.\s*)?(?P<name>{_IDENT})", chain)
+    match = re.match(rf"\s*(?:this\s*\.\s*)?(?P<name>{IDENT})", chain)
     if not match:
         return None
     return match.group("name").strip("`")
-
-
-def _parse_param(text: str) -> _Param | None:
-    match = _PARAM_RE.match(text.strip())
-    if not match:
-        return None
-    annotations = {
-        item.group("name").split(".")[-1]
-        for item in _ANNOTATION_NAME_RE.finditer(match.group("annotations") or "")
-    }
-    return _Param(
-        name=match.group("name").strip("`"),
-        type=match.group("type").strip(),
-        annotations=annotations,
-    )
 
 
 def _annotations_before(code: str, offset: int) -> set[str]:
@@ -2347,7 +2532,7 @@ def _annotations_before(code: str, offset: int) -> set[str]:
         prev_start = code.rfind("\n", 0, end) + 1
         line = code[prev_start:end].strip()
         if line.endswith(")") and not line.startswith("@"):
-            open_paren = _matching_open(
+            open_paren = matching_open(
                 code, prev_start + code[prev_start:end].rfind(")")
             )
             if open_paren == -1:
@@ -2361,300 +2546,23 @@ def _annotations_before(code: str, offset: int) -> set[str]:
     text = code[start:offset]
     return {
         match.group("name").split(".")[-1]
-        for match in _ANNOTATION_NAME_RE.finditer(text)
+        for match in ANNOTATION_NAME_RE.finditer(text)
     }
 
 
 def _is_annotation_line(line: str) -> bool:
-    if line.startswith("@"):
-        return True
-    words = line.split()
-    return bool(words) and all(word in _MODIFIER_WORDS for word in words)
-
-
-def _matching_open(code: str, close_index: int) -> int:
-    depth = 0
-    for index in range(close_index, -1, -1):
-        char = code[index]
-        if char == ")":
-            depth += 1
-        elif char == "(":
-            depth -= 1
-            if depth == 0:
-                return index
-    return -1
-
-
-def _split_top_level(text: str) -> list[str]:
-    return [text[start:end] for start, end in _split_spans(text, 0, len(text))]
-
-
-def _split_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
-    if end == -1 or start >= end:
-        return []
-    spans = []
-    depth = 0
-    piece_start = start
-    for index in range(start, end):
-        char = text[index]
-        if char in "([{<":
-            if char == "<" and not _looks_generic(text, index):
-                continue
-            depth += 1
-        elif char in ")]}>":
-            if char == ">" and (index > 0 and text[index - 1] in "-="):
-                continue
-            if char == ">" and depth == 0:
-                continue
-            depth = max(depth - 1, 0)
-        elif char == "," and depth == 0:
-            spans.append((piece_start, index))
-            piece_start = index + 1
-    if text[piece_start:end].strip():
-        spans.append((piece_start, end))
-    return [span for span in spans if text[span[0] : span[1]].strip()]
-
-
-def _looks_generic(text: str, index: int) -> bool:
-    return (
-        index > 0
-        and (text[index - 1].isalnum() or text[index - 1] == "_")
-        and text[index - 1 : index + 2] != "< "
-    )
-
-
-def _skip_space(code: str, index: int) -> int:
-    while index < len(code) and code[index] in " \t\r\n":
-        index += 1
-    return index
-
-
-def _chain_start(code: str, index: int, lexed: KotlinSource) -> int:
-    start = index + 1
-    while index >= 0:
-        while index >= 0 and code[index] in " \t":
-            index -= 1
-        if index < 0:
-            break
-        char = code[index]
-        if char == "!" and index > 0 and code[index - 1] == "!":
-            index -= 2
-            continue
-        if char in ")]":
-            opener = "["
-            if char == ")":
-                opener = "("
-            depth = 0
-            while index >= 0:
-                if code[index] == char:
-                    depth += 1
-                elif code[index] == opener:
-                    depth -= 1
-                    if depth == 0:
-                        break
-                index -= 1
-            index -= 1
-            start = index + 1
-            while index >= 0 and code[index] in " \t":
-                index -= 1
-            if index >= 0 and (code[index].isalnum() or code[index] in "_`>"):
-                continue
-            if index >= 0 and code[index] == ".":
-                index -= 1
-                if index >= 0 and code[index] == "?":
-                    index -= 1
-                continue
-            break
-        if char == '"':
-            literal = lexed.string_ending_at(index + 1)
-            if literal is None:
-                break
-            start = literal.start
-            break
-        if char.isalnum() or char in "_`":
-            while index >= 0 and (code[index].isalnum() or code[index] in "_`"):
-                index -= 1
-            start = index + 1
-            probe = index
-            while probe >= 0 and code[probe] in " \t\n":
-                probe -= 1
-            if probe >= 0 and code[probe] == ".":
-                index = probe - 1
-                if index >= 0 and code[index] == "?":
-                    index -= 1
-                continue
-            break
-        if char == ">":
-            depth = 0
-            probe = index
-            while probe >= 0:
-                if code[probe] == ">":
-                    depth += 1
-                elif code[probe] == "<":
-                    depth -= 1
-                    if depth == 0:
-                        break
-                elif code[probe] in "\n;={}":
-                    probe = -1
-                    break
-                probe -= 1
-            if probe <= 0:
-                break
-            index = probe - 1
-            continue
-        break
-    return start
-
-
-def _body_brace(code: str, index: int) -> int:
-    depth = 0
-    position = index
-    while position < len(code):
-        char = code[position]
-        if char in "([":
-            depth += 1
-        elif char in ")]":
-            depth = max(depth - 1, 0)
-        elif char == "{" and depth == 0:
-            return position
-        elif char == "\n" and depth == 0:
-            rest = code[position + 1 : position + 200].lstrip()
-            if not rest.startswith(("{", ":", ",", "where", "(")) and not code[
-                index:position
-            ].rstrip().endswith((",", ":", "(")):
-                return -1
-        elif char in "};=" and depth == 0:
-            return -1
-        position += 1
-    return -1
-
-
-def _function_body(lexed: KotlinSource, index: int) -> tuple[int, int] | None:
-    code = lexed.code
-    depth = 0
-    position = index
-    while position < len(code):
-        char = code[position]
-        if char in "([<":
-            depth += 1
-        elif char in ")]>":
-            if char == ">" and code[position - 1] == "-":
-                position += 1
-                continue
-            depth = max(depth - 1, 0)
-        elif depth == 0 and char == "{":
-            close = lexed.close_of(position)
-            if close == -1:
-                return None
-            return position + 1, close
-        elif depth == 0 and char == "=":
-            end = _expression_tail_end(code, position + 1, len(code), multiline=True)
-            return position + 1, end
-        elif (
-            depth == 0
-            and char in "}\n;"
-            and not code[index:position].strip().endswith(":")
-        ):
-            rest = code[position + 1 : position + 200].lstrip()
-            if char == "\n" and rest.startswith(("=", "{", ":", "where")):
-                position += 1
-                continue
-            if char == "\n" and not code[index:position].strip():
-                position += 1
-                continue
-            return None
-        position += 1
-    return None
-
-
-def _expression_tail_end(
-    code: str, start: int, limit: int, multiline: bool = False
-) -> int:
-    depth = 0
-    position = start
-    while position < limit:
-        char = code[position]
-        if char in "([{":
-            depth += 1
-        elif char in ")]}":
-            if depth == 0:
-                return position
-            depth -= 1
-        elif depth == 0 and char in ",;":
-            return position
-        elif depth == 0 and char == "\n":
-            if not code[start:position].strip():
-                position += 1
-                continue
-            if not _continues(code, start, position, limit):
-                return position
-        position += 1
-    return limit
-
-
-def _continues(code: str, stmt_start: int, newline: int, limit: int) -> bool:
-    text = code[stmt_start:newline].rstrip()
-    if not text.strip():
-        return True
-    tail2 = text[-2:]
-    if tail2 in {"++", "--", "!!"}:
-        return False
-    if tail2 == "?:" or tail2 == "->":
-        return True
-    if text[-1] in "=+-*/%&|.,(:[":
-        return True
-    following = code[newline + 1 : min(limit, newline + 200)].lstrip()
-    if following.startswith(
-        ("?.", "?:", ".", "&&", "||", "as ", "as?", ":")
-    ) and not following.startswith(".."):
-        return True
-    return bool(re.match(r"(?:else|catch|finally)\b", following))
-
-
-def _statements(lexed: KotlinSource, start: int, end: int) -> list[tuple[int, int]]:
-    code = lexed.code
-    statements = []
-    stmt_start = start
-    position = start
-    while position < end:
-        char = code[position]
-        if char in "([{":
-            close = lexed.close_of(position)
-            if start <= close < end:
-                position = close + 1
-                continue
-        elif char == ";":
-            statements.append((stmt_start, position))
-            stmt_start = position + 1
-        elif char == "\n":
-            if code[stmt_start:position].strip() and not _continues(
-                code, stmt_start, position, end
-            ):
-                statements.append((stmt_start, position))
-                stmt_start = position + 1
-        position += 1
-    if code[stmt_start:end].strip():
-        statements.append((stmt_start, end))
-    return statements
-
-
-def _top_blocks(lexed: KotlinSource, start: int, end: int) -> list[tuple[int, int]]:
-    code = lexed.code
-    blocks = []
-    position = code.find("{", start, end)
-    while position != -1:
-        close = lexed.close_of(position)
-        if close == -1 or close > end:
-            break
-        blocks.append((position, close))
-        position = code.find("{", close + 1, end)
-    return blocks
-
-
-def _statement_rest(after: str) -> str:
-    end = len(after)
-    for index, char in enumerate(after):
-        if char in "\n;,)}":
-            end = index
-            break
-    return after[:end]
+    """Whether a line holds only annotations and modifiers of the next declaration."""
+    rest = line
+    while match := _ANNOTATION_HEAD_RE.match(rest):
+        end = match.end()
+        opener = rest[end - 1] if match.group("list") else rest[end : end + 1]
+        if opener in {"(", "["}:
+            opening = end - 1 if match.group("list") else end
+            closing = matching_close(
+                rest, opening, opener, ")" if opener == "(" else "]"
+            )
+            if closing == -1:
+                return False
+            end = closing + 1
+        rest = rest[end:]
+    return bool(line) and all(word in _MODIFIER_WORDS for word in rest.split())

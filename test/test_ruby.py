@@ -169,7 +169,6 @@ def test_ruby_command_negative_controls(tmp_path, source):
     [
         'require_relative "patch"\nKernel.system(ARGV[0])\n',
         "Kernel = MyRunner\nKernel.system(ARGV[0])\n",
-        'ARGV = ["fixed"]\nKernel.system(ARGV[0])\n',
         "module App\n module Kernel; end\n Kernel.system(ARGV[0])\nend\n",
         "def execute(command)\n Kernel.system(command)\nend\n",
         'Kernel.system("tool", ARGV[0])\n',
@@ -410,14 +409,26 @@ def test_ruby_source_size_and_symlink_failures_are_visible(tmp_path, monkeypatch
     [
         "payload = ARGV[0]\nclass Service\n Kernel.system(payload)\nend\n",
         "payload = ARGV[0]\nitems.each do |payload|\n Kernel.system(payload)\nend\n",
-        'begin\n payload = ARGV[0]\nensure\n payload = "fixed"\nend\nKernel.system(payload)\n',
     ],
 )
-def test_ruby_unmodeled_scope_or_ensure_is_not_false_command_proof(tmp_path, source):
+def test_ruby_unmodeled_scope_is_not_false_command_proof(tmp_path, source):
     result = scan(tmp_path, source)
     assert result[25] is None
     assert result[7] == []
     assert result[5].security_coverage["unresolved"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'ARGV = ["fixed"]\nKernel.system(ARGV[0])\n',
+        'begin\n payload = ARGV[0]\nensure\n payload = "fixed"\nend\nKernel.system(payload)\n',
+    ],
+)
+def test_ruby_value_replaced_before_the_command_is_fixed(tmp_path, source):
+    result = scan(tmp_path, source)
+    assert result[25] is None
+    assert result[7] == []
 
 
 @pytest.mark.parametrize("modifier", ["if", "unless"])

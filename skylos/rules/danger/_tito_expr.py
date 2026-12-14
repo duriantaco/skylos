@@ -556,9 +556,22 @@ def _direct_sink_hit(call, env, hops, state):
         return None
     arg, bit, rule, severity, message = sink
     mask, trail = eval_expr(arg, env, hops, state)
-    if mask & bit:
+    if mask & bit and not _is_checked(rule, bit, call, arg, (env, hops, state)):
         return rule, severity, bit, message, trail
     return None
+
+
+def _is_checked(rule, bit, call, argument, flow):
+    """A check that runs before ``call`` already makes ``argument`` harmless."""
+    env, hops, state = flow
+
+    def carries_input(part):
+        return bool(eval_expr(part, env, hops, state)[0] & bit)
+
+    caller = state.caller
+    return state.index.checked_arguments(caller).proves(
+        rule, caller.func, call, argument, carries_input
+    )
 
 
 def _emit_tito_finding(
@@ -608,6 +621,10 @@ def _check_callee_sinks(
         arg_mask, _ = eval_expr(arg_node, env, hops, state)
         chain = (state.caller.display, *sink.chain)
         if not (arg_mask & sink.required_bit) or len(chain) > 10:
+            continue
+        if _is_checked(
+            sink.rule_id, sink.required_bit, node, arg_node, (env, hops, state)
+        ):
             continue
         if state.probe_param is not None:
             state.new_sinks.append(

@@ -19,6 +19,8 @@ from skylos.deadcode.java_methods import (
     super_call,
 )
 
+from .tree_nodes import tree_nodes
+
 CLASS_DECLARATIONS = frozenset(
     {
         "class_declaration",
@@ -28,6 +30,11 @@ CLASS_DECLARATIONS = frozenset(
         "annotation_type_declaration",
     }
 )
+_DECLARING = CLASS_DECLARATIONS | {
+    "import_declaration",
+    "method_declaration",
+    "type_parameter",
+}
 _PARAMETER_SCOPES = frozenset(
     {"method_declaration", "constructor_declaration", "lambda_expression"}
 )
@@ -72,6 +79,9 @@ class _Variable(NamedTuple):
 def parameter_count(method_node) -> tuple[int, bool]:
     """Required parameters of a method, and whether it takes more of the last."""
     parameters = method_node.child_by_field_name("parameters")
+    if parameters is not None and parameters.has_error:
+        # The grammar does not know ``String @Nullable ... names``.
+        return 0, True
     kinds = [child.type for child in parameters.children] if parameters else []
     return kinds.count("formal_parameter"), "spread_parameter" in kinds
 
@@ -146,14 +156,12 @@ class JavaCalls:
         # Offsets of names that name a method and never a variable.
         self.method_names: set[int] = set()
         calls = []
-        pending = [root]
-        while pending:
-            node = pending.pop()
-            if node.type in {"method_invocation", "method_reference"}:
+        for node in reversed(tree_nodes(root).all):
+            kind = node.type
+            if kind in {"method_invocation", "method_reference"}:
                 calls.append(node)
-            else:
+            elif kind in _DECLARING:
                 self._declares(node)
-            pending.extend(node.children)
         for node in calls:
             if node.type == "method_invocation":
                 self._invocation(node)

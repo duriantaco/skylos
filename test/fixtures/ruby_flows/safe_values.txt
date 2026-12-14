@@ -1,0 +1,339 @@
+=== twins of proofs
+--- app/models/user.rb
+class User < ActiveRecord::Base
+end
+--- app/controllers/c_controller.rb
+class CController < ApplicationController
+  SORTS = %w[id name].freeze
+  def a
+    if SORTS.include?(params[:s])
+      log "ok"
+    end
+    User.where("1=1 order by #{params[:s]}") #~ SKY-D211
+  end
+  def b
+    sort = params[:s]
+    sort = "id" if SORTS.include?(sort)
+    User.where("1=1 order by #{sort}") #~ SKY-D211
+  end
+  def c
+    return unless SORTS.include?(params[:s]) || params[:force]
+    User.where("1=1 order by #{params[:s]}") #~ SKY-D211
+  end
+  def d
+    return unless SORTS.include?(params[:other])
+    User.where("1=1 order by #{params[:s]}") #~ SKY-D211
+  end
+  def e
+    sort = params[:s]
+    return unless SORTS.include?(sort)
+    sort = params[:t]
+    User.where("1=1 order by #{sort}") #~ SKY-D211
+  end
+  def f
+    s = case params[:s] when "a" then "id" else params[:s] end
+    User.where("1=1 order by #{s}") #~ SKY-D211
+  end
+  def g
+    m = {"a" => "id"}
+    User.where("1=1 order by #{m[params[:s]] || params[:s]}") #~ SKY-D211
+  end
+  def h
+    m = {"a" => "id"}
+    User.where("1=1 order by #{m.fetch(params[:s], params[:s])}") #~ SKY-D211
+  end
+  def i
+    User.where("a = #{params[:n].to_s}") #~ SKY-D211
+  end
+  def j
+    return unless params[:s].present?
+    User.where("1=1 order by #{params[:s]}") #~ SKY-D211
+  end
+  def k
+    return unless params[:s].is_a?(String)
+    User.where("1=1 order by #{params[:s]}") #~ SKY-D211
+  end
+  def l
+    return if params[:s].blank?
+    User.where("1=1 order by #{params[:s]}") #~ SKY-D211
+  end
+  def m
+    return if SORTS.include?(params[:s])
+    User.where("1=1 order by #{params[:s]}") #~ SKY-D211
+  end
+  def n
+    begin
+      n = Integer(params[:n])
+    rescue ArgumentError
+      n = params[:n]
+    end
+    User.where("id = #{n}") #~ SKY-D211
+  end
+  def o
+    n = Integer(params[:n]) rescue 0
+    User.where("id = #{n}")
+  end
+  def p
+    unless SORTS.include?(params[:s])
+      render plain: "no"
+      return
+    end
+    User.where("1=1 order by #{params[:s]}")
+  end
+  def q
+    return head(:bad) if params[:s] !~ /\A[a-z_]+\z/
+    User.where("1=1 order by #{params[:s]}")
+  end
+  def r
+    raise "x" unless params[:s].match?(/\A.+\z/)
+    User.where("1=1 order by #{params[:s]}") #~ SKY-D211
+  end
+  def s
+    cols = params[:cols].select { |c| SORTS.include?(c) }
+    User.where("1=1 order by #{cols.join(',')}")
+  end
+  def t
+    cols = params[:cols].reject { |c| SORTS.include?(c) }
+    User.where("1=1 order by #{cols.join(',')}") #~ SKY-D211
+  end
+  def u
+    cols = params[:cols] & SORTS
+    User.where("1=1 order by #{cols.join(',')}")
+  end
+  def v
+    ids = params[:ids].map(&:to_i)
+    User.where("id in (#{ids.join(',')})")
+  end
+  def v2
+    ids = params[:ids].map(&:strip)
+    User.where("id in (#{ids.join(',')})") #~ SKY-D211
+  end
+  def w
+    User.where("id in (#{params[:ids].map { |x| x.to_i }.join(',')})")
+  end
+  def x
+    User.where("id = %d" % params[:n])
+    User.where("id = %s" % params[:n]) #~ SKY-D211
+    User.where(format("id = %d", params[:n]))
+    User.where(format("id = %{a}", a: params[:n])) #~ SKY-D211
+  end
+  def y
+    sql = +"select * from u where 1=1"
+    sql << " and n='#{params[:n]}'" if params[:n]
+    User.find_by_sql(sql) #~ SKY-D211
+  end
+  def z
+    sql = "select * from u where 1=1"
+    binds = []
+    if params[:n]
+      sql += " and n=?"
+      binds << params[:n]
+    end
+    User.find_by_sql([sql, *binds])
+  end
+end
+=== conversions and casts
+--- app/models/user.rb
+class User < ActiveRecord::Base
+end
+--- app/controllers/c_controller.rb
+class CController < ApplicationController
+  def a
+    User.where("a = #{params[:a8].to_f}")
+    User.where("a = #{params[:a9].to_i.to_s}")
+    User.where("a = #{Float(params[:a10])}")
+    User.where("a = #{Date.parse(params[:a11])}")
+    User.where("a = #{Time.zone.parse(params[:a12])}")
+    User.where("a = #{params[:a13] == 'yes'}")
+    User.where("a = #{params[:a14].present? ? 1 : 0}")
+    User.where("a = #{params[:a15].length}")
+    User.where("a = #{Digest::SHA256.hexdigest(params[:a16])}")
+    User.where("a = #{ActiveModel::Type::Boolean.new.cast(params[:a17])}")
+    User.where("a = #{ActiveRecord::Base.connection.quote(params[:a18])}")
+    User.where("a = #{ActiveRecord::Base.sanitize_sql_like(params[:a19])}")
+    User.where(User.arel_table[:name].eq(params[:a20]))
+    User.where(["a = ?", params[:a21]])
+    User.where(["a = '#{params[:a22]}'"]) #~ SKY-D211
+    User.where("a = ?", "%#{params[:a23]}%")
+    User.where("a = :n", n: params[:a24])
+    User.where(Arel.sql(params[:a25])) #~ SKY-D211
+    User.order(Arel.sql(params[:a26])) #~ SKY-D211
+    User.order(params[:a27])
+    User.select(params[:a28]) #~ SKY-D211
+    User.pluck(params[:a29])
+    User.joins("left join x on x.n = '#{params[:a30]}'") #~ SKY-D211
+    User.order(params[:a31].to_sym)
+    User.find(params[:id])
+    User.find_by(id: params[:id])
+    User.where(id: params[:ids]).update_all(name: params[:n])
+    User.update_all("name = '#{params[:n]}'") #~ SKY-D211
+    User.where.not("name = '#{params[:n]}'") #~ SKY-D211
+    User.exists?(params[:id])
+    User.count
+  end
+end
+=== commands with requires and libraries
+--- app/controllers/c_controller.rb
+require "open3"
+require_relative "../../lib/x"
+class CController < ApplicationController
+  def a
+    Open3.capture3("convert", params[:f], "x.png")
+    Open3.capture3("convert #{params[:f]} x.png") #~ SKY-D212
+    Open3.popen3("sh", "-c", params[:f]) #~ SKY-D212
+    IO.popen("ls #{params[:f]}") #~ SKY-D212
+    IO.popen(["ls", params[:f]])
+    exec("ls", params[:f])
+    exec("ls " + params[:f]) #~ SKY-D212
+    spawn("ls #{params[:f]}") #~ SKY-D212
+    Process.spawn("ls #{params[:f]}") #~ SKY-D212
+    %x(ls #{params[:f]}) #~ SKY-D212
+    system({"A" => params[:f]}, "ls")
+    system(params[:f]) #~ SKY-D212
+    system(*params[:f])
+    system("ls", out: params[:f])
+    system(Shellwords.join(["ls", params[:f]]))
+    system(["ls", Shellwords.escape(params[:f])].join(" "))
+    system(["ls", params[:f]].join(" ")) #~ SKY-D212
+  end
+end
+--- lib/x.rb
+module X
+end
+=== open and file
+--- app/controllers/c_controller.rb
+class CController < ApplicationController
+  def a
+    open(params[:f])
+    Net::HTTP.get("example.com", params[:p])
+    Net::HTTP.get(params[:h], "/x") #~ SKY-D216
+    Net::HTTP.start(params[:h], 80) { |h| h.get("/") } #~ SKY-D216
+    uri = URI.parse(params[:u])
+    Net::HTTP.get_response(uri) #~ SKY-D216
+    return unless uri.host == "example.com"
+    Net::HTTP.get_response(uri)
+  end
+  def b
+    return unless %w[a.com b.com].include?(URI.parse(params[:u]).host)
+    Net::HTTP.get_response(URI(params[:u]))
+  end
+  def c
+    return unless params[:u].start_with?("https://a.com/")
+    Net::HTTP.get_response(URI(params[:u]))
+  end
+  def d
+    return unless params[:u].start_with?("https://")
+    Net::HTTP.get_response(URI(params[:u])) #~ SKY-D216
+  end
+  def e
+    HTTParty.get("https://#{params[:h]}/x") #~ SKY-D216
+    HTTParty.get("https://x.com/#{params[:h]}")
+    HTTParty.get("https://x.com?q=#{params[:h]}")
+    HTTParty.get("#{Rails.configuration.api}/#{params[:h]}")
+    HTTParty.get("https://x.com", query: {q: params[:h]})
+    Faraday.new(url: "https://x.com").get(params[:h])
+    RestClient.post(params[:u], {}) #~ SKY-D216
+  end
+end
+=== other class and callback
+--- app/jobs/ping_job.rb
+class PingJob < ApplicationJob
+  def perform(host, n)
+    system("ping #{host}") #~ SKY-D212
+    system("ping #{n}")
+  end
+end
+--- app/controllers/c_controller.rb
+class CController < ApplicationController
+  def a
+    PingJob.perform_later(params[:h], params[:n].to_i)
+  end
+end
+--- lib/tools.rb
+module Tools
+  module_function
+  def ping(h)
+    `ping #{h}`
+  end
+end
+=== not a controller
+--- lib/runner.rb
+class Runner
+  def initialize(params)
+    @params = params
+  end
+  def params
+    @params
+  end
+  def run
+    system("ping #{params[:h]}")
+  end
+end
+Runner.new({h: "x"}).run
+=== unknown parent may check
+--- app/models/user.rb
+class User < ActiveRecord::Base
+end
+--- app/controllers/c_controller.rb
+class CController < Admin::BaseController
+  def a
+    User.where("a = '#{params[:a]}'")
+  end
+end
+--- app/controllers/admin/base_controller.rb
+class Admin::BaseController < ApplicationController
+  before_action :clean
+  def clean
+    params[:a] = params[:a].to_i
+  end
+end
+=== class compared with a base class before its first use
+--- app/controllers/c_controller.rb
+class CController < ApplicationController
+  def a
+    klass = begin
+      Object.const_get(params[:t].camelcase)
+    rescue StandardError
+      nil
+    end
+    return unless klass && Class === klass
+    return unless klass < ApplicationRecord
+    klass.find(params[:id])
+  end
+  def b
+    type = params[:t].constantize rescue nil
+    type && type <= Import ? type.new : nil
+  end
+  def c
+    kind = params[:t].safe_constantize
+    return kind.new if kind < Import
+    head :ok
+  end
+  def d
+    kind = params[:t].constantize
+    head(:bad_request) unless kind.ancestors.include?(Import)
+    other = params[:t].constantize
+    head(:bad_request) unless KINDS.include?(other)
+  end
+  def e
+    kind = params[:t].constantize #~ SKY-D357
+    kind.new if kind.respond_to?(:import)
+  end
+  def f
+    kind = params[:t].constantize #~ SKY-D357
+    record = kind.new
+    record.save if kind < Import
+  end
+  def g
+    kind = params[:t].constantize #~ SKY-D357
+    return unless kind
+    kind.new if params[:n].to_i < 3
+  end
+  def h
+    if params[:t].constantize < Import
+      head :ok
+    end
+    kind = params[:t].constantize #~ SKY-D357
+    kind.new if other < Import
+  end
+end

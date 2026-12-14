@@ -216,7 +216,9 @@ how_skylos_decides:
     built from a variable. `os.Args`, flags and environment variables are
     not sources there either. Java, Kotlin, C#, PHP, Ruby, Dart and
     shell scripts have their own checks for outside data reaching a process
-    call.
+    call. The C# check also follows request text that a controller passes to
+    a method in another file of the project, until a method or a full
+    regular expression has checked it.
   - >-
     Rust: `Command::new()` with a non-literal program, or the code of
     `sh -c`/`cmd /C`/`powershell -Command`, is listed only when request data is an actix-web or axum extractor (`Path`, `Query`, `Json`,
@@ -227,8 +229,36 @@ how_skylos_decides:
     function's parameter stays in the report as a review item that is not
     listed and does not fail a gate. A request value passed to a helper in
     the same file is reported at that call.
+  - >-
+    Java: `Runtime.exec()` and `ProcessBuilder` are reported when request
+    data is the program, is code for a shell or an interpreter
+    (`sh -c`, `cmd /c`, `python -c`), or reaches a program that runs its
+    arguments (`ssh`, `xargs`, `find -exec`). Further arguments of a fixed
+    program (`new ProcessBuilder("ls", x)`) are not, since no shell reads
+    them. In a command text (`"ls " + x`), one word of letters, digits and
+    `_` is accepted as an argument. SKY-D203 still lists each `Runtime.exec()`
+    call.
+  - >-
+    Ruby: reports request data, `ARGV` or standard input in a command line for
+    `system`, `exec`, `spawn`, backticks, `Open3`, `IO.popen` or `sh -c`, or
+    as the program to run. Request data means `params`, `request` and
+    `cookies` in a Rails controller action or a Sinatra route. Skylos follows
+    it through helpers, objects, models, concerns and `before_action` methods
+    of the project. Separate arguments and `Shellwords` escapes are safe.
+  - >-
+    Dart: reports request data that is the program to run, or part of a
+    command for a shell, in `Process.run` and `Process.start`. Request data
+    means a shelf `Request` or a `dart:io` `HttpRequest`: its address,
+    headers, cookies and body, and values that a shelf_router route matches.
+    Arguments of a fixed program without a shell are safe. A value stays quiet
+    after a check such as `isAllowed(value)`, also when the code of that check
+    is in another file and not read.
 
 source_refs:
+  - path: skylos/visitors/languages/dart/request_reads.py
+    symbol: "class RequestReads:"
+  - path: skylos/visitors/languages/ruby/flow/library.py
+    symbol: "COMMAND_LIBRARIES = {"
   - path: skylos/rules/danger/danger_cmd/cmd_flow.py
     symbol: "class _CmdFlowChecker"
     note: Python detector; `_check_call` holds the sink list.
@@ -253,6 +283,8 @@ source_refs:
     symbol: "_GO_RULE_REMAP"
   - path: test/test_cmd_injection.py
     symbol: "def test_exec_family_flags_tainted_program_or_shell_script"
+  - path: skylos/visitors/languages/java/commands.py
+    symbol: "class Commands"
   - path: skylos/visitors/languages/rust/danger.py
     symbol: "_REVIEW_MESSAGES = {"
     note: Rust operator input becomes an unlisted review item.

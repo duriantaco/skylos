@@ -412,7 +412,7 @@ func (a *Analyzer) syscallExecSeverity(call *ast.CallExpr, ft *funcTaint) (strin
 	}
 	args := append([]ast.Expr{call.Args[0]}, argv.Elts[1:]...)
 	commandIndex, found := shellCommandArgIndex(program, args)
-	if !found || !a.isVariable(args[commandIndex]) {
+	if !found || !a.isVariable(args[commandIndex]) || a.isFixedCommandText(args[commandIndex], ft) {
 		return "", ""
 	}
 	if a.isTainted(args[commandIndex], ft.tainted) {
@@ -871,6 +871,14 @@ func (a *Analyzer) isVariable(expr ast.Expr) bool {
 		return true
 	case *ast.BinaryExpr:
 		return a.isVariable(e.X) || a.isVariable(e.Y)
+	case *ast.ParenExpr:
+		return a.isVariable(e.X)
+	case *ast.SliceExpr:
+		return a.isVariable(e.X)
+	case *ast.StarExpr, *ast.TypeAssertExpr:
+		return true
+	case *ast.UnaryExpr:
+		return e.Op == token.ARROW
 	}
 	return false
 }

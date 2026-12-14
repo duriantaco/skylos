@@ -7,6 +7,7 @@ from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import NamedTuple
 from skylos.core.test_paths import is_test_source_file
+from skylos.rules.danger.checked_arguments import CheckedArguments
 from skylos.rules.danger.module_namespace import module_name_for, module_rebinding
 from skylos.rules.danger.taint import TaintVisitor, URL_SANITIZERS
 from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
@@ -681,17 +682,15 @@ def _scope_info(scope: ast.AST) -> _ScopeInfo:
             for name in _bound_names(node, scope):
                 bindings.setdefault(name, []).append(node)
     if isinstance(scope, _FUNCTION_SCOPES):
-        args = scope.args
-        for arg in (
-            *args.posonlyargs,
-            *args.args,
-            args.vararg,
-            *args.kwonlyargs,
-            args.kwarg,
-        ):
-            if arg is not None:
-                bindings.setdefault(arg.arg, []).append(arg)
+        for arg in _all_parameters(scope):
+            bindings.setdefault(arg.arg, []).append(arg)
     return _ScopeInfo(bindings, frozenset(global_names), frozenset(nonlocal_names))
+
+
+def _all_parameters(func) -> list[ast.arg]:
+    args = func.args
+    listed = (*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg)
+    return [arg for arg in listed if arg is not None]
 
 
 def _bound_names_of_statement(statement: ast.AST):
@@ -1005,7 +1004,12 @@ class _SSRFFlowChecker(TaintVisitor):
         self.http_names: set[str] = set()
         self.http_receiver_alias_stack: list[dict[str, bool | None]] = [{}]
         self.untrusted_sources = UntrustedSourceIndex(
-            tree, follow_local_calls=True, prove_parser_factories=True
+            tree,
+            follow_local_calls=True,
+            prove_parser_factories=True,
+            argument_is_checked=lambda *site: self._checked_arguments.proves(
+                "SKY-D216", *site
+            ),
         )
         self.assigned_values: list[dict[str, ast.AST]] = [{}]
         self.request_url_mutations: list[dict[str, list[ast.AST]]] = [{}]
@@ -1030,6 +1034,12 @@ class _SSRFFlowChecker(TaintVisitor):
         self._fixed_host_locals: dict[tuple[int, str], bool] = {}
         self._orm_unit_of_work_memo: dict[tuple[int, str], bool] = {}
         self._mapping_receiver_memo: dict[tuple[int, str], bool] = {}
+
+    @cached_property
+    def _checked_arguments(self) -> CheckedArguments:
+        return CheckedArguments(
+            self.tree, self.file_path, getattr(self, "project_root", None)
+        )
 
     def _push(self):
         super()._push()
@@ -2351,8 +2361,8 @@ class _SSRFFlowChecker(TaintVisitor):
             or self._helper_returns_fixed_host(node)
         )
 
-    def _url_has_fixed_host(self, url_arg: ast.AST) -> bool:
-        func = self._current_function()
+    def _url_has_fixed_host(self, url_arg: ast.AST, func=None) -> bool:
+        func = func or self._current_function()
         if self._url_value_has_fixed_host(url_arg):
             return True
         if _has_constant_host(self._resolve_url_expr(url_arg)):
@@ -2360,15 +2370,7 @@ class _SSRFFlowChecker(TaintVisitor):
         if not isinstance(url_arg, ast.Name) or func is None:
             return False
         name = url_arg.id
-        args = func.args
-        params = (
-            *args.posonlyargs,
-            *args.args,
-            *args.kwonlyargs,
-            args.vararg,
-            args.kwarg,
-        )
-        if any(arg is not None and arg.arg == name for arg in params):
+        if any(arg.arg == name for arg in _all_parameters(func)):
             return False  # a path that skips the assignments keeps the argument
         if self._binding_scope(name, url_arg) is not func:
             return False  # bound by a lambda or comprehension around the sink
@@ -2595,6 +2597,9 @@ class _SSRFFlowChecker(TaintVisitor):
             and self._is_host_allowlist(test.func.value, func)
         ):
             return self._url_host_read_line(test.args[0], name, func, guard)
+        line = self._one_host_check_line(test, ast.Eq, name, func, guard)
+        if line is not None:
+            return line
         return self._host_prefix_check_line(test, name, func)
 
     def _allowlist_holds_when_false(self, test, name, func, guard) -> int | None:
@@ -2615,9 +2620,43 @@ class _SSRFFlowChecker(TaintVisitor):
             and self._is_host_allowlist(test.comparators[0], func)
         ):
             return self._url_host_read_line(test.left, name, func, guard)
+        return self._one_host_check_line(test, ast.NotEq, name, func, guard)
+
+    def _one_host_check_line(self, test, operator, name, func, guard) -> int | None:
+        """``urlparse(name).hostname == "api.example.com"``: a check against
+        one fixed host, spelled with ``operator``."""
+        if not (
+            isinstance(test, ast.Compare)
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], operator)
+        ):
+            return None
+        for host, fixed in (
+            (test.left, test.comparators[0]),
+            (test.comparators[0], test.left),
+        ):
+            if self._is_one_fixed_host(fixed):
+                return self._url_host_read_line(host, name, func, guard)
         return None
 
-    def _host_allowlist_guard_dominates(self, sink: ast.Call, url_arg: ast.AST) -> bool:
+    def _is_one_fixed_host(self, node: ast.AST) -> bool:
+        if (
+            isinstance(node, ast.Name)
+            and not self._name_is_local(node.id, node)
+            and self._module_global_is_stable(node.id)
+        ):
+            node = self._module_scope.values.get(node.id)
+        return bool(node is not None and _constant_string(node))
+
+    def host_is_pinned(self, func: ast.AST, call: ast.Call, url_arg: ast.AST) -> bool:
+        """No request can choose the host of ``url_arg`` when ``call`` runs."""
+        return self._url_has_fixed_host(
+            url_arg, func
+        ) or self._host_allowlist_guard_dominates(call, url_arg, func)
+
+    def _host_allowlist_guard_dominates(
+        self, sink: ast.Call, url_arg: ast.AST, func=None
+    ) -> bool:
         """An earlier ``if <host of url> not in ALLOWED: raise`` (or a
         ``not url.startswith("https://fixed.host/")`` check) in the sink's own
         function rejects every other host before the request is sent.
@@ -2625,7 +2664,7 @@ class _SSRFFlowChecker(TaintVisitor):
         Only a guard that always exits, sits before the sink on every path and
         checks the same local URL counts, and only when that URL is not
         rebound at or after the point the guard read it."""
-        func = self._current_function()
+        func = func or self._current_function()
         if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
             return False
         if self.untrusted_sources is None or not isinstance(url_arg, ast.Name):
@@ -2760,6 +2799,13 @@ class _SSRFFlowChecker(TaintVisitor):
                             break
 
         self.generic_visit(node)
+
+
+def url_host_checks(tree, file_path, project_root=None) -> _SSRFFlowChecker:
+    """The host checks of one file, for callers that do not walk it."""
+    checker = _SSRFFlowChecker(file_path, [], sanitizers=URL_SANITIZERS, tree=tree)
+    checker.project_root = project_root
+    return checker
 
 
 def scan(tree, file_path, findings, *, project_root=None):

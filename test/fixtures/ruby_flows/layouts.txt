@@ -1,0 +1,402 @@
+=== rails direct
+--- app/controllers/c_controller.rb
+class CController < ApplicationController
+  def a
+    User.where("name = '#{params[:n]}'") #~ SKY-D211
+  end
+  def a2
+    User.where("name = ?", params[:n])
+  end
+  def a2h
+    User.where(name: params[:n])
+  end
+  def a4
+    User.where("id = #{params[:n].to_i}")
+  end
+  def a5
+    User.find_by_sql("select * from u where n='" + params[:n] + "'") #~ SKY-D211
+  end
+  def a6
+    ActiveRecord::Base.connection.execute("select * from u where n='#{params[:n]}'") #~ SKY-D211
+  end
+  def a6q
+    c = ActiveRecord::Base.connection
+    c.execute("select * from u where n=#{c.quote(params[:n])}")
+  end
+  def a7
+    s = %w[id name].include?(params[:s]) ? params[:s] : "id"
+    User.where("1=1 order by #{s}")
+  end
+  def a8
+    User.where(User.sanitize_sql(["n = ?", params[:n]]))
+  end
+  def a9
+    User.where("a = #{Integer(params[:n])}")
+  end
+  def a10
+    s = case params[:s] when "a" then "id" else "name" end
+    User.where("1=1 order by #{s}")
+  end
+  def a11
+    m = {"a" => "id", "b" => "name"}
+    User.where("1=1 order by #{m[params[:s]]}")
+  end
+  def a12
+    m = {"a" => "id", "b" => "name"}
+    User.where("1=1 order by #{m.fetch(params[:s], 'id')}")
+  end
+  def a13
+    return head(:bad_request) unless %w[id name].include?(params[:s])
+    User.where("1=1 order by #{params[:s]}")
+  end
+  def a14
+    return head(:bad_request) unless params[:s] =~ /\A\w+\z/
+    User.where("1=1 order by #{params[:s]}")
+  end
+  def a15
+    return head(:bad_request) unless params[:s] =~ /^\w+$/
+    User.where("1=1 order by #{params[:s]}") #~ SKY-D211
+  end
+  def a16
+    head(:bad_request) unless %w[id name].include?(params[:s])
+    User.where("1=1 order by #{params[:s]}") #~ SKY-D211
+  end
+  def b
+    system("ping #{params[:h]}") #~ SKY-D212
+  end
+  def b2
+    `ping #{params[:h]}` #~ SKY-D212
+  end
+  def b3
+    system("ping", params[:h])
+  end
+  def b4
+    Open3.capture2("ping #{params[:h]}") #~ SKY-D212
+  end
+  def b5
+    system("ping #{Shellwords.escape(params[:h])}")
+  end
+  def b6
+    system("ping #{params[:h].shellescape}")
+  end
+  def c
+    redirect_to params[:next], allow_other_host: true #~ SKY-D230
+  end
+  def e
+    render html: "<b>#{params[:q]}</b>".html_safe #~ SKY-D226
+  end
+  def e2
+    render html: "<b>#{ERB::Util.h(params[:q])}</b>".html_safe
+  end
+  def f
+    Net::HTTP.get(URI(params[:u])) #~ SKY-D216
+  end
+  def f2
+    URI.open(params[:u]) #~ SKY-D216
+  end
+  def f3
+    HTTParty.get(params[:u]) #~ SKY-D216
+  end
+  def f4
+    Faraday.get("https://api.example.com/users/#{params[:u]}")
+  end
+  def g
+    Marshal.load(Base64.decode64(params[:m])) #~ SKY-D204
+  end
+  def g2
+    YAML.load(params[:y])
+  end
+  def g3
+    YAML.unsafe_load(params[:y]) #~ SKY-D206
+  end
+  def h2
+    params[:k].constantize.new #~ SKY-D357
+  end
+  def h3
+    raise "no" unless %w[A B].include?(params[:k])
+    params[:k].constantize.new
+  end
+end
+--- app/models/user.rb
+class User < ActiveRecord::Base
+end
+=== sinatra
+--- app.rb
+require 'sinatra'
+require 'sqlite3'
+DB = SQLite3::Database.new("x.db")
+get '/a' do
+  DB.execute("select * from t where n='#{params[:n]}'") #~ SKY-D211
+end
+get '/a2' do
+  DB.execute("select * from t where n=?", [params[:n]])
+end
+get '/b' do
+  system("ping " + params['h']) #~ SKY-D212
+end
+get '/b/:n' do |n|
+  system("ping " + n) #~ SKY-D212
+end
+get '/r' do
+  redirect params[:to] #~ SKY-D230
+end
+get '/r2' do
+  redirect "/users/#{params[:id]}"
+end
+helpers do
+  def q(n)
+    DB.execute("select * from t where n='#{n}'") #~ SKY-D211
+  end
+end
+get '/q' do
+  q(params[:n])
+end
+=== sinatra modular
+--- app.rb
+require 'sinatra/base'
+require_relative 'lib/repo'
+class App < Sinatra::Base
+  get '/a' do
+    Repo.new.find(params[:n])
+  end
+  post '/b' do
+    halt 400 unless params[:n].match?(/\A\d+\z/)
+    Repo.new.safe(params[:n])
+  end
+end
+--- lib/repo.rb
+require 'sqlite3'
+class Repo
+  def initialize
+    @db = SQLite3::Database.new("x.db")
+  end
+  def find(n)
+    @db.execute("select * from t where n='#{n}'") #~ SKY-D211
+  end
+  def safe(n)
+    @db.execute("select * from t where n='#{n}'")
+  end
+end
+=== script with requires
+--- a.rb
+require "json"
+require "open3"
+system("ping #{ARGV[0]}") #~ SKY-D212
+system("ping", ARGV[0])
+=== model in another file
+--- app/controllers/users_controller.rb
+class UsersController < ApplicationController
+  def index
+    @users = User.search(params[:q])
+  end
+  def typed
+    @users = User.page_of(params[:p].to_i)
+  end
+  def sorted
+    @users = User.sorted(params[:s])
+  end
+end
+--- app/models/application_record.rb
+class ApplicationRecord < ActiveRecord::Base
+  self.abstract_class = true
+end
+--- app/models/user.rb
+class User < ApplicationRecord
+  SORTS = %w[id name].freeze
+  def self.search(q)
+    where("name like '%#{q}%'") #~ SKY-D211
+  end
+  def self.page_of(p)
+    where("id > #{p * 10}")
+  end
+  def self.sorted(s)
+    s = "id" unless SORTS.include?(s)
+    where("1=1 order by #{s}")
+  end
+end
+=== scope in model
+--- app/controllers/users_controller.rb
+class UsersController < ApplicationController
+  def index
+    User.named(params[:q]).limit(3)
+  end
+end
+--- app/models/application_record.rb
+class ApplicationRecord < ActiveRecord::Base
+end
+--- app/models/user.rb
+class User < ApplicationRecord
+  scope :named, ->(n) { where("name = '#{n}'") } #~ SKY-D211
+  scope :safe, ->(n) { where("name = ?", n) }
+end
+=== service object fields
+--- app/controllers/pings_controller.rb
+class PingsController < ApplicationController
+  def create
+    Pinger.new(params[:h]).call
+    SafePinger.new(params[:h]).call
+    NumberPinger.new(params[:h].to_i).call
+  end
+end
+--- app/services/pinger.rb
+class Pinger
+  def initialize(host)
+    @host = host
+  end
+  def call
+    system("ping #{@host}") #~ SKY-D212
+  end
+end
+--- app/services/safe_pinger.rb
+class SafePinger
+  def initialize(host)
+    raise ArgumentError unless host.match?(/\A[a-z0-9.]+\z/)
+    @host = host
+  end
+  def call
+    system("ping #{@host}")
+  end
+end
+--- app/services/number_pinger.rb
+class NumberPinger
+  attr_reader :count
+  def initialize(count)
+    @count = count
+  end
+  def call
+    system("ping -c #{count} localhost")
+  end
+end
+=== private helper
+--- app/controllers/c_controller.rb
+class CController < ApplicationController
+  def a
+    run(host)
+  end
+  def b
+    User.where("1=1 order by #{sort}")
+  end
+  private
+  def host
+    params[:h]
+  end
+  def sort
+    %w[id name].include?(params[:s]) ? params[:s] : "id"
+  end
+  def run(h)
+    system("ping #{h}") #~ SKY-D212
+  end
+end
+--- app/models/user.rb
+class User < ActiveRecord::Base
+end
+=== before_action
+--- app/controllers/application_controller.rb
+class ApplicationController < ActionController::Base
+  before_action :check_sort
+  def check_sort
+    head :bad_request unless %w[id name].include?(params[:sort])
+  end
+end
+--- app/controllers/c_controller.rb
+class CController < ApplicationController
+  before_action :load_host, only: [:b]
+  skip_before_action :check_sort, only: :c
+  def a
+    User.where("1=1 order by #{params[:sort]}")
+  end
+  def b
+    system("ping #{@host}") #~ SKY-D212
+  end
+  def c
+    User.where("1=1 order by #{params[:sort]}") #~ SKY-D211
+  end
+  def d
+    system("ping #{@host}")
+  end
+  private
+  def load_host
+    @host = params[:h]
+  end
+end
+--- app/models/user.rb
+class User < ActiveRecord::Base
+end
+=== concern
+--- app/controllers/concerns/pings.rb
+module Pings
+  extend ActiveSupport::Concern
+  def ping
+    system("ping #{params[:h]}") #~ SKY-D212
+  end
+end
+--- app/controllers/c_controller.rb
+class CController < ApplicationController
+  include Pings
+  def a
+    ping
+  end
+end
+=== strong params
+--- app/controllers/c_controller.rb
+class CController < ApplicationController
+  def a
+    User.where(user_params)
+    User.create(user_params)
+    User.where("name = '#{user_params[:name]}'") #~ SKY-D211
+  end
+  private
+  def user_params
+    params.require(:user).permit(:name)
+  end
+end
+--- app/models/user.rb
+class User < ActiveRecord::Base
+end
+=== redirects rails 7
+--- config/application.rb
+module X
+  class Application < Rails::Application
+    config.load_defaults 7.0
+  end
+end
+--- app/controllers/c_controller.rb
+class CController < ApplicationController
+  def a
+    redirect_to params[:next]
+  end
+  def b
+    redirect_to params[:next], allow_other_host: true #~ SKY-D230
+  end
+  def c
+    redirect_to user_path(params[:id])
+  end
+  def d
+    redirect_to "/x/#{params[:id]}", allow_other_host: true
+  end
+  def e
+    redirect_to action: params[:id]
+  end
+  def f
+    redirect_to url_from(params[:next]) || "/", allow_other_host: true
+  end
+end
+=== redirects rails 5
+--- config/application.rb
+module X
+  class Application < Rails::Application
+    config.load_defaults 5.2
+  end
+end
+--- app/controllers/c_controller.rb
+class CController < ApplicationController
+  def a
+    redirect_to params[:next] #~ SKY-D230
+  end
+  def b
+    redirect_to "/x/#{params[:id]}"
+  end
+  def c
+    redirect_to URI.parse(params[:next]).path
+  end
+end

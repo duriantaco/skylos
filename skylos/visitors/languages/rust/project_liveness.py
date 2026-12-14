@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .glob_uses import may_reach_children
 from .project_model import (
     EXTERNAL,
     UNKNOWN,
@@ -209,7 +210,7 @@ _STD_NON_TRAITS = {
 
 # Standard macros expand to standard-library code only (`write!`/`writeln!`
 # are recorded as a `write_fmt` call by the visitor).
-_STD_MACROS = frozenset(
+STD_MACROS = frozenset(
     {
         "assert",
         "assert_eq",
@@ -517,13 +518,20 @@ def _members_unreached(definition, members, project, writer=None):
         # `write!` on a String reaches fmt::Write, on a byte buffer io::Write.
         if not kind or writer is None or kind == writer:
             names.add(member)
-    macros = {name[:-1] for name in scope if name.endswith("!")} - _STD_MACROS
+    macros = {name[:-1] for name in scope if name.endswith("!")} - STD_MACROS
     if members is None:
         return not names and not macros
     if set(members) & names:
         return False
     project_macros = project.macro_names if project is not None else set()
     return not (macros & project_macros)
+
+
+def _trait_unused(definition, item, members, project, writer=None):
+    """Neither the import's scope nor a module below it reaches the trait."""
+    return _members_unreached(
+        definition, members, project, writer
+    ) and not may_reach_children(item, members, project)
 
 
 def _import_reportable(definition, items, project):
@@ -535,7 +543,7 @@ def _import_reportable(definition, items, project):
     name = definition.simple_name
     if name[:1].islower() or name[:1] == "_":
         return True  # Modules, functions, macros and crates are never traits.
-    if name.isupper() and len(name) > 1:
+    if name.isupper() and "_" in name:
         return True  # A constant or static.
     uses = [item for item in items if item.kind == "use" and item.path]
     if not uses:
@@ -543,7 +551,7 @@ def _import_reportable(definition, items, project):
     for item in uses:
         path = item.path
         original = path[-1]
-        if original[:1].islower() or (original.isupper() and len(original) > 1):
+        if original[:1].islower() or _is_constant_name(path):
             return True
         if len(path) >= 2 and path[-2][:1].isupper():
             # `use syn::Fields::Unit`: an enum variant or associated item.
@@ -557,11 +565,11 @@ def _import_reportable(definition, items, project):
                 if target[0] == "item" and target[1].kind == "trait"
             ]
             members = set().union(*(trait.members for trait in traits))
-            return not members or _members_unreached(definition, members, project)
+            return not members or _trait_unused(definition, item, members, project)
         normalized = _std_path(path)
         if normalized[:1] != ("std",):
             # An external or unresolved item of unknown kind.
-            return _members_unreached(definition, None, project)
+            return _trait_unused(definition, item, None, project)
         joined = "::".join(normalized)
         if normalized[-1] in _STD_NON_TRAITS.get("::".join(normalized[:-1]), ()):
             return True
@@ -577,13 +585,21 @@ def _import_reportable(definition, items, project):
             minimum = None
         if minimum is not None and _edition_at_least(edition, minimum):
             return True
-        return _members_unreached(
+        return _trait_unused(
             definition,
+            item,
             _STD_TRAIT_MEMBERS.get(joined),
             project,
             writer={"std::io::Write": "io", "std::fmt::Write": "fmt"}.get(joined),
         )
     return False
+
+
+def _is_constant_name(path):
+    """``MAX_SIZE``, but not ``ISO`` from another crate: that can be a trait."""
+    name = path[-1]
+    in_std = _std_path(path)[:1] == ("std",)
+    return name.isupper() and len(name) > 1 and ("_" in name or in_std)
 
 
 def apply_import_abstentions(definitions, project):

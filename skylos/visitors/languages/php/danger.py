@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from skylos.rules.danger.danger_web.html_context import (
@@ -10,7 +12,24 @@ from skylos.rules.danger.danger_web.html_context import (
     hole_requirements,
 )
 
+from . import _vocabulary as vocabulary
 from . import models
+from ._addresses import Addresses
+from ._changes import CHANGING_NODES, IndirectChanges, forget_loop_changes
+from ._clean_values import CleanValues
+from ._facts import (
+    DECLARING_NODES,
+    State,
+    Syntax,
+    clear,
+    declared_names,
+    differing_facts,
+    forget,
+    nodes_of,
+)
+from ._guards import Guards
+from ._project import scope_around
+from ._sinks import FrameworkSinks, Readers, is_source_for
 from .curl_tls import KNOWN_OPTIONS as CURL_TLS_OPTIONS
 from .curl_tls import disabled_options
 
@@ -92,7 +111,6 @@ _RAW_SQL_FOLDED = {name.casefold() for name in _RAW_SQL_METHODS}
 _PRINTF_SPEC = re.compile(
     r"%(?:(\d+)\$)?[-+ 0]*(?:'.)?[-+ 0]*\d*(?:\.\d+)?([bcdeEfFgGhHosuxX%])"
 )
-_FIXED_HOST = re.compile(r"\s*[A-Za-z][A-Za-z0-9+.\-]*://[^/?#\s]+[/?#]")
 _NON_HTML_CONTENT_TYPE = re.compile(r"^\s*content-type\s*:\s*(?P<type>[^;\s]+)", re.I)
 _SEVERITY = {
     "SKY-D201": "CRITICAL",
@@ -103,6 +121,9 @@ _SEVERITY = {
     "SKY-D216": "CRITICAL",
     "SKY-D226": "HIGH",
     "SKY-D228": "HIGH",
+    "SKY-D230": "HIGH",
+    "SKY-D234": "HIGH",
+    "SKY-D236": "CRITICAL",
     "SKY-D255": "CRITICAL",
     "SKY-D349": "CRITICAL",
 }
@@ -117,6 +138,9 @@ _CWE = {
     "SKY-D216": "CWE-918",
     "SKY-D226": "CWE-79",
     "SKY-D228": "CWE-79",
+    "SKY-D230": "CWE-601",
+    "SKY-D234": "CWE-915",
+    "SKY-D236": "CWE-611",
     "SKY-D255": "CWE-98",
     "SKY-D349": "CWE-1336",
 }
@@ -165,22 +189,7 @@ _CONVENTIONAL_CLASSES = {
     "markup": "drupal\\core\\render\\markup",
     "viewsrenderpipelinemarkup": "drupal\\views\\render\\viewsrenderpipelinemarkup",
 }
-_TAINT_CONTEXTS = {
-    "path",
-    "sql",
-    "sql_quoted",
-    "template",
-    "deserialize",
-    "html",
-    "attribute",
-    "url",
-    "raw",
-    "shell",
-    "shell_quoted",
-    "shell_command",
-    "code",
-    "ssrf",
-}
+_TAINT_CONTEXTS = vocabulary.TAINT_CONTEXTS
 _SHELL_STARTS = {"shell": "argument", "shell_command": "program"}
 _SHELL_CONTROL = frozenset(";&|\n()`")
 _SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
@@ -290,13 +299,35 @@ _INTERPRETER_OPTION_ARGUMENTS = {
 _INTERPRETER_SCRIPT_OPTIONS = {"python": {"-m"}, "php": {"-f", "--file"}}
 _ATTACHED_SHORT_EVAL = frozenset({"python", "perl", "ruby", "php"})
 _REPEATED_EVAL = frozenset({"node", "nodejs", "perl", "ruby"})
-_DYNAMIC = "dynamic"
-_NON_HTML = "$#non-html-response"
-_VARIABLE = re.compile(r"\$\w+")
-_SAFE_ATOM = r"(?:\\d|\\w|\[(?:\\[dw-]|[A-Za-z0-9_-])+\]|[A-Za-z0-9_])"
-_SAFE_PATTERN_BODY = re.compile(
-    r"(?:\^|\\A)(?:" + _SAFE_ATOM + r"(?:[+*?]|\{\d+(?:,\d*)?\})?)+(?:\$|\\z|\\Z)"
+# The uses for which the result of each function is harmless.
+_CLEARS = (
+    (models.HTML_BODY_FILTERS, {"html"}),
+    ({"esc_url"}, {"html", "attribute", "url"}),
+    (
+        models.URL_ENCODERS,
+        {
+            "html",
+            "attribute",
+            "url",
+            "sql_quoted",
+            "shell",
+            "shell_quoted",
+            "path",
+            "redirect",
+        },
+    ),
+    (models.SHELL_ESCAPERS, {"shell"}),
+    (models.SQL_QUOTERS, {"sql", "sql_quoted"}),
+    (models.SQL_ESCAPERS, {"sql_quoted"}),
 )
+_DYNAMIC = "dynamic"
+_ONLY_DYNAMIC = frozenset({_DYNAMIC})
+_CALL_TYPES = {
+    "function_call_expression",
+    "member_call_expression",
+    "scoped_call_expression",
+}
+_NON_HTML = "$#non-html-response"
 _FILTER_INPUT_SOURCES = {
     "INPUT_GET",
     "INPUT_POST",
@@ -616,10 +647,26 @@ class _ShellWords:
                 self.mode = ""
 
 
-def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
+@dataclass
+class FunctionReader:
+    """Reads the functions of one file again with other values marked."""
+
+    guards_type: type[Guards]
+    values_type: type[CleanValues]
+    on_call: Callable[[object, State, list[dict]], None]
+    reads_request: Callable[[object], bool]
+    syntax: Syntax = field(init=False)
+    contexts: Callable[[object, State], set[str]] = field(init=False)
+    scan_file: Callable[[], list[dict]] = field(init=False)
+    scan_callable: Callable[[object, State], list[dict]] = field(init=False)
+
+
+def scan_danger(
+    root_node, file_path: str, source: bytes, reader: FunctionReader | None = None
+) -> list[dict]:
+    """Report a file, or only prepare ``reader`` to read it when one is given."""
     if root_node is None:
         return []
-
     findings: list[dict] = []
 
     def text(node) -> str:
@@ -670,6 +717,7 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
         return text(child).strip().lstrip("\\")
 
     static_classes: dict[int, str] = {}
+    created_classes: dict[int, str] = {}
     functions: dict[int, str] = {}
     curl_constant_shadows: dict[int, set[str]] = {}
     catch_all_handlers: set[int] = set()
@@ -736,31 +784,30 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
                     alias = target.rpartition("\\")[2]
                 aliases[kind, alias.casefold()] = target.casefold()
 
+        def resolved_class(value: str) -> str:
+            parts = value.lstrip("\\").split("\\")
+            first = parts[0].casefold()
+            if value.startswith("\\"):
+                return value.lstrip("\\").casefold()
+            if first == "namespace":
+                return "\\".join([namespace, *parts[1:]]).casefold().lstrip("\\")
+            if ("class", first) in aliases:
+                return "\\".join([aliases["class", first], *parts[1:]]).casefold()
+            if not namespace and len(parts) == 1 and first not in declared:
+                # Retain the existing bare Drupal spellings, but never an
+                # explicit local declaration or a different imported class.
+                return _CONVENTIONAL_CLASSES.get(first, first)
+            return "\\".join(filter(None, [namespace, value])).casefold()
+
         def visit(node):
             if node.type == "scoped_call_expression":
                 scope = node.child_by_field_name("scope")
-                value = ""
-                if scope is not None:
-                    value = text(scope).strip()
-                parts = value.lstrip("\\").split("\\")
-                first = parts[0].casefold()
-                if value.startswith("\\"):
-                    resolved = value.lstrip("\\").casefold()
-                elif first == "namespace":
-                    resolved = (
-                        "\\".join([namespace, *parts[1:]]).casefold().lstrip("\\")
-                    )
-                elif ("class", first) in aliases:
-                    resolved = "\\".join(
-                        [aliases["class", first], *parts[1:]]
-                    ).casefold()
-                elif not namespace and len(parts) == 1 and first not in declared:
-                    # Retain the existing bare Drupal spellings, but never an
-                    # explicit local declaration or a different imported class.
-                    resolved = _CONVENTIONAL_CLASSES.get(first, first)
-                else:
-                    resolved = "\\".join(filter(None, [namespace, value])).casefold()
-                static_classes[node.start_byte] = resolved
+                value = text(scope).strip() if scope is not None else ""
+                static_classes[node.start_byte] = resolved_class(value)
+            elif node.type == "object_creation_expression":
+                if node.named_children:
+                    value = text(node.named_children[0]).strip()
+                    created_classes[node.start_byte] = resolved_class(value)
             elif node.type == "function_call_expression":
                 function = node.child_by_field_name("function")
                 value = ""
@@ -1059,7 +1106,7 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
         parts = node.named_children
         if not parts:
             return False
-        guarded = tainted_vars.get(guard_key(node))
+        guarded = tainted_vars.get(syntax.key(node))
         if guarded is not None:
             return context in guarded
         base = parts[0]
@@ -1070,48 +1117,32 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
             base.type == "variable_name"
             and text(base).strip() == models.SERVER_SUPERGLOBAL
         ):
-            return server_key_tainted(key)
+            return is_source_for(context, text(base)) and server_key_tainted(key)
         if literal_text(key) in models.FILES_SERVER_KEYS and (
             root_variable(base) not in models.REQUEST_SUPERGLOBALS
         ):
             return False
         return is_tainted_expr(base, tainted_vars, context)
 
-    def html_escaper_contexts(node, name) -> set[str]:
+    def html_escaper_contexts(name, args) -> set[str]:
         if name in {"htmlspecialchars", "htmlentities"}:
-            args = call_arguments(node)
             if len(args) > 1 and "ENT_NOQUOTES" in text(args[1]):
                 return {"html"}
         return {"html", "attribute"}
 
     def function_clears(node, context) -> bool:
-        name = functions.get(node.start_byte, "")
+        return name_clears(
+            functions.get(node.start_byte, ""), call_arguments(node), context
+        )
+
+    def name_clears(name, args, context) -> bool:
         if name in models.NUMERIC_RESULT_FUNCTIONS or name in models.LOOKUP_FUNCTIONS:
             return True
         if name in models.HTML_ESCAPERS:
-            return context in html_escaper_contexts(node, name)
-        if name in models.HTML_BODY_FILTERS:
-            if name == "strip_tags" and len(call_arguments(node)) > 1:
-                return False
-            return context == "html"
-        if name == "esc_url":
-            return context in {"html", "attribute", "url"}
-        if name in models.URL_ENCODERS:
-            return context in {
-                "html",
-                "attribute",
-                "url",
-                "sql_quoted",
-                "shell",
-                "shell_quoted",
-            }
-        if name in models.SHELL_ESCAPERS:
-            return context == "shell"
-        if name in models.SQL_QUOTERS:
-            return context in {"sql", "sql_quoted"}
-        if name in models.SQL_ESCAPERS:
-            return context == "sql_quoted"
-        return False
+            return context in html_escaper_contexts(name, args)
+        if name == "strip_tags" and len(args) > 1:
+            return False
+        return any(name in names and context in uses for names, uses in _CLEARS)
 
     def is_wpdb(node) -> bool:
         return node is not None and "wpdb" in text(node)
@@ -1143,152 +1174,56 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
             return is_tainted_expr(target, tainted_vars, context)
         return None
 
-    def guard_key(node) -> str:
-        node = unwrap(node)
-        if node is None:
-            return ""
-        if node.type == "subscript_expression" and len(node.named_children) == 2:
-            index = literal_text(node.named_children[1])
-            if index is None:
-                index = "".join(text(node.named_children[1]).split())
-            return f"{guard_key(node.named_children[0])}[{index!r}]"
-        return "".join(text(node).split())
-
-    def guard_target(node):
-        node = unwrap(node)
-        while (
-            node is not None
-            and node.type == "function_call_expression"
-            and functions.get(node.start_byte, "") in models.CASE_FUNCTIONS
-        ):
-            args = call_arguments(node)
-            if not args:
-                return None
-            node = unwrap(args[0])
-        return node
-
-    def safe_pattern(pattern: str) -> bool:
-        value = pattern.strip()
-        if len(value) < 2 or value[0].isalnum() or value[0] == "\\":
-            return False
-        closing = {"(": ")", "[": "]", "{": "}", "<": ">"}.get(value[0], value[0])
-        end = value.rfind(closing)
-        if end <= 0:
-            return False
-        modifiers = value[end + 1 :]
-        if "m" in modifiers or "x" in modifiers:
-            return False
-        return _SAFE_PATTERN_BODY.fullmatch(value[1:end]) is not None
-
-    def guard_effects(condition, tainted_vars):
-        node = unwrap(condition)
-        if node is None:
-            return set(), set()
-        if node.type == "unary_op_expression":
-            operator = node.child_by_field_name("operator")
-            argument = node.child_by_field_name("argument")
-            if operator is not None and text(operator) == "!" and argument is not None:
-                when_true, when_false = guard_effects(argument, tainted_vars)
-                return when_false, when_true
-            return set(), set()
-        if node.type == "binary_expression":
-            operator = node.child_by_field_name("operator")
-            left = node.child_by_field_name("left")
-            right = node.child_by_field_name("right")
-            if operator is None or left is None or right is None:
-                return set(), set()
-            op = text(operator).casefold()
-            if op in {"&&", "and"}:
-                left_true, left_false = guard_effects(left, tainted_vars)
-                right_true, right_false = guard_effects(right, tainted_vars)
-                return left_true | right_true, left_false & right_false
-            if op in {"||", "or"}:
-                left_true, left_false = guard_effects(left, tainted_vars)
-                right_true, right_false = guard_effects(right, tainted_vars)
-                return left_true & right_true, left_false | right_false
-            if op not in {"===", "==", "!==", "!="}:
-                return set(), set()
-            equal = op in {"===", "=="}
-            for literal, other in ((left, right), (right, left)):
-                value = text(unwrap(literal)).strip().casefold()
-                if value in {"true", "false", "1", "0"}:
-                    when_true, when_false = guard_effects(other, tainted_vars)
-                    if (value in {"true", "1"}) == equal:
-                        return when_true, when_false
-                    return when_false, when_true
-                if literal_text(literal) is None:
-                    continue
-                target = guard_target(other)
-                if target is None or target.type not in {
-                    "variable_name",
-                    "subscript_expression",
-                }:
-                    continue
-                if equal:
-                    return {guard_key(target)}, set()
-                return set(), {guard_key(target)}
-            return set(), set()
-        if node.type != "function_call_expression":
-            return set(), set()
-        name = functions.get(node.start_byte, "")
-        args = call_arguments(node)
-        if not args:
-            return set(), set()
-        target = unwrap(args[0])
-        if name == "isset" and target.type == "subscript_expression":
-            parts = target.named_children
-            if len(parts) == 2 and not is_tainted_expr(parts[0], tainted_vars, "raw"):
-                return {guard_key(parts[1])}, set()
-            return set(), set()
-        if name == "filter_var" and filter_clears(node, "raw"):
-            return {guard_key(target)}, set()
-        if name == "preg_match":
-            pattern = literal_text(args[0])
-            if len(args) < 2 or pattern is None or not safe_pattern(pattern):
-                return set(), set()
-            return {guard_key(args[1])}, set()
-        if name not in models.GUARD_FUNCTIONS:
-            return set(), set()
-        if name in {"in_array", "array_key_exists"}:
-            if (
-                len(args) < 2
-                or is_dynamic(args[1], tainted_vars)
-                or is_tainted_expr(args[1], tainted_vars, "raw")
-            ):
-                return set(), set()
-            # A loose comparison against true accepts every truthy path string.
-            # Only a source-proved strict comparison can narrow the needle to
-            # the fixed members; an unknown flag is not a safety proof.
-            if name == "in_array" and (
-                len(args) < 3 or text(unwrap(args[2])).strip().casefold() != "true"
-            ):
-                return set(), set()
-        return {guard_key(target)}, set()
-
     def conditional_values(node, tainted_vars) -> list:
+        """Each value with the state in which it is chosen."""
         condition = node.child_by_field_name("condition")
         body = node.child_by_field_name("body")
         alternative = node.child_by_field_name("alternative")
-        values = []
-        if body is None:
-            values.append(condition)
-        else:
-            guarded, _ = guard_effects(condition, tainted_vars)
-            if guard_key(body) not in guarded:
-                values.append(body)
-        values.append(alternative)
-        return [value for value in values if value is not None]
+        when_true, when_false = guards.effects(condition, tainted_vars)
+        chosen = [(body or condition, when_true), (alternative, when_false)]
+        return [
+            (value, cleared_state(tainted_vars, proved))
+            for value, proved in chosen
+            if value is not None and syntax.key(value) not in proved
+        ]
 
-    def match_values(node) -> list:
+    def match_values(node, tainted_vars) -> list:
         body = node.child_by_field_name("body")
         if body is None:
             return []
+        subject = unwrap(node.child_by_field_name("condition"))
         values = []
         for arm in body.named_children:
             value = arm.child_by_field_name("return_expression")
-            if value is not None:
-                values.append(value)
+            if value is None:
+                continue
+            proofs = [
+                label_proof(subject, label, tainted_vars)
+                for label in arm_labels(arm)
+            ]
+            proved = set.intersection(*proofs) if proofs else set()
+            if syntax.key(value) not in proved:
+                values.append((value, cleared_state(tainted_vars, proved)))
         return values
+
+    def arm_labels(arm) -> list:
+        labels = arm.child_by_field_name("conditional_expressions")
+        return labels.named_children if labels is not None else []
+
+    def label_proof(subject, label, tainted_vars) -> set[str]:
+        """What holds in the branch of ``case label`` or of a match arm."""
+        if subject is None:
+            return set()
+        if syntax.plain(subject) == "true":
+            return guards.effects(label, tainted_vars)[0]
+        return guards.same(label, subject, tainted_vars, strict=False)
+
+    def cleared_state(tainted_vars, proved) -> dict[str, set[str]]:
+        if not proved:
+            return tainted_vars
+        state = dict(tainted_vars)
+        clear(state, proved)
+        return state
 
     def is_tainted_expr(node, tainted_vars: dict[str, set[str]], context: str) -> bool:
         if node is None:
@@ -1306,7 +1241,13 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
             ):
                 return False
         if is_request_source(node):
-            return True
+            key = syntax.key(node)
+            if not is_source_for(context, key):
+                return False
+            return context in tainted_vars.get(key, _TAINT_CONTEXTS)
+        carried = clean_values.carries(node, tainted_vars, context)
+        if carried is not None:
+            return carried
         if node.type == "cast_expression":
             cast = child_by_type(node, "cast_type")
             if cast is not None and text(cast).strip().casefold() in _CLEAN_CASTS:
@@ -1321,13 +1262,13 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
                 return cleared
         if node.type == "conditional_expression":
             return any(
-                is_tainted_expr(value, tainted_vars, context)
-                for value in conditional_values(node, tainted_vars)
+                is_tainted_expr(value, state, context)
+                for value, state in conditional_values(node, tainted_vars)
             )
         if node.type == "match_expression":
             return any(
-                is_tainted_expr(value, tainted_vars, context)
-                for value in match_values(node)
+                is_tainted_expr(value, state, context)
+                for value, state in match_values(node, tainted_vars)
             )
         if node.type == "binary_expression":
             operator = node.child_by_field_name("operator")
@@ -1362,7 +1303,7 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
                 if method == "filteradmin" or has_safe_xss_tags(node):
                     return False
         if is_superglobal_var(node):
-            return True
+            return is_source_for(context, text(node))
         if node.type == "variable_name":
             return context in tainted_vars.get(text(node).strip().lstrip("$"), set())
         if node.type == "function_call_expression":
@@ -1647,20 +1588,6 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
                 return True
         return False
 
-    def is_tainted_url(node, tainted_vars) -> bool:
-        prefix = ""
-        for part in string_parts(node):
-            if part[0] == "text":
-                prefix += part[1]
-                continue
-            if _FIXED_HOST.match(prefix) or "?" in prefix or "#" in prefix:
-                return False
-            if part[2]:
-                continue
-            if any(is_tainted_expr(value, tainted_vars, "ssrf") for value in part[1]):
-                return True
-        return False
-
     def is_dynamic(node, tainted_vars) -> bool:
         node = unwrap(node)
         if node is None:
@@ -1684,7 +1611,7 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
         if kind == "subscript_expression":
             if not node.named_children:
                 return True
-            guarded = tainted_vars.get(guard_key(node))
+            guarded = tainted_vars.get(syntax.key(node))
             if guarded is not None:
                 return _DYNAMIC in guarded
             return is_dynamic(node.named_children[0], tainted_vars)
@@ -1692,18 +1619,21 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
             name = functions.get(node.start_byte, "")
             if name in models.NUMERIC_RESULT_FUNCTIONS or name in models.SHELL_ESCAPERS:
                 return False
-            if name in models.PURE_STRING_FUNCTIONS:
+            if name in models.PURE_STRING_FUNCTIONS | vocabulary.PURE_LIST_FUNCTIONS:
                 return any(
                     is_dynamic(arg, tainted_vars) for arg in call_arguments(node)
                 )
             return True
         if kind == "conditional_expression":
             return any(
-                is_dynamic(value, tainted_vars)
-                for value in conditional_values(node, tainted_vars)
+                is_dynamic(value, state)
+                for value, state in conditional_values(node, tainted_vars)
             )
         if kind == "match_expression":
-            return any(is_dynamic(value, tainted_vars) for value in match_values(node))
+            return any(
+                is_dynamic(value, state)
+                for value, state in match_values(node, tainted_vars)
+            )
         if kind == "binary_expression":
             operator = node.child_by_field_name("operator")
             if (
@@ -1723,15 +1653,31 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
             return any(is_dynamic(child, tainted_vars) for child in node.named_children)
         return True
 
+    def may_carry(value, tainted_vars) -> bool:
+        """Whether a value mentions request data at all, for any use."""
+        waiting = [value]
+        while waiting:
+            node = waiting.pop()
+            if node.type == "variable_name":
+                name = text(node).strip()
+                if name in _SUPERGLOBALS or name == models.SERVER_SUPERGLOBAL:
+                    return True
+                if tainted_vars.get(name.lstrip("$"), _ONLY_DYNAMIC) - _ONLY_DYNAMIC:
+                    return True
+            elif node.type in _CALL_TYPES and is_request_source(node):
+                return True
+            waiting.extend(node.named_children)
+        return False
+
     def value_contexts(rhs, tainted_vars) -> set[str]:
         contexts = set()
-        for context in _TAINT_CONTEXTS:
+        for context in _TAINT_CONTEXTS if may_carry(rhs, tainted_vars) else ():
             if context == "html":
                 tainted = is_tainted_html(rhs, tainted_vars)
             elif context == "sql":
                 tainted = is_tainted_sql(rhs, tainted_vars)
-            elif context == "ssrf":
-                tainted = is_tainted_url(rhs, tainted_vars)
+            elif context in {"ssrf", "redirect"}:
+                tainted = addresses.is_open(rhs, tainted_vars, context)
             else:
                 tainted = is_tainted_expr(rhs, tainted_vars, context)
             if tainted:
@@ -1754,19 +1700,40 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
                 names.extend(assigned_variables(node))
         return names
 
+    def known_contexts(name: str, tainted_vars) -> set[str]:
+        previous = tainted_vars.get(name)
+        return {_DYNAMIC} if previous is None else set(previous)
+
+    def set_variable(name: str, contexts: set[str], facts, tainted_vars) -> None:
+        tainted_vars[name] = contexts
+        forget(tainted_vars, name)
+        tainted_vars.update(facts)
+
+    def handle_augmented(node, tainted_vars: dict[str, set[str]]) -> None:
+        lhs, rhs = syntax.sides(node)
+        sign = syntax.operator(node)
+        if lhs is None or rhs is None or lhs.type != "variable_name":
+            return
+        if sign not in {".=", "??="}:
+            return
+        name = text(lhs).strip().lstrip("$")
+        previous = known_contexts(name, tainted_vars)
+        contexts = previous | value_contexts(rhs, tainted_vars)
+        facts = {}
+        if sign == ".=":
+            facts = addresses.appended_facts(name, rhs, tainted_vars)
+            facts = changes.keep_steady(facts, node)
+            contexts -= {
+                use
+                for use in ("ssrf", "redirect")
+                if use not in previous
+                and not addresses.appended_open(name, rhs, tainted_vars, use)
+            }
+        set_variable(name, contexts, facts, tainted_vars)
+
     def handle_assignment(node, tainted_vars: dict[str, set[str]]):
         if node.type == "augmented_assignment_expression":
-            lhs = node.child_by_field_name("left")
-            rhs = node.child_by_field_name("right")
-            operator = node.child_by_field_name("operator")
-            if lhs is None or rhs is None or operator is None:
-                return
-            if lhs.type == "variable_name" and text(operator) in {".=", "??="}:
-                name = text(lhs).strip().lstrip("$")
-                previous = tainted_vars.get(name)
-                if previous is None:
-                    previous = {_DYNAMIC}
-                tainted_vars[name] = set(previous) | value_contexts(rhs, tainted_vars)
+            handle_augmented(node, tainted_vars)
             return
         if node.type != "assignment_expression":
             return
@@ -1781,14 +1748,15 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
             return
         if lhs.type == "variable_name":
             name = text(lhs).strip().lstrip("$")
-            tainted_vars[name] = value_contexts(rhs, tainted_vars)
-            forget_guards(tainted_vars, name)
-
+            contexts = value_contexts(rhs, tainted_vars)
+            facts = guards.facts(name, rhs, tainted_vars)
+            facts.update(addresses.facts(name, rhs, tainted_vars))
+            facts = changes.keep_steady(facts, node)
+            set_variable(name, contexts, facts, tainted_vars)
         elif lhs.type == "list_literal":
             contexts = value_contexts(rhs, tainted_vars)
             for name in assigned_variables(lhs):
-                tainted_vars[name] = set(contexts)
-                forget_guards(tainted_vars, name)
+                set_variable(name, set(contexts), {}, tainted_vars)
         elif lhs.type == "subscript_expression":
             target = lhs
             while target.type == "subscript_expression" and target.named_children:
@@ -1799,16 +1767,18 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
             if base in models.DYNAMIC_SUPERGLOBALS:
                 return
             name = base.lstrip("$")
-            previous = tainted_vars.get(name)
-            if previous is None:
-                previous = {_DYNAMIC}
-            tainted_vars[name] = set(previous) | value_contexts(rhs, tainted_vars)
-            forget_guards(tainted_vars, name)
+            contexts = known_contexts(name, tainted_vars)
+            contexts |= value_contexts(rhs, tainted_vars)
+            set_variable(name, contexts, guards.item_facts(name), tainted_vars)
 
     def handle_array_mutation(node, tainted_vars):
         if node.type != "function_call_expression":
             return
         name = functions.get(node.start_byte, "")
+        number = clean_values.set_type(node)
+        if number is not None:
+            forget(tainted_vars, number[1:])
+            tainted_vars[number[1:]] = set()
         if name not in {"array_push", "array_unshift", "array_splice"}:
             return
         args = call_arguments(node)
@@ -1821,7 +1791,7 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
         for value in replacements:
             contexts.update(value_contexts(value, tainted_vars))
         tainted_vars[target] = contexts
-        forget_guards(tainted_vars, target)
+        forget(tainted_vars, target)
 
     def add_finding(
         rule_id: str, message: str, node, severity=None, low_risk=None
@@ -1885,6 +1855,14 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
             return ""
         return static_call(node)[0]
 
+    def is_db_connection(node) -> bool:
+        """``DB::connection()`` takes SQL; ``DB::table()`` builds it from columns."""
+        node = unwrap(node)
+        if node is None or node.type != "scoped_call_expression":
+            return False
+        owner, method = static_call(node)
+        return owner in models.DB_FACADES and method == "connection"
+
     def check_sql_sinks(node, args, tainted_vars) -> None:
         if not args:
             return
@@ -1900,7 +1878,7 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
                 or (method in models.WPDB_METHOD_SINKS and is_wpdb(target))
                 or (
                     method.casefold() in _DB_FACADE_SINKS_FOLDED
-                    and static_owner(chain_root(target)) in models.DB_FACADES
+                    and is_db_connection(target)
                 )
             ):
                 if method == "where" and not any(
@@ -2047,7 +2025,7 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
                 )
 
     def report_url(node, label, url, tainted_vars) -> None:
-        if url is not None and is_tainted_url(url, tainted_vars):
+        if url is not None and addresses.is_open(url, tainted_vars, "ssrf"):
             add_finding(
                 "SKY-D216",
                 f"SSRF: request data chooses the URL for {label}. Use a fixed scheme and host, or allowlist the host.",
@@ -2144,6 +2122,7 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
                     node,
                 )
         check_sql_sinks(node, args, tainted_vars)
+        framework_sinks.check(node, args, tainted_vars)
         name = ""
         if node.type == "function_call_expression":
             name = functions.get(node.start_byte, "")
@@ -2316,6 +2295,9 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
             and functions.get(call.start_byte, "") in models.TERMINATING_FUNCTIONS
         )
 
+    def is_whole_statement(node) -> bool:
+        return node.parent is not None and node.parent.type == "expression_statement"
+
     def array_fields(array) -> dict:
         fields = {}
         for child in array.named_children:
@@ -2433,6 +2415,17 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
             offset = origin.start_byte
         return offset, inline
 
+    def settle_merged(branches, merged_taint) -> None:
+        for name in differing_facts(branches):
+            merged_taint.pop(name, None)
+        for name in list(merged_taint):
+            if all(name in branch_taint for branch_taint in branches):
+                continue
+            if name.startswith("$"):
+                del merged_taint[name]
+            else:
+                merged_taint[name].add(_DYNAMIC)
+
     def join_states(outputs, tainted_vars, builders) -> None:
         merged_taint = {}
         merged_builders = {}
@@ -2441,13 +2434,7 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
                 merged_taint.setdefault(name, set()).update(contexts)
             for name, alternatives in branch_builders.items():
                 merged_builders.setdefault(name, set()).update(alternatives)
-        for name in list(merged_taint):
-            if all(name in branch_taint for branch_taint, _ in outputs):
-                continue
-            if name.startswith("$"):
-                del merged_taint[name]
-            else:
-                merged_taint[name].add(_DYNAMIC)
+        settle_merged([branch_taint for branch_taint, _ in outputs], merged_taint)
         tainted_vars.clear()
         tainted_vars.update(merged_taint)
         builders.clear()
@@ -2474,18 +2461,6 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
                 destination.setdefault((kind, level), []).extend(states)
         return normal
 
-    def clean_guarded(tainted_vars, targets) -> None:
-        for target in targets:
-            if _VARIABLE.fullmatch(target):
-                tainted_vars[target[1:]] = set()
-            elif target.startswith("$") and "[" in target:
-                tainted_vars[target] = set()
-
-    def forget_guards(tainted_vars, name) -> None:
-        prefix = f"${name}["
-        for key in [key for key in tainted_vars if key.startswith(prefix)]:
-            del tainted_vars[key]
-
     def walk_conditional(node, tainted_vars, builders, flow) -> bool:
         fallthrough_taint = dict(tainted_vars)
         fallthrough_builders = dict(builders)
@@ -2508,15 +2483,15 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
             when_true = set()
             when_false = set()
             if condition is not None:
-                when_true, when_false = guard_effects(condition, fallthrough_taint)
-            clean_guarded(branch_taint, when_true)
+                when_true, when_false = guards.effects(condition, fallthrough_taint)
+            clear(branch_taint, when_true)
             body = clause.child_by_field_name("body")
             reachable = True
             if body is not None:
                 reachable = walk_nodes([body], branch_taint, branch_builders, flow)
             if reachable:
                 outputs.append((branch_taint, branch_builders))
-            clean_guarded(fallthrough_taint, when_false)
+            clear(fallthrough_taint, when_false)
             if condition is None:
                 break
         else:
@@ -2532,14 +2507,18 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
         targets = [header[1]]
         if header[1].type == "pair":
             targets = list(header[1].named_children)
+            if guards.known.has_number_keys(header[0], tainted_vars):
+                key = targets.pop(0)
+                set_variable(text(key).strip().lstrip("$"), set(), {}, tainted_vars)
         for target in targets:
             if target.type == "by_ref" and target.named_children:
                 target = target.named_children[-1]
             if target.type == "variable_name":
-                tainted_vars[text(target).strip().lstrip("$")] = set(contexts)
+                name = text(target).strip().lstrip("$")
+                set_variable(name, set(contexts), {}, tainted_vars)
             elif target.type == "list_literal":
                 for name in assigned_variables(target):
-                    tainted_vars[name] = set(contexts)
+                    set_variable(name, set(contexts), {}, tainted_vars)
 
     def walk_loop(node, tainted_vars, builders, flow) -> bool:
         # Colon-form for loops repeat body fields. These are all conditional
@@ -2555,6 +2534,7 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
                 for child in node.named_children
                 if child not in bodies and child not in updates
             ]
+        forget_loop_changes([*header, *bodies, *updates], tainted_vars, syntax)
         if not walk_nodes(header, tainted_vars, builders, flow):
             return False
         outputs = []
@@ -2581,6 +2561,7 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
         if condition is not None:
             if not walk_nodes([condition], tainted_vars, builders, flow):
                 return False
+        subject = unwrap(condition)
         body = node.child_by_field_name("body")
         if body is None:
             return True
@@ -2609,9 +2590,10 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
                     [value], dispatch_taint, dispatch_builders, case_flow
                 )
             if dispatch_reachable:
-                dispatch_entries[case.start_byte] = snapshot(
-                    dispatch_taint, dispatch_builders
-                )
+                entry = snapshot(dispatch_taint, dispatch_builders)
+                if value is not None:
+                    clear(entry[0], label_proof(subject, value, entry[0]))
+                dispatch_entries[case.start_byte] = entry
         if dispatch_reachable:
             if default is not None:
                 dispatch_entries[default.start_byte] = snapshot(
@@ -2707,6 +2689,8 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
         for child in nodes:
             if child.type in {"function_definition", "method_declaration"}:
                 visited_callables.add(child.start_byte)
+                if not may_read_request(child):
+                    continue
                 body = child_by_type(child, "compound_statement")
                 if body is not None:
                     walk_scope(body, {}, {})
@@ -2748,8 +2732,16 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
                 "member_call_expression",
                 "scoped_call_expression",
             }:
+                reported = len(findings)
                 check_call_sinks(child, tainted_vars)
                 handle_array_mutation(child, tainted_vars)
+                if reader is not None:
+                    reader.on_call(child, tainted_vars, findings[reported:])
+            if child.type == "object_creation_expression":
+                reported = len(findings)
+                framework_sinks.check(child, call_arguments(child), tainted_vars)
+                if reader is not None:
+                    reader.on_call(child, tainted_vars, findings[reported:])
             if child.type == "function_call_expression" and declares_non_html(child):
                 tainted_vars[_NON_HTML] = set()
             check_output(child, tainted_vars)
@@ -2814,9 +2806,13 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
                     return False
                 if child.type == "throw_expression":
                     record_exit(flow, "throw", tainted_vars, builders)
-                    return False
-            elif child.type == "return_statement":
+                    if is_whole_statement(child):
+                        return False
+            elif child.type == "return_statement" or (
+                child.type == "throw_expression" and is_whole_statement(child)
+            ):
                 return False
+            clear(tainted_vars, guards.required(child, tainted_vars))
             if is_terminating(child):
                 return False
         return True
@@ -2826,26 +2822,77 @@ def scan_danger(root_node, file_path: str, source: bytes) -> list[dict]:
     ) -> bool:
         return walk_nodes(node.children, tainted_vars, builders, flow)
 
-    walk_scope(root_node, {}, {})
+    noted_nodes = nodes_of(root_node, CHANGING_NODES | DECLARING_NODES)
+    constants, enums = declared_names(noted_nodes, text)
+    syntax = Syntax(text, unwrap, literal_text, call_arguments, functions, constants)
+    changes = IndirectChanges(noted_nodes, syntax)
+    guards = (reader.guards_type if reader else Guards)(
+        syntax, is_tainted_expr, is_dynamic, filter_clears
+    )
+    clean_values = (reader.values_type if reader else CleanValues)(
+        syntax, is_tainted_expr, name_clears, string_parts, enums
+    )
+    addresses = Addresses(
+        syntax,
+        string_parts,
+        conditional_values,
+        is_tainted_expr,
+        trusts_unknown=reader is not None,
+    )
+    framework_sinks = FrameworkSinks(
+        syntax,
+        Readers(
+            text,
+            static_call,
+            lambda node: created_classes.get(node.start_byte, ""),
+            scope_around,
+            string_parts,
+            is_tainted_expr,
+            is_tainted_html,
+            addresses.parts_open,
+            add_finding,
+        ),
+    )
 
-    # Named callable declarations retain independent static analysis even
-    # when an earlier statement terminates the surrounding execution path.
-    pending_nodes = [root_node]
-    named_callables = []
-    while pending_nodes:
-        node = pending_nodes.pop()
-        if node.type in {"function_definition", "method_declaration"}:
-            named_callables.append(node)
-        pending_nodes.extend(node.named_children)
-    for node in sorted(named_callables, key=lambda item: item.start_byte):
-        if node.start_byte in visited_callables:
-            continue
-        visited_callables.add(node.start_byte)
+    def may_read_request(node) -> bool:
+        return reader is None or reader.reads_request(node)
+
+    def scan_file() -> list[dict]:
+        walk_scope(root_node, {}, {})
+        # Named callable declarations retain independent static analysis even
+        # when an earlier statement terminates the surrounding execution path.
+        pending_nodes = [root_node]
+        named_callables = []
+        while pending_nodes:
+            node = pending_nodes.pop()
+            if node.type in {"function_definition", "method_declaration"}:
+                named_callables.append(node)
+            pending_nodes.extend(node.named_children)
+        for node in sorted(named_callables, key=lambda item: item.start_byte):
+            if node.start_byte in visited_callables:
+                continue
+            visited_callables.add(node.start_byte)
+            if may_read_request(node):
+                scan_body(node, {})
+        return _dedupe_findings(findings)
+
+    def scan_callable(node, state: State) -> list[dict]:
+        findings.clear()
+        scan_body(node, state)
+        return _dedupe_findings(findings)
+
+    def scan_body(node, state: State) -> None:
         body = child_by_type(node, "compound_statement")
         if body is not None:
-            walk_scope(body, {}, {})
+            walk_scope(body, state, {})
 
-    return _dedupe_findings(findings)
+    if reader is None:
+        return scan_file()
+    reader.syntax = syntax
+    reader.contexts = value_contexts
+    reader.scan_file = scan_file
+    reader.scan_callable = scan_callable
+    return []
 
 
 _IMPORT_EXPR_TYPES = {

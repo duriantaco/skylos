@@ -40,9 +40,24 @@ from functools import cached_property
 from typing import Any
 
 from skylos.core.test_paths import is_test_source_file
+from skylos.visitors.languages.typescript import cleaned_text, project_checks
 from skylos.visitors.languages.typescript._helper_targets import runtime_invocation
 from skylos.visitors.languages.typescript.child_process_shell import ShellProcessCalls
+from skylos.visitors.languages.typescript.commonjs_exports import CommonJsExports
 from skylos.visitors.languages.typescript.js_module_names import JsModuleNames
+from skylos.visitors.languages.typescript.local_helpers import declared_value
+from skylos.visitors.languages.typescript.parameter_labels import (
+    destructured_field,
+    field_label,
+    joined_label,
+)
+from skylos.visitors.languages.typescript.path_place import (
+    NOWHERE,
+    Place,
+    names_one_entry,
+    place_of,
+    starts_the_path,
+)
 from skylos.visitors.languages.typescript.request_regex import (
     LOOKUP_FACT,
     REGEX_KIND,
@@ -61,6 +76,7 @@ _TEMPLATE_SUBSTITUTION = "template_substitution"
 
 TEXT = "text"
 OBJECT = "object"
+UPLOAD = "upload"
 
 _CHILD_PROCESS_MODULES = frozenset({"child_process", "node:child_process"})
 _EXEC_FUNCS = frozenset({"exec", "execSync"})
@@ -78,6 +94,7 @@ _PATH_MODULES = frozenset(
 )
 _PATH_BUILDERS = frozenset({"join", "resolve", "normalize", "relative", "format"})
 _PATH_NORMALIZERS = frozenset({"join", "resolve", "normalize"})
+_REALPATH_CALLS = frozenset({"realpath", "realpathSync"})
 _FS_MODULES = frozenset(
     {
         "fs",
@@ -256,6 +273,10 @@ _UNTYPED_DTO_NAMES = frozenset(
     {"Record", "Object", "Partial", "Array", "Map", "Readonly", "Any", "Express"}
 )
 
+# multer, formidable and express-fileupload pick these themselves.
+_STORED_UPLOAD_FIELDS = frozenset(
+    {"destination", "filename", "filepath", "newFilename", "path", "tempFilePath"}
+)
 _EXPRESS_FIELDS = {
     "body": OBJECT,
     "query": OBJECT,
@@ -263,8 +284,8 @@ _EXPRESS_FIELDS = {
     "headers": TEXT,
     "cookies": OBJECT,
     "signedCookies": OBJECT,
-    "files": TEXT,
-    "file": TEXT,
+    "files": UPLOAD,
+    "file": UPLOAD,
     "url": TEXT,
     "originalUrl": TEXT,
     "path": TEXT,
@@ -299,7 +320,7 @@ _KOA_REQUEST_FIELDS = {
     "path": TEXT,
     "querystring": TEXT,
     "search": TEXT,
-    "files": TEXT,
+    "files": UPLOAD,
     "host": TEXT,
     "hostname": TEXT,
     "origin": TEXT,
@@ -325,6 +346,7 @@ _KOA_CONTEXT_FIELDS = frozenset(
 _REQUEST_PARAM_NAMES = frozenset({"req", "request"})
 _CONTEXT_PARAM_NAMES = frozenset({"ctx", "context"})
 _RESPONSE_NAMES = frozenset({"res", "response", "reply"})
+_NESTED_REQUEST_NAMES = frozenset({"req", "request"})
 _ROUTE_METHODS = frozenset(
     {"get", "post", "put", "patch", "delete", "all", "use", "options", "head"}
 )
@@ -375,6 +397,7 @@ _IN_LIST_SAFE_KINDS = frozenset(
 _NUMERIC_CALLS = frozenset(
     {"Number", "parseInt", "parseFloat", "Boolean", "BigInt", "isNaN", "isFinite"}
 )
+_COLLECTION_WRITERS = frozenset({"push", "unshift", "splice", "add", "fill"})
 _PASSTHROUGH_CALLS = frozenset({"String", "decodeURIComponent", "decodeURI", "unescape"})
 _GLOBAL_ENCODERS = {
     "encodeURIComponent": frozenset({"xss", "path", "cmd", "redirect", "ssrf"}),
@@ -806,15 +829,33 @@ def _join(left: _Taint | None, right: _Taint | None) -> _Taint | None:
         return right
     if right is None:
         return left
+    label = joined_label(left.label, right.label)
     if left.shape == OBJECT or right.shape == OBJECT:
-        return _Taint(left.label, OBJECT)
-    return left
+        return _Taint(label, OBJECT)
+    return _Taint(label, left.shape)
 
 
 def _as_text(taint: _Taint | None) -> _Taint | None:
     if taint is None:
         return None
     return _Taint(taint.label, TEXT)
+
+
+def _member_name(source: bytes, node) -> str | None:
+    prop = node.child_by_field_name("property")
+    return None if prop is None else _text(source, prop)
+
+
+def _upload_part(taint: _Taint, name: str | None, kind: str) -> _Taint | None:
+    """``req.file.path`` is where the server put the upload. The client cannot
+    steer it to another file, though it may still hold part of a file name."""
+    if taint.shape != UPLOAD or name not in _STORED_UPLOAD_FIELDS:
+        return taint
+    return None if kind == "path" else _as_text(taint)
+
+
+def is_stored_upload(taint: _Taint, field: str | None, kind: str) -> bool:
+    return _upload_part(taint, field, kind) is None
 
 
 def _always_exits(node) -> bool:
@@ -857,8 +898,9 @@ class _FileContext:
         self.declarations: dict[str, int] = {}
         self.functions: dict[str, Any] = {}
         self.const_values: dict[str, Any] = {}
-        self.assigned: set[str] = set()
-        self.mutated: set[str] = set()
+        self.assigned: dict[str, list] = {}
+        self.mutated: dict[str, list] = {}
+        self.extended: dict[str, list] = {}
         self.axios_instances: set[str] = set()
         self.http_service_props: set[str] = set()
         self.mongo = False
@@ -870,6 +912,7 @@ class _FileContext:
         self.summary_memo: dict[tuple, str | None] = {}
         self.merge_memo: dict[int, bool] = {}
         self.summary_active: set[int] = set()
+        self.check_memo: dict[tuple, dict] = {}
         self._collect()
         self.shell_process_calls = (
             ShellProcessCalls(source, root) if b"child_process" in source else None
@@ -880,6 +923,10 @@ class _FileContext:
         from .danger import js_bindings
 
         return JsModuleNames(self.source, js_bindings(self.root, self.source))
+
+    @cached_property
+    def commonjs(self) -> CommonJsExports:
+        return CommonJsExports(self.module_names)
 
     @cached_property
     def helper_sinks(self):
@@ -977,14 +1024,14 @@ class _FileContext:
             elif kind in {"assignment_expression", "augmented_assignment_expression"}:
                 left = _unwrap(node.child_by_field_name("left"))
                 if left is not None and left.type == "identifier":
-                    self.assigned.add(_text(source, left))
+                    self.assigned.setdefault(_text(source, left), []).append(left)
                 elif left is not None and left.type in {
                     "member_expression",
                     "subscript_expression",
                 }:
                     root = _chain_root(source, left)
                     if root is not None:
-                        self.mutated.add(_text(source, root))
+                        self.mutated.setdefault(_text(source, root), []).append(root)
             elif kind == "call_expression":
                 self._call_facts(node)
         for name, value in candidate_functions.items():
@@ -1107,12 +1154,9 @@ class _FileContext:
             return False
         callee = _unwrap(value.child_by_field_name("function"))
         path = _member_path(self.source, callee)
-        return (
-            path is not None
-            and len(path) == 2
-            and path[1] == "create"
-            and self.module_of(path[0]) == "axios"
-        )
+        if path is None or len(path) != 2 or path[1] != "create":
+            return False
+        return self.imports.get(path[0]) in {("axios", "default"), ("axios", "*")}
 
     def _call_facts(self, node) -> None:
         callee = _unwrap(node.child_by_field_name("function"))
@@ -1122,6 +1166,7 @@ class _FileContext:
         if path is None:
             return
         text = ".".join(path)
+        self._extension(path, callee, _call_args(node))
         if text == "mongoose.set":
             args = _call_args(node)
             if (
@@ -1136,30 +1181,81 @@ class _FileContext:
         ):
             self.mongo_sanitized = True
 
-    def module_of(self, name: str) -> str | None:
-        binding = self.imports.get(name)
+    def _extension(self, path: list[str], callee, args: list) -> None:
+        """``KNOWN.push(value)``, ``KNOWN.add(value)`` and ``Object.assign(KNOWN,
+        value)`` put text in a collection that its declaration does not show."""
+        if path in (["Object", "assign"], ["Object", "defineProperty"]):
+            target = _unwrap(args[0]) if len(args) > 1 else None
+            if target is not None and target.type == "identifier":
+                self.extended.setdefault(self._name_of(target), []).append(target)
+        elif len(path) == 2 and path[1] in _COLLECTION_WRITERS:
+            if any(_string_value(self.source, argument) is None for argument in args):
+                root = _chain_root(self.source, callee)
+                self.extended.setdefault(path[0], []).append(root)
+
+    def module_of(self, ident) -> str | None:
+        """The module an identifier stands for where it is used."""
+        binding = self.named_import(ident)
         if binding is None or binding[1] not in {"default", "*"}:
-            return None
-        if self.declarations.get(name, 0) > 1:
             return None
         return binding[0]
 
-    def named_import(self, name: str) -> tuple[str, str] | None:
-        binding = self.imports.get(name)
-        if binding is None or self.declarations.get(name, 0) > 1:
-            return None
-        return binding
+    def named_import(self, ident) -> tuple[str, str] | None:
+        name = self._name_of(ident)
+        if self.declarations.get(name, 0) > 1 and name in self.imports:
+            return self.module_names.import_binding(ident)
+        return self.imports.get(name)
 
-    def is_global(self, name: str) -> bool:
-        return name not in self.declarations and name not in self.assigned
+    def is_global(self, ident) -> bool:
+        name = self._name_of(ident)
+        if name in self.declarations:
+            return self.module_names.is_global_at(ident)
+        return name not in self.assigned
 
-    def object_method(self, owner: str, method: str):
+    def is_touched(self, ident, *writes: dict[str, list]) -> bool:
+        """One of ``writes`` may reach the variable an identifier refers to."""
+        name = self._name_of(ident)
+        sites = [site for table in writes for site in table.get(name, ())]
+        if self.declarations.get(name, 0) <= 1:
+            return bool(sites)
+        return any(self.module_names.is_same_binding(site, ident) for site in sites)
+
+    def function_at(self, ident):
+        """The same-file function an identifier calls."""
+        name = self._name_of(ident)
+        if self.declarations.get(name, 0) <= 1:
+            return self.functions.get(name)
+        declared = declared_value(self.module_names, ident)
+        is_function = declared is not None and declared.type in _FUNCTION_TYPES
+        return declared if is_function else None
+
+    def constant_at(self, ident):
+        """The value of the ``const`` an identifier refers to."""
+        name = self._name_of(ident)
+        if self.declarations.get(name, 0) <= 1:
+            return self.const_values.get(name)
+        found = self.module_names.binding(ident)
+        return found[1] if found is not None and found[0] == "const" else None
+
+    def _name_of(self, ident) -> str:
+        return "" if ident is None else _text(self.source, ident)
+
+    def is_exec_call(self, call) -> bool:
+        if not self.cp_names.is_exec_call(self.source, call):
+            return False
+        root = _chain_root(self.source, call.child_by_field_name("function"))
+        name = self._name_of(root)
+        if self.declarations.get(name, 0) <= 1:
+            return True
+        return self.module_names.import_binding(root) is not None
+
+    def object_method(self, ident, method: str):
         """The function a same-file ``const owner = { method: (x) => ... }``
         object holds, so a local look-alike of a library sanitizer is followed
         instead of trusted."""
-        if owner in self.mutated or owner in self.assigned:
+        if self.is_touched(ident, self.mutated, self.assigned):
             return None
-        value = _unwrap(self.const_values.get(owner))
+        value = _unwrap(self.constant_at(ident))
         if value is None or value.type != "object":
             return None
         for child in value.named_children:
@@ -1180,10 +1276,84 @@ class _FileContext:
         return None
 
     def is_path_module(self, node) -> bool:
+        """``path``, ``path.posix`` or ``path.win32``."""
         node = _unwrap(node)
+        if node is not None and node.type == "member_expression":
+            variant = _text(self.source, node.child_by_field_name("property"))
+            if variant not in {"posix", "win32"}:
+                return False
+            node = _unwrap(node.child_by_field_name("object"))
         if node is None or node.type != "identifier":
             return False
-        return self.module_of(_text(self.source, node)) in _PATH_MODULES
+        return self.module_of(node) in _PATH_MODULES
+
+    def path_member(self, node) -> str | None:
+        """``resolve`` for ``path.resolve`` and for a ``resolve`` imported
+        from ``path``."""
+        node = _unwrap(node)
+        if node is None:
+            return None
+        if node.type == "identifier":
+            binding = self.named_import(node)
+            from_path = binding is not None and binding[0] in _PATH_MODULES
+            return binding[1] if from_path else None
+        if node.type != "member_expression" or not self.is_path_module(
+            node.child_by_field_name("object")
+        ):
+            return None
+        return _text(self.source, node.child_by_field_name("property"))
+
+    def path_method(self, call) -> str | None:
+        """``resolve`` for the call ``path.resolve(...)``."""
+        call = _unwrap(call)
+        if call is None or call.type != "call_expression":
+            return None
+        return self.path_member(call.child_by_field_name("function"))
+
+    def fs_member(self, node) -> str | None:
+        """``readFile`` for ``fs.readFile``, ``fs.promises.readFile`` and for a
+        ``readFile`` imported from ``fs/promises``."""
+        node = _unwrap(node)
+        if node is None:
+            return None
+        if node.type == "identifier":
+            binding = self.named_import(node)
+            from_fs = binding is not None and binding[0] in _FS_MODULES
+            return binding[1] if from_fs else None
+        if node.type != "member_expression":
+            return None
+        is_fs = self._is_fs_module(_unwrap(node.child_by_field_name("object")))
+        return _text(self.source, node.child_by_field_name("property")) if is_fs else None
+
+    def _is_fs_module(self, node) -> bool:
+        """``fs``, ``fs.promises``, or ``promises`` imported from ``fs``."""
+        path = _member_path(self.source, node) if node is not None else None
+        root = _chain_root(self.source, node) if path else None
+        if root is None or path[1:] not in ([], ["promises"]):
+            return False
+        if self.module_of(root) in _FS_MODULES:
+            return True
+        binding = self.named_import(root) if len(path) == 1 else None
+        if binding is None:
+            return False
+        return binding[0] in _FS_MODULES and binding[1] == "promises"
+
+    def is_realpath(self, call) -> bool:
+        call = _unwrap(call)
+        if call is None or call.type != "call_expression" or not _call_args(call):
+            return False
+        return self.fs_member(call.child_by_field_name("function")) in _REALPATH_CALLS
+
+    def same_file(self, call):
+        """``file`` of ``path.resolve(file)`` and ``fs.realpathSync(file)``,
+        which only spell the path of that file in another way."""
+        call = _unwrap(call)
+        if self.is_realpath(call):
+            return _unwrap(_call_args(call)[0])
+        if self.path_method(call) not in _PATH_NORMALIZERS:
+            return None
+        args = _call_args(call)
+        return _unwrap(args[0]) if len(args) == 1 else None
 
     def separator_prefix(self, node) -> bool:
         """The prefix provably ends with ``/`` or ``\\`` and is more than
@@ -1199,19 +1369,11 @@ class _FileContext:
         node = _unwrap(node)
         if node is None or depth > 6:
             return False
-        if node.type == "identifier":
-            name = _text(self.source, node)
-            if name in self.assigned:
-                return False
-            return self._is_path_separator(self.const_values.get(name), depth + 1)
-        if node.type != "member_expression":
+        if self.path_member(node) == "sep":
+            return True
+        if node.type != "identifier" or self.is_touched(node, self.assigned):
             return False
-        prop = node.child_by_field_name("property")
-        return (
-            prop is not None
-            and _text(self.source, prop) == "sep"
-            and self.is_path_module(node.child_by_field_name("object"))
-        )
+        return self._is_path_separator(self.constant_at(node), depth + 1)
 
     def _ends_with_separator(self, node, depth: int) -> bool:
         node = _unwrap(node)
@@ -1220,11 +1382,12 @@ class _FileContext:
         value = _string_value(self.source, node)
         if value is not None:
             return value.endswith(("/", "\\"))
+        if self.path_member(node) == "sep":
+            return True
         if node.type == "identifier":
-            name = _text(self.source, node)
-            if name in self.assigned:
+            if self.is_touched(node, self.assigned):
                 return False
-            bound = self.const_values.get(name)
+            bound = self.constant_at(node)
             if bound is None:
                 return False
             return self._ends_with_separator(bound, depth + 1)
@@ -1242,24 +1405,8 @@ class _FileContext:
                 return False
             inner = [child for child in parts[-1].named_children if child.type != "comment"]
             return len(inner) == 1 and self._ends_with_separator(inner[0], depth + 1)
-        if node.type == "member_expression":
-            prop = node.child_by_field_name("property")
-            return (
-                prop is not None
-                and _text(self.source, prop) == "sep"
-                and self.is_path_module(node.child_by_field_name("object"))
-            )
-        if node.type == "call_expression":
-            callee = _unwrap(node.child_by_field_name("function"))
-            args = _call_args(node)
-            if callee is None or callee.type != "member_expression" or not args:
-                return False
-            prop = callee.child_by_field_name("property")
-            if prop is None or _text(self.source, prop) not in {"join", "normalize"}:
-                return False
-            if not self.is_path_module(callee.child_by_field_name("object")):
-                return False
-            return self._ends_with_separator(args[-1], depth + 1)
+        if self.path_method(node) in {"join", "normalize"} and _call_args(node):
+            return self._ends_with_separator(_call_args(node)[-1], depth + 1)
         return False
 
     def string_list(self, node, depth: int = 0) -> frozenset[str] | None:
@@ -1283,10 +1430,9 @@ class _FileContext:
                 return self.string_list(args[0], depth + 1)
             return None
         if node.type == "identifier":
-            name = _text(self.source, node)
-            if name in self.mutated or name in self.assigned:
+            if self.is_touched(node, self.mutated, self.assigned, self.extended):
                 return None
-            value = self.const_values.get(name)
+            value = self.constant_at(node)
             if value is None:
                 return None
             return self.string_list(value, depth + 1)
@@ -1300,10 +1446,9 @@ class _FileContext:
         if value is not None:
             return value
         if node.type == "identifier":
-            name = _text(self.source, node)
-            if name in self.assigned:
+            if self.is_touched(node, self.assigned):
                 return None
-            bound = self.const_values.get(name)
+            bound = self.constant_at(node)
             if bound is None:
                 return None
             return self.const_string(bound, depth + 1)
@@ -1488,7 +1633,7 @@ def _nest_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
             dec_name, dec_args = _decorator_name_and_args(ctx.source, decorator)
             if dec_name is None:
                 continue
-            binding = ctx.named_import(dec_name)
+            binding = ctx.imports.get(dec_name)
             if binding is None or binding[0] not in _NEST_MODULES:
                 continue
             if dec_name in _NEST_REQUEST_DECORATORS:
@@ -1667,7 +1812,7 @@ def _express_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
     elif "NextApiRequest" in req_type:
         framework = "next-pages"
     elif "NextRequest" in req_type or (
-        re.fullmatch(r":\s*Request", req_type or "") and ctx.is_global("Request")
+        re.fullmatch(r":\s*Request", req_type or "") and "Request" not in ctx.declarations
     ):
         framework = "fetch"
     elif res_name == "h":
@@ -1842,7 +1987,7 @@ def _sveltekit_astro_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
 
 
 def _trpc_import_value(ctx: _FileContext, node):
-    from .helper_sinks import _exported_decl_node
+    from ._helper_declarations import exported_declaration
 
     names = ctx.module_names
     binding = (
@@ -1857,7 +2002,7 @@ def _trpc_import_value(ctx: _FileContext, node):
     imported = ctx.helper_sinks.context(path) if path is not None else None
     if imported is None:
         return None
-    value = _exported_decl_node(imported.root, imported.source, exported)
+    value = exported_declaration(imported.root, imported.source, exported)
     return imported, value
 
 
@@ -2265,6 +2410,7 @@ class _HandlerTaint:
         self.events: dict[str, list[_Event]] = {}
         self.inner_params: list[tuple[Any, set[str]]] = []
         self.if_nodes = []
+        self.call_statements = []
         self._memo: dict[tuple[int, str], _Taint | None] = {}
         self._active: set[tuple[int, str]] = set()
         self._fact_memo: dict[int, list[_Fact]] = {}
@@ -2327,6 +2473,8 @@ class _HandlerTaint:
                     self.inner_params.append((node, names))
             elif kind == "if_statement":
                 self.if_nodes.append(node)
+            elif kind == "expression_statement":
+                self.call_statements.append(node)
 
     def _shadowed(self, node, name: str) -> bool:
         for func, names in self.inner_params:
@@ -2358,6 +2506,23 @@ class _HandlerTaint:
         block = statement.parent
         return block is not None and block.type in _BLOCK_TYPES and _contains(block, use)
 
+    def _ends_before(self, node, use) -> bool:
+        """No run gets from ``node`` to ``use``: they are in different branches
+        of one ``if``, or the branch around ``node`` leaves the function."""
+        current = node
+        while current.parent is not None and current.id != self.func.id:
+            parent = current.parent
+            if (
+                parent.type == "if_statement"
+                and current != parent.child_by_field_name("condition")
+                and not _contains(current, use)
+                and (_contains(parent, use) or _always_exits(current))
+                and not self._loops(parent)
+            ):
+                return not _contains(parent.child_by_field_name("condition"), use)
+            current = parent
+        return False
+
     def _loops(self, node) -> set[int]:
         ids = set()
         current = node.parent
@@ -2369,7 +2534,11 @@ class _HandlerTaint:
 
     def _selected_events(self, name: str, use) -> tuple[list[_Event], bool]:
         events = self.events.get(name, [])
-        prior = [e for e in events if e.pos <= use.start_byte]
+        prior = [
+            e
+            for e in events
+            if e.pos <= use.start_byte and not self._ends_before(e.node, use)
+        ]
         prior.sort(key=lambda e: e.pos)
         selected: list[_Event] = []
         strong = False
@@ -2408,7 +2577,12 @@ class _HandlerTaint:
         if not strong and name in self.spec.seeded:
             result = self.spec.seeded[name]
         for event in selected:
-            result = _join(result, self._event_taint(event, kind))
+            taint = self._event_taint(event, kind)
+            if taint is not None and event.mode == "destructure":
+                bound = destructured_field(self.source, event.node, name)
+                part = _Taint(field_label(taint.label, bound), taint.shape)
+                taint = _upload_part(part, bound, kind)
+            result = _join(result, taint)
         return result
 
     def _source_taint(self, node) -> _Taint | None:
@@ -2495,9 +2669,9 @@ class _HandlerTaint:
         if t == "shorthand_property_identifier":
             return self._identifier_taint(node, kind)
         if t in {"member_expression", "subscript_expression"}:
-            label = self._source_taint(node)
-            if label is not None:
-                return label
+            source = self._source_taint(node)
+            if source is not None:
+                return _upload_part(source, _member_name(self.source, node), kind)
             obj = node.child_by_field_name("object")
             inner = self.taint(obj, kind)
             if inner is None:
@@ -2506,6 +2680,10 @@ class _HandlerTaint:
                 prop = node.child_by_field_name("property")
                 if prop is not None and _text(self.source, prop) == "length":
                     return None
+                if prop is not None:
+                    name = _text(self.source, prop)
+                    part = _Taint(field_label(inner.label, name), inner.shape)
+                    return _upload_part(part, name, kind)
             return inner
         if t == "call_expression":
             return self._call_taint(node, kind)
@@ -2579,7 +2757,7 @@ class _HandlerTaint:
         if ctor is None or not args:
             return None
         name = _text(self.source, ctor)
-        if name == "URL" and self.ctx.is_global("URL"):
+        if name == "URL" and self.ctx.is_global(ctor):
             first = self.taint(args[0], kind)
             if first is not None:
                 return _as_text(first)
@@ -2588,7 +2766,7 @@ class _HandlerTaint:
             if len(args) > 1:
                 return _as_text(self.taint(args[1], kind))
             return None
-        if name in {"URLSearchParams", "String"} and self.ctx.is_global(name):
+        if name in {"URLSearchParams", "String"} and self.ctx.is_global(ctor):
             return _as_text(self.taint(args[0], kind))
         return None
 
@@ -2616,9 +2794,16 @@ class _HandlerTaint:
             return source_taint
         if callee is None:
             return None
+        if cleaned_text.is_harmless(self.ctx, node, kind):
+            return None
+        path_method = self.ctx.path_member(callee)
+        if path_method is not None:
+            return self._path_call(path_method, args, kind)
+        if self.ctx.is_realpath(node):
+            return _as_text(self.taint(args[0], kind))
         if callee.type == "identifier":
             name = _text(self.source, callee)
-            if self.ctx.is_global(name):
+            if self.ctx.is_global(callee):
                 if name in _NUMERIC_CALLS:
                     return None
                 if name in _PASSTHROUGH_CALLS and args:
@@ -2628,18 +2813,16 @@ class _HandlerTaint:
                         return None
                     return _as_text(self.taint(args[0], kind))
                 return None
-            function = self.ctx.functions.get(name)
+            function = self.ctx.function_at(callee)
             if function is not None:
                 return self._summary_taint(function, args, kind)
-            binding = self.ctx.named_import(name)
+            binding = self.ctx.named_import(callee)
             if binding is not None and binding[0] == "hono/html":
                 actual = self.ctx.module_names.module_member(callee)
                 if actual == ("hono/html", "html") and kind == "xss":
                     return self._hono_html_tag_taint(node, kind)
                 if actual == ("hono/html", "raw") and args:
                     return _as_text(self.taint(args[0], kind))
-            if binding is not None and binding[0] in _PATH_MODULES:
-                return self._path_call(binding[1], args, kind)
             if binding is not None:
                 return self._project_helper_taint(binding[0], binding[1], args, kind)
             return None
@@ -2650,11 +2833,9 @@ class _HandlerTaint:
         if prop is None or obj is None:
             return None
         method = _text(self.source, prop)
-        if self.ctx.is_path_module(obj):
-            return self._path_call(method, args, kind)
         if obj.type == "identifier":
             owner = _text(self.source, obj)
-            if owner == "JSON" and self.ctx.is_global("JSON") and args:
+            if owner == "JSON" and self.ctx.is_global(obj) and args:
                 inner = self.taint(args[0], kind)
                 if inner is None:
                     return None
@@ -2663,35 +2844,35 @@ class _HandlerTaint:
                 if method == "stringify":
                     return _as_text(inner)
                 return None
-            if owner == "Buffer" and self.ctx.is_global("Buffer") and method == "from":
+            if owner == "Buffer" and self.ctx.is_global(obj) and method == "from":
                 if args:
                     return _as_text(self.taint(args[0], kind))
                 return None
-            if owner == "Object" and self.ctx.is_global("Object"):
+            if owner == "Object" and self.ctx.is_global(obj):
                 if method in {"assign", "values", "entries", "fromEntries", "keys"}:
                     result = None
                     for arg in args:
                         result = _join(result, self.taint(arg, kind))
                     return result
                 return None
-            if self.ctx.module_of(owner) in {"url", "node:url"} and method == "parse":
+            if self.ctx.module_of(obj) in {"url", "node:url"} and method == "parse":
                 if args:
                     return _as_text(self.taint(args[0], kind))
                 return None
-            if self.ctx.module_of(owner) in {"querystring", "node:querystring"}:
+            if self.ctx.module_of(obj) in {"querystring", "node:querystring"}:
                 if method == "parse" and args:
                     return _as_text(self.taint(args[0], kind))
                 return None
-            if self.ctx.module_of(owner) == "qs" and method == "parse" and args:
+            if self.ctx.module_of(obj) == "qs" and method == "parse" and args:
                 inner = self.taint(args[0], kind)
                 if inner is None:
                     return None
                 return _Taint(inner.label, OBJECT)
         if obj.type == "identifier":
-            method_function = self.ctx.object_method(_text(self.source, obj), method)
+            method_function = self.ctx.object_method(obj, method)
             if method_function is not None:
                 return self._summary_taint(method_function, args, kind)
-            namespace = self.ctx.named_import(_text(self.source, obj))
+            namespace = self.ctx.named_import(obj)
             if namespace is not None and namespace[1] == "*":
                 helper = self._project_helper_taint(namespace[0], method, args, kind)
                 if helper is not None:
@@ -2707,6 +2888,8 @@ class _HandlerTaint:
                 if escaping is False:
                     return _as_text(self.taint(obj, "raw"))
             result = receiver
+            if kind == "path" and cleaned_text.puts_slash_back(self.ctx, node):
+                result = self.taint(obj, "raw")
             if method in {"concat", "join"}:
                 for arg in args:
                     result = _join(result, self.taint(arg, kind))
@@ -2781,6 +2964,7 @@ class _HandlerTaint:
     def _summary_taint(self, function, args, kind: str) -> _Taint | None:
         params = _param_nodes(function)
         seeded: dict[str, _Taint] = {}
+        requests: dict[str, str] = {}
         first_label = None
         shapes = []
         for index, param in enumerate(params):
@@ -2789,6 +2973,12 @@ class _HandlerTaint:
             pattern = _param_pattern(param)
             if pattern is None or pattern.type != "identifier":
                 continue
+            framework = self._request_object(args[index])
+            if framework is not None:
+                requests[_text(self.source, pattern)] = framework
+                shapes.append((index, framework))
+                first_label = first_label or _label(self.source, args[index])
+                continue
             arg_taint = self.taint(args[index], kind)
             if arg_taint is None:
                 continue
@@ -2796,7 +2986,7 @@ class _HandlerTaint:
             shapes.append((index, arg_taint.shape))
             if first_label is None:
                 first_label = arg_taint.label
-        if not seeded or self.depth >= _MAX_SUMMARY_DEPTH:
+        if not (seeded or requests) or self.depth >= _MAX_SUMMARY_DEPTH:
             return None
         key = (function.id, tuple(shapes), kind)
         if key in self.ctx.summary_memo:
@@ -2808,20 +2998,25 @@ class _HandlerTaint:
             return None
         self.ctx.summary_active.add(function.id)
         try:
-            spec = _HandlerSpec(func=function, framework="helper", seeded=seeded)
-            helper = _HandlerTaint(self.ctx, spec, self.depth + 1)
-            result = None
-            for expr in helper.return_values():
-                result = _join(result, helper.taint(expr, kind))
+            spec = _HandlerSpec(
+                func=function, framework="helper", request_names=requests, seeded=seeded
+            )
+            result = _HandlerTaint(self.ctx, spec, self.depth + 1).returned_taint(kind)
         finally:
             self.ctx.summary_active.discard(function.id)
-        shape = None
-        if result is not None:
-            shape = result.shape
+        shape = result.shape if result is not None else None
         self.ctx.summary_memo[key] = shape
         if shape is None:
             return None
         return _Taint(first_label, shape)
+
+    def _request_object(self, node) -> str | None:
+        """The framework of a request object that is passed on as a whole."""
+        node = _unwrap(node)
+        if node is None or node.type != "identifier":
+            return None
+        name = _text(self.source, node)
+        return None if self._shadowed(node, name) else self.spec.request_names.get(name)
 
     def return_values(self) -> list:
         body = self.body
@@ -2840,6 +3035,20 @@ class _HandlerTaint:
                     values.append(child)
                     break
         return values
+
+    def returned_taint(self, kind: str) -> _Taint | None:
+        result = None
+        for expr in self.return_values():
+            if not self.is_guarded(expr, kind):
+                result = _join(result, self.taint(expr, kind))
+        return result
+
+    def is_guarded(self, expr, kind: str) -> bool:
+        """Checks on the way to ``expr`` answer for all its request data."""
+        leaves = self.tainted_leaves(expr, kind)
+        return bool(leaves) and all(
+            self.leaf_safe(leaf, kind, expr, expr, proof_only=True) for leaf in leaves
+        )
 
     def _inside_inner_function(self, node) -> bool:
         current = node.parent
@@ -2897,7 +3106,7 @@ class _HandlerTaint:
         callee = _unwrap(value.child_by_field_name("function"))
         if callee is None or callee.type != "identifier":
             return []
-        function = self.ctx.functions.get(_text(self.source, callee))
+        function = self.ctx.function_at(callee)
         args = _call_args(value)
         if function is None:
             return []
@@ -2920,10 +3129,14 @@ class _HandlerTaint:
                 continue
             guarded = False
             if _contains(consequence, sink):
-                facts.extend(self._condition_facts(condition, True, node.end_byte))
+                facts.extend(
+                    self._condition_facts(condition, True, consequence.start_byte)
+                )
                 guarded = True
             elif alternative is not None and _contains(alternative, sink):
-                facts.extend(self._condition_facts(condition, False, node.end_byte))
+                facts.extend(
+                    self._condition_facts(condition, False, alternative.start_byte)
+                )
                 guarded = True
             elif (
                 node.end_byte <= sink.start_byte
@@ -2939,6 +3152,8 @@ class _HandlerTaint:
                 _HOST_COMPARE_RE.search(condition_text)
             ):
                 facts.append(_Fact("", "host_check", node.end_byte, condition_text))
+        facts.extend(project_checks.facts_before(self, self.call_statements, sink))
+        facts.extend(project_checks.same_file_facts(self, facts))
         self._fact_memo[sink.id] = facts
         return facts
 
@@ -2963,6 +3178,8 @@ class _HandlerTaint:
                 return self._condition_facts(
                     left, truth, guard_end
                 ) + self._condition_facts(right, truth, guard_end)
+            if op in {"&&", "||"}:
+                return self._either_facts(left, right, truth, guard_end)
             if op in {"===", "==", "!==", "!="}:
                 equal = op in {"===", "=="}
                 return self._comparison_facts(left, right, equal == truth, guard_end)
@@ -2973,10 +3190,43 @@ class _HandlerTaint:
         if key is not None:
             return [_Fact(_subject(self.source, key), LOOKUP_FACT, guard_end, key)]
         if node.type == "call_expression":
-            return self._call_facts(node, truth, guard_end)
+            return self._call_facts(
+                node, truth, guard_end
+            ) or project_checks.condition_facts(self, node, guard_end, truth=truth)
         if node.type == "identifier" and truth:
             return self._membership_result_facts(node, guard_end)
+        if node.type == "identifier":
+            return self._same_place(node, guard_end)
         return []
+
+    def _either_facts(self, left, right, truth: bool, guard_end: int) -> list[_Fact]:
+        """``a || b`` came out true (or ``a && b`` false), so only what both
+        sides prove holds: ``type === 'asc' || type === 'desc'``, and
+        ``file === root || file.startsWith(root + sep)``."""
+        ours = self._condition_facts(left, truth, guard_end)
+        theirs = self._condition_facts(right, truth, guard_end)
+        facts = project_checks.shared_facts(ours, theirs)
+        for proven, other in ((theirs, left), (ours, right)):
+            facts.extend(
+                fact for fact in proven if self._is_its_directory(other, truth, fact)
+            )
+        return facts
+
+    def _is_its_directory(self, condition, truth: bool, fact: _Fact) -> bool:
+        """``condition`` says the path equals the very directory that ``fact``
+        keeps it in."""
+        node = _unwrap(condition)
+        if fact.kind != "starts" or node is None or node.type != "binary_expression":
+            return False
+        op = _text(self.source, node.child_by_field_name("operator"))
+        if op not in ({"===", "=="} if truth else {"!==", "!="}):
+            return False
+        left = _subject(self.source, node.child_by_field_name("left"))
+        right = _subject(self.source, node.child_by_field_name("right"))
+        if fact.subject not in {left, right}:
+            return False
+        directory = right if fact.subject == left else left
+        return re.match(rf"(?:`\$\{{)?{re.escape(directory)}(?![\w$.(\[])", fact.data["base"]) is not None
 
     def _comparison_facts(self, left, right, equal: bool, guard_end: int) -> list[_Fact]:
         left = _unwrap(left)
@@ -3000,6 +3250,10 @@ class _HandlerTaint:
                     ):
                         return [_Fact(_subject(self.source, argument), "typed", guard_end)]
                     return []
+            if literal == "" and equal:
+                same = self._same_place(subject, guard_end)
+                if same:
+                    return same
             if literal is not None and equal:
                 return [_Fact(_subject(self.source, subject), "in_list", guard_end, {literal})]
             if literal is not None and other.type in {"string", "template_string"}:
@@ -3055,6 +3309,43 @@ class _HandlerTaint:
             return [_Fact(_subject(self.source, args[0]), "in_list", guard_end, set(values))]
         return []
 
+    def _joined_start_fact(self, joined, prefix, truth, guard_end) -> list[_Fact]:
+        """``path.resolve(root, name).startsWith(root + path.sep)``."""
+        kind = project_checks.joined_kind(self, joined)
+        if (
+            not truth
+            or kind is None
+            or not self.ctx.separator_prefix(prefix)
+            or self.taint(prefix, "raw") is not None
+        ):
+            return []
+        return [_Fact(_subject(self.source, _call_args(joined)[-1]), kind, guard_end)]
+
+    def _relative_path_call(self, node):
+        """``path.relative(root, file)`` behind ``const rel = ...``."""
+        if node.type != "identifier":
+            return node
+        events = self.events.get(_text(self.source, node), [])
+        if len(events) != 1 or events[0].mode != "decl":
+            return node
+        value = _unwrap(events[0].value)
+        if self.ctx.path_method(value) != "relative":
+            return node
+        for arg in _call_args(value):
+            if arg.type == "identifier" and self.reassigned_between(
+                _text(self.source, arg), value.end_byte, node.start_byte
+            ):
+                return node
+        return value
+
+    def _same_place(self, relative, guard_end: int) -> list[_Fact]:
+        """``path.relative(root, file) === ''``: the file is ``root``."""
+        relative = self._relative_path_call(_unwrap(relative))
+        args = _call_args(relative) if self.ctx.path_method(relative) == "relative" else []
+        if len(args) != 2 or self.taint(args[0], "raw") is not None:
+            return []
+        return [_Fact(_subject(self.source, args[1]), "contained", guard_end, {})]
+
     def _call_facts(self, call, truth: bool, guard_end: int) -> list[_Fact]:
         callee = _unwrap(call.child_by_field_name("function"))
         args = _call_args(call)
@@ -3062,7 +3353,7 @@ class _HandlerTaint:
             return []
         if callee.type == "identifier":
             name = _text(self.source, callee)
-            binding = self.ctx.named_import(name)
+            binding = self.ctx.named_import(callee)
             if truth and args and (
                 name == "isValidObjectId"
                 or (binding is not None and binding[1] in {"isValidObjectId", "isMongoId"})
@@ -3080,27 +3371,24 @@ class _HandlerTaint:
             prefix = self.ctx.const_string(args[0])
             subject = obj
             normalized = False
-            if obj.type == "call_expression":
-                inner_callee = _unwrap(obj.child_by_field_name("function"))
-                inner_args = _call_args(obj)
+            obj = self._relative_path_call(obj)
+            inner_method = self.ctx.path_method(obj)
+            inner_args = _call_args(obj) if inner_method is not None else []
+            if inner_method == "relative" and len(inner_args) == 2:
                 if (
-                    inner_callee is not None
-                    and inner_callee.type == "member_expression"
-                    and self.ctx.is_path_module(inner_callee.child_by_field_name("object"))
-                    and inner_args
+                    prefix is not None
+                    and prefix.startswith("..")
+                    and not truth
+                    and self.taint(inner_args[0], "raw") is None
                 ):
-                    inner_method = _text(
-                        self.source, inner_callee.child_by_field_name("property")
-                    )
-                    if inner_method == "relative" and len(inner_args) == 2:
-                        if prefix is not None and prefix.startswith("..") and not truth:
-                            return [
-                                _Fact(_subject(self.source, inner_args[1]), "contained", guard_end)
-                            ]
-                        return []
-                    if inner_method in _PATH_NORMALIZERS:
-                        subject = inner_args[-1]
-                        normalized = True
+                    target = _subject(self.source, inner_args[1])
+                    return [_Fact(target, "contained", guard_end, {})]
+                return []
+            if inner_method in _PATH_NORMALIZERS and inner_args:
+                subject = inner_args[-1]
+                normalized = True
+                if len(inner_args) > 1:
+                    return self._joined_start_fact(obj, args[0], truth, guard_end)
             kind = "starts"
             if not truth:
                 kind = "not_starts"
@@ -3109,6 +3397,7 @@ class _HandlerTaint:
                 "normalized": normalized,
                 "prefix_tainted": self.taint(args[0], "raw") is not None,
                 "separator": self.ctx.separator_prefix(args[0]),
+                "base": _subject(self.source, args[0]),
             }
             return [_Fact(_subject(self.source, subject), kind, guard_end, data)]
         if method == "endsWith" and args and truth:
@@ -3170,11 +3459,13 @@ class _HandlerTaint:
             return [_Fact(_subject(self.source, args[0]), "strict", guard_end)]
         return []
 
-    def reassigned_between(self, name: str, start: int, end: int) -> bool:
+    def reassigned_between(self, name: str, start: int, end: int, sink=None) -> bool:
         for event in self.events.get(name, []):
             if not start < event.pos <= end:
                 continue
             if event.mode == "aug" and self.ctx.const_string(event.value) is not None:
+                continue
+            if sink is not None and self._ends_before(event.node, sink):
                 continue
             return True
         return False
@@ -3195,9 +3486,13 @@ class _HandlerTaint:
                     leaves.append(node)
                 continue
             if node.type == "call_expression":
+                if self.taint(node, kind) is None:
+                    continue
                 callee = _unwrap(node.child_by_field_name("function"))
                 args = _call_args(node)
-                if self._call_source(node, callee, args) is not None:
+                if self._call_source(node, callee, args) is not None or (
+                    kind == "path" and cleaned_text.is_one_part(self.ctx, node)
+                ):
                     leaves.append(node)
                     continue
                 if callee is not None and callee.type == "member_expression":
@@ -3233,13 +3528,21 @@ class _HandlerTaint:
         return leaves
 
     def leaf_safe(
-        self, leaf, kind: str, sink, sink_expr, depth: int = 0, proof_only: bool = False
+        self,
+        leaf,
+        kind: str,
+        sink,
+        sink_expr,
+        depth: int = 0,
+        proof_only: bool = False,
+        *,
+        outer: Place = NOWHERE,
     ) -> bool:
         subject = _subject(self.source, leaf)
         facts = []
         for fact in self.facts_at(sink):
             if leaf.type == "identifier" and self.reassigned_between(
-                subject, fact.guard_end, sink.start_byte
+                subject, fact.guard_end, sink.start_byte, sink
             ):
                 continue
             facts.append(fact)
@@ -3254,7 +3557,11 @@ class _HandlerTaint:
             return True
         if kind == "nosql" and any(f.kind == "typed" for f in own):
             return True
-        if kind == "path" and self._path_fact_safe(leaf, own, sink_expr):
+        place = place_of(self.ctx, leaf, sink_expr, outer) if kind == "path" else outer
+        if kind == "path" and (
+            self._path_fact_safe(leaf, own, sink_expr, place)
+            or (self._is_one_part(leaf) and names_one_entry(self.ctx, place, sink))
+        ):
             return True
         if kind == "path" and any(
             f.kind == "in_set"
@@ -3279,14 +3586,24 @@ class _HandlerTaint:
             selected, _ = self._selected_events(subject, leaf)
             values = [e.value for e in selected if e.value is not None]
             if values and all(
-                self._value_safe(value, kind, sink, sink_expr, depth + 1, proof_only)
+                self._value_safe(
+                    value, kind, sink, sink_expr, depth + 1, proof_only, outer=place
+                )
                 for value in values
             ):
                 return True
         return False
 
     def _value_safe(
-        self, value, kind: str, sink, sink_expr, depth: int, proof_only: bool
+        self,
+        value,
+        kind: str,
+        sink,
+        sink_expr,
+        depth: int,
+        proof_only: bool,
+        *,
+        outer: Place,
     ) -> bool:
         if self.taint(value, kind) is None:
             return not proof_only
@@ -3294,11 +3611,26 @@ class _HandlerTaint:
         if not leaves:
             return False
         return all(
-            self.leaf_safe(leaf, kind, sink, sink_expr, depth, proof_only)
+            self.leaf_safe(
+                leaf, kind, sink, sink_expr, depth, proof_only, outer=outer
+            )
             for leaf in leaves
         )
 
-    def _path_fact_safe(self, leaf, own: list[_Fact], sink_expr) -> bool:
+    def _is_one_part(self, leaf) -> bool:
+        """The text was cleaned of every ``/``."""
+        if leaf.type != "identifier":
+            return cleaned_text.is_one_part(self.ctx, leaf)
+        selected, _ = self._selected_events(_text(self.source, leaf), leaf)
+        return bool(selected) and all(
+            event.mode in {"decl", "assign"}
+            and cleaned_text.is_one_part(self.ctx, event.value)
+            for event in selected
+        )
+
+    def _path_fact_safe(
+        self, leaf, own: list[_Fact], sink_expr, place: Place
+    ) -> bool:
         for fact in own:
             if fact.kind == "contained":
                 return True
@@ -3323,15 +3655,49 @@ class _HandlerTaint:
                 # the root, so nothing joined under the base can climb out of
                 # it into a sibling such as '/srv/files-old'.
                 return True
-            if fact.kind == "no_dotdot" and self._joined_under_prefix(leaf, sink_expr):
+            if (
+                fact.kind == project_checks.INSIDE_WHEN_RESOLVED
+                and (place.behind or self._under_program_directory(leaf))
+            ):
                 return True
-            if fact.kind == "one_segment" and self._segment_under_directory(leaf, sink_expr):
+            if fact.kind == project_checks.INSIDE_AS_IT_IS and starts_the_path(
+                self.ctx, leaf, sink_expr
+            ):
+                return True
+            if fact.kind == "no_dotdot" and place.behind:
+                return True
+            if fact.kind == "one_segment" and (
+                place.worded or self._segment_under_directory(leaf, sink_expr)
+            ):
                 # Without '/', the value is one path segment: under a fixed
                 # directory it names an entry of that directory, or with '..'
                 # the parent directory itself, which no file read returns.
                 # Windows '\\' separators are outside this proof.
                 return True
         return False
+
+    def _under_program_directory(self, leaf) -> bool:
+        """``path.join(ROOT, leaf)``, or a leaf that was built that way."""
+        arguments = leaf.parent
+        if arguments is not None and arguments.type == "arguments":
+            if self._starts_at_program_directory(arguments.parent, leaf):
+                return True
+        if leaf.type != "identifier":
+            return False
+        selected, _ = self._selected_events(_text(self.source, leaf), leaf)
+        return bool(selected) and all(
+            event.mode in {"decl", "assign"}
+            and self._starts_at_program_directory(_unwrap(event.value), None)
+            for event in selected
+        )
+
+    def _starts_at_program_directory(self, call, leaf) -> bool:
+        if self.ctx.path_method(call) not in {"join", "resolve"}:
+            return False
+        first = _unwrap(_call_args(call)[0]) if _call_args(call) else None
+        if first is None or (leaf is not None and first.id == leaf.id):
+            return False
+        return self.taint(first, "raw") is None
 
     def _segment_under_directory(self, leaf, sink_expr) -> bool:
         """The leaf is the last argument of ``path.join/resolve`` whose
@@ -3340,17 +3706,11 @@ class _HandlerTaint:
         if parent is None or parent.type != "arguments":
             return False
         call = parent.parent
-        if call is None or call.type != "call_expression":
+        if self.ctx.path_method(call) not in {"join", "resolve"}:
             return False
-        callee = _unwrap(call.child_by_field_name("function"))
         args = _call_args(call)
         if (
-            callee is None
-            or callee.type != "member_expression"
-            or not self.ctx.is_path_module(callee.child_by_field_name("object"))
-            or _text(self.source, callee.child_by_field_name("property"))
-            not in {"join", "resolve"}
-            or len(args) < 2
+            len(args) < 2
             or _unwrap(args[-1]) is None
             or _unwrap(args[-1]).id != leaf.id
         ):
@@ -3370,18 +3730,10 @@ class _HandlerTaint:
         if len(selected) != 1 or selected[0].mode != "decl":
             return False
         value = _unwrap(selected[0].value)
-        if value is None or value.type != "call_expression":
+        if self.ctx.path_method(value) not in {"join", "resolve"}:
             return False
-        callee = _unwrap(value.child_by_field_name("function"))
         args = _call_args(value)
-        if (
-            callee is None
-            or callee.type != "member_expression"
-            or not self.ctx.is_path_module(callee.child_by_field_name("object"))
-            or _text(self.source, callee.child_by_field_name("property"))
-            not in {"resolve", "join"}
-            or len(args) < 2
-        ):
+        if len(args) < 2:
             return False
         if any(self.taint(arg, "raw") is not None for arg in args[:-1]):
             return False
@@ -3391,12 +3743,12 @@ class _HandlerTaint:
                 return False
             inner_callee = _unwrap(part.child_by_field_name("function"))
             inner_args = _call_args(part)
+            if self.ctx.path_method(part) == "normalize" and inner_args:
+                return self._rooted(inner_args[0])
             if inner_callee is None or inner_callee.type != "member_expression":
                 return False
             method = _text(self.source, inner_callee.child_by_field_name("property"))
             receiver = _unwrap(inner_callee.child_by_field_name("object"))
-            if method == "normalize" and inner_args and self._is_path_namespace(receiver):
-                return self._rooted(inner_args[0])
             if method not in {"replace", "replaceAll"} or len(inner_args) != 2:
                 return False
             replacement = self.ctx.const_string(inner_args[1])
@@ -3404,19 +3756,6 @@ class _HandlerTaint:
                 return False
             part = receiver
         return False
-
-    def _is_path_namespace(self, node) -> bool:
-        node = _unwrap(node)
-        if node is None:
-            return False
-        if self.ctx.is_path_module(node):
-            return True
-        return (
-            node.type == "member_expression"
-            and _text(self.source, node.child_by_field_name("property"))
-            in {"posix", "win32"}
-            and self.ctx.is_path_module(node.child_by_field_name("object"))
-        )
 
     def _rooted(self, node) -> bool:
         """The value starts with '/': Express ``req.path``, or a literal,
@@ -3440,35 +3779,22 @@ class _HandlerTaint:
         selected, _ = self._selected_events(_text(self.source, leaf), leaf)
         if not selected:
             return False
-        for event in selected:
-            value = _unwrap(event.value)
-            if value is None or value.type != "call_expression" or event.mode != "decl":
-                return False
-            callee = _unwrap(value.child_by_field_name("function"))
-            if (
-                callee is None
-                or callee.type != "member_expression"
-                or not self.ctx.is_path_module(callee.child_by_field_name("object"))
-                or _text(self.source, callee.child_by_field_name("property"))
-                not in {"resolve", "normalize"}
-            ):
-                return False
-        return True
+        return all(
+            event.mode == "decl" and self._normalizes(event.value) for event in selected
+        )
 
-    def _joined_under_prefix(self, leaf, sink_expr) -> bool:
-        if sink_expr is None or _unwrap(sink_expr).id == leaf.id:
-            return False
-        current = leaf.parent
-        while current is not None:
-            if current.type == "call_expression":
-                callee = _unwrap(current.child_by_field_name("function"))
-                if callee is not None and callee.type == "member_expression":
-                    if _text(self.source, callee.child_by_field_name("property")) == "resolve":
-                        return False
-            if current.id == sink_expr.id:
-                break
-            current = current.parent
-        return True
+    def _normalizes(self, call) -> bool:
+        if self.ctx.is_realpath(call):
+            return True
+        return self.ctx.path_method(call) in _PATH_NORMALIZERS and not (
+            self._climbs_first(_call_args(_unwrap(call)))
+        )
+
+    def _climbs_first(self, args) -> bool:
+        """``path.join('..', name)`` keeps a leading ``..`` that a prefix
+        check cannot tell from one in ``name``."""
+        first = self.ctx.const_string(args[0]) if args else None
+        return first is not None and first.startswith("..")
 
     def _url_bases(self, leaf) -> list[str]:
         """``u.href`` is checked through ``u``: a guard on ``u.hostname``
@@ -4040,11 +4366,11 @@ class _SinkChecker:
         if callee is None:
             return None
         if callee.type in {"identifier", "shorthand_property_identifier"}:
-            return self.ctx.named_import(_text(self.source, callee))
+            return self.ctx.named_import(callee)
         path = _member_path(self.source, callee)
         if path is None or len(path) != 2:
             return None
-        module = self.ctx.module_of(path[0])
+        module = self.ctx.module_of(_chain_root(self.source, callee))
         if module is None:
             return None
         return module, path[1]
@@ -4158,7 +4484,7 @@ class _SinkChecker:
                 "identifier",
                 "shorthand_property_identifier",
             }:
-                module = self.ctx.module_of(_text(self.source, holder))
+                module = self.ctx.module_of(holder)
                 target = (module, callee_names[1]) if module else None
             else:
                 target = None
@@ -4187,7 +4513,7 @@ class _SinkChecker:
             return None
         if node.type == "identifier":
             name = _text(self.source, node)
-            if name in self.ctx.mutated or name in self.ctx.assigned:
+            if self.ctx.is_touched(node, self.ctx.mutated, self.ctx.assigned):
                 return None
             selected, _ = self.taint._selected_events(name, node)
             if len(selected) != 1 or selected[0].value is None:
@@ -4213,7 +4539,7 @@ class _SinkChecker:
         if callee is None:
             return
         args = _call_args(node)
-        if self.ctx.cp_names.is_exec_call(self.source, node):
+        if self.ctx.is_exec_call(node):
             if args:
                 self._command(node, args[0])
             return
@@ -4263,7 +4589,17 @@ class _SinkChecker:
             "argument array (execFile/spawn) or shell quoting",
         )
 
-    def _receiver_is_http_object(self, obj) -> bool:
+    def _is_request(self, obj) -> bool:
+        """``req`` or the ``c.req`` of a context, not a handle it carries such
+        as ``req.db``."""
+        if obj.type == "member_expression":
+            prop = obj.child_by_field_name("property")
+            if _text(self.source, prop) not in _NESTED_REQUEST_NAMES:
+                return False
+            obj = obj.child_by_field_name("object")
+        return self.taint._request_object(obj) is not None
+
+    def _belongs_to_http_object(self, obj) -> bool:
         root = _chain_root(self.source, obj)
         if root is None:
             return False
@@ -4278,7 +4614,7 @@ class _SinkChecker:
         if prop is None or obj is None:
             return
         method = _text(self.source, prop)
-        if self._receiver_is_http_object(obj) or self._ssrf_target(callee, args):
+        if self._is_request(obj) or self._ssrf_target(callee, args):
             return
         if obj.type == "identifier" and _text(self.source, obj) in {
             "Promise",
@@ -4364,7 +4700,7 @@ class _SinkChecker:
             for event in self.taint.events.get(name, []):
                 if event.value is not None and event.mode in {"decl", "assign", "aug"}:
                     self._literal_pieces(event.value, pieces, depth + 1)
-            value = self.ctx.const_values.get(name)
+            value = self.ctx.constant_at(node)
             if value is not None and name not in self.taint.events:
                 self._literal_pieces(value, pieces, depth + 1)
             return
@@ -4380,34 +4716,10 @@ class _SinkChecker:
                 self._literal_pieces(child, pieces, depth + 1)
 
     def _fs_paths(self, callee, args) -> tuple[str, list] | None:
-        if callee.type == "identifier":
-            name = _text(self.source, callee)
-            binding = self.ctx.named_import(name)
-            if binding is None or binding[0] not in _FS_MODULES:
-                return None
-            method = binding[1]
-            label = f"{name}()"
-        elif callee.type == "member_expression":
-            obj = _unwrap(callee.child_by_field_name("object"))
-            prop = callee.child_by_field_name("property")
-            if obj is None or prop is None:
-                return None
-            method = _text(self.source, prop)
-            path = _member_path(self.source, obj)
-            if not path:
-                return None
-            module = self.ctx.module_of(path[0])
-            if module is None and len(path) == 1:
-                binding = self.ctx.named_import(path[0])
-                if binding is not None and binding[1] == "promises":
-                    module = binding[0]
-            if module not in _FS_MODULES:
-                return None
-            if len(path) > 2 or (len(path) == 2 and path[1] != "promises"):
-                return None
-            label = f"{'.'.join(path)}.{method}()"
-        else:
+        method = self.ctx.fs_member(callee)
+        if method is None:
             return None
+        label = f"{'.'.join(_member_path(self.source, callee) or [method])}()"
         if method in _FS_PATH_FUNCS:
             return label, args[:1]
         if method in _FS_TWO_PATH_FUNCS:
@@ -4482,11 +4794,11 @@ class _SinkChecker:
     def _ssrf_target(self, callee, args):
         if callee.type == "identifier":
             name = _text(self.source, callee)
-            if name == "fetch" and self.ctx.is_global("fetch"):
+            if name == "fetch" and self.ctx.is_global(callee):
                 return "fetch()", args[0]
             if name in self.ctx.axios_instances:
                 return f"{name}()", self._config_url(args[0])
-            binding = self.ctx.named_import(name)
+            binding = self.ctx.named_import(callee)
             if binding is None:
                 return None
             module, imported = binding
@@ -4518,7 +4830,7 @@ class _SinkChecker:
         if method == "request":
             target = self._config_url(args[0])
         if len(path) == 1:
-            module = self.ctx.module_of(path[0])
+            module = self.ctx.module_of(_chain_root(self.source, obj))
             if (
                 module in _HTTP_CLIENT_MODULES
                 or module in _NODE_HTTP_MODULES
@@ -4765,7 +5077,7 @@ class _SinkChecker:
     def _redirect_target(self, callee, args):
         if callee.type == "identifier":
             name = _text(self.source, callee)
-            binding = self.ctx.named_import(name)
+            binding = self.ctx.named_import(callee)
             if binding is None or binding[0] not in _REDIRECT_IMPORT_MODULES:
                 return None
             if binding[1] not in {"redirect", "permanentRedirect", "redirectDocument"}:
@@ -5106,8 +5418,9 @@ class _SinkChecker:
         selected, _ = self.taint._selected_events(name, root)
         for event in selected:
             values.append(event.value)
-        if not selected and name in self.ctx.const_values:
-            values.append(self.ctx.const_values[name])
+        constant = self.ctx.constant_at(root)
+        if not selected and constant is not None:
+            values.append(constant)
         if not values:
             return False
         for value in values:
@@ -5127,13 +5440,10 @@ class _SinkChecker:
         obj = _unwrap(callee.child_by_field_name("object"))
         if prop is None or obj is None or obj.type == "array":
             return
-        if self._receiver_is_http_object(obj):
+        is_collection = self._collection_receiver(obj)
+        if self._belongs_to_http_object(obj) and not is_collection:
             return
-        if not (
-            self.ctx.mongo
-            or self._collection_receiver(obj)
-            or self._has_where_key(args[0])
-        ):
+        if not (self.ctx.mongo or is_collection or self._has_where_key(args[0])):
             # Without a Mongo driver import, a query needs a collection-shaped
             # receiver (``db.ordersCollection``, ``db.collection('x')``, a DAO's
             # ``usersCol``) or Mongo-only ``$where`` syntax.
@@ -5304,7 +5614,7 @@ class _SinkChecker:
         if callee.type != "identifier":
             return
         name = _text(self.source, callee)
-        function = self.ctx.functions.get(name)
+        function = self.ctx.function_at(callee)
         if function is None or not _is_unsafe_merge(self.ctx, function):
             return
         for arg in args[1:]:

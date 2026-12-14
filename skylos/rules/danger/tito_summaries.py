@@ -17,6 +17,7 @@ from skylos.analysis.ast_cache import MODE_SAFE_REPLACE_2MB, load_python_module
 from skylos.core.test_paths import is_test_code_path
 from skylos.rules.danger._cross_file_target import _defined_symbol
 from skylos.rules.danger._path_refute_py_sinks import all_mutated_in_subtree
+from skylos.rules.danger.checked_arguments import CheckedArguments
 from skylos.rules.danger.module_namespace import attribute_write_names
 from skylos.rules.danger._tito_bindings import python_guard_bindings
 from skylos.rules.danger._tito_eval import SinkSummary, run_body_probe
@@ -185,6 +186,7 @@ class ProjectTITOIndex:
         self.module_consts_by_mod: dict[str, dict[str, set[object]]] = {}
         self.module_regexes_by_mod: dict[str, dict[str, str]] = {}
         self.parsed_trees: dict[Path, ast.Module] = {}
+        self._checked_arguments: dict[Path, CheckedArguments] = {}
         self.mutated_names = lru_cache(maxsize=16_384)(_mutation_names)
         self._load(files)
 
@@ -581,6 +583,13 @@ class ProjectTITOIndex:
     def collect_local_classes(self, caller: FuncSummary) -> dict[str, tuple[str, str]]:
         # Receiver identity is resolved at the call's own lexical position.
         return {}
+
+    def checked_arguments(self, summary: FuncSummary) -> CheckedArguments:
+        checks = self._checked_arguments.get(summary.path)
+        if checks is None:
+            checks = CheckedArguments(summary.tree, summary.path, self.root)
+            self._checked_arguments[summary.path] = checks
+        return checks
 
     @staticmethod
     def _arg_for_param(call: ast.Call, callee: FuncSummary, idx: int) -> ast.AST | None:

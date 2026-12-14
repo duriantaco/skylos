@@ -36,6 +36,10 @@ class Value:
     pending_sinks: tuple[tuple[str, str, Value], ...] = ()
     awaited: Value | None = None
     local_function: int | None = None
+    # Start of the struct, enum or union item of this file this name stands for.
+    local_type: int | None = None
+    # Everything in this value was read from the request.
+    decoded: bool = False
     # A verified password write records only bind positions and secret exposure.
     password_write: PasswordWrite | None = None
     # QueryBuilder::reset restores exactly the SQL passed to its constructor.
@@ -62,6 +66,15 @@ class Value:
 SYMBOLIC = "param#"
 REQUEST = "request:"
 REQUEST_TEXT = "rust_request_string"
+REMOTE_TEXT = "reqwest_response_text"
+EMPTY_TEXT = "rust_empty_string_buffer"
+STRING = "string"
+# Content fixed when the program was written: one item, or a collection of them.
+FIXED = "rust_fixed"
+FIXED_ITEMS = "rust_fixed_items"
+NUMBER = "rust_number"
+NUMBER_TEXT = "rust_number_text"
+STRING_KINDS = frozenset({REQUEST_TEXT, REMOTE_TEXT, EMPTY_TEXT, STRING, NUMBER_TEXT})
 UNKNOWN = Value()
 
 
@@ -100,6 +113,10 @@ def joined(values):
         local_function=first.local_function
         if all(v.local_function == first.local_function for v in values)
         else None,
+        local_type=first.local_type
+        if all(v.local_type == first.local_type for v in values)
+        else None,
+        decoded=all(v.decoded for v in values),
         pending_sinks=tuple(
             dict.fromkeys(effect for v in values for effect in v.pending_sinks)
         ),
@@ -130,6 +147,28 @@ def joined(values):
         shell_switch=any(v.shell_switch for v in values),
         items=items,
     )
+
+
+def string_kind(values):
+    """The kind of a string made from ``values``, keeping the least trusted
+    text any of them can contribute."""
+    kinds = {value.kind for value in values}
+    for kind in (REMOTE_TEXT, REQUEST_TEXT):
+        if kind in kinds:
+            return kind
+    return STRING
+
+
+def merged(values):
+    """What a variable holds where the branches that set it meet. All of them
+    have one type, so text stays text when only some branches know its origin."""
+    values = tuple(values)
+    result = joined(values)
+    if result.kind is None and all(
+        value.kind in STRING_KINDS | {FIXED} and not value.items for value in values
+    ):
+        return replace(result, kind=string_kind(values))
+    return result
 
 
 def bind_http_return(template, function_key, arguments, *, use_host=True):
@@ -180,6 +219,7 @@ KNOWN_CRATES = frozenset(
         "async_std",
         "axum",
         "axum_extra",
+        "actix_files",
         "actix_web",
         "warp",
         "cookie",
@@ -236,6 +276,11 @@ KNOWN_CRATES = frozenset(
         "serde_json",
         "log",
         "tracing",
+        "phf",
+        "once_cell",
+        "anyhow",
+        "eyre",
+        "color_eyre",
         "md5",
         "digest",
         "aes_gcm",
@@ -259,13 +304,35 @@ class _ValueScope(dict):
         return _ValueScope(self)
 
 
+def _shared_places(branches):
+    if not branches:
+        return {}
+    first, *others = (branch.places for branch in branches)
+    return {
+        name: fact
+        for name, fact in first.items()
+        if all(places.get(name) == fact for places in others)
+    }
+
+
 class State:
-    def __init__(self, frames=None, conditions=frozenset()):
+    def __init__(self, frames=None, conditions=frozenset(), places=None):
         self.frames = frames if frames is not None else [{}]
         self.conditions = conditions
+        # Field paths a check proved, with the variable they were proved for.
+        self.places = places if places is not None else {}
 
     def copy(self):
-        return State([frame.copy() for frame in self.frames], self.conditions)
+        frames = [frame.copy() for frame in self.frames]
+        return State(frames, self.conditions, self.places.copy())
+
+    def prove_place(self, name, value):
+        self.places[name] = (self.get(name.partition(".")[0]), value)
+
+    def proven_place(self, names):
+        """What a check proved about ``names[0].names[1]``, or None."""
+        owner, value = self.places.get(".".join(names), (None, None))
+        return value if owner is not None and owner == self.get(names[0]) else None
 
     def get(self, name):
         for frame in reversed(self.frames):
@@ -360,9 +427,10 @@ class State:
         return "::".join([base, *parts[1:]]) if base else None
 
     def merge(self, branches):
+        self.places = _shared_places(branches)
         for index, frame in enumerate(self.frames):
             for name in frame:
-                frame[name] = joined(
+                frame[name] = merged(
                     branch.frames[index].get(name, UNKNOWN) for branch in branches
                 )
 

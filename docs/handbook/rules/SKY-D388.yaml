@@ -2,13 +2,13 @@ id: SKY-D388
 title: Symmetric key embedded in source
 family: security
 severity: HIGH
-languages: [Rust, Python]
+languages: [Rust, Python, Java]
 cwe: [CWE-321]
 gate:
   full: counted
 
 what_it_is: >-
-  A jsonwebtoken HMAC signing key comes from a source literal. The rule also checks AES-GCM initializers that receive a fixed, repeated-byte key. In Python, a PyJWT or python-jose `jwt.encode`/`jwt.decode` key that is a string or bytes literal, directly or through a module-level name bound once, is reported.
+  A jsonwebtoken HMAC signing key comes from a source literal. The rule also checks AES-GCM initializers that receive a fixed, repeated-byte key. In Python, a PyJWT or python-jose `jwt.encode`/`jwt.decode` key that is a string or bytes literal, directly or through a module-level name bound once, is reported. In Java, a cipher, HMAC or JWT key built from text or bytes written in the source is reported.
 why_it_matters: >-
   Anyone who obtains a shared signing key may be able to issue tokens that the application trusts.
 
@@ -57,6 +57,40 @@ more_examples:
             return jwt.encode({"sub": user_id}, os.environ["JWT_SECRET"], algorithm="HS256")
       why: >-
         The key comes from the environment.
+  - flagged:
+      language: java
+      filename: src/main/java/com/example/Tokens.java
+      expect_line: 10
+      code: |
+        package com.example;
+
+        import java.nio.charset.StandardCharsets;
+        import javax.crypto.spec.SecretKeySpec;
+
+        public class Tokens {
+            private static final String KEY = "0123456789abcdef";
+
+            SecretKeySpec key() {
+                return new SecretKeySpec(KEY.getBytes(StandardCharsets.UTF_8), "AES");
+            }
+        }
+    not_flagged:
+      language: java
+      filename: src/main/java/com/example/Tokens.java
+      code: |
+        package com.example;
+
+        import java.nio.charset.StandardCharsets;
+        import javax.crypto.spec.SecretKeySpec;
+
+        public class Tokens {
+            SecretKeySpec key() {
+                String key = System.getenv("TOKEN_KEY");
+                return new SecretKeySpec(key.getBytes(StandardCharsets.UTF_8), "AES");
+            }
+        }
+      why: >-
+        The key comes from the environment.
 
 how_skylos_decides:
   - >-
@@ -69,12 +103,21 @@ how_skylos_decides:
     algorithm, decodes with signature checking off (SKY-D232 covers those)
     and test modules are not reported. The diagnostic omits the key.
   - >-
+    Java: the first argument of `new SecretKeySpec`, `new DESKeySpec`, auth0
+    `Algorithm.HMAC256/384/512` or jjwt `Keys.hmacShaKeyFor` is a string
+    literal, an array of number or character literals, or a decoded or
+    `getBytes()` form of one. A variable counts when it holds such a value and
+    is never reassigned; an array must also not be filled or handed to other
+    code. Files in test folders are not reported.
+  - >-
     For the base64 constructors the literal must decode to nonempty key material. The diagnostic omits the key.
 source_refs:
   - path: skylos/visitors/languages/rust/sensitive.py
     symbol: 'def literal_signing_key('
   - path: skylos/rules/danger/danger_jwt/jwt_flow.py
     symbol: 'def _check_fixed_key('
+  - path: skylos/visitors/languages/java/embedded_keys.py
+    symbol: 'def check_key_call('
 fix:
   explanation: >-
     Load key material from secret storage and rotate any key that has been deployed.

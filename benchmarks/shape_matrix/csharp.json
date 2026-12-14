@@ -1,0 +1,431 @@
+{
+  "language": "csharp",
+  "file": "{cell}/ViewController.cs",
+  "extra_files": {
+    "App.csproj": "<Project Sdk=\"Microsoft.NET.Sdk.Web\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>\n"
+  },
+  "program": "using System;\nusing System.Collections.Generic;\nusing System.Diagnostics;\nusing System.IO;\nusing System.Linq;\nusing System.Net.Http;\nusing Microsoft.AspNetCore.Mvc;\nusing Microsoft.Data.SqlClient;\n\nnamespace App.{cell};\n\npublic enum Kind { A, B }\n\n[ApiController]\n[Route(\"{cell}\")]\npublic class ViewController : ControllerBase\n{\n    private static readonly HashSet<string> Allowed = new() { \"a\", \"b\" };\n    private static readonly Dictionary<string, string> Columns = new() { [\"a\"] = \"name\", [\"b\"] = \"age\" };\n    private readonly SqlConnection _db = new();\n    private readonly HttpClient _http = new();\n    private bool _on;\n\n    [HttpGet]\n    public IActionResult View()\n    {\n{body}\n    }\n}\n",
+  "indent": "        ",
+  "use_prefix": "",
+  "uses": {
+    "read_file": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "return Ok(System.IO.File.ReadAllText(x));"
+    },
+    "read_in_folder": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "return Ok(System.IO.File.ReadAllText(Path.Combine(\"/srv\", x)));",
+      "not_for": [
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
+      ]
+    },
+    "redirect": {
+      "rules": [
+        "SKY-D230"
+      ],
+      "code": "return Redirect(x);",
+      "not_for": [
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
+      ]
+    },
+    "fetch_url": {
+      "rules": [
+        "SKY-D216"
+      ],
+      "code": "return Ok(_http.GetStringAsync(x).Result);",
+      "not_for": [
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
+      ]
+    },
+    "run_shell": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "return Ok(Process.Start(\"sh\", \"-c \" + x).Id);",
+      "not_for": [
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
+      ]
+    },
+    "run_sql": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "return Ok(new SqlCommand(\"SELECT * FROM t WHERE n = '\" + x + \"'\", _db).ExecuteScalar());",
+      "not_for": [
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
+      ]
+    },
+    "run_sql_template": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "return Ok(new SqlCommand($\"SELECT * FROM t WHERE n = '{x}'\", _db).ExecuteScalar());",
+      "not_for": [
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
+      ]
+    },
+    "run_sql_order": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "return Ok(new SqlCommand($\"SELECT * FROM t ORDER BY {x}\", _db).ExecuteScalar());",
+      "not_for": [
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
+      ]
+    },
+    "run_command_text": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "var c = _db.CreateCommand(); c.CommandText = \"SELECT * FROM t WHERE n = '\" + x + \"'\"; return Ok(c.ExecuteScalar());",
+      "not_for": [
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
+      ]
+    },
+    "run_start_info": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "return Ok(Process.Start(new ProcessStartInfo { FileName = \"sh\", Arguments = $\"-c {x}\" }).Id);",
+      "not_for": [
+        "full_path_not_checked",
+        "full_path_check_only_logs",
+        "full_path_checked",
+        "full_path_inside",
+        "full_path_without_separator",
+        "full_path_in_application_folder",
+        "file_name_alone",
+        "file_name_below_folder"
+      ]
+    }
+  },
+  "shapes": {
+    "direct": {
+      "report": true,
+      "code": [
+        "var x = Request.Query[\"v\"].ToString();"
+      ]
+    },
+    "null_default": {
+      "report": true,
+      "code": [
+        "string x = Request.Query[\"v\"].FirstOrDefault() ?? \"d\";"
+      ]
+    },
+    "ternary_on_other_fact": {
+      "report": true,
+      "code": [
+        "var x = _on ? Request.Query[\"v\"].ToString() : \"d\";"
+      ]
+    },
+    "ternary_wrong_way_round": {
+      "report": true,
+      "code": [
+        "var v = Request.Query[\"v\"].ToString();",
+        "var x = !Allowed.Contains(v) ? v : \"a\";"
+      ]
+    },
+    "set_in_branch": {
+      "report": true,
+      "code": [
+        "var x = \"d\";",
+        "if (_on)",
+        "{",
+        "    x = Request.Query[\"v\"].ToString();",
+        "}"
+      ]
+    },
+    "augmented": {
+      "report": true,
+      "code": [
+        "var x = Request.Query[\"v\"].ToString();",
+        "x += \"/b\";"
+      ]
+    },
+    "interpolated": {
+      "report": true,
+      "code": [
+        "var x = $\"{Request.Query[\"v\"].ToString()}/b\";"
+      ]
+    },
+    "trimmed": {
+      "report": true,
+      "code": [
+        "var x = Request.Query[\"v\"].ToString().Trim();"
+      ]
+    },
+    "formatted": {
+      "report": true,
+      "code": [
+        "var x = string.Format(\"{0}/b\", Request.Query[\"v\"].ToString());"
+      ]
+    },
+    "check_only_logs": {
+      "report": true,
+      "code": [
+        "var x = Request.Query[\"v\"].ToString();",
+        "if (!Allowed.Contains(x))",
+        "{",
+        "    Console.WriteLine(\"unexpected\");",
+        "}"
+      ]
+    },
+    "check_uses_other_branch": {
+      "report": true,
+      "code": [
+        "var x = Request.Query[\"v\"].ToString();",
+        "if (!Allowed.Contains(x))",
+        "{",
+        "    @",
+        "}",
+        "return BadRequest();"
+      ]
+    },
+    "check_of_other_value": {
+      "report": true,
+      "code": [
+        "var x = Request.Query[\"v\"].ToString();",
+        "var y = Request.Query[\"w\"].ToString();",
+        "if (!Allowed.Contains(y)) return BadRequest();"
+      ]
+    },
+    "full_path_not_checked": {
+      "report": true,
+      "code": [
+        "var x = Path.GetFullPath(Path.Combine(\"/srv/\", Request.Query[\"v\"].ToString()));"
+      ]
+    },
+    "full_path_check_only_logs": {
+      "report": true,
+      "code": [
+        "var x = Path.GetFullPath(Path.Combine(\"/srv/\", Request.Query[\"v\"].ToString()));",
+        "if (!x.StartsWith(\"/srv/\"))",
+        "{",
+        "    Console.WriteLine(\"unexpected\");",
+        "}"
+      ]
+    },
+    "full_path_without_separator": {
+      "report": true,
+      "code": [
+        "var x = Path.GetFullPath(Path.Combine(\"/srv\", Request.Query[\"v\"].ToString()));",
+        "if (!x.StartsWith(\"/srv\")) return BadRequest();"
+      ]
+    },
+    "full_path_in_application_folder": {
+      "report": true,
+      "code": [
+        "var root = Directory.GetCurrentDirectory() + \"/\";",
+        "var x = Path.GetFullPath(Path.Combine(root, Request.Query[\"v\"].ToString()));",
+        "if (!x.StartsWith(root)) return BadRequest();"
+      ]
+    },
+    "file_name_alone": {
+      "report": true,
+      "code": [
+        "var x = Path.GetFileName(Request.Query[\"v\"].ToString());"
+      ]
+    },
+    "switch_keeps_input": {
+      "report": true,
+      "code": [
+        "var v = Request.Query[\"v\"].ToString();",
+        "var x = v switch { \"a\" => \"name\", _ => v };"
+      ]
+    },
+    "constant": {
+      "report": false,
+      "code": [
+        "var x = \"d\";"
+      ]
+    },
+    "overwritten": {
+      "report": false,
+      "code": [
+        "var x = Request.Query[\"v\"].ToString();",
+        "x = \"d\";"
+      ]
+    },
+    "allowlist_return": {
+      "report": false,
+      "code": [
+        "var x = Request.Query[\"v\"].ToString();",
+        "if (!Allowed.Contains(x)) return BadRequest();"
+      ]
+    },
+    "allowlist_throw": {
+      "report": false,
+      "code": [
+        "var x = Request.Query[\"v\"].ToString();",
+        "if (!Allowed.Contains(x)) throw new ArgumentException(\"bad\");"
+      ]
+    },
+    "allowlist_inside": {
+      "report": false,
+      "code": [
+        "var x = Request.Query[\"v\"].ToString();",
+        "if (Allowed.Contains(x))",
+        "{",
+        "    @",
+        "}",
+        "return BadRequest();"
+      ]
+    },
+    "ternary_allowlist": {
+      "report": false,
+      "code": [
+        "var v = Request.Query[\"v\"].ToString();",
+        "var x = Allowed.Contains(v) ? v : \"a\";"
+      ]
+    },
+    "lookup_with_default": {
+      "report": false,
+      "code": [
+        "var x = Columns.GetValueOrDefault(Request.Query[\"v\"].ToString(), \"name\");"
+      ]
+    },
+    "lookup_or_return": {
+      "report": false,
+      "code": [
+        "if (!Columns.TryGetValue(Request.Query[\"v\"].ToString(), out var x)) return BadRequest();"
+      ]
+    },
+    "switch_expression": {
+      "report": false,
+      "code": [
+        "var x = Request.Query[\"v\"].ToString() switch { \"a\" => \"name\", _ => \"age\" };"
+      ]
+    },
+    "number": {
+      "report": false,
+      "code": [
+        "var x = int.Parse(Request.Query[\"v\"].ToString()).ToString();"
+      ]
+    },
+    "number_or_return": {
+      "report": false,
+      "code": [
+        "if (!int.TryParse(Request.Query[\"v\"].ToString(), out var n)) return BadRequest();",
+        "var x = n.ToString();"
+      ]
+    },
+    "enum_value": {
+      "report": false,
+      "code": [
+        "var x = Enum.Parse<Kind>(Request.Query[\"v\"].ToString()).ToString();"
+      ]
+    },
+    "full_path_checked": {
+      "report": false,
+      "code": [
+        "var x = Path.GetFullPath(Path.Combine(\"/srv/\", Request.Query[\"v\"].ToString()));",
+        "if (!x.StartsWith(\"/srv/\", StringComparison.Ordinal)) return BadRequest();"
+      ]
+    },
+    "full_path_inside": {
+      "report": false,
+      "code": [
+        "var x = Path.GetFullPath(Path.Combine(\"/srv/\", Request.Query[\"v\"].ToString()));",
+        "if (x.StartsWith(\"/srv/\"))",
+        "{",
+        "    @",
+        "}",
+        "return BadRequest();"
+      ]
+    },
+    "guid": {
+      "report": false,
+      "code": [
+        "var x = Guid.Parse(Request.Query[\"v\"].ToString()).ToString();"
+      ]
+    },
+    "ternary_picks_constants": {
+      "report": false,
+      "code": [
+        "var x = Request.Query[\"v\"].ToString() == \"z\" ? \"a\" : \"d\";"
+      ]
+    },
+    "equals_one_value": {
+      "report": false,
+      "code": [
+        "var x = Request.Query[\"v\"].ToString();",
+        "if (x == \"a\")",
+        "{",
+        "    @",
+        "}",
+        "return BadRequest();"
+      ]
+    },
+    "file_name_below_folder": {
+      "report": false,
+      "code": [
+        "var leaf = Path.GetFileName(Request.Query[\"v\"].ToString());",
+        "var x = Path.Combine(\"/srv/files\", leaf);"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [],
+    "false_alarm": []
+  }
+}

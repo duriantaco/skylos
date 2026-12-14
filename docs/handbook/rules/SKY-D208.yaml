@@ -7,7 +7,7 @@ severity_note: >-
   SHA-1 hash over data whose names do not look like a credential, identity
   or certificate stays MEDIUM but is marked low-risk and left out of the
   terminal list.
-languages: [Python, TypeScript/JavaScript, Go, Java, Rust]
+languages: [Python, TypeScript/JavaScript, Go, Java, C#, Rust]
 gate:
   full: counted
   note: >-
@@ -109,6 +109,44 @@ more_examples:
       why: >-
         The Go engine reports only calls to `New` and `Sum` in `crypto/sha1`
         (and `crypto/md5` for SKY-D207). `sha256.Sum256` is not one of them.
+  - flagged:
+      language: csharp
+      filename: src/Accounts/PasswordHasher.cs
+      expect_line: 12
+      code: |
+        using System;
+        using System.Security.Cryptography;
+        using System.Text;
+
+        namespace Shop.Accounts;
+
+        public class PasswordHasher
+        {
+            public string Hash(string password)
+            {
+                var bytes = Encoding.UTF8.GetBytes(password);
+                return Convert.ToHexString(SHA1.HashData(bytes));
+            }
+        }
+    not_flagged:
+      language: csharp
+      filename: src/Accounts/PageTags.cs
+      code: |
+        using System;
+        using System.Security.Cryptography;
+
+        namespace Shop.Web;
+
+        public class PageTags
+        {
+            public string TagFor(byte[] page)
+            {
+                return Convert.ToHexString(SHA1.HashData(page));
+            }
+        }
+      why: >-
+        The hash names a page for the browser cache. Nothing in the code says
+        that it protects a password or another secret.
 
 how_skylos_decides:
   - >-
@@ -142,8 +180,17 @@ how_skylos_decides:
     `getInstance("sha1")` with a literal string, and
     `MessageDigest.getInstance(name)` when `name` is a constant holding one
     of those.
+  - >-
+    In C# it reports `SHA1.HashData()`, `SHA1.Create().ComputeHash()` and the
+    older `SHA1CryptoServiceProvider` or `SHA1Managed` only when the code shows
+    what the hash protects: a value with a name such as `password`,
+    `accessToken` or `apiSecret` goes in, the result is stored as a
+    password, or the method is named like `HashPassword`. Cache keys, ETags
+    and "pwned password" lookups are not reported.
 
 source_refs:
+  - path: skylos/visitors/languages/csharp/weak_hashes.py
+    symbol: "def weak_hash_rules("
   - path: skylos/rules/danger/calls.py
     symbol: '"hashlib.sha1": ('
   - path: skylos/rules/danger/calls.py

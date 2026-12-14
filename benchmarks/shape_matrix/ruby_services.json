@@ -1,0 +1,128 @@
+{
+  "language": "ruby",
+  "file": "app/services/{cell}.rb",
+  "extra_files": {
+    "user.rb": "class User < ActiveRecord::Base\nend\n"
+  },
+  "program": "class Z{cell}\n  ALLOWED = %w[a b].freeze\n  COLUMNS = { \"a\" => \"name\", \"b\" => \"age\" }.freeze\n  attr_reader :options\n\n  def initialize(options)\n    @options = options\n  end\n\n  def run(on)\n{body}\n  end\nend\n\nclass Z{cell}Controller < ActionController::Base\n  def show\n    Z{cell}.new(v: params[:v], w: params[:w]).run(request.get?)\n  end\nend\n",
+  "indent": "    ",
+  "use_prefix": "",
+  "uses": {
+    "run_sql": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "User.where(\"name = '#{x}'\").to_a"
+    },
+    "run_shell": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "system(\"ls #{x}\")"
+    },
+    "fetch_url": {
+      "rules": [
+        "SKY-D216"
+      ],
+      "code": "Net::HTTP.get(URI(x))"
+    },
+    "load_object": {
+      "rules": [
+        "SKY-D204"
+      ],
+      "code": "Marshal.load(x)"
+    }
+  },
+  "shapes": {
+    "direct": {
+      "report": true,
+      "code": [
+        "x = options[:v]"
+      ]
+    },
+    "trimmed": {
+      "report": true,
+      "code": [
+        "x = options[:v].strip"
+      ]
+    },
+    "set_in_branch": {
+      "report": true,
+      "code": [
+        "x = \"d\"",
+        "x = options[:v] if on"
+      ]
+    },
+    "lookup_default_is_input": {
+      "report": true,
+      "code": [
+        "v = options[:v]",
+        "x = COLUMNS.fetch(v, v)"
+      ]
+    },
+    "check_only_logs": {
+      "report": true,
+      "code": [
+        "x = options[:v]",
+        "puts \"unexpected\" unless ALLOWED.include?(x)"
+      ]
+    },
+    "changed_after_check": {
+      "report": true,
+      "code": [
+        "x = options[:v]",
+        "return unless ALLOWED.include?(x)",
+        "x = options[:w]"
+      ]
+    },
+    "constant": {
+      "report": false,
+      "code": [
+        "x = \"d\""
+      ]
+    },
+    "allowlist_return": {
+      "report": false,
+      "code": [
+        "x = options[:v]",
+        "return unless ALLOWED.include?(x)"
+      ]
+    },
+    "allowlist_raise": {
+      "report": false,
+      "code": [
+        "x = options[:v]",
+        "raise ArgumentError, \"bad\" unless ALLOWED.include?(x)"
+      ]
+    },
+    "lookup_with_default": {
+      "report": false,
+      "code": [
+        "x = COLUMNS.fetch(options[:v], \"name\")"
+      ]
+    },
+    "case_to_constants": {
+      "report": false,
+      "code": [
+        "x = case options[:v] when \"a\" then \"name\" else \"age\" end"
+      ]
+    },
+    "number": {
+      "report": false,
+      "code": [
+        "x = options[:v].to_i"
+      ]
+    },
+    "strict_pattern": {
+      "report": false,
+      "code": [
+        "x = options[:v]",
+        "return unless x.match?(/\\A[a-z]+\\z/)"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [],
+    "false_alarm": []
+  }
+}

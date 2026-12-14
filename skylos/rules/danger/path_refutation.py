@@ -44,6 +44,8 @@ _REFUTABLE_RULES = {
     "SKY-G228": TAINT_XSS,
     "SKY-G349": TAINT_SSTI,
 }
+# Set by a rule that reports a sink on its shape and proved the argument fixed.
+FIXED_ARGUMENT = "_fixed_argument"
 _POLY_SUFFIXES = frozenset(
     {".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cjs", ".go", ".rs"}
 )
@@ -110,11 +112,12 @@ def refute_infeasible_path_findings(
 
     kept: list[dict] = []
     for finding in findings:
+        proven_by_rule = finding.pop(FIXED_ARGUMENT, False)
         reason = _refute_single_finding(
             finding,
             tito_index=tito_index,
             project_root=project_root,
-        )
+        ) or ("fixed_argument" if proven_by_rule else None)
         if reason:
             if suppressed is not None:
                 suppressed.append(

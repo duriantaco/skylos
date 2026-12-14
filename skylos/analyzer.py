@@ -57,12 +57,14 @@ from skylos.visitors.languages.typescript.analysis import (
     prune_dead_ts_import_consumers,
     find_unused_ts_exports,
     mark_package_api_ts_exports_consumed,
+    resolve_ts_module,
 )
 from skylos.visitors.languages.typescript.build_configs import (
     JestMappedResolver,
     apply_ts_module_substitutions,
 )
 from skylos.visitors.languages.typescript.framework import is_framework_loaded_file
+from skylos.visitors.languages.typescript.computed_imports import expand_computed_imports
 from skylos.analysis.ast_cache import (
     MODE_IGNORE,
     load_python_module,
@@ -2774,6 +2776,7 @@ class Skylos:
             importers_of=getattr(self, "_ts_importers_of", {}),
             complete_scope=complete_scope,
         )
+        self._consume_deployed_exports()
         lifecycle_entry_points = _discover_ts_vscode_lifecycle_entry_files(
             files or [],
             project_root=str(self._project_root),
@@ -2793,6 +2796,20 @@ class Skylos:
             bundle_entry_points=bundle_entry_points,
             framework_bindings=framework_bindings,
         )
+
+    def _consume_deployed_exports(self):
+        """A deployment or a tool reads these exports, no import shows it."""
+        from skylos.deadcode.deployed_scripts import ALL_EXPORTS
+
+        deployed = defaultdict(set)
+        for name, file in getattr(self, "_deployed_exports", ()):
+            deployed[file].add(name)
+        for defn in self.defs.values():
+            names = deployed.get(str(defn.filename), ())
+            if defn.simple_name in names or ALL_EXPORTS in names:
+                self.ts_consumed_exports.setdefault(str(defn.filename), set()).add(
+                    defn.simple_name
+                )
 
     def _collect_ts_module_requests(
         self,
@@ -7489,6 +7506,11 @@ class Skylos:
                         if str(f).endswith(_TS_JS_SOURCE_EXTS)
                     },
                 )
+            expand_computed_imports(
+                ts_raw_imports,
+                files,
+                lambda name, importer: resolve_ts_module(name, importer, graph_resolver),
+            )
             self._ts_all_raw_imports = ts_raw_imports
             self._build_ts_import_graph(
                 ts_raw_imports, graph_resolver, credit_references=False
@@ -7609,6 +7631,20 @@ class Skylos:
             except Exception:
                 if os.getenv("SKYLOS_DEBUG"):
                     logger.error("Java FXML liveness scan failed", exc_info=True)
+
+            try:
+                from skylos.deadcode.deployed_scripts import deployed_exports
+                from skylos.visitors.languages.typescript.file_references import (
+                    loaded_exports,
+                )
+
+                self._deployed_exports = deployed_exports(
+                    Path(root), files, exclude_folders
+                ) | loaded_exports(str(root), files)
+                self.refs.extend(sorted(self._deployed_exports))
+            except Exception:
+                if os.getenv("SKYLOS_DEBUG"):
+                    logger.error("Deployed function scan failed", exc_info=True)
 
             try:
                 from skylos.deadcode.browser_refs import (
@@ -7817,17 +7853,38 @@ class Skylos:
             self._mark_exports()
 
             from skylos.deadcode.csharp_markup_refs import credit_csharp_markup_names
+            from skylos.deadcode.kotlin_hidden_names import (
+                credit_kotlin_hidden_names,
+            )
             from skylos.visitors.languages.csharp.reachability import (
                 demote_application_public_symbols,
+            )
+            from skylos.visitors.languages.java.reachability import (
+                demote_unreachable_public_methods,
             )
 
             credit_csharp_markup_names(
                 self.defs.values(), project_root, files, exclude_folders=exclude_folders
             )
+            credit_kotlin_hidden_names(
+                self.defs.values(),
+                self.refs,
+                project_root,
+                files,
+                exclude_folders=exclude_folders,
+            )
             demote_application_public_symbols(
                 self.defs.values(),
                 project_root,
                 files,
+                analysis_scope=self._analysis_scope,
+                analysis_errors=analysis_errors,
+                exclude_folders=exclude_folders,
+            )
+            demote_unreachable_public_methods(
+                self.defs.values(),
+                self.refs,
+                project_root,
                 analysis_scope=self._analysis_scope,
                 analysis_errors=analysis_errors,
                 exclude_folders=exclude_folders,
@@ -7999,6 +8056,29 @@ class Skylos:
                     and row.get("rule_id") not in rust_file_ignores.get(row["file"], ())
                     and (row.get("rule_id"), row["file"], row["line"]) not in existing
                 ),
+                project_ignore=project_ignore,
+                per_file_ignore_lines=per_file_ignore_lines,
+                per_file_ignore_rules=per_file_ignore_rules,
+                all_dangers=all_dangers,
+                all_suppressed=all_suppressed,
+            )
+        if enable_danger:
+            from skylos.rules.danger.request_flows import (
+                only_new,
+                request_flow_findings,
+                without_weaker,
+            )
+
+            flow_findings = request_flow_findings(
+                {
+                    str(file): frozenset(cfg.get("ignore", ()))
+                    for _, _, _, file, _, cfg in file_contexts
+                },
+                project_root,
+            )
+            all_dangers = without_weaker(all_dangers, flow_findings)
+            _extend_unsuppressed_danger_findings(
+                only_new(flow_findings, [*all_dangers, *all_suppressed]),
                 project_ignore=project_ignore,
                 per_file_ignore_lines=per_file_ignore_lines,
                 per_file_ignore_rules=per_file_ignore_rules,

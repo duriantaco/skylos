@@ -5,9 +5,9 @@ severity: HIGH
 severity_note: >-
   On the JVM, CRITICAL when request data is parsed, HIGH for other input. Python
   findings for explicitly enabled external entity processing and C# XML
-  reader configuration findings are HIGH. dom4j
+  reader and `XmlDocument` findings are HIGH. dom4j
   `DocumentHelper.parseText()` is MEDIUM, or HIGH with request data.
-languages: [Java, Kotlin, TypeScript/JavaScript, Python, C#]
+languages: [Java, Kotlin, TypeScript/JavaScript, Python, C#, PHP]
 gate:
   full: critical_blocks
   note: >-
@@ -23,7 +23,8 @@ what_it_is: >-
   (libxmljs `noent: true`, the libxml2 `XML_PARSE_NOENT` option), and
   Python parse calls using a parser explicitly configured to resolve
   external entities. In C#, it reports a `System.Xml.XmlReader` that
-  receives settings enabling DTD parsing and a URL resolver.
+  receives settings enabling DTD parsing and a URL resolver, or an
+  `XmlDocument` with a URL resolver.
 
 why_it_matters: >-
   A visitor who uploads XML with `<!ENTITY x SYSTEM "file:///etc/passwd">`
@@ -186,11 +187,19 @@ how_skylos_decides:
     `XmlReaderSettings` to `XmlReader.Create`. Both
     `DtdProcessing.Parse` and a resolved `XmlUrlResolver` must be
     effective at the call. Prohibiting DTDs or keeping the resolver null
+    clears this check. It also reports an `XmlDocument` that was given an
+    `XmlUrlResolver` and then loads a stream or text from outside the method.
     clears this check.
+  - >-
+    PHP: request XML parsed by `simplexml_load_string()`, `loadXML()` or
+    `new SimpleXMLElement()` with `LIBXML_NOENT`: HIGH. The default options
+    do not load external entities and are not reported.
 
 source_refs:
   - path: skylos/visitors/languages/csharp/danger.py
     symbol: "def _scan_xml_policies("
+  - path: skylos/visitors/languages/csharp/xml_documents.py
+    symbol: "def resolving_loads("
   - path: skylos/visitors/languages/java/flow.py
     symbol: "def _process_xml_sinks"
   - path: skylos/visitors/languages/java/flow.py
@@ -199,6 +208,8 @@ source_refs:
     symbol: "DISALLOW_DOCTYPE = \"disallow-doctype-decl\""
   - path: skylos/visitors/languages/kotlin/security.py
     symbol: "parses XML with DTDs and external entities enabled (XXE)."
+  - path: skylos/visitors/languages/php/_sinks.py
+    symbol: "def _entities("
   - path: skylos/visitors/languages/typescript/library_sinks.py
     symbol: "def check_library_sinks("
 

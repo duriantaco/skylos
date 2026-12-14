@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
-from functools import lru_cache
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field, replace
+from functools import cached_property, lru_cache, partial
 from pathlib import Path
 
 from skylos.rules.quality.standards import security_cwe_entries
@@ -11,15 +12,51 @@ from skylos.visitors.languages.csharp._lex import (
     _METHOD_RE,
     _TOKEN_RE,
     _argument_spans,
-    _RawTokenMatch,
     mask_comments_and_strings,
     matching_brace,
 )
+from skylos.visitors.languages.csharp._statements import (
+    _GOTO_RE,
+    _always_exits,
+    _masked_code,
+    _matching_open,
+    _matching_paren,
+    _parse_block,
+    _parse_statement,
+    _Statement,
+)
 from skylos.visitors.languages.csharp.models import Rule
+from skylos.visitors.languages.csharp.private_calls import (
+    PrivateCalls,
+    given_arguments,
+)
+from skylos.visitors.languages.csharp.request_checks import (
+    Checked,
+    Layout,
+    checked_names,
+    without_checked,
+)
+from skylos.visitors.languages.csharp.request_text import (
+    LOOSE_PATH,
+    TEXT_CALLS,
+    OutsideCall,
+    carried_code,
+    is_created,
+    outside_call,
+    request_text,
+)
 from skylos.visitors.languages.csharp.route_project import (
     RouteFileFacts,
     local_route_facts,
 )
+from skylos.visitors.languages.csharp.test_code import is_test_code
+from skylos.visitors.languages.csharp.tls_checks import accepted_certificates
+from skylos.visitors.languages.csharp.values.facts import OPENS_FILE, OPENS_INSIDE, PATH
+from skylos.visitors.languages.csharp.values.program import Program
+from skylos.visitors.languages.csharp.values.scope import ScopeValues
+from skylos.visitors.languages.csharp.weak_hashes import weak_hash_rules
+from skylos.visitors.languages.csharp.weak_random import WeakRandom
+from skylos.visitors.languages.csharp.xml_documents import resolving_loads
 
 _ASSIGN_RE = re.compile(
     r"\b(?:(?P<decl_type>[\w.:<>\[\],?]+)\s+)?"
@@ -123,33 +160,12 @@ _NON_METHOD_NAMES = frozenset(
         "unchecked",
     }
 )
-_TEXT_PRESERVING_CALLS = frozenset(
-    {
-        "Format",
-        "Concat",
-        "Join",
-        "ToString",
-        "Trim",
-        "TrimStart",
-        "TrimEnd",
-        "ToUpper",
-        "ToLower",
-        "ToUpperInvariant",
-        "ToLowerInvariant",
-        "Replace",
-        "Substring",
-        "PadLeft",
-        "PadRight",
-        "Append",
-        "AppendLine",
-        "AppendFormat",
-        "Insert",
-    }
-)
 _TYPE_KEYWORDS = frozenset(
     {"class", "struct", "interface", "record", "enum", "namespace", "delegate"}
 )
-_COMMAND_SINK_RE = re.compile(r"\b(?:Process\.Start|new\s+ProcessStartInfo)\s*\(")
+_COMMAND_SINK_RE = re.compile(
+    r"\b(?:Process\.Start|new\s+(?:[A-Za-z_][\w.:]*\.)?ProcessStartInfo)\s*\("
+)
 _COMMAND_PROPERTY_RE = re.compile(
     r"\b(?P<owner>@?[A-Za-z_]\w*)\.(?:FileName|Arguments)\s*=(?!=)"
 )
@@ -190,16 +206,20 @@ _STATIC_SSRF_RE = re.compile(
     r"\b(?:Http)?WebRequest\s*\.\s*(?:Create|CreateHttp|CreateDefault)\s*\("
 )
 _SSRF_CONSTRUCTOR_RE = re.compile(
-    r"\bnew\s+(?P<type>HttpRequestMessage|RestClient|RestClientOptions|RestRequest)\s*\("
+    r"\bnew\s+(?:[A-Za-z_][\w.:]*\.)?"
+    r"(?P<type>HttpRequestMessage|RestClient|RestClientOptions|RestRequest)\s*\("
 )
 _BASE_ADDRESS_RE = re.compile(r"\.\s*(?:BaseAddress|RequestUri)\s*=(?!=)")
 _SQL_CONSTRUCTOR_RE = re.compile(
-    r"\bnew\s+(?P<type>"
+    r"\bnew\s+(?:[A-Za-z_][\w.:]*\.)?(?P<type>"
     + "|".join(sorted(models.SQL_COMMAND_TYPES | models.SQL_ADAPTER_TYPES))
     + r")\s*\("
 )
 _SQL_COMMAND_TYPE_RE = re.compile(
     r"\b(?:" + "|".join(sorted(models.SQL_COMMAND_TYPES)) + r")\b"
+)
+_CREATED_COMMAND_RE = re.compile(
+    _SQL_COMMAND_TYPE_RE.pattern + r"|\.\s*CreateCommand\s*\("
 )
 _EF_SQL_RE = re.compile(
     r"\b(?P<method>"
@@ -207,12 +227,15 @@ _EF_SQL_RE = re.compile(
     + r")\s*(?:<[^;{}()]*>)?\s*\("
 )
 _OBJECT_INIT_RE = re.compile(
-    r"\bnew\s+(?P<type>ProcessStartInfo|"
+    r"\bnew\s+(?:[A-Za-z_][\w.:]*\.)?(?P<type>ProcessStartInfo|"
     + "|".join(sorted(models.SQL_COMMAND_TYPES))
     + r")\s*(?:\([^{};]*\))?\s*\{$"
 )
 _TARGET_TYPED_INIT_RE = re.compile(r"\bnew\s*\([^{};]*\)\s*\{$")
-_COMMAND_TEXT_RE = re.compile(r"\b(?P<owner>@?[A-Za-z_]\w*)\.CommandText\s*=(?!=)")
+_START_INFO_INIT_RE = re.compile(r"\bStartInfo\s*=\s*\{$")
+_COMMAND_TEXT_RE = re.compile(
+    r"\b(?P<owner>@?[A-Za-z_]\w*)\.CommandText\s*(?P<append>\+?)=(?!=)"
+)
 _REDIRECT_RE = re.compile(
     r"(?<![\w.])(?:this\s*\.\s*)?(?:Redirect|RedirectPermanent|RedirectPreserveMethod|"
     r"RedirectPermanentPreserveMethod)\s*\("
@@ -236,26 +259,10 @@ _BOOL_PREFIX_RE = re.compile(r"\s*(?P<value>true|false)\s*(?P<op>==|!=)")
 _EXPRESSION_KEYWORDS = frozenset(
     {"return", "throw", "yield", "else", "case", "when", "in", "do"}
 )
-_IF_RE = re.compile(r"\bif\s*\(")
-_GOTO_RE = re.compile(r"\bgoto\b")
-_WORD_RE = re.compile(r"[A-Za-z_]\w*")
-_EXPRESSION_HEAD_WORDS = frozenset(
-    {
-        "new",
-        "switch",
-        "with",
-        "is",
-        "return",
-        "throw",
-        "await",
-        "yield",
-        "delegate",
-        "stackalloc",
-    }
+_SECURITY_VALUE_RE = re.compile(
+    r"\bHashData(?:Async)?\s*\(|\bComputeHash(?:Async)?\s*\(|\.\s*(?:Next\w*|GetItems)\s*[<(]"
 )
-_LOOP_WORDS = frozenset({"for", "foreach", "while"})
-_WRAPPER_WORDS = frozenset({"using", "lock", "fixed"})
-_BLOCK_WORDS = frozenset({"checked", "unchecked", "unsafe"})
+_IF_RE = re.compile(r"\bif\s*\(")
 _PROVIDER_TYPE_TEXT = r"(?:global\s*::\s*)?[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*"
 _TYPE_NAME_HANDLING_RE = re.compile(
     r"\bTypeNameHandling\s*=(?!=)\s*(?:"
@@ -290,6 +297,7 @@ _ResponseRecord = tuple[
 ]
 _SEVERITY_ORDER = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
 _MAX_ROUNDS = 4
+_PROGRAM_TEXT = "program text"
 
 
 @dataclass(frozen=True)
@@ -330,6 +338,11 @@ class _Scope:
     attrs: frozenset[str] = frozenset()
     entry: bool = False
     local_names: frozenset[str] | None = None
+    name_offset: int = -1
+
+    @cached_property
+    def masked(self) -> str:
+        return mask_comments_and_strings(self.body)
 
 
 @dataclass
@@ -346,6 +359,15 @@ class _FileContext:
     callable_names: frozenset[str]
     type_aliases: dict[str, str]
     project_types: frozenset[str]
+    program: Program
+    handed: tuple[tuple[int, str, str], ...] = ()
+    # ``strict`` follows only text: what a call returns for a request value is
+    # something else. ``own_sources`` is False to follow handed values alone.
+    strict: bool = False
+    own_sources: bool = True
+    trust_checks: bool = True
+    only: frozenset[int] | None = None
+    in_tests: bool = False
 
 
 @dataclass
@@ -358,19 +380,28 @@ class _ScopeState:
     sql_command_vars: set[str] = field(default_factory=set)
     param_vars: set[str] = field(default_factory=set)
     built_vars: set[str] = field(default_factory=set)
+    ever_built: set[str] = field(default_factory=set)
     request_vars: set[str] = field(default_factory=set)
     types: dict[str, set[str]] = field(default_factory=dict)
     ef6: bool = False
     response_types: dict[str, list[_ResponseRecord]] = field(default_factory=dict)
     proof_types: dict[str, set[str]] = field(default_factory=dict)
+    values: ScopeValues | None = None
+    offset: int = 0
+    strict: bool = False
+    checked: tuple[Checked, ...] = ()
 
+    def text(self, statement: str, start: int, end: int, accepted: str = "") -> str:
+        """Part of the current statement as a rule should read it: parts that
+        cannot carry request data are replaced by a number."""
+        return self.text_at(self.offset + start, statement[start:end], accepted)
 
-@dataclass
-class _Statement:
-    kind: str
-    start: int
-    end: int
-    parts: list[_Statement | None] = field(default_factory=list)
+    def text_at(self, start: int, written: str, accepted: str = "") -> str:
+        if self.values is not None:
+            written = self.values.text(start, start + len(written), accepted)
+        if not self.strict:
+            return written
+        return request_text(without_checked(written, start, self.checked))
 
 
 @dataclass
@@ -415,28 +446,147 @@ class _Collector:
 def scan_danger(
     file_path: str, source: str, *, route_facts: RouteFileFacts | None = None
 ) -> list[dict]:
-    context = _file_context(source, route_facts)
-    extra: dict[int, dict[str, set[str]]] = {}
+    in_tests = is_test_code(file_path)
+    context = replace(_file_context(source, route_facts), in_tests=in_tests)
     collector = _Collector(file_path)
-    for _ in range(_MAX_ROUNDS):
-        collector = _Collector(file_path)
-        calls: list[tuple[int, str, str]] = []
-        for index, scope in enumerate(context.scopes):
-            _scan_scope(context, index, scope, extra.get(index, {}), collector, calls)
-        changed = False
-        for callee, key, name in calls:
-            bucket = extra.setdefault(callee, {}).setdefault(key, set())
-            if name not in bucket:
-                bucket.add(name)
-                changed = True
-        if not changed:
-            break
+    scans = _proven_scopes(context, {})
+    if context.handed:
+        handed_to = replace(context, strict=True, own_sources=False)
+        scans += _proven_scopes(handed_to, _handed_params(context, context.handed))
+    for scan in scans:
+        for rule, offset in scan.findings:
+            collector.add(rule, source.count("\n", 0, offset) + 1)
     _scan_file_patterns(context, collector)
     _scan_xml_policies(context, collector)
+    if not in_tests:
+        _scan_security_uses(context, collector)
     return collector.findings()
 
 
-def _file_context(source: str, route_facts: RouteFileFacts | None = None) -> _FileContext:
+def _scan_scopes(
+    context: _FileContext, extra: dict[int, dict[str, set[str]]]
+) -> list[_ScopeScan]:
+    """``extra`` names the parameters that receive request data, and grows
+    with those that a method of this file passes it to."""
+    scans: list[_ScopeScan] = []
+    for _ in range(_MAX_ROUNDS):
+        scans = [
+            _scan_scope(context, index, scope, extra.get(index, {}))
+            for index, scope in enumerate(context.scopes)
+            if not context.strict
+            or _may_hold_request_text(context, scope, extra.get(index))
+        ]
+        if not _learn_from_calls(context, scans, extra):
+            break
+    return scans
+
+
+def _may_hold_request_text(
+    context: _FileContext, scope: _Scope, extra: dict[str, set[str]] | None
+) -> bool:
+    if context.only is not None and scope.body_offset not in context.only:
+        return False
+    if extra:
+        return True
+    return context.own_sources and (
+        bool(_request_names(scope, context))
+        or models.SOURCE_HINT_RE.search(scope.body) is not None
+    )
+
+
+def _handed_params(
+    context: _FileContext, handed: Iterable[tuple[int, str, str]]
+) -> dict[int, dict[str, set[str]]]:
+    index_of = {scope.body_offset: i for i, scope in enumerate(context.scopes)}
+    extra: dict[int, dict[str, set[str]]] = {}
+    for offset, key, name in handed:
+        if offset in index_of:
+            extra.setdefault(index_of[offset], {}).setdefault(key, set()).add(name)
+    return extra
+
+
+def _proven_scopes(
+    context: _FileContext, extra: dict[int, dict[str, set[str]]]
+) -> list[_ScopeScan]:
+    """The checks in the code can only take findings away, so a file without
+    any needs no closer look."""
+    quick = replace(context, trust_checks=False)
+    given = {index: {**params} for index, params in extra.items()}
+    if any(scan.findings for scan in _scan_scopes(quick, given)):
+        return _scan_scopes(context, extra)
+    return []
+
+
+@dataclass(frozen=True)
+class MethodReach:
+    """Where request text goes in the method at ``offset``: to methods of this
+    file, to other files, and whether a dangerous call receives it."""
+
+    offset: int
+    callees: frozenset[int]
+    outside: tuple[OutsideCall, ...]
+    is_dangerous: bool
+
+
+def request_reach(
+    context: _FileContext,
+    handed: Iterable[tuple[int, str, str]],
+    *,
+    only: frozenset[int] | None = None,
+) -> list[MethodReach]:
+    """What each method does with request text of its own and with what is
+    ``handed`` to it. ``only`` names the methods that are worth the time to
+    trust the checks in the code; without it every check is taken to fail,
+    which finds at least as much."""
+    reading = replace(context, strict=True, trust_checks=only is not None, only=only)
+    scans = _scan_scopes(reading, _handed_params(context, handed))
+    return [
+        MethodReach(
+            context.scopes[scan.index].body_offset,
+            frozenset(
+                context.scopes[callee].body_offset for callee, _, _ in scan.calls
+            ),
+            tuple(call for call in scan.outside.values() if call.carried),
+            bool(scan.findings),
+        )
+        for scan in scans
+    ]
+
+
+def _learn_from_calls(
+    context: _FileContext,
+    scans: list[_ScopeScan],
+    extra: dict[int, dict[str, set[str]]],
+) -> bool:
+    """Add what the calls tell about parameters to ``extra``; whether any of
+    it is new."""
+    learned = [call for scan in scans for call in scan.calls]
+    if context.trust_checks:
+        learned += _fixed_params(context, scans)
+    changed = False
+    for callee, key, name in learned:
+        bucket = extra.setdefault(callee, {}).setdefault(key, set())
+        changed |= name not in bucket
+        bucket.add(name)
+    return changed
+
+
+def _fixed_params(
+    context: _FileContext, scans: list[_ScopeScan]
+) -> list[tuple[int, str, str]]:
+    private = PrivateCalls(context.scopes, context.masked)
+    for callee, site, given in (item for scan in scans for item in scan.given):
+        private.record(callee, site, given, _masked_code)
+    return [
+        (callee, _PROGRAM_TEXT, name)
+        for callee, names in private.fixed_params().items()
+        for name in names
+    ]
+
+
+def _file_context(
+    source: str, route_facts: RouteFileFacts | None = None
+) -> _FileContext:
     masked = mask_comments_and_strings(source)
     classes = _classes(masked)
     classes_by_name: dict[str, _ClassInfo] = {}
@@ -444,13 +594,7 @@ def _file_context(source: str, route_facts: RouteFileFacts | None = None) -> _Fi
         classes_by_name.setdefault(info.name, info)
     _mark_class_kinds(classes, classes_by_name)
     scopes, spans = _member_scopes(source, masked, classes)
-    for scope in scopes:
-        if scope.kind == "constructor" and scope.owner is not None:
-            for param in scope.params:
-                scope.owner.member_types.setdefault(param.name, set()).add(param.type)
-                scope.owner.proof_types.setdefault(param.name, set()).add(
-                    param.raw_type
-                )
+    _record_constructor_params(scopes)
     if route_facts is None or not route_facts.matches(source):
         route_facts = local_route_facts(masked)
     for start, end in route_facts.lambdas:
@@ -460,7 +604,8 @@ def _file_context(source: str, route_facts: RouteFileFacts | None = None) -> _Fi
     for scope in scopes:
         if scope.kind in {"method", "local"}:
             scope.entry = (
-                scope.body_offset in route_facts.method_offsets or _is_entry_method(scope)
+                scope.body_offset in route_facts.method_offsets
+                or _is_entry_method(scope)
             )
     scopes.append(
         _Scope(
@@ -472,16 +617,14 @@ def _file_context(source: str, route_facts: RouteFileFacts | None = None) -> _Fi
             owner=None,
         )
     )
-    methods_by_class: dict[str | None, dict[str, list[int]]] = {}
-    constructors_by_class: dict[str, list[int]] = {}
-    for index, scope in enumerate(scopes):
-        owner_name = _owner_name(scope)
-        if scope.kind in {"method", "local"}:
-            methods_by_class.setdefault(owner_name, {}).setdefault(
-                scope.name, []
-            ).append(index)
-        elif scope.kind == "constructor" and owner_name is not None:
-            constructors_by_class.setdefault(owner_name, []).append(index)
+    methods_by_class, constructors_by_class = _members_by_class(scopes)
+    type_aliases = {
+        match.group("name"): match.group("type")
+        for match in re.finditer(
+            r"\busing\s+(?P<name>[A-Za-z_]\w*)\s*=\s*(?P<type>[\w.:]+)\s*;", masked
+        )
+    }
+    project_types = _project_type_names(masked, classes)
     return _FileContext(
         source=source,
         masked=masked,
@@ -496,15 +639,35 @@ def _file_context(source: str, route_facts: RouteFileFacts | None = None) -> _Fi
             {name for methods in methods_by_class.values() for name in methods}
             | set(constructors_by_class)
         ),
-        type_aliases={
-            match.group("name"): match.group("type")
-            for match in re.finditer(
-                r"\busing\s+(?P<name>[A-Za-z_]\w*)\s*=\s*(?P<type>[\w.:]+)\s*;",
-                masked,
-            )
-        },
-        project_types=_project_type_names(masked, classes),
+        type_aliases=type_aliases,
+        project_types=project_types,
+        program=Program(source, masked, classes, type_aliases, project_types),
+        handed=route_facts.handed,
     )
+
+
+def _record_constructor_params(scopes: list[_Scope]) -> None:
+    """A field is usually set from the constructor parameter of its name."""
+    for scope in scopes:
+        if scope.kind != "constructor" or scope.owner is None:
+            continue
+        for param in scope.params:
+            scope.owner.member_types.setdefault(param.name, set()).add(param.type)
+            scope.owner.proof_types.setdefault(param.name, set()).add(param.raw_type)
+
+
+def _members_by_class(
+    scopes: list[_Scope],
+) -> tuple[dict[str | None, dict[str, list[int]]], dict[str, list[int]]]:
+    methods: dict[str | None, dict[str, list[int]]] = {}
+    constructors: dict[str, list[int]] = {}
+    for index, scope in enumerate(scopes):
+        owner_name = _owner_name(scope)
+        if scope.kind in {"method", "local"}:
+            methods.setdefault(owner_name, {}).setdefault(scope.name, []).append(index)
+        elif scope.kind == "constructor" and owner_name is not None:
+            constructors.setdefault(owner_name, []).append(index)
+    return methods, constructors
 
 
 def _classes(masked: str) -> list[_ClassInfo]:
@@ -709,6 +872,7 @@ def _member_scopes(
             continue
         owner = _owner_at(classes, match.start("name"))
         direct = owner is not None and _is_direct_member(masked, owner, match.start())
+        kind = "method" if direct else "local"
         if constructor_form:
             if not direct or owner is None or name != owner.name:
                 continue
@@ -724,10 +888,6 @@ def _member_scopes(
                 kind = "constructor"
             elif not return_tokens:
                 continue
-            elif direct:
-                kind = "method"
-            else:
-                kind = "local"
         span = _scope_span(masked, match)
         if span is None:
             continue
@@ -744,6 +904,7 @@ def _member_scopes(
                 params=tuple(_parse_params(match.group("params"))),
                 mods=mods,
                 attrs=_attribute_names(match.group("attrs")),
+                name_offset=match.start("name"),
             )
         )
         spans.append(span)
@@ -843,7 +1004,7 @@ def _parse_params(params: str) -> list[_Param]:
         text = piece.strip()
         attrs: set[str] = set()
         while text.startswith("["):
-            close = _matching_bracket(text, 0)
+            close = _matching_paren(text, 0, "[]")
             if close < 0:
                 break
             attrs |= _attribute_names(text[: close + 1])
@@ -912,14 +1073,53 @@ def _param_is_service(param: _Param) -> bool:
     )
 
 
-def _source_params(scope: _Scope) -> set[str]:
+def _is_scalar_param(param: _Param, context: _FileContext) -> bool:
+    """Numbers, dates, GUIDs and enums cannot carry request text."""
+    return param.type in models.SCALAR_TYPES or context.program.is_plain(param.raw_type)
+
+
+def _source_params(scope: _Scope, context: _FileContext) -> set[str]:
     sources: set[str] = set()
     for param in scope.params:
-        if param.type in models.SCALAR_TYPES or _param_is_service(param):
+        if _is_scalar_param(param, context) or _param_is_service(param):
             continue
         if scope.entry or param.attrs & models.BINDING_ATTRIBUTES:
             sources.add(param.name)
     return sources
+
+
+def _severity(rule: Rule) -> int:
+    return _SEVERITY_ORDER[rule.severity]
+
+
+@dataclass
+class _ScopeScan:
+    """Findings as (rule, offset), calls that pass request data as (callee,
+    rule key, parameter), all calls as (callee, place, arguments) and calls to
+    other files by their place."""
+
+    index: int
+    findings: list[tuple[Rule, int]] = field(default_factory=list)
+    calls: list[tuple[int, str, str]] = field(default_factory=list)
+    given: list[tuple[int, int, dict[str, str]]] = field(default_factory=list)
+    outside: dict[int, OutsideCall] = field(default_factory=dict)
+
+    def confirmed_by(self, other: _ScopeScan) -> _ScopeScan:
+        """What both scans report, at the lower of the two severities."""
+        found = {(rule.rule_id, position): rule for rule, position in other.findings}
+        both = [
+            (min(rule, found[rule.rule_id, position], key=_severity), position)
+            for rule, position in self.findings
+            if (rule.rule_id, position) in found
+        ]
+        passed = set(other.calls)
+        calls = [call for call in self.calls if call in passed]
+        outside = {
+            place: replace(call, carried=call.carried & other.outside[place].carried)
+            for place, call in self.outside.items()
+            if place in other.outside
+        }
+        return _ScopeScan(self.index, both, calls, other.given, outside)
 
 
 def _scan_scope(
@@ -927,82 +1127,152 @@ def _scan_scope(
     index: int,
     scope: _Scope,
     extra: dict[str, set[str]],
-    collector: _Collector,
-    calls: list[tuple[int, str, str]],
-) -> None:
-    body = scope.body
-    masked_body = mask_comments_and_strings(body)
-    sources = _source_params(scope)
+) -> _ScopeScan:
+    """Scan once treating every mention of request data as that data, and only
+    if that reports something again with the values the code has checked."""
+    state = _scope_state(context, scope, extra)
+    scan = _scan_statements(context, index, scope, state)
+    if context.trust_checks and (scan.findings or scan.calls or scan.outside):
+        values = _scope_values(context, scope, state, extra)
+        checked = _scope_state(context, scope, extra)
+        checked.values = values
+        _scan_statements(context, index, scope, checked)
+        # The scan reads top to bottom, but a loop also runs bottom to top: a
+        # name that holds request data anywhere may hold it at every sink.
+        chosen = extra.get(_PROGRAM_TEXT, set())
+        again = _scope_state(
+            context, scope, {**checked.tainted_vars, _PROGRAM_TEXT: chosen}
+        )
+        again.param_vars |= checked.param_vars
+        again.built_vars |= checked.ever_built
+        again.values = values
+        scan = scan.confirmed_by(_scan_statements(context, index, scope, again))
+    return scan
+
+
+def _request_names(scope: _Scope, context: _FileContext) -> set[str]:
+    if not context.own_sources:
+        return set()
     if scope.kind == "file":
-        sources = {"args"}
-    bound = set()
+        return set() if context.strict else {"args"}
+    names = _source_params(scope, context)
     if (
         scope.owner is not None
         and scope.kind in {"method", "local", "lambda"}
         and "static" not in scope.mods
     ):
-        bound = set(scope.owner.bound_properties)
-    param_names = {param.name for param in scope.params}
-    state = _ScopeState(
+        names = names | scope.owner.bound_properties
+    return names
+
+
+def _scope_state(
+    context: _FileContext, scope: _Scope, extra: dict[str, set[str]]
+) -> _ScopeState:
+    sources = _request_names(scope, context)
+    return _ScopeState(
         tainted_vars={
-            key: sources | bound | extra.get(key, set()) for key in models.TAINT_KEYS
+            key: sources | extra.get(key, set()) for key in models.TAINT_KEYS
         },
         path_type_shadowed=context.path_type_shadowed,
-        assigned_vars=set(param_names),
+        assigned_vars={param.name for param in scope.params},
         param_vars={
-            param.name
-            for param in scope.params
-            if param.type not in models.SCALAR_TYPES
-        },
+            param.name for param in scope.params if not _is_scalar_param(param, context)
+        }
+        - extra.get(_PROGRAM_TEXT, set()),
         request_vars={
             param.name
             for param in scope.params
-            if param.type in models.REQUEST_OBJECT_TYPES
+            if context.own_sources and param.type in models.REQUEST_OBJECT_TYPES
         },
+        strict=context.strict,
+        checked=_checked_names(context, scope),
         types={param.name: {param.type} for param in scope.params},
         ef6=context.ef6,
-        response_types=_response_types(body, masked_body, scope, context),
+        response_types=_response_types(scope.body, scope.masked, scope, context),
         proof_types={param.name: {param.raw_type} for param in scope.params},
     )
+
+
+def _checked_names(context: _FileContext, scope: _Scope) -> tuple[Checked, ...]:
+    if not context.strict or not context.trust_checks:
+        return ()
+    layout = Layout(_decided_spans, _enclosing_block, _previous_code_char)
+    return checked_names(scope.body, scope.masked, context.source, layout)
+
+
+def _scope_values(
+    context: _FileContext,
+    scope: _Scope,
+    state: _ScopeState,
+    extra: dict[str, set[str]],
+) -> ScopeValues:
+    """``state`` is the one the first scan left: it names everything that may
+    hold request data, so a folder outside it is the program's own."""
+    tainted = state.tainted_vars[models.PATH.rule_id]
+    contained = extra.get(models.PATH.rule_id, set()) - extra.get(LOOSE_PATH, set())
+    values = ScopeValues(
+        context.program,
+        scope.owner,
+        scope.body,
+        scope.masked,
+        [(param.name, param.raw_type) for param in scope.params],
+    )
+    return values.follow(
+        frozenset(contained - _source_params(scope, context)),
+        lambda text: _is_tainted(text, tainted, state.request_vars),
+        captures=scope.kind in {"local", "lambda"},
+    )
+
+
+def _scan_statements(
+    context: _FileContext, index: int, scope: _Scope, state: _ScopeState
+) -> _ScopeScan:
+    scan = _ScopeScan(index)
+    body = scope.body
+    masked_body = scope.masked
     guard_candidates = _redirect_guards(masked_body)
     initializer_end = -1
     for offset, statement in _iter_statements(body):
+        state.offset = offset
         guards = [
             (name, start, end)
             for name, start, end, receiver in guard_candidates
             if _is_url_helper(receiver, state, scope, context)
         ]
-        opening_initializer = False
-        for rule, position in _findings_for_sinks(
-            statement, state, scope, context, guards, offset
-        ):
-            collector.add(
-                rule, scope.start_line + body.count("\n", 0, offset + position)
+        scan.findings.extend(
+            (rule, scope.body_offset + offset + position)
+            for rule, position in _findings_for_sinks(
+                statement, state, scope, context, guards, offset
             )
-        _record_calls(statement, state, scope, context, guards, offset, calls, index)
-        if statement.endswith("{"):
-            open_brace = masked_body.find("{", offset)
-            if open_brace >= 0:
-                initializer_type = _object_initializer_type(statement)
-                if initializer_type:
-                    close_brace = matching_brace(masked_body, open_brace)
-                    if close_brace >= 0:
-                        opening_initializer = True
-                        initializer_end = close_brace
-                        for rule, property_offset in _object_initializer_findings(
-                            body,
-                            masked_body,
-                            open_brace,
-                            close_brace,
-                            initializer_type,
-                            state,
-                        ):
-                            collector.add(
-                                rule,
-                                scope.start_line + body.count("\n", 0, property_offset),
-                            )
-        if opening_initializer or offset >= initializer_end:
+        )
+        _record_calls(statement, state, scope, context, guards, offset, scan, index)
+        braces = _object_initializer_braces(statement, offset, masked_body)
+        if braces is not None:
+            initializer_end = braces[1]
+            scan.findings.extend(
+                _object_initializer_findings(
+                    body,
+                    masked_body,
+                    *braces,
+                    _object_initializer_type(statement),
+                    state,
+                )
+            )
+        if braces is not None or offset >= initializer_end:
             _handle_assignment(statement, state, scope, context)
+    return scan
+
+
+def _object_initializer_braces(
+    statement: str, offset: int, masked_body: str
+) -> tuple[int, int] | None:
+    if not statement.endswith("{"):
+        return None
+    open_brace = masked_body.find("{", offset)
+    if open_brace < 0 or not _object_initializer_type(statement):
+        return None
+    close_brace = matching_brace(masked_body, open_brace)
+    return (open_brace, close_brace) if close_brace >= 0 else None
 
 
 def _object_initializer_type(statement: str) -> str | None:
@@ -1010,6 +1280,8 @@ def _object_initializer_type(statement: str) -> str | None:
     explicit = _OBJECT_INIT_RE.search(code)
     if explicit:
         return explicit.group("type")
+    if _START_INFO_INIT_RE.search(code):
+        return "ProcessStartInfo"
     if _TARGET_TYPED_INIT_RE.search(code):
         assignment = _ASSIGN_RE.search(code)
         if assignment:
@@ -1046,15 +1318,16 @@ def _object_initializer_findings(
 
     is_process = initializer_type == "ProcessStartInfo"
     if is_process:
-        property_pattern = r"\s*(?P<name>FileName|Arguments)\s*=(?!=)\s*"
+        property_pattern = r"\s*(?P<name>FileName|Arguments)\s*=(?!=)"
     else:
-        property_pattern = r"\s*(?P<name>CommandText)\s*=(?!=)\s*"
+        property_pattern = r"\s*(?P<name>CommandText)\s*=(?!=)"
     matches: list[tuple[Rule, int]] = []
     for start, end in spans:
         match = re.match(property_pattern, code[start:end])
         if not match:
             continue
-        rhs = body[inner_start + start + match.end() : inner_start + end]
+        value_start = inner_start + start + match.end()
+        rhs = state.text_at(value_start, body[value_start : inner_start + end])
         position = inner_start + start + match.start("name")
         if is_process:
             if _is_tainted(
@@ -1096,8 +1369,9 @@ def _handle_assignment(
         return
 
     name = lhs.rsplit(".", 1)[-1]
-    rhs = re.sub(r"^\s*=\s*|\s*;?\s*$", "", statement[match.end("lhs") :])
-    rhs_code = _masked_code(rhs)
+    written = statement[match.end("lhs") :]
+    rhs_code = _masked_code(_assigned_text(written))
+    rhs = _assigned_text(state.text(statement, match.end("lhs"), len(statement)))
     if name not in state.assigned_vars and _is_basename_call(
         rhs,
         state.tainted_vars[models.PATH.rule_id],
@@ -1112,8 +1386,10 @@ def _handle_assignment(
     _track_typed_variable(
         name, rhs_code, "ProcessStartInfo", state.process_info_vars, declared_type
     )
+    # Tests explain and replay SQL of their own through such commands.
+    command = _SQL_COMMAND_TYPE_RE if context.in_tests else _CREATED_COMMAND_RE
     _track_typed_variable(
-        name, rhs_code, _SQL_COMMAND_TYPE_RE, state.sql_command_vars, declared_type
+        name, rhs_code, command, state.sql_command_vars, declared_type
     )
     _track_types(name, rhs_code, declared_type, state)
     if "." not in lhs:
@@ -1124,11 +1400,9 @@ def _handle_assignment(
         state.request_vars.add(name)
     scalar = bool(
         declared_type and _simple_type(declared_type) in models.SCALAR_TYPES
-    ) or bool(models.SCALAR_CONVERSION_RE.match(rhs_code))
+    ) or _is_scalar_conversion(rhs_code)
     if not scalar:
-        for key, tainted_vars in state.tainted_vars.items():
-            if _carries_taint(rhs, tainted_vars, state.request_vars, key):
-                tainted_vars.add(name)
+        _spread_taint(name, statement, (match.end("lhs"), len(statement)), state)
         if _mentions_as_text(rhs, state.param_vars):
             state.param_vars.add(name)
     if not scalar and (
@@ -1136,8 +1410,35 @@ def _handle_assignment(
         or _mentions(rhs, state.built_vars)
     ):
         state.built_vars.add(name)
+        state.ever_built.add(name)
     else:
         state.built_vars.discard(name)
+
+
+def _assigned_text(written: str) -> str:
+    value = written.strip().removesuffix(";").rstrip()
+    return value.removeprefix("=").lstrip()
+
+
+def _is_scalar_conversion(code: str) -> bool:
+    """The whole value is ``int.Parse(...)``, not ``int.Parse(a) + b``."""
+    match = models.SCALAR_CONVERSION_RE.match(code)
+    if match is None:
+        return False
+    close = _matching_paren(code, match.end() - 1)
+    return close >= 0 and bool(
+        re.fullmatch(r"\s*(?:\.\s*ToString\s*\(\s*\)\s*)?;?\s*", code[close + 1 :])
+    )
+
+
+def _spread_taint(
+    name: str, statement: str, span: tuple[int, int], state: _ScopeState
+) -> None:
+    """Mark ``name`` for every rule whose data the assigned text carries."""
+    text = state.text(statement, *span)
+    for key, tainted_vars in state.tainted_vars.items():
+        if _carries_taint(text, tainted_vars, state.request_vars, key):
+            tainted_vars.add(name)
 
 
 def _handle_compound_assignment(statement: str, code: str, state: _ScopeState) -> bool:
@@ -1145,13 +1446,11 @@ def _handle_compound_assignment(statement: str, code: str, state: _ScopeState) -
     if not match:
         return False
     name = match.group("lhs").lstrip("@")
-    rhs = statement[match.start("rhs") : match.end("rhs")]
-    for key, tainted_vars in state.tainted_vars.items():
-        if _carries_taint(rhs, tainted_vars, state.request_vars, key):
-            tainted_vars.add(name)
-    if _mentions_as_text(rhs, state.param_vars):
+    _spread_taint(name, statement, match.span("rhs"), state)
+    if _mentions_as_text(state.text(statement, *match.span("rhs")), state.param_vars):
         state.param_vars.add(name)
         state.built_vars.add(name)
+        state.ever_built.add(name)
     return True
 
 
@@ -1160,13 +1459,12 @@ def _handle_builder_append(statement: str, code: str, state: _ScopeState) -> boo
     if not match:
         return False
     owner = match.group("owner").lstrip("@")
-    rest = statement[match.end() - 1 :]
-    for key, tainted_vars in state.tainted_vars.items():
-        if _carries_taint(rest, tainted_vars, state.request_vars, key):
-            tainted_vars.add(owner)
-    if _mentions_as_text(rest, state.param_vars):
+    span = (match.end() - 1, len(statement))
+    _spread_taint(owner, statement, span, state)
+    if _mentions_as_text(state.text(statement, *span), state.param_vars):
         state.param_vars.add(owner)
         state.built_vars.add(owner)
+        state.ever_built.add(owner)
     return True
 
 
@@ -1174,11 +1472,7 @@ def _handle_foreach(statement: str, code: str, state: _ScopeState) -> bool:
     match = _FOREACH_RE.match(code)
     if not match:
         return False
-    name = match.group("name")
-    source = statement[match.start("source") : match.end("source")]
-    for key, tainted_vars in state.tainted_vars.items():
-        if _carries_taint(source, tainted_vars, state.request_vars, key):
-            tainted_vars.add(name)
+    _spread_taint(match.group("name"), statement, match.span("source"), state)
     return True
 
 
@@ -1269,24 +1563,36 @@ def _command_sinks(
 ) -> list[tuple[Rule, int]]:
     tainted = state.tainted_vars[models.COMMAND.rule_id]
     findings = []
-    for match, args in _call_arguments(statement, _COMMAND_SINK_RE):
+    for match, args in _call_arguments(statement, _COMMAND_SINK_RE, state):
         if any(_is_tainted(arg, tainted, state.request_vars) for arg in args):
             findings.append((models.COMMAND, match.start()))
     for match in _COMMAND_PROPERTY_RE.finditer(code):
         if match.group("owner").lstrip("@") in state.process_info_vars and _is_tainted(
-            statement[match.end() :], tainted, state.request_vars
+            state.text(statement, match.end(), len(statement)),
+            tainted,
+            state.request_vars,
         ):
             findings.append((models.COMMAND, match.start()))
     for match in _START_INFO_PROPERTY_RE.finditer(code):
-        if _is_tainted(statement[match.end() :], tainted, state.request_vars):
+        if _is_tainted(
+            state.text(statement, match.end(), len(statement)),
+            tainted,
+            state.request_vars,
+        ):
             findings.append((models.COMMAND, match.start()))
     return findings
+
+
+def _opens(sink: str) -> str:
+    """The fact that makes a path safe here. ``root/..`` is a folder, so only
+    calls that work on folders can use it to leave ``root``."""
+    return OPENS_INSIDE if "Directory" in sink else OPENS_FILE
 
 
 def _path_sinks(statement: str, state: _ScopeState) -> list[tuple[Rule, int]]:
     tainted = state.tainted_vars[models.PATH.rule_id]
     findings = []
-    for match, args in _call_arguments(statement, _PATH_SINK_RE):
+    for match, args in _call_arguments(statement, _PATH_SINK_RE, state, _opens):
         relevant = args[:1]
         if re.search(r"\b(?:Copy|Move|Replace)\s*\($", match.group()):
             relevant = args[:2]
@@ -1299,7 +1605,7 @@ def _path_sinks(statement: str, state: _ScopeState) -> list[tuple[Rule, int]]:
             for arg in relevant
         ):
             findings.append((models.PATH, match.start()))
-    for match, args in _call_arguments(statement, _PATH_CONSTRUCTOR_RE):
+    for match, args in _call_arguments(statement, _PATH_CONSTRUCTOR_RE, state, _opens):
         if not args:
             continue
         arg = args[0]
@@ -1315,7 +1621,7 @@ def _path_sinks(statement: str, state: _ScopeState) -> list[tuple[Rule, int]]:
             _is_contained_basename_path(arg, state)
         ):
             findings.append((models.PATH, match.start()))
-    for match, args in _call_arguments(statement, _PHYSICAL_FILE_RE):
+    for match, args in _call_arguments(statement, _PHYSICAL_FILE_RE, state, _opens):
         if (
             args
             and _is_tainted(args[0], tainted, state.request_vars)
@@ -1344,13 +1650,13 @@ def _ssrf_sinks(
         receiver = _receiver_before(code, match.start())
         if not _receiver_types(receiver, state, scope, context) & allowed:
             continue
-        args = _arguments_at(statement, code, match.end() - 1)
+        args = _arguments_at(statement, code, match.end() - 1, state)
         if args and _url_tainted(args[0], state, models.SSRF.rule_id):
             findings.append((models.SSRF, match.start()))
-    for match, args in _call_arguments(statement, _STATIC_SSRF_RE):
+    for match, args in _call_arguments(statement, _STATIC_SSRF_RE, state):
         if args and _url_tainted(args[0], state, models.SSRF.rule_id):
             findings.append((models.SSRF, match.start()))
-    for match, args in _call_arguments(statement, _SSRF_CONSTRUCTOR_RE):
+    for match, args in _call_arguments(statement, _SSRF_CONSTRUCTOR_RE, state):
         position = 0
         if match.group("type") == "HttpRequestMessage":
             position = 1
@@ -1363,7 +1669,11 @@ def _ssrf_sinks(
         types = _receiver_types(receiver, state, scope, context)
         if types & (
             models.HTTP_CLIENT_TYPES | models.WEB_CLIENT_TYPES | {"HttpRequestMessage"}
-        ) and _url_tainted(statement[match.end() :], state, models.SSRF.rule_id):
+        ) and _url_tainted(
+            state.text(statement, match.end(), len(statement)),
+            state,
+            models.SSRF.rule_id,
+        ):
             findings.append((models.SSRF, match.start()))
     return findings
 
@@ -1376,11 +1686,11 @@ def _sql_sinks(
     context: _FileContext,
 ) -> list[tuple[Rule, int]]:
     findings = []
-    for match, args in _call_arguments(statement, _SQL_CONSTRUCTOR_RE):
+    for match, args in _call_arguments(statement, _SQL_CONSTRUCTOR_RE, state):
         rule = _sql_rule(_first_argument(args), state)
         if rule is not None:
             findings.append((rule, match.start()))
-    for match, args in _call_arguments(statement, _EF_SQL_RE):
+    for match, args in _call_arguments(statement, _EF_SQL_RE, state):
         method = match.group("method")
         arg = _first_argument(args)
         if method in models.EF_FORMATTABLE_SQL_METHODS and _is_interpolated_literal(
@@ -1399,18 +1709,39 @@ def _sql_sinks(
             models.DB_CONNECTION_TYPES
         ):
             continue
-        args = _arguments_at(statement, code, match.end() - 1)
+        args = _arguments_at(statement, code, match.end() - 1, state)
         rule = _sql_rule(_first_argument(args), state)
         if rule is not None:
             findings.append((rule, match.start()))
+    findings.extend(_command_text_sinks(statement, code, state, scope, context))
+    return findings
+
+
+def _command_text_sinks(
+    statement: str,
+    code: str,
+    state: _ScopeState,
+    scope: _Scope,
+    context: _FileContext,
+) -> list[tuple[Rule, int]]:
+    findings = []
     for match in _COMMAND_TEXT_RE.finditer(code):
         owner = match.group("owner").lstrip("@")
-        if owner in state.sql_command_vars or state.types.get(owner, set()) & (
+        types = _receiver_types(owner, state, scope, context)
+        if owner not in state.sql_command_vars and types.isdisjoint(
             models.SQL_COMMAND_TYPES
         ):
-            rule = _sql_rule(statement[match.end() :], state)
-            if rule is not None:
-                findings.append((rule, match.start()))
+            continue
+        text = state.text(statement, match.end(), len(statement))
+        rule = _sql_rule(text, state)
+        if (
+            rule is None
+            and match.group("append")
+            and _mentions_as_text(text, state.param_vars)
+        ):
+            rule = models.SQL_BUILT
+        if rule is not None:
+            findings.append((rule, match.start()))
     return findings
 
 
@@ -1434,7 +1765,7 @@ def _redirect_sinks(
     offset: int,
 ) -> list[tuple[Rule, int]]:
     findings = []
-    for match, args in _call_arguments(statement, _REDIRECT_RE):
+    for match, args in _call_arguments(statement, _REDIRECT_RE, state):
         if args and _redirect_tainted(args[0], state, guards, offset + match.start()):
             findings.append((models.REDIRECT, match.start()))
     for regex, source_text in (
@@ -1443,10 +1774,13 @@ def _redirect_sinks(
     ):
         for match in regex.finditer(source_text):
             if _redirect_tainted(
-                statement[match.end() :], state, guards, offset + match.start()
+                state.text(statement, match.end(), len(statement)),
+                state,
+                guards,
+                offset + match.start(),
             ):
                 findings.append((models.REDIRECT, match.start()))
-    for match, args in _call_arguments(statement, _LOCATION_CALL_RE):
+    for match, args in _call_arguments(statement, _LOCATION_CALL_RE, state):
         if (
             len(args) >= 2
             and re.fullmatch(r'\s*"Location"\s*', args[0], re.I)
@@ -1475,7 +1809,7 @@ def _deserialization_sinks(
         receiver = _receiver_before(code, match.start())
         if not _formatter_receiver_types(receiver, state, scope, context) & allowed:
             continue
-        args = _arguments_at(statement, code, match.end() - 1)
+        args = _arguments_at(statement, code, match.end() - 1, state)
         if not args or not args[0].strip():
             continue
         if _is_tainted(
@@ -1576,21 +1910,21 @@ def _xss_sinks(
     tainted = state.tainted_vars[models.XSS_KEY]
     findings = []
     for regex in (_HTML_STRING_RE, _HTML_RAW_RE):
-        for match, args in _call_arguments(statement, regex):
+        for match, args in _call_arguments(statement, regex, state):
             if args and _xss_tainted(args[0], tainted, state):
                 findings.append((models.XSS_TRUSTED, match.start()))
     for match in _MARKUP_CAST_RE.finditer(code):
-        operand = _cast_operand(statement, code, match.end())
+        operand = _cast_operand(statement, code, match.end(), state)
         if _xss_tainted(operand, tainted, state):
             findings.append((models.XSS_TRUSTED, match.start()))
-    for match, args in _call_arguments(statement, _CONTENT_RE):
+    for match, args in _call_arguments(statement, _CONTENT_RE, state):
         if (
             len(args) >= 2
             and re.search(r"text/html", args[1], re.I)
             and _xss_tainted(args[0], tainted, state)
         ):
             findings.append((models.XSS_RESPONSE, match.start()))
-    for match, args in _call_arguments(statement, _RESPONSE_WRITE_RE):
+    for match, args in _call_arguments(statement, _RESPONSE_WRITE_RE, state):
         if (
             args
             and not _non_html_response_at(
@@ -1607,7 +1941,7 @@ def _xss_tainted(expr: str, tainted: set[str], state: _ScopeState) -> bool:
     return _is_tainted(_without_encoder_calls(expr), tainted, state.request_vars)
 
 
-def _cast_operand(statement: str, code: str, start: int) -> str:
+def _cast_operand(statement: str, code: str, start: int, state: _ScopeState) -> str:
     depth = 0
     for index in range(start, len(code)):
         char = code[index]
@@ -1615,11 +1949,11 @@ def _cast_operand(statement: str, code: str, start: int) -> str:
             depth += 1
         elif char in ")]}":
             if depth == 0:
-                return statement[start:index]
+                return state.text(statement, start, index)
             depth -= 1
         elif char in ",;?:" and depth == 0:
-            return statement[start:index]
-    return statement[start:]
+            return state.text(statement, start, index)
+    return state.text(statement, start, len(statement))
 
 
 def _without_encoder_calls(expr: str) -> str:
@@ -1646,46 +1980,151 @@ def _record_calls(
     context: _FileContext,
     guards: list[tuple[str, int, int]],
     offset: int,
-    calls: list[tuple[int, str, str]],
+    scan: _ScopeScan,
     caller: int,
 ) -> None:
     code = _masked_code(statement)
     for match in _CALL_NAME_RE.finditer(code):
-        name = match.group("name")
-        if name not in context.callable_names:
+        site = scope.body_offset + offset + match.start()
+        callees = [
+            callee
+            for callee in _callees(match, code, state, scope, context)
+            if context.scopes[callee].name_offset != site
+        ]
+        types = _outside_types(match, code, state, scope, context)
+        if not callees and not types:
             continue
-        before = code[: match.start()].rstrip()
-        callees: list[int] = []
-        if re.search(r"(?<![\w.])new$", before):
-            callees = context.constructors_by_class.get(name, [])
-        elif before.endswith("."):
-            receiver = _receiver_before(code, len(before) - 1)
-            callees = _resolve_member_call(name, receiver, state, scope, context)
-        else:
-            callees = context.methods_by_class.get(_owner_name(scope), {}).get(name, [])
+        args = _call_texts(statement, code, match, state)
+        carried = _carried_arguments(statement, match, state, guards, offset)
         if not callees:
-            continue
-        args = _arguments_at(statement, code, match.end() - 1)
-        if args == [""]:
-            args = []
-        position = offset + match.start()
+            call = outside_call(match, types, args, carried)
+            if call.carried:
+                scan.outside[site] = call
         for callee in callees:
-            if callee == caller:
-                continue
             params = context.scopes[callee].params
             if not _arity_matches(params, len(args)):
                 continue
-            for arg_index, arg in enumerate(args):
-                param = params[min(arg_index, len(params) - 1)]
-                for key, tainted in state.tainted_vars.items():
-                    if key == models.REDIRECT.rule_id:
-                        carried = _redirect_tainted(arg, state, guards, position)
-                    elif key == models.XSS_KEY:
-                        carried = _xss_tainted(arg, tainted, state)
-                    else:
-                        carried = _is_tainted(arg, tainted, state.request_vars)
-                    if carried:
-                        calls.append((callee, key, param.name))
+            given = given_arguments(params, args, _masked_code)
+            scan.given.append((callee, site, given))
+            if callee != caller:
+                scan.calls.extend(
+                    (callee, key, param.name)
+                    for key, indexes in carried.items()
+                    for param in _receiving(params, args, indexes, context)
+                )
+
+
+def _outside_types(
+    match: re.Match[str],
+    code: str,
+    state: _ScopeState,
+    scope: _Scope,
+    context: _FileContext,
+) -> tuple[str, ...]:
+    """Types that may declare the called method, when this file does not."""
+    if not state.strict:
+        return ()
+    if is_created(code, match.start()):
+        return (match.group("name"),)
+    before = code[: match.start()].rstrip()
+    if before.endswith("."):
+        receiver = _receiver_before(code, len(before) - 1)
+        if receiver.strip() not in {"this", "base"}:
+            return tuple(sorted(_receiver_types(receiver, state, scope, context)))
+    if scope.owner is None:
+        return ()
+    return (scope.owner.name, *scope.owner.bases)
+
+
+def _call_texts(
+    statement: str,
+    code: str,
+    match: re.Match[str],
+    state: _ScopeState,
+    accepted: str = "",
+) -> list[str]:
+    args = _arguments_at(statement, code, match.end() - 1, state, accepted)
+    return [] if args == [""] else args
+
+
+def _carried_arguments(
+    statement: str,
+    match: re.Match[str],
+    state: _ScopeState,
+    guards: list[tuple[str, int, int]],
+    offset: int,
+) -> dict[str, list[int]]:
+    """Indexes of the arguments that pass request data on, for every rule."""
+    position = offset + match.start()
+    args = _call_texts(statement, match.string, match, state)
+    carried = {
+        key: _carrying_arguments(key, args, state, guards, position)
+        for key in state.tainted_vars
+    }
+    carried[LOOSE_PATH] = _carrying_arguments(
+        models.PATH.rule_id,
+        _call_texts(statement, match.string, match, state, PATH),
+        state,
+        guards,
+        position,
+    )
+    return carried
+
+
+def _receiving(
+    params: tuple[_Param, ...],
+    args: list[str],
+    indexes: list[int],
+    context: _FileContext,
+) -> list[_Param]:
+    passed = given_arguments(
+        params,
+        [arg if i in indexes else "" for i, arg in enumerate(args)],
+        _masked_code,
+    )
+    return [
+        param
+        for param in params
+        if passed.get(param.name, "").strip(", ")
+        and not _is_scalar_param(param, context)
+    ]
+
+
+def _callees(
+    match: re.Match[str],
+    code: str,
+    state: _ScopeState,
+    scope: _Scope,
+    context: _FileContext,
+) -> list[int]:
+    name = match.group("name")
+    if name not in context.callable_names:
+        return []
+    before = code[: match.start()].rstrip()
+    if re.search(r"(?<![\w.])new$", before):
+        return context.constructors_by_class.get(name, [])
+    if before.endswith("."):
+        receiver = _receiver_before(code, len(before) - 1)
+        return _resolve_member_call(name, receiver, state, scope, context)
+    return context.methods_by_class.get(_owner_name(scope), {}).get(name, [])
+
+
+def _carrying_arguments(
+    key: str,
+    args: list[str],
+    state: _ScopeState,
+    guards: list[tuple[str, int, int]],
+    position: int,
+) -> list[int]:
+    """Indexes of the arguments that pass request data on."""
+    tainted = state.tainted_vars[key]
+    if key == models.REDIRECT.rule_id:
+        carries = [_redirect_tainted(arg, state, guards, position) for arg in args]
+    elif key == models.XSS_KEY:
+        carries = [_xss_tainted(arg, tainted, state) for arg in args]
+    else:
+        carries = [_is_tainted(arg, tainted, state.request_vars) for arg in args]
+    return [index for index, carried in enumerate(carries) if carried]
 
 
 def _resolve_member_call(
@@ -1964,11 +2403,8 @@ def _redirect_guards(masked_body: str) -> list[tuple[str, int, int, str]]:
     guards: list[tuple[str, int, int, str]] = []
     for match in _LOCAL_URL_GUARD_RE.finditer(masked_body):
         call = (match.start(), match.end())
-        spans = _ternary_guard_spans(masked_body, call)
-        if not spans:
-            spans = _if_guard_spans(masked_body, call)
         guarded = re.sub(r"\s+", "", match.group("var"))
-        for start, end in spans:
+        for start, end in _decided_spans(masked_body, call):
             guards.append((guarded, start, end, match.group("receiver")))
     return guards
 
@@ -2083,7 +2519,7 @@ def _local_names(scope: _Scope) -> frozenset[str]:
     for match in re.finditer(
         r"(?<![\w.])(?P<type>[A-Za-z_][\w.:<>\[\]?]*)\s+"
         r"@?(?P<name>[A-Za-z_]\w*)\s*(?=[=;,])",
-        mask_comments_and_strings(scope.body),
+        scope.masked,
     ):
         if match.group("type") not in _STATEMENT_WORDS or match.group("type") in {
             "var",
@@ -2159,13 +2595,24 @@ def _response_reference(text, receivers, context) -> bool:
     return expanded in receivers
 
 
-def _ternary_guard_spans(masked: str, call: tuple[int, int]) -> list[tuple[int, int]]:
+def _decided_spans(
+    masked: str, call: tuple[int, int], returned: bool = True
+) -> list[tuple[int, int]]:
+    """Code that runs only when ``call`` returned ``returned``."""
+    return _ternary_guard_spans(masked, call, returned) or _if_guard_spans(
+        masked, call, returned
+    )
+
+
+def _ternary_guard_spans(
+    masked: str, call: tuple[int, int], returned: bool
+) -> list[tuple[int, int]]:
     question = _ternary_question(masked, call[1])
     start = _expression_start(masked, call[0])
     if question < 0 or start < 0:
         return []
     colon = _ternary_colon(masked, question + 1)
-    polarity = _condition_polarity(masked, start, question, call)
+    polarity = _condition_polarity(masked, (start, question), call, returned)
     if colon < 0 or polarity is None:
         return []
     if polarity > 0:
@@ -2173,12 +2620,16 @@ def _ternary_guard_spans(masked: str, call: tuple[int, int]) -> list[tuple[int, 
     return [(colon, _expression_end(masked, colon))]
 
 
-def _if_guard_spans(masked: str, call: tuple[int, int]) -> list[tuple[int, int]]:
+def _if_guard_spans(
+    masked: str, call: tuple[int, int], returned: bool
+) -> list[tuple[int, int]]:
     condition = _enclosing_if(masked, call[0])
     if condition is None:
         return []
     if_start, open_paren, close_paren = condition
-    polarity = _condition_polarity(masked, open_paren + 1, close_paren, call)
+    polarity = _condition_polarity(
+        masked, (open_paren + 1, close_paren), call, returned
+    )
     statement = _parse_statement(masked, if_start, len(masked))
     if polarity is None or statement is None or statement.kind != "if":
         return []
@@ -2204,17 +2655,19 @@ def _if_guard_spans(masked: str, call: tuple[int, int]) -> list[tuple[int, int]]
 
 
 def _condition_polarity(
-    masked: str, start: int, end: int, call: tuple[int, int]
+    masked: str, condition: tuple[int, int], call: tuple[int, int], returned: bool
 ) -> int | None:
-    """1 when the condition being true proves the call returned true, -1 when
-    the condition being false proves it, None when neither is proven."""
-    terms = _condition_terms(masked, start, end)
+    """1 when the condition being true proves that the call gave ``returned``,
+    -1 when its being false proves it, None when neither is proven."""
+    terms = _condition_terms(masked, *condition)
     if terms is None:
         return None
     operator, spans = terms
     for term_start, term_end in spans:
         if term_start <= call[0] and call[1] <= term_end:
-            polarity = _call_polarity(masked, term_start, term_end, call)
+            polarity = _compared_polarity(
+                _call_polarity(masked, term_start, term_end, call), "true", not returned
+            )
             if polarity == 1 and operator != "||":
                 return 1
             if polarity == -1 and operator != "&&":
@@ -2356,19 +2809,6 @@ def _expression_start(masked: str, position: int) -> int:
     return 0
 
 
-def _matching_open(masked: str, close: int) -> int:
-    depth = 0
-    for index in range(close, -1, -1):
-        char = masked[index]
-        if char in ")]":
-            depth += 1
-        elif char in "([":
-            depth -= 1
-            if depth == 0:
-                return index
-    return -1
-
-
 def _enclosing_if(masked: str, position: int) -> tuple[int, int, int] | None:
     best = None
     for match in _IF_RE.finditer(masked, 0, position):
@@ -2401,244 +2841,6 @@ def _opens_switch(masked: str, brace: int) -> bool:
             return False
         head = masked[:opener].rstrip()
     return bool(re.search(r"\bswitch$", head))
-
-
-def _always_exits(statement: _Statement) -> bool:
-    parts = statement.parts
-    if statement.kind == "exit":
-        return True
-    if statement.kind == "block":
-        return any(_always_exits(child) for child in parts)
-    if statement.kind == "if":
-        return (
-            parts[1] is not None and _always_exits(parts[0]) and _always_exits(parts[1])
-        )
-    if statement.kind == "wrapper":
-        return _always_exits(parts[0])
-    if statement.kind == "try":
-        return _always_exits(parts[0]) and all(
-            _always_exits(handler) for handler in parts[2:]
-        )
-    return False
-
-
-def _skip_space(masked: str, index: int, limit: int) -> int:
-    while index < limit:
-        if masked[index].isspace():
-            index += 1
-            continue
-        if (
-            masked[index] == "#"
-            and not masked[masked.rfind("\n", 0, index) + 1 : index].strip()
-        ):
-            line_end = masked.find("\n", index, limit)
-            if line_end < 0:
-                return limit
-            index = line_end
-            continue
-        return index
-    return limit
-
-
-def _parse_block(masked: str, start: int, end: int) -> list[_Statement]:
-    statements: list[_Statement] = []
-    index = start
-    while True:
-        statement = _parse_statement(masked, index, end)
-        if statement is None:
-            return statements
-        statements.append(statement)
-        index = max(statement.end, index + 1)
-
-
-def _parse_statement(masked: str, index: int, limit: int) -> _Statement | None:
-    """One C# statement of masked code: blocks, if/else, loops, using/lock,
-    try/catch/finally, switch sections and return/throw are structured; any
-    other statement ends at its top-level semicolon."""
-    index = _skip_space(masked, index, limit)
-    if index >= limit:
-        return None
-    if masked[index] == "{":
-        close = matching_brace(masked, index)
-        if close < 0 or close >= limit:
-            return _Statement("simple", index, limit)
-        return _Statement(
-            "block", index, close + 1, _parse_block(masked, index + 1, close)
-        )
-    word = _WORD_RE.match(masked, index, limit)
-    keyword = ""
-    after = index
-    if word:
-        keyword = word.group()
-        after = word.end()
-    if keyword in {"if", "switch"} | _LOOP_WORDS | _WRAPPER_WORDS:
-        statement = _parenthesized_statement(masked, index, keyword, after, limit)
-        if statement is not None:
-            return statement
-    following = _skip_space(masked, after, limit)
-    if keyword == "do" or (
-        keyword in _BLOCK_WORDS and masked[following : following + 1] == "{"
-    ):
-        body = _parse_statement(masked, after, limit)
-        if body is not None and keyword == "do":
-            end, _ = _simple_statement_end(masked, body.end, limit)
-            return _Statement("loop", index, end, [body])
-        if body is not None:
-            return _Statement("wrapper", index, body.end, [body])
-    if keyword == "try":
-        statement = _try_statement(masked, index, after, limit)
-        if statement is not None:
-            return statement
-    if keyword == "case" or (
-        keyword == "default" and masked[following : following + 1] == ":"
-    ):
-        colon = _label_colon(masked, after, limit)
-        if colon >= 0:
-            return _Statement("label", index, colon + 1)
-    end, declaration = _simple_statement_end(masked, index, limit)
-    if keyword in {"return", "throw"}:
-        return _Statement("exit", index, end)
-    if declaration:
-        return _Statement("decl", index, end)
-    return _Statement("simple", index, end)
-
-
-def _parenthesized_statement(
-    masked: str, index: int, keyword: str, after: int, limit: int
-) -> _Statement | None:
-    paren = _skip_space(masked, after, limit)
-    if paren >= limit or masked[paren] != "(":
-        return None
-    close = _matching_paren(masked, paren)
-    if close < 0 or close >= limit:
-        return None
-    if keyword == "switch":
-        brace = _skip_space(masked, close + 1, limit)
-        end_brace = -1
-        if brace < limit and masked[brace] == "{":
-            end_brace = matching_brace(masked, brace)
-        if end_brace < 0 or end_brace >= limit:
-            return None
-        return _Statement(
-            "switch", index, end_brace + 1, _parse_block(masked, brace + 1, end_brace)
-        )
-    body = _parse_statement(masked, close + 1, limit)
-    if body is None:
-        return None
-    if keyword != "if":
-        kind = "wrapper"
-        if keyword in _LOOP_WORDS:
-            kind = "loop"
-        return _Statement(kind, index, body.end, [body])
-    otherwise = None
-    else_at = _skip_space(masked, body.end, limit)
-    else_word = _WORD_RE.match(masked, else_at, limit)
-    if else_word and else_word.group() == "else":
-        otherwise = _parse_statement(masked, else_word.end(), limit)
-    end = body.end
-    if otherwise is not None:
-        end = otherwise.end
-    return _Statement("if", index, end, [body, otherwise])
-
-
-def _try_statement(
-    masked: str, index: int, after: int, limit: int
-) -> _Statement | None:
-    block = _parse_statement(masked, after, limit)
-    if block is None or block.kind != "block":
-        return None
-    handlers: list[_Statement] = []
-    final = None
-    cursor = block.end
-    while True:
-        position = _skip_space(masked, cursor, limit)
-        word = _WORD_RE.match(masked, position, limit)
-        name = ""
-        if word:
-            name = word.group()
-        if name == "finally":
-            final = _parse_statement(masked, word.end(), limit)
-            if final is not None:
-                cursor = final.end
-            break
-        if name != "catch":
-            break
-        position = _skip_space(masked, word.end(), limit)
-        if masked[position : position + 1] == "(":
-            position = _matching_paren(masked, position) + 1
-        position = _skip_space(masked, position, limit)
-        when = _WORD_RE.match(masked, position, limit)
-        if when and when.group() == "when":
-            paren = _skip_space(masked, when.end(), limit)
-            if masked[paren : paren + 1] == "(":
-                position = _matching_paren(masked, paren) + 1
-        handler = _parse_statement(masked, max(position, cursor), limit)
-        if handler is None or handler.kind != "block":
-            break
-        handlers.append(handler)
-        cursor = handler.end
-    return _Statement("try", index, cursor, [block, final, *handlers])
-
-
-def _label_colon(masked: str, start: int, limit: int) -> int:
-    depth = 0
-    for index in range(start, limit):
-        char = masked[index]
-        if char in "([{":
-            depth += 1
-        elif char in ")]}":
-            depth -= 1
-        elif depth == 0 and char == ";":
-            return -1
-        elif (
-            depth == 0
-            and char == ":"
-            and masked[index + 1 : index + 2] != ":"
-            and masked[index - 1 : index] != ":"
-        ):
-            return index
-    return -1
-
-
-def _simple_statement_end(masked: str, index: int, limit: int) -> tuple[int, bool]:
-    """End of a statement at its top-level semicolon, and whether it is a
-    declaration (local function, type, accessor) that ends at its brace."""
-    depth = 0
-    expression = False
-    position = index
-    while position < limit:
-        char = masked[position]
-        if char in "([":
-            depth += 1
-        elif char in ")]":
-            if depth == 0:
-                return position, False
-            depth -= 1
-        elif depth == 0 and char == "}":
-            return position, False
-        elif depth == 0 and char == ";":
-            return position + 1, False
-        elif depth == 0 and char == "{":
-            close = matching_brace(masked, position)
-            if close < 0 or close >= limit:
-                return limit, False
-            if not expression:
-                return close + 1, True
-            position = close + 1
-            continue
-        elif depth == 0 and char == "=":
-            expression = True
-        elif depth == 0 and (char.isalpha() or char == "_"):
-            word = _WORD_RE.match(masked, position, limit)
-            if (
-                word.group() in _EXPRESSION_HEAD_WORDS
-                and masked[position - 1 : position] != "@"
-            ):
-                expression = True
-            position = word.end()
-            continue
-        position += 1
-    return limit, False
 
 
 def _response_types(
@@ -3081,7 +3283,7 @@ def _scan_xml_policies(context: _FileContext, collector: _Collector) -> None:
     for scope in context.scopes:
         if "Create" not in scope.body or "DtdProcessing" not in scope.body:
             continue
-        body = mask_comments_and_strings(scope.body)
+        body = scope.masked
         states = [_XmlPolicyState()]
         for statement in _parse_block(body, 0, len(body)):
             states = walk(statement, states, scope, body)
@@ -3125,6 +3327,51 @@ def _scan_file_patterns(context: _FileContext, collector: _Collector) -> None:
             collector.add(
                 models.TYPE_RESOLVER, source.count("\n", 0, match.start()) + 1
             )
+
+
+def _scan_security_uses(context: _FileContext, collector: _Collector) -> None:
+    """Rules about how a value is used, whoever it comes from."""
+    masked = context.masked
+    if "Certificate" in masked or "SslStream" in masked:
+        for offset in accepted_certificates(masked, context.scopes):
+            collector.add(models.TLS_OFF, masked.count("\n", 0, offset) + 1)
+    if not re.search(r"\b(?:XmlResolver|Random|MD5\w*|SHA1\w*)\b", masked):
+        return
+    for scope in context.scopes:
+        for rule, position in _security_uses(scope, context):
+            line = scope.start_line + scope.body.count("\n", 0, position)
+            collector.add(rule, line)
+
+
+def _security_uses(scope: _Scope, context: _FileContext) -> Iterator[tuple[Rule, int]]:
+    body = scope.masked
+    params = {param.name: param.type for param in scope.params}
+    fields = scope.owner.member_types if scope.owner is not None else {}
+
+    def is_native(namespace: str, name: str) -> bool:
+        return _provider_type(name, context, frozenset({f"{namespace}.{name}"}))
+
+    if "XmlResolver" in body and is_native("System.Xml", "XmlDocument"):
+        for position in resolving_loads(body, params):
+            yield models.XML_DOCUMENT_RESOLVER, position
+    if not _SECURITY_VALUE_RE.search(body):
+        return
+    statements = list(_iter_statements(scope.body))
+    yield from weak_hash_rules(
+        statements,
+        scope.name,
+        fields,
+        partial(is_native, "System.Security.Cryptography"),
+    )
+    head = context.masked[: scope.body_offset].rstrip()
+    weak = WeakRandom(fields, params)
+    for position in weak.findings(
+        statements,
+        scope.name,
+        partial(is_native, "System"),
+        returns_value=head.endswith("=>"),
+    ):
+        yield models.WEAK_RANDOM, position
 
 
 def _enclosing_block(masked: str, position: int) -> tuple[int, int]:
@@ -3229,45 +3476,37 @@ def _is_string_built(expr: str) -> bool:
     )
 
 
-def _call_arguments(statement: str, regex: re.Pattern[str]):
+def _call_arguments(
+    statement: str,
+    regex: re.Pattern[str],
+    state: _ScopeState,
+    accepted: Callable[[str], str] = lambda call: "",
+):
     code = _masked_code(statement)
     for match in regex.finditer(code):
-        open_paren = match.end() - 1
-        close_paren = _matching_paren(code, open_paren)
-        if close_paren < 0:
-            continue
-        yield match, _split_arguments(statement, code, open_paren + 1, close_paren)
+        if _matching_paren(code, match.end() - 1) >= 0:
+            yield (
+                match,
+                _arguments_at(
+                    statement, code, match.end() - 1, state, accepted(match.group())
+                ),
+            )
 
 
-def _arguments_at(statement: str, code: str, open_paren: int) -> list[str]:
+def _arguments_at(
+    statement: str,
+    code: str,
+    open_paren: int,
+    state: _ScopeState,
+    accepted: str = "",
+) -> list[str]:
     close_paren = _matching_paren(code, open_paren)
     if close_paren < 0:
         return []
-    return _split_arguments(statement, code, open_paren + 1, close_paren)
-
-
-def _matching_paren(code: str, open_paren: int) -> int:
-    depth = 0
-    for index in range(open_paren, len(code)):
-        if code[index] == "(":
-            depth += 1
-        elif code[index] == ")":
-            depth -= 1
-            if depth == 0:
-                return index
-    return -1
-
-
-def _matching_bracket(code: str, open_bracket: int) -> int:
-    depth = 0
-    for index in range(open_bracket, len(code)):
-        if code[index] == "[":
-            depth += 1
-        elif code[index] == "]":
-            depth -= 1
-            if depth == 0:
-                return index
-    return -1
+    return [
+        state.text(statement, begin, finish, accepted)
+        for begin, finish in _argument_spans(code, open_paren + 1, close_paren)
+    ]
 
 
 def _split_arguments(statement: str, code: str, start: int, end: int) -> list[str]:
@@ -3316,16 +3555,8 @@ def _mentions_as_text(expr: str, names: set[str]) -> bool:
     (``Encode(password)``, ``ClauseFor(option)``) returns something else."""
     if not expr or not names:
         return False
-    code = _masked_code(expr)
-    chars = list(code)
-    for match in _CALL_NAME_RE.finditer(code):
-        if match.group("name") in _TEXT_PRESERVING_CALLS:
-            continue
-        close = _matching_paren(code, match.end() - 1)
-        if close < 0:
-            continue
-        chars[match.end() : close] = " " * (close - match.end())
-    return bool(_name_pattern(tuple(sorted(names))).search("".join(chars)))
+    carried = carried_code(_masked_code(expr), TEXT_CALLS)
+    return bool(_name_pattern(tuple(sorted(names))).search(carried))
 
 
 def _uses_request_var(code: str, request_vars: set[str]) -> bool:
@@ -3351,39 +3582,6 @@ def _is_tainted(
     if not tainted_vars:
         return False
     return bool(_name_pattern(tuple(sorted(tainted_vars))).search(code))
-
-
-@lru_cache(maxsize=8192)
-def _masked_code(expr: str) -> str:
-    """Mask literals, retaining only expressions inside interpolated strings."""
-    chars = list(mask_comments_and_strings(expr))
-    for match in _TOKEN_RE.finditer(expr):
-        if isinstance(match, _RawTokenMatch):
-            continue
-        token = match.group()
-        if not token.startswith(('$"', '$@"', '@$"')):
-            continue
-        index = token.find('"') + 1
-        while index < len(token) - 1:
-            if token[index : index + 2] in ("{{", "}}"):
-                index += 2
-                continue
-            if token[index] != "{":
-                index += 1
-                continue
-            start = index + 1
-            depth = 1
-            index = start
-            while index < len(token) - 1 and depth:
-                if token[index] == "{":
-                    depth += 1
-                elif token[index] == "}":
-                    depth -= 1
-                index += 1
-            if depth == 0:
-                hole = mask_comments_and_strings(token[start : index - 1])
-                chars[match.start() + start : match.start() + index - 1] = hole
-    return "".join(chars)
 
 
 def _owner_at(classes: list[_ClassInfo], position: int) -> _ClassInfo | None:

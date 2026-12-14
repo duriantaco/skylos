@@ -7,7 +7,7 @@ severity_note: >-
   them as LOW, SARIF as level `note` and GitLab as `minor`. A confidence
   score from 0 to 100 decides whether they are listed (60 or more by
   default).
-languages: [Python, TypeScript/JavaScript, Java, PHP, Dart, Go, Ruby (partial), C# (partial), C++ (file-local functions), Kotlin (private functions), Swift (private and fileprivate functions), Rust (hidden below the default threshold)]
+languages: [Python, TypeScript/JavaScript, Java, PHP, Dart, Go, Ruby (partial), C# (partial), C++ (file-local functions), Kotlin (private and internal functions), Swift (private and fileprivate functions), Rust (hidden below the default threshold)]
 gate:
   full: counted
   note: >-
@@ -134,6 +134,15 @@ how_skylos_decides:
     `__init__.py` without `__all__`, as exported API, and never reports
     them.
   - >-
+    In Java, reports a public method only when a scan of the whole project
+    finds no call to it and code outside cannot call it: its class is not
+    public, or the nearest build file builds an application (a Maven `war` or
+    Spring Boot project, a Gradle `application`, Spring Boot or Android
+    project that is not published). The public methods of a library are never
+    reported. Getters, setters, methods with an annotation that can run them,
+    methods of classes with a base type, and any name that also appears in a
+    configuration file, a page or a Java string are kept.
+  - >-
     Searches the project's text for each remaining candidate (grep
     verification) and keeps it alive on a real reference that the parser
     missed, such as a string dispatch through `getattr`. A function named
@@ -157,6 +166,9 @@ source_refs:
     symbol: "def _mark_exports(self)"
   - path: skylos/analyzer.py
     symbol: "def _grep_verify(self"
+  - path: skylos/visitors/languages/java/reachability.py
+    symbol: "def demote_unreachable_public_methods("
+    note: public Java methods that nothing can call.
   - path: skylos/deadcode/confidence.py
     symbol: "CONFIDENCE_CAPS = {"
   - path: skylos/reporting/dead_code_result.py

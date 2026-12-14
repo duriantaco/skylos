@@ -21,7 +21,7 @@ what_it_is: >-
   your server sends an HTTP request. Skylos reports SKY-D216 when request
   data, a route or tool argument, or `input()` can pick the host of a call
   such as `requests.get()`, `httpx.post()` or `urlopen()`.
-  In Rails controllers, it checks whether request data selects an outbound HTTP destination.
+  In Rails and Sinatra, it checks whether request data selects an outbound HTTP destination.
 
 why_it_matters: >-
   The server can reach places a visitor cannot. A link-preview endpoint
@@ -246,7 +246,9 @@ how_skylos_decides:
     unless a literal prefix fixes the host. The Go engine can follow a
     directly resolved function call into another file in the same buildable
     package. Java, Kotlin, C#, PHP, Dart and shell scripts have their own checks
-    with the same idea.
+    with the same idea. The C# check also follows request text into other
+    files of the project, until a method or a full regular expression has
+    checked it.
   - >-
     Rust: the URL of `reqwest::get`, of `get`/`post`/.../`request(method,
     url)` on a reqwest, reqwest-middleware, awc, ureq, surf, isahc or hyper
@@ -265,8 +267,28 @@ how_skylos_decides:
     builders returned by local helpers. A Cargo project scan also checks
     directly resolved helpers across one ordinary module boundary when it
     can read both source files.
+  - >-
+    Ruby: reports request data that chooses the host for `Net::HTTP`,
+    `URI.open`, Faraday, HTTParty, RestClient, Excon, HTTPX, HTTP and
+    Typhoeus. Request data means `params`, `request` and `cookies` in a Rails
+    controller action or a Sinatra route. Skylos follows it through helpers,
+    objects, models, concerns and `before_action` methods of the project. A
+    fixed host in front of the data, or a check of the parsed host, makes the
+    address safe.
+  - >-
+    Dart: reports request data that chooses the host for `http`, `Dio` and
+    `HttpClient` calls. Request data means a shelf `Request` or a `dart:io`
+    `HttpRequest`: its address, headers, cookies and body, and values that a
+    shelf_router route matches. A fixed host in front of the data, or a check
+    of the parsed host, makes the address safe. A value stays quiet after a
+    check such as `isAllowed(url)`, also when the code of that check is in
+    another file and not read.
 
 source_refs:
+  - path: skylos/visitors/languages/dart/request_reads.py
+    symbol: "class RequestReads:"
+  - path: skylos/visitors/languages/ruby/flow/library.py
+    symbol: "URL_LIBRARIES = {"
   - path: skylos/rules/danger/danger_net/ssrf_flow.py
     symbol: "class _SSRFFlowChecker"
     note: Python detector; `visit_Call` holds the sink list.

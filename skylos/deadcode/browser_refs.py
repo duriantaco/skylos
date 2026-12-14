@@ -4,11 +4,22 @@ import ast
 import io
 import re
 import tokenize
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 
 from skylos.core.file_discovery import discover_source_files
 from skylos.core.safe_cache_io import read_text_no_symlink
+from skylos.deadcode.script_names import used_names
+from skylos.deadcode.server_page_scripts import page_script_files, script_index
+from skylos.deadcode.server_pages import (
+    PAGE_SUFFIXES,
+    as_javascript,
+    attribute_code,
+    inline_code,
+    is_composed,
+    without_comments,
+)
 
 _JS_SOURCE_SUFFIXES = {
     ".ts",
@@ -279,6 +290,14 @@ def collect_browser_event_handler_refs(
         for name in handler_names:
             _append_ref(refs, seen_refs, name, file_path)
 
+    if scanned_scripts:
+        for name, script_file in _page_function_refs(
+            _PageScripts(root, source_cache, scanned_scripts, static_asset_index),
+            discover_source_files(root, PAGE_SUFFIXES, exclude_folders=exclude_folders),
+            template_files,
+        ):
+            _append_ref(refs, seen_refs, name, script_file)
+
     script_names: dict[Path, set[str]] = {}
     for template_file in template_files:
         _, inline_refs = _template_inline_script_effects(
@@ -364,6 +383,93 @@ def collect_browser_event_handler_refs(
     return refs
 
 
+@dataclass(frozen=True, slots=True)
+class _PageScripts:
+    """The scanned scripts of a project and the way its pages load them."""
+
+    root: Path
+    source_cache: dict[Path, str]
+    scripts: set[Path]
+    static_assets: dict[str, set[Path]]
+
+    def source(self, page: Path) -> str:
+        return without_comments(_read_text(self.root, page, self.source_cache) or "")
+
+    def of_whole_page(self, page: Path) -> set[Path]:
+        return _collect_template_script_files(
+            self.root,
+            [page],
+            self.source_cache,
+            include_modules=False,
+            static_asset_index=self.static_assets,
+            allowed_files=self.scripts,
+        )
+
+
+def _page_function_refs(project: _PageScripts, pages, templates):
+    """Functions of page scripts that a page or a part of a page uses.
+
+    A script that the page loads itself owns the name. Otherwise any script
+    that defines it may be the one that the layout loads."""
+    uses = [*_server_page_uses(project, pages), *_html_page_uses(project, templates)]
+    if uses:
+        scripts_by_name = _classic_scripts_by_name(project)
+        for names, loaded, is_part in uses:
+            yield from _owned_names(names, loaded, is_part, scripts_by_name)
+
+
+def _server_page_uses(project: _PageScripts, pages):
+    index = script_index(project.root, project.scripts) if pages else None
+    for page in pages:
+        source = project.source(page)
+        if names := _page_names(source, has_inline_code=True):
+            loaded = page_script_files(source, str(page), index)
+            yield names, set(map(Path, loaded)), True
+
+
+def _html_page_uses(project: _PageScripts, templates):
+    for page in templates:
+        if page.suffix.lower() not in _WHOLE_PAGE_SUFFIXES:
+            continue
+        source = project.source(page)
+        is_part = is_composed(source)
+        if names := _page_names(source, has_inline_code=is_part):
+            yield names, project.of_whole_page(page), is_part
+
+
+def _owned_names(names, loaded, is_part, scripts_by_name):
+    for name in sorted(names):
+        scripts = scripts_by_name.get(name)
+        if not scripts:
+            continue
+        owners = scripts & loaded
+        if not owners and is_part:
+            owners = scripts
+        for script in sorted(owners):
+            yield name, script
+
+
+def _classic_scripts_by_name(project: _PageScripts) -> dict[str, set[Path]]:
+    found: dict[str, set[Path]] = {}
+    for script in project.scripts:
+        source = _read_text(project.root, script, project.source_cache)
+        if source is None or script.suffix.lower() in _MODULE_ONLY_SUFFIXES:
+            continue
+        if _is_classic_script(source):
+            for name in _top_level_browser_names(source):
+                found.setdefault(name, set()).add(script)
+    return found
+
+
+def _page_names(source: str, *, has_inline_code: bool) -> set[str]:
+    names = extract_browser_event_handler_names(source)
+    codes = [as_javascript(code) for code in attribute_code(source)]
+    if has_inline_code:
+        codes.extend(inline_code(source))
+    return names.union(*map(used_names, codes))
+
+
+_WHOLE_PAGE_SUFFIXES = {".html", ".htm"}
 _MODULE_ONLY_SUFFIXES = {".mjs", ".cjs", ".mts", ".cts"}
 _JS_IDENTIFIER_RE = re.compile(r"[A-Za-z_$][\w$]*")
 # A computed part of a Python string; never valid in a JS identifier.
@@ -426,7 +532,7 @@ def _python_string_browser_names(
         )
 
         proof = _PythonReferenceProof(tree, root, file_path)
-        for scope, bindings in proof.contexts():
+        for scope, _bindings in proof.contexts():
             for template in _python_string_templates(scope):
                 parser = _PythonBrowserCode()
                 try:

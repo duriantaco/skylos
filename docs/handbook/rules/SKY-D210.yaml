@@ -2,7 +2,7 @@ id: SKY-D210
 title: TLS certificate verification turned off
 family: security
 severity: HIGH
-languages: [Python, TypeScript/JavaScript, Go, Rust, Java, Dart, PHP]
+languages: [Python, TypeScript/JavaScript, Go, Rust, Java, C#, Dart, PHP]
 gate:
   full: counted
 cwe: [CWE-295]
@@ -12,7 +12,7 @@ what_it_is: >-
   is talking to the real server. SKY-D210 reports code that switches that
   check off, such as `requests.get(url, verify=False)`,
   `rejectUnauthorized: false` or `InsecureSkipVerify: true`. It also covers
-  selected certificate and hostname settings in Java, Dart and PHP.
+  selected certificate and hostname settings in Java, C#, Dart and PHP.
 
 why_it_matters: >-
   Anyone on the network path, such as a hostile Wi-Fi hotspot, a compromised
@@ -223,6 +223,41 @@ more_examples:
       why: >-
         The verifier compares the host name instead of accepting every host,
         so Skylos cannot prove it is switched off.
+  - flagged:
+      language: csharp
+      filename: src/Billing/BillingClient.cs
+      expect_line: 9
+      code: |
+        using System.Net.Http;
+
+        namespace Shop.Billing;
+
+        public class BillingClient
+        {
+            public HttpClient Create() => new HttpClient(new HttpClientHandler
+            {
+                ServerCertificateCustomValidationCallback = (request, cert, chain, errors) => true
+            });
+        }
+    not_flagged:
+      language: csharp
+      filename: src/Billing/BillingClient.cs
+      code: |
+        using System.Net.Http;
+        using System.Net.Security;
+
+        namespace Shop.Billing;
+
+        public class BillingClient
+        {
+            public HttpClient Create() => new HttpClient(new HttpClientHandler
+            {
+                ServerCertificateCustomValidationCallback = (request, cert, chain, errors) =>
+                    errors == SslPolicyErrors.None
+            });
+        }
+      why: >-
+        The callback returns the result of the normal check instead of `true`.
 
 how_skylos_decides:
   - >-
@@ -309,8 +344,16 @@ how_skylos_decides:
   - >-
     In PHP, checks direct cURL option calls and literal option arrays that turn
     off peer or hostname verification.
+  - >-
+    In C#, checks certificate callbacks of `HttpClientHandler`,
+    `ServicePointManager`, `SslStream` and `SslClientAuthenticationOptions`
+    that return `true` for every certificate, and
+    `DangerousAcceptAnyServerCertificateValidator`. A callback that is set
+    only under an option, `IsDevelopment()` or `#if DEBUG` is not reported.
 
 source_refs:
+  - path: skylos/visitors/languages/csharp/tls_checks.py
+    symbol: "def accepted_certificates("
   - path: skylos/visitors/languages/java/transport_policy.py
     symbol: "def scan_trust_managers("
   - path: skylos/visitors/languages/java/transport_policy.py

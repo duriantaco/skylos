@@ -1,9 +1,9 @@
 # VulnHunter static rules in Skylos
 
-The standard Skylos security scan checks Rails controllers for request data used as raw SQL
-(`SKY-D211`) or as the destination of an outbound request (`SKY-D216`). Ruby analysis
-follows local assignments within the controller method. For SQL, it recognizes the
-Active Record base class and models whose ancestry is visible in the same file.
+The standard Skylos security scan checks Rails controllers and Sinatra routes for request
+data used as raw SQL (`SKY-D211`) or as the destination of an outbound request
+(`SKY-D216`). Ruby analysis follows the data through helpers, objects and models in other
+files of the project. For SQL, it recognizes classes that inherit from Active Record.
 
 Python security scans check for an lxml parse using a parser explicitly configured with
 `resolve_entities=True` (`SKY-D236`) and for ordinary equality comparisons of keyed

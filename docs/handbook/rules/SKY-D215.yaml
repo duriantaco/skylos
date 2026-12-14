@@ -212,7 +212,25 @@ how_skylos_decides:
     `os.ReadFile`, `os.WriteFile` and similar calls without `filepath.Base`,
     `SecureJoin` or a check on a cleaned path, and archive entry names
     written to disk without a `..` check. Java, Kotlin, C#, PHP, Dart
-    and shell scripts have their own checks with the same idea.
+    and shell scripts have their own checks with the same idea. The C# check
+    also follows request text into other files of the project until a method
+    or a full regular expression has checked it, and accepts a
+    path after `Path.GetFullPath(path).StartsWith(folder)` only when the
+    folder ends with a separator.
+  - >-
+    Java also follows request data into the methods it is passed to, up to
+    four calls deep, in the same file or in other classes of the project. One
+    file name (`FilenameUtils.getName(x)`, `new File(x).getName()`,
+    `Path.getFileName()`), a value from a fixed list, and text that matched an
+    expression of only letters, digits, `_` and `-` cannot leave a folder and
+    are not reported. Two file names in one path are, since the first one can
+    be `..`.
+  - >-
+    Kotlin and PHP also follow request data into a function of the project,
+    in the same or another file, and report the line that opens the path. In
+    PHP an upload stored with `move_uploaded_file()` under the client's own
+    file name is reported too, when nothing in that function looks at the
+    upload.
   - >-
     Rust: `std::fs`, `tokio::fs` and `async_std::fs` reads, writes, copies,
     renames and removals, `File::open`/`create`, and `PathBuf::push` are
@@ -225,8 +243,20 @@ how_skylos_decides:
     is not listed and does not fail a gate. A path checked with
     `starts_with` after `canonicalize`, or by a `-> bool` validator that
     rejects it with an early return, is not reported.
+  - >-
+    Dart: reports request data in the path of a `File` or `Directory`. Request
+    data means a shelf `Request` or a `dart:io` `HttpRequest`: its address,
+    headers, cookies and body, and values that a shelf_router route matches.
+    The path of the address behind a fixed folder is safe, because the server
+    has already removed its `..` steps; a decoded path or a query value is
+    not. `p.isWithin`, a prefix test on a normalized path, and `p.basename`
+    make a path safe. A value stays quiet after a check such as
+    `isAllowed(path)`, also when the code of that check is in another file
+    and not read.
 
 source_refs:
+  - path: skylos/visitors/languages/dart/request_reads.py
+    symbol: "class RequestReads:"
   - path: skylos/rules/danger/danger_fs/path_flow.py
     symbol: "class _PathFlowChecker"
     note: Python detector; `visit_Call` holds the sink list.

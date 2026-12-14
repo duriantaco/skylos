@@ -8,7 +8,7 @@ severity_note: >-
   TypeScript/JavaScript, an MD5 hash over data whose names do not look like a
   credential, identity or certificate stays MEDIUM but is marked low-risk and
   left out of the terminal list.
-languages: [Python, TypeScript/JavaScript, Go, Java, Rust]
+languages: [Python, TypeScript/JavaScript, Go, Java, C#, Rust]
 gate:
   full: counted
   note: >-
@@ -113,6 +113,44 @@ more_examples:
         The algorithm string is `SHA-256`. Java is checked by the literal name
         passed to `getInstance()`, or by the constant a variable holds when
         it is passed to `MessageDigest.getInstance()`.
+  - flagged:
+      language: csharp
+      filename: src/Accounts/PasswordHasher.cs
+      expect_line: 12
+      code: |
+        using System;
+        using System.Security.Cryptography;
+        using System.Text;
+
+        namespace Shop.Accounts;
+
+        public class PasswordHasher
+        {
+            public string Hash(string password)
+            {
+                var bytes = Encoding.UTF8.GetBytes(password);
+                return Convert.ToHexString(MD5.HashData(bytes));
+            }
+        }
+    not_flagged:
+      language: csharp
+      filename: src/Accounts/PageTags.cs
+      code: |
+        using System;
+        using System.Security.Cryptography;
+
+        namespace Shop.Web;
+
+        public class PageTags
+        {
+            public string TagFor(byte[] page)
+            {
+                return Convert.ToHexString(MD5.HashData(page));
+            }
+        }
+      why: >-
+        The hash names a page for the browser cache. Nothing in the code says
+        that it protects a password or another secret.
 
 how_skylos_decides:
   - >-
@@ -152,9 +190,19 @@ how_skylos_decides:
     In Java it reports any `getInstance("MD5")` call with that literal
     string, and `MessageDigest.getInstance(name)` when `name` is a constant
     holding `MD5`. A literal `"DES"` passed to `getInstance()` is reported
-    here as well, as HIGH.
+    here as well, as HIGH, and so is DES with a mode other than ECB
+    (`"DES/CBC/PKCS5Padding"`). DES in ECB mode is SKY-D384.
+  - >-
+    In C# it reports `MD5.HashData()`, `MD5.Create().ComputeHash()` and the
+    older `MD5CryptoServiceProvider` only when the code shows
+    what the hash protects: a value with a name such as `password`,
+    `accessToken` or `apiSecret` goes in, the result is stored as a
+    password, or the method is named like `HashPassword`. Cache keys, ETags
+    and "pwned password" lookups are not reported.
 
 source_refs:
+  - path: skylos/visitors/languages/csharp/weak_hashes.py
+    symbol: "def weak_hash_rules("
   - path: skylos/rules/danger/calls.py
     symbol: '"hashlib.md5": ('
     note: the Python rule entry, with the `security_optout` option.
@@ -178,6 +226,8 @@ source_refs:
     symbol: "Weak cipher DES. Use AES-256 instead."
   - path: skylos/visitors/languages/java/flow.py
     symbol: '"java.security.MessageDigest"'
+  - path: skylos/visitors/languages/java/cipher_mode.py
+    symbol: "def check_cipher_mode("
 
 fix:
   explanation: >-

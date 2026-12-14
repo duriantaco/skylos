@@ -7,7 +7,7 @@ severity_note: >-
   them as LOW, SARIF as level `note` and GitLab as `minor`. A confidence
   score from 0 to 100 decides whether they are listed (60 or more by
   default); an import nothing reads starts at 100.
-languages: [Python, TypeScript/JavaScript, PHP (`use`), Kotlin, Dart, Rust (hidden below the default threshold)]
+languages: [Python, TypeScript/JavaScript, Java, PHP (`use`), Kotlin, Dart, Rust (hidden below the default threshold)]
 gate:
   full: counted
   note: >-
@@ -156,11 +156,18 @@ how_skylos_decides:
     already imports, or a trait none of whose members its scope reaches.
     Other imports are abstentions. `use Trait as _` is never reported, nor
     is an import under `#[allow(unused_imports)]`.
+  - >-
+    In Java, an import is used when code names it, or when a Javadoc
+    reference (`{@link List}`, `@see`, `@throws`) does. Words in other
+    comments and strings do not count. Wildcard imports are never reported,
+    nor is any import in a file that does not parse.
 
 source_refs:
   - path: skylos/visitors/languages/rust/project_liveness.py
     symbol: "def _import_reportable(definition, items, project):"
     note: which unread Rust imports may be reported.
+  - path: skylos/visitors/languages/java/unused_names.py
+    symbol: "def _unused_imports("
   - path: skylos/visitors/base.py
     symbol: "def visit_Try(self, node: ast.Try)"
     note: imports guarded by an ImportError handler.

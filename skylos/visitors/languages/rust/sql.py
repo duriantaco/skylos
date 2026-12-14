@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 
-from ._security_bindings import REQUEST_TEXT, SYMBOLIC, Value, joined
+from ._security_bindings import REMOTE_TEXT, REQUEST_TEXT, SYMBOLIC, Value
 from .permissions import trait_in_scope
 from .sensitive import password_write
 
@@ -11,7 +11,6 @@ STATEMENT = "rusqlite::Statement"
 ROWS = "rusqlite::Rows"
 MAPPED_ROWS = "rusqlite::MappedRows"
 TEXT = REQUEST_TEXT
-REMOTE_TEXT = "reqwest_response_text"
 REMOTE_SOURCE = "remote HTTP response body (reqwest)"
 REMOTE_SOURCES = frozenset({REMOTE_SOURCE})
 TEXT_KINDS = {TEXT, REMOTE_TEXT}
@@ -310,18 +309,6 @@ def sql_sources(value):
     return frozenset()
 
 
-def join_strings(values):
-    combined = joined(values)
-    if values and all(
-        v.kind in TEXT_KINDS | {"string"} and not v.items for v in values
-    ):
-        if any(v.kind == REMOTE_TEXT for v in values):
-            return replace(combined, kind=REMOTE_TEXT)
-        if any(v.kind == TEXT for v in values):
-            return replace(combined, kind=TEXT)
-    return combined
-
-
 def checked_password_write(executor, query):
     write = query.password_write
     if write is None or executor.items or executor.kind not in EXECUTOR_TYPES:
@@ -567,21 +554,20 @@ def format_argument(value, tokens):
     return value
 
 
-def formatted_kind(parts, inserted):
-    if any(value.kind == REMOTE_TEXT and not value.items for _, value in parts):
+def formatted_kind(parts):
+    """The kind of a formatted string. Only the parts that can change the SQL
+    around them count; their text must have arrived here unaltered."""
+    values = [value for _, value in parts if "SKY-D211" not in value.cleared]
+    if any(value.kind == REMOTE_TEXT and not value.items for value in values):
         return REMOTE_TEXT
-    if inserted.request_sources:
-        req_sources = {
-            source
-            for _, value in parts
-            if value.kind == TEXT
-            for source in value.request_sources
-        }
-        return TEXT if req_sources and req_sources == inserted.request_sources else "string"
-    sym_sources = {
-        source
-        for _, value in parts
+    requested = frozenset().union(*(value.request_sources for value in values))
+    if requested:
+        unaltered = (value.request_sources for value in values if value.kind == TEXT)
+        return TEXT if requested == frozenset().union(*unaltered) else "string"
+    symbolic = frozenset().union(*(_symbolic_sources(value) for value in values))
+    unaltered = (
+        _symbolic_sources(value)
+        for value in values
         if value.kind in {TEXT, "string", None}
-        for source in _symbolic_sources(value)
-    }
-    return TEXT if sym_sources and sym_sources == _symbolic_sources(inserted) else "string"
+    )
+    return TEXT if symbolic and symbolic == frozenset().union(*unaltered) else "string"

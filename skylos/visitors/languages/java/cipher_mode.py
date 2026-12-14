@@ -41,6 +41,12 @@ def ecb_selection(transformation: str) -> str | None:
     return None
 
 
+def _is_des_with_mode(transformation: str) -> bool:
+    """``DES/CBC/PKCS5Padding``. With ECB, the finding is about the mode."""
+    parts = [part.strip().upper() for part in transformation.split("/")]
+    return parts[0] == "DES" and len(parts) == 3 and parts[1] != "ECB"
+
+
 def check_cipher_mode(analyzer, call, state):
     args = analyzer._call_args(call)
     if (
@@ -50,6 +56,14 @@ def check_cipher_mode(analyzer, call, state):
     ):
         return
     transformation = analyzer._crypto_algorithm(args[0], state)
+    if transformation and _is_des_with_mode(transformation):
+        analyzer._add_finding(
+            "SKY-D207",
+            "HIGH",
+            "Weak cipher DES. Use AES-256 instead.",
+            analyzer._line(call),
+        )
+        return
     selection = ecb_selection(transformation) if transformation else None
     if selection is None:
         return

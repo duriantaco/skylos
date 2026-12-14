@@ -115,7 +115,7 @@ _PATH_TRAVERSAL = {
     "shell": "Strip directories with basename, resolve with realpath, and require the result under the base dir.",
     "go": "Clean the path with filepath.Clean/filepath.Rel against the base and reject results outside it.",
     "java": "Normalize with base.resolve(name).normalize() and require startsWith(base).",
-    "csharp": "Use Path.Combine(baseDir, Path.GetFileName(name)), or check Path.GetFullPath(path) starts with the base directory.",
+    "csharp": "Use Path.Combine(baseDir, Path.GetFileName(name)), or check Path.GetFullPath(path) starts with the base directory plus Path.DirectorySeparatorChar.",
 }
 _SQL = {
     "default": "Use parameterized queries; never build SQL from string concatenation or formatting.",
@@ -136,6 +136,7 @@ _SSRF = {
 _WEAK_HASH = {
     "default": "Use SHA-256 or stronger for integrity; for passwords use a password hash (argon2, bcrypt, scrypt).",
     "python": "Use hashlib.sha256 (or usedforsecurity=False for non-security checksums); hash passwords with argon2/bcrypt.",
+    "csharp": "Use SHA256.HashData or HMACSHA256 for integrity; hash passwords with PasswordHasher<T> or Rfc2898DeriveBytes.Pbkdf2.",
 }
 _WEAK_RANDOM = {
     "default": "Use a cryptographically secure generator for tokens, keys and IDs.",
@@ -143,6 +144,7 @@ _WEAK_RANDOM = {
     "js": "Use crypto.randomBytes or crypto.getRandomValues instead of Math.random for security values.",
     "go": "Use crypto/rand instead of math/rand for security values.",
     "java": "Use java.security.SecureRandom instead of java.util.Random for security values.",
+    "csharp": "Use RandomNumberGenerator.GetBytes or RandomNumberGenerator.GetInt32 instead of System.Random for security values.",
 }
 _CORS = {
     "default": "List the allowed origins explicitly instead of '*', and never combine '*' with credentials.",
@@ -154,6 +156,7 @@ _TLS = {
     "python": "Remove verify=False; pass verify='/path/to/ca.pem' for a private CA.",
     "js": "Remove rejectUnauthorized: false / NODE_TLS_REJECT_UNAUTHORIZED=0; supply the CA instead.",
     "go": "Remove InsecureSkipVerify: true; add the CA to the tls.Config RootCAs instead.",
+    "csharp": "Remove the callback that accepts every certificate; trust a private CA in the certificate store or a custom X509Chain.",
 }
 _COOKIE = {
     "default": "Set Secure, HttpOnly and SameSite on session and auth cookies.",

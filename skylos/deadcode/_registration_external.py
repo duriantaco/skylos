@@ -24,6 +24,7 @@ from skylos.deadcode._registration_common import (
     _own_body_nodes,
     _resolved,
 )
+from skylos.deadcode._registration_owners import DecoratorOwners, only_wraps
 from skylos.deadcode.python_ast import ParsedPythonFile
 from skylos.visitors.framework_aware import (
     ROUTE_METHODS,
@@ -66,6 +67,7 @@ _WRAPPER_LIBRARIES = WRAPPER_DECORATOR_MODULES | frozenset(
         "future",
         "hypothesis",
         "jax",
+        "jinja2",
         "joblib",
         "langfuse",
         "langsmith",
@@ -88,6 +90,7 @@ _WRAPPER_LIBRARIES = WRAPPER_DECORATOR_MODULES | frozenset(
         "prometheus_client",
         "pyinstrument",
         "ratelimit",
+        "ray",
         "responses",
         "respx",
         "rest_framework",
@@ -113,6 +116,9 @@ _WRAPPER_LIBRARIES = WRAPPER_DECORATOR_MODULES | frozenset(
     }
 )
 
+# Their routes and callbacks are live only when the application includes them.
+_MODELLED_FRAMEWORKS = frozenset({"fastapi", "flask", "robot", "starlette"})
+
 
 @dataclass
 class _Scope:
@@ -136,6 +142,8 @@ class _State:
     forwarding: set[str] = field(default_factory=set)
     aliases: dict[str, str] = field(default_factory=dict)
     classes: dict[str, _ClassInfo] = field(default_factory=dict)
+    # ``package.module.name`` -> where each value of a module variable is from
+    objects: dict[str, list[str | None]] = field(default_factory=dict)
 
     def is_external(self, dotted: str | None) -> bool:
         if not dotted:
@@ -264,6 +272,75 @@ def _is_external_factory(decorator: ast.AST, scope: _Scope, state: _State) -> bo
     if owner is None or state.resolve(owner, state.classes) is None:
         return False
     return _inherits_external_member(owner, attrs[0], state)
+
+
+def _library_receives(
+    decorator: ast.AST, function: ast.AST, owners: DecoratorOwners, scope: _Scope, state: _State
+) -> bool:
+    """``@flow`` from a library, or ``@app.entrypoint`` on a library's object.
+
+    Only an object whose every value comes from a library counts. The web
+    frameworks that other modules follow from the application are left to them,
+    and the project's own classes are judged by their bodies."""
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    root, attrs = _attribute_chain(target)
+    if root is None or _is_wrapper(attrs[-1] if attrs else root, decorator):
+        return False
+    if origin := _import_origin(target, scope):
+        if state.is_external(origin):
+            return _is_unmodelled(origin) and not only_wraps(origin.rsplit(".", 1)[-1])
+        sources, member = _shared_object(origin, attrs, state)
+    elif attrs:
+        sources, member = owners.sources(root, function), attrs[0]
+    else:
+        return False
+    return _are_library_objects(sources, member, state)
+
+
+def _is_wrapper(name: str, decorator: ast.AST) -> bool:
+    if name == "timer":  # ``@timer()`` measures, ``@app.timer(5)`` schedules
+        return not isinstance(decorator, ast.Call) or not _has_arguments(decorator)
+    return only_wraps(name)
+
+
+def _shared_object(
+    origin: str, attrs: list[str], state: _State
+) -> tuple[list[str | None], str]:
+    """Where the variable of another project module is from, and the member
+    that is used: ``app.entrypoint`` or ``module.app.entrypoint``."""
+    path = origin
+    for member in reversed(attrs):
+        path = path.removesuffix(f".{member}")
+        name = state.resolve(path, state.objects)
+        if name is not None:
+            return state.objects[name], member
+    return [], ""
+
+
+def _value_origin(node: ast.AST, scope: _Scope, state: _State) -> str | None:
+    """The import or the project class behind a value, not another variable."""
+    if origin := _import_origin(node, scope):
+        return origin
+    own = _qualified_reference(node, scope)
+    return own if state.resolve(own, state.classes) is not None else None
+
+
+def _are_library_objects(sources: list[str | None], member: str, state: _State) -> bool:
+    return bool(sources) and all(
+        _is_library_object(source, member, state) for source in sources
+    )
+
+
+def _is_library_object(source: str | None, member: str, state: _State) -> bool:
+    if source is None:
+        return False
+    if state.resolve(source, state.classes) is not None:
+        return _inherits_external_member(source, member, state)
+    return state.is_external(source) and _is_unmodelled(source)
+
+
+def _is_unmodelled(origin: str) -> bool:
+    return origin.split(".", 1)[0] not in _MODELLED_FRAMEWORKS
 
 
 def _dotted_text(node: ast.AST) -> str | None:
@@ -402,6 +479,16 @@ def find_external_decorator_targets(
             state.aliases[f"{module}.{local}"] = target
         _collect_classes(scope, state)
 
+    owners_by_file = {}
+    for scope in scopes:
+        owners = DecoratorOwners(
+            scope.parsed.tree, lambda node, scope=scope: _value_origin(node, scope, state)
+        )
+        owners_by_file[scope.file_key] = owners
+        for name in scope.local_names:
+            if sources := owners.sources(name, scope.parsed.tree):
+                state.objects[f"{scope.module}.{name}"] = sources
+
     for scope in scopes:
         for stmt in scope.parsed.tree.body:
             if isinstance(stmt, _FUNCTION_NODES) and _is_registration_decorator(stmt):
@@ -437,11 +524,14 @@ def find_external_decorator_targets(
     targets: list[Any] = []
     seen: set[int] = set()
     for scope in scopes:
+        owners = owners_by_file[scope.file_key]
         for node in ast.walk(scope.parsed.tree):
             if not isinstance(node, _FUNCTION_NODES) or not node.decorator_list:
                 continue
             for decorator in node.decorator_list:
-                registered = _is_external_factory(decorator, scope, state)
+                registered = _is_external_factory(
+                    decorator, scope, state
+                ) or _library_receives(decorator, node, owners, scope, state)
                 if not registered and forwarding:
                     _leaf, qualified = _decorator_reference(
                         decorator, scope.names, scope.modules, scope.module

@@ -2,7 +2,9 @@
   "language": "java",
   "finds": "dead_code",
   "file": "src/Cell_{cell}.java",
-  "extra_files": {},
+  "extra_files": {
+    "pom.xml": "<project><packaging>war</packaging></project>\n"
+  },
   "program": "public class Cell_{cell} {\n{define}\n\n    static Object run(boolean on, int[] items) {\n{body}\n    }\n\n    public static void main(String[] args) {\n        System.out.println(run(true, new int[] {1}));\n        System.out.println(new Cell_{cell}());\n    }\n}\n",
   "indent": "        ",
   "uses": {
@@ -29,6 +31,29 @@
     "instance_method": {
       "define": [
         "private int target_{cell}(int v) { return v; }"
+      ],
+      "ref": "new Cell_{cell}().target_{cell}",
+      "name": "target_{cell}",
+      "not_for": [
+        "static_method_reference",
+        "class_qualified"
+      ]
+    },
+    "private_field": {
+      "define": [
+        "private static final java.util.function.IntUnaryOperator target_{cell} = v -> v;"
+      ],
+      "ref": "target_{cell}.applyAsInt",
+      "name": "target_{cell}",
+      "not_for": [
+        "static_method_reference",
+        "class_qualified",
+        "bound_method_reference"
+      ]
+    },
+    "public_method": {
+      "define": [
+        "public int target_{cell}(int v) { return v; }"
       ],
       "ref": "new Cell_{cell}().target_{cell}",
       "name": "target_{cell}",
@@ -378,7 +403,12 @@
     }
   },
   "known_wrong": {
-    "missed": [],
+    "missed": [
+      "private_field/string",
+      "private_field/text_block",
+      "public_method/string",
+      "public_method/text_block"
+    ],
     "false_alarm": []
   }
 }

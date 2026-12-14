@@ -4,7 +4,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from skylos.visitors.languages.typescript import express_taint, helper_sinks
+from skylos.visitors.languages.typescript import (
+    _helper_declarations,
+    express_taint,
+    helper_sinks,
+)
 from skylos.visitors.languages.typescript.core import TypeScriptCore
 
 
@@ -54,7 +58,7 @@ def test_helper_barrel_obeys_runtime_export_identity(
     (tmp_path / "barrel.ts").write_text(barrel)
     analysis = helper_sinks.HelperSinkAnalysis(str(tmp_path / "app.ts"))
     ctx, node = analysis._resolve_across_barrels(
-        str(tmp_path / "barrel.ts"), helper_sinks._Callable("./barrel.ts", exported)
+        str(tmp_path / "barrel.ts"), _helper_declarations.ProjectCallable("./barrel.ts", exported)
     )
     actual = Path(ctx.file_path).name if node is not None else None
     assert actual == expected
@@ -84,7 +88,7 @@ def test_helper_barrel_resolves_each_shared_export_once(tmp_path, monkeypatch):
         return context(path)
 
     monkeypatch.setattr(analysis, "context", counted)
-    target = helper_sinks._Callable("./root.ts", "unmapped")
+    target = _helper_declarations.ProjectCallable("./root.ts", "unmapped")
     assert analysis._resolve_across_barrels(str(root), target) == (None, None)
     assert len(visits) == 1 + 3 * width
     assert len(set(visits)) == len(visits)
@@ -143,7 +147,7 @@ def test_helper_receiver_proof_follows_the_actual_constructor(controller, expect
     )
     target = helper_sinks._resolve_callee_target(checker, callee)
     assert target == (
-        helper_sinks._Callable("./repo", "Repo", "run", True) if expected else None
+        _helper_declarations.ProjectCallable("./repo", "Repo", "run", True) if expected else None
     )
 
 

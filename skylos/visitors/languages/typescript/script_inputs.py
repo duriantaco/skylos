@@ -132,6 +132,17 @@ def _source_file(path: str | None) -> str | None:
     return None
 
 
+def _started_file(cwd: str, script: str) -> str | None:
+    """``node tools/seed`` runs ``tools/seed.js`` or ``tools/seed/index.js``."""
+    for name in (script, *(script + suffix for suffix in _SOURCE_SUFFIXES)):
+        if source := _source_file(_existing(cwd, name)):
+            return source
+    for suffix in _SOURCE_SUFFIXES:
+        if source := _source_file(_existing(cwd, f"{script}/index{suffix}")):
+            return source
+    return None
+
+
 def _installed_binary(script: str | None) -> str | None:
     """``node .../node_modules/typescript/lib/tsc.js`` runs ``tsc``."""
     if not script:
@@ -246,7 +257,7 @@ def _record_command(command, cwd: str, inputs: ScriptInputs, depth: int) -> None
             return
         head = args[: args.index(script)] if script in args else args
         read_arguments(name, head, cwd, inputs)
-        source = _source_file(_existing(cwd, script))
+        source = _started_file(cwd, script)
         if source:
             inputs.entries.setdefault(source, "package-script")
             inputs.executed.setdefault(source, cwd)
@@ -279,7 +290,21 @@ def _manifest_scripts(path: str, mtime_ns: int) -> tuple:
         if isinstance(hooks, dict)
         else ()
     )
-    return commands, hook_commands
+    return commands, hook_commands + _tool_commands(data)
+
+
+# The commands that a tool's own settings in ``package.json`` hold.
+_TOOL_COMMAND_KEYS = (("prisma", "seed"), ("nodemonConfig", "exec"))
+
+
+def _tool_commands(data: dict) -> tuple[str, ...]:
+    """``{"prisma": {"seed": "ts-node prisma/seed.ts"}}``."""
+    settings = ((data.get(tool), key) for tool, key in _TOOL_COMMAND_KEYS)
+    return tuple(
+        tool[key]
+        for tool, key in settings
+        if isinstance(tool, dict) and isinstance(tool.get(key), str)
+    )
 
 
 def _mtime(path: str) -> int | None:

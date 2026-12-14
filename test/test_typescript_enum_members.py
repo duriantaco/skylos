@@ -260,14 +260,14 @@ def test_missing_relative_import_cannot_consume_an_existing_enum(tmp_path):
     assert {item["specifier"] for item in coverage["unresolved_imports"]} == {"./generated", "./missing"}
 
 
-@pytest.mark.parametrize("unresolved", [
-    'import raw from "./status.js?raw";',
-    'const load = () => import("./status.mjs?worker");',
+@pytest.mark.parametrize("bundler_import, reason", [
+    ('import raw from "./status.js?raw";', "public_module_enum"),
+    ('const load = () => import("./status.mjs?worker");', "opaque_or_indirect_enum_import"),
 ])
-def test_unresolved_import_naming_the_enum_module_holds_it_back(tmp_path, unresolved):
-    found, coverage = _cross_file(tmp_path, 'import {Status} from "./status"; ' + unresolved + ' console.log(Status.Ready);')
+def test_bundler_import_of_the_enum_module_holds_it_back(tmp_path, bundler_import, reason):
+    found, coverage = _cross_file(tmp_path, 'import {Status} from "./status"; ' + bundler_import + ' console.log(Status.Ready);')
     assert found == []
-    assert coverage["abstained_enums"][0]["reason"] == "unresolved_import_may_reach_module"
+    assert coverage["abstained_enums"][0]["reason"] == reason
 
 
 def test_unresolved_path_alias_holds_back_only_the_module_it_names(tmp_path):

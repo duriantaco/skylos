@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import re
@@ -61,8 +60,9 @@ from .site_generators import (
     site_generator_entry,
 )
 from .file_references import collect_ts_path_references
+from .glob_patterns import GlobSet
 from .script_inputs import bundler_script_entries, collect_script_inputs
-from .tool_configs import RUNNER_CONFIG_FILES as _PLAYWRIGHT_CONFIG_FILES
+from .tool_configs import RUNNER_CONFIG_FILES as _RUNNER_CONFIG_FILES
 from .tool_configs import TOOL_CONFIG_FILES as _CONFIG_FILES
 
 _NEXTJS_CONVENTION_EXPORTS = NEXTJS_CONVENTION_EXPORTS
@@ -113,6 +113,8 @@ except Exception:
 _ENTRY_PARSER_CACHE: dict[int, Parser] = {}
 _CONFIG_OBJECT_CALLS = frozenset({"defineConfig", "defineProject", "defineWorkspace"})
 _RUNNER_CONFIG_TOOLS = frozenset({"vite", "vitest", "playwright", "tsup"})
+_CONFIG_READERS = _RUNNER_CONFIG_TOOLS | {"jest"}
+_PLAYWRIGHT_TEST_GLOB = "**/*.@(spec|test).?(c|m)[jt]s?(x)"
 _SCRIPT_RUNTIME_TOOLS = frozenset(
     {"node", "bun", "deno", "tsx", "ts-node", "ts-node-esm"}
 )
@@ -174,10 +176,17 @@ def canonical_module_path(path: str, importer: str) -> str:
 
 def resolve_ts_module(source: str, importer: str, monorepo_resolver=None) -> str | None:
     """Resolve an import to a project file, symlinks resolved once here."""
+    if "?" in source or "!" in source:
+        source = _without_loader(source)
     resolved = _resolve_ts_module_spelling(source, importer, monorepo_resolver)
     if resolved is None:
         return None
     return canonical_module_path(resolved, importer)
+
+
+def _without_loader(source: str) -> str:
+    """``./text.js`` of ``raw-loader!./text.js`` and of ``./text.js?raw``."""
+    return source.rpartition("!")[2].partition("?")[0]
 
 
 def _resolve_ts_module_spelling(
@@ -877,7 +886,7 @@ def _is_ts_dev_or_test_root(sf: str) -> bool:
     if "/scripts/" in sf:
         return True
     basename = os.path.basename(sf)
-    if basename in _CONFIG_FILES or basename in _PLAYWRIGHT_CONFIG_FILES:
+    if basename in _CONFIG_FILES or basename in _RUNNER_CONFIG_FILES:
         return True
     return is_dev_convention_file(sf)
 
@@ -1632,6 +1641,80 @@ def _discover_esbuild_config_entries(
     return matches
 
 
+def _playwright_test_files(
+    source: bytes, objects: list, config_dir: str, ts_files: set[str]
+) -> set[str]:
+    """The files below ``testDir`` that ``testMatch`` selects, for the
+    configuration itself and for each of its projects."""
+    projects = [
+        [project]
+        for value in _find_object_path_values(source, objects, ("projects",))
+        if value.type == "array"
+        for project in value.named_children
+        if project.type == "object"
+    ]
+    matches: set[str] = set()
+    for options in (objects, *projects):
+        folder = _playwright_test_folder(source, (options, objects), config_dir)
+        selects = _playwright_file_filter(
+            source,
+            _find_object_path_values(source, options, ("testMatch",))
+            or _find_object_path_values(source, objects, ("testMatch",)),
+        )
+        matches.update(
+            path
+            for path in ts_files
+            if path.startswith(folder + os.sep)
+            and selects(os.path.relpath(path, folder).replace(os.sep, "/"))
+        )
+    return matches
+
+
+def _playwright_test_folder(source: bytes, scopes: tuple[list, list], config_dir: str) -> str:
+    """The first written ``testDir``, else the folder of the configuration."""
+    for scope in scopes:
+        for node in _find_object_path_values(source, scope, ("testDir",)):
+            if literals := _collect_string_literals(source, node):
+                return os.path.realpath(os.path.join(config_dir, literals[0]))
+    return os.path.realpath(config_dir)
+
+
+def _playwright_file_filter(source: bytes, patterns: list):
+    """Whether a path below the test folder is a test file. A ``testMatch``
+    that is not written out may select any file."""
+    nodes = [
+        item
+        for node in patterns
+        for item in (node.named_children if node.type == "array" else [node])
+    ]
+    globs: list[str] = [] if nodes else [_PLAYWRIGHT_TEST_GLOB]
+    expressions = []
+    for node in nodes:
+        if node.type == "string":
+            glob = _string_node_value(source, node) or ""
+            globs += [glob, f"**/{glob}"]
+        elif node.type == "regex" and (expression := _literal_regex(source, node)):
+            expressions.append(expression)
+        else:
+            return lambda _relative: True
+    tests = GlobSet(globs)
+    return lambda relative: (
+        tests.matches(relative) or any(item.search(f"/{relative}") for item in expressions)
+    )
+
+
+def _literal_regex(source: bytes, node):
+    flags_node = node.child_by_field_name("flags")
+    flags = "" if flags_node is None else _node_text(source, flags_node)
+    try:
+        return re.compile(
+            _node_text(source, node.child_by_field_name("pattern")),
+            re.IGNORECASE if "i" in flags else 0,
+        )
+    except re.error:
+        return None
+
+
 def _discover_playwright_config_entries(
     config_path: str, ts_files: set[str]
 ) -> set[str]:
@@ -1644,39 +1727,7 @@ def _discover_playwright_config_entries(
         return set()
 
     config_dir = os.path.dirname(config_path)
-    test_dir = config_dir
-    test_dir_values = _find_object_path_values(source, objects, ("testDir",))
-    for node in test_dir_values:
-        literals = _collect_string_literals(source, node)
-        if literals:
-            test_dir = os.path.normpath(os.path.join(config_dir, literals[0]))
-            break
-
-    matches: set[str] = {
-        real_path
-        for real_path in ts_files
-        if os.path.commonpath([real_path, os.path.realpath(test_dir)])
-        == os.path.realpath(test_dir)
-    }
-
-    pattern_values = _find_object_path_values(source, objects, ("testMatch",))
-    if pattern_values:
-        filtered: set[str] = set()
-        patterns: list[str] = []
-        for node in pattern_values:
-            patterns.extend(_collect_string_literals(source, node))
-        for real_path in matches:
-            relative = os.path.relpath(real_path, os.path.realpath(test_dir)).replace(
-                os.sep, "/"
-            )
-            if any(
-                fnmatch.fnmatch(relative, pattern)
-                or fnmatch.fnmatch(os.path.basename(relative), pattern)
-                for pattern in patterns
-            ):
-                filtered.add(real_path)
-        matches = filtered
-
+    matches = _playwright_test_files(source, objects, config_dir, ts_files)
     matches.update(
         _literal_entries_from_nodes(
             source,
@@ -2112,27 +2163,12 @@ def _iter_entry_discoveries(
 
     default_configs: dict[str, tuple[str, str]] = {}
     for package_root in package_roots:
-        for config_name in _PLAYWRIGHT_CONFIG_FILES | _CONFIG_FILES:
+        for config_name in _RUNNER_CONFIG_FILES | _CONFIG_FILES:
             candidate = os.path.join(str(package_root), config_name)
             if os.path.isfile(candidate):
+                tool = config_name.partition(".")[0]
                 default_configs[os.path.realpath(candidate)] = (
-                    "playwright"
-                    if os.path.basename(candidate) in _PLAYWRIGHT_CONFIG_FILES
-                    else (
-                        "vitest"
-                        if "vitest" in os.path.basename(candidate)
-                        else (
-                            "tsup"
-                            if os.path.basename(candidate).startswith("tsup.config.")
-                            else (
-                                "jest"
-                                if os.path.basename(candidate).startswith(
-                                    "jest.config."
-                                )
-                                else "vite"
-                            )
-                        )
-                    ),
+                    tool if tool in _CONFIG_READERS else "vite",
                     str(package_root),
                 )
 
@@ -3301,7 +3337,7 @@ def _tool_or_test_file(path: str) -> bool:
     basename = os.path.basename(normalized)
     return (
         basename in _CONFIG_FILES
-        or basename in _PLAYWRIGHT_CONFIG_FILES
+        or basename in _RUNNER_CONFIG_FILES
         or _TOOL_CONFIG_NAME_RE.search(basename) is not None
         or normalized.endswith(_TEST_SUFFIXES)
         or "/__tests__/" in normalized

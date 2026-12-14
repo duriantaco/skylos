@@ -60,7 +60,17 @@ import yaml
 from skylos.core.file_discovery import discover_source_files
 from skylos.core.js_ast import call_arguments
 from skylos.deadcode.python_source_proofs import _PythonReferenceProof, _scope_nodes
+from skylos.deadcode.deployed_scripts import CONFIG_SUFFIXES, deployed_files
+from skylos.deadcode.server_page_scripts import (
+    ScriptIndex,
+    directive_files,
+    page_script_files,
+    rails_script_files,
+)
+from skylos.deadcode.server_pages import PAGE_SUFFIXES
 from skylos.core.safe_cache_io import read_text_no_symlink
+
+from .started_files import StartedFiles, names_started_files
 
 _JS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
 _MAX_REFERENCE_FILE_BYTES = 512 * 1024
@@ -100,7 +110,11 @@ _REFERENCE_SUFFIXES = (
     *_TEMPLATE_SUFFIXES,
     *_PYTHON_SUFFIXES,
     *_MARKDOWN_SUFFIXES,
+    *sorted(PAGE_SUFFIXES),
+    ".service",
+    ".tf",
 )
+_PAGE_SUFFIXES = PAGE_SUFFIXES | {".html", ".htm"}
 _MARKDOWN_SHELL_BLOCKS = frozenset(
     {
         "",
@@ -124,7 +138,7 @@ _MARKDOWN_FENCE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})(?P<info>[^`]*)$"
 _MARKDOWN_PROMPTS = ("$ ", "> ", "% ")
 # Extension-less files whose commands run scripts by path.
 _COMMAND_FILE_NAMES = frozenset(
-    {"Makefile", "makefile", "GNUmakefile", "Dockerfile", "Procfile", "justfile"}
+    {".sequelizerc", "Makefile", "makefile", "GNUmakefile", "Dockerfile", "Procfile", "justfile"}
 )
 # Lock files list packages, not the project's own files. ``package.json``
 # entry fields and scripts are resolved by the package-entry discovery, which
@@ -225,32 +239,6 @@ except Exception:  # pragma: no cover - grammar packages ship with skylos
     _TSX_PARSER = None
 
 
-class _FileIndex:
-    """Scanned JS/TS files by name, for resolving references to them."""
-
-    def __init__(self, project_root: str, js_files: set[str]) -> None:
-        self.root = project_root
-        self.by_basename: dict[str, list[tuple[str, str]]] = defaultdict(list)
-        for real_path in js_files:
-            try:
-                relative = os.path.relpath(real_path, project_root)
-            except ValueError:
-                continue
-            relative = relative.replace(os.sep, "/")
-            if relative.startswith("../"):
-                continue
-            self.by_basename[os.path.basename(real_path)].append((relative, real_path))
-
-    def unique_suffix_match(self, suffix: str) -> str | None:
-        basename = suffix.rsplit("/", 1)[-1]
-        matches = [
-            real_path
-            for relative, real_path in self.by_basename.get(basename, ())
-            if relative == suffix or relative.endswith("/" + suffix)
-        ]
-        return matches[0] if len(matches) == 1 else None
-
-
 def _inside(path: str, root: str) -> bool:
     try:
         return os.path.commonpath([path, root]) == root
@@ -272,7 +260,7 @@ def _exact_candidates(base_dir: str, relative: str, has_extension: bool):
 def _resolve_token(
     token: str,
     ref_dir: str,
-    index: _FileIndex,
+    index: ScriptIndex,
     targets: set[str],
     *,
     allow_bare_name: bool,
@@ -1192,7 +1180,7 @@ def _js_path_references(
                         yield "command", tail
             elif tool_config and not _under_non_loading_key(source, node):
                 literal = _static_string(source, node)
-                if literal is not None and "/" in literal:
+                if literal is not None and "/" in literal and not literal.startswith("!"):
                     yield "config", literal
         stack.extend(node.named_children)
 
@@ -1360,6 +1348,57 @@ def _folder_targets(
     return found
 
 
+def _started_files(path: str, source: str, root: str, js_files: set[str]) -> set[str]:
+    reader = _started_reader(path, source, root, js_files)
+    return reader.found if reader is not None else set()
+
+
+def loaded_exports(project_root: str, files) -> set[tuple[str, str]]:
+    """``(export, file)`` of the modules that a library or a cloud loads by a
+    path in the project's own code, ``("*", file)`` when it reads them all."""
+    root = os.path.realpath(project_root)
+    sources = {
+        os.path.realpath(file): str(file)
+        for file in files
+        if str(file).endswith((*_JS_EXTENSIONS, ".py"))
+    }
+    found: set[tuple[str, str]] = set()
+    for path in sorted(sources):
+        if path.endswith(".py"):
+            continue
+        source = read_text_no_symlink(
+            path, max_bytes=_MAX_REFERENCE_FILE_BYTES, encoding="utf-8", errors="ignore"
+        )
+        reader = _started_reader(path, source or "", root, set(sources))
+        if reader is not None:
+            found |= {(name, sources[file]) for name, file in reader.exports}
+    return found
+
+
+def _started_reader(
+    path: str, source: str, root: str, js_files: set[str]
+) -> StartedFiles | None:
+    from .path_values import DiscardedPathValues
+
+    if not names_started_files(path, source):
+        return None
+    source_bytes = source.encode("utf-8")
+    tree = _parse_js(path, source_bytes)
+    if tree is None:
+        return None
+    module_names = path_module_bindings(source_bytes, tree.root_node)
+
+    def is_discarded(node) -> bool:
+        values = DiscardedPathValues(
+            path, source_bytes, tree.root_node, project_root=root, project_files=js_files
+        )
+        return values.discards(node, *module_names)
+
+    reader = StartedFiles(path, source_bytes, root, js_files, is_discarded)
+    reader.read(tree.root_node)
+    return reader
+
+
 def _is_tool_configuration(path: str) -> bool:
     from .conventions import convention_reason
     from .tool_configs import is_tool_config_file
@@ -1397,7 +1436,7 @@ def collect_ts_path_references(
     if not root_path.is_dir():
         return roots, edges
     root = str(root_path)
-    index = _FileIndex(root, js_files)
+    index = ScriptIndex(root, js_files)
     names = _target_names(targets)
 
     # Direct script tags often account for all entrypoints in Python projects.
@@ -1418,8 +1457,17 @@ def collect_ts_path_references(
         if not source:
             continue
         ref_dir = os.path.dirname(os.path.realpath(file_path))
-        if not any(name in source for name in names):
+        if file_path.name == ".sequelizerc":
+            roots |= _started_files(str(file_path), source, root, js_files) & targets
+        if file_path.name != "netlify.toml" and not any(name in source for name in names):
             continue
+        if file_path.suffix.lower() in CONFIG_SUFFIXES:
+            roots |= (
+                deployed_files(file_path, source, root, js_files, _shell_load_paths)
+                & targets
+            )
+        if file_path.suffix.lower() in _PAGE_SUFFIXES:
+            roots |= page_script_files(source, str(file_path), index) & targets
         for text in _reference_texts(file_path, source):
             for token in _tokens(text, names):
                 target = _resolve_token(
@@ -1447,6 +1495,7 @@ def collect_ts_path_references(
     if roots != targets:
         roots.update(_rust_asset_roots(root_path, targets, exclude_folders))
 
+    roots |= rails_script_files(root_path, index, js_files) & targets
     for js_file in sorted(js_files):
         source = read_text_no_symlink(
             js_file,
@@ -1454,7 +1503,14 @@ def collect_ts_path_references(
             encoding="utf-8",
             errors="ignore",
         )
-        if not source or not any(name in source for name in names):
+        for target in directive_files(source or "", js_file, index, js_files) & targets:
+            if target != js_file:
+                edges[target].add(js_file)
+        if not source:
+            continue
+        for target in _started_files(js_file, source, root, js_files) & targets:
+            edges[target].add(js_file)
+        if not any(name in source for name in names):
             continue
         ref_dir = os.path.dirname(js_file)
         source_bytes = source.encode("utf-8")

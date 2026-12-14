@@ -10,7 +10,7 @@ from pathlib import Path
 import tree_sitter_typescript as tsts
 from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
-from skylos.core.js_ast import first_call_argument
+from skylos.core.js_ast import call_arguments, first_call_argument
 from skylos.core.source_encoding import decode_ecmascript_source
 from skylos.visitors.base import Definition
 from skylos.visitors.languages.typescript.eager_effects import (
@@ -568,6 +568,7 @@ class TypeScriptCore:
         self._bundler_plugin_objects: dict[int, bool] = {}
         self._dependency_bindings: set[str] | None = None
         self._path_bindings: tuple[set[str], set[str]] | None = None
+        self._module_patterns = None
         self._class_bases: dict[str, str] | None = None
         self._import_bindings: tuple[set[str], set[str], set[str]] | None = None
 
@@ -1540,6 +1541,9 @@ class TypeScriptCore:
                     "line": src_node.start_point[0] + 1,
                     "import_kind": "import",
                 }
+                if "?" in source_path:
+                    # ``./page.js?raw`` is the text or address of the whole file.
+                    raw_import["consume_all_exports"] = True
                 if _statement_is_type_only(import_stmt):
                     raw_import["type_import"] = True
                 clause = next(
@@ -2328,7 +2332,8 @@ class TypeScriptCore:
                 literal = first_arg.type == "string" and not _inside_type_context(
                     node
                 )
-                for source_path in self._string_sources_from_node(first_arg):
+                found = self._string_sources_from_node(first_arg)
+                for source_path in found:
                     self._append_raw_import(
                         source_path,
                         line,
@@ -2337,6 +2342,8 @@ class TypeScriptCore:
                         call_node=node if literal else None,
                         import_kind="dynamic",
                     )
+                if not found:
+                    self._append_pattern_import(first_arg, line)
                 continue
 
             if (
@@ -2344,7 +2351,8 @@ class TypeScriptCore:
                 and self._get_text(function_node) == "require"
             ):
                 literal = first_arg.type == "string"
-                for source_path in self._string_sources_from_node(first_arg):
+                found = self._string_sources_from_node(first_arg)
+                for source_path in found:
                     self._append_raw_import(
                         source_path,
                         line,
@@ -2352,6 +2360,8 @@ class TypeScriptCore:
                         call_node=node if literal else None,
                         import_kind="require",
                     )
+                if not found:
+                    self._append_pattern_import(first_arg, line)
                 continue
 
             if function_node.type != "member_expression":
@@ -2367,8 +2377,11 @@ class TypeScriptCore:
             if (
                 object_node.type == "identifier"
                 and self._get_text(object_node) == "require"
-                and property_name == "resolve"
+                and property_name in {"context", "resolve"}
             ):
+                if property_name == "context":
+                    self._append_context_import(arguments_node, line)
+                    continue
                 for source_path in self._string_sources_from_node(first_arg):
                     self._append_raw_import(source_path, line, consume_all_exports=True)
                 continue
@@ -2387,8 +2400,52 @@ class TypeScriptCore:
                 options = first_arg.next_named_sibling
                 while options is not None and options.type == "comment":
                     options = options.next_named_sibling
-                for source_path in self._glob_import_sources(first_arg, options):
+                found = self._glob_import_sources(first_arg, options)
+                for source_path in found:
                     self._append_raw_import(source_path, line, consume_all_exports=True)
+                self._append_glob_patterns(first_arg, options, line, bool(found))
+
+    def _append_glob_patterns(self, node, options, line: int, found: bool) -> None:
+        from skylos.deadcode.component_imports import COMPONENT_SUFFIXES
+
+        patterns = self._string_sources_from_node(node)
+        excludes = [value[1:] for value in patterns if value.startswith("!")]
+        for pattern in patterns:
+            if pattern.startswith("!"):
+                continue
+            # The file glob above only enumerates JS and TS. Components are
+            # discovered separately and carry their own script imports.
+            if pattern.endswith(tuple(COMPONENT_SUFFIXES)):
+                if options is not None and re.search(
+                    r"""\bquery['"]?\s*:\s*['"]\?(?:raw|url)\b""", self._get_text(options)
+                ):
+                    continue
+            elif found or pattern.startswith("./"):
+                continue
+            self._append_pattern(
+                {"pattern": pattern, "is_glob": True, "glob_excludes": excludes}, line
+            )
+
+    def _append_pattern_import(self, node, line: int) -> None:
+        """``import(`./pages/${name}.js`)``: the analyzer finds the files."""
+        from .computed_names import ModulePatterns
+
+        if self._module_patterns is None:
+            self._module_patterns = ModulePatterns(self.source, self.root_node)
+        pattern = self._module_patterns.pattern(node)
+        if pattern is not None:
+            self._append_pattern({"pattern": pattern}, line)
+
+    def _append_context_import(self, arguments_node, line: int) -> None:
+        from .computed_names import context_pattern
+
+        found = context_pattern(self.source, call_arguments(arguments_node))
+        if found is not None:
+            self._append_pattern({**found, "is_glob": True}, line)
+
+    def _append_pattern(self, found: dict, line: int) -> None:
+        entry = {"source": found["pattern"], "names": ["*"], "line": line}
+        self.raw_imports.append({**entry, "consume_all_exports": True, **found})
 
     def _build_call_graph(self) -> None:
         self.call_pairs: list[tuple[str, str]] = []

@@ -8,7 +8,7 @@ severity_note: >-
   is MEDIUM), as are Java,
   Kotlin, C# and PHP findings. Python `Markup()`/`mark_safe()` and Go
   `html/template` findings built from request data are CRITICAL.
-languages: [TypeScript/JavaScript, Python, Go, Java, Kotlin, C#, PHP]
+languages: [TypeScript/JavaScript, Python, Go, Java, Kotlin, C#, PHP, Ruby]
 gate:
   full: critical_blocks
   note: >-
@@ -113,8 +113,22 @@ how_skylos_decides:
     and Ktor `respondText()` with an HTML content type in Kotlin, `Html.Raw`,
     `HtmlString` and `MarkupString` in C#, Drupal `Markup::create()` and
     Blade `{!! !!}` in PHP.
+  - >-
+    Java also covers text that a Spring `@ResponseBody`, `@RestController` or
+    `ResponseEntity` handler, or a JAX-RS method, returns as HTML. Spring
+    answers count when the handler declares `text/html`, or declares no type
+    and the returned text itself contains a tag; JAX-RS answers count only
+    with `@Produces` HTML. Plain text, JSON and view names are not reported.
+  - >-
+    Ruby: reports request data that a Rails `render html:` writes after
+    `html_safe` or `raw`. Request data means `params`, `request` and `cookies`
+    in a Rails controller action or a Sinatra route. Skylos follows it through
+    helpers, objects, models, concerns and `before_action` methods of the
+    project. Views (`.erb`) are not read.
 
 source_refs:
+  - path: skylos/visitors/languages/ruby/flow/web_calls.py
+    symbol: "def _render("
   - path: skylos/visitors/languages/typescript/danger.py
     symbol: "_SIMPLE_MAP: dict"
     note: the TypeScript/JavaScript sinks.
@@ -127,6 +141,9 @@ source_refs:
   - path: skylos/rules/danger/danger_web/xss_flow.py
     symbol: "SKY-D226"
     note: the Python check.
+  - path: skylos/visitors/languages/java/html_responses.py
+    symbol: "SKY-D226"
+    note: the Java handlers that return HTML.
   - path: test/test_ts_innerhtml_values.py
     symbol: "def test_inert_or_proven_sanitized_values_are_quiet"
 

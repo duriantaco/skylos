@@ -37,7 +37,7 @@ def _regexp_pattern(checker, callee, args):
         return None
     if checker.source[callee.start_byte : callee.end_byte] != _REGEXP:
         return None
-    if not checker.ctx.is_global("RegExp"):
+    if not checker.ctx.is_global(callee):
         return None
     return args[0]
 

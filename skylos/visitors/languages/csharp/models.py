@@ -26,6 +26,37 @@ XML_READER_POLICY = Rule(
     "XmlReader receives settings that parse DTDs with a URL resolver. "
     "Prohibit DTD processing or keep the XML resolver null.",
 )
+XML_DOCUMENT_RESOLVER = Rule(
+    "SKY-D236",
+    "HIGH",
+    "XmlDocument loads outside data with a URL resolver, so the document can "
+    "read local files and call servers through external entities. Keep "
+    "XmlResolver null.",
+)
+WEAK_MD5 = Rule(
+    "SKY-D207",
+    "MEDIUM",
+    "Weak hash algorithm MD5 protects a password or another secret. Use "
+    "Rfc2898DeriveBytes.Pbkdf2 for passwords and SHA-256 or HMAC otherwise.",
+)
+WEAK_SHA1 = Rule(
+    "SKY-D208",
+    "MEDIUM",
+    "Weak hash algorithm SHA-1 protects a password or another secret. Use "
+    "Rfc2898DeriveBytes.Pbkdf2 for passwords and SHA-256 or HMAC otherwise.",
+)
+TLS_OFF = Rule(
+    "SKY-D210",
+    "HIGH",
+    "The certificate callback accepts every certificate, so anyone on the "
+    "network can pose as the server. Remove it or check the certificate.",
+)
+WEAK_RANDOM = Rule(
+    "SKY-D250",
+    "HIGH",
+    "System.Random makes a password, token or key that can be predicted. Use "
+    "System.Security.Cryptography.RandomNumberGenerator.",
+)
 COMMAND = Rule(
     "SKY-D212",
     "CRITICAL",
@@ -36,7 +67,8 @@ PATH = Rule(
     "SKY-D215",
     "HIGH",
     "Request-controlled path reaches a filesystem API. Join Path.GetFileName(...) "
-    "to a fixed directory or check the full path stays inside it.",
+    "to a fixed directory, or check that Path.GetFullPath(...) starts with that "
+    "directory plus a separator.",
 )
 SSRF = Rule(
     "SKY-D216",
@@ -285,6 +317,7 @@ SQL_COMMAND_TYPES = frozenset(
     {
         "SqlCommand",
         "DbCommand",
+        "IDbCommand",
         "NpgsqlCommand",
         "MySqlCommand",
         "SqliteCommand",

@@ -51,13 +51,17 @@ _PLAIN_TOKEN_RE = re.compile(
     re.DOTALL | re.VERBOSE | re.MULTILINE,
 )
 _RAW_START_RE = re.compile(r'(?<!\$)(?P<dollars>\$*)(?P<quotes>"{3,})')
+_INTERPOLATED_OPENER_RE = re.compile(r'(?:\$@|@\$)"|\$"(?!"")')
+_REGULAR_TEXT_RE = re.compile(r'(?:\\.|\{\{|[^"\\{\n])*')
+_VERBATIM_TEXT_RE = re.compile(r'(?:""|\{\{|[^"{])*')
 _MAX_RAW_NESTING = 32
+_DEPTH_STEPS = {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}
 # ``@event`` is the name ``event``.
 _VERBATIM_NAME_RE = re.compile(r"(?<!\w)@(?=[A-Za-z_])")
 
 
 @dataclass(frozen=True)
-class _RawTokenMatch:
+class _ScannedToken:
     source: str
     begin: int
     finish: int
@@ -72,7 +76,11 @@ class _RawTokenMatch:
         return self.finish
 
 
-_TokenMatch = re.Match[str] | _RawTokenMatch
+class _RawTokenMatch(_ScannedToken):
+    """A raw string literal, whose interpolation holes are never recovered."""
+
+
+_TokenMatch = re.Match[str] | _ScannedToken
 
 
 class _CSharpTokenPattern:
@@ -95,8 +103,9 @@ class _CSharpTokenPattern:
                 yield _RawTokenMatch(source, raw.start(), end)
                 position = end
             elif plain is not None:
-                yield plain
-                position = plain.end()
+                token = _whole_token(source, plain)
+                yield token
+                position = token.end()
             else:
                 break
 
@@ -131,27 +140,61 @@ def _raw_literal_end(source: str, opener: re.Match[str], nesting: int = 0) -> in
     return len(source)
 
 
+def _whole_token(source: str, plain: re.Match[str], nesting: int = 0) -> _TokenMatch:
+    """Extend ``$"{row["id"]}"`` past the quotes inside its holes."""
+    literal = interpolated_literal(source, plain.start(), nesting)
+    if literal is None:
+        return plain
+    return _ScannedToken(source, plain.start(), literal[0])
+
+
+def interpolated_literal(
+    source: str, start: int, nesting: int = 0
+) -> tuple[int, tuple[tuple[int, int], ...]] | None:
+    """End offset and hole spans of the ``$"..."`` literal that begins at
+    ``start``; None when no closed interpolated literal begins there."""
+    opener = _INTERPOLATED_OPENER_RE.match(source, start)
+    if opener is None or nesting >= _MAX_RAW_NESTING:
+        return None
+    text = _VERBATIM_TEXT_RE if "@" in opener.group() else _REGULAR_TEXT_RE
+    holes: list[tuple[int, int]] = []
+    index = text.match(source, opener.end()).end()
+    while source.startswith("{", index):
+        close = _interpolation_end(source, index + 1, 1, nesting + 1)
+        holes.append((index + 1, close - 1))
+        index = text.match(source, close).end()
+    if not source.startswith('"', index):
+        return None
+    return index + 1, tuple(holes)
+
+
 def _interpolation_end(source: str, start: int, brace_count: int, nesting: int) -> int:
+    closing = "}" * brace_count
     depth = 0
     index = start
     while index < len(source):
-        raw = _RAW_START_RE.match(source, index)
-        if raw is not None:
-            index = _raw_literal_end(source, raw, nesting)
+        literal_end = _literal_end(source, index, nesting)
+        if literal_end > index:
+            index = literal_end
             continue
-        plain = _PLAIN_TOKEN_RE.match(source, index)
-        if plain is not None:
-            index = plain.end()
-            continue
-        if source[index] == "{":
-            depth += 1
-        elif source[index] == "}":
-            if depth == 0 and source.startswith("}" * brace_count, index):
-                return index + brace_count
-            if depth:
-                depth -= 1
+        if depth == 0 and source[index] in "}:":
+            # Only a format such as ``{day:dd'/'MM}`` follows an outer colon.
+            close = source.find(closing, index)
+            return close + brace_count if close >= 0 else len(source)
+        depth = max(depth + _DEPTH_STEPS.get(source[index], 0), 0)
         index += 1
     return len(source)
+
+
+def _literal_end(source: str, index: int, nesting: int) -> int:
+    """End of the comment or literal at ``index``, or ``index`` for code."""
+    raw = _RAW_START_RE.match(source, index)
+    if raw is not None:
+        return _raw_literal_end(source, raw, nesting)
+    plain = _PLAIN_TOKEN_RE.match(source, index)
+    if plain is None:
+        return index
+    return _whole_token(source, plain, nesting).end()
 
 
 def matching_brace(text: str, open_brace: int) -> int:

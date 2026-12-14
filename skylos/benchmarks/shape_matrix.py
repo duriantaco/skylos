@@ -113,7 +113,9 @@ def _definition_source(matrix, use, shape, lines) -> str:
 def write_programs(matrix: dict[str, Any], folder: Path) -> dict[str, str]:
     """Write one program per cell and return ``{relative path: cell}``."""
     for name, content in matrix["extra_files"].items():
-        (folder / name).write_text(content, encoding="utf-8")
+        target = folder / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
     paths = {}
     cells = _cells(matrix)
     for cell, (use, shape) in cells.items():

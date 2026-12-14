@@ -12,6 +12,7 @@ except ImportError:
 
 from skylos.visitors.base import Definition
 
+from .quoted_names import attribute_paths
 from .syntax import parse_rust_source
 
 try:
@@ -24,7 +25,14 @@ except Exception:
 _PARSER_CACHE: dict[int, Parser] = {}
 
 _FFI_LINK_ATTRS = frozenset(
-    {"no_mangle", "export_name", "used", "link_section", "linkage"}
+    {
+        "export_name",
+        "global_allocator",
+        "link_section",
+        "linkage",
+        "no_mangle",
+        "used",
+    }
 )
 
 _TYPE_ITEM_TYPES = {
@@ -46,9 +54,6 @@ _DEF_CONTAINER_TYPES = {
 
 _IMPLICIT_ENTRYPOINTS = {"main"}
 
-_ATTR_PATH_REF_RE = re.compile(
-    r'(?:default|serialize_with|deserialize_with|with)\s*=\s*"([A-Za-z_][A-Za-z0-9_:]*)"'
-)
 _RUST_KEYWORDS = {
     "as",
     "async",
@@ -557,26 +562,20 @@ class RustCore:
                         attr.start_byte + text.find(name),
                         current_callable=current_callable,
                     )
-            if text.startswith("#[serde") or (
-                text.startswith("#[cfg_attr") and "serde" in text
-            ):
-                # Also `#[cfg_attr(feature = "full", serde(with = "LtreeDef"))]`.
-                for path in _ATTR_PATH_REF_RE.findall(text):
-                    self._add_ref(
-                        path,
-                        attr.start_byte + text.find(path),
-                        current_callable=current_callable,
-                        preserve_qualified=True,
-                    )
-                    if "::" not in path:
-                        # `default = "f"` names `f` in this scope, so it also
-                        # reaches an imported `f`'s qualified target.
-                        self._add_ref(
-                            path,
-                            attr.start_byte + text.find(path),
-                            current_callable=current_callable,
-                        )
+            for path in attribute_paths(text):
+                self._add_quoted_ref(
+                    path, attr.start_byte + text.find(path), current_callable
+                )
             self._add_attribute_expression_refs(attr, current_callable=current_callable)
+
+    def _add_quoted_ref(
+        self, path: str, start: int, current_callable: str | None
+    ) -> None:
+        """A path in an attribute string reads its first name from this scope."""
+        self._add_ref(
+            path, start, current_callable=current_callable, preserve_qualified=True
+        )
+        self._add_ref(path.partition("::")[0], start, current_callable=current_callable)
 
     def _add_attribute_expression_refs(
         self, attr, *, current_callable: str | None
@@ -872,13 +871,13 @@ class RustCore:
         """`write!(buffer, ..)` calls `buffer.write_fmt(..)`: `write_fmt@io`
         for a byte buffer, `write_fmt@fmt` for a String, nothing for a local
         type's inherent `write_fmt`, else `write_fmt`."""
-        if self._semantic_import_uses is None:
-            from .import_uses import SemanticImportUses
+        from .import_uses import SemanticImportUses, token_groups
 
+        if self._semantic_import_uses is None:
             self._semantic_import_uses = SemanticImportUses(self)
         uses = self._semantic_import_uses
         tree = self._child_by_type(node, "token_tree")
-        groups = uses._groups(tree) if tree is not None else []
+        groups = token_groups(tree) if tree is not None else []
         target = [
             token
             for token in (groups[0] if groups else ())
@@ -1747,6 +1746,7 @@ class RustCore:
             if not name:
                 attrs = []
                 continue
+            self._add_attr_refs(attrs, current_callable=None)
             qualified = f"{current_type}.{name}"
             d = Definition(
                 qualified, "method", self.file_path, name_node.start_point[0] + 1
@@ -2053,8 +2053,8 @@ class RustCore:
                 self._semantic_import_uses = SemanticImportUses(self)
             if self._semantic_import_uses.conditional_attribute_used(
                 node, local_name, attrs
-            ) or self._semantic_import_uses.writer_macro_used(
-                node, source, original_name
+            ) or self._semantic_import_uses.import_used_by_macro(
+                node, source, original_name, local_name
             ):
                 d.references = max(d.references, 1)
             if self._external_trait_import_is_used(

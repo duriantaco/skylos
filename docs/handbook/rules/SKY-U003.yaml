@@ -8,7 +8,7 @@ severity_note: >-
   score from 0 to 100 decides whether they are listed (60 or more by
   default): 100 for a local variable, at most 90 for a public module-level
   name and 80 for a class attribute.
-languages: [Python, TypeScript/JavaScript (top-level declarations), PHP (properties), C# (fields), Swift (private properties), Dart]
+languages: [Python, TypeScript/JavaScript (top-level declarations), PHP (properties), C# (fields), Java (private fields), Swift (private properties), Kotlin (private properties), Dart]
 gate:
   full: counted
   note: >-
@@ -107,8 +107,16 @@ how_skylos_decides:
     target is a definition: module-level names, class attributes and local
     variables. In TypeScript and JavaScript only top-level `const`, `let`
     and `var` declarations count (a top-level arrow function counts as a
-    function); PHP properties, C# fields, Dart variables and Swift private
-    properties are read too.
+    function); PHP properties, C# fields, Dart variables and Swift and
+    Kotlin private properties are read too.
+  - >-
+    In Java only private fields are checked, since other code can read the
+    rest. A field is reported when nothing in its file names it, it has no
+    annotation, its initial value has no side effect and no string contains
+    its name. Instance fields count only in classes a container creates
+    (`@Service`, `@Component` and similar) or that have a `main` method,
+    because a serializer can read the fields of any other object. Fields that
+    are only assigned are kept.
   - >-
     Never reports `_`, or a local variable of a function that calls
     `locals()`, `vars()` with no argument, `eval`, `exec` or reads its own
@@ -151,6 +159,9 @@ source_refs:
     note: Python model fields and ORM declarations.
   - path: skylos/visitors/base.py
     symbol: "def _reads_locals_dynamically(node: ast.Call)"
+  - path: skylos/visitors/languages/java/unused_names.py
+    symbol: "def _is_unused_field("
+    note: private Java fields.
   - path: skylos/visitors/languages/typescript/core.py
     symbol: "elif self._is_top_level(node):"
     note: only top-level TypeScript and JavaScript variables.

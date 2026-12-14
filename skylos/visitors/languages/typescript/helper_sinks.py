@@ -9,21 +9,20 @@ helper by reusing `express_taint`'s full taint/sanitizer/sink engine.
 from __future__ import annotations
 
 import os
-import re
 from collections import OrderedDict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from skylos.core.source_encoding import read_ecmascript_source_no_symlink
 
-from ._helper_targets import (
-    export_alias,
-    export_route,
-    resolve_this_field_binding,
-    runtime_export,
-)
+from ._helper_declarations import ProjectCallable, resolve_callable
+from ._helper_targets import export_route, resolve_this_field_binding
 from .core import TypeScriptCore
 from .js_module_names import unwrap
+from .local_helpers import local_callable, passed_value
+from .member_lookup import node_text
+from .parameter_labels import PARAMETER, field_label, field_of, is_parameter
+from .parameter_seeds import ParameterSeed, parameter_seeds
 from .project_helpers import _is_project_module, _resolve, nearest_project_root
 
 _MAX_FILE_BYTES = 256 * 1024
@@ -31,29 +30,7 @@ _CACHE_LIMIT = 256
 _MAX_DEPTH = 4
 _BARREL_DEPTH = 3
 _BARREL_WORK_LIMIT = 256
-_PARAM_PREFIX = "@param#"
-_FUNC_TYPES = frozenset(
-    {
-        "arrow_function",
-        "function_declaration",
-        "function_expression",
-        "function",
-        "generator_function",
-        "generator_function_declaration",
-    }
-)
-_CLASS_TYPES = frozenset({"class_declaration", "abstract_class_declaration", "class"})
-_DEFAULT_EXPORT = "default"
 _IDENT = "identifier"
-_PARAM_LABEL = re.compile(r"@param#([0-9]+)")
-
-
-@dataclass(frozen=True, slots=True)
-class _Callable:
-    module: str
-    exported: str
-    method: str | None = None
-    instance: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,180 +52,20 @@ class HelperSinkSummary:
     helper_file: str
     helper_line: int
     helper_name: str
+    param_field: str | None
+    node: object = field(compare=False, repr=False)
+    request_label: str | None = None
 
 
-def _node_text(source: bytes, node) -> str:
-    return source[node.start_byte : node.end_byte].decode("utf-8", "replace")
+@dataclass(frozen=True, slots=True)
+class _HandedOn:
+    """Positions where a handler passes its request or response object."""
+
+    requests: tuple[tuple[int, str], ...] = ()
+    responses: frozenset[int] = frozenset()
 
 
-def _record_object_pattern_seeds(
-    pat, idx: int, source: bytes, seeds: dict[str, int]
-) -> None:
-    for prop in pat.named_children:
-        if prop.type == "shorthand_property_identifier_pattern":
-            seeds[_node_text(source, prop)] = idx
-        elif prop.type == "pair_pattern":
-            val = prop.child_by_field_name("value")
-            if val is not None and val.type == _IDENT:
-                seeds[_node_text(source, val)] = idx
-
-
-def _extract_param_seeds(fn_node, source: bytes) -> dict[str, int]:
-    """Map parameter identifier names (including 1-level destructuring) -> positional index."""
-    single = fn_node.child_by_field_name("parameter")
-    if single is not None:
-        return {_node_text(source, single): 0} if single.type == _IDENT else {}
-    params = fn_node.child_by_field_name("parameters")
-    if params is None:
-        return {}
-    seeds: dict[str, int] = {}
-    for idx, child in enumerate(params.named_children):
-        pat = (
-            child.child_by_field_name("pattern")
-            if child.type in {"required_parameter", "optional_parameter"}
-            else child
-        )
-        if pat is None:
-            continue
-        if pat.type == _IDENT:
-            seeds[_node_text(source, pat)] = idx
-        elif pat.type == "object_pattern":
-            _record_object_pattern_seeds(pat, idx, source, seeds)
-    return seeds
-
-
-def _member_callable(member, method_name: str, source: bytes):
-    if member.type == "method_definition":
-        name = member.child_by_field_name("name")
-        return (
-            member
-            if (name is not None and _node_text(source, name) == method_name)
-            else None
-        )
-    if member.type == "public_field_definition":
-        name = member.child_by_field_name("name")
-        val = member.child_by_field_name("value")
-        is_fn = val is not None and val.type in _FUNC_TYPES
-        return (
-            val
-            if (is_fn and name is not None and _node_text(source, name) == method_name)
-            else None
-        )
-    return None
-
-
-def _find_class_method(class_node, method_name: str, source: bytes, *, instance: bool):
-    body = class_node.child_by_field_name("body")
-    if body is None:
-        return None
-    for member in reversed(body.named_children):
-        static = any(child.type == "static" for child in member.children)
-        if static == instance:
-            continue
-        hit = _member_callable(member, method_name, source)
-        if hit is not None:
-            return hit
-    return None
-
-
-def _find_object_method(obj_node, method_name: str, source: bytes):
-    for child in obj_node.named_children:
-        if child.type == "method_definition":
-            name = child.child_by_field_name("name")
-            if name is not None and _node_text(source, name) == method_name:
-                return child
-        elif child.type == "pair":
-            key = child.child_by_field_name("key")
-            val = child.child_by_field_name("value")
-            if (
-                key is not None
-                and _node_text(source, key).strip("'\"`") == method_name
-                and val is not None
-                and val.type in _FUNC_TYPES
-            ):
-                return val
-    return None
-
-
-def _var_decl_value(decl_node, source: bytes, export_name: str):
-    for decl in decl_node.named_children:
-        if decl.type != "variable_declarator":
-            continue
-        name = decl.child_by_field_name("name")
-        if name is not None and _node_text(source, name) == export_name:
-            return decl.child_by_field_name("value")
-    return None
-
-
-def _unwrap_export_decl(child):
-    if child.type != "export_statement":
-        return child, False
-    is_default = any(tok.type == _DEFAULT_EXPORT for tok in child.children)
-    node = child.child_by_field_name("declaration") or child.child_by_field_name(
-        "value"
-    )
-    return node, is_default
-
-
-def _match_top_level_decl(child, source: bytes, name: str, *, local: bool = False):
-    node, is_default = _unwrap_export_decl(child)
-    if node is None:
-        return None
-    if is_default and not local:
-        return node if name == _DEFAULT_EXPORT else None
-    if node.type in {
-        "function_declaration",
-        "generator_function_declaration",
-        *_CLASS_TYPES,
-    }:
-        declared = node.child_by_field_name("name")
-        return (
-            node
-            if declared is not None and _node_text(source, declared) == name
-            else None
-        )
-    if node.type in {"lexical_declaration", "variable_declaration"}:
-        return _var_decl_value(node, source, name)
-    return None
-
-
-def _exported_decl_node(root, source: bytes, export_name: str):
-    """Find a locally defined runtime export, including a local export alias."""
-    local = None
-    for child in root.named_children:
-        if (
-            not runtime_export(child, source)
-            or child.child_by_field_name("source") is not None
-        ):
-            continue
-        hit = _match_top_level_decl(child, source, export_name)
-        if hit is not None and hit.type != _IDENT:
-            return hit
-        alias = export_alias(child, source, export_name) if hit is None else hit
-        if alias is not None:
-            local = _node_text(source, alias)
-    return _local_declaration(root, source, local) if local is not None else None
-
-
-def _local_declaration(root, source: bytes, local: str):
-    for child in root.named_children:
-        hit = _match_top_level_decl(child, source, local, local=True)
-        if hit is not None:
-            return hit
-    return None
-
-
-def _resolve_target_callable(root, source: bytes, target: _Callable):
-    decl = unwrap(_exported_decl_node(root, source, target.exported))
-    if decl is None:
-        return None
-    if target.method is None:
-        return decl if decl.type in _FUNC_TYPES else None
-    if decl.type in _CLASS_TYPES:
-        return _find_class_method(decl, target.method, source, instance=target.instance)
-    if decl.type == "object" and not target.instance:
-        return _find_object_method(decl, target.method, source)
-    return None
+_NOTHING_HANDED_ON = _HandedOn()
 
 
 class HelperSinkAnalysis:
@@ -294,18 +111,37 @@ class HelperSinkAnalysis:
         ctx.helper_sinks = self
         return ctx
 
-    def summaries(self, importer: str, target: _Callable, ancestry: tuple):
+    def summaries(
+        self,
+        importer: str,
+        target: ProjectCallable,
+        ancestry: tuple,
+        handed: _HandedOn = _NOTHING_HANDED_ON,
+    ):
         if len(ancestry) >= _MAX_DEPTH:
             return ()
         path = self.resolve(importer, target.module)
         if path is None:
             return ()
-        identity = (path, target.exported, target.method, target.instance)
+        identity = (path, target.exported, target.method, target.instance, handed)
         if identity in ancestry:
             return ()
         chain = (*ancestry, identity)
+        return self._cached(chain, lambda: self._summaries(path, target, chain, handed))
+
+    def local_summaries(self, ctx, function, name: str, ancestry: tuple, handed):
+        """Like ``summaries``, for a function of the calling file itself."""
+        identity = (os.path.realpath(ctx.file_path), function.start_byte, handed)
+        if len(ancestry) >= _MAX_DEPTH or identity in ancestry:
+            return ()
+        chain = (*ancestry, identity)
+        return self._cached(
+            chain, lambda: _summarize_callable(ctx, function, name, chain, handed)
+        )
+
+    def _cached(self, chain: tuple, summarise):
         if chain not in self.cache:
-            self.cache[chain] = self._summaries(path, target, chain)
+            self.cache[chain] = summarise()
         self.cache.move_to_end(chain)
         result = self.cache[chain]
         if len(self.cache) > _CACHE_LIMIT:
@@ -321,7 +157,10 @@ class HelperSinkAnalysis:
         route = export_route(ctx.root, ctx.module_names, exported)
         if route.local is not None:
             return _ExportBinding(path, route.local, exported, depth), ()
-        return None, route.hops
+        found = None if route.hops else ctx.commonjs.find(exported)
+        if found is not None and found.hop is None:
+            return _ExportBinding(path, exported, exported, depth), ()
+        return None, route.hops if found is None else (found.hop,)
 
     def _enqueue_exports(self, path, hops, depth, seen, pending) -> bool:
         for module, exported in hops:
@@ -368,78 +207,142 @@ class HelperSinkAnalysis:
             self.exports.popitem(last=False)
         return self.exports[key]
 
-    def _resolve_across_barrels(self, path: str, target: _Callable):
+    def _resolve_across_barrels(self, path: str, target: ProjectCallable):
         binding = self._cached_export(path, target.exported)
         if binding is not None and binding.local is None and target.method is not None:
             binding = self._cached_export(binding.path, target.method, binding.depth)
-            target = _Callable(target.module, target.method)
+            target = ProjectCallable(target.module, target.method)
         if binding is None or binding.exported is None:
             return None, None
         ctx = self.context(binding.path)
         if ctx is None:
             return None, None
-        resolved = _Callable(
+        resolved = ProjectCallable(
             target.module, binding.exported, target.method, target.instance
         )
-        return ctx, _resolve_target_callable(ctx.root, ctx.source, resolved)
+        return ctx, resolve_callable(ctx, resolved)
 
-    def _summaries(self, path: str, target: _Callable, ancestry: tuple):
+    def function(self, importer: str, target: ProjectCallable):
+        """``(file context, function node)`` of an imported project function."""
+        if not _is_project_module(target.module):
+            return None, None
+        path = self.resolve(importer, target.module)
+        if path is None:
+            return None, None
+        return self._resolve_across_barrels(path, target)
+
+    def _summaries(self, path: str, target: ProjectCallable, ancestry: tuple, handed):
         ctx, fn = self._resolve_across_barrels(path, target)
         if ctx is None or fn is None:
             return ()
         label = (
             f"{target.exported}.{target.method}" if target.method else target.exported
         )
-        return _summarize_callable(ctx, fn, label, ancestry)
+        return _summarize_callable(ctx, fn, label, ancestry, handed)
+
+
+@dataclass(frozen=True, slots=True)
+class _HandlerObjects:
+    """Parameter names that hold the caller's request and response."""
+
+    requests: dict[str, str]
+    responses: set[str]
+
+    @classmethod
+    def named(cls, seeds, handed: _HandedOn):
+        requests = dict(handed.requests)
+        whole = [seed for seed in seeds if seed.field is None]
+        return cls(
+            {s.name: requests[s.index] for s in whole if s.index in requests},
+            {s.name for s in whole if s.index in handed.responses},
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _Helper:
+    """One project function, read for the sinks its parameters reach."""
+
+    ctx: object
+    function: object
+    label: str
+    ancestry: tuple
+    objects: _HandlerObjects
 
 
 def _summarize_callable(
-    ctx, fn_node, helper_label: str, ancestry: tuple
+    ctx, fn_node, helper_label: str, ancestry: tuple, handed: _HandedOn
 ) -> tuple[HelperSinkSummary, ...]:
-    seeds = _extract_param_seeds(fn_node, ctx.source)
-    if not seeds:
-        return ()
+    """The sinks each parameter reaches. One parameter is followed at a time,
+    so every item names the argument that a caller has to answer for."""
+    seeds = list(parameter_seeds(fn_node, ctx.source))
+    objects = _HandlerObjects.named(seeds, handed)
+    helper = _Helper(ctx, fn_node, helper_label, ancestry, objects)
+    recorded = [item for seed in seeds for item in _sinks_of(helper, seed)]
+    for seed in _request_seeds(helper, seeds):
+        recorded.extend(_sinks_of(helper, seed))
+    return tuple(recorded)
+
+
+def _request_seeds(helper: _Helper, seeds) -> list[ParameterSeed]:
+    """Parameters that are the request object itself. A function that is
+    recognised as a handler already is reported where it stands."""
+    from .express_taint import _handler_spec
+
+    requests = helper.objects.requests
+    if not requests or _handler_spec(helper.ctx, helper.function) is not None:
+        return []
+    return [
+        replace(seed, is_request=True)
+        for seed in seeds
+        if seed.field is None and seed.name in requests
+    ]
+
+
+def _sinks_of(helper: _Helper, seed: ParameterSeed) -> list[HelperSinkSummary]:
     from .express_taint import TEXT, _HandlerSpec, _HandlerTaint, _SinkChecker, _Taint
 
-    spec = _HandlerSpec(
-        func=fn_node,
-        framework="helper",
-        seeded={
-            name: _Taint(f"{_PARAM_PREFIX}{idx}", TEXT) for name, idx in seeds.items()
-        },
-    )
-    taint = _HandlerTaint(ctx, spec)
     recorded: list[HelperSinkSummary] = []
 
     class _SummaryChecker(_SinkChecker):
         def _report(self, *report_args):
             node, rule_id, severity, _msg, _expr, label, kind, sink, guard = report_args
-            idx = _param_index_from_label(label)
-            if idx is not None:
+            if seed.is_request or is_parameter(label):
                 recorded.append(
                     HelperSinkSummary(
-                        param_idx=idx,
+                        param_idx=seed.index,
                         rule_id=rule_id,
                         severity=severity,
                         kind=kind,
                         sink=sink,
                         guard=guard,
-                        helper_file=ctx.file_path,
+                        helper_file=helper.ctx.file_path,
                         helper_line=node.start_point[0] + 1,
-                        helper_name=helper_label,
+                        helper_name=helper.label,
+                        param_field=seed.field or field_of(label),
+                        node=node,
+                        request_label=label if seed.is_request else None,
                     )
                 )
 
-    _SummaryChecker(ctx, taint, ctx.file_path, helper_ancestry=ancestry).run()
-    return tuple(recorded)
+    spec = _HandlerSpec(
+        func=helper.function,
+        framework="helper",
+        request_names=dict(helper.objects.requests),
+        response_names=set(helper.objects.responses),
+    )
+    if not seed.is_request:
+        spec.seeded[seed.name] = _Taint(PARAMETER, TEXT)
+    ctx = helper.ctx
+    _SummaryChecker(
+        ctx,
+        _HandlerTaint(ctx, spec),
+        ctx.file_path,
+        helper_ancestry=helper.ancestry,
+    ).run()
+    return recorded
 
 
-def _param_index_from_label(label: str) -> int | None:
-    match = _PARAM_LABEL.search(label) if label else None
-    return int(match[1]) if match is not None else None
-
-
-def _resolve_ctor_member(names, obj, method: str) -> _Callable | None:
+def _resolve_ctor_member(names, obj, method: str) -> ProjectCallable | None:
     bound = unwrap(names.bound_value(obj)) if obj.type == _IDENT else obj
     if bound is None or bound.type != "new_expression":
         return None
@@ -451,69 +354,178 @@ def _resolve_ctor_member(names, obj, method: str) -> _Callable | None:
         if ctor.type == _IDENT
         else names.invoked_member(ctor)
     )
-    return _Callable(*imported, method, instance=True) if imported is not None else None
+    return ProjectCallable(*imported, method, instance=True) if imported is not None else None
 
 
-def _resolve_member_callee(checker, names, callee) -> _Callable | None:
+def _resolve_member_callee(checker, names, callee) -> ProjectCallable | None:
     obj = unwrap(callee.child_by_field_name("object"))
     prop = callee.child_by_field_name("property")
     if obj is None or prop is None:
         return None
-    method = _node_text(checker.source, prop)
+    method = node_text(checker.source, prop)
     binding = names.import_binding(obj) if obj.type == _IDENT else None
     if binding is not None:
         return (
-            _Callable(binding[0], method)
+            ProjectCallable(binding[0], method)
             if binding[1] == "*"
-            else _Callable(*binding, method)
+            else ProjectCallable(*binding, method)
         )
     di_binding = resolve_this_field_binding(names, obj, checker.source)
     if di_binding is not None:
-        return _Callable(*di_binding, method, instance=True)
+        return ProjectCallable(*di_binding, method, instance=True)
     return _resolve_ctor_member(names, obj, method)
 
 
-def _resolve_callee_target(checker, callee) -> _Callable | None:
+def _resolve_callee_target(checker, callee) -> ProjectCallable | None:
     names = checker.ctx.module_names
     if callee.type == _IDENT:
         binding = names.import_binding(callee)
-        return _Callable(*binding) if binding is not None else None
+        return ProjectCallable(*binding) if binding is not None else None
     if callee.type == "member_expression":
         return _resolve_member_callee(checker, names, callee)
     return None
 
 
+def _tainted_arguments(checker, args) -> dict[int, object]:
+    """Arguments with request data, up to a spread that hides the positions."""
+    tainted = {}
+    for index, arg in enumerate(args):
+        if arg.type == "spread_element":
+            break
+        if checker.taint.taint(arg, "raw") is not None:
+            tainted[index] = arg
+    return tainted
+
+
+def _handed_on(checker, args) -> _HandedOn:
+    requests = {}
+    responses = set()
+    for index, arg in enumerate(args):
+        if arg.type == "spread_element":
+            break
+        framework = checker.taint._request_object(arg)
+        if framework is not None:
+            requests[index] = framework
+        if (
+            arg.type == _IDENT
+            and node_text(checker.source, arg) in checker.taint.spec.response_names
+        ):
+            responses.add(index)
+    return _HandedOn(tuple(requests.items()), frozenset(responses))
+
+
 def check_project_helper_sink(checker, node, callee, args) -> None:
-    """Propagate request taint through imported project functions and class methods."""
-    importer = checker.file_path
-    if not importer or not checker.ctx.imports:
+    """Propagate request taint through project functions and class methods."""
+    if not checker.file_path:
+        return
+    passed = _tainted_arguments(checker, args)
+    handed = _handed_on(checker, args)
+    if not passed and not handed.requests:
+        return
+    passed.update({index: args[index] for index, _ in handed.requests})
+    local = local_callable(checker.ctx, callee)
+    if local is not None:
+        _check_local_helper(checker, node, local, passed, handed)
         return
     resolved = _resolve_callee_target(checker, callee)
     if resolved is None or not _is_project_module(resolved.module):
         return
     summaries = checker.ctx.helper_sinks.summaries(
-        importer, resolved, checker.helper_ancestry
+        checker.file_path, resolved, checker.helper_ancestry, handed
     )
+    for reach in _reached(checker, node, summaries, passed):
+        item = reach.item
+        place = f"{Path(item.helper_file).name}:{item.helper_name}()"
+        message = (
+            f"Request data reaches {item.sink} via {place} (line {item.helper_line})."
+        )
+        _report_helper(checker, node, reach, message, place)
+
+
+def _check_local_helper(checker, node, local, passed, handed) -> None:
+    """The dangerous line is in this file, so the finding is put there."""
+    function, name = local
+    summaries = checker.ctx.helper_sinks.local_summaries(
+        checker.ctx, function, name, checker.helper_ancestry, handed
+    )
+    for reach in _reached(checker, node, summaries, passed):
+        message = (
+            f"Request data reaches {reach.item.sink} through {name}(), "
+            f"called on line {node.start_point[0] + 1}."
+        )
+        _report_helper(checker, reach.item.node, reach, message, f"{name}()")
+
+
+@dataclass(frozen=True, slots=True)
+class _Reach:
+    """An argument of a call that gets to a sink of the called function."""
+
+    item: HelperSinkSummary
+    arg: object
+    label: str
+
+
+def _reached(checker, node, summaries, passed):
     for item in summaries:
-        if item.param_idx >= len(args):
+        arg = passed.get(item.param_idx)
+        if arg is None:
             continue
-        arg = args[item.param_idx]
-        found = checker._unguarded(arg, item.kind, node)
-        if found is None:
-            continue
-        helper_base = Path(item.helper_file).name
-        msg = (
-            f"Request data reaches {item.sink} via "
-            f"{helper_base}:{item.helper_name}() (line {item.helper_line})."
+        reach = (
+            _argument_reach(checker, node, item, arg)
+            if item.request_label is None
+            else _request_reach(checker, node, item, arg)
         )
-        checker._report(
-            node,
-            item.rule_id,
-            item.severity,
-            msg,
-            arg,
-            found.label,
-            item.kind,
-            f"{helper_base}:{item.helper_name}() -> {item.sink}",
-            item.guard,
-        )
+        if reach is not None:
+            yield reach
+
+
+def _request_reach(checker, node, item, request) -> _Reach | None:
+    if _request_is_checked(checker, request, node):
+        return None
+    return _Reach(item, request, item.request_label)
+
+
+def _argument_reach(checker, node, item, whole) -> _Reach | None:
+    from .express_taint import is_stored_upload
+
+    arg = passed_value(checker.ctx, whole, item.param_field)
+    if arg is None or _target_is_fixed(checker, arg, item.kind):
+        return None
+    field = item.param_field if arg is whole else None
+    found = checker._unguarded(arg, item.kind, node)
+    if found is None or is_stored_upload(found, field, item.kind):
+        return None
+    return _Reach(item, arg, field_label(found.label, field))
+
+
+def _request_is_checked(checker, request, node) -> bool:
+    """The handler looked at a field of the request before it passed it on."""
+    prefix = f"{node_text(checker.source, request)}."
+    return any(
+        fact.subject.startswith(prefix) for fact in checker.taint.facts_at(node)
+    )
+
+
+def _target_is_fixed(checker, arg, kind: str) -> bool:
+    """``load('https://api.example.com/' + name)``."""
+    from .express_taint import _fixed_host_prefix, safe_redirect_prefix
+
+    prefix = checker.taint.static_prefix(arg)
+    if kind == "redirect":
+        return safe_redirect_prefix(prefix)
+    return kind == "ssrf" and _fixed_host_prefix(prefix)
+
+
+def _report_helper(checker, node, reach: _Reach, message: str, place: str) -> None:
+    item = reach.item
+    checker._report(
+        node,
+        item.rule_id,
+        item.severity,
+        message,
+        reach.arg,
+        reach.label,
+        item.kind,
+        f"{place} -> {item.sink}",
+        item.guard,
+    )

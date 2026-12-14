@@ -1,6 +1,7 @@
 import ast
 from pathlib import Path
 
+from skylos.rules.danger.checked_annotations import CHOICE, SCALAR
 from skylos.rules.danger.constant_refutation import refutation_enabled
 from skylos.rules.danger.module_namespace import (
     attribute_write_names,
@@ -8,15 +9,24 @@ from skylos.rules.danger.module_namespace import (
     module_rebinding,
 )
 from skylos.rules.danger.import_proof import provider_binding_is_stable
+from skylos.rules.danger.route_parameter_types import route_parameter_types
 
 # ``bleach.linkify`` only adds links and ``cgi.escape`` leaves quotes alone,
 # so neither is listed.
 XSS_SANITIZERS = {
-    "html.escape",
-    "markupsafe.escape",
-    "markupsafe.Markup.escape",
     "Markup.escape",
     "bleach.clean",
+    "django.utils.html.conditional_escape",
+    "django.utils.html.escape",
+    "flask.escape",
+    "html.escape",
+    "jinja2.escape",
+    "markupsafe.Markup.escape",
+    "markupsafe.escape",
+    "nh3.clean",
+    "tornado.escape.xhtml_escape",
+    "werkzeug.utils.escape",
+    "xml.sax.saxutils.escape",
 }
 
 CMD_SANITIZERS = {
@@ -138,11 +148,7 @@ class TaintVisitor(ast.NodeVisitor):
 
         if not cfg_taint_enabled():
             return None
-        tree = self._root_tree
-        if tree is None:
-            tree = getattr(self, "_tree", None)
-        if tree is None:
-            tree = getattr(self.untrusted_sources, "module", None)
+        tree = self._scanned_module()
         if tree is None:
             return None
         if self._cfg_engine is None or self._cfg_engine.tree is not tree:
@@ -259,13 +265,25 @@ class TaintVisitor(ast.NodeVisitor):
             if fn.args.kwarg:
                 args.append(fn.args.kwarg)
 
+        enforced = self._enforced_parameters(fn)
         for a in args:
             name = getattr(a, "arg", None)
             if not name:
                 continue
             if name in ("self", "cls"):
                 continue
-            self._set(name, True)
+            self._set(name, name not in enforced)
+
+    def _scanned_module(self):
+        return (
+            self._root_tree
+            or getattr(self, "_tree", None)
+            or getattr(self.untrusted_sources, "module", None)
+        )
+
+    def _enforced_parameters(self, fn):
+        module = self._scanned_module()
+        return route_parameter_types(module).scalars(fn) if module else frozenset()
 
     def _import_names_are_stable(self, call_name: str) -> bool:
         """The module cannot swap ``call_name`` out behind its import: no star
@@ -350,6 +368,13 @@ class TaintVisitor(ast.NodeVisitor):
             current = inner
         return False
 
+    def _is_enforced_field(self, node: ast.Attribute) -> bool:
+        module = self._scanned_module()
+        if module is None:
+            return False
+        kind = route_parameter_types(module).field(self._current_function(), node)
+        return kind in {SCALAR, CHOICE}
+
     def _env_taint(self, node):
         """Use the checker's AST rules without starting a CFG solve."""
         if not self.cfg_sink_mask or self._defer_cfg_queries:
@@ -384,6 +409,18 @@ class TaintVisitor(ast.NodeVisitor):
         finally:
             self._defer_cfg_queries = False
 
+    def _member_is_tainted(self, node):
+        if isinstance(node, ast.Attribute) and self._is_enforced_field(node):
+            return False
+        base = node.value
+        while isinstance(base, (ast.Attribute, ast.Subscript)):
+            base = base.value
+        if (
+            isinstance(base, ast.Name) and base.id == self.request_obj
+        ) or self._is_module_request_proxy(node):
+            return not _reads_server_defined_request_field(node)
+        return self.is_tainted(node.value)
+
     def _ast_is_tainted(self, node):
         if node is None:
             return False
@@ -417,14 +454,7 @@ class TaintVisitor(ast.NodeVisitor):
             return True
 
         if isinstance(node, (ast.Attribute, ast.Subscript)):
-            base = node.value
-            while isinstance(base, (ast.Attribute, ast.Subscript)):
-                base = base.value
-            if isinstance(base, ast.Name) and base.id == self.request_obj:
-                return not _reads_server_defined_request_field(node)
-            if self._is_module_request_proxy(node):
-                return not _reads_server_defined_request_field(node)
-            return self.is_tainted(node.value)
+            return self._member_is_tainted(node)
 
         if isinstance(node, ast.Name):
             return self._get(node.id)

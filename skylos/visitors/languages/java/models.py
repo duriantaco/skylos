@@ -41,6 +41,14 @@ NON_INPUT_PARAM_ANNOTATIONS = frozenset(
     }
 )
 
+# These say how a value is read or checked, not where it comes from.
+BINDING_PARAM_ANNOTATIONS = frozenset(
+    """
+    DateTimeFormat Digits Email JsonFormat Length Max Min NonNull NotBlank NotEmpty
+    NotNull Nullable NumberFormat Parameter Pattern Positive Range Size Valid Validated
+    """.split()
+)
+
 NON_INPUT_PARAM_TYPES = frozenset(
     {
         "WebRequest",
@@ -89,33 +97,59 @@ NON_INPUT_PARAM_TYPES = frozenset(
     }
 )
 
-SCALAR_PARAM_TYPES = frozenset(
+PRIMITIVE_SCALARS = frozenset(
+    {"byte", "short", "int", "long", "float", "double", "boolean"}
+)
+
+# Immutable JDK types whose text cannot hold arbitrary characters.
+JDK_SCALAR_PACKAGES = {
+    "Byte": "java.lang",
+    "Short": "java.lang",
+    "Integer": "java.lang",
+    "Long": "java.lang",
+    "Float": "java.lang",
+    "Double": "java.lang",
+    "Boolean": "java.lang",
+    "BigInteger": "java.math",
+    "BigDecimal": "java.math",
+    "UUID": "java.util",
+    "LocalDate": "java.time",
+    "LocalDateTime": "java.time",
+    "LocalTime": "java.time",
+    "Instant": "java.time",
+    "OffsetDateTime": "java.time",
+    "ZonedDateTime": "java.time",
+}
+
+SCALAR_PARAM_TYPES = PRIMITIVE_SCALARS.union(JDK_SCALAR_PACKAGES)
+
+LIST_AND_SET_TYPES = frozenset(
     {
-        "byte",
-        "short",
-        "int",
-        "long",
-        "float",
-        "double",
-        "boolean",
-        "Byte",
-        "Short",
-        "Integer",
-        "Long",
-        "Float",
-        "Double",
-        "Boolean",
-        "BigInteger",
-        "BigDecimal",
-        "UUID",
-        "LocalDate",
-        "LocalDateTime",
-        "LocalTime",
-        "Instant",
-        "OffsetDateTime",
-        "ZonedDateTime",
+        "ArrayList",
+        "Collection",
+        "HashSet",
+        "LinkedHashSet",
+        "LinkedList",
+        "List",
+        "Set",
+        "SortedSet",
+        "TreeSet",
     }
 )
+
+MAP_TYPES = frozenset({"HashMap", "LinkedHashMap", "Map", "SortedMap", "TreeMap"})
+
+KNOWN_TYPE_PACKAGES = {
+    **JDK_SCALAR_PACKAGES,
+    **dict.fromkeys(("Enum", "Math", "String"), "java.lang"),
+    **dict.fromkeys(LIST_AND_SET_TYPES | MAP_TYPES, "java.util"),
+    **dict.fromkeys(("Arrays", "Collections", "Objects"), "java.util"),
+    "Pattern": "java.util.regex",
+    **dict.fromkeys(("Collectors", "Stream"), "java.util.stream"),
+    **dict.fromkeys(
+        ("ImmutableList", "ImmutableMap", "ImmutableSet"), "com.google.common.collect"
+    ),
+}
 
 UPLOAD_PARAM_TYPES = frozenset({"MultipartFile", "Part"})
 
@@ -135,6 +169,8 @@ SQL_RECEIVER_TYPES = frozenset(
         "StatelessSession",
         "SharedSessionContract",
         "QueryRunner",
+        "JdbcClient",
+        "DatabaseClient",
     }
 )
 
@@ -150,6 +186,11 @@ SQL_RECEIVER_NAMES = frozenset(
         "conn",
         "connection",
     }
+)
+
+# Methods whose concatenated SQL is reported without tracing its parts.
+SQL_TEXT_METHODS = frozenset(
+    {"execute", "executeQuery", "executeUpdate", "prepareStatement"}
 )
 
 SQL_DISTINCT_SINKS = {
@@ -179,6 +220,7 @@ SQL_TYPED_SINKS = {
     "createQuery": (0,),
     "createSelectionQuery": (0,),
     "createMutationQuery": (0,),
+    "sql": (0,),
 }
 
 LDAP_SEARCH_SINKS = {

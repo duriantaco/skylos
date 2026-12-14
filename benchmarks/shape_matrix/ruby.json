@@ -1,0 +1,321 @@
+{
+  "language": "ruby",
+  "file": "app/controllers/{cell}_controller.rb",
+  "extra_files": {
+    "user.rb": "class User < ActiveRecord::Base\nend\n"
+  },
+  "program": "class Z{cell}Controller < ActionController::Base\n  ALLOWED = %w[a b].freeze\n  COLUMNS = { \"a\" => \"name\", \"b\" => \"age\" }.freeze\n\n  def show\n    on = request.get?\n{body}\n  end\nend\n",
+  "indent": "    ",
+  "use_prefix": "",
+  "uses": {
+    "run_sql": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "User.where(\"name = '#{x}'\").to_a"
+    },
+    "run_sql_order": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "User.find_by_sql(\"select * from users order by #{x}\")"
+    },
+    "run_shell": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "system(\"ls #{x}\")"
+    },
+    "run_backtick": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "`ls #{x}`"
+    },
+    "fetch_url": {
+      "rules": [
+        "SKY-D216"
+      ],
+      "code": "Net::HTTP.get(URI(x))"
+    },
+    "fetch_host": {
+      "rules": [
+        "SKY-D216"
+      ],
+      "code": "HTTParty.get(\"https://#{x}/status\")"
+    },
+    "redirect": {
+      "rules": [
+        "SKY-D230"
+      ],
+      "code": "redirect_to x, allow_other_host: true"
+    },
+    "render_html": {
+      "rules": [
+        "SKY-D226"
+      ],
+      "code": "render html: \"<b>#{x}</b>\".html_safe"
+    },
+    "load_object": {
+      "rules": [
+        "SKY-D204"
+      ],
+      "code": "Marshal.load(x)"
+    }
+  },
+  "shapes": {
+    "direct": {
+      "report": true,
+      "code": [
+        "x = params[:v]"
+      ]
+    },
+    "trimmed": {
+      "report": true,
+      "code": [
+        "x = params[:v].strip"
+      ]
+    },
+    "default": {
+      "report": true,
+      "code": [
+        "x = params[:v] || \"d\""
+      ]
+    },
+    "fetch": {
+      "report": true,
+      "code": [
+        "x = params.fetch(:v, \"d\")"
+      ]
+    },
+    "string_key": {
+      "report": true,
+      "code": [
+        "x = params[\"v\"]"
+      ]
+    },
+    "template": {
+      "report": true,
+      "code": [
+        "x = \"#{params[:v]}/b\""
+      ]
+    },
+    "augmented": {
+      "report": true,
+      "code": [
+        "x = params[:v].dup",
+        "x << \"/b\""
+      ]
+    },
+    "joined": {
+      "report": true,
+      "code": [
+        "x = [params[:v], \"b\"].join(\"-\")"
+      ]
+    },
+    "ternary": {
+      "report": true,
+      "code": [
+        "x = on ? params[:v] : \"d\""
+      ]
+    },
+    "set_in_branch": {
+      "report": true,
+      "code": [
+        "x = \"d\"",
+        "x = params[:v] if on"
+      ]
+    },
+    "case_keeps_input": {
+      "report": true,
+      "code": [
+        "v = params[:v]",
+        "x = case v when \"a\" then \"name\" else v end"
+      ]
+    },
+    "lookup_falls_back_to_input": {
+      "report": true,
+      "code": [
+        "v = params[:v]",
+        "x = COLUMNS[v] || v"
+      ]
+    },
+    "lookup_default_is_input": {
+      "report": true,
+      "code": [
+        "v = params[:v]",
+        "x = COLUMNS.fetch(v, v)"
+      ]
+    },
+    "check_only_logs": {
+      "report": true,
+      "code": [
+        "x = params[:v]",
+        "puts \"unexpected\" unless ALLOWED.include?(x)"
+      ]
+    },
+    "check_uses_other_branch": {
+      "report": true,
+      "code": [
+        "x = params[:v]",
+        "unless ALLOWED.include?(x)",
+        "  @",
+        "end"
+      ]
+    },
+    "check_of_other_value": {
+      "report": true,
+      "code": [
+        "x = params[:v]",
+        "y = params[:w]",
+        "return unless ALLOWED.include?(y)"
+      ]
+    },
+    "changed_after_check": {
+      "report": true,
+      "code": [
+        "x = params[:v]",
+        "return unless ALLOWED.include?(x)",
+        "x = params[:w]"
+      ]
+    },
+    "only_presence_checked": {
+      "report": true,
+      "code": [
+        "x = params[:v]",
+        "return if x.blank?"
+      ]
+    },
+    "line_pattern": {
+      "report": true,
+      "code": [
+        "x = params[:v]",
+        "return unless x =~ /^[a-z]+$/"
+      ]
+    },
+    "open_pattern": {
+      "report": true,
+      "code": [
+        "x = params[:v]",
+        "return unless x.match?(/\\A.+\\z/)"
+      ]
+    },
+    "in_block": {
+      "report": true,
+      "code": [
+        "x = [params[:v]].each { |item| puts item }.first"
+      ]
+    },
+    "constant": {
+      "report": false,
+      "code": [
+        "x = \"d\""
+      ]
+    },
+    "overwritten": {
+      "report": false,
+      "code": [
+        "x = params[:v]",
+        "x = \"d\""
+      ]
+    },
+    "allowlist_return": {
+      "report": false,
+      "code": [
+        "x = params[:v]",
+        "return unless ALLOWED.include?(x)"
+      ]
+    },
+    "allowlist_raise": {
+      "report": false,
+      "code": [
+        "x = params[:v]",
+        "raise ArgumentError, \"bad\" unless ALLOWED.include?(x)"
+      ]
+    },
+    "allowlist_in": {
+      "report": false,
+      "code": [
+        "x = params[:v]",
+        "return unless x.in?(ALLOWED)"
+      ]
+    },
+    "allowlist_inside": {
+      "report": false,
+      "code": [
+        "x = params[:v]",
+        "if ALLOWED.include?(x)",
+        "  @",
+        "end"
+      ]
+    },
+    "ternary_allowlist": {
+      "report": false,
+      "code": [
+        "v = params[:v]",
+        "x = ALLOWED.include?(v) ? v : \"a\""
+      ]
+    },
+    "replaced_when_not_allowed": {
+      "report": false,
+      "code": [
+        "x = params[:v]",
+        "x = \"a\" unless ALLOWED.include?(x)"
+      ]
+    },
+    "allowlist_find": {
+      "report": false,
+      "code": [
+        "v = params[:v]",
+        "x = ALLOWED.find { |item| item == v } || \"a\""
+      ]
+    },
+    "lookup": {
+      "report": false,
+      "code": [
+        "x = COLUMNS[params[:v]]"
+      ]
+    },
+    "lookup_with_default": {
+      "report": false,
+      "code": [
+        "x = COLUMNS.fetch(params[:v], \"name\")"
+      ]
+    },
+    "case_to_constants": {
+      "report": false,
+      "code": [
+        "x = case params[:v] when \"a\" then \"name\" else \"age\" end"
+      ]
+    },
+    "number": {
+      "report": false,
+      "code": [
+        "x = params[:v].to_i"
+      ]
+    },
+    "number_or_error": {
+      "report": false,
+      "code": [
+        "x = Integer(params[:v])"
+      ]
+    },
+    "strict_pattern": {
+      "report": false,
+      "code": [
+        "x = params[:v]",
+        "return unless x.match?(/\\A[a-z]+\\z/)"
+      ]
+    },
+    "comparison": {
+      "report": false,
+      "code": [
+        "x = params[:v] == \"a\""
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [],
+    "false_alarm": []
+  }
+}

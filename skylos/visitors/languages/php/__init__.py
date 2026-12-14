@@ -62,9 +62,7 @@ def _framework_visitor(file_path: str, core: PhpCore, source: bytes) -> DummyVis
     for name, lines in (
         (
             "laravel",
-            laravel_convention_class_lines(
-                file_path, core.defs, core.class_typed_first_parameter_methods
-            ),
+            laravel_convention_class_lines(file_path, core),
         ),
         (
             "drupal",

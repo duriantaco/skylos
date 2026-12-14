@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from bisect import bisect_right
 from dataclasses import dataclass, field
+from itertools import accumulate
 
 _IDENT_START_RE = re.compile(r"[^\W\d]", re.UNICODE)
 _IDENT_RE = re.compile(r"[^\W\d]\w*", re.UNICODE)
@@ -41,10 +42,14 @@ class KotlinSource:
     code: str
     strings: list[KotlinString] = field(default_factory=list)
     kdoc_names: list[str] = field(default_factory=list)
+    forms: dict[int, tuple] = field(default_factory=dict)
+    else_ends: dict[int, int] = field(default_factory=dict)
     _line_starts: list[int] = field(default_factory=list)
     _string_starts: list[int] = field(default_factory=list)
     _string_ends: dict[int, KotlinString] = field(default_factory=dict)
     _pairs: dict[int, int] | None = None
+    _template_spans: list[tuple[int, int]] | None = None
+    _template_reach: list[int] = field(default_factory=list)
 
     def close_of(self, open_index: int) -> int:
         if self._pairs is None:
@@ -80,6 +85,21 @@ class KotlinSource:
         if not self._string_ends:
             self._string_ends = {item.end: item for item in self.strings}
         return self._string_ends.get(end)
+
+    def template_end(self, offset: int, limit: int) -> int:
+        """End of the string template expression around ``offset``, else ``limit``."""
+        if self._template_spans is None:
+            self._template_spans = sorted(
+                span for item in self.strings for span in item.exprs
+            )
+            ends = accumulate((end for _, end in self._template_spans), max)
+            self._template_reach = list(ends)
+        index = bisect_right(self._template_spans, (offset, len(self.code) + 1)) - 1
+        while index >= 0 and self._template_reach[index] > offset:
+            if self._template_spans[index][1] > offset:
+                return min(limit, self._template_spans[index][1])
+            index -= 1
+        return limit
 
     def strings_in(self, start: int, end: int) -> list[KotlinString]:
         if not self._string_starts:

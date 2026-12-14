@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from tree_sitter import Language, Parser, Query, QueryCursor
 import tree_sitter_java as tsj
-from skylos.deadcode.java_methods import named_in_text
+from skylos.deadcode.java_methods import field_named_in_text, named_in_text
 from skylos.visitors.base import Definition
 from skylos.visitors.languages.java.annotations import (
     INERT_ANNOTATIONS,
@@ -14,6 +14,9 @@ from skylos.visitors.languages.java.calls import (
     anonymous_base,
     parameter_count,
 )
+from skylos.visitors.languages.java.public_methods import public_method_reach
+from skylos.visitors.languages.java.tree_nodes import tree_nodes
+from skylos.visitors.languages.java.unused_names import UnusedNames
 
 try:
     JAVA_LANG: Language | None = Language(tsj.language())
@@ -63,6 +66,10 @@ _LIFECYCLE_METHODS: set[str] = {
     "onViewCreated",
 }
 
+# ``getDeclaredField("x")``, ``findVarHandle(A.class, "x", int.class)`` and
+# ``AtomicIntegerFieldUpdater.newUpdater(A.class, "x")``.
+_FIELD_LOOKUPS = ("Field", "VarHandle", "Updater")
+
 _SERIALIZATION_HOOKS_WITHOUT_ARGS: set[str] = {
     "readObjectNoData",
     "readResolve",
@@ -81,6 +88,7 @@ class JavaMethodDefinition(Definition):
         "java_anonymous_base",
         "java_parameters",
         "java_private",
+        "java_public_reach",
         "java_variadic",
     )
 
@@ -102,6 +110,8 @@ _REFS_PATTERN = """
 (type_identifier) @type_ref
 (field_access field: (identifier) @ref)
 (identifier) @ident_ref
+(string_literal) @string
+[(block_comment) (line_comment)] @comment
 """
 
 
@@ -133,11 +143,8 @@ class JavaCore:
         self.lang: Language | None = JAVA_LANG
 
         if self.lang:
-            self.parser = _get_parser(self.lang)
-            self.tree = self.parser.parse(source_bytes)
-            self.root_node = self.tree.root_node
+            self.root_node = _get_parser(self.lang).parse(source_bytes).root_node
         else:
-            self.tree = None
             self.root_node = None
 
     def _get_text(self, node) -> str:
@@ -150,10 +157,14 @@ class JavaCore:
         if query is None:
             return {}
         try:
-            cursor = QueryCursor(query)
-            return cursor.captures(self.root_node)
+            captures = QueryCursor(query).captures(self.root_node)
         except Exception:
             return {}
+        # They come in no fixed order.
+        return {
+            name: sorted(nodes, key=lambda node: node.start_byte)
+            for name, nodes in captures.items()
+        }
 
     _SELF_REF_CONTAINERS: set[str] = {
         "class_declaration",
@@ -167,6 +178,8 @@ class JavaCore:
     }
 
     def _is_self_ref(self, node, name: str) -> bool:
+        if name not in self._container_names:
+            return False
         current = node.parent
         while current:
             if current.type in self._SELF_REF_CONTAINERS:
@@ -287,12 +300,8 @@ class JavaCore:
             return False
         return "[]" in normalized or "..." in normalized
 
-    def _walk_nodes(self, node):
-        stack = [node]
-        while stack:
-            current = stack.pop()
-            yield current
-            stack.extend(reversed(current.children))
+    def _walk_nodes(self, node) -> list:
+        return self._nodes.below(node)
 
     def _find_child_by_type(self, node, type_name: str):
         for child in node.children:
@@ -412,6 +421,18 @@ class JavaCore:
         self._defs_captures = self._run_batch("defs", _DEFS_PATTERN)
         self._refs_captures = self._run_batch("refs", _REFS_PATTERN)
 
+        self._nodes = tree_nodes(self.root_node)
+        self._container_names = {
+            self._get_text(name)
+            for node in self._nodes.all
+            if node.type in self._SELF_REF_CONTAINERS
+            and (name := node.child_by_field_name("name"))
+        }
+        self._unused = UnusedNames(self.root_node, self.source, self._refs_captures)
+        self._unused.find(
+            self._defs_captures.get("import_name", []),
+            self._defs_captures.get("field_def", []),
+        )
         self._scan_defs()
         self._scan_refs()
         self._scan_reflection_refs()
@@ -452,26 +473,16 @@ class JavaCore:
 
         if type_name == "class" and self._is_java_class_entrypoint(node):
             return
-
-        if type_name == "method" and name in _LIFECYCLE_METHODS:
-            return
-
-        if type_name == "method" and self._is_java_serialization_hook(name, node):
-            return
-
-        if type_name == "method" and self._is_abstract_method(node):
-            return
-
         if type_name == "method":
-            if self._has_annotation(node, "Override"):
+            if self._is_run_without_a_call(name, node):
                 return
-            if self._is_run_by_annotation(node, INERT_ANNOTATIONS):
-                return
-
-        if type_name == "method":
             class_name = self._find_containing_class(node)
             if class_name:
                 name = f"{class_name}.{name}"
+
+        is_unused_field = type_name == "variable" and node.start_byte in self._unused.offsets
+        if is_unused_field:
+            name = f"{self._find_containing_class(node)}.{name}"
 
         line = node.start_point[0] + 1
         is_exported = self._is_exported(node)
@@ -484,10 +495,21 @@ class JavaCore:
             d.java_private = modifiers is not None and any(
                 child.type == "private" for child in modifiers.children
             )
+            d.java_public_reach = public_method_reach(node.parent, self._get_text)
         else:
             d = Definition(name, type_name, self.file_path, line)
+            d.is_private_member = is_unused_field
         d.is_exported = is_exported
         self.defs.append(d)
+
+    def _is_run_without_a_call(self, name: str, node) -> bool:
+        return (
+            name in _LIFECYCLE_METHODS
+            or self._is_java_serialization_hook(name, node)
+            or self._is_abstract_method(node)
+            or self._has_annotation(node, "Override")
+            or self._is_run_by_annotation(node, INERT_ANNOTATIONS)
+        )
 
     def _scan_refs(self) -> None:
         c = self._refs_captures
@@ -495,6 +517,7 @@ class JavaCore:
 
         calls = JavaCalls(self.root_node, self.source)
         self.refs.extend((call, self.file_path) for call in calls.references)
+        not_a_use = calls.method_names | self._unused.offsets
 
         for node in c.get("ref", []):
             name = self._get_text(node)
@@ -522,7 +545,7 @@ class JavaCore:
 
         for node in c.get("ident_ref", []):
             name = self._get_text(node)
-            if node.start_byte in calls.method_names or self._is_self_ref(node, name):
+            if node.start_byte in not_a_use or self._is_self_ref(node, name):
                 continue
             key = (name, node.start_byte)
             if key not in seen:
@@ -533,9 +556,9 @@ class JavaCore:
         if self.root_node is None:
             return
 
-        for node in self._walk_nodes(self.root_node):
+        for node in self._nodes.all:
             if node.type in {"annotation", "method_invocation"}:
-                self._scan_method_names_in_text(node)
+                self._scan_names_in_text(node)
             if node.type != "method_invocation":
                 continue
 
@@ -552,11 +575,14 @@ class JavaCore:
             if class_name:
                 self.refs.append((class_name, self.file_path))
 
-    def _scan_method_names_in_text(self, node) -> None:
+    def _scan_names_in_text(self, node) -> None:
         """``@MethodSource("cases")`` and ``type.getDeclaredMethod("load")``."""
+        named = named_in_text
         if node.type == "method_invocation":
-            called = node.child_by_field_name("name")
-            if called is None or "Method" not in self._get_text(called):
+            called = self._get_text(node.child_by_field_name("name"))
+            if any(part in called for part in _FIELD_LOOKUPS):
+                named = field_named_in_text
+            elif "Method" not in called:
                 return
         arguments = node.child_by_field_name("arguments")
         if arguments is None:
@@ -566,7 +592,7 @@ class JavaCore:
                 continue
             name = self._get_text(child).strip('"').rpartition("#")[2].partition("(")[0]
             if name.isidentifier():
-                self.refs.append((named_in_text(name), self.file_path))
+                self.refs.append((named(name), self.file_path))
 
     def _first_string_argument(self, invocation_node) -> str | None:
         arguments = invocation_node.child_by_field_name(
@@ -615,18 +641,22 @@ class JavaCore:
                 if body:
                     self._collect_calls_in_body(caller_name, body)
 
-        name_to_def: dict[str, Definition] = {}
-        for d in self.defs:
-            name_to_def[d.name] = d
-            if d.simple_name not in name_to_def:
-                name_to_def[d.simple_name] = d
-
+        only = self._definitions_with_own_name()
         for caller, callee in self.call_pairs:
-            caller_def = name_to_def.get(caller)
-            callee_def = name_to_def.get(callee)
+            caller_def = only.get(caller)
+            callee_def = only.get(callee)
             if caller_def and callee_def and caller_def is not callee_def:
                 caller_def.calls.add(callee_def.name)
                 callee_def.called_by.add(caller_def.name)
+
+    def _definitions_with_own_name(self) -> dict[str, Definition]:
+        """Of several methods called ``run``, the name alone does not tell which
+        one is meant. ``JavaCalls`` finds it by the type and the arguments."""
+        named: dict[str, list[Definition]] = {}
+        for d in self.defs:
+            for name in {d.name, d.simple_name}:
+                named.setdefault(name, []).append(d)
+        return {name: found[0] for name, found in named.items() if len(found) == 1}
 
     def _collect_calls_in_body(self, caller: str, body_node) -> None:
         stack = [body_node]

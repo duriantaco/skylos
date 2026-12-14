@@ -14,18 +14,26 @@ from copy import deepcopy
 from html.parser import HTMLParser
 from pathlib import Path
 
-from skylos.core.file_discovery import should_exclude_path
+from skylos.core.file_discovery import discover_source_files, should_exclude_path
 from skylos.core.safe_cache_io import read_project_text_no_symlink
 
 COMPONENT_SUFFIXES = frozenset({".vue", ".svelte", ".astro"})
-MAX_COMPONENTS = 256
+# Past any of these limits the rest of the graph is unknown and live code can
+# look unused, so they sit well above large applications (about 460 components
+# and 15,000 edges) while still bounding a generated or hostile tree.
+MAX_COMPONENTS = 4096
 MAX_COMPONENT_BYTES = 1_000_000
-MAX_TOTAL_BYTES = 8_000_000
+MAX_TOTAL_BYTES = 32_000_000
 MAX_COMPONENT_DEPTH = 32
-MAX_IMPORT_EDGES = 10_000
+MAX_IMPORT_EDGES = 200_000
 _SCRIPT_LANGUAGES = frozenset({"", "js", "javascript", "ts", "typescript", "jsx", "tsx"})
 _SCRIPT_TYPES = frozenset({"", "module", "text/javascript", "application/javascript"})
 _FRONTMATTER = re.compile(r"\A(?:\ufeff)?---[^\S\r\n]*\r?\n(?P<body>[\s\S]*?)^---[^\S\r\n]*(?:\r?\n|\Z)", re.MULTILINE)
+
+
+_PACKAGE_SPECIFIER = re.compile(
+    r"(?:@[a-z0-9~-][a-z0-9._~-]*/)?[a-z0-9~-][a-z0-9._~-]*/", re.IGNORECASE
+)
 
 
 class _Scripts(HTMLParser):
@@ -96,6 +104,63 @@ def _component_specifier(specifier):
     if not isinstance(specifier, str) or "?" in specifier or "#" in specifier:
         return False
     return Path(specifier).suffix.lower() in COMPONENT_SUFFIXES
+
+
+def _type_declarations(path):
+    """``components.d.ts`` names components in types only; nothing loads them."""
+    return str(path).lower().endswith((".d.ts", ".d.mts", ".d.cts"))
+
+
+class _ComponentPatterns:
+    """Match computed imports before the script graph is attached to a loader."""
+
+    def __init__(self, root, exclude_folders, resolver, files=None):
+        self.root = root
+        self.exclude_folders = exclude_folders
+        self.resolver = resolver
+        self.files = files
+        self.index = None
+
+    def _modules(self):
+        from skylos.visitors.languages.typescript.analysis import resolve_ts_module
+        from skylos.visitors.languages.typescript.computed_imports import ModuleIndex
+
+        if self.index is None:
+            files = self.files
+            if files is None:
+                files = discover_source_files(
+                    self.root, COMPONENT_SUFFIXES, exclude_folders=self.exclude_folders
+                )
+            self.index = ModuleIndex(
+                files,
+                lambda name, path: resolve_ts_module(name, path, self.resolver),
+                extensions=COMPONENT_SUFFIXES,
+            )
+        return self.index
+
+    def expand(self, records, importer):
+        for raw in records:
+            pattern = raw.get("pattern")
+            if not _component_specifier(pattern):
+                yield raw
+                continue
+            matches = self._modules().matching(raw, importer)
+            if not matches and not raw.get("is_glob"):
+                yield raw
+            for path in matches:
+                if path != importer:
+                    yield {"source": pattern, "resolved_file": path}
+
+
+def _installed_component(specifier, importer, resolver):
+    """A bare ``ui-kit/Button.vue`` that no project alias claims.
+
+    A package cannot import the project's own files, so it adds no edge.
+    """
+    if specifier.startswith((".", "/")) or not _PACKAGE_SPECIFIER.match(specifier):
+        return False
+    claims = getattr(resolver, "claims_alias", None)
+    return claims is None or not claims(specifier, importer)
 
 
 def _rune_module(target):
@@ -187,6 +252,7 @@ def expand_component_imports(
 
     root = Path(project_root).resolve()
     component_packages = {}
+    patterns = _ComponentPatterns(root, exclude_folders, resolver)
 
     def owning_package(path):
         if path not in component_packages:
@@ -217,13 +283,24 @@ def expand_component_imports(
     total_bytes = 0
     edge_count = 0
 
+    def reached(path, reason):
+        """Record a limit once: every later component hits it as well."""
+        if not any(issue["reason"] == reason for issue in issues):
+            issues.append({"file": str(path), "reason": reason})
+
+    def unresolved(importer, specifier):
+        if not _type_declarations(importer) and not _installed_component(
+            specifier, str(importer), resolver
+        ):
+            issues.append({"file": str(importer), "reason": "unresolved_component", "source": specifier})
+
     def load(path):
         nonlocal total_bytes
         key = str(path)
         if key in cache:
             return cache[key]
         if len(cache) >= MAX_COMPONENTS:
-            issues.append({"file": key, "reason": "component_limit"})
+            reached(key, "component_limit")
             return None
         text = _safe_component(root, path, exclude_folders)
         if text is None:
@@ -232,7 +309,7 @@ def expand_component_imports(
             return None
         total_bytes += len(text.encode("utf-8"))
         if total_bytes > MAX_TOTAL_BYTES:
-            issues.append({"file": key, "reason": "component_byte_limit"})
+            reached(key, "component_byte_limit")
             cache[key] = None
             return None
         imports, _complete, notes, blocks = _imports(path, text)
@@ -254,20 +331,19 @@ def expand_component_imports(
         if identity in visited:
             return
         if len(visited) >= MAX_IMPORT_EDGES:
-            if not any(issue["reason"] == "component_edge_limit" for issue in issues):
-                issues.append({"file": str(component), "reason": "component_edge_limit"})
+            reached(component, "component_edge_limit")
             return
         visited.add(identity)
         entries = load(component)
         if entries is None:
             return
         ancestors = ancestors | {component}
-        for raw in entries:
+        for raw in patterns.expand(entries, str(component)):
             specifier = raw.get("source", "")
-            target = resolve(specifier, str(component), owner)
+            target = raw.get("resolved_file") or resolve(specifier, str(component), owner)
             if _component_specifier(specifier) and not _rune_module(target):
                 if target is None:
-                    issues.append({"file": str(component), "reason": "unresolved_component", "source": specifier})
+                    unresolved(component, specifier)
                 else:
                     visit(Path(target), owner, depth + 1, ancestors)
                 continue
@@ -294,7 +370,7 @@ def expand_component_imports(
             item["is_component_import"] = True
             edge_count += 1
             if edge_count > MAX_IMPORT_EDGES:
-                issues.append({"file": str(component), "reason": "component_edge_limit"})
+                reached(component, "component_edge_limit")
                 return
             extras.setdefault(Path(owner), []).append(item)
 
@@ -302,13 +378,13 @@ def expand_component_imports(
         owner = str(Path(importer).absolute())
         if owner not in selected:
             continue
-        for raw in records:
+        for raw in patterns.expand(records, owner):
             specifier = raw.get("source", "")
             if not _component_specifier(specifier):
                 continue
-            target = resolve(specifier, owner, owner)
+            target = raw.get("resolved_file") or resolve(specifier, owner, owner)
             if target is None:
-                issues.append({"file": owner, "reason": "unresolved_component", "source": specifier})
+                unresolved(owner, specifier)
             elif not _rune_module(target):
                 visit(Path(target), owner, 0, set())
     for entry in sorted(framework_entries):
@@ -410,7 +486,7 @@ def framework_component_root(path, *, sveltekit_explicit_packages=()):
                 # configurations for which the analyzer cannot prove entries.
                 if any(root in sveltekit_explicit_packages for root in roots[:index + 1]):
                     continue
-                for root, data in zip(roots[index:], manifests):
+                for root, data in zip(roots[index:], manifests, strict=True):
                     if root in sveltekit_explicit_packages:
                         break
                     if _depends_on(data, "@sveltejs/kit"):
@@ -442,7 +518,6 @@ def expand_framework_component_imports(
     configuration-aware collector. ``framework_entries`` lists components
     already supplied to :func:`expand_component_imports`.
     """
-    from skylos.core.file_discovery import discover_source_files
     from skylos.visitors.languages.typescript.analysis import resolve_ts_module
 
     root = Path(project_root).resolve()
@@ -474,6 +549,7 @@ def expand_framework_component_imports(
             return None
         return Path(os.path.realpath(target))
 
+    patterns = _ComponentPatterns(root, exclude_folders, resolver, files=parsed)
     extras = {}
     for owner in sorted(parsed):
         if str(owner) in explicit_entries or not framework_component_root(
@@ -486,11 +562,11 @@ def expand_framework_component_imports(
             if component in seen or depth >= MAX_COMPONENT_DEPTH or component not in parsed:
                 continue
             seen.add(component)
-            for raw in parsed[component]:
+            for raw in patterns.expand(parsed[component], str(component)):
                 specifier = raw.get("source", "")
-                target = component_target(specifier, component)
+                target = raw.get("resolved_file") or component_target(specifier, component)
                 if target is not None:
-                    pending.append((target, depth + 1))
+                    pending.append((Path(target), depth + 1))
                     continue
                 resolved = resolve_ts_module(specifier, str(component), resolver)
                 if _component_specifier(specifier) and not _rune_module(resolved):

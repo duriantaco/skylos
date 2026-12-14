@@ -17,6 +17,7 @@ from skylos.rules import secret_shapes
 from skylos.rules.secrets import encodes_public_text
 from skylos.visitors.languages.statement_scan import iter_semicolon_assignments
 from skylos.visitors.languages.java.flow import scan_java_security_flows
+from skylos.visitors.languages.java.tree_nodes import tree_nodes
 
 try:
     JAVA_LANG: Language | None = Language(tsj.language())
@@ -311,14 +312,6 @@ def _run_batch(root_node, lang: Language, key: str, pattern: str) -> dict[str, l
         return cursor.captures(root_node)
     except Exception:
         return {}
-
-
-def _iter_nodes(root_node):
-    stack = [root_node]
-    while stack:
-        node = stack.pop()
-        yield node
-        stack.extend(reversed(node.children))
 
 
 def _names_in_line(line: str, names: set[str]) -> set[str]:
@@ -951,7 +944,7 @@ def _collect_java_helper_summaries(
     root_node, source_bytes: bytes
 ) -> dict[tuple[str | None, str, int], tuple[bool, bool]]:
     summaries: dict[tuple[str | None, str, int], tuple[bool, bool]] = {}
-    for node in _iter_nodes(root_node):
+    for node in tree_nodes(root_node).all:
         if node.type != "method_declaration":
             continue
         method_text = _get_text(source_bytes, node)
@@ -1053,7 +1046,7 @@ def _scan_archive_extraction(
     findings: list[dict] = []
     seen_lines: set[int] = set()
 
-    for node in _iter_nodes(root_node):
+    for node in tree_nodes(root_node).all:
         if node.type not in {"method_declaration", "constructor_declaration"}:
             continue
 
@@ -1137,7 +1130,7 @@ def _scan_request_path_traversal(
     findings: list[dict] = []
     seen_lines: set[int] = set()
 
-    for node in _iter_nodes(root_node):
+    for node in tree_nodes(root_node).all:
         if node.type not in {"method_declaration", "constructor_declaration"}:
             continue
 
@@ -1227,7 +1220,7 @@ def _scan_servlet_security_flows(
     findings: list[dict] = []
     seen: set[tuple[str, int, str]] = set()
 
-    for node in _iter_nodes(root_node):
+    for node in tree_nodes(root_node).all:
         if node.type not in {"method_declaration", "constructor_declaration"}:
             continue
 
@@ -1755,7 +1748,7 @@ def _runtime_declared_names(call, source_bytes: bytes) -> set[str]:
     names = set()
     if scope is None:
         scope = call
-    for child in _iter_nodes(scope):
+    for child in tree_nodes(scope).all:
         if child.type not in {
             "local_variable_declaration",
             "field_declaration",
@@ -1837,7 +1830,7 @@ def _json_type_info_findings(
     root_node, file_path: str, source_bytes: bytes
 ) -> list[dict]:
     findings = []
-    for node in _iter_nodes(root_node):
+    for node in tree_nodes(root_node).all:
         if node.type != "annotation":
             continue
         name = node.child_by_field_name("name")
@@ -1874,6 +1867,56 @@ def _json_type_info_findings(
     return findings
 
 
+def _concatenated_queries(root_node, lang: Language) -> list:
+    """The SQL texts that are put together in the call that runs them."""
+    queries = []
+    sql_captures = _run_batch(root_node, lang, "danger_sql", _SQL_PATTERN)
+    for args_node in sql_captures.get("sql_args", []):
+        child = next(iter(args_node.named_children), None)
+        if child is None or child.type != "binary_expression":
+            continue
+        text = _get_text(root_node.text, child).upper()
+        if any(kw in text for kw in _SQL_KEYWORDS):
+            queries.append(child)
+    return queries
+
+
+def _string_built_sql(root_node, file_path: str, lang: Language) -> dict[int, dict]:
+    """Findings for queries that are concatenated in place, by their position."""
+    return {
+        query.start_byte: {
+            "rule_id": "SKY-D211",
+            "severity": "HIGH",
+            "message": "SQL query built with string concatenation — risk of SQL injection. Use PreparedStatement with parameterized queries.",
+            "file": str(file_path),
+            "line": query.start_point[0] + 1,
+            "col": 0,
+            "cwe": "CWE-89",
+        }
+        for query in _concatenated_queries(root_node, lang)
+    }
+
+
+def _runtime_exec_calls(root_node, lang: Language) -> list:
+    captures = _run_batch(root_node, lang, "danger_simple", _SIMPLE_PATTERN)
+    return [
+        node.parent
+        for node in captures.get("exec_method", [])
+        if node.parent is not None and _is_runtime_receiver(node.parent, root_node.text)
+    ]
+
+
+def untraced_sinks(root_node) -> set[tuple[str, int]]:
+    """The rule and line of the calls that ``scan_danger`` reports on their own,
+    wherever their arguments come from."""
+    calls = [("SKY-D212", call) for call in _runtime_exec_calls(root_node, JAVA_LANG)]
+    calls += [
+        ("SKY-D211", query.parent.parent)
+        for query in _concatenated_queries(root_node, JAVA_LANG)
+    ]
+    return {(rule_id, call.start_point[0] + 1) for rule_id, call in calls}
+
+
 def scan_danger(root_node, file_path: str, lang: Language | None = None) -> list[dict]:
     findings: list[dict] = []
     if lang is None:
@@ -1882,12 +1925,7 @@ def scan_danger(root_node, file_path: str, lang: Language | None = None) -> list
         return []
 
     source_bytes: bytes = root_node.text
-    simple_captures = _run_batch(root_node, lang, "danger_simple", _SIMPLE_PATTERN)
-
-    for node in simple_captures.get("exec_method", []):
-        call = node.parent
-        if call is None or not _is_runtime_receiver(call, source_bytes):
-            continue
+    for call in _runtime_exec_calls(root_node, lang):
         finding = {
             "rule_id": "SKY-D203",
             "severity": "HIGH",
@@ -1905,28 +1943,7 @@ def scan_danger(root_node, file_path: str, lang: Language | None = None) -> list
             }
         findings.append(finding)
 
-    sql_captures = _run_batch(root_node, lang, "danger_sql", _SQL_PATTERN)
-    string_built_sql: list[dict] = []
-    for args_node in sql_captures.get("sql_args", []):
-        for child in args_node.children:
-            if child.type in ("(", ")", ","):
-                continue
-            if child.type == "binary_expression":
-                text = _get_text(source_bytes, child).upper()
-                if any(kw in text for kw in _SQL_KEYWORDS):
-                    string_built_sql.append(
-                        {
-                            "rule_id": "SKY-D211",
-                            "severity": "HIGH",
-                            "message": "SQL query built with string concatenation — risk of SQL injection. Use PreparedStatement with parameterized queries.",
-                            "file": str(file_path),
-                            "line": child.start_point[0] + 1,
-                            "col": 0,
-                            "cwe": "CWE-89",
-                        }
-                    )
-            break
-
+    string_built_sql = _string_built_sql(root_node, file_path, lang)
     crypto_captures = _run_batch(root_node, lang, "danger_crypto", _CRYPTO_PATTERN)
     for node in crypto_captures.get("algo_str", []):
         text = _get_text(source_bytes, node).strip('"')
@@ -1977,10 +1994,13 @@ def scan_danger(root_node, file_path: str, lang: Language | None = None) -> list
     findings.extend(_json_type_info_findings(root_node, file_path, source_bytes))
 
     findings.extend(_scan_archive_extraction(root_node, file_path, source_bytes))
+    fixed_queries: set[int] = set()
     try:
         _extend_unique_findings(
             findings,
-            scan_java_security_flows(root_node, file_path, source_bytes),
+            scan_java_security_flows(
+                root_node, file_path, source_bytes, fixed_queries=fixed_queries
+            ),
         )
     except Exception:
         # Compatibility fallback only: keep the previous text scanners available
@@ -2003,7 +2023,14 @@ def scan_danger(root_node, file_path: str, lang: Language | None = None) -> list
             ),
         )
 
-    _extend_unique_findings(findings, string_built_sql)
+    _extend_unique_findings(
+        findings,
+        [
+            finding
+            for start, finding in string_built_sql.items()
+            if start not in fixed_queries
+        ],
+    )
 
     is_test_file = get_non_library_dir_kind(file_path) == "test"
     string_captures = _run_batch(root_node, lang, "danger_strings", _STRING_PATTERN)

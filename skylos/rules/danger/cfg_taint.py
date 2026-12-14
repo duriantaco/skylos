@@ -52,25 +52,28 @@ from skylos.rules.danger.cfg_cross_file import (
     resolve_cross_file_constant,
     resolve_cross_file_summary,
 )
+from skylos.rules.danger.checked_annotations import CHOICE, ITEMS, SCALAR
 from skylos.rules.danger.danger_redirect import NATIVE_URL_BUILDERS
 from skylos.rules.danger.import_proof import _bound_names, provider_binding_is_stable
+from skylos.rules.danger.harmless_namespace_use import module_value_rebinding
 from skylos.rules.danger.module_namespace import (
     attribute_write_names,
     has_mock_api_patching,
     module_name_for,
-    module_rebinding,
 )
 from skylos.rules.danger.never_returns import (
     NEVER_RETURNING_BUILTINS,
     NEVER_RETURNING_CALLS,
 )
 from skylos.rules.danger.project_helpers import whole_project_provider_is_stable
+from skylos.rules.danger.taint import XSS_SANITIZERS
 from skylos.rules.danger.project_imports import project_import_context
 from skylos.rules.danger.request_reads import (
     request_read_default,
     request_read_key,
     writes_request,
 )
+from skylos.rules.danger.route_parameter_types import route_parameter_types
 from skylos.rules.danger.untrusted_sources import (
     UntrustedSourceIndex,
     converted_request_read,
@@ -143,6 +146,9 @@ _CHARACTER_CLASSES = {
     )
 }
 
+_COPYING_BUILTINS = frozenset({"frozenset", "list", "set", "sorted", "tuple"})
+_MAP_BUILTIN = frozenset({"map"})
+_TEXT_BUILTIN = frozenset({"str"})
 _SCALAR_BUILTINS = frozenset({"int", "float", "bool", "complex", "len", "ord", "id", "hash"})
 _SCALAR_TYPE_NAMES = frozenset(
     {
@@ -201,15 +207,7 @@ _PATH_SANITIZER_CALLS = frozenset(
     }
 )
 _CMD_SANITIZER_CALLS = frozenset({"shlex.quote", "shlex.join"})
-_XSS_SANITIZER_CALLS = frozenset(
-    {
-        "html.escape",
-        "markupsafe.escape",
-        "markupsafe.Markup.escape",
-        "Markup.escape",
-        "bleach.clean",
-    }
-)
+_XSS_SANITIZER_CALLS = frozenset(XSS_SANITIZERS)
 _URL_SANITIZER_CALLS = frozenset({"urllib.parse.quote", "urllib.parse.quote_plus"})
 
 _UNTRUSTED_CALL_SOURCES = frozenset({"input"})
@@ -381,6 +379,13 @@ def _collection_of(item: VarFact) -> VarFact:
         return VarFact(item.taint, VAL_TOP, None, SAFE_NONE)
     flags = _combined_universal_safety((item,))
     return VarFact(TAINT_NONE, VAL_COLLECTION, None, flags)
+
+
+_ENFORCED_FACTS = {
+    SCALAR: FACT_SCALAR_SAFE,
+    CHOICE: FACT_ALLOWLIST_SAFE,
+    ITEMS: _collection_of(FACT_SCALAR_SAFE),
+}
 
 
 def _item_of(collection: VarFact) -> VarFact | None:
@@ -848,6 +853,7 @@ class ModuleCFGTaintEngine:
         self, tree: ast.AST, file_path: str | os.PathLike | None = "", *, project_root=None
     ) -> None:
         self.tree = tree
+        self._route_types = route_parameter_types(tree)
         self.file_path = os.fspath(file_path) if file_path else ""
         self.project_root = os.fspath(project_root) if project_root is not None else None
         self._builder_sources = None
@@ -858,7 +864,7 @@ class ModuleCFGTaintEngine:
 
         # Module stability checks (cached once per AST, zero re-parse)
         mod_name = module_name_for(self.file_path) if self.file_path else None
-        dynamic_rebind, rebound = module_rebinding(tree, mod_name)
+        dynamic_rebind, rebound = module_value_rebinding(tree, mod_name)
         attr_writes, computed_writes = attribute_write_names(tree)
         self._dynamic_rebind: bool = dynamic_rebind
         self._rebound_names: frozenset[str] = frozenset(rebound)
@@ -892,7 +898,8 @@ class ModuleCFGTaintEngine:
             tree,
             _SCALAR_BUILTINS
             | NEVER_RETURNING_BUILTINS
-            | {"enumerate", "isinstance", "next", "str", "frozenset", "set", "tuple"},
+            | _COPYING_BUILTINS
+            | {"enumerate", "isinstance", "map", "next", "str"},
         )
 
         self._index_module()
@@ -1808,6 +1815,7 @@ class ModuleCFGTaintEngine:
                     ):
                         continue
                     init_env[p] = FACT_TAINTED_ALL
+                init_env.update(self._enforced_parameters(func_or_module))
         try:
             res = self._solve_cfg(func_or_module, init_env)
         except _CFGBudgetExceeded:
@@ -1821,6 +1829,10 @@ class ModuleCFGTaintEngine:
             )
         self._func_results[key] = res
         return res
+
+    def _enforced_parameters(self, func: ast.AST) -> dict[str, VarFact]:
+        kinds = self._route_types.parameters(func)
+        return {name: _ENFORCED_FACTS[kind] for name, kind in kinds.items()}
 
     def _function_cfg(self, node: ast.AST) -> FunctionCFG:
         key = id(node)
@@ -2005,20 +2017,29 @@ class ModuleCFGTaintEngine:
                 return _one_of(values)
         return _item_of(fact) or VarFact(fact.taint, VAL_TOP, None, SAFE_NONE)
 
+    def _assigned_fact(self, value: ast.AST, env: dict[str, VarFact]) -> VarFact:
+        """The fact a name gets from ``name = value``.
+
+        Aliasing a mutable local collection/dict (``alias = choices``) allows
+        later mutation through the alias (``alias[k] = tainted``), so both names
+        lose their claim. A generator reads its input when it is consumed, after
+        any change made to that input in between, so it makes no claim either."""
+        fact = self._eval_expr(value, env)
+        aliased = (
+            isinstance(value, ast.Name)
+            and value.id in env
+            and env[value.id].val_kind in _CONTAINER_KINDS
+        )
+        if not aliased and not isinstance(value, ast.GeneratorExp):
+            return fact
+        unproven = VarFact(fact.taint, VAL_TOP, None, SAFE_NONE)
+        if aliased:
+            env[value.id] = unproven
+        return unproven
+
     def _apply_stmt(self, stmt: ast.AST, env: dict[str, VarFact]) -> None:
         if isinstance(stmt, ast.Assign):
-            val_fact = self._eval_expr(stmt.value, env)
-            # Aliasing a mutable local collection/dict (e.g. ``alias = choices``)
-            # allows later mutation through the alias (``alias[k] = tainted``),
-            # so demote both source and target to VAL_TOP conservatively.
-            if (
-                isinstance(stmt.value, ast.Name)
-                and stmt.value.id in env
-                and env[stmt.value.id].val_kind in _CONTAINER_KINDS
-            ):
-                demoted = VarFact(val_fact.taint, VAL_TOP, None, SAFE_NONE)
-                env[stmt.value.id] = demoted
-                val_fact = demoted
+            val_fact = self._assigned_fact(stmt.value, env)
             url_src = self._extract_urlparse_source(stmt.value)
             for tgt in stmt.targets:
                 self._bind_target(tgt, val_fact, env)
@@ -2026,15 +2047,7 @@ class ModuleCFGTaintEngine:
                     env[f"\0url:{tgt.id}"] = _const_fact(url_src)
         elif isinstance(stmt, ast.AnnAssign):
             if stmt.value is not None:
-                val_fact = self._eval_expr(stmt.value, env)
-                if (
-                    isinstance(stmt.value, ast.Name)
-                    and stmt.value.id in env
-                    and env[stmt.value.id].val_kind in _CONTAINER_KINDS
-                ):
-                    demoted = VarFact(val_fact.taint, VAL_TOP, None, SAFE_NONE)
-                    env[stmt.value.id] = demoted
-                    val_fact = demoted
+                val_fact = self._assigned_fact(stmt.value, env)
                 url_src = self._extract_urlparse_source(stmt.value)
                 self._bind_target(stmt.target, val_fact, env)
                 if url_src is not None and isinstance(stmt.target, ast.Name):
@@ -2395,6 +2408,9 @@ class ModuleCFGTaintEngine:
                         None,
                         SAFE_PATH_CONTAINED,
                     )
+            field = self._route_types.field(self._active_func, node)
+            if field is not None:
+                return _ENFORCED_FACTS[field]
             vf = self._eval_expr(node.value, env)
             return VarFact(vf.taint, VAL_TOP, None, SAFE_NONE)
 
@@ -2505,6 +2521,48 @@ class ModuleCFGTaintEngine:
         if _walrus_names(condition):
             self._eval_expr(condition, env)
 
+    def _safe_items_call(
+        self, call: ast.Call, env: dict[str, VarFact]
+    ) -> VarFact | None:
+        """``", ".join(map(str, ids))`` and ``sorted(ids)`` hold what the items
+        of ``ids`` hold. None when an item is not proven safe."""
+        if len(call.args) != 1 or call.keywords or isinstance(call.args[0], ast.Starred):
+            return None
+        joins = self._joins_with_constant(call.func, env)
+        if not joins and not self._is_stable_builtin(call.func, _COPYING_BUILTINS):
+            return None
+        items = self._iterated_items(call.args[0], env)
+        item = _item_of(items) if items is not None else None
+        return item if joins or item is None else _collection_of(item)
+
+    def _joins_with_constant(self, func: ast.AST, env: dict[str, VarFact]) -> bool:
+        if not isinstance(func, ast.Attribute) or func.attr != "join":
+            return False
+        separator = self._eval_expr(func.value, env)
+        return separator.val_kind == VAL_CONST and isinstance(separator.val, str)
+
+    def _is_stable_builtin(self, node: ast.AST, names: frozenset[str]) -> bool:
+        return (
+            isinstance(node, ast.Name)
+            and node.id in names
+            and self._builtin_node_is_stable(node)
+        )
+
+    def _iterated_items(self, node: ast.AST, env: dict[str, VarFact]) -> VarFact | None:
+        """The collection a call reads to its end at once. ``map`` reads its
+        input late, so it counts only here, where nothing can change between."""
+        if not isinstance(node, ast.Call) or not self._is_stable_builtin(
+            node.func, _MAP_BUILTIN
+        ):
+            return self._eval_expr(node, env)
+        if len(node.args) != 2 or node.keywords:
+            return None
+        if self._is_stable_builtin(node.args[0], _SCALAR_BUILTINS):
+            return _collection_of(FACT_SCALAR_SAFE)
+        if self._is_stable_builtin(node.args[0], _TEXT_BUILTIN):
+            return self._iterated_items(node.args[1], env)
+        return None
+
     def _eval_call(self, call: ast.Call, env: dict[str, VarFact]) -> VarFact:
         raw_dotted = _dotted_name(call.func)
         resolved = self._resolve_call_name(call)
@@ -2592,6 +2650,10 @@ class ModuleCFGTaintEngine:
             item = _item_of(facts[0])
             if item is not None:
                 return item if len(facts) == 1 else join_fact(item, facts[1])
+
+        items = self._safe_items_call(call, env)
+        if items is not None:
+            return items
 
         # 4. Sink-specific sanitizers (clear ONLY their target sink bits!)
         arg_facts = [self._eval_expr(a, env) for a in call.args]

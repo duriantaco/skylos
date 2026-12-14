@@ -1330,7 +1330,7 @@ _RULES = (
     ),
     RuleCatalogEntry(
         "SKY-D357",
-        "Untrusted dynamic Python import",
+        "Untrusted dynamic import or class lookup",
         "security",
         "HIGH",
         finding_type="review",

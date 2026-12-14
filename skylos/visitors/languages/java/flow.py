@@ -1,16 +1,38 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 
 from . import models
-from .call_policy import check_call_policies
+from .call_policy import check_call_policies, check_creation_policies
+from .commands import Commands
+from .constant_values import JavaChar, apply_operator
+from .control_flow import ControlFlow
 from .properties import JavaPropertyResources
+from .guesses import Guesses
+from .helper_sinks import HelperSinks, describe_places
+from .html_responses import check_html_result
+from .members import annotation_name, annotations as annotations_of, reader
+from .limited_text import LimitedText
+from .safe_expressions import number_picks_host
+from .safe_values import SafeValues
 from .source_helpers import JavaSourceHelpers
+from .stored_values import StoredValues
+from .summaries import (
+    CHECKED_PATH,
+    FIXED_HOST,
+    XSS_SAFE,
+    HelperSummaries,
+    JavaHelperSummary,
+    Result,
+)
+from .text_kinds import FILE_NAME, KINDS, PLAIN_WORD, WORDS
 from .transport_policy import (
-    check_hostname_verifier,
     check_spring_csrf,
     scan_trust_managers,
 )
+from .tree_nodes import tree_nodes
+from .value_facts import FIXED, MARKS, JavaTaint, ValueSnapshot
 
 
 REQUEST_SOURCE_METHODS = {
@@ -74,20 +96,20 @@ PATH_NORMALIZER_METHODS = {
     "getCanonicalFile",
 }
 
-CONTROL_FLOW_STMTS = {
-    "throw_statement",
-    "return_statement",
-    "break_statement",
-    "continue_statement",
-}
-
 XSS_WRITER_METHODS = {"print", "println", "printf", "format", "write"}
 XSS_SANITIZER_METHODS = {
     "encodeForHTML",
     "encodeForHtml",
-    "forHtml",
+    "encodeForHTMLAttribute",
     "escapeHtml",
+    "escapeHtml3",
+    "escapeHtml4",
+    "forHtml",
+    "forHtmlAttribute",
+    "forHtmlContent",
     "htmlEscape",
+    "htmlEscapeDecimal",
+    "htmlEscapeHex",
 }
 
 URL_NETWORK_METHODS = {
@@ -133,6 +155,8 @@ PATH_CONSTRUCTOR_TYPES = {
     "FileInputStream": (0,),
     "FileReader": (0,),
     "FileOutputStream": (0,),
+    "FileSystemResource": (0,),
+    "PathResource": (0,),
 }
 
 XSTREAM_PERMISSION_METHODS = frozenset(
@@ -192,7 +216,38 @@ LDAP_ENCODER_METHODS = frozenset(
 
 DESER_STATUS_RANK = {"allowed": 0, "safe": 0, "open": 1, "any": 2}
 
+# Methods that give the same path in another type or form.
+PATH_CONVERSION_METHODS = {
+    "getAbsoluteFile",
+    "getAbsolutePath",
+    "getCanonicalFile",
+    "getCanonicalPath",
+    "getPath",
+    "normalize",
+    "toAbsolutePath",
+    "toFile",
+    "toPath",
+    "toString",
+}
+
 _UNKNOWN_VALUE = object()
+_TYPE_NODES = (
+    "class_declaration",
+    "enum_declaration",
+    "interface_declaration",
+    "record_declaration",
+)
+_VARIABLE_NODES = ("enhanced_for_statement", "formal_parameter", "variable_declarator")
+_MEMBER_NODES = (
+    "constructor_declaration",
+    "field_declaration",
+    "method_declaration",
+)
+
+# Nodes whose code runs apart from the code around it.
+_INNER_CODE = frozenset(
+    {"constructor_declaration", "lambda_expression", "method_declaration"}
+)
 
 MAX_CONSTANT_STRING_CHARS = 4096
 MAX_CONSTANT_STORE_CHARS = 16384
@@ -200,20 +255,11 @@ MAX_CONSTANT_ENTRIES = 256
 MAX_CONSTANT_ABS_INT = (1 << 63) - 1
 
 
-@dataclass(frozen=True)
-class JavaTaint:
-    tainted: bool = False
-    xss_safe: bool = False
-
-    @staticmethod
-    def combine(values: list["JavaTaint"]) -> "JavaTaint":
-        tainted = any(value.tainted for value in values)
-        if not tainted:
-            return JavaTaint()
-        return JavaTaint(
-            tainted=True,
-            xss_safe=all(value.xss_safe for value in values if value.tainted),
-        )
+def _set_mark(marked: set[str], name: str, holds: bool) -> None:
+    if holds:
+        marked.add(name)
+    else:
+        marked.discard(name)
 
 
 @dataclass
@@ -221,6 +267,19 @@ class JavaFlowState:
     request_vars: set[str] = field(default_factory=set)
     tainted_vars: set[str] = field(default_factory=set)
     xss_safe_vars: set[str] = field(default_factory=set)
+    # Locals with a ``fixed`` value, and those that hold a number a request
+    # picked, by the position of their declaration. This outranks their name
+    # being in ``tainted_vars``, which applies again once a proof ends.
+    fixed_locals: set[int] = field(default_factory=set)
+    request_numbers: set[int] = field(default_factory=set)
+    # Set once the statements walked so far cannot reach the next one.
+    exited: bool = False
+    # See ``ValueSnapshot.doubtful``.
+    doubtful: bool = False
+    # Take everything that is not a constant for request data.
+    only_constants: bool = False
+    # Read other project files to tell whether a type is an enum.
+    search_project: bool = False
     constants: dict[str, int | bool | str] = field(default_factory=dict)
     object_types: dict[str, str] = field(default_factory=dict)
     # Preserve package identity for source-backed helper resolution. The older
@@ -233,7 +292,6 @@ class JavaFlowState:
     property_values: dict[int, dict[str, str]] = field(default_factory=dict)
     map_entries: dict[tuple[str, str], JavaTaint] = field(default_factory=dict)
     list_entries: dict[str, list[JavaTaint]] = field(default_factory=dict)
-    tainted_collections: set[str] = field(default_factory=set)
     tainted_process_builders: set[str] = field(default_factory=set)
     cookie_vars: set[str] = field(default_factory=set)
     insecure_cookie_vars: set[str] = field(default_factory=set)
@@ -246,8 +304,19 @@ class JavaFlowState:
     guarded_url_vars: set[str] = field(default_factory=set)
     guarded_redirect_vars: set[str] = field(default_factory=set)
     fixed_host_vars: set[str] = field(default_factory=set)
+    host_prefix_vars: set[str] = field(default_factory=set)
     redirect_view_vars: set[str] = field(default_factory=set)
     ldap_safe_vars: set[str] = field(default_factory=set)
+    # See ``limited_text``.
+    word_vars: set[str] = field(default_factory=set)
+    extension_vars: set[str] = field(default_factory=set)
+    no_quote_vars: set[str] = field(default_factory=set)
+    quoted_vars: set[str] = field(default_factory=set)
+    file_name_vars: set[str] = field(default_factory=set)
+    composed_vars: set[str] = field(default_factory=set)
+    plain_word_vars: set[str] = field(default_factory=set)
+    command_vars: set[str] = field(default_factory=set)
+    guessed_vars: set[str] = field(default_factory=set)
     xml_objects: dict[str, tuple[str, tuple]] = field(default_factory=dict)
     deser_objects: dict[str, str] = field(default_factory=dict)
 
@@ -256,6 +325,12 @@ class JavaFlowState:
             request_vars=set(self.request_vars),
             tainted_vars=set(self.tainted_vars),
             xss_safe_vars=set(self.xss_safe_vars),
+            fixed_locals=set(self.fixed_locals),
+            request_numbers=set(self.request_numbers),
+            exited=self.exited,
+            doubtful=self.doubtful,
+            only_constants=self.only_constants,
+            search_project=self.search_project,
             constants=dict(self.constants),
             object_types=dict(self.object_types),
             source_types=dict(self.source_types),
@@ -266,7 +341,6 @@ class JavaFlowState:
             },
             map_entries=dict(self.map_entries),
             list_entries={key: list(value) for key, value in self.list_entries.items()},
-            tainted_collections=set(self.tainted_collections),
             tainted_process_builders=set(self.tainted_process_builders),
             cookie_vars=set(self.cookie_vars),
             insecure_cookie_vars=set(self.insecure_cookie_vars),
@@ -281,50 +355,56 @@ class JavaFlowState:
             guarded_url_vars=set(self.guarded_url_vars),
             guarded_redirect_vars=set(self.guarded_redirect_vars),
             fixed_host_vars=set(self.fixed_host_vars),
+            host_prefix_vars=set(self.host_prefix_vars),
             redirect_view_vars=set(self.redirect_view_vars),
             ldap_safe_vars=set(self.ldap_safe_vars),
+            word_vars=set(self.word_vars),
+            extension_vars=set(self.extension_vars),
+            no_quote_vars=set(self.no_quote_vars),
+            quoted_vars=set(self.quoted_vars),
+            file_name_vars=set(self.file_name_vars),
+            composed_vars=set(self.composed_vars),
+            plain_word_vars=set(self.plain_word_vars),
+            command_vars=set(self.command_vars),
+            guessed_vars=set(self.guessed_vars),
             xml_objects=dict(self.xml_objects),
             deser_objects=dict(self.deser_objects),
         )
 
+    def merged_with(self, other: "JavaFlowState") -> "JavaFlowState":
+        merged = self.copy()
+        merged.merge_from(self, other)
+        return merged
+
     def merge_from(self, left: "JavaFlowState", right: "JavaFlowState") -> None:
-        self.tainted_vars = left.tainted_vars | right.tainted_vars
-        self.xss_safe_vars = left.xss_safe_vars & right.xss_safe_vars
-        self.constants = {
-            name: value
-            for name, value in left.constants.items()
-            if right.constants.get(name) == value
-        }
-        self.object_types = {
-            name: value
-            for name, value in left.object_types.items()
-            if right.object_types.get(name) == value
-        }
-        self.source_types = {
-            name: value
-            for name, value in left.source_types.items()
-            if right.source_types.get(name) == value
-        }
-        self.crypto_constants = {
-            name: value
-            for name, value in left.crypto_constants.items()
-            if right.crypto_constants.get(name) == value
-        }
-        self.property_objects = {
-            name: value
-            for name, value in left.property_objects.items()
-            if right.property_objects.get(name) == value
-        }
+        reachable = [side for side in (left, right) if not side.exited]
+        self.exited = not reachable
+        ValueSnapshot.join(map(ValueSnapshot.of, reachable or (left, right))).restore(
+            self
+        )
+        for attribute in (
+            "object_types",
+            "source_types",
+            "crypto_constants",
+            "property_objects",
+        ):
+            theirs = getattr(right, attribute)
+            ours = getattr(left, attribute).items()
+            common = {name: value for name, value in ours if theirs.get(name) == value}
+            setattr(self, attribute, common)
         self.property_values = {
             key: dict(value)
             for key, value in left.property_values.items()
             if right.property_values.get(key) == value
         }
-        self.map_entries = self._merge_map_entries(left.map_entries, right.map_entries)
+        self.map_entries = {
+            key: JavaTaint.combine([value, right.map_entries[key]])
+            for key, value in left.map_entries.items()
+            if key in right.map_entries
+        }
         self.list_entries = self._merge_list_entries(
             left.list_entries, right.list_entries
         )
-        self.tainted_collections = left.tainted_collections | right.tainted_collections
         self.tainted_process_builders = (
             left.tainted_process_builders | right.tainted_process_builders
         )
@@ -332,10 +412,6 @@ class JavaFlowState:
         self.insecure_cookie_vars = (
             left.insecure_cookie_vars | right.insecure_cookie_vars
         )
-        self.normalized_path_vars = (
-            left.normalized_path_vars | right.normalized_path_vars
-        )
-        self.guarded_path_vars = left.guarded_path_vars & right.guarded_path_vars
         self.canonical_string_vars = (
             left.canonical_string_vars | right.canonical_string_vars
         )
@@ -357,13 +433,7 @@ class JavaFlowState:
             )
             for name in set(left.pending_path_objects) | set(right.pending_path_objects)
         }
-        self.guarded_url_vars = left.guarded_url_vars & right.guarded_url_vars
-        self.guarded_redirect_vars = (
-            left.guarded_redirect_vars & right.guarded_redirect_vars
-        )
-        self.fixed_host_vars = left.fixed_host_vars & right.fixed_host_vars
         self.redirect_view_vars = left.redirect_view_vars | right.redirect_view_vars
-        self.ldap_safe_vars = left.ldap_safe_vars & right.ldap_safe_vars
         self.xml_objects = self._merge_xml_objects(left.xml_objects, right.xml_objects)
         self.deser_objects = self._merge_deser_objects(
             left.deser_objects, right.deser_objects
@@ -401,49 +471,17 @@ class JavaFlowState:
                 merged[name] = right[name]
         return merged
 
-    def _merge_map_entries(
-        self,
-        left: dict[tuple[str, str], JavaTaint],
-        right: dict[tuple[str, str], JavaTaint],
-    ) -> dict[tuple[str, str], JavaTaint]:
-        merged = {}
-        for key in set(left) | set(right):
-            values = [
-                value for value in (left.get(key), right.get(key)) if value is not None
-            ]
-            merged[key] = JavaTaint.combine(values)
-        return merged
-
     def _merge_list_entries(
         self,
         left: dict[str, list[JavaTaint]],
         right: dict[str, list[JavaTaint]],
     ) -> dict[str, list[JavaTaint]]:
-        merged = {}
-        for key in set(left) | set(right):
-            left_items = left.get(key, [])
-            right_items = right.get(key, [])
-            size = max(len(left_items), len(right_items))
-            merged[key] = [
-                JavaTaint.combine(
-                    [
-                        value
-                        for value in (
-                            left_items[index] if index < len(left_items) else None,
-                            right_items[index] if index < len(right_items) else None,
-                        )
-                        if value is not None
-                    ]
-                )
-                for index in range(size)
-            ]
-        return merged
-
-
-@dataclass(frozen=True)
-class JavaHelperSummary:
-    returns_request_source: bool = False
-    returns_arg_taint: bool = False
+        """The entries of a list are known only if both sides have as many."""
+        return {
+            key: [JavaTaint.combine(pair) for pair in zip(left[key], right[key])]
+            for key in left.keys() & right.keys()
+            if len(left[key]) == len(right[key])
+        }
 
 
 class JavaSecurityFlowAnalyzer:
@@ -456,6 +494,7 @@ class JavaSecurityFlowAnalyzer:
         enable_source_helpers: bool = True,
     ) -> None:
         self.root_node = root_node
+        self._nodes = tree_nodes(root_node) if root_node is not None else None
         self.file_path = file_path
         self.source = source_bytes
         self.findings: list[dict] = []
@@ -475,23 +514,81 @@ class JavaSecurityFlowAnalyzer:
         self._local_type_names: set[str] | None = None
         self._method_locals: dict[tuple[int, int], set[str]] = {}
         self._methods_by_name: dict[tuple[str | None, str, int], list] | None = None
+        self.summarizing = False
+        # Set while a method is walked for the calls that its parameter reaches.
+        self.follows_parameter = False
+        self._declared_nodes: list | None = None
+        # The results of the method that is being summarized.
+        self.results: list[Result] | None = None
+        self._known_facts: dict[tuple, tuple] | None = None
+        self._tracers = {
+            "identifier": self._name_facts,
+            "field_access": self._access_facts,
+            "method_invocation": self._method_call_facts,
+            "object_creation_expression": self._creation_facts,
+        }
+        self._call_names: dict[int, str] = {}
+        self.values = SafeValues(self, JavaFlowState(only_constants=True))
+        self.control = ControlFlow(self, self.values)
+        self.stored = StoredValues(self)
+        self.limited = LimitedText(self)
+        self.commands = Commands(self)
+        self.guesses = Guesses(self)
+        self.helper_sinks = HelperSinks(self, self.source_helpers)
+        # Concatenated queries by position, and whether no part can change them.
+        self.fixed_queries: dict[int, bool] = {}
 
     def scan(self) -> list[dict]:
-        self.helper_summaries = self._collect_helper_summaries()
+        self.summarizing = True
+        summaries = HelperSummaries(self)
+        self.helper_summaries = summaries.collect()
+        if any(summary.marks for summary in self.helper_summaries.values()):
+            # Now for the helpers that return the result of one of these.
+            self.helper_summaries = summaries.collect()
+        self.summarizing = False
         methods = self._method_nodes()
         scan_trust_managers(self, methods)
         for method in methods:
-            self._scan_method(method)
-        return self.findings
+            # A method inside another one is walked with what it captures.
+            if self._enclosing_method(method) is None:
+                self._scan_method(method)
+        return describe_places(self.findings)
 
-    def _scan_method(self, method_node) -> None:
+    def _scan_method(
+        self, method_node, tainted: str | None = None, marks: tuple[str, ...] = ()
+    ) -> None:
         state = self._initial_state(method_node)
+        if tainted is not None:
+            state.tainted_vars.add(tainted)
+        for mark in marks:
+            getattr(state, mark).add(tainted)
         body = method_node.child_by_field_name("body")
         if body is None:
             return
         for statement in self._block_statements(body):
             self._process_statement(statement, state)
         self._flush_pending_path_objects(state)
+
+    def findings_if_tainted(
+        self, method_node, parameter: str | None, *, is_word: bool
+    ) -> list[dict]:
+        """What a walk of ``method_node`` reports if ``parameter`` holds request
+        data. This may run in the middle of the walk of another method."""
+        outer = (self.findings, self.seen, self.control, self.results)
+        outer_follows, self.follows_parameter = self.follows_parameter, True
+        known_facts, self._known_facts = self._known_facts, None
+        self.findings, self.seen, self.results = [], set(), None
+        self.control = ControlFlow(self, self.values)
+        try:
+            marks = (PLAIN_WORD, WORDS) if is_word else ()
+            self._scan_method(method_node, parameter, marks)
+            return self.findings
+        except RecursionError:
+            return []
+        finally:
+            self.findings, self.seen, self.control, self.results = outer
+            self.follows_parameter = outer_follows
+            self._known_facts = known_facts
 
     def _initial_state(self, method_node) -> JavaFlowState:
         state = JavaFlowState()
@@ -538,121 +635,21 @@ class JavaSecurityFlowAnalyzer:
             return True
         if type_name in models.UPLOAD_PARAM_TYPES:
             return True
-        if not binds_request or annotations & models.NON_INPUT_PARAM_ANNOTATIONS:
+        if not binds_request or type_name in models.NON_INPUT_PARAM_TYPES:
             return False
-        return type_name not in models.NON_INPUT_PARAM_TYPES
+        return not any(map(self._supplies_other_data, annotations))
 
-    def _collect_helper_summaries(
-        self,
-    ) -> dict[tuple[str | None, str, int], JavaHelperSummary]:
-        summaries: dict[tuple[str | None, str, int], JavaHelperSummary] = {}
-        request_fields = self._collect_request_fields()
-        for method in self._method_nodes():
-            if method.type != "method_declaration":
-                continue
-            name = self._method_name(method)
-            if not name:
-                continue
-            params = [
-                self._param_name(param) for param in self._formal_parameters(method)
-            ]
-            param_names = [param for param in params if param]
-            class_name = self._class_name_for_node(method)
-            class_request_fields = request_fields.get(class_name, set())
-            returns_request_source = self._method_returns_taint(
-                method, [], class_request_fields
-            )
-            returns_arg_taint = self._method_returns_taint(method, param_names)
-            summaries[(class_name, name, len(param_names))] = JavaHelperSummary(
-                returns_request_source=returns_request_source,
-                returns_arg_taint=returns_arg_taint,
-            )
-        return summaries
-
-    def _collect_request_fields(self) -> dict[str | None, set[str]]:
-        fields: dict[str | None, set[str]] = {}
-        for declaration in self._iter_nodes(self.root_node):
-            if declaration.type != "field_declaration":
-                continue
-            type_node = declaration.child_by_field_name("type")
-            if self._simple_name(self._text(type_node)) not in REQUEST_TYPES:
-                continue
-            class_name = self._class_name_for_node(declaration)
-            for declarator in self._children_of_type(
-                declaration, "variable_declarator"
-            ):
-                name_node = declarator.child_by_field_name("name")
-                if name_node is not None:
-                    fields.setdefault(class_name, set()).add(self._text(name_node))
-        return fields
-
-    def _method_returns_taint(
-        self,
-        method_node,
-        seed_params: list[str],
-        request_fields: set[str] | None = None,
-    ) -> bool:
-        state = self._initial_state(method_node)
-        if request_fields:
-            state.request_vars.update(request_fields)
-        state.tainted_vars.update(seed_params)
-        body = method_node.child_by_field_name("body")
-        if body is None:
+    def _supplies_other_data(self, annotation: str) -> bool:
+        """``@AuthenticationPrincipal``, or a project annotation declared with it."""
+        if annotation in models.NON_INPUT_PARAM_ANNOTATIONS:
+            return True
+        if annotation in models.BINDING_PARAM_ANNOTATIONS or not self.source_helpers:
             return False
-        returns_taint, _ = self._summary_block_flow(body, state)
-        return returns_taint
-
-    def _summary_block_flow(
-        self, block_node, state: JavaFlowState
-    ) -> tuple[bool, bool]:
-        """Return (tainted return seen, execution can reach the next statement)."""
-        for statement in self._block_statements(block_node):
-            returns_taint, continues = self._summary_statement_flow(statement, state)
-            if returns_taint or not continues:
-                return returns_taint, continues
-        return False, True
-
-    def _summary_statement_flow(
-        self, statement, state: JavaFlowState
-    ) -> tuple[bool, bool]:
-        if statement is None:
-            return False, True
-        if statement.type == "return_statement":
-            expr = self._first_expression_child(statement)
-            return expr is not None and self._expr_facts(expr, state).tainted, False
-        if statement.type == "throw_statement":
-            return False, False
-        if statement.type == "block":
-            return self._summary_block_flow(statement, state)
-        if statement.type == "if_statement":
-            self._forget_property_effects(
-                statement.child_by_field_name("condition"), state
-            )
-            selected = self._eval_condition(
-                statement.child_by_field_name("condition"), state
-            )
-            consequence = statement.child_by_field_name("consequence")
-            alternative = statement.child_by_field_name("alternative")
-            if selected is not None:
-                return self._summary_statement_flow(
-                    consequence if selected else alternative, state
-                )
-            left, right = state.copy(), state.copy()
-            left_taint, left_continues = self._summary_statement_flow(consequence, left)
-            right_taint, right_continues = self._summary_statement_flow(
-                alternative, right
-            )
-            # A returning/throwing branch cannot contribute its assignments to
-            # a later return. Only merge states that actually fall through.
-            if left_continues and right_continues:
-                state.merge_from(left, right)
-            elif left_continues:
-                state.merge_from(left, left)
-            elif right_continues:
-                state.merge_from(right, right)
-            return left_taint or right_taint, left_continues or right_continues
-        self._process_statement(statement, state, collect_findings=False)
-        return False, True
+        declaration, source = self.source_helpers.type_declaration(annotation)
+        return declaration is not None and any(
+            annotation_name(node, reader(source)) in models.NON_INPUT_PARAM_ANNOTATIONS
+            for node in annotations_of(declaration)
+        )
 
     def _process_statement(
         self, statement, state: JavaFlowState, *, collect_findings: bool = True
@@ -681,6 +678,9 @@ class JavaSecurityFlowAnalyzer:
             if collect_findings:
                 self._scan_expression_effects(statement, state)
                 self._process_return_redirect(statement, state)
+                check_html_result(self, statement, state)
+            self._note_result(statement, state)
+            state.exited = True
             return
 
         if statement.type == "if_statement":
@@ -689,14 +689,7 @@ class JavaSecurityFlowAnalyzer:
             )
             return
 
-        if statement.type in {"switch_expression", "switch_statement"}:
-            self._process_switch(statement, state, collect_findings=collect_findings)
-            return
-
-        if statement.type == "enhanced_for_statement":
-            self._process_enhanced_for(
-                statement, state, collect_findings=collect_findings
-            )
+        if self.control.process(statement, state, collect=collect_findings):
             return
 
         for child in statement.children:
@@ -707,61 +700,53 @@ class JavaSecurityFlowAnalyzer:
                 "local_variable_declaration",
             }:
                 self._process_statement(child, state, collect_findings=collect_findings)
-            elif child.type in {"catch_clause", "finally_clause"}:
-                for part in child.named_children:
-                    if part.type == "block":
-                        self._process_statement(
-                            part, state, collect_findings=collect_findings
-                        )
-            elif child.type == "resource_specification":
-                for resource in child.named_children:
-                    self._process_resource(
-                        resource, state, collect_findings=collect_findings
-                    )
             elif child.type not in {"line_comment", "block_comment"}:
                 self._scan_expression_effects(
                     child, state, collect_findings=collect_findings
                 )
                 if child.type == "parenthesized_expression":
-                    self._apply_embedded_assignments(child, state)
+                    self._apply_embedded_writes(child, state)
+        if statement.type == "throw_statement":
+            state.exited = True
 
-    def _string_builder_root(self, call, state: JavaFlowState) -> str | None:
-        """``sql.append(" WHERE n = '").append(name)`` taints ``sql``: walk the
-        append chain down to a StringBuilder/StringBuffer/StringJoiner local."""
-        node = call
-        while node is not None and node.type == "method_invocation":
-            if self._call_name(node) not in {"append", "insert", "add"}:
-                return None
-            if not self._call_args(node):
-                return None
-            node = self._strip_parentheses(node.child_by_field_name("object"))
-        if node is None or node.type != "identifier":
-            return None
-        name = self._text(node)
-        if state.object_types.get(name) in {
-            "StringBuilder",
-            "StringBuffer",
-            "StringJoiner",
-        }:
-            return name
-        return None
+    def _note_result(self, statement, state: JavaFlowState) -> None:
+        value = self._first_expression_child(statement)
+        if self.results is None or value is None:
+            return
+        with self.remembered_facts():
+            facts = self._expr_facts(value, state)
+            if state.doubtful and facts.tainted:
+                facts = JavaTaint()
+            marks = {
+                XSS_SAFE: facts.xss_safe,
+                CHECKED_PATH: self._is_checked_path(value, state),
+                FIXED_HOST: self._url_value_fixes_host(value, state),
+            }
+            limits = self.limited.kinds_of(value, state)
+        self.results.append(
+            Result(
+                facts,
+                frozenset(mark for mark, holds in marks.items() if holds).union(limits),
+            )
+        )
 
-    def _apply_embedded_assignments(self, node, state: JavaFlowState) -> None:
-        """``if ((cmd = request.getParameter("c")) != null)`` and
-        ``while ((line = reader.readLine()) != null)`` assign in a condition."""
+    def _apply_embedded_writes(self, node, state: JavaFlowState) -> None:
+        """``while ((line = reader.readLine()) != null)``, ``a = b = c`` and
+        ``n++`` write to a variable inside of an expression."""
         if node is None:
             return
         stack = [node]
-        assignments = []
         while stack:
             current = stack.pop()
-            if current.type == "lambda_expression":
+            if current.type in _INNER_CODE:
                 continue
             if current.type == "assignment_expression":
-                assignments.append(current)
-            stack.extend(reversed(current.children))
-        for assignment in assignments:
-            self._process_assignment(assignment, state, collect_findings=False)
+                self._process_assignment(current, state, collect_findings=False)
+                continue
+            if current.type == "update_expression":
+                target = self._assignment_target_name(current.named_children[0])
+                state.constants.pop(target, None)
+            stack.extend(reversed(current.named_children))
 
     def _process_resource(
         self, resource, state: JavaFlowState, *, collect_findings: bool
@@ -778,12 +763,13 @@ class JavaSecurityFlowAnalyzer:
         self._scan_expression_effects(
             value_node, state, collect_findings=collect_findings
         )
+        self._apply_embedded_writes(value_node, state)
         if name_node is None:
             return
         type_node = resource.child_by_field_name("type")
         raw_type = self._text(type_node)
-        self._assign_var(
-            self._text(name_node),
+        self._assign_local(
+            name_node,
             value_node,
             state,
             declared_type=self._simple_name(raw_type) or None,
@@ -797,6 +783,7 @@ class JavaSecurityFlowAnalyzer:
             self._process_assignment(expr, state, collect_findings=collect_findings)
             return
         self._scan_expression_effects(expr, state, collect_findings=collect_findings)
+        self._apply_embedded_writes(expr, state)
 
     def _process_variable_declarator(
         self, declarator, state: JavaFlowState, *, collect_findings: bool
@@ -814,12 +801,15 @@ class JavaSecurityFlowAnalyzer:
                 state.object_types[name] = declared_type
             if source_type:
                 state.source_types[name] = source_type
+            # Java rejects a read before the first assignment.
+            self._bind_name(name_node, FIXED, state)
             return
         self._scan_expression_effects(
             value_node, state, collect_findings=collect_findings
         )
-        self._assign_var(
-            name,
+        self._apply_embedded_writes(value_node, state)
+        self._assign_local(
+            name_node,
             value_node,
             state,
             declared_type=declared_type,
@@ -834,16 +824,57 @@ class JavaSecurityFlowAnalyzer:
         if right is None:
             return
         self._scan_expression_effects(right, state, collect_findings=collect_findings)
-        if left is not None and left.type != "identifier":
+        self._apply_embedded_writes(right, state)
+        if left.type != "identifier":
             self._invalidate_property_references(right, state)
+        if left.type == "array_access":
+            self.stored.assign_element(left, right, state)
         name = self._assignment_target_name(left)
-        if name:
-            self._assign_var(name, right, state)
-            if self._text(assignment.child_by_field_name("operator")) != "=":
-                # Compound assignments are not plain RHS replacement. Until
-                # their full value is modeled, do not use it as crypto proof.
-                state.constants.pop(name, None)
-                state.crypto_constants.pop(name, None)
+        if not name:
+            return
+        if self._binary_operator(assignment) != "=":
+            self._extend_var(name, left, assignment, state)
+        else:
+            self._assign_local(left, right, state)
+
+    def _extend_var(self, name: str, target, assignment, state: JavaFlowState) -> None:
+        """``x += y`` keeps what ``x`` was and adds ``y`` to it."""
+        kept = ["redirect_view_vars"]
+        added = assignment.child_by_field_name("right")
+        if not self._expr_facts(added, state).tainted:
+            kept += ["guarded_path_vars", "guarded_url_vars", "guarded_redirect_vars"]
+        kept = [mark for mark in kept if name in getattr(state, mark)]
+        self._assign_local(
+            target,
+            assignment,
+            state,
+            declared_type=state.object_types.get(name),
+            source_type=state.source_types.get(name),
+        )
+        for mark in kept:
+            getattr(state, mark).add(name)
+
+    def _assign_local(self, target, value_node, state: JavaFlowState, **types) -> None:
+        self.control.record(state)
+        name = self._assignment_target_name(target)
+        facts = self._assign_var(name, value_node, state, **types)
+        if target.type == "identifier":
+            self.values.settle(target, facts, state)
+        if not self._is_local_name(target, name):
+            # Another method may change a field between two statements.
+            state.constants.pop(name, None)
+        self.control.record(state)
+
+    def _bind_name(self, name_node, facts: JavaTaint, state: JavaFlowState) -> None:
+        """Give a variable a value that no expression in the code stands for."""
+        name = self._text(name_node)
+        for mark in MARKS:
+            getattr(state, mark).discard(name)
+        state.tainted_vars.discard(name)
+        state.constants.pop(name, None)
+        if facts.tainted:
+            state.tainted_vars.add(name)
+        self.values.settle(name_node, facts, state)
 
     def _assign_var(
         self,
@@ -853,12 +884,21 @@ class JavaSecurityFlowAnalyzer:
         *,
         declared_type: str | None = None,
         source_type: str | None = None,
-    ) -> None:
-        state.guarded_path_vars.discard(name)
+    ) -> JavaTaint:
+        is_checked = self._is_checked_path(value_node, state)
+        _set_mark(state.guarded_path_vars, name, is_checked)
         state.guarded_url_vars.discard(name)
         state.guarded_redirect_vars.discard(name)
         state.pending_path_objects.pop(name, None)
 
+        with self.remembered_facts():
+            facts = self._expr_facts(value_node, state)
+            fixes_host = self._url_value_fixes_host(value_node, state)
+            redirects = self._redirect_view_tainted(value_node, state)
+            ldap_safe = facts.tainted and not self._ldap_value_tainted(
+                value_node, state
+            )
+            limits = self.limited.kinds_of(value_node, state)
         crypto_value = self._crypto_algorithm(value_node, state)
         state.crypto_constants.pop(name, None)
         if isinstance(crypto_value, str) and (
@@ -870,6 +910,7 @@ class JavaSecurityFlowAnalyzer:
             state.crypto_constants[name] = crypto_value
 
         self._assign_properties(name, value_node, state)
+        self.stored.assign(name, value_node, state)
         const_value = self._eval_constant(value_node, state)
         self._store_constant(name, const_value, state)
 
@@ -890,15 +931,12 @@ class JavaSecurityFlowAnalyzer:
             if object_type == "Cookie":
                 state.cookie_vars.add(name)
             object_args = self._object_creation_args(value_node)
-            if object_type == "ProcessBuilder" and (
-                self._args_tainted(object_args, state)
-                or self._args_mention_names(object_args, state.tainted_collections)
+            if object_type == "ProcessBuilder" and self.commands.is_open_builder(
+                object_args, state
             ):
                 state.tainted_process_builders.add(name)
-            if object_type == "File":
-                facts = self._expr_facts(value_node, state)
-                if facts.tainted:
-                    state.pending_path_objects[name] = self._line(value_node)
+            if object_type == "File" and facts.tainted and FILE_NAME not in limits:
+                state.pending_path_objects[name] = self._line(value_node)
         elif builder_type:
             state.object_types[name] = builder_type
         elif declared_type:
@@ -912,22 +950,13 @@ class JavaSecurityFlowAnalyzer:
             state.tainted_process_builders.discard(name)
         self._assign_xml_object(name, value_node, state)
         self._assign_deser_object(name, value_node, state)
-        if self._url_value_fixes_host(value_node, state):
-            state.fixed_host_vars.add(name)
-        else:
-            state.fixed_host_vars.discard(name)
-        if self._redirect_view_tainted(value_node, state):
-            state.redirect_view_vars.add(name)
-        else:
-            state.redirect_view_vars.discard(name)
-        if self._expr_facts(value_node, state).tainted and not self._ldap_value_tainted(
-            value_node, state
-        ):
-            state.ldap_safe_vars.add(name)
-        else:
-            state.ldap_safe_vars.discard(name)
+        _set_mark(state.fixed_host_vars, name, fixes_host)
+        _set_mark(state.host_prefix_vars, name, fixes_host)
+        _set_mark(state.redirect_view_vars, name, redirects)
+        _set_mark(state.ldap_safe_vars, name, ldap_safe)
+        for kind in KINDS:
+            _set_mark(getattr(state, kind), name, kind in limits)
 
-        facts = self._expr_facts(value_node, state)
         if facts.tainted:
             state.tainted_vars.add(name)
             if facts.xss_safe:
@@ -937,7 +966,6 @@ class JavaSecurityFlowAnalyzer:
         else:
             state.tainted_vars.discard(name)
             state.xss_safe_vars.discard(name)
-            state.tainted_collections.discard(name)
             state.tainted_process_builders.discard(name)
 
         if self._expr_has_normalizer(value_node):
@@ -958,146 +986,60 @@ class JavaSecurityFlowAnalyzer:
             state.canonical_string_vars.discard(name)
             state.slash_terminated_vars.discard(name)
             state.canonical_path_sources.pop(name, None)
+        return facts
 
     def _process_if_statement(
         self, node, state: JavaFlowState, *, collect_findings: bool
     ) -> None:
         self._forget_property_effects(node.child_by_field_name("condition"), state)
-        guarded_after = self._path_guards_from_if(node, state)
-        guarded_urls_after = self._url_guards_from_if(node, state)
-        guarded_redirects_after = self._redirect_guards_from_if(node, state)
+        checked_before = state.guarded_path_vars
         condition = node.child_by_field_name("condition")
         if collect_findings and condition is not None:
             self._scan_condition_sinks(condition, state)
-        self._apply_embedded_assignments(condition, state)
+        self._apply_embedded_writes(condition, state)
         selected = self._eval_condition(condition, state)
-        consequence = node.child_by_field_name("consequence")
-        alternative = node.child_by_field_name("alternative")
+        branches = [
+            node.child_by_field_name("consequence"),
+            node.child_by_field_name("alternative"),
+        ]
+        left, right = self._branch_states(condition, state)
 
-        if selected is True:
-            if consequence is not None:
-                self._process_statement(
-                    consequence, state, collect_findings=collect_findings
-                )
-        elif selected is False:
-            if alternative is not None:
-                self._process_statement(
-                    alternative, state, collect_findings=collect_findings
-                )
+        if selected is not None:
+            self._take_branch(
+                branches, (left, right), selected, state, collect_findings
+            )
         else:
-            left = state.copy()
-            right = state.copy()
-            if consequence is not None:
-                self._process_statement(
-                    consequence, left, collect_findings=collect_findings
-                )
-            if alternative is not None:
-                self._process_statement(
-                    alternative, right, collect_findings=collect_findings
-                )
+            for branch, branch_state in zip(branches, (left, right)):
+                if branch is not None:
+                    self._process_statement(
+                        branch, branch_state, collect_findings=collect_findings
+                    )
             state.merge_from(left, right)
 
-        state.guarded_path_vars.update(guarded_after)
-        for name in guarded_after:
+        for name in state.guarded_path_vars - checked_before:
             state.pending_path_objects.pop(name, None)
-        state.guarded_url_vars.update(guarded_urls_after)
-        state.guarded_redirect_vars.update(guarded_redirects_after)
 
-    def _process_enhanced_for(
-        self, node, state: JavaFlowState, *, collect_findings: bool
+    def _branch_states(self, condition, state: JavaFlowState) -> tuple:
+        branches = state.copy(), state.copy()
+        for branch, outcome in zip(branches, (True, False)):
+            self.values.narrowing.assume(condition, branch, outcome=outcome)
+        return branches
+
+    def _take_branch(
+        self, branches, states, selected: bool, state: JavaFlowState, collect: bool
     ) -> None:
-        name = None
-        name_node = node.child_by_field_name("name")
-        value = node.child_by_field_name("value")
-        if name_node is not None:
-            name = self._text(name_node)
-        if collect_findings and value is not None:
-            self._scan_condition_sinks(value, state)
-        if name and value is not None and self._expr_facts(value, state).tainted:
-            state.tainted_vars.add(name)
-        body = node.child_by_field_name("body")
-        if body is not None:
-            self._process_statement(body, state, collect_findings=collect_findings)
-
-    def _process_switch(
-        self, node, state: JavaFlowState, *, collect_findings: bool
-    ) -> None:
-        body = node.child_by_field_name("body")
-        if body is None:
-            if collect_findings:
-                self._scan_expression_effects(node, state)
-            return
-
-        groups = [
-            child
-            for child in body.children
-            if child.type == "switch_block_statement_group"
-        ]
-        if not groups:
-            return
-
-        condition_value = self._eval_constant(
-            node.child_by_field_name("condition"), state
+        """Walk the branch a constant picked, with the other as a doubtful one."""
+        taken, skipped = (0, 1) if selected else (1, 0)
+        ValueSnapshot.of(states[taken]).restore(state)
+        if branches[taken] is not None:
+            self._process_statement(branches[taken], state, collect_findings=collect)
+        doubtful = states[skipped]
+        doubtful.doubtful = True
+        if branches[skipped] is not None:
+            self._process_statement(branches[skipped], doubtful, collect_findings=False)
+        self.control.go_on(
+            state, [] if doubtful.exited else [ValueSnapshot.of(doubtful)]
         )
-        if condition_value is not None:
-            selected_index = self._select_switch_group_index(
-                groups, condition_value, state
-            )
-            if selected_index is not None:
-                for group in groups[selected_index:]:
-                    stop = False
-                    for child in group.children:
-                        if child.type == "switch_label":
-                            continue
-                        self._process_statement(
-                            child, state, collect_findings=collect_findings
-                        )
-                        if child.type in {
-                            "break_statement",
-                            "return_statement",
-                            "throw_statement",
-                        }:
-                            stop = True
-                            break
-                    if stop:
-                        break
-                return
-
-        merged_state: JavaFlowState | None = None
-        for group in groups:
-            branch_state = state.copy()
-            for child in group.children:
-                if child.type == "switch_label":
-                    continue
-                self._process_statement(
-                    child, branch_state, collect_findings=collect_findings
-                )
-            if merged_state is None:
-                merged_state = branch_state
-            else:
-                next_state = state.copy()
-                next_state.merge_from(merged_state, branch_state)
-                merged_state = next_state
-
-        if merged_state is not None:
-            state.merge_from(merged_state, merged_state)
-
-    def _select_switch_group_index(
-        self, groups: list, condition_value: int | bool | str, state: JavaFlowState
-    ) -> int | None:
-        default_index = None
-        for index, group in enumerate(groups):
-            for label in [
-                child for child in group.children if child.type == "switch_label"
-            ]:
-                if self._text(label).lstrip().startswith("default"):
-                    default_index = index
-                    continue
-                label_expr = self._first_expression_child(label)
-                label_value = self._eval_constant(label_expr, state)
-                if label_value == condition_value:
-                    return index
-        return default_index
 
     def _scan_expression_effects(
         self, node, state: JavaFlowState, *, collect_findings: bool = True
@@ -1109,19 +1051,76 @@ class JavaSecurityFlowAnalyzer:
         uncertain_properties = self._forget_property_effects(
             node, state, skip_root=True
         )
-        for child in self._iter_nodes(node):
-            if child.type == "method_invocation":
-                self._process_method_effects(child, state)
+        for child, view in self._nodes_with_views(node, state):
+            if child.type in _INNER_CODE:
+                self._process_inner_code(child, view, collect=collect_findings)
+            elif child.type == "method_invocation":
+                self._process_method_effects(child, view)
                 if collect_findings:
-                    self._process_method_sinks(child, state)
+                    self._process_method_sinks(child, view)
             elif child.type == "object_creation_expression":
                 for arg in self._object_creation_args(child):
-                    self._invalidate_property_references(arg, state)
+                    self._invalidate_property_references(arg, view)
                 if collect_findings:
-                    self._process_constructor_sinks(child, state)
-                    self._process_weak_random(child, state)
+                    self._process_constructor_sinks(child, view)
+                    self._process_weak_random(child, view)
         for object_id in uncertain_properties:
             state.property_values.pop(object_id, None)
+
+    def _process_inner_code(self, node, state: JavaFlowState, *, collect: bool) -> None:
+        """Walk a lambda, or a method of a class declared inside of a method. It
+        sees the variables around it and cannot assign them."""
+        body = node.child_by_field_name("body")
+        if body is None:
+            return
+        inner = state.copy()
+        inner.pending_path_objects = {}
+        self._bind_parameters(node, inner)
+        results, self.results = self.results, None
+        if body.type in {"block", "constructor_body"}:
+            self._process_statement(body, inner, collect_findings=collect)
+        else:
+            self._scan_expression_effects(body, inner, collect_findings=collect)
+        if collect:
+            self._flush_pending_path_objects(inner)
+        self.results = results
+        # What it appended to a list or a string builder stays there.
+        state.tainted_vars |= inner.tainted_vars
+        state.word_vars &= inner.word_vars
+
+    def _bind_parameters(self, node, state: JavaFlowState) -> None:
+        if node.type != "lambda_expression":
+            own = self._initial_state(node)
+            for param in self._formal_parameters(node):
+                name = self._param_name(param)
+                facts = JavaTaint(tainted=name in own.tainted_vars)
+                self._bind_name(param.child_by_field_name("name"), facts, state)
+            state.request_vars |= own.request_vars
+            state.object_types.update(own.object_types)
+            state.source_types.update(own.source_types)
+            return
+        parameters = node.child_by_field_name("parameters")
+        for name_node in [parameters, *parameters.named_children]:
+            if name_node.type == "formal_parameter":
+                name_node = name_node.child_by_field_name("name")
+            if name_node is not None and name_node.type == "identifier":
+                self._bind_name(name_node, JavaTaint(), state)
+
+    def _nodes_with_views(self, node, state: JavaFlowState):
+        """Yield the nodes of an expression, each with the state that holds when
+        it is evaluated: ``run(x)`` in ``ALLOWED.contains(x) && run(x)`` only
+        happens for an allowed ``x``."""
+        narrowing = self.values.narrowing
+        stack = [(node, state)]
+        while stack:
+            current, view = stack.pop()
+            yield current, view
+            if current.type in _INNER_CODE:
+                continue
+            operands = narrowing.operand_views(current, view)
+            if operands is None:
+                operands = [(child, view) for child in current.children]
+            stack.extend(reversed(operands))
 
     def _process_method_effects(self, call, state: JavaFlowState) -> None:
         method = self._call_name(call)
@@ -1132,36 +1131,7 @@ class JavaSecurityFlowAnalyzer:
         self._process_xml_effects(call, state)
         self._process_deser_effects(call, state)
 
-        builder = self._string_builder_root(call, state)
-        if builder is not None:
-            if self._args_tainted(args, state):
-                state.tainted_vars.add(builder)
-                state.xss_safe_vars.discard(builder)
-                if method == "insert":
-                    state.fixed_host_vars.discard(builder)
-            return
-
-        if method == "add" and receiver and args:
-            value = self._expr_facts(args[0], state)
-            state.list_entries.setdefault(receiver, []).append(value)
-            if value.tainted:
-                state.tainted_collections.add(receiver)
-            return
-
-        if method == "remove" and receiver and args:
-            index = self._eval_constant(args[0], state)
-            if isinstance(index, int):
-                entries = state.list_entries.get(receiver)
-                if entries and 0 <= index < len(entries):
-                    entries.pop(index)
-                    if not any(entry.tainted for entry in entries):
-                        state.tainted_collections.discard(receiver)
-            return
-
-        if method == "put" and receiver and len(args) >= 2:
-            key = self._string_literal_value(args[0])
-            if key is not None:
-                state.map_entries[(receiver, key)] = self._expr_facts(args[1], state)
+        if self.stored.change(call, state):
             return
 
         if method == "setSecure" and receiver in state.cookie_vars and args:
@@ -1172,16 +1142,12 @@ class JavaSecurityFlowAnalyzer:
                 state.insecure_cookie_vars.discard(receiver)
             return
 
-        if (
-            method == "command"
-            and receiver
-            and (
-                self._args_tainted(args, state)
-                or self._args_mention_names(args, state.tainted_collections)
-            )
-        ):
-            state.tainted_process_builders.add(receiver)
+        if method == "command" and receiver:
+            if self.commands.is_open_builder(args, state):
+                state.tainted_process_builders.add(receiver)
             return
+
+        self.helper_sinks.checks.apply(call, state)
 
     def _process_method_sinks(self, call, state: JavaFlowState) -> None:
         method = self._call_name(call)
@@ -1236,10 +1202,7 @@ class JavaSecurityFlowAnalyzer:
                 cwe="CWE-78",
             )
 
-        if method == "exec" and (
-            self._args_tainted(args, state)
-            or self._args_mention_names(args, state.tainted_collections)
-        ):
+        if method == "exec" and self.commands.is_open_exec(args, state):
             self._add_finding(
                 "SKY-D212",
                 "CRITICAL",
@@ -1248,10 +1211,9 @@ class JavaSecurityFlowAnalyzer:
                 cwe="CWE-78",
             )
 
+        self._note_query(method, args, state)
         receiver_type = self._call_receiver_type(call, state)
-        if self._is_sql_sink(call, receiver_type) and self._sink_args_tainted(
-            args, self._sql_sink_positions(method), state
-        ):
+        if self._is_open_query(call, receiver_type, state):
             self._add_finding(
                 "SKY-D211",
                 "CRITICAL",
@@ -1305,7 +1267,7 @@ class JavaSecurityFlowAnalyzer:
         if (
             method == "transferTo"
             and receiver_type in models.UPLOAD_PARAM_TYPES
-            and self._path_sink_tainted(call, args, (0,), state)
+            and self._path_sink_tainted(args, (0,), state)
         ):
             self._add_finding(
                 "SKY-D215",
@@ -1397,7 +1359,7 @@ class JavaSecurityFlowAnalyzer:
             positions = FILES_PATH_METHODS.get(method, ())
             if method == "copy" and args and self._is_stream_value(args[0], state):
                 positions = (1,)
-            if self._path_sink_tainted(call, args, positions, state):
+            if self._path_sink_tainted(args, positions, state):
                 self._add_finding(
                     "SKY-D215",
                     "HIGH",
@@ -1407,13 +1369,25 @@ class JavaSecurityFlowAnalyzer:
                 )
 
         self._process_weak_random(call, state)
+        self.helper_sinks.report(call, state)
+
+    def _note_query(self, method: str, args: list, state: JavaFlowState) -> None:
+        if method not in models.SQL_TEXT_METHODS or not args:
+            return
+        if self._is_concat(args[0]):
+            start = args[0].start_byte
+            self.fixed_queries[start] = self.fixed_queries.get(
+                start, True
+            ) and self.limited.is_safe_concatenation(
+                args[0], replace(state, search_project=True)
+            )
 
     def _process_constructor_sinks(self, node, state: JavaFlowState) -> None:
-        check_hostname_verifier(self, node)
+        check_creation_policies(self, node)
         class_name = self._object_creation_type(node)
         args = self._object_creation_args(node)
         if class_name in PATH_CONSTRUCTOR_TYPES and self._path_sink_tainted(
-            node, args, PATH_CONSTRUCTOR_TYPES[class_name], state
+            args, PATH_CONSTRUCTOR_TYPES[class_name], state
         ):
             self._add_finding(
                 "SKY-D215",
@@ -1468,11 +1442,13 @@ class JavaSecurityFlowAnalyzer:
             )
 
     def _scan_condition_sinks(self, node, state: JavaFlowState) -> None:
-        for child in self._iter_nodes(node):
-            if child.type == "method_invocation":
-                self._process_method_sinks(child, state)
+        for child, view in self._nodes_with_views(node, state):
+            if child.type in _INNER_CODE:
+                self._process_inner_code(child, view, collect=True)
+            elif child.type == "method_invocation":
+                self._process_method_sinks(child, view)
             elif child.type == "object_creation_expression":
-                self._process_constructor_sinks(child, state)
+                self._process_constructor_sinks(child, view)
 
     def _process_return_redirect(self, statement, state: JavaFlowState) -> None:
         expr = self._first_expression_child(statement)
@@ -1506,17 +1482,13 @@ class JavaSecurityFlowAnalyzer:
             if node.type == "object_creation_expression":
                 if self._object_creation_type(node) != "ProcessBuilder":
                     return False
-                args = self._object_creation_args(node)
-                return self._args_tainted(args, state) or self._args_mention_names(
-                    args, state.tainted_collections
+                return self.commands.is_open_builder(
+                    self._object_creation_args(node), state
                 )
             if node.type != "method_invocation":
                 return False
             if self._call_name(node) == "command":
-                args = self._call_args(node)
-                if self._args_tainted(args, state) or self._args_mention_names(
-                    args, state.tainted_collections
-                ):
+                if self.commands.is_open_builder(self._call_args(node), state):
                     return True
             node = self._strip_parentheses(node.child_by_field_name("object"))
         return False
@@ -1586,7 +1558,7 @@ class JavaSecurityFlowAnalyzer:
             return False
         if node.type == "identifier":
             return self._text(node) not in state.ldap_safe_vars
-        if node.type == "binary_expression" and self._binary_operator(node) == "+":
+        if self._is_concat(node):
             return any(
                 self._ldap_value_tainted(operand, state, depth + 1)
                 for operand in self._concat_operands(node)
@@ -1869,19 +1841,24 @@ class JavaSecurityFlowAnalyzer:
                 fixed += "x"
         return False
 
+    def _is_concat(self, node) -> bool:
+        """``a + b``, or ``a += b`` taken as the value it assigns."""
+        return self._binary_operator(node) == {
+            "binary_expression": "+",
+            "assignment_expression": "+=",
+        }.get(node.type)
+
     def _concat_operands(self, node) -> list:
         node = self._strip_parentheses(node)
-        if (
-            node is not None
-            and node.type == "binary_expression"
-            and self._binary_operator(node) == "+"
-        ):
+        if node is not None and self._is_concat(node):
             return self._concat_operands(
                 node.child_by_field_name("left")
             ) + self._concat_operands(node.child_by_field_name("right"))
         return [node]
 
-    def _url_value_fixes_host(self, node, state: JavaFlowState, depth: int = 0) -> bool:
+    def _url_value_fixes_host(
+        self, node, state: JavaFlowState, depth: int = 0, *, is_prefix: bool = False
+    ) -> bool:
         node = self._strip_parentheses(node)
         if node is None or depth > 16:
             return False
@@ -1889,25 +1866,13 @@ class JavaSecurityFlowAnalyzer:
             value = self._string_literal_value(node)
             return value is not None and models.url_prefix_fixes_host(value)
         if node.type == "identifier":
-            if self._text(node) in state.fixed_host_vars:
+            marks = state.host_prefix_vars if is_prefix else state.fixed_host_vars
+            if self._text(node) in marks:
                 return True
             value = state.constants.get(self._text(node))
             return isinstance(value, str) and models.url_prefix_fixes_host(value)
-        if node.type == "binary_expression" and self._binary_operator(node) == "+":
-            prefix = ""
-            for operand in self._concat_operands(node):
-                if self._expr_facts(operand, state).tainted:
-                    return models.url_prefix_fixes_host(
-                        prefix
-                    ) or self._url_value_fixes_host(operand, state, depth + 1)
-                constant = self._eval_constant(operand, state)
-                if isinstance(constant, str):
-                    prefix += constant
-                else:
-                    prefix += "x"
-                if models.url_prefix_fixes_host(prefix):
-                    return True
-            return False
+        if self._is_concat(node):
+            return self._concat_fixes_host(node, state, depth, is_prefix)
         if node.type == "object_creation_expression":
             args = self._object_creation_args(node)
             if (
@@ -1915,7 +1880,9 @@ class JavaSecurityFlowAnalyzer:
                 in {"URI", "URL", "StringBuilder", "StringBuffer"}
                 and len(args) == 1
             ):
-                return self._url_value_fixes_host(args[0], state, depth + 1)
+                return self._url_value_fixes_host(
+                    args[0], state, depth + 1, is_prefix=is_prefix
+                )
             return False
         if node.type == "method_invocation":
             method = self._call_name(node)
@@ -1926,7 +1893,9 @@ class JavaSecurityFlowAnalyzer:
                     pattern.split("%", 1)[0]
                 )
             if method in {"create", "fromHttpUrl", "fromUriString", "parse"} and args:
-                return self._url_value_fixes_host(args[0], state, depth + 1)
+                return self._url_value_fixes_host(
+                    args[0], state, depth + 1, is_prefix=is_prefix
+                )
             if method in {
                 "toString",
                 "trim",
@@ -1940,8 +1909,35 @@ class JavaSecurityFlowAnalyzer:
                 "append",
             }:
                 return self._url_value_fixes_host(
-                    node.child_by_field_name("object"), state, depth + 1
+                    node.child_by_field_name("object"),
+                    state,
+                    depth + 1,
+                    is_prefix=is_prefix or method == "append",
                 )
+            return FIXED_HOST in self._result_marks(node, state)
+        return False
+
+    def _concat_fixes_host(
+        self, node, state: JavaFlowState, depth: int, is_prefix: bool
+    ) -> bool:
+        prefix = ""
+        operands = self._concat_operands(node)
+        for index, operand in enumerate(operands):
+            facts = self._expr_facts(operand, state)
+            if facts.tainted or number_picks_host(prefix, facts):
+                return models.url_prefix_fixes_host(
+                    prefix
+                ) or self._url_value_fixes_host(
+                    operand,
+                    state,
+                    depth + 1,
+                    is_prefix=is_prefix
+                    or self._args_tainted(operands[index + 1 :], state),
+                )
+            constant = self._eval_constant(operand, state)
+            prefix += constant if isinstance(constant, str) else "x"
+            if models.url_prefix_fixes_host(prefix):
+                return True
         return False
 
     def _process_ssrf_call_sinks(
@@ -2408,6 +2404,16 @@ class JavaSecurityFlowAnalyzer:
             receiver_text = self._text(receiver)
             if receiver_text != "this" and receiver_text != class_name:
                 return None
+        matches = self.methods_of(
+            class_name, self._call_name(call), len(self._call_args(call))
+        )
+        if len(matches) != 1:
+            return None
+        return matches[0]
+
+    def methods_of(self, class_name: str | None, name: str, arity: int) -> list:
+        """The methods that the file declares under this name in this type, or in
+        a class without a name inside of it."""
         if self._methods_by_name is None:
             self._methods_by_name = {}
             for method in self._method_nodes():
@@ -2419,12 +2425,20 @@ class JavaSecurityFlowAnalyzer:
                     len(self._formal_parameters(method)),
                 )
                 self._methods_by_name.setdefault(key, []).append(method)
-        matches = self._methods_by_name.get(
-            (class_name, self._call_name(call), len(self._call_args(call))), []
+        return self._methods_by_name.get((class_name, name, arity), [])
+
+    def declared_type(self, name: str):
+        return self.values.bindings.type_declaration(name)
+
+    def implements(self, class_name: str, interface: str) -> bool:
+        declaration = self.declared_type(class_name)
+        if declaration is None or declaration.type != "class_declaration":
+            return False
+        interfaces = declaration.child_by_field_name("interfaces")
+        return interfaces is not None and any(
+            node.type == "type_identifier" and self._text(node) == interface
+            for node in self._iter_nodes(interfaces)
         )
-        if len(matches) != 1:
-            return None
-        return matches[0]
 
     def _xml_setting_key(self, node, state: JavaFlowState) -> str | None:
         node = self._strip_parentheses(node)
@@ -2647,16 +2661,10 @@ class JavaSecurityFlowAnalyzer:
         if self._local_type_names is None:
             names = set()
             if self.root_node is not None:
-                for node in self._iter_nodes(self.root_node):
-                    if node.type in {
-                        "class_declaration",
-                        "interface_declaration",
-                        "enum_declaration",
-                        "record_declaration",
-                    }:
-                        name_node = node.child_by_field_name("name")
-                        if name_node is not None:
-                            names.add(self._text(name_node))
+                for node in self._declarations(*_TYPE_NODES):
+                    name_node = node.child_by_field_name("name")
+                    if name_node is not None:
+                        names.add(self._text(name_node))
             self._local_type_names = names
         return self._local_type_names
 
@@ -2692,9 +2700,7 @@ class JavaSecurityFlowAnalyzer:
         fields: dict[str | None, dict[str, str]] = {}
         constants: dict[str | None, dict[str, str]] = {}
         if self.root_node is not None:
-            for declaration in self._iter_nodes(self.root_node):
-                if declaration.type != "field_declaration":
-                    continue
+            for declaration in self._declarations("field_declaration"):
                 class_name = self._class_name_for_node(declaration)
                 type_name = self._simple_name(
                     self._text(declaration.child_by_field_name("type"))
@@ -2789,76 +2795,70 @@ class JavaSecurityFlowAnalyzer:
             cwe="CWE-330",
         )
 
+    @contextmanager
+    def remembered_facts(self):
+        """Find the facts of each expression once. No state may change meanwhile."""
+        if self._known_facts is not None:
+            yield self._known_facts
+            return
+        self._known_facts = {}
+        try:
+            yield self._known_facts
+        finally:
+            self._known_facts = None
+
     def _expr_facts(self, node, state: JavaFlowState) -> JavaTaint:
+        node = self._strip_parentheses(node)
         if node is None:
             return JavaTaint()
+        if self._known_facts is None:
+            with self.remembered_facts():
+                return self._expr_facts(node, state)
 
-        if node.type == "identifier":
-            name = self._text(node)
-            return JavaTaint(
-                tainted=name in state.tainted_vars,
-                xss_safe=name in state.xss_safe_vars,
-            )
+        # One evaluation may ask about the same operand more than once, and at
+        # every level of a long chain of calls. The state stays referenced, so
+        # its id stays unique.
+        key = (node.id, id(state))
+        if key not in self._known_facts:
+            facts = self.values.facts(node, state)
+            if facts is None:
+                trace = self._tracers.get(node.type, self._combined_facts)
+                facts = trace(node, state)
+            if facts.tainted and self._is_only_a_guess(node, state):
+                facts = JavaTaint()
+            if state.only_constants and not facts.fixed:
+                facts = JavaTaint(tainted=True)
+            self._known_facts[key] = (facts, state)
+        return self._known_facts[key][0]
 
-        if node.type in {
-            "string_literal",
-            "decimal_integer_literal",
-            "hex_integer_literal",
-            "octal_integer_literal",
-            "binary_integer_literal",
-            "true",
-            "false",
-            "null_literal",
-        }:
-            return JavaTaint()
+    def _is_only_a_guess(self, node, state: JavaFlowState) -> bool:
+        """Whether this walk needs more to take ``node`` for request data."""
+        return self.follows_parameter and self.guesses.is_guess(node, state)
 
-        if node.type == "parenthesized_expression":
-            child = self._first_expression_child(node)
-            return self._expr_facts(child, state) if child is not None else JavaTaint()
+    def _name_facts(self, node, state: JavaFlowState) -> JavaTaint:
+        name = self._text(node)
+        return JavaTaint(
+            tainted=name in state.tainted_vars,
+            xss_safe=name in state.xss_safe_vars,
+        )
 
-        if node.type == "cast_expression":
-            return JavaTaint.combine(
-                [self._expr_facts(child, state) for child in node.children[-1:]]
-            )
+    def _access_facts(self, node, state: JavaFlowState) -> JavaTaint:
+        key = self._field_key(node)
+        return JavaTaint.combine(
+            [
+                JavaTaint(key in state.tainted_vars, key in state.xss_safe_vars),
+                self._expr_facts(node.child_by_field_name("object"), state),
+            ]
+        )
 
-        if node.type == "assignment_expression":
-            right = node.child_by_field_name("right")
-            return self._expr_facts(right, state) if right is not None else JavaTaint()
+    def _creation_facts(self, node, state: JavaFlowState) -> JavaTaint:
+        args = self._object_creation_args(node)
+        return JavaTaint.combine([self._expr_facts(arg, state) for arg in args])
 
-        if node.type == "ternary_expression":
-            condition = node.child_by_field_name("condition")
-            consequence = node.child_by_field_name("consequence")
-            alternative = node.child_by_field_name("alternative")
-            selected = self._eval_condition(condition, state)
-            if selected is True and consequence is not None:
-                return self._expr_facts(consequence, state)
-            if selected is False and alternative is not None:
-                return self._expr_facts(alternative, state)
-            values = []
-            if consequence is not None:
-                values.append(self._expr_facts(consequence, state))
-            if alternative is not None:
-                values.append(self._expr_facts(alternative, state))
-            return JavaTaint.combine(values)
-
-        if node.type == "method_invocation":
-            return self._method_call_facts(node, state)
-
-        if node.type == "object_creation_expression":
-            args = self._object_creation_args(node)
-            if self._args_mention_names(args, state.tainted_collections):
-                return JavaTaint(tainted=True)
-            return JavaTaint.combine([self._expr_facts(arg, state) for arg in args])
-
-        if node.type == "array_access":
-            values = [self._expr_facts(child, state) for child in node.children]
-            return JavaTaint.combine(values)
-
-        values = []
-        for child in node.children:
-            if child.is_named:
-                values.append(self._expr_facts(child, state))
-        return JavaTaint.combine(values)
+    def _combined_facts(self, node, state: JavaFlowState) -> JavaTaint:
+        return JavaTaint.combine(
+            [self._expr_facts(child, state) for child in node.named_children]
+        )
 
     def _method_call_facts(self, call, state: JavaFlowState) -> JavaTaint:
         method = self._call_name(call)
@@ -2873,23 +2873,22 @@ class JavaSecurityFlowAnalyzer:
             facts = JavaTaint.combine([self._expr_facts(arg, state) for arg in args])
             return JavaTaint(tainted=facts.tainted, xss_safe=facts.tainted)
 
-        receiver = self._receiver_name(call)
-        if method == "get" and receiver and args:
-            key = self._string_literal_value(args[0])
-            if key is not None and (receiver, key) in state.map_entries:
-                return state.map_entries[(receiver, key)]
-            index = self._eval_constant(args[0], state)
-            if isinstance(index, int):
-                entries = state.list_entries.get(receiver, [])
-                if 0 <= index < len(entries):
-                    return entries[index]
+        entry = self.stored.read(call, state)
+        if entry is not None:
+            return entry
 
         summary = self._helper_summary_for_call(call, state)
         if summary is not None:
+            if summary.returns_fixed:
+                return FIXED
             if summary.returns_request_source:
                 return JavaTaint(tainted=True)
             if summary.returns_arg_taint:
-                return JavaTaint.combine([self._expr_facts(arg, state) for arg in args])
+                facts = JavaTaint.combine(
+                    [self._expr_facts(arg, state) for arg in args]
+                )
+                encoded = XSS_SAFE in summary.marks
+                return replace(facts, xss_safe=facts.xss_safe or encoded)
             receiver_node = call.child_by_field_name("object")
             if receiver_node is not None:
                 receiver_facts = self._expr_facts(receiver_node, state)
@@ -2977,7 +2976,7 @@ class JavaSecurityFlowAnalyzer:
         return receiver in {"request", "req"}
 
     def _path_sink_tainted(
-        self, sink_node, args: list, positions: tuple[int, ...], state: JavaFlowState
+        self, args: list, positions: tuple[int, ...], state: JavaFlowState
     ) -> bool:
         for pos in positions:
             if pos >= len(args):
@@ -2987,27 +2986,13 @@ class JavaSecurityFlowAnalyzer:
             if not facts.tainted:
                 continue
             names = self._tainted_identifiers(arg, state)
-            if names and self._path_arg_guarded(sink_node, names, state):
+            if names and names <= state.guarded_path_vars:
+                continue
+            if self._is_checked_path(arg, state):
+                continue
+            if self.limited.is_safe_path(arg, state):
                 continue
             return True
-        return False
-
-    def _path_arg_guarded(
-        self, sink_node, names: set[str], state: JavaFlowState
-    ) -> bool:
-        if names and names <= state.guarded_path_vars:
-            return True
-        current = sink_node.parent
-        while current is not None:
-            if current.type == "if_statement":
-                guarded = self._positive_path_guard_names(current, state)
-                if (
-                    names
-                    and names <= guarded
-                    and self._is_in_consequence(sink_node, current)
-                ):
-                    return True
-            current = current.parent
         return False
 
     def _url_sink_args_tainted(
@@ -3112,177 +3097,37 @@ class JavaSecurityFlowAnalyzer:
             return self._object_creation_type(receiver_node)
         return None
 
-    def _path_guards_from_if(self, node, state: JavaFlowState) -> set[str]:
-        condition = node.child_by_field_name("condition")
-        consequence = node.child_by_field_name("consequence")
-        if condition is None or consequence is None:
-            return set()
-        if not self._statement_always_exits(consequence, state):
-            return set()
-        guards = set()
-        for call in self._calls_named(condition, "startsWith"):
-            receiver = self._receiver_name(call)
-            if not receiver:
-                continue
-            if not self._is_negative_guard_condition(condition):
-                continue
-            if not self._is_simple_startswith_guard_condition(condition):
-                continue
-            if self._is_safe_path_guard_call(call, state):
-                guards.add(receiver)
-                guards.update(state.canonical_path_sources.get(receiver, set()))
-        return guards
+    def _is_checked_path(self, node, state: JavaFlowState) -> bool:
+        """Whether ``node`` is a checked path in another form."""
+        node = self._strip_parentheses(node)
+        if node.type == "identifier":
+            return self._text(node) in state.guarded_path_vars
+        if node.type == "cast_expression":
+            return self._is_checked_path(node.child_by_field_name("value"), state)
+        if node.type == "object_creation_expression":
+            args = self._object_creation_args(node)
+            return (
+                self._object_creation_type(node) == "File"
+                and len(args) == 1
+                and self._is_checked_path(args[0], state)
+            )
+        if self._is_path_conversion(node):
+            return self._is_checked_path(node.child_by_field_name("object"), state)
+        return CHECKED_PATH in self._result_marks(node, state)
 
-    def _url_guards_from_if(self, node, state: JavaFlowState) -> set[str]:
-        condition = node.child_by_field_name("condition")
-        consequence = node.child_by_field_name("consequence")
-        alternative = node.child_by_field_name("alternative")
-        if condition is None or consequence is None:
-            return set()
-        if not self._statement_always_exits(consequence, state):
-            return set()
-        guards = self._url_host_rejection_guard_names(condition, state)
-        if alternative is not None and self._statement_assigns_names(
-            alternative, guards
-        ):
-            return set()
-        return guards
+    def _result_marks(self, node, state: JavaFlowState) -> frozenset[str]:
+        if node.type != "method_invocation":
+            return frozenset()
+        summary = self._helper_summary_for_call(node, state)
+        return frozenset() if summary is None else summary.marks
 
-    def _redirect_guards_from_if(self, node, state: JavaFlowState) -> set[str]:
-        condition = node.child_by_field_name("condition")
-        consequence = node.child_by_field_name("consequence")
-        alternative = node.child_by_field_name("alternative")
-        if condition is None or consequence is None:
-            return set()
-        if not self._statement_always_exits(consequence, state):
-            return set()
-        guards = self._relative_redirect_guard_names(condition, state)
-        if alternative is not None and self._statement_assigns_names(
-            alternative, guards
-        ):
-            return set()
-        return guards
-
-    def _positive_path_guard_names(self, node, state: JavaFlowState) -> set[str]:
-        condition = node.child_by_field_name("condition")
-        if (
-            condition is None
-            or self._is_negative_guard_condition(condition)
-            or not self._is_simple_startswith_guard_condition(condition)
-        ):
-            return set()
-        guards = set()
-        for call in self._calls_named(condition, "startsWith"):
-            receiver = self._receiver_name(call)
-            if receiver and self._is_safe_path_guard_call(call, state):
-                guards.add(receiver)
-                guards.update(state.canonical_path_sources.get(receiver, set()))
-        return guards
-
-    def _is_safe_path_guard_call(self, call, state: JavaFlowState) -> bool:
-        receiver = self._receiver_name(call)
-        if not receiver:
-            return False
-        args = self._call_args(call)
-        arg = self._text(args[0]).strip() if args else ""
-        receiver_safe = (
-            receiver in state.normalized_path_vars
-            or receiver in state.canonical_string_vars
-            or self._expr_has_normalizer(call.child_by_field_name("object"))
+    def _is_path_conversion(self, node) -> bool:
+        return (
+            node.type == "method_invocation"
+            and self._call_name(node) in PATH_CONVERSION_METHODS
+            and not self._call_args(node)
+            and node.child_by_field_name("object") is not None
         )
-        if not receiver_safe:
-            return False
-        if receiver in state.canonical_string_vars:
-            arg_name = arg if arg.isidentifier() else ""
-            if arg_name in state.canonical_string_vars:
-                return arg_name in state.slash_terminated_vars
-        return True
-
-    def _url_host_rejection_guard_names(self, node, state: JavaFlowState) -> set[str]:
-        node = self._strip_parentheses(node)
-        if node is None or node.type != "unary_expression":
-            return set()
-        text = self._text(node).strip()
-        if not text.startswith("!"):
-            return set()
-        target = self._strip_parentheses(self._first_expression_child(node))
-        if target is None or target.type != "method_invocation":
-            return set()
-        if self._call_name(target) not in {"equals", "equalsIgnoreCase"}:
-            return set()
-
-        args = self._call_args(target)
-        receiver = target.child_by_field_name("object")
-        if len(args) != 1 or receiver is None:
-            return set()
-
-        if receiver.type == "string_literal":
-            return self._host_call_tainted_names(args[0], state)
-        if args[0].type == "string_literal":
-            return self._host_call_tainted_names(receiver, state)
-        return set()
-
-    def _host_call_tainted_names(self, node, state: JavaFlowState) -> set[str]:
-        node = self._strip_parentheses(node)
-        if node is None or node.type != "method_invocation":
-            return set()
-        if self._call_name(node) != "getHost":
-            return set()
-        receiver = self._receiver_name(node)
-        if receiver and receiver in state.tainted_vars:
-            return {receiver}
-        receiver_node = node.child_by_field_name("object")
-        return self._tainted_identifiers(receiver_node, state)
-
-    def _relative_redirect_guard_names(self, node, state: JavaFlowState) -> set[str]:
-        node = self._strip_parentheses(node)
-        if node is None or node.type != "binary_expression":
-            return set()
-        if self._binary_operator(node) != "||":
-            return set()
-        left = node.child_by_field_name("left")
-        right = node.child_by_field_name("right")
-
-        left_neg = self._negative_startswith_guard_name(left, "/", state)
-        right_pos = self._positive_startswith_guard_name(right, "//", state)
-        if left_neg and left_neg == right_pos:
-            return {left_neg}
-
-        left_pos = self._positive_startswith_guard_name(left, "//", state)
-        right_neg = self._negative_startswith_guard_name(right, "/", state)
-        if left_pos and left_pos == right_neg:
-            return {left_pos}
-
-        return set()
-
-    def _negative_startswith_guard_name(
-        self, node, value: str, state: JavaFlowState
-    ) -> str | None:
-        node = self._strip_parentheses(node)
-        if node is None or node.type != "unary_expression":
-            return None
-        text = self._text(node).strip()
-        if not text.startswith("!"):
-            return None
-        return self._positive_startswith_guard_name(
-            self._first_expression_child(node), value, state
-        )
-
-    def _positive_startswith_guard_name(
-        self, node, value: str, state: JavaFlowState
-    ) -> str | None:
-        node = self._strip_parentheses(node)
-        if node is None or node.type != "method_invocation":
-            return None
-        if self._call_name(node) != "startsWith":
-            return None
-        receiver = self._receiver_name(node)
-        if not receiver or receiver not in state.tainted_vars:
-            return None
-        args = self._call_args(node)
-        if not args or self._string_literal_value(args[0]) != value:
-            return None
-        return receiver
 
     def _flush_pending_path_objects(self, state: JavaFlowState) -> None:
         for name, line in sorted(
@@ -3323,6 +3168,21 @@ class JavaSecurityFlowAnalyzer:
         base = self._simple_name(receiver)
         return base in {"Files", "java.nio.file.Files"} or receiver.endswith(".Files")
 
+    def _is_open_query(self, call, receiver_type, state: JavaFlowState) -> bool:
+        args = self._call_args(call)
+        return self._is_sql_sink(call, receiver_type) and any(
+            position < len(args) and self._is_open_text(args[position], state)
+            for position in self._sql_sink_positions(self._call_name(call))
+        )
+
+    def _is_open_text(self, arg, state: JavaFlowState) -> bool:
+        """Whether request data can change the query ``arg``."""
+        if not self._expr_facts(arg, state).tainted:
+            return False
+        if self.follows_parameter:
+            return not self.limited.is_safe_query(arg, state)
+        return self.limited.is_open_query(arg, state)
+
     def _args_tainted(self, args: list, state: JavaFlowState) -> bool:
         return any(self._expr_facts(arg, state).tainted for arg in args)
 
@@ -3338,7 +3198,13 @@ class JavaSecurityFlowAnalyzer:
         return any(self._identifier_names(arg) & names for arg in args)
 
     def _tainted_identifiers(self, node, state: JavaFlowState) -> set[str]:
-        return self._identifier_names(node) & state.tainted_vars
+        return {
+            self._text(child)
+            for child in self._iter_nodes(node)
+            if child.type == "identifier"
+            and self._text(child) in state.tainted_vars
+            and self._expr_facts(child, state).tainted
+        }
 
     def _expr_has_normalizer(self, node) -> bool:
         if node is None:
@@ -3411,9 +3277,7 @@ class JavaSecurityFlowAnalyzer:
         if self._crypto_receiver_names is None:
             self._crypto_receiver_names = {
                 self._text(node.child_by_field_name("name"))
-                for node in self._iter_nodes(self.root_node)
-                if node.type
-                in {"variable_declarator", "formal_parameter", "enhanced_for_statement"}
+                for node in self._declarations(*_VARIABLE_NODES)
             }
         return first in self._crypto_receiver_names
 
@@ -3576,12 +3440,18 @@ class JavaSecurityFlowAnalyzer:
         resource_name = self._eval_constant(args[0], state)
         return resource_name if isinstance(resource_name, str) else None
 
+    def _known_text(self, name_node, state: JavaFlowState) -> str | None:
+        """The text of a local or of a constant field."""
+        name = self._text(name_node)
+        value = state.crypto_constants.get(name)
+        return value or self._class_string_constant(name_node, name)
+
     def _crypto_algorithm(self, node, state: JavaFlowState) -> str | None:
         node = self._strip_parentheses(node)
         if node is None:
             return None
         if node.type == "identifier":
-            value = state.crypto_constants.get(self._text(node))
+            value = self._known_text(node, state)
             if value is not None:
                 return value
         if node.type == "method_invocation" and self._call_name(node) == "getProperty":
@@ -3613,9 +3483,7 @@ class JavaSecurityFlowAnalyzer:
             return self._bounded_constant(self._string_literal_value(node))
         if node.type == "character_literal":
             text = self._text(node)
-            if len(text) >= 3 and text[0] == "'" and text[-1] == "'":
-                return self._bounded_constant(text[1:-1])
-            return None
+            return JavaChar(text[1]) if len(text) == 3 else None
         if node.type == "decimal_integer_literal":
             try:
                 return self._bounded_constant(int(self._text(node).replace("_", "")))
@@ -3642,57 +3510,21 @@ class JavaSecurityFlowAnalyzer:
             op = self._text(node.child_by_field_name("operator"))
             return self._eval_binary(left, op, right)
         if node.type == "method_invocation" and self._call_name(node) == "charAt":
-            receiver = self._receiver_name(node)
             args = self._call_args(node)
-            if receiver and args:
-                receiver_value = state.constants.get(receiver)
+            if args:
+                receiver_value = self._eval_constant(
+                    node.child_by_field_name("object"), state
+                )
                 index = self._eval_constant(args[0], state)
                 if isinstance(receiver_value, str) and isinstance(index, int):
                     if 0 <= index < len(receiver_value):
-                        return receiver_value[index]
+                        return JavaChar(receiver_value[index])
         return None
 
     def _eval_binary(
         self, left: int | bool | str | None, op: str, right: int | bool | str | None
     ) -> int | bool | str | None:
-        if left is None or right is None:
-            return None
-        try:
-            if op == "+" and (isinstance(left, str) or isinstance(right, str)):
-                left_text = str(left)
-                right_text = str(right)
-                if len(left_text) + len(right_text) > MAX_CONSTANT_STRING_CHARS:
-                    return None
-                return left_text + right_text
-            if op == "+" and isinstance(left, int) and isinstance(right, int):
-                return self._bounded_constant(left + right)
-            if op == "-" and isinstance(left, int) and isinstance(right, int):
-                return self._bounded_constant(left - right)
-            if op == "*" and isinstance(left, int) and isinstance(right, int):
-                return self._bounded_constant(left * right)
-            if op == "/" and isinstance(left, int) and isinstance(right, int) and right:
-                return self._bounded_constant(left // right)
-            if op == "%" and isinstance(left, int) and isinstance(right, int) and right:
-                return self._bounded_constant(left % right)
-            if op == ">":
-                return left > right
-            if op == ">=":
-                return left >= right
-            if op == "<":
-                return left < right
-            if op == "<=":
-                return left <= right
-            if op == "==":
-                return left == right
-            if op == "!=":
-                return left != right
-            if op == "&&" and isinstance(left, bool) and isinstance(right, bool):
-                return left and right
-            if op == "||" and isinstance(left, bool) and isinstance(right, bool):
-                return left or right
-        except Exception:
-            return None
-        return None
+        return self._bounded_constant(apply_operator(left, op, right))
 
     def _bounded_constant(
         self, value: int | bool | str | None
@@ -3738,77 +3570,6 @@ class JavaSecurityFlowAnalyzer:
             return
 
         state.constants[name] = bounded
-
-    def _is_negative_guard_condition(self, node) -> bool:
-        text = self._text(node)
-        return (
-            text.strip().startswith("(!")
-            or "== false" in text
-            or "false ==" in text
-            or text.strip().startswith("!")
-        )
-
-    def _is_simple_startswith_guard_condition(self, node) -> bool:
-        text = self._text(node)
-        return (
-            "&&" not in text
-            and "||" not in text
-            and len(self._calls_named(node, "startsWith")) == 1
-        )
-
-    def _statement_always_exits(self, node, state: JavaFlowState) -> bool:
-        if node.type in CONTROL_FLOW_STMTS:
-            return True
-        if node.type == "block":
-            for statement in self._block_statements(node):
-                if self._statement_always_exits(statement, state):
-                    return True
-            return False
-        if node.type == "if_statement":
-            condition = node.child_by_field_name("condition")
-            selected = self._eval_condition(condition, state)
-            consequence = node.child_by_field_name("consequence")
-            alternative = node.child_by_field_name("alternative")
-            if selected is True:
-                return consequence is not None and self._statement_always_exits(
-                    consequence, state
-                )
-            if selected is False:
-                return alternative is not None and self._statement_always_exits(
-                    alternative, state
-                )
-            return (
-                consequence is not None
-                and alternative is not None
-                and self._statement_always_exits(consequence, state)
-                and self._statement_always_exits(alternative, state)
-            )
-        return False
-
-    def _statement_assigns_names(self, node, names: set[str]) -> bool:
-        if not names:
-            return False
-        for child in self._iter_nodes(node):
-            if child.type == "assignment_expression":
-                target = self._assignment_target_name(child.child_by_field_name("left"))
-                if target in names:
-                    return True
-            elif child.type == "variable_declarator":
-                name = child.child_by_field_name("name")
-                if name is not None and self._text(name) in names:
-                    return True
-        return False
-
-    def _is_in_consequence(self, node, if_node) -> bool:
-        consequence = if_node.child_by_field_name("consequence")
-        current = node
-        while current is not None:
-            if self._same_node(current, consequence):
-                return True
-            if self._same_node(current, if_node):
-                return False
-            current = current.parent
-        return False
 
     def _receiver_chain_has_call(self, call, method_name: str) -> bool:
         receiver = call.child_by_field_name("object")
@@ -3870,21 +3631,25 @@ class JavaSecurityFlowAnalyzer:
         return self._text(op_node) if op_node is not None else ""
 
     def _method_nodes(self) -> list:
-        return [
-            node
-            for node in self._iter_nodes(self.root_node)
-            if node.type in {"method_declaration", "constructor_declaration"}
-        ]
+        return self._declarations("constructor_declaration", "method_declaration")
 
-    def _iter_nodes(self, node):
-        stack = [node]
-        while stack:
-            current = stack.pop()
-            yield current
-            stack.extend(reversed(current.children))
+    def _declarations(self, *types: str) -> list:
+        """The nodes of these types, in the order of the file."""
+        if self._declared_nodes is None:
+            known = (*_TYPE_NODES, *_VARIABLE_NODES, *_MEMBER_NODES)
+            self._declared_nodes = [
+                node for node in self._nodes.all if node.type in known
+            ]
+        return [node for node in self._declared_nodes if node.type in types]
+
+    def _iter_nodes(self, node) -> list:
+        return self._nodes.below(node)
 
     def _block_statements(self, block_node) -> list:
         return [child for child in block_node.children if child.is_named]
+
+    def _switch_labels(self, case) -> list:
+        return [child for child in case.named_children if child.type == "switch_label"]
 
     def _children_of_type(self, node, type_name: str) -> list:
         return [child for child in self._iter_nodes(node) if child.type == type_name]
@@ -3943,8 +3708,11 @@ class JavaSecurityFlowAnalyzer:
         return None
 
     def _call_name(self, call) -> str:
-        name = call.child_by_field_name("name")
-        return self._text(name) if name is not None else ""
+        known = self._call_names.get(call.id)
+        if known is None:
+            known = self._text(call.child_by_field_name("name"))
+            self._call_names[call.id] = known
+        return known
 
     def _receiver_text(self, call) -> str:
         receiver = call.child_by_field_name("object")
@@ -4014,9 +3782,14 @@ class JavaSecurityFlowAnalyzer:
         if node.type == "identifier":
             return self._text(node)
         if node.type == "field_access":
-            field = node.child_by_field_name("field")
-            return self._text(field) if field is not None else None
+            return self._field_key(node)
         return None
+
+    def _field_key(self, access) -> str:
+        """The name that stands for a field in the flow state. A local variable
+        of the same name has the simple name to itself."""
+        name = self._text(access.child_by_field_name("field"))
+        return self._text(access) if self._is_local_name(access, name) else name
 
     def _string_literal_value(self, node) -> str | None:
         if node is None or node.type != "string_literal":
@@ -4050,7 +3823,10 @@ class JavaSecurityFlowAnalyzer:
         *,
         category: str | None = None,
         cwe: str | None = None,
+        place: str = "",
     ) -> None:
+        """``place`` is the method with the dangerous call if the finding is not
+        on that call itself."""
         key = (rule_id, line, category or "")
         if key in self.seen:
             return
@@ -4067,12 +3843,26 @@ class JavaSecurityFlowAnalyzer:
             finding["category"] = category
         if cwe:
             finding["cwe"] = cwe
+        if place:
+            finding["place"] = place
         self.findings.append(finding)
 
 
 def scan_java_security_flows(
-    root_node, file_path: str, source_bytes: bytes
+    root_node,
+    file_path: str,
+    source_bytes: bytes,
+    *,
+    fixed_queries: set[int] | None = None,
 ) -> list[dict]:
+    """Return the findings, and add to ``fixed_queries`` the start of every
+    concatenated SQL text that only has fixed parts."""
     if root_node is None:
         return []
-    return JavaSecurityFlowAnalyzer(root_node, file_path, source_bytes).scan()
+    analyzer = JavaSecurityFlowAnalyzer(root_node, file_path, source_bytes)
+    findings = analyzer.scan()
+    if fixed_queries is not None:
+        fixed_queries.update(
+            start for start, fixed in analyzer.fixed_queries.items() if fixed
+        )
+    return findings

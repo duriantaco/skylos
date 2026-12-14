@@ -14,6 +14,7 @@ _CLASS = PREFIX + "class:"
 _ON_TYPE = PREFIX + "type:"
 _ON_ANYTHING = PREFIX + "any:"
 _IN_TEXT = PREFIX + "text:"
+_FIELD_IN_TEXT = PREFIX + "field:"
 _SELF = PREFIX + "self:"
 _SUPER = PREFIX + "super:"
 # Marks a capitalised name that may be a class or a constant, and stands for the
@@ -53,6 +54,16 @@ def class_fact(name: str, package: str, bases: list[str]) -> str:
     return f"{_CLASS}{name}:{package}:{','.join(bases)}"
 
 
+def extended_classes(references) -> set[str]:
+    """Simple names of the types that a class of the project inherits from."""
+    return {
+        base
+        for reference, _file in references
+        if reference.startswith(_CLASS)
+        for base in reference.rpartition(":")[2].split(",")
+    }
+
+
 def _called(name: str, count: int | None) -> str:
     return f"{name}:{'' if count is None else count}"
 
@@ -69,6 +80,11 @@ def call_on_anything(name: str, count: int | None) -> str:
 def named_in_text(name: str) -> str:
     """A string that can select a method by reflection, whoever declares it."""
     return f"{_IN_TEXT}:{_called(name, None)}"
+
+
+def field_named_in_text(name: str) -> str:
+    """The same for a field."""
+    return f"{_FIELD_IN_TEXT}:{_called(name, None)}"
 
 
 def call_without_receiver(
@@ -99,6 +115,7 @@ class JavaMethods:
     def __init__(self, definitions, references, same_name_groups) -> None:
         self._same_name_groups = same_name_groups
         self._methods = defaultdict(list)
+        self._private_fields = defaultdict(list)
         self._other_languages = set()
         for definition in definitions:
             if not str(definition.filename).endswith(".java"):
@@ -106,6 +123,11 @@ class JavaMethods:
                     self._other_languages.add(definition.simple_name)
             if definition.type == "method":
                 self._methods[definition.simple_name].append(definition)
+            elif definition.is_private_member or (
+                definition.type == "variable"
+                and str(definition.filename).endswith((".kt", ".kts"))
+            ):
+                self._private_fields[definition.simple_name].append(definition)
         self._classes = set()
         self._packages = set()
         self._bases = defaultdict(set)
@@ -129,6 +151,8 @@ class JavaMethods:
             return []
         kind, _, rest = reference[len(PREFIX) :].partition(":")
         owners, name, count, *caller = rest.split(":")
+        if kind == "field":
+            return self._private_fields.get(name, [])
         arity = int(count) if count else None
         named = [
             definition

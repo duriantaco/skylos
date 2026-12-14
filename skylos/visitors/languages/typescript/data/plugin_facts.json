@@ -1704,8 +1704,7 @@
     "gulp"
    ],
    "config": [
-    "{gulpfile,Gulpfile}.js",
-    "gulpfile.ts",
+    "{gulpfile,Gulpfile}.{js,cjs,mjs,ts,cts,mts}",
     "gulpfile.babel.js",
     "gulpfile.esm.js",
     ".gulp.{js,ts}"
@@ -1716,7 +1715,8 @@
    "source": [
     "https://gulpjs.com/docs/en/getting-started/javascript-and-gulpfiles",
     "https://cdn.jsdelivr.net/npm/gulp-cli@3.1.0/README.md",
-    "https://cdn.jsdelivr.net/npm/gulp-cli@3.1.0/index.js"
+    "https://cdn.jsdelivr.net/npm/gulp-cli@3.1.0/index.js",
+    "https://cdn.jsdelivr.net/npm/interpret@3.1.1/index.js"
    ]
   },
   {
@@ -2223,6 +2223,24 @@
     "https://cdn.jsdelivr.net/npm/@ladle/react@5.1.1/lib/cli/load-config.js",
     "https://cdn.jsdelivr.net/npm/@ladle/react@5.1.1/lib/cli/apply-cli-config.js",
     "https://cdn.jsdelivr.net/npm/@ladle/react@5.1.1/lib/cli/vite-base.js"
+   ]
+  },
+  {
+   "name": "laravel-mix",
+   "title": "Laravel Mix",
+   "origin": "skylos",
+   "enablers": [
+    "laravel-mix"
+   ],
+   "config": [
+    "webpack.mix.{js,cjs}"
+   ],
+   "entry": [],
+   "production": [],
+   "project": [],
+   "source": [
+    "https://laravel-mix.com/docs/6.0/installation",
+    "https://cdn.jsdelivr.net/npm/laravel-mix@6.0.49/src/Paths.js"
    ]
   },
   {
@@ -5344,7 +5362,20 @@
    "project": [],
    "source": [
     "https://cdn.jsdelivr.net/npm/tsup@9.0.0/dist/chunk-6IOGQ2V3.js"
-   ]
+   ],
+   "skylos": {
+    "entry_keys": [
+     {
+      "key": "entry",
+      "kind": "glob",
+      "base": "config",
+      "production": true
+     }
+    ],
+    "abstain": [
+     "**/*"
+    ]
+   }
   },
   {
    "name": "tsx",

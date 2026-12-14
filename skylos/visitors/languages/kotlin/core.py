@@ -1,40 +1,42 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
+from skylos.deadcode.java_methods import field_named_in_text
 from skylos.visitors.base import Definition
 from skylos.visitors.languages.java.annotations import (
     INERT_ANNOTATIONS,
     INERT_CLASS_ANNOTATIONS,
 )
-from skylos.visitors.languages.kotlin._lex import KotlinSource, lex
-from skylos.visitors.languages.kotlin._lex import matching_brace
+from skylos.visitors.languages.kotlin._hidden import (
+    ANNOTATION_PREFIX,
+    HiddenDeclarations,
+    TypeShape,
+    annotation_names,
+    type_shape,
+)
+from skylos.visitors.languages.kotlin._lex import KotlinSource, lex, matching_brace
 
 _IDENT = r"(?:`[^`\n]+`|[A-Za-z_]\w*)"
 _GENERIC = r"<(?:[^<>\n]|<(?:[^<>\n]|<[^<>\n]*>)*>)*>"
-_ANNOTATION_PREFIX = (
-    r"(?P<annotations>"
-    r"(?:@[^\n]+\n[ \t\n]*)*"
-    r"(?:@[A-Za-z_][\w.]*(?:\([^()\n]*\))?[ \t]+)*"
-    r")"
-)
 _MODIFIER = (
     "public|private|protected|internal|data|sealed|open|abstract|final|value|"
     "annotation|inner|companion|override|suspend|inline|tailrec|operator|infix|"
     "external|expect|actual"
 )
 _TYPE_RE = re.compile(
-    rf"(?m)^[ \t]*{_ANNOTATION_PREFIX}"
+    rf"(?m)^[ \t]*{ANNOTATION_PREFIX}"
     rf"(?P<mods>(?:(?:{_MODIFIER})\s+)*)"
     rf"(?P<kind>enum\s+class|class|interface|object)\s+"
     rf"(?P<name>{_IDENT})"
 )
 _FUNCTION_RE = re.compile(
-    rf"(?m)^[ \t]*{_ANNOTATION_PREFIX}"
+    rf"(?m)^[ \t]*{ANNOTATION_PREFIX}"
     rf"(?P<mods>(?:(?:{_MODIFIER})\s+)*)"
     rf"fun\s+(?:{_GENERIC}\s*)?"
-    rf"(?:{_IDENT}(?:\s*\.\s*{_IDENT})*(?:{_GENERIC})?\??\s*\.\s*)?"
+    rf"(?:(?P<receiver>{_IDENT}(?:\s*\.\s*{_IDENT})*)(?:{_GENERIC})?\??\s*\.\s*)?"
     rf"(?P<name>{_IDENT})\s*\("
 )
 _IMPORT_RE = re.compile(
@@ -43,7 +45,10 @@ _IMPORT_RE = re.compile(
 )
 _DIRECTIVE_RE = re.compile(r"(?m)^[ \t]*(?:package|import)\b[^\n;]*")
 _IDENT_TOKEN_RE = re.compile(_IDENT)
-_ANNOTATION_RE = re.compile(r"@(?:[A-Za-z_]\w*:)?(?P<name>[A-Za-z_][\w.]*)")
+_CLASS_IN_TEXT_RE = re.compile(r"[a-z_][\w.]*[.$](?P<name>[A-Z]\w*)")
+_FIELD_LOOKUP_RE = re.compile(
+    r'\bgetDeclaredField\s*\(\s*(?P<field>"{1,3} *"{1,3})\s*\)'
+)
 _LOCAL_DECL_RE = re.compile(
     rf"\b(?:val|var|typealias)\s+(?:{_GENERIC}\s*)?"
     rf"(?:{_IDENT}(?:{_GENERIC})?\??\s*\.\s*)?(?P<name>{_IDENT})"
@@ -185,28 +190,51 @@ def scan_symbols(
         lexed = lex(source)
     masked = lexed.code
     type_ranges = _type_ranges(masked)
-    type_defs = _type_defs(file_path, lexed)
+    matches = list(_TYPE_RE.finditer(masked))
+    shapes = [type_shape(lexed, match) for match in matches]
+    hidden = HiddenDeclarations(file_path, lexed, shapes)
+    type_defs = _type_defs(file_path, lexed, zip(matches, shapes, strict=True), hidden)
     function_defs, declaration_offsets = _function_defs(
-        file_path,
-        lexed,
-        type_ranges,
+        file_path, lexed, type_ranges, hidden
     )
+    property_defs = _property_defs(file_path, lexed, hidden)
     import_defs, raw_imports = _import_defs(file_path, lexed)
     declaration_offsets.update(_type_declaration_offsets(masked))
     refs = _refs(file_path, lexed, declaration_offsets, type_ranges, import_defs)
-    return type_defs + function_defs + import_defs, refs, raw_imports
+    defs = type_defs + function_defs + property_defs + import_defs
+    return defs, refs, raw_imports
 
 
-def _type_defs(file_path: str, lexed: KotlinSource) -> list[Definition]:
+def _property_defs(
+    file_path: str, lexed: KotlinSource, hidden: HiddenDeclarations
+) -> list[Definition]:
+    return [
+        Definition(
+            f"{item.owner}.{item.name}" if item.owner else item.name,
+            "variable",
+            file_path,
+            lexed.line_for(item.offset),
+        )
+        for item in hidden.properties()
+        if item.name not in _SKIPPED_WORDS
+    ]
+
+
+def _type_defs(
+    file_path: str,
+    lexed: KotlinSource,
+    types: Iterable[tuple[re.Match, TypeShape]],
+    hidden: HiddenDeclarations,
+) -> list[Definition]:
     defs: list[Definition] = []
-    for match in _TYPE_RE.finditer(lexed.code):
+    for match, shape in types:
         name = _clean_identifier(match.group("name"))
         line = lexed.line_for(match.start("name"))
         definition = Definition(name, _CLASS_KIND, file_path, line)
         definition.decorators = _decorators(match.group("annotations"))
         definition.is_exported = _is_type_exported(
             match.group("mods"), definition.decorators
-        )
+        ) and not hidden.is_internal_type(shape)
         if definition.is_exported:
             definition.references = 1
         defs.append(definition)
@@ -217,6 +245,7 @@ def _function_defs(
     file_path: str,
     lexed: KotlinSource,
     type_ranges: list[tuple[int, int, str]],
+    hidden: HiddenDeclarations,
 ) -> tuple[list[Definition], set[int]]:
     defs: list[Definition] = []
     declaration_offsets: set[int] = set()
@@ -236,6 +265,7 @@ def _function_defs(
             name,
             match.group("mods"),
             definition.decorators,
+            is_internal=hidden.is_internal_function(match),
         )
         if definition.is_exported:
             definition.references = 1
@@ -275,22 +305,9 @@ def _refs(
     skipped = set(declaration_offsets)
     skipped.update(_local_declaration_offsets(masked))
     skipped.update(_named_argument_offsets(masked))
-    directives = [match.span() for match in _DIRECTIVE_RE.finditer(masked)]
-    directive_index = 0
-    for match in _IDENT_TOKEN_RE.finditer(masked):
+    code = _DIRECTIVE_RE.sub(lambda match: " " * len(match.group(0)), masked)
+    for match in _IDENT_TOKEN_RE.finditer(code):
         offset = match.start()
-        while (
-            directive_index < len(directives)
-            and directives[directive_index][1] <= offset
-        ):
-            directive_index += 1
-        if (
-            directive_index < len(directives)
-            and directives[directive_index][0]
-            <= offset
-            < directives[directive_index][1]
-        ):
-            continue
         token = match.group(0)
         if token in _SKIPPED_WORDS or offset in skipped:
             continue
@@ -300,19 +317,52 @@ def _refs(
             owner = _containing_type(type_ranges, offset)
             if owner and owner != name:
                 state.refs.append((f"{owner}.{name}", file_path))
+    named = [
+        *_imported_originals(masked),
+        *_classes_in_text(lexed),
+        *_fields_in_text(lexed),
+        *_imports_in_kdoc(lexed, {definition.name for definition in import_defs}),
+    ]
+    state.refs.extend((name, file_path) for name in named)
+    return state.refs
+
+
+def _imported_originals(masked: str) -> Iterator[str]:
+    """Yield what an import names besides the name it binds.
+
+    ``a.Config`` for ``import a.Config.Companion.load`` and ``a.run`` for
+    ``import a.run as start``.
+    """
     for match in _IMPORT_RE.finditer(masked):
-        segments = re.sub(r"\s*\.\s*", ".", match.group("path")).split(".")
+        path = re.sub(r"\s*\.\s*", ".", match.group("path"))
+        if match.group("alias"):
+            yield path.replace("`", "")
+        segments = path.split(".")
         for index, segment in enumerate(segments[:-1]):
             if index and segment[:1].isupper():
-                qualified = ".".join(segments[:index] + [_clean_identifier(segment)])
-                state.refs.append((qualified, file_path))
-    imported = {definition.name for definition in import_defs}
+                yield ".".join(segments[:index] + [_clean_identifier(segment)])
+
+
+def _classes_in_text(lexed: KotlinSource) -> Iterator[str]:
+    """Yield ``Plugin`` for ``Class.forName("app.Plugin")``."""
+    for literal in lexed.strings:
+        named = _CLASS_IN_TEXT_RE.fullmatch(literal.literal_text)
+        if named:
+            yield named.group("name")
+
+
+def _fields_in_text(lexed: KotlinSource) -> Iterator[str]:
+    """A JVM field may be named only by a reflective lookup in a different file."""
+    for match in _FIELD_LOOKUP_RE.finditer(lexed.code):
+        literal = lexed.string_at(match.start("field"))
+        if literal and literal.is_constant and literal.literal_text.isidentifier():
+            yield field_named_in_text(literal.literal_text)
+
+
+def _imports_in_kdoc(lexed: KotlinSource, imported: set[str]) -> Iterator[str]:
     for kdoc_name in lexed.kdoc_names:
         parts = kdoc_name.split(".")
-        for part in {parts[0], parts[-1]}:
-            if part in imported:
-                state.refs.append((part, file_path))
-    return state.refs
+        yield from {parts[0], parts[-1]} & imported
 
 
 def _local_declaration_offsets(masked: str) -> set[int]:
@@ -407,29 +457,26 @@ def _containing_type(ranges: list[tuple[int, int, str]], offset: int) -> str | N
 
 
 def _decorators(annotation_text: str | None) -> list[str]:
-    if not annotation_text:
-        return []
-    names: list[str] = []
-    for match in _ANNOTATION_RE.finditer(annotation_text):
-        names.append("@" + match.group("name").split(".")[-1])
-    return names
+    return sorted("@" + name for name in annotation_names(annotation_text))
 
 
 def _is_function_exported(
     name: str,
     modifiers: str | None,
     decorators: list[str],
+    *,
+    is_internal: bool,
 ) -> bool:
     decorator_names = {decorator.lstrip("@") for decorator in decorators}
     if decorator_names - INERT_ANNOTATIONS:
         return True
     if "Override" in decorator_names:
         return True
-    if name in _LIFECYCLE_METHODS:
+    if name in _LIFECYCLE_METHODS or name in _SKIPPED_WORDS:
         return True
     if "operator" in (modifiers or "").split():
         return True
-    return _is_visible_outside_file(modifiers)
+    return _is_visible_outside_file(modifiers) and not is_internal
 
 
 def _is_type_exported(modifiers: str | None, decorators: list[str]) -> bool:

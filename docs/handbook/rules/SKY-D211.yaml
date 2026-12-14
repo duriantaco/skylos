@@ -19,7 +19,7 @@ what_it_is: >-
   SKY-D211 when a query that is pasted together with an f-string, `+`, `%`
   or `.format()`, or that carries outside input, reaches a database call
   such as `cursor.execute()`.
-  In Rails controllers, it checks whether request data reaches raw SQL.
+  In Rails and Sinatra, it checks whether request data reaches raw SQL.
 
 why_it_matters: >-
   A visitor who types `' OR '1'='1` into a search box can read every row,
@@ -155,8 +155,26 @@ how_skylos_decides:
     `fetch` stream needs a consumer. SQL prepared and discarded in a local
     variable stays quiet. Calls inside closures or nested async blocks and
     database wrappers outside the source file can require separate analysis.
+  - >-
+    Ruby: reports request data inside the SQL text given to Active Record
+    methods such as `where` and `find_by_sql`, a database connection, or the
+    sqlite3, pg, mysql2 and Sequel clients. Request data means `params`,
+    `request` and `cookies` in a Rails controller action or a Sinatra route.
+    Skylos follows it through helpers, objects, models, concerns and
+    `before_action` methods of the project. Bound values, condition hashes,
+    `quote`, `sanitize_sql`, numbers, allow lists and fixed lookups are safe.
+    `order` and `pluck` refuse raw SQL themselves and are not reported.
 
+  - >-
+    Java also follows request data into the methods it is passed to, up to
+    four calls deep, in the same file or in other classes of the project. A
+    value from a fixed list, and text that a check or a replacement limits to
+    letters, digits, `_` and `-` (`x.matches("[a-z_]+")`,
+    `x.replaceAll("[^a-z_]", "")`), cannot change a statement and are not
+    reported. Text whose quotes were removed still is.
 source_refs:
+  - path: skylos/visitors/languages/ruby/flow/library.py
+    symbol: "SQL_METHODS = frozenset("
   - path: skylos/visitors/languages/rust/danger.py
     symbol: "def sql_result"
     note: Emits the Rust finding at execution.
@@ -212,7 +230,8 @@ false_alarms_and_suppression:
     - >-
       A table or column name checked against an allowlist is still reported,
       even when the check sits just above the query: the SQL check does not
-      recognise allowlist tests.
+      recognise allowlist tests. Java is an exception: there a value that
+      passed a check against a fixed list or a word pattern is accepted.
     - >-
       A non-database object named like one (for example an SSH `session`)
       whose `.execute()` receives a built string can be reported.

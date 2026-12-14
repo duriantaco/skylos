@@ -1,0 +1,216 @@
+{
+  "language": "rust",
+  "file": "src/{cell}.rs",
+  "extra_files": {
+    "Cargo.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\naxum = \"0.7\"\nreqwest = \"0.12\"\nsqlx = \"0.8\"\n"
+  },
+  "program": "use axum::extract::{Path, Query};\nuse axum::response::Redirect;\nuse std::collections::HashMap;\nuse std::process::Command;\n\nconst ALLOWED: [&str; 2] = [\"a\", \"b\"];\n\n#[derive(serde::Deserialize)]\npub struct Filter {\n    name: String,\n    id: i64,\n    sort: Option<String>,\n}\n\npub async fn view(Path(v): Path<String>, Query(q): Query<Filter>, db: &sqlx::PgPool, on: bool) -> Option<Redirect> {\n{body}\n    None\n}\n",
+  "indent": "    ",
+  "use_prefix": "",
+  "uses": {
+    "read_file": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "let _ = std::fs::read_to_string(&x);"
+    },
+    "read_in_folder": {
+      "rules": [
+        "SKY-D215"
+      ],
+      "code": "let _ = std::fs::read_to_string(format!(\"/srv/{}\", x));"
+    },
+    "redirect": {
+      "rules": [
+        "SKY-D230"
+      ],
+      "code": "return Some(Redirect::to(&x));"
+    },
+    "fetch_url": {
+      "rules": [
+        "SKY-D216"
+      ],
+      "code": "let _ = reqwest::get(&x).await;"
+    },
+    "run_shell": {
+      "rules": [
+        "SKY-D212"
+      ],
+      "code": "let _ = Command::new(\"sh\").arg(\"-c\").arg(&x).output();"
+    },
+    "run_sql": {
+      "rules": [
+        "SKY-D211"
+      ],
+      "code": "let _ = sqlx::query(&format!(\"SELECT * FROM t WHERE n = '{}'\", x)).fetch_all(db).await;"
+    }
+  },
+  "shapes": {
+    "direct": {
+      "report": true,
+      "code": [
+        "let x = v;"
+      ]
+    },
+    "cloned": {
+      "report": true,
+      "code": [
+        "let x = v.clone();"
+      ]
+    },
+    "default_when_empty": {
+      "report": true,
+      "code": [
+        "let x = if v.is_empty() { \"d\".to_string() } else { v };"
+      ]
+    },
+    "set_in_branch": {
+      "report": true,
+      "code": [
+        "let mut x = \"d\".to_string();",
+        "if on {",
+        "    x = v;",
+        "}"
+      ]
+    },
+    "trimmed": {
+      "report": true,
+      "code": [
+        "let x = v.trim().to_string();"
+      ]
+    },
+    "formatted": {
+      "report": true,
+      "code": [
+        "let x = format!(\"{}/b\", v);"
+      ]
+    },
+    "pushed": {
+      "report": true,
+      "code": [
+        "let mut x = v;",
+        "x.push_str(\"/b\");"
+      ]
+    },
+    "check_only_logs": {
+      "report": true,
+      "code": [
+        "let x = v;",
+        "if !ALLOWED.contains(&x.as_str()) {",
+        "    println!(\"unexpected\");",
+        "}"
+      ]
+    },
+    "check_uses_other_branch": {
+      "report": true,
+      "code": [
+        "let x = v;",
+        "if !ALLOWED.contains(&x.as_str()) {",
+        "    @",
+        "}"
+      ]
+    },
+    "constant": {
+      "report": false,
+      "code": [
+        "let x = \"d\".to_string();"
+      ]
+    },
+    "allowlist_return": {
+      "report": false,
+      "code": [
+        "let x = v;",
+        "if !ALLOWED.contains(&x.as_str()) {",
+        "    return None;",
+        "}"
+      ]
+    },
+    "allowlist_inside": {
+      "report": false,
+      "code": [
+        "let x = v;",
+        "if ALLOWED.contains(&x.as_str()) {",
+        "    @",
+        "}"
+      ]
+    },
+    "match_to_constants": {
+      "report": false,
+      "code": [
+        "let x = match v.as_str() { \"a\" => \"name\", _ => \"age\" }.to_string();"
+      ]
+    },
+    "match_or_return": {
+      "report": false,
+      "code": [
+        "let x = match v.as_str() { \"a\" => \"name\", \"b\" => \"age\", _ => return None }.to_string();"
+      ]
+    },
+    "lookup_with_default": {
+      "report": false,
+      "code": [
+        "let columns = HashMap::from([(\"a\", \"name\"), (\"b\", \"age\")]);",
+        "let x = columns.get(v.as_str()).copied().unwrap_or(\"name\").to_string();"
+      ]
+    },
+    "number": {
+      "report": false,
+      "code": [
+        "let x = v.parse::<i64>().unwrap_or(0).to_string();"
+      ]
+    },
+    "number_or_return": {
+      "report": false,
+      "code": [
+        "let n: u32 = match v.parse() { Ok(n) => n, Err(_) => return None };",
+        "let x = n.to_string();"
+      ]
+    },
+    "if_picks_constants": {
+      "report": false,
+      "code": [
+        "let x = if v == \"z\" { \"a\" } else { \"d\" }.to_string();"
+      ]
+    },
+    "query_field": {
+      "report": true,
+      "code": [
+        "let x = q.name;"
+      ]
+    },
+    "optional_query_field": {
+      "report": true,
+      "code": [
+        "let x = q.sort.unwrap_or_default();"
+      ]
+    },
+    "check_of_other_field": {
+      "report": true,
+      "code": [
+        "if !ALLOWED.contains(&q.name.as_str()) {",
+        "    return None;",
+        "}",
+        "let x = q.sort.unwrap_or_default();"
+      ]
+    },
+    "query_field_allowlist": {
+      "report": false,
+      "code": [
+        "if !ALLOWED.contains(&q.name.as_str()) {",
+        "    return None;",
+        "}",
+        "let x = q.name.clone();"
+      ]
+    },
+    "query_field_number": {
+      "report": false,
+      "code": [
+        "let x = q.id.to_string();"
+      ]
+    }
+  },
+  "known_wrong": {
+    "missed": [],
+    "false_alarm": []
+  }
+}

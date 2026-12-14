@@ -3,7 +3,7 @@
 Laravel discovers these classes from where they live rather than from a
 reference in PHP code: Artisan auto-registers ``Illuminate\\Console\\Command``
 subclasses in ``app/Console/Commands``, event discovery wires ``app/Listeners``
-classes whose ``handle*``/``__invoke`` method type-hints the event,
+(or the folders that the project configures) classes whose ``handle*``/``__invoke`` method type-hints the event,
 ``HasFactory`` maps ``Model`` to ``Database\\Factories\\ModelFactory``, policy
 discovery maps ``Model`` to ``ModelPolicy``, ``db:seed`` runs
 ``DatabaseSeeder`` (and ``db:seed --class=Name`` any other ``Seeder``
@@ -21,14 +21,14 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 from .core import PhpCore
+from .laravel_events import is_listener_folder
 
 _COMMANDS_DIR = "app/Console/Commands/"
-_LISTENERS_DIR = "app/Listeners/"
 _POLICIES_DIR = "app/Policies/"
 _FACTORIES_DIR = "database/factories/"
 _SEEDERS_DIRS = ("database/seeders/", "database/seeds/")
@@ -47,18 +47,6 @@ _ILLUMINATE_COMMAND = "Illuminate.Console.Command"
 _HAS_FACTORY_TRAIT = "HasFactory"
 _MAX_PARENT_DEPTH = 16
 _MAX_SOURCE_BYTES = 1_000_000
-
-_SHOULD_DISCOVER_EVENTS_TRUE_RE = re.compile(
-    r"function\s+shouldDiscoverEvents\s*\(\s*\)\s*(?::\s*\??bool\s*)?"
-    r"\{\s*return\s+true\s*;",
-    re.IGNORECASE,
-)
-_APPLICATION_BUILDER_RE = re.compile(r"\bApplication::configure\s*\(")
-# ``withEvents(discover: [])`` keeps the default app/Listeners discovery;
-# only ``false`` turns it off.
-_EVENT_DISCOVERY_DISABLED_RE = re.compile(
-    r"\bwithEvents\s*\(\s*(?:discover\s*:\s*)?false\b", re.IGNORECASE
-)
 
 
 @lru_cache(maxsize=4096)
@@ -90,35 +78,6 @@ def _laravel_root_and_path(file_path: str) -> tuple[str, str] | None:
         if parent == directory:
             return None
         directory = parent
-
-
-def _read_source(path: str) -> str:
-    try:
-        with open(path, encoding="utf-8", errors="replace") as handle:  # skylos: ignore[SKY-D215] analyzer reads a discovered PHP source file
-            return handle.read(_MAX_SOURCE_BYTES)
-    except OSError:
-        return ""
-
-
-@lru_cache(maxsize=256)
-def _event_discovery_enabled(root: str) -> bool:
-    """Whether Laravel discovers listeners in ``app/Listeners``.
-
-    Laravel 10 and older discover only when an event service provider's
-    ``shouldDiscoverEvents()`` returns true. The Laravel 11
-    ``Application::configure()`` builder discovers unless ``withEvents``
-    turns discovery off.
-    """
-    providers = Path(root, "app", "Providers")
-    if providers.is_dir():
-        for provider in sorted(providers.rglob("*.php")):
-            if _SHOULD_DISCOVER_EVENTS_TRUE_RE.search(_read_source(str(provider))):
-                return True
-    bootstrap = _read_source(os.path.join(root, "bootstrap", "app.php"))
-    return bool(
-        _APPLICATION_BUILDER_RE.search(bootstrap)
-        and not _EVENT_DISCOVERY_DISABLED_RE.search(bootstrap)
-    )
 
 
 @lru_cache(maxsize=256)
@@ -164,11 +123,15 @@ def _class_file(root: str, qualified: str) -> str | None:
     return None
 
 
+class _ClassSummary(NamedTuple):
+    bases: tuple[str, ...]
+    traits: tuple[str, ...]
+    handles_event: bool
+
+
 @lru_cache(maxsize=2048)
-def _class_summaries(
-    path: str,
-) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
-    """``{qualified class: (resolved bases, resolved traits)}`` for one file."""
+def _class_summaries(path: str) -> dict[str, _ClassSummary]:
+    """The resolved bases and traits of each class in one file."""
     try:
         source = Path(path).read_bytes()[:_MAX_SOURCE_BYTES]  # skylos: ignore[SKY-D215] analyzer reads a PHP class file inside the project root
     except OSError:
@@ -176,9 +139,10 @@ def _class_summaries(
     core = PhpCore(path, source)
     core.scan()
     return {
-        definition.name: (
+        definition.name: _ClassSummary(
             tuple(getattr(definition, "base_classes", None) or ()),
             tuple(core.traits_of(definition.name)),
+            _handles_event(definition, core),
         )
         for definition in core.defs
         if definition.type == "class"
@@ -220,7 +184,7 @@ def _extends_illuminate_command(root: str, bases, depth: int = 0, _seen=None) ->
         seen.add(base)
         parent = _project_class(root, base)
         if parent is not None and _extends_illuminate_command(
-            root, parent[0], depth + 1, seen
+            root, parent.bases, depth + 1, seen
         ):
             return True
     return False
@@ -238,7 +202,7 @@ def _extends_illuminate_seeder(root: str, bases, depth: int = 0, _seen=None) -> 
         seen.add(base)
         parent = _project_class(root, base)
         if parent is not None and _extends_illuminate_seeder(
-            root, parent[0], depth + 1, seen
+            root, parent.bases, depth + 1, seen
         ):
             return True
     return False
@@ -256,7 +220,7 @@ def _uses_has_factory(root: str, bases, traits, depth: int = 0, _seen=None) -> b
         seen.add(base)
         parent = _project_class(root, base)
         if parent is not None and _uses_has_factory(
-            root, parent[0], parent[1], depth + 1, seen
+            root, parent.bases, parent.traits, depth + 1, seen
         ):
             return True
     return False
@@ -278,28 +242,48 @@ def _model_summary(root: str, subdirectory: str, model: str):
     return None
 
 
-def _is_event_listener(root, definition, defs, typed_first_parameter_methods) -> bool:
+def _handles_event(definition, core: PhpCore) -> bool:
     # Event discovery maps a listener through the type of the first parameter
-    # of its handle*/__invoke method. Without that type, or with discovery
-    # off, only an explicit registration (a ::class reference) wires it.
-    if not _event_discovery_enabled(root):
-        return False
+    # of its public handle*/__invoke methods. Without that type only an explicit
+    # registration (a ::class reference) wires it.
     prefix = f"{definition.name}."
     return any(
         candidate.type == "method"
         and candidate.name.startswith(prefix)
+        and candidate.is_exported
         and (
             candidate.simple_name == "__invoke"
             or candidate.simple_name.startswith("handle")
         )
-        and candidate.name in typed_first_parameter_methods
-        for candidate in defs
+        and candidate.name in core.class_typed_first_parameter_methods
+        for candidate in core.defs
     )
 
 
-def _is_convention_class(
-    definition, root: str, relative: str, defs, typed_first_parameter_methods
-) -> bool:
+def _inherits_event_handler(root: str, definition, traits) -> bool:
+    waiting = [*(getattr(definition, "base_classes", None) or ()), *traits]
+    seen = {definition.name}
+    while waiting:
+        name = waiting.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        parent = _project_class(root, name)
+        if parent is None:
+            continue
+        if parent.handles_event:
+            return True
+        waiting += [*parent.bases, *parent.traits]
+    return False
+
+
+def _is_event_listener(root: str, definition, core: PhpCore) -> bool:
+    return _handles_event(definition, core) or _inherits_event_handler(
+        root, definition, core.traits_of(definition.name)
+    )
+
+
+def _is_convention_class(definition, root: str, relative: str, core: PhpCore) -> bool:
     name = definition.simple_name
     exact = _CONVENTION_FILES.get(relative)
     if exact is not None:
@@ -314,8 +298,10 @@ def _is_convention_class(
         return _extends_illuminate_seeder(
             root, getattr(definition, "base_classes", None) or ()
         )
-    if relative.startswith(_LISTENERS_DIR):
-        return _is_event_listener(root, definition, defs, typed_first_parameter_methods)
+    if is_listener_folder(root, relative) and _is_event_listener(
+        root, definition, core
+    ):
+        return True
     if relative.startswith(_POLICIES_DIR):
         subdirectory = os.path.dirname(relative[len(_POLICIES_DIR) :])
         model = name[: -len("Policy")]
@@ -335,14 +321,14 @@ def _is_convention_class(
         )
         # HasFactory resolves the factory by name; a model without the trait
         # never asks for it.
-        return summary is not None and _uses_has_factory(root, *summary)
+        return summary is not None and _uses_has_factory(
+            root, summary.bases, summary.traits
+        )
     return relative.startswith(_COMPONENT_DIRECTORIES)
 
 
-def laravel_convention_class_lines(
-    file_path: str, defs, typed_first_parameter_methods=frozenset()
-) -> set[int]:
-    """Lines of the convention classes in ``defs`` and of their public methods.
+def laravel_convention_class_lines(file_path: str, core: PhpCore) -> set[int]:
+    """Lines of the convention classes in a file and of their public methods.
 
     The framework calls a convention class through its public surface
     (``handle``, ``__invoke``, ``run``, ``definition``, ``up``, ``render``,
@@ -355,14 +341,12 @@ def laravel_convention_class_lines(
     root, relative = located
     classes = {
         definition.name: definition.line
-        for definition in defs
+        for definition in core.defs
         if definition.type == "class"
-        and _is_convention_class(
-            definition, root, relative, defs, typed_first_parameter_methods
-        )
+        and _is_convention_class(definition, root, relative, core)
     }
     lines = set(classes.values())
-    for definition in defs:
+    for definition in core.defs:
         if (
             definition.type == "method"
             and definition.is_exported

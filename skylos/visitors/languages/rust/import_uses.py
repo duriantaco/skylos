@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from functools import cached_property
+
 from .local_traits import source_value_binding
+from .project_liveness import STD_MACROS
+from .quoted_names import macro_string_words
 
 
 _BUILTIN_ATTRIBUTES = frozenset(
@@ -26,6 +30,23 @@ _BUILTIN_ATTRIBUTES = frozenset(
 )
 
 
+def token_groups(tree):
+    groups = [[]]
+    for node in tree.children[1:-1]:
+        if node.type in {"line_comment", "block_comment"}:
+            continue
+        if node.type == ",":
+            groups.append([])
+        else:
+            groups[-1].append(node)
+    return [group for group in groups if group]
+
+
+def _tokens(core, attribute):
+    inner = core._child_by_type(attribute, "attribute")
+    return list(inner.children) if inner is not None else []
+
+
 class SemanticImportUses:
     def __init__(self, core):
         self.core = core
@@ -44,16 +65,11 @@ class SemanticImportUses:
             for node in core._iter_nodes(self.root)
         )
 
-    def _groups(self, tree):
-        groups = [[]]
-        for node in tree.children[1:-1]:
-            if node.type in {"line_comment", "block_comment"}:
-                continue
-            if node.type == ",":
-                groups.append([])
-            else:
-                groups[-1].append(node)
-        return [group for group in groups if group]
+    @cached_property
+    def _quoted_words(self):
+        return macro_string_words(
+            self.core._iter_nodes(self.root), self.core._get_text, STD_MACROS
+        )
 
     def _normalized(self, tokens):
         def value(node):
@@ -78,7 +94,7 @@ class SemanticImportUses:
             tokens[1] if len(tokens) == 2 and tokens[1].type == "token_tree" else None
         )
         if name in {"all", "any", "not"} and tree is not None:
-            parts = [self._condition(group) for group in self._groups(tree)]
+            parts = [self._condition(group) for group in token_groups(tree)]
             if name == "all":
                 if any(truth is False for truth, _ in parts):
                     return False, frozenset()
@@ -99,14 +115,10 @@ class SemanticImportUses:
             return False, frozenset()
         return None, frozenset({normalized})
 
-    def _tokens(self, attribute):
-        inner = self.core._child_by_type(attribute, "attribute")
-        return list(inner.children) if inner is not None else []
-
     def _cfg_guards(self, attributes):
         terms = set()
         for attribute in attributes:
-            tokens = self._tokens(attribute)
+            tokens = _tokens(self.core, attribute)
             if (
                 len(tokens) == 2
                 and self.core._get_text(tokens[0]) == "cfg"
@@ -133,7 +145,7 @@ class SemanticImportUses:
             return truth is not True
         if name != "cfg_attr" or tree is None:
             return False
-        groups = self._groups(tree)
+        groups = token_groups(tree)
         if len(groups) < 2:
             return True
         truth, _ = self._condition(groups[0])
@@ -196,7 +208,7 @@ class SemanticImportUses:
         if name == "cfg_attr":
             if tree is None:
                 return []
-            groups = self._groups(tree)
+            groups = token_groups(tree)
             if len(groups) < 2:
                 return []
             truth, condition = self._condition(groups[0])
@@ -234,7 +246,7 @@ class SemanticImportUses:
             for node in self._scope_nodes(scope):
                 if node.type != "attribute_item":
                     continue
-                tokens = self._tokens(node)
+                tokens = _tokens(self.core, node)
                 if not tokens or self.core._get_text(tokens[0]) != "cfg_attr":
                     continue
                 sibling_attrs = self._item_attributes(node)
@@ -461,6 +473,13 @@ class SemanticImportUses:
             scope = scope.parent
         return None
 
+    def import_used_by_macro(self, import_node, source, original_name, local_name):
+        """`write!` needs its trait; other macros can name an import in text."""
+        return (
+            local_name in self._quoted_words
+            or self.writer_macro_used(import_node, source, original_name)
+        )
+
     def writer_macro_used(self, import_node, source, original_name):
         if original_name != "Write" or self._local_writer_trait:
             return False
@@ -493,7 +512,7 @@ class SemanticImportUses:
             } or self.core._provider_is_shadowed(path.split("::")[0], node):
                 continue
             tree = self.core._child_by_type(node, "token_tree")
-            groups = self._groups(tree) if tree is not None else []
+            groups = token_groups(tree) if tree is not None else []
             if not groups:
                 continue
             target = [

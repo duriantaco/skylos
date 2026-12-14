@@ -35,6 +35,8 @@ from skylos.rules.danger.danger_fs.filename_match import (
 from skylos.security.receiver_resolution import ReceiverResolver
 from skylos.rules.danger.danger_fs.path_open_modes import PathOpenModes
 from skylos.rules.danger.danger_fs.open_read_evidence import UpdateHandleReads
+from skylos.rules.danger.danger_fs.file_operations import path_arguments
+from skylos.rules.danger.danger_fs.uploaded_files import saved_path
 from skylos.rules.danger.value_flow import (
     bound_names as target_names,
     is_comprehension,
@@ -143,12 +145,17 @@ _OPERATOR_SOURCE_MARKERS = (
 )
 
 
+# Expressions that can hold a whole path.
+_PATH_VALUES = (ast.Name, ast.Call, ast.Attribute, ast.BinOp, ast.JoinedStr)
+
+
 class _HelperParameterEvidence(dict):
     """No source evidence: the path comes from a helper parameter whose
     callers may be in another module. The analyzer can prove otherwise for a
     complete repository scan (``closed_world``)."""
 
 
+_PROVEN_ONLY_METHODS = frozenset({"iterdir", "touch"})
 _FROM_PARAMETER = "the path comes from a function parameter whose callers are not visible"
 
 
@@ -702,6 +709,7 @@ class _PathFlowChecker(TaintVisitor):
         "rmdir",
         "rename",
         "replace",
+        *_PROVEN_ONLY_METHODS,
     }
     PATHLIB_READ_METHODS = {"read_bytes", "read_text"}
     PATHLIB_WRITE_METHODS = {"write_bytes", "write_text"}
@@ -2485,7 +2493,8 @@ class _PathFlowChecker(TaintVisitor):
         self._attach_receiver_proof(node, finding)
         self.findings.append(finding)
 
-    def _flag_if_tainted_path(self, node, path_expr):
+    def _flag_if_tainted_path(self, node, path_expr, *, proven_only=False):
+        """``proven_only``: the source must be known, a bare parameter is not enough."""
         if self._cfg_expr_proven_safe(path_expr, node):
             return
         is_interp = _is_interpolated_string(path_expr)
@@ -2499,7 +2508,7 @@ class _PathFlowChecker(TaintVisitor):
             return
         sink = "filesystem path operation"
         evidence = self._untrusted_path_evidence(path_expr, sink, traversal=True)
-        if evidence is None:
+        if evidence is None or proven_only and not evidence:
             return
         self._emit_path_traversal(
             node,
@@ -2754,6 +2763,13 @@ class _PathFlowChecker(TaintVisitor):
         except Exception:
             return False
 
+    def _path_arguments(self, node, name):
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {"rename", "replace"}:
+            if self._is_path_like_expr(node.func.value):
+                return node.args[:1]
+        function = self.untrusted_sources.resolved_import(self._current_function(), name or "")
+        return path_arguments(node, function)
+
     def visit_Call(self, node: ast.Call):
         qn = _qualified_name(node)
         method_sink = isinstance(node.func, ast.Attribute) and node.func.attr in {
@@ -2767,6 +2783,11 @@ class _PathFlowChecker(TaintVisitor):
         first_path = None
         if qn in FIRST_PATH_PARAMETERS:
             first_path = _bound_argument(node, 0, FIRST_PATH_PARAMETERS[qn])
+        else:
+            first_path = saved_path(node, self._current_function())
+        other_paths = [
+            path for path in self._path_arguments(node, qn) if path is not first_path
+        ]
 
         if archive_method and self._archive_extraction_is_reportable(node):
             self._flag_archive_extract_if_unsafe(node)
@@ -2777,10 +2798,14 @@ class _PathFlowChecker(TaintVisitor):
             and self._is_path_like_expr(node.func.value)
             and (not method_sink or method_operand is not None)
         ):
-            self._flag_if_tainted_path(node, node.func.value)
+            self._flag_if_tainted_path(
+                node, node.func.value, proven_only=node.func.attr in _PROVEN_ONLY_METHODS
+            )
 
         if first_path is not None:
             self._flag_if_tainted_path(node, first_path)
+        for path in other_paths:
+            self._flag_if_tainted_path(node, path, proven_only=True)
 
         canonical = self._canonical_call_name(node)
         if canonical == "shutil.unpack_archive" and not _unpack_filter_is_safe(node):
@@ -2827,6 +2852,42 @@ class _PathFlowChecker(TaintVisitor):
 
         self._record_safety_tokens(node)
         self.generic_visit(node)
+
+
+class _CheckedPathRecorder(_PathFlowChecker):
+    """Notes which arguments are proven paths where each call runs."""
+
+    def __init__(self, file_path):
+        super().__init__(file_path, [], sanitizers=PATH_SANITIZERS)
+        self.checked = set()
+
+    def visit_Call(self, node):
+        for argument in (*node.args, *(keyword.value for keyword in node.keywords)):
+            for part in ast.walk(argument):
+                if isinstance(part, _PATH_VALUES) and self._is_checked_path(part, node):
+                    self.checked.add(id(part))
+        super().visit_Call(node)
+
+    def _is_cleaned_call(self, call):
+        return self._is_sanitizer_call(call) or self._is_filename_validator_call(call)
+
+    def _is_checked_path(self, value, call):
+        return (
+            is_traversal_safe_value(value)
+            or self._is_basename_sanitized_expr(value)
+            or (isinstance(value, ast.Call) and self._is_cleaned_call(value))
+            or self._path_is_contained(value)
+            or self._cfg_expr_proven_safe(value, call)
+        )
+
+
+def checked_path_values(tree, file_path, project_root=None):
+    """Ids of the call arguments, and parts of them, that stay inside a folder
+    the program chose."""
+    recorder = _CheckedPathRecorder(file_path)
+    recorder.project_root = project_root
+    recorder.visit(tree)
+    return recorder.checked
 
 
 class _ContainmentProbeChecker(_PathFlowChecker):
