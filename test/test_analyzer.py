@@ -3371,6 +3371,7 @@ class TestApplyPenalties:
         "filename",
         [
             r"C:\project\docs\conf.py",
+            r"C:\project\doc\conf.py",
             "C:/project/docs/conf.py",
             "/home/user/project/docs/conf.py",
         ],
@@ -3385,11 +3386,38 @@ class TestApplyPenalties:
 
         assert _check_docs_path(mock_def) is True
 
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            r"C:\project\docs\_theme\helpers.py",
+            r"C:\project\docs\theme_support.py",
+            "C:/project/docs/theme_support.py",
+            "/home/user/project/docs/_theme/helpers.py",
+        ],
+    )
+    def test_docs_theme_files_are_recognised_for_native_and_posix_paths(
+        self, filename, mock_definition
+    ):
+        mock_def = mock_definition(
+            name="docs._theme.helpers.render", simple_name="render", type="function"
+        )
+        mock_def.filename = filename
+
+        assert _check_docs_path(mock_def) is True
+
     def test_docs_check_does_not_match_conf_py_outside_docs(self, mock_definition):
         mock_def = mock_definition(
             name="src.conf.project", simple_name="project", type="variable"
         )
         mock_def.filename = r"C:\project\src\conf.py"
+
+        assert _check_docs_path(mock_def) is None
+
+    def test_docs_check_does_not_match_theme_files_outside_docs(self, mock_definition):
+        mock_def = mock_definition(
+            name="src._theme.helpers.render", simple_name="render", type="function"
+        )
+        mock_def.filename = r"C:\project\src\_theme\helpers.py"
 
         assert _check_docs_path(mock_def) is None
 
