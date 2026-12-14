@@ -563,7 +563,8 @@ def _check_inline_ignore(def_obj, visitor):
 
 
 def _check_docs_path(def_obj):
-    fname = str(def_obj.filename)
+    # Doc folders are spelled with POSIX separators; match a Windows path too.
+    fname = str(def_obj.filename).replace("\\", "/")
     if (
         def_obj.type == "variable"
         and fname.endswith("conf.py")

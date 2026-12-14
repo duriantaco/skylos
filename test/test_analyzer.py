@@ -11,7 +11,11 @@ from collections.abc import Iterator, Mapping
 from skylos.visitors.test_aware import TestAwareVisitor
 from skylos.visitors.framework_aware import FrameworkAwareVisitor
 from skylos.visitors.base import Definition
-from skylos.analysis.penalties import _check_abstract_overrides, apply_penalties
+from skylos.analysis.penalties import (
+    _check_abstract_overrides,
+    _check_docs_path,
+    apply_penalties,
+)
 from skylos.deadcode.config_entrypoints import configured_entrypoint_reason
 from skylos.engines.go_runner import GoEngineError
 from skylos.core.safe_cache_io import write_text_no_symlink
@@ -3362,6 +3366,32 @@ class TestApplyPenalties:
 
         assert mock_def.confidence == 0
         assert mock_def.skip_reason == expected_reason
+
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            r"C:\project\docs\conf.py",
+            "C:/project/docs/conf.py",
+            "/home/user/project/docs/conf.py",
+        ],
+    )
+    def test_docs_conf_variables_are_recognised_for_native_and_posix_paths(
+        self, filename, mock_definition
+    ):
+        mock_def = mock_definition(
+            name="docs.conf.project", simple_name="project", type="variable"
+        )
+        mock_def.filename = filename
+
+        assert _check_docs_path(mock_def) is True
+
+    def test_docs_check_does_not_match_conf_py_outside_docs(self, mock_definition):
+        mock_def = mock_definition(
+            name="src.conf.project", simple_name="project", type="variable"
+        )
+        mock_def.filename = r"C:\project\src\conf.py"
+
+        assert _check_docs_path(mock_def) is None
 
     @patch("skylos.analysis.penalties.detect_framework_usage")
     def test_private_name_penalty(
