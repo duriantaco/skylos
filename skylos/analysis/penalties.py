@@ -628,6 +628,13 @@ def _check_non_library_path(def_obj, analyzer, cfg):
         getattr(analyzer, "_project_root", None),
         extra_dirs=extra_dirs,
     )
+    if (
+        non_library_kind == "test"
+        and def_obj.type == "import"
+        and not extra_dirs
+        and "unread_named_test_import" in getattr(def_obj, "confidence_factors", ())
+    ):
+        return None
     if non_library_kind == "test" and _proven_go_test_helper(def_obj, analyzer, cfg):
         return None
     if non_library_kind and is_scope_binding(def_obj, getattr(analyzer, "defs", {})):

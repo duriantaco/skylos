@@ -3,10 +3,12 @@ package symbols
 import (
 	"go/ast"
 	"go/token"
+	"go/types"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -220,5 +222,63 @@ var goSourceSuffixes = map[string]bool{
 func countWords(counts map[string]int, text string) {
 	for _, word := range goIdentifier.FindAllString(text, -1) {
 		counts[word]++
+	}
+}
+
+// Unused internal APIs can own helpers that are still needed to compile
+// the package. Only a resolved call identifies the exact receiver here.
+func (d *Def) recordDirectCall(call *ast.CallExpr, info *types.Info, scope typeScope) {
+	if d == nil || !d.privateExport {
+		return
+	}
+	fn, ok := info.Uses[calleeIdent(call.Fun)].(*types.Func)
+	if !ok {
+		return
+	}
+	target := scope.name(fn)
+	if target == "" || target == d.Name {
+		return
+	}
+	if d.directCalls == nil {
+		d.directCalls = make(map[string]bool)
+	}
+	d.directCalls[target] = true
+}
+
+// Keep reachability separate from individual removability. A cycle has
+// no independent entry, so it must not hide all its own members.
+func linkDeadHelpers(defs []Def, edges map[string]map[string]bool) {
+	dead := make(map[string]*Def)
+	seen := make(map[string]bool)
+	for i := range defs {
+		d := &defs[i]
+		if d.Type != "function" && d.Type != "method" {
+			continue
+		}
+		if seen[d.Name] {
+			delete(dead, d.Name)
+		} else if d.Reachability == "unreachable" {
+			dead[d.Name] = d
+		}
+		seen[d.Name] = true
+	}
+	referenced := make(map[string]bool)
+	for caller := range dead {
+		for target := range edges[caller] {
+			if target != caller {
+				referenced[target] = true
+			}
+		}
+	}
+	for name, d := range dead {
+		if referenced[name] {
+			continue
+		}
+		for target := range d.directCalls {
+			if dead[target] != nil && edges[name][target] {
+				d.DeadHelpers = append(d.DeadHelpers, target)
+			}
+		}
+		sort.Strings(d.DeadHelpers)
 	}
 }

@@ -21,13 +21,14 @@ type Finding struct {
 }
 
 type SymbolDef struct {
-	Name         string `json:"name"`
-	Type         string `json:"type"`
-	File         string `json:"file"`
-	Line         int    `json:"line"`
-	IsExported   bool   `json:"is_exported"`
-	Receiver     string `json:"receiver,omitempty"`
-	Reachability string `json:"reachability,omitempty"`
+	Name         string   `json:"name"`
+	Type         string   `json:"type"`
+	File         string   `json:"file"`
+	Line         int      `json:"line"`
+	IsExported   bool     `json:"is_exported"`
+	Receiver     string   `json:"receiver,omitempty"`
+	Reachability string   `json:"reachability,omitempty"`
+	DeadHelpers  []string `json:"dead_helpers,omitempty"`
 }
 
 type SymbolRef struct {

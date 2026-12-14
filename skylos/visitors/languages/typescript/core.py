@@ -4,6 +4,7 @@ import os
 import posixpath
 import re
 from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -857,11 +858,59 @@ class TypeScriptCore:
             ):
                 definition.confidence_factors.append("default_export")
 
+    def _is_automation_handler(self, name: Node) -> bool:
+        """JavaScript for Automation calls the script's global run function."""
+        if self._suffix != ".js" or self._get_text(name) != "run":
+            return False
+        declaration = name.parent
+        if (
+            declaration is None
+            or declaration.type != "function_declaration"
+            or declaration.parent != self.root_node
+        ):
+            return False
+        statements = self.root_node.named_children
+        if any(s.type in {"import_statement", "export_statement"} for s in statements):
+            return False
+        if re.match(
+            rb"^#![ \t]*/usr/bin/osascript[ \t]+-l[ \t]+JavaScript[ \t]*\r?\n",
+            self.source,
+        ):
+            return True
+        return (
+            str(self.file_path).endswith(".jxa.js") and self._uses_automation_bridge()
+        )
+
+    def _uses_automation_bridge(self) -> bool:
+        bridge = False
+        for node in self._iter_nodes(self.root_node):
+            if node.type not in {"identifier", "shorthand_property_identifier_pattern"}:
+                continue
+            if self._get_text(node) != "ObjC":
+                continue
+            member = node.parent
+            if member is None or member.type != "member_expression":
+                # A binding or assignment could replace the global bridge.
+                return False
+            call = member.parent
+            if (
+                call is not None
+                and call.type == "call_expression"
+                and call.child_by_field_name("function") == member
+                and call.parent.type == "expression_statement"
+                and call.parent.parent == self.root_node
+                and self._get_text(member) == "ObjC.import"
+            ):
+                bridge = True
+        return bridge
+
     def _scan_defs(self) -> None:
         c = self._defs_captures
 
         for node in c.get("func_def", []):
             self._add_def(node, "function")
+            if self._is_automation_handler(node):
+                self._add_ref_forced(node)
 
         for node in c.get("class_def", []):
             self._add_def(node, "class")
@@ -1456,8 +1505,56 @@ class TypeScriptCore:
             current = current.parent
         return False
 
+    def _unread_test_specifiers(self) -> set[int]:
+        """Only mark unmentioned names when a called sibling keeps the import."""
+        if (
+            self.root_node.has_error
+            or self._suffix not in {".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"}
+            or not Path(self.file_path).stem.endswith((".test", ".spec"))
+            or b"\\u" in self.source
+            or b"@jsx" in self.source
+            or b"eval" in self.source
+            or b"Function(" in self.source
+            or (self._uses_jsx_parser and b"<" in self.source)
+        ):
+            return set()
+        calls = {
+            self._get_text(ref)
+            for ref in self._refs_captures.get("ref", ())
+            if ref.parent.type == "call_expression"
+            and ref.parent.child_by_field_name("function") == ref
+        }
+        if not calls:
+            return set()
+        tokens = Counter(re.findall(rb"[a-zA-Z0-9_$]+", self.source))
+        unread = set()
+        for stmt in self.root_node.named_children:
+            if stmt.type != "import_statement":
+                continue
+            names = self._local_value_specifiers(stmt)
+            if any(self._get_text(node) in calls for node in names):
+                unread.update(node.id for node in names if tokens[node.text] == 1)
+        return unread
+
+    def _local_value_specifiers(self, stmt: Node) -> list[Node]:
+        source = stmt.child_by_field_name("source")
+        if source is None or not self._get_text(source)[1:].startswith(("./", "../")):
+            return []
+        if any(child.type == "type" for child in stmt.children):
+            return []
+        names = []
+        for node in self._iter_nodes(stmt):
+            if node.type != "import_specifier":
+                continue
+            name = node.child_by_field_name("name")
+            if name is None or name.type != "identifier" or len(node.children) != 1:
+                continue
+            names.append(name)
+        return names
+
     def _scan_imports(self) -> None:
         c = self._imports_captures
+        unread = self._unread_test_specifiers() if c.get("import_name") else set()
 
         for node in c.get("import_name", []):
             if self._is_aliased_import_original(node):
@@ -1465,6 +1562,8 @@ class TypeScriptCore:
             name = self._get_text(node)
             line = node.start_point[0] + 1
             d = Definition(name, "import", self.file_path, line)
+            if node.id in unread:
+                d.confidence_factors.append("unread_named_test_import")
             self.defs.append(d)
             self.imports.append(
                 {"name": name, "file": str(self.file_path), "line": line}

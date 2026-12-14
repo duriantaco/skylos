@@ -125,3 +125,70 @@ def test_repeated_import_on_same_line_as_capture(tmp_path):
         "print(saved(), work(), math)\n",
     )
     assert ("work", 2) not in found
+
+
+@pytest.mark.parametrize("grep_verify", [True, False])
+def test_import_used_only_before_script_guard(tmp_path, grep_verify):
+    assert _scan(
+        tmp_path,
+        "import math\n"
+        "print(math.pi)\n"
+        "if __name__ == '__main__':\n"
+        "    import math, json\n"
+        "    print(json.loads('1'))\n",
+        grep_verify=grep_verify,
+    ) == {("math", 4)}
+
+
+@pytest.mark.parametrize(
+    ("before", "inside", "after"),
+    [
+        ("", "print(math)", ""),
+        ("", "pass", "print(math)"),
+        ("def f(): return math.pi", "print(f())", ""),
+        ("f = lambda: math.pi", "print(f())", ""),
+        ("f = (math.pi for _ in range(2))", "print(next(f))", ""),
+        ("", "print(globals()[key])", ""),
+        ("__all__ = ['math']", "pass", ""),
+        ("x: 'math.pi'", "pass", ""),
+        ("x: math.pi", "pass", ""),
+        ("math = 5", "pass", ""),
+        ("del math", "pass", ""),
+        ("", "pass", "print('math' in locals())"),
+        ("__lazy_modules__ = ['math']", "pass", ""),
+    ],
+)
+def test_guarded_reimport_may_be_observed(tmp_path, before, inside, after):
+    result = _scan(
+        tmp_path,
+        "import math\n"
+        "print(math.pi)\n"
+        f"{before}\n"
+        "if __name__ == '__main__':\n"
+        "    import math\n"
+        f"    {inside}\n"
+        f"{after}\n",
+    )
+    assert not any(name == "math" for name, _line in result)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import math\nprint(math)\nif __name__ == '__main__':\n    import math as math",
+        "import math\nprint(math)\nif __name__ == '__main__':\n    import math as target\n    print(target)",
+        "import math\nprint(math)\nif __name__ == '__main__':\n    import math; print(math)",
+        "import math\nprint(math)\nif __name__ == '__main__':\n    import math  # noqa: F401 - register before the CLI starts",
+        "import readline\nprint(readline)\nif __name__ == '__main__':\n    import readline",
+    ],
+)
+def test_script_import_aliases_effects_and_suppression(tmp_path, source):
+    assert not _scan(tmp_path, source + "\n")
+
+
+def test_script_import_project_shadow(tmp_path):
+    (tmp_path / "calendar.py").write_text("print('loaded')\n", encoding="utf-8")
+    assert not _scan(
+        tmp_path,
+        "import calendar\nprint(calendar)\nif __name__ == '__main__':\n    import calendar\n",
+    )

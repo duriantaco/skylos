@@ -161,6 +161,7 @@ func analyze(args []string) {
 				IsExported:   d.IsExported,
 				Receiver:     d.Receiver,
 				Reachability: d.Reachability,
+				DeadHelpers:  d.DeadHelpers,
 			})
 		}
 		for _, r := range symResult.Refs {

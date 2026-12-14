@@ -15,8 +15,25 @@ type looseUses struct {
 	edges  map[string]map[string]bool
 	roots  map[string]bool
 	// unbound lists the users of each name the checker could not bind.
-	unbound map[unboundUse]map[string]bool
-	held    *runtimeTypes
+	unbound        map[unboundUse]map[string]bool
+	held           *runtimeTypes
+	foreignReturns bool
+}
+
+// A struct returned as an unavailable foreign type can expose its methods
+// and promoted members. Access to a private field still needs a separate
+// use inside the declaring package, which has its own graph edges.
+func (s typeScope) foreignStructResult(info *types.Info, result ast.Expr, value types.Type) bool {
+	selector, ok := ast.Unparen(result).(*ast.SelectorExpr)
+	if !ok || !s.foreignPackage(info, selector.X) || unknownType(value) {
+		return false
+	}
+	named, ok := types.Unalias(dereferenced(value)).(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || !s.inTree(named.Obj().Pkg()) {
+		return false
+	}
+	_, ok = named.Underlying().(*types.Struct)
+	return ok
 }
 
 type unboundUse struct {
@@ -99,11 +116,22 @@ func (u *looseUses) addFile(file reachabilityFile, check packageCheck, scope typ
 			}
 		}
 		u.addUses(decl, owner, check, scope)
-		conversions{info: check.info, partial: true, add: func(t types.Type) {
-			if node := u.held.node(t, false, scope); node != "" {
+		link := func(t types.Type, access typeAccess) {
+			if node := u.held.node(t, access, scope); node != "" {
 				u.use(owner, node)
 			}
-		}}.inDeclaration(decl)
+		}
+		c := conversions{info: check.info, partial: true, add: func(t types.Type) { link(t, allFields) }}
+		if u.foreignReturns {
+			c.addForeignResult = func(result ast.Expr, value types.Type) bool {
+				if !scope.foreignStructResult(check.info, result, value) {
+					return false
+				}
+				link(value, foreignResult)
+				return true
+			}
+		}
+		c.inDeclaration(decl)
 	}
 }
 
@@ -133,6 +161,7 @@ func (u *looseUses) addUses(root ast.Node, owner string, check packageCheck, sco
 			}
 		}
 		if call, ok := node.(*ast.CallExpr); ok {
+			u.defs[owner].recordDirectCall(call, check.info, scope)
 			if target := pluginLookupTarget(call, check.info); target != "" {
 				u.use(owner, target)
 			}

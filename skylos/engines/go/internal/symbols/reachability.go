@@ -87,9 +87,16 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 		}
 		globalEdges[from][to] = true
 	}
-	held := &runtimeTypes{required: interfaceMethodNames(files), nodes: map[typeView]string{}, link: link}
+	held := &runtimeTypes{
+		required:     interfaceMethodNames(files),
+		nodes:        map[typeView]string{},
+		fieldMethods: map[string][]string{},
+		link:         link,
+	}
 	exposed := exposedTypes{}
 	loose := newLooseUses(result, held)
+	asts := collectASTs(files)
+	loose.foreignReturns = !vta.HasOpaqueImports(asts) && !opaqueProjectAPI(asts)
 	looseFiles := map[string]bool{}
 	allComplete := true
 	if project, ok := importer.(*projectSourceImporter); ok {
@@ -257,6 +264,7 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 		}
 	}
 
+	held.keepReferencedMethods(globalEdges)
 	live := map[string]bool{}
 	queue := make([]string, 0, len(globalRoots))
 	for name := range globalRoots {
@@ -295,6 +303,7 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 		}
 	}
 
+	linkDeadHelpers(result.Defs, globalEdges)
 	result.Refs = append(refs, preciseRefs...)
 	result.Defs = append(result.Defs, fieldDefs...)
 }
@@ -382,7 +391,7 @@ func (pr *pkgReachability) linkConversions(held *runtimeTypes, roots map[string]
 		for _, decl := range file.file.Decls {
 			fn, _ := decl.(*ast.FuncDecl)
 			conversions{info: pr.info, add: func(t types.Type) {
-				node := held.node(t, false, pr.scope)
+				node := held.node(t, allFields, pr.scope)
 				if node == "" {
 					return
 				}
@@ -421,7 +430,7 @@ func (pr *pkgReachability) publicTypes(held *runtimeTypes, result *Result) []str
 		if !object.Exported() || declaredInTest(object, files) {
 			continue
 		}
-		if node := held.node(object.Type(), true, scope); node != "" {
+		if node := held.node(object.Type(), publicAPI, scope); node != "" {
 			if executable {
 				held.link(pluginSymbolPrefix+name, node)
 			} else {
@@ -533,6 +542,7 @@ func (pr *pkgReachability) prove(check packageCheck, defs map[string]*Def, fset 
 						preciseRefs = append(preciseRefs, Ref{Name: target, File: file.path})
 					}
 				case *ast.CallExpr:
+					defs[owner].recordDirectCall(n, info, pr.scope)
 					target = pluginLookupTarget(n, info)
 				}
 				if target == "" {

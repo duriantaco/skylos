@@ -22,6 +22,9 @@ type Def struct {
 	Receiver     string `json:"receiver,omitempty"`
 	Reachability string `json:"reachability,omitempty"`
 	TestHelper   bool   `json:"-"`
+	// These helpers still have explicit calls in a separately removable entry.
+	DeadHelpers []string `json:"dead_helpers,omitempty"`
+	directCalls map[string]bool
 	// privateExport marks an exported name that only this tree can import.
 	privateExport bool
 	resultCount   int

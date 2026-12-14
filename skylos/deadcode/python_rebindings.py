@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import ast
+import re
 import sys
 from pathlib import Path
 
 from skylos.analysis.ast_cache import MODE_STRICT, load_python_module
+from skylos.analysis.python_imports import _initialization_nodes
+from skylos.deadcode._reachability_bindings import bound_names
+from skylos.deadcode.web_framework_ast import _main_guard
 from skylos.visitors.base import _IMPORT_EFFECT_STDLIB_MODULES, Definition
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -113,8 +117,78 @@ def _matches(definition, first, last):
     )
 
 
+def _read_before_guard_only(tree, name, first, last):
+    """A lexically earlier lookup may be deferred until the script runs."""
+    if bound_names(tree.body).counts[name] != 2:
+        return False
+    reads = set()
+    token = re.compile(rf"\b{re.escape(name)}\b")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == name:
+            if not isinstance(node.ctx, ast.Load) or not first < node.lineno < last:
+                return False
+            reads.add(node)
+        if _ambiguous_import_use(node, token):
+            return False
+    return bool(reads) and reads.issubset(_initialization_nodes(tree))
+
+
+def _ambiguous_import_use(node, token):
+    if isinstance(node, ast.Name):
+        return node.id in {
+            "__lazy_modules__",
+            "__all__",
+            "globals",
+            "locals",
+            "vars",
+            "eval",
+            "exec",
+        }
+    if isinstance(node, ast.alias):
+        return node.name == "*"
+    if isinstance(node, ast.Attribute):
+        return node.attr == "modules"
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return bool(token.search(node.value))
+    return False
+
+
+def _unread_script_import(tree, d, first, project_modules):
+    """Match a second plain standard-library import inside the main guard."""
+    if (
+        d.type != "import"
+        or d.in_init
+        or d.is_exported
+        or not isinstance(first, ast.Import)
+        or not _stdlib_import(first, project_modules)
+        or first.names[0].asname
+        or first.names[0].name != d.name
+        or "." in d.name
+    ):
+        return None
+    last = max(d.suppression_lines)
+    for guard in tree.body:
+        if not isinstance(guard, ast.If) or not _main_guard(guard.test):
+            continue
+        for node in guard.body:
+            if (
+                isinstance(node, ast.Import)
+                and node.lineno == node.end_lineno == last
+                and not getattr(node, "is_lazy", False)
+                and any(a.name == d.name and not a.asname for a in node.names)
+                and _read_before_guard_only(tree, d.name, d.line, last)
+            ):
+                extra = Definition(d.name, "import", d.filename, last, node=node)
+                extra.why_unused.append(
+                    f"All reads precede this import and refer to the import on line {d.line}."
+                )
+                d.suppression_lines = {d.line}
+                return extra
+    return None
+
+
 def split_repeated_bindings(definitions, path, project_modules):
-    """Give later reads to the surviving binding and retain the earlier site."""
+    """Separate overwritten declarations and unread script imports from live sites."""
     if not str(path).endswith(".py"):
         return []
     candidates = [
@@ -138,11 +212,16 @@ def split_repeated_bindings(definitions, path, project_modules):
         else:
             positions[stmt.lineno] = index
 
-    earlier = []
+    unused = []
     for d in candidates:
         first, last = sorted(d.suppression_lines)
         start, end = positions.get(first), positions.get(last)
-        if start is None or end is None or first != d.line:
+        if start is None or first != d.line:
+            continue
+        if end is None:
+            extra = _unread_script_import(tree, d, tree.body[start], project_modules)
+            if extra is not None:
+                unused.append(extra)
             continue
         if not _matches(d, tree.body[start], tree.body[end]):
             continue
@@ -157,7 +236,7 @@ def split_repeated_bindings(definitions, path, project_modules):
         old.why_unused.append(
             f"Replaced on line {last} before the binding can be read."
         )
-        earlier.append(old)
+        unused.append(old)
         d.line = last
         d.suppression_lines = {last}
-    return earlier
+    return unused

@@ -43,6 +43,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from skylos.core.safe_cache_io import read_project_text_no_symlink
+
 from .conventions import (
     _DEPENDENCY_FIELDS,
     _enclosing_package_roots,
@@ -542,6 +544,45 @@ def _ordered_plugins(names: frozenset[str]) -> tuple[Plugin, ...]:
     return tuple(plugin for plugin in load_table() if plugin.name in names)
 
 
+def _mod_config(root: Path, relative: str) -> dict:
+    text = read_project_text_no_symlink(root, root / relative, max_bytes=256 * 1024)
+    if text is None:
+        return {}
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+@lru_cache(maxsize=1024)
+def _mod_hook(root: Path) -> Path | None:
+    """Claude Code mods declare one module relative to hooks/hooks.json."""
+    manifest = _mod_config(root, ".claude-plugin/plugin.json")
+    if not isinstance(manifest.get("name"), str) or not manifest["name"].strip():
+        return None
+    modules = _mod_config(root, "hooks/hooks.json").get("modules")
+    if not isinstance(modules, list) or len(modules) != 1:
+        return None
+    module = modules[0]
+    if not isinstance(module, str) or not module.endswith(_SCRIPT_SUFFIXES):
+        return None
+    relative = Path(module)
+    if relative.anchor or ".." in relative.parts:
+        return None
+    return root / "hooks" / relative
+
+
+def _is_mod_hook(absolute: str) -> bool:
+    if "hooks" not in absolute.split(os.sep):
+        return False
+    script = Path(absolute)
+    return any(
+        directory.name == "hooks" and _mod_hook(directory.parent) == script
+        for directory in script.parents
+    )
+
+
 @lru_cache(maxsize=65536)
 def plugin_entry(path: str | os.PathLike[str]) -> PluginEntry | None:
     """Why a tool in the table loads ``path``, or None.
@@ -553,6 +594,8 @@ def plugin_entry(path: str | os.PathLike[str]) -> PluginEntry | None:
     if absolute.endswith(_DECLARATION_SUFFIXES):
         return None
     matches: list[tuple[str, str, frozenset[str]]] = []
+    if _is_mod_hook(absolute):
+        matches.append(("claude-code-mod", "production", frozenset({"register"})))
     package_roots = _enclosing_package_roots(absolute)
     for package_root in package_roots:
         relative = _relative(absolute, package_root)
@@ -716,6 +759,7 @@ def clear_caches() -> None:
         _config_entries,
         _test_call_names,
         _ordered_plugins,
+        _mod_hook,
         config_file_names,
         _config_globs,
         text_fixture_directories,
