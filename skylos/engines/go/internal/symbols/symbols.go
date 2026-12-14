@@ -45,6 +45,8 @@ type Result struct {
 	privatePackages map[string]bool
 	// pluginPackages are the folders of main packages without a main function.
 	pluginPackages map[string]bool
+	// pluginLookups maps each literal lookup to an unambiguous main package symbol.
+	pluginLookups map[string]string
 }
 
 var interfaceMethods = map[string]bool{

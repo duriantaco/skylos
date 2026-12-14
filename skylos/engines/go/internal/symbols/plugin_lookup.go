@@ -3,9 +3,12 @@ package symbols
 import (
 	"go/ast"
 	"go/token"
+	"go/types"
 	"strconv"
 	"strings"
 )
+
+const pluginSymbolPrefix = "__plugin:"
 
 func markPluginLookupSymbols(result *Result, files []reachabilityFile) {
 	names := map[string]bool{}
@@ -26,12 +29,7 @@ func markPluginLookupSymbols(result *Result, files []reachabilityFile) {
 			if receiver, ok := sel.X.(*ast.Ident); ok && imports[receiver.Name] {
 				return true
 			}
-			lit, ok := call.Args[0].(*ast.BasicLit)
-			if !ok || lit.Kind != token.STRING {
-				return true
-			}
-			name, err := strconv.Unquote(lit.Value)
-			if err == nil && ast.IsExported(name) {
+			if name := pluginSymbolName(call.Args[0]); name != "" {
 				names[name] = true
 			}
 			return true
@@ -40,6 +38,7 @@ func markPluginLookupSymbols(result *Result, files []reachabilityFile) {
 	if len(names) == 0 {
 		return
 	}
+	result.pluginLookups = map[string]string{}
 	mainFiles := map[string]bool{}
 	for _, file := range files {
 		if file.file.Name.Name == "main" {
@@ -54,10 +53,45 @@ func markPluginLookupSymbols(result *Result, files []reachabilityFile) {
 		if def.Type != "function" && def.Type != "variable" {
 			continue
 		}
-		if names[def.Name[strings.LastIndex(def.Name, ".")+1:]] {
+		name := simpleName(def.Name)
+		if names[name] {
 			def.IsExported = true
+			if previous, found := result.pluginLookups[name]; found && previous != def.Name {
+				result.pluginLookups[name] = ""
+			} else {
+				result.pluginLookups[name] = def.Name
+			}
 		}
 	}
+}
+
+func pluginSymbolName(arg ast.Expr) string {
+	lit, ok := arg.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return ""
+	}
+	name, err := strconv.Unquote(lit.Value)
+	if err != nil || !ast.IsExported(name) {
+		return ""
+	}
+	return name
+}
+
+// A host receives the value only when a live call uses plugin.Plugin.Lookup.
+// Other types may have a method with the same name in the same file.
+func pluginLookupTarget(call *ast.CallExpr, info *types.Info) string {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Lookup" || len(call.Args) != 1 {
+		return ""
+	}
+	method, ok := info.Uses[sel.Sel].(*types.Func)
+	if !ok || method.Pkg() == nil || method.Pkg().Path() != "plugin" {
+		return ""
+	}
+	if name := pluginSymbolName(call.Args[0]); name != "" {
+		return pluginSymbolPrefix + name
+	}
+	return ""
 }
 
 func importedPackageNames(file *ast.File) map[string]bool {

@@ -76,6 +76,7 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 	preciseFiles := map[string]bool{}
 	preciseRefs := []Ref{}
 	globalRoots := map[string]bool{}
+	required := map[string]bool{}
 	globalEdges := map[string]map[string]bool{}
 	var completed []*pkgReachability
 	var fieldDefs []Def
@@ -120,6 +121,7 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 				}
 			}
 			exposed.addPackage(pr.check, pr.scope)
+			pr.check.requiredMethods(pr.scope, required)
 			filePaths := make(map[*ast.File]string, len(pr.files))
 			asts := make([]*ast.File, 0, len(pr.files))
 			for _, f := range pr.files {
@@ -143,13 +145,14 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 		}
 		if len(pr.rest) > 0 {
 			exposed.addPackage(pr.restCheck, pr.restScope)
+			pr.restCheck.requiredMethods(pr.restScope, required)
 		}
 		for _, file := range pr.rest {
 			looseFiles[file.path] = true
 			loose.addFile(file, pr.restCheck, pr.restScope)
 		}
 		if !result.privatePackages[pkgFiles[0].pkgDir] {
-			for _, name := range pr.publicTypes(held, result.pluginPackages) {
+			for _, name := range pr.publicTypes(held, result) {
 				globalRoots[name] = true
 			}
 		}
@@ -275,7 +278,7 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 		def := &result.Defs[i]
 		if looseFiles[def.File] && loose.governs(def) {
 			def.Reachability = "unreachable"
-			if live[def.Name] {
+			if live[def.Name] || required[def.Name] {
 				def.Reachability = "reachable"
 			}
 		}
@@ -285,7 +288,7 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 		for _, name := range pr.owners {
 			if def := pr.defs[name]; def != nil {
 				def.Reachability = "unreachable"
-				if live[name] {
+				if live[name] || required[name] {
 					def.Reachability = "reachable"
 				}
 			}
@@ -395,22 +398,35 @@ func (pr *pkgReachability) linkConversions(held *runtimeTypes, roots map[string]
 
 // publicTypes lists the types that importers outside the tree get from this
 // package. They may call any exported method of those, even of an internal type.
-func (pr *pkgReachability) publicTypes(held *runtimeTypes, plugins map[string]bool) []string {
+func (pr *pkgReachability) publicTypes(held *runtimeTypes, result *Result) []string {
 	check, scope, files := pr.check, pr.scope, pr.files
 	if !pr.complete {
 		check, scope, files = pr.restCheck, pr.restScope, pr.rest
 	}
-	if check.pkg == nil || len(files) == 0 || isExternalTest(files) || files[0].file.Name.Name == "main" && !plugins[files[0].pkgDir] {
+	if check.pkg == nil || len(files) == 0 || isExternalTest(files) {
+		return nil
+	}
+	executable := files[0].file.Name.Name == "main" && !result.pluginPackages[files[0].pkgDir]
+	if executable && len(result.pluginLookups) == 0 {
 		return nil
 	}
 	var nodes []string
 	for _, name := range check.pkg.Scope().Names() {
 		object := check.pkg.Scope().Lookup(name)
+		// A main function can belong to another build of a plugin.
+		// Only expose types when the lookup identifies one package.
+		if executable && result.pluginLookups[name] != qname(files[0].pkgDir, name) {
+			continue
+		}
 		if !object.Exported() || declaredInTest(object, files) {
 			continue
 		}
 		if node := held.node(object.Type(), true, scope); node != "" {
-			nodes = append(nodes, node)
+			if executable {
+				held.link(pluginSymbolPrefix+name, node)
+			} else {
+				nodes = append(nodes, node)
+			}
 		}
 	}
 	return nodes
@@ -502,22 +518,26 @@ func (pr *pkgReachability) prove(check packageCheck, defs map[string]*Def, fset 
 				owner = ownerNodeKey[fn]
 			}
 			ast.Inspect(decl, func(node ast.Node) bool {
-				ident, ok := node.(*ast.Ident)
-				if !ok {
+				var target string
+				switch n := node.(type) {
+				case *ast.Ident:
+					object := info.Uses[n]
+					if fn, ok := object.(*types.Func); ok {
+						object = fn.Origin()
+					}
+					target = objects[object]
+					if target == "" {
+						target = projectObjectName(object, modulePath, allNames, importer)
+					}
+					if target != "" {
+						preciseRefs = append(preciseRefs, Ref{Name: target, File: file.path})
+					}
+				case *ast.CallExpr:
+					target = pluginLookupTarget(n, info)
+				}
+				if target == "" {
 					return true
 				}
-				object := info.Uses[ident]
-				if fn, ok := object.(*types.Func); ok {
-					object = fn.Origin()
-				}
-				target := objects[object]
-				if target == "" {
-					target = projectObjectName(object, modulePath, allNames, importer)
-				}
-				if target == "" {
-					return true
-				}
-				preciseRefs = append(preciseRefs, Ref{Name: target, File: file.path})
 				if owner == "" {
 					roots[target] = true
 				} else {

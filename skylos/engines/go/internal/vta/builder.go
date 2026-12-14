@@ -172,6 +172,8 @@ type builder struct {
 	litDirect     map[*ast.FuncLit]map[string]bool
 	litExtCalls   map[*ast.FuncLit]map[string][]CallSite
 
+	jsonEncodings []jsonEncoding
+
 	ifaceCalls  []ifaceCallSite
 	funcCalls   []funcCallSite
 	methodVals  []methodValSite
@@ -1246,6 +1248,12 @@ func (b *builder) handleDirectCall(call *ast.CallExpr, curFn string, curLit *ast
 	}
 
 	b.recordExternal(curFn, curLit, pkgPath, fk, CallSite{File: filePath, Line: line})
+	if len(argNodes) != 0 {
+		switch fk {
+		case "encoding/json.Marshal", "encoding/json.MarshalIndent", "encoding/json.Encoder.Encode":
+			b.jsonEncodings = append(b.jsonEncodings, jsonEncoding{argNodes[0], curFn, pkgPath, curLit})
+		}
+	}
 	sig, _ := fn.Type().(*types.Signature)
 	if sig == nil {
 		return
@@ -1286,6 +1294,10 @@ func (b *builder) recordCallTarget(call *ast.CallExpr, curFn string, curLit *ast
 		b.wiredCalls[k] = true
 		b.graph.CallTargets[call] = append(b.graph.CallTargets[call], fk)
 	}
+	b.recordCallEdge(curFn, curLit, pkgPath, fk)
+}
+
+func (b *builder) recordCallEdge(curFn string, curLit *ast.FuncLit, pkgPath, fk string) {
 	if curLit != nil {
 		if b.litDirect[curLit] == nil {
 			b.litDirect[curLit] = map[string]bool{}
@@ -1666,6 +1678,8 @@ func (b *builder) solveFixedPoint() {
 			b.graph.ResolvedCalls[call] = false
 		}
 	}
+
+	b.linkJSONMethods(state)
 
 	// Propagate calls discovered inside invoked closures back to their callers.
 	for _, inv := range b.invokedLits {

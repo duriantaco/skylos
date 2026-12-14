@@ -353,3 +353,49 @@ func dereferenced(t types.Type) types.Type {
 	}
 	return t
 }
+
+// A package-level var _ I = value requires an implementation at compile time.
+// It neither exposes the rest of the method set nor calls the method body.
+func (c packageCheck) requiredMethods(scope typeScope, required map[string]bool) {
+	for _, file := range c.files {
+		for _, declaration := range file.file.Decls {
+			group, ok := declaration.(*ast.GenDecl)
+			if !ok || group.Tok != token.VAR {
+				continue
+			}
+			for _, entry := range group.Specs {
+				spec := entry.(*ast.ValueSpec)
+				if spec.Type != nil && len(spec.Values) > 0 {
+					c.interfaceCheck(spec, scope, required)
+				}
+			}
+		}
+	}
+}
+
+func (c packageCheck) interfaceCheck(spec *ast.ValueSpec, scope typeScope, required map[string]bool) {
+	iface, ok := underlying(c.info.TypeOf(spec.Type)).(*types.Interface)
+	if !ok || iface.NumMethods() == 0 {
+		return
+	}
+	values := conversions{info: c.info}.typesOf(spec.Values)
+	if tuple, ok := values[0].(*types.Tuple); ok && len(values) == 1 {
+		values = tupleTypes(tuple)
+	}
+	for i, id := range spec.Names {
+		if id.Name != "_" || i >= len(values) {
+			continue
+		}
+		value := values[i]
+		if unknownType(value) || types.IsInterface(value) || !types.Implements(value, iface) {
+			continue
+		}
+		for j := range iface.NumMethods() {
+			method := iface.Method(j)
+			object, _, _ := types.LookupFieldOrMethod(value, false, method.Pkg(), method.Name())
+			if name := scope.name(object); name != "" {
+				required[name] = true
+			}
+		}
+	}
+}
