@@ -144,6 +144,20 @@ consumer pruning requires a closed source slice and declines unbounded runtime
 loaders and escaping loader capabilities. TSX's user-facing dynamic loader is
 therefore an explicit uncertain boundary, not a forced dead-provider finding.
 
+## Compare two runs
+
+Save both JSON summaries in the working directory. Use the same fixtures,
+labels, scanner and settings for both runs. Both summaries must include the
+per-case expectation digest.
+
+```sh
+python scripts/regression_delta.py --kind dead_code --base base.json --head head.json
+```
+
+A new missed expectation or unexpected match fails the comparison even if
+the totals improve. The comparison also rejects skipped or incomplete cases,
+changed labels and missing cases. It checks only what the benchmark scores.
+
 ## Metrics
 
 - TP: an expected unused symbol was reported.

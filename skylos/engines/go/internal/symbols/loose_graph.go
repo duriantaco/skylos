@@ -104,6 +104,11 @@ func (u *looseUses) addFile(file reachabilityFile, check packageCheck, scope typ
 func (u *looseUses) addUses(root ast.Node, owner string, check packageCheck, scope typeScope) {
 	foreign := map[*ast.Ident]bool{}
 	ast.Inspect(root, func(node ast.Node) bool {
+		if call, ok := node.(*ast.CallExpr); ok {
+			if target := pluginLookupTarget(call, check.info); target != "" {
+				u.use(owner, target)
+			}
+		}
 		if selector, ok := node.(*ast.SelectorExpr); ok && scope.foreignPackage(check.info, selector.X) {
 			foreign[selector.Sel] = true
 		}

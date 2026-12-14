@@ -150,7 +150,7 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 			loose.addFile(file, pr.restCheck, pr.restScope)
 		}
 		if !result.privatePackages[pkgFiles[0].pkgDir] {
-			for _, name := range pr.publicTypes(held, result.pluginPackages) {
+			for _, name := range pr.publicTypes(held, result) {
 				globalRoots[name] = true
 			}
 		}
@@ -388,22 +388,35 @@ func (pr *pkgReachability) linkConversions(held *runtimeTypes, roots map[string]
 
 // publicTypes lists the types that importers outside the tree get from this
 // package. They may call any exported method of those, even of an internal type.
-func (pr *pkgReachability) publicTypes(held *runtimeTypes, plugins map[string]bool) []string {
+func (pr *pkgReachability) publicTypes(held *runtimeTypes, result *Result) []string {
 	check, scope, files := pr.check, pr.scope, pr.files
 	if !pr.complete {
 		check, scope, files = pr.restCheck, pr.restScope, pr.rest
 	}
-	if check.pkg == nil || len(files) == 0 || isExternalTest(files) || files[0].file.Name.Name == "main" && !plugins[files[0].pkgDir] {
+	if check.pkg == nil || len(files) == 0 || isExternalTest(files) {
+		return nil
+	}
+	executable := files[0].file.Name.Name == "main" && !result.pluginPackages[files[0].pkgDir]
+	if executable && len(result.pluginLookups) == 0 {
 		return nil
 	}
 	var nodes []string
 	for _, name := range check.pkg.Scope().Names() {
 		object := check.pkg.Scope().Lookup(name)
+		// A main function can belong to another build of a plugin.
+		// Only expose types when the lookup identifies one package.
+		if executable && result.pluginLookups[name] != qname(files[0].pkgDir, name) {
+			continue
+		}
 		if !object.Exported() || declaredInTest(object, files) {
 			continue
 		}
 		if node := held.node(object.Type(), true, scope); node != "" {
-			nodes = append(nodes, node)
+			if executable {
+				held.link(pluginSymbolPrefix+name, node)
+			} else {
+				nodes = append(nodes, node)
+			}
 		}
 	}
 	return nodes
@@ -495,22 +508,26 @@ func (pr *pkgReachability) prove(check packageCheck, defs map[string]*Def, fset 
 				owner = ownerNodeKey[fn]
 			}
 			ast.Inspect(decl, func(node ast.Node) bool {
-				ident, ok := node.(*ast.Ident)
-				if !ok {
+				var target string
+				switch n := node.(type) {
+				case *ast.Ident:
+					object := info.Uses[n]
+					if fn, ok := object.(*types.Func); ok {
+						object = fn.Origin()
+					}
+					target = objects[object]
+					if target == "" {
+						target = projectObjectName(object, modulePath, allNames, importer)
+					}
+					if target != "" {
+						preciseRefs = append(preciseRefs, Ref{Name: target, File: file.path})
+					}
+				case *ast.CallExpr:
+					target = pluginLookupTarget(n, info)
+				}
+				if target == "" {
 					return true
 				}
-				object := info.Uses[ident]
-				if fn, ok := object.(*types.Func); ok {
-					object = fn.Origin()
-				}
-				target := objects[object]
-				if target == "" {
-					target = projectObjectName(object, modulePath, allNames, importer)
-				}
-				if target == "" {
-					return true
-				}
-				preciseRefs = append(preciseRefs, Ref{Name: target, File: file.path})
 				if owner == "" {
 					roots[target] = true
 				} else {
