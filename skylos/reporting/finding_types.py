@@ -7,6 +7,7 @@ None of these labels certifies a finding as a proven production incident.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator, Mapping
 
 from skylos.reporting.rollups import FINDING_SECTIONS
@@ -96,6 +97,18 @@ def _first_value(finding, fields):
     return next((finding[field] for field in fields if finding.get(field)), "")
 
 
+def _value_key(value):
+    # Match reordered mappings while distinguishing nested true from 1,
+    # which compare equal in Python but are different JSON measurements.
+    if isinstance(value, (dict, list, tuple)):
+        try:
+            return json.dumps(value, sort_keys=True)
+        except (TypeError, ValueError, RecursionError):
+            # Library callers can supply values outside the JSON contract.
+            pass
+    return repr(value)
+
+
 def _finding_key(category, finding) -> tuple:
     rule_id = str(_first_value(finding, ("rule_id", "id"))).upper()
     return (
@@ -106,8 +119,18 @@ def _finding_key(category, finding) -> tuple:
         str(_first_value(finding, ("full_name", "symbol", "name"))),
         str(_first_value(finding, ("message",))),
         str(_first_value(finding, ("metric",))),
-        repr(finding.get("value")),
+        _value_key(finding.get("value")),
     )
+
+
+def _consume_mirror(available, finding) -> bool:
+    for index in range(len(available) - 1, -1, -1):
+        prior = available[index]
+        if prior is finding or prior == finding:
+            available[index] = available[-1]
+            available.pop()
+            return True
+    return False
 
 
 def iter_result_findings(result) -> Iterator[tuple[str, dict]]:
@@ -116,20 +139,25 @@ def iter_result_findings(result) -> Iterator[tuple[str, dict]]:
     The evidence ledger, suppressed/whitelisted entries, directory rollups,
     and parse-error notes are not additional findings. Every row within a
     canonical array is preserved; only identical complete records mirrored
-    across arrays are counted once. Evidence or severity variants stay separate.
+    across arrays are matched one to one. Evidence or severity variants stay
+    separate.
     """
     seen = {}
+    available = {}
+    current_section = None
     for category, finding, section in _all_result_findings(result):
+        if section != current_section:
+            current_section = section
+            available.clear()
         key = _finding_key(category, finding)
-        representations = seen.setdefault(key, {})
-        if any(
-            prior is finding or prior == finding
-            for other, rows in representations.items()
-            if other != section
-            for prior in rows
-        ):
+        retained = seen.setdefault(key, [])
+        # Only earlier sections can supply mirrors. Each occurrence can
+        # match once in this section and again in the next one.
+        if key not in available:
+            available[key] = retained.copy()
+        if _consume_mirror(available[key], finding):
             continue
-        representations.setdefault(section, []).append(finding)
+        retained.append(finding)
         yield category, finding
 
 

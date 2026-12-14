@@ -4,6 +4,8 @@
 
 ### Bug Fixes
 
+* **analysis:** Keep incomplete security and secrets checks in `analysis_errors` so rule filters cannot hide them or count them as findings. A failed secrets check now records the failure without copying input text into the error.
+* **analysis:** Count matching records across result sections once per occurrence. Preserve repeated findings in a single section and reports with different evidence.
 * **clean:** preserve existing Python file line endings when removing or commenting out dead code, instead of rewriting the file to the host platform's default line endings.
 * **typescript:** spell package entry points and `index.*` fallbacks with native path separators on Windows, so `MonorepoResolver.resolve` returns the same path as `str(Path)` and the resolver tests pass there.
 * **done:** stop reporting lost test cases and assertions when an unchanged Python test is shadowed by a later definition with the same name.

@@ -116,8 +116,8 @@ FILE_GAP_ERROR_KINDS = frozenset(
 )
 LANGUAGE_ENGINE_ERROR_KIND = "language_engine_unavailable"
 GREP_ERROR_KINDS = frozenset({"grep_budget_exhausted", "grep_verification_incomplete"})
-# An Actions workflow Skylos cannot read could still run on GitHub (a parser
-# differential), so its security analysis is never skipped with a warning.
+# An unreadable workflow could still run on GitHub. Explicit security and
+# secrets check failures also block regardless of the number of other files.
 BLOCKING_ERROR_COMPONENTS = frozenset({"github_actions"})
 
 COVERAGE_COMPLETE = "complete"
@@ -224,7 +224,11 @@ def analysis_coverage(
         kind = str(error.get("kind") or "")
         if kind in GREP_ERROR_KINDS:
             grep_gaps.append(error)
-        elif diff_scoped or error.get("component") in BLOCKING_ERROR_COMPONENTS:
+        elif (
+            diff_scoped
+            or error.get("component") in BLOCKING_ERROR_COMPONENTS
+            or error.get("check_category") in ("security", "secrets")
+        ):
             blocking_errors.append(error)
         elif kind == LANGUAGE_ENGINE_ERROR_KIND:
             language_gaps.append(error)

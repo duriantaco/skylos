@@ -92,7 +92,10 @@ from skylos.rules.secrets import scan_ctx as _secrets_scan_ctx
 
 from skylos.config import load_config
 from skylos.analysis.errors import analysis_error_payload as _analysis_error_payload
-from skylos.analysis.errors import dedupe_source_analysis_errors
+from skylos.analysis.errors import (
+    collect_check_diagnostics,
+    dedupe_source_analysis_errors,
+)
 from skylos.analysis.finding_filter import (
     finding_is_inline_ignored as _finding_is_inline_ignored,
 )
@@ -1274,12 +1277,40 @@ def _scan_secret_config_candidate(
                 finding["source_encoding"] = content.encoding
         if checked_files is not None:
             checked_files.add(str(resolved))
+        if analysis_errors is not None:
+            return collect_check_diagnostics(
+                findings, analysis_errors, category="secrets", source_file=resolved
+            )
         return findings
-    except Exception:
-        logger.debug("Secret scan failed for config file: %s", candidate, exc_info=True)
-        if _is_provider_only_secret_text(resolved) and analysis_errors is not None:
-            analysis_errors.append(_secret_config_read_error_payload(resolved))
+    except Exception as exc:
+        logger.debug(
+            "Secret scan failed for config file: %s",
+            candidate,
+            exc_info=_redacted_secret_error(exc),
+        )
+        if analysis_errors is not None:
+            analysis_errors.append(_secret_analysis_failure(resolved, exc))
         return []
+
+
+def _redacted_secret_error(exc):
+    # Logging a traceback also prints source lines. Keep only scanner locations.
+    stack = " -> ".join(
+        f"{frame.f_code.co_name}:{line}"
+        for frame, line in traceback.walk_tb(exc.__traceback__)
+    )
+    return RuntimeError(f"{type(exc).__name__} in {stack}")
+
+
+def _secret_analysis_failure(path, exc):
+    # Parser exceptions may include part of the source being scanned.
+    error = _analysis_error_payload(
+        path,
+        RuntimeError("The secrets check could not finish for this file."),
+        kind="secret_analysis_incomplete",
+    )
+    error["error_type"] = type(exc).__name__
+    return error
 
 
 def _record_unreadable_secret_text(candidate, root, excluded, scanned, analysis_errors):
@@ -5130,6 +5161,9 @@ class Skylos:
 
         refresh_review_context(changed_files)
         secret_checked_files: set[str] = set()
+        # A failed check does not invalidate an independent source parse.
+        # Keep these diagnostics out of project liveness decisions.
+        check_diagnostics = []
 
         if not files:
             start_phase(progress_callback, "configuration checks")
@@ -5289,11 +5323,15 @@ class Skylos:
                                 else exclude_folders
                             ),
                         )
+                        if config_findings:
+                            danger_findings = collect_check_diagnostics(
+                                config_findings,
+                                check_diagnostics,
+                                category="security",
+                            )
                         result["analysis_summary"]["analysis_error_count"] = len(
                             result["analysis_errors"]
                         )
-                        if config_findings:
-                            danger_findings.extend(config_findings)
                 except Exception as exc:
                     result["analysis_errors"].append(
                         _analysis_error_payload(
@@ -5435,7 +5473,7 @@ class Skylos:
                     ),
                     changed_files=changed_files,
                     exclude_folders=exclude_folders,
-                    analysis_errors=result["analysis_errors"],
+                    analysis_errors=check_diagnostics,
                     included_files=changed_secret_configs,
                     included_file_exclude_folders=changed_file_exclude_folders,
                     checked_files=secret_checked_files,
@@ -5443,9 +5481,6 @@ class Skylos:
                 if secret_findings:
                     result["secrets"] = secret_findings
                     result["analysis_summary"]["secrets_count"] = len(secret_findings)
-                result["analysis_summary"]["analysis_error_count"] = len(
-                    result["analysis_errors"]
-                )
                 result["analysis_summary"]["secrets_files_scanned"] = len(
                     secret_checked_files
                 )
@@ -5520,6 +5555,15 @@ class Skylos:
                     )
                 )
             start_phase(progress_callback, "building report")
+            warnings = _add_check_diagnostics(
+                check_diagnostics, changed_files, result["analysis_errors"]
+            )
+            result["analysis_summary"]["analysis_error_count"] = len(
+                result["analysis_errors"]
+            )
+            if warnings:
+                result["analysis_warnings"] = warnings
+                result["analysis_summary"]["analysis_warning_count"] = len(warnings)
             from skylos.reporting.assessment import compute_assessment
             from skylos.reporting.finding_types import (
                 annotate_finding_types,
@@ -5828,6 +5872,10 @@ class Skylos:
                     empty_file_finding,
                     cfg,
                 ) = out[:12]
+                if enable_danger and d_finds:
+                    d_finds = collect_check_diagnostics(
+                        d_finds, check_diagnostics, category="security", source_file=file
+                    )
                 sql_file_coverage = getattr(framework_flags, "sql_coverage", None)
                 if sql_file_coverage:
                     sql_coverage.append(sql_file_coverage)
@@ -6044,6 +6092,12 @@ class Skylos:
                                         file_secret_content.encoding
                                     )
                             secret_checked_files.add(str(Path(file).resolve()))
+                            findings = collect_check_diagnostics(
+                                findings,
+                                check_diagnostics,
+                                category="secrets",
+                                source_file=file,
+                            )
                             if findings:
                                 if f_ignore or f_ignore_rules:
                                     for sf in findings:
@@ -6069,8 +6123,13 @@ class Skylos:
                                         )
                                     ]
                                 all_secrets.extend(findings)
-                        except Exception:
-                            logger.debug("Secret scan failed for file", exc_info=True)
+                        except Exception as exc:
+                            logger.debug(
+                                "Secret scan failed for file: %s",
+                                file,
+                                exc_info=_redacted_secret_error(exc),
+                            )
+                            check_diagnostics.append(_secret_analysis_failure(file, exc))
 
             if enable_secrets and _secrets_scan_ctx is not None:
                 start_phase(progress_callback, "configuration secrets")
@@ -6082,7 +6141,7 @@ class Skylos:
                         changed_files=secret_changed_files,
                         exclude_folders=exclude_folders,
                         already_scanned=scanned,
-                        analysis_errors=analysis_errors,
+                        analysis_errors=check_diagnostics,
                         included_files=changed_secret_configs,
                         included_file_exclude_folders=changed_file_exclude_folders,
                         checked_files=secret_checked_files,
@@ -6467,7 +6526,11 @@ class Skylos:
                     ),
                 )
                 if config_findings:
-                    all_dangers.extend(config_findings)
+                    all_dangers.extend(
+                        collect_check_diagnostics(
+                            config_findings, check_diagnostics, category="security"
+                        )
+                    )
             except Exception as exc:
                 analysis_errors.append(
                     _analysis_error_payload(
@@ -8346,6 +8409,9 @@ class Skylos:
                 "SKY-U008",
                 **member_filter,
             )
+        outside_diff_warnings.extend(
+            _add_check_diagnostics(check_diagnostics, changed_files, analysis_errors)
+        )
         start_phase(progress_callback, "building report")
         result = self._build_result(
             files,
@@ -8480,6 +8546,14 @@ def _skip_generated_files(path, files, root, keep_paths, *, changed_files=()):
         keep_paths=keep_paths,
         explicit_files=explicit_files,
     )
+
+
+def _add_check_diagnostics(diagnostics, changed_files, errors):
+    if not diagnostics:
+        return []
+    blocking, warnings = _split_outside_diff_analysis_errors(diagnostics, changed_files)
+    errors.extend(blocking)
+    return warnings
 
 
 def _split_outside_diff_analysis_errors(analysis_errors, changed_files):
