@@ -275,6 +275,7 @@ class PythonReachabilityReport:
                 key
                 for key in eligible - unnamed
                 if live[self.index.candidates[key].simple_name] <= 0
+                or self._only_delegates(key, spellings, live)
             }
             if not found:
                 return unnamed
@@ -283,6 +284,22 @@ class PythonReachabilityReport:
                 definition = self._definitions.get(key, self.index.candidates[key])
                 if getattr(definition, "references", 0) <= 0:
                     spellings.silence(key, live, self.silent_keys)
+
+    def _only_delegates(
+        self, key: str, spellings: NameSpellings, live: Counter[str]
+    ) -> bool:
+        """A call to self.backend.flush() inside flush cannot invoke the outer method."""
+        if (
+            self.opaque_lookup
+            or spellings.indirect_access
+            or key in self.silent_keys
+            or key in self.graph.external_container_members
+            or not spellings.delegations[key]
+        ):
+            return False
+        definition = self._definitions.get(key, self.index.candidates[key])
+        name = definition.simple_name
+        return definition.references == 0 and live[name] == spellings.delegations[key]
 
     def _unnamed_method_candidates(self) -> set[str]:
         shared = Counter(

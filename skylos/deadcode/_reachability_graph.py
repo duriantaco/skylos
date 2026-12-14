@@ -190,6 +190,7 @@ class ReferenceGraph:
     )
     unbound_receiver_owners: set[str] = field(default_factory=set)
     spelled_targets: set[str] = field(default_factory=set)
+    external_container_members: set[str] = field(default_factory=set)
     unread_text: bool = False
     receiver_spellings: dict[str, set[str]] = field(
         default_factory=lambda: defaultdict(set)

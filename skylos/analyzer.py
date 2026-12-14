@@ -1983,6 +1983,9 @@ def _collect_grep_verify_candidates(
             continue
         if defn.references != 0 or defn.is_exported or defn.confidence <= 0:
             continue
+        if getattr(defn, "python_rebound_at", None) is not None:
+            # Name searches can only establish reads of the surviving binding.
+            continue
         if defn.go_proven_unused:
             # Resolved calls decided this; a name elsewhere adds nothing.
             continue
@@ -5636,6 +5639,7 @@ class Skylos:
             )
         empty_files = []
         file_contexts = []
+        replaced_bindings = {}
         all_clone_fragments = []
         architecture_abstractness = {}
         architecture_loc = {}
@@ -6413,7 +6417,19 @@ class Skylos:
                 == definition.name.rsplit(".", 1)[0]
             }
 
+            from skylos.deadcode.python_rebindings import split_repeated_bindings
+
+            project_modules = {
+                name
+                for path, module in modmap.items()
+                if str(path).endswith(".py")
+                for name in (module.partition(".")[0], Path(path).stem)
+            }
             for defs, test_flags, framework_flags, file, mod, cfg in file_contexts:
+                for earlier in split_repeated_bindings(defs, file, project_modules):
+                    apply_penalties(self, earlier, test_flags, framework_flags, cfg)
+                    key = f"{file}:replaced:{earlier.line}:{earlier.name}"
+                    replaced_bindings[key] = earlier
                 _annotate_dead_code_evidence_sources(defs, test_flags, framework_flags)
                 for definition in defs:
                     apply_penalties(self, definition, test_flags, framework_flags, cfg)
@@ -7931,6 +7947,8 @@ class Skylos:
                 self._refresh_python_reachability()
             self._suppress_standalone_orm_models()
 
+            # Only the final binding participates in cross-file name resolution.
+            self.defs.update(replaced_bindings)
             self._dead_code_scope_keys = _without_generated_definitions(
                 _changed_definition_keys(
                     self.defs,

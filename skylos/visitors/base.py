@@ -996,6 +996,7 @@ class Definition:
         "is_exported",
         "is_private_member",
         "go_proven_unused",
+        "python_rebound_at",
         "in_init",
         "binding_name",
         "node",
@@ -1052,6 +1053,7 @@ class Definition:
         self.is_exported = False
         self.is_private_member = False
         self.go_proven_unused = False
+        self.python_rebound_at = None
         self.in_init = "__init__.py" in str(filename)
         self.binding_name = self.simple_name
 
@@ -1113,6 +1115,8 @@ class Definition:
             "references": self.references,
         }
 
+        if self.python_rebound_at is not None:
+            result["replaced_at_line"] = self.python_rebound_at
         if self.calls:
             result["calls"] = list(self.calls)
         if self.called_by:

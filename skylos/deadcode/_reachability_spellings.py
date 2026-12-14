@@ -6,7 +6,12 @@ import ast
 import re
 from collections import Counter, defaultdict
 
-from skylos.deadcode._reachability_bindings import FUNCTION_NODES, ModuleInfo
+from skylos.deadcode._reachability_bindings import (
+    FUNCTION_NODES,
+    FunctionNode,
+    ModuleInfo,
+    bound_names,
+)
 from skylos.deadcode._reachability_graph import SourceIndex
 
 
@@ -24,12 +29,16 @@ class NameSpellings:
 
     def __init__(self) -> None:
         self.by_owner: dict[str | None, Counter[str]] = defaultdict(Counter)
+        self.delegations: Counter[str] = Counter()
+        self.indirect_access = False
         self.children: dict[str, set[str]] = defaultdict(set)
 
     @classmethod
     def collect(cls, index: SourceIndex) -> NameSpellings:
         spellings = cls()
         for module in index.modules.values():
+            methods: dict[str, FunctionNode] = {}
+            receivers: dict[FunctionNode, str | None] = {}
             pending: list[tuple[ast.AST, str | None, bool]] = [
                 (module.tree, None, False)
             ]
@@ -38,7 +47,15 @@ class NameSpellings:
                 if _is_description(node):
                     continue
                 spellings._record(node, owner, in_class)
+                if (
+                    isinstance(node, ast.Call)
+                    and owner in methods
+                    and _delegates(node, methods[owner], receivers)
+                ):
+                    spellings.delegations[owner] += 1
                 key = _tracked_function_key(index, module, node)
+                if key in index.method_classes:
+                    methods[key] = node
                 if key is not None and owner is not None:
                     spellings.children[owner].add(key)
                 body, body_in_class = _own_body(node, in_class)
@@ -51,6 +68,12 @@ class NameSpellings:
         return spellings
 
     def _record(self, node: ast.AST, owner: str | None, in_class: bool) -> None:
+        if isinstance(node, (ast.Attribute, ast.alias)):
+            # operator.methodcaller and operator.attrgetter also dispatch names
+            # read from data, potentially imported from a different module.
+            name = node.attr if isinstance(node, ast.Attribute) else node.name
+            if name in {"methodcaller", "attrgetter"}:
+                self.indirect_access = True
         if isinstance(node, ast.Attribute):
             self.by_owner[owner][node.attr] += 1
         elif isinstance(node, ast.Name):
@@ -73,6 +96,24 @@ class NameSpellings:
             silenced.add(owner)
             live.subtract(self.by_owner.get(owner, Counter()))
             pending.extend(self.children.get(owner, ()))
+
+
+def _delegates(
+    call: ast.Call, method: FunctionNode, receivers: dict[FunctionNode, str | None]
+) -> bool:
+    target = call.func
+    if not (
+        isinstance(target, ast.Attribute)
+        and target.attr == method.name
+        and isinstance(target.value, ast.Attribute)
+        and isinstance(target.value.value, ast.Name)
+    ):
+        return False
+    if method not in receivers:
+        positional = method.args.posonlyargs or method.args.args
+        name = positional[0].arg if positional else None
+        receivers[method] = None if name in bound_names(method.body).counts else name
+    return target.value.value.id == receivers[method]
 
 
 def _is_description(node: ast.AST) -> bool:
