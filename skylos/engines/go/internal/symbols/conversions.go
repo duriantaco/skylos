@@ -18,6 +18,9 @@ var containerPackages = map[string]bool{
 type conversions struct {
 	info *types.Info
 	add  func(types.Type)
+	// needs is told that the build fails unless the type has the methods of the
+	// interface, which is nil when the checker does not know it.
+	needs func(*types.Interface, types.Type)
 	// partial is set when names or types may be missing.
 	partial bool
 }
@@ -65,6 +68,11 @@ func (c conversions) walk(root ast.Node, enclosing *types.Signature) {
 					}
 				}
 				c.assign(c.typesOf(targets), n.Values)
+				for i, value := range c.given(n.Values, len(n.Names)) {
+					if i < len(n.Names) && n.Names[i].Name == "_" {
+						c.require(c.info.TypeOf(n.Type), value)
+					}
+				}
 			}
 		case *ast.ReturnStmt:
 			if enclosing != nil {
@@ -94,6 +102,21 @@ func (c conversions) walk(root ast.Node, enclosing *types.Signature) {
 			}
 		case *ast.RangeStmt:
 			c.rangeTargets(n)
+		case *ast.BinaryExpr:
+			if n.Op == token.EQL || n.Op == token.NEQ {
+				c.compare(n.X, n.Y)
+				c.compare(n.Y, n.X)
+			}
+		case *ast.SwitchStmt:
+			if n.Tag != nil {
+				c.cases(n.Tag, n.Body)
+			}
+		case *ast.TypeSwitchStmt:
+			c.cases(switchedValue(n), n.Body)
+		case *ast.TypeAssertExpr:
+			if n.Type != nil {
+				c.compare(n.X, n.Type)
+			}
 		}
 		return true
 	})
@@ -136,8 +159,49 @@ func (c conversions) convert(target, value types.Type) {
 		return
 	}
 	if unknownType(target) || types.IsInterface(target) {
+		c.require(target, value)
 		c.add(value)
 	}
+}
+
+// require covers code that gives nobody the value but only builds when its type
+// satisfies the interface: a check such as var _ I = T{}, or a comparison.
+func (c conversions) require(target, value types.Type) {
+	if c.needs == nil || unknownType(value) || types.IsInterface(value) {
+		return
+	}
+	if unknownType(target) {
+		c.needs(nil, value)
+	} else if iface, ok := target.Underlying().(*types.Interface); ok {
+		c.needs(iface, value)
+	}
+}
+
+// compare covers x == y, x.(T) and the cases of a switch.
+func (c conversions) compare(x, y ast.Expr) {
+	c.require(c.info.TypeOf(x), c.info.TypeOf(y))
+}
+
+func (c conversions) cases(value ast.Expr, body *ast.BlockStmt) {
+	for _, statement := range body.List {
+		if clause, ok := statement.(*ast.CaseClause); ok {
+			for _, choice := range clause.List {
+				c.compare(value, choice)
+			}
+		}
+	}
+}
+
+// switchedValue is the x of switch v := x.(type).
+func switchedValue(statement *ast.TypeSwitchStmt) ast.Expr {
+	var value ast.Expr
+	ast.Inspect(statement.Assign, func(node ast.Node) bool {
+		if assertion, ok := node.(*ast.TypeAssertExpr); ok && assertion.Type == nil && value == nil {
+			value = assertion.X
+		}
+		return value == nil
+	})
+	return value
 }
 
 func unknownType(t types.Type) bool {
@@ -154,13 +218,19 @@ func (c conversions) knows(expression ast.Expr) bool {
 	return !unknownType(c.info.TypeOf(expression))
 }
 
-func (c conversions) assign(targets []types.Type, values []ast.Expr) {
+// given lists the types of the values assigned to count targets.
+func (c conversions) given(values []ast.Expr, count int) []types.Type {
 	given := c.typesOf(values)
-	if len(values) == 1 && len(targets) > 1 {
+	if len(values) == 1 && count > 1 {
 		if tuple, ok := given[0].(*types.Tuple); ok {
-			given = tupleTypes(tuple)
+			return tupleTypes(tuple)
 		}
 	}
+	return given
+}
+
+func (c conversions) assign(targets []types.Type, values []ast.Expr) {
+	given := c.given(values, len(targets))
 	for i := range min(len(targets), len(given)) {
 		c.convert(targets[i], given[i])
 	}
@@ -278,11 +348,34 @@ func (c conversions) rangeTargets(loop *ast.RangeStmt) {
 	if loop.Tok != token.ASSIGN {
 		return
 	}
-	for _, target := range []ast.Expr{loop.Key, loop.Value} {
+	given := rangeTypes(c.info.TypeOf(loop.X))
+	for i, target := range []ast.Expr{loop.Key, loop.Value} {
 		if target != nil && c.info.TypeOf(target) != nil && types.IsInterface(c.info.TypeOf(target)) {
+			c.require(c.info.TypeOf(target), given[i])
 			c.add(c.info.TypeOf(loop.X))
 		}
 	}
+}
+
+// rangeTypes are the types of the key and the value that a loop over t gives.
+func rangeTypes(t types.Type) [2]types.Type {
+	switch t := underlying(dereferenced(t)).(type) {
+	case *types.Map:
+		return [2]types.Type{t.Key(), t.Elem()}
+	case *types.Chan:
+		return [2]types.Type{t.Elem(), nil}
+	case *types.Signature:
+		var given [2]types.Type
+		if t.Params().Len() == 1 {
+			if yield, ok := t.Params().At(0).Type().Underlying().(*types.Signature); ok {
+				copy(given[:], tupleTypes(yield.Params()))
+			}
+		}
+		return given
+	case interface{ Elem() types.Type }:
+		return [2]types.Type{nil, t.Elem()}
+	}
+	return [2]types.Type{}
 }
 
 // typeArguments covers generic code, which can turn a value of its type
@@ -297,10 +390,13 @@ func (c conversions) typeArguments(name *ast.Ident) {
 	parameters := typeParameters(object)
 	for i := range instance.TypeArgs.Len() {
 		argument := instance.TypeArgs.At(i)
-		if container && parameters != nil && i < parameters.Len() {
+		if parameters != nil && i < parameters.Len() {
 			constraint, _ := parameters.At(i).Constraint().Underlying().(*types.Interface)
-			if constraint != nil && constraint.NumMethods() == 0 {
+			if container && constraint != nil && constraint.NumMethods() == 0 {
 				continue
+			}
+			if constraint != nil {
+				c.require(constraint, argument)
 			}
 		}
 		if !types.IsInterface(argument) {

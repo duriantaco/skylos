@@ -97,7 +97,7 @@ func (u *looseUses) addFile(file reachabilityFile, check packageCheck, scope typ
 			if node := u.held.node(t, false, scope); node != "" {
 				u.use(owner, node)
 			}
-		}}.inDeclaration(decl)
+		}, needs: scope.interfaceNeeds(func(method string) { u.use(owner, method) })}.inDeclaration(decl)
 	}
 }
 

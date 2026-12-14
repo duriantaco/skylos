@@ -111,6 +111,7 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 			for _, file := range pr.files {
 				preciseFiles[file.path] = true
 			}
+			pr.linkInterfaceNeeds(link, globalRoots)
 			for root := range pr.roots {
 				globalRoots[root] = true
 			}
@@ -188,6 +189,7 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 		}
 	} else {
 		addInterfaceFallbackRoots(completed, globalRoots, resolvedInterfaceSelectors(vtaGraph))
+		linkAssertedInterfaces(completed, link, globalRoots)
 		for callerFK, callees := range vtaGraph.Edges {
 			fromNode := vtaKeyToNode[callerFK]
 			if fromNode == "" {
@@ -375,22 +377,13 @@ func newTypeScope(check packageCheck, pkgDir, modulePath string, importer types.
 
 // linkConversions ties each function to the types it makes interface values of.
 func (pr *pkgReachability) linkConversions(held *runtimeTypes, roots map[string]bool) {
-	for _, file := range pr.files {
-		for _, decl := range file.file.Decls {
-			fn, _ := decl.(*ast.FuncDecl)
-			conversions{info: pr.info, add: func(t types.Type) {
-				node := held.node(t, false, pr.scope)
-				if node == "" {
-					return
-				}
-				if fn == nil {
-					roots[node] = true
-				} else {
-					held.link(pr.nodes[fn], node)
-				}
-			}}.inDeclaration(decl)
-		}
-	}
+	pr.eachConversion(held.link, roots, func(use func(string)) conversions {
+		return conversions{info: pr.info, add: func(t types.Type) {
+			if node := held.node(t, false, pr.scope); node != "" {
+				use(node)
+			}
+		}}
+	})
 }
 
 // publicTypes lists the types that importers outside the tree get from this
