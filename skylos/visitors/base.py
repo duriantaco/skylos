@@ -22,6 +22,7 @@ from skylos.visitors.registration_decorators import (
     collect_local_registration_decorators,
 )
 from skylos.visitors.framework_aware import is_registration_decorator
+from skylos.visitors.stdlib_callbacks import local_callbacks
 from typing import Any, NamedTuple, Optional, Union
 
 # Django field constructors used by the class metaclass.
@@ -2241,21 +2242,14 @@ class Visitor(ast.NodeVisitor):
             self.visit_annotation(getattr(type_param, "bound", None))
             self.visit_annotation(getattr(type_param, "default_value", None))
 
+    def _function_name(self, name: str) -> str:
+        parts = (self.mod, self.cls, *self.current_function_scope, name)
+        return ".".join(filter(None, parts))
+
     def visit_FunctionDef(
         self, node: Union[ast.FunctionDef, ast.AsyncFunctionDef]
     ) -> None:
-        outer_scope_prefix = (
-            ".".join(self.current_function_scope) + "."
-            if self.current_function_scope
-            else ""
-        )
-
-        if self.cls:
-            name_parts = [self.mod, self.cls, outer_scope_prefix + node.name]
-        else:
-            name_parts = [self.mod, outer_scope_prefix + node.name]
-
-        qualified_name = ".".join(filter(None, name_parts))
+        qualified_name = self._function_name(node.name)
         if self.cls:
             def_type = "method"
         else:
@@ -2652,6 +2646,14 @@ class Visitor(ast.NodeVisitor):
             for p in pattern.patterns:
                 self._visit_pattern(p)
 
+    def _callback_import(self, expr: ast.expr) -> str | None:
+        root = expr
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name) or not self._alias_binding_is_active(root.id):
+            return None
+        return self._resolve_alias_prefix(self._get_attr_chain(expr))
+
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         cname = f"{self.mod}.{node.name}"
         if self.cls is not None or self.current_function_scope:
@@ -2852,6 +2854,11 @@ class Visitor(ast.NodeVisitor):
             self.in_cst_class += 1
 
         self.cls = node.name
+        if self._function_node_stack:
+            for callback in local_callbacks(
+                node, self._function_node_stack[-1], self._callback_import
+            ):
+                self.add_ref(self._function_name(callback))
         self._dataclass_stack.append(is_dc)
 
         for stmt in node.body:

@@ -128,6 +128,10 @@ def test_local_type_exported_by_a_specifier_is_reported_on_the_specifier(tmp_pat
         'declare const Factory: new () => import("./lib").Wanted;\nconsole.log(new Factory());\n',
         'const counts: { [key in import("./lib").Wanted]: number } = {};\nconsole.log(counts);\n',
         'const names: { [key in string as import("./lib").Wanted]: number } = {};\nconsole.log(names);\n',
+        'declare const row: [import("./lib").Wanted?];\nconsole.log(row);\n',
+        'declare const map: { [K in "a"]?: import("./lib").Wanted };\nconsole.log(map);\n',
+        'declare const map: { [K in "a"]+?: import("./lib").Wanted };\nconsole.log(map);\n',
+        'declare const map: { [K in "a"]-?: import("./lib").Wanted };\nconsole.log(map);\n',
     ],
 )
 def test_requested_type_is_not_reported(tmp_path, consumer):

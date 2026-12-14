@@ -981,12 +981,16 @@ def _is_recorded_load(source, callee):
 _TYPE_POSITION_PARENTS = frozenset(
     {
         "type_annotation",
+        "opting_type_annotation",
+        "adding_type_annotation",
+        "omitting_type_annotation",
         "type_arguments",
         "type_alias_declaration",
         "union_type",
         "intersection_type",
         "array_type",
         "tuple_type",
+        "optional_type",
         "parenthesized_type",
         "readonly_type",
         "conditional_type",

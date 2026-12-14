@@ -22,6 +22,7 @@ except ImportError:
     _fast_discover = None
 
 from skylos.visitors.base import Visitor
+from skylos.visitors.stdlib_callbacks import HTML_PARSER_CALLBACKS, HTTP_HANDLER_CALLBACKS
 
 from skylos.analysis.architecture_support import (
     architecture_iad_strict,
@@ -853,19 +854,6 @@ def _reference_language_family(filename):
         return None
     return _REFERENCE_LANGUAGE_FAMILIES.get(Path(filename).suffix.lower())
 
-
-_HTML_PARSER_CALLBACKS = {
-    "handle_starttag",
-    "handle_startendtag",
-    "handle_endtag",
-    "handle_data",
-    "handle_entityref",
-    "handle_charref",
-    "handle_comment",
-    "handle_decl",
-    "handle_pi",
-    "unknown_decl",
-}
 
 _URLLIB_REQUEST_HANDLER_BASES = {
     "BaseHandler",
@@ -4490,20 +4478,6 @@ class Skylos:
             "server_version",
             "sys_version",
         }
-        http_handler_override_methods = {
-            "do_CONNECT",
-            "do_DELETE",
-            "do_GET",
-            "do_HEAD",
-            "do_OPTIONS",
-            "do_PATCH",
-            "do_POST",
-            "do_PUT",
-            "end_headers",
-            "log_message",
-            "send_error",
-            "version_string",
-        }
         for definition in self.defs.values():
             if definition.type != "variable":
                 continue
@@ -4529,7 +4503,7 @@ class Skylos:
             if definition.type != "method":
                 continue
 
-            if definition.simple_name not in http_handler_override_methods:
+            if definition.simple_name not in HTTP_HANDLER_CALLBACKS:
                 continue
 
             if "." not in definition.name:
@@ -4553,7 +4527,7 @@ class Skylos:
             if definition.type != "method":
                 continue
 
-            if definition.simple_name not in _HTML_PARSER_CALLBACKS:
+            if definition.simple_name not in HTML_PARSER_CALLBACKS:
                 continue
 
             if "." not in definition.name:

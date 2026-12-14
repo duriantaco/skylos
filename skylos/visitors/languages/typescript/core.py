@@ -250,6 +250,9 @@ _JSDOC_TYPE_TAG_RE = re.compile(
 )
 _JSDOC_TAG_RE = re.compile(r"(?:(?<=/\*\*)|(?<=\s))(?P<tag>@[A-Za-z][\w-]*)")
 _JSDOC_LINK_TAG_RE = re.compile(r"\{@(?:link|linkcode|linkplain)\b")
+_JSDOC_NAMESPACE_TYPE_RE = re.compile(
+    r"(?:^|[<,|&(:?!{])\s*([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)"
+)
 _JSDOC_IMPORT_TYPE_RE = re.compile(
     r"(?:[\s({\[<>|&,:?!]|(?<=\.\.\.)|^)"
     r"(?P<keyword>import)\s*\(\s*(?P<quote>['\"])"
@@ -1629,6 +1632,7 @@ class TypeScriptCore:
                         (node.start_byte, self._get_text(node))
                     )
 
+        namespace_sources = {}
         for src_node in sources.get("import_src", []):
             source_path = self._get_text(src_node).strip("'\"")
             import_stmt = src_node.parent
@@ -1677,6 +1681,7 @@ class TypeScriptCore:
                         raw_import["consume_all_exports"] = True
                     for namespace_name in namespace_names:
                         local = namespace_name.split(" as ", 1)[1]
+                        namespace_sources[local] = source_path
                         members = namespace_reads.get(local)
                         if members is None:
                             raw_import["consume_all_exports"] = True
@@ -1741,7 +1746,7 @@ class TypeScriptCore:
                 self.raw_imports.append(raw_import)
 
         self._scan_dynamic_raw_imports()
-        self._scan_jsdoc_raw_imports()
+        self._scan_jsdoc_raw_imports(namespace_sources)
         if any(
             statement.type == "export_statement"
             and statement.child_by_field_name("source") is None
@@ -2165,7 +2170,45 @@ class TypeScriptCore:
             names.append(specifier.group("name"))
         return names, False
 
-    def _scan_jsdoc_raw_imports(self) -> None:
+    def _jsdoc_namespace_owner(self, node, text, tags):
+        # Only a module-level annotation has the same scope as the import.
+        if node.parent != self.root_node or node.next_named_sibling is None:
+            return False
+        line_start = self.source.rfind(b"\n", 0, node.start_byte) + 1
+        if self.source[line_start : node.start_byte].strip() or "```" in text:
+            return False
+        for tag in tags:
+            if tag.group("tag") in {"@example", "@template", "@import"}:
+                return False
+            start = tag.start("tag")
+            if text[max(3, text.rfind("\n", 0, start) + 1) : start].strip():
+                return False
+        declaration = node.next_named_sibling
+        if declaration.type == "export_statement":
+            declaration = declaration.child_by_field_name("declaration")
+        return declaration is not None and declaration.type in {
+            "lexical_declaration",
+            "variable_declaration",
+            "function_declaration",
+        }
+
+    def _jsdoc_namespace_types(self, node, text, ranges, offsets, sources):
+        for start, end in ranges:
+            for match in _JSDOC_NAMESPACE_TYPE_RE.finditer(text[start:end]):
+                local, member = match.groups()
+                source = sources.get(local)
+                if source:
+                    line = (
+                        node.start_point[0]
+                        + 1
+                        + bisect_right(offsets, start + match.start(1))
+                    )
+                    self._append_raw_import(
+                        source, line, names=[member], type_only=True
+                    )
+                    self.refs.append((local, self.file_path))
+
+    def _scan_jsdoc_raw_imports(self, namespace_sources=None) -> None:
         if self._suffix not in _JSDOC_EXTENSIONS or not self.root_node:
             return
 
@@ -2188,6 +2231,18 @@ class TypeScriptCore:
             )
             range_index = 0
             newline_offsets = [match.start() for match in re.finditer("\n", comment)]
+            if (
+                namespace_sources
+                and type_ranges
+                and self._jsdoc_namespace_owner(node, normalized_comment, tags)
+            ):
+                self._jsdoc_namespace_types(
+                    node,
+                    normalized_comment,
+                    type_ranges,
+                    newline_offsets,
+                    namespace_sources,
+                )
             for match in _JSDOC_IMPORT_TYPE_RE.finditer(normalized_comment):
                 while (
                     range_index < len(type_ranges)
