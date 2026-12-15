@@ -241,7 +241,14 @@ how_skylos_decides:
     (`` `http://127.0.0.1:${port}/health` ``) has a fixed host and is not
     reported; a `const` holding such a URL is read in its own scope even
     when another function reassigns a variable of the same name. Request
-    data in that port is still reported by the request check.
+    data in that port is still reported by the request check. No review
+    item is kept when every value before the end of the host is fixed text,
+    an environment setting read by a literal name, a command-line argument
+    taken from `process.argv` that the file never changes, or an entry of a
+    `const` object table in the same file that nothing writes to:
+    `` `${process.env.API_BASE}/v1/chat` `` or `` `${argv[0] ?? DEFAULT}/x` ``.
+    Whoever runs the program chooses those values. A function parameter,
+    call result or file content in front of the host still keeps the item.
     `await axios.get<T>(url)` is recognised as an axios call. Go (reported by the Go
     engine as SKY-G216): request or network input in `http.Get`, `http.Post`,
     `http.NewRequest`, an `http.Client` call or a reverse proxy target,

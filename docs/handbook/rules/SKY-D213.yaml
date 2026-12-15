@@ -4,9 +4,10 @@ family: security
 severity: HIGH
 severity_note: >-
   HIGH by default. MEDIUM when the same call passes `revision=` as a literal
-  40-character commit SHA, or when the model reference is a string literal
-  that starts with `./`, `../`, `/` or `~` (a local directory). A SHA held in
-  a constant (`revision=MODEL_REVISION`) does not lower it.
+  40-character commit SHA, or when the model reference is a local directory:
+  a string literal that starts with `./`, `../`, `/` or `~`, or a path
+  SKY-D345 proves local, such as `Path(x).resolve()`. A SHA held in a
+  constant (`revision=MODEL_REVISION`) does not lower it.
 languages: [Python]
 gate:
   full: counted

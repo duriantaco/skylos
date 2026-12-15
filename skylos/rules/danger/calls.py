@@ -1015,16 +1015,30 @@ def _call_severity(node: ast.Call, severity: str, opts, filename=None) -> str:
         for kw in node.keywords:
             if kw.arg == "command":
                 command = kw.value
-    text = _constant_str_value(command)
-    if text is None:
+    texts = _constant_command_texts(command)
+    if texts is None:
         return lowered if _temp_path_command(node, opts, filename) else severity
-    if _has_shell_expansion(text):
-        return severity
-    if any(
-        risk.rule_id in _DANGEROUS_COMMAND_RULES for risk in scan_shell_command(text)
-    ):
-        return severity
+    for text in texts:
+        if _has_shell_expansion(text):
+            return severity
+        if any(
+            risk.rule_id in _DANGEROUS_COMMAND_RULES
+            for risk in scan_shell_command(text)
+        ):
+            return severity
     return lowered
+
+
+def _constant_command_texts(node: ast.AST | None) -> list[str] | None:
+    """Every command text a fixed command can be: one literal, or each
+    branch of a conditional choosing between literals
+    (``"cls" if os.name == "nt" else "clear"``)."""
+    if isinstance(node, ast.IfExp):
+        body = _constant_command_texts(node.body)
+        orelse = _constant_command_texts(node.orelse)
+        return None if body is None or orelse is None else body + orelse
+    text = _constant_str_value(node)
+    return None if text is None else [text]
 
 
 def _call_low_risk_context(
@@ -1044,7 +1058,7 @@ def _call_low_risk_context(
     if opts.get("constant_command_severity") and severity != rule_severity:
         if (
             opts.get("temp_path_command")
-            and _constant_str_value(
+            and _constant_command_texts(
                 _constant_argument_node(node, frozenset({"command", "cmd"}))
             )
             is None

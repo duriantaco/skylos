@@ -5807,6 +5807,10 @@ def scan_ctx(
             if not keyed:
                 evidence = secret_shapes.public_identifier_evidence(
                     file_lines, line_content, clean_token, col_pos
+                ) or secret_shapes.site_verification_evidence(
+                    [*file_lines[max(0, line_number - 9) : line_number - 1], line_content],
+                    min(line_number - 1, 8),
+                    col_pos,
                 )
                 if evidence:
                     generic_finding["public_identifier_evidence"] = evidence

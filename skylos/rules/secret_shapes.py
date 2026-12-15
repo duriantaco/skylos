@@ -291,6 +291,60 @@ def public_identifier_evidence(lines: list[str], line: str, token: str, start: i
     return None
 
 
+# Site-ownership codes that a search engine or platform reads back from the
+# page's own HTML, such as <meta name="google-site-verification" content=...>.
+_VERIFICATION_META_RE = re.compile(
+    r"(?i)(?:site|domain)[-_]?verif(?:y|ication)|msvalidate\.01|yandex-verification"
+)
+_VERIFICATION_OBJECT_RE = re.compile(r"""(?i)\bverification["']?\s*:\s*$""")
+_VERIFICATION_LOOKBACK_LINES = 8
+_VERIFICATION_LOOKBACK_CHARS = 1024
+
+
+def site_verification_evidence(lines: list[str], index: int, start: int) -> str | None:
+    """A site-verification code: a value that a page publishes in its HTML so
+    a search engine can confirm who owns the site. Named next to the value
+    (``google-site-verification``) or as a member of a ``verification``
+    object, as in the Next.js metadata API."""
+    before = lines[index][max(0, start - _EVIDENCE_WINDOW) : start]
+    if names_a_credential(_value_label(before)):
+        return None
+    if _VERIFICATION_META_RE.search(before):
+        return "a site-verification code, published in the page's HTML"
+    first = max(0, index - _VERIFICATION_LOOKBACK_LINES)
+    text = "\n".join(lines[first:index] + [before])[-_VERIFICATION_LOOKBACK_CHARS:]
+    if "verification" not in text.lower():
+        return None
+    for opening in _open_object_starts(text, levels=2):
+        if _VERIFICATION_OBJECT_RE.search(text[:opening]):
+            return "a site-verification code, published in the page's HTML"
+    return None
+
+
+def _value_label(before: str) -> str:
+    match = _IDENTIFIER_LABEL_RE.search(before)
+    return match.group("label") if match is not None else ""
+
+
+def _open_object_starts(text: str, levels: int) -> list[int]:
+    """Where the innermost ``levels`` objects still open at the end of
+    ``text`` begin, innermost first."""
+    starts = []
+    depth = 0
+    for position in range(len(text) - 1, -1, -1):
+        character = text[position]
+        if character == "}":
+            depth += 1
+        elif character == "{":
+            if depth == 0:
+                starts.append(position)
+                if len(starts) == levels:
+                    break
+            else:
+                depth -= 1
+    return starts
+
+
 def _is_public_key_address(token: str) -> bool:
     """A base58 account address that is the 32-byte public key itself
     (Solana). It has no checksum, and a key seed has the same shape, so only

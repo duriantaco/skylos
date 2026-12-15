@@ -695,6 +695,13 @@ def _rejecting_archive_terms(stmt):
         return stmt.test.values
     return (stmt.test,)
 
+# Path-returning pathlib members, after CodeQL's Stdlib.qll pathlib model (MIT).
+_PATH_RETURNING_METHODS = frozenset(
+    {"absolute", "expanduser", "joinpath", "relative_to", "resolve",
+     "with_name", "with_stem", "with_suffix"}
+)  # fmt: skip
+
+
 class _PathFlowChecker(TaintVisitor):
     cfg_sink_mask = 4  # TAINT_PATH
     resolve_sanitizer_imports = True
@@ -1103,15 +1110,16 @@ class _PathFlowChecker(TaintVisitor):
             return self._is_path_like_expr(node.left) or self._is_path_like_expr(
                 node.right
             )
+        if isinstance(node, ast.Attribute) and node.attr == "parent":
+            return self._is_path_like_expr(node.value)
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Attribute)
+            and node.value.attr == "parents"
+        ):
+            return self._is_path_like_expr(node.value.value)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr in {
-                "absolute",
-                "expanduser",
-                "joinpath",
-                "resolve",
-                "with_name",
-                "with_suffix",
-            }:
+            if node.func.attr in _PATH_RETURNING_METHODS:
                 return self._is_path_like_expr(node.func.value)
         return False
 

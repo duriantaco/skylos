@@ -65,3 +65,42 @@ def test_a_test_like_name_without_tests_is_program_code(tmp_path):
     )
     found = _reported(tmp_path, {"pkg/reader.py": READER, "pkg/smoke_test.py": program})
     assert ("SKY-D215", "reader.py") in found
+
+
+RENDERER = (
+    "from pathlib import Path\n\n\nclass Renderer:\n"
+    "    def render(self, output: Path) -> None:\n        output.write_bytes(b'')\n"
+)
+TMP_TEST = (
+    "from pathlib import Path\n\nfrom pkg.render import Renderer\n\n\n"
+    "def test_render():\n    Renderer().render(Path('/tmp/out.bin'))\n"
+)
+
+
+def _program_writes_to(path_expression):
+    return (
+        "import tempfile\nfrom pathlib import Path\n\nfrom pkg.render import Renderer\n\n\n"
+        f"def main():\n    Renderer().render({path_expression})\n"
+    )
+
+
+def test_a_temp_path_only_a_test_passes_is_not_the_programs_location(tmp_path):
+    files = {
+        "pkg/render.py": RENDERER,
+        "pkg/cli.py": _program_writes_to("Path('./out.bin')"),
+        "tests/test_render.py": TMP_TEST,
+    }
+    assert ("SKY-D324", "render.py") not in _reported(tmp_path, files)
+
+
+@pytest.mark.parametrize(
+    "location", ["Path('/tmp/out.bin')", "Path(tempfile.gettempdir()) / 'out.bin'"]
+)
+def test_a_program_writing_to_shared_temp_stays_reported_beside_the_test(tmp_path, location):
+    files = {
+        "pkg/render.py": RENDERER,
+        "pkg/cli.py": _program_writes_to(location),
+        "tests/test_render.py": TMP_TEST,
+    }
+    assert ("SKY-D324", "render.py") in _reported(tmp_path, files)
+

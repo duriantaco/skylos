@@ -68,13 +68,33 @@ how_skylos_decides:
     `from tensorflow import keras` and `from joblib import load` are
     recognised.
   - >-
-    Reports `torch.load()` unless it passes `weights_only=True` as a
-    literal; `numpy.load()` only with `allow_pickle=True`; every
-    `joblib.load()`; Keras `load_model()` from `keras.models`,
+    Reports `torch.load()` and `torch.serialization.load()` unless they pass
+    `weights_only=True` as a literal; `numpy.load()` only with
+    `allow_pickle=True`; every `joblib.load()`; Keras `load_model()` from `keras.models`,
     `tensorflow.keras.models` or `tf.keras.models`; and `pickle.load()` when
     an argument contains a string ending in a model suffix (`.pt`, `.pth`,
     `.ckpt`, `.bin`, `.h5`, `.keras`, `.pkl`, `.pickle`, `.joblib`), for
     example `pickle.load(open("model.pkl", "rb"))`.
+  - >-
+    Skips a `torch.load()` that keeps PyTorch's default (no
+    `weights_only=`, `pickle_module=` or `**` arguments) when the project
+    proves PyTorch 2.6 or later, where the default is the weights-only
+    unpickler: every PyTorch requirement in the dependency files from the
+    script's folder up to the project root (requirements files,
+    `pyproject.toml`, `Pipfile`, lock files, `setup.cfg`/`setup.py`, inline
+    script metadata) has a floor of 2.6 or more, and nothing in the project
+    mentions `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD`. An unbounded or older
+    requirement, an include Skylos cannot read, `dynamic` dependencies or a
+    conda environment that names PyTorch keep the finding.
+  - >-
+    Skips a load of the program's own output: in one scope the path is a
+    name bound once to a fixed file name, the same code writes that name
+    with the matching saver (`numpy.save`/`savez`, `torch.save`,
+    `joblib.dump`), and the name is used for nothing else but existence
+    and size checks and formatting. A path under a shared temporary
+    directory, a directory from a function parameter, a rebound or
+    `global` name, or one also passed to a download, copy or other writer
+    keeps the finding.
   - >-
     Rates the finding CRITICAL when an argument comes from outside: a
     variable assigned from `hf_hub_download()`, `snapshot_download()`,
@@ -95,6 +115,12 @@ source_refs:
   - path: skylos/rules/danger/danger_ml/model_deserialization.py
     symbol: "def _append_model_load_finding"
     note: CRITICAL or HIGH.
+  - path: skylos/rules/danger/danger_ml/torch_default.py
+    symbol: "def default_is_weights_only"
+    note: when the project proves PyTorch 2.6 or later.
+  - path: skylos/rules/danger/danger_ml/own_output.py
+    symbol: "def loads_own_output"
+    note: a file the same code saves with the matching saver.
   - path: skylos/rules/danger/danger_ml/model_deserialization.py
     symbol: "def _expr_is_remote_model"
   - path: skylos/rules/danger/danger_ml/model_deserialization.py
@@ -136,8 +162,8 @@ false_alarms_and_suppression:
       passes a file you built yourself.
     - >-
       PyTorch 2.6 and later already default to `weights_only=True`, but
-      Skylos cannot see the installed version and asks for the keyword.
-      Keras `load_model()` is reported for every file format and whatever
+      Skylos only relies on that when the project's dependency files pin
+      the floor; without them it asks for the keyword. Keras `load_model()` is reported for every file format and whatever
       its `safe_mode=` setting.
     - >-
       `weights_only=True` is trusted as written; Skylos does not check that

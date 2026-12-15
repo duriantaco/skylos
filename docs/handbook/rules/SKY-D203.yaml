@@ -105,7 +105,8 @@ how_skylos_decides:
     stores.
   - >-
     Lowers to LOW a command written directly as fixed text without any of
-    that, such as `os.system("clear")`. LOW findings are hidden from the
+    that, such as `os.system("clear")`, or a conditional choosing between
+    such texts, such as `os.system("cls" if os.name == "nt" else "clear")`. LOW findings are hidden from the
     default list, stay in JSON output and are counted by the gate.
   - >-
     For `os.system()`, a variable that every path fills with fixed text is

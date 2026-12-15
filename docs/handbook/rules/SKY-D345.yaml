@@ -5,7 +5,9 @@ severity: HIGH
 severity_note: >-
   HIGH for model weights, Hub file downloads and any load with
   `trust_remote_code`; MEDIUM for a Hub dataset; LOW for a config,
-  tokenizer, processor or feature extractor, which is data only.
+  tokenizer, processor or feature extractor, or an `hf_hub_download` of one
+  text data file (`.json`, `.txt`, `.yaml`, `.csv` and similar), which is
+  data only.
 languages: [Python]
 gate:
   full: counted
@@ -82,9 +84,11 @@ how_skylos_decides:
     `hf://` address.
   - >-
     Skips `from_pretrained` with `local_files_only=True` or a proven local
-    path. A `Path` annotation or a relative `Path("owner/model")` or
-    `os.path.join("owner", "model")` does not prove that the load is local;
-    those values can still name a Hub repository.
+    path. An absolute path proves it, including `Path(x).resolve()` and
+    `Path(x).absolute()` on a `pathlib` path: a Hub repository id never
+    starts with `/`. A `Path` annotation or a relative `Path("owner/model")`
+    or `os.path.join("owner", "model")` does not prove that the load is
+    local; those values can still name a Hub repository.
   - >-
     Reports when `revision=` is missing, `None`, or a string that is
     not 40 hexadecimal characters. `main`, `master`, `latest`, tags such as
@@ -100,7 +104,9 @@ how_skylos_decides:
     releases ran a dataset's loading script. `from_pretrained` on a class
     whose name ends in `Config`, `Tokenizer`, `TokenizerFast`, `Processor`,
     `ImageProcessor` or `FeatureExtractor` is LOW: those files are JSON,
-    vocabularies and SentencePiece models.
+    vocabularies and SentencePiece models. So is `hf_hub_download` of a
+    literal file name ending in `.json`, `.jsonl`, `.txt`, `.md`, `.csv`,
+    `.tsv`, `.yaml`, `.yml` or `.vocab`.
 
 source_refs:
   - path: skylos/rules/danger/danger_ml/model_deserialization.py

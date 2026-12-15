@@ -8721,7 +8721,7 @@ def _classify(project, tracers, finding):
             limits.append("the scan covers part of the project; callers outside it are not visible")
     if facts.empty():
         facts.add(_Facts.leaf(UNKNOWN, _sink_step(unit, finding, operand)))
-    shared_temp = rule in _SYMLINK_RULES and _shared_temp_location(project, facts)
+    shared_temp = rule in _SYMLINK_RULES and _shared_temp_location(project, facts, unit)
     review = None
     if status == UNTRUSTED and rule in _SYMLINK_RULES and not shared_temp:
         review = _component_review(project, tracers, unit, operand, sink_scope, rule)
@@ -8802,7 +8802,7 @@ def _component_review_record(tracer, unit, operand, rule):
         or any(len(chains) >= _REVIEW_MAX_CHAINS for chains in traversal.chains.values())
         or traversal.chains[UNTRUSTED]
         or traversal.chains[INCOMPLETE]
-        or _shared_temp_location(tracer.project, traversal)
+        or _shared_temp_location(tracer.project, traversal, unit)
     ):
         return None
     proofs = sorted(
@@ -8916,11 +8916,12 @@ def _unpredictable_name(facts):
     )
 
 
-def _shared_temp_location(project, facts):
+def _shared_temp_location(project, facts, sink_unit=None):
     """Whether a recorded chain starts in a shared temporary directory:
     ``tempfile.gettempdir()``/``mktemp()`` or a ``/tmp``, ``/var/tmp`` or
     ``/dev/shm`` literal on a recorded line. Private ``mkstemp``/``mkdtemp``
-    paths do not count."""
+    paths do not count. Outside test code, a temporary path that only a test
+    passes in is where the test chose to write, not where the program does."""
     units = getattr(project, "_units_by_rel", None)
     if units is None:
         units = project._units_by_rel = {
@@ -8929,13 +8930,16 @@ def _shared_temp_location(project, facts):
     temp_lines = getattr(project, "_shared_temp_lines", None)
     if temp_lines is None:
         temp_lines = project._shared_temp_lines = {}
+    skip_tests = sink_unit is not None and not sink_unit.is_test
     for chains in facts.chains.values():
         for chain in chains:
             for step in chain:
-                if any(f"`{name}()`" in step for name in _SHARED_TEMP_CALLS):
-                    return True
                 location = step.split(" ", 1)[0]
                 rel, _, line = location.rpartition(":")
+                if skip_tests and rel in units and units[rel].is_test:
+                    continue
+                if any(f"`{name}()`" in step for name in _SHARED_TEMP_CALLS):
+                    return True
                 if not line.isdigit() or rel not in units:
                     continue
                 if rel not in temp_lines:

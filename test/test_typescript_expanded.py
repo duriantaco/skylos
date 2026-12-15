@@ -653,9 +653,6 @@ class TestTSDangerRules:
             "    case 1:\n      const url = req.query.u;\n      return fetch(url);\n  }\n}\n",
             "const BASE = flag ? 'https://safe.example/' : 'https://';\n"
             "export function f(req: any) {\n  return fetch(BASE + req.query.target);\n}\n",
-            "export function f(flag: boolean) {\n"
-            "  const url = flag ? 'https://a.example.com/x' : 'https://b.example.com/y';\n"
-            "  return fetch(url);\n}\n",
         ],
         ids=[
             "reassigned_let",
@@ -674,7 +671,6 @@ class TestTSDangerRules:
             "conditional_in_substitution",
             "case_constant_shadows_outer",
             "conditional_prefix_leaves_host_open",
-            "conditional_between_hosts",
         ],
     )
     def test_fetch_url_that_can_vary_still_flags_ssrf(self, tmp_path, code):

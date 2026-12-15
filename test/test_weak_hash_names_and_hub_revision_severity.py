@@ -60,6 +60,12 @@ def test_credentials_and_long_digests_keep_their_finding(tmp_path, expression, r
         ('AutoModelForCausalLM.from_pretrained("org/model")', "HIGH"),
         ('AutoTokenizer.from_pretrained("org/model", trust_remote_code=True)', "HIGH"),
         ('hf_hub_download("org/model", "weights.bin")', "HIGH"),
+        ('hf_hub_download("org/model", "config.json")', "LOW"),
+        ('hf_hub_download("org/model", filename="labels.txt")', "LOW"),
+        ('hf_hub_download("org/model", "model.safetensors")', "HIGH"),
+        ('hf_hub_download("org/model", "modeling.py")', "HIGH"),
+        ('hf_hub_download("org/model", "config.json", **options)', "HIGH"),
+        ('hf_hub_download("org/model", "config.json", trust_remote_code=True)', "HIGH"),
     ],
 )
 def test_hub_revision_severity_follows_the_artifact(tmp_path, call, severity):
@@ -68,6 +74,7 @@ def test_hub_revision_severity_follows_the_artifact(tmp_path, call, severity):
         "from transformers import AutoTokenizer, BertTokenizerFast\n"
         "from datasets import load_dataset\n"
         "from huggingface_hub import hf_hub_download\n\n"
+        "options = {}\n"
         f"artifact = {call}\n"
     )
     findings = _findings(tmp_path, code, "SKY-D345")

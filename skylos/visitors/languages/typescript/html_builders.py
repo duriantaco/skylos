@@ -38,6 +38,14 @@ def unescaped_characters(call, bindings, values_of, returned_by):
     return left
 
 
+def replaced_text(call):
+    """The value a chain of ``replace`` calls starts from."""
+    base = _method_call(call, _REPLACERS)
+    while base is not None and (inner := _method_call(base, _REPLACERS)) is not None:
+        base = inner
+    return base
+
+
 def collected_pieces(call, bindings):
     """The expressions in a local array that the program only adds to, for
     ``pieces.join(separator)``. None when any other use could change it."""
