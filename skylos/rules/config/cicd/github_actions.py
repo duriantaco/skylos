@@ -1341,6 +1341,36 @@ def _called_workflow_drops_write(job: dict[str, Any], path: Path, permission: st
     )
 
 
+def _report_default_permissions(
+    data: dict[str, Any],
+    path: Path,
+    lines: list[str],
+    findings: list[dict[str, Any]],
+    inheriting: list[str],
+) -> None:
+    if not inheriting or set(workflow_triggers(data)) == {"workflow_call"}:
+        return
+    _add_finding(
+        findings,
+        lines,
+        _finding(
+            rule_id="SKY-D291",
+            name="github-actions-default-permissions",
+            message=(
+                "Workflow declares no permissions, so "
+                f"{_job_list(inheriting)} run with the repository's default "
+                "GITHUB_TOKEN permissions, which may be read-write. Set "
+                "permissions: {} at the top and grant each job only what "
+                "it needs."
+            ),
+            file=path,
+            line=1,
+            severity="MEDIUM",
+            value="default_permissions",
+        ),
+    )
+
+
 def _scan_permissions(
     data: dict[str, Any],
     path: Path,
@@ -1362,26 +1392,7 @@ def _scan_permissions(
     inheriting = [str(job_id) for job_id, job in _jobs(data) if "permissions" not in job]
     permissions = data.get("permissions")
     if "permissions" not in data:
-        if inheriting and set(workflow_triggers(data)) != {"workflow_call"}:
-            _add_finding(
-                findings,
-                lines,
-                _finding(
-                    rule_id=rule_id,
-                    name="github-actions-default-permissions",
-                    message=(
-                        "Workflow declares no permissions, so "
-                        f"{_job_list(inheriting)} run with the repository's default "
-                        "GITHUB_TOKEN permissions, which may be read-write. Set "
-                        "permissions: {} at the top and grant each job only what "
-                        "it needs."
-                    ),
-                    file=path,
-                    line=1,
-                    severity="MEDIUM",
-                    value="default_permissions",
-                ),
-            )
+        _report_default_permissions(data, path, lines, findings, inheriting)
     elif isinstance(permissions, str) and permissions in {"read-all", "write-all"}:
         if inheriting:
             severity = "MEDIUM"
@@ -3026,6 +3037,22 @@ def _scan_broad_secret_env(
         check_env(job.get("env"), f"job {job_id}", "MEDIUM")
 
 
+def _oidc_jobs(data: dict[str, Any], path: Path, ignore: set[str]) -> Iterator[tuple[str, list]]:
+    """``(job id, steps)`` of the jobs that hold ``id-token: write`` and are
+    not already reported for inheriting it."""
+    workflow_permissions = data.get("permissions")
+    for job_id, job in _jobs(data):
+        steps = job.get("steps")
+        if (
+            _is_reusable_job(job)
+            or not isinstance(steps, list)
+            or not _effective_permissions_write(job, workflow_permissions, permission="id-token")
+        ):
+            continue
+        if "permissions" in job or not _reported_as_broad_grant(data, path, str(job_id), ignore):
+            yield str(job_id), steps
+
+
 def _scan_oidc_build_script_exposure(
     data: dict[str, Any],
     path: Path,
@@ -3037,19 +3064,7 @@ def _scan_oidc_build_script_exposure(
     if rule_id in ignore:
         return
 
-    workflow_permissions = data.get("permissions")
-    for job_id, job in _jobs(data):
-        if _is_reusable_job(job) or not _effective_permissions_write(
-            job, workflow_permissions, permission="id-token"
-        ):
-            continue
-        if "permissions" not in job and _reported_as_broad_grant(
-            data, path, str(job_id), ignore
-        ):
-            continue
-        steps = job.get("steps")
-        if not isinstance(steps, list):
-            continue
+    for job_id, steps in _oidc_jobs(data, path, ignore):
         for step in steps:
             if not isinstance(step, dict):
                 continue
