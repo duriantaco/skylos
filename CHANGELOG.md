@@ -37,6 +37,21 @@
 * **clean:** keep decorators, the comments and blank lines above, and comments that end a function body when `--comment-out` replaces an unused function or import, so uncommenting the block restores the original code.
 * **clean:** stop leaving a trailing comma when the last name of an import without parentheses is removed or commented out. `from os import getcwd, sep` became invalid Python, and `import os, sys` failed to edit.
 
+## [5.12.1](https://github.com/duriantaco/skylos/compare/v5.12.0...v5.12.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **analyzer:** accept every spelling of the noqa skylos marker ([#1362](https://github.com/duriantaco/skylos/issues/1362)) ([e11e6b5](https://github.com/duriantaco/skylos/commit/e11e6b5e900e8c55e718fab6b544b5534051e55a))
+* **analyzer:** handle Python 3.15 lazy imports ([#1359](https://github.com/duriantaco/skylos/issues/1359)) ([2e95c34](https://github.com/duriantaco/skylos/commit/2e95c347366ae5583ba37262c723487be2e94217))
+* **clean:** preserve Python file line endings ([#1356](https://github.com/duriantaco/skylos/issues/1356)) ([71e60a7](https://github.com/duriantaco/skylos/commit/71e60a7b0ed358517ee8ba8949358c8eaaa181e9))
+* **cli:** keep a file's line endings in the skylos -i edits ([#1367](https://github.com/duriantaco/skylos/issues/1367)) ([5da01ff](https://github.com/duriantaco/skylos/commit/5da01ff3de61c1912c9a5aff9aebf672f43928ec))
+* **deadcode:** recognise documentation directories in Windows paths ([#1365](https://github.com/duriantaco/skylos/issues/1365)) ([1b933fb](https://github.com/duriantaco/skylos/commit/1b933fbdcab189ecd2f830673e8d7b3c3358ad20))
+* **scanner:** improve dead code detection across Python, TS/JS, Go and Rust ([#1366](https://github.com/duriantaco/skylos/issues/1366)) ([3347147](https://github.com/duriantaco/skylos/commit/3347147fa2f4f0cf8159975e30a0447bf195670e))
+* **scanner:** improve import resolution, dead code detection and request tracking across languages ([#1364](https://github.com/duriantaco/skylos/issues/1364)) ([1789908](https://github.com/duriantaco/skylos/commit/1789908826d11c7169c9d592c5e8356507f1669f))
+* **scanner:** reduce security false positives and improve dead code detection across languages ([#1361](https://github.com/duriantaco/skylos/issues/1361)) ([0e2f246](https://github.com/duriantaco/skylos/commit/0e2f2461314fc6493c630c06448f278d5f51aa13))
+* **windows:** make Skylos work on Windows without UTF-8 ([#1363](https://github.com/duriantaco/skylos/issues/1363)) ([59b8412](https://github.com/duriantaco/skylos/commit/59b8412c5fc7f7ddda0c4d7fdf0abac8ab704753))
+
 ## [5.12.0](https://github.com/duriantaco/skylos/compare/v5.11.0...v5.12.0) (2026-12-11)
 
 
