@@ -1294,7 +1294,7 @@ Read-only mounts can still expose sensitive data or container-runtime sockets.
 | D309 | HIGH | Broad secret environment exposure. A secret named for a location, setting or identifier (`*_URL`, `*_REGION`, `*_ID`) with no credential word is kept but hidden by default (`non-credential-secret`), as for D299 | GitHub Actions |
 | D310 | HIGH | OIDC token exposed to local build script | GitHub Actions |
 | D311 | MEDIUM | Lax artifact upload | GitHub Actions |
-| D312 | MEDIUM or LOW review | JavaScript CI install permits dependency scripts under the effective package-manager policy. Unresolved Bun default trust is a non-blocking review item | GitHub Actions |
+| D312 | MEDIUM or LOW review | JavaScript CI install permits dependency scripts under the effective package-manager policy. Unresolved Bun default trust is a non-blocking review item. Low-risk context (unlisted, still in JSON and gates) in a job with a declared read-only token, no secrets, a GitHub-hosted runner and no files or outputs passed on | GitHub Actions |
 | D313 | LOW | Privileged job missing a bounded timeout while reachable accounts without write access can run pull request code. The default is 360 minutes on both GitHub-hosted and self-hosted runners; trusted jobs and jobs that do not run PR code are not reported | GitHub Actions |
 | D350 | MEDIUM-CRITICAL | AI agent on an untrusted trigger with no actor gate | GitHub Actions |
 | D351 | MEDIUM-CRITICAL | AI agent action's write-access check widened (`*`) | GitHub Actions |

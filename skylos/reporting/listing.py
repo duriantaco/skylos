@@ -21,6 +21,7 @@ LOW_RISK_REASONS = {
     "SKY-D294": frozenset({"no-outsider-input"}),
     "SKY-D299": frozenset({"non-credential-secret"}),
     "SKY-D309": frozenset({"non-credential-secret"}),
+    "SKY-D312": frozenset({"unprivileged-job"}),
     "SKY-D201": frozenset({CONSTANT_ARGUMENT_REASON}),
     "SKY-D202": frozenset({CONSTANT_ARGUMENT_REASON}),
     "SKY-D203": frozenset(

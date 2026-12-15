@@ -26,7 +26,10 @@ from skylos.rules.config.cicd.install_scripts import (
     pnpm_setup_major,
     runs_dependency_scripts,
 )
-from skylos.rules.config.cicd.job_privileges import later_steps_hold_the_job_token
+from skylos.rules.config.cicd.job_privileges import (
+    job_has_nothing_to_take,
+    later_steps_hold_the_job_token,
+)
 from skylos.rules.config.cicd.pinned_versions import with_fixed_versions
 from skylos.rules.config.cicd.release_context import has_release_context
 from skylos.rules.config.cicd.runner_labels import (
@@ -3111,7 +3114,20 @@ def _scan_js_install_scripts(
         run_line = source.line_for_path((*step_path, "run")) if source else None
         command = match.group(0).strip()
         line = _line_for_contains(lines, command, start=run_line or 1)
-        _add_finding(findings, lines, _install_script_finding(path, line, command, allows_scripts))
+        finding = _install_script_finding(path, line, command, allows_scripts)
+        if (
+            allows_scripts
+            and is_workflow
+            and job_has_nothing_to_take(data, data["jobs"][step_path[1]])
+        ):
+            finding["low_risk_context"] = {
+                "reason": "unprivileged-job",
+                "detail": (
+                    "the job has a read-only token, no secrets, a GitHub-hosted "
+                    "runner, and passes no files or outputs on"
+                ),
+            }
+        _add_finding(findings, lines, finding)
 
 
 def _install_script_finding(path: Path, line: int, command: str, allows_scripts: bool):
