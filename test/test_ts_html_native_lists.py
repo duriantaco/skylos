@@ -131,10 +131,11 @@ def test_unproven_markup_from_array_is_reported(tmp_path, prelude, body):
     "value",
     [
         'JSON.stringify(data).replace(/</g, "\\\\u003c")',
+        'JSON.stringify(data, null, 2).replace(/</g, "\\\\u003c")',
         'JSON.stringify(data).replaceAll("<", "\\\\u003c")',
         '`window.__DATA__ = ${JSON.stringify(data).replace(/</g, "\\\\u003c")}`',
     ],
-    ids=["regex", "replace_all", "script_assignment"],
+    ids=["regex", "numeric_space", "replace_all", "script_assignment"],
 )
 def test_serialized_json_without_angle_brackets_is_quiet(tmp_path, value):
     code = (
@@ -155,6 +156,10 @@ def test_serialized_json_without_angle_brackets_is_quiet(tmp_path, value):
         'JSON.stringify(data).replace("<", "\\\\u003c")',
         'text.replace(/</g, "\\\\u003c")',
         "`<p title='${JSON.stringify(data).replace(/</g, \"\\\\u003c\")}'>x</p>`",
+        'JSON.stringify(data, null, text).replace(/</g, "\\\\u003c")',
+        "`window.__DATA__ = JSON.parse('${JSON.stringify(data).replace(/</g, \"\\\\u003c\")}')`",
+        "`window.__DATA__ = JSON.parse(\\`${JSON.stringify(data).replace(/</g, \"\\\\u003c\")}\\`)`",
+        "`// ${JSON.stringify(data).replace(/</g, \"\\\\u003c\")}`",
     ],
     ids=[
         "not_replaced",
@@ -163,6 +168,10 @@ def test_serialized_json_without_angle_brackets_is_quiet(tmp_path, value):
         "only_first_replaced",
         "not_json",
         "inside_attribute",
+        "dynamic_space_arg",
+        "inside_single_quoted_js_string",
+        "inside_template_literal_js_string",
+        "inside_js_line_comment",
     ],
 )
 def test_json_that_can_still_hold_markup_is_reported(tmp_path, value):
@@ -172,3 +181,22 @@ def test_json_that_can_still_hold_markup_is_reported(tmp_path, value):
         "}\n"
     )
     assert _lines(tmp_path, "app/layout.tsx", code) == [2]
+
+
+@pytest.mark.parametrize(
+    ("preamble", "replacement"),
+    [
+        ("JSON.stringify = format;", '"\\\\u003c"'),
+        ("", '"\\""'),
+    ],
+)
+def test_script_json_uses_native_serializer_and_json_escape(tmp_path, preamble, replacement):
+    code = (
+        f"{preamble}\n"
+        "export function Head({ data }: { data: object }) {\n"
+        "  return <script dangerouslySetInnerHTML={{ __html: "
+        f"JSON.stringify(data).replace(/</g, {replacement})"
+        " }} />;\n"
+        "}\n"
+    )
+    assert _lines(tmp_path, "app/layout.tsx", code) == [3]

@@ -38,12 +38,21 @@ def unescaped_characters(call, bindings, values_of, returned_by):
     return left
 
 
-def replaced_text(call):
-    """The value a chain of ``replace`` calls starts from."""
-    base = _method_call(call, _REPLACERS)
-    while base is not None and (inner := _method_call(base, _REPLACERS)) is not None:
-        base = inner
-    return base
+def json_escape_subject(call, bindings, values_of):
+    """The string whose less-than characters are encoded as JSON escapes."""
+    owner = _method_call(call, _REPLACERS)
+    if owner is None:
+        return None
+    arguments = call_arguments(call)
+    if len(arguments) != 2:
+        return None
+    pattern, replacement = arguments
+    if _replaced(pattern, _method_name(call), bindings) != {"<"}:
+        return None
+    values = values_of(replacement)
+    if values and all(value.lower() == r"\u003c" for value in values):
+        return owner
+    return None
 
 
 def collected_pieces(call, bindings):

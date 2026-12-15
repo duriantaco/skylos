@@ -253,3 +253,60 @@ def test_request_value_after_environment_base_still_reported(tmp_path):
         "});\n"
     )
     assert _lines(tmp_path, "src/server.ts", code) == [4]
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("", "[argv[0]] = [globalThis.destination];\n"),
+        ("Array.prototype.slice = getDestinationList;\n", ""),
+        ('process["argv"].push(globalThis.destination);\n', ""),
+        ("process?.argv?.push(globalThis.destination);\n", ""),
+    ],
+    ids=["destructuring", "slice_override", "subscript_argv", "optional_chain_argv"],
+)
+def test_command_line_proof_rejects_indirect_writes(tmp_path, before, after):
+    code = (
+        f"{before}const argv = process.argv.slice(2);\n"
+        f"{after}export async function run() {{ return fetch(argv[0]); }}\n"
+    )
+    assert len(_lines(tmp_path, "scripts/run.mjs", code)) == 1
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'export async function load(req: any) {\n  return fetch(Deno.env.get(req.query.key) + "/x");\n}\n',
+        'global.process.env.API_BASE = req.query.url;\nexport const pull = () => fetch(`${process.env.API_BASE}/x`);\n',
+        (
+            'const BASE_URL = process.env.MODEL_BASE_URL ?? "";\n'
+            'export const load = (path: string) => fetch(`${BASE_URL}/\n${path}`);\n'
+        ),
+        (
+            "const sources = {\n"
+            '  a: { url: "https://a.example/x" },\n'
+            "  b: { __proto__: attackerObj },\n"
+            "};\n"
+            "export async function load(n: string) { return fetch(sources[n].url); }\n"
+        ),
+        (
+            "const sources = { a: { url: 'https://a.example/x' } };\n"
+            "export function set(v: string) { [sources.a.url] = [v]; }\n"
+            "export async function load(n: string) { return fetch(sources[n].url); }\n"
+        ),
+    ],
+    ids=[
+        "deno_dynamic_env_key",
+        "global_process_env_mutated",
+        "multiline_slash_before_value",
+        "proto_in_table",
+        "destructuring_table_write",
+    ],
+)
+def test_operator_url_hardening_keeps_bypasses_reported(tmp_path, code):
+    assert len(_lines(tmp_path, "server/api.ts", code)) == 1
+
+
+def test_deno_literal_env_key_is_quiet(tmp_path):
+    code = 'export async function load() {\n  return fetch(Deno.env.get("API_BASE") + "/x");\n}\n'
+    assert _lines(tmp_path, "server/api.ts", code) == []

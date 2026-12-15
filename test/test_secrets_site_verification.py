@@ -90,3 +90,31 @@ def test_other_values_stay_listed(tmp_path, source):
     findings = _secret_findings(source) + _literal_findings(tmp_path, source)
     assert findings
     assert not any(is_demoted_secret(finding) for finding in findings)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"const config = {{ verification: {{ google: '{CODE}' }} }};",
+        f"/* google-site-verification */ const serviceCredentialValue = '{CODE}';",
+        f"const details = {{ not_google_site_verification: '{CODE}' }};",
+        f"export const metadata = {{ verification: {{ custom: '{CODE}' }} }};",
+        (
+            "export const metadata = {\n"
+            '  title: ", verification: {",\n'
+            f"  google: '{CODE}',\n"
+            "};\n"
+        ),
+        (
+            "export const metadata = {\n"
+            "  /*, verification: { */\n"
+            f"  google: '{CODE}',\n"
+            "};\n"
+        ),
+        f'const apiKey = {{ "google-site-verification": "{CODE}" }};\n',
+    ],
+)
+def test_nearby_verification_text_is_not_evidence(tmp_path, source):
+    findings = _secret_findings(source) + _literal_findings(tmp_path, source)
+    assert findings
+    assert not any(is_demoted_secret(finding) for finding in findings)

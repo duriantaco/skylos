@@ -154,3 +154,21 @@ def test_proven_local_values_are_quiet(tmp_path, code):
 )
 def test_unproven_local_values_are_reported(tmp_path, code):
     assert _xss_count(tmp_path, code) == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "update({labels});",
+        "(labels[2]) = incoming;",
+    ],
+)
+def test_local_table_changes_stay_reported(tmp_path, change):
+    code = (
+        "function unused() { const labels = 0; }\n"
+        "function render(incoming) {\n"
+        "  const labels = {1: 'one', 2: 'two'};\n"
+        f"  {change}\n"
+        "  out.innerHTML = labels[Number(2)]; }"
+    )
+    assert _xss_count(tmp_path, code) == 1

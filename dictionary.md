@@ -1079,7 +1079,7 @@ require review; their names or message roles do not establish safety.
 | D262 | CRITICAL | Unsafe LLM output handling | Python | Model output flows into code execution, shell, SQL, or network sinks without validation |
 | D263 | HIGH | Sensitive data sent to LLM | Python | Secrets, credential fields, or sensitive environment values flow into LLM or embedding API input |
 | D264 | HIGH | Excessive agent tool privilege | Python | Agent frameworks are granted shell, code execution, unrestricted HTTP, or broad file-management tools |
-| D265 | HIGH-CRITICAL | Unsafe ML model deserialization | Python | Pickle-backed model/checkpoint loading such as `torch.load`, `joblib.load`, or `numpy.load(..., allow_pickle=True)`. Not reported for a `torch.load` that keeps the default when every PyTorch requirement in the project's dependency files has a floor of 2.6 or later (the weights-only default) and nothing mentions `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD`, nor for a fixed-name file the same scope writes with the matching saver and uses for nothing else |
+| D265 | HIGH-CRITICAL | Unsafe ML model deserialization | Python | Pickle-backed model/checkpoint loading such as `torch.load`, `joblib.load`, or `numpy.load(..., allow_pickle=True)`. Skips a default `torch.load` when an unconditional runtime dependency requires PyTorch 2.6 or later, the applicable dependency files agree, and the loader and its default are unchanged. Also skips a load of a fixed path already written by the matching saver on the same execution path |
 | D266 | CRITICAL | AI config instruction injection | Agent config and instruction files, AI code reviewer config files | D260-style hidden, obfuscated, or instruction-override payloads in AI assistant rule/config files. In AI code reviewers' own files (the SKY-A122 list, apart from `.github/copilot-instructions.md`, which stays a full agent instruction file), only HIGH signals become D266: instruction overrides, role changes, requests to reveal or send data, encoded payloads and invisible characters (an emoji joiner is not one). Reviewing vocabulary such as "do not flag" or "skip review" is what those files say, so it stays D260 at its usual severity, and a full scan that reaches a reviewer file inside a tool folder (`.gemini/`, `.cursor/`, `.github/`, `.greptile/`, `.macroscope/`), which it did not read before, reports only the HIGH signals there; a diff scan of a changed file reads it in full as before |
 | D267 | MEDIUM | Unbounded LLM consumption | Python | LLM calls or agent executors lack token, timeout, iteration, or obvious loop bounds. Keys of a local dict unpacked into the call (`completion(**params)`) count as keywords when the dict is built and changed only where the checker can read it (a literal, `dict(...)`, `params["k"] = v`, `del`, `pop`, `setdefault`, `update`, `clear`, `|=`). A key counts only if it holds a value other than `None`/`False` on every path (`if`, loops, `try`, `match`); setting it under `if max_tokens:` or `if max_tokens is not None:` counts like passing `max_tokens=max_tokens`. When the mapping cannot be read (a parameter, an attribute, a call's result, a dict passed to another function, aliased or used by a nested function) a missing limit is not claimed. Nor is it for a `chain` or `llm` the file did not build. The `openai` and `anthropic` SDKs stop a request after ten minutes and LangChain stops an agent after 15 steps, so those are reported only when the default is removed (`timeout=None`, `max_iterations=None`). Test code is not reported |
 
@@ -1247,8 +1247,9 @@ D421 reports a container or init container in a literal Pod, Deployment,
 StatefulSet, DaemonSet, ReplicaSet, Job or CronJob when neither it nor its pod
 sets any `securityContext`, or when the contexts they set change neither
 default: no `allowPrivilegeEscalation: false` and no non-root user
-(`runAsNonRoot: true` or a `runAsUser` above 0, the container's value
-replacing the pod's). A context that changes either default, and a privileged
+(`runAsNonRoot: true` or a `runAsUser` above 0, a non-null container setting
+replacing the pod's). `CAP_SYS_ADMIN` overrides `allowPrivilegeEscalation: false`.
+A context that changes either default, and a privileged
 container (D409), are not reported. It stays silent for files with template syntax,
 Helm charts, Windows pods and test, example or documentation folders, and for
 the whole repository when a Kustomize patch, component or transformer, a kpt
@@ -1256,24 +1257,18 @@ mutator, a ytt overlay, Helmfile patches, an admission policy (Kyverno,
 Gatekeeper mutation, Kubewarden, jsPolicy, a mutating webhook or admission
 policy, PodSecurityPolicy, OpenShift) or a Flux or Argo CD manifest could
 change what is applied.
-D423 reports a Dockerfile whose image starts its program as root: the image's
-stages run a `CMD` or `ENTRYPOINT`, and the last `USER` of the final stage (or
-of the earlier stage it is built from) is `root` or `0`, or there is no `USER`
-and the base image is an official language or distribution image, CUDA, a
-root distroless image or a non-chiseled .NET image, which set no user. Other
-base images, a base given by a build argument, `scratch`, and images that start
-nothing are not judged. Images that hand the program to another user are not
-reported: `gosu`, `su-exec`, `setpriv`, `runuser`, `chpst` or `su`, a
-supervisor (s6, supervisord, runit), nginx, Apache or PHP-FPM, a `--user`
-option, or a copied start script that does one of these or cannot be read.
-GitHub container actions, `.devcontainer`, test, example, sample, demo and
-documentation folders, and Dockerfiles named for development or tests stay
-quiet.
 They do not render Helm charts, query a cluster or evaluate admission policies.
 Ambiguous YAML, unsupported workload kinds and unresolved mount relationships
 remain incomplete in `analysis_summary.configuration_coverage.kubernetes`;
 requiring a policy that cannot be evaluated produces an analysis error.
 Read-only mounts can still expose sensitive data or container-runtime sockets.
+D423 follows the final stage's effective `ENTRYPOINT` and `CMD`. It reports
+when the effective `USER` is `root` or `0`, or when the stage inherits the
+root default from a known base image or `scratch`. A startup command or copied
+start script that hands the program to another user can clear the finding.
+Known supervisors and service launchers also qualify. Dockerfiles targeted by
+GitHub Action metadata, `.devcontainer`, test, example, sample, demo and
+documentation folders, and Dockerfiles named for development or tests are skipped.
 
 | ID | Severity | Name | Provider |
 |:---|:---|:---|:---|
@@ -1314,7 +1309,7 @@ Read-only mounts can still expose sensitive data or container-runtime sockets.
 | D307 | MEDIUM | Anonymous action/workflow definition | GitHub Actions |
 | D308 | MEDIUM-HIGH | Cache poisoning risk. Read side (MEDIUM): a step that runs on the `release` or tag-push event of a release-like workflow restores a cache, either because an input enables it or because the action caches without being asked: `actions/setup-go` v4+ (`cache`), `jdx/mise-action`, `actions-rust-lang/setup-rust-toolchain`, `mlugg/setup-zig`, `Swatinem/rust-cache` (unless `lookup-only`), `oven-sh/setup-bun` (unless `no-cache`), `gradle/actions/setup-gradle` (unless `cache-disabled`), `ramsey/composer-install` (unless `ignore-cache`), `astral-sh/setup-uv` v5-v9 on GitHub-hosted runners (`enable-cache: auto`; v10+ skips release and tag runs) and `actions/setup-node` v5+ after a checkout when the root `package.json` names npm in `packageManager` or `devEngines.packageManager`. A job whose `cache-mode` is `none` or `write-only` restores nothing; a commit pin needs a version comment to count. Write side (HIGH): GitHub gives low-trust runs that resolve to the default branch (`pull_request_target`, `issue_comment`, `workflow_run`, issue and discussion events) read-only caches unless `cache-mode: write` or `write-only` is declared; `pull_request_review` runs, like `pull_request`, write only to the merge ref. Reported when such a job, reachable by accounts without write access, has a step they reach that checks out pull request code, downloads the triggering run's artifacts or expands event text into a script. A called workflow gets the local caller's explicit `cache-mode` when it sets none, may request more when the caller sets none, and does not start when it requests more than the caller's. Defaults from each action's action.yml and GitHub's dependency-caching reference, 2026-10-21 | GitHub Actions |
 | D309 | HIGH | Broad secret environment exposure. A secret named for a location, setting or identifier (`*_URL`, `*_REGION`, `*_ID`) with no credential word is kept but hidden by default (`non-credential-secret`), as for D299 | GitHub Actions |
-| D310 | HIGH | OIDC token exposed to local build script. A workflow-level `id-token: write` that D291 already reports for the job is left to that finding | GitHub Actions |
+| D310 | HIGH | OIDC token exposed to local build script. An inherited `id-token: write` already reported by D291 counts once. An inline D291 suppression preserves the D310 check | GitHub Actions |
 | D311 | MEDIUM | Lax artifact upload | GitHub Actions |
 | D312 | MEDIUM or LOW review | JavaScript CI install permits dependency scripts under the effective package-manager policy. Unresolved Bun default trust is a non-blocking review item. Low-risk context (unlisted, still in JSON and gates) in a job with a declared read-only token, no secrets, a GitHub-hosted runner and no files or outputs passed on | GitHub Actions |
 | D313 | LOW | Privileged job missing a bounded timeout while reachable accounts without write access can run pull request code. The default is 360 minutes on both GitHub-hosted and self-hosted runners; trusted jobs and jobs that do not run PR code are not reported | GitHub Actions |

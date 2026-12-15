@@ -54,7 +54,9 @@ _PATTERN_PARENTS = frozenset(
     }
 )
 _MAX_FUNCTION_NODES = 200_000
-_NAME_TYPES = frozenset({"identifier", "shorthand_property_identifier_pattern"})
+_NAME_TYPES = frozenset(
+    {"identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern"}
+)
 
 
 @dataclass(frozen=True)

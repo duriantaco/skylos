@@ -45,7 +45,7 @@ from skylos.visitors.languages.typescript.archive_guard import (
 from skylos.visitors.languages.typescript.html_builders import (
     MARKUP_CHARACTERS,
     collected_pieces,
-    replaced_text,
+    json_escape_subject,
     unescaped_characters,
 )
 from skylos.visitors.languages.typescript.js_module_names import JsModuleNames
@@ -612,7 +612,13 @@ def _is_environment_object(
 
 
 def _environment_provider_intact(provider: str, bindings) -> bool:
-    roots = {provider, f"globalThis.{provider}", f"window.{provider}"}
+    roots = {
+        provider,
+        f"globalThis.{provider}",
+        f"window.{provider}",
+        f"global.{provider}",
+        f"self.{provider}",
+    }
     source = bindings.source_bytes
     for node in bindings.nodes:
         target = None
@@ -1224,7 +1230,15 @@ class _JsBindings:
         return (
             not self.dynamic_scope
             and self.unbound("Object")
-            and not any(_could_replace_object_statics(node) for node in self.nodes)
+            and not any(_could_replace_statics(node, b"Object") for node in self.nodes)
+        )
+
+    @cached_property
+    def json_statics_intact(self) -> bool:
+        return (
+            not self.dynamic_scope
+            and self.unbound("JSON")
+            and not any(_could_replace_statics(node, b"JSON") for node in self.nodes)
         )
 
     @cached_property
@@ -1398,7 +1412,7 @@ def _json_stringify_static_values(call, source_bytes: bytes, bindings, depth: in
         function is None
         or _normalized_ts_member_path(_get_text(source_bytes, function))
         != "JSON.stringify"
-        or not bindings.unbound("JSON")
+        or not bindings.json_statics_intact
     ):
         return None
     arguments = _html_call_arguments(call)
@@ -1608,6 +1622,8 @@ def _is_written(node) -> bool:
         return parent is None or parent.type == "update_expression" or (
             parent.children[0].type == "delete"
         )
+    if parent.type in _KEYED_WRITE_PARENTS:
+        return True
     target = parent.child_by_field_name("left")
     return target is not None and target.id == node.id and parent.type in {
         "assignment_expression",
@@ -1889,6 +1905,7 @@ def _unmodelled_markup_can_execute(value: str) -> bool:
     present = [marker for marker in _ESCAPED_PLACEHOLDERS if marker in value]
     if present and (
         _DOM_TEXT_ESCAPED in present
+        or _JSON_ESCAPED in present
         or _SANITIZED_MARKUP in present
         or not elements <= _ESCAPABLE_ELEMENTS
     ):
@@ -1910,12 +1927,14 @@ _URI_COMPONENT = "\ue002"
 _URI_ENCODED = "\ue003"
 _DOM_TEXT_ESCAPED = "\ue004"
 _SANITIZED_MARKUP = "\ue005"
+_JSON_ESCAPED = "\ue006"
 _ESCAPED_PLACEHOLDERS = (
     _SANITIZED_MARKUP,
     _HTML_ESCAPED,
     _URI_COMPONENT,
     _URI_ENCODED,
     _DOM_TEXT_ESCAPED,
+    _JSON_ESCAPED,
 )
 _INERT_DOM_ESCAPE_TAGS = frozenset({"div", "span", "p", "b", "i", "em", "strong", "pre"})
 _FUNCTION_SCOPE_TYPES = frozenset(
@@ -2020,6 +2039,11 @@ def _escaper_kind(call, source_bytes: bytes, bindings: _JsBindings, depth: int =
 def _replacement_escaper_kind(call, bindings: _JsBindings):
     """The placeholder for ``text.replace(/[&<>"']/g, …)`` and for a chain of
     such calls. Without both quotes it only covers element text."""
+    json_subject = json_escape_subject(
+        call, bindings, lambda node: _html_static_choices(node, bindings)
+    )
+    if _is_json_text(json_subject, bindings):
+        return _JSON_ESCAPED
     left = unescaped_characters(
         call,
         bindings,
@@ -2028,11 +2052,23 @@ def _replacement_escaper_kind(call, bindings: _JsBindings):
     )
     if left is None:
         return None
-    if "<" not in left and _is_json_text(replaced_text(call), bindings):
-        return _DOM_TEXT_ESCAPED if left else _HTML_ESCAPED
     if left & {"&", "<", ">"}:
         return None
     return _DOM_TEXT_ESCAPED if left else _HTML_ESCAPED
+
+
+def _is_safe_json_space_arg(node, source_bytes: bytes) -> bool:
+    """``JSON.stringify`` 3rd argument only adds indentation when it is a
+    literal number, null/undefined, or whitespace-only string."""
+    node = _unwrap_ts_expression(node)
+    if node is None:
+        return False
+    if node.type in {"number", "null", "undefined"}:
+        return True
+    if node.type == "string":
+        text = _string_literal_value(node, source_bytes)
+        return text is not None and (text == "" or text.isspace())
+    return False
 
 
 def _is_json_text(node, bindings: _JsBindings) -> bool:
@@ -2043,12 +2079,21 @@ def _is_json_text(node, bindings: _JsBindings) -> bool:
     if node is None or node.type != "call_expression":
         return False
     function = _unwrap_ts_expression(node.child_by_field_name("function"))
-    return (
+    if not (
         function is not None
         and _normalized_ts_member_path(_get_text(bindings.source_bytes, function))
         == "JSON.stringify"
-        and bindings.unbound("JSON")
-    )
+        and bindings.json_statics_intact
+    ):
+        return False
+    arguments = _html_call_arguments(node)
+    if not (1 <= len(arguments) <= 3):
+        return False
+    if len(arguments) == 3 and not _is_safe_json_space_arg(
+        arguments[2], bindings.source_bytes
+    ):
+        return False
+    return True
 
 
 def _html_static_choices(node, bindings: _JsBindings):
@@ -2121,7 +2166,7 @@ def _literal_member_name(node) -> bytes | None:
 
 
 def _could_access_array_prototype(node) -> bool:
-    if node.type == "identifier" and node.text == b"Array":
+    if node.type in _NAME_REFERENCE_TYPES and node.text == b"Array":
         return True
     member = _literal_member_name(node)
     if member in {b"__proto__", b"getPrototypeOf", b"setPrototypeOf"}:
@@ -2132,10 +2177,9 @@ def _could_access_array_prototype(node) -> bool:
     return owner is not None and owner.text in _HTML_GLOBAL_OBJECTS
 
 
-def _could_replace_object_statics(node) -> bool:
-    """A use of ``Object`` other than reading one of its functions, such as
-    ``Object.entries = f`` or ``Object.defineProperty(Object, ...)``."""
-    if node.type == "identifier" and node.text == b"Object":
+def _could_replace_statics(node, name: bytes) -> bool:
+    """A use that can change a global object's static members."""
+    if node.type in _NAME_REFERENCE_TYPES and node.text == name:
         parent = node.parent
         return (
             parent is None
@@ -2143,13 +2187,13 @@ def _could_replace_object_statics(node) -> bool:
             or parent.child_by_field_name("object") != node
             or _is_written(parent)
         )
-    if _literal_member_name(node) not in {b"Object", None}:
+    if _literal_member_name(node) not in {name, None}:
         return False
     owner = node.child_by_field_name("object")
     return owner is not None and owner.text in _HTML_GLOBAL_OBJECTS
 
 
-_HTML_GLOBAL_OBJECTS = frozenset({b"globalThis", b"window", b"self"})
+_HTML_GLOBAL_OBJECTS = frozenset({b"globalThis", b"window", b"self", b"global"})
 _UNRESOLVED_DOM_REFERENCES = frozenset(
     {None, b"__proto__", b"prototype", b"constructor", b"defaultView", b"parentWindow", b"ownerDocument"}
 )
@@ -3082,7 +3126,7 @@ _KEYED_USE_FIELDS = {
 def _access_is_changed(access) -> bool:
     """The member is written, deleted, destructured into or called as a
     method that could change its owner."""
-    user = access.parent
+    access, user = _outer_expression(access)
     if user is None:
         return False
     if user.type in _KEYED_WRITE_PARENTS:
@@ -3107,13 +3151,15 @@ def _table_of_member(node, bindings: _JsBindings):
 
 
 def _has_only_named_members(table, bindings: _JsBindings) -> bool:
-    return all(
-        child.type == "comment"
-        or child.type == "pair"
-        and _json_member_key(child.child_by_field_name("key"), bindings.source_bytes)
-        is not None
-        for child in table.named_children
-    )
+    for child in table.named_children:
+        if child.type == "comment":
+            continue
+        if child.type != "pair":
+            return False
+        key = _json_member_key(child.child_by_field_name("key"), bindings.source_bytes)
+        if key is None or key == "__proto__":
+            return False
+    return True
 
 
 def _table_key(node, source_bytes: bytes) -> str | None:
@@ -3208,7 +3254,7 @@ class _EscapedValuePositions(HTMLParser):
                 return
             if value is None or not any(marker in value for marker in _ESCAPED_PLACEHOLDERS):
                 continue
-            if _DOM_TEXT_ESCAPED in value or _SANITIZED_MARKUP in value:
+            if _DOM_TEXT_ESCAPED in value or _JSON_ESCAPED in value or _SANITIZED_MARKUP in value:
                 self.unsafe = True
                 return
             if name.startswith("on") or name in {"style", "srcdoc"}:
@@ -3256,11 +3302,26 @@ def _placeholders_quoted(raw_tag: str) -> bool:
     return True
 
 
+_JS_STRING_OR_COMMENT_RE = re.compile(
+    r"//[^\n]*|/\*[\s\S]*?(?:\*/|$)|'(?:\\.|[^'\\])*(?:'|$)"
+    r'|"(?:\\.|[^"\\])*(?:"|$)|`(?:\\.|[^`\\])*(?:`|$)'
+)
+
+
+def _json_placeholder_in_js_string_or_comment(value: str) -> bool:
+    """``JSON.stringify(x).replace(/</g, '\\u003c')`` leaves quotes, template
+    delimiters and line separators unescaped, so interpolating it inside a JS
+    string literal, template literal, or comment allows script injection."""
+    return any(_JSON_ESCAPED in match.group(0) for match in _JS_STRING_OR_COMMENT_RE.finditer(value))
+
+
 def _html_template_can_execute(value: str) -> bool:
     if _html_literal_can_execute(value):
         return True
     if not any(marker in value for marker in _ESCAPED_PLACEHOLDERS):
         return False
+    if _JSON_ESCAPED in value and _json_placeholder_in_js_string_or_comment(value):
+        return True
     # An escaper leaves spaces and ``=`` alone: right after ``<`` it names a tag.
     if re.search("</?[" + "".join(_ESCAPED_PLACEHOLDERS) + "]", value):
         return True
@@ -4938,6 +4999,10 @@ def _is_intact_environment_setting(node, source_bytes: bytes, bindings) -> bool:
         key = node.child_by_field_name("index")
         if key is None or key.type != "string":
             return False
+    elif node.type == "call_expression":
+        arguments = _html_call_arguments(node)
+        if len(arguments) != 1 or arguments[0].type != "string":
+            return False
     return bindings.global_objects_contained and _is_environment_lookup(
         node, source_bytes, bindings
     )
@@ -4950,7 +5015,7 @@ def _global_objects_contained(bindings) -> bool:
     source_bytes = bindings.source_bytes
     for candidate in bindings.nodes:
         if candidate.type != "identifier" or _get_text(source_bytes, candidate) not in {
-            "globalThis", "window"
+            "globalThis", "window", "global", "self"
         }:
             continue
         parent = candidate.parent
@@ -5122,7 +5187,8 @@ def _destination_chosen_by_operator(node, source_bytes: bytes, bindings) -> bool
     pieces = _merged_url_pieces(_url_text_parts(node, source_bytes, bindings))
     for kind, value in pieces:
         if kind == "text":
-            if _HOST_ENDING_TEXT_RE.search(value):
+            cleaned = value.replace("\t", "").replace("\r", "").replace("\n", "")
+            if _HOST_ENDING_TEXT_RE.search(cleaned):
                 return True
         elif not _operator_value(value, source_bytes, bindings):
             return False
@@ -5412,7 +5478,7 @@ def _is_process_argv(node, source_bytes: bytes, bindings) -> bool:
 def _argument_list_intact(bindings) -> bool:
     """``process`` is the global one and every use of ``process.argv`` reads
     from it: nothing replaces, aliases or adds to the command line."""
-    if bindings.dynamic_scope or not bindings.unbound("process"):
+    if not bindings.native_array_methods or not bindings.unbound("process"):
         return False
     if not bindings.global_objects_contained:
         return False
@@ -5422,7 +5488,7 @@ def _argument_list_intact(bindings) -> bool:
     return all(
         _reads_from_list(node, source_bytes)
         for node in bindings.nodes
-        if node.type == "member_expression"
+        if node.type in {"member_expression", "subscript_expression"}
         and _normalized_ts_member_path(_get_text(source_bytes, node)).endswith(
             "process.argv"
         )
@@ -5462,11 +5528,12 @@ def _outer_expression(node):
 
 
 def _is_member_read_of(access, owner) -> bool:
-    return (
-        access.type in {"member_expression", "subscript_expression"}
-        and access.child_by_field_name("object") == owner
-        and not _is_written(access)
-    )
+    if access.type not in {"member_expression", "subscript_expression"}:
+        return False
+    if access.child_by_field_name("object") != owner or _is_written(access):
+        return False
+    _, user = _outer_expression(access)
+    return user is None or user.type not in _KEYED_WRITE_PARENTS
 
 
 def _list_method_only_reads(member, source_bytes: bytes) -> bool:
@@ -5730,7 +5797,7 @@ def _local_console_only_member(value, method: str, source_bytes: bytes) -> bool:
 
 
 def _normalized_ts_member_path(text: str) -> str:
-    compact = re.sub(r"\s+", "", text)
+    compact = re.sub(r"\s+", "", text).replace("?.", ".")
     compact = re.sub(r"\[['\"]([A-Za-z_$][A-Za-z0-9_$]*)['\"]\]", r".\1", compact)
     return compact
 

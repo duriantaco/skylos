@@ -123,10 +123,10 @@ how_skylos_decides:
     charset name (`Alphabet::new("AphruV…")`); elsewhere it stays a finding
     that is not listed by default. The same holds for a base58 value of
     exactly 32 bytes in a field whose name ends in `address`, the form of a
-    Solana account address, and for a site-verification code that the page
-    publishes in its HTML: a value named `google-site-verification`,
-    `msvalidate.01` or similar, or a member of a `verification` object such
-    as the Next.js `metadata.verification`.
+    Solana account address, and for public site-verification values under a
+    recognized field such as `google-site-verification` or `msvalidate.01`.
+    In Next.js, Skylos can also recognize supported providers under an
+    exported `metadata.verification` object.
   - >-
     Also reports a password written inside a URL, such as a database
     connection string, and literal values for password and secret keys in

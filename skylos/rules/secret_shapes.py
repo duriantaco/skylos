@@ -291,39 +291,103 @@ def public_identifier_evidence(lines: list[str], line: str, token: str, start: i
     return None
 
 
-# Site-ownership codes that a search engine or platform reads back from the
-# page's own HTML, such as <meta name="google-site-verification" content=...>.
-_VERIFICATION_META_RE = re.compile(
-    r"(?i)(?:site|domain)[-_]?verif(?:y|ication)|msvalidate\.01|yandex-verification"
+_VERIFICATION_META_NAMES = (
+    r"google-site-verification|facebook-domain-verification|msvalidate[.]01|"
+    r"yandex-verification|pinterest-site-verification|p:domain_verify|"
+    r"norton-safeweb-site-verification"
 )
-_VERIFICATION_OBJECT_RE = re.compile(r"""(?i)\bverification["']?\s*:\s*$""")
+_VERIFICATION_FIELD_RE = re.compile(
+    rf"""(?i)(?P<quote>["'])(?:{_VERIFICATION_META_NAMES})(?P=quote)\s*:\s*["']?$"""
+)
+_VERIFICATION_HTML_RE = re.compile(
+    rf"""(?i)<meta\s+name\s*=\s*(?P<quote>["'])(?:{_VERIFICATION_META_NAMES})"""
+    r"""(?P=quote)\s+content\s*=\s*["']?$"""
+)
+_VERIFICATION_OBJECT_RE = re.compile(
+    r"""(?:^|[,{])\s*["']?verification["']?\s*:\s*$"""
+)
+_VERIFICATION_METADATA_RE = re.compile(
+    r"(?m)^\s*export\s+const\s+metadata(?:\s*:\s*Metadata)?\s*=\s*$"
+)
+_VERIFICATION_PROVIDER_RE = re.compile(
+    r"""(?:^|[,{])\s*(?P<quote>["']?)(?:google|yahoo|yandex|me)(?P=quote)\s*:\s*["']?$"""
+)
 _VERIFICATION_LOOKBACK_LINES = 8
 _VERIFICATION_LOOKBACK_CHARS = 1024
 
 
 def site_verification_evidence(lines: list[str], index: int, start: int) -> str | None:
-    """A site-verification code: a value that a page publishes in its HTML so
-    a search engine can confirm who owns the site. Named next to the value
-    (``google-site-verification``) or as a member of a ``verification``
-    object, as in the Next.js metadata API."""
+    """Recognize the value of a public verification field or metadata tag."""
     before = lines[index][max(0, start - _EVIDENCE_WINDOW) : start]
-    if names_a_credential(_value_label(before)):
+    if names_a_credential(before):
         return None
-    if _VERIFICATION_META_RE.search(before):
-        return "a site-verification code, published in the page's HTML"
+    evidence = "a site-verification code, published in the page's HTML"
+    if _VERIFICATION_FIELD_RE.search(before) or _VERIFICATION_HTML_RE.search(before):
+        return evidence
+    if not _VERIFICATION_PROVIDER_RE.search(before):
+        return None
     first = max(0, index - _VERIFICATION_LOOKBACK_LINES)
-    text = "\n".join(lines[first:index] + [before])[-_VERIFICATION_LOOKBACK_CHARS:]
-    if "verification" not in text.lower():
+    text = "\n".join(
+        [*(line.rstrip("\r\n") for line in lines[first:index]), before]
+    )[-_VERIFICATION_LOOKBACK_CHARS:]
+    masked = _mask_js_braces_and_comments(text)
+    starts = _open_object_starts(masked, levels=2)
+    if len(starts) != 2:
         return None
-    for opening in _open_object_starts(text, levels=2):
-        if _VERIFICATION_OBJECT_RE.search(text[:opening]):
-            return "a site-verification code, published in the page's HTML"
+    verification, metadata = starts
+    if _VERIFICATION_OBJECT_RE.search(masked[:verification]) and (
+        _VERIFICATION_METADATA_RE.search(masked[:metadata])
+    ):
+        return evidence
     return None
 
 
-def _value_label(before: str) -> str:
-    match = _IDENTIFIER_LABEL_RE.search(before)
-    return match.group("label") if match is not None else ""
+def _consume_js_comment(text: str, index: int) -> tuple[int, str] | None:
+    pair = text[index : index + 2]
+    if pair == "//":
+        end = text.find("\n", index + 2)
+        end = len(text) if end == -1 else end
+        return end, " " * (end - index)
+    if pair == "/*":
+        end = text.find("*/", index + 2)
+        end = len(text) if end == -1 else end + 2
+        return end, "".join("\n" if ch == "\n" else " " for ch in text[index:end])
+    return None
+
+
+def _consume_js_string(text: str, index: int) -> tuple[int, str] | None:
+    quote = text[index]
+    if quote not in "'\"`":
+        return None
+    out = [quote]
+    position = index + 1
+    while position < len(text):
+        char = text[position]
+        if char == "\\" and position + 1 < len(text):
+            out.append("  ")
+            position += 2
+            continue
+        if char == quote:
+            out.append(quote)
+            return position + 1, "".join(out)
+        out.append(" " if char in "{}" else char)
+        position += 1
+    return position, "".join(out)
+
+
+def _mask_js_braces_and_comments(text: str) -> str:
+    """Blank out comments and braces inside JS string literals, preserving offsets."""
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        consumed = _consume_js_comment(text, index) or _consume_js_string(text, index)
+        if consumed is not None:
+            index, chunk = consumed
+            out.append(chunk)
+            continue
+        out.append(text[index])
+        index += 1
+    return "".join(out)
 
 
 def _open_object_starts(text: str, levels: int) -> list[int]:

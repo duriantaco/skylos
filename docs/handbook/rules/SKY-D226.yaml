@@ -100,9 +100,9 @@ how_skylos_decides:
     `he`, `validator.escape`), `replace()` calls that take out or encode
     every `&`, `<`, `>` and both quotes, or a same-file function that only
     returns one of these. Without the quotes, only element text is covered.
-    `JSON.stringify(v)` with every `<` replaced (`.replace(/</g,
-    "\\u003c")`) also counts for element text, so a JSON-LD or data
-    `<script>` built that way is not reported.
+    Native `JSON.stringify(v)` followed by `.replace(/</g, "\\u003c")`
+    also counts for element text, including JSON-LD and other data in
+    `<script>` elements.
     Escaped text is safe in element text and quoted attributes, but not in an
     event handler, `style`, an unquoted attribute, a tag name or at the start
     of a link.
