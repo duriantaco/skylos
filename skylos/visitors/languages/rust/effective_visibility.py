@@ -8,6 +8,7 @@ from itertools import chain
 from skylos.constants import DEFAULT_EXCLUDE_FOLDERS
 
 from ._visibility_items import VisibilityCache, is_visibility_candidate, should_narrow_definition
+from .program_visibility import is_program_private, program_packages
 from .project_model import walk_crate_modules
 from .test_regions import _attribute_marks_test
 
@@ -292,7 +293,7 @@ def _is_externally_reachable(items, project, surfaces) -> bool:
     return False
 
 
-def _scope_allows_visibility(project, scope, errors) -> bool:
+def _scope_is_whole_repository(project, scope, errors) -> bool:
     if errors or project is None or not project.complete:
         return False
     if scope.get("kind") not in ("repository_root", "repository_root_with_exclusions"):
@@ -300,23 +301,50 @@ def _scope_allows_visibility(project, scope, errors) -> bool:
     if scope.get("changed_files_only") or scope.get("scan_path") != str(project.root):
         return False
     excluded = set(scope.get("excluded_folders", ()))
-    return excluded.issubset(DEFAULT_EXCLUDE_FOLDERS) and complete_visibility_tree(project)
+    return excluded.issubset(DEFAULT_EXCLUDE_FOLDERS)
+
+
+def _never_reachable(_items, _project, _surfaces) -> bool:
+    return False
+
+
+class _VisibilityPass:
+    """Which definitions may lose `pub`, decided once for the whole project."""
+
+    def __init__(self, project):
+        self.project = project
+        self.cache = VisibilityCache()
+        self.closed = complete_visibility_tree(project)
+        self.packages = set() if self.closed else program_packages(project)
+        self.reachable_fn = _is_externally_reachable if self.closed else _never_reachable
+
+    def _in_scope(self, definition, items) -> bool:
+        return self.closed or is_program_private(
+            definition, items, self.project, self.packages, self.cache
+        )
+
+    def hides(self, definition) -> bool:
+        if not is_visibility_candidate(definition):
+            return False
+        items = self.project.items_at(
+            definition.filename, definition.line, definition.simple_name
+        )
+        return self._in_scope(definition, items) and should_narrow_definition(
+            definition,
+            items,
+            self.project,
+            self.cache,
+            reachable_fn=self.reachable_fn,
+            surface_fn=_external_items,
+        )
 
 
 def apply_effective_visibility(definitions, project, scope, errors):
-    if not _scope_allows_visibility(project, scope, errors):
+    if not _scope_is_whole_repository(project, scope, errors):
         return
-    cache = VisibilityCache()
+    visibility = _VisibilityPass(project)
+    if not visibility.closed and not visibility.packages:
+        return
     for definition in definitions.values():
-        if not is_visibility_candidate(definition):
-            continue
-        items = project.items_at(definition.filename, definition.line, definition.simple_name)
-        if should_narrow_definition(
-            definition,
-            items,
-            project,
-            cache,
-            reachable_fn=_is_externally_reachable,
-            surface_fn=_external_items,
-        ):
+        if visibility.hides(definition):
             definition.is_exported = False
