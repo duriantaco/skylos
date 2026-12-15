@@ -485,6 +485,31 @@ func show() {
 	procShow.Call(uintptr(unsafe.Pointer((*[64]uint16)(unsafe.Pointer(p)))))
 }
 `},
+		"deferred DLL call": {"a.go": dllPrelude + `func show() {
+	var data iconData
+	defer procShow.Call(uintptr(unsafe.Pointer(&data)))
+}
+`},
+		"goroutine DLL call": {"a.go": dllPrelude + `func show() {
+	var data iconData
+	go procShow.Call(uintptr(unsafe.Pointer(&data)))
+}
+`},
+		"mutated wide string terminator": {"a.go": dllPrelude + `func show() {
+	p, _ := syscall.UTF16PtrFromString("")
+	*p = 'A'
+	procShow.Call(uintptr(unsafe.Pointer(p)))
+}
+`},
+		"named return modified by defer": {"a.go": dllPrelude + `func wide(untrusted *uint16) (res *uint16) {
+	defer func() { res = untrusted }()
+	p, _ := syscall.UTF16PtrFromString("ok")
+	return p
+}
+func show(buf []uint16) {
+	procShow.Call(uintptr(unsafe.Pointer(wide(&buf[0]))))
+}
+`},
 	}
 	for name, files := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -494,4 +519,28 @@ func show() {
 			}
 		})
 	}
+}
+
+func TestDLLPointerIntegerConversionUsesBuiltin(t *testing.T) {
+	files := map[string]string{
+		"a_windows.go": dllPrelude + `func show() {
+	var data iconData
+	procShow.Call(uintptr(unsafe.Pointer(&data)))
+}
+`,
+		"b_windows.go": `package tray
+
+import "example.com/demo/address"
+
+var uintptr = address.Of
+`,
+		"go.mod": "module example.com/demo\n\ngo 1.22\n",
+		"address/address.go": `package address
+
+import "unsafe"
+
+func Of(unsafe.Pointer) uintptr { return 0 }
+`,
+	}
+	assertSeverities(t, moduleSeverities(t, files, "SKY-G206"), []string{"LOW"})
 }

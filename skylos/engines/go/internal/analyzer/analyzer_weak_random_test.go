@@ -1,6 +1,9 @@
 package analyzer
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 const weakRandomPrelude = `package app
 
@@ -209,6 +212,53 @@ func confirm() string {
 	return strconv.Itoa(OTPCode)
 }
 `},
+		"slice expression to rand.Read": {"a.go": weakRandomPrelude + `func issue() [16]byte {
+	var token [16]byte
+	rand.Read(token[:])
+	return token
+}
+`},
+		"map key only": {"a.go": weakRandomPrelude + `var sessions = map[int64]string{}
+
+func start(user string) {
+	sessions[rand.Int63()] = user
+}
+`},
+		"map literal key": {"a.go": weakRandomPrelude + `func start(user string) map[int64]string {
+	sessions := map[int64]string{rand.Int63(): user}
+	return sessions
+}
+`},
+		"rng passed as crypto reader": {"a.go": `package sample
+
+import (
+	"crypto/rsa"
+	"math/rand"
+)
+
+func gen() (*rsa.PrivateKey, error) {
+	rng := rand.New(rand.NewSource(1))
+	return rsa.GenerateKey(rng, 2048)
+}
+`},
+		"rng passed to io.ReadFull for secret": {"a.go": `package sample
+
+import (
+	"io"
+	"math/rand"
+)
+
+func fill() ([]byte, error) {
+	rng := rand.New(rand.NewSource(42))
+	secret := make([]byte, 32)
+	_, err := io.ReadFull(rng, secret)
+	return secret, err
+}
+`},
+		"security http header": {"a.go": weakRandomPrelude + `func login(w http.ResponseWriter) {
+	w.Header().Set("X-CSRF-Token", strconv.Itoa(rand.Int()))
+}
+`},
 	}
 	for name, files := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -230,4 +280,72 @@ func TestSecurityNames(t *testing.T) {
 			t.Errorf("securityName(%q) = %v, want %v", name, !want, want)
 		}
 	}
+}
+
+func TestWeakRandomDistinguishesCookieFromUnrelatedValueField(t *testing.T) {
+	cases := map[string]struct {
+		body string
+		want []string
+	}{
+		"cookie assigned after declaration": {`func item(w http.ResponseWriter) {
+	c := http.Cookie{Name: "id"}
+	c.Value = strconv.Itoa(rand.Int())
+	http.SetCookie(w, &c)
+}
+`, []string{"MEDIUM"}},
+		"alias in a cookie literal": {`type Options = http.Cookie
+
+func item() Options {
+	return Options{Name: "id", Value: strconv.Itoa(rand.Int())}
+}
+`, []string{"MEDIUM"}},
+		"unrelated field": {`func item() string {
+	type Datum struct { Value string }
+	var d Datum
+	d.Value = strconv.Itoa(rand.Int())
+	return d.Value
+}
+`, nil},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			assertSeverities(t, severitiesFor(t, map[string]string{"a.go": weakRandomPrelude + tc.body}, "SKY-G209"), tc.want)
+		})
+	}
+}
+
+func TestWeakRandomMethodReturnUsesReceiverIdentity(t *testing.T) {
+	const body = `type Generator struct{}
+func (Generator) Next() int { return rand.Int() }
+
+type Counter struct{}
+func (Counter) Next() int { return 1 }
+
+func show(g Generator, c Counter) {
+	fmt.Println(g.Next())
+	token := c.Next()
+	fmt.Println(token)
+}
+`
+	cases := map[string]struct {
+		body string
+		want []string
+	}{
+		"different method": {body, nil},
+		"same method":      {strings.Replace(body, "token := c.Next()", "token := g.Next()", 1), []string{"MEDIUM"}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			assertSeverities(t, severitiesFor(t, map[string]string{"a.go": weakRandomPrelude + tc.body}, "SKY-G209"), tc.want)
+		})
+	}
+}
+
+func TestWeakRandomResponseWriterIsNotSecretCollector(t *testing.T) {
+	files := map[string]string{"a.go": weakRandomPrelude + `func handle(w http.ResponseWriter) {
+	w.Write([]byte(fmt.Sprintf("item-%d", rand.Intn(10))))
+	http.SetCookie(w, &http.Cookie{Name: "theme", Value: "dark"})
+}
+`}
+	assertSeverities(t, severitiesFor(t, files, "SKY-G209"), nil)
 }

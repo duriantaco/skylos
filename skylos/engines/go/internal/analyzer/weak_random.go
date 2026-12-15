@@ -91,18 +91,58 @@ func securityName(name string) bool {
 	return false
 }
 
+var weakRandomTypes = map[string]bool{
+	"Rand": true, "Source": true, "Source64": true, "PCG": true, "ChaCha8": true, "Zipf": true,
+}
+
 // isWeakRandomDraw: a math/rand package function other than generator setup,
-// or a method of a *rand.Rand other than Seed.
+// or a method of a *rand.Rand / source / generator other than Seed.
 func (a *Analyzer) isWeakRandomDraw(call *ast.CallExpr, pkg, funcName string, ft *funcTaint) bool {
 	if weakRandomPackages[pkg] {
 		return !randomGeneratorSetup[funcName]
 	}
-	sel, ok := call.Fun.(*ast.SelectorExpr)
+	fun := call.Fun
+	if idx, ok := fun.(*ast.IndexExpr); ok {
+		fun = idx.X
+		if p, fn := importedFunction(fun, a.imports); weakRandomPackages[p] {
+			return !randomGeneratorSetup[fn]
+		}
+	}
+	sel, ok := fun.(*ast.SelectorExpr)
 	if !ok || funcName == "Seed" {
 		return false
 	}
 	recv := a.resolveType(sel.X, ft, 0)
-	return recv.name == "Rand" && weakRandomPackages[recv.pkg]
+	return weakRandomTypes[recv.name] && weakRandomPackages[recv.pkg]
+}
+
+// usesWeakRandomReader: a *rand.Rand (from math/rand) passed as an io.Reader
+// into a crypto key/cert generator or io.ReadFull/ReadAtLeast for a secret.
+func (a *Analyzer) usesWeakRandomReader(call *ast.CallExpr, pkg, funcName string, ft *funcTaint) bool {
+	if isCryptoKeySink(pkg, funcName) {
+		for _, arg := range call.Args {
+			if a.isWeakRandomGenerator(arg, ft) {
+				return true
+			}
+		}
+		return false
+	}
+	if pkg == "io" && (funcName == "ReadFull" || funcName == "ReadAtLeast") && len(call.Args) >= 2 {
+		if !a.isWeakRandomGenerator(call.Args[0], ft) {
+			return false
+		}
+		if fd := enclosingFuncDecl(call, a.parentsOf(a.file)); fd != nil && securityName(fd.Name.Name) {
+			return true
+		}
+		w := &randomWalk{a: a, seen: map[any]bool{}, budget: weakRandomBudget}
+		return w.target(call.Args[1], a.file, call.End(), weakRandomHops) || w.budget < 0
+	}
+	return false
+}
+
+func (a *Analyzer) isWeakRandomGenerator(expr ast.Expr, ft *funcTaint) bool {
+	ref := a.resolveType(expr, ft, 0)
+	return weakRandomTypes[ref.name] && weakRandomPackages[ref.pkg]
 }
 
 type randomWalk struct {
@@ -177,8 +217,16 @@ func (w *randomWalk) value(expr ast.Node, file *ast.File, hops int) bool {
 			}
 			current = parent
 		case *ast.KeyValueExpr:
-			if current != parent.Value {
-				return false
+			if current == parent.Key {
+				lit, ok := parents[parent].(*ast.CompositeLit)
+				if !ok {
+					return false
+				}
+				if _, isMap := lit.Type.(*ast.MapType); !isMap {
+					return false
+				}
+				current = parent
+				continue
 			}
 			if w.keyNamesSecret(parent, file) {
 				return true
@@ -222,8 +270,7 @@ func (w *randomWalk) keyNamesSecret(pair *ast.KeyValueExpr, file *ast.File) bool
 	if !ok || keyText(pair.Key) != "Value" {
 		return false
 	}
-	importPath, name := importedFunction(lit.Type, w.a.importsOf(file))
-	return importPath == "net/http" && name == "Cookie"
+	return w.a.randomValueType(lit, file).is("net/http", "Cookie")
 }
 
 func keyText(key ast.Expr) string {
@@ -240,21 +287,42 @@ func keyText(key ast.Expr) string {
 	return ""
 }
 
+var collectorMethods = map[string]bool{
+	"Write": true, "WriteString": true, "WriteByte": true, "WriteRune": true,
+	"Append": true, "Add": true, "Push": true,
+}
+
+var securityHeaderNames = map[string]bool{
+	"set-cookie": true, "authorization": true, "x-csrf-token": true,
+	"x-xsrf-token": true, "x-api-key": true,
+}
+
 // callTakesSecret: the value is an argument of a function with a security
-// name, of a crypto package function that is not a hash, or of a method of a
-// local variable that collects it (a strings.Builder, a buffer).
+// name, of a crypto package function that is not a hash, of an HTTP security
+// header setter, of AEAD.Seal, or of a buffer/builder collector method.
 func (w *randomWalk) callTakesSecret(call *ast.CallExpr, file *ast.File, hops int) bool {
 	switch fun := call.Fun.(type) {
 	case *ast.Ident:
 		return securityName(fun.Name)
 	case *ast.SelectorExpr:
-		if securityName(fun.Sel.Name) {
+		if securityName(fun.Sel.Name) || fun.Sel.Name == "Seal" {
 			return true
+		}
+		if (fun.Sel.Name == "Set" || fun.Sel.Name == "Add") && len(call.Args) == 2 {
+			if header := strings.ToLower(keyText(call.Args[0])); securityHeaderNames[header] {
+				return true
+			}
 		}
 		if importPath, name := importedFunction(fun, w.a.importsOf(file)); importPath != "" {
 			return isCryptoKeySink(importPath, name)
 		}
+		if !collectorMethods[fun.Sel.Name] {
+			return false
+		}
 		if receiver, ok := fun.X.(*ast.Ident); ok && receiver.Obj != nil && receiver.Obj.Kind == ast.Var {
+			if w.a.randomValueType(receiver, file).is("net/http", "ResponseWriter") {
+				return false
+			}
 			return w.target(receiver, file, call.End(), hops)
 		}
 	}
@@ -263,10 +331,14 @@ func (w *randomWalk) callTakesSecret(call *ast.CallExpr, file *ast.File, hops in
 
 var hashPackages = map[string]bool{
 	"crypto/md5": true, "crypto/sha1": true, "crypto/sha256": true, "crypto/sha512": true, "crypto/sha3": true,
+	"golang.org/x/crypto/blake2b": true, "golang.org/x/crypto/blake2s": true,
+	"golang.org/x/crypto/md4": true, "golang.org/x/crypto/ripemd160": true, "golang.org/x/crypto/sha3": true,
 }
 
 func isCryptoKeySink(importPath, name string) bool {
-	if !strings.HasPrefix(importPath, "crypto/") || hashPackages[importPath] || importPath == "crypto/rand" {
+	isStdCrypto := strings.HasPrefix(importPath, "crypto/")
+	isXCrypto := strings.HasPrefix(importPath, "golang.org/x/crypto/")
+	if (!isStdCrypto && !isXCrypto) || hashPackages[importPath] || importPath == "crypto/rand" {
 		return false
 	}
 	if importPath == "crypto/tls" && (name == "Client" || name == "Dial" || name == "DialWithDialer") {
@@ -276,6 +348,11 @@ func isCryptoKeySink(importPath, name string) bool {
 }
 
 func (w *randomWalk) assigned(assign *ast.AssignStmt, value ast.Node, file *ast.File, hops int) bool {
+	for _, lhs := range assign.Lhs {
+		if lhs == value {
+			return w.target(lhs, file, assign.End(), hops)
+		}
+	}
 	targets := assign.Lhs
 	if len(assign.Lhs) == len(assign.Rhs) {
 		targets = nil
@@ -303,11 +380,14 @@ func (w *randomWalk) target(expr ast.Expr, file *ast.File, after token.Pos, hops
 		}
 		return securityName(place.Name) || w.reads(place, file, after, hops)
 	case *ast.SelectorExpr:
-		return securityName(place.Sel.Name)
+		return securityName(place.Sel.Name) ||
+			(place.Sel.Name == "Value" && w.a.randomValueType(place.X, file).is("net/http", "Cookie"))
 	case *ast.IndexExpr:
 		if name := keyText(place.Index); name != "" && securityName(name) {
 			return true
 		}
+		return w.target(place.X, file, after, hops)
+	case *ast.SliceExpr:
 		return w.target(place.X, file, after, hops)
 	case *ast.StarExpr:
 		return w.target(place.X, file, after, hops)
@@ -438,8 +518,8 @@ type callSite struct {
 }
 
 // callSitesOf: calls of a function of the package, from its own files and,
-// for an exported name, from the other packages of the module. A method is
-// matched by name.
+// for an exported name, from the other packages of the module. Method
+// calls must match the receiver as well as the name.
 func (a *Analyzer) callSitesOf(fd *ast.FuncDecl, file *ast.File) []callSite {
 	if sites, ok := a.callSites[fd]; ok {
 		return sites
@@ -470,7 +550,8 @@ func (a *Analyzer) callSitesOf(fd *ast.FuncDecl, file *ast.File) []callSite {
 							return true
 						}
 						importPath, _ := importedFunction(fun, imports)
-						if (method && importPath == "") || (!method && importPath != "" && importPath == owner.importPath) {
+						if (method && importPath == "" && a.callsRandomMethod(call, fun, other, unit, fd, owner)) ||
+							(!method && importPath != "" && importPath == owner.importPath) {
 							sites = append(sites, callSite{call, other})
 						}
 					}
@@ -481,6 +562,44 @@ func (a *Analyzer) callSitesOf(fd *ast.FuncDecl, file *ast.File) []callSite {
 	}
 	a.callSites[fd] = sites
 	return sites
+}
+
+func (a *Analyzer) callsRandomMethod(call *ast.CallExpr, sel *ast.SelectorExpr, file *ast.File, caller *pkgUnit, fd *ast.FuncDecl, owner *pkgUnit) bool {
+	if a.vtaCtx != nil {
+		for _, target := range a.vtaCtx.targets[call] {
+			if target.decl == fd {
+				return true
+			}
+		}
+		if a.vtaCtx.preciseCalls[call] {
+			return false
+		}
+	}
+	receiver := a.randomValueType(sel.X, file)
+	pkg := owner.importPath
+	if caller == owner {
+		pkg = ""
+	}
+	return receiver.is(pkg, receiverBaseTypeName(fd.Recv.List[0].Type))
+}
+
+func (a *Analyzer) randomValueType(expr ast.Expr, file *ast.File) typeRef {
+	unit := a.unitOf(file)
+	if unit == nil {
+		return typeRef{}
+	}
+	view := Analyzer{imports: unit.imports[file], facts: unit.facts[file]}
+	if id, ok := ast.Unparen(expr).(*ast.Ident); ok {
+		if declared := declaredType(id, 0); declared != nil {
+			return view.sourceTypeRef(declared)
+		}
+	}
+	fd := enclosingFuncDecl(expr, a.parentsOf(file))
+	ft := unit.scopes[fd]
+	if ft == nil {
+		ft = emptyFuncTaint()
+	}
+	return view.resolveType(expr, ft, 0)
 }
 
 func (a *Analyzer) unitOf(file *ast.File) *pkgUnit {

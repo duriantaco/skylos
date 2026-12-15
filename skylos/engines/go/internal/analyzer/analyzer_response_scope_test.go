@@ -71,6 +71,23 @@ func TestContentTypeBelongsToItsOwnResponse(t *testing.T) {
 	fmt.Fprint(w, r.FormValue("q"))
 }
 `, nil},
+		"const html content type stays reported": {`const htmlType = "text/html; charset=utf-8"
+func handle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", htmlType)
+	fmt.Fprint(w, r.FormValue("q"))
+}
+`, []string{"HIGH"}},
+		"deferred plain content type does not silence earlier write": {`func handle(w http.ResponseWriter, r *http.Request) {
+	defer func() { w.Header().Set("Content-Type", "text/plain") }()
+	fmt.Fprint(w, r.FormValue("q"))
+}
+`, []string{"HIGH"}},
+		"deleted content type resets non-html proof": {`func handle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Del("Content-Type")
+	fmt.Fprint(w, r.FormValue("q"))
+}
+`, []string{"HIGH"}},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

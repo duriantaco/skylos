@@ -188,7 +188,7 @@ func (a *Analyzer) returnsTerminatedText(call *ast.CallExpr, file *ast.File, dep
 func (a *Analyzer) onlyReturnsTerminatedText(fd *ast.FuncDecl, depth int) bool {
 	file := a.unit.owners[fd]
 	results := fd.Type.Results
-	if file == nil || fd.Body == nil || results == nil || len(results.List) != 1 || len(results.List[0].Names) > 1 {
+	if file == nil || fd.Body == nil || results == nil || len(results.List) != 1 || len(results.List[0].Names) > 0 {
 		return false
 	}
 	returns, proven := 0, true
@@ -254,7 +254,15 @@ func (a *Analyzer) writesOf(file *ast.File) map[*ast.Object]int {
 	}
 	writes := map[*ast.Object]int{}
 	count := func(expr ast.Expr) {
-		if id, ok := ast.Unparen(expr).(*ast.Ident); ok && id.Obj != nil {
+		for {
+			expr = ast.Unparen(expr)
+			if star, ok := expr.(*ast.StarExpr); ok {
+				expr = star.X
+				continue
+			}
+			break
+		}
+		if id, ok := expr.(*ast.Ident); ok && id.Obj != nil {
 			writes[id.Obj]++
 		}
 	}

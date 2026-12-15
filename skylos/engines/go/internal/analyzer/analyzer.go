@@ -355,7 +355,8 @@ func (a *Analyzer) checkCallExpr(call *ast.CallExpr, path string) {
 	}
 
 	// SKY-G209: Weak random number generator, for a value that must not be guessed
-	if a.isWeakRandomDraw(call, pkg, funcName, ft) && a.weakRandomIsSensitive(call, funcName) {
+	if (a.isWeakRandomDraw(call, pkg, funcName, ft) && a.weakRandomIsSensitive(call, funcName)) ||
+		a.usesWeakRandomReader(call, pkg, funcName, ft) {
 		a.addFinding(call, path, "SKY-G209", "MEDIUM", "Weak Random Number Generator",
 			"math/rand is not cryptographically secure. Use crypto/rand for security-sensitive operations.")
 	}

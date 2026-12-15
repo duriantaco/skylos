@@ -55,11 +55,23 @@ func (a *Analyzer) isSystemCallArgument(pointer ast.Expr, file *ast.File) bool {
 	if conversion == nil || len(conversion.Args) != 1 {
 		return false
 	}
-	if name, ok := conversion.Fun.(*ast.Ident); !ok || name.Name != "uintptr" || name.Obj != nil {
+	ident, ok := conversion.Fun.(*ast.Ident)
+	if !ok || ident.Name != "uintptr" || ident.Obj != nil {
 		return false
+	}
+	// Go's parser resolves objects within each file. A package declaration in
+	// another file can also shadow the builtin conversion.
+	for _, other := range a.unit.files {
+		if other.Scope.Lookup(ident.Name) != nil {
+			return false
+		}
 	}
 	syscall, _ := argumentOf(conversion, parents)
 	if syscall == nil {
+		return false
+	}
+	switch parents[syscall].(type) {
+	case *ast.GoStmt, *ast.DeferStmt:
 		return false
 	}
 	importPath, name := importedFunction(syscall.Fun, a.unit.imports[file])
