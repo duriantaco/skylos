@@ -219,15 +219,17 @@ HTTP_FUNCTIONS = {
     "webmention::Webmention::new": 1,
 }
 
+FORM_BYTE_SERIALIZERS = frozenset(
+    {"url::form_urlencoded::byte_serialize", "form_urlencoded::byte_serialize"}
+)
+
 # Percent/form encoders: the result cannot choose a URL's host or open markup.
-URL_ENCODERS = frozenset(
+URL_ENCODERS = FORM_BYTE_SERIALIZERS | frozenset(
     {
         "percent_encoding::utf8_percent_encode",
         "percent_encoding::percent_encode",
         "urlencoding::encode",
         "urlencoding::encode_binary",
-        "url::form_urlencoded::byte_serialize",
-        "form_urlencoded::byte_serialize",
     }
 )
 HTML_ESCAPERS = frozenset(

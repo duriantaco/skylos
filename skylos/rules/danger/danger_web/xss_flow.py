@@ -22,6 +22,7 @@ from skylos.rules.danger.danger_web.html_responses import (
     possible_texts,
     type_is_replaced,
 )
+from skylos.rules.danger.danger_web.local_script import runs_only_in_local_script
 from skylos.rules.danger.danger_web.url_patterns import FLAG_NAMES, url_pattern_is_safe
 from skylos.rules.danger.module_namespace import (
     attribute_write_names,
@@ -109,6 +110,9 @@ _SAFE_ASCII_CALLS = frozenset(
 )
 _ASCII_BYTES_CALLS = frozenset(
     name for name in _SAFE_ASCII_CALLS if name.startswith(("base64.", "binascii."))
+)
+_ASCII_COMPATIBLE_CODECS = frozenset(
+    {"ascii", "us-ascii", "utf-8", "utf8", "latin-1", "latin1", "iso-8859-1"}
 )
 _CUSTOM_ALPHABET_OPTIONS = {
     "base64.b64encode": "altchars",
@@ -965,6 +969,20 @@ class _XSSFlowChecker(TaintVisitor):
             and self._verified_ascii_api(digest.value, scope, _HASHLIB_FACTORIES) is not None
         )
 
+    def _decodes_ascii_bytes(self, node, scope):
+        """``base64.b64encode(data).decode("ascii")`` or ``str(..., "ascii")``:
+        the encoder leaves letters, digits and a few marks, and the codec
+        keeps each of them. No such text ends a quoted attribute or starts a
+        script scheme."""
+        encoded = _decoded_bytes(node)
+        if encoded is None or self._has_api_patching:
+            return False
+        if isinstance(node.func, ast.Name) and not self._builtin_is_stable("str"):
+            return False
+        return self._fixed_ascii_encoder(
+            self._ascii_receiver(encoded, scope), scope, _ASCII_BYTES_CALLS
+        )
+
     def _proven_ascii_output(self, node, scope):
         return self._fixed_ascii_encoder(node, scope, _SAFE_ASCII_CALLS) or (
             self._proven_ascii_method(node, scope)
@@ -1094,7 +1112,7 @@ class _XSSFlowChecker(TaintVisitor):
                         from skylos.rules.danger.cfg_taint import SAFE_HTML_ESCAPED
 
                         if fact.is_tainted_for(self.cfg_sink_mask):
-                            return RAW
+                            return URL_SAFE if self._decodes_ascii_bytes(node, scope) else RAW
                         if fact.safe_flags & SAFE_HTML_ESCAPED:
                             return TEXT_SAFE
             return lowest
@@ -1340,7 +1358,7 @@ class _XSSFlowChecker(TaintVisitor):
                 return compiled[0], compiled[1], method, test.args[0]
         if self._re_member(test.func, func) != f"re.{method}":
             return None
-        args = _regex_arguments(test, ("pattern", "string", "flags"))
+        args = _named_arguments(test, ("pattern", "string", "flags"))
         if args is None or "pattern" not in args or "string" not in args:
             return None
         pattern = _const_str_value(args["pattern"])
@@ -1373,7 +1391,7 @@ class _XSSFlowChecker(TaintVisitor):
             return None
         if any(isinstance(arg, ast.Starred) for arg in call.args):
             return None
-        args = _regex_arguments(call, ("pattern", "flags"))
+        args = _named_arguments(call, ("pattern", "flags"))
         if args is None or "pattern" not in args:
             return None
         pattern = _const_str_value(args["pattern"])
@@ -1683,19 +1701,37 @@ class _XSSFlowChecker(TaintVisitor):
             return value
         return value if type_is_replaced(func, value.id) else created
 
-    def _only_unproven_html_parameters(self, html: ast.AST, scope: _Scope) -> bool:
+    def _unproven_source_status(self, html: ast.AST, scope: _Scope) -> str | None:
+        """Why no attacker input is shown to reach ``html``, or None."""
         func = scope.func
         if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            return False
-        if func.decorator_list or func.args.defaults or any(func.args.kw_defaults):
-            return False
-        if not self._uses_only_unrebound_html_parameters(html, func, scope):
-            return False
+            return None
+        if func.decorator_list:
+            return None
+        if self._only_unproven_html_parameters(html, func, scope):
+            return "unresolved_parameter"
+        sources = self._traced_caller_sources(html, func)
+        if all(map(is_operator_source, sources)) and runs_only_in_local_script(
+            func, self._tree, self.file_path, self._project_root
+        ):
+            return "local_script"
+        return None
+
+    def _traced_caller_sources(self, html: ast.AST, func: ast.AST):
         if self._caller_sources is None:
             self._caller_sources = UntrustedSourceIndex(
                 self._tree, follow_local_calls=True
             )
-        return not self._caller_sources.for_function(func).sources_in(html)
+        return self._caller_sources.for_function(func).sources_in(html)
+
+    def _only_unproven_html_parameters(
+        self, html: ast.AST, func: ast.FunctionDef | ast.AsyncFunctionDef, scope: _Scope
+    ) -> bool:
+        if func.args.defaults or any(func.args.kw_defaults):
+            return False
+        if not self._uses_only_unrebound_html_parameters(html, func, scope):
+            return False
+        return not self._traced_caller_sources(html, func)
 
     def _uses_only_unrebound_html_parameters(
         self, html: ast.AST, func: ast.FunctionDef | ast.AsyncFunctionDef, scope: _Scope
@@ -1757,9 +1793,10 @@ class _XSSFlowChecker(TaintVisitor):
                     "col": node.col_offset,
                     "symbol": self._current_symbol(),
                 }
-                if self._only_unproven_html_parameters(html, scope):
+                unproven = self._unproven_source_status(html, scope)
+                if unproven is not None:
                     finding["severity"] = "MEDIUM"
-                    finding["metadata"] = {"xss_source_status": "unresolved_parameter"}
+                    finding["metadata"] = {"xss_source_status": unproven}
                     finding["review_item"] = {
                         "kind": "unproven_source",
                         "blocking": False,
@@ -1784,6 +1821,28 @@ def _bind_keywords(arguments, call: ast.Call, kw_levels, bound: dict) -> bool:
     if arguments.kwarg is not None:
         bound[arguments.kwarg.arg] = min(extra, default=CLEAN)
     return True
+
+
+def _decoded_bytes(call: ast.Call):
+    """What ``data.decode(codec)`` or ``str(data, codec)`` turns into text,
+    when the codec reads ASCII bytes as the same characters, else None.
+    ``str(data)`` alone gives ``b'...'`` and does not decode."""
+    func = call.func
+    if any(isinstance(arg, ast.Starred) for arg in call.args):
+        return None
+    if isinstance(func, ast.Attribute) and func.attr == "decode":
+        bound = _named_arguments(call, ("encoding", "errors"))
+        data = func.value
+    elif isinstance(func, ast.Name) and func.id == "str":
+        bound = _named_arguments(call, ("object", "encoding", "errors")) or {}
+        data = bound.get("object") if "encoding" in bound else None
+    else:
+        return None
+    if bound is None:
+        return None
+    codec = _const_str_value(bound["encoding"]) if "encoding" in bound else "utf-8"
+    known = (codec or "").strip().lower().replace("_", "-")
+    return data if known in _ASCII_COMPATIBLE_CODECS else None
 
 
 def _dotted_name(node: ast.AST):
@@ -1816,7 +1875,7 @@ def _placed(names, test: ast.AST) -> set:
     return {(name, position) for name in names}
 
 
-def _regex_arguments(call: ast.Call, names):
+def _named_arguments(call: ast.Call, names):
     """``call``'s arguments by parameter name, or None for an unknown or
     repeated keyword or too many positional arguments."""
     if len(call.args) > len(names):

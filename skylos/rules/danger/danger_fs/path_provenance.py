@@ -100,6 +100,7 @@ CONTAINMENT_CHECK = "is checked to stay inside a base directory"
 PATTERN_CHECK = "fully matches a pattern of filename characters"
 CHARACTER_CHECK = "passes a letters-and-digits test"
 CALLER_CHECK = "is proven harmless in its function"
+TEST_CALLER = "a test makes this call, which says nothing about the program's own input"
 # str predicates that are False for "" and for any text holding a separator,
 # a dot or a drive colon.
 _FILENAME_CHARACTER_TESTS = frozenset({"isalnum", "isalpha", "isdigit", "isdecimal", "isnumeric", "isidentifier"})
@@ -170,6 +171,12 @@ _INERT_BASES = frozenset(
      "typing_extensions.Protocol", "typing_extensions.TypedDict", "enum.Enum",
      "enum.IntEnum", "enum.StrEnum", "enum.Flag", "enum.IntFlag"}
 )  # fmt: skip
+_STRING_BASES = frozenset({"builtins.str", "enum.StrEnum"})
+_ENUM_BASES = frozenset({"enum.Enum", "enum.StrEnum"})
+_TEXT_RENDERINGS = frozenset({"__str__", "__format__"})
+_TEXT_METHODS = _TEXT_RENDERINGS | {
+    name for name in dir(str) if not name.startswith("_")
+} | {"__iter__", "__getattribute__"}
 _CGI_VARIABLES = frozenset(
     {"QUERY_STRING", "PATH_INFO", "PATH_TRANSLATED", "REQUEST_URI",
      "SCRIPT_NAME", "CONTENT_TYPE", "CONTENT_LENGTH", "REQUEST_METHOD",
@@ -1341,6 +1348,7 @@ class _Project:
         self._value_cache = {}
         self._value_active = set()
         self._mro_cache = {}
+        self._customized_strings = None
         self._subclasses = None
         self._method_families = None
         self._class_statements = {}
@@ -2137,6 +2145,35 @@ class _Project:
             return True
         return False
 
+    def customizes_strings(self):
+        """A project class extends ``str`` and replaces one of its text
+        methods, so a value that looks like a ``str`` may not behave like one.
+        How an enum member prints is not such a replacement."""
+        if self._customized_strings is None:
+            self._customized_strings = any(
+                self._custom_string(scope.node)
+                for _, _, scope in self.class_info.values()
+            )
+        return self._customized_strings
+
+    def _custom_string(self, cls_node):
+        order, _ = self.mro(cls_node)
+        bases = {
+            value.name
+            for unit, cls in order
+            for base in cls.bases
+            for value in self.values(unit, self.class_info[id(cls)][1], base) or ()
+            if value.kind == "ext"
+        }
+        if not bases & _STRING_BASES:
+            return False
+        replaced = _TEXT_METHODS.intersection(
+            name for _, cls in order for name in self.class_statements(cls)
+        )
+        if bases & _ENUM_BASES:
+            replaced -= _TEXT_RENDERINGS
+        return bool(replaced)
+
     def class_statements(self, cls_node):
         """Class-body assignments and function definitions by the name they
         bind, in body order."""
@@ -2606,6 +2643,9 @@ class _Project:
             sites = self._call_sites(unit, fn)
         finally:
             self._sites_active.discard(id(fn))
+        if not unit.is_test:
+            sites.resolved.sort(key=lambda site: site.unit.is_test)
+            sites.possible.sort(key=lambda site: site.unit.is_test)
         self._site_cache[id(fn)] = sites
         return sites
 
@@ -3874,6 +3914,31 @@ class _Tracer:
             facts.add(self.trace(unit, scope, node, env))
         return facts
 
+    def _with_generated_filename(self, unit, scope, expr, filename, facts):
+        facts = self._without_generated_filename(facts)
+        if self.rule in _SYMLINK_RULES and _generated_filename(self, unit, scope, filename):
+            return facts.then(_step(unit, expr, _GENERATED_FILENAME))
+        return facts
+
+    def _without_generated_filename(self, facts):
+        """An expression that rebuilds a path may discard a previous name."""
+        if self.rule not in _SYMLINK_RULES or not any(
+            step.endswith(_GENERATED_FILENAME)
+            for chains in facts.chains.values()
+            for chain in chains
+            for step in chain
+        ):
+            return facts
+        stripped = _Facts()
+        stripped.chains = {
+            kind: [
+                tuple(step for step in chain if not step.endswith(_GENERATED_FILENAME))
+                for chain in chains
+            ]
+            for kind, chains in facts.chains.items()
+        }
+        return stripped
+
     def _trace(self, unit, scope, expr, env):
         if isinstance(expr, ast.Constant):
             return _Facts.leaf(SAFE, _step(unit, expr, "literal"))
@@ -3881,11 +3946,14 @@ class _Tracer:
             parts = [value.value for value in expr.values if isinstance(value, ast.FormattedValue)]
             if not parts:
                 return _Facts.leaf(SAFE, _step(unit, expr, "literal"))
-            return self._union(unit, scope, parts, env)
+            facts = self._union(unit, scope, parts, env)
+            return self._with_generated_filename(unit, scope, expr, expr, facts)
         if isinstance(expr, ast.FormattedValue):
             return self.trace(unit, scope, expr.value, env)
         if isinstance(expr, ast.BinOp):
-            return self._union(unit, scope, [expr.left, expr.right], env)
+            return self._without_generated_filename(
+                self._union(unit, scope, [expr.left, expr.right], env)
+            )
         if isinstance(expr, ast.BoolOp):
             return self._union(unit, scope, expr.values, env)
         if isinstance(expr, ast.IfExp):
@@ -3909,9 +3977,9 @@ class _Tracer:
         if isinstance(expr, ast.Name):
             return self._name(unit, scope, expr, env)
         if isinstance(expr, ast.Attribute):
-            return self._attribute(unit, scope, expr, env)
+            return self._without_generated_filename(self._attribute(unit, scope, expr, env))
         if isinstance(expr, ast.Subscript):
-            return self._subscript(unit, scope, expr, env)
+            return self._without_generated_filename(self._subscript(unit, scope, expr, env))
         if isinstance(expr, ast.Call):
             return self._call(unit, scope, expr, env)
         if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
@@ -4298,10 +4366,19 @@ class _Tracer:
                 if check is not None:
                     reason, status = check
                     traced = traced.moved(UNTRUSTED, status, _step(site.unit, site.call, f"`{_describe(expr)}` {reason} first"))
+            if self._called_from_a_test(fn, site):
+                traced = traced.moved(UNTRUSTED, UNKNOWN, _step(site.unit, site.call, TEST_CALLER))
             facts.add(traced.then(step))
         if facts.empty():
             return _Facts.leaf(SAFE, _step(site.unit, site.call, f"call `{_describe(site.call)}` passes nothing as `{name}`"))
         return facts
+
+    def _called_from_a_test(self, fn, site):
+        """A test calls production code here: whatever the test downloads or
+        receives is chosen by whoever runs the tests, not by a user of the
+        program. Other callers of the same function are traced on their own."""
+        info = self.project.function_info.get(id(fn))
+        return site.unit.is_test and info is not None and not info[0].is_test
 
     def _guarded(self, site, expr):
         """How ``expr`` is checked before the call, or None: a name checked
@@ -5261,7 +5338,23 @@ class _Tracer:
         if names and names <= _TRANSPARENT_CALLS:
             if not arguments:
                 return _Facts.leaf(SAFE, _step(unit, node, f"`{_describe(node)}` without arguments"))
-            return self._union(unit, scope, arguments, env).then(_step(unit, node, f"passes through `{_describe(node)}`"))
+            facts = self._union(unit, scope, arguments, env).then(
+                _step(unit, node, f"passes through `{_describe(node)}`")
+            )
+            if (
+                self.rule in _SYMLINK_RULES
+                and names <= _PATH_JOIN_CALLS
+                and len(node.args) > 1
+                and not node.keywords
+                and all(
+                    value.kind == "ext" and not self._external_rebound(value.name)
+                    for value in values
+                )
+            ):
+                return self._with_generated_filename(unit, scope, node, node.args[-1], facts)
+            if len(arguments) != 1 or not names <= _PATH_CONVERSIONS:
+                return self._without_generated_filename(facts)
+            return facts
         if isinstance(func, ast.Attribute):
             receiver = self.trace(unit, scope, func.value, env)
             if func.attr in _FORMAT_ONLY_METHODS:
@@ -5286,7 +5379,8 @@ class _Tracer:
             if func.attr in {"get", "pop", "setdefault"} and node.args:
                 receiver = self._gateway_item(unit, node, receiver, node.args[0])
             if func.attr in _TRANSPARENT_METHODS and not (values and any(value.kind == "fn" for value in values)):
-                return _Facts().add(receiver).add(self._union(unit, scope, arguments, env)).then(
+                facts = _Facts().add(receiver).add(self._union(unit, scope, arguments, env))
+                return self._without_generated_filename(facts).then(
                     _step(unit, node, f"passes through `.{func.attr}()`")
                 )
             if receiver.chains[UNTRUSTED]:
@@ -6098,6 +6192,8 @@ class _Tracer:
             return isinstance(node.value, str)
         if self._clock_format(unit, scope, node) is not None:
             return True
+        if self._string_conversion(unit, scope, node):
+            return True
         if isinstance(node, ast.BoolOp):
             return all(
                 self._native_string(unit, scope, part, env, active, escapes)
@@ -6196,6 +6292,19 @@ class _Tracer:
                 ):
                     return False
         return True
+
+    def _string_conversion(self, unit, scope, node):
+        """``str(value)``: the conversion itself makes the native string, so
+        nothing has to be known about ``value`` as long as the project has no
+        ``str`` subclass with text methods of its own to hand back."""
+        return (
+            isinstance(node, ast.Call)
+            and len(node.args) == 1
+            and not node.keywords
+            and not isinstance(node.args[0], ast.Starred)
+            and self._external_call(unit, scope, node, {"builtins.str"})
+            and not self.project.customizes_strings()
+        )
 
     def _is_flask_request(self, unit, scope, node):
         values = self.project.values(unit, scope, node)
@@ -8410,7 +8519,10 @@ _CONVENTION_SOURCES = (
 _STANDALONE_STDIN_SOURCE = re.compile(
     r"^(?:standard input|`?(?:input|raw_input|sys\.stdin)(?:`|\.|\())"
 )
-_PROMPT_SOURCE = re.compile(r"^`(?:raw_)?input\(\)`$")
+_LOCAL_USER_SOURCES = (
+    re.compile(r"^`(?:raw_)?input\(\)`$"),
+    re.compile(r"^`sys\.argv`$"),
+)
 PATH_RULES_TRACED = frozenset({"SKY-D215", "SKY-D324", "SKY-D325"})
 
 
@@ -8456,21 +8568,25 @@ def _unsourced_finding(finding):
 
 def _prompt_candidate(finding):
     """A path finding inside a function whose only sources are ``input()``
-    calls. The file check cannot tell a terminal prompt from a piped read, so
-    the finding stays as it is unless ``_only_prompted`` refutes that source."""
+    calls and the command line. The file check cannot tell a terminal prompt
+    from a piped read, so the finding stays as it is unless ``_only_prompted``
+    refutes that source."""
     return finding.get("symbol") not in {None, "<module>"} and _sources_match(
-        finding, (_PROMPT_SOURCE,)
+        finding, _LOCAL_USER_SOURCES
     )
 
 
 def _only_prompted(project, finding, status):
     """The file check names sources from its own file only, so when each
-    ``input()`` there is a terminal prompt, none of them is untrusted."""
-    if status != SAFE or not project.operator_prompts():
+    ``input()`` there is a terminal prompt, none of them is untrusted and the
+    finding rests on its callers like one without a source. A call whose
+    result is thrown away (``input()`` to wait for Enter) reads nothing."""
+    if status not in {SAFE, UNKNOWN} or not project.operator_prompts():
         return False
     unit = project.by_path.get(Path(str(finding.get("file", ""))).resolve())
     return unit is not None and all(
         is_terminal_prompt(node)
+        or isinstance(unit.parents.get(id(node)), ast.Expr)
         for node in ast.walk(unit.tree)
         if isinstance(node, ast.Call) and _callee_leaf(node) in {"input", "raw_input"}
     )
@@ -8653,7 +8769,7 @@ def _classify(project, tracers, finding):
             limits.append("the scan covers part of the project; callers outside it are not visible")
     if facts.empty():
         facts.add(_Facts.leaf(UNKNOWN, _sink_step(unit, finding, operand)))
-    shared_temp = rule in _SYMLINK_RULES and _shared_temp_location(project, facts)
+    shared_temp = rule in _SYMLINK_RULES and _shared_temp_location(project, facts, unit)
     review = None
     if status == UNTRUSTED and rule in _SYMLINK_RULES and not shared_temp:
         review = _component_review(project, tracers, unit, operand, sink_scope, rule)
@@ -8661,7 +8777,11 @@ def _classify(project, tracers, finding):
     if facts.chains[UNTRUSTED]:
         chain = facts.chains[UNTRUSTED][0]
     record = _provenance_record(status, _function_name(unit, operand), facts, project, limits)
-    if shared_temp and status in {SAFE, UNKNOWN} and not _unpredictable_name(facts):
+    if (
+        shared_temp
+        and status in {SAFE, UNKNOWN}
+        and _has_predictable_shared_temp(project, facts, unit)
+    ):
         record["shared_temp_path"] = True
     if review is not None:
         record["component_review"] = review
@@ -8673,9 +8793,20 @@ _SYMLINK_RULES = frozenset({"SKY-D324", "SKY-D325"})
 _REVIEW_MAX_CHAINS = 128
 _REVIEW_SHOWN_SOURCES = 3
 _SHARED_TEMP_CALLS = ("tempfile.gettempdir", "tempfile.gettempdirb", "tempfile.mktemp")
+_PROVENANCE_LOCATION = re.compile(r"^(.+?):([0-9]+) ")
 _SHARED_TEMP_PREFIXES = (
     "/tmp/", "/var/tmp/", "/dev/shm/", "/private/tmp/", "/private/var/tmp/"
 )
+_PATH_JOIN_CALLS = frozenset({
+    "os.path.join", "posixpath.join", "pathlib.Path", "pathlib.PurePath",
+    "pathlib.PosixPath", "pathlib.WindowsPath", "pathlib.PurePosixPath",
+    "pathlib.PureWindowsPath",
+})
+_PATH_CONVERSIONS = frozenset(
+    name for name in _PATH_JOIN_CALLS if name.startswith("pathlib.")
+) | {"builtins.str", "os.fspath"}
+_GENERATED_FILENAME = "joined filename includes an unpredictable component"
+_FILENAME_GENERATORS = frozenset({"uuid.uuid4", "secrets.token_hex", "secrets.token_urlsafe"})
 _UNPREDICTABLE_CALLS = (
     "uuid.uuid4", "secrets.token_hex", "secrets.token_urlsafe", "random.randint",
     "random.random",
@@ -8734,7 +8865,7 @@ def _component_review_record(tracer, unit, operand, rule):
         or any(len(chains) >= _REVIEW_MAX_CHAINS for chains in traversal.chains.values())
         or traversal.chains[UNTRUSTED]
         or traversal.chains[INCOMPLETE]
-        or _shared_temp_location(tracer.project, traversal)
+        or _shared_temp_location(tracer.project, traversal, unit)
     ):
         return None
     proofs = sorted(
@@ -8838,21 +8969,74 @@ def _component_proof_label(step):
     return ", ".join(validators) if validators else step
 
 
-def _unpredictable_name(facts):
-    return any(
-        f"`{name}()`" in step
-        for chains in facts.chains.values()
-        for chain in chains
-        for step in chain
-        for name in _UNPREDICTABLE_CALLS
-    )
+def _generated_filename(tracer, unit, scope, expr):
+    """A fresh UUID or token at the end of a path, with its text intact."""
+    formatted = isinstance(expr, ast.JoinedStr)
+    if formatted:
+        expr = _final_filename_field(expr)
+    if isinstance(expr, ast.Attribute) and expr.attr == "hex":
+        call = expr.value
+        return _native_filename_generator(tracer, unit, scope, call) == "uuid.uuid4"
+    generator = _native_filename_generator(tracer, unit, scope, expr)
+    return generator is not None and (generator != "uuid.uuid4" or formatted)
 
 
-def _shared_temp_location(project, facts):
-    """Whether a recorded chain starts in a shared temporary directory:
-    ``tempfile.gettempdir()``/``mktemp()`` or a ``/tmp``, ``/var/tmp`` or
-    ``/dev/shm`` literal on a recorded line. Private ``mkstemp``/``mkdtemp``
-    paths do not count."""
+def _final_filename_field(expr):
+    for part in reversed(expr.values):
+        if isinstance(part, ast.FormattedValue):
+            return part.value if part.format_spec is None else None
+        if not isinstance(part, ast.Constant) or "/" in part.value or "\\" in part.value:
+            break
+    return None
+
+
+def _native_filename_generator(tracer, unit, scope, expr):
+    if not isinstance(expr, ast.Call):
+        return None
+    values = tracer.project.values(unit, scope, expr.func)
+    if not values or len(values) != 1:
+        return None
+    value = next(iter(values))
+    if value.kind != "ext" or value.name not in _FILENAME_GENERATORS:
+        return None
+    if tracer._external_rebound(value.name):
+        return None
+    if not expr.args and not expr.keywords:
+        return value.name
+    return None
+
+
+def _chain_has_unpredictable_name(chain, units, skip_tests: bool) -> bool:
+    for step in chain:
+        location = _PROVENANCE_LOCATION.match(step)
+        rel = location.group(1) if location else ""
+        if skip_tests and rel in units and units[rel].is_test:
+            continue
+        if step.endswith(_GENERATED_FILENAME) or any(
+            f"`{name}()`" in step for name in _UNPREDICTABLE_CALLS
+        ):
+            return True
+    return False
+
+
+def _chain_has_shared_temp(chain, units, temp_lines, skip_tests: bool) -> bool:
+    for step in chain:
+        location = _PROVENANCE_LOCATION.match(step)
+        rel, line = location.groups() if location else ("", "")
+        if skip_tests and rel in units and units[rel].is_test:
+            continue
+        if any(f"`{name}()`" in step for name in _SHARED_TEMP_CALLS):
+            return True
+        if rel not in units:
+            continue
+        if rel not in temp_lines:
+            temp_lines[rel] = _shared_temp_literal_lines(units[rel].tree)
+        if int(line) in temp_lines[rel]:
+            return True
+    return False
+
+
+def _shared_temp_indexes(project):
     units = getattr(project, "_units_by_rel", None)
     if units is None:
         units = project._units_by_rel = {
@@ -8861,20 +9045,36 @@ def _shared_temp_location(project, facts):
     temp_lines = getattr(project, "_shared_temp_lines", None)
     if temp_lines is None:
         temp_lines = project._shared_temp_lines = {}
+    return units, temp_lines
+
+
+def _has_predictable_shared_temp(project, facts, sink_unit=None) -> bool:
+    """True when at least one non-test chain reaches a shared temp directory
+    without generating an unpredictable entry name on that same chain."""
+    units, temp_lines = _shared_temp_indexes(project)
+    skip_tests = sink_unit is not None and not sink_unit.is_test
     for chains in facts.chains.values():
         for chain in chains:
-            for step in chain:
-                if any(f"`{name}()`" in step for name in _SHARED_TEMP_CALLS):
-                    return True
-                location = step.split(" ", 1)[0]
-                rel, _, line = location.rpartition(":")
-                if not line.isdigit() or rel not in units:
-                    continue
-                if rel not in temp_lines:
-                    temp_lines[rel] = _shared_temp_literal_lines(units[rel].tree)
-                if int(line) in temp_lines[rel]:
-                    return True
+            if _chain_has_shared_temp(chain, units, temp_lines, skip_tests) and not (
+                _chain_has_unpredictable_name(chain, units, skip_tests)
+            ):
+                return True
     return False
+
+
+def _shared_temp_location(project, facts, sink_unit=None):
+    """Whether a recorded chain starts in a shared temporary directory:
+    ``tempfile.gettempdir()``/``mktemp()`` or a ``/tmp``, ``/var/tmp`` or
+    ``/dev/shm`` literal on a recorded line. Private ``mkstemp``/``mkdtemp``
+    paths do not count. Outside test code, a temporary path that only a test
+    passes in is where the test chose to write, not where the program does."""
+    units, temp_lines = _shared_temp_indexes(project)
+    skip_tests = sink_unit is not None and not sink_unit.is_test
+    return any(
+        _chain_has_shared_temp(chain, units, temp_lines, skip_tests)
+        for chains in facts.chains.values()
+        for chain in chains
+    )
 
 
 def _shared_temp_literal_lines(tree):

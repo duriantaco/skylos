@@ -97,10 +97,30 @@ how_skylos_decides:
     `toFixed()` and the like) or the result of an escaper in a place the
     escaper covers: global `encodeURIComponent`/`encodeURI`, an imported HTML
     escaper (`escape-html`, lodash or underscore `escape`, `html-escaper`,
-    `he`, `validator.escape`) or a same-file function that only returns one.
+    `he`, `validator.escape`), `replace()` calls that take out or encode
+    every `&`, `<`, `>` and both quotes, or a same-file function that only
+    returns one of these. Without the quotes, only element text is covered.
+    Native `JSON.stringify(v)` followed by `.replace(/</g, "\\u003c")`
+    also counts for element text, including JSON-LD and other data in
+    `<script>` elements.
     Escaped text is safe in element text and quoted attributes, but not in an
     event handler, `style`, an unquoted attribute, a tag name or at the start
     of a link.
+  - >-
+    An array that a function only adds safe pieces to is safe when joined:
+    pieces with complete tags between other tags, and plain words also in a
+    quoted attribute. The same holds for `.map(cb).join()` on a built-in
+    array (an array literal, `Object.entries()`, `Object.keys()`,
+    `Object.values()` and `filter`/`slice`/`map` copies of one) when the
+    callback returns safe complete pieces; its body may declare `const`
+    names before the `return`.
+  - >-
+    A variable declared once in a function is followed even when other
+    functions reuse its name: a loop counter or total that only ever holds
+    numbers is a number, `table[i]` with a number `i` into a local object or
+    array literal that is only read is one of its values, and markup built
+    with `html += ...` is safe in element text when every write adds
+    complete, inert tags.
   - >-
     Only `dangerouslySetInnerHTML={{ __html: value }}` can be proven safe;
     any other form is reported. jQuery `.append()` and its siblings count

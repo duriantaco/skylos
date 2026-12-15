@@ -9,8 +9,8 @@ gate:
 what_it_is: >-
   Go's `unsafe` package lets code read and write memory outside the type
   system, for example by turning any pointer into any other. SKY-G206
-  reports each call into `unsafe`, such as `unsafe.Pointer(p)`,
-  `unsafe.Sizeof(x)` or `unsafe.String(...)`, so a person reviews it. The
+  reports calls into `unsafe` that make or use an address, such as
+  `unsafe.Pointer(p)` or `unsafe.String(...)`, so a person reviews them. The
   catalog calls the rule "Go unsafe package import", but an import alone is
   not reported.
 
@@ -77,9 +77,33 @@ how_skylos_decides:
     skipped. A `go.mod` is not required.
   - >-
     Resolves each call's package through the file's imports and reports
-    every call whose package is `unsafe`: `unsafe.Pointer(...)`,
-    `unsafe.Sizeof`, `unsafe.Offsetof`, `unsafe.Add`, `unsafe.Slice`,
-    `unsafe.String` and the rest.
+    the calls into `unsafe` that make or use an address:
+    `unsafe.Pointer(...)`, `unsafe.Add`, `unsafe.Slice`, `unsafe.SliceData`,
+    `unsafe.String` and `unsafe.StringData`. `unsafe.Sizeof`,
+    `unsafe.Offsetof` and `unsafe.Alignof` read a type's layout at compile
+    time and touch no memory, so they are not reported (gosec G103 leaves
+    them out too); turning their value into an address needs one of the
+    reported calls.
+  - >-
+    Leaves out the system-call form that the `unsafe` documentation lists as
+    valid: `uintptr(unsafe.Pointer(&x))` written directly in the arguments of
+    `syscall.Syscall`, `unix.Syscall` or one of their variants, or of the
+    `Call` method of a Windows DLL procedure (`*syscall.LazyProc`,
+    `*syscall.Proc` or their `golang.org/x/sys/windows` versions, which the
+    standard library marks `//go:uintptrescapes`), known from its declared
+    type or from `NewLazyDLL(...).NewProc(...)`,
+    `MustLoadDLL(...).MustFindProc(...)` or `FindProc`. `x` must be a
+    number, a struct, an array or a type from `syscall` or
+    `golang.org/x/sys`, or the pointer must be NUL-terminated text made by
+    `UTF16PtrFromString`, `StringToUTF16Ptr` or `BytePtrFromString`:
+    directly, in a local variable bound once to it whose address is never
+    taken, or returned by a function of the package whose every return is
+    such text. It also leaves out `unsafe.Pointer(&x)` given to a function of
+    the same package that only passes it on in that form, in every build
+    variant. An address stored in a variable first, changed with arithmetic,
+    taken from the first element of a buffer, a `*uint16` or `*byte`
+    parameter of unknown length, a `Call` method of another type, or a
+    pointer cast to another type is still reported.
   - >-
     A type written as `unsafe.Pointer` (a field or a variable declaration)
     is not a call and is not reported.
@@ -92,6 +116,8 @@ how_skylos_decides:
 source_refs:
   - path: skylos/engines/go/internal/analyzer/analyzer.go
     symbol: "// SKY-G206: Unsafe package usage."
+  - path: skylos/engines/go/internal/analyzer/syscall_pointers.go
+    symbol: "func (a *Analyzer) isSyscallPointer("
   - path: skylos/engines/go/internal/analyzer/analyzer.go
     symbol: "var defaultSkipDirs = map[string]bool{"
   - path: skylos/visitors/languages/go/go.py

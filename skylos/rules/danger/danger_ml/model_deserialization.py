@@ -7,6 +7,8 @@ from skylos.rules.danger.builtin_bindings import builtin_references
 from skylos.rules.danger.calls import _qualified_name_from_call, track_import_aliases
 from skylos.rules.danger.danger_ml.config_constructors import DataConstructorProof
 from skylos.rules.danger.danger_ml.hub_revision import huggingface_revision_severity
+from skylos.rules.danger.danger_ml.own_output import OwnOutputProof
+from skylos.rules.danger.danger_ml.torch_default import default_is_weights_only
 from skylos.rules.danger.taint import TaintVisitor
 from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
 
@@ -82,9 +84,14 @@ KERAS_LOAD_MODEL_CALLS = {
 }
 
 
+_TORCH_LOADS = frozenset({"torch.load", "torch.serialization.load"})
+
+
 class _ModelDeserializationChecker(TaintVisitor):
-    def __init__(self, file_path, findings, *, tree=None, project_root=None):
+    def __init__(self, file_path, findings, *, tree=None, project_root=None, source=None):
         super().__init__(file_path, findings)
+        self._source = source
+        self._own_output = None
         self.aliases: dict[str, str] = {}
         self.remote_model_stack: list[set[str]] = [set()]
         self._emitted: set[tuple[int, int, str]] = set()
@@ -171,7 +178,9 @@ class _ModelDeserializationChecker(TaintVisitor):
         if _uses_pinned_revision(node):
             severity = "MEDIUM"
             reason = "code pinned to one commit"
-        elif _loads_local_path(node):
+        elif _loads_local_path(node) or self._is_filesystem_path(
+            _model_reference(node), self._owner(node), 0
+        ):
             severity = "MEDIUM"
             reason = "code from a local directory"
         loader = name or "model loader"
@@ -202,19 +211,23 @@ class _ModelDeserializationChecker(TaintVisitor):
             if _call_uses_missing_or_mutable_revision(node):
                 self._append_huggingface_revision_finding(node, name)
 
-        if name == "torch.load":
-            if self._kw_is_true(node, "weights_only"):
+        if name in _TORCH_LOADS:
+            if self._kw_is_true(node, "weights_only") or self._torch_default_is_safe(node):
                 return
-            self._append_model_load_finding(node, "torch.load")
+            if not self._loads_own_output(node, name):
+                self._append_model_load_finding(node, "torch.load")
             return
 
         if name == "numpy.load":
-            if self._kw_is_true(node, "allow_pickle"):
+            if self._kw_is_true(node, "allow_pickle") and not self._loads_own_output(
+                node, name
+            ):
                 self._append_model_load_finding(node, "numpy.load allow_pickle")
             return
 
         if name == "joblib.load":
-            self._append_model_load_finding(node, "joblib.load")
+            if not self._loads_own_output(node, name):
+                self._append_model_load_finding(node, "joblib.load")
             return
 
         if name in KERAS_LOAD_MODEL_CALLS:
@@ -223,6 +236,32 @@ class _ModelDeserializationChecker(TaintVisitor):
 
         if name == "pickle.load" and self._call_uses_model_path(node):
             self._append_model_load_finding(node, "pickle.load on model artifact")
+
+    def _torch_default_is_safe(self, node: ast.Call) -> bool:
+        """torch 2.6+ loads with the weights-only unpickler by default."""
+        return self._resolved_import(node) in _TORCH_LOADS and default_is_weights_only(
+            node, self.file_path, self._project_root, self._source
+        )
+
+    def _loads_own_output(self, node: ast.Call, name: str) -> bool:
+        """The file is one this code writes itself with the matching saver."""
+        if self._own_output is None:
+            self._own_output = OwnOutputProof(
+                self._tree,
+                self._owner,
+                self._parents_of,
+                lambda call: _qualified_name_from_call(call, self.aliases),
+                self._resolved_import,
+            )
+        return self._own_output.loads_own_output(node, name)
+
+    def _resolved_import(self, call):
+        if self._path_imports is None:
+            return None
+        spelling = _qualified_name_from_call(call)
+        if spelling is None:
+            return None
+        return self._path_imports.resolved_import(self._owner(call), spelling)
 
     def _loads_filesystem_path(self, node: ast.Call, name: str) -> bool:
         """An explicit local path or offline-only load cannot fetch a Hub id.
@@ -301,23 +340,55 @@ class _ModelDeserializationChecker(TaintVisitor):
                     node.args[0], scope, depth + 1, absolute=absolute
                 )
             if isinstance(node.func, ast.Attribute) and node.func.attr in _PATH_METHODS:
+                if node.func.attr in _ABSOLUTE_PATH_METHODS and self._is_path_object(
+                    node.func.value, scope, depth + 1
+                ):
+                    return True
                 return self._is_filesystem_path(
                     node.func.value, scope, depth + 1, absolute=absolute
                 )
             return False
-        if not isinstance(node, ast.Name) or scope is None:
+        values = self._binding_values(node, scope)
+        return bool(values) and all(
+            self._is_filesystem_path(value, scope, depth + 1, absolute=absolute)
+            for value in values
+        )
+
+    def _is_path_object(self, node: ast.AST | None, scope, depth: int) -> bool:
+        """A ``pathlib`` path: ``resolve()`` and ``absolute()`` on it give an
+        absolute path, which never names a Hub repository."""
+        if node is None or depth > _PATH_PROOF_DEPTH:
             return False
-        if isinstance(scope, _FUNCTION_SCOPES):
-            arguments = scope.args
-            for parameter in (
-                *arguments.posonlyargs,
-                *arguments.args,
-                *arguments.kwonlyargs,
-                arguments.vararg,
-                arguments.kwarg,
-            ):
-                if parameter is not None and parameter.arg == node.id:
-                    return False
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            return self._is_path_object(node.left, scope, depth + 1)
+        if isinstance(node, ast.Call):
+            spelling = _qualified_name_from_call(node) or ""
+            called = (
+                self._path_imports.resolved_import(self._owner(node), spelling)
+                if self._path_imports is not None
+                else None
+            )
+            if called in _PATH_CLASSES | {"pathlib.Path.cwd", "pathlib.Path.home"}:
+                return True
+            return (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in _PATH_METHODS - {"as_posix"}
+                and self._is_path_object(node.func.value, scope, depth + 1)
+            )
+        if isinstance(node, ast.Attribute) and node.attr == "parent":
+            return self._is_path_object(node.value, scope, depth + 1)
+        values = self._binding_values(node, scope)
+        return bool(values) and all(
+            self._is_path_object(value, scope, depth + 1) for value in values
+        )
+
+    def _binding_values(self, node, scope):
+        """The values a local name is assigned in ``scope``; None when it is
+        a parameter, imported, declared global, or bound any other way."""
+        if not isinstance(node, ast.Name) or scope is None:
+            return None
+        if isinstance(scope, _FUNCTION_SCOPES) and node.id in _parameter_names(scope):
+            return None
         values = []
         for inner in ast.walk(scope):
             if self._owner(inner) is not scope and inner is not scope:
@@ -333,18 +404,15 @@ class _ModelDeserializationChecker(TaintVisitor):
                 ) or (isinstance(binding, ast.AnnAssign) and binding.target is inner):
                     values.append(binding.value)
                 else:
-                    return False
+                    return None
             elif isinstance(inner, (ast.Global, ast.Nonlocal)) and node.id in inner.names:
-                return False
+                return None
             elif isinstance(inner, (ast.Import, ast.ImportFrom)) and any(
                 (alias.asname or alias.name.split(".")[0]) in {node.id, "*"}
                 for alias in inner.names
             ):
-                return False
-        return bool(values) and all(
-            self._is_filesystem_path(value, scope, depth + 1, absolute=absolute)
-            for value in values
-        )
+                return None
+        return values
 
     def _parents_of(self, node: ast.AST):
         if self._parents is None:
@@ -510,6 +578,7 @@ _PATH_STRING_CALLS = frozenset(
         "pathlib.Path.home",
     }
 )
+_ABSOLUTE_PATH_METHODS = frozenset({"resolve", "absolute"})
 _PATH_METHODS = frozenset(
     {
         "resolve",
@@ -522,6 +591,29 @@ _PATH_METHODS = frozenset(
         "as_posix",
     }
 )
+
+
+def _parameter_names(function) -> set[str]:
+    arguments = function.args
+    return {
+        parameter.arg
+        for parameter in (
+            *arguments.posonlyargs,
+            *arguments.args,
+            *arguments.kwonlyargs,
+            arguments.vararg,
+            arguments.kwarg,
+        )
+        if parameter is not None
+    }
+
+
+def _model_reference(node: ast.Call) -> ast.AST | None:
+    for name in _MODEL_REFERENCE_KEYWORDS:
+        reference = _keyword_value(node, name)
+        if reference is not None:
+            return reference
+    return node.args[0] if node.args else None
 
 
 def _loads_local_path(node: ast.Call) -> bool:
@@ -620,10 +712,10 @@ def _is_immutable_commit_revision(value: str) -> bool:
     )
 
 
-def scan(tree, file_path, findings, *, project_root=None):
+def scan(tree, file_path, findings, *, project_root=None, source=None):
     try:
         checker = _ModelDeserializationChecker(
-            file_path, findings, tree=tree, project_root=project_root
+            file_path, findings, tree=tree, project_root=project_root, source=source
         )
         checker.visit(tree)
     except Exception as e:

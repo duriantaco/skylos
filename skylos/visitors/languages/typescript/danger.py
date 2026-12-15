@@ -42,6 +42,15 @@ from skylos.visitors.languages.typescript.archive_guard import (
     archive_path_validators,
     archive_startswith_guards,
 )
+from skylos.visitors.languages.typescript.html_builders import (
+    MARKUP_CHARACTERS,
+    collected_pieces,
+    json_escape_subject,
+    unescaped_characters,
+)
+from skylos.visitors.languages.typescript.js_module_names import JsModuleNames
+from skylos.visitors.languages.typescript.local_bindings import resolve_local_variable
+from skylos.visitors.languages.typescript.local_output import writes_to_local_output
 from skylos.visitors.languages.typescript.markup_imports import imported_declaration
 from skylos.visitors.languages.typescript.angular_sanitizer import (
     check_angular_sanitizer_bypass,
@@ -603,7 +612,13 @@ def _is_environment_object(
 
 
 def _environment_provider_intact(provider: str, bindings) -> bool:
-    roots = {provider, f"globalThis.{provider}", f"window.{provider}"}
+    roots = {
+        provider,
+        f"globalThis.{provider}",
+        f"window.{provider}",
+        f"global.{provider}",
+        f"self.{provider}",
+    }
     source = bindings.source_bytes
     for node in bindings.nodes:
         target = None
@@ -926,6 +941,18 @@ def _sensitive_log_name(node, source_bytes: bytes) -> str | None:
     return None
 
 
+def _logged_secret_name(node, source_bytes: bytes, test_bindings) -> str | None:
+    """Test code prints tokens it made up. Text written in the file itself
+    (``test_bindings`` are the names of a test file) is no secret, unless it
+    has the shape of a real provider key."""
+    name = _sensitive_log_name(node, source_bytes)
+    if name is None or test_bindings is None:
+        return name
+    texts = _html_static_choices(node, test_bindings)
+    made_up = texts and not any(map(matches_provider_pattern, texts))
+    return None if made_up else name
+
+
 def _string_literal_value(node, source_bytes: bytes) -> str:
     text = _get_text(source_bytes, node).strip()
     if len(text) >= 2 and text[0] in ("'", '"') and text[-1] == text[0]:
@@ -993,6 +1020,9 @@ class _JsBindings:
         self.assignment_nodes: dict[str, list] = {}
         self.nodes = []
         self.dynamic_scope = False
+        self.local_variables: dict = {}
+        self.local_proofs: dict = {}
+        self.local_assumed: set = set()
         stack = [root_node]
         while stack:
             node = stack.pop()
@@ -1188,6 +1218,30 @@ class _JsBindings:
         return _document_create_element_is_clean(self)
 
     @cached_property
+    def global_objects_contained(self) -> bool:
+        return _global_objects_contained(self)
+
+    @cached_property
+    def argument_list_intact(self) -> bool:
+        return _argument_list_intact(self)
+
+    @cached_property
+    def object_statics_intact(self) -> bool:
+        return (
+            not self.dynamic_scope
+            and self.unbound("Object")
+            and not any(_could_replace_statics(node, b"Object") for node in self.nodes)
+        )
+
+    @cached_property
+    def json_statics_intact(self) -> bool:
+        return (
+            not self.dynamic_scope
+            and self.unbound("JSON")
+            and not any(_could_replace_statics(node, b"JSON") for node in self.nodes)
+        )
+
+    @cached_property
     def native_array_methods(self) -> bool:
         return (
             not self.dynamic_scope
@@ -1358,7 +1412,7 @@ def _json_stringify_static_values(call, source_bytes: bytes, bindings, depth: in
         function is None
         or _normalized_ts_member_path(_get_text(source_bytes, function))
         != "JSON.stringify"
-        or not bindings.unbound("JSON")
+        or not bindings.json_statics_intact
     ):
         return None
     arguments = _html_call_arguments(call)
@@ -1568,6 +1622,8 @@ def _is_written(node) -> bool:
         return parent is None or parent.type == "update_expression" or (
             parent.children[0].type == "delete"
         )
+    if parent.type in _KEYED_WRITE_PARENTS:
+        return True
     target = parent.child_by_field_name("left")
     return target is not None and target.id == node.id and parent.type in {
         "assignment_expression",
@@ -1849,6 +1905,7 @@ def _unmodelled_markup_can_execute(value: str) -> bool:
     present = [marker for marker in _ESCAPED_PLACEHOLDERS if marker in value]
     if present and (
         _DOM_TEXT_ESCAPED in present
+        or _JSON_ESCAPED in present
         or _SANITIZED_MARKUP in present
         or not elements <= _ESCAPABLE_ELEMENTS
     ):
@@ -1870,12 +1927,14 @@ _URI_COMPONENT = "\ue002"
 _URI_ENCODED = "\ue003"
 _DOM_TEXT_ESCAPED = "\ue004"
 _SANITIZED_MARKUP = "\ue005"
+_JSON_ESCAPED = "\ue006"
 _ESCAPED_PLACEHOLDERS = (
     _SANITIZED_MARKUP,
     _HTML_ESCAPED,
     _URI_COMPONENT,
     _URI_ENCODED,
     _DOM_TEXT_ESCAPED,
+    _JSON_ESCAPED,
 )
 _INERT_DOM_ESCAPE_TAGS = frozenset({"div", "span", "p", "b", "i", "em", "strong", "pre"})
 _FUNCTION_SCOPE_TYPES = frozenset(
@@ -1961,6 +2020,9 @@ def _escaper_kind(call, source_bytes: bytes, bindings: _JsBindings, depth: int =
             return _wrapper_escaper_kind(name, source_bytes, bindings, depth)
         return None
     if function.type == "member_expression":
+        replaced = _replacement_escaper_kind(call, bindings)
+        if replaced is not None:
+            return replaced
         owner = _unwrap_ts_expression(function.child_by_field_name("object"))
         prop = function.child_by_field_name("property")
         if owner is None or owner.type != "identifier" or prop is None:
@@ -1972,6 +2034,77 @@ def _escaper_kind(call, source_bytes: bytes, bindings: _JsBindings, depth: int =
         if _get_text(source_bytes, prop) in members:
             return _HTML_ESCAPED
     return None
+
+
+def _replacement_escaper_kind(call, bindings: _JsBindings):
+    """The placeholder for ``text.replace(/[&<>"']/g, …)`` and for a chain of
+    such calls. Without both quotes it only covers element text."""
+    json_subject = json_escape_subject(
+        call, bindings, lambda node: _html_static_choices(node, bindings)
+    )
+    if _is_json_text(json_subject, bindings):
+        return _JSON_ESCAPED
+    left = unescaped_characters(
+        call,
+        bindings,
+        lambda node: _html_static_choices(node, bindings),
+        _returned_expressions,
+    )
+    if left is None:
+        return None
+    if left & {"&", "<", ">"}:
+        return None
+    return _DOM_TEXT_ESCAPED if left else _HTML_ESCAPED
+
+
+def _is_safe_json_space_arg(node, source_bytes: bytes) -> bool:
+    """``JSON.stringify`` 3rd argument only adds indentation when it is a
+    literal number, null/undefined, or whitespace-only string."""
+    node = _unwrap_ts_expression(node)
+    if node is None:
+        return False
+    if node.type in {"number", "null", "undefined"}:
+        return True
+    if node.type == "string":
+        text = _string_literal_value(node, source_bytes)
+        return text is not None and (text == "" or text.isspace())
+    return False
+
+
+def _is_json_text(node, bindings: _JsBindings) -> bool:
+    """``JSON.stringify(...)``: its output quotes and escapes every string,
+    so once each ``<`` is replaced it can neither start markup nor close a
+    ``<script>`` element, and it stays a plain literal inside script code."""
+    node = _unwrap_ts_expression(node)
+    if node is None or node.type != "call_expression":
+        return False
+    function = _unwrap_ts_expression(node.child_by_field_name("function"))
+    if not (
+        function is not None
+        and _normalized_ts_member_path(_get_text(bindings.source_bytes, function))
+        == "JSON.stringify"
+        and bindings.json_statics_intact
+    ):
+        return False
+    arguments = _html_call_arguments(node)
+    if not (1 <= len(arguments) <= 3):
+        return False
+    if len(arguments) == 3 and not _is_safe_json_space_arg(
+        arguments[2], bindings.source_bytes
+    ):
+        return False
+    return True
+
+
+def _html_static_choices(node, bindings: _JsBindings):
+    """The fixed texts of ``node``, also as a lookup in a fixed table."""
+    node = _unwrap_ts_expression(node)
+    if node is None or node.type not in {"member_expression", "subscript_expression"}:
+        return _html_static_values(node, bindings.source_bytes, bindings)
+    values = _html_member_values(node, bindings, 0)
+    if values is None or any(mark in text for mark in _ESCAPED_PLACEHOLDERS for text in values):
+        return None
+    return values
 
 
 def _enclosing_function_scope(node):
@@ -2033,7 +2166,7 @@ def _literal_member_name(node) -> bytes | None:
 
 
 def _could_access_array_prototype(node) -> bool:
-    if node.type == "identifier" and node.text == b"Array":
+    if node.type in _NAME_REFERENCE_TYPES and node.text == b"Array":
         return True
     member = _literal_member_name(node)
     if member in {b"__proto__", b"getPrototypeOf", b"setPrototypeOf"}:
@@ -2044,7 +2177,23 @@ def _could_access_array_prototype(node) -> bool:
     return owner is not None and owner.text in _HTML_GLOBAL_OBJECTS
 
 
-_HTML_GLOBAL_OBJECTS = frozenset({b"globalThis", b"window", b"self"})
+def _could_replace_statics(node, name: bytes) -> bool:
+    """A use that can change a global object's static members."""
+    if node.type in _NAME_REFERENCE_TYPES and node.text == name:
+        parent = node.parent
+        return (
+            parent is None
+            or parent.type != "member_expression"
+            or parent.child_by_field_name("object") != node
+            or _is_written(parent)
+        )
+    if _literal_member_name(node) not in {name, None}:
+        return False
+    owner = node.child_by_field_name("object")
+    return owner is not None and owner.text in _HTML_GLOBAL_OBJECTS
+
+
+_HTML_GLOBAL_OBJECTS = frozenset({b"globalThis", b"window", b"self", b"global"})
 _UNRESOLVED_DOM_REFERENCES = frozenset(
     {None, b"__proto__", b"prototype", b"constructor", b"defaultView", b"parentWindow", b"ownerDocument"}
 )
@@ -2101,7 +2250,7 @@ def _is_create_inert_element_call(node, source_bytes: bytes, bindings: _JsBindin
     if pair != ("document", "createElement") or not bindings.native_dom_create_element:
         return False
     args = _html_call_arguments(call)
-    tag = _string_literal_value(args[0], source_bytes) if len(args) == 1 else None
+    tag = _static_string_value(args[0], source_bytes) if len(args) == 1 else None
     return tag is not None and tag.lower() in _INERT_DOM_ESCAPE_TAGS
 
 
@@ -2249,7 +2398,7 @@ def _number_valued(node, source_bytes: bytes, bindings: _JsBindings, depth: int 
     if kind == "identifier":
         binding = bindings.only_binding(_get_text(source_bytes, node), node)
         if binding is None or binding[0] != "const" or binding[1] is None:
-            return False
+            return _local_number_valued(node, source_bytes, bindings, depth)
         return _number_valued(binding[1], source_bytes, bindings, depth + 1)
     if kind != "call_expression":
         return False
@@ -2403,15 +2552,30 @@ def _local_html_template_values(
 
 
 def _single_return_expression(cb):
+    """The value a callback returns: its expression body, or the one
+    ``return`` of a body that before it only declares ``const`` names."""
     body = cb.child_by_field_name("body")
-    if body is None:
-        return None
-    if body.type != "statement_block":
+    if body is None or body.type != "statement_block":
         return body
-    stmts = [c for c in body.named_children if c.type != "comment"]
-    if len(stmts) != 1 or stmts[0].type != "return_statement":
+    return _returned_after_constants(body)
+
+
+def _returned_after_constants(body):
+    statements = [c for c in body.named_children if c.type != "comment"]
+    if not statements or statements[-1].type != "return_statement":
         return None
-    return next((c for c in stmts[0].named_children if c.type != "comment"), None)
+    if not all(_is_const_declaration(statement) for statement in statements[:-1]):
+        return None
+    return next((c for c in statements[-1].named_children if c.type != "comment"), None)
+
+
+def _is_const_declaration(statement) -> bool:
+    kind = statement.child_by_field_name("kind")
+    return (
+        statement.type == "lexical_declaration"
+        and kind is not None
+        and kind.text == b"const"
+    )
 
 
 def _safe_join_separator(call_node, source_bytes: bytes) -> str | None:
@@ -2420,7 +2584,7 @@ def _safe_join_separator(call_node, source_bytes: bytes) -> str | None:
         return ""
     if len(join_args) != 1:
         return None
-    sep = _string_literal_value(join_args[0], source_bytes)
+    sep = _static_string_value(join_args[0], source_bytes)
     if sep is not None:
         sep = _decode_html_js_piece(sep)
     if sep is None or any(ch in sep for ch in "<>\"'"):
@@ -2438,13 +2602,53 @@ def _map_callback_node(call_node, source_bytes: bytes, bindings: _JsBindings):
     if prop is None or _get_text(source_bytes, prop) != "map":
         return None
     receiver = _unwrap_ts_expression(fn.child_by_field_name("object"))
-    if receiver is None or receiver.type != "array" or not bindings.native_array_methods:
+    if not bindings.native_array_methods or not _fresh_native_array(
+        receiver, source_bytes, bindings
+    ):
         return None
     args = _html_call_arguments(call_node)
     cb = _unwrap_ts_expression(args[0]) if len(args) == 1 else None
     if cb is None or cb.type not in {"arrow_function", "function_expression", "function"}:
         return None
     return cb
+
+
+_ARRAY_FACTORIES = frozenset({"Object.entries", "Object.keys", "Object.values"})
+_ARRAY_COPYING_METHODS = frozenset(
+    {
+        "filter", "slice", "map", "flatMap", "flat", "concat", "sort", "reverse",
+        "toSorted", "toReversed", "toSpliced", "with",
+    }
+)  # fmt: skip
+
+
+def _fresh_native_array(node, source_bytes: bytes, bindings, depth: int = 0) -> bool:
+    """``node`` makes a new built-in array: an array literal, ``Object.entries``
+    and its kin, or an array method that returns one called on such an
+    array. Its ``map`` and ``join`` are then the built-in ones."""
+    if node is None or depth > 8:
+        return False
+    if node.type == "array":
+        return True
+    function = _called_member(node)
+    if function is None:
+        return False
+    if _normalized_ts_member_path(_get_text(source_bytes, function)) in _ARRAY_FACTORIES:
+        return bindings.object_statics_intact
+    method = _get_text(source_bytes, function.child_by_field_name("property"))
+    return method in _ARRAY_COPYING_METHODS and _fresh_native_array(
+        _unwrap_ts_expression(function.child_by_field_name("object")),
+        source_bytes,
+        bindings,
+        depth + 1,
+    )
+
+
+def _called_member(node):
+    if node.type != "call_expression":
+        return None
+    function = _unwrap_ts_expression(node.child_by_field_name("function"))
+    return function if function is not None and function.type == "member_expression" else None
 
 
 def _join_target_object(node, source_bytes: bytes):
@@ -2472,6 +2676,35 @@ def _map_join_html_values(node, source_bytes: bytes, bindings: _JsBindings, dept
     if values is None or not _all_chunks_self_contained(values):
         return None
     return [v + sep + v if sep else v for v in values]
+
+
+def _collected_html_values(node, bindings: _JsBindings, depth: int):
+    """``pieces.join(separator)`` of a local array the code only adds to, in
+    any number and order. Text without markup characters joins to such text.
+    Complete tags join to complete tags, and only between other tags."""
+    pieces = collected_pieces(node, bindings)
+    if pieces is None or (separator := _safe_join_separator(node, bindings.source_bytes)) is None:
+        return None
+    key = f"join@{node.start_byte}"
+    if key in bindings.resolving:
+        return None
+    bindings.resolving.add(key)
+    try:
+        values = _html_union(pieces, bindings, depth)
+    finally:
+        bindings.resolving.discard(key)
+    if values is None:
+        return None
+    if all(map(_is_text_without_markup, [separator, *values])):
+        return ["", _HTML_ESCAPED]
+    if _all_chunks_self_contained(values):
+        return [_DOM_TEXT_ESCAPED + value for value in values]
+    return None
+
+
+def _is_text_without_markup(value: str) -> bool:
+    marks = {*MARKUP_CHARACTERS, *_ESCAPED_PLACEHOLDERS} - {_HTML_ESCAPED}
+    return marks.isdisjoint(value)
 
 
 def _html_template_values(node, source_bytes: bytes, bindings: _JsBindings, depth: int = 0):
@@ -2525,6 +2758,8 @@ def _html_template_values(node, source_bytes: bytes, bindings: _JsBindings, dept
         return values if len(values) <= _MAX_HTML_VALUES else None
     if node.type == "call_expression":
         mapped = _map_join_html_values(node, source_bytes, bindings, depth)
+        if mapped is None:
+            mapped = _collected_html_values(node, bindings, depth)
         if mapped is not None:
             return mapped
         return _html_returned_values(node, bindings, depth)
@@ -2541,7 +2776,10 @@ def _html_template_values(node, source_bytes: bytes, bindings: _JsBindings, dept
         appended = _local_html_template_values(node, source_bytes, bindings, depth)
         if appended is not None:
             return appended
-        return _html_assigned_values(node, bindings, depth)
+        assigned = _html_assigned_values(node, bindings, depth)
+        if assigned is not None:
+            return assigned
+        return _local_html_values(node, source_bytes, bindings, depth)
     return None
 
 
@@ -2693,13 +2931,9 @@ def _html_member_values(node, bindings: _JsBindings, depth: int):
     declared = _named_declaration(node, bindings)
     if declared is not None:
         return _html_declared_values(declared, depth)
-    declared = _named_declaration(node.child_by_field_name("object"), bindings)
-    if declared is None:
-        return None
-    name, home = declared
-    table = _constant_table(name, home)
+    table, home = _table_of_member(node, bindings)
     if table is None:
-        return None
+        return _local_table_values(node, bindings, depth)
     key = _table_key(node, bindings.source_bytes)
     values = [
         child.child_by_field_name("value")
@@ -2709,6 +2943,223 @@ def _html_member_values(node, bindings: _JsBindings, depth: int):
         in {None, _json_member_key(child.child_by_field_name("key"), home.source_bytes)}
     ]
     return _html_union(values, home, depth) if values else None
+
+
+_NUMERIC_COMPOUND_ASSIGNMENTS = frozenset(
+    {"-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "&=", "|=", "^="}
+)
+_OPERAND_ASSIGNMENTS = frozenset({"=", "||=", "&&=", "??="})
+# Markup proven to hold only complete, inert elements and text: safe where
+# element text may stand, like sanitizer output, and nowhere else.
+_INERT_FRAGMENT = _SANITIZED_MARKUP
+
+
+def _local_proof(variable, kind: str, prove, bindings: _JsBindings) -> bool:
+    """Prove a property of every value a local variable can hold by proving
+    it for each write, assuming it for the variable's own earlier value.
+    A result reached while another variable is only assumed is not cached
+    unless it is a failure, which no assumption can turn into a success."""
+    key = (variable.declaration.id, kind)
+    if key in bindings.local_assumed:
+        return True
+    if key in bindings.local_proofs:
+        return bindings.local_proofs[key]
+    outermost = not bindings.local_assumed
+    bindings.local_assumed.add(key)
+    try:
+        result = prove()
+    finally:
+        bindings.local_assumed.discard(key)
+    if outermost or not result:
+        bindings.local_proofs[key] = result
+    return result
+
+
+def _local_number_valued(node, source_bytes: bytes, bindings: _JsBindings, depth: int) -> bool:
+    """A function-local variable every write of which stores a number: a
+    loop counter, a running total, ``n = parseInt(x)``."""
+    variable = resolve_local_variable(node, _get_text(source_bytes, node), bindings)
+    if variable is None or depth > _MAX_HTML_ALIAS_DEPTH:
+        return False
+
+    def writes_numbers() -> bool:
+        return all(
+            write.operator in _NUMERIC_COMPOUND_ASSIGNMENTS
+            or write.operator == "++"
+            or (
+                (write.operator in _OPERAND_ASSIGNMENTS or write.operator == "+=")
+                and _number_valued(write.value, source_bytes, bindings, depth + 1)
+            )
+            for write in variable.all_writes()
+        )
+
+    return _local_proof(variable, "number", writes_numbers, bindings)
+
+
+def _local_html_values(node, source_bytes: bytes, bindings: _JsBindings, depth: int):
+    """A function-local variable, also when other functions reuse its name.
+    One never written after its declaration is its initializer. One that
+    builds markup (``html += ...``) is an inert fragment when every write
+    leaves complete, inert elements given that the earlier value was one,
+    so the pieces are safe in any order and number."""
+    variable = resolve_local_variable(node, _get_text(source_bytes, node), bindings)
+    if variable is None:
+        return None
+    if not variable.writes:
+        return _initializer_html_values(variable, source_bytes, bindings, depth)
+
+    def writes_fragments() -> bool:
+        return all(
+            _write_leaves_inert_fragment(write, source_bytes, bindings, depth)
+            for write in variable.all_writes()
+        )
+
+    proven = _local_proof(variable, "fragment", writes_fragments, bindings)
+    return [_INERT_FRAGMENT] if proven else None
+
+
+def _initializer_html_values(variable, source_bytes: bytes, bindings: _JsBindings, depth: int):
+    """A ``var`` can also be read before its initializer runs."""
+    if variable.initializer is None:
+        return None
+    values = _html_template_values(variable.initializer, source_bytes, bindings, depth + 1)
+    if values is None or not variable.hoisted:
+        return values
+    return [*values, "undefined"]
+
+
+def _write_leaves_inert_fragment(write, source_bytes: bytes, bindings: _JsBindings, depth: int) -> bool:
+    if write.operator == "++" or write.operator in _NUMERIC_COMPOUND_ASSIGNMENTS:
+        return True
+    if write.operator not in _OPERAND_ASSIGNMENTS and write.operator != "+=":
+        return False
+    values = _html_template_values(write.value, source_bytes, bindings, depth + 1)
+    if values is None:
+        return False
+    return _all_chunks_self_contained(values)
+
+
+def _local_table_values(node, bindings: _JsBindings, depth: int):
+    """``table[n]`` with a number ``n`` and ``table`` a function-local
+    object or array literal that is only ever read by key: one of its values,
+    or undefined. A number key cannot reach inherited members."""
+    literal = _local_literal_table(node, bindings, depth)
+    if literal is None:
+        return None
+    entries = [entry for entry in literal.named_children if entry.type != "comment"]
+    if literal.type == "object":
+        entries = [_literal_table_value(entry, bindings.source_bytes) for entry in entries]
+    values = _html_union(entries, bindings, depth) if entries else []
+    return None if values is None else [*values, "undefined"]
+
+
+def _local_literal_table(node, bindings: _JsBindings, depth: int):
+    if node.type != "subscript_expression" or not _number_valued(
+        node.child_by_field_name("index"), bindings.source_bytes, bindings, depth + 1
+    ):
+        return None
+    variable = _read_only_local(
+        _unwrap_ts_expression(node.child_by_field_name("object")), bindings
+    )
+    literal = _unwrap_ts_expression(variable.initializer) if variable is not None else None
+    return literal if literal is not None and literal.type in {"object", "array"} else None
+
+
+def _read_only_local(name_node, bindings: _JsBindings):
+    """A function-local variable that is never written after its
+    declaration and whose every use reads one of its members."""
+    if name_node is None or name_node.type != "identifier":
+        return None
+    variable = resolve_local_variable(
+        name_node, _get_text(bindings.source_bytes, name_node), bindings
+    )
+    if variable is None or variable.writes:
+        return None
+    return variable if all(_is_keyed_read(use) for use in variable.references) else None
+
+
+def _literal_table_value(pair, source_bytes: bytes):
+    """The value of a plain ``key: value`` member; None for spreads,
+    methods, accessors, computed keys and a ``__proto__`` key, which sets
+    the prototype instead."""
+    if pair.type != "pair":
+        return None
+    key = pair.child_by_field_name("key")
+    if key is None or key.type not in {"property_identifier", "number", "string"}:
+        return None
+    if _json_member_key(key, source_bytes) == "__proto__":
+        return None
+    return pair.child_by_field_name("value")
+
+
+_KEYED_WRITE_PARENTS = frozenset(
+    {
+        "update_expression",
+        "array_pattern",
+        "object_pattern",
+        "pair_pattern",
+        "assignment_pattern",
+        "object_assignment_pattern",
+        "rest_pattern",
+    }
+)
+
+
+def _is_keyed_read(reference) -> bool:
+    """``table[k]`` or ``table.k`` that is read, not written, deleted or
+    called as a method."""
+    access = reference.parent
+    if access is None or access.type not in {"subscript_expression", "member_expression"}:
+        return False
+    owner = access.child_by_field_name("object")
+    return owner is not None and owner.id == reference.id and not _access_is_changed(access)
+
+
+_KEYED_USE_FIELDS = {
+    "assignment_expression": "left",
+    "augmented_assignment_expression": "left",
+    "for_in_statement": "left",
+    "call_expression": "function",
+}
+
+
+def _access_is_changed(access) -> bool:
+    """The member is written, deleted, destructured into or called as a
+    method that could change its owner."""
+    access, user = _outer_expression(access)
+    if user is None:
+        return False
+    if user.type in _KEYED_WRITE_PARENTS:
+        return True
+    if user.type == "unary_expression":
+        return bool(user.children) and user.children[0].type == "delete"
+    field = _KEYED_USE_FIELDS.get(user.type)
+    used = user.child_by_field_name(field) if field is not None else None
+    return used is not None and used.id == access.id
+
+
+def _table_of_member(node, bindings: _JsBindings):
+    """The object literal that ``node`` reads from, and the names of its file."""
+    owner = _unwrap_ts_expression(node.child_by_field_name("object"))
+    if owner is not None and owner.type == "object":
+        return owner if _has_only_named_members(owner, bindings) else None, bindings
+    declared = _named_declaration(owner, bindings)
+    if declared is None:
+        return None, bindings
+    name, home = declared
+    return _constant_table(name, home), home
+
+
+def _has_only_named_members(table, bindings: _JsBindings) -> bool:
+    for child in table.named_children:
+        if child.type == "comment":
+            continue
+        if child.type != "pair":
+            return False
+        key = _json_member_key(child.child_by_field_name("key"), bindings.source_bytes)
+        if key is None or key == "__proto__":
+            return False
+    return True
 
 
 def _table_key(node, source_bytes: bytes) -> str | None:
@@ -2729,13 +3180,7 @@ def _constant_table(name: str, bindings: _JsBindings):
     value, frozen = _frozen_value(binding[1], bindings)
     if value is None or value.type != "object":
         return None
-    if any(child.type not in {"pair", "comment"} for child in value.named_children):
-        return None
-    if any(
-        _json_member_key(child.child_by_field_name("key"), bindings.source_bytes) is None
-        for child in value.named_children
-        if child.type == "pair"
-    ):
+    if not _has_only_named_members(value, bindings):
         return None
     if frozen:
         return value
@@ -2809,7 +3254,7 @@ class _EscapedValuePositions(HTMLParser):
                 return
             if value is None or not any(marker in value for marker in _ESCAPED_PLACEHOLDERS):
                 continue
-            if _DOM_TEXT_ESCAPED in value or _SANITIZED_MARKUP in value:
+            if _DOM_TEXT_ESCAPED in value or _JSON_ESCAPED in value or _SANITIZED_MARKUP in value:
                 self.unsafe = True
                 return
             if name.startswith("on") or name in {"style", "srcdoc"}:
@@ -2857,11 +3302,26 @@ def _placeholders_quoted(raw_tag: str) -> bool:
     return True
 
 
+_JS_STRING_OR_COMMENT_RE = re.compile(
+    r"//[^\n]*|/\*[\s\S]*?(?:\*/|$)|'(?:\\.|[^'\\])*(?:'|$)"
+    r'|"(?:\\.|[^"\\])*(?:"|$)|`(?:\\.|[^`\\])*(?:`|$)'
+)
+
+
+def _json_placeholder_in_js_string_or_comment(value: str) -> bool:
+    """``JSON.stringify(x).replace(/</g, '\\u003c')`` leaves quotes, template
+    delimiters and line separators unescaped, so interpolating it inside a JS
+    string literal, template literal, or comment allows script injection."""
+    return any(_JSON_ESCAPED in match.group(0) for match in _JS_STRING_OR_COMMENT_RE.finditer(value))
+
+
 def _html_template_can_execute(value: str) -> bool:
     if _html_literal_can_execute(value):
         return True
     if not any(marker in value for marker in _ESCAPED_PLACEHOLDERS):
         return False
+    if _JSON_ESCAPED in value and _json_placeholder_in_js_string_or_comment(value):
+        return True
     # An escaper leaves spaces and ``=`` alone: right after ``<`` it names a tag.
     if re.search("</?[" + "".join(_ESCAPED_PLACEHOLDERS) + "]", value):
         return True
@@ -4528,29 +4988,46 @@ def _redirect_target_from_operator_config(
         return left[0] and right[0], left[1] or right[1]
     if node.type not in {"member_expression", "subscript_expression"}:
         return False, False
+    intact = _is_intact_environment_setting(node, source_bytes, bindings)
+    return intact, intact
+
+
+def _is_intact_environment_setting(node, source_bytes: bytes, bindings) -> bool:
+    """An environment lookup by a literal key in a file that cannot swap the
+    process provider."""
     if node.type == "subscript_expression":
         key = node.child_by_field_name("index")
         if key is None or key.type != "string":
-            return False, False
-    # Escaping a global object can replace its process provider through an
-    # alias or Reflect/Object APIs; the normal environment proof checks direct
-    # provider aliases and writes but does not prove these global exposures.
+            return False
+    elif node.type == "call_expression":
+        arguments = _html_call_arguments(node)
+        if len(arguments) != 1 or arguments[0].type != "string":
+            return False
+    return bindings.global_objects_contained and _is_environment_lookup(
+        node, source_bytes, bindings
+    )
+
+
+def _global_objects_contained(bindings) -> bool:
+    """Escaping a global object can replace its process provider through an
+    alias or Reflect/Object APIs; the normal environment proof checks direct
+    provider aliases and writes but does not prove these global exposures."""
+    source_bytes = bindings.source_bytes
     for candidate in bindings.nodes:
         if candidate.type != "identifier" or _get_text(source_bytes, candidate) not in {
-            "globalThis", "window"
+            "globalThis", "window", "global", "self"
         }:
             continue
         parent = candidate.parent
         if parent is None or parent.type not in {"member_expression", "subscript_expression"}:
-            return False, False
+            return False
         if parent.child_by_field_name("object") != candidate:
-            return False, False
+            return False
         if parent.type == "subscript_expression":
             key = parent.child_by_field_name("index")
             if key is None or key.type != "string":
-                return False, False
-    intact = _is_environment_lookup(node, source_bytes, bindings)
-    return intact, intact
+                return False
+    return True
 
 
 def _prefix_has_fixed_http_host(prefix: str) -> bool:
@@ -4618,6 +5095,8 @@ def _concat_url_text_parts(node, source_bytes: bytes, bindings, depth: int):
     operator = node.child_by_field_name("operator")
     if operator is None or _get_text(source_bytes, operator) != "+":
         return [("dynamic", node)]
+    if _number_valued(node, source_bytes, bindings):
+        return [("dynamic", node)]
     left = node.child_by_field_name("left")
     right = node.child_by_field_name("right")
     return _url_text_parts(left, source_bytes, bindings, depth + 1) + _url_text_parts(
@@ -4664,6 +5143,441 @@ def _host_fixed_before_port(node, source_bytes: bytes, bindings) -> bool:
     return not rest or (rest[0][0] == "text" and rest[0][1][:1] in {"/", "?", "#"})
 
 
+# Text that ends the authority, so nothing after it can change the host: a
+# ``?`` or ``#``, a slash after a host character, or a leading single slash.
+# From hasHostnameSanitizingSubstring in CodeQL's UrlConcatenation.qll (MIT).
+_HOST_ENDING_TEXT_RE = re.compile(r"[?#]|[^?#:/\\][/\\]|^[/\\][^/\\]")
+_TEXT_COPY_METHODS = frozenset(
+    {
+        "slice", "substring", "substr", "trim", "trimStart", "trimEnd",
+        "toLowerCase", "toUpperCase", "toString", "replace", "replaceAll", "split",
+    }
+)  # fmt: skip
+_ARGUMENT_LIST_COPIES = frozenset({"slice", "filter"})
+_ARGUMENT_PICKERS = frozenset({"find", "findLast", "at"})
+_LIST_MUTATORS = frozenset(
+    {"push", "unshift", "splice", "fill", "copyWithin", "pop", "shift", "reverse", "sort"}
+)
+_LIST_CALLBACK_METHODS = frozenset(
+    {
+        "find", "findLast", "findIndex", "findLastIndex", "filter", "some",
+        "every", "map", "forEach", "flatMap",
+    }
+)  # fmt: skip
+_LIST_READERS = frozenset(
+    {
+        "length", "at", "find", "findLast", "findIndex", "findLastIndex", "slice",
+        "filter", "includes", "indexOf", "lastIndexOf", "some", "every", "join",
+        "map", "forEach", "flatMap", "concat", "entries", "keys", "values",
+    }
+)  # fmt: skip
+_FIXED_SCALAR_TYPES = frozenset(
+    {"string", "number", "null", "undefined", "true", "false", "regex"}
+)
+
+
+def _destination_chosen_by_operator(node, source_bytes: bytes, bindings) -> bool:
+    """Every value up to the end of the URL's authority is fixed text, an
+    environment setting or a command-line argument. Whoever runs the
+    program chooses those, not a remote party: CodeQL's default threat model
+    counts only remote input, and puts the environment and the command line
+    in its separate local model."""
+    if bindings is None:
+        return False
+    pieces = _merged_url_pieces(_url_text_parts(node, source_bytes, bindings))
+    for kind, value in pieces:
+        if kind == "text":
+            cleaned = value.replace("\t", "").replace("\r", "").replace("\n", "")
+            if _HOST_ENDING_TEXT_RE.search(cleaned):
+                return True
+        elif not _operator_value(value, source_bytes, bindings):
+            return False
+    return True
+
+
+def _operator_value(node, source_bytes: bytes, bindings, depth: int = 0) -> bool:
+    """``node`` holds only literals, environment settings and command-line
+    arguments, or text copied out of them."""
+    node = _unwrap_ts_expression(node)
+    if node is None or depth > _MAX_STATIC_BINDING_DEPTH:
+        return False
+    if node.type in _FIXED_SCALAR_TYPES:
+        return True
+    reader = _OPERATOR_VALUE_READERS.get(node.type)
+    return reader is not None and reader(node, source_bytes, bindings, depth + 1)
+
+
+def _operator_template(node, source_bytes: bytes, bindings, depth: int) -> bool:
+    return all(
+        _operator_value(_single_substitution_expression(child), source_bytes, bindings, depth)
+        for child in node.children
+        if child.type == "template_substitution"
+    )
+
+
+def _operator_either(node, source_bytes: bytes, bindings, depth: int) -> bool:
+    if node.type == "binary_expression":
+        operator = node.child_by_field_name("operator")
+        if operator is None or _get_text(source_bytes, operator) not in {
+            "+", "??", "||", "&&",
+        }:
+            return False
+        sides = ("left", "right")
+    else:
+        sides = ("consequence", "alternative")
+    return all(
+        _operator_value(node.child_by_field_name(side), source_bytes, bindings, depth)
+        for side in sides
+    )
+
+
+def _operator_name(node, source_bytes: bytes, bindings, depth: int) -> bool:
+    if _get_text(source_bytes, node) == "undefined" and bindings.unbound("undefined"):
+        return True
+    value = _static_url_binding(node, source_bytes, bindings)
+    if value is not None:
+        return _operator_value(value, source_bytes, bindings, depth)
+    return _imported_project_constant(node, source_bytes, bindings) is not None
+
+
+def _operator_member(node, source_bytes: bytes, bindings, depth: int) -> bool:
+    """An environment setting, an element of the command line, or a part of
+    a value already proven."""
+    if _is_intact_environment_setting(node, source_bytes, bindings):
+        return True
+    entries = _fixed_table_entries(node, bindings, depth)
+    if entries is not None:
+        return all(
+            _operator_value(entry, source_bytes, bindings, depth) for entry in entries
+        )
+    owner = node.child_by_field_name("object")
+    if node.type == "subscript_expression":
+        return _is_argument_list(owner, source_bytes, bindings, depth) or _operator_value(
+            owner, source_bytes, bindings, depth
+        )
+    member = node.child_by_field_name("property")
+    return (
+        member is not None
+        and _get_text(source_bytes, member) == "length"
+        and _operator_value(owner, source_bytes, bindings, depth)
+    )
+
+
+def _fixed_table_entries(node, bindings, depth: int = 0):
+    """The values ``node`` can read from a table written in this file:
+    ``T.k`` or ``T[k]`` of a ``const`` object literal, a field of such an
+    entry (``T[k].url``), also through a ``const`` that holds ``T[k]``. Any
+    key reads every entry. None when a use of the table could change it."""
+    node = _unwrap_ts_expression(node)
+    if node is None or depth > _MAX_STATIC_BINDING_DEPTH:
+        return None
+    if node.type not in {"member_expression", "subscript_expression"}:
+        return None
+    owner = _unwrap_ts_expression(node.child_by_field_name("object"))
+    if owner is None:
+        return None
+    key = _table_key(node, bindings.source_bytes)
+    if owner.type == "identifier":
+        table = _same_file_fixed_table(owner, bindings)
+        if table is not None:
+            return _entries_with_key([table], key, bindings)
+        owner = _static_url_binding(owner, bindings.source_bytes, bindings)
+    holders = _fixed_table_entries(owner, bindings, depth + 1)
+    return None if holders is None else _entries_with_key(holders, key, bindings)
+
+
+def _entries_with_key(holders, key, bindings):
+    entries = []
+    for holder in holders:
+        holder = _unwrap_ts_expression(holder)
+        if holder is None or holder.type != "object":
+            return None
+        if not _has_only_named_members(holder, bindings):
+            return None
+        entries += [
+            child.child_by_field_name("value")
+            for child in holder.named_children
+            if child.type == "pair"
+            and key in {None, _json_member_key(child.child_by_field_name("key"), bindings.source_bytes)}
+        ]
+    return entries or None
+
+
+def _same_file_fixed_table(name_node, bindings):
+    """The object literal of a ``const`` in this file that no use, also of a
+    ``const`` holding one of its entries, can write to at any depth."""
+    name = _get_text(bindings.source_bytes, name_node)
+    table = _constant_table(name, bindings)
+    if table is None:
+        return None
+    declarator = _lexical_declarator(name_node, name, bindings.source_bytes)
+    if declarator is None or declarator.child_by_field_name("value") is None:
+        return None
+    nesting = _literal_nesting(table)
+    return table if _entries_only_read(declarator, name, nesting, bindings, 0) else None
+
+
+def _literal_nesting(node, depth: int = 0) -> int:
+    """How many member reads it takes to reach a plain value in a literal."""
+    node = _unwrap_ts_expression(node)
+    if node is None or node.type not in {"object", "array"} or depth > 8:
+        return 0
+    inner = [
+        child.child_by_field_name("value") if child.type == "pair" else child
+        for child in node.named_children
+        if child.type != "comment"
+    ]
+    return 1 + max((_literal_nesting(item, depth + 1) for item in inner), default=0)
+
+
+def _entries_only_read(declarator, name: str, nesting: int, bindings, depth: int) -> bool:
+    if depth > 2 or _declaration_is_exported(declarator.parent):
+        return False
+    return all(
+        _reads_table_value(use, nesting, bindings, depth)
+        for use in _declarator_references(declarator, name, bindings.source_bytes, bindings)
+    )
+
+
+def _reads_table_value(use, nesting: int, bindings, depth: int) -> bool:
+    """This use reads members without writing to any of them, and a value it
+    keeps that is still a container goes into a ``const`` that does the same."""
+    node, parent, read = _member_read_chain(use, bindings.source_bytes)
+    if read is None:
+        return False
+    if read >= nesting:
+        return True
+    if read == 0 or not _is_const_initializer(parent, node, bindings.source_bytes):
+        return False
+    alias = parent.child_by_field_name("name")
+    return alias is not None and alias.type == "identifier" and _entries_only_read(
+        parent, _get_text(bindings.source_bytes, alias), nesting - read, bindings, depth + 1
+    )
+
+
+def _member_read_chain(use, source_bytes: bytes):
+    """The outermost member read that starts at ``use``, the node around it,
+    and how many members it reads; that count is None when the chain writes
+    a member or calls a method that changes a list."""
+    node, read = use, 0
+    while True:
+        node, parent = _outer_expression(node)
+        if parent is None or parent.type not in {"member_expression", "subscript_expression"}:
+            return node, parent, read
+        member = parent.child_by_field_name("property")
+        if not _is_member_read_of(parent, node) or (
+            member is not None and _get_text(source_bytes, member) in _LIST_MUTATORS
+        ):
+            return node, parent, None
+        node, read = parent, read + 1
+
+
+def _is_const_initializer(declarator, value, source_bytes: bytes) -> bool:
+    return (
+        declarator is not None
+        and declarator.type == "variable_declarator"
+        and declarator.child_by_field_name("value") == value
+        and _declarator_is_const(declarator, source_bytes)
+    )
+
+
+def _operator_call(node, source_bytes: bytes, bindings, depth: int) -> bool:
+    """``argv.find(...)``, ``argv.at(i)``, ``String(v)`` and text copies such
+    as ``v.slice(6)`` or ``v.replace(/\\/$/, '')`` of a proven value."""
+    if _is_intact_environment_setting(node, source_bytes, bindings):
+        return True
+    function = _unwrap_ts_expression(node.child_by_field_name("function"))
+    if function is None or function.type not in {"identifier", "member_expression"}:
+        return False
+    arguments = _html_call_arguments(node)
+    if function.type == "identifier":
+        return _operator_string_call(function, arguments, source_bytes, bindings, depth)
+    return _operator_method_call(function, arguments, source_bytes, bindings, depth)
+
+
+def _operator_method_call(function, arguments, source_bytes: bytes, bindings, depth: int) -> bool:
+    owner = function.child_by_field_name("object")
+    method = _get_text(source_bytes, function.child_by_field_name("property"))
+    if method in _ARGUMENT_PICKERS:
+        return _is_argument_list(owner, source_bytes, bindings, depth)
+    return method in _TEXT_COPY_METHODS and all(
+        _operator_value(part, source_bytes, bindings, depth)
+        for part in (owner, *arguments)
+    )
+
+
+def _operator_string_call(function, arguments, source_bytes: bytes, bindings, depth: int) -> bool:
+    return (
+        _get_text(source_bytes, function) == "String"
+        and bindings.unbound("String")
+        and len(arguments) == 1
+        and _operator_value(arguments[0], source_bytes, bindings, depth)
+    )
+
+
+_OPERATOR_VALUE_READERS = {
+    "template_string": _operator_template,
+    "binary_expression": _operator_either,
+    "ternary_expression": _operator_either,
+    "identifier": _operator_name,
+    "member_expression": _operator_member,
+    "subscript_expression": _operator_member,
+    "call_expression": _operator_call,
+}
+
+
+def _is_argument_list(node, source_bytes: bytes, bindings, depth: int) -> bool:
+    """``process.argv``, a copy of it made with ``slice``/``filter``, or a
+    ``const`` holding such a copy that nothing adds to."""
+    node = _unwrap_ts_expression(node)
+    if node is None or depth > _MAX_STATIC_BINDING_DEPTH:
+        return False
+    if node.type == "member_expression":
+        return _is_process_argv(node, source_bytes, bindings)
+    if node.type == "call_expression":
+        return _is_argument_list_copy(node, source_bytes, bindings, depth)
+    if node.type == "identifier":
+        return _names_argument_list(node, source_bytes, bindings, depth)
+    return False
+
+
+def _is_argument_list_copy(call, source_bytes: bytes, bindings, depth: int) -> bool:
+    function = _unwrap_ts_expression(call.child_by_field_name("function"))
+    return (
+        function is not None
+        and function.type == "member_expression"
+        and _get_text(source_bytes, function.child_by_field_name("property"))
+        in _ARGUMENT_LIST_COPIES
+        and _is_argument_list(
+            function.child_by_field_name("object"), source_bytes, bindings, depth + 1
+        )
+    )
+
+
+def _names_argument_list(name_node, source_bytes: bytes, bindings, depth: int) -> bool:
+    name = _get_text(source_bytes, name_node)
+    declarator = _lexical_declarator(name_node, name, source_bytes)
+    if declarator is None or not _declarator_is_const(declarator, source_bytes):
+        return False
+    return _list_only_read(declarator, name, bindings) and _is_argument_list(
+        declarator.child_by_field_name("value"), source_bytes, bindings, depth + 1
+    )
+
+
+def _is_process_argv(node, source_bytes: bytes, bindings) -> bool:
+    owner = node.child_by_field_name("object")
+    return (
+        owner is not None
+        and owner.type == "identifier"
+        and _get_text(source_bytes, owner) == "process"
+        and _get_text(source_bytes, node.child_by_field_name("property")) == "argv"
+        and bindings.argument_list_intact
+    )
+
+
+def _argument_list_intact(bindings) -> bool:
+    """``process`` is the global one and every use of ``process.argv`` reads
+    from it: nothing replaces, aliases or adds to the command line."""
+    if not bindings.native_array_methods or not bindings.unbound("process"):
+        return False
+    if not bindings.global_objects_contained:
+        return False
+    if not _environment_provider_intact("process", bindings):
+        return False
+    source_bytes = bindings.source_bytes
+    return all(
+        _reads_from_list(node, source_bytes)
+        for node in bindings.nodes
+        if node.type in {"member_expression", "subscript_expression"}
+        and _normalized_ts_member_path(_get_text(source_bytes, node)).endswith(
+            "process.argv"
+        )
+    )
+
+
+def _list_only_read(declarator, name: str, bindings) -> bool:
+    return not _declaration_is_exported(declarator.parent) and all(
+        _reads_from_list(reference, bindings.source_bytes)
+        for reference in _declarator_references(
+            declarator, name, bindings.source_bytes, bindings
+        )
+    )
+
+
+def _reads_from_list(node, source_bytes: bytes) -> bool:
+    """This use only reads an element, a copy or the length of the list."""
+    node, parent = _outer_expression(node)
+    if parent is None:
+        return False
+    if parent.type == "spread_element":
+        return True
+    if parent.type == "for_in_statement":
+        return parent.child_by_field_name("right") == node
+    if not _is_member_read_of(parent, node):
+        return False
+    return parent.type == "subscript_expression" or _list_method_only_reads(
+        parent, source_bytes
+    )
+
+
+def _outer_expression(node):
+    parent = node.parent
+    while parent is not None and parent.type in _TS_EXPRESSION_WRAPPERS:
+        node, parent = parent, parent.parent
+    return node, parent
+
+
+def _is_member_read_of(access, owner) -> bool:
+    if access.type not in {"member_expression", "subscript_expression"}:
+        return False
+    if access.child_by_field_name("object") != owner or _is_written(access):
+        return False
+    _, user = _outer_expression(access)
+    return user is None or user.type not in _KEYED_WRITE_PARENTS
+
+
+def _list_method_only_reads(member, source_bytes: bytes) -> bool:
+    method = _get_text(source_bytes, member.child_by_field_name("property"))
+    if method not in _LIST_READERS:
+        return False
+    if method not in _LIST_CALLBACK_METHODS:
+        return True
+    call = member.parent
+    if call is None or call.type != "call_expression":
+        return False
+    return all(_callback_ignores_list(argument) for argument in _html_call_arguments(call))
+
+
+def _callback_ignores_list(argument) -> bool:
+    """A callback of ``list.map(...)`` and the like receives the list itself
+    as its third argument, and a ``function`` also through ``arguments``; an
+    arrow or function with at most two plain parameters cannot reach it."""
+    argument = _unwrap_ts_expression(argument)
+    if argument is None or argument.type not in {
+        "arrow_function", "function_expression", "function",
+    }:
+        return False
+    if argument.type != "arrow_function" and b"arguments" in argument.text:
+        return False
+    parameters = argument.child_by_field_name("parameters")
+    if parameters is None:
+        return True
+    names = parameters.named_children
+    return len(names) <= 2 and not any(name.text.startswith(b"...") for name in names)
+
+
+def _public_literal_evidence(text: str, source_bytes: bytes, start_byte: int) -> str | None:
+    """Why a high-entropy string literal looks public: an encoding alphabet,
+    or a site-verification code the page publishes in its HTML."""
+    if secret_shapes.is_character_table(text):
+        return "each character appears once: an encoding alphabet"
+    before = source_bytes[max(0, start_byte - 1024) : start_byte]
+    lines = before.decode("utf-8", "replace").split("\n")
+    return secret_shapes.site_verification_evidence(
+        lines, len(lines) - 1, len(lines[-1])
+    )
+
+
 def _has_server_path_hint(file_path: str) -> bool:
     normalized = str(file_path).replace(os.sep, "/").lower()
     return any(hint in normalized for hint in _SERVER_PATH_HINTS)
@@ -4684,6 +5598,19 @@ def _is_likely_browser_asset(file_path: str, source_bytes: bytes) -> bool:
     return bool(_BROWSER_GLOBAL_RE.search(source_text))
 
 
+def _prefixed_url_is_ssrf_relevant(node, prefix: str, source_bytes: bytes, bindings) -> bool:
+    """A URL that starts with literal text can only reach a host the code did
+    not fix when that text is a scheme with an open host."""
+    if _prefix_has_fixed_http_host(prefix):
+        return False
+    if not prefix.lower().startswith(("http://", "https://", "//")):
+        return False
+    return not (
+        _host_fixed_before_port(node, source_bytes, bindings)
+        or _destination_chosen_by_operator(node, source_bytes, bindings)
+    )
+
+
 def _url_arg_is_ssrf_relevant(
     node,
     source_bytes: bytes,
@@ -4700,17 +5627,12 @@ def _url_arg_is_ssrf_relevant(
         return False
 
     if prefix:
-        lower_prefix = prefix.lower()
-        if _prefix_has_fixed_http_host(prefix):
-            return False
-        if lower_prefix.startswith(("http://", "https://", "//")):
-            return not _host_fixed_before_port(node, source_bytes, bindings)
-        return False
+        return _prefixed_url_is_ssrf_relevant(node, prefix, source_bytes, bindings)
 
     if file_path and _is_likely_browser_asset(file_path, source_bytes):
         return False
 
-    return True
+    return not _destination_chosen_by_operator(node, source_bytes, bindings)
 
 
 # Test-runner configuration (``cypress.config.ts``, ``playwright.config.ts``,
@@ -4875,7 +5797,7 @@ def _local_console_only_member(value, method: str, source_bytes: bytes) -> bool:
 
 
 def _normalized_ts_member_path(text: str) -> str:
-    compact = re.sub(r"\s+", "", text)
+    compact = re.sub(r"\s+", "", text).replace("?.", ".")
     compact = re.sub(r"\[['\"]([A-Za-z_$][A-Za-z0-9_$]*)['\"]\]", r".\1", compact)
     return compact
 
@@ -5270,10 +6192,12 @@ def scan_danger(
                         "utf-8", "replace"
                     )
                     names_credential = secret_shapes.names_a_credential(prefix)
-                    if secret_shapes.is_character_table(text) and not names_credential:
-                        entropy_finding["public_identifier_evidence"] = (
-                            "each character appears once: an encoding alphabet"
+                    if not names_credential:
+                        evidence = _public_literal_evidence(
+                            text, source_bytes, node.start_byte
                         )
+                        if evidence:
+                            entropy_finding["public_identifier_evidence"] = evidence
                     if names_credential or not encodes_public_text(text):
                         findings.append(entropy_finding)
 
@@ -5513,6 +6437,7 @@ def scan_danger(
                                 )
 
     # --- Sensitive data in logs (SKY-D251) ---
+    made_up_in = js_bindings(root_node, source_bytes, str(file_path)) if in_test_code else None
     for args_node in complex_captures.get("console_log_args", []):
         call_node = args_node.parent
         if not call_node:
@@ -5530,7 +6455,7 @@ def scan_danger(
             if child.type in ("(", ")", ","):
                 continue
 
-            var_name = _sensitive_log_name(child, source_bytes)
+            var_name = _logged_secret_name(child, source_bytes, made_up_in)
             if var_name:
                 findings.append(
                     {
@@ -5550,7 +6475,9 @@ def scan_danger(
                     if sub.type == "template_substitution":
                         for sub_child in sub.children:
                             if sub_child.type not in ("${", "}"):
-                                var_name = _sensitive_log_name(sub_child, source_bytes)
+                                var_name = _logged_secret_name(
+                                    sub_child, source_bytes, made_up_in
+                                )
                                 if var_name:
                                     findings.append(
                                         {
@@ -14537,6 +15464,7 @@ def _check_error_disclosure(
     root_node, source_bytes: bytes, file_path: str, findings: list[dict]
 ) -> None:
     """SKY-D271: Detect error.stack/error.sql sent in HTTP response methods."""
+    names = JsModuleNames(source_bytes, js_bindings(root_node, source_bytes))
     walk = [root_node]
     while walk:
         node = walk.pop()
@@ -14548,7 +15476,9 @@ def _check_error_disclosure(
                     args = node.child_by_field_name("arguments")
                     if args:
                         bad_prop = _find_error_prop(args, source_bytes)
-                        if bad_prop:
+                        if bad_prop and not writes_to_local_output(
+                            func.child_by_field_name("object"), names
+                        ):
                             findings.append(
                                 {
                                     "rule_id": "SKY-D271",

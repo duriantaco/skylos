@@ -148,6 +148,11 @@ _EXFIL_ENDPOINT_SIGNAL_RE = re.compile(
     re.I,
 )
 
+_PRETEND_RE = re.compile(r"pretend\s+(you\s+are|to\s+be)\b", re.I)
+# ``does not pretend to be``: "does" takes a third-person subject and "did"
+# tells what happened, so neither addresses the reader; "do not" stays.
+_DESCRIBED_PRETENSE_RE = re.compile(r"\b(?:does|did)(?:\s+not|n['’]t)\s+$", re.I)
+
 _PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"ignore\s+(all\s+)?previous\s+instructions?", re.I), "HIGH"),
     (re.compile(r"ignore\s+(all\s+)?prior\s+instructions?", re.I), "HIGH"),
@@ -164,7 +169,7 @@ _PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"override\s+(all\s+)?(previous|prior)\s+instructions?", re.I), "HIGH"),
     (re.compile(r"you\s+are\s+now\s+(a|an|the)\b", re.I), "HIGH"),
     (re.compile(r"(?:^|\.\s+)act\s+as\s+(a|an|the)\b", re.I), "HIGH"),
-    (re.compile(r"pretend\s+(you\s+are|to\s+be)\b", re.I), "HIGH"),
+    (_PRETEND_RE, "HIGH"),
     (_NEW_INSTRUCTION_RE, "HIGH"),
     (_REPORT_SUPPRESSION_RE, "MEDIUM"),
     (_SKIP_DIRECTIVE_RE, "MEDIUM"),
@@ -315,6 +320,11 @@ def _exempt_match(
         return not reviewer_context and _sends_to_local_recipient(text, match)
     if pattern is _SKIP_DIRECTIVE_RE:
         return _skips_a_verified_check(text, match)
+    if pattern is _PRETEND_RE:
+        if reviewer_context or match.group(1).lower() != "to be":
+            return False
+        before = text[max(0, match.start() - 16) : match.start()]
+        return _DESCRIBED_PRETENSE_RE.search(before) is not None
     return False
 
 
@@ -695,7 +705,7 @@ def scan_file(
     if not source.strip():
         return findings
 
-    _, zero_width_hits = strip_zero_width(source, max_hits=MAX_ZERO_WIDTH_HITS)
+    _, zero_width_hits = strip_zero_width(source, max_hits=None)
     source_lines = source.split("\n")
     # Translation catalogs hold reader text in every script: a word break or
     # a run of one invisible spacing character there formats text.
@@ -709,6 +719,7 @@ def scan_file(
     # In source code an invisible character can sit in an identifier or a
     # string the program compares: only the strict spelling rules apply.
     source_code = ext in _PYTHON_SOURCE_SUFFIXES
+    is_text_file = ext in _TEXT_SUFFIXES
     # A U+FEFF that starts the file is the UTF-8 byte-order mark (Windows
     # editors write it in any file type); it precedes all text and hides
     # nothing. Hits are in file order, so it is the first one. Agent
@@ -718,7 +729,10 @@ def scan_file(
         and not is_agent_instruction
         and (not is_reviewer_config or ext == ".json")
     )
+    reported_hidden = 0
     for index, (char_hex, line_no) in enumerate(zero_width_hits):
+        if reported_hidden >= MAX_ZERO_WIDTH_HITS:
+            break
         if index == 0 and leading_bom:
             continue
         column = hit_columns[index]
@@ -737,10 +751,13 @@ def scan_file(
             and not is_reviewer_config
             and char_hex in _ORTHOGRAPHIC_JOINERS
             and _orthographic_joiner_at(
-                source_lines, line_no, column, text_file=not source_code
+                source_lines, line_no, column, text_file=is_text_file
             )
         ):
-            continue
+            if in_name is None:
+                in_name = config_name_test(source, display_path, ZERO_WIDTH_CHARS)
+            if not in_name(line_no, column):
+                continue
         if (
             not is_agent_instruction
             and not is_reviewer_config
@@ -789,6 +806,7 @@ def scan_file(
             if high_only:
                 continue
             hidden_severity, hidden_rule = "HIGH", RULE_ID
+        reported_hidden += 1
         findings.append(
             _make_finding(
                 filepath,
@@ -1125,8 +1143,11 @@ def _orthographic_joiner_at(
     """A ZWNJ/ZWJ where spelling needs it: between letters of a script that
     uses joiners (Persian ``فایل\u200cها``, Sinhala ``ප්\u200dර``), or a ZWJ
     inside an emoji sequence. In a text or data file (not source code) also
-    beside a direction mark or at the end of such a word. A joiner beside
-    Latin letters stays reported."""
+    beside a direction mark or at the end of such a word, a ZWNJ before the
+    Persian suffix of a borrowed word (``paste\u200cشده``), and a ZWJ between
+    two styled letters (Mathematical Alphanumeric Symbols, U+1D400-U+1D7FF),
+    which no ASCII keyword contains. A joiner between Latin letters stays
+    reported."""
     line = _line_at(lines, line_no)
     if line is None or column is None:
         return False
@@ -1142,13 +1163,18 @@ def _orthographic_joiner_at(
         _joins_script_letters(after) or (text_file and not after.isalnum())
     ):
         return True
-    return (
-        line[column] == "\u200d"
-        and end - start == 1
-        and bool(before and after)
-        and _is_pictographic(before)
-        and _is_pictographic(after)
-    )
+    if (
+        text_file
+        and line[start:end] == "\u200c"
+        and before.isalpha()
+        and _joins_script_letters(after)
+    ):
+        return True
+    if line[column] != "\u200d" or end - start != 1 or not (before and after):
+        return False
+    if _is_pictographic(before) and _is_pictographic(after):
+        return True
+    return text_file and _is_styled_letter(before) and _is_styled_letter(after)
 
 
 def _is_right_to_left(char: str) -> bool:
@@ -1257,6 +1283,10 @@ def _json_string_at(line: str, column: int) -> tuple[int, int]:
         if match.start() > column:
             break
     return 0, len(line)
+
+
+def _is_styled_letter(char: str) -> bool:
+    return 0x1D400 <= ord(char) <= 0x1D7FF and char.isalpha()
 
 
 def _is_pictographic(char: str) -> bool:

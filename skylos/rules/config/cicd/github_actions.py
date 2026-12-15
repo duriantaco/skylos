@@ -14,7 +14,10 @@ from typing import Any
 from skylos.core.safe_cache_io import read_project_text_no_symlink, read_text_no_symlink
 from skylos.rules.config.cicd.env_file_values import (
     echo_writes_fixed_text,
+    fixed_environment,
     fixed_variables,
+    group_writes_fixed_text,
+    with_fixed_expressions,
 )
 from skylos.rules.config.cicd.forge_workflow_paths import compatible_workflow_platform
 from skylos.rules.config.cicd.install_scripts import (
@@ -23,9 +26,20 @@ from skylos.rules.config.cicd.install_scripts import (
     pnpm_setup_major,
     runs_dependency_scripts,
 )
+from skylos.rules.config.cicd.job_privileges import (
+    job_has_nothing_to_take,
+    later_steps_hold_the_job_token,
+)
+from skylos.rules.config.cicd.pinned_versions import with_fixed_versions
 from skylos.rules.config.cicd.release_context import has_release_context
-from skylos.rules.config.cicd.runner_labels import runner_may_be_self_hosted
-from skylos.rules.config.cicd.template_injection import interpolates_untrusted
+from skylos.rules.config.cicd.runner_labels import (
+    runner_is_github_hosted,
+    runner_may_be_self_hosted,
+)
+from skylos.rules.config.cicd.template_injection import (
+    interpolates_untrusted,
+    workflow_triggers,
+)
 from skylos.rules.config.cicd.workflow_references import (
     local_action_reference,
     local_workflow_reference,
@@ -34,6 +48,7 @@ from skylos.rules.config.cicd.yaml_source import YamlSource, load_yaml_with_loca
 from skylos.rules.config.findings import config_finding
 from skylos.security.command_guard import scan_shell_command
 from skylos.security.command_guard_parse import dequote_shell, redefines_home
+from skylos.security.command_guard_policy import changes_only_this_machine
 
 try:
     import yaml
@@ -1279,6 +1294,15 @@ def _grants_write(permissions: Any, permission: str) -> bool:
     return True
 
 
+def _workflow_write_reach(data: dict[str, Any], path: Path, permission: str) -> list[str]:
+    """The jobs a workflow-level ``permission: write`` reaches."""
+    return [
+        str(job_id)
+        for job_id, job in _jobs(data)
+        if "permissions" not in job and not _called_workflow_drops_write(job, path, permission)
+    ]
+
+
 def _called_workflow_drops_write(job: dict[str, Any], path: Path, permission: str) -> bool:
     """The job calls a workflow file beside this one whose own ``permissions``
     leave ``permission`` without write in every job. A called workflow can
@@ -1301,6 +1325,36 @@ def _called_workflow_drops_write(job: dict[str, Any], path: Path, permission: st
     )
 
 
+def _report_default_permissions(
+    data: dict[str, Any],
+    path: Path,
+    lines: list[str],
+    findings: list[dict[str, Any]],
+    inheriting: list[str],
+) -> None:
+    if not inheriting or set(workflow_triggers(data)) == {"workflow_call"}:
+        return
+    _add_finding(
+        findings,
+        lines,
+        _finding(
+            rule_id="SKY-D291",
+            name="github-actions-default-permissions",
+            message=(
+                "Workflow declares no permissions, so "
+                f"{_job_list(inheriting)} run with the repository's default "
+                "GITHUB_TOKEN permissions, which may be read-write. Set "
+                "permissions: {} at the top and grant each job only what "
+                "it needs."
+            ),
+            file=path,
+            line=1,
+            severity="MEDIUM",
+            value="default_permissions",
+        ),
+    )
+
+
 def _scan_permissions(
     data: dict[str, Any],
     path: Path,
@@ -1311,7 +1365,10 @@ def _scan_permissions(
     """Token scope the workflow hands out. A job's own ``permissions`` replaces
     the workflow's entirely, so a workflow-level value matters only for the
     jobs that inherit it. Missing permissions are reported once per workflow,
-    naming the jobs that run with the repository default, not again per job."""
+    naming the jobs that run with the repository default, not again per job.
+    A workflow only other workflows call runs with its caller's token, so the
+    caller's permissions decide, and a caller without them is reported where
+    it is written."""
     rule_id = "SKY-D291"
     if rule_id in ignore:
         return
@@ -1319,26 +1376,7 @@ def _scan_permissions(
     inheriting = [str(job_id) for job_id, job in _jobs(data) if "permissions" not in job]
     permissions = data.get("permissions")
     if "permissions" not in data:
-        if inheriting:
-            _add_finding(
-                findings,
-                lines,
-                _finding(
-                    rule_id=rule_id,
-                    name="github-actions-default-permissions",
-                    message=(
-                        "Workflow declares no permissions, so "
-                        f"{_job_list(inheriting)} run with the repository's default "
-                        "GITHUB_TOKEN permissions, which may be read-write. Set "
-                        "permissions: {} at the top and grant each job only what "
-                        "it needs."
-                    ),
-                    file=path,
-                    line=1,
-                    severity="MEDIUM",
-                    value="default_permissions",
-                ),
-            )
+        _report_default_permissions(data, path, lines, findings, inheriting)
     elif isinstance(permissions, str) and permissions in {"read-all", "write-all"}:
         if inheriting:
             severity = "MEDIUM"
@@ -1364,12 +1402,7 @@ def _scan_permissions(
         for permission, level in permissions.items():
             if str(level).lower() != "write":
                 continue
-            reached = [
-                str(job_id)
-                for job_id, job in _jobs(data)
-                if "permissions" not in job
-                and not _called_workflow_drops_write(job, path, str(permission))
-            ]
+            reached = _workflow_write_reach(data, path, str(permission))
             if len(reached) <= 1:
                 continue
             severity = WRITE_PERMISSION_SEVERITY.get(str(permission), "MEDIUM")
@@ -1666,14 +1699,16 @@ def _token_write_scopes(job: dict[str, Any], workflow_permissions: Any) -> list[
 
 
 def _persisted_credential_exposure(
-    steps: list[Any],
+    data: dict[str, Any],
+    job: dict[str, Any],
     index: int,
     *,
     write_scopes: list[str],
     outsider_events: list[str],
-) -> str | None:
+) -> tuple[str, bool] | None:
     """Why the credential a checkout persists can reach someone
-    the job did not already hand it to, or None without such evidence.
+    the job did not already hand it to, or None without such evidence. The
+    second value says that every later reader holds the job token anyway.
 
     zizmor's ``artipacked`` names the clearest path, an artifact that uploads
     the checkout. The others: the checkout fetches a pull request's code in a
@@ -1683,36 +1718,60 @@ def _persisted_credential_exposure(
     it is not a new reader; a token whose scope is undeclared is reported by
     SKY-D291 instead.
     """
+    steps = job["steps"]
     checkout = steps[index]
     with_config = checkout.get("with") if isinstance(checkout.get("with"), dict) else {}
-    credential, github_token = _checkout_credential(with_config)
     checkout_path = with_config.get("path")
     checkout_dir = _workspace_relative(checkout_path) if isinstance(checkout_path, str) else ""
     later = [step for step in steps[index + 1 :] if isinstance(step, dict)]
     for step in later:
         uploaded = _upload_includes_checkout(step, checkout_dir)
         if uploaded is not None:
-            return f"a later step uploads {uploaded} as an artifact, .git/config included"
+            return (
+                f"a later step uploads {uploaded} as an artifact, .git/config included",
+                False,
+            )
     target = " ".join(str(with_config.get(key, "")) for key in ("ref", "repository"))
     if outsider_events and _PR_CODE_REF_RE.search(target):
         return (
             "it checks out pull request code in a job that accounts without "
-            f"write access can start ({', '.join(outsider_events)})"
+            f"write access can start ({', '.join(outsider_events)})",
+            False,
         )
-    if write_scopes or not github_token:
-        for step in later:
-            uses_value = step.get("uses")
-            if isinstance(uses_value, str) and _is_third_party_action(uses_value):
-                if github_token:
-                    return (
-                        f"the token has {', '.join(write_scopes)} write access and the "
-                        f"later third-party action {uses_value.strip()} can read it"
-                    )
-                return (
-                    f"the later third-party action {uses_value.strip()} can read "
-                    f"{credential}, whose access is not limited by GITHUB_TOKEN permissions"
-                )
-    return None
+    return _later_action_exposure(data, job, later, with_config, write_scopes)
+
+
+def _later_action_exposure(
+    data: dict[str, Any],
+    job: dict[str, Any],
+    later: list[dict[str, Any]],
+    with_config: dict[str, Any],
+    write_scopes: list[str],
+) -> tuple[str, bool] | None:
+    credential, github_token = _checkout_credential(with_config)
+    if github_token and not write_scopes:
+        return None
+    action = next(
+        (
+            uses.strip()
+            for step in later
+            if isinstance(uses := step.get("uses"), str) and _is_third_party_action(uses)
+        ),
+        None,
+    )
+    if action is None:
+        return None
+    if github_token:
+        return (
+            f"the token has {', '.join(write_scopes)} write access and the "
+            f"later third-party action {action} can read it",
+            later_steps_hold_the_job_token(data, job, later),
+        )
+    return (
+        f"the later third-party action {action} can read "
+        f"{credential}, whose access is not limited by GITHUB_TOKEN permissions",
+        False,
+    )
 
 
 def _scan_persisted_checkout_credentials(
@@ -1734,7 +1793,7 @@ def _scan_persisted_checkout_credentials(
         outsiders = outsider_job_events(data, path, root)
         workflow_permissions = data.get("permissions")
         jobs = [
-            (job_id, job.get("steps"), _token_write_scopes(job, workflow_permissions))
+            (job_id, job, _token_write_scopes(job, workflow_permissions))
             for job_id, job in _jobs(data)
         ]
     else:
@@ -1742,8 +1801,9 @@ def _scan_persisted_checkout_credentials(
         # the action itself is evidence here.
         runs = data.get("runs") if isinstance(data.get("runs"), dict) else {}
         outsiders = {}
-        jobs = [(None, runs.get("steps"), [])]
-    for job_id, steps, write_scopes in jobs:
+        jobs = [(None, runs, [])]
+    for job_id, job, write_scopes in jobs:
+        steps = job.get("steps")
         if not isinstance(steps, list):
             continue
         for index, step in enumerate(steps):
@@ -1757,38 +1817,45 @@ def _scan_persisted_checkout_credentials(
             with_config = step.get("with") if isinstance(step.get("with"), dict) else {}
             if _is_false(_literal_action_input(with_config.get("persist-credentials"))):
                 continue
-            exposure = _persisted_credential_exposure(
-                steps,
+            evidence = _persisted_credential_exposure(
+                data,
+                job,
                 index,
                 write_scopes=write_scopes,
                 outsider_events=outsiders.get(str(job_id), []),
             )
-            if exposure is None:
+            if evidence is None:
                 continue
+            exposure, readers_hold_token = evidence
             credential, _ = _checkout_credential(with_config)
             step_path = (
                 ("jobs", job_id, "steps", index, "uses")
                 if is_workflow
                 else ("runs", "steps", index, "uses")
             )
-            _add_finding(
-                findings,
-                lines,
-                _finding(
-                    rule_id=rule_id,
-                    name="github-actions-checkout-credentials",
-                    message=(
-                        f"actions/checkout persists {credential} for later git commands, and "
-                        f"{exposure}. Set persist-credentials: false unless a later "
-                        "git push needs it."
-                    ),
-                    file=path,
-                    line=_line_for_yaml_path(lines, step_path)
-                    or _line_for_contains(lines, uses_value),
-                    severity="MEDIUM",
-                    value=uses_value,
+            finding = _finding(
+                rule_id=rule_id,
+                name="github-actions-checkout-credentials",
+                message=(
+                    f"actions/checkout persists {credential} for later git commands, and "
+                    f"{exposure}. Set persist-credentials: false unless a later "
+                    "git push needs it."
                 ),
+                file=path,
+                line=_line_for_yaml_path(lines, step_path)
+                or _line_for_contains(lines, uses_value),
+                severity="MEDIUM",
+                value=uses_value,
             )
+            if readers_hold_token:
+                finding["low_risk_context"] = {
+                    "reason": "readers-hold-the-token",
+                    "detail": (
+                        "GitHub gives every action in the job this token through "
+                        "github.token, and no later step runs other code"
+                    ),
+                }
+            _add_finding(findings, lines, finding)
 
 
 def _run_steps_with_paths(
@@ -1838,6 +1905,28 @@ def _line_for_run_command(
     return run_line
 
 
+def _workflow_answers_risk(
+    rule_id: str,
+    data: dict[str, Any],
+    job: dict[str, Any],
+    step: dict[str, Any],
+    source: YamlSource | None,
+) -> bool:
+    """Whether the workflow around a run block shows that a risk read from
+    its text alone does not apply."""
+    run = step["run"]
+    if rule_id == "SKY-D339":
+        return runner_is_github_hosted(job) and changes_only_this_machine(run)
+    if rule_id == "SKY-D340":
+        return has_release_context(data, job, step, source)
+    if rule_id == "SKY-D341":
+        pinned = with_fixed_versions(run, data, job, step)
+        return pinned != run and all(
+            risk.rule_id != rule_id for risk in scan_shell_command(pinned)
+        )
+    return False
+
+
 def _scan_run_blocks(
     data: dict[str, Any],
     path: Path,
@@ -1865,10 +1954,8 @@ def _scan_run_blocks(
         ):
             if risk.rule_id in ignore:
                 continue
-            if (
-                risk.rule_id == "SKY-D340"
-                and is_workflow
-                and has_release_context(data, job, step, source)
+            if is_workflow and _workflow_answers_risk(
+                risk.rule_id, data, job, step, source
             ):
                 continue
             line = _line_for_run_command(lines, source, run_path, run_body, run_line)
@@ -2479,6 +2566,17 @@ def _run_line_writes_env_unsafely(
     return not echo_writes_fixed_text(stripped, fixed)
 
 
+def _run_writes_env_unsafely(run: str, posix: bool, step: dict[str, Any]) -> bool:
+    run = with_fixed_expressions(run)
+    fixed = fixed_variables(run, fixed_environment(step.get("env"))) if posix else None
+    lines = run.splitlines()
+    return any(
+        _run_line_writes_env_unsafely(line, fixed)
+        and not group_writes_fixed_text(lines[: index + 1], fixed)
+        for index, line in enumerate(lines)
+    )
+
+
 def _posix_run_step(job: dict[str, Any] | None, step: dict[str, Any], data) -> bool:
     """A bash or sh run step: an explicit POSIX shell, or a Linux or macOS
     job with no other default shell."""
@@ -2511,10 +2609,7 @@ def _scan_github_env_writes(
         if not isinstance(run_body, str):
             continue
         job = data["jobs"][step_path[1]] if is_workflow else None
-        fixed = fixed_variables(run_body) if _posix_run_step(job, step, data) else None
-        if any(
-            _run_line_writes_env_unsafely(line, fixed) for line in run_body.splitlines()
-        ):
+        if _run_writes_env_unsafely(run_body, _posix_run_step(job, step, data), step):
             _add_finding(
                 findings,
                 lines,
@@ -2926,6 +3021,23 @@ def _scan_broad_secret_env(
         check_env(job.get("env"), f"job {job_id}", "MEDIUM")
 
 
+def _oidc_jobs(
+    data: dict[str, Any], broad_grant_reported: bool
+) -> Iterator[tuple[str, list]]:
+    """Jobs with an OIDC grant still eligible for a finding."""
+    workflow_permissions = data.get("permissions")
+    for job_id, job in _jobs(data):
+        steps = job.get("steps")
+        if (
+            _is_reusable_job(job)
+            or not isinstance(steps, list)
+            or not _effective_permissions_write(job, workflow_permissions, permission="id-token")
+        ):
+            continue
+        if "permissions" in job or not broad_grant_reported:
+            yield str(job_id), steps
+
+
 def _scan_oidc_build_script_exposure(
     data: dict[str, Any],
     path: Path,
@@ -2937,15 +3049,13 @@ def _scan_oidc_build_script_exposure(
     if rule_id in ignore:
         return
 
-    workflow_permissions = data.get("permissions")
-    for job_id, job in _jobs(data):
-        if _is_reusable_job(job) or not _effective_permissions_write(
-            job, workflow_permissions, permission="id-token"
-        ):
-            continue
-        steps = job.get("steps")
-        if not isinstance(steps, list):
-            continue
+    broad_grant_reported = any(
+        finding["rule_id"] == "SKY-D291"
+        and finding["name"] == "github-actions-broad-permissions"
+        and finding["value"] in {"write-all", "id-token:write"}
+        for finding in findings
+    )
+    for job_id, steps in _oidc_jobs(data, broad_grant_reported):
         for step in steps:
             if not isinstance(step, dict):
                 continue
@@ -3040,7 +3150,20 @@ def _scan_js_install_scripts(
         run_line = source.line_for_path((*step_path, "run")) if source else None
         command = match.group(0).strip()
         line = _line_for_contains(lines, command, start=run_line or 1)
-        _add_finding(findings, lines, _install_script_finding(path, line, command, allows_scripts))
+        finding = _install_script_finding(path, line, command, allows_scripts)
+        if (
+            allows_scripts
+            and is_workflow
+            and job_has_nothing_to_take(data, data["jobs"][step_path[1]])
+        ):
+            finding["low_risk_context"] = {
+                "reason": "unprivileged-job",
+                "detail": (
+                    "the job has a read-only token, no secrets, a GitHub-hosted "
+                    "runner, and passes no files or outputs on"
+                ),
+            }
+        _add_finding(findings, lines, finding)
 
 
 def _install_script_finding(path: Path, line: int, command: str, allows_scripts: bool):

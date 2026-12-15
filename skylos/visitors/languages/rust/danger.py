@@ -24,6 +24,7 @@ from ._security_bindings import (
     FIXED_ITEMS,
     NUMBER,
     NUMBER_TEXT,
+    STRING,
     SYMBOLIC,
     UNKNOWN,
     State,
@@ -35,6 +36,7 @@ from ._security_bindings import (
     use_bindings,
 )
 from .core import RUST_LANG, _get_parser, _is_test_path
+from .html_escapers import escapes_markup, standard_text, string_extensions
 from .project_types import LOCAL, PROJECT, TUPLE, ProjectTypes
 from .syntax import parse_rust_source
 from .value_facts import (
@@ -61,6 +63,7 @@ from .value_types import TYPE_ITEMS, declared_number
 from .web_model import (
     ACTIX_REDIRECT_BUILDERS,
     FILE_RESPONSES,
+    FORM_BYTE_SERIALIZERS,
     GLOB_EXPORTS,
     HTML_ESCAPERS,
     HTML_MARKUP_RE,
@@ -112,6 +115,7 @@ _TAR_ARCHIVES = frozenset({"tar::Archive", "tokio_tar::Archive", "async_tar::Arc
 _TAR_CONSTRUCTORS = {f"{archive}::new": archive for archive in _TAR_ARCHIVES}
 _TAR_UNPACK_FUTURE = "tar_unpack_future"
 _STRING_MAP = "string_map"
+_FORM_BYTE_SERIALIZER = "form_urlencoded::ByteSerialize"
 _FILE_PATH_ARGS = {
     "read": (0,),
     "read_to_string": (0,),
@@ -281,6 +285,9 @@ _PATH_READ_ONLY = {
     "to_str",
     "to_string_lossy",
 }
+_HTML_ESCAPE_PASS_THROUGH = frozenset(
+    {"as_str", "to_string", "to_owned", "clone", "trim", "trim_start", "trim_end"}
+)
 
 
 @lru_cache(maxsize=4096)
@@ -479,11 +486,13 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
         self.loop_exits = []
         self.local_macros = defined_macros(root) if b"macro_rules!" in source else set()
         self.local_functions = {}
+        self.local_html_escapers = {}
         self.impl_types = {}
         self.field_values = {}
         self.changed_in = {}
         self.trait_signatures = set()
         self.index_functions(root, None)
+        self.string_extensions = string_extensions(self.local_functions, self.text)
 
     def field(self, node, name):
         return node.child_by_field_name(name) if node is not None else None
@@ -744,7 +753,12 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
                     context.bind("Self", self.impl_type(child, context))
                 body = self.field(child, "body")
                 if body is not None:
-                    self.module(body, context)
+                    child_context = (
+                        State(conditions=context.conditions)
+                        if child.type == "mod_item"
+                        else context
+                    )
+                    self.module(body, child_context)
 
     def attributes(self, node):
         found = []
@@ -1918,7 +1932,18 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
                     inner = self.token_value(tokens[end].children[1:-1], state)
                     api = state.resolve(path)
                     self.digest_argument(tokens[end], api, state)
-                    values.append(self.encoded(api, inner))
+                    if len(names) == 1 and self.escapes_html(
+                        self.function_targets_named(names[0], state)
+                    ):
+                        result = _html_escaped(inner)
+                    else:
+                        result = self.encoded(api, inner)
+                    if (
+                        _D228 in result.cleared
+                        and not self._preserves_html_escape_chain(tokens, end + 1)
+                    ):
+                        result = replace(result, cleared=result.cleared - {_D228})
+                    values.append(result)
                     index = end + 1
                     continue
                 if len(names) == 1:
@@ -1954,8 +1979,45 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
         if api in URL_ENCODERS:
             return replace(value, cleared=value.cleared | {_D216, _D228}, host=None)
         if api in HTML_ESCAPERS:
-            return replace(value, cleared=value.cleared | {_D228}, host=None)
+            return _html_escaped(value)
+        if _D228 in value.cleared and value.sources:
+            return replace(value, cleared=value.cleared - {_D228})
         return value
+
+    def _preserves_html_escape_chain(self, tokens, start) -> bool:
+        """Whether any chained ``.method(...)`` after an escaped call only
+        views or copies the escaped text without altering markup characters."""
+        index = start
+        count = len(tokens)
+        while index + 1 < count and tokens[index].type == ".":
+            if tokens[index + 1].type != "identifier":
+                return False
+            method = self.text(tokens[index + 1])
+            if method not in _HTML_ESCAPE_PASS_THROUGH:
+                return False
+            index += 2
+            if (
+                index < count
+                and tokens[index].type == "token_tree"
+                and self.text(tokens[index]).startswith("(")
+            ):
+                if len(tokens[index].children) > 2:
+                    return False
+                index += 1
+        return True
+
+    def escapes_html(self, targets):
+        """The call reaches one function of this file that returns its
+        argument with every markup character replaced (html_escapers)."""
+        if len(targets) != 1:
+            return False
+        function = targets[0]
+        key = function.start_byte
+        if key not in self.local_html_escapers:
+            self.local_html_escapers[key] = escapes_markup(
+                function, self.text, self.string_extensions
+            )
+        return self.local_html_escapers[key]
 
     def local_call(self, node, targets, args, state):
         """Request data passed to a local helper whose parameter reaches a sink
@@ -2471,6 +2533,19 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
         ]
         return types[0] if len(types) == 1 else None
 
+    def _collects_string(self, node, type_args, state):
+        """String's FromIterator<&str> concatenates the encoder's slices."""
+        if not self.library_method("collect"):
+            return False
+        target = self._single_type_argument(type_args)
+        parent = node.parent
+        if type_args is None and parent is not None and parent.type == "let_declaration":
+            target = self.field(parent, "type")
+        name = self.text(target)
+        if name == "String" and not any(name in frame for frame in state.frames):
+            return standard_text(node, target, self.text)
+        return state.resolve(name) in {"std::string::String", "alloc::string::String"}
+
     def _bincode_decode(self, node, name, type_args, args, state, *, receiver=None):
         if _bincode.needs_resource_limit(
             name, node, type_args, args, state=state, reader=self, receiver=receiver
@@ -2544,6 +2619,10 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
                 if parsed is not None:
                     return parsed
             if method == "collect" and not args:
+                if receiver.kind == _FORM_BYTE_SERIALIZER and self._collects_string(
+                    node, type_args, state
+                ):
+                    return replace(receiver, kind=STRING)
                 receiver = self.collected_value(receiver, type_args, state)
             if receiver.kind in _bincode.OPTION_KINDS:
                 bincode_options = _bincode.options_method(receiver, method, args, arg_nodes)
@@ -2624,6 +2703,8 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
         if api is None:
             self.record_call(node, args)
             targets = self.function_targets(callee, state)
+            if self.escapes_html(targets):
+                return replace(_html_escaped(combined), kind=None, api=None, literal=None)
             if targets:
                 returned = self.local_call(node, targets, args, state)
                 if returned is not None:
@@ -2783,7 +2864,10 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
             return Value(kind="http_client")
         if api in URL_ENCODERS or api in HTML_ESCAPERS:
             return replace(
-                self.encoded(api, combined), kind=None, api=None, literal=None
+                self.encoded(api, combined),
+                kind=_FORM_BYTE_SERIALIZER if api in FORM_BYTE_SERIALIZERS else None,
+                api=None,
+                literal=None,
             )
         if api == "url::Url::parse" and args:
             return replace(args[0], kind="result_string", api=None, literal=None)
@@ -3605,8 +3689,8 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
             if name in {"spawn", "output", "status"}:
                 return UNKNOWN
         if (
-            receiver.kind == "basename"
-            and name in {"as_str", "to_string", "to_owned", "clone"}
+            (receiver.kind == "basename" or _D228 in receiver.cleared)
+            and name in _HTML_ESCAPE_PASS_THROUGH
             and not args
         ):
             return receiver
@@ -3725,6 +3809,10 @@ def _first_type_arg(type_node):
         ),
         None,
     )
+
+
+def _html_escaped(value):
+    return replace(value, cleared=value.cleared | {_D228}, host=None)
 
 
 def analyze_security_flow(root_node, file_path, source, *, siblings=None):

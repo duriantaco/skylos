@@ -299,6 +299,39 @@ fn render(name: &str) -> String {
     assert _rows(findings, "SKY-D228") == [(5, False)]
 
 
+def test_form_serializer_collect_only_clears_xss_for_standard_string(tmp_path):
+    findings = _scan(
+        tmp_path,
+        """use form_urlencoded::byte_serialize as encode;
+use output::Rendered;
+use std::string::String as Text;
+
+#[get("/safe?<key>")]
+async fn safe(key: &str) -> String {
+    let pieces = encode(key.as_bytes());
+    let encoded = pieces.collect::<Text>();
+    format!("<p>{encoded}</p>")
+}
+#[get("/custom?<key>")]
+async fn custom(key: &str) -> String {
+    let rendered: Rendered = encode(key.as_bytes()).collect();
+    format!("<p>{rendered}</p>")
+}
+mod alternate {
+    use form_urlencoded::byte_serialize as encode;
+    use output::*;
+
+    #[get("/alternate?<key>")]
+    async fn from_glob(key: &str) -> ::std::string::String {
+        let rendered: String = encode(key.as_bytes()).collect();
+        format!("<p>{rendered}</p>")
+    }
+}
+""",
+    )
+    assert _rows(findings, "SKY-D228") == [(14, False), (23, False)]
+
+
 def test_html_built_by_a_helper_is_reported_at_the_call(tmp_path):
     findings = _scan(
         tmp_path,

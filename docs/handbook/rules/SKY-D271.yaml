@@ -58,15 +58,19 @@ not_flagged_example:
 how_skylos_decides:
   - >-
     Runs with `--danger` on TypeScript and JavaScript files. Walks every call
-    whose method name is `json`, `send`, `write` or `end`, on any receiver:
+    whose method name is `json`, `send`, `write` or `end`:
     `res.json(…)`, `res.status(500).send(…)`, `reply.send(…)`.
+  - >-
+    Skips a receiver that surely stays on the machine: `process.stdout` and
+    `process.stderr`, a stream from `fs.createWriteStream()`, and a logger
+    made by winston, pino or bunyan.
   - >-
     Searches all of the call's arguments, however deeply nested, for a
     property access ending in `.stack`, `.sql`, `.sqlMessage` or
     `.sqlState`, and reports the call when it finds one.
   - >-
-    It does not check that the receiver is an HTTP response or that the
-    object is an error, and it does not follow values through variables:
+    It does not prove that any other receiver is an HTTP response or that
+    the object is an error, and it does not follow values through variables:
     `const details = err.stack; res.json({ details })` is not reported.
   - >-
     Other ways to leak details, such as `err.message` or `String(err)`, are
@@ -109,9 +113,9 @@ fix:
 false_alarms_and_suppression:
   misfires:
     - >-
-      Any `write`, `send` or `end` call counts, so writing a stack trace to a
-      log stream, such as `process.stdout.write(err.stack)` or
-      `logFile.write(err.stack)`, is reported.
+      A `write`, `send` or `end` call on an object Skylos cannot identify
+      counts, so writing a stack trace to a log stream that came in as a
+      parameter, such as `logFile.write(err.stack)`, is reported.
     - >-
       A stack trace sent only in development, such as
       `res.json({ stack: isProd ? undefined : err.stack })`, is reported:

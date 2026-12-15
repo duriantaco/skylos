@@ -1,4 +1,4 @@
-"""When the declared type of a parameter can be believed.
+"""When a parameter is known to hold no text an outsider chose.
 
 A type (``number``, a literal union, a same-file enum) is a promise by the
 callers, and ``req.body`` breaks it without a compile error. It counts only for
@@ -8,6 +8,10 @@ exported function also needs to be in a project that is one package. A type
 never counts for a method, which an injected instance can reach unseen, or for
 a function a framework calls: a route handler, a decorated parameter, a server
 action.
+
+Without such a type, the values themselves decide, for a function that is not
+exported or a private method: every call is in the file and passes a proven
+value.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from .express_taint import (
     _unwrap,
 )
 from .function_scopes import Binding, FunctionScopes, static_key
+from .private_calls import private_method_calls
 
 _MAX_PARENTS = 32
 _CONVERTING_PIPES = re.compile(r"\bParse(?:Int|Float|Bool|UUID|Enum)Pipe\b")
@@ -62,6 +67,38 @@ class TypedParameters:
             annotation = parameter.child_by_field_name("type")
             return self.types.is_fixed(annotation) and self._holds(binding, None)
         return self._unpacks(pattern, name) and self.is_fixed_member(binding, name)
+
+    def is_always_passed_fixed(self, binding: Binding) -> bool:
+        """Every caller is in view and passes a proven value."""
+        parameter = binding.parameter
+        pattern = _param_pattern(parameter)
+        if pattern is None or pattern.type != "identifier":
+            return False
+        if self._is_called_by_framework(binding):
+            return False
+        calls = self._all_calls(binding.function)
+        default = parameter.child_by_field_name("value")
+        index = self._index(binding)
+        return (
+            bool(calls)
+            and (default is None or self.is_proven(default, default))
+            and all(self._passes_type(call, index, None) for call in calls)
+        )
+
+    def _all_calls(self, function) -> list:
+        """What uses a private method or a function that is not exported."""
+        if function.type == "method_definition":
+            return private_method_calls(self.source, self.ctx.root, function)
+        name = self._only_name(function)
+        uses = [] if name is None else list(self.scopes.uses(name))
+        declarations = [use for use in uses if self._is_declaration(use)]
+        if any(map(self._is_exported, declarations)):
+            return []
+        return [use.parent for use in uses if use not in declarations]
+
+    def _index(self, binding: Binding) -> int:
+        parameters = [other.id for other in _param_nodes(binding.function)]
+        return parameters.index(binding.parameter.id)
 
     def is_fixed_member(self, binding: Binding, member: str) -> bool:
         """``options.limit`` where ``options: { limit: number }``."""
@@ -101,8 +138,7 @@ class TypedParameters:
         declarations = [use for use in uses if self._is_declaration(use)]
         if any(map(self._is_exported, declarations)) and not self._is_one_package:
             return False
-        parameters = [other.id for other in _param_nodes(binding.function)]
-        index = parameters.index(binding.parameter.id)
+        index = self._index(binding)
         return all(
             self._passes_type(use.parent, index, member)
             for use in uses

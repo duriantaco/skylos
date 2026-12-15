@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import cached_property
 
 from .local_traits import source_value_binding
-from .project_liveness import STD_MACROS
+from .macro_tokens import STD_MACROS, called_by_sibling_macro
 from .quoted_names import macro_string_words
 
 
@@ -475,9 +475,16 @@ class SemanticImportUses:
 
     def import_used_by_macro(self, import_node, source, original_name, local_name):
         """`write!` needs its trait; other macros can name an import in text."""
+        base = self.core._use_import_base(source)
         return (
             local_name in self._quoted_words
             or self.writer_macro_used(import_node, source, original_name)
+            or called_by_sibling_macro(
+                base,
+                original_name,
+                local_name,
+                self.core._trait_scope_nodes(import_node.parent, (base, original_name)),
+            )
         )
 
     def writer_macro_used(self, import_node, source, original_name):

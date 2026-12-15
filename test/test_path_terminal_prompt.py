@@ -174,3 +174,53 @@ def test_a_request_value_reaching_the_same_helper_stays_reported(tmp_path):
         "def main():\n    print(show(input('File: ')))" + MAIN
     )
     assert "SKY-D215" in _rules(_scan(tmp_path, {"web.py": code}))
+
+
+CHOICE = (
+    "import sys\n\n\ndef show(path):\n    return open(path).read()\n\n\n"
+    "def main():\n    path = ''\n    if len(sys.argv) > 1:\n        path = {first}\n"
+    "    if not path:\n        path = input('File: ')\n    print(show(path))" + MAIN
+)
+
+
+@pytest.mark.parametrize(
+    "first",
+    ["sys.argv[1]", "' '.join(a for a in sys.argv[1:] if a != '-r')"],
+    ids=["one-argument", "joined-arguments"],
+)
+def test_command_line_or_prompt_is_operator_input(tmp_path, first):
+    assert _rules(_scan(tmp_path, {"app.py": CHOICE.format(first=first)})) == set()
+
+
+def test_input_that_only_waits_for_enter_is_not_a_source(tmp_path):
+    code = HELPER.format(source='input("File: ")').replace(
+        MAIN, "\n    print('Press Enter')\n    input()" + MAIN
+    )
+    assert _rules(_scan(tmp_path, {"app.py": code})) == set()
+
+
+def test_prompt_next_to_a_caller_that_cannot_be_followed(tmp_path):
+    code = CHOICE.format(first="find_install()").replace(
+        "import sys\n", "import sys\nfrom finder import find_install\n"
+    )
+    result = _scan(tmp_path, {"app.py": code})
+    assert _rules(result) == set()
+    assert "SKY-D215" in _rules(result, "suppressed")
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        CHOICE.format(first="input()"),
+        CHOICE.format(first="sys.stdin.readline()"),
+        CHOICE.format(first="urlopen('https://example.invalid').read().decode()").replace(
+            "import sys\n", "import sys\nfrom urllib.request import urlopen\n"
+        ),
+        HELPER.format(source='input("File: ")').replace(
+            MAIN, "\n    answer = input()\n    print(show(answer))" + MAIN
+        ),
+    ],
+    ids=["bare-input", "stdin", "download", "used-bare-input"],
+)
+def test_prompt_beside_another_source_stays_reported(tmp_path, program):
+    assert "SKY-D215" in _rules(_scan(tmp_path, {"app.py": program}))

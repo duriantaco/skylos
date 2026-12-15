@@ -353,6 +353,12 @@ func constructorType(importPath, name string) typeRef {
 		case "NewPolicy", "UGCPolicy", "StrictPolicy", "StripTagsPolicy":
 			return typeRef{pkg: importPath, name: "Policy"}
 		}
+	case (importPath == "math/rand" || importPath == "math/rand/v2") && name == "New":
+		return typeRef{pkg: importPath, name: "Rand"}
+	case importPath == "math/rand" && name == "NewSource":
+		return typeRef{pkg: importPath, name: "Source"}
+	case importPath == "math/rand/v2" && (name == "NewPCG" || name == "NewChaCha8" || name == "NewZipf"):
+		return typeRef{pkg: importPath, name: strings.TrimPrefix(name, "New")}
 	case numericBarriers[importPath][name] && importPath != "strconv":
 		return typeRef{pkg: importPath, name: "UUID"}
 	}

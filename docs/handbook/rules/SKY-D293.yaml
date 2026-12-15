@@ -91,6 +91,16 @@ how_skylos_decides:
     (`write-all` counts, `id-token` does not), or the checkout uses its own
     `token` or `ssh-key`, which job permissions do not limit.
   - >-
+    GitHub gives every action in a job the job's token through
+    `github.token`, whether or not the workflow passes it. When the saved
+    credential is that same token and every later step is an action or runs
+    only plain commands (`git`, `gh`, `tar`, `echo`), the finding is marked
+    low-risk: it is hidden from the default list, but stays in JSON output
+    and gate counts. It stays listed when a later step can read a token it
+    was not given: a package manager or build tool, a local script or
+    action, a container (`docker run`, `docker://`, a job `container:`), or
+    a shell Skylos does not read.
+  - >-
     In a composite action the calling job is unknown, so only the upload,
     or an own `token` or `ssh-key` with a later third-party action, counts.
     A token with no declared permissions is SKY-D291's finding, not this
@@ -104,6 +114,9 @@ source_refs:
   - path: skylos/rules/config/cicd/github_actions.py
     symbol: "def _persisted_credential_exposure("
     note: the three kinds of evidence.
+  - path: skylos/rules/config/cicd/job_privileges.py
+    symbol: "def later_steps_hold_the_job_token("
+    note: when every later step already has the token.
   - path: skylos/rules/config/cicd/github_actions.py
     symbol: "def _upload_skips_hidden_files("
   - path: test/test_workflow_credential_proofs.py
@@ -139,9 +152,8 @@ false_alarms_and_suppression:
       An upload pinned to a commit SHA counts as including `.git`, even when
       that commit is v4.4 or later and skips hidden files.
     - >-
-      A third-party action that already receives the token as an input
-      (most release actions default to `github.token`) gains nothing new
-      from `.git/config`, but the checkout is still reported.
+      A later `make` or local script keeps the finding listed even when it
+      runs only the repository's own code.
   suppress:
     - check: inline
       text: >-

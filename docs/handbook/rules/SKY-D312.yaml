@@ -127,6 +127,14 @@ how_skylos_decides:
   - >-
     Reports at most one install per `run:` block. An install that allows
     scripts takes precedence over an unresolved Bun policy.
+  - >-
+    In a job with nothing for a script to take, the finding is marked
+    low-risk: hidden from the default list, but still in JSON output and
+    gate counts. The job must declare a read-only token (`permissions:`
+    without any `write`, on the job or the workflow), name no secret, run
+    only on GitHub-hosted labels, and pass nothing on: no job `outputs:`,
+    no upload or cache action, no `cache-mode`, no local action. A job
+    without declared permissions stays listed.
 
 source_refs:
   - path: skylos/rules/config/cicd/github_actions.py
@@ -136,6 +144,8 @@ source_refs:
     note: the install-command pattern.
   - path: skylos/rules/config/cicd/install_scripts.py
     symbol: "def runs_dependency_scripts("
+  - path: skylos/rules/config/cicd/job_privileges.py
+    symbol: "def job_has_nothing_to_take("
   - path: test/test_github_actions_security.py
     symbol: "def test_github_actions_scanner_detects_issue_derived_hardening_gaps"
 
@@ -191,7 +201,7 @@ false_alarms_and_suppression:
       language: yaml
       code: |
         run: |
-          # skylos: ignore[SKY-D312] test job, no secrets or write token
+          # skylos: ignore[SKY-D312] native modules need their install scripts
           npm ci
     - check: config
       text: >-

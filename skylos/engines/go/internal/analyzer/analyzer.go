@@ -76,6 +76,17 @@ type Analyzer struct {
 	// the current file is test-support code (see isTestSupportFile)
 	testSupport             bool
 	protobufDescriptorCalls map[*ast.CallExpr]bool
+	// the file being analysed and its package, every build variant included
+	file        *ast.File
+	unit        *pkgUnit
+	fileParents map[*ast.File]map[ast.Node]ast.Node
+	fileWrites  map[*ast.File]map[*ast.Object]int
+	fileUses    map[*ast.File]map[*ast.Object][]*ast.Ident
+	callSites   map[*ast.FuncDecl][]callSite
+	// the module's packages, and which function results are escaped text
+	unitsByPath    map[string]*pkgUnit
+	allUnits       []*pkgUnit
+	escapedResults map[functionResult]bool
 	// declarations of the current file's package directory
 	facts    *pkgFacts
 	dirFiles map[string][]string
@@ -95,10 +106,15 @@ type Analyzer struct {
 
 func New() *Analyzer {
 	return &Analyzer{
-		fset:     token.NewFileSet(),
-		imports:  make(map[string]string),
-		seen:     make(map[string]bool),
-		dirFiles: make(map[string][]string),
+		fset:           token.NewFileSet(),
+		imports:        make(map[string]string),
+		seen:           make(map[string]bool),
+		fileParents:    make(map[*ast.File]map[ast.Node]ast.Node),
+		fileWrites:     make(map[*ast.File]map[*ast.Object]int),
+		fileUses:       make(map[*ast.File]map[*ast.Object][]*ast.Ident),
+		callSites:      make(map[*ast.FuncDecl][]callSite),
+		escapedResults: make(map[functionResult]bool),
+		dirFiles:       make(map[string][]string),
 	}
 }
 
@@ -338,15 +354,16 @@ func (a *Analyzer) checkCallExpr(call *ast.CallExpr, path string) {
 			"MD5/SHA1 are cryptographically broken. Use SHA-256 or better for security purposes.")
 	}
 
-	// SKY-G209: Weak random number generator
-	if pkg == "math/rand" || pkg == "math/rand/v2" {
+	// SKY-G209: Weak random number generator, for a value that must not be guessed
+	if (a.isWeakRandomDraw(call, pkg, funcName, ft) && a.weakRandomIsSensitive(call, funcName)) ||
+		a.usesWeakRandomReader(call, pkg, funcName, ft) {
 		a.addFinding(call, path, "SKY-G209", "MEDIUM", "Weak Random Number Generator",
 			"math/rand is not cryptographically secure. Use crypto/rand for security-sensitive operations.")
 	}
 
 	// SKY-G206: Unsafe package usage. LOW, like gosec's G103 ("use of unsafe
 	// calls should be audited"): a review prompt, not a vulnerability.
-	if pkg == "unsafe" {
+	if pkg == "unsafe" && !unsafeLayoutQueries[funcName] && !(funcName == "Pointer" && a.isSyscallPointer(call)) {
 		a.addFinding(call, path, "SKY-G206", "LOW", "Unsafe Package Usage",
 			"The unsafe package bypasses Go's type safety. Avoid unless absolutely necessary.")
 	}
@@ -358,6 +375,11 @@ func (a *Analyzer) checkCallExpr(call *ast.CallExpr, path string) {
 				"Allow only same-origin paths (one leading \"/\", not \"//\") or an allowlist.")
 	}
 }
+
+// unsafe.Sizeof, Offsetof and Alignof read a type's layout at compile time and
+// touch no memory. Turning their value into an address needs Pointer, Add,
+// Slice or String, which are reported. gosec G103 leaves them out as well.
+var unsafeLayoutQueries = map[string]bool{"Sizeof": true, "Offsetof": true, "Alignof": true}
 
 const ssrfDetail = "HTTP request URL comes from request or network input and can choose the host. Validate it against an allowlist."
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .glob_uses import may_reach_children
+from .macro_tokens import STD_MACROS
 from .project_model import (
     EXTERNAL,
     UNKNOWN,
@@ -207,45 +208,6 @@ _STD_NON_TRAITS = {
     "std::result": {"Result"},
 }
 
-
-# Standard macros expand to standard-library code only (`write!`/`writeln!`
-# are recorded as a `write_fmt` call by the visitor).
-STD_MACROS = frozenset(
-    {
-        "assert",
-        "assert_eq",
-        "assert_ne",
-        "debug_assert",
-        "debug_assert_eq",
-        "debug_assert_ne",
-        "cfg",
-        "matches",
-        "vec",
-        "format",
-        "format_args",
-        "write",
-        "writeln",
-        "print",
-        "println",
-        "eprint",
-        "eprintln",
-        "panic",
-        "todo",
-        "unimplemented",
-        "unreachable",
-        "dbg",
-        "stringify",
-        "concat",
-        "env",
-        "option_env",
-        "line",
-        "column",
-        "file",
-        "module_path",
-        "include_str",
-        "include_bytes",
-    }
-)
 
 # Complete member lists of common standard traits. An import of one of them
 # is reportable only when none of these names is reached in its scope.

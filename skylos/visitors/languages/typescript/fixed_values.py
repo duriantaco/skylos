@@ -178,7 +178,9 @@ class FixedValueProof:
         if binding is None:
             return self._is_imported_constant(node)
         if binding.parameter is not None:
-            return self.parameters.is_fixed(binding, name)
+            return self.parameters.is_fixed(binding, name) or (
+                self.parameters.is_always_passed_fixed(binding)
+            )
         return self.names.is_always_assigned_fixed(binding.function, name, node, at)
 
     def _is_imported_constant(self, node) -> bool:

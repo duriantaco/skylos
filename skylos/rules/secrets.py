@@ -4126,10 +4126,34 @@ _BROWSER_LOADED_SUFFIXES = (
 )
 
 
+# Source that runs on a server, in a terminal or in CI. No web page or app
+# contains it, so a folder named ``client`` or ``build`` says nothing about it.
+_SERVER_SOURCE_SUFFIXES = (
+    ".go",
+    ".py",
+    ".pyi",
+    ".pyw",
+    ".php",
+    ".rb",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".ksh",
+    ".bats",
+    ".tf",
+    ".tfvars",
+    ".hcl",
+)
+# A web server hands out any other file of a public folder as it is. Go source
+# is compiled, and PHP source is run.
+_NEVER_SERVED_SUFFIXES = (".go", ".php")
+
+
 def _is_named_client_context(normalized: str, basename: str) -> bool:
     """``client.js`` or ``account.client.ts`` runs in the browser; a Python
     ``client.py`` is an HTTP client on the server, so the name only counts
-    for files a browser loads."""
+    for files a browser loads. The same holds for a folder: Go's
+    ``internal/client`` calls a service."""
     named = (
         ".client." in basename
         or ".browser." in basename
@@ -4137,7 +4161,15 @@ def _is_named_client_context(normalized: str, basename: str) -> bool:
     )
     if named and basename.endswith(_BROWSER_LOADED_SUFFIXES):
         return True
+    if basename.endswith(_SERVER_SOURCE_SUFFIXES):
+        return False
     return any(segment in normalized for segment in CLIENT_PATHS)
+
+
+def _is_served_folder_context(normalized: str, basename: str) -> bool:
+    if basename.endswith(_NEVER_SERVED_SUFFIXES):
+        return False
+    return any(segment in normalized for segment in _EXPLICIT_PUBLIC_CLIENT_PATHS)
 
 
 def _client_exposure_context_with_status(
@@ -4147,7 +4179,7 @@ def _client_exposure_context_with_status(
     normalized = "/" + rel_path.replace("\\", "/").lower().lstrip("/")
     basename = normalized.rsplit("/", 1)[-1]
 
-    if any(segment in normalized for segment in _EXPLICIT_PUBLIC_CLIENT_PATHS):
+    if _is_served_folder_context(normalized, basename):
         return True, True, ()
 
     if _is_explicit_server_client_context(normalized, basename):
@@ -4819,6 +4851,10 @@ def _private_key_material(file_lines, line_number, match, *, test_code=False) ->
     ):
         # One real-looking line, then ``...``: an excerpt of a key in a test
         # or a doc, which cannot be used (W3 R3: caddy admin_test.go).
+        return "documentation"
+    if secret_shapes.private_key_body_is_too_short(
+        line, match.start(), match.end(), following
+    ):
         return "documentation"
     if (
         material == "key"
@@ -5771,6 +5807,14 @@ def scan_ctx(
             if not keyed:
                 evidence = secret_shapes.public_identifier_evidence(
                     file_lines, line_content, clean_token, col_pos
+                ) or (
+                    None
+                    if named
+                    else secret_shapes.site_verification_evidence(
+                        [*file_lines[max(0, line_number - 9) : line_number - 1], line_content],
+                        min(line_number - 1, 8),
+                        col_pos,
+                    )
                 )
                 if evidence:
                     generic_finding["public_identifier_evidence"] = evidence

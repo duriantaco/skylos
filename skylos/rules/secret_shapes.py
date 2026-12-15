@@ -214,6 +214,7 @@ _IDENTIFIER_LABEL_RE = re.compile(
     r"(?P<label>[A-Za-z][A-Za-z0-9_]*)\s*[\"']?\s*[:=]\s*[\"']?\s*$"
 )
 _IDENTIFIER_SUFFIXES = ("id", "ids", "uuid", "guid", "identifier")
+_PUBLIC_KEY_ADDRESS_BYTES = 32
 _CREDENTIAL_WORDS = ("session", "secret", "token", "key", "pass", "auth", "cred")
 _QUERY_PARAMETER_RE = re.compile(
     r"(?:^|[?&;\s\"'`])(?P<name>[A-Za-z][A-Za-z0-9_.\-]{0,40})=$"
@@ -263,10 +264,15 @@ def public_identifier_evidence(lines: list[str], line: str, token: str, start: i
     match = _IDENTIFIER_LABEL_RE.search(before)
     if match is not None:
         label = match.group("label").lower()
-        if label.endswith(_IDENTIFIER_SUFFIXES) and not any(
-            word in label for word in _CREDENTIAL_WORDS
-        ):
+        names_credential = any(word in label for word in _CREDENTIAL_WORDS)
+        if label.endswith(_IDENTIFIER_SUFFIXES) and not names_credential:
             return f"introduced as an identifier ('{match.group('label')}')"
+        if (
+            label.endswith("address")
+            and not names_credential
+            and _is_public_key_address(token)
+        ):
+            return f"a base58 public key introduced as an address ('{match.group('label')}')"
     parameter = _QUERY_PARAMETER_RE.search(before)
     if parameter is not None:
         name = parameter.group("name")
@@ -283,6 +289,132 @@ def public_identifier_evidence(lines: list[str], line: str, token: str, start: i
     ):
         return "a path segment of a URL in this file"
     return None
+
+
+_VERIFICATION_META_NAMES = (
+    r"google-site-verification|facebook-domain-verification|msvalidate[.]01|"
+    r"yandex-verification|pinterest-site-verification|p:domain_verify|"
+    r"norton-safeweb-site-verification"
+)
+_VERIFICATION_FIELD_RE = re.compile(
+    rf"""(?i)(?P<quote>["'])(?:{_VERIFICATION_META_NAMES})(?P=quote)\s*:\s*["']?$"""
+)
+_VERIFICATION_HTML_RE = re.compile(
+    rf"""(?i)<meta\s+name\s*=\s*(?P<quote>["'])(?:{_VERIFICATION_META_NAMES})"""
+    r"""(?P=quote)\s+content\s*=\s*["']?$"""
+)
+_VERIFICATION_OBJECT_RE = re.compile(
+    r"""(?:^|[,{])\s*["']?verification["']?\s*:\s*$"""
+)
+_VERIFICATION_METADATA_RE = re.compile(
+    r"(?m)^\s*export\s+const\s+metadata(?:\s*:\s*Metadata)?\s*=\s*$"
+)
+_VERIFICATION_PROVIDER_RE = re.compile(
+    r"""(?:^|[,{])\s*(?P<quote>["']?)(?:google|yahoo|yandex|me)(?P=quote)\s*:\s*["']?$"""
+)
+_VERIFICATION_LOOKBACK_LINES = 8
+_VERIFICATION_LOOKBACK_CHARS = 1024
+
+
+def site_verification_evidence(lines: list[str], index: int, start: int) -> str | None:
+    """Recognize the value of a public verification field or metadata tag."""
+    before = lines[index][max(0, start - _EVIDENCE_WINDOW) : start]
+    if names_a_credential(before):
+        return None
+    evidence = "a site-verification code, published in the page's HTML"
+    if _VERIFICATION_FIELD_RE.search(before) or _VERIFICATION_HTML_RE.search(before):
+        return evidence
+    if not _VERIFICATION_PROVIDER_RE.search(before):
+        return None
+    first = max(0, index - _VERIFICATION_LOOKBACK_LINES)
+    text = "\n".join(
+        [*(line.rstrip("\r\n") for line in lines[first:index]), before]
+    )[-_VERIFICATION_LOOKBACK_CHARS:]
+    masked = _mask_js_braces_and_comments(text)
+    starts = _open_object_starts(masked, levels=2)
+    if len(starts) != 2:
+        return None
+    verification, metadata = starts
+    if _VERIFICATION_OBJECT_RE.search(masked[:verification]) and (
+        _VERIFICATION_METADATA_RE.search(masked[:metadata])
+    ):
+        return evidence
+    return None
+
+
+def _consume_js_comment(text: str, index: int) -> tuple[int, str] | None:
+    pair = text[index : index + 2]
+    if pair == "//":
+        end = text.find("\n", index + 2)
+        end = len(text) if end == -1 else end
+        return end, " " * (end - index)
+    if pair == "/*":
+        end = text.find("*/", index + 2)
+        end = len(text) if end == -1 else end + 2
+        return end, "".join("\n" if ch == "\n" else " " for ch in text[index:end])
+    return None
+
+
+def _consume_js_string(text: str, index: int) -> tuple[int, str] | None:
+    quote = text[index]
+    if quote not in "'\"`":
+        return None
+    out = [quote]
+    position = index + 1
+    while position < len(text):
+        char = text[position]
+        if char == "\\" and position + 1 < len(text):
+            out.append("  ")
+            position += 2
+            continue
+        if char == quote:
+            out.append(quote)
+            return position + 1, "".join(out)
+        out.append(" " if char in "{}" else char)
+        position += 1
+    return position, "".join(out)
+
+
+def _mask_js_braces_and_comments(text: str) -> str:
+    """Blank out comments and braces inside JS string literals, preserving offsets."""
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        consumed = _consume_js_comment(text, index) or _consume_js_string(text, index)
+        if consumed is not None:
+            index, chunk = consumed
+            out.append(chunk)
+            continue
+        out.append(text[index])
+        index += 1
+    return "".join(out)
+
+
+def _open_object_starts(text: str, levels: int) -> list[int]:
+    """Where the innermost ``levels`` objects still open at the end of
+    ``text`` begin, innermost first."""
+    starts = []
+    depth = 0
+    for position in range(len(text) - 1, -1, -1):
+        character = text[position]
+        if character == "}":
+            depth += 1
+        elif character == "{":
+            if depth == 0:
+                starts.append(position)
+                if len(starts) == levels:
+                    break
+            else:
+                depth -= 1
+    return starts
+
+
+def _is_public_key_address(token: str) -> bool:
+    """A base58 account address that is the 32-byte public key itself
+    (Solana). It has no checksum, and a key seed has the same shape, so only
+    the field's name tells them apart."""
+    raw = _base58_decode(token) if len(token) <= 44 else None
+    return raw is not None and len(raw) == _PUBLIC_KEY_ADDRESS_BYTES
 
 
 def is_character_table(token: str) -> bool:
@@ -1926,6 +2058,54 @@ def private_key_body(line: str, header_end: int, following: list[str]) -> str:
             break
         body.append(text)
     return "".join(body)
+
+
+# No private key in use is shorter than 32 bytes, 43 base64 characters,
+# before its container adds more (an Ed25519 key in PKCS#8 has 64).
+_MIN_KEY_BODY_CHARACTERS = 43
+_BASE64_TEXT_RE = re.compile(r"[A-Za-z0-9+/=\s]*")
+_LITERAL_QUOTES = "'\"`"
+# A literal that ends an argument or a statement is not joined to more text.
+_LITERAL_END_RE = re.compile(r"\s*\)\s*(?:$|[;,)\].](?!\s*(?:join|concat|format)\b))|\s*;")
+
+
+def private_key_body_is_too_short(
+    line: str, header_start: int, header_end: int, following: list[str]
+) -> bool:
+    """The whole key body is written out after the header and is too short to
+    be a key: plain base64 up to the ``-----END`` line, or the rest of a
+    string literal that stops in words (``...\\nb3BlbnNz cut off here``).
+
+    A body with interpolation or string joins can be longer than it looks,
+    and so can one the literal only starts; neither is judged."""
+    text = line[header_end:] + "".join(
+        "\n" + part.rstrip("\n") for part in following[:_MAX_PEM_BODY_LINES]
+    )
+    body, footer, _rest = text.partition("-----END")
+    if footer:
+        body = _PEM_BODY_SPLIT_RE.sub(" ", body)
+        return _is_short_base64(body) and bool(body.strip())
+    return _literal_stops_in_words(line, header_start, header_end)
+
+
+def _is_short_base64(body: str) -> bool:
+    return (
+        _BASE64_TEXT_RE.fullmatch(body) is not None
+        and len("".join(body.split())) < _MIN_KEY_BODY_CHARACTERS
+    )
+
+
+def _literal_stops_in_words(line: str, header_start: int, header_end: int) -> bool:
+    quote = line[header_start - 1 : header_start]
+    if not quote or quote not in _LITERAL_QUOTES:
+        return False
+    end = line.find(quote, header_end)
+    if end < 0 or not _LITERAL_END_RE.match(line, end + 1):
+        return False
+    body = _PEM_BODY_SPLIT_RE.sub("\n", line[header_end:end]).strip()
+    return _is_short_base64(body) and any(
+        len(part.split()) > 2 for part in body.splitlines()
+    )
 
 
 def private_key_header_material(

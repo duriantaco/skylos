@@ -156,6 +156,10 @@ func compressedDescriptor() []byte {
     return protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_event_rawDesc), len(file_event_rawDesc)))
 }
 
+func descriptorBytes() []byte {
+    return unsafe.Slice(unsafe.StringData(file_event_rawDesc), len(file_event_rawDesc))
+}
+
 func descriptorSize() uintptr {
     return unsafe.Sizeof(file_event_rawDesc)
 }
@@ -279,8 +283,12 @@ def test_math_rand_remapped_to_shared_rule(tmp_path):
 
 import "math/rand"
 
+func newSessionToken() int {
+    return rand.Int()
+}
+
 func main() {
-    _ = rand.Int()
+    _ = newSessionToken()
 }
 """,
     )

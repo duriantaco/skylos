@@ -529,6 +529,7 @@ _AGENT_TOOL_TOKENS = (
 _ML_MODEL_LOAD_TOKENS = (
     "trust_remote_code",
     "torch.load",
+    "torch.serialization",
     "weights_only",
     "joblib.load",
     "numpy.load",
@@ -766,7 +767,9 @@ def scan_file_with_tree(
         scan_agent_tool_privilege(tree, file_path, findings)
         _scan_llm_consumption_of_services(tree, file_path, findings, project_root, source)
         scan_llm(tree, file_path, findings)
-        scan_ml_model_load(tree, file_path, findings, project_root=project_root)
+        scan_ml_model_load(
+            tree, file_path, findings, project_root=project_root, source=source
+        )
         scan_python_input_gaps(tree, file_path, findings)
         scan_cross_file_sinks(tree, file_path, findings, project_root=project_root)
         findings.extend(scan_secret_logging(tree, {"filename": file_path}))
@@ -813,7 +816,9 @@ def scan_file_with_tree(
     if _has_any(source_lower, _LLM_TOKENS):
         scan_llm(tree, file_path, findings)
     if _has_any(source_lower, _ML_MODEL_LOAD_TOKENS):
-        scan_ml_model_load(tree, file_path, findings, project_root=project_root)
+        scan_ml_model_load(
+            tree, file_path, findings, project_root=project_root, source=source
+        )
     if _has_any(source_lower, ("re.", "regex.", "import re", "from re ", "from regex ", "setattr")):
         scan_python_input_gaps(tree, file_path, findings)
     if project_root and _has_any(source_lower, ("import ", "from ")):

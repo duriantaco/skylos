@@ -131,7 +131,9 @@ how_skylos_decides:
     authorization, privatekey, accesstoken, refreshtoken, ssn, creditcard,
     cardnumber, cvv or pin. A name ending in `sessionId` counts only with
     an authentication context, such as `req.cookies.sessionId`. One finding
-    per call.
+    per call. In test code, a token written as fixed text in the same file is
+    made up and stays quiet, unless it looks like a real provider key. A
+    token a test reads from the environment is still reported.
 
 source_refs:
   - path: skylos/rules/danger/danger_logging.py

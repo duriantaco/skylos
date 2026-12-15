@@ -209,11 +209,53 @@ def test_private_or_unpredictable_temp_names_are_not_reported(tmp_path, monkeypa
     for default in (
         "MARKER = os.path.join(tempfile.mkdtemp(), 'app.lock')",
         "MARKER = os.path.join(tempfile.gettempdir(), f'app-{uuid.uuid4().hex}.lock')",
+        "MARKER = f'{tempfile.gettempdir()}/app-{uuid.uuid4()}.lock'",
         "MARKER = os.environ.get('APP_MARKER', '/var/lib/app/marker')",
     ):
         source = MARKER.format(default=default, param="MARKER")
         rows = _symlink_rows(_analyze(tmp_path, {"marker.py": source}))
         assert rows == [], default
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "f'app-{uuid.uuid4().hex}.lock' if reuse else 'app.lock'",
+        "f'app-{uuid.uuid4().version}.lock'",
+        "f'{uuid.uuid4().hex}/../app.lock'",
+    ],
+)
+def test_join_still_reports_possible_fixed_shared_temp_name(tmp_path, monkeypatch, filename):
+    monkeypatch.setenv("SKYLOS_JOBS", "1")
+    source = MARKER.format(
+        default=f"MARKER = os.path.join(tempfile.gettempdir(), {filename})",
+        param="MARKER",
+    )
+    rows = _symlink_rows(_analyze(tmp_path, {"marker.py": source}))
+
+    assert sorted(row["rule_id"] for row in rows) == ["SKY-D324", "SKY-D325"]
+    assert all(row["metadata"]["path_provenance"]["shared_temp_path"] for row in rows)
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "os.path.join(generated, '..', 'app.lock')",
+        "f'{generated}/../app.lock'",
+    ],
+)
+def test_path_rebuild_can_drop_the_generated_name(tmp_path, monkeypatch, suffix):
+    monkeypatch.setenv("SKYLOS_JOBS", "1")
+    source = MARKER.format(
+        default=(
+            "generated = os.path.join(tempfile.gettempdir(), uuid.uuid4().hex)\n"
+            f"MARKER = {suffix}"
+        ),
+        param="MARKER",
+    )
+    rows = _symlink_rows(_analyze(tmp_path, {"marker.py": source}))
+
+    assert sorted(row["rule_id"] for row in rows) == ["SKY-D324", "SKY-D325"]
 
 
 @pytest.mark.parametrize("root", ["tempfile.gettempdir()", "'/tmp'", "'/var/tmp'", "'/dev/shm'"])

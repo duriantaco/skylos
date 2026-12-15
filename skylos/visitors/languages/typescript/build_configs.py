@@ -348,6 +348,17 @@ def _within(path: str, directory: str) -> bool:
     return path.startswith(directory.rstrip(os.sep) + os.sep)
 
 
+def bundler_module_mappings(files, project_root: str) -> list[JestModuleMapping]:
+    """Modules a bundler config swaps for one project file, as exact mappings."""
+    from .bundler_aliases import swapped_modules
+
+    return [
+        JestModuleMapping(package, re.compile(re.escape(find) + r"\Z"), (resolved,))
+        for package, find, target in swapped_modules(files, project_root)
+        if (resolved := _source_file(package, target))
+    ]
+
+
 def resolve_jest_mapping(
     mappings, source: str, importer: str, ts_files: set[str] | None = None
 ) -> str | None:

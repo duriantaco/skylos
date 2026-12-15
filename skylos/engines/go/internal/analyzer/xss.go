@@ -3,6 +3,7 @@ package analyzer
 import (
 	"go/ast"
 	"go/token"
+	"strconv"
 	"strings"
 )
 
@@ -80,6 +81,32 @@ func (a *Analyzer) isXSSTainted(expr ast.Expr, ft *funcTaint) bool {
 	return a.taintedIn(expr, ft.xss, taintXSS)
 }
 
+// scopedKey names a response like exprKey, told apart by where its first name
+// is declared: the w of one handler closure is not the w of another.
+func scopedKey(expr ast.Expr) string {
+	key := exprKey(expr)
+	if root := rootIdent(expr); key != "" && root != nil && root.Obj != nil {
+		return key + "@" + strconv.Itoa(int(root.Obj.Pos()))
+	}
+	return key
+}
+
+func rootIdent(expr ast.Expr) *ast.Ident {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e
+	case *ast.ParenExpr:
+		return rootIdent(e.X)
+	case *ast.StarExpr:
+		return rootIdent(e.X)
+	case *ast.UnaryExpr:
+		return rootIdent(e.X)
+	case *ast.SelectorExpr:
+		return rootIdent(e.X)
+	}
+	return nil
+}
+
 func isContentTypeKey(expr ast.Expr) bool {
 	if text, ok := stringLiteralValue(expr); ok {
 		return strings.EqualFold(text, "content-type")
@@ -90,24 +117,54 @@ func isContentTypeKey(expr ast.Expr) bool {
 	return false
 }
 
-// valueIsHTML: a content-type value that names HTML.
+// valueIsHTML: a content-type value that names HTML or cannot be proven
+// non-HTML. An unknown identifier or non-literal value is treated as possibly
+// HTML rather than proving the response safe.
 func valueIsHTML(expr ast.Expr) bool {
-	switch e := expr.(type) {
+	switch e := ast.Unparen(expr).(type) {
 	case *ast.BasicLit:
-		text, _ := stringLiteralValue(e)
-		return strings.Contains(strings.ToLower(text), "html")
+		text, ok := stringLiteralValue(e)
+		if !ok {
+			return true
+		}
+		lower := strings.ToLower(strings.TrimSpace(text))
+		return lower == "" || strings.Contains(lower, "html") || strings.Contains(lower, "xml") || strings.Contains(lower, "svg")
+	case *ast.Ident:
+		if e.Obj != nil && e.Obj.Kind == ast.Con {
+			if spec, ok := e.Obj.Decl.(*ast.ValueSpec); ok {
+				for i, name := range spec.Names {
+					if name.Obj == e.Obj && i < len(spec.Values) {
+						return valueIsHTML(spec.Values[i])
+					}
+				}
+			}
+		}
+		return true
 	case *ast.SelectorExpr:
-		return strings.Contains(e.Sel.Name, "HTML")
+		name := e.Sel.Name
+		if strings.Contains(name, "HTML") || strings.Contains(name, "XML") || strings.Contains(name, "SVG") {
+			return true
+		}
+		for _, safe := range []string{"JSON", "Plain", "TextPlain", "OctetStream", "CSV", "Protobuf", "CSS", "JavaScript", "Form"} {
+			if strings.Contains(name, safe) {
+				return false
+			}
+		}
+		return true
 	case *ast.CompositeLit:
+		if len(e.Elts) == 0 {
+			return true
+		}
 		for _, elt := range e.Elts {
 			if valueIsHTML(elt) {
 				return true
 			}
 		}
+		return false
 	case *ast.BinaryExpr:
 		return valueIsHTML(e.X) || valueIsHTML(e.Y)
 	}
-	return false
+	return true
 }
 
 // writerKey names the response an expression writes to: a net/http
@@ -116,19 +173,19 @@ func valueIsHTML(expr ast.Expr) bool {
 func (a *Analyzer) writerKey(expr ast.Expr, ft *funcTaint) (string, bool) {
 	if call, ok := expr.(*ast.CallExpr); ok && len(call.Args) == 0 {
 		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Response" && a.frameworkOf(sel.X, ft) == "echo" {
-			return exprKey(sel.X), exprKey(sel.X) != ""
+			return scopedKey(sel.X), scopedKey(sel.X) != ""
 		}
 	}
 	if sel, ok := expr.(*ast.SelectorExpr); ok && sel.Sel.Name == "Writer" {
 		if a.frameworkOf(sel.X, ft) == "gin" {
-			return exprKey(sel.X), exprKey(sel.X) != ""
+			return scopedKey(sel.X), scopedKey(sel.X) != ""
 		}
 		if key, ok := a.writerKey(sel.X, ft); ok {
 			return key, true
 		}
 	}
 	if a.resolveType(expr, ft, 0).is("net/http", "ResponseWriter") {
-		key := exprKey(expr)
+		key := scopedKey(expr)
 		return key, key != ""
 	}
 	return "", false
@@ -147,7 +204,7 @@ func (a *Analyzer) headerOwner(expr ast.Expr, ft *funcTaint) (string, bool) {
 	if key, ok := a.writerKey(sel.X, ft); ok {
 		return key, true
 	}
-	key := exprKey(sel.X)
+	key := scopedKey(sel.X)
 	return key, key != ""
 }
 
@@ -234,6 +291,8 @@ func (a *Analyzer) collectResponseFacts(body ast.Node, ft *funcTaint) {
 	ft.responseWrites = map[string][]respWrite{}
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch node := n.(type) {
+		case *ast.DeferStmt:
+			return false
 		case *ast.AssignStmt:
 			for i, lhs := range node.Lhs {
 				index, ok := lhs.(*ast.IndexExpr)
@@ -272,16 +331,22 @@ func (a *Analyzer) recordContentType(call *ast.CallExpr, ft *funcTaint) {
 				return
 			}
 			if a.frameworkOf(sel.X, ft) == "fiber" {
-				ft.contentTypes = append(ft.contentTypes, ctWrite{key: exprKey(sel.X), pos: call.Pos(), html: htmlValue(call.Args[1])})
+				ft.contentTypes = append(ft.contentTypes, ctWrite{key: scopedKey(sel.X), pos: call.Pos(), html: htmlValue(call.Args[1])})
+			}
+		}
+	case "Del":
+		if len(call.Args) == 1 && isContentTypeKey(call.Args[0]) {
+			if key, ok := a.headerOwner(sel.X, ft); ok {
+				ft.contentTypes = append(ft.contentTypes, ctWrite{key: key, pos: call.Pos(), html: true})
 			}
 		}
 	case "Header":
 		if len(call.Args) == 2 && isContentTypeKey(call.Args[0]) && a.frameworkOf(sel.X, ft) == "gin" {
-			ft.contentTypes = append(ft.contentTypes, ctWrite{key: exprKey(sel.X), pos: call.Pos(), html: htmlValue(call.Args[1])})
+			ft.contentTypes = append(ft.contentTypes, ctWrite{key: scopedKey(sel.X), pos: call.Pos(), html: htmlValue(call.Args[1])})
 		}
 	case "Type":
 		if len(call.Args) >= 1 && a.frameworkOf(sel.X, ft) == "fiber" {
-			ft.contentTypes = append(ft.contentTypes, ctWrite{key: exprKey(sel.X), pos: call.Pos(), html: htmlValue(call.Args[0])})
+			ft.contentTypes = append(ft.contentTypes, ctWrite{key: scopedKey(sel.X), pos: call.Pos(), html: htmlValue(call.Args[0])})
 		}
 	}
 }
@@ -366,7 +431,7 @@ func (a *Analyzer) checkXSS(call *ast.CallExpr, ft *funcTaint, path string) {
 				a.addFinding(call, path, "SKY-G228", "HIGH", "Cross-Site Scripting", xssResponseDetail)
 			}
 		case sel.Sel.Name == "String" && len(args) >= 2:
-			_, html := ft.contentTypeBefore(exprKey(sel.X), call.Pos())
+			_, html := ft.contentTypeBefore(scopedKey(sel.X), call.Pos())
 			if html && a.anyXSSTainted(args[1:], ft) {
 				a.addFinding(call, path, "SKY-G228", "HIGH", "Cross-Site Scripting", xssResponseDetail)
 			}
@@ -388,7 +453,7 @@ func (a *Analyzer) checkXSS(call *ast.CallExpr, ft *funcTaint, path string) {
 			if len(args) != 1 {
 				return
 			}
-			_, html := ft.contentTypeBefore(exprKey(sel.X), call.Pos())
+			_, html := ft.contentTypeBefore(scopedKey(sel.X), call.Pos())
 			if html && a.isXSSTainted(args[0], ft) {
 				a.addFinding(call, path, "SKY-G228", "HIGH", "Cross-Site Scripting", xssResponseDetail)
 			}

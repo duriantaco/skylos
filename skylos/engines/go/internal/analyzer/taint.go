@@ -288,7 +288,7 @@ func (a *Analyzer) isTaintBarrier(call *ast.CallExpr, tainted map[string]bool, k
 	if kind == taintXSS && sel.Sel.Name == "Error" && len(call.Args) == 0 && !a.isPackageIdent(sel.X, tainted) {
 		return true // err.Error(): text the failing code wrote, e.g. a decoder's syntax error
 	}
-	return kind == taintXSS && a.isXSSSanitizerCall(call, tainted)
+	return kind == taintXSS && (a.isXSSSanitizerCall(call, tainted) || a.returnsEscapedText(call, everyResult))
 }
 
 // rootName is the variable an assignment target writes into.
@@ -393,7 +393,10 @@ func (a *Analyzer) propagateKind(body ast.Node, ft *funcTaint, t map[string]bool
 					}
 				}
 				if !useVTASlot && tainted(node.Rhs[0]) {
-					for _, lhs := range node.Lhs {
+					for slot, lhs := range node.Lhs {
+						if kind == taintXSS && a.returnsEscapedText(node.Rhs[0], slot) {
+							continue
+						}
 						if markTainted(t, lhs) {
 							changed = true
 						}
@@ -408,7 +411,10 @@ func (a *Analyzer) propagateKind(body ast.Node, ft *funcTaint, t map[string]bool
 					}
 				}
 			} else if len(node.Values) == 1 && tainted(node.Values[0]) {
-				for _, name := range node.Names {
+				for slot, name := range node.Names {
+					if kind == taintXSS && a.returnsEscapedText(node.Values[0], slot) {
+						continue
+					}
 					if markTainted(t, name) {
 						changed = true
 					}

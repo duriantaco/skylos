@@ -154,3 +154,28 @@ def test_os_constants_imported_by_name_prove_exclusive_create(tmp_path):
         "    return os.open(path, O_CREAT | O_EXCL | O_WRONLY)\n",
     )
     assert _lines(out, "SKY-D324") == []
+
+
+_ROUTE = (
+    "from pathlib import Path\n\nfrom fastapi import FastAPI, Form\n\n"
+    "app = FastAPI()\nBASE = {base}\n\n\n"
+    "@app.post('/upload')\ndef upload(session: str = Form(...)):\n"
+    "    folder = {folder}\n    folder.mkdir(parents=True, exist_ok=True)\n"
+)
+
+
+def test_pathlib_parent_keeps_a_request_path_a_path(tmp_path):
+    for base in (
+        "Path(__file__).parent / 'uploads'",
+        "Path(__file__).resolve().parents[1] / 'uploads'",
+        "Path('uploads').with_stem('incoming')",
+    ):
+        code = _ROUTE.format(base=base, folder="BASE / f'session_{session}'")
+        assert _lines(_scan(tmp_path, code), "SKY-D215") == [12], base
+
+
+def test_pathlib_parent_of_fixed_paths_is_not_reported(tmp_path):
+    code = _ROUTE.format(
+        base="Path(__file__).parent / 'uploads'", folder="BASE.parent / 'fixed'"
+    )
+    assert _lines(_scan(tmp_path, code), "SKY-D215") == []

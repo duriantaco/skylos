@@ -80,7 +80,15 @@ FRAMEWORK_ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
 
 
 class _ConfigReader(ConfigNames):
-    """Evaluates the few path expressions an alias value is written with."""
+    """Evaluates the few path expressions an alias value is written with.
+
+    ``working_directory`` is where the command that loads the config runs:
+    ``process.cwd()`` and a relative ``path.resolve`` start there.
+    """
+
+    def __init__(self, path, source, root, working_directory: str = "") -> None:
+        super().__init__(path, source, root)
+        self.working_directory = working_directory or self.directory
 
     def evaluate(self, node, scope=None, depth: int = 0) -> str | None:
         """The string this expression builds, or ``None`` when it is not known."""
@@ -169,7 +177,7 @@ class _ConfigReader(ConfigNames):
             return None
         arguments = call_arguments(node)
         if self.text(function) == "process.cwd" and not arguments:
-            return self.directory
+            return self.working_directory
         operation = self._path_operation(function)
         if operation is not None:
             values = [self.evaluate(item, scope, depth + 1) for item in arguments]
@@ -197,7 +205,7 @@ class _ConfigReader(ConfigNames):
         if operation == "dirname" and len(values) == 1:
             return os.path.dirname(values[0])
         if operation == "resolve":
-            return os.path.normpath(os.path.join(self.directory, *values))
+            return os.path.normpath(os.path.join(self.working_directory, *values))
         if operation == "join":
             # Unlike ``resolve``, ``join`` keeps a later ``/src`` relative.
             rest = [value.lstrip("/") for value in values[1:]]
@@ -352,7 +360,9 @@ def _inside(path: str, directory: str) -> bool:
 
 
 @lru_cache(maxsize=512)
-def _read_config(path: str, _stamp: tuple[int, ...]) -> tuple[tuple[str, str], ...]:
+def _read_config(
+    path: str, _stamp: tuple[int, ...], working_directory: str = ""
+) -> tuple[tuple[str, str], ...]:
     """Cache config expressions only. The project files may change independently."""
     from .analysis import _entry_parser_for_path, _parse_entry_source
 
@@ -364,7 +374,7 @@ def _read_config(path: str, _stamp: tuple[int, ...]) -> tuple[tuple[str, str], .
         return ()
     source = text.encode("utf-8")
     root = _parse_entry_source(parser, source, path).root_node
-    reader = _ConfigReader(path, source, root)
+    reader = _ConfigReader(path, source, root, working_directory)
     aliases = []
     for find, node in _config_entries(reader, root):
         if value := reader.evaluate(node):
@@ -381,16 +391,57 @@ def _configured_aliases(directory: str) -> list[Alias]:
         return []
     aliases: list[Alias] = []
     for name in sorted(names, key=lambda item: (bool(_TEST_CONFIG.match(item)), item)):
-        path = os.path.join(directory, name)
-        try:
-            stat = os.lstat(path)
-            stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
-            for find, value in _read_config(path, stamp):
-                if alias := _alias(find, value, directory):
-                    aliases.append(alias)
-        except (OSError, UnicodeError, ValueError):
-            continue
+        aliases.extend(_file_aliases(os.path.join(directory, name)))
     return aliases
+
+
+def _file_aliases(path: str, working_directory: str = "") -> list[Alias]:
+    directory = os.path.dirname(path)
+    try:
+        stat = os.lstat(path)
+        stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+        found = [
+            _alias(find, value, directory)
+            for find, value in _read_config(path, stamp, working_directory)
+        ]
+    except (OSError, UnicodeError, ValueError):
+        return []
+    return [alias for alias in found if alias is not None]
+
+
+def _package_directory(path: str, project_root: str) -> str:
+    folders = enclosing_directories(path, project_root)
+    return next(
+        (
+            folder
+            for folder in folders
+            if os.path.isfile(os.path.join(folder, "package.json"))
+        ),
+        folders[-1] if folders else "",
+    )
+
+
+def swapped_modules(files, project_root: str) -> list[tuple[str, str, str]]:
+    """``(package directory, specifier, file)`` for modules a config replaces.
+
+    Only an alias whose value is one file counts. Its config may live in a
+    folder of its own (``preview/vite.preview.config.ts``), so it applies to
+    the importers of the whole package.
+    """
+    from .unresolved_imports import _BUNDLER_CONFIG_NAME
+
+    modules = []
+    for path in sorted(files):
+        if not _BUNDLER_CONFIG_NAME.match(os.path.basename(path)):
+            continue
+        package = _package_directory(path, project_root)
+        if package:
+            modules.extend(
+                (package, alias.find, alias.replacement)
+                for alias in _file_aliases(os.path.realpath(path), package)
+                if in_project(alias.replacement, project_root)
+            )
+    return modules
 
 
 def _framework_aliases(directory: str) -> list[Alias]:

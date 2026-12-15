@@ -237,8 +237,7 @@ func (a *Analyzer) computeReturnSummaries(units []*pkgUnit, ctx *vtaTaintContext
 					continue
 				}
 				file := u.owners[fd]
-				a.imports = u.imports[file]
-				a.facts = u.facts[file]
+				a.enterFile(u, file)
 				params := paramNames(fd.Type.Params)
 
 				baseFT := emptyFuncTaint()
@@ -444,7 +443,9 @@ func (a *Analyzer) propagateCallReturnsInBody(body *ast.BlockStmt, ft *funcTaint
 						for _, tgt := range ctx.targets[call] {
 							if a.callReturnsSlotTaintKind(call, slot, ft.tainted, taintGeneral, tgt.decl, ctx) {
 								ft.tainted[id.Name] = true
-								ft.xss[id.Name] = true
+								if !a.returnsEscapedText(call, slot) {
+									ft.xss[id.Name] = true
+								}
 								ft.pathTainted[id.Name] = true
 								changed = true
 								break
@@ -463,7 +464,9 @@ func (a *Analyzer) propagateCallReturnsInBody(body *ast.BlockStmt, ft *funcTaint
 						for _, tgt := range ctx.targets[call] {
 							if a.callReturnsSlotTaintKind(call, slot, ft.tainted, taintGeneral, tgt.decl, ctx) {
 								ft.tainted[id.Name] = true
-								ft.xss[id.Name] = true
+								if !a.returnsEscapedText(call, slot) {
+									ft.xss[id.Name] = true
+								}
 								ft.pathTainted[id.Name] = true
 								changed = true
 								break

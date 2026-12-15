@@ -148,10 +148,15 @@ def is_number(value):
 def computed(result, values):
     """The result of code this analysis cannot see. A number its caller chose
     can select any character (``char::from_u32``), so it proves nothing here.
+    An unmodelled operation on HTML-escaped text can also reintroduce markup.
     SQL is the exception: D211 only reports text that arrived unaltered."""
+    revoked = set()
     if any("SKY-D211" in value.cleared and not inert(value) for value in values):
-        altered = NUMBER_RULES - {"SKY-D211"}
-        return replace(result, cleared=result.cleared - altered)
+        revoked |= NUMBER_RULES - {"SKY-D211"}
+    if any("SKY-D228" in value.cleared and not inert(value) for value in values):
+        revoked.add("SKY-D228")
+    if revoked:
+        return replace(result, cleared=result.cleared - revoked)
     return result
 
 

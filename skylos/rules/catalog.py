@@ -1840,6 +1840,14 @@ _RULES = (
         finding_type="review",
     ),
     RuleCatalogEntry(
+        "SKY-D423",
+        "Dockerfile image runs as root",
+        "security",
+        "LOW",
+        finding_type="review",
+        cwe=("CWE-250",),
+    ),
+    RuleCatalogEntry(
         "SKY-D343",
         "Dockerfile literal secret build value",
         "security",

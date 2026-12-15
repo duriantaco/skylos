@@ -62,17 +62,27 @@ def is_slack_word_name(provider: str, token: str) -> bool:
 
 
 _SLACK_ID_LED_PREFIXES = ("xoxb-", "xoxp-", "xoxs-")
+# The shortest workspace ID that published token rules accept (gitleaks,
+# ``slack-legacy-bot-token``); current tokens carry 10 to 13 digits.
+_SLACK_WORKSPACE_ID_MIN_DIGITS = 8
+_SLACK_FIRST_FIELD_RE = re.compile(r"(?P<digits>\d+)-")
 
 
 def lacks_slack_workspace_id(provider: str, token: str) -> bool:
     """``xoxb-test-token-123``: bot, user and session tokens start with the
     numeric workspace ID, so one that starts with any other character names
-    a token. Legacy ``xoxa-`` and ``xoxr-`` tokens may start with a letter.
+    a token. So does ``xoxb-1234-5678-abcdEFGH``, whose first field is a
+    number too short for that ID. Legacy ``xoxa-`` and ``xoxr-`` tokens may
+    start with a letter.
     """
+    if provider != "slack" or not token.startswith(_SLACK_ID_LED_PREFIXES):
+        return False
+    if not token[5:6].isdigit():
+        return True
+    field = _SLACK_FIRST_FIELD_RE.match(token, 5)
     return (
-        provider == "slack"
-        and token.startswith(_SLACK_ID_LED_PREFIXES)
-        and not token[5:6].isdigit()
+        field is not None
+        and len(field.group("digits")) < _SLACK_WORKSPACE_ID_MIN_DIGITS
     )
 
 

@@ -2139,14 +2139,27 @@ def _python_import_bindings_by_module_attr(
     return bindings, aliases
 
 
+def _script_sibling_ref(ref: str, ref_file, module_names) -> str:
+    """``trainer.Config`` as the script ``app/run.py`` means it: ``app.trainer.Config``.
+
+    Python puts the folder of a script on ``sys.path``, so a sibling package is
+    importable by its own name even when that folder is a package too.
+    """
+    module = (module_names or {}).get(ref_file)
+    if not module or Path(str(ref_file)).name == "__init__.py":
+        return ""
+    package = module.rpartition(".")[0]
+    return f"{package}.{ref}" if package else ""
+
+
 def _resolve_reexported_import_bindings(
-    ref: str, ref_file, bindings: dict, aliases: dict
+    ref: str, ref_file, bindings: dict, aliases: dict, module_names=None
 ) -> list:
     if ref in bindings:
         return bindings[ref]
     candidates = aliases.get(ref)
     if not candidates:
-        return []
+        return bindings.get(_script_sibling_ref(ref, ref_file, module_names), [])
     importer = Path(str(ref_file))
     roots = [root for root in candidates if importer.is_relative_to(root)]
     if roots:
@@ -3928,6 +3941,7 @@ class Skylos:
                     ref_file,
                     reexported_import_bindings,
                     reexported_import_aliases,
+                    getattr(self, "_module_names_by_file", None),
                 )
                 for binding in matched_reexports:
                     if str(binding.filename) != str(ref_file):

@@ -100,6 +100,13 @@ how_skylos_decides:
     start or a non-alphanumeric character, and not followed by a letter. It
     also skips the example keys AWS and Slack publish in their docs.
   - >-
+    Skips a private-key block whose whole body is written in the file and has
+    fewer than 43 base64 characters, which is less than 32 bytes and shorter
+    than any key in use. A body that continues in a variable or another
+    string is reported. Also skips `xoxb-…`, `xoxp-…` and `xoxs-…` values
+    that do not start with a workspace ID: a letter, or a first number of
+    fewer than 8 digits (`xoxb-1234-5678-abcdEFGH`).
+  - >-
     Then looks for generic secrets: a value assigned to a name containing
     `api_key`, `token`, `secret`, `password`, `credential` and similar, or a
     bare value of 32 or more characters that mixes upper-case letters,
@@ -114,7 +121,12 @@ how_skylos_decides:
     base62, base58, base36 or base32 character exactly once) is skipped when
     it is passed to an alphabet constructor or bound to an alphabet or
     charset name (`Alphabet::new("AphruV…")`); elsewhere it stays a finding
-    that is not listed by default.
+    that is not listed by default. The same holds for a base58 value of
+    exactly 32 bytes in a field whose name ends in `address`, the form of a
+    Solana account address, and for public site-verification values under a
+    recognized field such as `google-site-verification` or `msvalidate.01`.
+    In Next.js, Skylos can also recognize supported providers under an
+    exported `metadata.verification` object.
   - >-
     Also reports a password written inside a URL, such as a database
     connection string, and literal values for password and secret keys in

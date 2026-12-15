@@ -12,6 +12,7 @@ except ImportError:
 
 from skylos.visitors.base import Definition
 
+from .macro_tokens import field_read_bytes
 from .quoted_names import attribute_paths
 from .syntax import parse_rust_source
 
@@ -2495,6 +2496,9 @@ class RustCore:
                     preserve_qualified=True,
                 )
                 self._member_identifier_bytes.add(member.start_byte)
+            self._member_identifier_bytes.update(
+                field_read_bytes(node, self._local_macro_names())
+            )
             return
 
         if node.type == "call_expression":

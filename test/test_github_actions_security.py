@@ -454,6 +454,71 @@ jobs:
     }.issubset(_rule_ids(findings))
 
 
+_OIDC_JOBS = """
+name: pages
+on: push
+{workflow_permissions}jobs:
+  build:
+    runs-on: ubuntu-latest
+{build_permissions}    steps:
+      - run: npm run build
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+{deploy_permissions}    steps:
+      - uses: actions/deploy-pages@v4
+"""
+_OIDC_WRITE = "permissions:\n  contents: read\n  id-token: write\n"
+_JOB_OIDC = "    permissions:\n      id-token: write\n"
+
+
+def _oidc_findings(tmp_path, ignore=None, **parts):
+    defaults = {"workflow_permissions": "", "build_permissions": "", "deploy_permissions": ""}
+    workflows = tmp_path / ".github" / "workflows"
+    workflows.mkdir(parents=True, exist_ok=True)
+    text = _OIDC_JOBS.format(**{**defaults, **parts}).lstrip()
+    assert write_text_no_symlink(workflows / "pages.yml", text)
+    build_line = text.splitlines().index("      - run: npm run build") + 1
+    return build_line, sorted(
+        (f["rule_id"], f["line"])
+        for f in scan_github_actions(tmp_path, ignore=ignore)
+        if f["rule_id"] in {"SKY-D291", "SKY-D310"}
+    )
+
+
+def test_an_inherited_oidc_grant_already_reported_is_one_finding(tmp_path):
+    _, findings = _oidc_findings(tmp_path, workflow_permissions=_OIDC_WRITE)
+    assert findings == [("SKY-D291", 5)]
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        {"build_permissions": _JOB_OIDC},
+        {"workflow_permissions": _OIDC_WRITE, "deploy_permissions": "    permissions: {}\n"},
+    ],
+    ids=["job-grant", "only-build-inherits"],
+)
+def test_an_oidc_grant_no_broader_finding_covers_stays_reported(tmp_path, parts):
+    build_line, findings = _oidc_findings(tmp_path, **parts)
+    assert ("SKY-D310", build_line) in findings
+
+
+def test_an_inherited_oidc_grant_is_reported_when_the_broad_grant_rule_is_off(tmp_path):
+    build_line, findings = _oidc_findings(
+        tmp_path, ignore={"SKY-D291"}, workflow_permissions=_OIDC_WRITE
+    )
+    assert findings == [("SKY-D310", build_line)]
+
+
+def test_an_inline_broad_grant_ignore_preserves_the_build_script_finding(tmp_path):
+    workflow_permissions = _OIDC_WRITE.replace(
+        "id-token: write", "id-token: write # skylos: ignore[SKY-D291] one deploy permission"
+    )
+    build_line, findings = _oidc_findings(tmp_path, workflow_permissions=workflow_permissions)
+    assert findings == [("SKY-D310", build_line)]
+
+
 def _assert_trusted_publishing_job(job):
     assert job["environment"]["name"] == "pypi"
     assert job["permissions"] == {"contents": "read", "id-token": "write"}
@@ -1110,6 +1175,45 @@ def test_missing_workflow_permissions_names_only_the_inheriting_job(tmp_path):
     assert len(findings) == 1
     assert "job test run with" in findings[0]["message"]
     assert "build" not in findings[0]["message"]
+
+
+@pytest.mark.parametrize(
+    ("trigger", "expected"),
+    [
+        ("on: workflow_call", []),
+        ("on:\n  workflow_call:\n    inputs:\n      name:\n        type: string", []),
+        ("on: [workflow_call, push]", [(1, "default_permissions")]),
+        ("on:\n  workflow_call:\n  workflow_dispatch:", [(1, "default_permissions")]),
+    ],
+)
+def test_a_workflow_only_others_call_takes_its_callers_permissions(
+    tmp_path, trigger, expected
+):
+    text = _TWO_JOBS.format(
+        workflow_permissions="", build_permissions="", test_permissions=""
+    ).replace("on: push", trigger)
+    findings = _workflow_findings(tmp_path, text, "SKY-D291")
+    assert [(f["line"], f["value"]) for f in findings] == expected
+
+
+def test_a_caller_without_permissions_is_reported_where_it_calls(tmp_path):
+    reusable = _TWO_JOBS.format(
+        workflow_permissions="", build_permissions="", test_permissions=""
+    ).replace("on: push", "on: workflow_call")
+    workflows = tmp_path / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    assert write_text_no_symlink(workflows / "reusable.yml", reusable.lstrip())
+    caller = (
+        "name: caller\non: push\njobs:\n  call:\n"
+        "    uses: ./.github/workflows/reusable.yml\n"
+    )
+    assert write_text_no_symlink(workflows / "caller.yml", caller)
+    findings = [
+        (Path(f["file"]).name, f["line"], f["value"])
+        for f in scan_github_actions(tmp_path)
+        if f["rule_id"] == "SKY-D291"
+    ]
+    assert findings == [("caller.yml", 1, "default_permissions")]
 
 
 @pytest.mark.parametrize(

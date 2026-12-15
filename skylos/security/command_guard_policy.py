@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import posixpath
 import re
+import shlex
 from collections.abc import Iterator
 from fnmatch import fnmatchcase
 
-from skylos.security.command_guard_exfil import SENSITIVE_READERS
+from skylos.security.command_guard_exfil import SENSITIVE_READERS, _rm_without_comments
 from skylos.security.command_guard_parse import (
     command_name,
     split_redirects,
+    split_shell_statements,
     tokens_start_with,
 )
 from skylos.security.command_guard_paths import (
@@ -31,6 +33,15 @@ PROFILE_WRITE_RE = re.compile(
     r"\.(?:bashrc|bash_profile|zshrc|zprofile|profile|config/fish/config\.fish)\b",
     re.I,
 )
+HERE_DOCUMENT_RE = re.compile(r"(?<!<)<<(?!<)")
+EXACT_VERSION = (
+    r"\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z.-]+)?"
+)
+EXACT_PACKAGE_RE = re.compile(
+    rf"(?:@[\w.~-]+/)?[\w~][\w.~-]*@{EXACT_VERSION}", re.ASCII
+)
+PACKAGE_OPTIONS = {"-p", "--package"}
+CONFIRMATION_OPTIONS = {"-y", "--yes", "-q", "--quiet", "--"}
 PACKAGE_SETUP_SCRIPT_NAMES = {"bootstrap", "install", "postinstall", "prepare", "setup"}
 # Redirect targets that make a write persist as a backdoor (SKY-D339): remote
 # login keys and login hooks, shell startup files, schedulers, services, sudo
@@ -130,6 +141,24 @@ def token_policy_risks(
         yield PUBLISH_RULE
     if _is_untrusted_package_tool_execution(tokens):
         yield UNTRUSTED_TOOL_RULE
+
+
+def changes_only_this_machine(command: str) -> bool:
+    """Whether the setup changes SKY-D339 sees in ``command`` are made by its
+    own commands and redirects. Text handed to another program, such as
+    ``ssh host '... >> ~/.bashrc'`` or a here-document, can run elsewhere."""
+    command = _rm_without_comments(command)
+    if HERE_DOCUMENT_RE.search(command):
+        return False
+    try:
+        words = [
+            word
+            for statement in split_shell_statements(command)
+            for word in shlex.split(statement)
+        ]
+    except ValueError:
+        return False
+    return not any(PROFILE_WRITE_RE.search(word) for word in words)
 
 
 def command_policy_risks(command: str) -> Iterator[CommandRisk]:
@@ -320,12 +349,60 @@ def _requests_dry_run(tokens: list[str]) -> bool:
 def _is_untrusted_package_tool_execution(tokens: list[str]) -> bool:
     name = command_name(tokens)
     if name == "npx":
-        return "-y" in tokens[1:] or "--yes" in tokens[1:] or _uses_latest_tag(tokens)
-    if name == "npm":
-        return _is_npm_tool_execution(tokens)
-    if name == "pnpm":
-        return _is_pnpm_tool_execution(tokens)
-    return name == "yarn" and _is_yarn_tool_execution(tokens)
+        runs = "-y" in tokens[1:] or "--yes" in tokens[1:] or _uses_latest_tag(tokens)
+    elif name == "npm":
+        runs = _is_npm_tool_execution(tokens)
+    elif name == "pnpm":
+        runs = _is_pnpm_tool_execution(tokens)
+    else:
+        runs = name == "yarn" and _is_yarn_tool_execution(tokens)
+    return runs and not _runs_exact_versions(tokens)
+
+
+def _runs_exact_versions(tokens: list[str]) -> bool:
+    """Every package runner in the statement names its packages at an exact
+    version. A statement can span lines, so it can hold more than one."""
+    starts = [end for index in range(len(tokens)) if (end := _runner_end(tokens, index))]
+    if not starts or _uses_latest_tag(tokens):
+        return False
+    return all(
+        _names_exact_packages(tokens[start:end])
+        for start, end in zip(starts, [*starts[1:], len(tokens)])
+    )
+
+
+def _runner_end(tokens: list[str], index: int) -> int:
+    """Index after ``npx``, ``npm exec``, ``pnpm dlx`` or ``yarn dlx`` at
+    ``tokens[index]``, or 0."""
+    if tokens[index].rsplit("/", 1)[-1] == "npx":
+        return index + 1
+    pair = tuple(tokens[index : index + 2])
+    if pair in {("npm", "exec"), ("pnpm", "dlx"), ("yarn", "dlx")}:
+        return index + 2
+    return 0
+
+
+def _names_exact_packages(args: list[str]) -> bool:
+    packages: list[str] = []
+    idx = 0
+    while idx < len(args):
+        option, separator, value = args[idx].partition("=")
+        if args[idx] in PACKAGE_OPTIONS:
+            packages.extend(args[idx + 1 : idx + 2])
+            idx += 2
+        elif separator and option in PACKAGE_OPTIONS:
+            packages.append(value)
+            idx += 1
+        elif args[idx] in CONFIRMATION_OPTIONS:
+            idx += 1
+        else:
+            break
+    if idx < len(args) and args[idx].startswith("-"):
+        return False
+    packages = packages or args[idx : idx + 1]
+    return bool(packages) and all(
+        EXACT_PACKAGE_RE.fullmatch(package) for package in packages
+    )
 
 
 def _docker_run_mounts_host_root(tokens: list[str]) -> bool:
@@ -390,7 +467,13 @@ def _is_pnpm_tool_execution(tokens: list[str]) -> bool:
 
 
 def _is_yarn_tool_execution(tokens: list[str]) -> bool:
-    return bool(tokens[1:]) and (tokens[1] == "dlx" or _is_setup_script(tokens[1]))
+    """``yarn dlx``, or ``yarn <script>`` for a setup-named script. ``yarn
+    install`` is Yarn's own dependency install, never a script."""
+    if len(tokens) < 2 or tokens[1] == "install":
+        return False
+    if tokens[1] == "run":
+        return len(tokens) >= 3 and _is_setup_script(tokens[2])
+    return tokens[1] == "dlx" or _is_setup_script(tokens[1])
 
 
 def _is_setup_script(value: str) -> bool:

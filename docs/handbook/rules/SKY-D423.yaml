@@ -1,0 +1,164 @@
+id: SKY-D423
+title: Dockerfile image runs as root
+family: infrastructure
+severity: LOW
+languages: [Dockerfile]
+cwe: [CWE-250]
+gate:
+  full: counted
+  note: >-
+    Reported under security (`danger`). It counts toward `max_security`;
+    the rule only reports LOW.
+
+what_it_is: >-
+  A Dockerfile whose image starts its program as root. The image sets no
+  `USER` over a base image that runs as root, or its last `USER` is `root`
+  or `0`, and nothing in the image hands the program to another user.
+
+why_it_matters: >-
+  A container runs as the image's user unless the platform overrides it. A
+  bug in a program running as root gives an attacker root inside the
+  container: they can change every file in it, read mounted secrets and
+  find an easier path to the host.
+
+flagged_example:
+  language: dockerfile
+  filename: Dockerfile
+  expect_line: 8
+  code: |
+    FROM python:3.12-slim
+
+    WORKDIR /app
+    COPY requirements.txt .
+    RUN pip install --no-cache-dir -r requirements.txt
+    COPY . .
+
+    CMD ["python", "-m", "app"]
+
+not_flagged_example:
+  language: dockerfile
+  filename: Dockerfile
+  code: |
+    FROM python:3.12-slim
+
+    WORKDIR /app
+    COPY requirements.txt .
+    RUN pip install --no-cache-dir -r requirements.txt
+    COPY . .
+    RUN useradd --system --uid 10001 app
+    USER app
+
+    CMD ["python", "-m", "app"]
+  why: >-
+    The last `USER` of the final stage is `app`, so the program starts as
+    that user.
+
+how_skylos_decides:
+  - >-
+    Runs with `--danger`. Reads the same Dockerfiles as the other Dockerfile
+    rules: `Dockerfile`, `Dockerfile.*` and `*.dockerfile`, under 1 MB.
+    Internal symlinks are resolved and each target is read once.
+  - >-
+    The final stage is the image. Its user is the last `USER` of that
+    stage, else of the earlier stage it is built `FROM`, else the base
+    image's own. The check follows the effective `ENTRYPOINT` and `CMD`
+    through the stage chain, including instructions the final stage
+    replaces. It skips stages with no startup command in the Dockerfile.
+  - >-
+    With no `USER`, it reports only when the base image is known to run as
+    root: official language and distribution images such as `python`,
+    `node`, `golang`, `debian`, `ubuntu` and `alpine` (also from
+    `docker.io/library/` or `public.ecr.aws/docker/library/`),
+    `nvidia/cuda`, `gcr.io/distroless/` without `nonroot` in the tag, and
+    `mcr.microsoft.com/dotnet/` without `chiseled` or `distroless` in the
+    tag. `scratch` also defaults to UID 0. Other images and a base named by
+    a build argument may set their own user, so the rule needs `USER` to
+    determine how they start.
+  - >-
+    Stays silent when the image hands the program to another user:
+    `gosu`, `su-exec`, `setpriv`, `runuser`, `chpst` or `su`, a supervisor
+    (s6, supervisord, runit), nginx, Apache or PHP-FPM, whose master gives
+    its workers an unprivileged user. Installing a handoff tool at build
+    time or passing root as its target user leaves the finding. A start script
+    copied from the build context is read (looked up from the Dockerfile's
+    folder upward) and counts the same way; one that cannot be read is
+    treated as handing off.
+  - >-
+    Stays silent when GitHub Action metadata points to this Dockerfile as
+    its container image, for `.devcontainer`, test,
+    example, sample, demo and documentation folders, and for Dockerfiles
+    named for development or tests, such as `Dockerfile.dev` or
+    `test.Dockerfile`.
+  - >-
+    Reports LOW once per Dockerfile: on the `USER root` line, or else on
+    the `ENTRYPOINT` (or `CMD`) that starts the program.
+
+source_refs:
+  - path: skylos/rules/config/container/image_user.py
+    symbol: "def root_image_start("
+  - path: skylos/rules/config/container/image_user.py
+    symbol: "_ROOT_BASE_IMAGES = frozenset("
+    note: the base images treated as running as root.
+  - path: skylos/rules/config/container/image_user.py
+    symbol: "def _script_hands_off("
+  - path: skylos/rules/config/container/dockerfile.py
+    symbol: "def _scan_root_image("
+
+fix:
+  explanation: >-
+    Create an unprivileged user and switch to it with `USER` before the
+    program starts. Give it only the files it must write. If the program
+    must start as root, for example to bind a low port or fix volume
+    ownership, drop to the user in the start script with `gosu` or
+    `setpriv`.
+  filename: Dockerfile
+  code: |
+    FROM python:3.12-slim
+
+    WORKDIR /app
+    COPY requirements.txt .
+    RUN pip install --no-cache-dir -r requirements.txt
+    COPY . .
+    RUN useradd --system --uid 10001 app
+    USER app
+
+    CMD ["python", "-m", "app"]
+
+false_alarms_and_suppression:
+  misfires:
+    - >-
+      An image that the platform always runs as another user (Kubernetes
+      `runAsUser`, compose `user:` or `docker run --user`) still gets the
+      finding: the Dockerfile cannot show that.
+    - >-
+      A program that drops root itself in code, rather than through a tool
+      or start script, still gets the finding.
+    - >-
+      The rule needs a known base image or an explicit `USER` to resolve
+      the startup user. Startup scripts the scanner cannot read can also
+      leave the image unreported.
+  suppress:
+    - check:
+        kind: example
+        example:
+          language: dockerfile
+          filename: Dockerfile
+          code: |
+            FROM python:3.12-slim
+            WORKDIR /app
+            COPY . .
+            # skylos: ignore[SKY-D423] the app drops to uid 10001 after binding port 80
+            CMD ["python", "-m", "app"]
+      text: >-
+        Put the marker on a comment line directly above the reported line.
+        Docker reads `#` as a comment only at the start of a line.
+      language: dockerfile
+      code: |
+        # skylos: ignore[SKY-D423] the app drops to uid 10001 after binding port 80
+        CMD ["python", "-m", "app"]
+    - check: config
+      text: >-
+        `[tool.skylos] ignore = ["SKY-D423"]` turns the rule off for the
+        project.
+
+related: [SKY-D421, SKY-D342, SKY-D343]

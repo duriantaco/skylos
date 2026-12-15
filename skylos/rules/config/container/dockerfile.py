@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from skylos.core.safe_cache_io import read_text_no_symlink
+from skylos.rules.config.container import image_user
+from skylos.rules.config.container.copied_paths import CopiedFolders
 from skylos.rules.config.findings import config_finding
 from skylos.security.command_guard import scan_shell_command
 
@@ -86,19 +88,18 @@ def _is_under_root(path: Path, root: Path) -> bool:
 
 
 def _resolve_dockerfile_scan_path(path: Path, *, root: Path | None = None) -> Path | None:
-    candidate = Path(path).resolve()
+    try:
+        candidate = path.resolve()
+    except (OSError, RuntimeError):
+        return None
     if root is not None and not _is_under_root(candidate, root):
         return None
-    if not candidate.is_file() or not _is_dockerfile(candidate):
+    if not (_is_dockerfile(path) or _is_dockerfile(candidate)) or not candidate.is_file():
         return None
     return candidate
 
 
 def _discover_dockerfiles(root: Path, changed_files: set[str] | None) -> list[Path]:
-    if root.is_file():
-        candidate = _resolve_dockerfile_scan_path(root)
-        return [candidate] if candidate is not None else []
-
     if changed_files is not None:
         candidates = []
         for raw_path in changed_files:
@@ -110,15 +111,43 @@ def _discover_dockerfiles(root: Path, changed_files: set[str] | None) -> list[Pa
                 candidates.append(candidate)
         return sorted(set(candidates))
 
-    candidates: list[Path] = []
+    candidates: set[Path] = set()
     for current_root, dirnames, filenames in os.walk(root):
         dirnames[:] = [name for name in dirnames if name not in SKIP_DIR_NAMES]
         base = Path(current_root)
         for filename in filenames:
             path = base / filename
-            if _is_dockerfile(path):
-                candidates.append(path)
+            if not _is_dockerfile(path):
+                continue
+            candidate = _resolve_dockerfile_scan_path(path, root=root)
+            if candidate is not None:
+                candidates.add(candidate)
     return sorted(candidates)
+
+
+_HEREDOC_TOKEN_RE = re.compile(
+    r"(?<!<)<<(?P<strip>-?)(?P<quote>['\"]?)(?P<delim>[A-Za-z_][A-Za-z0-9_]*)(?P=quote)"
+)
+
+
+def _heredoc_delimiters(instruction: str, body: str) -> list[tuple[str, bool]]:
+    """BuildKit heredoc delimiters opened on a ``RUN`` or ``COPY`` line."""
+    if instruction not in {"RUN", "COPY"} or "<<" not in body:
+        return []
+    return [
+        (match.group("delim"), bool(match.group("strip")))
+        for match in _HEREDOC_TOKEN_RE.finditer(body)
+    ]
+
+
+def _skip_heredocs(lines: list[str], idx: int, delimiters: list[tuple[str, bool]]) -> int:
+    for delim, strip_tabs in delimiters:
+        while idx < len(lines):
+            candidate = lines[idx].lstrip("\t") if strip_tabs else lines[idx]
+            idx += 1
+            if candidate.strip() == delim:
+                break
+    return idx
 
 
 def _iter_instructions(lines: list[str]) -> Iterator[tuple[int, str, str]]:
@@ -140,6 +169,9 @@ def _iter_instructions(lines: list[str]) -> Iterator[tuple[int, str, str]]:
 
         yield start_line, instruction, body
         idx += 1
+        delimiters = _heredoc_delimiters(instruction, body)
+        if delimiters:
+            idx = _skip_heredocs(lines, idx, delimiters)
 
 
 def _line_continues(line: str) -> bool:
@@ -358,6 +390,17 @@ def _shell_tokens(command: str) -> list[str]:
         return command.split()
 
 
+def _deletes_only_copies(rule_id: str, body: str, command: str, copied: CopiedFolders) -> bool:
+    """Whether a destructive command only removes what the stage copied in. A
+    ``--mount`` can put another folder at the same path."""
+    if rule_id != "SKY-D329" or body.lstrip().startswith("--"):
+        return False
+    remaining = copied.without_copies(command)
+    return remaining != command and all(
+        risk.rule_id != rule_id for risk in scan_shell_command(remaining)
+    )
+
+
 def _is_inline_ignored(lines: list[str], line: int, rule_id: str) -> bool:
     needle = f"skylos: ignore[{rule_id}]"
     for idx in (line - 2, line - 1):
@@ -384,12 +427,20 @@ def scan_dockerfile_file(
     ignored = ignore or set()
     lines = text.splitlines()
     findings: list[dict[str, Any]] = []
-    for line, instruction, body in _iter_instructions(lines):
+    copied = CopiedFolders()
+    instructions = list(_iter_instructions(lines))
+    for line, instruction, body in instructions:
+        if instruction == "FROM":
+            copied.start_stage()
+        elif instruction in {"COPY", "ADD"}:
+            copied.add((_instruction_tokens(body) or [""])[-1])
         if instruction == "RUN":
             for command in _commands_from_run_body(body):
                 for risk in scan_shell_command(command):
-                    if risk.rule_id in ignored or _is_inline_ignored(
-                        lines, line, risk.rule_id
+                    if (
+                        risk.rule_id in ignored
+                        or _is_inline_ignored(lines, line, risk.rule_id)
+                        or _deletes_only_copies(risk.rule_id, body, command, copied)
                     ):
                         continue
                     findings.append(
@@ -422,7 +473,43 @@ def scan_dockerfile_file(
                 body=body,
                 ignore=ignored,
             )
+    _scan_root_image(
+        findings,
+        instructions=instructions,
+        file_path=file_path,
+        root=root_path,
+        lines=lines,
+        ignore=ignored,
+    )
     return findings
+
+
+def _scan_root_image(
+    findings: list[dict[str, Any]],
+    *,
+    instructions: list[tuple[int, str, str]],
+    file_path: Path,
+    root: Path | None,
+    lines: list[str],
+    ignore: set[str],
+) -> None:
+    if image_user.RULE in ignore:
+        return
+    start = image_user.root_image_start(instructions, file_path, root)
+    if start is None or _is_inline_ignored(lines, start[0], image_user.RULE):
+        return
+    line, message = start
+    findings.append(
+        _finding(
+            rule_id=image_user.RULE,
+            name="dockerfile-image-runs-as-root",
+            message=message,
+            file=file_path,
+            line=line,
+            severity="LOW",
+            value="root user",
+        )
+    )
 
 
 def scan_dockerfiles(
@@ -431,7 +518,13 @@ def scan_dockerfiles(
     changed_files: set[str] | None = None,
     ignore: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    root_path = Path(root).resolve()
+    requested = Path(root)
+    if requested.is_file():
+        candidate = _resolve_dockerfile_scan_path(requested)
+        if candidate is None:
+            return []
+        return scan_dockerfile_file(candidate, root=candidate.parent, ignore=ignore)
+    root_path = requested.resolve()
     findings: list[dict[str, Any]] = []
     for file_path in _discover_dockerfiles(root_path, changed_files):
         findings.extend(scan_dockerfile_file(file_path, root=root_path, ignore=ignore))

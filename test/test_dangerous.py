@@ -95,6 +95,21 @@ def test_os_system_dangerous_constant_command_stays_critical(tmp_path):
     assert _d203_severity_by_line(_scan_dangerous_calls_rule(code)) == expected
 
 
+def test_os_system_choosing_between_fixed_commands_is_low(tmp_path):
+    code = (
+        "import os\n"
+        "def clear(other):\n"
+        "    os.system('cls' if os.name == 'nt' else 'clear')\n"
+        "    os.system('cls' if os.name == 'nt' else other)\n"
+        "    os.system('rm -rf ~' if os.name == 'nt' else 'clear')\n"
+        "    os.system('echo $HOME' if os.name == 'nt' else 'clear')\n"
+    )
+    expected = {3: "LOW", 4: "CRITICAL", 5: "CRITICAL", 6: "CRITICAL"}
+    out = _scan_one(tmp_path, "screen.py", code)
+    assert _d203_severity_by_line(out) == expected
+    assert _d203_severity_by_line(_scan_dangerous_calls_rule(code)) == expected
+
+
 @pytest.mark.parametrize(
     ("command", "severity"),
     [

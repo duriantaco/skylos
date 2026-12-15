@@ -7,6 +7,7 @@ import sys
 from collections import Counter
 from skylos.rules.danger.builtin_bindings import builtin_references
 from skylos.rules.danger.taint import TaintVisitor
+from skylos.rules.danger.danger_sql.duckdb_queries import check_duckdb_query
 from skylos.rules.danger.danger_sql.sqlalchemy_provenance import (
     SQLAlchemyTextProvenance,
 )
@@ -1246,6 +1247,13 @@ class _SQLFlowChecker(TaintVisitor):
             return "0"
         return None
 
+    def is_embedded_connection(self, node: ast.AST) -> bool:
+        """``node`` is a connection that ``sqlite3.connect()`` or
+        ``duckdb.connect()`` returned."""
+        if isinstance(node, ast.Name):
+            return self._sql_literal_fact_of(node.id) == _LITERAL_CONNECTION
+        return self._sql_literal_fact(node) == _LITERAL_CONNECTION
+
     def _escaped_literal_query(self, node: ast.Call, query_expr: ast.AST) -> bool:
         """``conn.execute(f"ATTACH '{path}' AS store")`` on a SQLite or DuckDB
         connection, where ``path`` had its single quotes doubled and sits
@@ -2125,6 +2133,7 @@ class _SQLFlowChecker(TaintVisitor):
                 self.findings[-1].setdefault("metadata", {})["cosmos_receiver"] = (
                     provider
                 )
+        check_duckdb_query(self, node)
         if (
             isinstance(node.func, ast.Attribute)
             and node.func.attr in SQL_EXECUTE_METHODS | SQL_FETCH_METHODS

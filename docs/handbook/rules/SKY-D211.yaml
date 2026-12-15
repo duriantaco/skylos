@@ -127,6 +127,11 @@ how_skylos_decides:
     stricter: `q` must carry data from a real outside source, not just a
     helper's parameter.
   - >-
+    For DuckDB it also checks `duckdb.sql()`, `duckdb.query()` and the same
+    methods on a connection from `duckdb.connect()`, whatever its name. Here
+    only request data counts. DuckDB is mostly used by local tools, so text
+    from the command line, the environment or a prompt is not reported.
+  - >-
     A project proof can recognize a native SQLite cursor initialized by a
     registered queue worker. It checks the source-defined registration,
     decorator, forwarding of the callback and arguments, and the cursor
@@ -139,6 +144,12 @@ how_skylos_decides:
     `execute()` or `prepareStatement()` in Java, `fmt.Sprintf` in Go,
     command text in C#. Go findings come from the Go engine as SKY-G211 and
     are reported as SKY-D211.
+  - >-
+    TypeScript and JavaScript: a template literal stays quiet when every
+    part of it is fixed text or a number. That includes a parameter of a
+    private method, or of a function the file does not export, when every
+    call is in the file and passes fixed text. One caller Skylos cannot see
+    or prove keeps the finding.
   - >-
     In Rust, Skylos follows request text and the text of a reqwest HTTP
     response into a SQL statement. It recognizes destructured string
@@ -192,6 +203,8 @@ source_refs:
     note: query text that cannot carry data.
   - path: skylos/rules/danger/danger_sql/sql_flow.py
     symbol: "def _check_chained_execute"
+  - path: skylos/rules/danger/danger_sql/duckdb_queries.py
+    symbol: "def check_duckdb_query"
   - path: skylos/rules/danger/taint.py
     symbol: "def _taint_params"
     note: function parameters start out tainted.
