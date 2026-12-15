@@ -80,6 +80,7 @@ type Analyzer struct {
 	file        *ast.File
 	unit        *pkgUnit
 	fileParents map[*ast.File]map[ast.Node]ast.Node
+	fileWrites  map[*ast.File]map[*ast.Object]int
 	// the module's packages, and which function results are escaped text
 	unitsByPath    map[string]*pkgUnit
 	escapedResults map[functionResult]bool
@@ -106,6 +107,7 @@ func New() *Analyzer {
 		imports:        make(map[string]string),
 		seen:           make(map[string]bool),
 		fileParents:    make(map[*ast.File]map[ast.Node]ast.Node),
+		fileWrites:     make(map[*ast.File]map[*ast.Object]int),
 		escapedResults: make(map[functionResult]bool),
 		dirFiles:       make(map[string][]string),
 	}
@@ -355,7 +357,7 @@ func (a *Analyzer) checkCallExpr(call *ast.CallExpr, path string) {
 
 	// SKY-G206: Unsafe package usage. LOW, like gosec's G103 ("use of unsafe
 	// calls should be audited"): a review prompt, not a vulnerability.
-	if pkg == "unsafe" && !(funcName == "Pointer" && a.isSyscallPointer(call)) {
+	if pkg == "unsafe" && !unsafeLayoutQueries[funcName] && !(funcName == "Pointer" && a.isSyscallPointer(call)) {
 		a.addFinding(call, path, "SKY-G206", "LOW", "Unsafe Package Usage",
 			"The unsafe package bypasses Go's type safety. Avoid unless absolutely necessary.")
 	}
@@ -367,6 +369,11 @@ func (a *Analyzer) checkCallExpr(call *ast.CallExpr, path string) {
 				"Allow only same-origin paths (one leading \"/\", not \"//\") or an allowlist.")
 	}
 }
+
+// unsafe.Sizeof, Offsetof and Alignof read a type's layout at compile time and
+// touch no memory. Turning their value into an address needs Pointer, Add,
+// Slice or String, which are reported. gosec G103 leaves them out as well.
+var unsafeLayoutQueries = map[string]bool{"Sizeof": true, "Offsetof": true, "Alignof": true}
 
 const ssrfDetail = "HTTP request URL comes from request or network input and can choose the host. Validate it against an allowlist."
 

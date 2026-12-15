@@ -156,6 +156,10 @@ func compressedDescriptor() []byte {
     return protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_event_rawDesc), len(file_event_rawDesc)))
 }
 
+func descriptorBytes() []byte {
+    return unsafe.Slice(unsafe.StringData(file_event_rawDesc), len(file_event_rawDesc))
+}
+
 func descriptorSize() uintptr {
     return unsafe.Sizeof(file_event_rawDesc)
 }

@@ -231,3 +231,267 @@ func ioctl(fd int, req uint, arg unsafe.Pointer) error {
 		})
 	}
 }
+
+const dllPrelude = `package tray
+
+import (
+	"syscall"
+	"unsafe"
+)
+
+type iconData struct {
+	Size uint32
+	Wnd  uintptr
+	Tip  [128]uint16
+}
+
+var (
+	user32   = syscall.NewLazyDLL("user32.dll")
+	procShow = user32.NewProc("ShowIcon")
+)
+
+`
+
+func TestLayoutQueriesAreNotUnsafeUse(t *testing.T) {
+	files := map[string]string{"a.go": dllPrelude + `type node struct {
+	next *node
+	val  int64
+}
+
+func sizes() (uintptr, uintptr, uintptr) {
+	var data iconData
+	data.Size = uint32(unsafe.Sizeof(data))
+	return unsafe.Offsetof(node{}.val), unsafe.Alignof(data), uintptr(data.Size)
+}
+`}
+	assertSeverities(t, severitiesFor(t, files, "SKY-G206"), nil)
+}
+
+func TestAddressArithmeticStaysReported(t *testing.T) {
+	files := map[string]string{"a.go": dllPrelude + `func second(p *iconData) unsafe.Pointer {
+	base := unsafe.Pointer(p)
+	return unsafe.Add(base, unsafe.Sizeof(uint32(0)))
+}
+`}
+	assertSeverities(t, severitiesFor(t, files, "SKY-G206"), []string{"LOW", "LOW"})
+}
+
+func TestDocumentedDLLProcPointersAreNotUnsafeUse(t *testing.T) {
+	cases := map[string]map[string]string{
+		"struct variable to a lazy procedure": {"a.go": dllPrelude + `func show() {
+	var data iconData
+	data.Size = uint32(unsafe.Sizeof(data))
+	procShow.Call(0, uintptr(unsafe.Pointer(&data)))
+}
+`},
+		"procedure declared in another file": {
+			"a.go": dllPrelude,
+			"b.go": `package tray
+
+import "unsafe"
+
+func hide() {
+	var data iconData
+	procShow.Call(1, uintptr(unsafe.Pointer(&data)))
+}
+`},
+		"loaded DLL and found procedure": {"a.go": dllPrelude + `func show() error {
+	dll := syscall.MustLoadDLL("user32.dll")
+	p, err := dll.FindProc("ShowIcon")
+	if err != nil {
+		return err
+	}
+	var data iconData
+	p.Call(uintptr(unsafe.Pointer(&data)))
+	dll.MustFindProc("HideIcon").Call(uintptr(unsafe.Pointer(&data)))
+	return nil
+}
+`},
+		"procedure parameter": {"a.go": dllPrelude + `func show(p *syscall.LazyProc) {
+	var count int32
+	p.Call(uintptr(unsafe.Pointer(&count)))
+}
+`},
+		"x/sys/windows procedure": {"a.go": `package tray
+
+import (
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+var procGet = windows.NewLazySystemDLL("user32.dll").NewProc("GetCursorPos")
+
+type point struct{ X, Y int32 }
+
+func cursor() point {
+	var pt point
+	procGet.Call(uintptr(unsafe.Pointer(&pt)))
+	return pt
+}
+`},
+		"text made by UTF16PtrFromString": {"a.go": dllPrelude + `func notify(title, text string) {
+	t, _ := syscall.UTF16PtrFromString(title)
+	b, err := syscall.UTF16PtrFromString(text)
+	if err != nil {
+		return
+	}
+	procShow.Call(0, uintptr(unsafe.Pointer(b)), uintptr(unsafe.Pointer(t)))
+	procShow.Call(0, uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("fixed"))))
+}
+`},
+		"text from a helper that only returns such text": {
+			"a.go": dllPrelude + `func wide(s string) *uint16 {
+	p, _ := syscall.UTF16PtrFromString(s)
+	return p
+}
+`,
+			"b.go": `package tray
+
+import "unsafe"
+
+func show(name string) {
+	class := wide("TrayWindow")
+	procShow.Call(uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(wide(name))))
+}
+`},
+		"byte text to a raw system call": {"a.go": syscallPrelude + `func remove(path string) error {
+	p, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return err
+	}
+	_, _, errno := syscall.Syscall(syscall.SYS_UNLINK, uintptr(unsafe.Pointer(p)), 0, 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+`},
+	}
+	for name, files := range cases {
+		t.Run(name, func(t *testing.T) {
+			assertSeverities(t, severitiesFor(t, files, "SKY-G206"), nil)
+		})
+	}
+}
+
+func TestOtherDLLProcPointersStayReported(t *testing.T) {
+	cases := map[string]map[string]string{
+		"Call method of another type": {"a.go": dllPrelude + `type fakeProc struct{}
+
+func (fakeProc) Call(a ...uintptr) (uintptr, uintptr, error) { return 0, 0, nil }
+
+var fake fakeProc
+
+func show() {
+	var data iconData
+	fake.Call(uintptr(unsafe.Pointer(&data)))
+}
+`},
+		"procedure of unknown type": {"a.go": `package tray
+
+import (
+	"unsafe"
+
+	"example.com/winapi"
+)
+
+var procShow = winapi.Load("user32.dll").NewProc("ShowIcon")
+
+type iconData struct{ Size uint32 }
+
+func show() {
+	var data iconData
+	procShow.Call(uintptr(unsafe.Pointer(&data)))
+}
+`},
+		"procedure typed differently in a build variant": {
+			"a.go": dllPrelude + `func show() {
+	var data iconData
+	procHide.Call(uintptr(unsafe.Pointer(&data)))
+}
+`,
+			"b_windows.go": `package tray
+
+import "syscall"
+
+var procHide = syscall.NewLazyDLL("user32.dll").NewProc("HideIcon")
+`,
+			"b_other.go": `package tray
+
+type stub struct{}
+
+func (stub) Call(a ...uintptr) (uintptr, uintptr, error) { return 0, 0, nil }
+
+var procHide stub
+`},
+		"address stored before the call": {"a.go": dllPrelude + `func show() {
+	var data iconData
+	addr := uintptr(unsafe.Pointer(&data))
+	procShow.Call(addr)
+}
+`},
+		"address changed in the argument list": {"a.go": dllPrelude + `func show() {
+	var data iconData
+	procShow.Call(uintptr(unsafe.Pointer(&data)) + 8)
+}
+`},
+		"first element of a wide buffer": {"a.go": dllPrelude + `func title() string {
+	buf := make([]uint16, 256)
+	procShow.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	return syscall.UTF16ToString(buf)
+}
+`},
+		"wide text parameter": {"a.go": dllPrelude + `func show(name *uint16) {
+	procShow.Call(uintptr(unsafe.Pointer(name)))
+}
+`},
+		"wide text variable assigned again": {"a.go": dllPrelude + `func show(name string, other *uint16) {
+	p, _ := syscall.UTF16PtrFromString(name)
+	if name == "" {
+		p = other
+	}
+	procShow.Call(uintptr(unsafe.Pointer(p)))
+}
+`},
+		"wide text variable whose address is taken": {"a.go": dllPrelude + `func show(name string) {
+	p, _ := syscall.UTF16PtrFromString(name)
+	swap(&p)
+	procShow.Call(uintptr(unsafe.Pointer(p)))
+}
+
+func swap(p **uint16) {}
+`},
+		"helper that can return other memory": {"a.go": dllPrelude + `func wide(s string, fallback *uint16) *uint16 {
+	if s == "" {
+		return fallback
+	}
+	p, _ := syscall.UTF16PtrFromString(s)
+	return p
+}
+
+func show(name string) {
+	procShow.Call(uintptr(unsafe.Pointer(wide(name, nil))))
+}
+`},
+		"wide text of a package variable": {"a.go": dllPrelude + `var className, _ = syscall.UTF16PtrFromString("TrayWindow")
+
+func show() {
+	procShow.Call(uintptr(unsafe.Pointer(className)))
+}
+`},
+		"wide text cast to another type": {"a.go": dllPrelude + `func show(name string) {
+	p, _ := syscall.UTF16PtrFromString(name)
+	procShow.Call(uintptr(unsafe.Pointer((*[64]uint16)(unsafe.Pointer(p)))))
+}
+`},
+	}
+	for name, files := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := severitiesFor(t, files, "SKY-G206")
+			if len(got) == 0 {
+				t.Fatalf("want SKY-G206 reported, got none")
+			}
+		})
+	}
+}

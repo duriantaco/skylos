@@ -8,9 +8,9 @@ import (
 // Pointers handed to the kernel (SKY-G206). The unsafe package documents
 // "conversion of a Pointer to a uintptr when calling syscall.Syscall" as valid
 // when the conversion is written in the argument list. Such a pointer is not
-// reported when it points to a variable whose type fixes its size. The same
-// holds for an unsafe.Pointer given to a function of this package that only
-// passes it on in that form.
+// reported when it points to a variable whose type fixes its size, or to text
+// that ends in NUL. The same holds for an unsafe.Pointer given to a function
+// of this package that only passes it on in that form.
 
 const unixPath = "golang.org/x/sys/unix"
 
@@ -34,20 +34,23 @@ var kernelPackageInterfaces = map[string]bool{"Sockaddr": true, "Conn": true, "R
 
 // isSyscallPointer: call is unsafe.Pointer(x) in one of the two valid places.
 func (a *Analyzer) isSyscallPointer(call *ast.CallExpr) bool {
-	if len(call.Args) != 1 || a.unit == nil || !a.pointsToSizedVariable(call.Args[0]) {
+	if len(call.Args) != 1 || a.unit == nil {
 		return false
 	}
-	parents := a.parentsOf(a.file)
-	if isRawSyscallArgument(call, parents, a.imports) {
+	if !a.pointsToSizedVariable(call.Args[0]) && !a.pointsToTerminatedText(call.Args[0], a.file, 0) {
+		return false
+	}
+	if a.isSystemCallArgument(call, a.file) {
 		return true
 	}
-	outer, index := argumentOf(call, parents)
+	outer, index := argumentOf(call, a.parentsOf(a.file))
 	return outer != nil && a.onlyForwardsToSyscall(outer, index)
 }
 
-// isRawSyscallArgument: pointer sits in uintptr(pointer), and that conversion
-// is itself an argument of a raw system call.
-func isRawSyscallArgument(pointer ast.Expr, parents map[ast.Node]ast.Node, imports map[string]string) bool {
+// isSystemCallArgument: pointer sits in uintptr(pointer), and that conversion
+// is itself an argument of a raw system call or of a Windows DLL procedure.
+func (a *Analyzer) isSystemCallArgument(pointer ast.Expr, file *ast.File) bool {
+	parents := a.parentsOf(file)
 	conversion, _ := argumentOf(pointer, parents)
 	if conversion == nil || len(conversion.Args) != 1 {
 		return false
@@ -59,8 +62,8 @@ func isRawSyscallArgument(pointer ast.Expr, parents map[ast.Node]ast.Node, impor
 	if syscall == nil {
 		return false
 	}
-	importPath, name := importedFunction(syscall.Fun, imports)
-	return rawSyscalls[importPath][name]
+	importPath, name := importedFunction(syscall.Fun, a.unit.imports[file])
+	return rawSyscalls[importPath][name] || a.isDLLProcCall(syscall, file)
 }
 
 // argumentOf returns the call that expr is an argument of, and its position.
@@ -127,12 +130,11 @@ func (a *Analyzer) forwardsToSyscall(fd *ast.FuncDecl, index int) bool {
 	if importPath, typeName := importedFunction(kind, a.unit.imports[file]); importPath != "unsafe" || typeName != "Pointer" {
 		return false
 	}
-	parents := a.parentsOf(file)
 	uses, forwarded := 0, 0
 	ast.Inspect(fd.Body, func(n ast.Node) bool {
 		if id, ok := n.(*ast.Ident); ok && id.Obj == name.Obj {
 			uses++
-			if isRawSyscallArgument(id, parents, a.unit.imports[file]) {
+			if a.isSystemCallArgument(id, file) {
 				forwarded++
 			}
 		}

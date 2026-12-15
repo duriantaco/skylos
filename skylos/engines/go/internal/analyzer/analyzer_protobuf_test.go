@@ -68,8 +68,8 @@ func descriptorBytes() []byte {
 					}
 				}
 			}
-			if total != 4 || reviews != test.review {
-				t.Fatalf("want four G206 findings with %d review entries, got %d findings with %d review entries",
+			if total != 3 || reviews != test.review {
+				t.Fatalf("want three G206 findings (Sizeof is not one) with %d review entries, got %d findings with %d review entries",
 					test.review, total, reviews)
 			}
 		})
