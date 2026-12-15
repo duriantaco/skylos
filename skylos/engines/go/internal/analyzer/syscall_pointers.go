@@ -163,7 +163,7 @@ func (a *Analyzer) parentsOf(file *ast.File) map[ast.Node]ast.Node {
 
 // pointsToSizedVariable: expr is &x for a variable x, or a pointer variable,
 // and the type of the variable says how much memory there is. A pointer to the
-// first element of a buffer, or a byte pointer, does not.
+// first element of a buffer, or to the bytes or UTF-16 units of a text, does not.
 func (a *Analyzer) pointsToSizedVariable(expr ast.Expr) bool {
 	expr = ast.Unparen(expr)
 	if address, ok := expr.(*ast.UnaryExpr); ok && address.Op == token.AND {
@@ -178,7 +178,7 @@ func (a *Analyzer) pointsToSizedVariable(expr ast.Expr) bool {
 	if !ok {
 		return false
 	}
-	if elem, ok := pointer.X.(*ast.Ident); ok && (elem.Name == "byte" || elem.Name == "uint8") {
+	if elem, ok := pointer.X.(*ast.Ident); ok && (elem.Name == "byte" || elem.Name == "uint8" || elem.Name == "uint16") {
 		return false
 	}
 	return a.hasFixedSize(pointer.X, 0)

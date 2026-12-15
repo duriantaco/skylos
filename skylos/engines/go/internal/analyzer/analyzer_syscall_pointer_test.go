@@ -107,6 +107,10 @@ func TestOtherUnsafePointersStayReported(t *testing.T) {
 	syscall.Syscall(0, fd, uintptr(unsafe.Pointer(&v)), 1)
 }
 `},
+		"wide string of unknown length": {"a.go": syscallPrelude + `func open(fd uintptr, name *uint16) {
+	syscall.Syscall(16, fd, 1, uintptr(unsafe.Pointer(name)))
+}
+`},
 		"byte pointer of unknown length": {"a.go": syscallPrelude + `func write(fd uintptr, p *byte) {
 	syscall.Syscall(0, fd, uintptr(unsafe.Pointer(p)), 64)
 }
