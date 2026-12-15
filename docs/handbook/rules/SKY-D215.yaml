@@ -193,6 +193,9 @@ how_skylos_decides:
     prompt, a replaced `input()` and a prompt fed by another process stay
     untrusted.
   - >-
+    Does not count data that only a test passes to a function: whoever runs
+    the tests chose it. The function's other callers are still followed.
+  - >-
     Accepts values that cannot carry `/` or `..`: `os.path.basename()`,
     `Path(...).name`, werkzeug `secure_filename()`, `safe_join()` with a
     fixed base, `hexdigest()`, UUIDs, `secrets.token_hex()` and `int()`.

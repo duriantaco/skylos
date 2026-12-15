@@ -100,6 +100,7 @@ CONTAINMENT_CHECK = "is checked to stay inside a base directory"
 PATTERN_CHECK = "fully matches a pattern of filename characters"
 CHARACTER_CHECK = "passes a letters-and-digits test"
 CALLER_CHECK = "is proven harmless in its function"
+TEST_CALLER = "a test makes this call, which says nothing about the program's own input"
 # str predicates that are False for "" and for any text holding a separator,
 # a dot or a drive colon.
 _FILENAME_CHARACTER_TESTS = frozenset({"isalnum", "isalpha", "isdigit", "isdecimal", "isnumeric", "isidentifier"})
@@ -4334,10 +4335,19 @@ class _Tracer:
                 if check is not None:
                     reason, status = check
                     traced = traced.moved(UNTRUSTED, status, _step(site.unit, site.call, f"`{_describe(expr)}` {reason} first"))
+            if self._called_from_a_test(fn, site):
+                traced = traced.moved(UNTRUSTED, UNKNOWN, _step(site.unit, site.call, TEST_CALLER))
             facts.add(traced.then(step))
         if facts.empty():
             return _Facts.leaf(SAFE, _step(site.unit, site.call, f"call `{_describe(site.call)}` passes nothing as `{name}`"))
         return facts
+
+    def _called_from_a_test(self, fn, site):
+        """A test calls production code here: whatever the test downloads or
+        receives is chosen by whoever runs the tests, not by a user of the
+        program. Other callers of the same function are traced on their own."""
+        info = self.project.function_info.get(id(fn))
+        return site.unit.is_test and info is not None and not info[0].is_test
 
     def _guarded(self, site, expr):
         """How ``expr`` is checked before the call, or None: a name checked
@@ -8461,7 +8471,10 @@ _CONVENTION_SOURCES = (
 _STANDALONE_STDIN_SOURCE = re.compile(
     r"^(?:standard input|`?(?:input|raw_input|sys\.stdin)(?:`|\.|\())"
 )
-_PROMPT_SOURCE = re.compile(r"^`(?:raw_)?input\(\)`$")
+_LOCAL_USER_SOURCES = (
+    re.compile(r"^`(?:raw_)?input\(\)`$"),
+    re.compile(r"^`sys\.argv`$"),
+)
 PATH_RULES_TRACED = frozenset({"SKY-D215", "SKY-D324", "SKY-D325"})
 
 
@@ -8507,21 +8520,25 @@ def _unsourced_finding(finding):
 
 def _prompt_candidate(finding):
     """A path finding inside a function whose only sources are ``input()``
-    calls. The file check cannot tell a terminal prompt from a piped read, so
-    the finding stays as it is unless ``_only_prompted`` refutes that source."""
+    calls and the command line. The file check cannot tell a terminal prompt
+    from a piped read, so the finding stays as it is unless ``_only_prompted``
+    refutes that source."""
     return finding.get("symbol") not in {None, "<module>"} and _sources_match(
-        finding, (_PROMPT_SOURCE,)
+        finding, _LOCAL_USER_SOURCES
     )
 
 
 def _only_prompted(project, finding, status):
     """The file check names sources from its own file only, so when each
-    ``input()`` there is a terminal prompt, none of them is untrusted."""
-    if status != SAFE or not project.operator_prompts():
+    ``input()`` there is a terminal prompt, none of them is untrusted and the
+    finding rests on its callers like one without a source. A call whose
+    result is thrown away (``input()`` to wait for Enter) reads nothing."""
+    if status not in {SAFE, UNKNOWN} or not project.operator_prompts():
         return False
     unit = project.by_path.get(Path(str(finding.get("file", ""))).resolve())
     return unit is not None and all(
         is_terminal_prompt(node)
+        or isinstance(unit.parents.get(id(node)), ast.Expr)
         for node in ast.walk(unit.tree)
         if isinstance(node, ast.Call) and _callee_leaf(node) in {"input", "raw_input"}
     )
