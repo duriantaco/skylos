@@ -52,6 +52,13 @@ jobs:
           .venv/Scripts/python.exe -m pytest -q
           test/test_typescript_resolve.py
 
+      - name: Verify removal patches keep the file's line endings on Windows
+        shell: bash
+        run: >-
+          .venv/Scripts/python.exe -m pytest -q
+          test/test_fixgen.py
+          -k TestApplyPatches
+
       - name: Verify the CLI and agent hooks on the runner's own code page
         shell: bash
         run: .venv/Scripts/python.exe -m pytest -q test/test_code_pages.py

@@ -532,18 +532,23 @@ def apply_patches(
 
     for file_path, file_patches in patches_by_file.items():
         try:
-            content = Path(file_path).read_text(encoding="utf-8")
+            # newline="" keeps the file's own line endings: a patch must not
+            # rewrite the lines the report did not name.
+            with open(file_path, encoding=TEXT_ENCODING, newline="") as handle:
+                content = handle.read()
             lines = content.splitlines(keepends=True)
         except (OSError, UnicodeDecodeError) as e:
             logger.warning("Cannot read %s: %s", file_path, e)
             continue
+
+        newline = "\r\n" if "\r\n" in content else "\n"
 
         for patch in sorted(file_patches, key=lambda p: -p.line_range[0]):
             start = patch.line_range[0] - 1
             end = patch.line_range[1]
             if patch.replacement:
                 replacement_lines = [
-                    line + "\n" for line in patch.replacement.splitlines()
+                    line + newline for line in patch.replacement.splitlines()
                 ]
                 lines[start:end] = replacement_lines
             else:
@@ -555,7 +560,8 @@ def apply_patches(
         if not dry_run:
             if backup:
                 shutil.copy2(file_path, file_path + ".bak")
-            Path(file_path).write_text(new_content, encoding="utf-8")
+            with open(file_path, "w", encoding=TEXT_ENCODING, newline="") as handle:
+                handle.write(new_content)
             logger.info("Applied %d patches to %s", len(file_patches), file_path)
 
     return results

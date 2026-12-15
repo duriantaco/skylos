@@ -572,8 +572,8 @@ class TestGenerateUnifiedDiff:
 class TestApplyPatches:
     def test_dry_run(self, tmp_path):
         src = tmp_path / "mod.py"
-        src.write_text("import os\nx = 1\n")
-        original = src.read_text()
+        src.write_bytes(b"import os\nx = 1\n")
+        original = src.read_bytes()
         patch = RemovalPatch(
             file_path=str(src),
             line_range=(1, 1),
@@ -584,11 +584,11 @@ class TestApplyPatches:
         result = apply_patches([patch], tmp_path, dry_run=True)
         assert str(src) in result
         assert result[str(src)] == "x = 1\n"
-        assert src.read_text() == original
+        assert src.read_bytes() == original
 
     def test_actual_apply(self, tmp_path):
         src = tmp_path / "mod.py"
-        src.write_text("import os\nx = 1\n")
+        src.write_bytes(b"import os\nx = 1\n")
         patch = RemovalPatch(
             file_path=str(src),
             line_range=(1, 1),
@@ -597,12 +597,12 @@ class TestApplyPatches:
             finding_type="import",
         )
         apply_patches([patch], tmp_path, dry_run=False, backup=True)
-        assert src.read_text() == "x = 1\n"
+        assert src.read_bytes() == b"x = 1\n"
         assert (tmp_path / "mod.py.bak").exists()
 
     def test_apply_no_backup(self, tmp_path):
         src = tmp_path / "mod.py"
-        src.write_text("import os\nx = 1\n")
+        src.write_bytes(b"import os\nx = 1\n")
         patch = RemovalPatch(
             file_path=str(src),
             line_range=(1, 1),
@@ -611,7 +611,7 @@ class TestApplyPatches:
             finding_type="import",
         )
         apply_patches([patch], tmp_path, dry_run=False, backup=False)
-        assert src.read_text() == "x = 1\n"
+        assert src.read_bytes() == b"x = 1\n"
         assert not (tmp_path / "mod.py.bak").exists()
 
     def test_apply_with_replacement(self, tmp_path):
@@ -640,11 +640,54 @@ class TestApplyPatches:
 
     def test_multiple_patches_same_file(self, tmp_path):
         src = tmp_path / "mod.py"
-        src.write_text("import os\nimport sys\nx = 1\n")
+        src.write_bytes(b"import os\nimport sys\nx = 1\n")
         p1 = RemovalPatch(str(src), (1, 1), "", "os", "import")
         p2 = RemovalPatch(str(src), (2, 2), "", "sys", "import")
         result = apply_patches([p1, p2], tmp_path, dry_run=True)
         assert result[str(src)] == "x = 1\n"
+
+
+class TestApplyPatchesLineEndings:
+    """A patch keeps the line endings of every line it does not replace."""
+
+    def test_lf_file_keeps_lf_line_endings(self, tmp_path):
+        src = tmp_path / "mod.py"
+        src.write_bytes(b"import os\nimport sys\nprint(sys)\n")
+        patch = RemovalPatch(str(src), (1, 1), "", "os", "import")
+        apply_patches([patch], tmp_path, dry_run=False, backup=False)
+        assert src.read_bytes() == b"import sys\nprint(sys)\n"
+
+    def test_crlf_file_keeps_crlf_line_endings(self, tmp_path):
+        src = tmp_path / "mod.py"
+        src.write_bytes(b"import os\r\nimport sys\r\nprint(sys)\r\n")
+        patch = RemovalPatch(str(src), (1, 1), "", "os", "import")
+        apply_patches([patch], tmp_path, dry_run=False, backup=False)
+        assert src.read_bytes() == b"import sys\r\nprint(sys)\r\n"
+
+    def test_mixed_file_keeps_each_line_ending(self, tmp_path):
+        src = tmp_path / "mod.py"
+        src.write_bytes(b"import os\r\nimport sys\nprint(sys)\n")
+        patch = RemovalPatch(str(src), (1, 1), "", "os", "import")
+        apply_patches([patch], tmp_path, dry_run=False, backup=False)
+        assert src.read_bytes() == b"import sys\nprint(sys)\n"
+
+    def test_replacement_lines_keep_the_file_line_endings(self, tmp_path):
+        src = tmp_path / "mod.py"
+        src.write_bytes(b"import os\r\nimport sys\r\nprint(sys)\r\n")
+        patch = RemovalPatch(
+            str(src), (1, 1), "# DEAD CODE: import os", "os", "import"
+        )
+        apply_patches([patch], tmp_path, dry_run=False, backup=False)
+        assert src.read_bytes() == (
+            b"# DEAD CODE: import os\r\nimport sys\r\nprint(sys)\r\n"
+        )
+
+    def test_dry_run_reports_the_unchanged_endings(self, tmp_path):
+        src = tmp_path / "mod.py"
+        src.write_bytes(b"import os\r\nimport sys\r\nprint(sys)\r\n")
+        patch = RemovalPatch(str(src), (1, 1), "", "os", "import")
+        result = apply_patches([patch], tmp_path, dry_run=True)
+        assert result[str(src)] == "import sys\r\nprint(sys)\r\n"
 
 
 class TestValidatePatches:
