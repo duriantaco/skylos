@@ -107,7 +107,8 @@ how_skylos_decides:
   - >-
     `npm exec` with `-y` or `--yes`; `pnpm dlx` and `yarn dlx`; and `npm
     run`, `pnpm run` or `yarn` followed by a script named `bootstrap`,
-    `install`, `postinstall`, `prepare` or `setup`.
+    `install`, `postinstall`, `prepare` or `setup`. `yarn install` is
+    Yarn's own dependency install, not a script, and is not reported.
   - >-
     A runner command whose every package is named at an exact version
     (`npx -y typescript@5.6.2`, or with `-p`/`--package`) is pinned and not
@@ -160,10 +161,6 @@ fix:
 
 false_alarms_and_suppression:
   misfires:
-    - >-
-      `yarn install`, Yarn's normal dependency install, is reported, because
-      `install` is on the list of script names; `npm install` and `pnpm
-      install` are not.
     - >-
       `npm run setup` is reported whatever the script does. A version held in
       a variable is followed in workflows only, not in shell scripts.

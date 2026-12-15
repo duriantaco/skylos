@@ -41,6 +41,22 @@ def test_exact_version_is_pinned(command):
 
 @pytest.mark.parametrize(
     "command",
+    ["yarn install", "yarn install --immutable", "yarn install --frozen-lockfile"],
+)
+def test_yarns_own_install_command_is_not_a_script(command):
+    assert not _runs_unpinned_tool(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["yarn setup", "yarn postinstall", "yarn dlx tool", "npm run install", "pnpm run install"],
+)
+def test_setup_scripts_and_registry_runners_stay_reported(command):
+    assert _runs_unpinned_tool(command)
+
+
+@pytest.mark.parametrize(
+    "command",
     [
         "npx -y typescript",
         "npx -y typescript@latest",
