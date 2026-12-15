@@ -23,6 +23,24 @@ type pkgUnit struct {
 	imports      map[*ast.File]map[string]string
 }
 
+// functionsNamed are the functions of the package with this name, one per
+// build variant, or none when a file declares the name as something else.
+func (u *pkgUnit) functionsNamed(name string) []*ast.FuncDecl {
+	var found []*ast.FuncDecl
+	for _, file := range u.files {
+		object := file.Scope.Lookup(name)
+		if object == nil {
+			continue
+		}
+		fd, ok := object.Decl.(*ast.FuncDecl)
+		if !ok {
+			return nil
+		}
+		found = append(found, fd)
+	}
+	return found
+}
+
 func (m *moduleText) importPathOf(dir string) string {
 	if m == nil || m.path == "" {
 		return ""
@@ -144,6 +162,21 @@ func (a *Analyzer) newPkgUnit(dir string, files []*ast.File) *pkgUnit {
 	return u
 }
 
+// importableUnits maps an import path to its package. Two packages in one
+// folder leave the path out: files that do not build are mixed in.
+func importableUnits(units []*pkgUnit) map[string]*pkgUnit {
+	byPath := map[string]*pkgUnit{}
+	for _, u := range units {
+		if _, duplicate := byPath[u.importPath]; duplicate {
+			byPath[u.importPath] = nil
+			continue
+		}
+		byPath[u.importPath] = u
+	}
+	delete(byPath, "")
+	return byPath
+}
+
 type exportedTarget struct {
 	unit *pkgUnit
 	decl *ast.FuncDecl
@@ -193,11 +226,21 @@ func (a *Analyzer) propagateArgsToCallee(args []ast.Expr, caller *funcTaint, cal
 	return changed
 }
 
+// enterFile selects the file whose names and imports are being read.
+func (a *Analyzer) enterFile(u *pkgUnit, file *ast.File) {
+	a.unit = u
+	a.file = file
+	a.imports = u.imports[file]
+	a.facts = u.facts[file]
+}
+
 func (a *Analyzer) analyzeModulePackages(dirs []string) {
 	units := a.buildPkgUnits(dirs)
 	if len(units) == 0 {
 		return
 	}
+
+	a.unitsByPath = importableUnits(units)
 
 	// Index exported in-module functions and methods for cross-package taint.
 	exportedFuncs := map[string]map[string][]exportedTarget{}
@@ -258,8 +301,7 @@ func (a *Analyzer) analyzeModulePackages(dirs []string) {
 				if u.scopes[fd].deadIfaceImpl {
 					continue
 				}
-				a.imports = u.imports[u.owners[fd]]
-				a.facts = u.facts[u.owners[fd]]
+				a.enterFile(u, u.owners[fd])
 				if a.propagate(fd.Body, u.scopes[fd]) {
 					changed = true
 				}
@@ -272,8 +314,7 @@ func (a *Analyzer) analyzeModulePackages(dirs []string) {
 					continue
 				}
 				file := u.owners[fd]
-				a.imports = u.imports[file]
-				a.facts = u.facts[file]
+				a.enterFile(u, file)
 				a.scope = caller
 				// Propagate return-value TITO on assignments & var declarations.
 				if vtaCtx != nil && a.propagateCallReturnsInBody(fd.Body, caller, vtaCtx) {
@@ -358,14 +399,12 @@ func (a *Analyzer) finishPackageAnalysis(u *pkgUnit) {
 	a.literalTaint = make(map[*ast.CompositeLit]*funcTaint)
 	a.binaryTaint = make(map[*ast.BinaryExpr]*funcTaint)
 	a.funcScopes = u.scopes
-	a.unit = u
 
 	metadata := map[*ast.File]guardFileFacts{}
 	shared := a.sharedPackageTables(u)
 	for _, fd := range u.funcs {
 		file := u.owners[fd]
-		a.imports = u.imports[file]
-		a.facts = u.facts[file]
+		a.enterFile(u, file)
 		guardMetadata, exists := metadata[file]
 		if !exists {
 			guardMetadata = a.guardFileMetadata(file, shared)
@@ -397,7 +436,7 @@ func (a *Analyzer) finishPackageAnalysis(u *pkgUnit) {
 		a.sqlFiles, a.sqlFacts = u.files, u.packageFacts
 	}
 	for _, file := range u.files {
-		a.facts = u.facts[file]
+		a.enterFile(u, file)
 		a.analyzeParsedFile(file, u.filePaths[file])
 	}
 }

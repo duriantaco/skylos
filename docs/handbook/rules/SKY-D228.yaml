@@ -206,7 +206,11 @@ how_skylos_decides:
     `c.HTML` and `c.Blob`, and Fiber writes are reported when the content
     type is HTML. `html.EscapeString`, the `html/template` escapers,
     `url.QueryEscape`, `json.Marshal` and bluemonday policies count as
-    escaping; cookies do not count as user input.
+    escaping; cookies do not count as user input. A function of the project
+    counts as well when every `return` in it hands out only such text, text
+    from a `json.NewEncoder` with HTML escaping left on, or a constant. Text
+    joined to the result, another branch that returns the input, or
+    `SetEscapeHTML(false)` keeps the finding.
   - >-
     PHP: request data in `echo`, `print`, `printf`, `die`/`exit`,
     `print_r`, `var_dump` or a short `<?= ?>` tag, unless escaped for where
@@ -247,6 +251,8 @@ source_refs:
     symbol: "def _koa_body"
   - path: skylos/engines/go/internal/analyzer/xss.go
     symbol: "func (a *Analyzer) checkXSS"
+  - path: skylos/engines/go/internal/analyzer/escaped_results.go
+    symbol: "func (a *Analyzer) returnsEscapedText("
   - path: skylos/visitors/languages/go/go.py
     symbol: '"SKY-G228": "SKY-D228"'
   - path: skylos/visitors/languages/php/danger.py

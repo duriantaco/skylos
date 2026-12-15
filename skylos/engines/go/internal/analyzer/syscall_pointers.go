@@ -106,31 +106,13 @@ func (a *Analyzer) onlyForwardsToSyscall(call *ast.CallExpr, index int) bool {
 	if !ok || (name.Obj != nil && name.Obj.Kind != ast.Fun) || !a.module.completeDir(a.unit.dir) {
 		return false
 	}
-	variants := a.packageFunctions(name.Name)
+	variants := a.unit.functionsNamed(name.Name)
 	for _, fd := range variants {
 		if !a.forwardsToSyscall(fd, index) {
 			return false
 		}
 	}
 	return len(variants) > 0
-}
-
-// packageFunctions are the functions of the current package with this name,
-// or none when a file declares the name as something else.
-func (a *Analyzer) packageFunctions(name string) []*ast.FuncDecl {
-	var found []*ast.FuncDecl
-	for _, file := range a.unit.files {
-		object := file.Scope.Lookup(name)
-		if object == nil {
-			continue
-		}
-		fd, ok := object.Decl.(*ast.FuncDecl)
-		if !ok {
-			return nil
-		}
-		found = append(found, fd)
-	}
-	return found
 }
 
 func (a *Analyzer) forwardsToSyscall(fd *ast.FuncDecl, index int) bool {
@@ -256,7 +238,7 @@ func writtenType(value ast.Expr, depth int) ast.Expr {
 	return nil
 }
 
-// convertedType: new(T), and conversions to a predeclared number type.
+// convertedType: new(T), and conversions to a predeclared type.
 func convertedType(call *ast.CallExpr) ast.Expr {
 	name, ok := call.Fun.(*ast.Ident)
 	if !ok || name.Obj != nil || len(call.Args) != 1 {
@@ -265,7 +247,7 @@ func convertedType(call *ast.CallExpr) ast.Expr {
 	if name.Name == "new" {
 		return &ast.StarExpr{X: call.Args[0]}
 	}
-	if scalarTypes[name.Name] {
+	if predeclaredTypes[name.Name] {
 		return name
 	}
 	return nil

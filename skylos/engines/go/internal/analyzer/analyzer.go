@@ -80,6 +80,9 @@ type Analyzer struct {
 	file        *ast.File
 	unit        *pkgUnit
 	fileParents map[*ast.File]map[ast.Node]ast.Node
+	// the module's packages, and which function results are escaped text
+	unitsByPath    map[string]*pkgUnit
+	escapedResults map[functionResult]bool
 	// declarations of the current file's package directory
 	facts    *pkgFacts
 	dirFiles map[string][]string
@@ -99,11 +102,12 @@ type Analyzer struct {
 
 func New() *Analyzer {
 	return &Analyzer{
-		fset:        token.NewFileSet(),
-		imports:     make(map[string]string),
-		seen:        make(map[string]bool),
-		fileParents: make(map[*ast.File]map[ast.Node]ast.Node),
-		dirFiles:    make(map[string][]string),
+		fset:           token.NewFileSet(),
+		imports:        make(map[string]string),
+		seen:           make(map[string]bool),
+		fileParents:    make(map[*ast.File]map[ast.Node]ast.Node),
+		escapedResults: make(map[functionResult]bool),
+		dirFiles:       make(map[string][]string),
 	}
 }
 
@@ -176,7 +180,6 @@ func isPathWithinRoot(root, path string) bool {
 }
 
 func (a *Analyzer) analyzeParsedFile(file *ast.File, path string) {
-	a.file = file
 	a.imports = fileImports(file)
 	a.testSupport = a.isTestSupportFile(file)
 	a.protobufDescriptorCalls = a.generatedProtobufDescriptorCalls(file, path)
