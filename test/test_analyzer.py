@@ -1287,6 +1287,27 @@ class TestAnalyze:
         assert ("__init__.py", "PUBLIC_CONSTANT") not in dead
         assert ("__init__.py", "public_function") not in dead
 
+    @pytest.mark.parametrize("subdir", ["_theme/project", "_theme", "source"])
+    def test_docs_ancestors_outside_project_do_not_hide_unused_code(
+        self, tmp_path, subdir
+    ):
+        root = tmp_path / "docs" / subdir
+        (root / "docs").mkdir(parents=True)
+        (root / "pyproject.toml").write_text("[tool.skylos]\n", encoding="utf-8")
+        (root / "app.py").write_text("def stale():\n    return 1\n", encoding="utf-8")
+        (root / "conf.py").write_text("obsolete = 1\n", encoding="utf-8")
+        (root / "docs" / "conf.py").write_text(
+            "html_theme = 'classic'\n", encoding="utf-8"
+        )
+
+        result = json.loads(analyze(str(root), conf=60, grep_verify=False))
+
+        assert not result.get("analysis_errors")
+        assert {item["simple_name"] for item in result["unused_functions"]} == {"stale"}
+        assert {item["simple_name"] for item in result["unused_variables"]} == {
+            "obsolete"
+        }
+
     def test_package_subdir_scan_keeps_absolute_imports_live(self, tmp_path):
         (tmp_path / "pyproject.toml").write_text("[tool.skylos]\n", encoding="utf-8")
         package = tmp_path / "pkg"
@@ -3374,6 +3395,8 @@ class TestApplyPenalties:
             r"C:\project\doc\conf.py",
             "C:/project/docs/conf.py",
             "/home/user/project/docs/conf.py",
+            r"docs\source\conf.py",
+            "doc/conf.py",
         ],
     )
     def test_docs_conf_variables_are_recognised_for_native_and_posix_paths(
@@ -3393,6 +3416,8 @@ class TestApplyPenalties:
             r"C:\project\docs\theme_support.py",
             "C:/project/docs/theme_support.py",
             "/home/user/project/docs/_theme/helpers.py",
+            r"docs\_themes\classic\helpers.py",
+            "doc/theme_support.py",
         ],
     )
     def test_docs_theme_files_are_recognised_for_native_and_posix_paths(
@@ -3404,6 +3429,61 @@ class TestApplyPenalties:
         mock_def.filename = filename
 
         assert _check_docs_path(mock_def) is True
+
+    @pytest.mark.parametrize(
+        ("filename", "kind"),
+        [
+            (r"C:\project\docs\reconf.py", "variable"),
+            ("/project/docs/extra_conf.py", "variable"),
+            (r"C:\project\docs\conf.py", "function"),
+            (r"C:\project\docs\colour_themes.py", "function"),
+            ("/project/docs/theme_support_old.py", "function"),
+            ("/project/_theme/docs/ordinary.py", "function"),
+            (r"/project/src/docs\conf.py", "variable"),
+            (r"docs\..\src\conf.py", "variable"),
+        ],
+    )
+    def test_docs_check_requires_exact_names(self, filename, kind, mock_definition):
+        symbol = mock_definition(name="app.stale", simple_name="stale", type=kind)
+        symbol.filename = filename
+
+        assert _check_docs_path(symbol) is None
+
+    @pytest.mark.parametrize(
+        ("root", "filename", "expected"),
+        [
+            (r"C:\docs\app", r"C:\docs\app\src\conf.py", None),
+            (r"C:\app", r"C:\app2\docs\conf.py", None),
+            (r"C:\app", "C:/app/docs/source/conf.py", True),
+            (r"C:\app\docs", r"C:\app\docs\conf.py", True),
+        ],
+    )
+    def test_docs_check_respects_windows_project_root(
+        self, root, filename, expected, mock_definition
+    ):
+        symbol = mock_definition(
+            name="conf.project", simple_name="project", type="variable"
+        )
+        symbol.filename = filename
+
+        assert _check_docs_path(symbol, root) is expected
+
+    @pytest.mark.parametrize(
+        ("subdir", "filename", "kind"),
+        [
+            ("docs/source", "conf.py", "variable"),
+            ("doc/_theme", "helpers.py", "function"),
+        ],
+    )
+    def test_docs_check_when_scan_starts_in_sphinx_subdirectory(
+        self, tmp_path, subdir, filename, kind, mock_definition
+    ):
+        root = tmp_path / subdir
+        root.mkdir(parents=True)
+        symbol = mock_definition(name="site.setting", simple_name="setting", type=kind)
+        symbol.filename = root / filename
+
+        assert _check_docs_path(symbol, root) is True
 
     def test_docs_check_does_not_match_conf_py_outside_docs(self, mock_definition):
         mock_def = mock_definition(
