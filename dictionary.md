@@ -1215,6 +1215,8 @@ package-manager caches and scratch space is not a finding: `/tmp/...`,
 `.npm` under `/root`, `~` or `$HOME`. Cleanup targets containing parent traversal
 or expansions after the cache prefix retain findings because they can escape
 that directory.
+In a Dockerfile, a literal folder that an earlier `COPY` or `ADD` of the same
+stage filled, outside system folders, is not a finding either.
 
 ### Config And Deployment Security
 

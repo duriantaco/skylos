@@ -74,6 +74,12 @@ how_skylos_decides:
     `..`, a variable after the prefix, a backtick or `{` is reported, since it
     can leave the cache.
   - >-
+    In a Dockerfile, also skips a folder that an earlier `COPY` or `ADD` of
+    the same stage filled (`COPY deps/ /opt/deps/`, then
+    `rm -rf /opt/deps`), since only the image's own copies go. The
+    destination must be a plain absolute path outside system folders such as
+    `/etc` and `/usr`, and the `RUN` must have no `--mount`.
+  - >-
     Also reports `git reset --hard` and `git clean` whose short flags include
     `f`, `d` and `x` together. Every finding is HIGH.
 
@@ -86,6 +92,9 @@ source_refs:
     symbol: "DISPOSABLE_ROOTS = ("
   - path: skylos/security/command_guard_exfil.py
     symbol: "DESTRUCTIVE_PATTERNS = ("
+  - path: skylos/rules/config/container/copied_paths.py
+    symbol: "class CopiedFolders:"
+    note: folders a Dockerfile stage filled itself.
   - path: test/test_shell_security.py
     symbol: "def test_cache_and_temp_cleanup_is_not_broad_rm"
 
@@ -111,9 +120,9 @@ fix:
 false_alarms_and_suppression:
   misfires:
     - >-
-      Any absolute path is reported, even a narrow one in a throwaway place,
-      such as `rm -rf /app/tests` in a Dockerfile build stage or
-      `rm -rf /usr/src/app` in a container.
+      Any other absolute path is reported, even a narrow one in a throwaway
+      place, such as `rm -rf /app/tests` in a Dockerfile that copied with
+      `COPY . .`, or `rm -rf /usr/src/app` in a container.
     - >-
       `git reset --hard origin/main` and `git clean -ffdx` in a CI job that
       starts from a fresh checkout are reported, though there is no local work

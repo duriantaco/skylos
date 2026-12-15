@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from skylos.core.safe_cache_io import read_text_no_symlink
+from skylos.rules.config.container.copied_paths import CopiedFolders
 from skylos.rules.config.findings import config_finding
 from skylos.security.command_guard import scan_shell_command
 
@@ -358,6 +359,17 @@ def _shell_tokens(command: str) -> list[str]:
         return command.split()
 
 
+def _deletes_only_copies(rule_id: str, body: str, command: str, copied: CopiedFolders) -> bool:
+    """Whether a destructive command only removes what the stage copied in. A
+    ``--mount`` can put another folder at the same path."""
+    if rule_id != "SKY-D329" or body.lstrip().startswith("--"):
+        return False
+    remaining = copied.without_copies(command)
+    return remaining != command and all(
+        risk.rule_id != rule_id for risk in scan_shell_command(remaining)
+    )
+
+
 def _is_inline_ignored(lines: list[str], line: int, rule_id: str) -> bool:
     needle = f"skylos: ignore[{rule_id}]"
     for idx in (line - 2, line - 1):
@@ -384,12 +396,19 @@ def scan_dockerfile_file(
     ignored = ignore or set()
     lines = text.splitlines()
     findings: list[dict[str, Any]] = []
+    copied = CopiedFolders()
     for line, instruction, body in _iter_instructions(lines):
+        if instruction == "FROM":
+            copied.start_stage()
+        elif instruction in {"COPY", "ADD"}:
+            copied.add((_instruction_tokens(body) or [""])[-1])
         if instruction == "RUN":
             for command in _commands_from_run_body(body):
                 for risk in scan_shell_command(command):
-                    if risk.rule_id in ignored or _is_inline_ignored(
-                        lines, line, risk.rule_id
+                    if (
+                        risk.rule_id in ignored
+                        or _is_inline_ignored(lines, line, risk.rule_id)
+                        or _deletes_only_copies(risk.rule_id, body, command, copied)
                     ):
                         continue
                     findings.append(
