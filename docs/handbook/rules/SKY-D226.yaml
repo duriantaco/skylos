@@ -97,10 +97,16 @@ how_skylos_decides:
     `toFixed()` and the like) or the result of an escaper in a place the
     escaper covers: global `encodeURIComponent`/`encodeURI`, an imported HTML
     escaper (`escape-html`, lodash or underscore `escape`, `html-escaper`,
-    `he`, `validator.escape`) or a same-file function that only returns one.
+    `he`, `validator.escape`), `replace()` calls that take out or encode
+    every `&`, `<`, `>` and both quotes, or a same-file function that only
+    returns one of these. Without the quotes, only element text is covered.
     Escaped text is safe in element text and quoted attributes, but not in an
     event handler, `style`, an unquoted attribute, a tag name or at the start
     of a link.
+  - >-
+    An array that a function only adds safe pieces to is safe when joined:
+    pieces with complete tags between other tags, and plain words also in a
+    quoted attribute.
   - >-
     Only `dangerouslySetInnerHTML={{ __html: value }}` can be proven safe;
     any other form is reported. jQuery `.append()` and its siblings count

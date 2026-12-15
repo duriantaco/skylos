@@ -42,6 +42,11 @@ from skylos.visitors.languages.typescript.archive_guard import (
     archive_path_validators,
     archive_startswith_guards,
 )
+from skylos.visitors.languages.typescript.html_builders import (
+    MARKUP_CHARACTERS,
+    collected_pieces,
+    unescaped_characters,
+)
 from skylos.visitors.languages.typescript.markup_imports import imported_declaration
 from skylos.visitors.languages.typescript.angular_sanitizer import (
     check_angular_sanitizer_bypass,
@@ -1961,6 +1966,9 @@ def _escaper_kind(call, source_bytes: bytes, bindings: _JsBindings, depth: int =
             return _wrapper_escaper_kind(name, source_bytes, bindings, depth)
         return None
     if function.type == "member_expression":
+        replaced = _replacement_escaper_kind(call, bindings)
+        if replaced is not None:
+            return replaced
         owner = _unwrap_ts_expression(function.child_by_field_name("object"))
         prop = function.child_by_field_name("property")
         if owner is None or owner.type != "identifier" or prop is None:
@@ -1972,6 +1980,31 @@ def _escaper_kind(call, source_bytes: bytes, bindings: _JsBindings, depth: int =
         if _get_text(source_bytes, prop) in members:
             return _HTML_ESCAPED
     return None
+
+
+def _replacement_escaper_kind(call, bindings: _JsBindings):
+    """The placeholder for ``text.replace(/[&<>"']/g, …)`` and for a chain of
+    such calls. Without both quotes it only covers element text."""
+    left = unescaped_characters(
+        call,
+        bindings,
+        lambda node: _html_static_choices(node, bindings),
+        _returned_expressions,
+    )
+    if left is None or left & {"&", "<", ">"}:
+        return None
+    return _DOM_TEXT_ESCAPED if left else _HTML_ESCAPED
+
+
+def _html_static_choices(node, bindings: _JsBindings):
+    """The fixed texts of ``node``, also as a lookup in a fixed table."""
+    node = _unwrap_ts_expression(node)
+    if node is None or node.type not in {"member_expression", "subscript_expression"}:
+        return _html_static_values(node, bindings.source_bytes, bindings)
+    values = _html_member_values(node, bindings, 0)
+    if values is None or any(mark in text for mark in _ESCAPED_PLACEHOLDERS for text in values):
+        return None
+    return values
 
 
 def _enclosing_function_scope(node):
@@ -2101,7 +2134,7 @@ def _is_create_inert_element_call(node, source_bytes: bytes, bindings: _JsBindin
     if pair != ("document", "createElement") or not bindings.native_dom_create_element:
         return False
     args = _html_call_arguments(call)
-    tag = _string_literal_value(args[0], source_bytes) if len(args) == 1 else None
+    tag = _static_string_value(args[0], source_bytes) if len(args) == 1 else None
     return tag is not None and tag.lower() in _INERT_DOM_ESCAPE_TAGS
 
 
@@ -2420,7 +2453,7 @@ def _safe_join_separator(call_node, source_bytes: bytes) -> str | None:
         return ""
     if len(join_args) != 1:
         return None
-    sep = _string_literal_value(join_args[0], source_bytes)
+    sep = _static_string_value(join_args[0], source_bytes)
     if sep is not None:
         sep = _decode_html_js_piece(sep)
     if sep is None or any(ch in sep for ch in "<>\"'"):
@@ -2474,6 +2507,35 @@ def _map_join_html_values(node, source_bytes: bytes, bindings: _JsBindings, dept
     return [v + sep + v if sep else v for v in values]
 
 
+def _collected_html_values(node, bindings: _JsBindings, depth: int):
+    """``pieces.join(separator)`` of a local array the code only adds to, in
+    any number and order. Text without markup characters joins to such text.
+    Complete tags join to complete tags, and only between other tags."""
+    pieces = collected_pieces(node, bindings)
+    if pieces is None or (separator := _safe_join_separator(node, bindings.source_bytes)) is None:
+        return None
+    key = f"join@{node.start_byte}"
+    if key in bindings.resolving:
+        return None
+    bindings.resolving.add(key)
+    try:
+        values = _html_union(pieces, bindings, depth)
+    finally:
+        bindings.resolving.discard(key)
+    if values is None:
+        return None
+    if all(map(_is_text_without_markup, [separator, *values])):
+        return ["", _HTML_ESCAPED]
+    if _all_chunks_self_contained(values):
+        return [_DOM_TEXT_ESCAPED + value for value in values]
+    return None
+
+
+def _is_text_without_markup(value: str) -> bool:
+    marks = {*MARKUP_CHARACTERS, *_ESCAPED_PLACEHOLDERS} - {_HTML_ESCAPED}
+    return marks.isdisjoint(value)
+
+
 def _html_template_values(node, source_bytes: bytes, bindings: _JsBindings, depth: int = 0):
     """Like ``_html_static_values``, but an interpolated number or escaped
     value contributes a placeholder instead of making the value unknown."""
@@ -2525,6 +2587,8 @@ def _html_template_values(node, source_bytes: bytes, bindings: _JsBindings, dept
         return values if len(values) <= _MAX_HTML_VALUES else None
     if node.type == "call_expression":
         mapped = _map_join_html_values(node, source_bytes, bindings, depth)
+        if mapped is None:
+            mapped = _collected_html_values(node, bindings, depth)
         if mapped is not None:
             return mapped
         return _html_returned_values(node, bindings, depth)
@@ -2693,11 +2757,7 @@ def _html_member_values(node, bindings: _JsBindings, depth: int):
     declared = _named_declaration(node, bindings)
     if declared is not None:
         return _html_declared_values(declared, depth)
-    declared = _named_declaration(node.child_by_field_name("object"), bindings)
-    if declared is None:
-        return None
-    name, home = declared
-    table = _constant_table(name, home)
+    table, home = _table_of_member(node, bindings)
     if table is None:
         return None
     key = _table_key(node, bindings.source_bytes)
@@ -2709,6 +2769,28 @@ def _html_member_values(node, bindings: _JsBindings, depth: int):
         in {None, _json_member_key(child.child_by_field_name("key"), home.source_bytes)}
     ]
     return _html_union(values, home, depth) if values else None
+
+
+def _table_of_member(node, bindings: _JsBindings):
+    """The object literal that ``node`` reads from, and the names of its file."""
+    owner = _unwrap_ts_expression(node.child_by_field_name("object"))
+    if owner is not None and owner.type == "object":
+        return owner if _has_only_named_members(owner, bindings) else None, bindings
+    declared = _named_declaration(owner, bindings)
+    if declared is None:
+        return None, bindings
+    name, home = declared
+    return _constant_table(name, home), home
+
+
+def _has_only_named_members(table, bindings: _JsBindings) -> bool:
+    return all(
+        child.type == "comment"
+        or child.type == "pair"
+        and _json_member_key(child.child_by_field_name("key"), bindings.source_bytes)
+        is not None
+        for child in table.named_children
+    )
 
 
 def _table_key(node, source_bytes: bytes) -> str | None:
@@ -2729,13 +2811,7 @@ def _constant_table(name: str, bindings: _JsBindings):
     value, frozen = _frozen_value(binding[1], bindings)
     if value is None or value.type != "object":
         return None
-    if any(child.type not in {"pair", "comment"} for child in value.named_children):
-        return None
-    if any(
-        _json_member_key(child.child_by_field_name("key"), bindings.source_bytes) is None
-        for child in value.named_children
-        if child.type == "pair"
-    ):
+    if not _has_only_named_members(value, bindings):
         return None
     if frozen:
         return value
