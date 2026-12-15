@@ -71,6 +71,12 @@ how_skylos_decides:
     Leaves names that come only from your own code alone, such as a
     constant list of plugins. Unknown values are not treated as input.
   - >-
+    A lookup in a dictionary written in the same file works as an allowlist:
+    in `COMMANDS[args.command]` the argument only picks one of your own
+    names. Entries can be text or tuples, and the name may go through a
+    variable or an f-string first. The file must do nothing but read the
+    dictionary.
+  - >-
     Ruby: reports `constantize`, `safe_constantize` and `Object.const_get`
     when request data is the whole name. A name with a fixed part, such as
     `"#{kind}Report"`, stays quiet, and so does a class that is compared with
@@ -120,7 +126,8 @@ false_alarms_and_suppression:
       recognised.
     - >-
       A backend chosen by the operator through an environment variable, such
-      as `import_module(os.environ["CACHE_BACKEND"])`, is reported too.
+      as `import_module(os.environ["CACHE_BACKEND"])`, or through a command
+      line option, is reported too.
   suppress:
     - check: inline
       text: >-
