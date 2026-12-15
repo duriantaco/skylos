@@ -218,6 +218,13 @@ how_skylos_decides:
     path after `Path.GetFullPath(path).StartsWith(folder)` only when the
     folder ends with a separator.
   - >-
+    In a shell script, a folder worked out from the script's own location
+    (`$0` through `dirname`, `realpath`, `readlink` or `cd DIR && pwd`) is
+    not outside input, so `cp "$HERE/icon.png" out/` is not reported. A
+    script argument, a `read` value or a file's contents in the same path
+    still is, and so is a folder variable that `read`, `for`, `printf -v` or
+    `+=` also sets.
+  - >-
     Java also follows request data into the methods it is passed to, up to
     four calls deep, in the same file or in other classes of the project. One
     file name (`FilenameUtils.getName(x)`, `new File(x).getName()`,

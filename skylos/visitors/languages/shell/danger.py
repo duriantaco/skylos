@@ -2,14 +2,22 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from skylos.security.command_guard import findings_for_command
+from skylos.visitors.languages.shell.script_location import (
+    fold_directory_lookups,
+    names_bound_by_commands,
+)
 from skylos.visitors.languages.shell.structure import ShellStructure, shell_structure
 
 
-_POSITIONAL_RE = re.compile(r"\$(?:\d+|[@*])|\$\{(?:\d+|[@*])(?:[:?+\-][^}]*)?\}")
+_ARGUMENT_RE = re.compile(
+    r"\$(?:[1-9]\d*|[@*])|\$\{(?:0*[1-9]\d*|[@*])(?:[:?+\-][^}]*)?\}"
+)
+_SCRIPT_NAME_RE = re.compile(r"\$0|\$\{0(?:[:?+\-][^}]*)?\}")
 _VAR_REF_RE = re.compile(
     r"\$(?P<simple>[A-Za-z_][A-Za-z0-9_]*)|\$\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)(?:[:?+\-][^}]*)?\}"
 )
@@ -127,6 +135,8 @@ _STDIN_FILTER_VALUE_OPTIONS = {
 _RECURSIVE_GREP_OPTIONS = {"--recursive", "--dereference-recursive", "--directories"}
 _FUNCTION_ORIGIN = frozenset({"function"})
 _ARGV_ORIGIN = frozenset({"argv"})
+# The path the script was started by (``$0``) and folders worked out from it.
+_SCRIPT_ORIGIN = frozenset({"script"})
 _CANONICAL_READLINK_RE = re.compile(
     r"(?:^|\s)(?:-[A-Za-z]*[efm][A-Za-z]*|--canonicalize\S*)(?:\s|$)"
 )
@@ -238,6 +248,8 @@ class _ShellState:
     positional_tainted: bool = True
     origins: dict[str, set[str]] = field(default_factory=dict)
     positional_origins: frozenset[str] = frozenset({"argv"})
+    script_name_origins: frozenset[str] = _SCRIPT_ORIGIN
+    command_bound_names: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -328,7 +340,7 @@ def _collect_call_origins(
 ) -> None:
     """One pass over the script, adding the origins of the tainted arguments
     each call of a script function passes."""
-    state = _ShellState()
+    state = _script_state(statements)
     for (_line_no, statement), scope in zip(statements, scopes):
         text = statement.strip()
         state.positional_tainted = scope is None or scope in origins
@@ -347,12 +359,18 @@ def _collect_call_origins(
             origins.setdefault(tokens[idx], set()).update(found)
 
 
+def _script_state(statements: list[tuple[int, str]]) -> _ShellState:
+    return _ShellState(
+        command_bound_names=names_bound_by_commands(text for _line, text in statements)
+    )
+
+
 def scan_danger(file_path: str, source: str) -> list[dict]:
     findings: list[dict] = []
     seen: set[tuple[str, int, str]] = set()
-    state = _ShellState()
 
     statements = _iter_statements(source)
+    state = _script_state(statements)
     scopes = _function_scopes(statements)
     tainted_functions = _tainted_functions(statements, scopes)
     structure = None
@@ -470,7 +488,7 @@ def _iter_statements(source: str) -> list[tuple[int, str]]:
             # The newline ending a blank/comment-only physical line is not
             # escaped. It terminates any command continued onto that line.
             if pending:
-                for statement in _split_shell_statements(pending):
+                for statement in _split_shell_statements(fold_directory_lookups(pending)):
                     statements.append((pending_line, statement))
                 pending = ""
             continue
@@ -489,12 +507,12 @@ def _iter_statements(source: str) -> list[tuple[int, str]]:
             pending = pending[:-1]
             continue
 
-        for statement in _split_shell_statements(pending):
+        for statement in _split_shell_statements(fold_directory_lookups(pending)):
             statements.append((pending_line, statement))
         pending = ""
 
     if pending:
-        for statement in _split_shell_statements(pending):
+        for statement in _split_shell_statements(fold_directory_lookups(pending)):
             statements.append((pending_line, statement))
 
     return statements
@@ -604,6 +622,10 @@ def _handle_assignment(statement: str, state: _ShellState) -> None:
     name = match.group("name")
     rhs = match.group("rhs").strip()
     origins = _taint_origins(rhs, state)
+    if name == "BASH_ARGV0":
+        state.script_name_origins = frozenset(origins)
+    if "script" in origins:
+        origins |= _other_origins(name, state)
     if origins:
         state.tainted_vars.add(name)
         state.origins[name] = origins
@@ -615,6 +637,28 @@ def _handle_assignment(statement: str, state: _ShellState) -> None:
         state.tainted_vars.discard(name)
         state.origins.pop(name, None)
         state.path_sanitized_vars.discard(name)
+
+
+def _other_origins(name: str, state: _ShellState) -> set[str]:
+    """What else a variable given the script's own location may hold: a value
+    set by a command this scan does not follow, or the one it had before,
+    since this assignment can sit on one branch only."""
+    if name in state.command_bound_names:
+        return {"unknown"}
+    return state.origins.get(name, set()) - _SCRIPT_ORIGIN
+
+
+def _outside_origins(expr: str, state: _ShellState) -> set[str]:
+    """Origins of a path or URL, without the script's own location."""
+    return _taint_origins(expr, state) - _SCRIPT_ORIGIN
+
+
+def _code_origins(origins: set[str]) -> set[str]:
+    """In text a shell runs as code, the script's own path is one more value
+    whoever starts the script chooses."""
+    if "script" not in origins:
+        return origins
+    return (origins - _SCRIPT_ORIGIN) | _ARGV_ORIGIN
 
 
 def _statement_sinks(
@@ -671,7 +715,11 @@ def _segment_command_sinks(
         return []
     command = _command_name(tokens[command_idx])
     if command in {"eval", "source"} or tokens[command_idx] == ".":
-        origins = _taint_origins(" ".join(tokens[command_idx + 1 :]), state)
+        text = " ".join(tokens[command_idx + 1 :])
+        if command == "eval":
+            origins = _code_origins(_taint_origins(text, state))
+        else:
+            origins = _outside_origins(text, state)
         if not origins:
             return []
         return [(_COMMAND_FINDING, _wrapped_taint(origins, invocation))]
@@ -717,8 +765,9 @@ def _script_sinks(
         )
         if not origins:
             return []
-        return [(_COMMAND_FINDING, _wrapped_taint(origins, invocation))]
+        return [(_COMMAND_FINDING, _wrapped_taint(_code_origins(origins), invocation))]
     inner = _inner_state(invocation, environment, arguments, state)
+    inner.command_bound_names |= names_bound_by_commands([script])
     user = _dropped_user(invocation)
     found = []
     for _line_no, statement in _iter_statements(script):
@@ -754,6 +803,10 @@ def _inner_state(
         tainted_vars=set(state.tainted_vars),
         path_sanitized_vars=set(state.path_sanitized_vars),
         origins={name: set(origins) for name, origins in state.origins.items()},
+        script_name_origins=frozenset(
+            _taint_origins(arguments[0], state) if arguments else ()
+        ),
+        command_bound_names=state.command_bound_names,
     )
     for name in invocation.environment:
         inner.tainted_vars.discard(name)
@@ -888,7 +941,7 @@ def _url_sink_taint(statement: str, state: _ShellState) -> _SinkTaint | None:
     origins: set[str] = set()
     for arg in _url_arguments(tokens[command_idx:]):
         if _url_arg_controls_destination(arg, state):
-            origins |= _taint_origins(arg, state)
+            origins |= _outside_origins(arg, state)
     if not origins:
         return None
     return _SinkTaint(frozenset(origins))
@@ -897,8 +950,8 @@ def _url_sink_taint(statement: str, state: _ShellState) -> _SinkTaint | None:
 def _path_sink_taint(statement: str, state: _ShellState) -> _SinkTaint | None:
     redirected: set[str] = set()
     for target in _redirection_targets(statement):
-        if _is_tainted(target, state) and not _path_expr_is_sanitized(target, state):
-            redirected |= _taint_origins(target, state)
+        if not _path_expr_is_sanitized(target, state):
+            redirected |= _outside_origins(target, state)
 
     tokens = _shell_tokens(statement)
     invocation = _invocation(tokens)
@@ -906,8 +959,8 @@ def _path_sink_taint(statement: str, state: _ShellState) -> _SinkTaint | None:
     arguments: set[str] = set()
     if command_idx is not None and _command_name(tokens[command_idx]) in _PATH_SINKS:
         for arg in _path_arguments(tokens[command_idx:]):
-            if _is_tainted(arg, state) and not _path_expr_is_sanitized(arg, state):
-                arguments |= _taint_origins(arg, state)
+            if not _path_expr_is_sanitized(arg, state):
+                arguments |= _outside_origins(arg, state)
 
     if redirected:
         return _SinkTaint(frozenset(redirected | arguments))
@@ -1183,7 +1236,7 @@ def _url_arg_controls_destination(arg: str, state: _ShellState) -> bool:
 def _path_expr_is_sanitized(expr: str, state: _ShellState) -> bool:
     if _basename_call_is_tainted(expr, state):
         return True
-    if _POSITIONAL_RE.search(expr):
+    if _ARGUMENT_RE.search(expr):
         return False
 
     refs = _tainted_refs(expr, state)
@@ -1219,8 +1272,10 @@ def _direct_origins(
     if not expr:
         return set()
     origins: set[str] = set()
-    if state.positional_tainted and _POSITIONAL_RE.search(expr):
+    if state.positional_tainted and _ARGUMENT_RE.search(expr):
         origins |= state.positional_origins
+    if _SCRIPT_NAME_RE.search(expr):
+        origins |= state.script_name_origins
     for match in _VAR_REF_RE.finditer(expr):
         name = match.group("simple") or match.group("braced")
         if environment and name in environment:
@@ -1240,8 +1295,20 @@ def _runs_untracked_command(
     as ``$(date +%s)``, adds nothing to the value's sources."""
     return any(
         _untracked_substitution(expr, match, state, environment)
-        for match in _SUBSTITUTION_RE.finditer(expr)
+        for match in _substitutions(expr)
     )
+
+
+def _substitutions(expr: str) -> Iterator[re.Match[str]]:
+    """Every command substitution, including one nested in another's
+    arguments."""
+    match = _SUBSTITUTION_RE.search(expr)
+    while match is not None:
+        yield match
+        inside = match.end()
+        if match.group("backtick") is None:
+            inside = match.start() + 2
+        match = _SUBSTITUTION_RE.search(expr, inside)
 
 
 def _untracked_substitution(
@@ -1253,11 +1320,12 @@ def _untracked_substitution(
     command, rest = _substitution_parts(match)
     body = f"{command}{rest}"
     nested = expr[match.end() : match.end() + 1] == "("
-    if not nested and not _direct_origins(body, state, environment):
+    origins = _direct_origins(body, state, environment)
+    if not nested and not origins:
         return False
     if not command or command[0] in "<>":
         return True
-    if _keeps_the_path(command, rest):
+    if _keeps_the_path(command, rest) or _follows_own_link(command, origins):
         return False
     return nested or not _prints_only_its_arguments(body)
 
@@ -1273,6 +1341,11 @@ def _keeps_the_path(command: str, rest: str) -> bool:
     if name == "readlink":
         return bool(_CANONICAL_READLINK_RE.search(rest))
     return name in _PATH_TRANSFORMS
+
+
+def _follows_own_link(command: str, origins: set[str]) -> bool:
+    """``readlink`` on the script's own path prints where it is installed."""
+    return _command_name(command) == "readlink" and origins == _SCRIPT_ORIGIN
 
 
 def _prints_only_its_arguments(body: str) -> bool:
@@ -1371,7 +1444,7 @@ def _tainted_refs(expr: str, state: _ShellState) -> set[str]:
     refs: set[str] = set()
     for match in _VAR_REF_RE.finditer(expr):
         name = match.group("simple") or match.group("braced")
-        if name in state.tainted_vars:
+        if name in state.tainted_vars and state.origins.get(name) != _SCRIPT_ORIGIN:
             refs.add(name)
     return refs
 

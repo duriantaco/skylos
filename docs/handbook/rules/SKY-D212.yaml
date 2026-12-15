@@ -220,6 +220,14 @@ how_skylos_decides:
     a method in another file of the project, until a method or a full
     regular expression has checked it.
   - >-
+    Shell scripts: `eval`, `source` (or `.`) and `sh -c` text holding a script
+    argument, a `read` value or data printed by another command. A folder the
+    script works out from its own location (`$0` through `dirname`,
+    `realpath`, `readlink` or `cd DIR && pwd`) is where the script is
+    installed, so `source "$HERE/common.sh"` is not reported. It is reported
+    when the rest of the path comes from outside, or when `read`, `for`,
+    `printf -v` or `+=` also sets that variable.
+  - >-
     Rust: `Command::new()` with a non-literal program, or the code of
     `sh -c`/`cmd /C`/`powershell -Command`, is listed only when request data is an actix-web or axum extractor (`Path`, `Query`, `Json`,
     `Form`, ...), a Rocket `Json`/`Form`/`Data` guard or text route parameter
