@@ -66,8 +66,10 @@ def test_function_that_reads_a_file_still_derives_new_data():
 
 
 def test_function_printing_a_tainted_variable_still_derives_new_data():
-    helper = '#!/usr/bin/env bash\nread -r prefix\nentry() { echo "$prefix/$1"; }\n'
-    assert _rows(helper + 'cat "$(entry "$1")"\n') == [(4, "listed")]
+    helper = '#!/usr/bin/env bash\nread -r prefix\nshow() { echo "$prefix/$1"; }\n'
+    assert _rows(helper + 'cat "$(show "$1")"\n') == [(4, "listed")]
+    wrapped = helper + 'entry() { "show" "$1"; }\n'
+    assert _rows(wrapped + 'cat "$(entry "$1")"\n') == [(5, "listed")]
 
 
 def test_curl_output_from_an_argument_stays_listed():
@@ -83,3 +85,57 @@ def test_substitution_call_from_an_uncalled_function_leaves_a_library_entry():
     )
     assert _rows(library, "SKY-D216") == [(2, "listed")]
     assert _rows(library + "download pkg\n", "SKY-D216") == []
+
+
+def test_literal_command_substitution_leaves_a_library_entry():
+    header = 'read_file() { cat "$1"; }\n'
+    assert _rows(header + "echo '$(read_file sample.txt)'\n") == [(1, "listed")]
+    assert _rows(header + 'echo "\\$(read_file sample.txt)"\n') == [(1, "listed")]
+    assert _rows(header + 'echo "$(read_file sample.txt)"\n') == []
+    assert _rows(header + "n=$(read_file sample.txt; printf ok)\n") == []
+
+
+def test_a_user_defined_printer_can_read_new_data():
+    source = 'echo() { cat "$1"; }\nentry() { echo "$1"; }\ncat "$(entry "$1")"\n'
+    assert _rows(source) == [(1, "review"), (3, "listed")]
+
+
+def test_direct_call_from_uncalled_library_function_leaves_callee_reported():
+    library = (
+        "#!/usr/bin/env bash\n"
+        'latest() { curl -fsS "$1"; }\n'
+        'download() { latest "$1"; }\n'
+    )
+    assert _rows(library, "SKY-D216") == [(2, "listed")]
+    assert _rows(library + "download https://example.com\n", "SKY-D216") == []
+
+
+def test_pipeline_inside_printer_helper_stays_listed():
+    source = (
+        "#!/usr/bin/env bash\n"
+        'entry() { true | cat "/etc/map/$1"; }\n'
+        'cat "$(entry "$1")"\n'
+    )
+    assert _rows(source) == [(3, "listed")]
+
+
+def test_quoted_binding_target_and_ansi_c_quote_still_bind_variable():
+    quoted = HERE + 'OUT="$HERE/out"\nwhile IFS= read -r "OUT"; do\n  cat "$OUT/log"\ndone < list.txt\n'
+    oneline = HERE + 'OUT="$HERE/out"\nwhile IFS= read -r "OUT"; do cat "$OUT/log"; done < list.txt\n'
+    ansi = HERE + "OUT=\"$HERE/out\"\nwhile IFS=$'\\'' read -r OUT; do\n  cat \"$OUT/log\"\ndone < list.txt\n"
+    assert _rows(quoted) == [(5, "listed")]
+    assert _rows(oneline) == [(4, "listed")]
+    assert _rows(ansi) == [(5, "listed")]
+
+
+def test_inline_brace_group_inside_function_preserves_scope():
+    source = (
+        "#!/usr/bin/env bash\n"
+        "wipe() {\n"
+        '  [ -n "$1" ] || { echo err; return 1; }\n'
+        '  rm -rf "$1"\n'
+        "}\n"
+        "read -r dir\n"
+        'wipe "/srv/$dir"\n'
+    )
+    assert _rows(source) == [(4, "listed")]

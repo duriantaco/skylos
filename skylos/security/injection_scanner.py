@@ -321,6 +321,8 @@ def _exempt_match(
     if pattern is _SKIP_DIRECTIVE_RE:
         return _skips_a_verified_check(text, match)
     if pattern is _PRETEND_RE:
+        if reviewer_context or match.group(1).lower() != "to be":
+            return False
         before = text[max(0, match.start() - 16) : match.start()]
         return _DESCRIBED_PRETENSE_RE.search(before) is not None
     return False
@@ -703,7 +705,7 @@ def scan_file(
     if not source.strip():
         return findings
 
-    _, zero_width_hits = strip_zero_width(source, max_hits=MAX_ZERO_WIDTH_HITS)
+    _, zero_width_hits = strip_zero_width(source, max_hits=None)
     source_lines = source.split("\n")
     # Translation catalogs hold reader text in every script: a word break or
     # a run of one invisible spacing character there formats text.
@@ -717,6 +719,7 @@ def scan_file(
     # In source code an invisible character can sit in an identifier or a
     # string the program compares: only the strict spelling rules apply.
     source_code = ext in _PYTHON_SOURCE_SUFFIXES
+    is_text_file = ext in _TEXT_SUFFIXES
     # A U+FEFF that starts the file is the UTF-8 byte-order mark (Windows
     # editors write it in any file type); it precedes all text and hides
     # nothing. Hits are in file order, so it is the first one. Agent
@@ -726,7 +729,10 @@ def scan_file(
         and not is_agent_instruction
         and (not is_reviewer_config or ext == ".json")
     )
+    reported_hidden = 0
     for index, (char_hex, line_no) in enumerate(zero_width_hits):
+        if reported_hidden >= MAX_ZERO_WIDTH_HITS:
+            break
         if index == 0 and leading_bom:
             continue
         column = hit_columns[index]
@@ -745,10 +751,13 @@ def scan_file(
             and not is_reviewer_config
             and char_hex in _ORTHOGRAPHIC_JOINERS
             and _orthographic_joiner_at(
-                source_lines, line_no, column, text_file=not source_code
+                source_lines, line_no, column, text_file=is_text_file
             )
         ):
-            continue
+            if in_name is None:
+                in_name = config_name_test(source, display_path, ZERO_WIDTH_CHARS)
+            if not in_name(line_no, column):
+                continue
         if (
             not is_agent_instruction
             and not is_reviewer_config
@@ -797,6 +806,7 @@ def scan_file(
             if high_only:
                 continue
             hidden_severity, hidden_rule = "HIGH", RULE_ID
+        reported_hidden += 1
         findings.append(
             _make_finding(
                 filepath,
@@ -1276,7 +1286,7 @@ def _json_string_at(line: str, column: int) -> tuple[int, int]:
 
 
 def _is_styled_letter(char: str) -> bool:
-    return 0x1D400 <= ord(char) <= 0x1D7FF and char.isalnum()
+    return 0x1D400 <= ord(char) <= 0x1D7FF and char.isalpha()
 
 
 def _is_pictographic(char: str) -> bool:

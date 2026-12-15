@@ -242,8 +242,9 @@ how_skylos_decides:
     `html_escape`, `htmlescape`, `v_htmlescape`, `askama_escape`,
     `ammonia::clean` and URL encoding (`form_urlencoded::byte_serialize`,
     `utf8_percent_encode`, `urlencoding::encode`) clear the value. Rendering
-    the byte count from a known string's `len()` is safe in HTML text.
-    Test code is excluded.
+    the byte count from a known string's `len()` is safe in HTML text. A
+    local helper counts as an escaper when it uses standard Rust string
+    replacements to escape `&`, `<`, `>` and both quotes. Test code is excluded.
 
 source_refs:
   - path: skylos/visitors/languages/rust/danger.py

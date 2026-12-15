@@ -35,7 +35,7 @@ from ._security_bindings import (
     use_bindings,
 )
 from .core import RUST_LANG, _get_parser, _is_test_path
-from .html_escapers import escapes_markup
+from .html_escapers import escapes_markup, string_extensions
 from .project_types import LOCAL, PROJECT, TUPLE, ProjectTypes
 from .syntax import parse_rust_source
 from .value_facts import (
@@ -282,6 +282,9 @@ _PATH_READ_ONLY = {
     "to_str",
     "to_string_lossy",
 }
+_HTML_ESCAPE_PASS_THROUGH = frozenset(
+    {"as_str", "to_string", "to_owned", "clone", "trim", "trim_start", "trim_end"}
+)
 
 
 @lru_cache(maxsize=4096)
@@ -480,11 +483,13 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
         self.loop_exits = []
         self.local_macros = defined_macros(root) if b"macro_rules!" in source else set()
         self.local_functions = {}
+        self.local_html_escapers = {}
         self.impl_types = {}
         self.field_values = {}
         self.changed_in = {}
         self.trait_signatures = set()
         self.index_functions(root, None)
+        self.string_extensions = string_extensions(self.local_functions, self.text)
 
     def field(self, node, name):
         return node.child_by_field_name(name) if node is not None else None
@@ -745,7 +750,12 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
                     context.bind("Self", self.impl_type(child, context))
                 body = self.field(child, "body")
                 if body is not None:
-                    self.module(body, context)
+                    child_context = (
+                        State(conditions=context.conditions)
+                        if child.type == "mod_item"
+                        else context
+                    )
+                    self.module(body, child_context)
 
     def attributes(self, node):
         found = []
@@ -1922,9 +1932,15 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
                     if len(names) == 1 and self.escapes_html(
                         self.function_targets_named(names[0], state)
                     ):
-                        values.append(_html_escaped(inner))
+                        result = _html_escaped(inner)
                     else:
-                        values.append(self.encoded(api, inner))
+                        result = self.encoded(api, inner)
+                    if (
+                        _D228 in result.cleared
+                        and not self._preserves_html_escape_chain(tokens, end + 1)
+                    ):
+                        result = replace(result, cleared=result.cleared - {_D228})
+                    values.append(result)
                     index = end + 1
                     continue
                 if len(names) == 1:
@@ -1961,12 +1977,44 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
             return replace(value, cleared=value.cleared | {_D216, _D228}, host=None)
         if api in HTML_ESCAPERS:
             return _html_escaped(value)
+        if _D228 in value.cleared and value.sources:
+            return replace(value, cleared=value.cleared - {_D228})
         return value
+
+    def _preserves_html_escape_chain(self, tokens, start) -> bool:
+        """Whether any chained ``.method(...)`` after an escaped call only
+        views or copies the escaped text without altering markup characters."""
+        index = start
+        count = len(tokens)
+        while index + 1 < count and tokens[index].type == ".":
+            if tokens[index + 1].type != "identifier":
+                return False
+            method = self.text(tokens[index + 1])
+            if method not in _HTML_ESCAPE_PASS_THROUGH:
+                return False
+            index += 2
+            if (
+                index < count
+                and tokens[index].type == "token_tree"
+                and self.text(tokens[index]).startswith("(")
+            ):
+                if len(tokens[index].children) > 2:
+                    return False
+                index += 1
+        return True
 
     def escapes_html(self, targets):
         """The call reaches one function of this file that returns its
         argument with every markup character replaced (html_escapers)."""
-        return len(targets) == 1 and escapes_markup(targets[0], self.text)
+        if len(targets) != 1:
+            return False
+        function = targets[0]
+        key = function.start_byte
+        if key not in self.local_html_escapers:
+            self.local_html_escapers[key] = escapes_markup(
+                function, self.text, self.string_extensions
+            )
+        return self.local_html_escapers[key]
 
     def local_call(self, node, targets, args, state):
         """Request data passed to a local helper whose parameter reaches a sink
@@ -3618,8 +3666,8 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
             if name in {"spawn", "output", "status"}:
                 return UNKNOWN
         if (
-            receiver.kind == "basename"
-            and name in {"as_str", "to_string", "to_owned", "clone"}
+            (receiver.kind == "basename" or _D228 in receiver.cleared)
+            and name in _HTML_ESCAPE_PASS_THROUGH
             and not args
         ):
             return receiver

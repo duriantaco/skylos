@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from skylos.rules.config.cicd.shell_text import statements as shell_statements
 from skylos.security.command_guard import findings_for_command
 from skylos.visitors.languages.shell.functions import (
     printing_functions,
@@ -14,9 +15,9 @@ from skylos.visitors.languages.shell.functions import (
 from skylos.visitors.languages.shell.script_location import (
     fold_directory_lookups,
     names_bound_by_commands,
+    substitution_bodies,
 )
 from skylos.visitors.languages.shell.structure import ShellStructure, shell_structure
-
 
 _ARGUMENT_RE = re.compile(
     r"\$(?:[1-9]\d*|[@*])|\$\{(?:0*[1-9]\d*|[@*])(?:[:?+\-][^}]*)?\}"
@@ -29,7 +30,10 @@ _ASSIGN_RE = re.compile(
     r"^(?:(?:local|declare|typeset|readonly|export)\b(?:\s+-[A-Za-z]+\b)*)?\s*"
     r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=(?P<rhs>.+)$"
 )
-_READ_RE = re.compile(r"^(?:IFS=\\?[^\s]+\s+)?read(?:\s+|$)(?P<args>.*)$")
+_READ_RE = re.compile(
+    r"^(?:(?:while|until|if|elif|then|do|else|!|\{)\s+)*"
+    r"(?:IFS=\\?[^\s]*\s+)?read(?:\s+|$)(?P<args>.*)$"
+)
 _SHELL_NAMES = {"bash", "dash", "ksh", "sh", "zsh"}
 _SCRIPT_RUNNERS = _SHELL_NAMES | {"runuser", "su"}
 _ROOT_IDENTITY_TEXT_RE = re.compile(r"\bE?UID\b|\bid\s+-u\b")
@@ -53,6 +57,7 @@ _PATH_SINKS = {
     "unzip",
 }
 _COMMAND_PREFIXES = {"command", "env", "nohup", "time"}
+_CONTROL_KEYWORDS = frozenset({"!", "{", "do", "elif", "else", "if", "then", "until", "while"})
 _PRIVILEGE_WRAPPERS = {"doas", "runuser", "setpriv", "su", "sudo"}
 _SU_VALUE_OPTIONS = {
     "-c",
@@ -304,10 +309,16 @@ def _function_scopes(statements: list[tuple[int, str]]) -> list[str | None]:
             continue
         pending_function = None
         scopes.append(current)
-        if text.endswith("{") and not text.endswith("${"):
+        opens_brace = (
+            text == "{"
+            or text.startswith(("{ ", "{\t"))
+            or (text.endswith("{") and not text.endswith("${"))
+        )
+        closes_brace = text.startswith("}") or text.endswith((" }", "\t}"))
+        if opens_brace and not closes_brace:
             depth += 1
             stack.append((None, depth))
-        elif text.startswith("}"):
+        elif closes_brace and not opens_brace:
             if stack and stack[-1][1] == depth:
                 stack.pop()
             depth = max(depth - 1, 0)
@@ -321,23 +332,21 @@ def _tainted_functions(
     where that data comes from: the origins of the tainted arguments at the
     script's own call sites."""
     functions = {scope for scope in scopes if scope}
-    called: set[str] = set()
-    substituted: set[tuple[str | None, str]] = set()
+    edges: set[tuple[str | None, str]] = set()
     origins: dict[str, set[str]] = {}
     for _ in range(4):
         before = {name: set(found) for name, found in origins.items()}
-        _collect_call_origins(statements, scopes, functions, called, origins, substituted)
+        _collect_call_origins(statements, scopes, functions, edges, origins)
         if origins == before:
             break
-    # A function that is never called here is a library entry point: its
-    # arguments come from whoever sources the script. A call inside
-    # ``$(...)`` counts when the code making it runs: at the top level or in
-    # a function that is called.
-    reached = set(called)
+    # A function that is never called from code that runs (top level or a
+    # reached function) is a library entry point: its arguments come from
+    # whoever sources the script.
+    reached: set[str] = set()
     while True:
         more = {
             callee
-            for caller, callee in substituted
+            for caller, callee in edges
             if callee not in reached and (caller is None or caller in reached)
         }
         if not more:
@@ -353,13 +362,11 @@ def _collect_call_origins(
     statements: list[tuple[int, str]],
     scopes: list[str | None],
     functions: set[str],
-    called: set[str],
+    edges: set[tuple[str | None, str]],
     origins: dict[str, set[str]],
-    substituted: set[tuple[str | None, str]],
 ) -> None:
     """One pass over the script, adding the origins of the tainted arguments
-    each call of a script function passes. Calls inside ``$(...)`` are kept
-    in ``substituted`` with the function making them."""
+    each call of a script function passes and recording caller -> callee edges."""
     state = _script_state(statements, scopes)
     for (_line_no, statement), scope in zip(statements, scopes):
         text = statement.strip()
@@ -369,11 +376,8 @@ def _collect_call_origins(
         )
         _handle_read(text, state)
         _handle_assignment(text, state)
-        for name, arguments, in_substitution in _function_calls(text, functions):
-            if in_substitution:
-                substituted.add((scope, name))
-            else:
-                called.add(name)
+        for name, arguments, _in_substitution in _function_calls(text, functions):
+            edges.add((scope, name))
             found = set().union(*(_taint_origins(arg, state) for arg in arguments))
             if found:
                 origins.setdefault(name, set()).update(found)
@@ -389,10 +393,12 @@ def _function_calls(
     idx = _command_index(tokens)
     if idx is not None and tokens[idx] in functions:
         calls.append((tokens[idx], tokens[idx + 1 :], False))
-    for match in _substitutions(text):
-        command, rest = _substitution_parts(match)
-        if command in functions:
-            calls.append((command, _shell_tokens(rest), True))
+    for body in substitution_bodies(text):
+        for _, statement in shell_statements(body):
+            tokens = _shell_tokens(statement)
+            idx = _command_index(tokens)
+            if idx is not None and tokens[idx] in functions:
+                calls.append((tokens[idx], tokens[idx + 1 :], True))
     return calls
 
 
@@ -1030,6 +1036,9 @@ def _invocation(tokens: list[str]) -> _Invocation:
     idx = 0
     while idx < len(tokens):
         token = tokens[idx]
+        if token in _CONTROL_KEYWORDS:
+            idx += 1
+            continue
         name = _command_name(token)
         if "=" in token and not token.startswith(("$", "./", "/")):
             _record_assignment(invocation, token)
