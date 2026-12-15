@@ -34,6 +34,14 @@ PROFILE_WRITE_RE = re.compile(
     re.I,
 )
 HERE_DOCUMENT_RE = re.compile(r"(?<!<)<<(?!<)")
+EXACT_VERSION = (
+    r"\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z.-]+)?"
+)
+EXACT_PACKAGE_RE = re.compile(
+    rf"(?:@[\w.~-]+/)?[\w~][\w.~-]*@{EXACT_VERSION}", re.ASCII
+)
+PACKAGE_OPTIONS = {"-p", "--package"}
+CONFIRMATION_OPTIONS = {"-y", "--yes", "-q", "--quiet", "--"}
 PACKAGE_SETUP_SCRIPT_NAMES = {"bootstrap", "install", "postinstall", "prepare", "setup"}
 # Redirect targets that make a write persist as a backdoor (SKY-D339): remote
 # login keys and login hooks, shell startup files, schedulers, services, sudo
@@ -341,12 +349,60 @@ def _requests_dry_run(tokens: list[str]) -> bool:
 def _is_untrusted_package_tool_execution(tokens: list[str]) -> bool:
     name = command_name(tokens)
     if name == "npx":
-        return "-y" in tokens[1:] or "--yes" in tokens[1:] or _uses_latest_tag(tokens)
-    if name == "npm":
-        return _is_npm_tool_execution(tokens)
-    if name == "pnpm":
-        return _is_pnpm_tool_execution(tokens)
-    return name == "yarn" and _is_yarn_tool_execution(tokens)
+        runs = "-y" in tokens[1:] or "--yes" in tokens[1:] or _uses_latest_tag(tokens)
+    elif name == "npm":
+        runs = _is_npm_tool_execution(tokens)
+    elif name == "pnpm":
+        runs = _is_pnpm_tool_execution(tokens)
+    else:
+        runs = name == "yarn" and _is_yarn_tool_execution(tokens)
+    return runs and not _runs_exact_versions(tokens)
+
+
+def _runs_exact_versions(tokens: list[str]) -> bool:
+    """Every package runner in the statement names its packages at an exact
+    version. A statement can span lines, so it can hold more than one."""
+    starts = [end for index in range(len(tokens)) if (end := _runner_end(tokens, index))]
+    if not starts or _uses_latest_tag(tokens):
+        return False
+    return all(
+        _names_exact_packages(tokens[start:end])
+        for start, end in zip(starts, [*starts[1:], len(tokens)])
+    )
+
+
+def _runner_end(tokens: list[str], index: int) -> int:
+    """Index after ``npx``, ``npm exec``, ``pnpm dlx`` or ``yarn dlx`` at
+    ``tokens[index]``, or 0."""
+    if tokens[index].rsplit("/", 1)[-1] == "npx":
+        return index + 1
+    pair = tuple(tokens[index : index + 2])
+    if pair in {("npm", "exec"), ("pnpm", "dlx"), ("yarn", "dlx")}:
+        return index + 2
+    return 0
+
+
+def _names_exact_packages(args: list[str]) -> bool:
+    packages: list[str] = []
+    idx = 0
+    while idx < len(args):
+        option, separator, value = args[idx].partition("=")
+        if args[idx] in PACKAGE_OPTIONS:
+            packages.extend(args[idx + 1 : idx + 2])
+            idx += 2
+        elif separator and option in PACKAGE_OPTIONS:
+            packages.append(value)
+            idx += 1
+        elif args[idx] in CONFIRMATION_OPTIONS:
+            idx += 1
+        else:
+            break
+    if idx < len(args) and args[idx].startswith("-"):
+        return False
+    packages = packages or args[idx : idx + 1]
+    return bool(packages) and all(
+        EXACT_PACKAGE_RE.fullmatch(package) for package in packages
+    )
 
 
 def _docker_run_mounts_host_root(tokens: list[str]) -> bool:

@@ -1145,7 +1145,7 @@ Skylos does not execute pytest or load `conftest.py` to resolve these values.
 | D338 | CRITICAL | Sensitive host scope access | Shell, Python, TS/JS, GitHub Actions, GitLab CI, Dockerfile |
 | D339 | HIGH | Persistent environment mutation. Not reported in a GitHub Actions job that runs only on GitHub-hosted labels, whose machine is thrown away after the job, unless the change is sent to another machine in a quoted script or here-document | Shell, Python, TS/JS, GitHub Actions, GitLab CI, Dockerfile |
 | D340 | HIGH | Unapproved package or artifact publish | Shell, Python, TS/JS, GitHub Actions, GitLab CI, Dockerfile |
-| D341 | HIGH | Untrusted package-managed tool execution | Shell, Python, TS/JS, GitHub Actions, GitLab CI, Dockerfile |
+| D341 | HIGH | Untrusted package-managed tool execution. Packages named at an exact version are pinned, also when a workflow `env:` or matrix value that nothing in the job changes holds that version | Shell, Python, TS/JS, GitHub Actions, GitLab CI, Dockerfile |
 | D342 | HIGH | Dockerfile remote ADD without checksum | Dockerfile |
 | D343 | HIGH | Dockerfile literal secret build value | Dockerfile |
 | D344 | HIGH | Trojan Source bidirectional Unicode (U+202A-U+202E, U+2066-U+2069), one finding per line, test files included | Python |

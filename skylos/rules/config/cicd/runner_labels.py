@@ -212,6 +212,15 @@ def runner_is_github_hosted(job: dict[str, Any] | None) -> bool:
     return _is_hosted_label_value(runs_on)
 
 
+def matrix_values(job: dict[str, Any], name: str) -> list[Any] | None:
+    """What ``matrix.<name>`` is in each run of the job, or None when the
+    matrix is not written out in the workflow or a run lacks that name."""
+    rows = _literal_matrix_rows(job)
+    if rows is None or any(name not in row for row in rows):
+        return None
+    return [row[name] for row in rows]
+
+
 def runner_may_be_self_hosted(job: dict[str, Any]) -> bool:
     """Classify explicit or unresolved runner selection conservatively.
 

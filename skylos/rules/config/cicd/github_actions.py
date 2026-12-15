@@ -23,6 +23,7 @@ from skylos.rules.config.cicd.install_scripts import (
     pnpm_setup_major,
     runs_dependency_scripts,
 )
+from skylos.rules.config.cicd.pinned_versions import with_fixed_versions
 from skylos.rules.config.cicd.release_context import has_release_context
 from skylos.rules.config.cicd.runner_labels import (
     runner_is_github_hosted,
@@ -1856,6 +1857,11 @@ def _workflow_answers_risk(
         return runner_is_github_hosted(job) and changes_only_this_machine(run)
     if rule_id == "SKY-D340":
         return has_release_context(data, job, step, source)
+    if rule_id == "SKY-D341":
+        pinned = with_fixed_versions(run, data, job, step)
+        return pinned != run and all(
+            risk.rule_id != rule_id for risk in scan_shell_command(pinned)
+        )
     return False
 
 

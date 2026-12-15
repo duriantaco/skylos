@@ -109,6 +109,18 @@ how_skylos_decides:
     run`, `pnpm run` or `yarn` followed by a script named `bootstrap`,
     `install`, `postinstall`, `prepare` or `setup`.
   - >-
+    A runner command whose every package is named at an exact version
+    (`npx -y typescript@5.6.2`, or with `-p`/`--package`) is pinned and not
+    reported. A range, a tag, a URL or an option other than `-y`, `-q` and
+    `--package` before the command keeps the finding.
+  - >-
+    In a workflow the version may also come from a variable
+    (`typescript@$TS_VERSION`) when the step's, job's or workflow's `env:` or
+    the job's matrix writes out an exact version for every run. It counts
+    only when the script does not set that name itself and, for a job or
+    workflow value, no step of the job writes `$GITHUB_ENV` or uses a local
+    action.
+  - >-
     One HIGH finding per command block: in a workflow on the first line of
     the `run:` text, elsewhere on the command's line.
 
@@ -153,8 +165,8 @@ false_alarms_and_suppression:
       `install` is on the list of script names; `npm install` and `pnpm
       install` are not.
     - >-
-      `npx -y tool@1.4.2` is reported although the version is fixed, and
-      `npm run setup` is reported whatever the script does.
+      `npm run setup` is reported whatever the script does. A version held in
+      a variable is followed in workflows only, not in shell scripts.
     - >-
       Missed: `npx tool` without `-y`, which in CI also downloads because
       npx assumes yes when no terminal is attached; `npm exec tool` without
@@ -170,7 +182,7 @@ false_alarms_and_suppression:
       language: yaml
       code: |
         # skylos: ignore[SKY-D341] scaffold only, output is reviewed in the PR
-        - run: npx -y create-vite@5.5.2 demo --template react-ts
+        - run: npx -y create-vite@latest demo --template react-ts
     - check: config
       text: >-
         `[tool.skylos] ignore = ["SKY-D341"]` turns the rule off for the whole
