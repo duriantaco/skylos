@@ -933,6 +933,18 @@ def _sensitive_log_name(node, source_bytes: bytes) -> str | None:
     return None
 
 
+def _logged_secret_name(node, source_bytes: bytes, test_bindings) -> str | None:
+    """Test code prints tokens it made up. Text written in the file itself
+    (``test_bindings`` are the names of a test file) is no secret, unless it
+    has the shape of a real provider key."""
+    name = _sensitive_log_name(node, source_bytes)
+    if name is None or test_bindings is None:
+        return name
+    texts = _html_static_choices(node, test_bindings)
+    made_up = texts and not any(map(matches_provider_pattern, texts))
+    return None if made_up else name
+
+
 def _string_literal_value(node, source_bytes: bytes) -> str:
     text = _get_text(source_bytes, node).strip()
     if len(text) >= 2 and text[0] in ("'", '"') and text[-1] == text[0]:
@@ -5591,6 +5603,7 @@ def scan_danger(
                                 )
 
     # --- Sensitive data in logs (SKY-D251) ---
+    made_up_in = js_bindings(root_node, source_bytes, str(file_path)) if in_test_code else None
     for args_node in complex_captures.get("console_log_args", []):
         call_node = args_node.parent
         if not call_node:
@@ -5608,7 +5621,7 @@ def scan_danger(
             if child.type in ("(", ")", ","):
                 continue
 
-            var_name = _sensitive_log_name(child, source_bytes)
+            var_name = _logged_secret_name(child, source_bytes, made_up_in)
             if var_name:
                 findings.append(
                     {
@@ -5628,7 +5641,9 @@ def scan_danger(
                     if sub.type == "template_substitution":
                         for sub_child in sub.children:
                             if sub_child.type not in ("${", "}"):
-                                var_name = _sensitive_log_name(sub_child, source_bytes)
+                                var_name = _logged_secret_name(
+                                    sub_child, source_bytes, made_up_in
+                                )
                                 if var_name:
                                     findings.append(
                                         {
