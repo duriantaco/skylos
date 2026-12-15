@@ -121,7 +121,9 @@ how_skylos_decides:
     base62, base58, base36 or base32 character exactly once) is skipped when
     it is passed to an alphabet constructor or bound to an alphabet or
     charset name (`Alphabet::new("AphruV…")`); elsewhere it stays a finding
-    that is not listed by default.
+    that is not listed by default. The same holds for a base58 value of
+    exactly 32 bytes in a field whose name ends in `address`, the form of a
+    Solana account address.
   - >-
     Also reports a password written inside a URL, such as a database
     connection string, and literal values for password and secret keys in

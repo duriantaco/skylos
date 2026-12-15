@@ -1712,7 +1712,8 @@ string literal that is a shuffled standard encoding alphabet (base64,
 base64url, crypt, base62, base58, base36 or a base32 variant, each character
 once) passed to an alphabet constructor or bound to an `*alphabet*`/`*charset*`
 name (`Alphabet::new("AphruV…")`; without that context it stays a finding
-with `public_identifier_evidence`), ids in the
+with `public_identifier_evidence`, as does a 32-byte base58 public key in a
+field whose name ends in `address`), ids in the
 path of Google Docs/Forms/Drive,
 YouTube, Figma and Notion share URLs, CSP source and subresource-integrity
 hashes outside lockfiles (`'sha256-<base64 digest>'`, `integrity="sha384-..."`

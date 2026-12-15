@@ -214,6 +214,7 @@ _IDENTIFIER_LABEL_RE = re.compile(
     r"(?P<label>[A-Za-z][A-Za-z0-9_]*)\s*[\"']?\s*[:=]\s*[\"']?\s*$"
 )
 _IDENTIFIER_SUFFIXES = ("id", "ids", "uuid", "guid", "identifier")
+_PUBLIC_KEY_ADDRESS_BYTES = 32
 _CREDENTIAL_WORDS = ("session", "secret", "token", "key", "pass", "auth", "cred")
 _QUERY_PARAMETER_RE = re.compile(
     r"(?:^|[?&;\s\"'`])(?P<name>[A-Za-z][A-Za-z0-9_.\-]{0,40})=$"
@@ -263,10 +264,15 @@ def public_identifier_evidence(lines: list[str], line: str, token: str, start: i
     match = _IDENTIFIER_LABEL_RE.search(before)
     if match is not None:
         label = match.group("label").lower()
-        if label.endswith(_IDENTIFIER_SUFFIXES) and not any(
-            word in label for word in _CREDENTIAL_WORDS
-        ):
+        names_credential = any(word in label for word in _CREDENTIAL_WORDS)
+        if label.endswith(_IDENTIFIER_SUFFIXES) and not names_credential:
             return f"introduced as an identifier ('{match.group('label')}')"
+        if (
+            label.endswith("address")
+            and not names_credential
+            and _is_public_key_address(token)
+        ):
+            return f"a base58 public key introduced as an address ('{match.group('label')}')"
     parameter = _QUERY_PARAMETER_RE.search(before)
     if parameter is not None:
         name = parameter.group("name")
@@ -283,6 +289,14 @@ def public_identifier_evidence(lines: list[str], line: str, token: str, start: i
     ):
         return "a path segment of a URL in this file"
     return None
+
+
+def _is_public_key_address(token: str) -> bool:
+    """A base58 account address that is the 32-byte public key itself
+    (Solana). It has no checksum, and a key seed has the same shape, so only
+    the field's name tells them apart."""
+    raw = _base58_decode(token) if len(token) <= 44 else None
+    return raw is not None and len(raw) == _PUBLIC_KEY_ADDRESS_BYTES
 
 
 def is_character_table(token: str) -> bool:
