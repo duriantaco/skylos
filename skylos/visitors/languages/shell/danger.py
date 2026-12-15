@@ -322,16 +322,29 @@ def _tainted_functions(
     script's own call sites."""
     functions = {scope for scope in scopes if scope}
     called: set[str] = set()
+    substituted: set[tuple[str | None, str]] = set()
     origins: dict[str, set[str]] = {}
     for _ in range(4):
         before = {name: set(found) for name, found in origins.items()}
-        _collect_call_origins(statements, scopes, functions, called, origins)
+        _collect_call_origins(statements, scopes, functions, called, origins, substituted)
         if origins == before:
             break
     # A function that is never called here is a library entry point: its
-    # arguments come from whoever sources the script.
+    # arguments come from whoever sources the script. A call inside
+    # ``$(...)`` counts when the code making it runs: at the top level or in
+    # a function that is called.
+    reached = set(called)
+    while True:
+        more = {
+            callee
+            for caller, callee in substituted
+            if callee not in reached and (caller is None or caller in reached)
+        }
+        if not more:
+            break
+        reached |= more
     tainted = {name: frozenset(found) for name, found in origins.items()}
-    for name in functions - called:
+    for name in functions - reached:
         tainted[name] = _FUNCTION_ORIGIN
     return tainted
 
@@ -342,9 +355,11 @@ def _collect_call_origins(
     functions: set[str],
     called: set[str],
     origins: dict[str, set[str]],
+    substituted: set[tuple[str | None, str]],
 ) -> None:
     """One pass over the script, adding the origins of the tainted arguments
-    each call of a script function passes."""
+    each call of a script function passes. Calls inside ``$(...)`` are kept
+    in ``substituted`` with the function making them."""
     state = _script_state(statements, scopes)
     for (_line_no, statement), scope in zip(statements, scopes):
         text = statement.strip()
@@ -354,25 +369,30 @@ def _collect_call_origins(
         )
         _handle_read(text, state)
         _handle_assignment(text, state)
-        for name, arguments in _function_calls(text, functions):
-            called.add(name)
+        for name, arguments, in_substitution in _function_calls(text, functions):
+            if in_substitution:
+                substituted.add((scope, name))
+            else:
+                called.add(name)
             found = set().union(*(_taint_origins(arg, state) for arg in arguments))
             if found:
                 origins.setdefault(name, set()).update(found)
 
 
-def _function_calls(text: str, functions: set[str]) -> list[tuple[str, list[str]]]:
+def _function_calls(
+    text: str, functions: set[str]
+) -> list[tuple[str, list[str], bool]]:
     """Calls of this script's functions in a statement: as its command and
     inside its command substitutions, such as ``"$(size_of "$f")"``."""
     calls = []
     tokens = _shell_tokens(text)
     idx = _command_index(tokens)
     if idx is not None and tokens[idx] in functions:
-        calls.append((tokens[idx], tokens[idx + 1 :]))
+        calls.append((tokens[idx], tokens[idx + 1 :], False))
     for match in _substitutions(text):
         command, rest = _substitution_parts(match)
         if command in functions:
-            calls.append((command, _shell_tokens(rest)))
+            calls.append((command, _shell_tokens(rest), True))
     return calls
 
 

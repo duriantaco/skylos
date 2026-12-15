@@ -73,3 +73,13 @@ def test_function_printing_a_tainted_variable_still_derives_new_data():
 def test_curl_output_from_an_argument_stays_listed():
     source = '#!/usr/bin/env bash\nname="$(curl -fsS "$1")"\nrm -rf "/srv/$name"\n'
     assert _rows(source) == [(3, "listed")]
+
+
+def test_substitution_call_from_an_uncalled_function_leaves_a_library_entry():
+    library = (
+        "#!/usr/bin/env bash\n"
+        'latest() { curl -fsS "$1"; }\n'
+        'download() { v="$(latest "$1")"; echo "$v"; }\n'
+    )
+    assert _rows(library, "SKY-D216") == [(2, "listed")]
+    assert _rows(library + "download pkg\n", "SKY-D216") == []
