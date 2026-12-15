@@ -89,19 +89,81 @@ def test_container_without_any_security_context_is_reported(tmp_path):
     ("pod", "container"),
     [
         ("      securityContext:\n        runAsNonRoot: true\n", ""),
+        ("      securityContext:\n        runAsUser: 1000\n", ""),
         (
             "",
             "          securityContext:\n            allowPrivilegeEscalation: false\n",
         ),
-        ("      securityContext: {}\n", ""),
-        ("", "          securityContext: {}\n"),
+        (
+            "      securityContext:\n        runAsNonRoot: false\n",
+            "          securityContext:\n            runAsUser: 10001\n",
+        ),
         ("", "          securityContext:\n            privileged: true\n"),
     ],
 )
-def test_any_declared_security_context_is_an_explicit_choice(tmp_path, pod, container):
+def test_a_context_that_changes_either_default_is_quiet(tmp_path, pod, container):
     _write(tmp_path, "deploy/web.yaml", _deployment(pod, container))
 
     assert _found(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("pod", "container", "line"),
+    [
+        ("      securityContext: {}\n", "", 16),
+        ("", "          securityContext: {}\n", 17),
+        ("      securityContext:\n        fsGroup: 2000\n", "", 17),
+        (
+            "",
+            "          securityContext:\n            capabilities:\n"
+            "              add: [IPC_LOCK]\n",
+            17,
+        ),
+        ("", "          securityContext:\n            runAsUser: 0\n", 17),
+        (
+            "",
+            "          securityContext:\n            allowPrivilegeEscalation: true\n",
+            17,
+        ),
+        (
+            "      securityContext:\n        runAsNonRoot: true\n",
+            "          securityContext:\n            runAsNonRoot: false\n",
+            19,
+        ),
+    ],
+)
+def test_a_context_that_keeps_both_defaults_is_reported_once(
+    tmp_path, pod, container, line
+):
+    _write(tmp_path, "deploy/web.yaml", _deployment(pod, container))
+
+    findings, coverage = _scan(tmp_path)
+
+    assert [(item["rule_id"], item["line"]) for item in findings] == [(RULE, line)]
+    assert "no allowPrivilegeEscalation: false and no non-root user" in (
+        findings[0]["message"]
+    )
+    assert [row["reason"] for row in coverage["checks"] if row["rule_id"] == RULE] == [
+        "security_context_keeps_defaults"
+    ]
+
+
+@pytest.mark.parametrize(
+    "container",
+    [
+        "          securityContext:\n            allowPrivilegeEscalation: 'false'\n",
+        "          securityContext:\n            runAsUser: '1000'\n",
+    ],
+)
+def test_a_value_kubernetes_would_reject_is_not_judged(tmp_path, container):
+    _write(tmp_path, "deploy/web.yaml", _deployment(container=container))
+
+    findings, coverage = _scan(tmp_path)
+
+    assert findings == []
+    assert [row["status"] for row in coverage["checks"] if row["rule_id"] == RULE] == [
+        "unknown"
+    ]
 
 
 def test_privileged_container_keeps_its_existing_finding_only(tmp_path):

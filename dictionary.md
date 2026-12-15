@@ -1243,7 +1243,11 @@ workload templates, including init and ephemeral containers. They report
 privileged containers, host namespace sharing and mounted sensitive host paths.
 D421 reports a container or init container in a literal Pod, Deployment,
 StatefulSet, DaemonSet, ReplicaSet, Job or CronJob when neither it nor its pod
-sets any `securityContext`. It stays silent for files with template syntax,
+sets any `securityContext`, or when the contexts they set change neither
+default: no `allowPrivilegeEscalation: false` and no non-root user
+(`runAsNonRoot: true` or a `runAsUser` above 0, the container's value
+replacing the pod's). A context that changes either default, and a privileged
+container (D409), are not reported. It stays silent for files with template syntax,
 Helm charts, Windows pods and test, example or documentation folders, and for
 the whole repository when a Kustomize patch, component or transformer, a kpt
 mutator, a ytt overlay, Helmfile patches, an admission policy (Kyverno,
@@ -1270,7 +1274,7 @@ Read-only mounts can still expose sensitive data or container-runtime sockets.
 | D409 | HIGH | Kubernetes container explicitly privileged | Kubernetes YAML |
 | D410 | HIGH | Kubernetes workload explicitly shares host PID, IPC or network namespace | Kubernetes YAML |
 | D411 | HIGH | Kubernetes container mounts a sensitive host directory or container-runtime socket | Kubernetes YAML |
-| D421 | LOW | Kubernetes container or init container with no `securityContext` at container or pod level, so privilege escalation stays allowed and the image's own user (often root) runs it | Kubernetes YAML |
+| D421 | LOW | Kubernetes container or init container whose container and pod `securityContext` (if any) set neither `allowPrivilegeEscalation: false` nor a non-root user, so privilege escalation stays allowed and the image's own user (often root) runs it | Kubernetes YAML |
 | D422 | LOW | A hand-written `.html`/`.htm` page loads a script or stylesheet from a public CDN that never changes a published version's files (cdnjs, jsDelivr `/npm/`, unpkg, Google Hosted Libraries, code.jquery.com, BootstrapCDN) at one exact `x.y.z` version over `https`, without an `integrity` attribute. Ranges, `latest`, query strings, font and tag-manager services, first-party or relative URLs, inline scripts, page fragments, templates, generated pages, tests and vendored or build output are not reported | HTML |
 | D413 | MEDIUM | An Envoy downstream HTTP/1 listener explicitly enables `allow_chunked_length`. Review how the other proxies on this route interpret request framing. | Envoy YAML |
 | D414 | MEDIUM | A saved Terraform plan releases an S3 bucket name while a matching Route 53 CNAME survives. A delete-before-create replacement can leave a temporary gap. Run `skylos rules terraform-plan plan.json` before applying the plan. | Terraform plan JSON / AWS |

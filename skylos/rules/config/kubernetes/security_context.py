@@ -1,9 +1,15 @@
-"""SKY-D421: a workload container that sets no securityContext at any level.
+"""SKY-D421: a workload container whose pod and container ``securityContext``
+change neither privilege default.
 
-Without a container or pod ``securityContext`` Kubernetes allows privilege
-escalation and runs the image's own user, often root. Only literal manifests
-that are applied as written are judged: anything a renderer, overlay or
-admission policy in the same repository could change is left alone.
+Unless ``allowPrivilegeEscalation: false`` or a non-root user
+(``runAsNonRoot: true`` or a ``runAsUser`` above 0, the container's value
+replacing the pod's) is set, Kubernetes allows privilege escalation and runs
+the image's own user, often root. A context that sets only other fields, or
+none at all, leaves both in place and is reported once per container; one
+that changes either default is a hardening choice left to review. Only
+literal manifests that are applied as written are judged: anything a
+renderer, overlay or admission policy in the same repository could change is
+left alone.
 """
 
 from __future__ import annotations
@@ -286,25 +292,23 @@ class SecurityContextPolicy:
 
     def container(self, manifest, resource, at, group, spec, container):
         evidence = {"container": container["name"], "container_group": group}
-        contexts = [
-            item["securityContext"]
-            for item in (spec, container)
-            if "securityContext" in item
-        ]
-        if any(not isinstance(context, dict) for context in contexts):
+        pod = spec.get("securityContext", {})
+        own = container.get("securityContext", {})
+        if not isinstance(pod, dict) or not isinstance(own, dict):
             self._row(
                 manifest, resource, at, "unknown", "invalid_security_context", evidence
             )
-        elif contexts:
-            self._row(
-                manifest, resource, at, "safe", "security_context_declared", evidence
-            )
-        else:
-            row = self._row(
-                manifest, resource, at, "unsafe", "no_security_context", evidence
-            )
-            if row is not None:
-                self._candidates.append((manifest, at, row))
+            return
+        status, reason = _defaults_kept(pod, own)
+        if reason == "security_context_keeps_defaults" and not (
+            "securityContext" in spec or "securityContext" in container
+        ):
+            reason = "no_security_context"
+        if "securityContext" in container:
+            evidence["security_context_line"] = manifest.line(at + ("securityContext",))
+        row = self._row(manifest, resource, at, status, reason, evidence)
+        if status == "unsafe" and row is not None:
+            self._candidates.append((manifest, at, row))
 
     def finish(self) -> list[dict[str, Any]]:
         if not self._candidates:
@@ -320,17 +324,50 @@ class SecurityContextPolicy:
                 row.update(status=status, reason=abstention)
             return []
         return [
-            _finding(manifest, row["resource"], at, row["evidence"])
+            _finding(manifest, row["resource"], at, row["evidence"], row["reason"])
             for manifest, at, row in self._candidates
         ]
 
 
-def _finding(manifest, resource, at, evidence) -> dict[str, Any]:
+def _effective(pod: dict[str, Any], own: dict[str, Any], key: str) -> Any:
+    """A container's own setting replaces the pod's."""
+    return own[key] if key in own else pod.get(key)
+
+
+def _defaults_kept(pod: dict[str, Any], own: dict[str, Any]) -> tuple[str, str]:
+    """Whether the declared contexts leave both defaults in place: privilege
+    escalation allowed and the image's own user. Either one changed is a
+    hardening decision the rule leaves to review; a privileged container is
+    SKY-D409's finding. A value Kubernetes would reject is not judged."""
+    if own.get("privileged") is True:
+        return "not_applicable", "privileged_container"
+    escalation = own.get("allowPrivilegeEscalation")
+    non_root = _effective(pod, own, "runAsNonRoot")
+    user = _effective(pod, own, "runAsUser")
+    if any(
+        value is not None and not isinstance(value, bool)
+        for value in (escalation, non_root)
+    ) or (user is not None and (isinstance(user, bool) or not isinstance(user, int))):
+        return "unknown", "invalid_security_context"
+    if escalation is False:
+        return "safe", "privilege_escalation_disabled"
+    if non_root is True or (user is not None and user > 0):
+        return "safe", "runs_as_non_root"
+    return "unsafe", "security_context_keeps_defaults"
+
+
+def _finding(manifest, resource, at, evidence, reason) -> dict[str, Any]:
     name = evidence["container"]
     kind = (
         "Init container"
         if evidence["container_group"] == "initContainers"
         else "Container"
+    )
+    what = (
+        "sets no securityContext, and neither does its pod"
+        if reason == "no_security_context"
+        else "and its pod set no allowPrivilegeEscalation: false and no "
+        "non-root user in their securityContext"
     )
     finding = config_finding(
         rule_id=RULE,
@@ -338,13 +375,13 @@ def _finding(manifest, resource, at, evidence) -> dict[str, Any]:
         provider="kubernetes",
         name=NAME,
         message=(
-            f"{kind} {name} in {resource} sets no securityContext, and neither "
-            "does its pod. Kubernetes then allows privilege escalation and runs "
-            "the image's own user, often root. Set allowPrivilegeEscalation: "
-            "false and runAsNonRoot: true, and drop capabilities it does not need."
+            f"{kind} {name} in {resource} {what}. Kubernetes then allows "
+            "privilege escalation and runs the image's own user, often root. "
+            "Set allowPrivilegeEscalation: false and runAsNonRoot: true, and "
+            "drop capabilities it does not need."
         ),
         file=manifest.file,
-        line=manifest.line(at),
+        line=evidence.get("security_context_line") or manifest.line(at),
         severity="LOW",
         value=resource,
         finding_type="kubernetes_security",

@@ -13,8 +13,10 @@ gate:
 what_it_is: >-
   A `securityContext` tells Kubernetes which user a container runs as and
   whether it may gain more privileges. SKY-D421 reports a container or init
-  container that sets none, in a pod that sets none either, so every
-  default applies.
+  container when neither it nor its pod changes either default: no
+  `allowPrivilegeEscalation: false` and no non-root user. That covers a
+  container and pod with no `securityContext` at all, and contexts that set
+  only other fields.
 
 why_it_matters: >-
   With no `securityContext`, Kubernetes allows privilege escalation and runs
@@ -71,9 +73,11 @@ not_flagged_example:
               ports:
                 - containerPort: 8080
   why: >-
-    The pod declares a `securityContext`, which applies to every container
-    in it. Any declared `securityContext`, even an empty one, is a choice
-    the rule leaves to review; what it sets is outside this rule.
+    The pod's `securityContext` sets `runAsNonRoot: true`, which applies to
+    every container in it. A context that changes either default (a
+    non-root user or `allowPrivilegeEscalation: false`) is a hardening
+    choice the rule leaves to review; the other settings are outside this
+    rule.
 
 how_skylos_decides:
   - >-
@@ -88,10 +92,16 @@ how_skylos_decides:
     and exhausted evaluation limits are recorded as unchecked. A gate that
     requires this rule fails when a declaration could not be evaluated.
   - >-
-    Passes a container when it or its pod declares a `securityContext`
-    mapping, including an empty one. A malformed value is recorded as
-    unchecked. Windows pods (`os.name` or a `kubernetes.io/os` node selector
-    of `windows`) are outside the rule's scope.
+    Passes a container whose own `securityContext` sets
+    `allowPrivilegeEscalation: false`, or whose effective user is non-root:
+    `runAsNonRoot: true` or a `runAsUser` above 0, where the container's
+    value replaces the pod's. A context that sets only other fields (for
+    example `capabilities`, `fsGroup` or `seccompProfile`), an empty one,
+    `runAsUser: 0` or `runAsNonRoot: false` keeps both defaults and is
+    reported. A privileged container is left to SKY-D409. A malformed value
+    or one Kubernetes would reject (a quoted `'false'` or `'1000'`) is
+    recorded as unchecked. Windows pods (`os.name` or a `kubernetes.io/os`
+    node selector of `windows`) are outside the rule's scope.
   - >-
     Stays silent for a file with template markers (`{{`, `{%`, `${`, `<%`,
     `#{`, `((` or a ytt `#@` line), a file inside a Helm chart (a folder with
@@ -107,12 +117,16 @@ how_skylos_decides:
     OpenShift object, a Flux `Kustomization` or Argo CD object, Helmfile
     patches, or a ytt overlay.
   - >-
-    Reports LOW on the line where the container's entry starts (its `-`
-    item), once per container.
+    Reports LOW once per container, on the container's own
+    `securityContext` line when it has one and otherwise on the line where
+    the container's entry starts (its `-` item).
 
 source_refs:
   - path: skylos/rules/config/kubernetes/security_context.py
     symbol: "def container("
+  - path: skylos/rules/config/kubernetes/security_context.py
+    symbol: "def _defaults_kept("
+    note: which settings change the escalation and user defaults.
   - path: skylos/rules/config/kubernetes/security_context.py
     symbol: "def _file_abstention("
   - path: skylos/rules/config/kubernetes/security_context.py
@@ -156,6 +170,10 @@ fix:
 
 false_alarms_and_suppression:
   misfires:
+    - >-
+      An image built to run as a non-root user still gets the finding when
+      Kubernetes is not told so: the manifest cannot show the image's user.
+      Set `runAsNonRoot: true` to make Kubernetes check it.
     - >-
       A cluster that enforces the same settings outside this repository, for
       example with Pod Security Admission or a policy engine installed from
