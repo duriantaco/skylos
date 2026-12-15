@@ -140,6 +140,12 @@ how_skylos_decides:
     command text in C#. Go findings come from the Go engine as SKY-G211 and
     are reported as SKY-D211.
   - >-
+    TypeScript and JavaScript: a template literal stays quiet when every
+    part of it is fixed text or a number. That includes a parameter of a
+    private method, or of a function the file does not export, when every
+    call is in the file and passes fixed text. One caller Skylos cannot see
+    or prove keeps the finding.
+  - >-
     In Rust, Skylos follows request text and the text of a reqwest HTTP
     response into a SQL statement. It recognizes destructured string
     extractors, Actix's `HttpRequest::query_string()`, string concatenation
