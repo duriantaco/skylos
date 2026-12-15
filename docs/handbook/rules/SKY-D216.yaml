@@ -227,7 +227,9 @@ how_skylos_decides:
     Reports CRITICAL only when a real untrusted source reaches the URL: a
     route, MCP tool or command-dispatch argument, request data, `input()` or
     standard input. A URL whose only source is a command-line argument or an
-    environment variable is the operator's choice and is not reported.
+    environment variable is the operator's choice and is not reported. The
+    same holds for a command table that only ever gets the parsed command
+    line, such as `{"export": cmd_export, ...}[args.cmd](args)`.
   - >-
     TypeScript and JavaScript: request data in an Express, Fastify, Koa,
     NestJS or Next.js handler that reaches the URL of `fetch`, axios, got,

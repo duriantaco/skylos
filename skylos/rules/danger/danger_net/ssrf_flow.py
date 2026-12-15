@@ -11,6 +11,7 @@ from skylos.rules.danger.checked_arguments import CheckedArguments
 from skylos.rules.danger.module_namespace import module_name_for, module_rebinding
 from skylos.rules.danger.taint import TaintVisitor, URL_SANITIZERS
 from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
+from .command_tables import dispatched_functions
 from .url_scheme import URLLIB_OPENERS, audit_urlopen
 
 # ``scheme://host`` followed by a path/query/fragment delimiter: once a literal
@@ -707,74 +708,6 @@ def _bound_names_of_statement(statement: ast.AST):
                     yield node
 
 
-def _function_ref_name(node):
-    if isinstance(node, ast.Name):
-        return node.id
-    if (
-        isinstance(node, ast.Attribute)
-        and isinstance(node.value, ast.Name)
-        and node.value.id in {"self", "cls"}
-    ):
-        return node.attr
-    return None
-
-
-def _dispatched_functions(tree) -> set[str]:
-    """Functions reachable from a string-keyed command table
-    (``handlers = {"import_asset": self.import_asset}; handlers[cmd](**params)``).
-
-    Their arguments come from whoever sends the command (an MCP client, an
-    RPC or socket peer), so they are untrusted like route parameters. Functions
-    they forward their own parameters to are included too."""
-    if tree is None:
-        return set()
-    functions = {}
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            functions.setdefault(node.name, node)
-    dispatched = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Dict) or len(node.keys) < 2:
-            continue
-        if not all(
-            isinstance(key, ast.Constant) and isinstance(key.value, str)
-            for key in node.keys
-        ):
-            continue
-        names = [_function_ref_name(value) for value in node.values]
-        if names and all(name in functions for name in names):
-            dispatched.update(names)
-    for _ in range(4):
-        grown = False
-        for name in list(dispatched):
-            func = functions.get(name)
-            if func is None:
-                continue
-            params = {a.arg for a in func.args.args + func.args.kwonlyargs}
-            for extra in (func.args.vararg, func.args.kwarg):
-                if extra is not None:
-                    params.add(extra.arg)
-            params.discard("self")
-            params.discard("cls")
-            for call in ast.walk(func):
-                if not isinstance(call, ast.Call):
-                    continue
-                target = _function_ref_name(call.func)
-                if target not in functions or target in dispatched:
-                    continue
-                passed = [*call.args, *(kw.value for kw in call.keywords)]
-                if any(
-                    isinstance(sub, ast.Name) and sub.id in params
-                    for arg in passed
-                    for sub in ast.walk(arg)
-                ):
-                    dispatched.add(target)
-                    grown = True
-        if not grown:
-            break
-    return dispatched
-
-
 def _only_operator_sources(labels):
     # Deployment settings and process arguments are chosen by the operator.
     # A separate request source still keeps the finding actionable.
@@ -1022,7 +955,6 @@ class _SSRFFlowChecker(TaintVisitor):
             if tree is not None
             else {}
         )
-        self.dispatched_functions = _dispatched_functions(tree)
         # Per-file memos keyed by node id: every HTTP call would otherwise
         # re-walk the module, its functions or its classes.
         self._scope_infos: dict[int, _ScopeInfo] = {}
@@ -1034,6 +966,10 @@ class _SSRFFlowChecker(TaintVisitor):
         self._fixed_host_locals: dict[tuple[int, str], bool] = {}
         self._orm_unit_of_work_memo: dict[tuple[int, str], bool] = {}
         self._mapping_receiver_memo: dict[tuple[int, str], bool] = {}
+
+    @cached_property
+    def dispatched_functions(self) -> set[str]:
+        return dispatched_functions(self)
 
     @cached_property
     def _checked_arguments(self) -> CheckedArguments:
