@@ -208,6 +208,11 @@ func (e *escapedText) variable(id *ast.Ident) bool {
 	})
 }
 
+func isAssigned(use *ast.Ident, parents map[ast.Node]ast.Node) bool {
+	assign, ok := parents[use].(*ast.AssignStmt)
+	return ok && indexOfIdent(assign.Lhs, use) >= 0
+}
+
 func takesAddress(parent ast.Node) bool {
 	address, ok := parent.(*ast.UnaryExpr)
 	return ok && address.Op == token.AND
