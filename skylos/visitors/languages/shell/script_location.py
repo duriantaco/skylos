@@ -33,13 +33,36 @@ _NAME_REFERENCE_RE = re.compile(
 
 def names_bound_by_commands(statements: Iterable[str]) -> frozenset[str]:
     names: set[str] = set()
-    for text in statements:
+    for statement in statements:
+        text = _without_quoted_text(statement)
         names.update(_LOOP_NAME_RE.findall(text))
         names.update(_IN_PLACE_RE.findall(text))
-        names.update(_NAME_REFERENCE_RE.findall(text))
+        names.update(_NAME_REFERENCE_RE.findall(statement))
         for arguments in _BINDING_COMMAND_RE.findall(text):
             names.update(_NAME_ARGUMENT_RE.findall(arguments))
     return frozenset(names)
+
+
+def _without_quoted_text(text: str) -> str:
+    """``text`` with every quoted word part emptied: ``say "read the log"``
+    passes the word ``read`` as data, and a command inside ``"$(...)"`` runs
+    in a subshell whose variables never reach this script."""
+    from skylos.rules.config.cicd.shell_text import quote_end
+
+    parts: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            parts.append(text[index : index + 2])
+            index += 2
+        elif char in "'\"":
+            parts.append(char * 2)
+            index = quote_end(text, index) + 1
+        else:
+            parts.append(char)
+            index += 1
+    return "".join(parts)
 
 
 def fold_directory_lookups(text: str) -> str:

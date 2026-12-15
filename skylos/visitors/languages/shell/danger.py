@@ -7,6 +7,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from skylos.security.command_guard import findings_for_command
+from skylos.visitors.languages.shell.functions import (
+    printing_functions,
+    split_function_header,
+)
 from skylos.visitors.languages.shell.script_location import (
     fold_directory_lookups,
     names_bound_by_commands,
@@ -250,6 +254,7 @@ class _ShellState:
     positional_origins: frozenset[str] = frozenset({"argv"})
     script_name_origins: frozenset[str] = _SCRIPT_ORIGIN
     command_bound_names: frozenset[str] = frozenset()
+    printing_functions: dict[str, frozenset[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -340,7 +345,7 @@ def _collect_call_origins(
 ) -> None:
     """One pass over the script, adding the origins of the tainted arguments
     each call of a script function passes."""
-    state = _script_state(statements)
+    state = _script_state(statements, scopes)
     for (_line_no, statement), scope in zip(statements, scopes):
         text = statement.strip()
         state.positional_tainted = scope is None or scope in origins
@@ -349,19 +354,34 @@ def _collect_call_origins(
         )
         _handle_read(text, state)
         _handle_assignment(text, state)
-        tokens = _shell_tokens(text)
-        idx = _command_index(tokens)
-        if idx is None or tokens[idx] not in functions:
-            continue
-        called.add(tokens[idx])
-        found = set().union(*(_taint_origins(arg, state) for arg in tokens[idx + 1 :]))
-        if found:
-            origins.setdefault(tokens[idx], set()).update(found)
+        for name, arguments in _function_calls(text, functions):
+            called.add(name)
+            found = set().union(*(_taint_origins(arg, state) for arg in arguments))
+            if found:
+                origins.setdefault(name, set()).update(found)
 
 
-def _script_state(statements: list[tuple[int, str]]) -> _ShellState:
+def _function_calls(text: str, functions: set[str]) -> list[tuple[str, list[str]]]:
+    """Calls of this script's functions in a statement: as its command and
+    inside its command substitutions, such as ``"$(size_of "$f")"``."""
+    calls = []
+    tokens = _shell_tokens(text)
+    idx = _command_index(tokens)
+    if idx is not None and tokens[idx] in functions:
+        calls.append((tokens[idx], tokens[idx + 1 :]))
+    for match in _substitutions(text):
+        command, rest = _substitution_parts(match)
+        if command in functions:
+            calls.append((command, _shell_tokens(rest)))
+    return calls
+
+
+def _script_state(
+    statements: list[tuple[int, str]], scopes: list[str | None]
+) -> _ShellState:
     return _ShellState(
-        command_bound_names=names_bound_by_commands(text for _line, text in statements)
+        command_bound_names=names_bound_by_commands(text for _line, text in statements),
+        printing_functions=printing_functions(statements, scopes),
     )
 
 
@@ -370,8 +390,8 @@ def scan_danger(file_path: str, source: str) -> list[dict]:
     seen: set[tuple[str, int, str]] = set()
 
     statements = _iter_statements(source)
-    state = _script_state(statements)
     scopes = _function_scopes(statements)
+    state = _script_state(statements, scopes)
     tainted_functions = _tainted_functions(statements, scopes)
     structure = None
     if _ROOT_IDENTITY_TEXT_RE.search(source):
@@ -488,8 +508,7 @@ def _iter_statements(source: str) -> list[tuple[int, str]]:
             # The newline ending a blank/comment-only physical line is not
             # escaped. It terminates any command continued onto that line.
             if pending:
-                for statement in _split_shell_statements(fold_directory_lookups(pending)):
-                    statements.append((pending_line, statement))
+                statements.extend((pending_line, part) for part in _statement_parts(pending))
                 pending = ""
             continue
 
@@ -507,15 +526,21 @@ def _iter_statements(source: str) -> list[tuple[int, str]]:
             pending = pending[:-1]
             continue
 
-        for statement in _split_shell_statements(fold_directory_lookups(pending)):
-            statements.append((pending_line, statement))
+        statements.extend((pending_line, part) for part in _statement_parts(pending))
         pending = ""
 
     if pending:
-        for statement in _split_shell_statements(fold_directory_lookups(pending)):
-            statements.append((pending_line, statement))
+        statements.extend((pending_line, part) for part in _statement_parts(pending))
 
     return statements
+
+
+def _statement_parts(line: str) -> list[str]:
+    return [
+        part
+        for statement in _split_shell_statements(fold_directory_lookups(line))
+        for part in split_function_header(statement)
+    ]
 
 
 def _strip_inline_comment(line: str) -> str:
@@ -1327,7 +1352,23 @@ def _untracked_substitution(
         return True
     if _keeps_the_path(command, rest) or _follows_own_link(command, origins):
         return False
-    return nested or not _prints_only_its_arguments(body)
+    printers = _untainted_printers(state, environment)
+    return nested or not _prints_only_its_arguments(body, printers)
+
+
+def _untainted_printers(
+    state: _ShellState, environment: dict[str, set[str]] | None
+) -> frozenset[str]:
+    """Functions of this script that only print text and read no tainted
+    variable: their output is the arguments they are given."""
+    return frozenset(
+        name
+        for name, reads in state.printing_functions.items()
+        if not any(
+            _direct_origins(f"${{{variable}}}", state, environment) - _SCRIPT_ORIGIN
+            for variable in reads
+        )
+    )
 
 
 def _substitution_parts(match: re.Match[str]) -> tuple[str, str]:
@@ -1348,10 +1389,11 @@ def _follows_own_link(command: str, origins: set[str]) -> bool:
     return _command_name(command) == "readlink" and origins == _SCRIPT_ORIGIN
 
 
-def _prints_only_its_arguments(body: str) -> bool:
-    """``printf``/``echo`` piped only through filters that read standard
-    input (``tr``, and ``grep``/``cut`` without a file operand): the output is
-    the given text, selected or mapped, never a file or another program's data."""
+def _prints_only_its_arguments(body: str, printers: frozenset[str] = frozenset()) -> bool:
+    """``printf``/``echo`` or a function in ``printers``, piped only through
+    filters that read standard input (``tr``, and ``grep``/``cut`` without a
+    file operand): the output is the given text, selected or mapped, never a
+    file or another program's data."""
     try:
         lexer = shlex.shlex(body, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
@@ -1368,16 +1410,16 @@ def _prints_only_its_arguments(body: str) -> bool:
             return False
         else:
             pipelines[-1][-1].append(token)
-    return all(_prints_given_text(stages) for stages in pipelines)
+    return all(_prints_given_text(stages, printers) for stages in pipelines)
 
 
-def _prints_given_text(stages: list[list[str]]) -> bool:
+def _prints_given_text(stages: list[list[str]], printers: frozenset[str]) -> bool:
     if any(not stage for stage in stages):
         return False
     first = _command_name(stages[0][0])
     if first in _SILENT_BUILTINS and len(stages) == 1:
         return True
-    if first not in _TEXT_EMITTERS:
+    if first not in _TEXT_EMITTERS and stages[0][0] not in printers:
         return False
     return all(_filters_standard_input(stage) for stage in stages[1:])
 
