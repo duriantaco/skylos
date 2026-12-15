@@ -35,6 +35,7 @@ from ._security_bindings import (
     use_bindings,
 )
 from .core import RUST_LANG, _get_parser, _is_test_path
+from .html_escapers import escapes_markup
 from .project_types import LOCAL, PROJECT, TUPLE, ProjectTypes
 from .syntax import parse_rust_source
 from .value_facts import (
@@ -1918,7 +1919,12 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
                     inner = self.token_value(tokens[end].children[1:-1], state)
                     api = state.resolve(path)
                     self.digest_argument(tokens[end], api, state)
-                    values.append(self.encoded(api, inner))
+                    if len(names) == 1 and self.escapes_html(
+                        self.function_targets_named(names[0], state)
+                    ):
+                        values.append(_html_escaped(inner))
+                    else:
+                        values.append(self.encoded(api, inner))
                     index = end + 1
                     continue
                 if len(names) == 1:
@@ -1954,8 +1960,13 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
         if api in URL_ENCODERS:
             return replace(value, cleared=value.cleared | {_D216, _D228}, host=None)
         if api in HTML_ESCAPERS:
-            return replace(value, cleared=value.cleared | {_D228}, host=None)
+            return _html_escaped(value)
         return value
+
+    def escapes_html(self, targets):
+        """The call reaches one function of this file that returns its
+        argument with every markup character replaced (html_escapers)."""
+        return len(targets) == 1 and escapes_markup(targets[0], self.text)
 
     def local_call(self, node, targets, args, state):
         """Request data passed to a local helper whose parameter reaches a sink
@@ -2624,6 +2635,8 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
         if api is None:
             self.record_call(node, args)
             targets = self.function_targets(callee, state)
+            if self.escapes_html(targets):
+                return replace(_html_escaped(combined), kind=None, api=None, literal=None)
             if targets:
                 returned = self.local_call(node, targets, args, state)
                 if returned is not None:
@@ -3725,6 +3738,10 @@ def _first_type_arg(type_node):
         ),
         None,
     )
+
+
+def _html_escaped(value):
+    return replace(value, cleared=value.cleared | {_D228}, host=None)
 
 
 def analyze_security_flow(root_node, file_path, source, *, siblings=None):

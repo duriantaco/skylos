@@ -130,10 +130,7 @@ class ProjectTypes:
         """The function of this file a call such as ``run(..)``, ``Self::run(..)``
         or ``Repo::run(..)`` reaches."""
         if callee.type == "identifier":
-            name = self.text(callee)
-            item = state.get(name).local_function
-            found = self.local_functions.get(name, ())
-            return [node for node, impl in found if impl is None and node.start_byte == item]
+            return self.function_targets_named(self.text(callee), state)
         if callee.type != "scoped_identifier":
             return []
         owner = self.field(callee, "path")
@@ -143,6 +140,12 @@ class ProjectTypes:
         if self.text(owner) == "Self":
             return self._sibling_functions(name) or self._type_function(owner, name, state)
         return self._type_function(owner, name, state)
+
+    def function_targets_named(self, name, state):
+        """The free function of this file the name ``name`` reaches."""
+        item = state.get(name).local_function
+        found = self.local_functions.get(name, ())
+        return [node for node, impl in found if impl is None and node.start_byte == item]
 
     def _type_function(self, owner, name, state):
         owner = self.field(owner, "type") if owner.type == "generic_type" else owner
