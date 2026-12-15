@@ -103,7 +103,9 @@ how_skylos_decides:
     Skips a private-key block whose whole body is written in the file and has
     fewer than 43 base64 characters, which is less than 32 bytes and shorter
     than any key in use. A body that continues in a variable or another
-    string is reported.
+    string is reported. Also skips `xoxb-…`, `xoxp-…` and `xoxs-…` values
+    that do not start with a workspace ID: a letter, or a first number of
+    fewer than 8 digits (`xoxb-1234-5678-abcdEFGH`).
   - >-
     Then looks for generic secrets: a value assigned to a name containing
     `api_key`, `token`, `secret`, `password`, `credential` and similar, or a
