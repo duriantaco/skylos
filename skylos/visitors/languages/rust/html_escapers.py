@@ -42,7 +42,7 @@ def escapes_markup(function, text: Callable, extensions: frozenset[str]) -> bool
             return False
         if len(pattern) == 1:
             left.discard(pattern)
-    return not left and _standard_text(
+    return not left and standard_text(
         function, parameter.child_by_field_name("type"), text
     )
 
@@ -57,7 +57,7 @@ def _only_parameter(function):
     return named[0]
 
 
-def _standard_text(function, kind, text) -> bool:
+def standard_text(scope, kind, text) -> bool:
     """A replace method on a custom type need not perform a replacement."""
     if kind is None:
         return False
@@ -67,12 +67,11 @@ def _standard_text(function, kind, text) -> bool:
     if name.startswith("::"):
         return name[2:] in _STANDARD_STRING | _STANDARD_STR
     if name in _STANDARD_STRING | _STANDARD_STR:
-        return not _shadowed_type(function, name.split("::", 1)[0], text)
-    return name in {"str", "String"} and not _shadowed_type(function, name, text)
+        return not _shadowed_type(scope, name.split("::", 1)[0], text)
+    return name in {"str", "String"} and not _shadowed_type(scope, name, text)
 
 
-def _shadowed_type(function, name, text) -> bool:
-    scope = function
+def _shadowed_type(scope, name, text) -> bool:
     while scope is not None:
         parameters = scope.child_by_field_name("type_parameters")
         if parameters is not None and any(

@@ -24,6 +24,7 @@ from ._security_bindings import (
     FIXED_ITEMS,
     NUMBER,
     NUMBER_TEXT,
+    STRING,
     SYMBOLIC,
     UNKNOWN,
     State,
@@ -35,7 +36,7 @@ from ._security_bindings import (
     use_bindings,
 )
 from .core import RUST_LANG, _get_parser, _is_test_path
-from .html_escapers import escapes_markup, string_extensions
+from .html_escapers import escapes_markup, standard_text, string_extensions
 from .project_types import LOCAL, PROJECT, TUPLE, ProjectTypes
 from .syntax import parse_rust_source
 from .value_facts import (
@@ -62,6 +63,7 @@ from .value_types import TYPE_ITEMS, declared_number
 from .web_model import (
     ACTIX_REDIRECT_BUILDERS,
     FILE_RESPONSES,
+    FORM_BYTE_SERIALIZERS,
     GLOB_EXPORTS,
     HTML_ESCAPERS,
     HTML_MARKUP_RE,
@@ -113,6 +115,7 @@ _TAR_ARCHIVES = frozenset({"tar::Archive", "tokio_tar::Archive", "async_tar::Arc
 _TAR_CONSTRUCTORS = {f"{archive}::new": archive for archive in _TAR_ARCHIVES}
 _TAR_UNPACK_FUTURE = "tar_unpack_future"
 _STRING_MAP = "string_map"
+_FORM_BYTE_SERIALIZER = "form_urlencoded::ByteSerialize"
 _FILE_PATH_ARGS = {
     "read": (0,),
     "read_to_string": (0,),
@@ -2530,6 +2533,19 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
         ]
         return types[0] if len(types) == 1 else None
 
+    def _collects_string(self, node, type_args, state):
+        """String's FromIterator<&str> concatenates the encoder's slices."""
+        if not self.library_method("collect"):
+            return False
+        target = self._single_type_argument(type_args)
+        parent = node.parent
+        if type_args is None and parent is not None and parent.type == "let_declaration":
+            target = self.field(parent, "type")
+        name = self.text(target)
+        if name == "String" and not any(name in frame for frame in state.frames):
+            return standard_text(node, target, self.text)
+        return state.resolve(name) in {"std::string::String", "alloc::string::String"}
+
     def _bincode_decode(self, node, name, type_args, args, state, *, receiver=None):
         if _bincode.needs_resource_limit(
             name, node, type_args, args, state=state, reader=self, receiver=receiver
@@ -2603,6 +2619,10 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
                 if parsed is not None:
                     return parsed
             if method == "collect" and not args:
+                if receiver.kind == _FORM_BYTE_SERIALIZER and self._collects_string(
+                    node, type_args, state
+                ):
+                    return replace(receiver, kind=STRING)
                 receiver = self.collected_value(receiver, type_args, state)
             if receiver.kind in _bincode.OPTION_KINDS:
                 bincode_options = _bincode.options_method(receiver, method, args, arg_nodes)
@@ -2844,7 +2864,10 @@ class _SecurityFlow(ValueFlow, ProjectTypes, _ScopeAttributes):
             return Value(kind="http_client")
         if api in URL_ENCODERS or api in HTML_ESCAPERS:
             return replace(
-                self.encoded(api, combined), kind=None, api=None, literal=None
+                self.encoded(api, combined),
+                kind=_FORM_BYTE_SERIALIZER if api in FORM_BYTE_SERIALIZERS else None,
+                api=None,
+                literal=None,
             )
         if api == "url::Url::parse" and args:
             return replace(args[0], kind="result_string", api=None, literal=None)
