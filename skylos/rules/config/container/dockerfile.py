@@ -118,7 +118,7 @@ def _discover_dockerfiles(root: Path, changed_files: set[str] | None) -> list[Pa
         base = Path(current_root)
         for filename in filenames:
             path = base / filename
-            if _is_dockerfile(path):
+            if _is_dockerfile(path) and not path.is_symlink():
                 candidates.append(path)
     return sorted(candidates)
 
