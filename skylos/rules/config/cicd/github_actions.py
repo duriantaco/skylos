@@ -26,6 +26,7 @@ from skylos.rules.config.cicd.install_scripts import (
     pnpm_setup_major,
     runs_dependency_scripts,
 )
+from skylos.rules.config.cicd.job_privileges import later_steps_hold_the_job_token
 from skylos.rules.config.cicd.pinned_versions import with_fixed_versions
 from skylos.rules.config.cicd.release_context import has_release_context
 from skylos.rules.config.cicd.runner_labels import (
@@ -1674,14 +1675,16 @@ def _token_write_scopes(job: dict[str, Any], workflow_permissions: Any) -> list[
 
 
 def _persisted_credential_exposure(
-    steps: list[Any],
+    data: dict[str, Any],
+    job: dict[str, Any],
     index: int,
     *,
     write_scopes: list[str],
     outsider_events: list[str],
-) -> str | None:
+) -> tuple[str, bool] | None:
     """Why the credential a checkout persists can reach someone
-    the job did not already hand it to, or None without such evidence.
+    the job did not already hand it to, or None without such evidence. The
+    second value says that every later reader holds the job token anyway.
 
     zizmor's ``artipacked`` names the clearest path, an artifact that uploads
     the checkout. The others: the checkout fetches a pull request's code in a
@@ -1691,36 +1694,60 @@ def _persisted_credential_exposure(
     it is not a new reader; a token whose scope is undeclared is reported by
     SKY-D291 instead.
     """
+    steps = job["steps"]
     checkout = steps[index]
     with_config = checkout.get("with") if isinstance(checkout.get("with"), dict) else {}
-    credential, github_token = _checkout_credential(with_config)
     checkout_path = with_config.get("path")
     checkout_dir = _workspace_relative(checkout_path) if isinstance(checkout_path, str) else ""
     later = [step for step in steps[index + 1 :] if isinstance(step, dict)]
     for step in later:
         uploaded = _upload_includes_checkout(step, checkout_dir)
         if uploaded is not None:
-            return f"a later step uploads {uploaded} as an artifact, .git/config included"
+            return (
+                f"a later step uploads {uploaded} as an artifact, .git/config included",
+                False,
+            )
     target = " ".join(str(with_config.get(key, "")) for key in ("ref", "repository"))
     if outsider_events and _PR_CODE_REF_RE.search(target):
         return (
             "it checks out pull request code in a job that accounts without "
-            f"write access can start ({', '.join(outsider_events)})"
+            f"write access can start ({', '.join(outsider_events)})",
+            False,
         )
-    if write_scopes or not github_token:
-        for step in later:
-            uses_value = step.get("uses")
-            if isinstance(uses_value, str) and _is_third_party_action(uses_value):
-                if github_token:
-                    return (
-                        f"the token has {', '.join(write_scopes)} write access and the "
-                        f"later third-party action {uses_value.strip()} can read it"
-                    )
-                return (
-                    f"the later third-party action {uses_value.strip()} can read "
-                    f"{credential}, whose access is not limited by GITHUB_TOKEN permissions"
-                )
-    return None
+    return _later_action_exposure(data, job, later, with_config, write_scopes)
+
+
+def _later_action_exposure(
+    data: dict[str, Any],
+    job: dict[str, Any],
+    later: list[dict[str, Any]],
+    with_config: dict[str, Any],
+    write_scopes: list[str],
+) -> tuple[str, bool] | None:
+    credential, github_token = _checkout_credential(with_config)
+    if github_token and not write_scopes:
+        return None
+    action = next(
+        (
+            uses.strip()
+            for step in later
+            if isinstance(uses := step.get("uses"), str) and _is_third_party_action(uses)
+        ),
+        None,
+    )
+    if action is None:
+        return None
+    if github_token:
+        return (
+            f"the token has {', '.join(write_scopes)} write access and the "
+            f"later third-party action {action} can read it",
+            later_steps_hold_the_job_token(data, job, later),
+        )
+    return (
+        f"the later third-party action {action} can read "
+        f"{credential}, whose access is not limited by GITHUB_TOKEN permissions",
+        False,
+    )
 
 
 def _scan_persisted_checkout_credentials(
@@ -1742,7 +1769,7 @@ def _scan_persisted_checkout_credentials(
         outsiders = outsider_job_events(data, path, root)
         workflow_permissions = data.get("permissions")
         jobs = [
-            (job_id, job.get("steps"), _token_write_scopes(job, workflow_permissions))
+            (job_id, job, _token_write_scopes(job, workflow_permissions))
             for job_id, job in _jobs(data)
         ]
     else:
@@ -1750,8 +1777,9 @@ def _scan_persisted_checkout_credentials(
         # the action itself is evidence here.
         runs = data.get("runs") if isinstance(data.get("runs"), dict) else {}
         outsiders = {}
-        jobs = [(None, runs.get("steps"), [])]
-    for job_id, steps, write_scopes in jobs:
+        jobs = [(None, runs, [])]
+    for job_id, job, write_scopes in jobs:
+        steps = job.get("steps")
         if not isinstance(steps, list):
             continue
         for index, step in enumerate(steps):
@@ -1765,38 +1793,45 @@ def _scan_persisted_checkout_credentials(
             with_config = step.get("with") if isinstance(step.get("with"), dict) else {}
             if _is_false(_literal_action_input(with_config.get("persist-credentials"))):
                 continue
-            exposure = _persisted_credential_exposure(
-                steps,
+            evidence = _persisted_credential_exposure(
+                data,
+                job,
                 index,
                 write_scopes=write_scopes,
                 outsider_events=outsiders.get(str(job_id), []),
             )
-            if exposure is None:
+            if evidence is None:
                 continue
+            exposure, readers_hold_token = evidence
             credential, _ = _checkout_credential(with_config)
             step_path = (
                 ("jobs", job_id, "steps", index, "uses")
                 if is_workflow
                 else ("runs", "steps", index, "uses")
             )
-            _add_finding(
-                findings,
-                lines,
-                _finding(
-                    rule_id=rule_id,
-                    name="github-actions-checkout-credentials",
-                    message=(
-                        f"actions/checkout persists {credential} for later git commands, and "
-                        f"{exposure}. Set persist-credentials: false unless a later "
-                        "git push needs it."
-                    ),
-                    file=path,
-                    line=_line_for_yaml_path(lines, step_path)
-                    or _line_for_contains(lines, uses_value),
-                    severity="MEDIUM",
-                    value=uses_value,
+            finding = _finding(
+                rule_id=rule_id,
+                name="github-actions-checkout-credentials",
+                message=(
+                    f"actions/checkout persists {credential} for later git commands, and "
+                    f"{exposure}. Set persist-credentials: false unless a later "
+                    "git push needs it."
                 ),
+                file=path,
+                line=_line_for_yaml_path(lines, step_path)
+                or _line_for_contains(lines, uses_value),
+                severity="MEDIUM",
+                value=uses_value,
             )
+            if readers_hold_token:
+                finding["low_risk_context"] = {
+                    "reason": "readers-hold-the-token",
+                    "detail": (
+                        "GitHub gives every action in the job this token through "
+                        "github.token, and no later step runs other code"
+                    ),
+                }
+            _add_finding(findings, lines, finding)
 
 
 def _run_steps_with_paths(

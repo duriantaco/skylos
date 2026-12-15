@@ -17,6 +17,7 @@ SCA_LOW_RISK_REASONS = frozenset({"dev-only-dependency", "informational-advisory
 CONSTANT_ARGUMENT_REASON = "constant-argument"
 LOW_RISK_REASONS = {
     "SKY-D292": frozenset({"github-owned-action-tag"}),
+    "SKY-D293": frozenset({"readers-hold-the-token"}),
     "SKY-D294": frozenset({"no-outsider-input"}),
     "SKY-D299": frozenset({"non-credential-secret"}),
     "SKY-D309": frozenset({"non-credential-secret"}),
