@@ -3914,6 +3914,31 @@ class _Tracer:
             facts.add(self.trace(unit, scope, node, env))
         return facts
 
+    def _with_generated_filename(self, unit, scope, expr, filename, facts):
+        facts = self._without_generated_filename(facts)
+        if self.rule in _SYMLINK_RULES and _generated_filename(self, unit, scope, filename):
+            return facts.then(_step(unit, expr, _GENERATED_FILENAME))
+        return facts
+
+    def _without_generated_filename(self, facts):
+        """An expression that rebuilds a path may discard a previous name."""
+        if self.rule not in _SYMLINK_RULES or not any(
+            step.endswith(_GENERATED_FILENAME)
+            for chains in facts.chains.values()
+            for chain in chains
+            for step in chain
+        ):
+            return facts
+        stripped = _Facts()
+        stripped.chains = {
+            kind: [
+                tuple(step for step in chain if not step.endswith(_GENERATED_FILENAME))
+                for chain in chains
+            ]
+            for kind, chains in facts.chains.items()
+        }
+        return stripped
+
     def _trace(self, unit, scope, expr, env):
         if isinstance(expr, ast.Constant):
             return _Facts.leaf(SAFE, _step(unit, expr, "literal"))
@@ -3921,11 +3946,14 @@ class _Tracer:
             parts = [value.value for value in expr.values if isinstance(value, ast.FormattedValue)]
             if not parts:
                 return _Facts.leaf(SAFE, _step(unit, expr, "literal"))
-            return self._union(unit, scope, parts, env)
+            facts = self._union(unit, scope, parts, env)
+            return self._with_generated_filename(unit, scope, expr, expr, facts)
         if isinstance(expr, ast.FormattedValue):
             return self.trace(unit, scope, expr.value, env)
         if isinstance(expr, ast.BinOp):
-            return self._union(unit, scope, [expr.left, expr.right], env)
+            return self._without_generated_filename(
+                self._union(unit, scope, [expr.left, expr.right], env)
+            )
         if isinstance(expr, ast.BoolOp):
             return self._union(unit, scope, expr.values, env)
         if isinstance(expr, ast.IfExp):
@@ -3949,9 +3977,9 @@ class _Tracer:
         if isinstance(expr, ast.Name):
             return self._name(unit, scope, expr, env)
         if isinstance(expr, ast.Attribute):
-            return self._attribute(unit, scope, expr, env)
+            return self._without_generated_filename(self._attribute(unit, scope, expr, env))
         if isinstance(expr, ast.Subscript):
-            return self._subscript(unit, scope, expr, env)
+            return self._without_generated_filename(self._subscript(unit, scope, expr, env))
         if isinstance(expr, ast.Call):
             return self._call(unit, scope, expr, env)
         if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
@@ -5310,7 +5338,23 @@ class _Tracer:
         if names and names <= _TRANSPARENT_CALLS:
             if not arguments:
                 return _Facts.leaf(SAFE, _step(unit, node, f"`{_describe(node)}` without arguments"))
-            return self._union(unit, scope, arguments, env).then(_step(unit, node, f"passes through `{_describe(node)}`"))
+            facts = self._union(unit, scope, arguments, env).then(
+                _step(unit, node, f"passes through `{_describe(node)}`")
+            )
+            if (
+                self.rule in _SYMLINK_RULES
+                and names <= _PATH_JOIN_CALLS
+                and len(node.args) > 1
+                and not node.keywords
+                and all(
+                    value.kind == "ext" and not self._external_rebound(value.name)
+                    for value in values
+                )
+            ):
+                return self._with_generated_filename(unit, scope, node, node.args[-1], facts)
+            if len(arguments) != 1 or not names <= _PATH_CONVERSIONS:
+                return self._without_generated_filename(facts)
+            return facts
         if isinstance(func, ast.Attribute):
             receiver = self.trace(unit, scope, func.value, env)
             if func.attr in _FORMAT_ONLY_METHODS:
@@ -5335,7 +5379,8 @@ class _Tracer:
             if func.attr in {"get", "pop", "setdefault"} and node.args:
                 receiver = self._gateway_item(unit, node, receiver, node.args[0])
             if func.attr in _TRANSPARENT_METHODS and not (values and any(value.kind == "fn" for value in values)):
-                return _Facts().add(receiver).add(self._union(unit, scope, arguments, env)).then(
+                facts = _Facts().add(receiver).add(self._union(unit, scope, arguments, env))
+                return self._without_generated_filename(facts).then(
                     _step(unit, node, f"passes through `.{func.attr}()`")
                 )
             if receiver.chains[UNTRUSTED]:
@@ -8752,6 +8797,16 @@ _PROVENANCE_LOCATION = re.compile(r"^(.+?):([0-9]+) ")
 _SHARED_TEMP_PREFIXES = (
     "/tmp/", "/var/tmp/", "/dev/shm/", "/private/tmp/", "/private/var/tmp/"
 )
+_PATH_JOIN_CALLS = frozenset({
+    "os.path.join", "posixpath.join", "pathlib.Path", "pathlib.PurePath",
+    "pathlib.PosixPath", "pathlib.WindowsPath", "pathlib.PurePosixPath",
+    "pathlib.PureWindowsPath",
+})
+_PATH_CONVERSIONS = frozenset(
+    name for name in _PATH_JOIN_CALLS if name.startswith("pathlib.")
+) | {"builtins.str", "os.fspath"}
+_GENERATED_FILENAME = "joined filename includes an unpredictable component"
+_FILENAME_GENERATORS = frozenset({"uuid.uuid4", "secrets.token_hex", "secrets.token_urlsafe"})
 _UNPREDICTABLE_CALLS = (
     "uuid.uuid4", "secrets.token_hex", "secrets.token_urlsafe", "random.randint",
     "random.random",
@@ -8914,13 +8969,52 @@ def _component_proof_label(step):
     return ", ".join(validators) if validators else step
 
 
+def _generated_filename(tracer, unit, scope, expr):
+    """A fresh UUID or token at the end of a path, with its text intact."""
+    formatted = isinstance(expr, ast.JoinedStr)
+    if formatted:
+        expr = _final_filename_field(expr)
+    if isinstance(expr, ast.Attribute) and expr.attr == "hex":
+        call = expr.value
+        return _native_filename_generator(tracer, unit, scope, call) == "uuid.uuid4"
+    generator = _native_filename_generator(tracer, unit, scope, expr)
+    return generator is not None and (generator != "uuid.uuid4" or formatted)
+
+
+def _final_filename_field(expr):
+    for part in reversed(expr.values):
+        if isinstance(part, ast.FormattedValue):
+            return part.value if part.format_spec is None else None
+        if not isinstance(part, ast.Constant) or "/" in part.value or "\\" in part.value:
+            break
+    return None
+
+
+def _native_filename_generator(tracer, unit, scope, expr):
+    if not isinstance(expr, ast.Call):
+        return None
+    values = tracer.project.values(unit, scope, expr.func)
+    if not values or len(values) != 1:
+        return None
+    value = next(iter(values))
+    if value.kind != "ext" or value.name not in _FILENAME_GENERATORS:
+        return None
+    if tracer._external_rebound(value.name):
+        return None
+    if not expr.args and not expr.keywords:
+        return value.name
+    return None
+
+
 def _chain_has_unpredictable_name(chain, units, skip_tests: bool) -> bool:
     for step in chain:
         location = _PROVENANCE_LOCATION.match(step)
         rel = location.group(1) if location else ""
         if skip_tests and rel in units and units[rel].is_test:
             continue
-        if any(f"`{name}()`" in step for name in _UNPREDICTABLE_CALLS):
+        if step.endswith(_GENERATED_FILENAME) or any(
+            f"`{name}()`" in step for name in _UNPREDICTABLE_CALLS
+        ):
             return True
     return False
 
