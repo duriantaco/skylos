@@ -1294,6 +1294,31 @@ def _grants_write(permissions: Any, permission: str) -> bool:
     return True
 
 
+def _workflow_write_reach(data: dict[str, Any], path: Path, permission: str) -> list[str]:
+    """The jobs a workflow-level ``permission: write`` reaches."""
+    return [
+        str(job_id)
+        for job_id, job in _jobs(data)
+        if "permissions" not in job and not _called_workflow_drops_write(job, path, permission)
+    ]
+
+
+def _reported_as_broad_grant(
+    data: dict[str, Any], path: Path, job_id: str, ignore: set[str]
+) -> bool:
+    """SKY-D291 already reports the workflow-level ``id-token: write`` this
+    job inherits, so the job's OIDC exposure is that same grant."""
+    permissions = data.get("permissions")
+    if "SKY-D291" in ignore:
+        return False
+    if permissions == "write-all":
+        return True
+    if not isinstance(permissions, dict) or str(permissions.get("id-token")).lower() != "write":
+        return False
+    reached = _workflow_write_reach(data, path, "id-token")
+    return len(reached) > 1 and job_id in reached
+
+
 def _called_workflow_drops_write(job: dict[str, Any], path: Path, permission: str) -> bool:
     """The job calls a workflow file beside this one whose own ``permissions``
     leave ``permission`` without write in every job. A called workflow can
@@ -1382,12 +1407,7 @@ def _scan_permissions(
         for permission, level in permissions.items():
             if str(level).lower() != "write":
                 continue
-            reached = [
-                str(job_id)
-                for job_id, job in _jobs(data)
-                if "permissions" not in job
-                and not _called_workflow_drops_write(job, path, str(permission))
-            ]
+            reached = _workflow_write_reach(data, path, str(permission))
             if len(reached) <= 1:
                 continue
             severity = WRITE_PERMISSION_SEVERITY.get(str(permission), "MEDIUM")
@@ -3021,6 +3041,10 @@ def _scan_oidc_build_script_exposure(
     for job_id, job in _jobs(data):
         if _is_reusable_job(job) or not _effective_permissions_write(
             job, workflow_permissions, permission="id-token"
+        ):
+            continue
+        if "permissions" not in job and _reported_as_broad_grant(
+            data, path, str(job_id), ignore
         ):
             continue
         steps = job.get("steps")

@@ -89,7 +89,11 @@ how_skylos_decides:
   - >-
     Keeps jobs whose effective permissions grant `id-token: write`: the
     job's own `permissions:` when it has one, otherwise the workflow's.
-    `permissions: write-all` counts.
+    `permissions: write-all` counts. A job that inherits a workflow-level
+    `id-token: write` or `write-all` that SKY-D291 already reports for it
+    (two or more jobs inheriting the write) is left to that finding, since
+    granting the write only to the job that needs it fixes both; with
+    SKY-D291 turned off it is reported here.
   - >-
     In those jobs, looks for a `run:` block with a line that starts with a
     repository script or build entry point: `./scripts/`, `./ci/`,
