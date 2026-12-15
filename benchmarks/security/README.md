@@ -17,6 +17,20 @@ includes the build command and `SKYLOS_GO_BIN` override used for a replay.
 
 It is intentionally separate from `/Users/oha/skylos-demo`. The demo repo is useful for whole-repo comparisons, but this suite is designed to produce precise TP/FP/FN/TN metrics for individual vulnerability classes and rule IDs.
 
+## Compare two runs
+
+Save both JSON summaries in the working directory. Use the same fixtures,
+labels, scanner and settings for both runs. Both summaries must include the
+per-case expectation digest.
+
+```sh
+python scripts/regression_delta.py --kind security --base base.json --head head.json
+```
+
+A new missed expectation or unexpected match fails the comparison even if
+the totals improve. The comparison also rejects skipped or incomplete cases,
+changed labels and missing cases. It checks only what the benchmark scores.
+
 ## Metrics
 
 - TP: an expected finding appeared.

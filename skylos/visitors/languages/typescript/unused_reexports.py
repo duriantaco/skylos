@@ -523,6 +523,7 @@ def _error_files(analysis_errors):
 
 
 def _item_paths(item, module, source):
+    reads = item.get("namespace_dotted_reads") or ()
     if (
         module is not None
         and item.get("consume_all_exports")
@@ -530,14 +531,14 @@ def _item_paths(item, module, source):
         and not item.get("type_only")
     ):
         loads = module.dynamic_loads.get((source, item.get("line")))
-        if loads and all(
-            names is not None and all(_known_name(name) for name in names)
-            for names in loads
-        ):
-            return [(name,) for names in loads for name in names]
+        if loads:
+            # A runtime import and its inline type assertion can share a
+            # line. The runtime load requests all values plus the named types.
+            reads = [name for names in loads if names for name in names]
+            if None not in loads and all(_known_name(name) for name in reads):
+                return [(name,) for name in reads]
     paths = _requested_paths(item)
     if paths == [(_ALL,)] and module is not None and _runtime_whole_load(item, module):
-        reads = item.get("namespace_dotted_reads") or ()
         return [(_VALUES,), *((name,) for name in reads if _known_name(name))]
     return paths
 
@@ -980,22 +981,39 @@ def _is_recorded_load(source, callee):
 _TYPE_POSITION_PARENTS = frozenset(
     {
         "type_annotation",
+        "opting_type_annotation",
+        "adding_type_annotation",
+        "omitting_type_annotation",
         "type_arguments",
         "type_alias_declaration",
         "union_type",
         "intersection_type",
         "array_type",
         "tuple_type",
+        "optional_type",
         "parenthesized_type",
         "readonly_type",
         "conditional_type",
         "lookup_type",
         "function_type",
+        "constructor_type",
+        "mapped_type_clause",
+        "type_predicate",
         "constraint",
         "default_type",
         "extends_type_clause",
     }
 )
+
+
+def _in_type_position(node):
+    parent = node.parent
+    if parent is None:
+        return False
+    if parent.type in {"as_expression", "satisfies_expression"}:
+        # The left operand can be a Promise member such as import("./m").then.
+        return node != parent.named_child(0)
+    return parent.type in _TYPE_POSITION_PARENTS
 
 
 def _type_import_member(source, call):
@@ -1024,7 +1042,7 @@ def _type_import_member(source, call):
         and top.parent.child_by_field_name("object") == top
     ):
         top = top.parent
-    if top.parent is None or top.parent.type not in _TYPE_POSITION_PARENTS:
+    if not _in_type_position(top):
         return None
     return [_text(source, member)]
 

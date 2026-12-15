@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/types"
 	"strconv"
+	"strings"
 )
 
 // typeScope names objects the way the graph does, seen from one checked package.
@@ -25,22 +26,31 @@ func (s typeScope) foreignPackage(info *types.Info, expression ast.Expr) bool {
 	return ok && s.outside(imported.Imported().Path())
 }
 
+type typeAccess uint8
+
+const (
+	allFields     typeAccess = iota
+	publicAPI                // external callers can reach exported and embedded fields
+	foreignResult            // a return to a missing external type may still have local callers
+	privateField             // accessible only locally within such a return
+)
+
 type typeView struct {
-	t types.Type
-	// api follows only what code outside the package can get at.
-	api bool
+	t      types.Type
+	access typeAccess
 }
 
 // runtimeTypes adds a graph node for each type whose values code can hold
 // without knowing the type. From such a value Go can reach, through interfaces
 // and reflection, the methods of the type and of every type it is made of.
 type runtimeTypes struct {
-	required map[string]bool
-	nodes    map[typeView]string
-	link     func(from, to string)
+	required     map[string]bool
+	nodes        map[typeView]string
+	fieldMethods map[string][]string
+	link         func(from, to string)
 }
 
-func (r *runtimeTypes) node(t types.Type, api bool, scope typeScope) string {
+func (r *runtimeTypes) node(t types.Type, access typeAccess, scope typeScope) string {
 	if t == nil {
 		return ""
 	}
@@ -49,20 +59,20 @@ func (r *runtimeTypes) node(t types.Type, api bool, scope typeScope) string {
 	case *types.Basic, *types.TypeParam:
 		return ""
 	}
-	view := typeView{t, api}
+	view := typeView{t, access}
 	if id := r.nodes[view]; id != "" {
 		return id
 	}
 	id := "__type:" + strconv.Itoa(len(r.nodes))
 	r.nodes[view] = id
 	follow := func(part types.Type) {
-		if target := r.node(part, api, scope); target != "" {
+		if target := r.node(part, access, scope); target != "" {
 			r.link(id, target)
 		}
 	}
 	switch t := t.(type) {
 	case *types.Named:
-		r.named(id, t, follow, scope)
+		r.named(id, t, follow, scope, access)
 	case *types.Map:
 		follow(t.Key())
 		follow(t.Elem())
@@ -77,8 +87,13 @@ func (r *runtimeTypes) node(t types.Type, api bool, scope typeScope) string {
 		follow(t.Results())
 	case *types.Struct:
 		for i := range t.NumFields() {
-			if field := t.Field(i); !api || field.Exported() || field.Embedded() {
+			field := t.Field(i)
+			if field.Exported() || field.Embedded() || access == allFields || access == privateField {
 				follow(field.Type())
+			} else if access == foreignResult {
+				if child := r.node(field.Type(), privateField, scope); child != "" {
+					r.link(id, child)
+				}
 			}
 		}
 	case *types.Interface:
@@ -91,7 +106,7 @@ func (r *runtimeTypes) node(t types.Type, api bool, scope typeScope) string {
 	return id
 }
 
-func (r *runtimeTypes) named(id string, t *types.Named, follow func(types.Type), scope typeScope) {
+func (r *runtimeTypes) named(id string, t *types.Named, follow func(types.Type), scope typeScope, access typeAccess) {
 	if arguments := t.TypeArgs(); arguments != nil {
 		for i := range arguments.Len() {
 			follow(arguments.At(i))
@@ -113,7 +128,35 @@ func (r *runtimeTypes) named(id string, t *types.Named, follow func(types.Type),
 			continue
 		}
 		if name := scope.name(method); name != "" {
-			r.link(id, name)
+			if access == privateField && !r.required[method.Name()] {
+				r.fieldMethods[name] = append(r.fieldMethods[name], id)
+			} else {
+				r.link(id, name)
+			}
+		}
+	}
+}
+
+// Keep methods named by any caller of the exact receiver, including dead
+// callers whose code must still compile. Edges from type nodes themselves
+// are inferred possibilities, not direct references.
+func (r *runtimeTypes) keepReferencedMethods(edges map[string]map[string]bool) {
+	if len(r.fieldMethods) == 0 {
+		return
+	}
+	for caller, targets := range edges {
+		if strings.HasPrefix(caller, "__type:") {
+			continue
+		}
+		for target := range targets {
+			for _, id := range r.fieldMethods[target] {
+				r.link(id, target)
+			}
+			// The method body still references its callees. They cannot
+			// be deleted independently of the method.
+			for _, id := range r.fieldMethods[caller] {
+				r.link(id, target)
+			}
 		}
 	}
 }
@@ -132,7 +175,7 @@ type exposedType struct {
 func (e exposedTypes) held(name string, types *runtimeTypes) []string {
 	var nodes []string
 	for _, exposed := range e[name] {
-		if id := types.node(exposed.t, false, exposed.scope); id != "" {
+		if id := types.node(exposed.t, allFields, exposed.scope); id != "" {
 			nodes = append(nodes, id)
 		}
 	}

@@ -20,22 +20,24 @@ type conversions struct {
 	add  func(types.Type)
 	// partial is set when names or types may be missing.
 	partial bool
+	// addForeignResult reports whether a return to an unresolved type was handled.
+	addForeignResult func(ast.Expr, types.Type) bool
 }
 
 func (c conversions) inDeclaration(decl ast.Decl) {
 	fn, ok := decl.(*ast.FuncDecl)
 	if !ok {
-		c.walk(decl, nil)
+		c.walk(decl, nil, nil)
 		return
 	}
 	var signature *types.Signature
 	if object := c.info.Defs[fn.Name]; object != nil {
 		signature, _ = object.Type().(*types.Signature)
 	}
-	c.walk(fn, signature)
+	c.walk(fn, signature, fn.Type.Results)
 }
 
-func (c conversions) walk(root ast.Node, enclosing *types.Signature) {
+func (c conversions) walk(root ast.Node, enclosing *types.Signature, results *ast.FieldList) {
 	ast.Inspect(root, func(node ast.Node) bool {
 		if expression, ok := node.(ast.Expr); ok && c.partial && unknownType(c.info.TypeOf(expression)) {
 			c.operands(expression)
@@ -43,7 +45,7 @@ func (c conversions) walk(root ast.Node, enclosing *types.Signature) {
 		switch n := node.(type) {
 		case *ast.FuncLit:
 			signature, _ := c.info.TypeOf(n).(*types.Signature)
-			c.walk(n.Body, signature)
+			c.walk(n.Body, signature, n.Type.Results)
 			return false
 		case *ast.Ident:
 			c.typeArguments(n)
@@ -53,7 +55,7 @@ func (c conversions) walk(root ast.Node, enclosing *types.Signature) {
 			c.literal(n)
 		case *ast.AssignStmt:
 			if n.Tok == token.ASSIGN || n.Tok == token.DEFINE {
-				c.assign(c.typesOf(n.Lhs), n.Rhs)
+				c.assign(c.typesOf(n.Lhs), n.Rhs, nil)
 			}
 		case *ast.ValueSpec:
 			if n.Type != nil {
@@ -64,11 +66,11 @@ func (c conversions) walk(root ast.Node, enclosing *types.Signature) {
 						targets[i] = name
 					}
 				}
-				c.assign(c.typesOf(targets), n.Values)
+				c.assign(c.typesOf(targets), n.Values, nil)
 			}
 		case *ast.ReturnStmt:
 			if enclosing != nil {
-				c.assign(tupleTypes(enclosing.Results()), n.Results)
+				c.assign(tupleTypes(enclosing.Results()), n.Results, results)
 			} else {
 				for _, result := range c.typesOf(n.Results) {
 					c.add(result)
@@ -154,14 +156,19 @@ func (c conversions) knows(expression ast.Expr) bool {
 	return !unknownType(c.info.TypeOf(expression))
 }
 
-func (c conversions) assign(targets []types.Type, values []ast.Expr) {
+func (c conversions) assign(targets []types.Type, values []ast.Expr, results *ast.FieldList) {
 	given := c.typesOf(values)
 	if len(values) == 1 && len(targets) > 1 {
 		if tuple, ok := given[0].(*types.Tuple); ok {
 			given = tupleTypes(tuple)
 		}
 	}
+	// Only pair a result expression with its declared type when unambiguous.
+	explicitResults := c.addForeignResult != nil && results != nil && len(results.List) == len(targets) && len(values) == len(targets)
 	for i := range min(len(targets), len(given)) {
+		if explicitResults && unknownType(targets[i]) && c.addForeignResult(results.List[i].Type, given[i]) {
+			continue
+		}
 		c.convert(targets[i], given[i])
 	}
 }
@@ -352,4 +359,50 @@ func dereferenced(t types.Type) types.Type {
 		return pointer.Elem()
 	}
 	return t
+}
+
+// A package-level var _ I = value requires an implementation at compile time.
+// It neither exposes the rest of the method set nor calls the method body.
+func (c packageCheck) requiredMethods(scope typeScope, required map[string]bool) {
+	for _, file := range c.files {
+		for _, declaration := range file.file.Decls {
+			group, ok := declaration.(*ast.GenDecl)
+			if !ok || group.Tok != token.VAR {
+				continue
+			}
+			for _, entry := range group.Specs {
+				spec := entry.(*ast.ValueSpec)
+				if spec.Type != nil && len(spec.Values) > 0 {
+					c.interfaceCheck(spec, scope, required)
+				}
+			}
+		}
+	}
+}
+
+func (c packageCheck) interfaceCheck(spec *ast.ValueSpec, scope typeScope, required map[string]bool) {
+	iface, ok := underlying(c.info.TypeOf(spec.Type)).(*types.Interface)
+	if !ok || iface.NumMethods() == 0 {
+		return
+	}
+	values := conversions{info: c.info}.typesOf(spec.Values)
+	if tuple, ok := values[0].(*types.Tuple); ok && len(values) == 1 {
+		values = tupleTypes(tuple)
+	}
+	for i, id := range spec.Names {
+		if id.Name != "_" || i >= len(values) {
+			continue
+		}
+		value := values[i]
+		if unknownType(value) || types.IsInterface(value) || !types.Implements(value, iface) {
+			continue
+		}
+		for j := range iface.NumMethods() {
+			method := iface.Method(j)
+			object, _, _ := types.LookupFieldOrMethod(value, false, method.Pkg(), method.Name())
+			if name := scope.name(object); name != "" {
+				required[name] = true
+			}
+		}
+	}
 }

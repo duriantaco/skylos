@@ -297,3 +297,85 @@ func stale()        {}
 	want["Docs.Serve"], want["Build"], want["start"] = "unreachable", "unreachable", "unreachable"
 	expectStates(t, map[string]string{"build.go": "//go:build !mage\n\n" + targets, "main.go": "package main\n\nfunc main() {}\n"}, want)
 }
+
+func TestInterfaceChecksRequireOnlyTheSelectedMethods(t *testing.T) {
+	for label, imports := range map[string]string{
+		"resolved dispatch": "",
+		"reflection":        "import _ \"reflect\"",
+		"partial":           "import _ \"example.invalid/missing\"",
+	} {
+		t.Run(label, func(t *testing.T) {
+			expectStates(t, map[string]string{"main.go": "package main\n" + imports + `
+type action interface { Run() int }
+type checked struct{}
+func (*checked) Run() int { return helper() }
+func helper() int { return 1 }
+func (checked) Spare() {}
+type unrelated struct{}
+func (unrelated) Run() int { return 2 }
+type active struct{}
+func (active) Run() int { return 3 }
+var _ action = (*checked)(nil)
+var _ = unrelated{}
+var _ any = unrelated{}
+func invoke(a action) { _ = a.Run() }
+func main(){ invoke(active{}) }
+`}, map[string]string{
+				"checked.Run": "reachable", "active.Run": "reachable",
+				"unrelated.Run": "unreachable", "checked.Spare": "unreachable",
+				"helper": "unreachable",
+			})
+		})
+	}
+}
+
+func TestInterfaceCheckPromotedMethods(t *testing.T) {
+	expectStates(t, map[string]string{
+		"main.go": `package main
+import (
+	_ "reflect"
+	"github.com/acme/app/internal/adapter"
+)
+type base interface { Next() int }
+type reader interface { base; Reset() }
+type alias = reader
+var _, _ alias = adapter.Wrapper{}, adapter.Second{}
+func main() {}
+`,
+		"internal/adapter/adapter.go": `package adapter
+type Source[T any] struct{}
+func (Source[T]) Next() T { var v T; return v }
+func (Source[T]) Reset() {}
+func (Source[T]) Spare() {}
+type Wrapper struct{ Source[int] }
+type Second struct{}
+func (Second) Next() int { return 0 }
+func (Second) Reset() {}
+`,
+	}, map[string]string{
+		"internal/adapter.Source.Next": "reachable", "internal/adapter.Source.Reset": "reachable",
+		"internal/adapter.Source.Spare": "unreachable",
+		"internal/adapter.Second.Next":  "reachable", "internal/adapter.Second.Reset": "reachable",
+	})
+}
+
+func TestCallbackRegisteredOnlyInDeadCode(t *testing.T) {
+	for label, invoke := range map[string]string{"dead": "", "live": "register()"} {
+		t.Run(label, func(t *testing.T) {
+			state := "unreachable"
+			if invoke != "" {
+				state = "reachable"
+			}
+			expectStates(t, map[string]string{"main.go": `package main
+type task struct{}
+func (task) run() { helper() }
+func helper() {}
+func (task) spare() {}
+func attach(fn func()) { fn() }
+func register() { attach(func(){ go task{}.run() }) }
+func main(){ ` + invoke + " }\n"}, map[string]string{
+				"register": state, "task.run": state, "helper": state, "task.spare": "unreachable",
+			})
+		})
+	}
+}

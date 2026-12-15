@@ -4,6 +4,11 @@
 
 ### Bug Fixes
 
+* **deadcode:** Follow Python callbacks on function-local HTML parsers and HTTP handlers when the enclosing function feeds the parser or registers the handler with a server.
+* **deadcode:** Keep TypeScript exports referenced by optional tuple elements, mapped types and JavaScript namespace imports in top-level JSDoc annotations.
+* **deadcode:** Distinguish Rust field reads from calls to methods with the same name in opt-in dead-code scans.
+* **analysis:** Keep incomplete security and secrets checks in `analysis_errors` so rule filters cannot hide them or count them as findings. A failed secrets check now records the failure without copying input text into the error.
+* **analysis:** Count matching records across result sections once per occurrence. Preserve repeated findings in a single section and reports with different evidence.
 * **clean:** preserve existing Python file line endings when removing or commenting out dead code, instead of rewriting the file to the host platform's default line endings.
 * **typescript:** spell package entry points and `index.*` fallbacks with native path separators on Windows, so `MonorepoResolver.resolve` returns the same path as `str(Path)` and the resolver tests pass there.
 * **done:** stop reporting lost test cases and assertions when an unchanged Python test is shadowed by a later definition with the same name.

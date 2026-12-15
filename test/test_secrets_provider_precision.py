@@ -170,6 +170,16 @@ def test_long_benign_tokens_do_not_create_decoding_incompleteness(letter):
     assert not _scan(f'VALUE = "{letter * 100_000}"\n')
 
 
+def test_minified_text_shares_the_file_budget_but_keeps_a_line_limit():
+    def page(words):
+        return '<p data-kind="kty">' + "plain " * words + "&amp;</p>"
+
+    assert not _scan(page(24_000), "page.html")
+    (error,) = _scan(page(48_000), "page.html")
+    assert error["rule_id"] == "SKY-ANALYSIS-INCOMPLETE"
+    assert error["metadata"]["analysis_diagnostics"] == ["secret_decode_candidate_limit"]
+
+
 def test_encoded_public_prose_and_malformed_provider_are_quiet():
     encoded = _encoded("some readable public text: github_pat_short")
     assert not _scan(f'VALUE = "{encoded}"\n')

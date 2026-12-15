@@ -126,3 +126,83 @@ func Open() file { return file{} }
 func main() { var v any = Open(); _ = reflect.TypeOf(v) }
 `}, map[string]string{"file.Close": "reachable", "other.Close": "unreachable", "Close": "unreachable"})
 }
+
+func TestPluginLookupExposesOnlyValuesFromLiveLookups(t *testing.T) {
+	files := map[string]string{
+		"internal/widgets/widgets.go": `package widgets
+
+type button struct{}
+func (button) Press() {}
+func (*button) Release() {}
+
+type Panel struct{ button }
+type Dial struct{}
+func (Dial) Turn() {}
+type Label struct{}
+func (Label) Display() {}
+type Menu struct{}
+func (Menu) Open() {}
+type Tab struct{}
+func (Tab) Select() {}
+`,
+		"main.go": `//go:build !extension
+
+package main
+func main() {}
+`,
+		"unrelated/main.go": `package main
+type local struct{}
+func (local) Refresh() {}
+var Shared local
+func main() {}
+`,
+		"exports.go": `package main
+import "github.com/acme/app/internal/widgets"
+
+var Shared widgets.Label
+var Panel widgets.Panel
+func NewDial() widgets.Dial { return widgets.Dial{} }
+var Label widgets.Label
+var Menu widgets.Menu
+var Tab widgets.Tab
+`,
+		"host/main.go": `package main
+import (
+	"plugin"
+	"reflect"
+)
+
+type table struct{}
+func (table) Lookup(string) {}
+
+func old(p *plugin.Plugin) { p.Lookup("Menu") }
+func main() {
+	p, err := plugin.Open("widgets.so")
+	if err != nil { panic(err) }
+	p.Lookup("Shared")
+	panel, _ := p.Lookup("Panel")
+	button := panel.(interface{ Press(); Release() })
+	button.Press()
+	button.Release()
+	factory, _ := p.Lookup("NewDial")
+	reflect.ValueOf(factory).Call(nil)[0].Interface().(interface{ Turn() }).Turn()
+	table{}.Lookup("Tab")
+}
+`,
+	}
+	want := map[string]string{
+		"internal/widgets.button.Press":   "reachable",
+		"internal/widgets.button.Release": "reachable",
+		"internal/widgets.Dial.Turn":      "reachable",
+		"internal/widgets.Label.Display":  "unreachable",
+		"internal/widgets.Menu.Open":      "unreachable",
+		"internal/widgets.Tab.Select":     "unreachable",
+		"unrelated.local.Refresh":         "unreachable",
+	}
+	t.Run("typed", func(t *testing.T) { expectStates(t, files, want) })
+	t.Run("missing dependencies", func(t *testing.T) {
+		files["host/optional.go"] = "package main\nimport _ \"example.invalid/driver\"\n"
+		files["optional.go"] = "package main\nimport _ \"example.invalid/adapter\"\n"
+		expectStates(t, files, want)
+	})
+}

@@ -2,7 +2,32 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
+
+ANALYSIS_INCOMPLETE = "SKY-ANALYSIS-INCOMPLETE"
+
+
+def collect_check_diagnostics(
+    findings: list[dict],
+    errors: list[dict],
+    *,
+    category: str,
+    source_file: str | Path | None = None,
+) -> list[dict]:
+    """Route explicit check failures to coverage before filtering findings."""
+    active = []
+    for finding in findings:
+        if finding.get("rule_id") != ANALYSIS_INCOMPLETE:
+            active.append(finding)
+            continue
+        error = dict(finding)
+        error["check_category"] = category
+        if source_file is not None:
+            # Diff scope uses absolute paths. Worker paths may be root-relative.
+            error["file"] = str(source_file)
+        errors.append(error)
+    return active
 
 
 def dedupe_source_analysis_errors(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -73,7 +98,7 @@ def analysis_error_payload(
         column = 1
 
     payload = {
-        "rule_id": "SKY-ANALYSIS-INCOMPLETE",
+        "rule_id": ANALYSIS_INCOMPLETE,
         "severity": "HIGH",
         "kind": kind or ("syntax_error" if is_syntax_error else "processing_error"),
         "error_type": type(error).__name__,

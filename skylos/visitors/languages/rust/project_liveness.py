@@ -540,12 +540,16 @@ def _import_reportable(definition, items, project):
     item that is not a trait; an enum variant; a known non-trait std type;
     a prelude trait the edition already imports; or a trait with a known
     member list none of whose members the scope reaches."""
+    uses = [item for item in items if item.kind == "use" and item.path]
     name = definition.simple_name
+    # A standard trait imported under a value-like alias still lends its
+    # methods to the scope. Let the existing member checks decide its use.
+    if len(uses) == 1 and "::".join(_std_path(uses[0].path)) in _STD_TRAIT_MEMBERS:
+        name = uses[0].path[-1]
     if name[:1].islower() or name[:1] == "_":
         return True  # Modules, functions, macros and crates are never traits.
     if name.isupper() and "_" in name:
         return True  # A constant or static.
-    uses = [item for item in items if item.kind == "use" and item.path]
     if not uses:
         return False
     for item in uses:

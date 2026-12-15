@@ -8,32 +8,55 @@ import (
 
 // looseUses records which functions are used by files that could not be fully
 // type-checked. A name the checker bound counts as a use of that object. A name
-// it could not bind counts as a use of everything in the tree so called, and of
-// every value those may give.
+// it could not bind keeps every possible match and the values they may give.
 type looseUses struct {
-	byName map[string][]string
+	byName map[string][]*Def
 	defs   map[string]*Def
 	edges  map[string]map[string]bool
 	roots  map[string]bool
 	// unbound lists the users of each name the checker could not bind.
-	unbound map[string]map[string]bool
-	held    *runtimeTypes
+	unbound        map[unboundUse]map[string]bool
+	held           *runtimeTypes
+	foreignReturns bool
+}
+
+// A struct returned as an unavailable foreign type can expose its methods
+// and promoted members. Access to a private field still needs a separate
+// use inside the declaring package, which has its own graph edges.
+func (s typeScope) foreignStructResult(info *types.Info, result ast.Expr, value types.Type) bool {
+	selector, ok := ast.Unparen(result).(*ast.SelectorExpr)
+	if !ok || !s.foreignPackage(info, selector.X) || unknownType(value) {
+		return false
+	}
+	named, ok := types.Unalias(dereferenced(value)).(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || !s.inTree(named.Obj().Pkg()) {
+		return false
+	}
+	_, ok = named.Underlying().(*types.Struct)
+	return ok
+}
+
+type unboundUse struct {
+	name    string
+	results int // zero when the use does not constrain the result count
 }
 
 func newLooseUses(result *Result, held *runtimeTypes) *looseUses {
 	uses := &looseUses{
-		byName: map[string][]string{}, defs: map[string]*Def{},
+		byName: map[string][]*Def{}, defs: map[string]*Def{},
 		edges: map[string]map[string]bool{}, roots: map[string]bool{},
-		unbound: map[string]map[string]bool{}, held: held,
+		unbound: map[unboundUse]map[string]bool{}, held: held,
 	}
 	for i := range result.Defs {
 		def := &result.Defs[i]
-		if def.Type != "function" && def.Type != "method" || uses.defs[def.Name] != nil {
+		if def.Type != "function" && def.Type != "method" {
 			continue
 		}
-		uses.defs[def.Name] = def
+		if uses.defs[def.Name] == nil {
+			uses.defs[def.Name] = def
+		}
 		simple := simpleName(def.Name)
-		uses.byName[simple] = append(uses.byName[simple], def.Name)
+		uses.byName[simple] = append(uses.byName[simple], def)
 	}
 	return uses
 }
@@ -93,17 +116,56 @@ func (u *looseUses) addFile(file reachabilityFile, check packageCheck, scope typ
 			}
 		}
 		u.addUses(decl, owner, check, scope)
-		conversions{info: check.info, partial: true, add: func(t types.Type) {
-			if node := u.held.node(t, false, scope); node != "" {
+		link := func(t types.Type, access typeAccess) {
+			if node := u.held.node(t, access, scope); node != "" {
 				u.use(owner, node)
 			}
-		}}.inDeclaration(decl)
+		}
+		c := conversions{info: check.info, partial: true, add: func(t types.Type) { link(t, allFields) }}
+		if u.foreignReturns {
+			c.addForeignResult = func(result ast.Expr, value types.Type) bool {
+				if !scope.foreignStructResult(check.info, result, value) {
+					return false
+				}
+				link(value, foreignResult)
+				return true
+			}
+		}
+		c.inDeclaration(decl)
 	}
+}
+
+// A selector call supplying all values in a multiple assignment must return
+// exactly one value for each destination, including blank identifiers.
+func multiResultSelector(assign *ast.AssignStmt) *ast.Ident {
+	if len(assign.Lhs) < 2 || len(assign.Rhs) != 1 {
+		return nil
+	}
+	call, ok := ast.Unparen(assign.Rhs[0]).(*ast.CallExpr)
+	if !ok {
+		return nil
+	}
+	if selector, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
+		return selector.Sel
+	}
+	return nil
 }
 
 func (u *looseUses) addUses(root ast.Node, owner string, check packageCheck, scope typeScope) {
 	foreign := map[*ast.Ident]bool{}
+	results := map[*ast.Ident]int{}
 	ast.Inspect(root, func(node ast.Node) bool {
+		if assign, ok := node.(*ast.AssignStmt); ok {
+			if selector := multiResultSelector(assign); selector != nil {
+				results[selector] = len(assign.Lhs)
+			}
+		}
+		if call, ok := node.(*ast.CallExpr); ok {
+			u.defs[owner].recordDirectCall(call, check.info, scope)
+			if target := pluginLookupTarget(call, check.info); target != "" {
+				u.use(owner, target)
+			}
+		}
 		if selector, ok := node.(*ast.SelectorExpr); ok && scope.foreignPackage(check.info, selector.X) {
 			foreign[selector.Sel] = true
 		}
@@ -113,10 +175,11 @@ func (u *looseUses) addUses(root ast.Node, owner string, check packageCheck, sco
 					u.use(owner, target)
 				}
 			} else if _, declared := check.info.Defs[ident]; !declared {
-				if u.unbound[ident.Name] == nil {
-					u.unbound[ident.Name] = map[string]bool{}
+				use := unboundUse{ident.Name, results[ident]}
+				if u.unbound[use] == nil {
+					u.unbound[use] = map[string]bool{}
 				}
-				u.unbound[ident.Name][owner] = true
+				u.unbound[use][owner] = true
 			}
 		}
 		return true
@@ -126,8 +189,14 @@ func (u *looseUses) addUses(root ast.Node, owner string, check packageCheck, sco
 // settleUnbound adds the uses of the names no check could bind, once every
 // package has said what it declares.
 func (u *looseUses) settleUnbound(exposed exposedTypes) {
-	for name, owners := range u.unbound {
-		targets := append(exposed.held(name, u.held), u.byName[name]...)
+	for use, owners := range u.unbound {
+		targets := exposed.held(use.name, u.held)
+		for _, def := range u.byName[use.name] {
+			if use.results > 0 && def.Type == "method" && def.resultCount != use.results {
+				continue
+			}
+			targets = append(targets, def.Name)
+		}
 		for owner := range owners {
 			for _, target := range targets {
 				u.use(owner, target)

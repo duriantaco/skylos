@@ -121,15 +121,22 @@ def test_templated_script_src_keeps_js_assets_live(tmp_path):
 
 def test_short_percent_escape_not_incomplete_while_real_3_layer_token_is(tmp_path):
     benign = "// %25252540 -> %40\nconst p = '/%25252540admin/x';\n"
-    benign_findings = _secrets_findings(tmp_path / "b", benign, "scope.ts")
-    assert _rule(benign_findings, "SKY-ANALYSIS-INCOMPLETE") == []
+    _write(tmp_path / "b" / "scope.ts", benign)
+    clean = _scan_project(tmp_path / "b", enable_secrets=True)
+    assert _rule(clean.get("secrets", []), "SKY-ANALYSIS-INCOMPLETE") == []
+    assert clean["analysis_errors"] == []
 
     token = "ghp_" + "A7bC9dE2fG4hJ6kL8mN0pQ1rS3tU5vW7xY9z"
     triple = token
     for _ in range(3):
         triple = "".join(f"%{b:02X}" for b in triple.encode("utf-8"))
-    deep_findings = _secrets_findings(tmp_path / "d", f'const k = "{triple}";\n', "secret.ts")
-    assert _rule(deep_findings, "SKY-ANALYSIS-INCOMPLETE")
+    path = _write(tmp_path / "d" / "secret.ts", f'const k = "{triple}";\n')
+    deep = _scan_project(tmp_path / "d", enable_secrets=True)
+    (error,) = deep["analysis_errors"]
+    assert error["rule_id"] == "SKY-ANALYSIS-INCOMPLETE"
+    assert error["file"] == str(path)
+    assert error["metadata"]["analysis_complete"] is False
+    assert not _rule(deep.get("secrets", []), "SKY-ANALYSIS-INCOMPLETE")
 
 
 def test_short_decoded_layer_still_reports_a_provider_signature(tmp_path):

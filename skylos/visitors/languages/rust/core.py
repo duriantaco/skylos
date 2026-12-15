@@ -2498,7 +2498,9 @@ class RustCore:
             return
 
         if node.type == "call_expression":
-            callee = node.children[0] if node.children else None
+            # Only the callee in item.name() denotes a method. In (item.name)()
+            # the callee is a function stored in the field, even with a namesake method.
+            callee = node.child_by_field_name("function")
             self._add_callee_refs(callee, current_callable=current_callable)
             return
 
@@ -2532,18 +2534,6 @@ class RustCore:
                 self._node_name_text(name_node),
                 node.start_byte,
                 current_callable=current_callable,
-            )
-            return
-
-        if node.type == "field_expression":
-            name_node = self._child_by_type(node, "field_identifier")
-            target = self._qualified_callee(node, current_callable)
-            name = self._node_name_text(name_node)
-            self._add_ref(
-                target or f"~.{name}",
-                node.start_byte,
-                current_callable=current_callable,
-                preserve_qualified=True,
             )
             return
 

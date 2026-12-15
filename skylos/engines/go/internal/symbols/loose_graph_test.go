@@ -258,3 +258,59 @@ func check(data []byte) int      { return len(data) }
 		"internal/parse.check": "reachable", "internal/parse.FuzzName": "unreachable",
 	})
 }
+
+func TestUnknownSelectorMultipleResults(t *testing.T) {
+	expectStates(t, map[string]string{"main.go": `package main
+
+import "example.invalid/missing"
+
+type source struct{ remote missing.Client }
+type pair struct{}
+type single struct{}
+type sink struct{}
+
+func (pair) Fetch() (a, b int) { return }
+func (single) Fetch() int { return 1 }
+func (*sink) Fetch() {}
+
+func main() {
+	var src source
+	a, b := src.remote.Fetch()
+	_, _ = (src.remote.Fetch)()
+	_, _ = a, b
+}
+`, "internal/store/store.go": `package store
+
+type Record struct{}
+
+func (Record) Fetch() {}
+`}, map[string]string{
+		"pair.Fetch": "reachable", "single.Fetch": "unreachable", "sink.Fetch": "unreachable",
+		"internal/store.Record.Fetch": "unreachable",
+	})
+}
+
+func TestUnknownSelectorOtherUsesStillCount(t *testing.T) {
+	expectStates(t, map[string]string{"main.go": `package main
+
+import "example.invalid/missing"
+
+type sink struct{}
+
+func (sink) Fetch() {}
+func (sink) Flush() {}
+func (sink) Send() {}
+
+func main() {
+	src := missing.New()
+	_, _ = src.Fetch()
+	src.Fetch()
+	_, _ = src.Flush()
+	_ = src.Flush
+	_, _ = src.Send()
+	sink{}.Send()
+}
+`}, map[string]string{
+		"sink.Fetch": "reachable", "sink.Flush": "reachable", "sink.Send": "reachable",
+	})
+}

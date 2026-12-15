@@ -146,6 +146,47 @@ def test_every_row_within_canonical_array_is_preserved():
     assert summarize_finding_types(result)["review"] == 3
 
 
+def test_mirrored_mapping_values_ignore_insertion_order():
+    first = _finding("SKY-P404", value=[{"count": 1, "limit": 4}])
+    mirror = dict(first, value=[{"limit": 4, "count": 1}])
+    other = dict(first, value=[{"count": 2, "limit": 4}])
+    result = {"quality": [mirror, other], "danger": [first]}
+    assert list(iter_result_findings(result)) == [
+        ("security", first),
+        ("quality", other),
+    ]
+
+
+def test_mirrored_values_keep_distinct_boolean_and_numeric_evidence():
+    first = _finding("SKY-P404", value={"checks": [1]})
+    flag = dict(first, value={"checks": [True]})
+    result = {"quality": [first], "code_health": [flag]}
+    assert summarize_finding_types(result)["review"] == 2
+
+
+def test_mirrors_match_one_occurrence_per_section_and_evidence_variant():
+    first = _finding("SKY-P404", evidence=["a"])
+    other = dict(first, evidence=["b"])
+    excess = copy.deepcopy(first)
+    result = {
+        "danger": [first],
+        "quality": [other, copy.deepcopy(first), excess],
+        "code_health": [copy.deepcopy(first), first, other, copy.deepcopy(other)],
+    }
+    before = copy.deepcopy(result)
+    rows = list(iter_result_findings(result))
+    assert rows == [
+        ("security", first),
+        ("quality", other),
+        ("quality", excess),
+        ("quality", other),
+    ]
+    assert rows[2][1] is excess
+    assert rows[3][1] is result["code_health"][-1]
+    assert summarize_finding_types(result)["review"] == 4
+    assert result == before
+
+
 def test_advice_group_keeps_all_files_messages_and_original_records():
     first = _finding("SKY-Q301", file="/repo/a.py", message="First", name="a")
     second = _finding("SKY-Q301", file="/repo/b.py", message="Second", name="b")

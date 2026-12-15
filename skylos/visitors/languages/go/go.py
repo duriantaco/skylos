@@ -1,3 +1,4 @@
+from collections import Counter
 from pathlib import Path
 from skylos.engines.go_runner import run_go_engine_for_module
 from skylos.visitors.base import Definition
@@ -107,7 +108,15 @@ def _build_module_index(result):
             for d in symbols_data.get("defs", [])
             if d.get("reachability") == "unreachable"
         }
+        callers = Counter(
+            helper
+            for d in symbols_data.get("defs", [])
+            if d.get("reachability") == "unreachable"
+            for helper in d.get("dead_helpers", ())
+        )
         for d in symbols_data.get("defs", []):
+            if callers[d["name"]]:
+                d = {**d, "dead_caller_count": callers[d["name"]]}
             defs_by_file.setdefault(d.get("file"), []).append(d)
         for r in symbols_data.get("refs", []):
             if r.get("name") not in unreachable:
@@ -175,7 +184,13 @@ def _convert_file_symbols(raw_defs, raw_refs, file_path):
             d["type"] in {"function", "method"}
             and not defn.is_exported
             and d.get("reachability") == "unreachable"
+            and not d.get("dead_caller_count")
         )
+        if helpers := d.get("dead_helpers"):
+            defn.why_unused.append(
+                "Review these helpers after removing this caller: " + ", ".join(helpers)
+            )
+        defn.references = d.get("dead_caller_count", 0)
         if defn.is_exported or d.get("reachability") == "reachable":
             defn.references = 1
         defs.append(defn)

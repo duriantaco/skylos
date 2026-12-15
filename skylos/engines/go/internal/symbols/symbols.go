@@ -22,8 +22,12 @@ type Def struct {
 	Receiver     string `json:"receiver,omitempty"`
 	Reachability string `json:"reachability,omitempty"`
 	TestHelper   bool   `json:"-"`
+	// These helpers still have explicit calls in a separately removable entry.
+	DeadHelpers []string `json:"dead_helpers,omitempty"`
+	directCalls map[string]bool
 	// privateExport marks an exported name that only this tree can import.
 	privateExport bool
+	resultCount   int
 }
 
 type Ref struct {
@@ -45,6 +49,8 @@ type Result struct {
 	privatePackages map[string]bool
 	// pluginPackages are the folders of main packages without a main function.
 	pluginPackages map[string]bool
+	// pluginLookups maps each literal lookup to an unambiguous main package symbol.
+	pluginLookups map[string]string
 }
 
 var interfaceMethods = map[string]bool{
@@ -205,13 +211,14 @@ func ExtractScoped(root string, sourceFiles map[string]bool) (*Result, error) {
 					}
 
 					result.Defs = append(result.Defs, Def{
-						Name:       qn,
-						Type:       defType,
-						File:       path,
-						Line:       fset.Position(d.Pos()).Line,
-						IsExported: exported,
-						Receiver:   receiver,
-						TestHelper: testHelper,
+						Name:        qn,
+						Type:        defType,
+						File:        path,
+						Line:        fset.Position(d.Pos()).Line,
+						IsExported:  exported,
+						Receiver:    receiver,
+						TestHelper:  testHelper,
+						resultCount: d.Type.Results.NumFields(),
 					})
 
 				case *ast.GenDecl:

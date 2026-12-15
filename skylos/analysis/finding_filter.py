@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from skylos.analysis.errors import ANALYSIS_INCOMPLETE
+
 # A bare noqa comment (no codes) names no tool and no rule. It still hides dead-code,
 # quality and LOW/MEDIUM findings, but a HIGH/CRITICAL security finding (a
 # danger, secret or dependency-hallucination rule) stays reported and is
@@ -26,6 +28,8 @@ def finding_is_inline_ignored(
     ignore_rules_by_line: dict[int, set[str]] | None,
 ) -> bool:
     """Return whether a finding is suppressed by a line-scoped comment."""
+    if finding.get("rule_id") == ANALYSIS_INCOMPLETE:
+        return False
     line = finding.get("line")
     if ignore_lines and line in ignore_lines:
         bare_noqa_lines = getattr(ignore_lines, "bare_noqa_lines", ())

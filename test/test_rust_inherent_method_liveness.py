@@ -62,6 +62,37 @@ def test_inherent_method_call_preserves_exact_owner(tmp_path, grep_verify):
     assert "Dormant.call" in findings
 
 
+@pytest.mark.parametrize("grep_verify", [False, True])
+@pytest.mark.parametrize(
+    "usage, method_used",
+    [
+        ("let _ = item.amount;", False),
+        ("let _ = (item.amount)();", False),
+        ("let _ = item.amount();", True),
+        ("let f = Item::amount; let _ = f(&item);", True),
+        ("assert_eq!(item.amount(), 1);", True),
+    ],
+)
+def test_field_and_method_with_the_same_name(tmp_path, grep_verify, usage, method_used):
+    project(
+        tmp_path,
+        f"""
+        struct Item {{ amount: fn() -> i32 }}
+        impl Item {{
+            fn amount(&self) -> i32 {{ 1 }}
+            fn spare(&self) {{}}
+        }}
+        fn main() {{
+            let item = Item {{ amount: || 2 }};
+            {usage}
+        }}
+        """,
+    )
+    findings = unused(tmp_path, conf=40, grep_verify=grep_verify)
+    assert "Item.spare" in findings
+    assert ("Item.amount" in findings) == (not method_used)
+
+
 def test_trait_implementation_and_public_api_remain_entries(tmp_path):
     path = project(
         tmp_path,
