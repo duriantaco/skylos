@@ -1113,6 +1113,45 @@ def test_missing_workflow_permissions_names_only_the_inheriting_job(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("trigger", "expected"),
+    [
+        ("on: workflow_call", []),
+        ("on:\n  workflow_call:\n    inputs:\n      name:\n        type: string", []),
+        ("on: [workflow_call, push]", [(1, "default_permissions")]),
+        ("on:\n  workflow_call:\n  workflow_dispatch:", [(1, "default_permissions")]),
+    ],
+)
+def test_a_workflow_only_others_call_takes_its_callers_permissions(
+    tmp_path, trigger, expected
+):
+    text = _TWO_JOBS.format(
+        workflow_permissions="", build_permissions="", test_permissions=""
+    ).replace("on: push", trigger)
+    findings = _workflow_findings(tmp_path, text, "SKY-D291")
+    assert [(f["line"], f["value"]) for f in findings] == expected
+
+
+def test_a_caller_without_permissions_is_reported_where_it_calls(tmp_path):
+    reusable = _TWO_JOBS.format(
+        workflow_permissions="", build_permissions="", test_permissions=""
+    ).replace("on: push", "on: workflow_call")
+    workflows = tmp_path / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    assert write_text_no_symlink(workflows / "reusable.yml", reusable.lstrip())
+    caller = (
+        "name: caller\non: push\njobs:\n  call:\n"
+        "    uses: ./.github/workflows/reusable.yml\n"
+    )
+    assert write_text_no_symlink(workflows / "caller.yml", caller)
+    findings = [
+        (Path(f["file"]).name, f["line"], f["value"])
+        for f in scan_github_actions(tmp_path)
+        if f["rule_id"] == "SKY-D291"
+    ]
+    assert findings == [("caller.yml", 1, "default_permissions")]
+
+
+@pytest.mark.parametrize(
     ("build_permissions", "expected"),
     [("", ["contents:write"]), (_JOB_READ, [])],
 )

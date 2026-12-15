@@ -81,7 +81,9 @@ how_skylos_decides:
   - >-
     No workflow-level `permissions:` and at least one job without its own:
     one MEDIUM finding on line 1, naming those jobs. When every job
-    declares its own, nothing is reported.
+    declares its own, nothing is reported. Nor is a workflow whose only
+    trigger is `workflow_call`: it runs with its caller's token, and a
+    caller without permissions is reported in its own file.
   - >-
     Workflow-level `read-all` or `write-all` with at least one inheriting
     job: MEDIUM for `read-all`, HIGH for `write-all`.

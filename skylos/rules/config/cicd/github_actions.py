@@ -36,7 +36,10 @@ from skylos.rules.config.cicd.runner_labels import (
     runner_is_github_hosted,
     runner_may_be_self_hosted,
 )
-from skylos.rules.config.cicd.template_injection import interpolates_untrusted
+from skylos.rules.config.cicd.template_injection import (
+    interpolates_untrusted,
+    workflow_triggers,
+)
 from skylos.rules.config.cicd.workflow_references import (
     local_action_reference,
     local_workflow_reference,
@@ -1323,7 +1326,10 @@ def _scan_permissions(
     """Token scope the workflow hands out. A job's own ``permissions`` replaces
     the workflow's entirely, so a workflow-level value matters only for the
     jobs that inherit it. Missing permissions are reported once per workflow,
-    naming the jobs that run with the repository default, not again per job."""
+    naming the jobs that run with the repository default, not again per job.
+    A workflow only other workflows call runs with its caller's token, so the
+    caller's permissions decide, and a caller without them is reported where
+    it is written."""
     rule_id = "SKY-D291"
     if rule_id in ignore:
         return
@@ -1331,7 +1337,7 @@ def _scan_permissions(
     inheriting = [str(job_id) for job_id, job in _jobs(data) if "permissions" not in job]
     permissions = data.get("permissions")
     if "permissions" not in data:
-        if inheriting:
+        if inheriting and set(workflow_triggers(data)) != {"workflow_call"}:
             _add_finding(
                 findings,
                 lines,
