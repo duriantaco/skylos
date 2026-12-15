@@ -1036,11 +1036,12 @@ def setup_logger(output_file=None, *, stderr=False, log_to_stderr=False):
 def remove_unused_import(file_path, import_name, line_number, *, root_path=None):
     try:
         path = resolve_remediation_path(file_path, root_path=root_path)
-        src = path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8", newline="") as source:
+            src = source.read()
         new_code, changed = remove_unused_import_cst(src, import_name, line_number)
         if not changed:
             return False
-        path.write_text(new_code, encoding="utf-8")
+        path.write_text(new_code, encoding="utf-8", newline="")
         return True
 
     except Exception as e:
@@ -1051,11 +1052,12 @@ def remove_unused_import(file_path, import_name, line_number, *, root_path=None)
 def remove_unused_function(file_path, function_name, line_number, *, root_path=None):
     try:
         path = resolve_remediation_path(file_path, root_path=root_path)
-        src = path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8", newline="") as source:
+            src = source.read()
         new_code, changed = remove_unused_function_cst(src, function_name, line_number)
         if not changed:
             return False
-        path.write_text(new_code, encoding="utf-8")
+        path.write_text(new_code, encoding="utf-8", newline="")
         return True
 
     except Exception as e:
@@ -1070,13 +1072,14 @@ def comment_out_unused_import(
 ):
     try:
         path = resolve_remediation_path(file_path, root_path=root_path)
-        src = path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8", newline="") as source:
+            src = source.read()
         new_code, changed = comment_out_unused_import_cst(
             src, import_name, line_number, marker=marker
         )
         if not changed:
             return False
-        path.write_text(new_code, encoding="utf-8")
+        path.write_text(new_code, encoding="utf-8", newline="")
         return True
 
     except Exception as e:
@@ -1091,13 +1094,14 @@ def comment_out_unused_function(
 ):
     try:
         path = resolve_remediation_path(file_path, root_path=root_path)
-        src = path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8", newline="") as source:
+            src = source.read()
         new_code, changed = comment_out_unused_function_cst(
             src, function_name, line_number, marker=marker
         )
         if not changed:
             return False
-        path.write_text(new_code, encoding="utf-8")
+        path.write_text(new_code, encoding="utf-8", newline="")
         return True
 
     except Exception as e:
