@@ -3,6 +3,7 @@ package analyzer
 import (
 	"go/ast"
 	"go/token"
+	"strconv"
 	"strings"
 )
 
@@ -80,6 +81,32 @@ func (a *Analyzer) isXSSTainted(expr ast.Expr, ft *funcTaint) bool {
 	return a.taintedIn(expr, ft.xss, taintXSS)
 }
 
+// scopedKey names a response like exprKey, told apart by where its first name
+// is declared: the w of one handler closure is not the w of another.
+func scopedKey(expr ast.Expr) string {
+	key := exprKey(expr)
+	if root := rootIdent(expr); key != "" && root != nil && root.Obj != nil {
+		return key + "@" + strconv.Itoa(int(root.Obj.Pos()))
+	}
+	return key
+}
+
+func rootIdent(expr ast.Expr) *ast.Ident {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e
+	case *ast.ParenExpr:
+		return rootIdent(e.X)
+	case *ast.StarExpr:
+		return rootIdent(e.X)
+	case *ast.UnaryExpr:
+		return rootIdent(e.X)
+	case *ast.SelectorExpr:
+		return rootIdent(e.X)
+	}
+	return nil
+}
+
 func isContentTypeKey(expr ast.Expr) bool {
 	if text, ok := stringLiteralValue(expr); ok {
 		return strings.EqualFold(text, "content-type")
@@ -116,19 +143,19 @@ func valueIsHTML(expr ast.Expr) bool {
 func (a *Analyzer) writerKey(expr ast.Expr, ft *funcTaint) (string, bool) {
 	if call, ok := expr.(*ast.CallExpr); ok && len(call.Args) == 0 {
 		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Response" && a.frameworkOf(sel.X, ft) == "echo" {
-			return exprKey(sel.X), exprKey(sel.X) != ""
+			return scopedKey(sel.X), scopedKey(sel.X) != ""
 		}
 	}
 	if sel, ok := expr.(*ast.SelectorExpr); ok && sel.Sel.Name == "Writer" {
 		if a.frameworkOf(sel.X, ft) == "gin" {
-			return exprKey(sel.X), exprKey(sel.X) != ""
+			return scopedKey(sel.X), scopedKey(sel.X) != ""
 		}
 		if key, ok := a.writerKey(sel.X, ft); ok {
 			return key, true
 		}
 	}
 	if a.resolveType(expr, ft, 0).is("net/http", "ResponseWriter") {
-		key := exprKey(expr)
+		key := scopedKey(expr)
 		return key, key != ""
 	}
 	return "", false
@@ -147,7 +174,7 @@ func (a *Analyzer) headerOwner(expr ast.Expr, ft *funcTaint) (string, bool) {
 	if key, ok := a.writerKey(sel.X, ft); ok {
 		return key, true
 	}
-	key := exprKey(sel.X)
+	key := scopedKey(sel.X)
 	return key, key != ""
 }
 
@@ -272,16 +299,16 @@ func (a *Analyzer) recordContentType(call *ast.CallExpr, ft *funcTaint) {
 				return
 			}
 			if a.frameworkOf(sel.X, ft) == "fiber" {
-				ft.contentTypes = append(ft.contentTypes, ctWrite{key: exprKey(sel.X), pos: call.Pos(), html: htmlValue(call.Args[1])})
+				ft.contentTypes = append(ft.contentTypes, ctWrite{key: scopedKey(sel.X), pos: call.Pos(), html: htmlValue(call.Args[1])})
 			}
 		}
 	case "Header":
 		if len(call.Args) == 2 && isContentTypeKey(call.Args[0]) && a.frameworkOf(sel.X, ft) == "gin" {
-			ft.contentTypes = append(ft.contentTypes, ctWrite{key: exprKey(sel.X), pos: call.Pos(), html: htmlValue(call.Args[1])})
+			ft.contentTypes = append(ft.contentTypes, ctWrite{key: scopedKey(sel.X), pos: call.Pos(), html: htmlValue(call.Args[1])})
 		}
 	case "Type":
 		if len(call.Args) >= 1 && a.frameworkOf(sel.X, ft) == "fiber" {
-			ft.contentTypes = append(ft.contentTypes, ctWrite{key: exprKey(sel.X), pos: call.Pos(), html: htmlValue(call.Args[0])})
+			ft.contentTypes = append(ft.contentTypes, ctWrite{key: scopedKey(sel.X), pos: call.Pos(), html: htmlValue(call.Args[0])})
 		}
 	}
 }
@@ -366,7 +393,7 @@ func (a *Analyzer) checkXSS(call *ast.CallExpr, ft *funcTaint, path string) {
 				a.addFinding(call, path, "SKY-G228", "HIGH", "Cross-Site Scripting", xssResponseDetail)
 			}
 		case sel.Sel.Name == "String" && len(args) >= 2:
-			_, html := ft.contentTypeBefore(exprKey(sel.X), call.Pos())
+			_, html := ft.contentTypeBefore(scopedKey(sel.X), call.Pos())
 			if html && a.anyXSSTainted(args[1:], ft) {
 				a.addFinding(call, path, "SKY-G228", "HIGH", "Cross-Site Scripting", xssResponseDetail)
 			}
@@ -388,7 +415,7 @@ func (a *Analyzer) checkXSS(call *ast.CallExpr, ft *funcTaint, path string) {
 			if len(args) != 1 {
 				return
 			}
-			_, html := ft.contentTypeBefore(exprKey(sel.X), call.Pos())
+			_, html := ft.contentTypeBefore(scopedKey(sel.X), call.Pos())
 			if html && a.isXSSTainted(args[0], ft) {
 				a.addFinding(call, path, "SKY-G228", "HIGH", "Cross-Site Scripting", xssResponseDetail)
 			}

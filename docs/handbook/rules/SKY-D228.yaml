@@ -213,7 +213,8 @@ how_skylos_decides:
     `fmt.Fprint*`, `io.WriteString` or `w.Write` to an `http.ResponseWriter`
     is reported unless a non-HTML Content-Type was set on that writer before
     the write, or every write up to it starts with fixed text whose first
-    character is not `<` (Go then serves `text/plain`). Gin `c.Data`, Echo
+    character is not `<` (Go then serves `text/plain`). The `w` of one
+    handler closure is not the `w` of another closure in the same function. Gin `c.Data`, Echo
     `c.HTML` and `c.Blob`, and Fiber writes are reported when the content
     type is HTML. `html.EscapeString`, the `html/template` escapers,
     `url.QueryEscape`, `json.Marshal` and bluemonday policies count as
