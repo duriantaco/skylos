@@ -1254,6 +1254,19 @@ mutator, a ytt overlay, Helmfile patches, an admission policy (Kyverno,
 Gatekeeper mutation, Kubewarden, jsPolicy, a mutating webhook or admission
 policy, PodSecurityPolicy, OpenShift) or a Flux or Argo CD manifest could
 change what is applied.
+D423 reports a Dockerfile whose image starts its program as root: the image's
+stages run a `CMD` or `ENTRYPOINT`, and the last `USER` of the final stage (or
+of the earlier stage it is built from) is `root` or `0`, or there is no `USER`
+and the base image is an official language or distribution image, CUDA, a
+root distroless image or a non-chiseled .NET image, which set no user. Other
+base images, a base given by a build argument, `scratch`, and images that start
+nothing are not judged. Images that hand the program to another user are not
+reported: `gosu`, `su-exec`, `setpriv`, `runuser`, `chpst` or `su`, a
+supervisor (s6, supervisord, runit), nginx, Apache or PHP-FPM, a `--user`
+option, or a copied start script that does one of these or cannot be read.
+GitHub container actions, `.devcontainer`, test, example, sample, demo and
+documentation folders, and Dockerfiles named for development or tests stay
+quiet.
 They do not render Helm charts, query a cluster or evaluate admission policies.
 Ambiguous YAML, unsupported workload kinds and unresolved mount relationships
 remain incomplete in `analysis_summary.configuration_coverage.kubernetes`;
@@ -1275,6 +1288,7 @@ Read-only mounts can still expose sensitive data or container-runtime sockets.
 | D410 | HIGH | Kubernetes workload explicitly shares host PID, IPC or network namespace | Kubernetes YAML |
 | D411 | HIGH | Kubernetes container mounts a sensitive host directory or container-runtime socket | Kubernetes YAML |
 | D421 | LOW | Kubernetes container or init container whose container and pod `securityContext` (if any) set neither `allowPrivilegeEscalation: false` nor a non-root user, so privilege escalation stays allowed and the image's own user (often root) runs it | Kubernetes YAML |
+| D423 | LOW | Dockerfile image starts its program as root: the final stage's last `USER` is root, or it sets none over a base image known to run as root, and no start script or tool hands the program to another user | Dockerfile |
 | D422 | LOW | A hand-written `.html`/`.htm` page loads a script or stylesheet from a public CDN that never changes a published version's files (cdnjs, jsDelivr `/npm/`, unpkg, Google Hosted Libraries, code.jquery.com, BootstrapCDN) at one exact `x.y.z` version over `https`, without an `integrity` attribute. Ranges, `latest`, query strings, font and tag-manager services, first-party or relative URLs, inline scripts, page fragments, templates, generated pages, tests and vendored or build output are not reported | HTML |
 | D413 | MEDIUM | An Envoy downstream HTTP/1 listener explicitly enables `allow_chunked_length`. Review how the other proxies on this route interpret request framing. | Envoy YAML |
 | D414 | MEDIUM | A saved Terraform plan releases an S3 bucket name while a matching Route 53 CNAME survives. A delete-before-create replacement can leave a temporary gap. Run `skylos rules terraform-plan plan.json` before applying the plan. | Terraform plan JSON / AWS |

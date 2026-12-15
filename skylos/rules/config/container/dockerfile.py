@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from skylos.core.safe_cache_io import read_text_no_symlink
+from skylos.rules.config.container import image_user
 from skylos.rules.config.container.copied_paths import CopiedFolders
 from skylos.rules.config.findings import config_finding
 from skylos.security.command_guard import scan_shell_command
@@ -397,7 +398,8 @@ def scan_dockerfile_file(
     lines = text.splitlines()
     findings: list[dict[str, Any]] = []
     copied = CopiedFolders()
-    for line, instruction, body in _iter_instructions(lines):
+    instructions = list(_iter_instructions(lines))
+    for line, instruction, body in instructions:
         if instruction == "FROM":
             copied.start_stage()
         elif instruction in {"COPY", "ADD"}:
@@ -441,7 +443,43 @@ def scan_dockerfile_file(
                 body=body,
                 ignore=ignored,
             )
+    _scan_root_image(
+        findings,
+        instructions=instructions,
+        file_path=file_path,
+        root=root_path,
+        lines=lines,
+        ignore=ignored,
+    )
     return findings
+
+
+def _scan_root_image(
+    findings: list[dict[str, Any]],
+    *,
+    instructions: list[tuple[int, str, str]],
+    file_path: Path,
+    root: Path | None,
+    lines: list[str],
+    ignore: set[str],
+) -> None:
+    if image_user.RULE in ignore:
+        return
+    start = image_user.root_image_start(instructions, file_path, root)
+    if start is None or _is_inline_ignored(lines, start[0], image_user.RULE):
+        return
+    line, message = start
+    findings.append(
+        _finding(
+            rule_id=image_user.RULE,
+            name="dockerfile-image-runs-as-root",
+            message=message,
+            file=file_path,
+            line=line,
+            severity="LOW",
+            value="root user",
+        )
+    )
 
 
 def scan_dockerfiles(
