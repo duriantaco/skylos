@@ -22,6 +22,7 @@ from skylos.rules.danger.danger_web.html_responses import (
     possible_texts,
     type_is_replaced,
 )
+from skylos.rules.danger.danger_web.local_script import runs_only_in_local_script
 from skylos.rules.danger.danger_web.url_patterns import FLAG_NAMES, url_pattern_is_safe
 from skylos.rules.danger.module_namespace import (
     attribute_write_names,
@@ -1700,19 +1701,37 @@ class _XSSFlowChecker(TaintVisitor):
             return value
         return value if type_is_replaced(func, value.id) else created
 
-    def _only_unproven_html_parameters(self, html: ast.AST, scope: _Scope) -> bool:
+    def _unproven_source_status(self, html: ast.AST, scope: _Scope) -> str | None:
+        """Why no attacker input is shown to reach ``html``, or None."""
         func = scope.func
         if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            return False
-        if func.decorator_list or func.args.defaults or any(func.args.kw_defaults):
-            return False
-        if not self._uses_only_unrebound_html_parameters(html, func, scope):
-            return False
+            return None
+        if func.decorator_list:
+            return None
+        if self._only_unproven_html_parameters(html, func, scope):
+            return "unresolved_parameter"
+        sources = self._traced_caller_sources(html, func)
+        if all(map(is_operator_source, sources)) and runs_only_in_local_script(
+            func, self._tree, self.file_path, self._project_root
+        ):
+            return "local_script"
+        return None
+
+    def _traced_caller_sources(self, html: ast.AST, func: ast.AST):
         if self._caller_sources is None:
             self._caller_sources = UntrustedSourceIndex(
                 self._tree, follow_local_calls=True
             )
-        return not self._caller_sources.for_function(func).sources_in(html)
+        return self._caller_sources.for_function(func).sources_in(html)
+
+    def _only_unproven_html_parameters(
+        self, html: ast.AST, func: ast.FunctionDef | ast.AsyncFunctionDef, scope: _Scope
+    ) -> bool:
+        if func.args.defaults or any(func.args.kw_defaults):
+            return False
+        if not self._uses_only_unrebound_html_parameters(html, func, scope):
+            return False
+        return not self._traced_caller_sources(html, func)
 
     def _uses_only_unrebound_html_parameters(
         self, html: ast.AST, func: ast.FunctionDef | ast.AsyncFunctionDef, scope: _Scope
@@ -1774,9 +1793,10 @@ class _XSSFlowChecker(TaintVisitor):
                     "col": node.col_offset,
                     "symbol": self._current_symbol(),
                 }
-                if self._only_unproven_html_parameters(html, scope):
+                unproven = self._unproven_source_status(html, scope)
+                if unproven is not None:
                     finding["severity"] = "MEDIUM"
-                    finding["metadata"] = {"xss_source_status": "unresolved_parameter"}
+                    finding["metadata"] = {"xss_source_status": unproven}
                     finding["review_item"] = {
                         "kind": "unproven_source",
                         "blocking": False,

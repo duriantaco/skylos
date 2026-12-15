@@ -154,6 +154,9 @@ UNPROVEN_SOURCE_KIND = "unproven_source"
 _PATH_UNPROVEN_RULES = frozenset({"SKY-D215", "SKY-D324", "SKY-D325"})
 # A variable URL sent to an HTTP client or redirect without traced request input.
 _PATTERN_UNPROVEN_RULES = frozenset({"SKY-D216", "SKY-D230"})
+# HTML from a helper's own parameters, or from a command line script that can
+# only read its arguments and local files.
+_XSS_UNPROVEN_STATUSES = frozenset({"unresolved_parameter", "local_script"})
 # A YAML loader proven safe in its own file, in a project too large for the
 # whole-project proof (see skylos.rules.danger.calls).
 YAML_PROJECT_TOO_LARGE = "project_too_large"
@@ -180,7 +183,8 @@ def is_unproven_source_review(finding):
     * a pattern SSRF or redirect finding (SKY-D216/D230) with a variable URL
       and no traced request source;
     * HTML assembled from Python parameters (SKY-D228) with no traced
-      untrusted argument from a caller;
+      untrusted argument from a caller, or by a command line script that can
+      only read its arguments and local files;
     * a shell command, path or URL (SKY-D212/D215/D216) whose only source is
       the script's own command-line arguments, which its operator chooses;
     * a Rust command or path (SKY-D212/D215) whose only inputs are environment
@@ -234,7 +238,7 @@ def is_unproven_source_review(finding):
         return metadata.get("yaml_loader_proof") == YAML_PROJECT_TOO_LARGE
     if rule == "SKY-D228":
         return (
-            metadata.get("xss_source_status") == "unresolved_parameter"
+            metadata.get("xss_source_status") in _XSS_UNPROVEN_STATUSES
             and not finding.get("security_evidence")
             and not metadata.get("security_evidence")
         )

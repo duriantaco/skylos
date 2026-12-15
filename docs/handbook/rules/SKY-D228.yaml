@@ -4,14 +4,15 @@ family: security
 severity: HIGH
 severity_note: >-
   In Python, HTML built only from unchanged parameter names in a plain
-  helper is a MEDIUM review item when the parameter sources are unresolved.
-  A value traced from a request still reports at HIGH.
+  helper is a MEDIUM review item when the parameter sources are unresolved,
+  and so is HTML from a command line script that can only read its arguments
+  and local files. A value traced from a request still reports at HIGH.
 languages: [Python, TypeScript/JavaScript, Go, PHP, C#, Rust]
 gate:
   full: counted
   note: >-
-    Python review items with only unresolved parameters stay in the
-    report and outside gate counts.
+    These Python review items stay in the report, outside the default list
+    and outside gate counts.
 cwe: [CWE-79]
 
 what_it_is: >-
@@ -177,6 +178,14 @@ how_skylos_decides:
     MEDIUM review only when each interpolated value is an unchanged parameter
     name and Skylos traces no request or other untrusted source to the HTML.
   - >-
+    Python: a function in a command line script gets the same review when
+    nobody but the person running the script can feed it. The script needs an
+    `if __name__ == "__main__":` block, may import only standard library
+    modules that cannot open a connection, a database or another program, and
+    may not read standard input or web server variables. Every call of the
+    function has to start in that script, and no other program file in the
+    project may import or launch it. Otherwise the finding stays HIGH.
+  - >-
     Python: tracks where each value lands in the HTML: element text needs
     `<`, `>` and `&` escaped, a quoted attribute also needs quotes escaped,
     and a link (`href`, `action`) also needs a safe scheme. `html.escape()`,
@@ -184,7 +193,9 @@ how_skylos_decides:
     `bleach.clean()` only makes text safe. An escaped value in an
     `onclick`, a `style` attribute, a `<script>` block or an unquoted
     attribute is still reported. Numbers from `int()`, `len()` and similar
-    are clean.
+    are clean. Base64, Base32 and hex text is safe in element text, quoted
+    attributes and links, also after `.decode()` with an ASCII-compatible
+    codec.
   - >-
     TypeScript and JavaScript: inside an Express, Fastify, Hapi, Koa,
     NestJS, Next.js or Remix handler, reports request data sent with
