@@ -4852,6 +4852,10 @@ def _private_key_material(file_lines, line_number, match, *, test_code=False) ->
         # One real-looking line, then ``...``: an excerpt of a key in a test
         # or a doc, which cannot be used (W3 R3: caddy admin_test.go).
         return "documentation"
+    if secret_shapes.private_key_body_is_too_short(
+        line, match.start(), match.end(), following
+    ):
+        return "documentation"
     if (
         material == "key"
         and test_code

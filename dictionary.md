@@ -1756,7 +1756,9 @@ under `static/` or `public/`) are skipped like other generated files and
 named in the scan's skip line. A private-key header in prose, markup or
 before a placeholder (`<code>-----BEGIN RSA PRIVATE KEY-----</code>`,
 `\n...\n`) is not a key, nor is a key body cut short by an elision line
-(`...`, `…`, `[...]`, `<snip>`); PKCS#8 (`-----BEGIN PRIVATE KEY-----`), encrypted PKCS#8 and
+(`...`, `…`, `[...]`, `<snip>`) or one written out in full with fewer than 43
+base64 characters (32 bytes, less than any key in use); a body that is joined
+or interpolated stays reported. PKCS#8 (`-----BEGIN PRIVATE KEY-----`), encrypted PKCS#8 and
 OpenPGP private keys are reported when key data follows the header.
 Provider-shaped tokens (AWS, GitHub, GitLab, Slack, Stripe, Google,
 SendGrid, Twilio) are never filtered by these shapes.

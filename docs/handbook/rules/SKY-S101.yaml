@@ -100,6 +100,11 @@ how_skylos_decides:
     start or a non-alphanumeric character, and not followed by a letter. It
     also skips the example keys AWS and Slack publish in their docs.
   - >-
+    Skips a private-key block whose whole body is written in the file and has
+    fewer than 43 base64 characters, which is less than 32 bytes and shorter
+    than any key in use. A body that continues in a variable or another
+    string is reported.
+  - >-
     Then looks for generic secrets: a value assigned to a name containing
     `api_key`, `token`, `secret`, `password`, `credential` and similar, or a
     bare value of 32 or more characters that mixes upper-case letters,

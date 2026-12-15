@@ -1928,6 +1928,54 @@ def private_key_body(line: str, header_end: int, following: list[str]) -> str:
     return "".join(body)
 
 
+# No private key in use is shorter than 32 bytes, 43 base64 characters,
+# before its container adds more (an Ed25519 key in PKCS#8 has 64).
+_MIN_KEY_BODY_CHARACTERS = 43
+_BASE64_TEXT_RE = re.compile(r"[A-Za-z0-9+/=\s]*")
+_LITERAL_QUOTES = "'\"`"
+# A literal that ends an argument or a statement is not joined to more text.
+_LITERAL_END_RE = re.compile(r"\s*\)\s*(?:$|[;,)\].](?!\s*(?:join|concat|format)\b))|\s*;")
+
+
+def private_key_body_is_too_short(
+    line: str, header_start: int, header_end: int, following: list[str]
+) -> bool:
+    """The whole key body is written out after the header and is too short to
+    be a key: plain base64 up to the ``-----END`` line, or the rest of a
+    string literal that stops in words (``...\\nb3BlbnNz cut off here``).
+
+    A body with interpolation or string joins can be longer than it looks,
+    and so can one the literal only starts; neither is judged."""
+    text = line[header_end:] + "".join(
+        "\n" + part.rstrip("\n") for part in following[:_MAX_PEM_BODY_LINES]
+    )
+    body, footer, _rest = text.partition("-----END")
+    if footer:
+        body = _PEM_BODY_SPLIT_RE.sub(" ", body)
+        return _is_short_base64(body) and bool(body.strip())
+    return _literal_stops_in_words(line, header_start, header_end)
+
+
+def _is_short_base64(body: str) -> bool:
+    return (
+        _BASE64_TEXT_RE.fullmatch(body) is not None
+        and len("".join(body.split())) < _MIN_KEY_BODY_CHARACTERS
+    )
+
+
+def _literal_stops_in_words(line: str, header_start: int, header_end: int) -> bool:
+    quote = line[header_start - 1 : header_start]
+    if not quote or quote not in _LITERAL_QUOTES:
+        return False
+    end = line.find(quote, header_end)
+    if end < 0 or not _LITERAL_END_RE.match(line, end + 1):
+        return False
+    body = _PEM_BODY_SPLIT_RE.sub("\n", line[header_end:end]).strip()
+    return _is_short_base64(body) and any(
+        len(part.split()) > 2 for part in body.splitlines()
+    )
+
+
 def private_key_header_material(
     line: str, header_end: int, following: list[str]
 ) -> str:
