@@ -358,6 +358,7 @@ func (a *Analyzer) finishPackageAnalysis(u *pkgUnit) {
 	a.literalTaint = make(map[*ast.CompositeLit]*funcTaint)
 	a.binaryTaint = make(map[*ast.BinaryExpr]*funcTaint)
 	a.funcScopes = u.scopes
+	a.unit = u
 
 	metadata := map[*ast.File]guardFileFacts{}
 	shared := a.sharedPackageTables(u)

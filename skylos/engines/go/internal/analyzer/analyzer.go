@@ -76,6 +76,9 @@ type Analyzer struct {
 	// the current file is test-support code (see isTestSupportFile)
 	testSupport             bool
 	protobufDescriptorCalls map[*ast.CallExpr]bool
+	// the file being analysed and its package, every build variant included
+	file *ast.File
+	unit *pkgUnit
 	// declarations of the current file's package directory
 	facts    *pkgFacts
 	dirFiles map[string][]string
@@ -171,6 +174,7 @@ func isPathWithinRoot(root, path string) bool {
 }
 
 func (a *Analyzer) analyzeParsedFile(file *ast.File, path string) {
+	a.file = file
 	a.imports = fileImports(file)
 	a.testSupport = a.isTestSupportFile(file)
 	a.protobufDescriptorCalls = a.generatedProtobufDescriptorCalls(file, path)

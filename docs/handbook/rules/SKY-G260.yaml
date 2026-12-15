@@ -78,6 +78,13 @@ how_skylos_decides:
     it, alone or inside another value, or assigns it to a struct field or
     an index.
   - >-
+    Also reports the cancel function of `context.WithCancel`,
+    `WithTimeout` and `WithDeadline` when it is discarded with `_`, or kept
+    in a variable that is never called, returned, passed on or captured. A
+    cancel function stored in a struct field or a package variable is kept
+    for a later call, so it is not reported, unless nothing in the package
+    reads that variable.
+  - >-
     Reports MEDIUM on the line of the open call for each handle that is not
     handled. Whether `Close` runs on every path, or its error is checked, is
     not examined.
@@ -87,6 +94,8 @@ source_refs:
     symbol: "func (a *Analyzer) checkUnclosedResource("
   - path: skylos/engines/go/internal/analyzer/analyzer.go
     symbol: "var openFuncs = map[string]map[string]bool{"
+  - path: skylos/engines/go/internal/analyzer/cancel_leaks.go
+    symbol: "func (a *Analyzer) checkLeakedContextCancel("
 
 fix:
   explanation: >-
