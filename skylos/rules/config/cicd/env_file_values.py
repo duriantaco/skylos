@@ -10,17 +10,22 @@ their choice. A value is fixed when every expansion in it is:
   workflow override ``GITHUB_*`` or ``RUNNER_*`` names. Branch, ref and actor
   variables (``GITHUB_HEAD_REF``, ``GITHUB_REF_NAME``) are not fixed: whoever
   opens a pull request chooses them;
-* a variable the block itself sets, unconditionally and before any use, and
-  whose every assignment in the block is fixed. A variable the block does
-  not set first may be inherited from an earlier step or a caller, so it is
-  not fixed; nor is one that ``read``, ``for`` or ``printf -v`` binds;
+* a variable the block itself sets before any use, and whose every assignment
+  in the block is fixed. Setting it in every branch of an ``if ... else``
+  counts. A variable the block does not set first may be inherited from an
+  earlier step or a caller, so it is not fixed; nor is one that ``read``,
+  ``for`` or ``printf -v`` binds;
+* a variable of the step's own ``env:`` whose value is text, a repository
+  secret or variable, or a runner fact. A job or workflow ``env:`` value can
+  be replaced by an earlier step;
 * the exit status ``$?``, the shell's process ids, a length ``${#NAME}`` or
   arithmetic ``$((...))``, which are numbers;
 * the output of ``dirname``, ``basename`` or ``mktemp`` over fixed
-  arguments.
+  arguments, and of the random generators ``openssl rand`` and ``uuidgen``.
 
 A ``${{ ... }}`` expression is replaced before the shell runs, so quoting
-does not hold it: text that contains one is not fixed.
+does not hold it: text that contains one is not fixed, unless the expression
+yields only secrets, repository variables, runner facts and literals.
 
 A block that runs ``eval``, ``source``, ``.`` or declares a name reference
 can set any variable, so nothing in it is proven fixed.
@@ -31,8 +36,15 @@ from __future__ import annotations
 import re
 import shlex
 from dataclasses import dataclass, field
+from typing import Any
 
 from skylos.rules.config.cicd import shell_text
+from skylos.rules.config.cicd.actions_expressions import (
+    ExpressionError,
+    flowing_references,
+    parse_expression,
+    template_spans,
+)
 from skylos.rules.config.cicd.shell_text import closing, quote_end, statements
 
 RUNNER_FACT_VARIABLES = frozenset(
@@ -65,38 +77,65 @@ RUNNER_FACT_VARIABLES = frozenset(
         "RUNNER_TOOL_CACHE",
     }
 )
-_FIXED_OUTPUT_COMMANDS = frozenset({"basename", "dirname", "mktemp"})
+# What only the repository's maintainers or the runner can set.
+_FIXED_CONTEXTS = (
+    "secrets.*",
+    "vars.*",
+    "github.action_path",
+    "github.api_url",
+    "github.event_name",
+    "github.job",
+    "github.repository",
+    "github.run_attempt",
+    "github.run_id",
+    "github.run_number",
+    "github.server_url",
+    "github.sha",
+    "github.token",
+    "github.workspace",
+    "runner.arch",
+    "runner.os",
+    "runner.temp",
+    "runner.tool_cache",
+)
+_FIXED_OUTPUT_COMMANDS = frozenset(
+    {"basename", "dirname", "mktemp", "openssl", "uuidgen"}
+)
 _NUMERIC_SPECIALS = frozenset("?$!#")
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ASSIGNMENT_WORD_RE = re.compile(r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\+?=")
 _REFERENCE_RE = re.compile(r"\$\{?[#!]?(?P<name>[A-Za-z_][A-Za-z0-9_]*)")
-_KEYWORD_DEPTH = {
-    "if": 1,
-    "case": 1,
-    "while": 1,
-    "until": 1,
-    "for": 1,
-    "select": 1,
-    "{": 1,
-    "fi": -1,
-    "esac": -1,
-    "done": -1,
-    "}": -1,
-    "then": 0,
-    "do": 0,
-    "else": 0,
-    "elif": 0,
-    "!": 0,
+_CLOSING_KEYWORDS = {
+    "if": "fi",
+    "case": "esac",
+    "while": "done",
+    "until": "done",
+    "for": "done",
+    "select": "done",
+    "{": "}",
 }
+_BRANCH_KEYWORDS = frozenset({"then", "elif", "else"})
+_KEYWORDS = (
+    _BRANCH_KEYWORDS
+    | {"do", "!"}
+    | set(_CLOSING_KEYWORDS)
+    | set(_CLOSING_KEYWORDS.values())
+)
 _FUNCTION_RE = re.compile(
-    r"^(?:function\s+[A-Za-z_][\w-]*(?:\s*\(\s*\))?|[A-Za-z_][\w-]*\s*\(\s*\))\s*"
+    r"^(?:function\s+(?P<word>[A-Za-z_][\w-]*)(?:\s*\(\s*\))?"
+    r"|(?P<name>[A-Za-z_][\w-]*)\s*\(\s*\))\s*"
 )
 _DECLARATION_WORDS = frozenset({"export", "local", "readonly", "declare", "typeset"})
 _OPAQUE_WORDS = frozenset({"eval", "source", "."})
 _BINDING_WORDS = frozenset({"read", "mapfile", "readarray", "getopts"})
 _LOOP_WORDS = frozenset({"for", "select"})
 _UNCONDITIONAL_CONNECTORS = frozenset({"", ";"})
+_SUBSHELL_CONNECTORS = frozenset({"|", "&"})
 _ECHO_RE = re.compile(r"^echo(?:\s+-[neE]+)*(?:\s+(?P<args>.*))?$", re.DOTALL)
+_GROUP_WRITE_RE = re.compile(
+    r"^\s*(?P<opening>\{\s+(?P<body>.*;)\s*)?\}\s*(?:>>?|\|\s*tee(?:\s+-a)?)\s*"
+    r"[\"']?\$\{?GITHUB_(?:ENV|PATH)\}?[\"']?\s*$"
+)
 
 
 class _Opaque(Exception):
@@ -110,9 +149,17 @@ def _command_is_fixed(command: str, fixed: frozenset[str]) -> bool:
         words = shlex.split(command, posix=True)
     except ValueError:
         return False
-    if not words or words[0] not in _FIXED_OUTPUT_COMMANDS:
+    if not words or not _prints_fixed_output(words):
         return False
     return is_fixed_text(command[command.find(words[0]) + len(words[0]) :], fixed)
+
+
+def _prints_fixed_output(words: list[str]) -> bool:
+    """Whether a command's output depends on its arguments and the machine
+    alone, never on a file's contents."""
+    if words[0] == "openssl":
+        return words[1:2] == ["rand"]
+    return words[0] in _FIXED_OUTPUT_COMMANDS
 
 
 def _parameter_is_fixed(body: str, fixed: frozenset[str]) -> bool:
@@ -198,29 +245,72 @@ def is_fixed_text(text: str, fixed: frozenset[str]) -> bool:
 
 
 @dataclass
+class _Compound:
+    """An open ``if``, loop, ``case`` or ``{`` group. ``before`` and ``ends``
+    hold the variables certainly set ahead of it and at the end of each of
+    its finished branches."""
+
+    keyword: str
+    certain: bool
+    before: frozenset[str]
+    ends: list[frozenset[str]] = field(default_factory=list)
+    has_else: bool = False
+
+
+@dataclass
 class _Block:
     values: dict[str, list[str]] = field(default_factory=dict)
     bound: set[str] = field(default_factory=set)
-    seeds: dict[str, tuple[int, int]] = field(default_factory=dict)
-    references: dict[str, tuple[int, int]] = field(default_factory=dict)
-    depth: int = 0
+    # Variables certainly set at this point, and those read while they were not.
+    assigned: frozenset[str] = frozenset()
+    inherited: set[str] = field(default_factory=set)
+    compounds: list[_Compound] = field(default_factory=list)
+    before_last: frozenset[str] = frozenset()
 
 
-def _leading_keywords(words: list[str], block: _Block) -> list[str]:
-    """Drop and apply the reserved words that open or close compound
+def _open_compound(keyword: str, connector: str, block: _Block) -> None:
+    certain = keyword == "if" and connector in _UNCONDITIONAL_CONNECTORS
+    block.compounds.append(_Compound(keyword, certain, block.assigned))
+
+
+def _enter_branch(keyword: str, block: _Block) -> None:
+    if not block.compounds:
+        raise _Opaque
+    compound = block.compounds[-1]
+    if keyword != "then":
+        compound.ends.append(block.assigned)
+        compound.has_else |= keyword == "else"
+    block.assigned = compound.before
+
+
+def _close_compound(keyword: str, block: _Block) -> None:
+    if not block.compounds:
+        raise _Opaque
+    compound = block.compounds.pop()
+    if _CLOSING_KEYWORDS[compound.keyword] != keyword:
+        raise _Opaque
+    after = compound.before
+    if compound.certain and compound.has_else:
+        after = block.assigned.intersection(*compound.ends)
+    block.assigned = after
+    block.before_last = compound.before
+
+
+def _leading_keywords(words: list[str], connector: str, block: _Block) -> list[str]:
+    """Drop and apply the reserved words that open, divide or close compound
     commands; return the remaining words."""
     rest = list(words)
-    while rest:
-        word = rest[0]
-        if word in _KEYWORD_DEPTH:
-            block.depth += _KEYWORD_DEPTH[word]
-            if block.depth < 0:
-                raise _Opaque
-            rest.pop(0)
-            if word in _LOOP_WORDS and rest:
-                block.bound.add(rest.pop(0))
-            continue
-        return rest
+    while rest and rest[0] in _KEYWORDS:
+        word = rest.pop(0)
+        if word in _CLOSING_KEYWORDS:
+            _open_compound(word, connector, block)
+        elif word in _BRANCH_KEYWORDS:
+            _enter_branch(word, block)
+            connector = ""
+        elif word not in {"do", "!"}:
+            _close_compound(word, block)
+        if word in _LOOP_WORDS and rest:
+            block.bound.add(rest.pop(0))
     return rest
 
 
@@ -232,7 +322,10 @@ def _record_values(words: list[str], block: _Block) -> int:
         match = _ASSIGNMENT_WORD_RE.match(word)
         if match is None:
             continue
-        block.values.setdefault(match.group("name"), []).append(word[match.end() :])
+        name = match.group("name")
+        block.values.setdefault(name, []).append(word[match.end() :])
+        if word[: match.end()].endswith("+=") and name not in block.assigned:
+            block.inherited.add(name)
         if position == leading:
             leading += 1
     return leading
@@ -264,64 +357,98 @@ def _bind_command(words: list[str], block: _Block) -> None:
 
 
 def _without_function_header(text: str) -> str:
-    """``name() { body`` or ``function name { body``: the body part."""
+    """``name() { body`` or ``function name { body``: the body part. A block
+    that gives a trusted command a new meaning proves nothing."""
     stripped = text.strip()
     function = _FUNCTION_RE.match(stripped)
-    return stripped[function.end() :] if function is not None else text
+    if function is None:
+        return text
+    if (function.group("word") or function.group("name")) in _FIXED_OUTPUT_COMMANDS:
+        raise _Opaque
+    return stripped[function.end() :]
 
 
-def _seeds_variables(connector: str, words: list[str], leading: int, block) -> bool:
-    """A statement of plain assignments that runs on every pass through the
-    block: at its top level, first on its line or after ``;``."""
-    return (
-        0 < leading == len(words)
-        and block.depth == 0
-        and connector in _UNCONDITIONAL_CONNECTORS
+def _certainly_runs(connector: str, block: _Block) -> bool:
+    """A statement that runs on every pass through its branch: first on its
+    line or after ``;``, and outside loops, ``case`` and functions."""
+    return connector in _UNCONDITIONAL_CONNECTORS and all(
+        compound.certain for compound in block.compounds
     )
 
 
-def _read_statement(
-    connector: str, text: str, place: tuple[int, int], block: _Block
-) -> None:
-    words = _leading_keywords(shell_text.words(_without_function_header(text)), block)
+def _read_statement(connector: str, text: str, block: _Block) -> None:
+    if connector in _SUBSHELL_CONNECTORS:
+        # The command before ``|`` or ``&`` ran in a subshell.
+        block.assigned &= block.before_last
+    block.before_last = block.assigned
+    body = _without_function_header(text)
+    words = _leading_keywords(shell_text.words(body), connector, block)
+    references = {match.group("name") for match in _REFERENCE_RE.finditer(text)}
+    block.inherited |= references - block.assigned
     words = _command_words(words)
     leading = _record_values(words, block)
     _bind_command(words[leading:], block)
-    if _seeds_variables(connector, words, leading, block):
-        for word in words:
-            block.seeds.setdefault(_ASSIGNMENT_WORD_RE.match(word).group("name"), place)
+    if 0 < leading == len(words) and _certainly_runs(connector, block):
+        block.assigned |= {_ASSIGNMENT_WORD_RE.match(word).group("name") for word in words}
 
 
 def _read_block(run: str) -> _Block | None:
     block = _Block()
     try:
-        for number, line in enumerate(shell_text.logical_lines(run)):
-            for match in _REFERENCE_RE.finditer(line):
-                block.references.setdefault(
-                    match.group("name"), (number, match.start())
-                )
-            offset = 0
+        for line in shell_text.logical_lines(run):
             for connector, text in statements(line):
-                offset = line.find(text, offset) + len(text)
-                _read_statement(connector, text, (number, offset), block)
+                _read_statement(connector, text, block)
     except _Opaque:
         return None
     return block
 
 
-def fixed_variables(run: str) -> frozenset[str] | None:
+def with_fixed_expressions(text: str) -> str:
+    """``text`` with every ``${{ ... }}`` that yields only fixed values
+    replaced by plain text."""
+    parts = []
+    position = 0
+    for expression, start, end in template_spans(text):
+        if not _expression_is_fixed(expression):
+            continue
+        parts.extend((text[position:start], "fixed"))
+        position = end
+    return "".join(parts) + text[position:]
+
+
+def _expression_is_fixed(expression: str) -> bool:
+    try:
+        references = flowing_references(parse_expression(expression))
+    except (ExpressionError, RecursionError):
+        return False
+    return all(
+        any(reference.is_exactly(context) for context in _FIXED_CONTEXTS)
+        for reference in references
+    )
+
+
+def fixed_environment(env: Any) -> frozenset[str]:
+    """Names in a step's own ``env:`` whose value no outsider can choose."""
+    if not isinstance(env, dict):
+        return frozenset()
+    return frozenset(
+        str(name)
+        for name, value in env.items()
+        if "${{" not in with_fixed_expressions(str(value))
+    )
+
+
+def fixed_variables(
+    run: str, environment: frozenset[str] = frozenset()
+) -> frozenset[str] | None:
     """Names whose value in this bash block is fixed, or None when the
-    block's variables cannot be read from its text."""
+    block's variables cannot be read from its text. ``environment`` holds the
+    fixed names the step starts with."""
     block = _read_block(run)
     if block is None:
         return None
-    unset = (len(run) + 1, 0)
-    seeded = {
-        name
-        for name, place in block.seeds.items()
-        if block.references.get(name, unset) >= place
-    }
-    fixed = (seeded | RUNNER_FACT_VARIABLES) - block.bound
+    set_first = set(block.values) - block.inherited
+    fixed = (set_first | environment | RUNNER_FACT_VARIABLES) - block.bound
     while True:
         frozen = frozenset(fixed)
         unfixed = {
@@ -347,3 +474,43 @@ def echo_writes_fixed_text(command: str, fixed: frozenset[str] | None) -> bool:
     if match is None or connector == "|":
         return False
     return is_fixed_text(match.group("args") or "", fixed)
+
+
+def group_writes_fixed_text(lines: list[str], fixed: frozenset[str] | None) -> bool:
+    """``{ echo ...; echo ...; } >> "$GITHUB_ENV"``: the group closed on the
+    last of ``lines`` only echoes fixed text."""
+    close = _GROUP_WRITE_RE.match(lines[-1])
+    if fixed is None or close is None:
+        return False
+    if close.group("opening") is not None:
+        body = [close.group("body")]
+    else:
+        body = _group_lines(lines[:-1])
+    if not body:
+        return False
+    commands = [
+        (connector, text.strip())
+        for line in shell_text.logical_lines("\n".join(body))
+        for connector, text in statements(line)
+        if text.strip()
+    ]
+    return bool(commands) and all(
+        connector != "|"
+        and (match := _ECHO_RE.match(text)) is not None
+        and is_fixed_text(match.group("args") or "", fixed)
+        for connector, text in commands
+    )
+
+
+def _group_lines(lines: list[str]) -> list[str]:
+    """The lines after the ``{`` that opens the group ending after ``lines``."""
+    depth = 0
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index].strip()
+        if line.startswith("}"):
+            depth += 1
+        elif line.endswith("{"):
+            if depth == 0:
+                return lines[index + 1 :] if line == "{" else []
+            depth -= 1
+    return []

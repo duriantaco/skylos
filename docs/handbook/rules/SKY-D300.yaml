@@ -92,13 +92,22 @@ how_skylos_decides:
     hold the runner's own paths and run facts (`$RUNNER_TEMP`,
     `$GITHUB_ACTION_PATH`, `$GITHUB_WORKSPACE`, `$GITHUB_SHA`, but not
     `GITHUB_HEAD_REF`, `GITHUB_REF` or `GITHUB_ACTOR`); variables the block
-    sets unconditionally before any use and only from fixed values; `$?`,
-    `${#NAME}` and `$((...))`; and `dirname`, `basename` or `mktemp` over
-    fixed arguments. A variable the block does not set first may come from
-    an earlier step or a caller, so it is not fixed. A block that runs
-    `eval`, `source` or `.`, or declares a name reference, proves nothing.
-    Everything else is reported: command output, `read` or `for` variables,
-    `${{ }}` expressions (even in single quotes), `printf` and heredocs.
+    sets before any use and only from fixed values, where every branch of an
+    `if … else` setting it counts; `$?`, `${#NAME}` and `$((...))`;
+    `dirname`, `basename` or `mktemp` over fixed arguments; and the random
+    generators `openssl rand` and `uuidgen`. A variable the block does not
+    set first may come from an earlier step or a caller, so it is not fixed.
+    A block that runs `eval`, `source` or `.`, or declares a name reference,
+    proves nothing. A `{ …; } >> "$GITHUB_ENV"` group is accepted when it
+    holds only such `echo` commands.
+  - >-
+    A `${{ }}` expression is fixed when it can only yield text, a secret
+    (`secrets.NAME`), a repository variable (`vars.NAME`) or a runner fact
+    such as `runner.temp` or `github.run_id`. A variable in the step's own
+    `env:` with such a value is fixed too. A job or workflow `env:` value is
+    not, because an earlier step can replace it. Everything else is
+    reported: command output, `read` or `for` variables, event fields,
+    branch and tag names, inputs, step outputs, `printf` and heredocs.
   - >-
     Reports one MEDIUM finding per file. It is placed on the first line of
     the file that starts with `run:` (after spaces), which is not always the

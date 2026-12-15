@@ -14,7 +14,10 @@ from typing import Any
 from skylos.core.safe_cache_io import read_project_text_no_symlink, read_text_no_symlink
 from skylos.rules.config.cicd.env_file_values import (
     echo_writes_fixed_text,
+    fixed_environment,
     fixed_variables,
+    group_writes_fixed_text,
+    with_fixed_expressions,
 )
 from skylos.rules.config.cicd.forge_workflow_paths import compatible_workflow_platform
 from skylos.rules.config.cicd.install_scripts import (
@@ -2504,6 +2507,17 @@ def _run_line_writes_env_unsafely(
     return not echo_writes_fixed_text(stripped, fixed)
 
 
+def _run_writes_env_unsafely(run: str, posix: bool, step: dict[str, Any]) -> bool:
+    run = with_fixed_expressions(run)
+    fixed = fixed_variables(run, fixed_environment(step.get("env"))) if posix else None
+    lines = run.splitlines()
+    return any(
+        _run_line_writes_env_unsafely(line, fixed)
+        and not group_writes_fixed_text(lines[: index + 1], fixed)
+        for index, line in enumerate(lines)
+    )
+
+
 def _posix_run_step(job: dict[str, Any] | None, step: dict[str, Any], data) -> bool:
     """A bash or sh run step: an explicit POSIX shell, or a Linux or macOS
     job with no other default shell."""
@@ -2536,10 +2550,7 @@ def _scan_github_env_writes(
         if not isinstance(run_body, str):
             continue
         job = data["jobs"][step_path[1]] if is_workflow else None
-        fixed = fixed_variables(run_body) if _posix_run_step(job, step, data) else None
-        if any(
-            _run_line_writes_env_unsafely(line, fixed) for line in run_body.splitlines()
-        ):
+        if _run_writes_env_unsafely(run_body, _posix_run_step(job, step, data), step):
             _add_finding(
                 findings,
                 lines,
