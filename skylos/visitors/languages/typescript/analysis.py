@@ -2326,11 +2326,16 @@ def discover_ts_build_aliases(
 ):
     """Jest ``moduleNameMapper`` entries and Angular ``fileReplacements``.
 
-    Returns ``(jest_mappings, file_replacements)``; see build_configs.
+    Returns ``(module_mappings, file_replacements)``; see build_configs. The
+    mappings include modules that a bundler config swaps for a project file.
     """
     if not project_root:
         return [], []
-    from .build_configs import load_angular_workspace, load_jest_configs
+    from .build_configs import (
+        bundler_module_mappings,
+        load_angular_workspace,
+        load_jest_configs,
+    )
 
     exclude_root = _resolve_exclude_root(files, project_root)
     ts_files = _analysed_ts_files(files, exclude_folders, exclude_root)
@@ -2351,6 +2356,7 @@ def discover_ts_build_aliases(
                 for pair in workspace.file_replacements
                 if pair[0] in ts_files and pair[1] in ts_files
             )
+    mappings.extend(bundler_module_mappings(ts_files, str(project_root)))
     return mappings, list(dict.fromkeys(replacements))
 
 

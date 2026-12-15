@@ -90,6 +90,26 @@ _CONF_TOOL_EVIDENCE = {
     "wdio": (("webdriverio",), ("@wdio/",), ("wdio",)),
     "nightwatch": (("nightwatch",), (), ("nightwatch",)),
 }
+# ``preview/vite.preview.config.ts`` or ``build/webpack.prod.config.js``: a config
+# a command names with ``--config``, kept outside the package root. The values are
+# the packages that bring the tool.
+_NESTED_CONFIG_PACKAGES = {
+    "vite": ("vite",),
+    "vitest": ("vitest",),
+    "webpack": ("webpack", "webpack-cli"),
+    "rollup": ("rollup",),
+    "rspack": ("@rspack/core", "@rspack/cli"),
+    "rsbuild": ("@rsbuild/core",),
+    "tsup": ("tsup",),
+    "jest": ("jest",),
+    "playwright": ("@playwright/test", "playwright"),
+    "cypress": ("cypress",),
+}
+_NESTED_CONFIG_RE = re.compile(
+    r"^(" + "|".join(_NESTED_CONFIG_PACKAGES) + r")(?:[.-][\w-]+)*\.config\.(?:"
+    + "|".join(_CONFIG_EXTENSIONS)
+    + r")$"
+)
 CONF_TOOL_NAMED_EXPORTS = frozenset({"config"})
 _STORYBOOK_CONFIG_RE = re.compile(
     r"^(?:main|preview|manager|config|addons|presets|middleware|webpack\.config)"
@@ -443,7 +463,8 @@ def is_jest_manual_mock(path: str | os.PathLike[str]) -> bool:
 
 
 def is_package_tool_config(path: str | os.PathLike[str]) -> bool:
-    """``<tool>.config.<ext>`` in a package root, or a Turborepo generator."""
+    """``<tool>.config.<ext>`` in a package root or, for a tool the package
+    installs, in any folder of it; or a Turborepo generator."""
     absolute = _normalized(path)
     normalized = absolute.replace(os.sep, "/")
     if normalized.endswith(_TURBO_GENERATOR_SUFFIXES):
@@ -451,7 +472,12 @@ def is_package_tool_config(path: str | os.PathLike[str]) -> bool:
     basename = os.path.basename(absolute)
     if not _TOOL_CONFIG_RE.match(basename):
         return False
-    return _package_data(os.path.dirname(absolute)) is not None
+    if _package_data(os.path.dirname(absolute)) is not None:
+        return True
+    nested = _NESTED_CONFIG_RE.match(basename)
+    return nested is not None and depends_on_any(
+        absolute, packages=_NESTED_CONFIG_PACKAGES[nested.group(1)]
+    )
 
 
 def _package_script_runs(path: str, binaries) -> bool:
