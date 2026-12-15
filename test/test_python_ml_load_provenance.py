@@ -32,7 +32,6 @@ def _rows(root: Path, files: dict, rule: str):
         {"requirements.txt": "torch==2.7.1\nnumpy\n"},
         {"pyproject.toml": "[project]\nname='x'\ndependencies=['torch>=2.8,<3']\n"},
         {"pyproject.toml": "[tool.poetry.dependencies]\ntorch='^2.6'\n"},
-        {"pyproject.toml": "[dependency-groups]\ntrain=['torch~=2.6.0']\n"},
     ],
 )
 def test_torch_load_keeps_quiet_when_declared_torch_loads_weights_only(tmp_path, manifest):
@@ -147,8 +146,8 @@ OWN_CACHE = (
     ],
     ids=["module-cache", "function-cache", "torch-checkpoint", "joblib-model"],
 )
-def test_loading_a_file_the_same_code_saves_is_quiet(tmp_path, code):
-    assert _rows(tmp_path, {"app.py": code}, "SKY-D265") == []
+def test_loading_a_preexisting_file_still_reports(tmp_path, code):
+    assert _rows(tmp_path, {"app.py": code}, "SKY-D265") != []
 
 
 @pytest.mark.parametrize(
@@ -222,3 +221,137 @@ def test_paths_that_can_still_name_a_hub_repo_report(tmp_path, reference):
 def test_hub_repo_with_remote_code_stays_high(tmp_path):
     code = HUB + "def load():\n    return AutoTokenizer.from_pretrained('org/model', trust_remote_code=True)\n"
     assert _rows(tmp_path, {"app.py": code}, "SKY-D213") == [("app.py", 6, "HIGH")]
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        {"requirements.txt": "torch>=2.6; sys_platform == 'win32'\n"},
+        {"requirements.txt": "-c exact.txt\n", "exact.txt": "torch==2.7\n"},
+        {"other-project/requirements.txt": "torch==2.7\n"},
+        {"pyproject.toml": "[dependency-groups]\ntrain=['torch~=2.6.0']\n"},
+        {
+            "pyproject.toml": "[project]\nname='x'\n"
+            "[project.optional-dependencies]\ntrain=['torch>=2.6']\n"
+        },
+    ],
+)
+def test_optional_torch_requirement_alone_cannot_prove_the_default(tmp_path, manifest):
+    assert _rows(tmp_path, {"app.py": LOAD, **manifest}, "SKY-D265") != []
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        "import torch as t\nt.load = load_full_model\n",
+        "import torch\ntorch.serialization.load = load_full_model\n",
+        "from torch import serialization as storage\nstorage.load = load_full_model\n",
+    ],
+)
+def test_project_replacement_disables_version_proof(tmp_path, override):
+    files = {"app.py": LOAD, "compat.py": override, "requirements.txt": "torch>=2.6\n"}
+    assert _rows(tmp_path, files, "SKY-D265") == [("app.py", 5, "CRITICAL")]
+
+
+@pytest.mark.parametrize(
+    "save",
+    [
+        "if enabled:\n    torch.save(model, artifact)",
+        "def save_elsewhere():\n    torch.save(model, artifact)",
+    ],
+)
+def test_own_output_requires_a_save_on_the_load_path(tmp_path, save):
+    code = f"import torch\nartifact = 'state.pt'\n{save}\ntorch.load(artifact)\n"
+    assert _rows(tmp_path, {"app.py": code}, "SKY-D265") != []
+
+
+def test_numpy_saver_with_a_different_output_path_does_not_prove_ownership(tmp_path):
+    code = (
+        "import numpy as np\nartifact = 'array.data'\n"
+        "np.save(artifact, [1])\nnp.load(artifact, allow_pickle=True)\n"
+    )
+    assert _rows(tmp_path, {"app.py": code}, "SKY-D265") != []
+
+
+
+@pytest.mark.parametrize(
+    "family, filename, save, load",
+    [
+        ("torch", "model.pt", "torch.save(model, artifact)", "torch.load(artifact)"),
+        ("numpy", "data.npy", "numpy.save(artifact, [1])", "numpy.load(artifact, allow_pickle=True)"),
+        ("numpy", "data.npz", "numpy.savez(artifact, rows=[1])", "numpy.load(artifact, allow_pickle=True)"),
+        ("joblib", "model.joblib", "joblib.dump(model, artifact)", "joblib.load(artifact)"),
+    ],
+)
+def test_loading_the_artifact_written_on_this_path_is_quiet(tmp_path, family, filename, save, load):
+    code = (
+        f"import {family}\n\ndef restore(model):\n"
+        f"    artifact = {filename!r}\n    {save}\n    return {load}\n"
+    )
+    assert _rows(tmp_path, {"app.py": code}, "SKY-D265") == []
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import os, torch\nfrom flask import request\n\n"
+        "def handle(model):\n"
+        "    ckpt = os.path.join(request.args['dir'], 'model.pt')\n"
+        "    torch.save(model, ckpt)\n"
+        "    return torch.load(ckpt, weights_only=False)\n",
+        "import os, sys, torch\n\n"
+        "def handle(model):\n"
+        "    ckpt = os.path.join(sys.argv[1], 'model.pt')\n"
+        "    torch.save(model, ckpt)\n"
+        "    return torch.load(ckpt, weights_only=False)\n",
+        "import os, torch\n\n"
+        "def handle(model):\n"
+        "    ckpt = os.path.join('/', 'tmp', 'model.pt')\n"
+        "    torch.save(model, ckpt)\n"
+        "    return torch.load(ckpt, weights_only=False)\n",
+        "import os, torch\n\n"
+        "def handle(model):\n"
+        "    ckpt = os.path.join(os.getenv('TMPDIR'), 'model.pt')\n"
+        "    torch.save(model, ckpt)\n"
+        "    return torch.load(ckpt, weights_only=False)\n",
+        "import torch, urllib.request\nfrom pathlib import Path\n\n"
+        "def handle(model, url):\n"
+        "    ckpt = Path('runs') / 'model.pt'\n"
+        "    urllib.request.urlretrieve(url, str(ckpt))\n"
+        "    torch.save(model, ckpt)\n"
+        "    return torch.load(ckpt, weights_only=False)\n",
+    ],
+    ids=["request-args", "sys-argv", "split-tmp", "tmpdir-env", "str-urlretrieve"],
+)
+def test_own_output_rejects_imported_attacker_paths_and_split_tmp(tmp_path, code):
+    assert _rows(tmp_path, {"app.py": code}, "SKY-D265") != []
+
+
+def test_bare_torch_wheel_url_in_requirements_disables_version_proof(tmp_path):
+    files = {
+        "pyproject.toml": '[project]\nname="a"\nversion="0.1"\ndependencies=["torch>=2.6"]\n',
+        "requirements.txt": (
+            "https://download.pytorch.org/whl/cu118/"
+            "torch-2.1.0%2Bcu118-cp310-cp310-linux_x86_64.whl\n"
+        ),
+        "app.py": LOAD,
+    }
+    assert _rows(tmp_path, files, "SKY-D265") == [("app.py", 5, "CRITICAL")]
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        {"Pipfile": "[packages]\ntorch = {version = '>=2.6', sys_platform = \"== 'linux'\"}\n"},
+        {"Pipfile": "[packages]\ntorch = {version = '>=2.6', path = '../torch'}\n"},
+        {
+            "pyproject.toml": (
+                "[tool.poetry.dependencies]\n"
+                "torch = { version = '>=2.6', git = 'https://example.com/torch.git' }\n"
+            )
+        },
+    ],
+    ids=["pipfile-platform-marker", "pipfile-path-override", "poetry-git-override"],
+)
+def test_conditional_or_source_overridden_torch_manifest_stays_reported(tmp_path, manifest):
+    assert _rows(tmp_path, {"app.py": LOAD, **manifest}, "SKY-D265") != []

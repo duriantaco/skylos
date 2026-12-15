@@ -2643,6 +2643,9 @@ class _Project:
             sites = self._call_sites(unit, fn)
         finally:
             self._sites_active.discard(id(fn))
+        if not unit.is_test:
+            sites.resolved.sort(key=lambda site: site.unit.is_test)
+            sites.possible.sort(key=lambda site: site.unit.is_test)
         self._site_cache[id(fn)] = sites
         return sites
 
@@ -8729,7 +8732,11 @@ def _classify(project, tracers, finding):
     if facts.chains[UNTRUSTED]:
         chain = facts.chains[UNTRUSTED][0]
     record = _provenance_record(status, _function_name(unit, operand), facts, project, limits)
-    if shared_temp and status in {SAFE, UNKNOWN} and not _unpredictable_name(facts):
+    if (
+        shared_temp
+        and status in {SAFE, UNKNOWN}
+        and _has_predictable_shared_temp(project, facts, unit)
+    ):
         record["shared_temp_path"] = True
     if review is not None:
         record["component_review"] = review
@@ -8741,6 +8748,7 @@ _SYMLINK_RULES = frozenset({"SKY-D324", "SKY-D325"})
 _REVIEW_MAX_CHAINS = 128
 _REVIEW_SHOWN_SOURCES = 3
 _SHARED_TEMP_CALLS = ("tempfile.gettempdir", "tempfile.gettempdirb", "tempfile.mktemp")
+_PROVENANCE_LOCATION = re.compile(r"^(.+?):([0-9]+) ")
 _SHARED_TEMP_PREFIXES = (
     "/tmp/", "/var/tmp/", "/dev/shm/", "/private/tmp/", "/private/var/tmp/"
 )
@@ -8906,22 +8914,35 @@ def _component_proof_label(step):
     return ", ".join(validators) if validators else step
 
 
-def _unpredictable_name(facts):
-    return any(
-        f"`{name}()`" in step
-        for chains in facts.chains.values()
-        for chain in chains
-        for step in chain
-        for name in _UNPREDICTABLE_CALLS
-    )
+def _chain_has_unpredictable_name(chain, units, skip_tests: bool) -> bool:
+    for step in chain:
+        location = _PROVENANCE_LOCATION.match(step)
+        rel = location.group(1) if location else ""
+        if skip_tests and rel in units and units[rel].is_test:
+            continue
+        if any(f"`{name}()`" in step for name in _UNPREDICTABLE_CALLS):
+            return True
+    return False
 
 
-def _shared_temp_location(project, facts, sink_unit=None):
-    """Whether a recorded chain starts in a shared temporary directory:
-    ``tempfile.gettempdir()``/``mktemp()`` or a ``/tmp``, ``/var/tmp`` or
-    ``/dev/shm`` literal on a recorded line. Private ``mkstemp``/``mkdtemp``
-    paths do not count. Outside test code, a temporary path that only a test
-    passes in is where the test chose to write, not where the program does."""
+def _chain_has_shared_temp(chain, units, temp_lines, skip_tests: bool) -> bool:
+    for step in chain:
+        location = _PROVENANCE_LOCATION.match(step)
+        rel, line = location.groups() if location else ("", "")
+        if skip_tests and rel in units and units[rel].is_test:
+            continue
+        if any(f"`{name}()`" in step for name in _SHARED_TEMP_CALLS):
+            return True
+        if rel not in units:
+            continue
+        if rel not in temp_lines:
+            temp_lines[rel] = _shared_temp_literal_lines(units[rel].tree)
+        if int(line) in temp_lines[rel]:
+            return True
+    return False
+
+
+def _shared_temp_indexes(project):
     units = getattr(project, "_units_by_rel", None)
     if units is None:
         units = project._units_by_rel = {
@@ -8930,23 +8951,36 @@ def _shared_temp_location(project, facts, sink_unit=None):
     temp_lines = getattr(project, "_shared_temp_lines", None)
     if temp_lines is None:
         temp_lines = project._shared_temp_lines = {}
+    return units, temp_lines
+
+
+def _has_predictable_shared_temp(project, facts, sink_unit=None) -> bool:
+    """True when at least one non-test chain reaches a shared temp directory
+    without generating an unpredictable entry name on that same chain."""
+    units, temp_lines = _shared_temp_indexes(project)
     skip_tests = sink_unit is not None and not sink_unit.is_test
     for chains in facts.chains.values():
         for chain in chains:
-            for step in chain:
-                location = step.split(" ", 1)[0]
-                rel, _, line = location.rpartition(":")
-                if skip_tests and rel in units and units[rel].is_test:
-                    continue
-                if any(f"`{name}()`" in step for name in _SHARED_TEMP_CALLS):
-                    return True
-                if not line.isdigit() or rel not in units:
-                    continue
-                if rel not in temp_lines:
-                    temp_lines[rel] = _shared_temp_literal_lines(units[rel].tree)
-                if int(line) in temp_lines[rel]:
-                    return True
+            if _chain_has_shared_temp(chain, units, temp_lines, skip_tests) and not (
+                _chain_has_unpredictable_name(chain, units, skip_tests)
+            ):
+                return True
     return False
+
+
+def _shared_temp_location(project, facts, sink_unit=None):
+    """Whether a recorded chain starts in a shared temporary directory:
+    ``tempfile.gettempdir()``/``mktemp()`` or a ``/tmp``, ``/var/tmp`` or
+    ``/dev/shm`` literal on a recorded line. Private ``mkstemp``/``mkdtemp``
+    paths do not count. Outside test code, a temporary path that only a test
+    passes in is where the test chose to write, not where the program does."""
+    units, temp_lines = _shared_temp_indexes(project)
+    skip_tests = sink_unit is not None and not sink_unit.is_test
+    return any(
+        _chain_has_shared_temp(chain, units, temp_lines, skip_tests)
+        for chains in facts.chains.values()
+        for chain in chains
+    )
 
 
 def _shared_temp_literal_lines(tree):

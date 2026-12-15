@@ -79,22 +79,20 @@ how_skylos_decides:
     Skips a `torch.load()` that keeps PyTorch's default (no
     `weights_only=`, `pickle_module=` or `**` arguments) when the project
     proves PyTorch 2.6 or later, where the default is the weights-only
-    unpickler: every PyTorch requirement in the dependency files from the
-    script's folder up to the project root (requirements files,
-    `pyproject.toml`, `Pipfile`, lock files, `setup.cfg`/`setup.py`, inline
-    script metadata) has a floor of 2.6 or more, and nothing in the project
-    mentions `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD`. An unbounded or older
-    requirement, an include Skylos cannot read, `dynamic` dependencies or a
-    conda environment that names PyTorch keep the finding.
+    unpickler. At least one unconditional runtime dependency must require
+    PyTorch 2.6 or later, and every other PyTorch requirement Skylos reads
+    must agree. An optional group, constraint or lock file alone does not
+    establish the installed version. An unbounded or older requirement, an
+    unreadable include, dynamic dependencies, a conda environment that names
+    PyTorch or an override of the loader or its default keep the finding.
   - >-
     Skips a load of the program's own output: in one scope the path is a
-    name bound once to a fixed file name, the same code writes that name
-    with the matching saver (`numpy.save`/`savez`, `torch.save`,
-    `joblib.dump`), and the name is used for nothing else but existence
-    and size checks and formatting. A path under a shared temporary
-    directory, a directory from a function parameter, a rebound or
-    `global` name, or one also passed to a download, copy or other writer
-    keeps the finding.
+    name bound once to a fixed file name, a matching saver writes that
+    exact path earlier on the same execution path, and the name is used
+    only for the save, load, existence or size checks and formatting.
+    For NumPy the proof accounts for the extension the saver adds.
+    Files from a previous run or a save on a different branch keep the
+    finding, as do shared temporary paths and paths passed to another writer.
   - >-
     Rates the finding CRITICAL when an argument comes from outside: a
     variable assigned from `hf_hub_download()`, `snapshot_download()`,

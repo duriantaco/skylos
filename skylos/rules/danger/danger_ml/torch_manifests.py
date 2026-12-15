@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from skylos.core.python_requirements import (
@@ -39,6 +40,12 @@ _SCRIPT_BLOCK = re.compile(
 _PYTORCH_WORD = re.compile(r"\b(?:py)?torch\b", re.IGNORECASE)
 _DEPENDENCIES = "dependencies"
 _VERSION = "version"
+
+
+@dataclass(frozen=True)
+class TorchDeclaration:
+    spec: str
+    required: bool = True
 
 
 class Unknown(Exception):
@@ -83,9 +90,23 @@ def _toml(path: Path) -> dict:
         raise Unknown from None
 
 
+def _has_unparsed_torch(parsed) -> bool:
+    if any(_PYTORCH_WORD.search(str(item)) for item in parsed.editables):
+        return True
+    if not parsed.unsupported_lines:
+        return False
+    parsed_lines = {requirement.line for requirement in parsed.requirements}
+    return any(
+        lineno not in parsed_lines and _PYTORCH_WORD.search(raw_line.split("#", 1)[0])
+        for lineno, raw_line in enumerate(_text(parsed.path).splitlines(), start=1)
+    )
+
+
 def _requirements_specs(path: Path, root: Path):
     tree = read_requirements_tree(path, root=root)
     if tree.limit_reached or tree.unresolved_includes or not tree.files:
+        raise Unknown
+    if any(_has_unparsed_torch(parsed) for parsed in tree.files):
         raise Unknown
     requirements = [
         requirement
@@ -95,7 +116,14 @@ def _requirements_specs(path: Path, root: Path):
     ]
     if any(requirement.url for requirement in requirements):
         raise Unknown
-    yield from (requirement.spec for requirement in requirements)
+    required = {
+        (requirement.path, requirement.line)
+        for requirement in tree.requirements(include_constraints=False)
+    }
+    for requirement in requirements:
+        yield TorchDeclaration(
+            requirement.spec, (requirement.path, requirement.line) in required
+        )
 
 
 def _requirements_folder_specs(path: Path, root: Path):
@@ -110,14 +138,9 @@ def _conda_specs(path: Path, root: Path):
     yield from ()
 
 
-def _setup_cfg_specs(path: Path, root: Path):
+def _setup_specs(path: Path, reader):
     if _PYTORCH_WORD.search(_text(path)):
-        yield from _setuptools_specs(read_setup_cfg(path, root=root))
-
-
-def _setup_py_specs(path: Path, root: Path):
-    if _PYTORCH_WORD.search(_text(path)):
-        yield from _setuptools_specs(read_setup_py(path))
+        yield from _setuptools_specs(reader(path))
 
 
 def _is_torch(spec) -> bool:
@@ -127,12 +150,12 @@ def _is_torch(spec) -> bool:
     return bool(match) and normalize_distribution_name(match.group(1)) == TORCH
 
 
-def _string_specs(values):
+def _string_specs(values, *, required=True):
     if not isinstance(values, list):
         raise Unknown
     for value in values:
         if isinstance(value, str) and _is_torch(value):
-            yield value
+            yield TorchDeclaration(value, required)
 
 
 def _pyproject_specs(data: dict):
@@ -141,13 +164,13 @@ def _pyproject_specs(data: dict):
         raise Unknown
     tool = data.get("tool") or {}
     groups = [
-        project.get(_DEPENDENCIES) or [],
         *(project.get("optional-dependencies") or {}).values(),
         *_dependency_groups(data),
         *_dev_dependency_groups(tool),
     ]
+    yield from _string_specs(project.get(_DEPENDENCIES) or [])
     for group in groups:
-        yield from _string_specs(group)
+        yield from _string_specs(group, required=False)
     yield from _poetry_specs(tool.get("poetry") or {})
 
 
@@ -164,16 +187,27 @@ def _dev_dependency_groups(tool: dict):
 
 
 def _poetry_specs(poetry: dict):
-    tables = [poetry.get(_DEPENDENCIES), poetry.get("dev-dependencies")]
-    tables += [group.get(_DEPENDENCIES) for group in (poetry.get("group") or {}).values()]
-    for table in tables:
-        for name, value in (table or {}).items():
-            if normalize_distribution_name(name) == TORCH:
-                yield TORCH + _poetry_constraint(value)
+    yield from _poetry_table_specs(poetry.get(_DEPENDENCIES), required=True)
+    yield from _poetry_table_specs(poetry.get("dev-dependencies"), required=False)
+    for group in (poetry.get("group") or {}).values():
+        yield from _poetry_table_specs(group.get(_DEPENDENCIES), required=False)
+
+
+def _poetry_table_specs(table, *, required):
+    for name, value in (table or {}).items():
+        if normalize_distribution_name(name) == TORCH:
+            conditional = isinstance(value, dict) and bool(
+                set(value) & {"markers", "optional", "python", "platform"}
+            )
+            yield TorchDeclaration(
+                TORCH + _poetry_constraint(value), required and not conditional
+            )
 
 
 def _poetry_constraint(value) -> str:
     if isinstance(value, dict):
+        if set(value) & {"git", "path", "url", "file"}:
+            raise Unknown
         value = value.get(_VERSION)
     if not isinstance(value, str) or "|" in value:
         raise Unknown
@@ -194,11 +228,19 @@ def _pipfile_specs(data: dict):
     for section in ("packages", "dev-packages"):
         for name, value in (data.get(section) or {}).items():
             if normalize_distribution_name(name) == TORCH:
-                yield TORCH + _pipfile_constraint(value)
+                conditional = isinstance(value, dict) and bool(
+                    set(value) - {_VERSION, "extras", "index"}
+                )
+                yield TorchDeclaration(
+                    TORCH + _pipfile_constraint(value),
+                    section == "packages" and not conditional,
+                )
 
 
 def _pipfile_constraint(value) -> str:
     if isinstance(value, dict):
+        if set(value) & {"git", "path", "file", "url", "editable"}:
+            raise Unknown
         value = value.get(_VERSION)
     if not isinstance(value, str):
         raise Unknown
@@ -213,7 +255,10 @@ def _pipfile_lock_specs(path: Path):
     for section in ("default", "develop"):
         for name, value in (data.get(section) or {}).items():
             if normalize_distribution_name(name) == TORCH:
-                yield TORCH + str((value or {}).get(_VERSION) or "")
+                yield TorchDeclaration(
+                    TORCH + str((value or {}).get(_VERSION) or ""),
+                    required=False,
+                )
 
 
 def _lock_specs(data: dict):
@@ -222,17 +267,16 @@ def _lock_specs(data: dict):
             version = package.get(_VERSION)
             if not isinstance(version, str):
                 raise Unknown
-            yield f"{TORCH}=={version}"
+            yield TorchDeclaration(f"{TORCH}=={version}", required=False)
 
 
 def _setuptools_specs(parsed):
     if parsed is None or parsed.dynamic:
         raise Unknown
-    groups = [parsed.install, parsed.setup, parsed.tests, *parsed.extras.values()]
-    for group in groups:
+    for group in [parsed.install, parsed.setup, parsed.tests, *parsed.extras.values()]:
         for spec, _line in group:
             if _is_torch(spec):
-                yield spec
+                yield TorchDeclaration(spec, required=group is parsed.install)
 
 
 _MANIFEST_READERS = {
@@ -242,8 +286,8 @@ _MANIFEST_READERS = {
     "uv.lock": lambda path, root: _lock_specs(_toml(path)),
     "poetry.lock": lambda path, root: _lock_specs(_toml(path)),
     "pdm.lock": lambda path, root: _lock_specs(_toml(path)),
-    "setup.cfg": _setup_cfg_specs,
-    "setup.py": _setup_py_specs,
+    "setup.cfg": lambda path, root: _setup_specs(path, lambda p: read_setup_cfg(p, root=root)),
+    "setup.py": lambda path, root: _setup_specs(path, read_setup_py),
 }
 
 

@@ -763,6 +763,8 @@ def _constant_str_value(node: ast.AST | None) -> str | None:
 
 
 def _has_shell_expansion(command: str) -> bool:
+    if re.search(r"%[A-Za-z_][A-Za-z0-9_]*%|![A-Za-z_][A-Za-z0-9_]*!", command):
+        return True
     # A quoted script passed to a shell/eval can expand on its second parse.
     if re.search(r"\b(?:eval|bash|dash|ksh|sh|zsh)\b", command) and any(
         marker in command for marker in ("$", "`")

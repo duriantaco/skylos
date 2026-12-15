@@ -84,11 +84,25 @@ def _program_writes_to(path_expression):
     )
 
 
-def test_a_temp_path_only_a_test_passes_is_not_the_programs_location(tmp_path):
+@pytest.mark.parametrize(
+    ("test_path", "test_source"),
+    [
+        ("tests/test_render.py", TMP_TEST),
+        (
+            "tests with spaces/test_render.py",
+            "import tempfile\n" + TMP_TEST.replace(
+                "Path('/tmp/out.bin')", "Path(tempfile.gettempdir()) / 'out.bin'"
+            ),
+        ),
+    ],
+)
+def test_a_temp_path_only_a_test_passes_is_not_the_programs_location(
+    tmp_path, test_path, test_source
+):
     files = {
         "pkg/render.py": RENDERER,
         "pkg/cli.py": _program_writes_to("Path('./out.bin')"),
-        "tests/test_render.py": TMP_TEST,
+        test_path: test_source,
     }
     assert ("SKY-D324", "render.py") not in _reported(tmp_path, files)
 
@@ -104,3 +118,31 @@ def test_a_program_writing_to_shared_temp_stays_reported_beside_the_test(tmp_pat
     }
     assert ("SKY-D324", "render.py") in _reported(tmp_path, files)
 
+
+def test_many_test_callers_do_not_evict_program_shared_temp_write(tmp_path):
+    many_tests = (
+        "from pathlib import Path\nfrom pkg.render import Renderer\n"
+        "def test_1(): Renderer().render(Path('/tmp/t1.bin'))\n"
+        "def test_2(): Renderer().render(Path('/tmp/t2.bin'))\n"
+        "def test_3(): Renderer().render(Path('/tmp/t3.bin'))\n"
+        "def test_4(): Renderer().render(Path('/tmp/t4.bin'))\n"
+    )
+    files = {
+        "pkg/render.py": RENDERER,
+        "zz_pkg/cli.py": _program_writes_to("Path('/tmp/prod.bin')"),
+        "tests/test_render.py": many_tests,
+    }
+    assert ("SKY-D324", "render.py") in _reported(tmp_path, files)
+
+
+def test_test_uuid_path_does_not_suppress_program_predictable_shared_temp(tmp_path):
+    uuid_test = (
+        "import uuid\nfrom pathlib import Path\nfrom pkg.render import Renderer\n"
+        "def test_u(): Renderer().render(Path(f'/tmp/{uuid.uuid4()}.bin'))\n"
+    )
+    files = {
+        "pkg/render.py": RENDERER,
+        "pkg/cli.py": _program_writes_to("Path('/tmp/prod.bin')"),
+        "tests/test_render.py": uuid_test,
+    }
+    assert ("SKY-D324", "render.py") in _reported(tmp_path, files)

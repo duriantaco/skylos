@@ -239,7 +239,7 @@ class _ModelDeserializationChecker(TaintVisitor):
 
     def _torch_default_is_safe(self, node: ast.Call) -> bool:
         """torch 2.6+ loads with the weights-only unpickler by default."""
-        return default_is_weights_only(
+        return self._resolved_import(node) in _TORCH_LOADS and default_is_weights_only(
             node, self.file_path, self._project_root, self._source
         )
 
@@ -251,8 +251,17 @@ class _ModelDeserializationChecker(TaintVisitor):
                 self._owner,
                 self._parents_of,
                 lambda call: _qualified_name_from_call(call, self.aliases),
+                self._resolved_import,
             )
         return self._own_output.loads_own_output(node, name)
+
+    def _resolved_import(self, call):
+        if self._path_imports is None:
+            return None
+        spelling = _qualified_name_from_call(call)
+        if spelling is None:
+            return None
+        return self._path_imports.resolved_import(self._owner(call), spelling)
 
     def _loads_filesystem_path(self, node: ast.Call, name: str) -> bool:
         """An explicit local path or offline-only load cannot fetch a Hub id.

@@ -617,10 +617,18 @@ def _is_path_constructor_call(node):
         "PurePath",
         "PosixPath",
         "WindowsPath",
+        "PurePosixPath",
+        "PureWindowsPath",
+        "Path.cwd",
+        "Path.home",
         "pathlib.Path",
         "pathlib.PurePath",
         "pathlib.PosixPath",
         "pathlib.WindowsPath",
+        "pathlib.PurePosixPath",
+        "pathlib.PureWindowsPath",
+        "pathlib.Path.cwd",
+        "pathlib.Path.home",
     }
 
 

@@ -1,12 +1,9 @@
 """Whether a deserialized file is the program's own output (SKY-D265).
 
-A load reads data the code itself stored when one scope binds the path name
-once to a fixed file name, writes that name with the matching serializer
-(``numpy.save``/``savez`` for ``numpy.load``, ``torch.save`` for
-``torch.load``, ``joblib.dump`` for ``joblib.load``), and gives the name to
-nothing else that could put a file there: only existence and size checks,
-formatting, and the load and the save themselves read it. Such a file holds
-what the program wrote, not a pickle from elsewhere.
+A load reads the program's own output when the immediately preceding
+statement writes the same fixed path with the matching serializer. A
+cache initialized on another branch or in another function can already
+exist when the loader runs.
 
 It does not hold when the file can come from another party: a path in a shared
 temporary directory (a ``/tmp``-style literal, ``tempfile.gettempdir()`` or
@@ -33,11 +30,21 @@ _SAVERS = {
     "joblib.dump": ("joblib", 1, "filename"),
     "torch.save": ("torch", 1, "f"),
 }
+_SAVER_SUFFIXES = {
+    "numpy.save": ".npy",
+    "numpy.savez": ".npz",
+    "numpy.savez_compressed": ".npz",
+}
 _READ_ONLY_CALLS = frozenset(
     {"os.path.exists", "os.path.isfile", "os.path.getsize", "os.path.getmtime",
      "os.path.basename", "os.path.dirname", "print", "str", "repr", "len"}
 )  # fmt: skip
+_PASSTHROUGH_TEXT_CALLS = frozenset({"os.path.basename", "os.path.dirname", "str", "repr"})
 _READ_ONLY_ATTRIBUTES = frozenset({"exists", "is_file", "stat", "name", "stem", "suffix"})
+_SETTLED_PATH_ATTRIBUTES = frozenset(
+    {"parent", "parents", "name", "stem", "suffix", "anchor", "root", "drive"}
+)
+_TEMP_ENV_VARS = frozenset({"TMPDIR", "TEMP", "TMP"})
 _SETTLED_FUNCTIONS = frozenset(
     {"os.path.join", "os.path.dirname", "os.path.abspath", "os.path.realpath",
      "os.path.normpath", "os.path.expanduser", "os.path.basename", "os.getcwd",
@@ -59,11 +66,12 @@ class OwnOutputProof:
     """Answers per load call; ``owner``, ``parent`` and ``qualified`` come
     from the caller's index of the same tree."""
 
-    def __init__(self, tree, owner, parent, qualified):
+    def __init__(self, tree, owner, parent, qualified, imported):
         self._tree = tree
         self._owner = owner
         self._parent = parent
         self._qualified = qualified
+        self._imported = imported
         self._names = None
         self._imports = None
 
@@ -78,21 +86,58 @@ class OwnOutputProof:
         if scope is None:
             return False
         value = self._single_binding(path.id, scope)
-        if value is None or not _names_fixed_file(value):
+        filename = _fixed_file_name(value)
+        if (
+            filename is None
+            or not self._settled(value, scope, 0)
+            or self._assembles_shared_temp(value, scope, 0)
+        ):
             return False
-        if not self._settled(value, scope, 0):
+        return self._preceding_save(path, family, node, filename) and self._uses_are_own(
+            path.id, scope, family, node
+        )
+
+    def _preceding_save(self, path, family, load, filename):
+        statement = self._parent(load)
+        if not isinstance(statement, (ast.Expr, ast.Assign, ast.AnnAssign, ast.Return)):
             return False
-        return self._uses_are_own(path.id, scope, family, node)
+        if statement.value is not load:
+            return False
+        container = self._parent(statement)
+        if container is None:
+            return False
+        for _, suite in ast.iter_fields(container):
+            if isinstance(suite, list) and statement in suite:
+                index = suite.index(statement)
+                return index > 0 and self._saves_path(
+                    suite[index - 1], path, family, filename
+                )
+        return False
+
+    def _saves_path(self, statement, path, family, filename):
+        if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
+            return False
+        call = statement.value
+        name = self._imported(call)
+        saver = _SAVERS.get(name)
+        if saver is None or saver[0] != family:
+            return False
+        if not filename.endswith(_SAVER_SUFFIXES.get(name, "")):
+            return False
+        destination = _argument(call, *saver[1:])
+        return isinstance(destination, ast.Name) and destination.id == path.id
 
     def _scope_of(self, node):
         owner = self._owner(node)
         return self._tree if owner is None else owner
 
     def _defining_scope(self, name: ast.Name):
-        scope = self._scope_of(name)
+        origin = self._scope_of(name)
+        scope = origin
         while True:
-            if _binds_locally(scope, name.id, self):
-                return scope
+            if not (scope is not origin and isinstance(scope, ast.ClassDef)):
+                if _binds_locally(scope, name.id, self):
+                    return scope
             if scope is self._tree:
                 return None
             scope = self._scope_of(scope)
@@ -139,15 +184,13 @@ class OwnOutputProof:
         return True
 
     def _uses_are_own(self, name, scope, family, load) -> bool:
-        saved = False
         for node in self._name_nodes().get(name, ()):
             if not isinstance(node.ctx, ast.Load) or not self._resolves_to(node, scope):
                 continue
             role = self._use_role(node, family, load)
             if role is None:
                 return False
-            saved = saved or role == "save"
-        return saved
+        return True
 
     def _use_role(self, node, family, load):
         parent = self._parent(node)
@@ -159,8 +202,10 @@ class OwnOutputProof:
             return self._keyword_role(parent, family, load)
         if isinstance(parent, ast.Attribute):
             return self._attribute_role(parent)
-        if isinstance(parent, (ast.FormattedValue, ast.Compare)):
+        if isinstance(parent, ast.Compare):
             return "read"
+        if isinstance(parent, ast.FormattedValue):
+            return "read" if self._text_result_stays_read_only(self._parent(parent)) else None
         return None
 
     def _argument_role(self, node, call, family):
@@ -170,7 +215,30 @@ class OwnOutputProof:
         saver = _SAVERS.get(called)
         if saver is not None and saver[0] == family:
             return "save" if _argument(call, *saver[1:]) is node else None
+        if called in _PASSTHROUGH_TEXT_CALLS:
+            return "read" if self._text_result_stays_read_only(call) else None
         return "read" if called in _READ_ONLY_CALLS else None
+
+    def _text_result_stays_read_only(self, expr) -> bool:
+        """``str(CKPT)``, ``f"{CKPT}"`` or ``os.path.dirname(CKPT)`` is read-only
+        only when its enclosing expression is also a read-only display/check."""
+        current = expr
+        for _ in range(4):
+            parent = self._parent(current)
+            if parent is None or isinstance(parent, (ast.Expr, ast.Compare, ast.Assert)):
+                return True
+            if isinstance(parent, (ast.FormattedValue, ast.JoinedStr, ast.BinOp)):
+                current = parent
+                continue
+            if isinstance(parent, ast.Call):
+                called = self._qualified(parent) or ""
+                if called in _READ_ONLY_CALLS or called.startswith("logging.") or (
+                    isinstance(parent.func, ast.Attribute)
+                    and parent.func.attr in {"debug", "info", "warning", "error", "exception"}
+                ):
+                    return called not in _PASSTHROUGH_TEXT_CALLS or self._text_result_stays_read_only(parent)
+            return False
+        return False
 
     def _keyword_role(self, keyword, family, load):
         call = self._parent(keyword)
@@ -210,7 +278,16 @@ class OwnOutputProof:
         if isinstance(node, ast.Call):
             return self._settled_call_parts(node)
         if isinstance(node, ast.Attribute):
-            return [node.value]
+            return [node.value] if node.attr in _SETTLED_PATH_ATTRIBUTES else None
+        if isinstance(node, ast.Subscript):
+            if (
+                isinstance(node.value, ast.Attribute)
+                and node.value.attr == "parents"
+                and isinstance(node.slice, ast.Constant)
+                and isinstance(node.slice.value, int)
+            ):
+                return [node.value]
+            return None
         if isinstance(node, _SETTLED_CONTAINERS):
             return [child for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr)]
         return None
@@ -219,7 +296,10 @@ class OwnOutputProof:
         """The values a known path or string helper combines; None for any
         other call."""
         parts = [*node.args, *(keyword.value for keyword in node.keywords)]
-        if (self._qualified(node) or "") in _SETTLED_FUNCTIONS:
+        called = self._qualified(node) or ""
+        if called in _SETTLED_FUNCTIONS:
+            if called in {"os.environ.get", "os.getenv"} and not _safe_env_lookup(node):
+                return None
             return parts
         if isinstance(node.func, ast.Attribute) and node.func.attr in _SETTLED_METHODS:
             return [*parts, node.func.value]
@@ -229,16 +309,24 @@ class OwnOutputProof:
         if node.id == "__file__":
             return True
         defining = self._defining_scope(node)
-        if defining is None or node.id in _parameters(defining):
+        if (
+            defining is None
+            or node.id in _parameters(defining)
+            or self.imports_name(defining, node.id)
+            or _declared_elsewhere(self._tree, node.id, defining)
+        ):
             return False
         values = self._assigned_values(node.id, defining)
-        if values is None:
+        if not values:
             return False
-        if self.imports_name(defining, node.id):
-            return not values
-        return bool(values) and all(
+        return all(
             self._settled(value, defining, depth + 1) for value in values
         )
+
+    def _assembles_shared_temp(self, node, scope, depth) -> bool:
+        """Detect multi-part shared temp joins such as ``os.path.join('/', 'tmp', 'm.pt')``."""
+        assembled = _constant_path_text(self, node, scope, depth)
+        return assembled is not None and _in_shared_temp(assembled)
 
     def _assigned_values(self, name: str, scope):
         """Every value ``name`` is assigned in ``scope``; None when it is
@@ -248,19 +336,75 @@ class OwnOutputProof:
             if isinstance(store.ctx, ast.Load) or self._scope_of(store) is not scope:
                 continue
             binding = self._parent(store)
-            if isinstance(binding, ast.Assign) and store in binding.targets:
-                values.append(binding.value)
-            elif isinstance(binding, ast.AnnAssign) and binding.value is not None:
-                values.append(binding.value)
-            else:
+            if not (
+                isinstance(binding, ast.Assign) and store in binding.targets
+                or isinstance(binding, ast.AnnAssign) and binding.value is not None
+            ):
                 return None
+            values.append(binding.value)
         return values
 
 
 _SETTLED_CONTAINERS = (
     ast.BinOp, ast.BoolOp, ast.IfExp, ast.JoinedStr, ast.FormattedValue,
-    ast.Subscript, ast.Tuple, ast.List, ast.Compare, ast.UnaryOp, ast.Slice,
+    ast.Tuple, ast.Compare, ast.UnaryOp,
 )  # fmt: skip
+
+
+def _constant_path_text(proof: OwnOutputProof, node, scope, depth: int) -> str | None:
+    if depth > _SETTLED_DEPTH:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        return _constant_name_path(proof, node, depth)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return _constant_div_path(proof, node, scope, depth)
+    if isinstance(node, ast.Call):
+        return _constant_call_path(proof, node, scope, depth)
+    return None
+
+
+def _constant_name_path(proof: OwnOutputProof, node: ast.Name, depth: int) -> str | None:
+    defining = proof._defining_scope(node)
+    if defining is None:
+        return None
+    values = proof._assigned_values(node.id, defining)
+    if not values or len(values) != 1:
+        return None
+    return _constant_path_text(proof, values[0], defining, depth + 1)
+
+
+def _constant_div_path(proof: OwnOutputProof, node: ast.BinOp, scope, depth: int) -> str | None:
+    left = _constant_path_text(proof, node.left, scope, depth + 1)
+    right = _constant_path_text(proof, node.right, scope, depth + 1)
+    if left is None or right is None:
+        return None
+    return f"{left.rstrip('/')}/{right.lstrip('/')}"
+
+
+def _constant_call_path(proof: OwnOutputProof, node: ast.Call, scope, depth: int) -> str | None:
+    if node.keywords:
+        return None
+    called = proof._qualified(node) or ""
+    raw_args = None
+    if called in {"os.path.join", "pathlib.Path", "pathlib.PurePath"}:
+        raw_args = list(node.args)
+    elif isinstance(node.func, ast.Attribute) and node.func.attr == "joinpath":
+        raw_args = [node.func.value, *node.args]
+    if not raw_args:
+        return None
+    parts = [_constant_path_text(proof, arg, scope, depth + 1) for arg in raw_args]
+    return "/".join(parts) if all(part is not None for part in parts) else None
+
+
+def _safe_env_lookup(node: ast.Call) -> bool:
+    key = _argument(node, 0, "key")
+    return (
+        isinstance(key, ast.Constant)
+        and isinstance(key.value, str)
+        and key.value.upper() not in _TEMP_ENV_VARS
+    )
 
 
 def _argument(call: ast.Call, position: int, keyword: str):
@@ -274,17 +418,20 @@ def _argument(call: ast.Call, position: int, keyword: str):
     return None
 
 
-def _names_fixed_file(value) -> bool:
-    """The path ends in a file name written in the code."""
-    if isinstance(value, ast.Constant):
-        return isinstance(value.value, str) and bool(value.value.rsplit("/", 1)[-1])
+def _fixed_file_name(value) -> str | None:
+    """Return the file name written in code, including any suffix."""
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return value.value.rsplit("/", 1)[-1] or None
     if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Div):
-        return _is_name_literal(value.right)
-    if isinstance(value, ast.Call):
-        return _joins_file_name(value)
+        return value.right.value if _is_name_literal(value.right) else None
+    if isinstance(value, ast.Call) and _joins_file_name(value):
+        return value.args[-1].value
     if isinstance(value, ast.JoinedStr) and value.values:
-        return _ends_in_file_name(value.values[-1])
-    return False
+        last = value.values[-1]
+        if isinstance(last, ast.Constant) and isinstance(last.value, str) and "/" in last.value:
+            name = ast.Constant(last.value.rsplit("/", 1)[-1])
+            return name.value if _is_name_literal(name) else None
+    return None
 
 
 def _joins_file_name(call: ast.Call) -> bool:
@@ -297,16 +444,13 @@ def _joins_file_name(call: ast.Call) -> bool:
     )
 
 
-def _ends_in_file_name(last) -> bool:
-    if not isinstance(last, ast.Constant) or not isinstance(last.value, str):
-        return False
-    return "/" in last.value and _is_name_literal(
-        ast.Constant(last.value.rsplit("/", 1)[-1])
-    )
-
-
 def _in_shared_temp(value) -> bool:
-    return isinstance(value, str) and (value + "/").startswith(
+    if not isinstance(value, str):
+        return False
+    normalized = "/" + value.lstrip("/") if value.startswith("/") else value
+    while "//" in normalized:
+        normalized = normalized.replace("//", "/")
+    return (normalized + "/").startswith(
         tuple(prefix + "/" for prefix in _SHARED_TEMP_PREFIXES)
     )
 
@@ -344,9 +488,11 @@ def _binds_locally(scope, name, proof) -> bool:
 
 
 def _declared_elsewhere(tree, name, scope) -> bool:
-    """``global``/``nonlocal`` of the name, or ``del`` of it, anywhere."""
+    """``global``/``nonlocal`` of the name, ``match`` binding, or ``del`` anywhere."""
     for node in ast.walk(tree):
         if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return True
+        if isinstance(node, ast.MatchAs) and node.name == name:
             return True
         if isinstance(node, ast.Delete) and any(
             isinstance(target, ast.Name) and target.id == name for target in node.targets

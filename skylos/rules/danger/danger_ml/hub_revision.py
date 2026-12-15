@@ -53,6 +53,8 @@ def huggingface_revision_severity(node: ast.Call, name: str) -> str:
 
 
 def _downloads_data_file(node: ast.Call) -> bool:
+    if any(isinstance(arg, ast.Starred) for arg in node.args[:2]):
+        return False
     filename = node.args[1] if len(node.args) > 1 else None
     for keyword in node.keywords:
         if keyword.arg == "filename":

@@ -6,11 +6,9 @@ restricted unpickler rebuilds tensors and allowlisted types and refuses any
 other global, so a checkpoint cannot run code. The default holds only when
 the call passes no ``pickle_module`` (positionally or by name) and nothing
 that could carry ``weights_only``, and only when the installed torch is 2.6
-or newer. The project's own dependency files must require that: every
-declaration of ``torch`` anywhere in the project (requirements files,
-``pyproject.toml``, ``setup.cfg``, ``setup.py``, ``Pipfile``, lock files and
-the file's inline script metadata) needs a lower bound of 2.6 or more, and
-at least one must exist. A dependency file that names torch but cannot be
+or newer. The project's dependency files must include an unconditional
+runtime requirement, and every declaration of ``torch`` must have a lower
+bound of 2.6 or more. A dependency file that names torch but cannot be
 read with certainty, a conda environment that names torch, and any mention
 of ``TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD`` (which turns the default off) leave
 the call reported, as does code that replaces ``torch.load`` (a wrapper or
@@ -31,6 +29,11 @@ from packaging.version import InvalidVersion, Version
 
 from skylos.analysis.ast_cache import run_memo
 from skylos.core.safe_cache_io import read_text_no_symlink
+from skylos.rules.danger.calls import (
+    _qualified_name_from_call,
+    _resolve_expr_name,
+    track_import_aliases,
+)
 from skylos.rules.danger.danger_ml.torch_manifests import (
     MAX_MANIFEST_BYTES,
     Unknown,
@@ -51,10 +54,9 @@ _SKIPPED_DIRECTORIES = frozenset(
     {".git", ".hg", ".svn", "node_modules", "__pycache__", "site-packages"}
 )
 _UNKNOWN = None
-_LOAD_OVERRIDE = re.compile(
-    r"\b(?:torch|serialization)\s*\.\s*(?:load|_default_to_weights_only)\s*=(?!=)"
-    r"|setattr\(\s*\w+\s*,\s*['\"](?:load|_default_to_weights_only)['\"]"
-)
+_LOAD_NAMES = frozenset({"load", "_default_to_weights_only"})
+_LOAD_OVERRIDE = re.compile(r"\b(?:load|_default_to_weights_only)\b")
+_TORCH_MODULES = frozenset({"torch", "torch.serialization"})
 
 
 def default_is_weights_only(node: ast.Call, file_path, project_root, source=None) -> bool:
@@ -75,9 +77,11 @@ def default_is_weights_only(node: ast.Call, file_path, project_root, source=None
         source = read_text_no_symlink(
             file, max_bytes=MAX_MANIFEST_BYTES, encoding="utf-8", errors="replace"
         )
-    if source is None or _OPT_OUT in source:
+    if source is None or run_memo(
+        ("torch_default_source", str(file), source), lambda: _overrides_default(source)
+    ):
         return False
-    return _requires_weights_only_torch(root, source)
+    return _requires_weights_only_torch(root, file, source)
 
 
 def _call_keeps_default(node: ast.Call) -> bool:
@@ -93,12 +97,24 @@ def _call_keeps_default(node: ast.Call) -> bool:
     return True
 
 
-def _requires_weights_only_torch(root: Path, source) -> bool:
+def _requires_weights_only_torch(root: Path, file: Path, source: str) -> bool:
     try:
-        specs = [*inline_script_specs(source), *_project_specs(root)]
+        specs = _project_specs(root) + tuple(
+            (file.parent, spec) for spec in inline_script_specs(source)
+        )
     except Unknown:
         return False
-    return bool(specs) and all(_minimum(spec) >= _WEIGHTS_ONLY_DEFAULT for spec in specs)
+    required_here = False
+    for directory, declaration in specs:
+        try:
+            requirement = Requirement(declaration.spec)
+        except InvalidRequirement:
+            return False
+        if _minimum(requirement) < _WEIGHTS_ONLY_DEFAULT:
+            return False
+        if directory in file.parents and declaration.required and requirement.marker is None:
+            required_here = True
+    return required_here
 
 
 def _project_specs(root: Path) -> tuple:
@@ -116,7 +132,8 @@ def _survey(root: Path):
     budget = _ReadBudget()
     try:
         for directory, names in _project_directories(root):
-            specs.extend(directory_specs(Path(directory), root))
+            folder = Path(directory)
+            specs.extend((folder, spec) for spec in directory_specs(folder, root))
             if any(
                 _mentions_opt_out(os.path.join(directory, name), budget)
                 for name in names
@@ -164,7 +181,7 @@ def _mentions_opt_out(path: str, budget: _ReadBudget) -> bool:
     try:
         size = os.path.getsize(path)
     except OSError:
-        return False
+        raise Unknown from None
     budget.files += 1
     budget.total += size
     if budget.files > _MAX_OPT_OUT_FILES or budget.total > _MAX_OPT_OUT_BYTES:
@@ -172,15 +189,57 @@ def _mentions_opt_out(path: str, budget: _ReadBudget) -> bool:
     text = read_text_no_symlink(
         path, max_bytes=MAX_MANIFEST_BYTES, encoding="utf-8", errors="replace"
     )
-    return text is not None and (_OPT_OUT in text or bool(_LOAD_OVERRIDE.search(text)))
+    if text is None:
+        raise Unknown
+    return _OPT_OUT in text or (path.endswith(".py") and _overrides_default(text))
 
 
-def _minimum(spec: str) -> Version:
-    """The lowest torch version ``spec`` admits; ``0`` when unbounded."""
+def _overrides_default(text: str) -> bool:
+    if _OPT_OUT in text:
+        return True
+    if "torch" not in text or not _LOAD_OVERRIDE.search(text):
+        return False
     try:
-        requirement = Requirement(spec)
-    except InvalidRequirement:
-        return Version("0")
+        nodes = list(ast.walk(ast.parse(text)))
+    except (SyntaxError, ValueError, RecursionError):
+        return True
+    aliases = {}
+    for item in nodes:
+        if isinstance(item, ast.Import):
+            resolved = {}
+            track_import_aliases(resolved, item)
+            aliases.update(
+                (name, module) for name, module in resolved.items()
+                if module in _TORCH_MODULES
+            )
+        elif isinstance(item, ast.ImportFrom) and item.level == 0 and item.module == "torch":
+            aliases.update(
+                (name.asname or name.name, f"torch.{name.name}") for name in item.names
+            )
+    return any(_changes_torch_load(item, aliases) for item in nodes)
+
+
+def _changes_torch_load(node, aliases) -> bool:
+    if isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load):
+        return _writes_loader(node.value, node.attr, aliases)
+    return (
+        isinstance(node, ast.Call)
+        and _qualified_name_from_call(node, aliases) in {"setattr", "delattr"}
+        and len(node.args) >= 2
+        and isinstance(node.args[1], ast.Constant)
+        and isinstance(node.args[1].value, str)
+        and _writes_loader(node.args[0], node.args[1].value, aliases)
+    )
+
+
+def _writes_loader(owner, attribute, aliases) -> bool:
+    if attribute not in _LOAD_NAMES:
+        return False
+    return _resolve_expr_name(owner, aliases) in _TORCH_MODULES
+
+
+def _minimum(requirement: Requirement) -> Version:
+    """The lowest torch version the requirement admits, or zero if unbounded."""
     if requirement.url:
         return Version("0")
     lowest = Version("0")

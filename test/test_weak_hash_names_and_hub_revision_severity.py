@@ -66,6 +66,7 @@ def test_credentials_and_long_digests_keep_their_finding(tmp_path, expression, r
         ('hf_hub_download("org/model", "modeling.py")', "HIGH"),
         ('hf_hub_download("org/model", "config.json", **options)', "HIGH"),
         ('hf_hub_download("org/model", "config.json", trust_remote_code=True)', "HIGH"),
+        ('hf_hub_download(*("org/model", "weights.bin"), "config.json")', "HIGH"),
     ],
 )
 def test_hub_revision_severity_follows_the_artifact(tmp_path, call, severity):
