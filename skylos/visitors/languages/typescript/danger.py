@@ -47,6 +47,8 @@ from skylos.visitors.languages.typescript.html_builders import (
     collected_pieces,
     unescaped_characters,
 )
+from skylos.visitors.languages.typescript.js_module_names import JsModuleNames
+from skylos.visitors.languages.typescript.local_output import writes_to_local_output
 from skylos.visitors.languages.typescript.markup_imports import imported_declaration
 from skylos.visitors.languages.typescript.angular_sanitizer import (
     check_angular_sanitizer_bypass,
@@ -14613,6 +14615,7 @@ def _check_error_disclosure(
     root_node, source_bytes: bytes, file_path: str, findings: list[dict]
 ) -> None:
     """SKY-D271: Detect error.stack/error.sql sent in HTTP response methods."""
+    names = JsModuleNames(source_bytes, js_bindings(root_node, source_bytes))
     walk = [root_node]
     while walk:
         node = walk.pop()
@@ -14624,7 +14627,9 @@ def _check_error_disclosure(
                     args = node.child_by_field_name("arguments")
                     if args:
                         bad_prop = _find_error_prop(args, source_bytes)
-                        if bad_prop:
+                        if bad_prop and not writes_to_local_output(
+                            func.child_by_field_name("object"), names
+                        ):
                             findings.append(
                                 {
                                     "rule_id": "SKY-D271",
