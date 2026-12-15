@@ -201,7 +201,10 @@ func (e *escapedText) variable(id *ast.Ident) bool {
 		if values, index, count, ok := writtenValues(use, e.parents[use]); ok {
 			return len(values) == 0 || e.assigned(values, index, count)
 		}
-		return e.onlyReads(use) || isString(use) && !takesAddress(e.parents[use])
+		if isAssigned(use, e.parents) || takesAddress(e.parents[use]) {
+			return false // s += x adds text that is not checked
+		}
+		return isString(use) || e.onlyReads(use)
 	})
 }
 

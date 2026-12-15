@@ -225,6 +225,21 @@ func Page(r Request) (string, error) {
 	return string(j), err
 }
 `,
+		"input added to the text with +=": `func Page(r Request) (string, error) {
+	_, err := check(r)
+	j, _ := json.Marshal(r)
+	s := string(j)
+	s += r.Name
+	return s, err
+}
+`,
+		"input added to a declared string with +=": `func Page(r Request) (string, error) {
+	_, err := check(r)
+	var s string
+	s += r.Name
+	return s, err
+}
+`,
 		"encoder with HTML escaping off": `func Page(r Request) (string, error) {
 	_, err := check(r)
 	var buf bytes.Buffer
