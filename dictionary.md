@@ -1786,7 +1786,10 @@ keys and provider tokens are left to the provider signatures.
 hardcoded credential; environment-reference exposure is `HIGH`. A file is
 client-accessible by whole path segments of its path from the scan root
 (`public/`, `static/`, `assets/`, `.next/static/`, `build/client/`,
-`dist/client/`, `out/`); `src/statics/` or `mypublic/` is not.
+`dist/client/`, `out/`); `src/statics/` or `mypublic/` is not. Source that only
+runs on a server or in a terminal (Go, Python, Ruby, PHP, shell, Terraform) is
+not client-accessible because its folder is named `client`, `frontend`, `build`
+or `dist`.
 
 ## Security Contracts (SKY-SC)
 

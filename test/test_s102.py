@@ -87,6 +87,53 @@ def test_s101_stays_in_lib_path():
     assert all(f["rule_id"] == "SKY-S101" for f in findings)
 
 
+def _secret_rules(relpath):
+    line = 'API_KEY = "s' r"k" '_live_abcdef1234567890"\n'
+    findings = scan_ctx(_make_ctx(relpath, [line]), ignore_tests=False)
+    assert findings
+    assert {f["severity"] for f in findings} == {"CRITICAL"}
+    return set(_rule_ids(findings))
+
+
+@pytest.mark.parametrize(
+    "relpath",
+    [
+        "internal/client/search.go",
+        "internal/assets/assets.go",
+        "web/static/embed.go",
+        "sdk/client/session.py",
+        "app/frontend/views.py",
+        "build/release.sh",
+        "lib/client/billing.rb",
+        "src/Client/Billing.php",
+        "public/index.php",
+        "frontend/infra/main.tf",
+    ],
+)
+def test_server_source_in_a_client_named_folder_stays_s101(relpath):
+    assert _secret_rules(relpath) == {"SKY-S101"}
+
+
+@pytest.mark.parametrize(
+    "relpath",
+    [
+        "internal/client/search.js",
+        "web/client/config.json",
+        "frontend/index.html",
+        "lib/client/api.dart",
+        "app/client/Keys.swift",
+        "app/src/main/java/shop/client/Keys.kt",
+        "app/client/Keys.java",
+        "Game/Client/Keys.cs",
+        "ui/client/src/lib.rs",
+        "public/install.sh",
+        "static/demo.py",
+    ],
+)
+def test_source_that_can_reach_a_browser_or_an_app_is_s102(relpath):
+    assert _secret_rules(relpath) == {"SKY-S102"}
+
+
 # --- process.env detection in JS/TS ---
 
 

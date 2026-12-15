@@ -125,7 +125,8 @@ how_skylos_decides:
     Runs the secrets scan (`--secrets` or `-a`) and decides for each file
     whether the browser loads it. A path containing `/public/`, `/static/`,
     `/assets/`, `/.next/static/`, `/build/client/`, `/dist/client/` or
-    `/out/` always counts.
+    `/out/` always counts, except for Go and PHP source, which is compiled
+    or run and never sent as text.
   - >-
     Otherwise, server paths do not count: `pages/api/`, `route.ts` and the other
     `route.*` files under `app/`, files with `.server.` in the name, and
@@ -136,7 +137,10 @@ how_skylos_decides:
     Svelte, Astro or HTML file; when its path contains `/frontend/`,
     `/client/`, `/dist/`, `/build/`, `/assets/`, `/.next/` or `/out/`; or
     when it is a JavaScript or TypeScript file whose first statement is the
-    `"use client"` directive.
+    `"use client"` directive. Go, Python, Ruby, PHP, shell and Terraform
+    files do not count because of these folder names: `internal/client` in a
+    Go program holds the code that calls a service. A secret there stays
+    SKY-S101, with the same severity.
   - >-
     In such a file, every SKY-S101 finding (a hardcoded key or password) is
     renamed SKY-S102 and keeps its severity.
@@ -213,8 +217,9 @@ false_alarms_and_suppression:
       and build settings do inline it.
     - >-
       Any path that contains `/client/`, `/dist/`, `/build/` or
-      `/frontend/` counts as browser code, so a server-side package in a
-      folder named `client` can be reported.
+      `/frontend/` counts as browser code in the other languages, so a
+      server-side Java or Rust package in a folder named `client` can be
+      reported.
     - >-
       A public variable whose name contains `SECRET` or `TOKEN` is reported
       even when the value is meant to be public, such as a CAPTCHA site
