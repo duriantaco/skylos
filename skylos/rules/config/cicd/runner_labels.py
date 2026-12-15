@@ -201,6 +201,17 @@ def _matrix_property_is_hosted(expression: str, job: dict[str, Any]) -> bool:
     return True
 
 
+def runner_is_github_hosted(job: dict[str, Any] | None) -> bool:
+    """Every runner the job can get is one of GitHub's own machines, which
+    are created for the job and thrown away after it."""
+    if not isinstance(job, dict):
+        return False
+    runs_on = job.get("runs-on")
+    if isinstance(runs_on, str) and "${{" in runs_on:
+        return _matrix_property_is_hosted(runs_on, job)
+    return _is_hosted_label_value(runs_on)
+
+
 def runner_may_be_self_hosted(job: dict[str, Any]) -> bool:
     """Classify explicit or unresolved runner selection conservatively.
 

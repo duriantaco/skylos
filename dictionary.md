@@ -1143,7 +1143,7 @@ Skylos does not execute pytest or load `conftest.py` to resolve these values.
 | D329 | HIGH | Broad destructive command | Shell, Python, TS/JS, GitHub Actions, GitLab CI, Dockerfile |
 | D337 | HIGH | Package registry or index override | Shell, Python, TS/JS, GitHub Actions, GitLab CI, Dockerfile |
 | D338 | CRITICAL | Sensitive host scope access | Shell, Python, TS/JS, GitHub Actions, GitLab CI, Dockerfile |
-| D339 | HIGH | Persistent environment mutation | Shell, Python, TS/JS, GitHub Actions, GitLab CI, Dockerfile |
+| D339 | HIGH | Persistent environment mutation. Not reported in a GitHub Actions job that runs only on GitHub-hosted labels, whose machine is thrown away after the job, unless the change is sent to another machine in a quoted script or here-document | Shell, Python, TS/JS, GitHub Actions, GitLab CI, Dockerfile |
 | D340 | HIGH | Unapproved package or artifact publish | Shell, Python, TS/JS, GitHub Actions, GitLab CI, Dockerfile |
 | D341 | HIGH | Untrusted package-managed tool execution | Shell, Python, TS/JS, GitHub Actions, GitLab CI, Dockerfile |
 | D342 | HIGH | Dockerfile remote ADD without checksum | Dockerfile |

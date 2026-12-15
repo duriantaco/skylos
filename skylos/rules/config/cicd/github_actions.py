@@ -24,7 +24,10 @@ from skylos.rules.config.cicd.install_scripts import (
     runs_dependency_scripts,
 )
 from skylos.rules.config.cicd.release_context import has_release_context
-from skylos.rules.config.cicd.runner_labels import runner_may_be_self_hosted
+from skylos.rules.config.cicd.runner_labels import (
+    runner_is_github_hosted,
+    runner_may_be_self_hosted,
+)
 from skylos.rules.config.cicd.template_injection import interpolates_untrusted
 from skylos.rules.config.cicd.workflow_references import (
     local_action_reference,
@@ -34,6 +37,7 @@ from skylos.rules.config.cicd.yaml_source import YamlSource, load_yaml_with_loca
 from skylos.rules.config.findings import config_finding
 from skylos.security.command_guard import scan_shell_command
 from skylos.security.command_guard_parse import dequote_shell, redefines_home
+from skylos.security.command_guard_policy import changes_only_this_machine
 
 try:
     import yaml
@@ -1838,6 +1842,23 @@ def _line_for_run_command(
     return run_line
 
 
+def _workflow_answers_risk(
+    rule_id: str,
+    data: dict[str, Any],
+    job: dict[str, Any],
+    step: dict[str, Any],
+    source: YamlSource | None,
+) -> bool:
+    """Whether the workflow around a run block shows that a risk read from
+    its text alone does not apply."""
+    run = step["run"]
+    if rule_id == "SKY-D339":
+        return runner_is_github_hosted(job) and changes_only_this_machine(run)
+    if rule_id == "SKY-D340":
+        return has_release_context(data, job, step, source)
+    return False
+
+
 def _scan_run_blocks(
     data: dict[str, Any],
     path: Path,
@@ -1865,10 +1886,8 @@ def _scan_run_blocks(
         ):
             if risk.rule_id in ignore:
                 continue
-            if (
-                risk.rule_id == "SKY-D340"
-                and is_workflow
-                and has_release_context(data, job, step, source)
+            if is_workflow and _workflow_answers_risk(
+                risk.rule_id, data, job, step, source
             ):
                 continue
             line = _line_for_run_command(lines, source, run_path, run_body, run_line)

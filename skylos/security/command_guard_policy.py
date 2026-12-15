@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import posixpath
 import re
+import shlex
 from collections.abc import Iterator
 from fnmatch import fnmatchcase
 
-from skylos.security.command_guard_exfil import SENSITIVE_READERS
+from skylos.security.command_guard_exfil import SENSITIVE_READERS, _rm_without_comments
 from skylos.security.command_guard_parse import (
     command_name,
     split_redirects,
+    split_shell_statements,
     tokens_start_with,
 )
 from skylos.security.command_guard_paths import (
@@ -31,6 +33,7 @@ PROFILE_WRITE_RE = re.compile(
     r"\.(?:bashrc|bash_profile|zshrc|zprofile|profile|config/fish/config\.fish)\b",
     re.I,
 )
+HERE_DOCUMENT_RE = re.compile(r"(?<!<)<<(?!<)")
 PACKAGE_SETUP_SCRIPT_NAMES = {"bootstrap", "install", "postinstall", "prepare", "setup"}
 # Redirect targets that make a write persist as a backdoor (SKY-D339): remote
 # login keys and login hooks, shell startup files, schedulers, services, sudo
@@ -130,6 +133,24 @@ def token_policy_risks(
         yield PUBLISH_RULE
     if _is_untrusted_package_tool_execution(tokens):
         yield UNTRUSTED_TOOL_RULE
+
+
+def changes_only_this_machine(command: str) -> bool:
+    """Whether the setup changes SKY-D339 sees in ``command`` are made by its
+    own commands and redirects. Text handed to another program, such as
+    ``ssh host '... >> ~/.bashrc'`` or a here-document, can run elsewhere."""
+    command = _rm_without_comments(command)
+    if HERE_DOCUMENT_RE.search(command):
+        return False
+    try:
+        words = [
+            word
+            for statement in split_shell_statements(command)
+            for word in shlex.split(statement)
+        ]
+    except ValueError:
+        return False
+    return not any(PROFILE_WRITE_RE.search(word) for word in words)
 
 
 def command_policy_risks(command: str) -> Iterator[CommandRisk]:

@@ -102,6 +102,14 @@ how_skylos_decides:
     `$HOME` or `${HOME}`, anywhere in the command text. A glob that could
     name a persistence file counts, and `//`, `/./` and `..` in the path are
     normalised first. Every finding is HIGH.
+  - >-
+    A workflow job whose runner is one of GitHub's own labels
+    (`ubuntu-latest`, or `${{ matrix.os }}` when the matrix lists only such
+    labels) is not reported: that machine is created for the job and thrown
+    away after it. Still reported there: a change sent to another machine in a
+    quoted script or here-document (`ssh host '… >> ~/.bashrc'`). A
+    self-hosted or unknown runner, a custom label and a composite action,
+    whose runner is the caller's, keep the finding.
 
 source_refs:
   - path: skylos/security/command_guard_policy.py
@@ -134,10 +142,9 @@ fix:
 false_alarms_and_suppression:
   misfires:
     - >-
-      CI and container builds are reported too, where nothing persists:
-      `git config --global user.email …` or
-      `git config --global --add safe.directory /app` in a job, and
-      `echo 'export PATH=…' >> ~/.bashrc` in a Dockerfile.
+      GitLab CI jobs and container builds are reported too, also where
+      nothing persists: `git config --global user.email …` in a job on a
+      shared runner, and `echo 'export PATH=…' >> ~/.bashrc` in a Dockerfile.
     - >-
       `crontab -l`, which only lists jobs, is reported like an install.
     - >-
@@ -153,7 +160,7 @@ false_alarms_and_suppression:
         also sit on the line directly above, one rule per marker.
       language: yaml
       code: |
-        # skylos: ignore[SKY-D339] ephemeral runner, needed for the release commit
+        # skylos: ignore[SKY-D339] our self-hosted runners start from a clean image
         - run: git config --global user.email "release-bot@acme.example"
     - check: config
       text: >-

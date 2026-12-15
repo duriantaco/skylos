@@ -84,8 +84,7 @@ from skylos.rules.config.cicd.github_actions import (
     _uses_repo,
 )
 from skylos.rules.config.cicd.runner_labels import (
-    _is_hosted_label_value,
-    _matrix_property_is_hosted,
+    runner_is_github_hosted,
     runner_may_be_self_hosted,
 )
 from skylos.rules.config.cicd.template_injection import (
@@ -564,15 +563,6 @@ def _uses_version(audit: _Audit, step: _Step) -> tuple[float, ...] | None:
         return None
     line = audit.line((*step.path, "uses"), key=False)
     return _ref_version(uses_value, audit.comment(line))
-
-
-def _github_hosted(job: dict[str, Any] | None) -> bool:
-    if not isinstance(job, dict):
-        return False
-    runs_on = job.get("runs-on")
-    if isinstance(runs_on, str) and "${{" in runs_on:
-        return _matrix_property_is_hosted(runs_on, job)
-    return _is_hosted_label_value(runs_on)
 
 
 def _cache_mode(
@@ -1926,7 +1916,7 @@ def _default_cache_active(
 def _uv_cache_reason(
     audit: _Audit, step: _Step, config: dict[str, Any], events: set[str], *, saving: bool
 ) -> str | None:
-    if "enable-cache" in config or not _github_hosted(step.job):
+    if "enable-cache" in config or not runner_is_github_hosted(step.job):
         return None
     if saving and _literal_false(config.get("save-cache")):
         return None
@@ -2339,7 +2329,7 @@ def _default_target(
             if value is not None and not _pypi_target(value):
                 return False
         return True
-    if not _github_hosted(step.job):
+    if not runner_is_github_hosted(step.job):
         return False
     targets = _flag_values(publish.argv, frozenset({"--registry"}))
     configured = _env_value(layers, "NPM_CONFIG_REGISTRY")
