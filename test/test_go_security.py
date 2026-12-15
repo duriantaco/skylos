@@ -283,8 +283,12 @@ def test_math_rand_remapped_to_shared_rule(tmp_path):
 
 import "math/rand"
 
+func newSessionToken() int {
+    return rand.Int()
+}
+
 func main() {
-    _ = rand.Int()
+    _ = newSessionToken()
 }
 """,
     )

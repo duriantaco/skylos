@@ -149,9 +149,20 @@ how_skylos_decides:
     Outer functions are not read, and seed, fixture and mock data
     generators (`seed/`, `fixtures/`, `mocks/` folders) are skipped.
   - >-
-    In Go every call into `math/rand` or `math/rand/v2` is reported (by the
-    Go engine as SKY-G209, shown as SKY-D250), whatever the value is used
-    for.
+    In Go (the Go engine's SKY-G209, shown as SKY-D250) a draw from
+    `math/rand` or `math/rand/v2`, or from a `*rand.Rand`, is reported when
+    the function that draws it has a security name, or when its value
+    reaches one: a variable, field, map key, struct key or called function
+    named like `token`, `password`, `secret`, `session`, `nonce`, `salt`,
+    `otp`, `csrf`, `cookie`, `pin`, `captcha`, `iv`, an API, private or
+    signing key, or a reset, verification or invite code (plurals and
+    acronyms such as `OTPCode` count); the `Value` of an `http.Cookie`; an
+    argument of a `crypto/...` function other than the hashes and
+    `crypto/rand`, as in CodeQL's go/insecure-randomness; or, up to four
+    steps, the callers of the function that returns it, also from other
+    packages of the module. Making or seeding a generator (`rand.New`,
+    `NewSource`, `Seed`) draws nothing and is not reported; retry jitter,
+    shuffling, picking from a list and delays are not reported either.
   - >-
     In Java it reports `Math.random()`, `new Random()` and `next…()` calls on
     a `Random` (not `SecureRandom`) inside a method that mentions a token,
@@ -182,6 +193,8 @@ source_refs:
     symbol: "_RANDOM_SECURITY_TERMS = ("
   - path: skylos/engines/go/internal/analyzer/analyzer.go
     symbol: "// SKY-G209: Weak random number generator"
+  - path: skylos/engines/go/internal/analyzer/weak_random.go
+    symbol: "func (a *Analyzer) weakRandomIsSensitive("
   - path: skylos/visitors/languages/java/flow.py
     symbol: "def _method_has_security_token_context"
 
@@ -207,8 +220,9 @@ false_alarms_and_suppression:
       function is reported, such as `random.choice(COLORS)` inside
       `render_session_banner()`.
     - >-
-      Go reports every `math/rand` call, including retry jitter and test
-      data.
+      Go: a value stored under a name without a security word, or passed to
+      a function of the project whose parameter, not its own name, says it
+      is a secret, is missed.
     - >-
       Missed: a weak random reset code built into a link in a function whose
       name and variables carry no security word, such as

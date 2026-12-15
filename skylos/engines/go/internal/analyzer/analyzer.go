@@ -81,8 +81,11 @@ type Analyzer struct {
 	unit        *pkgUnit
 	fileParents map[*ast.File]map[ast.Node]ast.Node
 	fileWrites  map[*ast.File]map[*ast.Object]int
+	fileUses    map[*ast.File]map[*ast.Object][]*ast.Ident
+	callSites   map[*ast.FuncDecl][]callSite
 	// the module's packages, and which function results are escaped text
 	unitsByPath    map[string]*pkgUnit
+	allUnits       []*pkgUnit
 	escapedResults map[functionResult]bool
 	// declarations of the current file's package directory
 	facts    *pkgFacts
@@ -108,6 +111,8 @@ func New() *Analyzer {
 		seen:           make(map[string]bool),
 		fileParents:    make(map[*ast.File]map[ast.Node]ast.Node),
 		fileWrites:     make(map[*ast.File]map[*ast.Object]int),
+		fileUses:       make(map[*ast.File]map[*ast.Object][]*ast.Ident),
+		callSites:      make(map[*ast.FuncDecl][]callSite),
 		escapedResults: make(map[functionResult]bool),
 		dirFiles:       make(map[string][]string),
 	}
@@ -349,8 +354,8 @@ func (a *Analyzer) checkCallExpr(call *ast.CallExpr, path string) {
 			"MD5/SHA1 are cryptographically broken. Use SHA-256 or better for security purposes.")
 	}
 
-	// SKY-G209: Weak random number generator
-	if pkg == "math/rand" || pkg == "math/rand/v2" {
+	// SKY-G209: Weak random number generator, for a value that must not be guessed
+	if a.isWeakRandomDraw(call, pkg, funcName, ft) && a.weakRandomIsSensitive(call, funcName) {
 		a.addFinding(call, path, "SKY-G209", "MEDIUM", "Weak Random Number Generator",
 			"math/rand is not cryptographically secure. Use crypto/rand for security-sensitive operations.")
 	}

@@ -1813,7 +1813,7 @@ The Go engine may emit `SKY-G` IDs. Cross-language equivalents are remapped to
 | SKY-G206 | SKY-G206 | Unsafe package calls that make or use an address (not `Sizeof`, `Offsetof`, `Alignof`), except a pointer to a sized variable or to NUL-terminated text from `UTF16PtrFromString`/`BytePtrFromString` converted in the arguments of a system call or of a Windows DLL procedure's `Call`. Verified generated protobuf descriptor conversions stay visible for review and outside gate counts |
 | SKY-G207 | SKY-D207 | Weak MD5 |
 | SKY-G208 | SKY-D208 | Weak SHA1 |
-| SKY-G209 | SKY-D250 | Weak random source |
+| SKY-G209 | SKY-D250 | Weak random source for a value that must not be guessed: a draw in a function with a security name, or whose value reaches a security-named variable, field, key or function, an `http.Cookie` value, a non-hash `crypto/...` call, or the callers of the function returning it (generator setup and seeding are not draws) |
 | SKY-G210 | SKY-D210 | TLS verification disabled |
 | SKY-G211 | SKY-D211 | SQL injection |
 | SKY-G212 | SKY-D212 | Command injection |

@@ -241,6 +241,7 @@ func (a *Analyzer) analyzeModulePackages(dirs []string) {
 	}
 
 	a.unitsByPath = importableUnits(units)
+	a.allUnits = units
 
 	// Index exported in-module functions and methods for cross-package taint.
 	exportedFuncs := map[string]map[string][]exportedTarget{}
