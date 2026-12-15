@@ -9,8 +9,8 @@ gate:
 what_it_is: >-
   Go's `unsafe` package lets code read and write memory outside the type
   system, for example by turning any pointer into any other. SKY-G206
-  reports each call into `unsafe`, such as `unsafe.Pointer(p)`,
-  `unsafe.Sizeof(x)` or `unsafe.String(...)`, so a person reviews it. The
+  reports calls into `unsafe`, such as `unsafe.Pointer(p)`,
+  `unsafe.Sizeof(x)` or `unsafe.String(...)`, so a person reviews them. The
   catalog calls the rule "Go unsafe package import", but an import alone is
   not reported.
 
@@ -81,6 +81,16 @@ how_skylos_decides:
     `unsafe.Sizeof`, `unsafe.Offsetof`, `unsafe.Add`, `unsafe.Slice`,
     `unsafe.String` and the rest.
   - >-
+    Leaves out the system-call form that the `unsafe` documentation lists as
+    valid: `uintptr(unsafe.Pointer(&x))` written directly in the arguments of
+    `syscall.Syscall`, `unix.Syscall` or one of their variants, where `x` is
+    a number, a struct, an array or a type from `syscall` or
+    `golang.org/x/sys`. It also leaves out `unsafe.Pointer(&x)` given to a
+    function of the same package that only passes it on in that form, in
+    every build variant. An address stored in a variable first, changed with
+    arithmetic, taken from the first element of a buffer, or cast to another
+    type is still reported.
+  - >-
     A type written as `unsafe.Pointer` (a field or a variable declaration)
     is not a call and is not reported.
   - >-
@@ -92,6 +102,8 @@ how_skylos_decides:
 source_refs:
   - path: skylos/engines/go/internal/analyzer/analyzer.go
     symbol: "// SKY-G206: Unsafe package usage."
+  - path: skylos/engines/go/internal/analyzer/syscall_pointers.go
+    symbol: "func (a *Analyzer) isSyscallPointer("
   - path: skylos/engines/go/internal/analyzer/analyzer.go
     symbol: "var defaultSkipDirs = map[string]bool{"
   - path: skylos/visitors/languages/go/go.py

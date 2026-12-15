@@ -77,8 +77,9 @@ type Analyzer struct {
 	testSupport             bool
 	protobufDescriptorCalls map[*ast.CallExpr]bool
 	// the file being analysed and its package, every build variant included
-	file *ast.File
-	unit *pkgUnit
+	file        *ast.File
+	unit        *pkgUnit
+	fileParents map[*ast.File]map[ast.Node]ast.Node
 	// declarations of the current file's package directory
 	facts    *pkgFacts
 	dirFiles map[string][]string
@@ -98,10 +99,11 @@ type Analyzer struct {
 
 func New() *Analyzer {
 	return &Analyzer{
-		fset:     token.NewFileSet(),
-		imports:  make(map[string]string),
-		seen:     make(map[string]bool),
-		dirFiles: make(map[string][]string),
+		fset:        token.NewFileSet(),
+		imports:     make(map[string]string),
+		seen:        make(map[string]bool),
+		fileParents: make(map[*ast.File]map[ast.Node]ast.Node),
+		dirFiles:    make(map[string][]string),
 	}
 }
 
@@ -350,7 +352,7 @@ func (a *Analyzer) checkCallExpr(call *ast.CallExpr, path string) {
 
 	// SKY-G206: Unsafe package usage. LOW, like gosec's G103 ("use of unsafe
 	// calls should be audited"): a review prompt, not a vulnerability.
-	if pkg == "unsafe" {
+	if pkg == "unsafe" && !(funcName == "Pointer" && a.isSyscallPointer(call)) {
 		a.addFinding(call, path, "SKY-G206", "LOW", "Unsafe Package Usage",
 			"The unsafe package bypasses Go's type safety. Avoid unless absolutely necessary.")
 	}

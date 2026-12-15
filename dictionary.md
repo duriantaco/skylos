@@ -1802,7 +1802,7 @@ The Go engine may emit `SKY-G` IDs. Cross-language equivalents are remapped to
 | Go Output | Unified ID | Vulnerability |
 |:---|:---|:---|
 | SKY-G203 | SKY-G203 | Defer in loop / resource leak risk |
-| SKY-G206 | SKY-G206 | Unsafe package calls. Verified generated protobuf descriptor conversions stay visible for review and outside gate counts |
+| SKY-G206 | SKY-G206 | Unsafe package calls, except a pointer to a sized variable converted in the arguments of a system call. Verified generated protobuf descriptor conversions stay visible for review and outside gate counts |
 | SKY-G207 | SKY-D207 | Weak MD5 |
 | SKY-G208 | SKY-D208 | Weak SHA1 |
 | SKY-G209 | SKY-D250 | Weak random source |
