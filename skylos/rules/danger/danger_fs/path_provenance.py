@@ -170,6 +170,12 @@ _INERT_BASES = frozenset(
      "typing_extensions.Protocol", "typing_extensions.TypedDict", "enum.Enum",
      "enum.IntEnum", "enum.StrEnum", "enum.Flag", "enum.IntFlag"}
 )  # fmt: skip
+_STRING_BASES = frozenset({"builtins.str", "enum.StrEnum"})
+_ENUM_BASES = frozenset({"enum.Enum", "enum.StrEnum"})
+_TEXT_RENDERINGS = frozenset({"__str__", "__format__"})
+_TEXT_METHODS = _TEXT_RENDERINGS | {
+    name for name in dir(str) if not name.startswith("_")
+} | {"__iter__", "__getattribute__"}
 _CGI_VARIABLES = frozenset(
     {"QUERY_STRING", "PATH_INFO", "PATH_TRANSLATED", "REQUEST_URI",
      "SCRIPT_NAME", "CONTENT_TYPE", "CONTENT_LENGTH", "REQUEST_METHOD",
@@ -1341,6 +1347,7 @@ class _Project:
         self._value_cache = {}
         self._value_active = set()
         self._mro_cache = {}
+        self._customized_strings = None
         self._subclasses = None
         self._method_families = None
         self._class_statements = {}
@@ -2136,6 +2143,35 @@ class _Project:
         if name.startswith("builtins.") and name.endswith(("Error", "Exception", "Warning")):
             return True
         return False
+
+    def customizes_strings(self):
+        """A project class extends ``str`` and replaces one of its text
+        methods, so a value that looks like a ``str`` may not behave like one.
+        How an enum member prints is not such a replacement."""
+        if self._customized_strings is None:
+            self._customized_strings = any(
+                self._custom_string(scope.node)
+                for _, _, scope in self.class_info.values()
+            )
+        return self._customized_strings
+
+    def _custom_string(self, cls_node):
+        order, _ = self.mro(cls_node)
+        bases = {
+            value.name
+            for unit, cls in order
+            for base in cls.bases
+            for value in self.values(unit, self.class_info[id(cls)][1], base) or ()
+            if value.kind == "ext"
+        }
+        if not bases & _STRING_BASES:
+            return False
+        replaced = _TEXT_METHODS.intersection(
+            name for _, cls in order for name in self.class_statements(cls)
+        )
+        if bases & _ENUM_BASES:
+            replaced -= _TEXT_RENDERINGS
+        return bool(replaced)
 
     def class_statements(self, cls_node):
         """Class-body assignments and function definitions by the name they
@@ -6098,6 +6134,8 @@ class _Tracer:
             return isinstance(node.value, str)
         if self._clock_format(unit, scope, node) is not None:
             return True
+        if self._string_conversion(unit, scope, node):
+            return True
         if isinstance(node, ast.BoolOp):
             return all(
                 self._native_string(unit, scope, part, env, active, escapes)
@@ -6196,6 +6234,19 @@ class _Tracer:
                 ):
                     return False
         return True
+
+    def _string_conversion(self, unit, scope, node):
+        """``str(value)``: the conversion itself makes the native string, so
+        nothing has to be known about ``value`` as long as the project has no
+        ``str`` subclass with text methods of its own to hand back."""
+        return (
+            isinstance(node, ast.Call)
+            and len(node.args) == 1
+            and not node.keywords
+            and not isinstance(node.args[0], ast.Starred)
+            and self._external_call(unit, scope, node, {"builtins.str"})
+            and not self.project.customizes_strings()
+        )
 
     def _is_flask_request(self, unit, scope, node):
         values = self.project.values(unit, scope, node)
