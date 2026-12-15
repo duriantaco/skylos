@@ -91,6 +91,10 @@ def test_container_without_any_security_context_is_reported(tmp_path):
         ("      securityContext:\n        runAsNonRoot: true\n", ""),
         ("      securityContext:\n        runAsUser: 1000\n", ""),
         (
+            "      securityContext:\n        runAsUser: 1000\n",
+            "          securityContext:\n            runAsUser: null\n",
+        ),
+        (
             "",
             "          securityContext:\n            allowPrivilegeEscalation: false\n",
         ),
@@ -130,6 +134,18 @@ def test_a_context_that_changes_either_default_is_quiet(tmp_path, pod, container
             "          securityContext:\n            runAsNonRoot: false\n",
             19,
         ),
+        (
+            "",
+            "          securityContext:\n            allowPrivilegeEscalation: false\n"
+            "            runAsUser: 0\n",
+            17,
+        ),
+        (
+            "",
+            "          securityContext:\n            runAsNonRoot: true\n"
+            "            allowPrivilegeEscalation: true\n",
+            17,
+        ),
     ],
 )
 def test_a_context_that_keeps_both_defaults_is_reported_once(
@@ -163,6 +179,23 @@ def test_a_value_kubernetes_would_reject_is_not_judged(tmp_path, container):
     assert findings == []
     assert [row["status"] for row in coverage["checks"] if row["rule_id"] == RULE] == [
         "unknown"
+    ]
+
+
+def test_sys_admin_keeps_privilege_escalation_enabled(tmp_path):
+    context = (
+        "          securityContext:\n"
+        "            allowPrivilegeEscalation: false\n"
+        "            capabilities:\n"
+        "              add: [SYS_ADMIN]\n"
+    )
+    _write(tmp_path, "deploy/web.yaml", _deployment(container=context))
+
+    findings, coverage = _scan(tmp_path)
+
+    assert [item["line"] for item in findings if item["rule_id"] == RULE] == [17]
+    assert [row["reason"] for row in coverage["checks"] if row["rule_id"] == RULE] == [
+        "sys_admin_keeps_privilege_escalation"
     ]
 
 

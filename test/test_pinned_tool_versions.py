@@ -49,7 +49,15 @@ def test_yarns_own_install_command_is_not_a_script(command):
 
 @pytest.mark.parametrize(
     "command",
-    ["yarn setup", "yarn postinstall", "yarn dlx tool", "npm run install", "pnpm run install"],
+    [
+        "yarn setup",
+        "yarn postinstall",
+        "yarn run install",
+        "yarn run setup",
+        "yarn dlx tool",
+        "npm run install",
+        "pnpm run install",
+    ],
 )
 def test_setup_scripts_and_registry_runners_stay_reported(command):
     assert _runs_unpinned_tool(command)

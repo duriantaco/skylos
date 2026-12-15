@@ -469,8 +469,10 @@ def _is_pnpm_tool_execution(tokens: list[str]) -> bool:
 def _is_yarn_tool_execution(tokens: list[str]) -> bool:
     """``yarn dlx``, or ``yarn <script>`` for a setup-named script. ``yarn
     install`` is Yarn's own dependency install, never a script."""
-    if not tokens[1:] or tokens[1] == "install":
+    if len(tokens) < 2 or tokens[1] == "install":
         return False
+    if tokens[1] == "run":
+        return len(tokens) >= 3 and _is_setup_script(tokens[2])
     return tokens[1] == "dlx" or _is_setup_script(tokens[1])
 
 

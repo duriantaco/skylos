@@ -292,8 +292,10 @@ class SecurityContextPolicy:
 
     def container(self, manifest, resource, at, group, spec, container):
         evidence = {"container": container["name"], "container_group": group}
-        pod = spec.get("securityContext", {})
-        own = container.get("securityContext", {})
+        pod = spec.get("securityContext")
+        own = container.get("securityContext")
+        pod = {} if pod is None else pod
+        own = {} if own is None else own
         if not isinstance(pod, dict) or not isinstance(own, dict):
             self._row(
                 manifest, resource, at, "unknown", "invalid_security_context", evidence
@@ -301,7 +303,8 @@ class SecurityContextPolicy:
             return
         status, reason = _defaults_kept(pod, own)
         if reason == "security_context_keeps_defaults" and not (
-            "securityContext" in spec or "securityContext" in container
+            spec.get("securityContext") is not None
+            or container.get("securityContext") is not None
         ):
             reason = "no_security_context"
         if "securityContext" in container:
@@ -331,7 +334,17 @@ class SecurityContextPolicy:
 
 def _effective(pod: dict[str, Any], own: dict[str, Any], key: str) -> Any:
     """A container's own setting replaces the pod's."""
-    return own[key] if key in own else pod.get(key)
+    value = own.get(key)
+    return pod.get(key) if value is None else value
+
+
+def _adds_sys_admin(context: dict[str, Any]) -> bool:
+    capabilities = context.get("capabilities")
+    added = capabilities.get("add") if isinstance(capabilities, dict) else None
+    return isinstance(added, list) and any(
+        isinstance(name, str) and name.upper().removeprefix("CAP_") == "SYS_ADMIN"
+        for name in added
+    )
 
 
 def _defaults_kept(pod: dict[str, Any], own: dict[str, Any]) -> tuple[str, str]:
@@ -347,12 +360,19 @@ def _defaults_kept(pod: dict[str, Any], own: dict[str, Any]) -> tuple[str, str]:
     if any(
         value is not None and not isinstance(value, bool)
         for value in (escalation, non_root)
-    ) or (user is not None and (isinstance(user, bool) or not isinstance(user, int))):
+    ) or (
+        user is not None
+        and (isinstance(user, bool) or not isinstance(user, int) or user < 0)
+    ):
         return "unknown", "invalid_security_context"
-    if escalation is False:
+    explicit_root = user == 0
+    explicit_escalation = escalation is True
+    if escalation is False and not _adds_sys_admin(own) and not explicit_root:
         return "safe", "privilege_escalation_disabled"
-    if non_root is True or (user is not None and user > 0):
+    if (non_root is True or (user is not None and user > 0)) and not explicit_escalation:
         return "safe", "runs_as_non_root"
+    if escalation is False and _adds_sys_admin(own):
+        return "unsafe", "sys_admin_keeps_privilege_escalation"
     return "unsafe", "security_context_keeps_defaults"
 
 
@@ -363,12 +383,18 @@ def _finding(manifest, resource, at, evidence, reason) -> dict[str, Any]:
         if evidence["container_group"] == "initContainers"
         else "Container"
     )
-    what = (
-        "sets no securityContext, and neither does its pod"
-        if reason == "no_security_context"
-        else "and its pod set no allowPrivilegeEscalation: false and no "
-        "non-root user in their securityContext"
-    )
+    if reason == "no_security_context":
+        what = "sets no securityContext, and neither does its pod"
+    elif reason == "sys_admin_keeps_privilege_escalation":
+        what = (
+            "adds SYS_ADMIN, which allows privilege escalation despite "
+            "allowPrivilegeEscalation: false, and sets no non-root user"
+        )
+    else:
+        what = (
+            "and its pod set no allowPrivilegeEscalation: false and no "
+            "non-root user in their securityContext"
+        )
     finding = config_finding(
         rule_id=RULE,
         domain="deployment",

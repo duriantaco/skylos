@@ -1303,22 +1303,6 @@ def _workflow_write_reach(data: dict[str, Any], path: Path, permission: str) -> 
     ]
 
 
-def _reported_as_broad_grant(
-    data: dict[str, Any], path: Path, job_id: str, ignore: set[str]
-) -> bool:
-    """SKY-D291 already reports the workflow-level ``id-token: write`` this
-    job inherits, so the job's OIDC exposure is that same grant."""
-    permissions = data.get("permissions")
-    if "SKY-D291" in ignore:
-        return False
-    if permissions == "write-all":
-        return True
-    if not isinstance(permissions, dict) or str(permissions.get("id-token")).lower() != "write":
-        return False
-    reached = _workflow_write_reach(data, path, "id-token")
-    return len(reached) > 1 and job_id in reached
-
-
 def _called_workflow_drops_write(job: dict[str, Any], path: Path, permission: str) -> bool:
     """The job calls a workflow file beside this one whose own ``permissions``
     leave ``permission`` without write in every job. A called workflow can
@@ -3037,9 +3021,10 @@ def _scan_broad_secret_env(
         check_env(job.get("env"), f"job {job_id}", "MEDIUM")
 
 
-def _oidc_jobs(data: dict[str, Any], path: Path, ignore: set[str]) -> Iterator[tuple[str, list]]:
-    """``(job id, steps)`` of the jobs that hold ``id-token: write`` and are
-    not already reported for inheriting it."""
+def _oidc_jobs(
+    data: dict[str, Any], broad_grant_reported: bool
+) -> Iterator[tuple[str, list]]:
+    """Jobs with an OIDC grant still eligible for a finding."""
     workflow_permissions = data.get("permissions")
     for job_id, job in _jobs(data):
         steps = job.get("steps")
@@ -3049,7 +3034,7 @@ def _oidc_jobs(data: dict[str, Any], path: Path, ignore: set[str]) -> Iterator[t
             or not _effective_permissions_write(job, workflow_permissions, permission="id-token")
         ):
             continue
-        if "permissions" in job or not _reported_as_broad_grant(data, path, str(job_id), ignore):
+        if "permissions" in job or not broad_grant_reported:
             yield str(job_id), steps
 
 
@@ -3064,7 +3049,13 @@ def _scan_oidc_build_script_exposure(
     if rule_id in ignore:
         return
 
-    for job_id, steps in _oidc_jobs(data, path, ignore):
+    broad_grant_reported = any(
+        finding["rule_id"] == "SKY-D291"
+        and finding["name"] == "github-actions-broad-permissions"
+        and finding["value"] in {"write-all", "id-token:write"}
+        for finding in findings
+    )
+    for job_id, steps in _oidc_jobs(data, broad_grant_reported):
         for step in steps:
             if not isinstance(step, dict):
                 continue

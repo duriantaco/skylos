@@ -88,19 +88,18 @@ def _is_under_root(path: Path, root: Path) -> bool:
 
 
 def _resolve_dockerfile_scan_path(path: Path, *, root: Path | None = None) -> Path | None:
-    candidate = Path(path).resolve()
+    try:
+        candidate = path.resolve()
+    except (OSError, RuntimeError):
+        return None
     if root is not None and not _is_under_root(candidate, root):
         return None
-    if not candidate.is_file() or not _is_dockerfile(candidate):
+    if not (_is_dockerfile(path) or _is_dockerfile(candidate)) or not candidate.is_file():
         return None
     return candidate
 
 
 def _discover_dockerfiles(root: Path, changed_files: set[str] | None) -> list[Path]:
-    if root.is_file():
-        candidate = _resolve_dockerfile_scan_path(root)
-        return [candidate] if candidate is not None else []
-
     if changed_files is not None:
         candidates = []
         for raw_path in changed_files:
@@ -112,15 +111,43 @@ def _discover_dockerfiles(root: Path, changed_files: set[str] | None) -> list[Pa
                 candidates.append(candidate)
         return sorted(set(candidates))
 
-    candidates: list[Path] = []
+    candidates: set[Path] = set()
     for current_root, dirnames, filenames in os.walk(root):
         dirnames[:] = [name for name in dirnames if name not in SKIP_DIR_NAMES]
         base = Path(current_root)
         for filename in filenames:
             path = base / filename
-            if _is_dockerfile(path) and not path.is_symlink():
-                candidates.append(path)
+            if not _is_dockerfile(path):
+                continue
+            candidate = _resolve_dockerfile_scan_path(path, root=root)
+            if candidate is not None:
+                candidates.add(candidate)
     return sorted(candidates)
+
+
+_HEREDOC_TOKEN_RE = re.compile(
+    r"(?<!<)<<(?P<strip>-?)(?P<quote>['\"]?)(?P<delim>[A-Za-z_][A-Za-z0-9_]*)(?P=quote)"
+)
+
+
+def _heredoc_delimiters(instruction: str, body: str) -> list[tuple[str, bool]]:
+    """BuildKit heredoc delimiters opened on a ``RUN`` or ``COPY`` line."""
+    if instruction not in {"RUN", "COPY"} or "<<" not in body:
+        return []
+    return [
+        (match.group("delim"), bool(match.group("strip")))
+        for match in _HEREDOC_TOKEN_RE.finditer(body)
+    ]
+
+
+def _skip_heredocs(lines: list[str], idx: int, delimiters: list[tuple[str, bool]]) -> int:
+    for delim, strip_tabs in delimiters:
+        while idx < len(lines):
+            candidate = lines[idx].lstrip("\t") if strip_tabs else lines[idx]
+            idx += 1
+            if candidate.strip() == delim:
+                break
+    return idx
 
 
 def _iter_instructions(lines: list[str]) -> Iterator[tuple[int, str, str]]:
@@ -142,6 +169,9 @@ def _iter_instructions(lines: list[str]) -> Iterator[tuple[int, str, str]]:
 
         yield start_line, instruction, body
         idx += 1
+        delimiters = _heredoc_delimiters(instruction, body)
+        if delimiters:
+            idx = _skip_heredocs(lines, idx, delimiters)
 
 
 def _line_continues(line: str) -> bool:
@@ -488,7 +518,13 @@ def scan_dockerfiles(
     changed_files: set[str] | None = None,
     ignore: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    root_path = Path(root).resolve()
+    requested = Path(root)
+    if requested.is_file():
+        candidate = _resolve_dockerfile_scan_path(requested)
+        if candidate is None:
+            return []
+        return scan_dockerfile_file(candidate, root=candidate.parent, ignore=ignore)
+    root_path = requested.resolve()
     findings: list[dict[str, Any]] = []
     for file_path in _discover_dockerfiles(root_path, changed_files):
         findings.extend(scan_dockerfile_file(file_path, root=root_path, ignore=ignore))

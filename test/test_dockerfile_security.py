@@ -274,3 +274,20 @@ def test_a_linked_dockerfile_is_scanned_once_as_its_target(tmp_path):
     findings = [f for f in scan_dockerfiles(tmp_path) if f["rule_id"] == "SKY-D342"]
     assert [(Path(f["file"]).name, f["line"]) for f in findings] == [("Dockerfile", 2)]
     assert Path(findings[0]["file"]).parent.name == "docker"
+
+
+def test_a_dockerfile_alias_discovers_a_target_without_a_dockerfile_name(tmp_path):
+    target = tmp_path / "image-definition"
+    target.write_text(
+        "FROM python:3.12\nADD https://example.com/tool /usr/local/bin/tool\n", encoding="utf-8"
+    )
+    link = tmp_path / "Dockerfile"
+    link.symlink_to(target.name)
+    for findings in (
+        scan_dockerfiles(tmp_path),
+        scan_dockerfiles(tmp_path, changed_files={link.name}),
+        scan_dockerfiles(link),
+    ):
+        assert [(Path(f["file"]), f["line"]) for f in findings if f["rule_id"] == "SKY-D342"] == [
+            (target.resolve(), 2)
+        ]

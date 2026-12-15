@@ -511,6 +511,14 @@ def test_an_inherited_oidc_grant_is_reported_when_the_broad_grant_rule_is_off(tm
     assert findings == [("SKY-D310", build_line)]
 
 
+def test_an_inline_broad_grant_ignore_preserves_the_build_script_finding(tmp_path):
+    workflow_permissions = _OIDC_WRITE.replace(
+        "id-token: write", "id-token: write # skylos: ignore[SKY-D291] one deploy permission"
+    )
+    build_line, findings = _oidc_findings(tmp_path, workflow_permissions=workflow_permissions)
+    assert findings == [("SKY-D310", build_line)]
+
+
 def _assert_trusted_publishing_job(job):
     assert job["environment"]["name"] == "pypi"
     assert job["permissions"] == {"contents": "read", "id-token": "write"}

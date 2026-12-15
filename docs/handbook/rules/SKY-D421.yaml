@@ -94,8 +94,9 @@ how_skylos_decides:
   - >-
     Passes a container whose own `securityContext` sets
     `allowPrivilegeEscalation: false`, or whose effective user is non-root:
-    `runAsNonRoot: true` or a `runAsUser` above 0, where the container's
-    value replaces the pod's. A context that sets only other fields (for
+    `runAsNonRoot: true` or a `runAsUser` above 0, where a non-null container
+    setting replaces the pod's. `CAP_SYS_ADMIN` overrides
+    `allowPrivilegeEscalation: false`. A context that sets only other fields (for
     example `capabilities`, `fsGroup` or `seccompProfile`), an empty one,
     `runAsUser: 0` or `runAsNonRoot: false` keeps both defaults and is
     reported. A privileged container is left to SKY-D409. A malformed value

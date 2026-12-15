@@ -56,14 +56,14 @@ not_flagged_example:
 how_skylos_decides:
   - >-
     Runs with `--danger`. Reads the same Dockerfiles as the other Dockerfile
-    rules: `Dockerfile`, `Dockerfile.*` and `*.dockerfile`, under 1 MB and
-    not symlinks.
+    rules: `Dockerfile`, `Dockerfile.*` and `*.dockerfile`, under 1 MB.
+    Internal symlinks are resolved and each target is read once.
   - >-
     The final stage is the image. Its user is the last `USER` of that
     stage, else of the earlier stage it is built `FROM`, else the base
-    image's own. The image must start a program in those stages with `CMD`
-    or `ENTRYPOINT`; an image that starts nothing (a base image or a
-    build-only image) is not judged.
+    image's own. The check follows the effective `ENTRYPOINT` and `CMD`
+    through the stage chain, including instructions the final stage
+    replaces. It skips stages with no startup command in the Dockerfile.
   - >-
     With no `USER`, it reports only when the base image is known to run as
     root: official language and distribution images such as `python`,
@@ -71,19 +71,21 @@ how_skylos_decides:
     `docker.io/library/` or `public.ecr.aws/docker/library/`),
     `nvidia/cuda`, `gcr.io/distroless/` without `nonroot` in the tag, and
     `mcr.microsoft.com/dotnet/` without `chiseled` or `distroless` in the
-    tag. Other images, `scratch`, and a base named by a build argument are
-    not judged, since they may set their own user.
+    tag. `scratch` also defaults to UID 0. Other images and a base named by
+    a build argument may set their own user, so the rule needs `USER` to
+    determine how they start.
   - >-
     Stays silent when the image hands the program to another user:
     `gosu`, `su-exec`, `setpriv`, `runuser`, `chpst` or `su`, a supervisor
     (s6, supervisord, runit), nginx, Apache or PHP-FPM, whose master gives
-    its workers an unprivileged user, or a `--user` option. A start script
+    its workers an unprivileged user. Installing a handoff tool at build
+    time or passing root as its target user leaves the finding. A start script
     copied from the build context is read (looked up from the Dockerfile's
     folder upward) and counts the same way; one that cannot be read is
     treated as handing off.
   - >-
-    Stays silent for GitHub container actions (a folder with `action.yml`,
-    or under `.github`), which must run as root, for `.devcontainer`, test,
+    Stays silent when GitHub Action metadata points to this Dockerfile as
+    its container image, for `.devcontainer`, test,
     example, sample, demo and documentation folders, and for Dockerfiles
     named for development or tests, such as `Dockerfile.dev` or
     `test.Dockerfile`.
@@ -98,7 +100,7 @@ source_refs:
     symbol: "_ROOT_BASE_IMAGES = frozenset("
     note: the base images treated as running as root.
   - path: skylos/rules/config/container/image_user.py
-    symbol: "def _start_script_hands_off("
+    symbol: "def _script_hands_off("
   - path: skylos/rules/config/container/dockerfile.py
     symbol: "def _scan_root_image("
 
@@ -132,9 +134,9 @@ false_alarms_and_suppression:
       A program that drops root itself in code, rather than through a tool
       or start script, still gets the finding.
     - >-
-      Missed on purpose: images over a base this rule does not know, a base
-      named by a build argument, `scratch` images, and any image that
-      installs or starts a privilege-dropping tool or supervisor.
+      The rule needs a known base image or an explicit `USER` to resolve
+      the startup user. Startup scripts the scanner cannot read can also
+      leave the image unreported.
   suppress:
     - check:
         kind: example
