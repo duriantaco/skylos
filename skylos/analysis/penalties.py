@@ -62,6 +62,7 @@ from skylos.analysis.known_patterns import (
     SQLALCHEMY_TYPE_BASES,
     base_class_name,
 )
+from skylos.analysis.ast_cache import run_memo
 from skylos.analysis.documented_conventions import documented_convention_reason
 from skylos.analysis.external_bases import (
     external_member_owner,
@@ -69,7 +70,7 @@ from skylos.analysis.external_bases import (
     project_class_graph,
 )
 from skylos.visitors.framework_aware import detect_framework_usage
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 _FOLDER_ROLE_REASONS = {
     "test": "test-only path",
@@ -562,19 +563,59 @@ def _check_inline_ignore(def_obj, visitor):
     return None
 
 
-def _check_docs_path(def_obj):
-    fname = str(def_obj.filename)
-    if (
-        def_obj.type == "variable"
-        and fname.endswith("conf.py")
-        and ("/docs/" in fname or "/doc/" in fname)
-    ):
-        return _suppress(def_obj)
+_DOC_THEME_DIRS = {"_theme", "_themes", "theme_support"}
 
-    if "/docs/" in fname or "/doc/" in fname:
-        if "_theme" in fname or "theme_support" in fname:
+
+def _is_docs_subdirectory(root) -> bool:
+    if root.parent.name not in {"doc", "docs"}:
+        return False
+    if root.name != "source" and root.name not in _DOC_THEME_DIRS:
+        return False
+    markers = ("pyproject.toml", "setup.py", "package.json", ".git")
+    return not run_memo(
+        ("docs_project_marker", root),
+        lambda: any((Path(root) / marker).exists() for marker in markers),
+    )
+
+
+def _docs_path_parts(filename: str, project_root) -> tuple[str, ...]:
+    # Backslashes in absolute POSIX filenames are literal characters.
+    path_type = PurePosixPath if filename.startswith("/") else PureWindowsPath
+    path = path_type(filename)
+    if ".." in path.parts:
+        return ()
+    if project_root is None:
+        return path.parts
+
+    root = path_type(str(project_root))
+    if path.is_absolute():
+        try:
+            path = path.relative_to(root)
+        except ValueError:
+            return ()
+    # Without a project marker, a scan can start at docs, docs/source or a theme.
+    if _is_docs_subdirectory(root):
+        return (root.parent.name, root.name, *path.parts)
+    return (root.name, *path.parts)
+
+
+def _check_docs_path(def_obj, project_root=None):
+    filename = str(def_obj.filename)
+    if "theme" not in filename and not filename.endswith("conf.py"):
+        return None
+
+    parts = _docs_path_parts(filename, project_root)
+    in_docs = False
+    for directory in parts[:-1]:
+        if directory in {"doc", "docs"}:
+            in_docs = True
+        elif in_docs and directory in _DOC_THEME_DIRS:
             return _suppress(def_obj)
 
+    if in_docs and parts[-1] in {"_theme.py", "theme_support.py"}:
+        return _suppress(def_obj)
+    if in_docs and parts[-1] == "conf.py" and def_obj.type == "variable":
+        return _suppress(def_obj)
     return None
 
 
@@ -1868,7 +1909,7 @@ def apply_penalties(
 
     early_checks = [
         _check_inline_ignore(def_obj, visitor),
-        _check_docs_path(def_obj),
+        _check_docs_path(def_obj, getattr(analyzer, "_project_root", None)),
     ]
     for result in early_checks:
         if result is True:
