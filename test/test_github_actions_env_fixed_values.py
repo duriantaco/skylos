@@ -50,7 +50,14 @@ def test_values_no_outsider_can_choose_are_quiet(tmp_path, run):
 
 @pytest.mark.parametrize(
     "value",
-    ["${{ secrets.KEY }}", "release", "${{ vars.CHANNEL }}", "${{ runner.temp }}/k"],
+    [
+        "${{ secrets.KEY }}",
+        "release",
+        "${{ vars.CHANNEL }}",
+        "${{ runner.temp }}/k",
+        "${{ github.ref_name }}",
+        "${{ github.base_ref }}",
+    ],
 )
 def test_a_fixed_step_variable_is_quiet(tmp_path, value):
     assert not _reported(tmp_path, 'echo "X=$X"' + WRITE, step_env=f"X: {value}")
@@ -61,7 +68,7 @@ def test_a_fixed_step_variable_is_quiet(tmp_path, value):
     [
         "${{ github.event.pull_request.title }}",
         "${{ github.head_ref }}",
-        "${{ github.ref_name }}",
+        "${{ github.event.pull_request.head.ref }}",
         "${{ inputs.name }}",
         "${{ env.X }}",
         "${{ steps.read.outputs.x }}",
@@ -128,4 +135,24 @@ def test_an_assignment_that_leaves_the_inherited_value_is_reported(tmp_path, run
     ],
 )
 def test_output_from_files_downloads_and_events_is_reported(tmp_path, run):
+    assert _reported(tmp_path, run)
+
+
+@pytest.mark.parametrize(
+    "variable", ["GITHUB_REF_NAME", "GITHUB_REF", "GITHUB_REF_TYPE", "GITHUB_BASE_REF"]
+)
+def test_the_runs_own_ref_is_fixed(tmp_path, variable):
+    run = (
+        f'if [[ "$GITHUB_REF" == refs/tags/* ]]; then v="${variable}"; '
+        'else v="dev-${GITHUB_SHA::7}"; fi\necho "VERSION=$v"' + WRITE
+    )
+    assert not _reported(tmp_path, run)
+
+
+@pytest.mark.parametrize("variable", ["GITHUB_HEAD_REF", "GITHUB_ACTOR"])
+def test_the_pull_request_branch_and_actor_stay_reported(tmp_path, variable):
+    run = (
+        f'if [[ "$GITHUB_REF" == refs/tags/* ]]; then v="${variable}"; '
+        'else v="dev-${GITHUB_SHA::7}"; fi\necho "VERSION=$v"' + WRITE
+    )
     assert _reported(tmp_path, run)

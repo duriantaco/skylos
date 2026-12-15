@@ -1302,7 +1302,7 @@ Read-only mounts can still expose sensitive data or container-runtime sockets.
 | D297 | HIGH | Secrets inheritance into reusable workflow | GitHub Actions |
 | D298 | MEDIUM | Overprovisioned secrets | GitHub Actions |
 | D299 | MEDIUM | Secret used outside protected environment in a job that accounts without write access can start (`issues`, `issue_comment`, `pull_request_target`, `discussion`, review events, `workflow_run` after a fork-reachable run), after the job's `if`, `needs` and approval environment are applied. Writer-started events and `pull_request` (no secrets for forks) are not reported | GitHub Actions |
-| D300 | HIGH | Unsafe environment file write. An `echo` of text whose every part is fixed is not reported, for `GITHUB_ENV` and `GITHUB_PATH` alike: literals, secrets, repository variables, runner facts, and bash variables the step certainly sets from those or from a random generator | GitHub Actions |
+| D300 | HIGH | Unsafe environment file write. An `echo` of text whose every part is fixed is not reported, for `GITHUB_ENV` and `GITHUB_PATH` alike: literals, secrets, repository variables, runner facts, the run's own ref and a pull request's base branch (`GITHUB_REF_NAME`, `github.base_ref`; not `GITHUB_HEAD_REF`), and bash variables the step certainly sets from those or from a random generator | GitHub Actions |
 | D301 | HIGH | Hardcoded container credentials | GitHub Actions |
 | D302 | HIGH | Broad GitHub App token permissions | GitHub Actions |
 | D303 | MEDIUM | Unsound `contains()` condition | GitHub Actions |

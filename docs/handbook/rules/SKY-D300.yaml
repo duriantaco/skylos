@@ -90,8 +90,12 @@ how_skylos_decides:
     no other default shell) it also accepts an `echo`, after an optional
     `test && ` guard, whose expansions are all fixed: runner variables that
     hold the runner's own paths and run facts (`$RUNNER_TEMP`,
-    `$GITHUB_ACTION_PATH`, `$GITHUB_WORKSPACE`, `$GITHUB_SHA`, but not
-    `GITHUB_HEAD_REF`, `GITHUB_REF` or `GITHUB_ACTOR`); variables the block
+    `$GITHUB_ACTION_PATH`, `$GITHUB_WORKSPACE`, `$GITHUB_SHA`); the run's
+    own ref (`GITHUB_REF`, `GITHUB_REF_NAME`, `GITHUB_REF_TYPE`) and a pull
+    request's base branch (`GITHUB_BASE_REF`), since a pull request runs on
+    `refs/pull/<n>/merge` or the base branch, other refs need write access,
+    and a ref name cannot hold a line break; but not the pull request's own
+    branch `GITHUB_HEAD_REF` or `GITHUB_ACTOR`; variables the block
     sets before any use and only from fixed values, where every branch of an
     `if … else` setting it counts; `$?`, `${#NAME}` and `$((...))`;
     `dirname`, `basename` or `mktemp` over fixed arguments; and the random
@@ -103,11 +107,12 @@ how_skylos_decides:
   - >-
     A `${{ }}` expression is fixed when it can only yield text, a secret
     (`secrets.NAME`), a repository variable (`vars.NAME`) or a runner fact
-    such as `runner.temp` or `github.run_id`. A variable in the step's own
-    `env:` with such a value is fixed too. A job or workflow `env:` value is
-    not, because an earlier step can replace it. Everything else is
-    reported: command output, `read` or `for` variables, event fields,
-    branch and tag names, inputs, step outputs, `printf` and heredocs.
+    such as `runner.temp`, `github.run_id`, `github.ref_name` or
+    `github.base_ref`. A variable in the step's own `env:` with such a value
+    is fixed too. A job or workflow `env:` value is not, because an earlier
+    step can replace it. Everything else is reported: command output,
+    `read` or `for` variables, event fields, the pull request's own branch
+    (`github.head_ref`), inputs, step outputs, `printf` and heredocs.
   - >-
     Reports one MEDIUM finding per file. It is placed on the first line of
     the file that starts with `run:` (after spaces), which is not always the

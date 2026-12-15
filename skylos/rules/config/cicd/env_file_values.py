@@ -7,9 +7,13 @@ their choice. A value is fixed when every expansion in it is:
 
 * a variable the runner sets to its own path, run id or repository fact
   (``$RUNNER_TEMP``, ``$GITHUB_ACTION_PATH``). GitHub does not let a
-  workflow override ``GITHUB_*`` or ``RUNNER_*`` names. Branch, ref and actor
-  variables (``GITHUB_HEAD_REF``, ``GITHUB_REF_NAME``) are not fixed: whoever
-  opens a pull request chooses them;
+  workflow override ``GITHUB_*`` or ``RUNNER_*`` names. The run's own ref
+  (``GITHUB_REF``, ``GITHUB_REF_NAME``, ``GITHUB_REF_TYPE``) and a pull
+  request's base branch (``GITHUB_BASE_REF``) count as well: for a pull
+  request the ref is ``refs/pull/<n>/merge`` or the base branch, any other
+  ref takes write access to create, and a git ref name cannot hold a line
+  break. The pull request's own branch (``GITHUB_HEAD_REF``) and the actor
+  are not fixed: whoever opens the pull request chooses them;
 * a variable the block itself sets before any use, and whose every assignment
   in the block is fixed. Setting it in every branch of an ``if ... else``
   counts. A variable the block does not set first may be inherited from an
@@ -52,6 +56,7 @@ RUNNER_FACT_VARIABLES = frozenset(
         "GITHUB_ACTION",
         "GITHUB_ACTION_PATH",
         "GITHUB_API_URL",
+        "GITHUB_BASE_REF",
         "GITHUB_ENV",
         "GITHUB_EVENT_NAME",
         "GITHUB_EVENT_PATH",
@@ -59,6 +64,9 @@ RUNNER_FACT_VARIABLES = frozenset(
         "GITHUB_JOB",
         "GITHUB_OUTPUT",
         "GITHUB_PATH",
+        "GITHUB_REF",
+        "GITHUB_REF_NAME",
+        "GITHUB_REF_TYPE",
         "GITHUB_REPOSITORY",
         "GITHUB_REPOSITORY_ID",
         "GITHUB_REPOSITORY_OWNER",
@@ -83,8 +91,12 @@ _FIXED_CONTEXTS = (
     "vars.*",
     "github.action_path",
     "github.api_url",
+    "github.base_ref",
     "github.event_name",
     "github.job",
+    "github.ref",
+    "github.ref_name",
+    "github.ref_type",
     "github.repository",
     "github.run_attempt",
     "github.run_id",
