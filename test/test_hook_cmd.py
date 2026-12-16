@@ -857,6 +857,48 @@ def test_pre_bash_scans_only_printed_lines_of_large_files(tmp_path):
     _assert_no_secret(text)
 
 
+def test_pre_bash_multi_pattern_grep_does_not_report_a_cut_yaml_as_a_secret(tmp_path):
+    # Only the lines a command prints are scanned, and a subset of a YAML
+    # file is not a YAML document: the scanner's "could not parse this YAML
+    # file" marker is not a credential.
+    _write(
+        tmp_path / "wf.yml",
+        "steps:\n"
+        "  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+        "    with:\n"
+        "      tool-version: 0.6.1\n",
+    )
+    for command in (
+        "cat wf.yml",
+        "grep -n 'version:' wf.yml",
+        "grep -nE 'uses:|version:' wf.yml",
+        "grep -nE 'checkout|version' wf.yml",
+        "grep -nE '(uses|version):' wf.yml",
+        "grep -n -e uses: -e version: wf.yml",
+    ):
+        _, _, text = _run(tmp_path, "pre-bash", _bash(command), client="claude")
+        assert text == "", command
+
+
+def test_pre_bash_multi_pattern_grep_still_blocks_a_printed_secret(tmp_path):
+    _write(
+        tmp_path / "deploy.yml",
+        "steps:\n"
+        "  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+        f"    token: {GITHUB_TOKEN}\n",
+    )
+    _, out, text = _run(
+        tmp_path,
+        "pre-bash",
+        _bash("grep -nE 'uses:|token' deploy.yml"),
+        client="claude",
+    )
+    spec = out["hookSpecificOutput"]
+    assert spec["permissionDecision"] == "deny"
+    assert "deploy.yml line(s) 3" in spec["permissionDecisionReason"]
+    _assert_no_secret(text)
+
+
 def test_install_command_packages_parsing():
     parsed = install_command_packages(
         "pip install requests reqeusts==1.0 -r req.txt && npm i -D lodash @types/node@20 "

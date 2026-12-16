@@ -1211,6 +1211,10 @@ def _secret_findings(
     }
     findings = []
     for raw in scan_ctx(ctx, ignore_tests=ignore_tests):
+        if raw.get("rule_id") == PARSE_INCOMPLETE_RULE:
+            # An incomplete-analysis marker (e.g. a YAML file seen through
+            # only the lines a command prints) is not a credential.
+            continue
         provider = str(raw.get("provider") or "secret").replace("_", " ")
         findings.append(
             {

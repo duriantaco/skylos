@@ -4,6 +4,7 @@
 
 ### Bug Fixes
 
+* **hooks:** do not count the secrets scanner's incomplete-analysis marker (for example, a YAML file seen only through the lines a command prints) as a printed secret, so multi-pattern `grep` on an ordinary YAML file is no longer blocked.
 * **deadcode:** Follow Python callbacks on function-local HTML parsers and HTTP handlers when the enclosing function feeds the parser or registers the handler with a server.
 * **deadcode:** Keep TypeScript exports referenced by optional tuple elements, mapped types and JavaScript namespace imports in top-level JSDoc annotations.
 * **deadcode:** Distinguish Rust field reads from calls to methods with the same name in opt-in dead-code scans.
