@@ -124,6 +124,10 @@ Every rule: [Rules Reference](https://docs.skylos.dev/rules-reference) and [Rule
 
 ## 3. Coding Agent Guardrails
 
+Use the [Skylos plugin](./plugins/skylos/README.md) with Claude Code, Codex
+or Antigravity to scan a project, review a diff or run the Done check.
+Installing the plugin leaves automatic hooks off.
+
 Stop coding agents from breaking things **while they work** and **before they claim "done"**:
 
 ### Real-time agent hooks

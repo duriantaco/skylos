@@ -21,6 +21,21 @@
           "type": "json",
           "path": "server.json",
           "jsonpath": "$.packages[?(@.identifier=='skylos')].version"
+        },
+        {
+          "type": "json",
+          "path": "plugins/skylos/.claude-plugin/plugin.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "plugins/skylos/.codex-plugin/plugin.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "plugins/skylos/.antigravity-plugin/plugin.json",
+          "jsonpath": "$.version"
         }
       ]
     }
