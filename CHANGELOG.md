@@ -39,6 +39,21 @@
 * **clean:** keep decorators, the comments and blank lines above, and comments that end a function body when `--comment-out` replaces an unused function or import, so uncommenting the block restores the original code.
 * **clean:** stop leaving a trailing comma when the last name of an import without parentheses is removed or commented out. `from os import getcwd, sep` became invalid Python, and `import os, sys` failed to edit.
 
+## [5.13.0](https://github.com/duriantaco/skylos/compare/v5.12.2...v5.13.0) (2026-12-18)
+
+
+### Features
+
+* **plugins:** add Skylos skills for Claude Code, Codex and Antigravity ([#1381](https://github.com/duriantaco/skylos/issues/1381)) ([2f3cf28](https://github.com/duriantaco/skylos/commit/2f3cf282e91f3110236c54d15584138983bfa998))
+
+
+### Bug Fixes
+
+* **clean:** preserve a leading UTF-8 BOM when editing Python files ([#1371](https://github.com/duriantaco/skylos/issues/1371)) ([748da9c](https://github.com/duriantaco/skylos/commit/748da9c1396631fa648cdd8c49ec256fa2eaad13))
+* **hooks:** stop counting YAML fragment parse errors as secrets ([#1377](https://github.com/duriantaco/skylos/issues/1377)) ([1d1d973](https://github.com/duriantaco/skylos/commit/1d1d9731c5c1845ded27d19eb18a88decee31c2c))
+* **hooks:** warn when Claude Code project hooks can block /steward ([#1378](https://github.com/duriantaco/skylos/issues/1378)) ([507255a](https://github.com/duriantaco/skylos/commit/507255a1e758cb300ca618f6d54981d251dd09df))
+* **scan:** stop crashing when workers cannot start, fewer Go dead code FPs ([#1376](https://github.com/duriantaco/skylos/issues/1376)) ([0c72cdf](https://github.com/duriantaco/skylos/commit/0c72cdf26a92be6ae90d7276414c55655ed3dc8d))
+
 ## [5.12.2](https://github.com/duriantaco/skylos/compare/v5.12.1...v5.12.2) (2026-12-16)
 
 
