@@ -35,6 +35,7 @@ class SourceReference:
     target: str | None
     owner: str | None
     registration_only: bool = False
+    dead_code: bool = False
 
 
 @dataclass
@@ -54,12 +55,25 @@ class SourceIndex:
     classes: dict[str, ClassInfo] = field(default_factory=dict)
     class_locations: dict[tuple[Path, int], str] = field(default_factory=dict)
     method_classes: dict[str, str] = field(default_factory=dict)
+    class_subclasses: dict[str, set[str]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
     nested_parents: dict[str, str] = field(default_factory=dict)
     uncertain_nested_keys: set[str] = field(default_factory=set)
     scope_classes: dict[str, str] = field(default_factory=dict)
     local_functions: dict[str, Bindings] = field(
         default_factory=lambda: defaultdict(dict)
     )
+
+    def subclass_methods(self, class_key: str, attr_name: str) -> set[str]:
+        subclasses = self.class_subclasses.get(class_key)
+        if not subclasses:
+            return set()
+        return {
+            key
+            for key in self.by_simple_name.get(attr_name, ())
+            if self.method_classes.get(key) in subclasses
+        }
 
     def add_function(
         self, module: ModuleInfo, node: FunctionNode, key: str, definition: Definition
@@ -232,6 +246,29 @@ class ReferenceGraph:
             combined.update(self.name_targets(name))
         return combined
 
+    def _record_target_edge(
+        self,
+        index: SourceIndex,
+        name: str,
+        target: str | None,
+        owner: str | None,
+        *,
+        import_only: bool,
+        registration_only: bool,
+        dead_code: bool,
+        protect_unresolved: bool,
+        proven: bool,
+    ) -> None:
+        creates_edge = not (import_only or registration_only or dead_code)
+        if target is None:
+            if creates_edge and protect_unresolved:
+                self.protect_name(name, index.by_simple_name.get(name, ()), owner)
+            return
+        if not (import_only or dead_code):
+            self.observed[target] += 1
+        if creates_edge:
+            self._add_edge(target, owner, proven=proven)
+
     def record(
         self,
         index: SourceIndex,
@@ -243,24 +280,33 @@ class ReferenceGraph:
         owner: str | None,
         import_only: bool = False,
         registration_only: bool = False,
+        dead_code: bool = False,
+        protect_unresolved: bool = True,
         proven: bool = True,
     ) -> None:
         target = binding[1] if binding and binding[0] == "symbol" else None
         self._record_lines(
             module.path,
             node,
-            SourceReference(name, target, owner, registration_only=registration_only),
+            SourceReference(
+                name,
+                target,
+                owner,
+                registration_only=registration_only,
+                dead_code=dead_code,
+            ),
         )
-        # Imports and framework registration arguments both bind a name.
-        # Only the framework pass can establish that a callback is installed.
-        creates_edge = not (import_only or registration_only)
-        if target is None:
-            if creates_edge:
-                self.protect_name(name, index.by_simple_name.get(name, ()), owner)
-            return
-        self.observed[target] += 1
-        if creates_edge:
-            self._add_edge(target, owner, proven=proven)
+        self._record_target_edge(
+            index,
+            name,
+            target,
+            owner,
+            import_only=import_only,
+            registration_only=registration_only,
+            dead_code=dead_code,
+            protect_unresolved=protect_unresolved,
+            proven=proven,
+        )
 
     def _record_lines(
         self, path: Path, node: ast.AST, reference: SourceReference

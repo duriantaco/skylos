@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import ast
+import io
 import re
+import tokenize
 from pathlib import Path
 
 from skylos.core.grep_search_state import grep_evidence_strategy, limit_grep_evidence
 from skylos.core.python_name_mentions import name_mentions
-from skylos.core.python_local_bindings import local_binding_reads, module_binding_reads
+from skylos.core.python_local_bindings import (
+    local_binding_reads,
+    module_binding_reads,
+    parsed_python_source,
+)
 from skylos.core.python_reference_index import reference_index
 
 from skylos.core.grep_verify_common import (
@@ -184,7 +191,182 @@ def _reads_parameter_names(project_root: str) -> bool:
     return False
 
 
-def _elsewhere_check(finding: dict, project_root: str):
+_TEST_DISPATCH_NAMES = frozenset(
+    {"getattr", "setattr", "hasattr", "delattr", "patch", "mock", "spy", "stub"}
+)
+_IGNORED_TOKENS = frozenset(
+    {
+        tokenize.NL,
+        tokenize.NEWLINE,
+        tokenize.INDENT,
+        tokenize.DEDENT,
+        tokenize.COMMENT,
+        tokenize.ENDMARKER,
+    }
+)
+
+
+def _has_fixture_decorator(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in node.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        leaf = getattr(target, "attr", getattr(target, "id", ""))
+        if leaf == "fixture":
+            return True
+    return False
+
+
+def _is_pytest_fixture_finding(finding: dict) -> bool:
+    file_path = str(finding.get("file") or "")
+    if not file_path:
+        return False
+    if Path(file_path).name == "conftest.py":
+        return True
+    line = finding.get("line")
+    if finding.get("type") != "function" or not isinstance(line, int):
+        return False
+    tree = parsed_python_source(file_path)
+    if tree is None:
+        return False
+    return any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.lineno == line
+        and _has_fixture_decorator(node)
+        for node in ast.walk(tree)
+    )
+
+
+def _code_tokens(content: str) -> list[tokenize.TokenInfo] | None:
+    try:
+        return [
+            tok
+            for tok in tokenize.generate_tokens(io.StringIO(content).readline)
+            if tok.type not in _IGNORED_TOKENS
+        ]
+    except tokenize.TokenError:
+        return None
+
+
+def _import_clause_imports_name(
+    tokens: list[tokenize.TokenInfo], simple_name: str
+) -> bool:
+    after_as = False
+    for token in tokens:
+        if token.type == tokenize.OP:
+            if token.string in (";", ":"):
+                return False
+            if token.string == ",":
+                after_as = False
+            continue
+        if token.type != tokenize.NAME:
+            continue
+        if token.string == "as":
+            after_as = True
+        elif token.string == simple_name and not after_as:
+            return True
+    return False
+
+
+def _line_imports_name_tokens(content: str, simple_name: str) -> bool:
+    tokens = _code_tokens(content)
+    if not tokens:
+        return False
+    for idx, token in enumerate(tokens):
+        if token.type == tokenize.NAME and token.string == "import":
+            if _import_clause_imports_name(tokens[idx + 1 :], simple_name):
+                return True
+    return False
+
+
+def _import_node_binds_name(
+    node: ast.Import | ast.ImportFrom, simple_name: str
+) -> bool:
+    if isinstance(node, ast.ImportFrom):
+        return any(alias.name == simple_name for alias in node.names)
+    return any(simple_name in alias.name.split(".") for alias in node.names)
+
+
+def _ast_confirms_import_line(
+    path: Path, line_num: int, simple_name: str
+) -> bool | None:
+    index = reference_index(path)
+    if index is not None and any(
+        found.line == line_num for found in index.imports.get(simple_name, ())
+    ):
+        return True
+    tree = parsed_python_source(str(path))
+    if tree is None:
+        return None
+    return any(
+        isinstance(node, (ast.Import, ast.ImportFrom))
+        and node.lineno <= line_num <= (node.end_lineno or node.lineno)
+        and _import_node_binds_name(node, simple_name)
+        for node in ast.walk(tree)
+    )
+
+
+def _is_confirmed_import_hit(
+    hit: str, simple_name: str, project_root: str
+) -> bool:
+    if not _is_python_source_reference(hit, simple_name):
+        return False
+    line_num = _grep_line_number(hit)
+    if line_num is not None:
+        confirmed = _ast_confirms_import_line(
+            _hit_file(hit, project_root), line_num, simple_name
+        )
+        if confirmed is not None:
+            return confirmed
+    return _line_imports_name_tokens(_grep_line_content(hit), simple_name)
+
+
+def _hit_is_docstring_line(hit: str, project_root: str) -> bool:
+    number = _grep_line_number(hit)
+    path = _hit_file(hit, project_root)
+    if number is None or path.suffix.lower() not in (".py", ".pyi"):
+        return False
+    mentions = name_mentions(str(path))
+    return mentions is not None and number in mentions.described
+
+
+def _scan_dispatch_tokens(
+    content: str, simple_name: str, qualified: tuple[str, ...]
+) -> tuple[bool, bool, bool]:
+    word_re = re.compile(rf"\b{re.escape(simple_name)}\b")
+    has_string = False
+    has_qualified = False
+    has_dispatch = False
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(content).readline):
+            if token.type == tokenize.STRING and word_re.search(token.string):
+                has_string = True
+                has_qualified = has_qualified or any(
+                    target in token.string for target in qualified
+                )
+            elif token.type == tokenize.NAME and token.string in _TEST_DISPATCH_NAMES:
+                has_dispatch = True
+    except tokenize.TokenError:
+        return False, False, False
+    return has_string, has_qualified, has_dispatch
+
+
+def _is_test_string_dispatch(
+    hit: str, simple_name: str, module_names: list[str], project_root: str
+) -> bool:
+    if _hit_is_docstring_line(hit, project_root):
+        return False
+    qualified = tuple(f"{mod}.{simple_name}" for mod in module_names)
+    has_string, has_qualified, has_dispatch = _scan_dispatch_tokens(
+        _grep_line_content(hit), simple_name, qualified
+    )
+    return has_string and (has_qualified or has_dispatch)
+
+
+def _elsewhere_check(
+    finding: dict,
+    project_root: str,
+    *,
+    preserve_parameters: bool = False,
+):
     """Build ``check(hit)``: the line spells the name but means something else."""
     name = str(finding.get("simple_name") or finding.get("name") or "")
     own_file = name_mentions(str(finding.get("file") or ""))
@@ -197,7 +379,10 @@ def _elsewhere_check(finding: dict, project_root: str):
         # A nested definition is itself one of the function's own names.
         return lambda _hit: False
     kind = finding.get("type")
-    reads_signatures = kind == "method" and _reads_parameter_names(project_root)
+    reads_signatures = preserve_parameters or (
+        kind == "method" and _reads_parameter_names(project_root)
+    )
+    ignore_keywords = kind in {"function", "class"}
 
     def check(hit: str) -> bool:
         number = _grep_line_number(hit)
@@ -206,18 +391,29 @@ def _elsewhere_check(finding: dict, project_root: str):
             return False
         mentions = name_mentions(str(path))
         return mentions is not None and mentions.elsewhere(
-            name, number, parameters=kind != "function", reads_signatures=reads_signatures
+            name,
+            number,
+            parameters=kind != "function" and not preserve_parameters,
+            reads_signatures=reads_signatures,
+            keywords=ignore_keywords,
         )
 
     return check
 
 
 def _usages_of_name(
-    hits: list[str], finding: dict, project_root: str, limit: int
+    hits: list[str],
+    finding: dict,
+    project_root: str,
+    limit: int,
+    *,
+    preserve_parameters: bool = False,
 ) -> tuple[bool, list[str]]:
     """Whether only definitions were found, and at most ``limit + 1`` usages."""
     definitions, candidates = filter_grep_results(hits, finding)
-    means_something_else = _elsewhere_check(finding, project_root)
+    means_something_else = _elsewhere_check(
+        finding, project_root, preserve_parameters=preserve_parameters
+    )
     usages = []
     for hit in candidates:
         if means_something_else(hit):
@@ -309,6 +505,46 @@ def _local_variable_evidence(
     return results
 
 
+def _own_definition_span(
+    file_path: str, kind: str, line: object
+) -> tuple[int, int] | None:
+    if kind not in {"function", "class"} or not isinstance(line, int):
+        return None
+    tree = parsed_python_source(file_path)
+    if tree is None:
+        return None
+    node_types = (
+        (ast.FunctionDef, ast.AsyncFunctionDef)
+        if kind == "function"
+        else (ast.ClassDef,)
+    )
+    for node in ast.walk(tree):
+        if isinstance(node, node_types) and node.lineno == line:
+            return node.lineno, node.end_lineno or node.lineno
+    return None
+
+
+def _own_module_usages(
+    finding: dict,
+    project_root: str,
+    file_path: str,
+    simple_name: str,
+    own_reads: list[int],
+) -> list[str]:
+    own_span = _own_definition_span(
+        file_path, str(finding.get("type") or ""), finding.get("line")
+    )
+    means_something_else = _elsewhere_check(finding, project_root)
+    usages: list[str] = []
+    for number in own_reads:
+        if own_span is not None and own_span[0] <= number <= own_span[1]:
+            continue
+        hit = f"{file_path}:{number}:{simple_name}"
+        if not means_something_else(hit):
+            usages.append(hit)
+    return usages
+
+
 def _module_scoped_references(
     finding: dict,
     project_root: str,
@@ -318,12 +554,14 @@ def _module_scoped_references(
     own_reads: list[int],
     max_per_strategy: int,
 ) -> list[str]:
-    """Reads that can reach a module variable no other module star-imports.
+    """Reads that can reach a module symbol no other module star-imports.
 
     A bare name resolves in its own module, so equal spellings in other
     modules are other bindings. Attribute loads and notebooks keep counting.
     """
-    usages = [f"{file_path}:{number}:{simple_name}" for number in own_reads]
+    usages = _own_module_usages(
+        finding, project_root, file_path, simple_name, own_reads
+    )
     escaped = re.escape(simple_name)
     searches = [(rf"\b{escaped}\b", ["*.ipynb"])]
     if not finding.get("attribute_reads_resolved"):
@@ -346,6 +584,70 @@ def _module_scoped_references(
         _defs, found = filter_grep_results(refs, finding)
         usages.extend(found)
     return usages
+
+
+def _partition_test_hits(
+    test_refs: list[str],
+    simple_name: str,
+    module_names: list[str],
+    project_root: str,
+) -> tuple[list[str], list[str]]:
+    source_hits: list[str] = []
+    dispatch_hits: list[str] = []
+    for hit in test_refs:
+        if is_substring_match(hit, simple_name):
+            continue
+        if _is_python_source_reference(hit, simple_name):
+            source_hits.append(hit)
+        elif _is_test_string_dispatch(hit, simple_name, module_names, project_root):
+            dispatch_hits.append(hit)
+    return source_hits, dispatch_hits
+
+
+def _test_reference_usages(
+    finding: dict,
+    project_root: str,
+    *,
+    simple_name: str,
+    module_names: list[str],
+    module_reads: list[int] | None,
+    max_per_strategy: int,
+) -> list[str]:
+    is_fixture = _is_pytest_fixture_finding(finding)
+    test_pattern = rf"\b{simple_name}\b"
+    if module_reads is not None and not is_fixture:
+        quotes = "\"'"
+        test_pattern = (
+            rf"(\.[[:space:]]*{re.escape(simple_name)}\b"
+            rf"|[{quotes}][^{quotes}]*\b{re.escape(simple_name)}\b)"
+        )
+    test_refs = _strategy_search(
+        "test_references",
+        test_pattern,
+        project_root,
+        use_regex=True,
+        include_globs=["test_*.py", "*_test.py", "conftest.py"],
+        max_results=max(max_per_strategy * 4, 20),
+    )
+    if not test_refs:
+        return []
+    source_hits, dispatch_hits = _partition_test_hits(
+        test_refs, simple_name, module_names, project_root
+    )
+    source_hits = _filter_other_owner_same_method_calls(source_hits, finding)
+    if finding.get("attribute_reads_resolved"):
+        source_hits = [
+            hit for hit in source_hits if not _only_attribute_reads(hit, simple_name)
+        ]
+    _, source_usages = _usages_of_name(
+        source_hits,
+        finding,
+        project_root,
+        max_per_strategy,
+        preserve_parameters=is_fixture,
+    )
+    _, dispatch_usages = filter_grep_results(dispatch_hits, finding)
+    return source_usages + dispatch_usages
 
 
 def _confirmed_name_imports(
@@ -500,7 +802,11 @@ def multi_strategy_search(
         return False
 
     module_reads = None
-    if kind == "variable" and file_path and finding.get("module_scoped_name"):
+    if (
+        kind in {"variable", "function", "class"}
+        and file_path
+        and finding.get("module_scoped_name")
+    ):
         module_reads = module_binding_reads(file_path, simple_name)
 
     if module_reads is not None:
@@ -639,6 +945,11 @@ def multi_strategy_search(
             max_results=max_per_strategy,
         )
         if import_refs:
+            import_refs = [
+                hit
+                for hit in import_refs
+                if _is_confirmed_import_hit(hit, simple_name, project_root)
+            ]
             _defs, usages = filter_grep_results(import_refs, finding)
             if usages:
                 results["imports"] = limit_grep_evidence(
@@ -653,8 +964,11 @@ def multi_strategy_search(
         rf"(getattr|setattr|hasattr|delattr)[[:space:]]*\([^,]+,[[:space:]]*[{quote_chars}]{re.escape(simple_name)}[{quote_chars}]",
         rf"\[[{quote_chars}]{re.escape(simple_name)}[{quote_chars}]\]",
         rf"\.[[:alnum:]_]+[[:space:]]*\([[:space:]]*[{quote_chars}]{re.escape(simple_name)}[{quote_chars}]",
-        rf"[{quote_chars}]{re.escape(simple_name)}[{quote_chars}][[:space:]]*:[[:space:]]*[[:alnum:]_]+[[:space:]]*\(",
     ]
+    if kind == "variable":
+        dispatch_patterns.append(
+            rf"[{quote_chars}]{re.escape(simple_name)}[{quote_chars}][[:space:]]*:[[:space:]]*[[:alnum:]_]+[[:space:]]*\("
+        )
     own_module_only = kind == "import" and bool(file_path)
     for index, dp in enumerate(dispatch_patterns):
         dispatch_globs = ["*.py"]
@@ -757,26 +1071,15 @@ def multi_strategy_search(
                             usages, max_per_strategy, strategy="cast_protocol"
                         )
 
-    test_refs = None
-    test_pattern = rf"\b{simple_name}\b"
-    if module_reads is not None:
-        quotes = "\"'"
-        test_pattern = (
-            rf"(\.[[:space:]]*{re.escape(simple_name)}\b"
-            rf"|[{quotes}][^{quotes}]*\b{re.escape(simple_name)}\b)"
-        )
     if kind != "import":
-        test_refs = _strategy_search(
-            "test_references",
-            test_pattern,
+        test_usages = _test_reference_usages(
+            finding,
             project_root,
-            use_regex=True,
-            include_globs=["test_*.py", "*_test.py", "conftest.py"],
-            max_results=max_per_strategy,
+            simple_name=simple_name,
+            module_names=module_names,
+            module_reads=module_reads,
+            max_per_strategy=max_per_strategy,
         )
-    if test_refs:
-        test_refs = [r for r in test_refs if not is_substring_match(r, simple_name)]
-        _defs, test_usages = filter_grep_results(test_refs, finding)
         if test_usages:
             results["test_references"] = limit_grep_evidence(
                 test_usages, max_per_strategy, strategy="test_references"

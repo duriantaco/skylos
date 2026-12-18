@@ -684,7 +684,7 @@ class TestSkylos:
         skylos._mark_refs()
 
         assert imported.references == 1
-        assert original.references == 2
+        assert original.references == 1
 
     def test_mark_refs_qualified_prefix_includes_descendant_definitions(
         self, skylos, mock_definition
@@ -863,6 +863,7 @@ class TestHeuristics:
             type="class",
             references=1,
         )
+        mock_class.base_classes = ["ast.NodeVisitor"]
         mock_alias = mock_definition(
             name="ScopeCollector._collect_scope_info.visit_AsyncFor",
             simple_name="visit_AsyncFor",

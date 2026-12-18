@@ -21,7 +21,10 @@ try:
 except ImportError:
     _fast_discover = None
 
-from skylos.visitors.base import Visitor
+from skylos.visitors.base import (
+    IMPLICIT_DUNDERS,
+    Visitor,
+)
 from skylos.visitors.stdlib_callbacks import HTML_PARSER_CALLBACKS, HTTP_HANDLER_CALLBACKS
 
 from skylos.analysis.architecture_support import (
@@ -35,6 +38,7 @@ from skylos.constants import (
     DEFAULT_EXCLUDE_FOLDERS,
     MARKREFS_TICK_DEFAULT,
     RIPGREP_INSTALL_URL,
+    TEST_FILE_RE,
 )
 
 from skylos.visitors.framework_aware import FrameworkAwareVisitor
@@ -214,6 +218,9 @@ _OPTIONAL_RUN_STATE_ATTRIBUTES = (
     "_grep_verify_report",
     "_grep_verify_incomplete_candidates",
     "_python_reachability_report",
+    "_import_to_original",
+    "_refs_from_file",
+    "_transitive_dead_kills",
     "_dead_code_scope_keys",
     "_dead_code_liveness_report",
     "ts_consumed_exports",
@@ -2316,6 +2323,404 @@ def _qualified_candidates(
     return definitions[start:stop]
 
 
+_PYTHON_SOURCE_EXTS = (".py", ".pyi", ".pyw")
+_EXPLICIT_LIVENESS_MARKERS = frozenset(
+    {
+        "coverage_hit",
+        "trace_hit",
+        "grep_verify",
+        "dynamic_pattern",
+        "unresolved_receiver",
+        "unresolved_callback",
+        "reachable_from_root",
+    }
+)
+_VISITOR_BASE_LEAVES = frozenset(
+    {
+        "NodeVisitor",
+        "NodeTransformer",
+        "CSTVisitor",
+        "CSTTransformer",
+        "BatchableCSTVisitor",
+        "CodemodVisitor",
+        "VisitorBasedCodemodCommand",
+        "ContextAwareVisitor",
+        "ContextAwareTransformer",
+        "GenericNodeVisitor",
+        "SparseNodeVisitor",
+        "Visitor",
+        "Transformer",
+        "Visitor_Recursive",
+        "Interpreter",
+        "ParseTreeVisitor",
+        "ParseTreeListener",
+        "ASTVisitor",
+        "BaseVisitor",
+        "TreeVisitor",
+        "GenericVisitor",
+    }
+)
+
+
+def _has_explicit_liveness_evidence(defn) -> bool:
+    refs = getattr(defn, "heuristic_refs", None)
+    if not isinstance(refs, dict) or not refs:
+        return False
+    if _EXPLICIT_LIVENESS_MARKERS.intersection(refs):
+        return True
+    return any(key.startswith("dead_code_liveness:") for key in refs)
+
+
+def _is_python_source_file(filename) -> bool:
+    return str(filename).endswith(_PYTHON_SOURCE_EXTS)
+
+
+def _is_killable_python_variable(defn, all_defs: dict) -> bool:
+    if defn.simple_name.startswith("__") and defn.simple_name.endswith("__"):
+        return False
+    if getattr(defn, "python_local_owner", None) is not None:
+        return False
+    return not _is_function_local_definition(defn, all_defs)
+
+
+def _is_protected_transitive_def(defn) -> bool:
+    return bool(
+        defn.is_exported
+        or _is_loaded_root(defn)
+        or _is_dispatched_override(defn)
+    )
+
+
+def _is_killable_transitive_def(defn, all_defs: dict) -> bool:
+    if _is_protected_transitive_def(defn):
+        return False
+    if defn.type in ("function", "method", "class", "type"):
+        return not (defn.type == "method" and defn.simple_name in IMPLICIT_DUNDERS)
+    if (
+        not _is_python_source_file(defn.filename)
+        or getattr(defn, "confidence", 0) <= 0
+        or defn.in_init
+    ):
+        return False
+    if defn.type == "variable":
+        return _is_killable_python_variable(defn, all_defs)
+    return False
+
+
+def _simple_static_bool(node: ast.AST) -> bool | None:
+    if isinstance(node, ast.Constant) and isinstance(
+        node.value, (bool, int, float, str, bytes, type(None))
+    ):
+        return bool(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        inner = _simple_static_bool(node.operand)
+        return None if inner is None else (not inner)
+    return None
+
+
+class _PythonAstNameCounter(ast.NodeVisitor):
+    def __init__(self, func_key_by_line: dict[tuple[int, str], str]) -> None:
+        self._func_key_by_line = func_key_by_line
+        self._current_fn: str | None = None
+        self.in_fn: dict[str, Counter[str]] = defaultdict(Counter)
+        self.outside_fn: Counter[str] = Counter()
+
+    def _record_name(self, name: str) -> None:
+        if self._current_fn is not None:
+            self.in_fn[name][self._current_fn] += 1
+        else:
+            self.outside_fn[name] += 1
+
+    def _visit_annotation(self, node: ast.AST | None) -> None:
+        if node is None:
+            return
+        self.visit(node)
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                for word in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", sub.value):
+                    self._record_name(word)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        return
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        return
+
+    def visit_Expr(self, node: ast.Expr) -> None:
+        if (
+            isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+            and ">>>" not in node.value.value
+        ):
+            return
+        self.visit(node.value)
+
+    def visit_If(self, node: ast.If) -> None:
+        decision = _simple_static_bool(node.test)
+        if decision is True:
+            for stmt in node.body:
+                self.visit(stmt)
+            return
+        if decision is False:
+            for stmt in node.orelse:
+                self.visit(stmt)
+            return
+        self.visit(node.test)
+        for stmt in node.body:
+            self.visit(stmt)
+        for stmt in node.orelse:
+            self.visit(stmt)
+
+    def visit_While(self, node: ast.While) -> None:
+        decision = _simple_static_bool(node.test)
+        if decision is False:
+            for stmt in node.orelse:
+                self.visit(stmt)
+            return
+        self.visit(node.test)
+        for stmt in node.body:
+            self.visit(stmt)
+        for stmt in node.orelse:
+            self.visit(stmt)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self.visit(node.target)
+        self._visit_annotation(node.annotation)
+        if node.value is not None:
+            self.visit(node.value)
+
+    def visit_FunctionDef(
+        self, node: ast.FunctionDef | ast.AsyncFunctionDef
+    ) -> None:
+        for dec in node.decorator_list:
+            self.visit(dec)
+        for default in node.args.defaults:
+            self.visit(default)
+        for default in node.args.kw_defaults:
+            if default is not None:
+                self.visit(default)
+        all_args = [
+            *node.args.posonlyargs,
+            *node.args.args,
+            *node.args.kwonlyargs,
+        ]
+        if node.args.vararg is not None:
+            all_args.append(node.args.vararg)
+        if node.args.kwarg is not None:
+            all_args.append(node.args.kwarg)
+        for arg in all_args:
+            self._visit_annotation(arg.annotation)
+        self._visit_annotation(node.returns)
+        previous = self._current_fn
+        self._current_fn = self._func_key_by_line.get((node.lineno, node.name))
+        for stmt in node.body:
+            self.visit(stmt)
+        self._current_fn = previous
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, ast.Load):
+            self._record_name(node.id)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        self.visit(node.value)
+        if isinstance(node.ctx, ast.Load):
+            self._record_name(node.attr)
+
+
+def _python_ast_name_counts(
+    path: Path, func_key_by_line: dict[tuple[int, str], str]
+) -> tuple[dict[str, Counter[str]], Counter[str]] | None:
+    try:
+        _source, tree = load_python_module(path, MODE_IGNORE)
+    except Exception:
+        return None
+    if tree is None:
+        return None
+    counter = _PythonAstNameCounter(func_key_by_line)
+    counter.visit(tree)
+    return counter.in_fn, counter.outside_fn
+
+
+def _allocate_capped_counts(
+    ordered: list[tuple[str, int]], budget: int
+) -> dict[str, int]:
+    result: dict[str, int] = {}
+    remaining = budget
+    for key, _cap in ordered[:budget]:
+        result[key] = 1
+        remaining -= 1
+    for key, cap in ordered:
+        if remaining <= 0:
+            return result
+        extra = min(cap - result.get(key, 0), remaining)
+        if extra > 0:
+            result[key] = result.get(key, 0) + extra
+            remaining -= extra
+    return result
+
+
+def _distribute_file_ref_counts(
+    known_ast: dict[str, int], file_ref_count: int, outside_count: int
+) -> dict[str, int]:
+    budget = max(0, file_ref_count - outside_count)
+    positive = {k: v for k, v in known_ast.items() if v > 0}
+    total_ast = sum(positive.values())
+    if budget <= 0 or total_ast <= 0:
+        return {}
+    if total_ast <= budget:
+        return positive
+    ordered = sorted(positive.items(), key=lambda item: (-item[1], item[0]))
+    return _allocate_capped_counts(ordered, budget)
+
+
+def _function_has_header_exprs(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    if node.decorator_list or node.returns is not None:
+        return True
+    if node.args.defaults or any(v is not None for v in node.args.kw_defaults):
+        return True
+    args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+    if node.args.vararg is not None:
+        args.append(node.args.vararg)
+    if node.args.kwarg is not None:
+        args.append(node.args.kwarg)
+    return any(arg.annotation is not None for arg in args)
+
+
+def _function_body_span(
+    node: ast.AST | None,
+) -> tuple[int, int] | None:
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not node.body:
+        return None
+    start = node.body[0].lineno
+    end = max(getattr(stmt, "end_lineno", stmt.lineno) or stmt.lineno for stmt in node.body)
+    if start == node.lineno and _function_has_header_exprs(node):
+        return None
+    return (start, end)
+
+
+class _TransitiveDeadGrepFilter:
+    def __init__(
+        self,
+        project_root: Path,
+        dead_callees: dict[tuple[Path, int, str], str],
+        dead_caller_spans: dict[Path, list[tuple[int, int]]],
+        dead_import_lines: dict[str, dict[Path, list[tuple[int, int]]]],
+    ) -> None:
+        self._project_root = project_root
+        self._dead_callees = dead_callees
+        self._dead_caller_spans = dead_caller_spans
+        self._dead_import_lines = dead_import_lines
+
+    def _resolve_path(self, value: str) -> Path | None:
+        try:
+            path = Path(value)
+            return (
+                self._project_root / path if not path.is_absolute() else path
+            ).resolve()
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    def _target_key(self, finding: dict) -> str | None:
+        file_str = finding.get("file", "")
+        if not file_str or not _is_python_source_file(file_str):
+            return None
+        path = self._resolve_path(file_str)
+        if path is None:
+            return None
+        line = finding.get("line")
+        name = finding.get("simple_name") or finding.get("name") or ""
+        return self._dead_callees.get((path, line, name))
+
+    def _hit_is_live(self, value, target_key: str) -> bool:
+        if not isinstance(value, str):
+            return True
+        from skylos.core.grep_verify_common import _grep_line_number, _grep_line_path
+
+        source = _grep_line_path(value)
+        line = _grep_line_number(value)
+        if not source or not line or not _is_python_source_file(source):
+            return True
+        path = self._resolve_path(source)
+        if path is None:
+            return True
+        for start, end in self._dead_caller_spans.get(path, ()):
+            if start <= line <= end:
+                return False
+        for start, end in self._dead_import_lines.get(target_key, {}).get(path, ()):
+            if start <= line <= end:
+                return False
+        return True
+
+    def filter_grep_results(self, finding: dict, raw_results: dict) -> dict:
+        target_key = self._target_key(finding)
+        if target_key is None:
+            return raw_results
+        return {
+            strategy: [
+                value for value in values if self._hit_is_live(value, target_key)
+            ]
+            if isinstance(values, list)
+            else values
+            for strategy, values in raw_results.items()
+        }
+
+
+def _class_body_has_getattr_self(node: ast.AST | None) -> bool:
+    if not isinstance(node, ast.ClassDef):
+        return False
+    for sub in ast.walk(node):
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Name)
+            and sub.func.id == "getattr"
+            and len(sub.args) >= 2
+            and isinstance(sub.args[0], ast.Name)
+            and sub.args[0].id in {"self", "cls"}
+        ):
+            return True
+    return False
+
+
+def _build_class_hierarchy_maps(
+    definitions: dict,
+) -> tuple[dict[str, list[str]], dict[str, str]]:
+    parents_of: dict[str, list[str]] = {}
+    for name, defn in definitions.items():
+        if defn.type == "class":
+            bases = getattr(defn, "base_classes", None)
+            parents_of[name] = list(bases) if isinstance(bases, (list, tuple, set)) else []
+    suffix_to_qname: dict[str, str] = {}
+    for name in parents_of:
+        parts = name.split(".")
+        for i in range(len(parts)):
+            suffix = ".".join(parts[i:])
+            suffix_to_qname.setdefault(suffix, name)
+    return parents_of, suffix_to_qname
+
+
+def _class_ancestors(
+    cls_name: str,
+    parents_of: dict[str, list[str]],
+    suffix_to_qname: dict[str, str],
+) -> set[str]:
+    visited: set[str] = set()
+    stack = [
+        base if base in parents_of else suffix_to_qname.get(base, base)
+        for base in parents_of.get(cls_name, ())
+    ]
+    while stack:
+        ancestor = stack.pop()
+        if ancestor in visited:
+            continue
+        visited.add(ancestor)
+        for base in parents_of.get(ancestor, ()):
+            resolved = base if base in parents_of else suffix_to_qname.get(base, base)
+            stack.append(resolved)
+    return visited
+
+
 class Skylos:
     def __init__(self):
         self._has_analyzed = False
@@ -2626,13 +3031,17 @@ class Skylos:
         for def_obj in self.defs.values():
             if def_obj.type != "import":
                 continue
-            if not def_obj.in_init:
-                continue
             source_key = source_keys[id(def_obj)]
             export_names = explicit_exports_by_file.get(source_key)
-            if (
-                export_names is not None
-                and _definition_binding_name(def_obj) not in export_names
+            if def_obj.in_init:
+                if (
+                    export_names is not None
+                    and _definition_binding_name(def_obj) not in export_names
+                ):
+                    continue
+            elif (
+                export_names is None
+                or _definition_binding_name(def_obj) not in export_names
             ):
                 continue
             # e.g. "requests.api.get"
@@ -2970,89 +3379,544 @@ class Skylos:
         self._ts_export_surface = report["surface"]
         return report
 
-    def _propagate_transitive_dead(self, analysis_errors=()):
-        dead_set = set()
-        dead_classes = set()
-        defs_by_name_file = defaultdict(list)
-        class_key_by_name_file = {}
-        resolved_filenames: dict[Path, str] = {}
+    def _collect_explicit_called_by_counts(
+        self, defn, key_for_caller
+    ) -> Counter[str] | None:
+        raw_counts = getattr(defn, "called_by_counts", None)
+        if not isinstance(raw_counts, dict) or not raw_counts:
+            return None
+        counts: Counter[str] = Counter()
+        for caller, count in raw_counts.items():
+            ck = key_for_caller(caller, defn)
+            if ck is not None and count > 0:
+                counts[ck] += int(count)
+        return counts
 
-        def resolved_filename(filename) -> str:
-            path = Path(filename)
-            cached = resolved_filenames.get(path)
-            if cached is not None:
-                return cached
-            resolved = str(path.resolve())
-            resolved_filenames[path] = resolved
-            return resolved
+    def _resolved_callers_for_def(self, defn, key_for_caller) -> set[str]:
+        return {
+            ck
+            for caller in (getattr(defn, "called_by", ()) or ())
+            if (ck := key_for_caller(caller, defn)) is not None
+        }
 
+    def _file_ref_caller_counts(
+        self,
+        defn,
+        file_callers: list[str],
+        source_file: str,
+        file_ref_count: int,
+        get_ast_counts,
+    ) -> dict[str, int]:
+        ast_counts = (
+            get_ast_counts(source_file) if _is_python_source_file(source_file) else None
+        )
+        if ast_counts is None:
+            return {ck: 1 for ck in file_callers[:file_ref_count]}
+        in_fn, outside_fn = ast_counts
+        names = {defn.simple_name}
+        outside_count = sum(outside_fn[n] for n in names)
+        known_ast = {ck: sum(in_fn[n][ck] for n in names) for ck in file_callers}
+        return _distribute_file_ref_counts(known_ast, file_ref_count, outside_count)
+
+    def _definition_caller_counts(
+        self,
+        defn,
+        resolved_callers: set[str],
+        per_file: Counter[str] | None,
+        resolved_filename,
+        get_ast_counts,
+    ) -> Counter[str]:
+        counts: Counter[str] = Counter()
+        if not per_file:
+            for ck in resolved_callers:
+                counts[ck] += 1
+            return counts
+        callers_by_rfile: dict[str, list[str]] = defaultdict(list)
+        for ck in resolved_callers:
+            cdefn = self.defs.get(ck)
+            if cdefn is not None:
+                callers_by_rfile[resolved_filename(cdefn.filename)].append(ck)
+        for source_file, file_ref_count in per_file.items():
+            rfile = resolved_filename(source_file)
+            file_callers = callers_by_rfile.get(rfile)
+            if not file_callers:
+                continue
+            distributed = self._file_ref_caller_counts(
+                defn,
+                file_callers,
+                source_file,
+                file_ref_count,
+                get_ast_counts,
+            )
+            counts.update(distributed)
+        return counts
+
+    def _compute_caller_ref_counts(
+        self,
+        key_for_caller,
+        resolved_filename,
+    ) -> dict[str, Counter[str]]:
+        refs_from_file = getattr(self, "_refs_from_file", None) or {}
+        func_by_file: dict[str, dict[tuple[int, str], str]] = defaultdict(dict)
         for key, defn in self.defs.items():
-            filename = resolved_filename(defn.filename)
-            defs_by_name_file[(defn.name, filename)].append(key)
-            if defn.type in ("class", "type"):
-                class_key_by_name_file[(defn.name, filename)] = key
+            if defn.type in ("function", "method") and _is_python_source_file(
+                defn.filename
+            ):
+                func_by_file[resolved_filename(defn.filename)][
+                    (defn.line, defn.simple_name)
+                ] = key
+        ast_cache: dict[str, tuple[dict[str, Counter[str]], Counter[str]] | None] = {}
 
-        defs_by_name = defaultdict(list)
+        def _get_ast_counts(file_str: str):
+            rfile = resolved_filename(file_str)
+            if rfile not in ast_cache:
+                ast_cache[rfile] = _python_ast_name_counts(
+                    Path(rfile), func_by_file.get(rfile, {})
+                )
+            return ast_cache[rfile]
+
+        caller_ref_counts: dict[str, Counter[str]] = defaultdict(Counter)
         for key, defn in self.defs.items():
-            defs_by_name[defn.name].append(key)
+            explicit = self._collect_explicit_called_by_counts(defn, key_for_caller)
+            if explicit is not None:
+                caller_ref_counts[key].update(explicit)
+                continue
+            resolved_callers = self._resolved_callers_for_def(defn, key_for_caller)
+            if not resolved_callers:
+                continue
+            caller_ref_counts[key] = self._definition_caller_counts(
+                defn,
+                resolved_callers,
+                refs_from_file.get(id(defn)),
+                resolved_filename,
+                _get_ast_counts,
+            )
+        return caller_ref_counts
 
+    def _make_key_for_caller(
+        self, defs_by_name, defs_by_name_file, resolved_filename
+    ):
         def key_for_caller(caller: str, callee_defn) -> str | None:
             if caller in self.defs and len(defs_by_name.get(caller, ())) <= 1:
                 return caller
-            filename = resolved_filename(callee_defn.filename)
-            same_file = defs_by_name_file.get((caller, filename), [])
+            same_file = defs_by_name_file.get(
+                (caller, resolved_filename(callee_defn.filename)), []
+            )
             if len(same_file) == 1:
                 return same_file[0]
             if caller in self.defs:
                 return caller
             candidates = defs_by_name.get(caller, [])
-            if len(candidates) == 1:
-                return candidates[0]
-            return None
+            return candidates[0] if len(candidates) == 1 else None
+
+        return key_for_caller
+
+    def _make_owner_class_lookup(
+        self, defs_by_name, class_key_by_name_file, resolved_filename
+    ):
+        def owner_class_key_for(caller: str, caller_key: str | None) -> str | None:
+            if "." not in caller:
+                return None
+            owner = caller.rsplit(".", 1)[0]
+            if caller_key is not None and caller_key in self.defs:
+                found = class_key_by_name_file.get(
+                    (owner, resolved_filename(self.defs[caller_key].filename))
+                )
+                if found is not None:
+                    return found
+            candidates = [
+                k
+                for k in defs_by_name.get(owner, ())
+                if self.defs[k].type in ("class", "type")
+            ]
+            return candidates[0] if len(candidates) == 1 else None
+
+        return owner_class_key_for
+
+    def _build_transitive_lookup(self):
+        defs_by_name_file = defaultdict(list)
+        class_key_by_name_file = {}
+        defs_by_name = defaultdict(list)
+        resolved_filenames: dict[Path, str] = {}
+
+        def resolved_filename(filename) -> str:
+            path = Path(filename)
+            if path not in resolved_filenames:
+                resolved_filenames[path] = str(path.resolve())
+            return resolved_filenames[path]
 
         for key, defn in self.defs.items():
-            # A root with no static references (a Next.js page's default
-            # export, a Laravel listener) is called by its framework, so the
-            # helpers it calls must not inherit deadness from it.
-            if _is_loaded_root(defn) or _is_dispatched_override(defn):
-                continue
-            if (
-                defn.type in ("function", "method")
-                and defn.references == 0
-                and not defn.is_exported
-            ):
-                dead_set.add(key)
-            elif (
-                defn.type in ("class", "type")
-                and defn.references == 0
-                and not defn.is_exported
-            ):
-                dead_set.add(key)
-                dead_classes.add(key)
+            filename = resolved_filename(defn.filename)
+            defs_by_name_file[(defn.name, filename)].append(key)
+            defs_by_name[defn.name].append(key)
+            if defn.type in ("class", "type"):
+                class_key_by_name_file[(defn.name, filename)] = key
 
-        def is_dead_caller(caller: str, callee_defn) -> bool:
-            caller_key = key_for_caller(caller, callee_defn)
-            if caller_key is not None:
-                caller_defn = self.defs.get(caller_key)
-                # Framework-suppressed hooks stay live for their callees even
-                # when the owning class has no static references.
-                if caller_defn is not None and _is_dispatched_override(caller_defn):
-                    return False
-            if caller_key in dead_set:
-                return True
-            if "." not in caller:
-                return False
-            filename = resolved_filename(callee_defn.filename)
-            owner = caller.rsplit(".", 1)[0]
-            owner_key = class_key_by_name_file.get((owner, filename))
-            return owner_key in dead_classes
+        return (
+            resolved_filename,
+            class_key_by_name_file,
+            self._make_key_for_caller(
+                defs_by_name, defs_by_name_file, resolved_filename
+            ),
+            self._make_owner_class_lookup(
+                defs_by_name, class_key_by_name_file, resolved_filename
+            ),
+        )
 
-        changed = True
+    def _is_suppressed_peeling_caller(
+        self, caller_key: str, caller_defn, owner_class_key_for
+    ) -> bool:
+        is_dunder = (
+            caller_defn.type == "method"
+            and caller_defn.simple_name in IMPLICIT_DUNDERS
+        )
+        if not is_dunder:
+            return getattr(caller_defn, "confidence", 0) <= 0
+        owner_key = owner_class_key_for(caller_defn.name, caller_key)
+        owner_defn = self.defs.get(owner_key) if owner_key else None
+        return owner_defn is None or getattr(owner_defn, "confidence", 0) <= 0
+
+    def _is_dead_peeling_caller(
+        self,
+        caller_key: str,
+        dead_nodes: set[str],
+        dead_cls: set[str],
+        owner_class_key_for,
+        *,
+        require_unsuppressed: bool = False,
+    ) -> bool:
+        caller_defn = self.defs.get(caller_key)
+        if caller_defn is not None and (
+            _is_protected_transitive_def(caller_defn)
+            or _has_explicit_liveness_evidence(caller_defn)
+        ):
+            return False
+        if (
+            require_unsuppressed
+            and caller_defn is not None
+            and self._is_suppressed_peeling_caller(
+                caller_key, caller_defn, owner_class_key_for
+            )
+        ):
+            return False
+        if caller_key in dead_nodes:
+            return True
+        return (
+            caller_defn is not None
+            and caller_defn.type == "method"
+            and owner_class_key_for(caller_defn.name, caller_key) in dead_cls
+        )
+
+    def _peel_acyclic_dead(
+        self,
+        dead_set: set[str],
+        dead_classes: set[str],
+        killed: dict[str, int],
+        caller_keys_by_def: dict[str, set[str]],
+        accounted_totals: dict[str, int],
+        owner_class_key_for,
+        protected_defs: set[str],
+    ) -> int:
         iterations = 0
-        max_iterations = 100
-        # Definitions this pass zeroed, with the references they had. A
-        # later rescue of their caller (grep verification) must restore them.
-        killed = {}
+        changed = True
+        while changed and iterations < 100:
+            changed = False
+            iterations += 1
+            for key, defn in self.defs.items():
+                if not self._can_peel_definition(
+                    key,
+                    defn,
+                    dead_set,
+                    dead_classes,
+                    caller_keys_by_def,
+                    accounted_totals,
+                    owner_class_key_for,
+                    protected_defs,
+                ):
+                    continue
+                dead_set.add(key)
+                killed[key] = defn.references
+                defn.references = 0
+                if defn.type in ("class", "type"):
+                    dead_classes.add(key)
+                changed = True
+        return iterations
+
+    def _defs_with_unresolved_callers(self, key_for_caller) -> set[str]:
+        protected: set[str] = set()
+        for key, defn in self.defs.items():
+            callers = set(getattr(defn, "called_by", ()) or ())
+            raw_counts = getattr(defn, "called_by_counts", None)
+            if isinstance(raw_counts, dict):
+                callers.update(c for c, cnt in raw_counts.items() if cnt > 0)
+            if any(key_for_caller(c, defn) is None for c in callers):
+                protected.add(key)
+        return protected
+
+    def _peeling_caller_keys(
+        self,
+        caller_ref_counts: dict[str, Counter[str]],
+        key_for_caller,
+    ) -> dict[str, set[str]]:
+        caller_keys: dict[str, set[str]] = {}
+        for key, defn in self.defs.items():
+            counts = caller_ref_counts.get(key)
+            if not counts:
+                continue
+            keys = {ck for ck, cnt in counts.items() if cnt > 0}
+            keys.update(self._resolved_callers_for_def(defn, key_for_caller))
+            if keys:
+                caller_keys[key] = keys
+        return caller_keys
+
+    def _is_peelable_candidate(
+        self, key: str, defn, dead_set: set[str], protected_defs: set[str]
+    ) -> bool:
+        return (
+            key not in dead_set
+            and key not in protected_defs
+            and defn.references > 0
+            and _is_killable_transitive_def(defn, self.defs)
+            and not _has_explicit_liveness_evidence(defn)
+        )
+
+    def _can_peel_definition(
+        self,
+        key: str,
+        defn,
+        dead_set: set[str],
+        dead_classes: set[str],
+        caller_keys_by_def: dict[str, set[str]],
+        accounted_totals: dict[str, int],
+        owner_class_key_for,
+        protected_defs: set[str],
+    ) -> bool:
+        if not self._is_peelable_candidate(key, defn, dead_set, protected_defs):
+            return False
+        caller_keys = caller_keys_by_def.get(key)
+        if not caller_keys or defn.references > accounted_totals[key]:
+            return False
+        require_unsuppressed = defn.type == "variable"
+        return all(
+            self._is_dead_peeling_caller(
+                ck,
+                dead_set,
+                dead_classes,
+                owner_class_key_for,
+                require_unsuppressed=require_unsuppressed,
+            )
+            for ck in caller_keys
+        )
+
+    def _add_called_by_forward_edges(
+        self, forward_edges: dict[str, set[str]], key_for_caller
+    ) -> None:
+        for callee_key, defn in self.defs.items():
+            for caller in getattr(defn, "called_by", ()) or ():
+                ck = key_for_caller(caller, defn)
+                if ck is not None:
+                    forward_edges[ck].add(callee_key)
+
+    def _build_cycle_forward_edges(
+        self,
+        caller_ref_counts: dict[str, Counter[str]],
+        key_for_caller,
+        import_to_original: dict[str, str],
+    ) -> dict[str, set[str]]:
+        forward_edges: dict[str, set[str]] = defaultdict(set)
+        for callee_key, counts in caller_ref_counts.items():
+            for caller_key, count in counts.items():
+                if count > 0:
+                    forward_edges[caller_key].add(callee_key)
+        self._add_called_by_forward_edges(forward_edges, key_for_caller)
+        for imp_key, orig_key in import_to_original.items():
+            if imp_key in self.defs and orig_key in self.defs:
+                forward_edges[imp_key].add(orig_key)
+        return forward_edges
+
+    def _is_python_cycle_root(self, defn, accounted: int, dynamic_mods) -> bool:
+        has_active_decorator = bool(
+            getattr(defn, "decorators", None)
+            and not getattr(defn, "_registration_decorator_inactive", False)
+        )
+        if (
+            _is_protected_transitive_def(defn)
+            or _has_explicit_liveness_evidence(defn)
+            or has_active_decorator
+            or defn.name.split(".", 1)[0] in dynamic_mods
+        ):
+            return True
+        if defn.references > accounted:
+            return True
+        return defn.references > 0 and not _is_killable_transitive_def(defn, self.defs)
+
+    def _gated_method_owner(self, key: str, defn, owner_class_key_for) -> str | None:
+        if defn.type != "method":
+            return None
+        if _is_protected_transitive_def(defn) or _has_explicit_liveness_evidence(defn):
+            return None
+        return owner_class_key_for(defn.name, key)
+
+    def _classify_cycle_root(
+        self,
+        key: str,
+        defn,
+        accounted: int,
+        dynamic_mods,
+        owner_class_key_for,
+        protected_classes: set[str],
+    ) -> tuple[bool, str | None]:
+        if key in protected_classes:
+            return True, None
+        if not _is_python_source_file(defn.filename):
+            return (defn.references > 0 or _is_protected_transitive_def(defn)), None
+        owner_key = self._gated_method_owner(key, defn, owner_class_key_for)
+        if owner_key is not None:
+            return False, owner_key
+        return self._is_python_cycle_root(defn, accounted, dynamic_mods), None
+
+    def _collect_python_cycle_roots(
+        self,
+        dead_set: set[str],
+        accounted_totals: dict[str, int],
+        owner_class_key_for,
+        protected_classes: set[str],
+    ) -> tuple[set[str], dict[str, set[str]]]:
+        dynamic_mods = getattr(self, "dynamic", ()) or ()
+        live_roots: set[str] = set()
+        gated_by_class: dict[str, set[str]] = defaultdict(set)
+        for key, defn in self.defs.items():
+            if key in dead_set:
+                continue
+            is_root, owner_key = self._classify_cycle_root(
+                key,
+                defn,
+                accounted_totals[key],
+                dynamic_mods,
+                owner_class_key_for,
+                protected_classes,
+            )
+            if owner_key is not None:
+                gated_by_class[owner_key].add(key)
+            elif is_root:
+                live_roots.add(key)
+        return live_roots, gated_by_class
+
+    @staticmethod
+    def _walk_cycle_reachability(
+        live_roots: set[str],
+        dead_set: set[str],
+        forward_edges: dict[str, set[str]],
+        gated_by_class: dict[str, set[str]],
+    ) -> set[str]:
+        reached: set[str] = set()
+        stack = list(live_roots)
+        while stack:
+            current = stack.pop()
+            if current in reached or current in dead_set:
+                continue
+            reached.add(current)
+            stack.extend(forward_edges.get(current, frozenset()) - reached)
+            stack.extend(gated_by_class.get(current, frozenset()) - reached)
+        return reached
+
+    def _is_killable_unreached_cycle_def(
+        self, key: str, defn, reached: set[str], dead_set: set[str], accounted: int
+    ) -> bool:
+        return (
+            key not in reached
+            and key not in dead_set
+            and defn.type not in ("variable", "import")
+            and _is_python_source_file(defn.filename)
+            and _is_killable_transitive_def(defn, self.defs)
+            and 0 < defn.references <= accounted
+        )
+
+    def _kill_closed_world_python_cycles(
+        self,
+        dead_set: set[str],
+        dead_classes: set[str],
+        killed: dict[str, int],
+        caller_ref_counts: dict[str, Counter[str]],
+        accounted_totals: dict[str, int],
+        owner_class_key_for,
+        protected_classes: set[str],
+        key_for_caller,
+        import_to_original: dict[str, str],
+    ) -> bool:
+        forward_edges = self._build_cycle_forward_edges(
+            caller_ref_counts, key_for_caller, import_to_original
+        )
+        live_roots, gated_by_class = self._collect_python_cycle_roots(
+            dead_set, accounted_totals, owner_class_key_for, protected_classes
+        )
+        reached = self._walk_cycle_reachability(
+            live_roots, dead_set, forward_edges, gated_by_class
+        )
+        killed_any = False
+        for key, defn in self.defs.items():
+            if key in protected_classes or not self._is_killable_unreached_cycle_def(
+                key, defn, reached, dead_set, accounted_totals[key]
+            ):
+                continue
+            dead_set.add(key)
+            killed[key] = defn.references
+            defn.references = 0
+            if defn.type in ("class", "type"):
+                dead_classes.add(key)
+            killed_any = True
+        return killed_any
+
+    def _should_cap_attr_confidence(
+        self,
+        key: str,
+        defn,
+        dead_set: set[str],
+        dead_classes: set[str],
+        caller_ref_counts: dict[str, Counter[str]],
+        owner_class_key_for,
+    ) -> bool:
+        attr_count = getattr(defn, "_attr_name_ref_count", 0)
+        if (
+            key in dead_set
+            or defn.type not in ("function", "method")
+            or defn.references == 0
+            or defn.is_exported
+            or not defn.called_by
+            or attr_count <= 0
+        ):
+            return False
+        dead_caller_refs = sum(
+            cnt
+            for ck, cnt in caller_ref_counts.get(key, {}).items()
+            if self._is_dead_peeling_caller(
+                ck, dead_set, dead_classes, owner_class_key_for
+            )
+        )
+        return dead_caller_refs > 0 and defn.references - attr_count <= dead_caller_refs
+
+    def _apply_attr_heuristic_confidence_cap(
+        self,
+        dead_set: set[str],
+        dead_classes: set[str],
+        caller_ref_counts: dict[str, Counter[str]],
+        owner_class_key_for,
+    ) -> None:
+        for key, defn in self.defs.items():
+            if not self._should_cap_attr_confidence(
+                key, defn, dead_set, dead_classes, caller_ref_counts, owner_class_key_for
+            ):
+                continue
+            why_reduced = getattr(defn, "why_confidence_reduced", None)
+            if why_reduced is not None:
+                why_reduced.append("survived_propagation_via_attr_heuristic")
+            defn.confidence = min(defn.confidence, 40)
+
+    def _collect_rust_and_go_forced_dead(
+        self, analysis_errors
+    ) -> tuple[dict[str, int], set[str]]:
+        killed: dict[str, int] = {}
+        forced_dead: set[str] = set()
         from skylos.visitors.languages.rust.reachability import (
             analyze_rust_reachability,
         )
@@ -3069,127 +3933,388 @@ class Skylos:
             if key in rust_report.original_refs:
                 killed[key] = rust_report.original_refs[key]
             self.defs[key].references = 0
-            dead_set.add(key)
+            forced_dead.add(key)
         for key, defn in self.defs.items():
             if defn.go_proven_unused and not defn.is_exported:
-                # Another package's function of the same name is not a use.
                 defn.references = 0
+                forced_dead.add(key)
+        return killed, forced_dead
+
+    def _seed_forced_dead_sets(
+        self, analysis_errors
+    ) -> tuple[dict[str, int], set[str], set[str]]:
+        killed, forced_dead = self._collect_rust_and_go_forced_dead(analysis_errors)
+        dead_set = set(forced_dead)
+        dead_classes = {
+            k for k in forced_dead if self.defs[k].type in ("class", "type")
+        }
+        for key, defn in self.defs.items():
+            if (
+                key not in forced_dead
+                and defn.references == 0
+                and _is_killable_transitive_def(defn, self.defs)
+            ):
                 dead_set.add(key)
+                if defn.type in ("class", "type"):
+                    dead_classes.add(key)
+        return killed, dead_set, dead_classes
+
+    def _classes_with_live_members(self, owner_class_for) -> set[str]:
+        protected: set[str] = set()
+        for key, defn in self.defs.items():
+            if defn.type != "method":
+                continue
+            if _is_protected_transitive_def(defn) or _has_explicit_liveness_evidence(
+                defn
+            ):
+                owner_key = owner_class_for(defn.name, key)
+                if owner_key is not None:
+                    protected.add(owner_key)
+        return protected
+
+    def _propagate_transitive_dead(self, analysis_errors=()):
+        resolved_filename, class_keys, key_for_caller, owner_class_for = (
+            self._build_transitive_lookup()
+        )
+        import_to_original = getattr(self, "_import_to_original", None) or {}
+        caller_ref_counts = self._compute_caller_ref_counts(
+            key_for_caller, resolved_filename
+        )
+        killed, dead_set, dead_classes = self._seed_forced_dead_sets(analysis_errors)
+        protected_defs = self._classes_with_live_members(
+            owner_class_for
+        ) | self._defs_with_unresolved_callers(key_for_caller)
+        caller_keys = self._peeling_caller_keys(caller_ref_counts, key_for_caller)
+        accounted = {k: sum(caller_ref_counts.get(k, {}).values()) for k in self.defs}
+        peel_args = (
+            dead_set,
+            dead_classes,
+            killed,
+            caller_keys,
+            accounted,
+            owner_class_for,
+            protected_defs,
+        )
+        iterations = self._peel_acyclic_dead(*peel_args)
+        if not analysis_errors and self._has_complete_python_reachability_scope():
+            cycle_args = (
+                dead_set,
+                dead_classes,
+                killed,
+                caller_ref_counts,
+                accounted,
+                owner_class_for,
+                protected_defs,
+                key_for_caller,
+                import_to_original,
+            )
+            if self._kill_closed_world_python_cycles(*cycle_args):
+                iterations += self._peel_acyclic_dead(*peel_args)
+
         self._transitive_dead_kills = killed
         self._transitive_dead_caller_key = key_for_caller
-        self._transitive_dead_class_keys = class_key_by_name_file
+        self._transitive_dead_class_keys = class_keys
         self._transitive_dead_filename = resolved_filename
-
-        while changed and iterations < max_iterations:
-            changed = False
-            iterations += 1
-
-            for key, defn in self.defs.items():
-                if key in dead_set:
-                    continue
-
-                if defn.type not in ("function", "method", "class", "type"):
-                    continue
-                if defn.references == 0:
-                    continue
-                if defn.is_exported:
-                    continue
-
-                if not defn.called_by:
-                    continue
-
-                all_callers_dead = True
-                for caller in defn.called_by:
-                    if not is_dead_caller(caller, defn):
-                        all_callers_dead = False
-                        break
-
-                if all_callers_dead:
-                    dead_callers = len(
-                        [c for c in defn.called_by if is_dead_caller(c, defn)]
-                    )
-                    if defn.references <= dead_callers:
-                        dead_set.add(key)
-                        killed[key] = defn.references
-                        defn.references = 0
-                        if defn.type in ("class", "type"):
-                            dead_classes.add(key)
-                        changed = True
-
+        self._transitive_dead_owner_class = owner_class_for
         logger.info(
             f"Transitive dead code propagation: {iterations} iterations, "
             f"{len(dead_set)} total dead definitions"
         )
+        self._apply_attr_heuristic_confidence_cap(
+            dead_set, dead_classes, caller_ref_counts, owner_class_for
+        )
 
-        for key, defn in self.defs.items():
-            if key in dead_set:
+    def _restore_live_import_originals(
+        self, import_to_original: dict[str, str], killed: dict[str, int], is_live
+    ) -> int:
+        restored = 0
+        for imp_key, orig_key in import_to_original.items():
+            if not is_live(imp_key):
                 continue
-            if defn.type not in ("function", "method"):
-                continue
-            if defn.references == 0 or defn.is_exported:
-                continue
-            if not defn.called_by:
-                continue
+            orig_defn = self.defs.get(orig_key)
+            if (
+                orig_defn is not None
+                and orig_defn.references == 0
+                and not orig_defn.is_exported
+            ):
+                original = killed.pop(orig_key, 1)
+                orig_defn.references = max(original, 1)
+                restored += 1
+        return restored
 
-            attr_count = getattr(defn, "_attr_name_ref_count", 0)
-            if attr_count <= 0:
+    def _restore_live_caller_step(
+        self, killed: dict[str, int], is_live_caller
+    ) -> tuple[int, bool]:
+        restored = 0
+        changed = False
+        for key, original in list(killed.items()):
+            defn = self.defs.get(key)
+            if defn is None or defn.references > 0:
+                killed.pop(key, None)
+                changed = True
                 continue
-
-            dead_callers = len([c for c in defn.called_by if is_dead_caller(c, defn)])
-
-            effective_refs = defn.references - attr_count
-            if effective_refs <= dead_callers and dead_callers > 0:
-                why_reduced = getattr(defn, "why_confidence_reduced", None)
-                if why_reduced is not None:
-                    why_reduced.append("survived_propagation_via_attr_heuristic")
-                defn.confidence = min(defn.confidence, 40)
+            if any(is_live_caller(c, defn) for c in defn.called_by):
+                killed.pop(key, None)
+                defn.references = max(original, 1)
+                restored += 1
+                changed = True
+        return restored, changed
 
     def _restore_transitive_dead_callees(self) -> int:
-        """Undo transitive deadness whose caller was later found to be used.
-
-        Transitive propagation zeroes callees whose only callers had no
-        references. When a caller is rescued afterwards (for example by grep
-        verification), reporting its callees as dead would contradict that.
-        """
+        """Undo transitive deadness whose caller was later found to be used."""
         killed = getattr(self, "_transitive_dead_kills", None)
-        if not killed:
+        import_to_original = getattr(self, "_import_to_original", None) or {}
+        key_for_caller = getattr(self, "_transitive_dead_caller_key", None)
+        if key_for_caller is None or (not killed and not import_to_original):
             return 0
-        key_for_caller = self._transitive_dead_caller_key
-        class_keys = self._transitive_dead_class_keys
-        resolved_filename = self._transitive_dead_filename
+        if killed is None:
+            killed = {}
+        owner_class_for = getattr(self, "_transitive_dead_owner_class", None)
 
         def is_live(key):
             defn = self.defs.get(key)
-            if defn is None:
-                return False
-            if key in killed:
-                return False
-            return defn.references > 0 or bool(defn.is_exported)
+            return (
+                defn is not None
+                and key not in killed
+                and (defn.references > 0 or bool(defn.is_exported))
+            )
 
         def is_live_caller(caller, callee_defn):
             caller_key = key_for_caller(caller, callee_defn)
             if caller_key is None or not is_live(caller_key):
                 return False
-            owner = caller.rsplit(".", 1)[0] if "." in caller else ""
-            owner_key = class_keys.get((owner, resolved_filename(callee_defn.filename)))
+            owner_key = owner_class_for(caller, caller_key) if owner_class_for else None
             return owner_key is None or is_live(owner_key)
 
         restored = 0
         changed = True
         while changed:
-            changed = False
-            for key, original in list(killed.items()):
-                defn = self.defs.get(key)
-                if defn is None or defn.references > 0:
-                    killed.pop(key, None)
-                    changed = True
-                    continue
-                if any(is_live_caller(c, defn) for c in defn.called_by):
-                    killed.pop(key, None)
-                    defn.references = max(original, 1)
-                    restored += 1
-                    changed = True
+            imp_restored = self._restore_live_import_originals(
+                import_to_original, killed, is_live
+            )
+            step_restored, step_changed = self._restore_live_caller_step(
+                killed, is_live_caller
+            )
+            restored += imp_restored + step_restored
+            changed = bool(imp_restored) or step_changed
         return restored
+
+    def _collect_dead_grep_callees(self, keys) -> dict[tuple[Path, int, str], str]:
+        dead_callees: dict[tuple[Path, int, str], str] = {}
+        for key in keys:
+            defn = self.defs.get(key)
+            if (
+                defn is None
+                or defn.references != 0
+                or defn.is_exported
+                or not _is_python_source_file(defn.filename)
+            ):
+                continue
+            dead_callees[(Path(defn.filename).resolve(), defn.line, defn.simple_name)] = key
+        return dead_callees
+
+    @staticmethod
+    def _is_dead_python_import_def(imp_defn) -> bool:
+        return (
+            imp_defn is not None
+            and imp_defn.references == 0
+            and not imp_defn.is_exported
+            and not imp_defn.in_init
+            and imp_defn.confidence > 0
+            and not getattr(imp_defn, "conditional_import", False)
+            and not getattr(imp_defn, "unread_type_checking_import", False)
+            and not _is_loaded_root(imp_defn)
+            and _is_python_source_file(imp_defn.filename)
+        )
+
+    def _is_dead_killed_import_pair(self, imp_defn, orig_defn) -> bool:
+        return (
+            self._is_dead_python_import_def(imp_defn)
+            and orig_defn is not None
+            and orig_defn.references == 0
+            and not orig_defn.is_exported
+            and _is_python_source_file(orig_defn.filename)
+        )
+
+    def _collect_dead_import_lines(
+        self,
+        killed: dict[str, int],
+        import_to_original: dict[str, str],
+        dead_callees: dict[tuple[Path, int, str], str],
+        get_tree,
+    ) -> dict[str, dict[Path, list[tuple[int, int]]]]:
+        dead_import_lines: dict[str, dict[Path, list[tuple[int, int]]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        for imp_key, orig_key in import_to_original.items():
+            if imp_key not in killed and orig_key not in killed:
+                continue
+            imp_defn = self.defs.get(imp_key)
+            orig_defn = self.defs.get(orig_key)
+            if not self._is_dead_killed_import_pair(imp_defn, orig_defn):
+                continue
+            orig_path = Path(orig_defn.filename).resolve()
+            dead_callees[(orig_path, orig_defn.line, orig_defn.simple_name)] = orig_key
+            imp_path = Path(imp_defn.filename).resolve()
+            span = self._import_alias_span(
+                get_tree(imp_path), imp_defn.line, _definition_binding_name(imp_defn)
+            )
+            dead_import_lines[orig_key][imp_path].append(span)
+        return dead_import_lines
+
+    @staticmethod
+    def _is_live_nonlocal_python_def(defn) -> bool:
+        if (
+            not _is_python_source_file(defn.filename)
+            or defn.type == "parameter"
+            or getattr(defn, "python_local_owner", None) is not None
+            or getattr(defn, "import_scope", None) is not None
+        ):
+            return False
+        return (
+            defn.references > 0
+            or defn.confidence <= 0
+            or _is_protected_transitive_def(defn)
+        )
+
+    def _collect_live_nonlocal_def_lines(self) -> dict[Path, set[int]]:
+        live_lines: dict[Path, set[int]] = defaultdict(set)
+        for defn in self.defs.values():
+            if self._is_live_nonlocal_python_def(defn):
+                live_lines[Path(defn.filename).resolve()].add(defn.line)
+        return live_lines
+
+    def _owner_class_is_dead_python(self, key: str, defn, owner_class_for) -> bool:
+        if defn.type != "method" or owner_class_for is None:
+            return False
+        owner_key = owner_class_for(defn.name, key)
+        owner = self.defs.get(owner_key) if owner_key else None
+        return (
+            owner is not None
+            and owner.references == 0
+            and not owner.is_exported
+            and owner.confidence > 0
+            and not _is_loaded_root(owner)
+            and not _has_explicit_liveness_evidence(owner)
+        )
+
+    def _is_dead_unsuppressed_python_caller(
+        self, key: str, defn, owner_class_for=None
+    ) -> bool:
+        if (
+            defn.type not in ("function", "method")
+            or not _is_python_source_file(defn.filename)
+            or defn.is_exported
+            or _is_loaded_root(defn)
+            or _is_dispatched_override(defn)
+            or _has_explicit_liveness_evidence(defn)
+        ):
+            return False
+        if defn.references == 0 and defn.confidence > 0:
+            return True
+        return self._owner_class_is_dead_python(key, defn, owner_class_for)
+
+    def _lookup_func_node(self, defn, path: Path, func_nodes_by_file, get_tree):
+        node = getattr(defn, "node", None)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return node
+        if path not in func_nodes_by_file:
+            tree = get_tree(path)
+            func_nodes_by_file[path] = (
+                {
+                    (n.lineno, n.name): n
+                    for n in ast.walk(tree)
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                }
+                if tree is not None
+                else {}
+            )
+        return func_nodes_by_file[path].get((defn.line, defn.simple_name))
+
+    def _collect_dead_caller_spans(
+        self, live_def_lines: dict[Path, set[int]], get_tree
+    ) -> dict[Path, list[tuple[int, int]]]:
+        func_nodes_by_file: dict[Path, dict[tuple[int, str], ast.AST]] = {}
+        dead_caller_spans: dict[Path, list[tuple[int, int]]] = defaultdict(list)
+        owner_class_for = getattr(self, "_transitive_dead_owner_class", None)
+        for key, defn in self.defs.items():
+            if not self._is_dead_unsuppressed_python_caller(
+                key, defn, owner_class_for
+            ):
+                continue
+            path = Path(defn.filename).resolve()
+            node = self._lookup_func_node(defn, path, func_nodes_by_file, get_tree)
+            span = _function_body_span(node)
+            if span is None:
+                continue
+            start, end = span
+            if not any(start <= line <= end for line in live_def_lines.get(path, ())):
+                dead_caller_spans[path].append(span)
+        return dead_caller_spans
+
+    def _build_transitive_dead_grep_filter(self) -> _TransitiveDeadGrepFilter | None:
+        project_root = getattr(self, "_project_root", None)
+        if not project_root:
+            return None
+        root = Path(project_root).resolve()
+        killed = getattr(self, "_transitive_dead_kills", None) or {}
+        import_to_original = getattr(self, "_import_to_original", None) or {}
+        reach_report = getattr(self, "_python_reachability_report", None)
+        unreachable = getattr(reach_report, "unreachable_keys", ()) if reach_report else ()
+
+        ast_trees: dict[Path, ast.Module | None] = {}
+
+        def _get_tree(path: Path) -> ast.Module | None:
+            if path not in ast_trees:
+                try:
+                    _src, tree = load_python_module(path, MODE_IGNORE)
+                except Exception:
+                    tree = None
+                ast_trees[path] = tree
+            return ast_trees[path]
+
+        dead_callees = self._collect_dead_grep_callees((*killed, *unreachable))
+        dead_import_lines = self._collect_dead_import_lines(
+            killed, import_to_original, dead_callees, _get_tree
+        )
+        if not dead_callees:
+            return None
+        live_def_lines = self._collect_live_nonlocal_def_lines()
+        dead_caller_spans = self._collect_dead_caller_spans(live_def_lines, _get_tree)
+        if not dead_caller_spans and not dead_import_lines:
+            return None
+        return _TransitiveDeadGrepFilter(
+            root, dead_callees, dead_caller_spans, dead_import_lines
+        )
+
+    @staticmethod
+    def _matching_alias_span(
+        node: ast.Import | ast.ImportFrom, line: int, binding_name: str
+    ) -> tuple[int, int] | None:
+        for alias in node.names:
+            alias_name = alias.asname or alias.name.split(".", 1)[0]
+            if alias_name == binding_name or alias.name == binding_name:
+                a_start = getattr(alias, "lineno", None) or line
+                a_end = getattr(alias, "end_lineno", None) or a_start
+                return (a_start, a_end)
+        return None
+
+    @staticmethod
+    def _import_alias_span(
+        tree: ast.Module | None, line: int, binding_name: str
+    ) -> tuple[int, int]:
+        if tree is None:
+            return (line, line)
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            end_line = getattr(node, "end_lineno", node.lineno) or node.lineno
+            if not (node.lineno <= line <= end_line):
+                continue
+            matched = Skylos._matching_alias_span(node, line, binding_name)
+            if matched is not None:
+                return matched
+        return (line, line)
 
     def _class_declares_attr(self, defn, attr_name: str) -> bool:
         node = getattr(defn, "node", None)
@@ -3413,8 +4538,11 @@ class Skylos:
             grep_budget = float(os.getenv("SKYLOS_GREP_BUDGET", "120"))
             report_filter = getattr(self, "_python_reachability_report", None)
             rust_filter = getattr(self, "_rust_reachability_report", None)
+            transitive_filter = self._build_transitive_dead_grep_filter()
             evidence_filters = [
-                value for value in (report_filter, rust_filter) if value is not None
+                value
+                for value in (report_filter, rust_filter, transitive_filter)
+                if value is not None
             ]
 
             def filter_evidence(finding, results):
@@ -3646,13 +4774,24 @@ class Skylos:
 
             return None
 
+        import_obj_to_original: dict[int, str] = {}
         for def_key, def_obj in self.defs.items():
             if def_obj.type != "import":
                 continue
             resolved = _resolve_import_target(def_key, def_obj)
             if resolved and resolved != def_key:
                 import_to_original[def_key] = resolved
-                self.defs[resolved].references += 1
+                import_obj_to_original[id(def_obj)] = resolved
+                if def_obj.is_exported:
+                    self.defs[resolved].references += 1
+        self._import_to_original = import_to_original
+        refs_from_file: dict[int, Counter[str]] = defaultdict(Counter)
+        self._refs_from_file = refs_from_file
+
+        def _credit_ref(defn_obj, source_file) -> None:
+            defn_obj.references += 1
+            if source_file:
+                refs_from_file[id(defn_obj)][str(source_file)] += 1
 
         simple_name_lookup = defaultdict(list)
         non_import_by_simple = defaultdict(list)
@@ -3794,6 +4933,11 @@ class Skylos:
                 )
 
                 mark_import_reference(self.defs, ref_file, ref)
+                rust_import_key = f"{ref_file}:{ref}"
+                if rust_import_key in import_to_original:
+                    original = import_to_original[rust_import_key]
+                    if original in self.defs:
+                        self.defs[original].references += 1
                 continue
 
             if str(ref_file).endswith(_CSHARP_SOURCE_EXTS):
@@ -3932,6 +5076,7 @@ class Skylos:
                     if d.type == "method":
                         d.references += 1
 
+            reexport_credited_originals = set()
             if ref_family in {None, "python"} and reexported_import_bindings:
                 reexport_ref = (
                     ref.split("::import::", 1)[1] if "::import::" in ref else ref
@@ -3945,7 +5090,11 @@ class Skylos:
                 )
                 for binding in matched_reexports:
                     if str(binding.filename) != str(ref_file):
-                        binding.references += 1
+                        _credit_ref(binding, ref_file)
+                        original = import_obj_to_original.get(id(binding))
+                        if original and original in self.defs:
+                            _credit_ref(self.defs[original], ref_file)
+                            reexport_credited_originals.add(original)
 
             if str(ref_file).endswith(".java"):
                 # Calls arrive as ``~java.``, so this is a class or a variable.
@@ -3954,6 +5103,12 @@ class Skylos:
                     continue
 
             file_key = f"{ref_file}:{ref}"
+            if (
+                reexport_credited_originals
+                and file_key not in self.defs
+                and ref not in self.defs
+            ):
+                continue
             group_targets = None
             if ref_family == "typescript" and not (
                 file_key in self.defs and self.defs[file_key].type == "import"
@@ -3965,18 +5120,18 @@ class Skylos:
                 group_targets = same_name_groups.targets(ref, ref_file, ref_family)
             if group_targets is not None:
                 for definition in group_targets:
-                    definition.references += 1
+                    _credit_ref(definition, ref_file)
                 continue
 
             if file_key in self.defs:
                 definition = self.defs[file_key]
                 # Preserve provider liveness independently of the guarded binding.
                 if not getattr(definition, "unread_type_checking_import", False):
-                    definition.references += 1
+                    _credit_ref(definition, ref_file)
                 if file_key in import_to_original:
                     original = import_to_original[file_key]
                     if original in self.defs:
-                        self.defs[original].references += 1
+                        _credit_ref(self.defs[original], ref_file)
                 continue
 
             if ref in self.defs and _compatible_family(self.defs[ref], ref_family):
@@ -3986,7 +5141,7 @@ class Skylos:
                     for definition in non_import_by_file_and_simple.get(
                         (str(ref_file), ref), ()
                     ):
-                        definition.references += 1
+                        _credit_ref(definition, ref_file)
                 if ref_family == "rust" and rust_project is not None:
                     # A crate root's `Config` owns the bare key `Config`, but
                     # crate B cannot name crate A's private items: also credit
@@ -3999,11 +5154,11 @@ class Skylos:
                         non_import_by_file_and_simple,
                         non_import_by_simple,
                     ):
-                        definition.references += 1
-                self.defs[ref].references += 1
+                        _credit_ref(definition, ref_file)
+                _credit_ref(self.defs[ref], ref_file)
                 if ref in import_to_original:
                     original = import_to_original[ref]
-                    self.defs[original].references += 1
+                    _credit_ref(self.defs[original], ref_file)
                 continue
 
             if "." in ref:
@@ -4024,7 +5179,7 @@ class Skylos:
 
                     if cls_candidates:
                         for d in cls_candidates:
-                            d.references += 1
+                            _credit_ref(d, ref_file)
                         continue
 
                 else:
@@ -4056,7 +5211,7 @@ class Skylos:
                     candidates = same_file_candidates
 
             if len(candidates) == 1:
-                candidates[0].references += 1
+                _credit_ref(candidates[0], ref_file)
                 continue
 
             if len(candidates) > 1 and simple in same_name_groups.simple_names:
@@ -4076,14 +5231,14 @@ class Skylos:
                     )
                 if group_targets is not None:
                     for definition in group_targets:
-                        definition.references += 1
+                        _credit_ref(definition, ref_file)
                     continue
 
             if len(candidates) > 1:
                 if ref_mod in ("self", "cls"):
                     if same_file_candidates:
                         for d in same_file_candidates:
-                            d.references += 1
+                            _credit_ref(d, ref_file)
                     continue
                 if not ref_mod:
                     continue
@@ -4093,7 +5248,7 @@ class Skylos:
                 matched_members = _matching_type_members(ref_mod, simple, ref_file)
                 if matched_members:
                     for member_def in matched_members:
-                        member_def.references += 1
+                        _credit_ref(member_def, ref_file)
                     continue
 
                 # This map comes from Python inference, not the other visitors.
@@ -4108,7 +5263,7 @@ class Skylos:
                     )
                     if matched_members:
                         for member_def in matched_members:
-                            member_def.references += 1
+                            _credit_ref(member_def, ref_file)
                         continue
 
             non_import_defs_fallback = _candidates_in_family(
@@ -4140,7 +5295,7 @@ class Skylos:
                 )
             if group_targets is not None:
                 for definition in group_targets:
-                    definition.references += 1
+                    _credit_ref(definition, ref_file)
                 continue
 
             if len(non_import_defs_fallback) == 1:
@@ -4150,7 +5305,7 @@ class Skylos:
                     or receiver_evidence.is_external_module(ref_mod)
                 ):
                     continue
-                candidate.references += 1
+                _credit_ref(candidate, ref_file)
                 continue
 
             if "." in ref:
@@ -4161,12 +5316,12 @@ class Skylos:
 
                 if same_file_methods and ref_mod in {"self", "cls"}:
                     for m in same_file_methods:
-                        m.references += 1
+                        _credit_ref(m, ref_file)
                     continue
 
                 if non_import_defs_fallback and not ref_mod:
                     for d in non_import_defs_fallback:
-                        d.references += 1
+                        _credit_ref(d, ref_file)
                     continue
 
         start_phase(progress_callback, "implicit references")
@@ -4426,6 +5581,71 @@ class Skylos:
 
         return []
 
+    def _collect_tracker_class_pattern_owners(self) -> set[str]:
+        from skylos.analysis.implicit_refs import pattern_tracker as global_tracker
+
+        owners: set[str] = set()
+        trackers = [global_tracker, *getattr(self, "pattern_trackers", {}).values()]
+        for tracker in trackers:
+            for entry in getattr(tracker, "_class_patterns", ()) or ():
+                if len(entry) >= 4 and isinstance(entry[3], str):
+                    owners.add(entry[3])
+        return owners
+
+    def _collect_dynamic_visitor_owners(self, class_names) -> set[str]:
+        owners = self._collect_tracker_class_pattern_owners()
+        for defn in self.defs.values():
+            signals = getattr(defn, "dynamic_signals", None)
+            if isinstance(signals, (list, set, tuple, frozenset)) and "getattr_self" in signals:
+                owner = defn.name if defn.type == "class" else defn.name.rsplit(".", 1)[0]
+                if defn.type == "class" or "." in defn.name:
+                    owners.add(owner)
+        for cls_name in class_names:
+            cls_def = self.defs.get(cls_name)
+            if cls_def is not None and _class_body_has_getattr_self(
+                getattr(cls_def, "node", None)
+            ):
+                owners.add(cls_name)
+        return owners
+
+    def _class_has_open_external_ancestor(
+        self, cls_name: str, ancestors: set[str], parents_of: dict[str, list[str]]
+    ) -> bool:
+        from skylos.analysis.external_bases import external_bases_statically_closed
+
+        external = [
+            anc
+            for anc in ancestors
+            if anc not in parents_of
+            and str(anc).rsplit(".", 1)[-1]
+            not in {"object", "ABC", "Generic", "Protocol"}
+        ]
+        if not external:
+            return False
+        cls_def = self.defs.get(cls_name)
+        return cls_def is None or not external_bases_statically_closed(
+            cls_def, self, external
+        )
+
+    def _verified_visitor_classes(self) -> set[str]:
+        parents_of, suffix_to_qname = _build_class_hierarchy_maps(self.defs)
+        dynamic_owners = self._collect_dynamic_visitor_owners(parents_of)
+        verified: set[str] = set()
+        for cls_name in parents_of:
+            ancestors = _class_ancestors(cls_name, parents_of, suffix_to_qname)
+            if (
+                (ancestors | {cls_name}) & dynamic_owners
+                or any(
+                    str(anc).rsplit(".", 1)[-1] in _VISITOR_BASE_LEAVES
+                    for anc in ancestors
+                )
+                or self._class_has_open_external_ancestor(
+                    cls_name, ancestors, parents_of
+                )
+            ):
+                verified.add(cls_name)
+        return verified
+
     def _apply_heuristics(self):
         class_methods = defaultdict(list)
         for definition in self.defs.values():
@@ -4434,19 +5654,22 @@ class Skylos:
                 if cls in self.defs and self.defs[cls].type == "class":
                     class_methods[cls].append(definition)
 
+        verified_visitors = self._verified_visitor_classes()
+
         for cls, methods in class_methods.items():
             class_def = self.defs[cls]
             base_classes = getattr(class_def, "base_classes", [])
             is_textual_app = any(
                 str(base).split(".")[-1] == "App" for base in base_classes
             )
+            is_visitor_class = cls in verified_visitors
 
             if self.defs[cls].references > 0:
                 for method in methods:
                     if method.simple_name in AUTO_CALLED:
                         method.references += 1
 
-                    if (
+                    if is_visitor_class and (
                         method.simple_name.startswith("visit_")
                         or method.simple_name.startswith("leave_")
                         or method.simple_name.startswith("transform_")
@@ -4463,10 +5686,12 @@ class Skylos:
                     elif method.simple_name.startswith("action_"):
                         method.references += 1
 
-        referenced_class_prefixes = tuple(
+        referenced_visitor_prefixes = tuple(
             f"{name}."
             for name, definition in self.defs.items()
-            if definition.type == "class" and definition.references > 0
+            if definition.type == "class"
+            and definition.references > 0
+            and name in verified_visitors
         )
         for definition in self.defs.values():
             if definition.type not in ("method", "variable"):
@@ -4482,8 +5707,8 @@ class Skylos:
             ):
                 continue
 
-            if referenced_class_prefixes and definition.name.startswith(
-                referenced_class_prefixes
+            if referenced_visitor_prefixes and definition.name.startswith(
+                referenced_visitor_prefixes
             ):
                 definition.references += 1
 
@@ -4602,46 +5827,11 @@ class Skylos:
                 registry_bases.add(parent_cls)
 
         if registry_bases:
-            registry_simple_names = {b.split(".")[-1] for b in registry_bases}
-
-            parents_of: dict[str, list[str]] = {}
-            for n, d in self.defs.items():
-                if d.type == "class":
-                    parents_of[n] = getattr(d, "base_classes", [])
-
-            suffix_to_qname: dict[str, str] = {}
-            for n in parents_of:
-                parts = n.split(".")
-                for i in range(len(parts)):
-                    suffix = ".".join(parts[i:])
-                    if suffix not in suffix_to_qname:
-                        suffix_to_qname[suffix] = n
-
-            def _resolve(name: str) -> str:
-                if name in parents_of:
-                    return name
-                return suffix_to_qname.get(name, name)
-
-            def _has_registry_ancestor(cls_name: str) -> bool:
-                visited: set[str] = set()
-                stack = [_resolve(b) for b in parents_of.get(cls_name, [])]
-                while stack:
-                    ancestor = stack.pop()
-                    if ancestor in visited:
-                        continue
-                    visited.add(ancestor)
-                    if ancestor in registry_bases:
-                        return True
-                    stack.extend(_resolve(b) for b in parents_of.get(ancestor, []))
-                return False
+            parents_of, suffix_to_qname = _build_class_hierarchy_maps(self.defs)
 
             for name, defn in self.defs.items():
                 if defn.type == "class":
-                    if _has_registry_ancestor(name):
-                        defn.references += 1
-
-                if defn.type == "function" and defn.return_type:
-                    if defn.return_type in registry_simple_names:
+                    if _class_ancestors(name, parents_of, suffix_to_qname) & registry_bases:
                         defn.references += 1
 
     def _resolve_hierarchy_refs(self):
@@ -4702,6 +5892,23 @@ class Skylos:
                 call_graph[defn.name].update(calls)
         return call_graph
 
+    def _is_test_entry_reachability_root(self, defn) -> bool:
+        filename = str(defn.filename or "")
+        if not _is_python_source_file(filename):
+            return True
+        basename = Path(filename).name.lower()
+        if (
+            TEST_FILE_RE.search(filename)
+            or basename == "conftest.py"
+            or basename.startswith("test_")
+        ):
+            return True
+        if defn.type != "method" or "." not in defn.name:
+            return False
+        owner = self.defs.get(defn.name.rsplit(".", 1)[0])
+        bases = getattr(owner, "base_classes", None) or ()
+        return any(str(base).rsplit(".", 1)[-1].endswith("TestCase") for base in bases)
+
     def _is_entry_reachability_root(self, defn) -> bool:
         if str(defn.filename).endswith("__main__.py"):
             return True
@@ -4709,11 +5916,17 @@ class Skylos:
             return True
         if defn.references > 0 and defn.type in ("function", "method"):
             return True
-        if defn.simple_name.startswith("test_"):
+        if defn.simple_name.startswith("test_") and self._is_test_entry_reachability_root(
+            defn
+        ):
             return True
-        if defn.type != "function":
-            return False
-        return defn.simple_name in ("main", "cli", "run", "app", "create_app")
+        return defn.type == "function" and defn.simple_name in (
+            "main",
+            "cli",
+            "run",
+            "app",
+            "create_app",
+        )
 
     def _entry_reachability_roots(self, definitions=None) -> set[str]:
         definitions = self.defs if definitions is None else definitions
@@ -6444,10 +7657,21 @@ class Skylos:
                         self._duck_typed_implementers.add(class_name)
                         break
 
+            class_names = {
+                definition.name
+                for definition in self.defs.values()
+                if definition.type == "class"
+            }
             self._dotted_variable_simple_name_counts = Counter(
                 definition.simple_name
                 for definition in self.defs.values()
-                if definition.type == "variable" and "." in definition.name
+                if definition.type == "variable"
+                and "." in definition.name
+                and (
+                    getattr(definition, "python_class_owner", None) is not None
+                    if _is_python_source_file(definition.filename)
+                    else definition.name.rsplit(".", 1)[0] in class_names
+                )
             )
             module_by_file = {
                 str(path): module
@@ -6463,6 +7687,14 @@ class Skylos:
                 and module_by_file.get(str(definition.filename))
                 == definition.name.rsplit(".", 1)[0]
             }
+
+            self._all_used_attr_names = all_used_attr_names
+            self._attribute_receiver_facts = receiver_facts
+            self._attribute_receiver_evidence = AttributeReceiverEvidence(
+                receiver_facts,
+                self.defs,
+                getattr(self, "_module_names_by_file", None),
+            )
 
             from skylos.deadcode.python_rebindings import split_repeated_bindings
 

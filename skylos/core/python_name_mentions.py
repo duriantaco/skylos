@@ -58,6 +58,7 @@ class _Mention:
     scope: _Scope
     parameter: bool = False
     injectable: bool = False
+    keyword: bool = False
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,7 @@ class _LineMentions:
     own: int
     injectable: bool
     parameter: bool
+    keywords: int = 0
 
 
 def _finds_names_at_run_time(tree: ast.Module) -> bool:
@@ -115,6 +117,11 @@ class _Reader(ast.NodeVisitor):
         if not isinstance(node.ctx, ast.Load):
             self.scope.bound.add(node.id)
         self._mention(node.id, node.lineno, node.col_offset)
+
+    def visit_keyword(self, node: ast.keyword) -> None:
+        if node.arg and node.lineno is not None and node.col_offset is not None:
+            self._mention(node.arg, node.lineno, node.col_offset, keyword=True)
+        self.visit(node.value)
 
     def visit_Expr(self, node: ast.Expr) -> None:
         text = node.value
@@ -218,29 +225,40 @@ class _Reader(ast.NodeVisitor):
     visit_MatchAs = visit_MatchStar = _visit_capture
 
 
+def _summarize_line_mentions(
+    text: str, mentions: list[_Mention]
+) -> dict[str, _LineMentions]:
+    encoded = text.encode("utf-8")
+    words = Counter(_WORD.findall(text))
+    by_name: dict[str, dict[int, _Mention]] = defaultdict(dict)
+    for mention in mentions:
+        # Older Pythons give names inside an f-string a position elsewhere.
+        if encoded.startswith(mention.name.encode("utf-8"), mention.column):
+            by_name[mention.name][mention.column] = mention
+    return {
+        name: _LineMentions(
+            total=words[name],
+            own=sum(not m.keyword for m in columns.values()),
+            injectable=any(m.injectable for m in columns.values()),
+            parameter=any(m.parameter for m in columns.values()),
+            keywords=sum(m.keyword for m in columns.values()),
+        )
+        for name, columns in by_name.items()
+    }
+
+
 def _line_mentions(reader: _Reader) -> dict[tuple[str, int], _LineMentions]:
     by_line: dict[int, list[_Mention]] = defaultdict(list)
     for mention in reader.mentions:
-        if mention.scope.owns(mention.name):
+        if mention.keyword or mention.scope.owns(mention.name):
             by_line[mention.line].append(mention)
 
     found = {}
     for line, mentions in by_line.items():
-        text = reader.lines[line - 1]
-        encoded = text.encode("utf-8")
-        words = Counter(_WORD.findall(text))
-        by_name: dict[str, dict[int, _Mention]] = defaultdict(dict)
-        for mention in mentions:
-            # Older Pythons give names inside an f-string a position elsewhere.
-            if encoded.startswith(mention.name.encode("utf-8"), mention.column):
-                by_name[mention.name][mention.column] = mention
-        for name, columns in by_name.items():
-            found[name, line] = _LineMentions(
-                total=words[name],
-                own=len(columns),
-                injectable=any(m.injectable for m in columns.values()),
-                parameter=any(m.parameter for m in columns.values()),
-            )
+        for name, summary in _summarize_line_mentions(
+            reader.lines[line - 1], mentions
+        ).items():
+            found[name, line] = summary
     return found
 
 
@@ -249,9 +267,16 @@ class NameMentions:
     lines: dict[tuple[str, int], _LineMentions]
     function_spans: tuple[tuple[int, int], ...]
     described: frozenset[int]
+    dynamic_namespace: bool = False
 
     def elsewhere(
-        self, name: str, line: int, *, parameters: bool, reads_signatures: bool = False
+        self,
+        name: str,
+        line: int,
+        *,
+        parameters: bool,
+        reads_signatures: bool = False,
+        keywords: bool = False,
     ) -> bool:
         """``line`` spells ``name`` but cannot mean a definition outside.
 
@@ -260,11 +285,17 @@ class NameMentions:
         function does not count as its own: some frameworks fill it with the
         function of that name. Signature readers can supply arguments to
         any callable, including bound methods and nested functions.
+        With ``keywords`` true and no runtime name lookup, call keyword
+        argument names also do not count as external references.
         """
         if line in self.described:
             return True
         mentions = self.lines.get((name, line))
-        if mentions is None or mentions.own != mentions.total:
+        if mentions is None:
+            return False
+        allow_keywords = keywords and not self.dynamic_namespace
+        explained = mentions.own + (mentions.keywords if allow_keywords else 0)
+        if explained != mentions.total:
             return False
         if reads_signatures and mentions.parameter:
             return False
@@ -286,8 +317,10 @@ def name_mentions(file_path: str) -> NameMentions | None:
         reader.visit(tree)
     except (SyntaxError, ValueError, RecursionError):
         return None
+    dynamic = _finds_names_at_run_time(tree)
     return NameMentions(
         _line_mentions(reader),
         tuple(reader.function_spans),
-        frozenset() if _finds_names_at_run_time(tree) else frozenset(reader.described),
+        frozenset() if dynamic else frozenset(reader.described),
+        dynamic_namespace=dynamic,
     )

@@ -65,6 +65,7 @@ from skylos.analysis.known_patterns import (
 from skylos.analysis.ast_cache import run_memo
 from skylos.analysis.documented_conventions import documented_convention_reason
 from skylos.analysis.external_bases import (
+    external_bases_statically_closed,
     external_member_owner,
     external_override_owner,
     project_class_graph,
@@ -798,6 +799,54 @@ def _is_likely_module_level(def_obj):
     return not (owner and owner[0].isupper())
 
 
+def _owner_is_non_module(def_obj, defs: dict) -> bool:
+    if "." not in str(def_obj.name):
+        return False
+    owner = str(def_obj.name).rsplit(".", 1)[0]
+    owner_def = defs.get(owner)
+    return owner_def is not None and getattr(owner_def, "type", None) in (
+        "function",
+        "method",
+        "class",
+    )
+
+
+def _is_module_level_variable(def_obj, analyzer) -> bool:
+    if not _is_likely_module_level(def_obj):
+        return False
+    if getattr(def_obj, "python_class_owner", None) is not None:
+        return False
+    defs = getattr(analyzer, "defs", None)
+    if analyzer is None or not isinstance(defs, dict):
+        return True
+    if _is_function_local(def_obj, analyzer) or _owner_is_non_module(def_obj, defs):
+        return False
+    module_vars = getattr(analyzer, "_module_variable_names", None)
+    if isinstance(module_vars, (set, frozenset)) and module_vars:
+        return def_obj.name in module_vars
+    return True
+
+
+def _has_django_in_project(analyzer, detected) -> bool:
+    if "django" in detected or "rest_framework" in detected:
+        return True
+    if analyzer is None or not isinstance(getattr(analyzer, "defs", None), dict):
+        return False
+    cached = getattr(analyzer, "_project_has_django", None)
+    if isinstance(cached, bool):
+        return cached
+    graph = project_class_graph(analyzer)
+    has_django = any(
+        "django" in roots or "rest_framework" in roots
+        for roots in graph.imported_roots.values()
+    )
+    try:
+        analyzer._project_has_django = has_django
+    except AttributeError:
+        pass
+    return has_django
+
+
 def _parent_simple_name(def_obj):
     if "." not in str(def_obj.name):
         return None
@@ -898,7 +947,12 @@ def _check_django_drf_structural(def_obj, framework, analyzer=None):
         if "." in def_obj.name and "Meta" in def_obj.name:
             return _suppress(def_obj)
 
-    if def_obj.type == "variable" and simple_name in _DJANGO_MODULE_VARS:
+    if (
+        def_obj.type == "variable"
+        and simple_name in _DJANGO_MODULE_VARS
+        and _is_module_level_variable(def_obj, analyzer)
+        and _has_django_in_project(analyzer, detected)
+    ):
         return _suppress(def_obj)
 
     if (
@@ -1278,59 +1332,70 @@ def _get_abstract_override_indexes(analyzer, all_defs) -> _AbstractOverrideIndex
     return indexes
 
 
+def _check_base_class_override_or_penalty(
+    def_obj, class_def, method_name, indexes, analyzer, protocol_classes
+):
+    external_bases = []
+    for base_name in class_def.base_classes:
+        base_simple = base_name.split(".")[-1]
+        if base_simple in protocol_classes:
+            continue
+        for dobj in indexes.methods_by_owner_and_name.get(
+            (base_simple, method_name), ()
+        ):
+            if dobj is not def_obj:
+                return _suppress(
+                    def_obj,
+                    f"overrides {base_simple}.{method_name}",
+                    code="parent_override",
+                )
+        if base_simple not in indexes.classes_by_name and "." in base_name:
+            external_bases.append(base_name)
+    if (
+        external_bases
+        and not method_name.startswith("__")
+        and not external_bases_statically_closed(class_def, analyzer, external_bases)
+    ):
+        return -40
+    return None
+
+
 def _check_abstract_overrides(def_obj, analyzer, framework):
     if def_obj.type != "method" or "." not in def_obj.name:
         return None
 
     simple_name = def_obj.simple_name
     parts = def_obj.name.split(".")
+    method_name = parts[-1]
 
     abstract_methods = {
         **getattr(analyzer, "_global_abstract_methods", {}),
         **getattr(framework, "abstract_methods", {}),
     }
-    method_name = parts[-1]
     for part in parts[:-1]:
         if part in abstract_methods and method_name in abstract_methods[part]:
             return _suppress(def_obj, f"Abstract method declaration in {part}")
 
+    protocol_classes = set(getattr(analyzer, "_global_protocol_classes", set()))
+    protocol_classes.update(getattr(framework, "protocol_classes", set()))
+
     if simple_name in PROTOCOL_METHOD_TO_BASES:
-        candidate_bases = PROTOCOL_METHOD_TO_BASES[simple_name]
-        protocol_classes = set(getattr(analyzer, "_global_protocol_classes", set()))
-        protocol_classes.update(getattr(framework, "protocol_classes", set()))
-        candidate_bases = candidate_bases - protocol_classes
+        candidate_bases = PROTOCOL_METHOD_TO_BASES[simple_name] - protocol_classes
         if has_base_class(def_obj, candidate_bases, framework):
             return _suppress(def_obj, "protocol/ABC override", code="protocol_override")
 
     all_defs = getattr(analyzer, "defs", {})
     class_name = parts[-2] if len(parts) >= 2 else None
-    if class_name:
-        indexes = _get_abstract_override_indexes(analyzer, all_defs)
-        class_def = indexes.classes_by_file_and_name.get((def_obj.filename, class_name))
-        if class_def is None:
-            class_def = indexes.classes_by_name.get(class_name)
-        if class_def and getattr(class_def, "base_classes", None):
-            has_external_base = False
-            protocol_classes = set(getattr(analyzer, "_global_protocol_classes", set()))
-            protocol_classes.update(getattr(framework, "protocol_classes", set()))
-            for base_name in class_def.base_classes:
-                base_simple = base_name.split(".")[-1]
-                if base_simple in protocol_classes:
-                    continue
-                for dobj in indexes.methods_by_owner_and_name.get(
-                    (base_simple, method_name), ()
-                ):
-                    if dobj is not def_obj:
-                        return _suppress(
-                            def_obj,
-                            f"overrides {base_simple}.{method_name}",
-                            code="parent_override",
-                        )
-                if base_simple not in indexes.classes_by_name and "." in base_name:
-                    has_external_base = True
-            if has_external_base and not method_name.startswith("__"):
-                return -40
-
+    if not class_name:
+        return None
+    indexes = _get_abstract_override_indexes(analyzer, all_defs)
+    class_def = indexes.classes_by_file_and_name.get(
+        (def_obj.filename, class_name)
+    ) or indexes.classes_by_name.get(class_name)
+    if class_def and getattr(class_def, "base_classes", None):
+        return _check_base_class_override_or_penalty(
+            def_obj, class_def, method_name, indexes, analyzer, protocol_classes
+        )
     return None
 
 
@@ -1643,6 +1708,21 @@ def _is_function_local(def_obj, analyzer):
     return function_local_owner(def_obj, analyzer.defs) is not None
 
 
+_ENUM_BASE_NAMES = frozenset(
+    {"Enum", "IntEnum", "StrEnum", "Flag", "IntFlag", "EnumMeta", "ReprEnum"}
+)
+
+
+def _is_cross_file_enum_owner(def_obj, analyzer) -> bool:
+    if not isinstance(getattr(analyzer, "defs", None), dict):
+        return False
+    graph = project_class_graph(analyzer)
+    owner = graph.owner_class(def_obj)
+    if owner is None:
+        return False
+    return bool(graph.ancestor_base_names(owner) & _ENUM_BASE_NAMES)
+
+
 def _check_data_model_fields(def_obj, analyzer, framework):
     simple_name = def_obj.simple_name
     _is_ts = str(def_obj.filename).endswith((".ts", ".tsx", ".js", ".jsx"))
@@ -1653,7 +1733,9 @@ def _check_data_model_fields(def_obj, analyzer, framework):
     if def_obj.type in ("variable", "method") and "." in def_obj.name:
         prefix = def_obj.name.rsplit(".", 1)[0]
         parent_simple = prefix.split(".")[-1]
-        if parent_simple in getattr(framework, "enum_classes", set()):
+        if parent_simple in getattr(
+            framework, "enum_classes", set()
+        ) or _is_cross_file_enum_owner(def_obj, analyzer):
             return _suppress(
                 def_obj,
                 "Enum member" if def_obj.type == "variable" else "Enum method",
@@ -1761,34 +1843,65 @@ def _check_data_model_fields(def_obj, analyzer, framework):
         }:
             return _suppress(def_obj, "class reads its attributes dynamically")
 
-    if (
-        def_obj.type == "variable"
-        and "." in def_obj.name
-        and def_obj.name not in getattr(analyzer, "_module_variable_names", ())
-        # These visitors resolve reads against the declared member owner.
-        # A same-named field on another type is not a read of this field.
-        and not str(def_obj.filename).endswith((".dart", ".cs"))
-    ):
-        _, attr = def_obj.name.rsplit(".", 1)
-        dotted_variable_counts = getattr(
-            analyzer, "_dotted_variable_simple_name_counts", None
-        )
-        if dotted_variable_counts is not None:
-            if dotted_variable_counts.get(attr, 0) > 1:
-                return _suppress(def_obj)
-        else:
-            for other in analyzer.defs.values():
-                if other is def_obj:
-                    continue
-                if other.type != "variable":
-                    continue
-                if "." not in other.name:
-                    continue
-                if other.simple_name != attr:
-                    continue
-                return _suppress(def_obj)
+    if _suppress_colliding_class_attr(def_obj, analyzer):
+        return _suppress(def_obj)
 
     return None
+
+
+def _has_dotted_attr_collision(def_obj, attr: str, analyzer) -> bool:
+    dotted_variable_counts = getattr(
+        analyzer, "_dotted_variable_simple_name_counts", None
+    )
+    if dotted_variable_counts is not None:
+        return dotted_variable_counts.get(attr, 0) > 1
+    return any(
+        other is not def_obj
+        and other.type == "variable"
+        and "." in other.name
+        and other.simple_name == attr
+        for other in analyzer.defs.values()
+    )
+
+
+def _owner_has_open_external_base(def_obj, analyzer) -> bool:
+    if not isinstance(getattr(analyzer, "defs", None), dict):
+        return False
+    graph = project_class_graph(analyzer)
+    owner = graph.owner_class(def_obj)
+    if owner is None:
+        return False
+    project_ancestors, external_ancestors = graph.ancestry(owner)
+    if external_ancestors and not external_bases_statically_closed(owner, analyzer):
+        return True
+    for ancestor in (owner, *project_ancestors):
+        for base in getattr(ancestor, "base_classes", None) or ():
+            if graph._project_class(str(base)) is None:
+                return True
+    return False
+
+
+def _suppress_colliding_class_attr(def_obj, analyzer) -> bool:
+    if (
+        def_obj.type != "variable"
+        or "." not in def_obj.name
+        or def_obj.name in getattr(analyzer, "_module_variable_names", ())
+        # These visitors resolve reads against the declared member owner.
+        # A same-named field on another type is not a read of this field.
+        or str(def_obj.filename).endswith((".dart", ".cs"))
+    ):
+        return False
+    _, attr = def_obj.name.rsplit(".", 1)
+    if not _has_dotted_attr_collision(def_obj, attr, analyzer):
+        return False
+    if not str(def_obj.filename).endswith((".py", ".pyi", ".pyw")):
+        return True
+    if _owner_has_open_external_base(def_obj, analyzer):
+        return True
+    if attr not in getattr(analyzer, "_all_used_attr_names", ()):
+        return False
+    receiver_evidence = getattr(analyzer, "_attribute_receiver_evidence", None)
+    return receiver_evidence is None or not receiver_evidence.rules_out(def_obj)
 
 
 def _apply_standard_reductions(def_obj, analyzer, visitor, framework, confidence):

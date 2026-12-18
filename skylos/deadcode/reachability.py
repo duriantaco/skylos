@@ -520,6 +520,7 @@ class PythonReachabilityReport:
             and (
                 ref.target != target
                 or ref.registration_only
+                or ref.dead_code
                 or ref.owner in self.unreachable_keys
                 or ref.owner in self.silent_keys
             )

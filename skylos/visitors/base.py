@@ -7,11 +7,14 @@ import re
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from collections import defaultdict
+from collections import Counter, defaultdict
 from skylos.analysis.control_flow import (
+    evaluate_static_bool,
     evaluate_static_condition,
     extract_constant_string,
 )
+
+_DEFAULT_EVALUATE_STATIC_CONDITION = evaluate_static_condition
 from skylos.analysis.implicit_refs import (
     _compile_pattern_ref as _compile_name_glob,
     is_specific_name_pattern,
@@ -1003,6 +1006,7 @@ class Definition:
         "node",
         "calls",
         "called_by",
+        "called_by_counts",
         "closes_over",
         "return_type",
         "is_closure",
@@ -1066,6 +1070,7 @@ class Definition:
         self.package_namespace_uncertain = False
         self.calls = set()
         self.called_by = set()
+        self.called_by_counts: dict[str, int] = {}
         self.closes_over = set()
         self.return_type = None
         self.is_closure = False
@@ -1175,6 +1180,7 @@ class Visitor(ast.NodeVisitor):
         self.current_function_scope = []
         self.current_function_params = []
         self.local_var_maps = []
+        self._skipped_local_defs: set[str] = set()
         self._local_import_maps = []
         self._local_dotted_imports: list[dict[str, tuple[str, str]]] = []
         self._dotted_root_loads: dict[int, tuple[str, str, str | None, int]] = {}
@@ -1236,12 +1242,14 @@ class Visitor(ast.NodeVisitor):
 
         self.call_graph = defaultdict(set)
         self.reverse_call_graph = defaultdict(set)
+        self._reverse_call_counts: dict[str, Counter[str]] = defaultdict(Counter)
 
         self._current_function_qname = None
 
         self._nonlocal_names = set()
         self._free_vars = defaultdict(set)
         self._lambda_counter = 0
+        self._lambda_scope_stack: list[set[str]] = []
         self._comprehension_scope_stack = []
         self._type_parameter_scope_stack = []
         self.inferred_types = {}
@@ -1368,6 +1376,7 @@ class Visitor(ast.NodeVisitor):
                 defn.is_dunder = True
                 if defn.simple_name in IMPLICIT_DUNDERS:
                     defn.references += 1
+        self._skipped_local_defs.discard(name)
 
     def add_ref(self, name: str) -> None:
         self.refs.append((sys.intern(str(name)), self.file))
@@ -1375,6 +1384,7 @@ class Visitor(ast.NodeVisitor):
         if self._current_function_qname:
             self.call_graph[self._current_function_qname].add(name)
             self.reverse_call_graph[name].add(self._current_function_qname)
+            self._reverse_call_counts[name][self._current_function_qname] += 1
 
     def visit_Module(self, node: ast.Module) -> None:
         from skylos.rules.quality._protocols import type_checking_function_ids
@@ -1468,6 +1478,8 @@ class Visitor(ast.NodeVisitor):
         return copied
 
     def _merge_module_import_bindings(self, states: list[dict]) -> None:
+        if not states:
+            return
         merged = {}
         for state in states:
             for name, targets in state.items():
@@ -1538,6 +1550,7 @@ class Visitor(ast.NodeVisitor):
                 if read_owner:
                     self.call_graph[read_owner].add(target)
                     self.reverse_call_graph[target].add(read_owner)
+                    self._reverse_call_counts[target][read_owner] += 1
 
     def _credit_module_call_imports(self, callee: str) -> None:
         if not self._module_import_loads:
@@ -1605,6 +1618,7 @@ class Visitor(ast.NodeVisitor):
             if owner:
                 self.call_graph[owner].add(target)
                 self.reverse_call_graph[target].add(owner)
+                self._reverse_call_counts[target][owner] += 1
         self._deferred_global_loads = []
 
     def qual(self, name: str) -> str:
@@ -1703,6 +1717,7 @@ class Visitor(ast.NodeVisitor):
             if reader:
                 self.call_graph[reader].add(target)
                 self.reverse_call_graph[target].add(reader)
+                self._reverse_call_counts[target][reader] += 1
         self._dotted_root_loads.clear()
 
     def _credit_local_import_read(self, node: ast.Name) -> bool:
@@ -1831,33 +1846,69 @@ class Visitor(ast.NodeVisitor):
                     scope = None
                 self._add_local_import_ref(scope or "", full)
 
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        module = node.module
+    def _record_direct_module_prefixes(self, module_name: str) -> None:
+        if not module_name:
+            return
+        parts = module_name.split(".")
+        for index in range(1, len(parts) + 1):
+            self._direct_module_imports.add(".".join(parts[:index]))
 
+    def _current_package_parts(self) -> list[str]:
         mod_str = self.mod or ""
-        is_init = Path(str(self.file)).name == "__init__.py"
-        cur_pkg = (
-            mod_str
-            if is_init
-            else (mod_str.rsplit(".", 1)[0] if "." in mod_str else mod_str)
+        if not mod_str:
+            return []
+        if Path(str(self.file)).name == "__init__.py" or "." not in mod_str:
+            return mod_str.split(".")
+        return mod_str.rsplit(".", 1)[0].split(".")
+
+    def _resolve_import_from_base(
+        self, node: ast.ImportFrom, *, record_direct: bool = True
+    ) -> str:
+        module = node.module or ""
+        if node.level and node.level > 0:
+            parts = self._current_package_parts()
+            up = node.level - 1
+            base = "" if up > len(parts) else ".".join(parts[: len(parts) - up])
+            return f"{base}.{module}" if (base and module) else (base or module)
+        if record_direct:
+            self._record_direct_module_prefixes(module)
+        return module
+
+    def _add_unreachable_import_alias(
+        self, stmt: ast.stmt, full: str, alias_name: str, alias: ast.alias
+    ) -> None:
+        line = getattr(alias, "lineno", stmt.lineno)
+        self.add_def(
+            full,
+            "import",
+            line,
+            binding_name=alias_name,
+            is_exported=alias.asname == alias.name if alias.asname else False,
+            suppression_lines={
+                line,
+                stmt.lineno,
+                getattr(stmt, "end_lineno", line),
+            },
         )
 
-        if node.level and node.level > 0:
-            if cur_pkg:
-                parts = cur_pkg.split(".")
-            else:
-                parts = []
-            up = node.level - 1
+    def _record_unreachable_import_stmt(self, stmt: ast.Import | ast.ImportFrom) -> None:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                alias_name = alias.asname or alias.name.split(".", 1)[0]
+                self._add_unreachable_import_alias(stmt, alias.name, alias_name, alias)
+            return
+        base = self._resolve_import_from_base(stmt, record_direct=False)
+        for alias in stmt.names:
+            if alias.name == "*":
+                continue
+            full = f"{base}.{alias.name}" if base else alias.name
+            self._add_unreachable_import_alias(
+                stmt, full, alias.asname or alias.name, alias
+            )
 
-            if up > len(parts):
-                base = ""
-            else:
-                base = ".".join(parts[: len(parts) - up])
-
-            if module:
-                base = f"{base}.{module}" if base else module
-        else:
-            base = module or ""
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        module = node.module
+        base = self._resolve_import_from_base(node, record_direct=True)
 
         for a in node.names:
             if a.name == "*":
@@ -1899,51 +1950,96 @@ class Visitor(ast.NodeVisitor):
                 },
             )
 
-    def visit_If(self, node: ast.If) -> None:
+    def _record_unreachable_import_defs(self, stmts: list[ast.stmt]) -> None:
+        stack: list[ast.AST] = list(reversed(stmts))
+        while stack:
+            stmt = stack.pop()
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                self._record_unreachable_import_stmt(stmt)
+            elif not isinstance(
+                stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
+                children = [
+                    child
+                    for child in ast.iter_child_nodes(stmt)
+                    if isinstance(child, (ast.stmt, ast.ExceptHandler))
+                ]
+                stack.extend(reversed(children))
+
+    def _eval_static_bool(self, node: ast.AST) -> Optional[bool]:
+        if evaluate_static_condition is not _DEFAULT_EVALUATE_STATIC_CONDITION:
+            raw = evaluate_static_condition(node, file_path=self.file)
+            return None if raw is None else bool(raw)
+        return evaluate_static_bool(node, file_path=self.file)
+
+    def _stmt_unconditionally_terminates(self, stmt: ast.stmt) -> bool:
+        if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+            return True
+        if isinstance(stmt, ast.If):
+            cond = self._eval_static_bool(stmt.test)
+            if cond is True:
+                return self._block_unconditionally_terminates(stmt.body)
+            if cond is False:
+                return bool(stmt.orelse) and self._block_unconditionally_terminates(
+                    stmt.orelse
+                )
+            return (
+                bool(stmt.orelse)
+                and self._block_unconditionally_terminates(stmt.body)
+                and self._block_unconditionally_terminates(stmt.orelse)
+            )
+        return False
+
+    def _block_unconditionally_terminates(self, stmts: list[ast.stmt]) -> bool:
+        return any(self._stmt_unconditionally_terminates(stmt) for stmt in stmts)
+
+    def _visit_stmt_list(self, stmts: list[ast.stmt]) -> None:
+        for index, stmt in enumerate(stmts):
+            self.visit(stmt)
+            if self._stmt_unconditionally_terminates(stmt):
+                self._record_unreachable_import_defs(stmts[index + 1 :])
+                break
+
+    @staticmethod
+    def _is_version_conditional_test(test: ast.expr) -> bool:
         from skylos.analysis.control_flow import (
-            _is_sys_version_info_node,
             _extract_version_tuple,
+            _is_sys_version_info_node,
         )
 
-        condition = evaluate_static_condition(node.test, file_path=self.file)
+        if not isinstance(test, ast.Compare) or not test.comparators:
+            return False
+        if _is_sys_version_info_node(test.left):
+            return _extract_version_tuple(test.comparators[0]) is not None
+        if _is_sys_version_info_node(test.comparators[0]):
+            return _extract_version_tuple(test.left) is not None
+        return False
+
+    def visit_If(self, node: ast.If) -> None:
+        condition = self._eval_static_bool(node.test)
         self.visit(node.test)
         self._complexity_stack[-1] += 1
 
-        is_version_conditional = False
-        if isinstance(node.test, ast.Compare):
-            if _is_sys_version_info_node(node.test.left):
-                version_tuple = (
-                    _extract_version_tuple(node.test.comparators[0])
-                    if node.test.comparators
-                    else None
-                )
-                is_version_conditional = version_tuple is not None
-            elif node.test.comparators and _is_sys_version_info_node(
-                node.test.comparators[0]
-            ):
-                version_tuple = _extract_version_tuple(node.test.left)
-                is_version_conditional = version_tuple is not None
+        is_version_conditional = self._is_version_conditional_test(node.test)
 
         if condition is True:
-            for statement in node.body:
-                self.visit(statement)
+            self._visit_stmt_list(node.body)
         elif condition is False:
-            for statement in node.orelse:
-                self.visit(statement)
+            self._visit_stmt_list(node.orelse)
         else:
             entry = self._copy_module_import_bindings()
             with self._module_import_region(node, "if-body"):
-                for statement in node.body:
-                    if is_version_conditional:
+                if is_version_conditional:
+                    for statement in node.body:
                         self._mark_version_conditional(statement)
-                    self.visit(statement)
+                self._visit_stmt_list(node.body)
             body_state = self._copy_module_import_bindings()
             self._module_import_bindings = entry
             with self._module_import_region(node, "if-else"):
-                for statement in node.orelse:
-                    if is_version_conditional:
+                if is_version_conditional:
+                    for statement in node.orelse:
                         self._mark_version_conditional(statement)
-                    self.visit(statement)
+                self._visit_stmt_list(node.orelse)
             else_state = self._copy_module_import_bindings()
             self._merge_module_import_bindings([body_state, else_state])
 
@@ -1962,10 +2058,8 @@ class Visitor(ast.NodeVisitor):
         self.visit(node.iter)
         self._bind_target(node.target, node.lineno, suppress_discards=True)
 
-        for stmt in node.body:
-            self.visit(stmt)
-        for stmt in node.orelse:
-            self.visit(stmt)
+        self._visit_stmt_list(node.body)
+        self._visit_stmt_list(node.orelse)
 
     def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
         self._complexity_stack[-1] += 1
@@ -1973,19 +2067,17 @@ class Visitor(ast.NodeVisitor):
         self.visit(node.iter)
         self._bind_target(node.target, node.lineno, suppress_discards=True)
 
-        for stmt in node.body:
-            self.visit(stmt)
-        for stmt in node.orelse:
-            self.visit(stmt)
+        self._visit_stmt_list(node.body)
+        self._visit_stmt_list(node.orelse)
 
     def visit_While(self, node: ast.While) -> None:
         self._complexity_stack[-1] += 1
 
+        condition = self._eval_static_bool(node.test)
         self.visit(node.test)
-        for stmt in node.body:
-            self.visit(stmt)
-        for stmt in node.orelse:
-            self.visit(stmt)
+        if condition is not False:
+            self._visit_stmt_list(node.body)
+        self._visit_stmt_list(node.orelse)
 
     def visit_Try(self, node: ast.Try) -> None:
         self._complexity_stack[-1] += len(node.handlers)
@@ -2027,39 +2119,50 @@ class Visitor(ast.NodeVisitor):
                             full_name = f"{stmt.module}.{alias.name}"
                             self.add_ref(full_name)
 
-        entry = self._copy_module_import_bindings()
-        failure_states = [entry]
+        track_module_imports = not self.current_function_scope and not self.cls
+        entry = self._copy_module_import_bindings() if track_module_imports else None
+        failure_states = [entry] if track_module_imports else []
         normal_exit = True
         with self._module_import_region(node, "try-body"):
-            for statement in node.body:
-                if normal_exit:
+            for index, statement in enumerate(node.body):
+                if track_module_imports and normal_exit:
                     failure_states.append(self._copy_module_import_bindings())
                 self.visit(statement)
-                if isinstance(statement, ast.Raise):
+                if self._stmt_unconditionally_terminates(statement):
+                    self._record_unreachable_import_defs(node.body[index + 1 :])
                     normal_exit = False
-        normal_state = self._copy_module_import_bindings()
-        self._merge_module_import_bindings(failure_states)
-        failure_state = self._copy_module_import_bindings()
+                    break
+        normal_state = (
+            self._copy_module_import_bindings() if track_module_imports else None
+        )
+        if track_module_imports:
+            self._merge_module_import_bindings(failure_states)
+            failure_state = self._copy_module_import_bindings()
+        else:
+            failure_state = None
         exits = []
         for index, handler in enumerate(node.handlers):
-            self._module_import_bindings = {}
-            for name, targets in failure_state.items():
-                self._module_import_bindings[name] = set(targets)
+            if track_module_imports and failure_state is not None:
+                self._module_import_bindings = {
+                    name: set(targets) for name, targets in failure_state.items()
+                }
             prefix = "handler"
             if not isinstance(node, ast.Try):
                 prefix = "star-handler"
             with self._module_import_region(node, f"{prefix}:{index}"):
                 self.visit(handler)
-            exits.append(self._copy_module_import_bindings())
-        self._module_import_bindings = normal_state
-        with self._module_import_region(node, "try-else"):
-            for statement in node.orelse:
-                self.visit(statement)
+            if track_module_imports:
+                exits.append(self._copy_module_import_bindings())
+        if track_module_imports and normal_state is not None:
+            self._module_import_bindings = normal_state
         if normal_exit:
-            exits.append(self._copy_module_import_bindings())
-        self._merge_module_import_bindings(exits)
-        for statement in node.finalbody:
-            self.visit(statement)
+            with self._module_import_region(node, "try-else"):
+                self._visit_stmt_list(node.orelse)
+            if track_module_imports:
+                exits.append(self._copy_module_import_bindings())
+        if track_module_imports:
+            self._merge_module_import_bindings(exits if exits else [entry])
+        self._visit_stmt_list(node.finalbody)
 
     if hasattr(ast, "TryStar"):
         visit_TryStar = visit_Try
@@ -2076,8 +2179,7 @@ class Visitor(ast.NodeVisitor):
                         var_qname = self._compute_variable_name(item.optional_vars.id)
                         self.inferred_types[var_qname] = type_name
 
-        for stmt in node.body:
-            self.visit(stmt)
+        self._visit_stmt_list(node.body)
 
     visit_AsyncWith = visit_With
 
@@ -2453,7 +2555,12 @@ class Visitor(ast.NodeVisitor):
             self.visit_argument_annotations(node.args)
         else:
             self.visit_arguments(node.args)
-        self.visit_annotation(node.returns)
+        current_params = self.current_function_params
+        self.current_function_params = []
+        try:
+            self.visit_annotation(node.returns)
+        finally:
+            self.current_function_params = current_params
 
         if node.returns:
             return_type = self._annotation_to_string(node.returns)
@@ -2467,8 +2574,7 @@ class Visitor(ast.NodeVisitor):
         previous_class_owner = self._binding_class_owner
         self._binding_scope_owner = qualified_name
         self._binding_class_owner = None
-        for stmt in node.body:
-            self.visit(stmt)
+        self._visit_stmt_list(node.body)
         self._binding_scope_owner = previous_binding_owner
         self._binding_class_owner = previous_class_owner
 
@@ -2509,6 +2615,20 @@ class Visitor(ast.NodeVisitor):
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
+    @staticmethod
+    def _lambda_param_names(args: ast.arguments) -> set[str]:
+        names = {arg.arg for arg in args.posonlyargs}
+        names.update(arg.arg for arg in args.args)
+        names.update(arg.arg for arg in args.kwonlyargs)
+        if args.vararg:
+            names.add(args.vararg.arg)
+        if args.kwarg:
+            names.add(args.kwarg.arg)
+        return names
+
+    def _is_lambda_param(self, name: str) -> bool:
+        return any(name in scope for scope in self._lambda_scope_stack)
+
     def visit_Lambda(self, node: ast.Lambda) -> None:
         self._lambda_counter += 1
 
@@ -2522,8 +2642,16 @@ class Visitor(ast.NodeVisitor):
         qualified_name = ".".join(filter(None, scope_parts + [lambda_name]))
 
         self.add_def(qualified_name, "lambda", node.lineno, node=node, is_lambda=True)
-        self.visit_arguments(node.args)
-        self.visit(node.body)
+        for default in node.args.defaults:
+            self.visit(default)
+        for default in node.args.kw_defaults:
+            if default is not None:
+                self.visit(default)
+        self._lambda_scope_stack.append(self._lambda_param_names(node.args))
+        try:
+            self.visit(node.body)
+        finally:
+            self._lambda_scope_stack.pop()
 
     def _visit_comprehension_scope(
         self,
@@ -2565,6 +2693,10 @@ class Visitor(ast.NodeVisitor):
         elif isinstance(target, (ast.Tuple, ast.List)):
             for elt in target.elts:
                 self._bind_comprehension_target(elt, lineno)
+        elif isinstance(target, ast.Starred):
+            self._bind_comprehension_target(target.value, lineno)
+        elif isinstance(target, (ast.Attribute, ast.Subscript)):
+            self.visit(target)
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
         self._visit_comprehension_scope(node)
@@ -2592,8 +2724,7 @@ class Visitor(ast.NodeVisitor):
         if case.guard:
             self.visit(case.guard)
 
-        for stmt in case.body:
-            self.visit(stmt)
+        self._visit_stmt_list(case.body)
 
     def _visit_pattern(self, pattern: ast.pattern) -> None:
         pattern_type = type(pattern).__name__
@@ -2926,6 +3057,25 @@ class Visitor(ast.NodeVisitor):
             if self.current_function_scope and self.local_var_maps:
                 self.local_var_maps[-1][name] = outer_qname
 
+    def _record_skipped_local_binding(self, name_simple: str, var_name: str) -> None:
+        if self.current_function_scope and self.local_var_maps:
+            self.local_var_maps[-1][name_simple] = var_name
+            if not any(d.name == var_name for d in self.defs):
+                self._skipped_local_defs.add(var_name)
+
+    def _bind_name_target(
+        self, target: ast.Name, lineno: int, *, suppress_discards: bool
+    ) -> None:
+        name_simple = target.id
+        var_name = self._compute_variable_name(name_simple)
+        skip_definition = self._should_skip_variable_def(name_simple) or (
+            suppress_discards and _is_intentional_discard_name(name_simple)
+        )
+        if not skip_definition:
+            self.add_def(var_name, "variable", lineno)
+        if self.current_function_scope and self.local_var_maps:
+            self.local_var_maps[-1][name_simple] = var_name
+
     def _bind_target(
         self,
         target: ast.expr,
@@ -2934,18 +3084,9 @@ class Visitor(ast.NodeVisitor):
         suppress_discards: bool = False,
     ) -> None:
         if isinstance(target, ast.Name):
-            name_simple = target.id
-            var_name = self._compute_variable_name(name_simple)
-            skip_definition = self._should_skip_variable_def(name_simple) or (
-                suppress_discards and _is_intentional_discard_name(name_simple)
+            self._bind_name_target(
+                target, lineno, suppress_discards=suppress_discards
             )
-
-            if not skip_definition:
-                self.add_def(var_name, "variable", lineno)
-
-            if self.current_function_scope and self.local_var_maps:
-                self.local_var_maps[-1][name_simple] = var_name
-
         elif isinstance(target, (ast.Tuple, ast.List)):
             for elt in target.elts:
                 self._bind_target(
@@ -2959,6 +3100,8 @@ class Visitor(ast.NodeVisitor):
                 lineno,
                 suppress_discards=suppress_discards,
             )
+        elif isinstance(target, (ast.Attribute, ast.Subscript)):
+            self.visit(target)
 
     def _compute_variable_name(self, name_simple: str) -> str:
         scope_parts = [self.mod]
@@ -3021,9 +3164,6 @@ class Visitor(ast.NodeVisitor):
         for target in node.targets:
             self._process_target_for_def(target, declaration_only=declaration_only)
         self._record_orm_declarative_fields(node.targets, node.value)
-
-        if isinstance(node.value, ast.Dict):
-            self._track_dict_dispatch(node)
 
         self._try_infer_types_from_call(node)
         self._process_textual_bindings(node)
@@ -3201,7 +3341,8 @@ class Visitor(ast.NodeVisitor):
                 and nm in self.local_var_maps[-1]
             ):
                 fq = self.local_var_maps[-1][nm]
-                self.add_ref(fq)
+                if fq not in self._skipped_local_defs:
+                    self.add_ref(fq)
                 var_name = fq
             else:
                 self.add_ref(self.qual(nm))
@@ -3214,6 +3355,41 @@ class Visitor(ast.NodeVisitor):
             self.visit(node.target)
         self.visit(node.value)
 
+    def _should_record_shadowed_alias(self, name_simple: str) -> bool:
+        return (
+            not self.current_function_scope
+            and not self.cls
+            and name_simple in self.alias
+            and name_simple not in self._alternative_import_names
+        )
+
+    def _define_target_name(
+        self,
+        target_node: ast.Name,
+        *,
+        in_tuple_unpack: bool,
+        declaration_only: bool,
+    ) -> None:
+        name_simple = target_node.id
+        if self._should_skip_variable_def(name_simple):
+            return
+
+        var_name = self._compute_variable_name(name_simple)
+        if in_tuple_unpack and _is_intentional_discard_name(name_simple):
+            self._record_skipped_local_binding(name_simple, var_name)
+            return
+
+        if declaration_only:
+            self._stub_binding_lines[var_name] = target_node.lineno
+        else:
+            self.add_def(var_name, "variable", target_node.lineno)
+
+        if self.current_function_scope and self.local_var_maps:
+            self.local_var_maps[-1][name_simple] = var_name
+
+        if self._should_record_shadowed_alias(name_simple):
+            self._shadowed_module_aliases[name_simple] = var_name
+
     def _process_target_for_def(
         self,
         target_node: ast.expr,
@@ -3222,36 +3398,22 @@ class Visitor(ast.NodeVisitor):
         declaration_only: bool = False,
     ) -> None:
         if isinstance(target_node, ast.Name):
-            name_simple = target_node.id
-
-            if self._should_skip_variable_def(name_simple):
-                return
-
-            if _in_tuple_unpack and _is_intentional_discard_name(name_simple):
-                return
-
-            var_name = self._compute_variable_name(name_simple)
-            if declaration_only:
-                self._stub_binding_lines[var_name] = target_node.lineno
-            else:
-                self.add_def(var_name, "variable", target_node.lineno)
-
-            if self.current_function_scope and self.local_var_maps:
-                self.local_var_maps[-1][name_simple] = var_name
-
-            if (
-                (not self.current_function_scope)
-                and (not self.cls)
-                and (name_simple in self.alias)
-            ):
-                if name_simple not in self._alternative_import_names:
-                    self._shadowed_module_aliases[name_simple] = var_name
-
+            self._define_target_name(
+                target_node,
+                in_tuple_unpack=_in_tuple_unpack,
+                declaration_only=declaration_only,
+            )
         elif isinstance(target_node, (ast.Tuple, ast.List)):
             for elt in target_node.elts:
                 self._process_target_for_def(
                     elt, _in_tuple_unpack=True, declaration_only=declaration_only
                 )
+        elif isinstance(target_node, ast.Starred):
+            self._process_target_for_def(
+                target_node.value,
+                _in_tuple_unpack=True,
+                declaration_only=declaration_only,
+            )
 
     def _finalize_dunder_all_exports(self, statements: list[ast.stmt]) -> None:
         export_names: set[str] | None = None
@@ -4310,23 +4472,32 @@ class Visitor(ast.NodeVisitor):
         for target in node.targets:
             self._mark_target_type(target, fqname)
 
+    def _resolve_attribute_callee_fqname(
+        self, callee: ast.Attribute
+    ) -> Optional[str]:
+        parts = []
+        cur: ast.expr = callee
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if not isinstance(cur, ast.Name) or self._is_lambda_param(cur.id):
+            return None
+        qualified_head = self.qual(cur.id)
+        head = self.alias.get(cur.id, qualified_head)
+        if self.current_function_scope and self.local_type_maps:
+            head = self.local_type_maps[-1].get(cur.id, head)
+        head = self.inferred_types.get(qualified_head, head)
+        if not head:
+            return None
+        return ".".join([head, *reversed(parts)])
+
     def _resolve_callee_fqname(self, callee: ast.expr) -> Optional[str]:
         if isinstance(callee, ast.Name):
+            if self._is_lambda_param(callee.id):
+                return None
             return self.alias.get(callee.id, self.qual(callee.id))
         if isinstance(callee, ast.Attribute):
-            parts = []
-            cur = callee
-            while isinstance(cur, ast.Attribute):
-                parts.append(cur.attr)
-                cur = cur.value
-            if isinstance(cur, ast.Name):
-                qualified_head = self.qual(cur.id)
-                head = self.alias.get(cur.id, qualified_head)
-                if self.current_function_scope and self.local_type_maps:
-                    head = self.local_type_maps[-1].get(cur.id, head)
-                head = self.inferred_types.get(qualified_head, head)
-                if head:
-                    return ".".join([head] + list(reversed(parts)))
+            return self._resolve_attribute_callee_fqname(callee)
         return None
 
     def _mark_target_type(self, target: ast.expr, fqname: str) -> None:
@@ -4381,26 +4552,6 @@ class Visitor(ast.NodeVisitor):
                 attr_key = f"{owner}.{target.attr}"
                 self.instance_attr_types[attr_key] = qualified_class
 
-    def _track_dict_dispatch(self, node: ast.Assign) -> None:
-        dict_node = node.value
-        for val in dict_node.values:
-            if val is None:
-                continue
-            if isinstance(val, ast.Name):
-                self.add_ref(self.qual(val.id))
-            elif isinstance(val, ast.Attribute):
-                chain = self._get_attr_chain(val)
-                if chain:
-                    self.add_ref(chain)
-            elif isinstance(val, (ast.List, ast.Tuple)):
-                for elt in val.elts:
-                    if isinstance(elt, ast.Name):
-                        self.add_ref(self.qual(elt.id))
-                    elif isinstance(elt, ast.Attribute):
-                        chain = self._get_attr_chain(elt)
-                        if chain:
-                            self.add_ref(chain)
-
     def _process_textual_bindings(self, node: ast.Assign) -> None:
         for target in node.targets:
             if not isinstance(target, ast.Name):
@@ -4442,6 +4593,9 @@ class Visitor(ast.NodeVisitor):
                 if node.id in scope:
                     return
 
+        if self._is_lambda_param(node.id):
+            return
+
         if self.current_function_params:
             for param_name, param_full_name in self.current_function_params:
                 if node.id == param_name:
@@ -4466,8 +4620,9 @@ class Visitor(ast.NodeVisitor):
                 scope_map = self.local_var_maps[index]
                 if node.id in scope_map:
                     fq = scope_map[node.id]
-                    self.first_read_lineno.setdefault(fq, node.lineno)
-                    self.add_ref(fq)
+                    if fq not in self._skipped_local_defs:
+                        self.first_read_lineno.setdefault(fq, node.lineno)
+                        self.add_ref(fq)
                     self._credit_fallback_import_read(node, index)
                     self._credit_rebinding_import_read(node, index)
                     return
@@ -4572,16 +4727,13 @@ class Visitor(ast.NodeVisitor):
         self._module_object_refs.add(name)
 
     def _is_local_binding(self, name: str) -> bool:
-        if any(param == name for param, _full in self.current_function_params):
+        if self._is_lambda_param(name) or self._is_function_parameter_name(name):
             return True
-        for outer in self._param_stack:
-            if any(param == name for param, _full in outer):
-                return True
         if not self.current_function_scope:
             return False
-        if any(name in scope for scope in self.local_var_maps):
-            return True
-        return any(name in scope for scope in self.local_type_maps)
+        return any(name in scope for scope in self.local_var_maps) or any(
+            name in scope for scope in self.local_type_maps
+        )
 
     def _attribute_receiver(self, value: ast.expr) -> tuple[str, str]:
         """Classify what an attribute load reads from.
@@ -4632,6 +4784,8 @@ class Visitor(ast.NodeVisitor):
 
         if isinstance(node.value, ast.Name):
             base = node.value.id
+            if self._is_lambda_param(base):
+                return
 
             param_hit = None
             for param_name, param_full in self.current_function_params:
@@ -4709,7 +4863,8 @@ class Visitor(ast.NodeVisitor):
         elif isinstance(node.value, ast.Attribute):
             if receiver_kind == "name":
                 dotted_attr = f"{receiver}.{node.attr}"
-                self._credit_dotted_attribute(node, dotted_attr)
+                if not self._credit_dotted_attribute(node, dotted_attr):
+                    self.add_ref(dotted_attr)
             inner = node.value
             if (
                 isinstance(inner.value, ast.Name)
@@ -4923,10 +5078,15 @@ class Visitor(ast.NodeVisitor):
             nm = node.target.id
             var_name = self._compute_variable_name(nm)
 
-            self.add_def(var_name, "variable", node.lineno)
-            if self.current_function_scope and self.local_var_maps:
-                self.local_var_maps[-1][nm] = var_name
-            self.add_ref(var_name)
+            if (
+                self._should_skip_variable_def(nm)
+                or _is_intentional_discard_name(nm)
+            ):
+                self._record_skipped_local_binding(nm, var_name)
+            else:
+                self.add_def(var_name, "variable", node.lineno)
+                if self.current_function_scope and self.local_var_maps:
+                    self.local_var_maps[-1][nm] = var_name
             self._note_module_import_binding(nm, None)
 
     def visit_keyword(self, node: ast.keyword) -> None:
@@ -4948,8 +5108,7 @@ class Visitor(ast.NodeVisitor):
             if self.current_function_scope and self.local_var_maps:
                 self.local_var_maps[-1][node.name] = var_name
 
-        for stmt in node.body:
-            self.visit(stmt)
+        self._visit_stmt_list(node.body)
 
     def generic_visit(self, node: ast.AST) -> None:
         for field, value in ast.iter_fields(node):
@@ -4971,6 +5130,9 @@ class Visitor(ast.NodeVisitor):
                 and not defn.unread_type_checking_import
             ):
                 defn.called_by = self.reverse_call_graph[defn.name]
+                defn.called_by_counts = dict(
+                    self._reverse_call_counts.get(defn.name, {})
+                )
 
         for class_qname in self.descriptor_classes:
             for defn in self.defs:

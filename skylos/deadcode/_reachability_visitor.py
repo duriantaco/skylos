@@ -4,7 +4,9 @@ from __future__ import annotations
 import ast
 import builtins
 import fnmatch
+import operator
 import re
+from skylos.constants import is_test_path
 from skylos.deadcode._reachability_bindings import (
     MODULE_BINDING,
     QUALIFIED_BINDING,
@@ -22,6 +24,7 @@ from skylos.deadcode._reachability_bindings import (
 )
 from skylos.deadcode._reachability_receivers import (
     CLASS_BINDING,
+    INSTANCE_BINDING,
     RECEIVER_BINDINGS,
     function_receivers,
 )
@@ -122,6 +125,208 @@ _DYNAMIC_ATTRIBUTES = {
     "__globals__",
     "__builtins__",
 }
+_LITERAL_RECEIVER_NODES = (
+    ast.Constant,
+    ast.JoinedStr,
+    ast.List,
+    ast.Tuple,
+    ast.Dict,
+    ast.Set,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
+_DYNAMIC_CLASS_STRING_LOOKUPS = frozenset(
+    {"eval", "exec", "globals", "locals", "vars", "getattr"}
+)
+_DOCSTRING_READERS = frozenset({"__doc__", "getdoc", "cleandoc"})
+_PATCH_OBJECT_TARGETS = frozenset(
+    {"unittest.mock.patch.object", "mock.patch.object"}
+)
+_MONKEYPATCH_CLASS_TARGETS = frozenset(
+    {"pytest.MonkeyPatch", "_pytest.monkeypatch.MonkeyPatch"}
+)
+_MONKEYPATCH_CONTEXT_TARGETS = frozenset(
+    {"pytest.MonkeyPatch.context", "_pytest.monkeypatch.MonkeyPatch.context"}
+)
+_PURE_CONSTANT_TYPES = (bool, int, float, str, bytes, type(None))
+_STATIC_COMPARE_OPS = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.Is: operator.is_,
+    ast.IsNot: operator.is_not,
+}
+
+
+def _static_compare(node: ast.Compare) -> bool | None:
+    if not (
+        isinstance(node.left, ast.Constant)
+        and isinstance(node.left.value, _PURE_CONSTANT_TYPES)
+    ):
+        return None
+    left = node.left.value
+    for op, comparator in zip(node.ops, node.comparators):
+        fn = _STATIC_COMPARE_OPS.get(type(op))
+        if fn is None or not (
+            isinstance(comparator, ast.Constant)
+            and isinstance(comparator.value, _PURE_CONSTANT_TYPES)
+        ):
+            return None
+        try:
+            if not fn(left, comparator.value):
+                return False
+        except TypeError:
+            return None
+        left = comparator.value
+    return True
+
+
+def _static_bool_op(node: ast.BoolOp) -> bool | None:
+    is_and = isinstance(node.op, ast.And)
+    for value in node.values:
+        decision = _static_bool(value)
+        if decision is None:
+            return None
+        if is_and != decision:
+            return decision
+    return is_and
+
+
+def _static_empty_container(node: ast.AST) -> bool | None:
+    if isinstance(node, (ast.List, ast.Tuple)) and not node.elts:
+        return False
+    if isinstance(node, ast.Dict) and not node.keys:
+        return False
+    return None
+
+
+def _static_bool(node: ast.AST) -> bool | None:
+    if isinstance(node, (ast.Name, ast.Attribute)):
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, _PURE_CONSTANT_TYPES):
+        return bool(node.value)
+    empty = _static_empty_container(node)
+    if empty is not None:
+        return empty
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        inner = _static_bool(node.operand)
+        return None if inner is None else (not inner)
+    if isinstance(node, ast.BoolOp):
+        return _static_bool_op(node)
+    if isinstance(node, ast.Compare):
+        return _static_compare(node)
+    return None
+
+
+def _block_terminates(statements: list[ast.stmt]) -> bool:
+    return any(_statement_terminates(statement) for statement in statements)
+
+
+def _statement_terminates(statement: ast.stmt) -> bool:
+    if isinstance(statement, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+        return True
+    if isinstance(statement, ast.If):
+        decision = _static_bool(statement.test)
+        if decision is True:
+            return _block_terminates(statement.body)
+        if decision is False:
+            return _block_terminates(statement.orelse)
+        return bool(statement.orelse) and (
+            _block_terminates(statement.body) and _block_terminates(statement.orelse)
+        )
+    return False
+
+
+def _is_standalone_docstring(node: ast.stmt) -> bool:
+    return (
+        isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+        and ">>>" not in node.value.value
+    )
+
+
+def _module_reads_docstrings(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in _DOCSTRING_READERS:
+            return True
+        if isinstance(node, ast.Attribute) and node.attr in _DOCSTRING_READERS:
+            return True
+        if isinstance(node, ast.alias) and node.name in _DOCSTRING_READERS:
+            return True
+    return False
+
+
+def _module_has_dynamic_lookup(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node.id in _DYNAMIC_CLASS_STRING_LOOKUPS
+        ):
+            return True
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr in _DYNAMIC_CLASS_STRING_LOOKUPS
+        ):
+            return True
+        if isinstance(node, ast.alias) and node.name in _DYNAMIC_CLASS_STRING_LOOKUPS:
+            return True
+    return False
+
+
+def _decorator_leaf(decorator: ast.expr) -> str | None:
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    return None
+
+
+def _is_test_or_fixture_function(module: ModuleInfo, node: FunctionNode) -> bool:
+    return (
+        is_test_path(module.path)
+        or module.path.name == "conftest.py"
+        or node.name.startswith("test_")
+        or any(_decorator_leaf(dec) == "fixture" for dec in node.decorator_list)
+    )
+
+
+def _literal_str_value(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _call_has_unpacking(node: ast.Call) -> bool:
+    return any(isinstance(arg, ast.Starred) for arg in node.args) or any(
+        kw.arg is None for kw in node.keywords
+    )
+
+
+def _bind_positional_or_kw(
+    node: ast.Call, names: tuple[str, ...]
+) -> tuple[dict[str, ast.expr], list[ast.expr]] | None:
+    if _call_has_unpacking(node) or len(node.args) > len(names):
+        return None
+    bound: dict[str, ast.expr] = {}
+    for name, value in zip(names, node.args):
+        bound[name] = value
+    extras: list[ast.expr] = []
+    for kw in node.keywords:
+        if kw.arg in bound:
+            return None
+        if kw.arg in names:
+            bound[kw.arg] = kw.value
+        else:
+            extras.append(kw.value)
+    return bound, extras
 
 
 class SourceVisitor(ast.NodeVisitor):
@@ -143,6 +348,12 @@ class SourceVisitor(ast.NodeVisitor):
         self.ignored_load_sites = ignored_load_sites
         self.attribute_names = self._attribute_assignments(module.tree.body, {})
         self._external_containers: set[ast.AST] = set()
+        self._reads_docstrings = _module_reads_docstrings(module.tree)
+        self._has_dynamic_lookup = _module_has_dynamic_lookup(module.tree)
+        self._enclosing_class_key: str | None = None
+        self._monkeypatch_names: set[str] = self._collect_monkeypatch_names(
+            module.tree.body, set()
+        )
 
     def _protect_binding(
         self, binding: Binding | None, *, retain_class: bool = False
@@ -238,9 +449,10 @@ class SourceVisitor(ast.NodeVisitor):
             )
             return
         for name in set(re.findall(r"\w+", node.value)):
-            binding = self.index.resolve(ast.Name(id=name), self.module, self.local)
-            if binding and binding[0] in RECEIVER_BINDINGS:
-                self._protect_binding(binding)
+            if self._has_dynamic_lookup:
+                binding = self.index.resolve(ast.Name(id=name), self.module, self.local)
+                if binding and binding[0] in RECEIVER_BINDINGS:
+                    self._protect_binding(binding)
             if name in self.index.by_simple_name:
                 self.graph.record(
                     self.index, self.module, node, name, None, owner=self.owner
@@ -269,38 +481,59 @@ class SourceVisitor(ast.NodeVisitor):
             ):
                 self._protect_binding(binding)
 
+    def _visit_attribute_load(
+        self, node: ast.Attribute, base: Binding | None
+    ) -> None:
+        if node.attr in _DYNAMIC_ATTRIBUTES:
+            self._opaque()
+        binding = self.index.resolve(node, self.module, self.local)
+        missing_plain_instance_attr = (
+            binding is None and base is not None and base[0] == INSTANCE_BINDING
+        )
+        self.graph.record(
+            self.index,
+            self.module,
+            node,
+            node.attr,
+            binding,
+            owner=self.owner,
+            protect_unresolved=not missing_plain_instance_attr,
+            proven=self.proven_context,
+        )
+        if missing_plain_instance_attr and base is not None:
+            subclass_targets = self.index.subclass_methods(base[1], node.attr)
+            if subclass_targets:
+                self.graph.protect(subclass_targets, self.owner)
+
+    def _visit_receiver_attribute(
+        self, node: ast.Attribute, base: Binding
+    ) -> None:
+        if self.owner is not None and isinstance(node.ctx, ast.Load):
+            self.graph.receiver_spellings[self.owner].add(
+                self._attribute_pattern(ast.Constant(node.attr))
+            )
+        member_name = namespace_name(
+            getattr(self.local, "class_name", ""), node.attr
+        )
+        if not isinstance(node.ctx, ast.Load) and (
+            base[0] == CLASS_BINDING
+            or member_name in self.index.classes[base[1]].methods
+            or node.attr in {"__class__", "__dict__"}
+        ):
+            self._protect_binding(base, retain_class=True)
+        self._visit_receiver_value(node.value)
+
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        if isinstance(node.ctx, ast.Load):
-            if node.attr in _DYNAMIC_ATTRIBUTES:
+        if isinstance(node.value, _LITERAL_RECEIVER_NODES):
+            if isinstance(node.ctx, ast.Load) and node.attr in _DYNAMIC_ATTRIBUTES:
                 self._opaque()
-            binding = self.index.resolve(node, self.module, self.local)
-            self.graph.record(
-                self.index,
-                self.module,
-                node,
-                node.attr,
-                binding,
-                owner=self.owner,
-                proven=self.proven_context,
-            )
-        # Looking up a resolved module attribute does not itself pass the
-        # module object to unknown code. A standalone module value does.
+            self.visit(node.value)
+            return
         base = self.index.resolve(node.value, self.module, self.local)
+        if isinstance(node.ctx, ast.Load):
+            self._visit_attribute_load(node, base)
         if base and base[0] in RECEIVER_BINDINGS:
-            if self.owner is not None and isinstance(node.ctx, ast.Load):
-                self.graph.receiver_spellings[self.owner].add(
-                    self._attribute_pattern(ast.Constant(node.attr))
-                )
-            member_name = namespace_name(
-                getattr(self.local, "class_name", ""), node.attr
-            )
-            if not isinstance(node.ctx, ast.Load) and (
-                base[0] == CLASS_BINDING
-                or member_name in self.index.classes[base[1]].methods
-                or node.attr in {"__class__", "__dict__"}
-            ):
-                self._protect_binding(base, retain_class=True)
-            self._visit_receiver_value(node.value)
+            self._visit_receiver_attribute(node, base)
             return
         if isinstance(node.value, ast.Name) and base and base[0] == MODULE_BINDING:
             return
@@ -393,6 +626,8 @@ class SourceVisitor(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         if self._visit_getattr_lookup(node):
+            return
+        if self._visit_literal_attr_call(node):
             return
         self._protect_namespace_lookup(node)
         self._mark_unknown_call_receivers(node)
@@ -579,6 +814,249 @@ class SourceVisitor(ast.NodeVisitor):
         ):
             return binding[1]
         return None
+
+    def _external_dotted_name(self, node: ast.AST) -> str | None:
+        attrs: list[str] = []
+        current = node
+        while isinstance(current, ast.Attribute):
+            attrs.append(current.attr)
+            current = current.value
+        if not isinstance(current, ast.Name):
+            return None
+        bound, binding = self._scope_binding(current.id)
+        if not bound or binding is None:
+            return None
+        if binding[0] not in (MODULE_BINDING, QUALIFIED_BINDING):
+            return None
+        if self._in_project(binding[1]):
+            return None
+        attrs.reverse()
+        return ".".join([binding[1], *attrs])
+
+    def _is_monkeypatch_constructor(self, node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and not node.args
+            and not node.keywords
+            and self._external_dotted_name(node.func) in _MONKEYPATCH_CLASS_TARGETS
+        )
+
+    def _is_monkeypatch_context(self, node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and not node.args
+            and not node.keywords
+            and self._external_dotted_name(node.func) in _MONKEYPATCH_CONTEXT_TARGETS
+        )
+
+    def _assignment_monkeypatch_targets(
+        self, statement: ast.stmt
+    ) -> list[ast.expr]:
+        if isinstance(statement, ast.Assign):
+            targets, value = statement.targets, statement.value
+        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+            targets, value = [statement.target], statement.value
+        else:
+            return []
+        return targets if self._is_monkeypatch_constructor(value) else []
+
+    def _collect_monkeypatch_names(
+        self,
+        statements: list[ast.stmt],
+        inherited: set[str],
+        *,
+        param_names: set[str] | None = None,
+        allow_fixture_param: bool = False,
+    ) -> set[str]:
+        counts = bound_names(statements).counts
+        params = param_names or set()
+        names = inherited - set(counts) - params
+        if allow_fixture_param and "monkeypatch" in params and not counts["monkeypatch"]:
+            names.add("monkeypatch")
+        for statement in statements:
+            names.update(
+                target.id
+                for target in self._assignment_monkeypatch_targets(statement)
+                if isinstance(target, ast.Name)
+                and counts[target.id] == 1
+                and target.id not in params
+            )
+        return names
+
+    def _is_verified_monkeypatch(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in self._monkeypatch_names
+        return self._is_monkeypatch_constructor(node)
+
+    def _is_unshadowed_attr_builtin(self, node: ast.Call) -> bool:
+        return (
+            isinstance(node.func, ast.Name)
+            and node.func.id in {"setattr", "delattr", "hasattr"}
+            and node.func.id not in self.local
+            and node.func.id not in self.module.bindings
+        )
+
+    def _extract_builtin_literal_attr_call(
+        self, node: ast.Call
+    ) -> tuple[ast.expr, str, list[ast.expr], bool] | None:
+        if (
+            not self._is_unshadowed_attr_builtin(node)
+            or node.keywords
+            or _call_has_unpacking(node)
+        ):
+            return None
+        func_name = node.func.id
+        expected_argc = 3 if func_name == "setattr" else 2
+        if len(node.args) != expected_argc:
+            return None
+        name_arg = node.args[1]
+        if not (isinstance(name_arg, ast.Constant) and isinstance(name_arg.value, str)):
+            return None
+        extras = [node.args[2]] if func_name == "setattr" else []
+        return node.args[0], name_arg.value, extras, func_name != "hasattr"
+
+    def _is_monkeypatch_attr_call(self, node: ast.Call) -> bool:
+        return (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"setattr", "delattr"}
+            and self._is_verified_monkeypatch(node.func.value)
+        )
+
+    def _extract_monkeypatch_literal_attr_call(
+        self, node: ast.Call
+    ) -> tuple[ast.expr, str, list[ast.expr], bool] | None:
+        if not self._is_monkeypatch_attr_call(node):
+            return None
+        is_set = node.func.attr == "setattr"
+        params = ("target", "name", "value", "raising") if is_set else ("target", "name", "raising")
+        parsed = _bind_positional_or_kw(node, params)
+        if parsed is None:
+            return None
+        bound, extras = parsed
+        target, attr_name = bound.get("target"), _literal_str_value(bound.get("name"))
+        if target is None or attr_name is None or (is_set and "value" not in bound):
+            return None
+        extras.extend(bound[k] for k in ("value", "raising") if k in bound)
+        return target, attr_name, extras, True
+
+    def _extract_patch_object_literal_attr_call(
+        self, node: ast.Call
+    ) -> tuple[ast.expr, str, list[ast.expr], bool] | None:
+        if (
+            self._external_dotted_name(node.func) not in _PATCH_OBJECT_TARGETS
+            or _call_has_unpacking(node)
+        ):
+            return None
+        kw_map = {kw.arg: kw.value for kw in node.keywords}
+        target = node.args[0] if node.args else kw_map.get("target")
+        attr_name = _literal_str_value(
+            node.args[1] if len(node.args) >= 2 else kw_map.get("attribute")
+        )
+        if target is None or attr_name is None:
+            return None
+        extras = [
+            *node.args[2:],
+            *(kw.value for kw in node.keywords if kw.arg not in {"target", "attribute"}),
+        ]
+        return target, attr_name, extras, True
+
+    def _credit_symbol_member(
+        self, node: ast.Call, attr_name: str, member: Binding
+    ) -> None:
+        self.graph.record(
+            self.index,
+            self.module,
+            node,
+            attr_name,
+            member,
+            owner=self.owner,
+            proven=self.proven_context,
+        )
+        self.graph.protect([member[1]], self.owner)
+        self.graph.spelled_targets.add(member[1])
+
+    def _credit_module_literal_attr(
+        self, node: ast.Call, module_name: str, attr_name: str
+    ) -> None:
+        member = self.index.qualified(f"{module_name}.{attr_name}")
+        if member is not None:
+            if member[0] == "symbol":
+                self._credit_symbol_member(node, attr_name, member)
+            else:
+                self._protect_binding(member, retain_class=True)
+            return
+        ambiguous = {
+            key
+            for mod in self.index.module_names.get(module_name, ())
+            if attr_name in mod.bindings and mod.bindings[attr_name] is None
+            for key in mod.functions.values()
+            if (defn := self.index.candidates.get(key)) is not None
+            and defn.simple_name == attr_name
+        }
+        if ambiguous:
+            self.graph.protect(ambiguous, self.owner)
+            self.graph.spelled_targets.update(ambiguous)
+
+    def _credit_receiver_literal_attr(
+        self, node: ast.Call, target_binding: Binding, attr_name: str
+    ) -> None:
+        class_key = target_binding[1]
+        mangled = namespace_name(getattr(self.local, "class_name", ""), attr_name)
+        member = self.index.receiver_member(
+            target_binding, mangled
+        ) or self.index.receiver_member(target_binding, attr_name)
+        if member is not None and member[0] == "symbol":
+            self._credit_symbol_member(node, attr_name, member)
+        if self.owner is not None:
+            self.graph.receiver_spellings[self.owner].add(
+                self._attribute_pattern(ast.Constant(attr_name))
+            )
+        subclass_targets = self.index.subclass_methods(class_key, attr_name)
+        if subclass_targets:
+            self.graph.protect(subclass_targets, self.owner)
+            self.graph.spelled_targets.update(subclass_targets)
+
+    def _resolve_literal_attr_receiver(self, target_expr: ast.expr) -> Binding | None:
+        binding = self.index.resolve(target_expr, self.module, self.local)
+        if binding is None:
+            binding = self._current_module_receiver(target_expr)
+        if binding is None or binding[0] not in {MODULE_BINDING, *RECEIVER_BINDINGS}:
+            return None
+        return binding
+
+    def _visit_literal_attr_extras(
+        self, func: ast.AST, other_exprs: list[ast.expr]
+    ) -> None:
+        previous_outside = self.outside_consumer
+        self.outside_consumer = self._hands_arguments_outside(func)
+        for expr in other_exprs:
+            self._protect_value(expr)
+        self.outside_consumer = previous_outside
+        for expr in other_exprs:
+            self.visit(expr)
+
+    def _visit_literal_attr_call(self, node: ast.Call) -> bool:
+        extracted = (
+            self._extract_builtin_literal_attr_call(node)
+            or self._extract_monkeypatch_literal_attr_call(node)
+            or self._extract_patch_object_literal_attr_call(node)
+        )
+        if extracted is None:
+            return False
+        target_expr, attr_name, other_exprs, is_mutating = extracted
+        if is_mutating and attr_name in {"__class__", "__dict__"}:
+            return False
+        target_binding = self._resolve_literal_attr_receiver(target_expr)
+        if target_binding is None:
+            return False
+        if target_binding[0] == MODULE_BINDING:
+            self._credit_module_literal_attr(node, target_binding[1], attr_name)
+        else:
+            self._credit_receiver_literal_attr(node, target_binding, attr_name)
+        if self._current_module_receiver(target_expr) is None:
+            self._visit_receiver_value(target_expr)
+        self._visit_literal_attr_extras(node.func, other_exprs)
+        return True
 
     def _builtin_getattr(self, node: ast.Call) -> bool:
         return (
@@ -916,9 +1394,135 @@ class SourceVisitor(ast.NodeVisitor):
             for identity in self.module.names:
                 self._protect_binding((MODULE_BINDING, identity))
 
+    def _record_dead_node(self, node: ast.AST) -> None:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            name = node.id
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            name = node.attr
+        else:
+            return
+        binding = self.index.resolve(node, self.module, self.local)
+        if binding and binding[0] == "symbol":
+            self.graph.record(
+                self.index,
+                self.module,
+                node,
+                name,
+                binding,
+                owner=self.owner,
+                dead_code=True,
+            )
+
+    def _record_dead_statements(self, statements: list[ast.stmt]) -> None:
+        for statement in statements:
+            if _is_standalone_docstring(statement) and not self._reads_docstrings:
+                continue
+            for node in ast.walk(statement):
+                self._record_dead_node(node)
+
+    def _visit_statements(self, statements: list[ast.stmt]) -> None:
+        for idx, statement in enumerate(statements):
+            if _is_standalone_docstring(statement) and not self._reads_docstrings:
+                continue
+            self.visit(statement)
+            if _statement_terminates(statement):
+                self._record_dead_statements(statements[idx + 1 :])
+                return
+
+    def visit_Module(self, node: ast.Module) -> None:
+        self._visit_statements(node.body)
+
+    def visit_Expr(self, node: ast.Expr) -> None:
+        if _is_standalone_docstring(node) and not self._reads_docstrings:
+            return
+        self.generic_visit(node)
+
+    def visit_If(self, node: ast.If) -> None:
+        decision = _static_bool(node.test)
+        if decision is True:
+            self._visit_statements(node.body)
+            self._record_dead_statements(node.orelse)
+            return
+        if decision is False:
+            self._record_dead_statements(node.body)
+            self._visit_statements(node.orelse)
+            return
+        self.visit(node.test)
+        self._visit_statements(node.body)
+        self._visit_statements(node.orelse)
+
+    def visit_While(self, node: ast.While) -> None:
+        decision = _static_bool(node.test)
+        if decision is False:
+            self._record_dead_statements(node.body)
+            self._visit_statements(node.orelse)
+            return
+        if decision is None:
+            self.visit(node.test)
+        self._visit_statements(node.body)
+        if decision is not True:
+            self._visit_statements(node.orelse)
+        else:
+            self._record_dead_statements(node.orelse)
+
+    def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
+        self.visit(node.target)
+        self.visit(node.iter)
+        self._visit_statements(node.body)
+        self._visit_statements(node.orelse)
+
+    visit_AsyncFor = visit_For
+
+    def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
+        added_mp: set[str] = set()
+        for item in node.items:
+            self.visit(item.context_expr)
+            if item.optional_vars is not None:
+                self.visit(item.optional_vars)
+                if (
+                    isinstance(item.optional_vars, ast.Name)
+                    and self._is_monkeypatch_context(item.context_expr)
+                    and bound_names(node.body).counts.get(item.optional_vars.id, 0) == 0
+                ):
+                    added_mp.add(item.optional_vars.id)
+        if added_mp:
+            previous_mp = self._monkeypatch_names
+            self._monkeypatch_names = previous_mp | added_mp
+            self._visit_statements(node.body)
+            self._monkeypatch_names = previous_mp
+            return
+        self._visit_statements(node.body)
+
+    visit_AsyncWith = visit_With
+
+    def visit_Try(self, node: ast.Try) -> None:
+        self._visit_statements(node.body)
+        for handler in node.handlers:
+            if handler.type is not None:
+                self.visit(handler.type)
+            self._visit_statements(handler.body)
+        self._visit_statements(node.orelse)
+        self._visit_statements(node.finalbody)
+
+    visit_TryStar = visit_Try
+
+    def visit_Match(self, node: ast.Match) -> None:
+        self.visit(node.subject)
+        for case in node.cases:
+            self.visit(case.pattern)
+            if case.guard is not None:
+                self.visit(case.guard)
+            self._visit_statements(case.body)
+
     def visit_FunctionDef(self, node: FunctionNode) -> None:
         self._visit_function_header(node)
-        previous = self.owner, self.local, self.proven_context, self.attribute_names
+        previous = (
+            self.owner,
+            self.local,
+            self.proven_context,
+            self.attribute_names,
+            self._monkeypatch_names,
+        )
         self.owner = self.module.functions.get(node.lineno)
         self.proven_context = self.owner is not None
         if self.owner in self.index.nested_parents and node.decorator_list:
@@ -932,11 +1536,28 @@ class SourceVisitor(ast.NodeVisitor):
         self.attribute_names = self._attribute_assignments(
             node.body, {**self.attribute_names, **{name: None for name in self.local}}
         )
+        params = {arg.arg for arg in argument_nodes(node.args)}
+        inherited_mp = (
+            set()
+            if self.owner in self.index.method_classes
+            else self._monkeypatch_names
+        )
+        self._monkeypatch_names = self._collect_monkeypatch_names(
+            node.body,
+            inherited_mp,
+            param_names=params,
+            allow_fixture_param=_is_test_or_fixture_function(self.module, node),
+        )
         if scope_writes:
             self._opaque()
-        for statement in node.body:
-            self.visit(statement)
-        self.owner, self.local, self.proven_context, self.attribute_names = previous
+        self._visit_statements(node.body)
+        (
+            self.owner,
+            self.local,
+            self.proven_context,
+            self.attribute_names,
+            self._monkeypatch_names,
+        ) = previous
 
     def _visit_function_header(self, node: FunctionNode) -> None:
         expressions = [*node.decorator_list, *default_expressions(node.args)]
@@ -959,14 +1580,21 @@ class SourceVisitor(ast.NodeVisitor):
             *(item.value for item in node.keywords),
         ]:
             self.visit(expression)
-        previous = self.local
+        previous_local = self.local
+        previous_mp = self._monkeypatch_names
+        previous_class = self._enclosing_class_key
         self.local = {
-            **previous,
+            **previous_local,
             **{name: None for name in bound_names(node.body).counts},
         }
-        for statement in node.body:
-            self.visit(statement)
-        self.local = previous
+        self._monkeypatch_names = set()
+        self._enclosing_class_key = self.index.class_locations.get(
+            (self.module.path, node.lineno)
+        )
+        self._visit_statements(node.body)
+        self.local = previous_local
+        self._monkeypatch_names = previous_mp
+        self._enclosing_class_key = previous_class
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
         for expression in default_expressions(node.args):
