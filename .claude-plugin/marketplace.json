@@ -1,0 +1,12 @@
+{
+  "name": "skylos",
+  "description": "Local code review and test checks for coding agents.",
+  "owner": { "name": "duriantaco" },
+  "plugins": [
+    {
+      "name": "skylos",
+      "source": "./plugins/skylos",
+      "description": "Scan code, verify edits and check test results with the local Skylos CLI."
+    }
+  ]
+}

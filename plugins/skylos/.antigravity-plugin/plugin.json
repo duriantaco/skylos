@@ -1,0 +1,18 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "skylos",
+  "displayName": "Skylos",
+  "version": "5.12.2",
+  "description": "Find dead code, security issues and exposed secrets. Check your edits and run the project's tests with the local Skylos CLI.",
+  "logo": "assets/logo.png",
+  "author": { "name": "Aaron Oh", "url": "https://github.com/duriantaco" },
+  "homepage": "https://skylos.dev",
+  "repository": "https://github.com/duriantaco/skylos",
+  "license": "Apache-2.0",
+  "keywords": ["code-review", "static-analysis", "dead-code", "testing"],
+  "suggestedPrompts": [
+    "Scan this project with Skylos and explain the highest priority findings.",
+    "Use Skylos to verify my uncommitted changes.",
+    "Run Skylos Done and show which checks passed."
+  ]
+}

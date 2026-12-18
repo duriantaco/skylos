@@ -1,0 +1,11 @@
+{
+  "name": "skylos",
+  "plugins": [
+    {
+      "name": "skylos",
+      "source": { "source": "local", "path": "./plugins/skylos" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Developer Tools"
+    }
+  ]
+}
