@@ -1199,9 +1199,18 @@ def _scan_relpath(path: Path, root: Path) -> str:
 
 
 def _secret_findings(
-    path: Path, root: Path, text: str, *, ignore_tests: bool = True
+    path: Path,
+    root: Path,
+    text: str,
+    *,
+    ignore_tests: bool = True,
+    fragment: bool = False,
 ) -> list[dict[str, Any]]:
-    from skylos.rules.secrets import is_aws_credential_path, scan_ctx
+    from skylos.rules.secrets import (
+        SECRET_CONTEXT_UNPARSED,
+        is_aws_credential_path,
+        scan_ctx,
+    )
 
     ctx = {
         "relpath": _scan_relpath(path, root),
@@ -1211,6 +1220,12 @@ def _secret_findings(
     }
     findings = []
     for raw in scan_ctx(ctx, ignore_tests=ignore_tests):
+        # Shell filters can remove YAML structure. The scanner still checks
+        # each line for secrets and reports safety limits separately.
+        if fragment and raw.get("rule_id") == PARSE_INCOMPLETE_RULE:
+            diagnostics = (raw.get("metadata") or {}).get("analysis_diagnostics")
+            if diagnostics == [SECRET_CONTEXT_UNPARSED]:
+                continue
         provider = str(raw.get("provider") or "secret").replace("_", " ")
         findings.append(
             {
@@ -1869,7 +1884,9 @@ def _printed_line_findings(
     numbers = sorted(n for n in printed if 0 < n <= len(lines))
     text = "\n".join(lines[n - 1] for n in numbers) + "\n"
     findings = []
-    for finding in _secret_findings(path, root, text, ignore_tests=False):
+    for finding in _secret_findings(
+        path, root, text, ignore_tests=False, fragment=len(numbers) < len(lines)
+    ):
         index = finding["line"] - 1
         if 0 <= index < len(numbers):
             findings.append({**finding, "line": numbers[index]})
@@ -1891,7 +1908,7 @@ def _prints_secret(
     a value-like fragment of it."""
     if printed == original or original in printed:
         return True
-    if _secret_findings(path, root, printed + "\n", ignore_tests=False):
+    if _secret_findings(path, root, printed + "\n", ignore_tests=False, fragment=True):
         return True
     return any(fragment in printed for fragment in _value_fragments(scanned))
 
