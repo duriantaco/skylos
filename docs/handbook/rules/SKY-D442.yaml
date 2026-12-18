@@ -1,0 +1,113 @@
+id: SKY-D442
+title: Terraform AWS EKS cluster exposes its API endpoint publicly without CIDR restriction
+family: infrastructure
+severity: HIGH
+languages: [Terraform]
+gate:
+  full: counted
+  note: >-
+    Reported under security (`danger`). It counts toward `max_high` and
+    `max_security`; the rule never reports CRITICAL.
+
+what_it_is: >-
+  An Amazon EKS cluster's Kubernetes API server can be exposed over the public
+  internet via `vpc_config.endpoint_public_access`. SKY-D442 reports an
+  `aws_eks_cluster` whose `vpc_config` enables public access without
+  restricting `public_access_cidrs` (which defaults to `0.0.0.0/0`) or whose
+  `public_access_cidrs` covers all IPv4 or IPv6 addresses.
+
+why_it_matters: >-
+  Leaving the Kubernetes control plane reachable from `0.0.0.0/0` exposes it
+  directly to credential stuffing, leaked kubeconfig abuse and Kubernetes API
+  server CVEs from anywhere on the internet.
+
+flagged_example:
+  language: terraform
+  filename: main.tf
+  expect_line: 1
+  code: |
+    resource "aws_eks_cluster" "prod" {
+      name     = "prod-cluster"
+      role_arn = "arn:aws:iam::123456789012:role/eks-cluster"
+      vpc_config {
+        subnet_ids             = ["subnet-11111111", "subnet-22222222"]
+        endpoint_public_access = true
+        public_access_cidrs    = ["0.0.0.0/0"]
+      }
+    }
+
+not_flagged_example:
+  language: terraform
+  filename: main.tf
+  code: |
+    resource "aws_eks_cluster" "prod" {
+      name     = "prod-cluster"
+      role_arn = "arn:aws:iam::123456789012:role/eks-cluster"
+      vpc_config {
+        subnet_ids              = ["subnet-11111111", "subnet-22222222"]
+        endpoint_private_access = true
+        endpoint_public_access  = false
+      }
+    }
+  why: >-
+    The public API server endpoint is explicitly disabled.
+
+how_skylos_decides:
+  - >-
+    Runs with `--danger` (or `-a`) on `aws_eks_cluster` resources in `.tf` and
+    `.tf.json` files.
+  - >-
+    Marks `endpoint_public_access = false` or restricted non-world
+    `public_access_cidrs` as safe.
+  - >-
+    Reports `endpoint_public_access = true` when `public_access_cidrs` is
+    omitted or collapses to `0.0.0.0/0` or `::/0` (including split ranges such
+    as `0.0.0.0/1` plus `128.0.0.0/1`).
+  - >-
+    Omitted `vpc_config`, dynamic blocks and unresolved variables stay unknown.
+  - >-
+    Reports HIGH on the `aws_eks_cluster` line.
+
+source_refs:
+  - path: skylos/rules/config/terraform/cloud_exposure.py
+    symbol: "def _evaluate_eks_endpoint("
+
+fix:
+  explanation: >-
+    Disable `endpoint_public_access` and enable `endpoint_private_access`, or
+    restrict `public_access_cidrs` to your corporate VPN or bastion egress
+    CIDRs.
+  filename: main.tf
+  language: terraform
+  code: |
+    resource "aws_eks_cluster" "prod" {
+      name     = "prod-cluster"
+      role_arn = "arn:aws:iam::123456789012:role/eks-cluster"
+      vpc_config {
+        subnet_ids              = ["subnet-11111111", "subnet-22222222"]
+        endpoint_private_access = true
+        endpoint_public_access  = false
+      }
+    }
+
+false_alarms_and_suppression:
+  misfires:
+    - >-
+      When both `endpoint_public_access` and `public_access_cidrs` are omitted,
+      Skylos records the check as unknown rather than flagging without an
+      explicit declaration.
+  suppress:
+    - check: {kind: inline, expect: reported}
+      text: >-
+        Terraform rules read no inline marker: `# skylos: ignore[SKY-D442]` on
+        the resource line does not hide the finding.
+    - check: config
+      text: >-
+        `[tool.skylos] ignore = ["SKY-D442"]` turns the rule off for the
+        project.
+    - check: baseline
+      text: >-
+        A baseline (`skylos baseline .`, then `--baseline`) accepts existing
+        declarations and reports new ones.
+
+related: [SKY-D400, SKY-D408, SKY-D409]

@@ -50,6 +50,7 @@ _HCL_ESCAPE = re.compile(r'\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[nrt"\\])')
 @dataclass(frozen=True)
 class Unknown:
     reason: str
+    raw: str | None = field(default=None, compare=False, repr=False)
 
     def __bool__(self):
         raise TypeError("Unresolved Terraform values have no truth value")
@@ -74,9 +75,24 @@ class Resource:
     module: Path
 
 
+@dataclass(frozen=True)
+class DataSource:
+    data_type: str
+    name: str
+    file: str
+    line: int
+    attributes: dict[str, Any]
+    module: Path
+
+    @property
+    def resource_type(self) -> str:
+        return self.data_type
+
+
 @dataclass
 class Project:
     resources: list[Resource] = field(default_factory=list)
+    data_sources: list[DataSource] = field(default_factory=list)
     coverage: dict[str, Any] = field(default_factory=dict)
     analysis_errors: list[dict[str, Any]] = field(default_factory=list)
     _locals: dict[Path, dict[str, Any]] = field(default_factory=dict, repr=False)
@@ -164,7 +180,82 @@ class Project:
             return value
         return self._unknown("unsupported_value")
 
-    def instance_status(self, resource: Resource) -> str:
+    def _apply_local_selector(self, current, selector: str, resource):
+        if isinstance(current, Expression):
+            current = self.lookup_local_raw(current, resource)
+        if isinstance(current, Unknown):
+            return current
+        try:
+            if isinstance(current, dict):
+                key_value = (
+                    json.loads(selector) if selector.startswith('"') else selector
+                )
+                return current[key_value]
+            if isinstance(current, list) and selector.isdecimal():
+                return current[int(selector)]
+        except (KeyError, IndexError, ValueError, TypeError):
+            return Unknown("unresolved_local_selector")
+        return Unknown("invalid_local_selector")
+
+    def _parse_local_expression(self, text: str) -> tuple[str, list[str]] | None:
+        match = _LOCAL_START.match(text)
+        if match is None:
+            return None
+        selectors: list[str] = []
+        position = match.end()
+        while position < len(text):
+            selector = _SELECTOR.match(text, position)
+            if selector is None:
+                return None
+            selectors.append(selector.group(1) or selector.group(2))
+            position = selector.end()
+        return match.group(1), selectors
+
+    def _step_local_raw(
+        self,
+        current: Expression,
+        module: Path | None,
+        active: set[tuple[Path | None, str]],
+        resource: Resource | DataSource | None,
+    ):
+        parsed = self._parse_local_expression(current.text.strip())
+        if parsed is None:
+            return current, True
+        name, selectors = parsed
+        key = (module, name)
+        if key in active:
+            return Unknown("local_cycle"), True
+        bindings = self._locals.get(module, {})
+        if name not in bindings:
+            return Unknown("unresolved_local"), True
+        active.add(key)
+        value = bindings[name]
+        for selector in selectors:
+            value = self._apply_local_selector(value, selector, resource)
+            if isinstance(value, Unknown):
+                return value, True
+        return value, False
+
+    def lookup_local_raw(
+        self, value, resource: Resource | DataSource | None = None
+    ):
+        """Follow module-local references without rejecting expression leaves."""
+        module = resource.module if resource is not None else None
+        if module is None and len(self._locals) == 1:
+            module = next(iter(self._locals))
+        if not self._discovery_complete or module in self._incomplete_modules:
+            return Unknown("incomplete_module")
+        active: set[tuple[Path | None, str]] = set()
+        current = value
+        for _ in range(MAX_DEPTH):
+            if not isinstance(current, Expression):
+                return current
+            current, done = self._step_local_raw(current, module, active, resource)
+            if done:
+                return current
+        return Unknown("resolution_budget")
+
+    def instance_status(self, resource: Resource | DataSource) -> str:
         if not self._discovery_complete or resource.module in self._incomplete_modules:
             return "unknown"
         attrs = resource.attributes
@@ -182,7 +273,7 @@ class Project:
             return "present" if items else "absent"
         return "present"
 
-    def aws_provider_status(self, resource: Resource) -> bool | None:
+    def aws_provider_status(self, resource: Resource | DataSource) -> bool | None:
         if not self._discovery_complete or resource.module in self._incomplete_modules:
             return None
         raw = resource.attributes.get("provider")
@@ -373,7 +464,7 @@ def _template(value, *, native=False):
     if _INTERPOLATION.search(value):
         if not native and value.startswith("${") and value.endswith("}"):
             return Expression(value[2:-1].strip())
-        return Unknown("string_template")
+        return Unknown("string_template", raw=value if len(value) <= 4096 else None)
     return value.replace("$${", "${").replace("%%{", "%{")
 
 
@@ -488,7 +579,7 @@ def _json_block_locations(text):
                 child_path = (*path, key)
                 if (
                     len(child_path) == 3
-                    and child_path[0] == "resource"
+                    and child_path[0] in ("resource", "data")
                     or len(child_path) == 2
                     and child_path[0] == "module"
                 ):
@@ -530,21 +621,21 @@ def _json_blocks(text):
             raise ValueError("Unsupported Terraform JSON block shape")
         if kind in ("locals", "terraform"):
             blocks.append((kind, [], _normalize(values), 1))
-        elif kind == "resource":
+        elif kind in ("resource", "data"):
             for resource_type, resources in values.items():
                 if not isinstance(resources, dict):
-                    raise ValueError("Terraform JSON resources must be objects")
+                    raise ValueError(f"Terraform JSON {kind}s must be objects")
                 for name, attrs in resources.items():
                     if not isinstance(attrs, dict):
                         raise ValueError(
-                            "Terraform JSON resource body must be an object"
+                            f"Terraform JSON {kind} body must be an object"
                         )
                     blocks.append(
                         (
                             kind,
                             [resource_type, name],
                             _normalize(attrs),
-                            locations.get(("resource", resource_type, name), 1),
+                            locations.get((kind, resource_type, name), 1),
                         )
                     )
         else:
@@ -557,6 +648,41 @@ def _json_blocks(text):
                     for body in bodies
                 )
     return blocks
+
+
+def _record_data_source(
+    project: Project,
+    path: Path,
+    module: Path,
+    *,
+    labels: list[str],
+    attrs: dict[str, Any],
+    line: int,
+    data_addresses: set[tuple[Path, str, str]],
+) -> None:
+    if len(labels) != 2 or any(not _IDENTIFIER.fullmatch(label) for label in labels):
+        _error(
+            project,
+            path,
+            "terraform_parse_error",
+            "Invalid Terraform data source labels",
+            line,
+        )
+        return
+    address = (module, labels[0], labels[1])
+    if address in data_addresses:
+        _error(
+            project,
+            path,
+            "terraform_duplicate_data_source",
+            "Duplicate Terraform data source address",
+            line,
+        )
+        return
+    data_addresses.add(address)
+    project.data_sources.append(
+        DataSource(labels[0], labels[1], str(path), line, attrs, module)
+    )
 
 
 def load_project(root, *, changed_files=None, scan_paths=None, exclude_folders=None):
@@ -593,6 +719,7 @@ def load_project(root, *, changed_files=None, scan_paths=None, exclude_folders=N
     project.coverage["files_discovered"] = len(paths)
     project.coverage["modules"] = len({path.parent for path in paths})
     addresses = set()
+    data_addresses: set[tuple[Path, str, str]] = set()
     total_bytes = 0
     for path in paths:
         module = path.parent
@@ -722,6 +849,16 @@ def load_project(root, *, changed_files=None, scan_paths=None, exclude_folders=N
                 addresses.add(address)
                 project.resources.append(
                     Resource(labels[0], labels[1], str(path), line, attrs, module)
+                )
+            elif kind == "data":
+                _record_data_source(
+                    project,
+                    path,
+                    module,
+                    labels=labels,
+                    attrs=attrs,
+                    line=line,
+                    data_addresses=data_addresses,
                 )
             elif kind == "locals":
                 for name, value in attrs.items():

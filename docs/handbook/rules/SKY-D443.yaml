@@ -1,0 +1,137 @@
+id: SKY-D443
+title: Terraform AWS ECS task definition uses privileged container, host PID, or plaintext secret
+family: infrastructure
+severity: HIGH
+languages: [Terraform]
+gate:
+  full: counted
+  note: >-
+    Reported under security (`danger`). It counts toward `max_high` and
+    `max_security`; the rule never reports CRITICAL.
+
+what_it_is: >-
+  An `aws_ecs_task_definition` describes the containers, host namespaces,
+  volumes and environment variables launched on Amazon ECS. SKY-D443 reports
+  task definitions that set `pid_mode = "host"`, run a container with
+  `privileged = true`, add dangerous Linux capabilities (`SYS_ADMIN`,
+  `NET_ADMIN`, `SYS_PTRACE`, `DAC_OVERRIDE`, `SYS_MODULE`, `ALL`), mount a
+  sensitive host path (such as `/`, `/etc`, `/proc`, `/sys` or
+  `/var/run/docker.sock`) or place a literal secret in `environment` instead
+  of `secrets[].valueFrom`.
+
+why_it_matters: >-
+  Privileged containers, host PID sharing and Docker socket mounts allow
+  trivial container escape onto the underlying EC2 host. Plaintext secrets in
+  `environment` are stored in cleartext inside Terraform state, ECS task
+  definition revisions and the AWS console.
+
+flagged_example:
+  language: terraform
+  filename: main.tf
+  expect_line: 1
+  code: |
+    resource "aws_ecs_task_definition" "api" {
+      family = "api"
+      container_definitions = jsonencode([
+        {
+          name       = "api"
+          image      = "123456789012.dkr.ecr.us-east-1.amazonaws.com/api:1.0.0"
+          privileged = true
+          environment = [
+            { name = "DB_PASSWORD", value = "s3cr3t-prod-pass!" }
+          ]
+        }
+      ])
+    }
+
+not_flagged_example:
+  language: terraform
+  filename: main.tf
+  code: |
+    resource "aws_ecs_task_definition" "api" {
+      family = "api"
+      container_definitions = jsonencode([
+        {
+          name       = "api"
+          image      = "123456789012.dkr.ecr.us-east-1.amazonaws.com/api:1.0.0"
+          privileged = false
+          secrets = [
+            {
+              name      = "DB_PASSWORD"
+              valueFrom = "arn:aws:secretsmanager:us-east-1:123456789012:secret:db"
+            }
+          ]
+        }
+      ])
+    }
+  why: >-
+    The container runs non-privileged and pulls its database password from AWS
+    Secrets Manager via `secrets`.
+
+how_skylos_decides:
+  - >-
+    Runs with `--danger` (or `-a`) on `aws_ecs_task_definition` resources in
+    `.tf` and `.tf.json` files.
+  - >-
+    Resolves `container_definitions` from literal JSON strings,
+    `jsonencode([...])` and module-local `local.*` bindings, and links
+    `volume` `host_path` declarations to container `mountPoints`.
+  - >-
+    Skips obvious placeholders (`changeme`, `example`, `test`) and reference
+    names (`*_ARN`, `*_FILE`, `*_NAME`, `*_PATH`, `*_URL`) in `environment`,
+    and marks unresolved variable values unknown rather than reporting them.
+  - >-
+    Reports HIGH on the `aws_ecs_task_definition` line.
+
+source_refs:
+  - path: skylos/rules/config/terraform/ecs_task.py
+    symbol: "def _evaluate_ecs_task("
+  - path: skylos/rules/config/terraform/ecs_task.py
+    symbol: "def _inspect_ecs_container("
+
+fix:
+  explanation: >-
+    Remove `privileged`, `pid_mode = "host"`, dangerous Linux capabilities and
+    sensitive host mounts, and move credentials from `environment` to
+    `secrets` backed by AWS Secrets Manager or SSM Parameter Store.
+  filename: main.tf
+  language: terraform
+  code: |
+    resource "aws_ecs_task_definition" "api" {
+      family = "api"
+      container_definitions = jsonencode([
+        {
+          name       = "api"
+          image      = "123456789012.dkr.ecr.us-east-1.amazonaws.com/api:1.0.0"
+          privileged = false
+          secrets = [
+            {
+              name      = "DB_PASSWORD"
+              valueFrom = "arn:aws:secretsmanager:us-east-1:123456789012:secret:db"
+            }
+          ]
+        }
+      ])
+    }
+
+false_alarms_and_suppression:
+  misfires:
+    - >-
+      `container_definitions` built with `templatefile(...)` or `file(...)`
+      remain unknown (unless `pid_mode = "host"` is declared at the task
+      level).
+  suppress:
+    - check: {kind: inline, expect: reported}
+      text: >-
+        Terraform rules read no inline marker: `# skylos: ignore[SKY-D443]` on
+        the resource line does not hide the finding.
+    - check: config
+      text: >-
+        `[tool.skylos] ignore = ["SKY-D443"]` turns the rule off for the
+        project.
+    - check: baseline
+      text: >-
+        A baseline (`skylos baseline .`, then `--baseline`) accepts existing
+        declarations and reports new ones.
+
+related: [SKY-D409, SKY-D410, SKY-D411, SKY-D343]

@@ -1,0 +1,165 @@
+id: SKY-D439
+title: Terraform AWS IAM role trust policy allows public or unscoped OIDC assumption
+family: infrastructure
+severity: HIGH
+languages: [Terraform]
+gate:
+  full: counted
+  note: >-
+    Reported under security (`danger`). It counts toward `max_high` and
+    `max_security`; the rule never reports CRITICAL.
+
+what_it_is: >-
+  An IAM role's `assume_role_policy` decides who can exchange credentials to
+  become that role. SKY-D439 reports a Terraform `aws_iam_role` whose trust
+  policy unconditionally allows `Principal = "*"` (or `NotPrincipal`), or
+  allows `sts:AssumeRoleWithWebIdentity` from an OIDC provider without a
+  subject (`:sub`) restriction or with a cross-repository, organization-wide,
+  prefix-confused or `ForAllValues`/`IfExists` unguarded wildcard subject.
+
+why_it_matters: >-
+  An OIDC trust policy that checks only `aud = "sts.amazonaws.com"` or uses
+  `repo:org/*` lets any untrusted repository on GitHub (or any pod in an EKS
+  cluster) mint a token and assume your AWS role directly.
+
+flagged_example:
+  language: terraform
+  filename: main.tf
+  expect_line: 7
+  code: |
+    resource "aws_iam_openid_connect_provider" "github" {
+      url             = "https://token.actions.githubusercontent.com"
+      client_id_list  = ["sts.amazonaws.com"]
+      thumbprint_list = ["6938fd4d98bab03faadb97b34396831e3780aea1"]
+    }
+
+    resource "aws_iam_role" "ci" {
+      name = "github-ci"
+      assume_role_policy = jsonencode({
+        Version = "2012-10-17"
+        Statement = [{
+          Effect    = "Allow"
+          Action    = "sts:AssumeRoleWithWebIdentity"
+          Principal = { Federated = aws_iam_openid_connect_provider.github.arn }
+          Condition = {
+            StringEquals = {
+              "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+            }
+          }
+        }]
+      })
+    }
+
+not_flagged_example:
+  language: terraform
+  filename: main.tf
+  code: |
+    resource "aws_iam_openid_connect_provider" "github" {
+      url             = "https://token.actions.githubusercontent.com"
+      client_id_list  = ["sts.amazonaws.com"]
+      thumbprint_list = ["6938fd4d98bab03faadb97b34396831e3780aea1"]
+    }
+
+    resource "aws_iam_role" "ci" {
+      name = "github-ci"
+      assume_role_policy = jsonencode({
+        Version = "2012-10-17"
+        Statement = [{
+          Effect    = "Allow"
+          Action    = "sts:AssumeRoleWithWebIdentity"
+          Principal = { Federated = aws_iam_openid_connect_provider.github.arn }
+          Condition = {
+            StringEquals = {
+              "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+              "token.actions.githubusercontent.com:sub" = (
+                "repo:acme/app:ref:refs/heads/main"
+              )
+            }
+          }
+        }]
+      })
+    }
+  why: >-
+    Both the audience and the exact repository and branch subject are locked
+    with `StringEquals`.
+
+how_skylos_decides:
+  - >-
+    Runs with `--danger` (or `-a`) on `aws_iam_role` resources in `.tf` and
+    `.tf.json` files.
+  - >-
+    Resolves `assume_role_policy` from JSON strings, `jsonencode(...)`, local
+    values and `data "aws_iam_policy_document"` blocks, and links
+    `aws_iam_openid_connect_provider.<name>.arn` references to their declared
+    provider URL in the same module.
+  - >-
+    Reports unconditional wildcard `Principal` / `NotPrincipal`, missing
+    `<provider>:sub` claims, cross-repo or prefix-confused `StringLike`
+    wildcards (such as `repo:org/*` or `repo:org/app*`), and `ForAllValues` or
+    `IfExists` operators lacking a `Null: { key: "false" }` guard.
+  - >-
+    Reports HIGH on the `aws_iam_role` line.
+
+source_refs:
+  - path: skylos/rules/config/terraform/iam_trust.py
+    symbol: "def _evaluate_trust_policy("
+  - path: skylos/rules/config/terraform/iam_trust.py
+    symbol: "def _evaluate_oidc_host_condition("
+  - path: skylos/rules/config/terraform/iam_trust.py
+    symbol: "def _github_sub_pattern_risk("
+
+fix:
+  explanation: >-
+    Restrict the trust policy `Principal` to known accounts or providers, and
+    pin OIDC `:sub` with `StringEquals` to a specific repository and branch or
+    deployment environment.
+  filename: main.tf
+  language: terraform
+  code: |
+    locals {
+      oidc = "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com"
+    }
+    resource "aws_iam_role" "ci" {
+      name = "github-ci"
+      assume_role_policy = jsonencode({
+        Version = "2012-10-17"
+        Statement = [{
+          Effect    = "Allow"
+          Action    = "sts:AssumeRoleWithWebIdentity"
+          Principal = { Federated = local.oidc }
+          Condition = {
+            StringEquals = {
+              "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+              "token.actions.githubusercontent.com:sub" = (
+                "repo:acme/app:environment:production"
+              )
+            }
+          }
+        }]
+      })
+    }
+
+false_alarms_and_suppression:
+  misfires:
+    - >-
+      A single-repository wildcard `repo:org/app:*` is not flagged by SKY-D439
+      alone; SKY-D440 reports it when a GitHub Actions workflow in the
+      repository actually assumes the role on an untrusted trigger.
+    - >-
+      Trust policies using explicit `Deny` statements or unresolved variables
+      stay unknown rather than flagging.
+  suppress:
+    - check: {kind: inline, expect: reported}
+      text: >-
+        Terraform rules read no inline marker: `# skylos: ignore[SKY-D439]` on
+        the resource line does not hide the finding.
+    - check: config
+      text: >-
+        `[tool.skylos] ignore = ["SKY-D439"]` turns the rule off for the
+        project.
+    - check: baseline
+      text: >-
+        A baseline (`skylos baseline .`, then `--baseline`) accepts existing
+        declarations and reports new ones.
+
+related: [SKY-D438, SKY-D440]

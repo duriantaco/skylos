@@ -1,0 +1,109 @@
+id: SKY-D441
+title: Terraform AWS resource grants unauthenticated or public wildcard access
+family: infrastructure
+severity: HIGH
+languages: [Terraform]
+gate:
+  full: counted
+  note: >-
+    Reported under security (`danger`). It counts toward `max_high` and
+    `max_security`; the rule never reports CRITICAL.
+
+what_it_is: >-
+  Resource policies and Lambda Function URLs decide who outside your account
+  can reach cloud resources directly. SKY-D441 reports Terraform declarations
+  that expose AWS serverless functions, KMS keys, Secrets Manager secrets, SQS
+  queues, SNS topics or ECR repositories without authentication:
+  `aws_lambda_function_url` with `authorization_type = "NONE"`,
+  `aws_lambda_permission` with unscoped `principal = "*"`, or resource
+  policies granting an unconditional `Allow` to `Principal = "*"` (or
+  `NotPrincipal`).
+
+why_it_matters: >-
+  Unauthenticated Lambda URLs and wildcard resource policies let anyone on the
+  internet or in any AWS account invoke functions, decrypt KMS data, read
+  secrets, pull/push container images or inject queue messages.
+
+flagged_example:
+  language: terraform
+  filename: main.tf
+  expect_line: 1
+  code: |
+    resource "aws_lambda_function_url" "webhook" {
+      function_name      = "billing-webhook"
+      authorization_type = "NONE"
+    }
+
+not_flagged_example:
+  language: terraform
+  filename: main.tf
+  code: |
+    resource "aws_lambda_function_url" "webhook" {
+      function_name      = "billing-webhook"
+      authorization_type = "AWS_IAM"
+    }
+  why: >-
+    `AWS_IAM` requires SigV4-authenticated callers instead of allowing
+    unauthenticated public requests.
+
+how_skylos_decides:
+  - >-
+    Runs with `--danger` (or `-a`) on `.tf` and `.tf.json` files.
+  - >-
+    Checks `aws_lambda_function_url`, `aws_lambda_permission`, `aws_kms_key`,
+    `aws_kms_key_policy`, `aws_sqs_queue_policy`, `aws_sns_topic_policy`,
+    `aws_ecr_repository_policy` and `aws_secretsmanager_secret_policy`.
+  - >-
+    Resolves JSON strings, `jsonencode(...)`, local values and
+    `data "aws_iam_policy_document"` blocks.
+  - >-
+    Statements with a non-empty `Condition` or an explicit `Deny`, and Lambda
+    permissions scoped by `source_arn`, `source_account` or
+    `principal_org_id`, are not flagged.
+  - >-
+    Reports HIGH on the `resource` line.
+
+source_refs:
+  - path: skylos/rules/config/terraform/cloud_exposure.py
+    symbol: "def _evaluate_public_exposure("
+  - path: skylos/rules/config/terraform/cloud_exposure.py
+    symbol: "def _evaluate_resource_policy("
+
+fix:
+  explanation: >-
+    Require `AWS_IAM` on Lambda Function URLs, scope `aws_lambda_permission`
+    to the calling service and source ARN/account, and replace wildcard
+    principals in KMS, SQS, SNS, ECR and Secrets Manager policies with exact
+    account or role ARNs.
+  filename: main.tf
+  language: terraform
+  code: |
+    resource "aws_lambda_function_url" "webhook" {
+      function_name      = "billing-webhook"
+      authorization_type = "AWS_IAM"
+    }
+
+false_alarms_and_suppression:
+  misfires:
+    - >-
+      An intentionally public webhook Lambda URL (for example one that
+      verifies HMAC signatures inside the handler) still triggers SKY-D441 and
+      should be recorded in a baseline or ignored.
+    - >-
+      Resource policies with any `Condition` or an explicit `Deny` stay
+      unknown rather than flagging.
+  suppress:
+    - check: {kind: inline, expect: reported}
+      text: >-
+        Terraform rules read no inline marker: `# skylos: ignore[SKY-D441]` on
+        the resource line does not hide the finding.
+    - check: config
+      text: >-
+        `[tool.skylos] ignore = ["SKY-D441"]` turns the rule off for the
+        project.
+    - check: baseline
+      text: >-
+        A baseline (`skylos baseline .`, then `--baseline`) accepts existing
+        declarations and reports new ones.
+
+related: [SKY-D403, SKY-D438, SKY-D439]
