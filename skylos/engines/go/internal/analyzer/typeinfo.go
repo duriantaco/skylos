@@ -475,19 +475,38 @@ func (a *Analyzer) packageOf(expr ast.Expr, ft *funcTaint) (string, bool) {
 	return importPath, ok
 }
 
+// typeLookup answers one resolveType call. Generated code assigns a name
+// hundreds of times, each value using the name again, so every name is resolved
+// once per depth.
+type typeLookup struct {
+	*Analyzer
+	ft    *funcTaint
+	names map[nameAtDepth]typeRef
+}
+
+type nameAtDepth struct {
+	name  string
+	depth int
+}
+
 // resolveType resolves the type of an expression, or returns an unknown ref.
 func (a *Analyzer) resolveType(expr ast.Expr, ft *funcTaint, depth int) typeRef {
+	lookup := typeLookup{Analyzer: a, ft: ft, names: map[nameAtDepth]typeRef{}}
+	return lookup.expression(expr, depth)
+}
+
+func (a *typeLookup) expression(expr ast.Expr, depth int) typeRef {
 	if depth > 8 || expr == nil {
 		return typeRef{}
 	}
 	switch e := expr.(type) {
 	case *ast.ParenExpr:
-		return a.resolveType(e.X, ft, depth+1)
+		return a.expression(e.X, depth+1)
 	case *ast.StarExpr:
-		return a.resolveType(e.X, ft, depth+1)
+		return a.expression(e.X, depth+1)
 	case *ast.UnaryExpr:
 		if e.Op == token.AND {
-			return a.resolveType(e.X, ft, depth+1)
+			return a.expression(e.X, depth+1)
 		}
 	case *ast.BasicLit:
 		if e.Kind == token.STRING {
@@ -495,11 +514,11 @@ func (a *Analyzer) resolveType(expr ast.Expr, ft *funcTaint, depth int) typeRef 
 		}
 	case *ast.BinaryExpr:
 		if e.Op == token.ADD {
-			left := a.resolveType(e.X, ft, depth+1)
+			left := a.expression(e.X, depth+1)
 			if left == builtinString {
 				return left
 			}
-			if right := a.resolveType(e.Y, ft, depth+1); right == builtinString {
+			if right := a.expression(e.Y, depth+1); right == builtinString {
 				return right
 			}
 		}
@@ -510,38 +529,24 @@ func (a *Analyzer) resolveType(expr ast.Expr, ft *funcTaint, depth int) typeRef 
 			return a.sourceTypeRef(e.Type)
 		}
 	case *ast.Ident:
-		if t, ok := ft.declTypes[e.Name]; ok {
-			return a.sourceTypeRef(t)
+		at := nameAtDepth{e.Name, depth}
+		ref, seen := a.names[at]
+		if !seen {
+			ref = a.name(e.Name, depth)
+			a.names[at] = ref
 		}
-		for _, value := range ft.defs[e.Name] {
-			if value == nil {
-				continue
-			}
-			if ref := a.resolveType(value, ft, depth+1); ref.known() {
-				return ref
-			}
-		}
-		for _, value := range ft.multiDefs[e.Name] {
-			if ref := a.resolveType(value, ft, depth+1); ref.known() {
-				return ref
-			}
-		}
-		if a.facts != nil {
-			if ref, ok := a.facts.vars[e.Name]; ok {
-				return ref
-			}
-		}
+		return ref
 	case *ast.SelectorExpr:
-		if importPath, ok := a.packageOf(e.X, ft); ok {
+		if importPath, ok := a.packageOf(e.X, a.ft); ok {
 			if importPath == "net/http" && e.Sel.Name == "DefaultClient" {
 				return typeRef{pkg: "net/http", name: "Client"}
 			}
 			return typeRef{}
 		}
-		if ref, ok := a.inlineStructField(e, ft); ok {
+		if ref, ok := a.inlineStructField(e, a.ft); ok {
 			return ref
 		}
-		owner := a.resolveType(e.X, ft, depth+1)
+		owner := a.expression(e.X, depth+1)
 		if !owner.known() {
 			return typeRef{}
 		}
@@ -563,7 +568,32 @@ func (a *Analyzer) resolveType(expr ast.Expr, ft *funcTaint, depth int) typeRef 
 			return typeRef{pkg: "net/url", name: "URL"}
 		}
 	case *ast.CallExpr:
-		return a.callResultType(e, ft, depth)
+		return a.callResult(e, depth)
+	}
+	return typeRef{}
+}
+
+func (a *typeLookup) name(name string, depth int) typeRef {
+	if t, ok := a.ft.declTypes[name]; ok {
+		return a.sourceTypeRef(t)
+	}
+	for _, value := range a.ft.defs[name] {
+		if value == nil {
+			continue
+		}
+		if ref := a.expression(value, depth+1); ref.known() {
+			return ref
+		}
+	}
+	for _, value := range a.ft.multiDefs[name] {
+		if ref := a.expression(value, depth+1); ref.known() {
+			return ref
+		}
+	}
+	if a.facts != nil {
+		if ref, ok := a.facts.vars[name]; ok {
+			return ref
+		}
 	}
 	return typeRef{}
 }
@@ -593,7 +623,7 @@ func (a *Analyzer) inlineStructField(sel *ast.SelectorExpr, ft *funcTaint) (type
 	return typeRef{}, true
 }
 
-func (a *Analyzer) callResultType(call *ast.CallExpr, ft *funcTaint, depth int) typeRef {
+func (a *typeLookup) callResult(call *ast.CallExpr, depth int) typeRef {
 	switch fun := call.Fun.(type) {
 	case *ast.Ident:
 		switch fun.Name {
@@ -617,7 +647,7 @@ func (a *Analyzer) callResultType(call *ast.CallExpr, ft *funcTaint, depth int) 
 	case *ast.ArrayType:
 		return typeOfExpr(fun, a.imports)
 	case *ast.SelectorExpr:
-		if importPath, ok := a.packageOf(fun.X, ft); ok {
+		if importPath, ok := a.packageOf(fun.X, a.ft); ok {
 			switch {
 			case importPath == "fmt" && strings.HasPrefix(fun.Sel.Name, "Sprint"):
 				return builtinString
@@ -630,7 +660,7 @@ func (a *Analyzer) callResultType(call *ast.CallExpr, ft *funcTaint, depth int) 
 			}
 			return constructorType(importPath, fun.Sel.Name)
 		}
-		recv := a.resolveType(fun.X, ft, depth+1)
+		recv := a.expression(fun.X, depth+1)
 		if !recv.known() {
 			return typeRef{}
 		}

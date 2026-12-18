@@ -96,6 +96,9 @@ and confidence conservative.
 
 ## Precision Policy
 
+Every fix must be generic. Never tune a rule for one repository, benchmark or
+score, and compare old and new output on projects the fix was not made from.
+
 Treat false positives as serious regressions. A scanner that users cannot trust
 will be ignored.
 

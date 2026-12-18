@@ -33,6 +33,26 @@ Notes:
 - Do not add narration comments (`# Phase N`, commented-out code, restating the
   next line) or comments that excuse weakened tests or "temporary" loopholes.
 
+## Every Fix Must Be Generic
+
+Never tune Skylos for one repository, one benchmark or one score. This applies
+to every rule, language and agent, including subagents.
+
+- Fix the cause, stated as a fact about the language, framework or tool. If the
+  fix needs a repository, project, author, file or symbol name, or a word list
+  taken from a studied repository, it is not a fix.
+- Write tests with your own made-up code: one case that must be reported, and a
+  close twin that must not.
+- Before keeping a fix, compare old and new output on real projects it was not
+  made from and read every finding that changed. Finding more counts only when
+  the new findings are right: no new false positive, no finding lost.
+- Passing tests are not proof, because the author of a fix writes them. Let
+  someone else try to break a dead-code fix with small programs that really run.
+  Code that ran but is reported is a false positive: close the cause for every
+  program, or drop the fix.
+- A benchmark score never decides whether a fix stays. A repository someone
+  studied is never blind again.
+
 ## Use
 
 ```bash

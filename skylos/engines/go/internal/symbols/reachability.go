@@ -66,11 +66,10 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 		packages[key] = append(packages[key], file)
 	}
 	defsByFile := map[string][]*Def{}
-	allNames := map[string]bool{}
+	allNames := newDeclaredNames(result.Defs)
 	for i := range result.Defs {
 		def := &result.Defs[i]
 		defsByFile[def.File] = append(defsByFile[def.File], def)
-		allNames[def.Name] = true
 	}
 
 	preciseFiles := map[string]bool{}
@@ -245,7 +244,7 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 			if pkgPrefix != "" {
 				simpleRef = pkgPrefix + "." + fieldSimple
 			}
-			if !allNames[simpleRef] {
+			if !allNames.all[simpleRef] {
 				unreachableFieldRefs[simpleRef] = true
 			}
 		}
@@ -258,7 +257,7 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 				continue
 			}
 			refs = append(refs, ref)
-			if allNames[ref.Name] && !(looseFiles[ref.File] && loose.governs(loose.defs[ref.Name])) {
+			if allNames.all[ref.Name] && !(looseFiles[ref.File] && loose.governs(loose.defs[ref.Name])) {
 				globalRoots[ref.Name] = true
 			}
 		}
@@ -308,7 +307,7 @@ func markFunctionReachability(result *Result, files []reachabilityFile, fset *to
 	result.Defs = append(result.Defs, fieldDefs...)
 }
 
-func analyzePackageReachability(pkgKey string, defsByFile map[string][]*Def, files []reachabilityFile, fset *token.FileSet, modulePath string, importer types.Importer, allNames map[string]bool) *pkgReachability {
+func analyzePackageReachability(pkgKey string, defsByFile map[string][]*Def, files []reachabilityFile, fset *token.FileSet, modulePath string, importer types.Importer, allNames *declaredNames) *pkgReachability {
 	pr := &pkgReachability{pkgKey: pkgKey, files: files}
 	if len(files) == 0 {
 		return pr
@@ -351,26 +350,30 @@ func analyzePackageReachability(pkgKey string, defsByFile map[string][]*Def, fil
 
 // graphObjectName is the graph's name for a package-level object or method of
 // the checked package or of any other package in the tree.
-func graphObjectName(object types.Object, checked *types.Package, pkgDir, modulePath string, names map[string]bool, importer types.Importer) string {
+func graphObjectName(object types.Object, checked *types.Package, pkgDir, modulePath string, names *declaredNames, importer types.Importer) string {
 	if fn, ok := object.(*types.Func); ok {
 		object = fn.Origin()
 	}
 	if object == nil || object.Pkg() == nil || object.Pkg() != checked {
 		return projectObjectName(object, modulePath, names, importer)
 	}
-	name := ""
-	if _, receiver := receiverNameFromMethod(object); receiver != "" {
-		name = qname(pkgDir, receiver, object.Name())
-	} else if object.Parent() == checked.Scope() {
-		name = qname(pkgDir, object.Name())
+	return declaredName(object, pkgDir, names)
+}
+
+func declaredName(object types.Object, pkgDir string, names *declaredNames) string {
+	if fn, ok := object.(*types.Func); ok && fn.Type().(*types.Signature).Recv() != nil {
+		return methodName(fn, pkgDir, names)
 	}
-	if names[name] {
+	if object.Parent() != object.Pkg().Scope() {
+		return ""
+	}
+	if name := qname(pkgDir, object.Name()); names.all[name] {
 		return name
 	}
 	return ""
 }
 
-func newTypeScope(check packageCheck, pkgDir, modulePath string, importer types.Importer, names map[string]bool) typeScope {
+func newTypeScope(check packageCheck, pkgDir, modulePath string, importer types.Importer, names *declaredNames) typeScope {
 	return typeScope{
 		name: func(object types.Object) string {
 			return graphObjectName(object, check.pkg, pkgDir, modulePath, names, importer)
@@ -451,7 +454,7 @@ func declaredInTest(object types.Object, files []reachabilityFile) bool {
 }
 
 // prove builds the call graph of files whose every name and type is known.
-func (pr *pkgReachability) prove(check packageCheck, defs map[string]*Def, fset *token.FileSet, modulePath string, importer types.Importer, allNames map[string]bool) {
+func (pr *pkgReachability) prove(check packageCheck, defs map[string]*Def, fset *token.FileSet, modulePath string, importer types.Importer, allNames *declaredNames) {
 	files, info, checkedPkg := check.files, check.info, check.pkg
 	pkgKey := pr.pkgKey
 	pr.files, pr.defs, pr.check = files, defs, check
@@ -511,7 +514,7 @@ func (pr *pkgReachability) prove(check packageCheck, defs map[string]*Def, fset 
 					roots[qname(file.pkgDir, fields[1])] = true
 				}
 				if len(fields) >= 3 && fields[0] == "//go:linkname" {
-					for name := range allNames {
+					for name := range allNames.all {
 						if simpleName(name) == simpleName(fields[2]) {
 							roots[name] = true
 						}
@@ -647,7 +650,7 @@ func addInterfaceFallbackRoots(packages []*pkgReachability, roots map[string]boo
 	}
 }
 
-func projectObjectName(object types.Object, modulePath string, names map[string]bool, importer types.Importer) string {
+func projectObjectName(object types.Object, modulePath string, names *declaredNames, importer types.Importer) string {
 	if object == nil || object.Pkg() == nil {
 		return ""
 	}
@@ -655,16 +658,7 @@ func projectObjectName(object types.Object, modulePath string, names map[string]
 	if dir == "" {
 		return ""
 	}
-	name := ""
-	if _, receiver := receiverNameFromMethod(object); receiver != "" {
-		name = qname(dir, receiver, object.Name())
-	} else if object.Parent() == object.Pkg().Scope() {
-		name = qname(dir, object.Name())
-	}
-	if names[name] {
-		return name
-	}
-	return ""
+	return declaredName(object, dir, names)
 }
 
 func projectDirectory(pkgPath, modulePath string, importer types.Importer) string {
