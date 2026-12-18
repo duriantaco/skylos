@@ -534,7 +534,7 @@ def test_doctest_and_dynamic_eval_strings_still_keep_targets_live(tmp_path):
     assert "app.EvalTarget.dynamic_method" not in unused_fns
 
 
-def test_plain_class_allows_annotations_object_base_and_benign_decorators(tmp_path):
+def test_plain_class_allows_annotations_and_object_base(tmp_path):
     _write(
         tmp_path,
         "app.py",
@@ -543,16 +543,8 @@ def test_plain_class_allows_annotations_object_base_and_benign_decorators(tmp_pa
             limit: int
             label: str = "default"
 
-            @staticmethod
-            def normalize(raw):
-                return raw.strip()
-
-            @property
-            def summary(self):
-                return self.label
-
             def run(self):
-                return self.summary
+                return self.label
 
             def dead_a(self):
                 return self.dead_b()
@@ -568,7 +560,6 @@ def test_plain_class_allows_annotations_object_base_and_benign_decorators(tmp_pa
     unused_fns = _names(result, "unused_functions")
     assert {"app.TypedService.dead_a", "app.TypedService.dead_b"} <= unused_fns
     assert "app.TypedService.run" not in unused_fns
-    assert "app.TypedService.summary" not in unused_fns
 
 
 def test_classmethod_escape_and_staticmethod_foreign_receiver_stay_live(tmp_path):

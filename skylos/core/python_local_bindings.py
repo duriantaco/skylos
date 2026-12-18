@@ -17,7 +17,16 @@ from skylos.core.safe_cache_io import read_text_no_symlink
 
 _MAX_SOURCE_BYTES = 2_000_000
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef)
-_NAMESPACE_READERS = {"globals", "vars", "locals", "eval", "exec", "__import__"}
+_NAMESPACE_READERS = {
+    "__doc__",
+    "__import__",
+    "dir",
+    "eval",
+    "exec",
+    "globals",
+    "locals",
+    "vars",
+}
 
 
 @dataclass
@@ -27,6 +36,15 @@ class _FunctionNames:
     outer: set[str] = field(default_factory=set)
     bound: set[tuple[str, int]] = field(default_factory=set)
     read: dict[str, set[int]] = field(default_factory=dict)
+
+
+def _is_dynamic_namespace_node(node: ast.AST) -> bool:
+    if isinstance(node, ast.Attribute) and node.attr == "__dict__":
+        return True
+    if isinstance(node, ast.Call):
+        name = getattr(node.func, "attr", getattr(node.func, "id", None))
+        return name == "Fire" and not node.args and not node.keywords
+    return False
 
 
 class _PythonSource:
@@ -72,7 +90,7 @@ class _PythonSource:
         """Every bare-name read, or None when the namespace is read dynamically."""
         reads: dict[str, set[int]] = {}
         for node in ast.walk(self.tree):
-            if isinstance(node, ast.Attribute) and node.attr == "__dict__":
+            if _is_dynamic_namespace_node(node):
                 return None
             if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
                 reads.setdefault(node.target.id, set()).add(node.lineno)

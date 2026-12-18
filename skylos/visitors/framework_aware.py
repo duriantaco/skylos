@@ -323,8 +323,6 @@ _EXACT_WEB_CBV_BASES = frozenset(
         "modelviewset",
         "readonlymodelviewset",
         "methodview",
-        "httpendpoint",
-        "websocketendpoint",
         "httpmethodview",
         "requesthandler",
         "basehttprequesthandler",

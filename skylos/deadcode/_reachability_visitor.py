@@ -161,10 +161,6 @@ _STATIC_COMPARE_OPS = {
     ast.Is: operator.is_,
     ast.IsNot: operator.is_not,
 }
-_NON_STATIC_CONDITION_NAMES = frozenset({"TYPE_CHECKING", "__debug__"})
-_NON_STATIC_CONDITION_ATTRS = frozenset(
-    {"TYPE_CHECKING", "version_info", "platform", "name"}
-)
 
 
 def _static_compare(node: ast.Compare) -> bool | None:
@@ -1537,8 +1533,6 @@ class SourceVisitor(ast.NodeVisitor):
         self.local, scope_writes = function_receivers(
             self.index, self.module, node, self.local
         )
-        if self.owner is None and self._enclosing_class_key is not None:
-            self._bind_decorated_method_receiver(node, self._enclosing_class_key)
         self.attribute_names = self._attribute_assignments(
             node.body, {**self.attribute_names, **{name: None for name in self.local}}
         )
@@ -1564,30 +1558,6 @@ class SourceVisitor(ast.NodeVisitor):
             self.attribute_names,
             self._monkeypatch_names,
         ) = previous
-
-    def _bind_decorated_method_receiver(
-        self, node: FunctionNode, class_key: str
-    ) -> None:
-        info = self.index.classes.get(class_key)
-        if info is None or not info.decorated_methods:
-            return
-        dec_names = info.decorated_methods.get(node.lineno)
-        if not dec_names or "staticmethod" in dec_names:
-            return
-        positional = [*node.args.posonlyargs, *node.args.args]
-        if not positional:
-            return
-        receiver = positional[0].arg
-        class_name = info.node.name
-        if (
-            namespace_name(class_name, receiver)
-            in bound_names(node.body, class_name=class_name).counts
-        ):
-            return
-        if "classmethod" in dec_names:
-            self.local[receiver] = (CLASS_BINDING, class_key)
-        elif "property" in dec_names:
-            self.local[receiver] = (INSTANCE_BINDING, class_key)
 
     def _visit_function_header(self, node: FunctionNode) -> None:
         expressions = [*node.decorator_list, *default_expressions(node.args)]

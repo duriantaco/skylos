@@ -29,7 +29,6 @@ if TYPE_CHECKING:
 CLASS_BINDING = "class"
 INSTANCE_BINDING = "instance"
 RECEIVER_BINDINGS = {CLASS_BINDING, INSTANCE_BINDING}
-_BENIGN_METHOD_DECORATORS = frozenset({"staticmethod", "classmethod", "property"})
 _DYNAMIC_CLASS_DUNDERS = frozenset(
     {
         "__new__",
@@ -48,7 +47,6 @@ class ClassInfo:
     node: ast.ClassDef
     module: ModuleInfo
     methods: dict[str, str]
-    decorated_methods: dict[int, frozenset[str]] | None = None
 
 
 def _is_plain_bases(
@@ -64,24 +62,6 @@ def _is_plain_bases(
     ):
         return True
     return False
-
-
-def _benign_method_decorators(
-    statement: ast.FunctionDef | ast.AsyncFunctionDef,
-    module_counts: Counter[str] | None,
-) -> frozenset[str] | None:
-    if not statement.decorator_list:
-        return frozenset()
-    names = set()
-    for decorator in statement.decorator_list:
-        if not isinstance(decorator, ast.Name):
-            return None
-        if decorator.id not in _BENIGN_METHOD_DECORATORS:
-            return None
-        if module_counts and module_counts.get(decorator.id, 0):
-            return None
-        names.add(decorator.id)
-    return frozenset(names)
 
 
 def _is_literal_class_statement(statement: ast.stmt) -> bool:
@@ -113,9 +93,7 @@ def _plain_class(
         return False
     for statement in node.body:
         if isinstance(statement, FUNCTION_NODES):
-            if statement.name in _DYNAMIC_CLASS_DUNDERS:
-                return False
-            if _benign_method_decorators(statement, module_counts) is None:
+            if statement.decorator_list or statement.name in _DYNAMIC_CLASS_DUNDERS:
                 return False
         elif not _is_literal_class_statement(statement):
             return False
@@ -144,16 +122,10 @@ def _register_class_methods(
     class_key: str,
     locations: dict,
     members: Counter[str],
-    module_counts: Counter[str] | None,
-) -> tuple[dict[str, str], dict[int, frozenset[str]]]:
+) -> dict[str, str]:
     methods: dict[str, str] = {}
-    decorated: dict[int, frozenset[str]] = {}
     for member in node.body:
         if not isinstance(member, FUNCTION_NODES) or members[member.name] != 1:
-            continue
-        dec_names = _benign_method_decorators(member, module_counts) or frozenset()
-        if dec_names:
-            decorated[member.lineno] = dec_names
             continue
         match = locations.get((module.path, member.lineno, member.name, "method"))
         if match is None:
@@ -168,7 +140,7 @@ def _register_class_methods(
         index.initial_references[method_key] = method.references
         index.method_classes[method_key] = class_key
         module.functions[member.lineno] = method_key
-    return methods, decorated
+    return methods
 
 
 def _bind_class(
@@ -190,12 +162,10 @@ def _bind_class(
         # Python mangles private names before binding the class
         # namespace. A raw spelling can overwrite a private method.
         return
-    methods, decorated_methods = _register_class_methods(
-        index, module, node, key, locations, members, module_counts
+    methods = _register_class_methods(
+        index, module, node, key, locations, members
     )
-    index.classes[key] = ClassInfo(
-        key, definition, node, module, methods, decorated_methods
-    )
+    index.classes[key] = ClassInfo(key, definition, node, module, methods)
     index.class_locations[module.path, node.lineno] = key
     module.bindings[node.name] = (CLASS_BINDING, key)
 

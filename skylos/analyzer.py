@@ -3612,10 +3612,10 @@ class Skylos:
         dead_set: set[str],
         dead_classes: set[str],
         killed: dict[str, int],
-        caller_ref_counts: dict[str, Counter[str]],
+        caller_keys_by_def: dict[str, set[str]],
         accounted_totals: dict[str, int],
         owner_class_key_for,
-        protected_classes: set[str],
+        protected_defs: set[str],
     ) -> int:
         iterations = 0
         changed = True
@@ -3628,10 +3628,10 @@ class Skylos:
                     defn,
                     dead_set,
                     dead_classes,
-                    caller_ref_counts,
+                    caller_keys_by_def,
                     accounted_totals,
                     owner_class_key_for,
-                    protected_classes,
+                    protected_defs,
                 ):
                     continue
                 dead_set.add(key)
@@ -3642,27 +3642,59 @@ class Skylos:
                 changed = True
         return iterations
 
+    def _defs_with_unresolved_callers(self, key_for_caller) -> set[str]:
+        protected: set[str] = set()
+        for key, defn in self.defs.items():
+            callers = set(getattr(defn, "called_by", ()) or ())
+            raw_counts = getattr(defn, "called_by_counts", None)
+            if isinstance(raw_counts, dict):
+                callers.update(c for c, cnt in raw_counts.items() if cnt > 0)
+            if any(key_for_caller(c, defn) is None for c in callers):
+                protected.add(key)
+        return protected
+
+    def _peeling_caller_keys(
+        self,
+        caller_ref_counts: dict[str, Counter[str]],
+        key_for_caller,
+    ) -> dict[str, set[str]]:
+        caller_keys: dict[str, set[str]] = {}
+        for key, defn in self.defs.items():
+            counts = caller_ref_counts.get(key)
+            if not counts:
+                continue
+            keys = {ck for ck, cnt in counts.items() if cnt > 0}
+            keys.update(self._resolved_callers_for_def(defn, key_for_caller))
+            if keys:
+                caller_keys[key] = keys
+        return caller_keys
+
+    def _is_peelable_candidate(
+        self, key: str, defn, dead_set: set[str], protected_defs: set[str]
+    ) -> bool:
+        return (
+            key not in dead_set
+            and key not in protected_defs
+            and defn.references > 0
+            and _is_killable_transitive_def(defn, self.defs)
+            and not _has_explicit_liveness_evidence(defn)
+        )
+
     def _can_peel_definition(
         self,
         key: str,
         defn,
         dead_set: set[str],
         dead_classes: set[str],
-        caller_ref_counts: dict[str, Counter[str]],
+        caller_keys_by_def: dict[str, set[str]],
         accounted_totals: dict[str, int],
         owner_class_key_for,
-        protected_classes: set[str],
+        protected_defs: set[str],
     ) -> bool:
-        if (
-            key in dead_set
-            or key in protected_classes
-            or defn.references == 0
-            or not _is_killable_transitive_def(defn, self.defs)
-            or _has_explicit_liveness_evidence(defn)
-        ):
+        if not self._is_peelable_candidate(key, defn, dead_set, protected_defs):
             return False
-        counts = caller_ref_counts.get(key)
-        if not counts or defn.references > accounted_totals[key]:
+        caller_keys = caller_keys_by_def.get(key)
+        if not caller_keys or defn.references > accounted_totals[key]:
             return False
         require_unsuppressed = defn.type == "variable"
         return all(
@@ -3673,8 +3705,7 @@ class Skylos:
                 owner_class_key_for,
                 require_unsuppressed=require_unsuppressed,
             )
-            for ck, cnt in counts.items()
-            if cnt > 0
+            for ck in caller_keys
         )
 
     def _add_called_by_forward_edges(
@@ -3726,6 +3757,24 @@ class Skylos:
             return None
         return owner_class_key_for(defn.name, key)
 
+    def _classify_cycle_root(
+        self,
+        key: str,
+        defn,
+        accounted: int,
+        dynamic_mods,
+        owner_class_key_for,
+        protected_classes: set[str],
+    ) -> tuple[bool, str | None]:
+        if key in protected_classes:
+            return True, None
+        if not _is_python_source_file(defn.filename):
+            return (defn.references > 0 or _is_protected_transitive_def(defn)), None
+        owner_key = self._gated_method_owner(key, defn, owner_class_key_for)
+        if owner_key is not None:
+            return False, owner_key
+        return self._is_python_cycle_root(defn, accounted, dynamic_mods), None
+
     def _collect_python_cycle_roots(
         self,
         dead_set: set[str],
@@ -3739,18 +3788,17 @@ class Skylos:
         for key, defn in self.defs.items():
             if key in dead_set:
                 continue
-            if key in protected_classes:
-                live_roots.add(key)
-                continue
-            if not _is_python_source_file(defn.filename):
-                if defn.references > 0 or _is_protected_transitive_def(defn):
-                    live_roots.add(key)
-                continue
-            owner_key = self._gated_method_owner(key, defn, owner_class_key_for)
+            is_root, owner_key = self._classify_cycle_root(
+                key,
+                defn,
+                accounted_totals[key],
+                dynamic_mods,
+                owner_class_key_for,
+                protected_classes,
+            )
             if owner_key is not None:
                 gated_by_class[owner_key].add(key)
-                continue
-            if self._is_python_cycle_root(defn, accounted_totals[key], dynamic_mods):
+            elif is_root:
                 live_roots.add(key)
         return live_roots, gated_by_class
 
@@ -3933,22 +3981,34 @@ class Skylos:
             key_for_caller, resolved_filename
         )
         killed, dead_set, dead_classes = self._seed_forced_dead_sets(analysis_errors)
-        protected_classes = self._classes_with_live_members(owner_class_for)
+        protected_defs = self._classes_with_live_members(
+            owner_class_for
+        ) | self._defs_with_unresolved_callers(key_for_caller)
+        caller_keys = self._peeling_caller_keys(caller_ref_counts, key_for_caller)
         accounted = {k: sum(caller_ref_counts.get(k, {}).values()) for k in self.defs}
         peel_args = (
             dead_set,
             dead_classes,
             killed,
-            caller_ref_counts,
+            caller_keys,
             accounted,
             owner_class_for,
-            protected_classes,
+            protected_defs,
         )
         iterations = self._peel_acyclic_dead(*peel_args)
         if not analysis_errors and self._has_complete_python_reachability_scope():
-            if self._kill_closed_world_python_cycles(
-                *peel_args, key_for_caller, import_to_original
-            ):
+            cycle_args = (
+                dead_set,
+                dead_classes,
+                killed,
+                caller_ref_counts,
+                accounted,
+                owner_class_for,
+                protected_defs,
+                key_for_caller,
+                import_to_original,
+            )
+            if self._kill_closed_world_python_cycles(*cycle_args):
                 iterations += self._peel_acyclic_dead(*peel_args)
 
         self._transitive_dead_kills = killed
