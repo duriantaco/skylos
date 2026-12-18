@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from skylos.commands import claude_hook_scope
 from skylos.core.git_safety import (
     read_only_git_command,
     read_only_git_environment,
@@ -59,12 +60,12 @@ Probe = Callable[[Sequence[str]], "str | None"]
 CLAUDE_HOOKS = (
     ("UserPromptSubmit", None, "session-start", 30),
     ("PreToolUse", "Read", "pre-read", 15),
-    ("PreToolUse", "Bash|PowerShell", "pre-bash", 30),
+    ("PreToolUse", claude_hook_scope.SHELL_MATCHER, "pre-bash", 30),
     ("PreToolUse", "Edit|Write|MultiEdit", "pre-edit", 30),
     ("PostToolUse", "Edit|Write|MultiEdit", "post-edit", 120),
-    ("PostToolUse", "Bash|PowerShell", "post-bash", 30),
+    ("PostToolUse", claude_hook_scope.SHELL_MATCHER, "post-bash", 30),
     ("PostToolUseFailure", "Edit|Write|MultiEdit", "post-failure", 30),
-    ("PostToolUseFailure", "Bash|PowerShell", "post-failure", 30),
+    ("PostToolUseFailure", claude_hook_scope.SHELL_MATCHER, "post-failure", 30),
     ("Stop", None, "stop", STOP_TIMEOUT_SECONDS),
 )
 CODEX_HOOKS = (
@@ -108,6 +109,7 @@ def add_install_hooks_parser(agent_sub) -> None:
             "hook config. "
             "Existing hooks are preserved; re-running is a no-op."
         ),
+        epilog=claude_hook_scope.PROJECT_NOTE,
     )
     agent = parser.add_mutually_exclusive_group()
     agent.add_argument("--claude", dest="agent", action="store_const", const="claude")
@@ -126,7 +128,7 @@ def add_install_hooks_parser(agent_sub) -> None:
         dest="scope",
         action="store_const",
         const="user",
-        help="Write the user-level config in your home directory.",
+        help="Use your home directory for all projects. Leave project hooks unchanged.",
     )
     parser.add_argument(
         "--uninstall", action="store_true", help="Remove Skylos hooks only."
@@ -196,12 +198,10 @@ def run_install_hooks_command(
         return 0
 
     if updated == existing and config_path.exists():
+        if not args.uninstall:
+            _install_notes(agent, scope, config_path, print_func)
         state = "not installed" if args.uninstall else "already installed"
         print_func(f"Skylos hooks {state} in {config_path} (no change).")
-        if not args.uninstall and scope == "project":
-            note = ensure_gitignored(config_path.parent.parent)
-            if note:
-                print_func(note)
         return 0
     if args.uninstall and not config_path.exists():
         print_func(f"No {config_path}; nothing to uninstall.")
@@ -223,16 +223,13 @@ def run_install_hooks_command(
     else:
         suffix = f" (skylos {version})" if version else ""
         print_func(f"Installed {added} Skylos hook(s) in {config_path}{suffix}.")
+        _install_notes(agent, scope, config_path, print_func)
         if scope == "project":
-            note = ensure_gitignored(config_path.parent.parent)
-            if note:
-                print_func(note)
             print_func(
-                f"{config_path.relative_to(config_path.parent.parent)} is usually "
-                "committed. The hook command uses this machine's Skylos path; on a "
-                "machine without it the hooks do nothing (they never block). "
-                "Teammates who want the checks run `skylos agent install-hooks` "
-                "themselves, or install with `--skylos-bin skylos` to use PATH."
+                "Before sharing these settings, check that teammates can run the "
+                "hook command. By default it uses this machine's Skylos path. "
+                "Use `--skylos-bin skylos` for a shared install that uses each "
+                "teammate's PATH. A missing executable silently skips the checks."
             )
         for line in _next_steps(agent):
             print_func(line)
@@ -241,6 +238,21 @@ def run_install_hooks_command(
             "check does not build the project index."
         )
     return 0
+
+
+def _install_notes(
+    agent: str, scope: str, config_path: Path, print_func: Callable[[str], None]
+) -> None:
+    if scope == "project":
+        note = ensure_gitignored(config_path.parent.parent)
+        if note:
+            print_func(note)
+    if agent == "claude":
+        print_func(
+            claude_hook_scope.PROJECT_NOTE
+            if scope == "project"
+            else claude_hook_scope.USER_NOTE
+        )
 
 
 def config_path_for(agent: str, scope: str, project: Path, home: Path) -> Path:

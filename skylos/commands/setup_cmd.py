@@ -19,7 +19,7 @@ from rich.markup import escape
 from skylos.cicd.init_setup import detect_done_setup, js_runner_settings
 from skylos.cicd.platforms import platform_from_remote
 from skylos.cicd.workflow import DONE_JOB_NAME, GATE_JOB_NAME, RISK_REVIEW_JOB_NAME, UPLOAD_JOB_NAME
-from skylos.commands import install_hooks_cmd
+from skylos.commands import claude_hook_scope, install_hooks_cmd
 from skylos.done.config import CONFIG_FILE_NAMES, parse_done_config, working_tree_config_file
 
 try:
@@ -337,6 +337,21 @@ def connect_codex() -> Step:
     return Step("Codex", "Skylos tools connected (in your Codex settings)")
 
 
+def _install_project_hooks(root: Path, agent: str) -> tuple[int, str]:
+    lines: list[str] = []
+    args = argparse.Namespace(
+        agent=agent,
+        scope="project",
+        path=str(root),
+        skylos_bin="skylos",
+        check_bin=False,
+        uninstall=False,
+        dry_run=False,
+    )
+    code = install_hooks_cmd.run_install_hooks_command(args, print_func=lines.append)
+    return code, lines[0] if lines else ""
+
+
 def install_agent_hooks(root: Path, *, codex: bool) -> tuple[Step, bool]:
     if hook_probe(["skylos"]) is None:
         return Step(
@@ -348,26 +363,17 @@ def install_agent_hooks(root: Path, *, codex: bool) -> tuple[Step, bool]:
     installed = []
     current = []
     problems = []
+    notice = ""
     for agent, shown in HOOK_FILES:
         if agent == "codex" and not codex:
             continue
-        lines: list[str] = []
-        args = argparse.Namespace(
-            agent=agent,
-            scope="project",
-            path=str(root),
-            skylos_bin="skylos",
-            check_bin=False,
-            uninstall=False,
-            dry_run=False,
-        )
-        code = install_hooks_cmd.run_install_hooks_command(args, print_func=lines.append)
-        first = ""
-        if lines:
-            first = lines[0]
+        code, first = _install_project_hooks(root, agent)
         if code:
             problems.append(f"{shown}: {first}")
-        elif first.startswith("Installed"):
+            continue
+        if agent == "claude":
+            notice = f"\n      {claude_hook_scope.PROJECT_NOTE}"
+        if first.startswith("Installed"):
             installed.append(shown)
         else:
             current.append(shown)
@@ -377,7 +383,7 @@ def install_agent_hooks(root: Path, *, codex: bool) -> tuple[Step, bool]:
     if current:
         parts.append(f"{', '.join(current)}: up to date")
     parts.extend(problems)
-    return Step("Agent hooks", "; ".join(parts), not problems), bool(installed)
+    return Step("Agent hooks", "; ".join(parts) + notice, not problems), bool(installed)
 
 
 def _done_header(path: Path, data: dict) -> str:
