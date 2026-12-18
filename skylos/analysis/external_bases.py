@@ -49,6 +49,17 @@ _NATIVE_CLASS_MEMBERS = {
     "_ctypes._Pointer": frozenset({"_type_"}),
     "_ctypes._SimpleCData": frozenset({"_type_"}),
 }
+_DYNAMIC_DISPATCH_QUALNAMES = frozenset(
+    {
+        "ast.NodeVisitor",
+        "ast.NodeTransformer",
+        "cmd.Cmd",
+        "http.server.BaseHTTPRequestHandler",
+        "html.parser.HTMLParser",
+    }
+)
+_DYNAMIC_DISPATCH_ROOTS = frozenset({"traitlets"})
+_DYNAMIC_SELF_ENUM_CALLS = frozenset({"dir", "getmembers"})
 
 _COMPOUND = (ast.If, ast.Try, ast.With, ast.AsyncWith)
 if hasattr(ast, "TryStar"):
@@ -118,16 +129,78 @@ def _base_exprs(base: ast.expr) -> list:
     return []
 
 
+def _is_named(node: ast.AST, expected: str) -> bool:
+    return isinstance(node, ast.Name) and node.id == expected
+
+
+def _call_dispatches_on_self(call: ast.Call, self_name: str) -> bool:
+    callee = getattr(call.func, "attr", getattr(call.func, "id", None))
+    if callee == "getattr" and len(call.args) >= 2:
+        return _is_named(call.args[0], self_name) and not isinstance(
+            call.args[1], ast.Constant
+        )
+    if (
+        isinstance(call.func, ast.Attribute)
+        and call.func.attr == "__getattribute__"
+        and call.args
+    ):
+        return _is_named(call.func.value, self_name) and not isinstance(
+            call.args[0], ast.Constant
+        )
+    return (
+        callee in _DYNAMIC_SELF_ENUM_CALLS
+        and bool(call.args)
+        and _is_named(call.args[0], self_name)
+    )
+
+
+def _method_has_dynamic_self_dispatch(
+    func: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> bool:
+    positional = list(func.args.posonlyargs) + list(func.args.args)
+    if not positional:
+        return False
+    self_name = positional[0].arg
+    stack: list[ast.AST] = list(func.body)
+    while stack:
+        current = stack.pop()
+        if isinstance(current, ast.ClassDef):
+            continue
+        if isinstance(current, ast.Call) and _call_dispatches_on_self(
+            current, self_name
+        ):
+            return True
+        stack.extend(ast.iter_child_nodes(current))
+    return False
+
+
+def _class_has_dynamic_self_dispatch(node: ast.ClassDef) -> bool:
+    return any(
+        isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and _method_has_dynamic_self_dispatch(stmt)
+        for stmt in _iter_flat(node.body)
+    )
+
+
 class _ClassRecord:
     """What a class statement declares: member names, base expressions and
     nested classes. The module's AST is not kept."""
 
-    __slots__ = ("name", "members", "bases", "nested")
+    __slots__ = (
+        "name",
+        "members",
+        "bases",
+        "nested",
+        "has_unparsed_base",
+        "dynamic_self_dispatch",
+    )
 
     def __init__(self, node: ast.ClassDef) -> None:
         self.name = node.name
         self.members = frozenset(_class_body_names(node))
         self.bases = tuple(expr for base in node.bases for expr in _base_exprs(base))
+        self.has_unparsed_base = any(not _base_exprs(base) for base in node.bases)
+        self.dynamic_self_dispatch = _class_has_dynamic_self_dispatch(node)
         self.nested = {
             stmt.name: _ClassRecord(stmt)
             for stmt in _iter_flat(node.body)
@@ -191,12 +264,15 @@ class _Module:
 class _Class:
     """A resolved external class: its members and its bases."""
 
-    __slots__ = ("qualname", "members", "bases")
+    __slots__ = ("qualname", "members", "bases", "statically_closed")
 
-    def __init__(self, qualname: str, members, bases) -> None:
+    def __init__(
+        self, qualname: str, members, bases, *, statically_closed: bool = False
+    ) -> None:
         self.qualname = qualname
         self.members = frozenset(members)
         self.bases = bases
+        self.statically_closed = statically_closed
 
 
 class ExternalClassIndex:
@@ -209,6 +285,7 @@ class ExternalClassIndex:
         self._modules: dict[str, Optional[_Module]] = {}
         self._classes: dict[Any, Optional[_Class]] = {}
         self._mro_members: dict[str, Optional[dict[str, str]]] = {}
+        self._mro_closed: dict[str, bool] = {}
         self._parsed = 0
 
     # -- module lookup -------------------------------------------------
@@ -348,6 +425,26 @@ class ExternalClassIndex:
         return None
 
     # -- class members ---------------------------------------------------
+    def _build_source_class(
+        self, module_name: str, record: _ClassRecord, qualname: str
+    ) -> _Class:
+        module = self._module(module_name)
+        bases = tuple((module, base) for base in record.bases) if module else ()
+        root_pkg = qualname.split(".", 1)[0]
+        statically_closed = (
+            module is not None
+            and not record.has_unparsed_base
+            and not record.dynamic_self_dispatch
+            and qualname not in _DYNAMIC_DISPATCH_QUALNAMES
+            and root_pkg not in _DYNAMIC_DISPATCH_ROOTS
+        )
+        return _Class(
+            qualname,
+            record.members,
+            bases,
+            statically_closed=statically_closed,
+        )
+
     def _class(self, target) -> Optional[_Class]:
         if target is None:
             return None
@@ -361,14 +458,21 @@ class ExternalClassIndex:
             return self._classes[key]
         result = None
         if kind == "builtin":
-            result = _Class(f"builtins.{target[1].__name__}", dir(target[1]), ())
+            result = _Class(
+                f"builtins.{target[1].__name__}",
+                dir(target[1]),
+                (),
+                statically_closed=True,
+            )
         elif kind == "native":
-            result = _Class(target[1], _NATIVE_CLASS_MEMBERS[target[1]], ())
+            result = _Class(
+                target[1],
+                _NATIVE_CLASS_MEMBERS[target[1]],
+                (),
+                statically_closed=False,
+            )
         elif kind == "class":
-            _, module_name, record, qualname = target
-            module = self._module(module_name)
-            bases = tuple((module, base) for base in record.bases) if module else ()
-            result = _Class(qualname, record.members, bases)
+            result = self._build_source_class(target[1], target[2], target[3])
         self._classes[key] = result
         return result
 
@@ -402,6 +506,45 @@ class ExternalClassIndex:
         if not members:
             return None
         return members.get(member)
+
+    def mro_is_statically_closed(self, dotted: str) -> bool:
+        """True when ``dotted`` and every external ancestor in its MRO were
+        resolved from source (or builtins) without dynamic ``self``-dispatch."""
+        if dotted in self._mro_closed:
+            return self._mro_closed[dotted]
+        closed = self._compute_mro_closed(dotted)
+        self._mro_closed[dotted] = closed
+        return closed
+
+    def _resolved_parents(self, cls: _Class) -> Optional[list[_Class]]:
+        parents: list[_Class] = []
+        for module, base in cls.bases:
+            if module is None:
+                return None
+            parent = self._class(self._resolve_expr(module, base, 0))
+            if parent is None:
+                return None
+            parents.append(parent)
+        return parents
+
+    def _compute_mro_closed(self, dotted: str) -> bool:
+        root = self._class(self.resolve(dotted))
+        if root is None:
+            return False
+        seen: set[str] = set()
+        queue = [(root, 0)]
+        while queue:
+            cls, depth = queue.pop(0)
+            if depth > _MAX_CLASS_DEPTH or not cls.statically_closed:
+                return False
+            if cls.qualname in seen:
+                continue
+            seen.add(cls.qualname)
+            parents = self._resolved_parents(cls)
+            if parents is None:
+                return False
+            queue.extend((parent, depth + 1) for parent in parents)
+        return True
 
 
 _VENV_DIR_NAMES = (".venv", "venv", "env", ".env")
@@ -683,6 +826,35 @@ def external_member_owner(class_def, name: str, analyzer) -> Optional[str]:
         if defining:
             return defining
     return None
+
+
+def _all_project_ancestors_resolved(graph, class_def, project_ancestors) -> bool:
+    for ancestor in (class_def, *project_ancestors):
+        if any(graph._project_class(str(base)) is None for base in _bases_of(ancestor)):
+            return False
+    return True
+
+
+def external_bases_statically_closed(
+    class_def, analyzer, external_bases=None
+) -> bool:
+    """True when every external ancestor of ``class_def`` resolved statically
+    without dynamic ``self``-dispatch."""
+    if not isinstance(getattr(analyzer, "defs", None), dict):
+        return False
+    index = external_class_index_for(analyzer)
+    if external_bases and not all(
+        index.mro_is_statically_closed(qname) for qname in external_bases
+    ):
+        return False
+    graph = project_class_graph(analyzer)
+    project_ancestors, external_ancestors = graph.ancestry(class_def)
+    if not _all_project_ancestors_resolved(graph, class_def, project_ancestors):
+        return False
+    to_check = list(dict.fromkeys([*external_ancestors, *(external_bases or ())]))
+    return bool(to_check) and all(
+        index.mro_is_statically_closed(qname) for qname in to_check
+    )
 
 
 def external_override_owner(def_obj, analyzer) -> Optional[str]:

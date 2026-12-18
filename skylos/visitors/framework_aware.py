@@ -295,6 +295,54 @@ _DJANGO_SIGNAL_MODULES = {
     "django.contrib.auth.signals",
     "django.test.signals",
 }
+_WEB_HTTP_FRAMEWORK_ROOTS = frozenset(
+    {
+        "django",
+        "rest_framework",
+        "flask",
+        "fastapi",
+        "starlette",
+        "tornado",
+        "aiohttp",
+        "sanic",
+        "quart",
+        "falcon",
+        "bottle",
+        "litestar",
+        "cherrypy",
+        "pyramid",
+        "web",
+    }
+)
+_EXACT_WEB_CBV_BASES = frozenset(
+    {
+        "apiview",
+        "genericapiview",
+        "viewset",
+        "genericviewset",
+        "modelviewset",
+        "readonlymodelviewset",
+        "methodview",
+        "httpendpoint",
+        "websocketendpoint",
+        "httpmethodview",
+        "requesthandler",
+        "basehttprequesthandler",
+        "simplehttprequesthandler",
+        "cgirequesthandler",
+        "wsgirequesthandler",
+    }
+)
+
+
+def _is_web_http_module(module_name: str) -> bool:
+    lowered = module_name.lower()
+    root = lowered.split(".", 1)[0]
+    return (
+        root in _WEB_HTTP_FRAMEWORK_ROOTS
+        or lowered == "http.server"
+        or lowered.startswith("http.server.")
+    )
 
 
 class FrameworkAwareVisitor:
@@ -315,6 +363,8 @@ class FrameworkAwareVisitor:
         self._annotated_names = set(ANNOTATED_NAMES)
         self.declarative_classes = set()
         self._mark_cbv_http_methods = set()
+        self._has_web_http_import = False
+        self._view_like_candidates = set()
         self._type_refs_in_routes = set()
         self._fastapi_dependency_aliases = defaultdict(set)
         self._fastapi_dependency_alias_refs = set()
@@ -383,6 +433,9 @@ class FrameworkAwareVisitor:
                 else:
                     self._django_root_aliases.add("django")
 
+            if _is_web_http_module(alias.name):
+                self._has_web_http_import = True
+
             for fw in FRAMEWORK_IMPORTS:
                 if fw in name:
                     self.is_framework_file = True
@@ -394,6 +447,11 @@ class FrameworkAwareVisitor:
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         if node.module:
+            if _is_web_http_module(node.module) or (
+                node.module.lower() == "http"
+                and any(alias.name == "server" for alias in node.names)
+            ):
+                self._has_web_http_import = True
             for alias in node.names:
                 if node.module in _DJANGO_SIGNAL_MODULES:
                     self._django_signal_names.add(alias.asname or alias.name)
@@ -504,25 +562,13 @@ class FrameworkAwareVisitor:
                 self.class_method_lines[(node.name, item.name)] = item.lineno
         self._record_drf_method_fields(node)
         bases = self._base_names(node)
-
-        is_view_like = False
-        for base in bases:
-            for token in ("view", "viewset", "apiview", "handler"):
-                if token in base:
-                    is_view_like = True
-                    break
-            if is_view_like:
-                break
+        self._classify_view_like_class(node.name, bases)
 
         is_pydantic = False
         for base in bases:
             if "basemodel" in base or "basesettings" in base:
                 is_pydantic = True
                 break
-
-        if is_view_like:
-            self.is_framework_file = True
-            self._mark_cbv_http_methods.add(node.name)
 
         if is_pydantic:
             self.pydantic_models.add(node.name)
@@ -718,25 +764,24 @@ class FrameworkAwareVisitor:
                     if base in self.class_defs
                 )
 
-    def finalize(self) -> None:
-        self._mark_drf_method_fields()
-        for alias_name in self._fastapi_dependency_alias_refs:
-            for dep_name in self._fastapi_dependency_aliases.get(alias_name, ()):
-                self._mark_dependency_name(dep_name)
+    def _classify_view_like_class(self, class_name: str, bases: list[str]) -> None:
+        for base in bases:
+            tail = base.split(".")[-1]
+            if tail in _EXACT_WEB_CBV_BASES:
+                self.is_framework_file = True
+                self._mark_cbv_http_methods.add(class_name)
+                return
+        for base in bases:
+            if base.startswith("logging."):
+                continue
+            if any(token in base for token in ("view", "viewset", "apiview", "handler")):
+                self._view_like_candidates.add(class_name)
+                return
 
-        for dep_name in self._mark_dependency_names:
-            if dep_name in self.class_defs:
-                self._mark_classes.add(dep_name)
-            if dep_name in self.func_defs:
-                self._mark_functions.add(dep_name)
-
-        for fname in self._mark_functions:
-            if fname in self.func_defs:
-                self.framework_decorated_lines.add(self.func_defs[fname])
-        for cname in self._mark_classes:
-            cls_node = self.class_defs.get(cname)
-            if cls_node is not None:
-                self.framework_decorated_lines.add(cls_node.lineno)
+    def _mark_cbv_methods(self) -> None:
+        if self._has_web_http_import and self._view_like_candidates:
+            self.is_framework_file = True
+            self._mark_cbv_http_methods.update(self._view_like_candidates)
         for cname in self._mark_cbv_http_methods:
             for meth in (
                 "get",
@@ -758,6 +803,27 @@ class FrameworkAwareVisitor:
                 if lino:
                     self.framework_decorated_lines.add(lino)
 
+    def finalize(self) -> None:
+        self._mark_drf_method_fields()
+        for alias_name in self._fastapi_dependency_alias_refs:
+            for dep_name in self._fastapi_dependency_aliases.get(alias_name, ()):
+                self._mark_dependency_name(dep_name)
+
+        for dep_name in self._mark_dependency_names:
+            if dep_name in self.class_defs:
+                self._mark_classes.add(dep_name)
+            if dep_name in self.func_defs:
+                self._mark_functions.add(dep_name)
+
+        for fname in self._mark_functions:
+            if fname in self.func_defs:
+                self.framework_decorated_lines.add(self.func_defs[fname])
+        for cname in self._mark_classes:
+            cls_node = self.class_defs.get(cname)
+            if cls_node is not None:
+                self.framework_decorated_lines.add(cls_node.lineno)
+        self._mark_cbv_methods()
+
         for obj_name, route_lines in self.objects_with_routes.items():
             for line in route_lines:
                 self.framework_decorated_lines.add(line)
@@ -773,24 +839,30 @@ class FrameworkAwareVisitor:
             if cls_node is not None:
                 self.framework_decorated_lines.add(cls_node.lineno)
 
+    def _record_imported_module(self, module_name: str, imported_names=()) -> None:
+        if _is_web_http_module(module_name) or (
+            module_name.lower() == "http" and "server" in imported_names
+        ):
+            self._has_web_http_import = True
+        framework = module_name.split(".", 1)[0].lower()
+        if framework in FRAMEWORK_IMPORTS:
+            self.is_framework_file = True
+            self.detected_frameworks.add(framework)
+
     def _check_framework_imports_in_file(self, filename: str | Path) -> None:
         try:
             content = Path(filename).read_text(encoding="utf-8")
             tree = ast.parse(content)
-            for node in ast.iter_child_nodes(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        framework = alias.name.split(".", 1)[0].lower()
-                        if framework in FRAMEWORK_IMPORTS:
-                            self.is_framework_file = True
-                            self.detected_frameworks.add(framework)
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    framework = node.module.split(".", 1)[0].lower()
-                    if framework in FRAMEWORK_IMPORTS:
-                        self.is_framework_file = True
-                        self.detected_frameworks.add(framework)
         except (OSError, SyntaxError, UnicodeDecodeError):
-            pass
+            return
+        for node in ast.iter_child_nodes(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self._record_imported_module(alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self._record_imported_module(
+                    node.module, {alias.name for alias in node.names}
+                )
 
     def _normalize_decorator(self, dec: ast.AST) -> str:
         if isinstance(dec, ast.Call):

@@ -106,6 +106,11 @@ def _is_self_attr(node: ast.AST) -> bool:
 def _record_self_write(target: ast.AST, writes: dict[str, int]) -> None:
     if _is_self_attr(target) and _is_private_attr_name(target.attr):
         writes.setdefault(target.attr, target.lineno)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _record_self_write(elt, writes)
+    elif isinstance(target, ast.Starred):
+        _record_self_write(target.value, writes)
 
 
 def _record_self_assignments(node: ast.AST, writes: dict[str, int]) -> None:

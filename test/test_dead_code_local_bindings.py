@@ -398,7 +398,7 @@ def test_module_variables_sharing_a_name_are_reported_independently(tmp_path):
     assert ("a.py", "default_timeout") in unused
     assert ("b.py", "default_timeout") in unused
     assert ("b.py", "queries") in unused
-    assert ("a.py", "queries") not in unused
+    assert ("a.py", "queries") in unused
 
 
 def test_variables_whose_same_named_attributes_read_other_objects_are_reported(

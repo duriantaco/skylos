@@ -23,6 +23,7 @@ from __future__ import annotations
 import ast
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 
 _DYNAMIC_ATTRIBUTE_HOOKS = ("__getattr__", "__getattribute__")
 _SETTINGS_READERS = ("django.conf.settings",)
@@ -158,15 +159,20 @@ class AttributeReceiverEvidence:
         return self._verdicts[key]
 
     def bare_reads_stay_local(self, definition):
-        """True when only the defining module can read this variable by bare name.
+        """True when only the defining module can read this symbol by bare name.
 
         A bare name resolves in its own module's scopes. Another module reaches
-        a module variable only by importing it, by a star import of its module,
-        or through an attribute or string lookup.
+        a module variable, function, or class only by importing it, by a star
+        import of its module, or through an attribute or string lookup.
         """
-        if definition.type != "variable" or "." not in definition.name:
+        if (
+            definition.type not in {"variable", "function", "class"}
+            or "." not in definition.name
+        ):
             return False
         if not _is_python(definition):
+            return False
+        if Path(str(definition.filename)).name == "conftest.py":
             return False
         owner = definition.name.rsplit(".", 1)[0]
         if self.module_by_file.get(str(definition.filename)) != owner:
@@ -185,29 +191,48 @@ class AttributeReceiverEvidence:
         return cache["modules"]
 
     def _rules_out(self, definition):
-        if definition.type not in {"variable", "function"} or "." not in definition.name:
-            return False
-        if not _is_python(definition):
+        if (
+            definition.type not in {"variable", "function", "class"}
+            or "." not in definition.name
+            or not _is_python(definition)
+        ):
             return False
         owner, attr = definition.name.rsplit(".", 1)
         accesses = self.facts.receivers.get(attr)
         if not accesses:
             return False
         module_member = self.module_by_file.get(str(definition.filename)) == owner
-        if definition.type == "function":
+        if definition.type in {"function", "class"}:
             # A callback can receive a project module from outside the scan.
             # Keep uncertain reads even when the module has no local imports.
-            return module_member and all(
-                kind == "name" and self.is_external_module(target)
-                for kind, target in accesses
+            return module_member and not any(
+                self._reaches_module_member(kind, target) for kind, target in accesses
             )
-        if module_member:
-            reach = self._reaches_module_variable
-        elif owner in self._classes and self._is_closed(owner):
-            reach = self._reaches_class_variable
-        else:
+        reach = self._variable_reach_checker(owner, module_member)
+        if reach is None:
             return False
         return not any(reach(owner, kind, target) for kind, target in accesses)
+
+    def _variable_reach_checker(self, owner, module_member):
+        if module_member:
+            return self._reaches_module_variable
+        if owner in self._classes and self._is_closed(owner):
+            return self._reaches_class_variable
+        return None
+
+    def _reaches_module_member(self, kind, target):
+        if kind == "literal":
+            return False
+        if kind == "self":
+            return self._family_is_dynamic(target)
+        if kind == "name":
+            if target.startswith(_SETTINGS_READERS):
+                return True
+            if target in self._classes:
+                return False
+            if self.is_external_module(target):
+                return False
+        return True
 
     def _reaches_module_variable(self, module, kind, target):
         if kind == "literal":
