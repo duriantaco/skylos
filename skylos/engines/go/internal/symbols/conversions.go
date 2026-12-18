@@ -45,6 +45,7 @@ func (c conversions) walk(root ast.Node, enclosing *types.Signature, results *as
 		switch n := node.(type) {
 		case *ast.FuncLit:
 			signature, _ := c.info.TypeOf(n).(*types.Signature)
+			c.walk(n.Type, nil, nil)
 			c.walk(n.Body, signature, n.Type.Results)
 			return false
 		case *ast.Ident:
@@ -83,9 +84,10 @@ func (c conversions) walk(root ast.Node, enclosing *types.Signature, results *as
 				c.add(c.info.TypeOf(n.Value))
 			}
 		case *ast.IndexExpr:
-			if table, ok := underlying(c.info.TypeOf(n.X)).(*types.Map); ok {
-				c.convert(table.Key(), c.info.TypeOf(n.Index))
-			} else if !c.knows(n.X) {
+			table := c.info.TypeOf(n.X)
+			if known, ok := underlying(table).(*types.Map); ok {
+				c.convert(known.Key(), c.info.TypeOf(n.Index))
+			} else if _, generic := table.(*types.TypeParam); generic || !c.knows(n.X) {
 				c.add(c.info.TypeOf(n.Index))
 			}
 		case *ast.IndexListExpr:
@@ -218,6 +220,10 @@ func (c conversions) builtin(call *ast.CallExpr, arguments []types.Type) {
 	if len(arguments) == 0 || call.Ellipsis.IsValid() {
 		return
 	}
+	if name, ok := ast.Unparen(call.Fun).(*ast.Ident); ok && name.Name == "panic" {
+		c.add(arguments[0])
+		return
+	}
 	if unknownType(arguments[0]) {
 		for _, value := range arguments[1:] {
 			c.add(value)
@@ -234,7 +240,7 @@ func (c conversions) builtin(call *ast.CallExpr, arguments []types.Type) {
 			c.convert(container.Key(), key)
 		}
 	default:
-		if name, ok := ast.Unparen(call.Fun).(*ast.Ident); ok && name.Name == "panic" || types.IsInterface(arguments[0]) {
+		if types.IsInterface(arguments[0]) {
 			for _, value := range arguments {
 				c.add(value)
 			}
@@ -269,6 +275,9 @@ func (c conversions) literal(literal *ast.CompositeLit) {
 		}
 	default:
 		for _, element := range literal.Elts {
+			if pair, ok := element.(*ast.KeyValueExpr); ok {
+				c.add(c.info.TypeOf(pair.Key))
+			}
 			c.add(c.info.TypeOf(elementValue(element)))
 		}
 	}

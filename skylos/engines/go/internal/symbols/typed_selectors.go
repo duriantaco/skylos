@@ -23,7 +23,7 @@ func collectTypedSelectorRefs(
 	resolvedRoot string,
 	modulePath string,
 	pkgDirs map[string]string,
-	defNames map[string]bool,
+	defNames *declaredNames,
 	typeImporter types.Importer,
 ) ([]Ref, []CallPair) {
 	var sourceFiles map[string]bool
@@ -148,7 +148,7 @@ func resolveTypedSelectors(
 	modulePath string,
 	root string,
 	pkgDirs map[string]string,
-	defNames map[string]bool,
+	defNames *declaredNames,
 	typeImporter types.Importer,
 ) ([]Ref, []CallPair) {
 	info := &types.Info{
@@ -202,7 +202,7 @@ func resolveFuncTypedSelectors(
 	modulePath string,
 	root string,
 	pkgDirs map[string]string,
-	defNames map[string]bool,
+	defNames *declaredNames,
 ) ([]Ref, []CallPair) {
 	callerName := typedCallerName(funcDecl, pkg.pkgDir)
 	refs := []Ref{}
@@ -253,7 +253,7 @@ func typedSelectionName(
 	modulePath string,
 	root string,
 	pkgDirs map[string]string,
-	defNames map[string]bool,
+	defNames *declaredNames,
 ) string {
 	selection := info.Selections[selector]
 	if selection == nil {
@@ -263,56 +263,44 @@ func typedSelectionName(
 		return ""
 	}
 
-	receiverPkgPath, receiverName := receiverNameFromMethod(selection.Obj())
-	if receiverName == "" {
+	method, ok := selection.Obj().(*types.Func)
+	if !ok {
 		return ""
 	}
-
 	targetPkgDir := pkg.pkgDir
-	if receiverPkgPath != "" && receiverPkgPath != pkg.importPath {
-		resolvedPkgDir := resolveImportToPkgDir(receiverPkgPath, modulePath, root, pkgDirs)
-		if resolvedPkgDir == "" {
+	if declared := method.Pkg(); declared != nil && declared.Path() != pkg.importPath {
+		targetPkgDir = resolveImportToPkgDir(declared.Path(), modulePath, root, pkgDirs)
+		if targetPkgDir == "" {
 			return ""
 		}
-		targetPkgDir = resolvedPkgDir
 	}
+	return methodName(method.Origin(), targetPkgDir, defNames)
+}
 
-	name := qname(targetPkgDir, receiverName, selection.Obj().Name())
-	if !defNames[name] {
+// methodName finds the declared name of a method among names. A receiver may be
+// written as an alias of its type: func (p Profile) with type Profile = Config.
+func methodName(fn *types.Func, pkgDir string, names *declaredNames) string {
+	recv := fn.Type().(*types.Signature).Recv()
+	if recv == nil {
 		return ""
 	}
-	return name
+	base := receiverBase(recv.Type())
+	if base == nil || base.Obj().Pkg() == nil {
+		return ""
+	}
+	if name := qname(pkgDir, base.Obj().Name(), fn.Name()); names.all[name] {
+		return name
+	}
+	return names.throughAliases(base, pkgDir)[fn.Name()]
 }
 
-func receiverNameFromMethod(obj types.Object) (string, string) {
-	fn, ok := obj.(*types.Func)
-	if !ok {
-		return "", ""
+func receiverBase(t types.Type) *types.Named {
+	if pointer, ok := types.Unalias(t).(*types.Pointer); ok {
+		t = pointer.Elem()
 	}
-
-	sig, ok := fn.Type().(*types.Signature)
-	if !ok || sig.Recv() == nil {
-		return "", ""
+	named, _ := types.Unalias(t).(*types.Named)
+	if named == nil {
+		return nil
 	}
-
-	return receiverNameFromType(sig.Recv().Type())
-}
-
-func receiverNameFromType(t types.Type) (string, string) {
-	switch typ := t.(type) {
-	case *types.Pointer:
-		return receiverNameFromType(typ.Elem())
-	case *types.Named:
-		obj := typ.Obj()
-		if obj == nil {
-			return "", ""
-		}
-		pkg := obj.Pkg()
-		pkgPath := ""
-		if pkg != nil {
-			pkgPath = pkg.Path()
-		}
-		return pkgPath, obj.Name()
-	}
-	return "", ""
+	return named.Origin()
 }

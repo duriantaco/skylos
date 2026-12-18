@@ -437,7 +437,7 @@ func ExtractScoped(root string, sourceFiles map[string]bool) (*Result, error) {
 	}
 
 	if hasMethodDefs(result.Defs) {
-		defNames := symbolDefNames(result.Defs)
+		defNames := newDeclaredNames(result.Defs)
 		typedRefs, typedCalls := collectTypedSelectorRefs(root, resolvedRoot, modulePath, pkgDirs, defNames, typeImporter)
 		appendUniqueTypedSymbols(result, typedRefs, typedCalls)
 	}
@@ -584,14 +584,6 @@ func hasMethodDefs(defs []Def) bool {
 	return false
 }
 
-func symbolDefNames(defs []Def) map[string]bool {
-	names := map[string]bool{}
-	for _, def := range defs {
-		names[def.Name] = true
-	}
-	return names
-}
-
 func appendUniqueTypedSymbols(result *Result, refs []Ref, calls []CallPair) {
 	seenRefs := map[string]bool{}
 	for _, ref := range result.Refs {
@@ -686,7 +678,7 @@ func isExportedName(name string, isMainPkg bool) bool {
 }
 
 func receiverTypeName(expr ast.Expr) string {
-	switch e := expr.(type) {
+	switch e := ast.Unparen(expr).(type) {
 	case *ast.StarExpr:
 		return receiverTypeName(e.X)
 	case *ast.Ident:
