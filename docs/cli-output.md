@@ -283,6 +283,17 @@ Example:
 src/app.py:42  SKY-L012  Call to 'security.require_auth()' resolves to no definition on local modules.
 ```
 
+`--file-filter`, `--severity`, `--category`, and `--limit` change what you see.
+The exit code still covers the full scan. For example,
+`skylos . --format concise --file-filter app.py` can exit `1` because of
+a finding in another file. To scan only that file, run
+`skylos app.py --format concise`.
+
+Without `--gate`, if these options hide every finding responsible for exit
+`1`, Skylos prints one hint on stderr. The hint contains no paths and stays
+out of stdout and files written with `--output`. With `--gate`, the gate
+verdict explains the exit code.
+
 Use `json`, `json-ci`, `llm`, or `github` for structured consumers:
 
 ```bash

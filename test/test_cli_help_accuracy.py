@@ -217,6 +217,10 @@ def test_scan_help_says_concise_exits_1_on_findings():
     help_text = _flat(build_main_parser(version="0").format_help())
 
     assert "'concise' exits 1 when it lists findings" in help_text
+    assert "display filters or --limit hide them" in help_text
+    assert "stderr explains why" in help_text
+    assert "The exit code still covers the full scan" in help_text
+    assert "--limit 0 hides all findings without changing the exit code" in help_text
     assert "--force exits 0" in help_text
     assert "Exit codes:" in help_text
 

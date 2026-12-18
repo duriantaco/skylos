@@ -24,6 +24,7 @@ from skylos.core.gatekeeper import (
     build_summary_markdown,
     run_gate_interaction,
 )
+from skylos.core.safe_cache_io import write_text_no_symlink
 
 PNPM_PACKAGE_JSON = json.dumps(
     {"name": "app", "version": "1.0.0", "dependencies": {"left-pad": "^1.3.0"}}
@@ -497,6 +498,110 @@ def test_source_parse_failure_gate_lists_the_file(project, monkeypatch, capsys):
     )
     assert block[3] == "       broken.py:1  syntax error: invalid syntax"
     assert "--exclude <folder>" in block[-1]
+
+
+FILTER_HINT = (
+    "Display filters hid the findings that caused exit 1. "
+    "Rerun without the filters to see them.\n"
+)
+LIMIT_HINT = "--limit hid the findings that caused exit 1. Rerun without --limit.\n"
+IMPORT_LINE = "chart.py:1  SKY-U002  unused import: calendar\n"
+
+
+@pytest.fixture
+def concise_project(project):
+    assert write_text_no_symlink(project / "chart.py", "import calendar\nprint(7)\n")
+    return project
+
+
+@pytest.mark.parametrize(
+    "target, options, status, stdout, stderr",
+    [
+        (".", [], 1, IMPORT_LINE, ""),
+        (".", ["--file-filter", "chart.py"], 1, IMPORT_LINE, ""),
+        (".", ["--file-filter", "app.py"], 1, "", FILTER_HINT),
+        ("app.py", [], 0, "", ""),
+        (".", ["--category", "quality"], 1, "", FILTER_HINT),
+        (".", ["--severity", "high"], 1, "", FILTER_HINT),
+        (".", ["--file-filter", "app.py", "--strict"], 1, "", FILTER_HINT),
+        (".", ["--file-filter", "app.py", "--force"], 0, "", ""),
+        (".", ["--file-filter", "app.py", "--select", "SKY-U001"], 0, "", ""),
+        (".", ["--limit", "0"], 1, "", LIMIT_HINT),
+        (".", ["--file-filter", "chart.py", "--limit", "0"], 1, "", LIMIT_HINT),
+        (".", ["--file-filter", "chart.py", "--limit", "1"], 1, IMPORT_LINE, ""),
+        (
+            ".",
+            ["--file-filter", "app.py", "--limit", "0"],
+            1,
+            "",
+            (
+                "Display filters hid the findings that caused exit 1. "
+                "Rerun without the filters and --limit to see them.\n"
+            ),
+        ),
+    ],
+)
+def test_concise_display_exit(
+    concise_project, monkeypatch, capsys, target, options, status, stdout, stderr
+):
+    assert _run(
+        monkeypatch, capsys, target, "--format", "concise", "--no-upload", *options
+    ) == (status, stdout, stderr)
+
+
+def test_concise_partial_filter_keeps_visible_finding_only(
+    concise_project, monkeypatch, capsys
+):
+    assert write_text_no_symlink(concise_project / "extra.py", "import fractions\n")
+    args = ("--format", "concise", "--no-upload")
+    code, out, err = _scan(monkeypatch, capsys, *args)
+    assert (code, err) == (1, "")
+    assert IMPORT_LINE in out
+    assert "extra.py:1  SKY-U002  unused import: fractions" in out
+    assert _scan(monkeypatch, capsys, *args, "--file-filter", "chart.py") == (
+        1,
+        IMPORT_LINE,
+        "",
+    )
+
+
+@pytest.mark.parametrize(
+    "pattern, contents, stderr",
+    [("app.py", "", FILTER_HINT), ("chart.py", IMPORT_LINE, "")],
+)
+def test_concise_display_hint_stays_out_of_report(
+    concise_project, monkeypatch, capsys, pattern, contents, stderr
+):
+    report = concise_project.parent / "report.txt"
+    result = _scan(
+        monkeypatch,
+        capsys,
+        "--format",
+        "concise",
+        "--file-filter",
+        pattern,
+        "--output",
+        str(report),
+    )
+    assert result == (1, "", stderr)
+    assert report.read_text(encoding="utf-8") == contents
+
+
+def test_concise_display_filter_preserves_verdicts(
+    concise_project, monkeypatch, capsys
+):
+    args = ("--format", "concise", "--file-filter", "app.py", "--strict")
+    code, out, err = _scan(monkeypatch, capsys, *args, "--gate")
+    assert (code, out) == (1, "")
+    assert "Quality Gate: FAILED" in err
+    assert FILTER_HINT not in err
+
+    assert write_text_no_symlink(concise_project / "broken.py", "def broken(:\n")
+    code, out, err = _scan(monkeypatch, capsys, *args)
+    assert code == 2
+    assert "SKY-ANALYSIS-INCOMPLETE" in out
+    assert "Scan: INCOMPLETE" in err
+    assert FILTER_HINT not in err
 
 
 def test_concise_gate_pass_and_fail_end_with_a_verdict(project, monkeypatch, capsys):

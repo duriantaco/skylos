@@ -3019,7 +3019,7 @@ def _finish_formatted_scan(result: dict, config: dict, args, *, provenance=None)
 
 
 def _concise_scan_exit_code(
-    result: dict, config: dict, args, *, provenance=None
+    result: dict, config: dict, args, *, display_result=None, provenance=None
 ) -> int:
     if bool(getattr(args, "gate", False)):
         return _formatted_output_gate_exit_code(
@@ -3037,10 +3037,45 @@ def _concise_scan_exit_code(
         return incomplete_exit_code
     _announce_coverage_gaps(result, args)
 
-    if not bool(getattr(args, "force", False)):
-        return 1 if _has_concise_findings(result) else 0
+    if getattr(args, "force", False) or not _has_concise_findings(result):
+        return 0
 
-    return 0
+    limit = getattr(args, "limit", None)
+    if display_result is not None and (
+        display_result is not result or limit is not None
+    ):
+        _explain_hidden_concise_findings(result, display_result, limit)
+    return 1
+
+
+def _explain_hidden_concise_findings(result: dict, display_result: dict, limit) -> None:
+    if _has_concise_findings(display_result, limit=limit):
+        return
+
+    if limit is not None and _has_concise_findings(display_result):
+        print(
+            "--limit hid the findings that caused exit 1. Rerun without --limit.",
+            file=sys.stderr,
+        )
+        return
+
+    # Removing display options leaves the default credential view in effect.
+    summary = display_result.get("analysis_summary") or {}
+    if summary.get("secrets_display_scope") == "credential_material_only":
+        secrets = [
+            item
+            for item in result.get("secrets") or []
+            if not _standalone_aws_access_key_id(item)
+        ]
+        if not _has_concise_findings({**result, "secrets": secrets}):
+            return
+
+    options = "the filters and --limit" if limit is not None else "the filters"
+    print(
+        "Display filters hid the findings that caused exit 1. "
+        f"Rerun without {options} to see them.",
+        file=sys.stderr,
+    )
 
 
 CONCISE_FINDING_CATEGORIES = (
@@ -3064,7 +3099,7 @@ CONCISE_FINDING_CATEGORIES = (
 )
 
 
-def _has_concise_findings(result: dict) -> bool:
+def _has_concise_findings(result: dict, *, limit=None) -> bool:
     from skylos.reporting.assessment_display import is_repository_policy_finding
     from skylos.reporting.listing import is_informational_quality_finding
 
@@ -3072,6 +3107,8 @@ def _has_concise_findings(result: dict) -> bool:
         if category == "publisher_change_findings":
             continue
         items = result.get(category)
+        if limit is not None and items:
+            items = items[:limit]
         if category == "quality" and isinstance(items, list):
             items = [
                 item

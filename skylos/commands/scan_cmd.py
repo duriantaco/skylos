@@ -2312,6 +2312,7 @@ def _run_scan_command(
                 result,
                 config,
                 args,
+                display_result=display_result,
                 provenance=prov_report,
             )
             if exit_code:
