@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import re
+from io import BytesIO, StringIO
+from tokenize import detect_encoding
 
 import libcst as cst
 from libcst.helpers import get_full_name_for_node
 from libcst.metadata import PositionProvider, WhitespaceInclusivePositionProvider
+
+from skylos.core.safe_cache_io import UTF8_BOM
 
 
 class _CommentOutBlock(cst.CSTTransformer):
@@ -210,22 +214,44 @@ class _CommentOutImportAtLine(_CommentOutBlock):
         return updated
 
 
+def _parse_python_module(code: str | bytes):
+    """Let LibCST consume the signature once and exclude it from comment text."""
+    if isinstance(code, bytes):
+        encoding, _ = detect_encoding(BytesIO(code).readline)
+        # Decoding with utf-8-sig would consume a mark before LibCST sees it.
+        code = code.decode("utf-8" if encoding == "utf-8-sig" else encoding)
+    bom = UTF8_BOM if code.startswith(UTF8_BOM) else ""
+    return cst.parse_module(code), code[len(bom) :], bom
+
+
+def _apply_transform(module, tx, bom):
+    updated = bom + cst.MetadataWrapper(module).visit(tx).code
+    if bom and tx.changed:
+        # An ordinary comment can become a coding declaration on line 1 or 2.
+        lines = StringIO(updated, newline=None)
+        try:
+            detect_encoding(lambda: lines.readline().encode("utf-8"))
+        except SyntaxError as exc:
+            raise ValueError(
+                "Edit would create an encoding declaration incompatible with the UTF-8 BOM"
+            ) from exc
+    return updated, tx.changed
+
+
 def comment_out_unused_function_cst(
     code, func_name, line_number, marker="SKYLOS DEADCODE"
 ):
-    wrapper = cst.MetadataWrapper(cst.parse_module(code))
-    tx = _CommentOutFunctionAtLine(func_name, line_number, code, marker)
-    new_mod = wrapper.visit(tx)
-    return new_mod.code, tx.changed
+    module, source, bom = _parse_python_module(code)
+    tx = _CommentOutFunctionAtLine(func_name, line_number, source, marker)
+    return _apply_transform(module, tx, bom)
 
 
 def comment_out_unused_import_cst(
     code, import_name, line_number, marker="SKYLOS DEADCODE"
 ):
-    wrapper = cst.MetadataWrapper(cst.parse_module(code))
-    tx = _CommentOutImportAtLine(import_name, line_number, code, marker)
-    new_mod = wrapper.visit(tx)
-    return new_mod.code, tx.changed
+    module, source, bom = _parse_python_module(code)
+    tx = _CommentOutImportAtLine(import_name, line_number, source, marker)
+    return _apply_transform(module, tx, bom)
 
 
 def _bound_name_for_import_alias(alias: cst.ImportAlias):
@@ -332,17 +358,15 @@ class _RemoveFunctionAtLine(cst.CSTTransformer):
 
 
 def remove_unused_import_cst(code, import_name, line_number):
-    wrapper = cst.MetadataWrapper(cst.parse_module(code))
+    module, _, bom = _parse_python_module(code)
     tx = _RemoveImportAtLine(import_name, line_number)
-    new_mod = wrapper.visit(tx)
-    return new_mod.code, tx.changed
+    return _apply_transform(module, tx, bom)
 
 
 def remove_unused_function_cst(code, func_name, line_number):
-    wrapper = cst.MetadataWrapper(cst.parse_module(code))
+    module, _, bom = _parse_python_module(code)
     tx = _RemoveFunctionAtLine(func_name, line_number)
-    new_mod = wrapper.visit(tx)
-    return new_mod.code, tx.changed
+    return _apply_transform(module, tx, bom)
 
 
 class _RemoveClassAtLine(cst.CSTTransformer):
@@ -393,15 +417,13 @@ class _RemoveVariableAtLine(cst.CSTTransformer):
 
 def remove_unused_class_cst(code, class_name, line_number):
     """Remove an unused class definition at the given line."""
-    wrapper = cst.MetadataWrapper(cst.parse_module(code))
+    module, _, bom = _parse_python_module(code)
     tx = _RemoveClassAtLine(class_name, line_number)
-    new_mod = wrapper.visit(tx)
-    return new_mod.code, tx.changed
+    return _apply_transform(module, tx, bom)
 
 
 def remove_unused_variable_cst(code, var_name, line_number):
     """Remove an unused variable assignment at the given line."""
-    wrapper = cst.MetadataWrapper(cst.parse_module(code))
+    module, _, bom = _parse_python_module(code)
     tx = _RemoveVariableAtLine(var_name, line_number)
-    new_mod = wrapper.visit(tx)
-    return new_mod.code, tx.changed
+    return _apply_transform(module, tx, bom)

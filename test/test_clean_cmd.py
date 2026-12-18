@@ -267,6 +267,34 @@ def test_clean_command_apply_removes_without_prompt_and_preserves_newlines(
     assert target.read_bytes() == b"import sys" + newline
 
 
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_clean_command_apply_keeps_a_leading_utf8_bom(tmp_path, newline):
+    target = tmp_path / "sample.py"
+    bom = b"\xef\xbb\xbf"
+    target.write_bytes(bom + b"import os" + newline + b"import sys" + newline)
+    result = {
+        "unused_imports": [
+            {
+                "name": "os",
+                "file": str(target),
+                "line": 1,
+                "confidence": 95,
+            }
+        ]
+    }
+    console = Mock()
+
+    with (
+        patch("skylos.commands.clean_cmd.Console", return_value=console),
+        patch("skylos.commands.clean_cmd.run_analyze", return_value=json.dumps(result)),
+        patch("builtins.input", side_effect=AssertionError("should not prompt")),
+    ):
+        exit_code = clean_cmd.run_clean_command([str(tmp_path), "--apply"])
+
+    assert exit_code == 0
+    assert target.read_bytes() == bom + b"import sys" + newline
+
+
 def test_clean_command_apply_filters_by_confidence(tmp_path):
     target = tmp_path / "sample.py"
     target.write_text("import os\nimport sys\n", encoding="utf-8")

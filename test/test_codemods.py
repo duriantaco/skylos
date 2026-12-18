@@ -8,6 +8,8 @@ from skylos.remediation.codemods import (
     remove_unused_function_cst,
     comment_out_unused_import_cst,
     comment_out_unused_function_cst,
+    remove_unused_class_cst,
+    remove_unused_variable_cst,
 )
 
 
@@ -585,3 +587,69 @@ def _has_commented_line(code: str, contains: str) -> bool:
         if contains in s:
             return True
     return False
+
+
+BOM = "\ufeff"
+
+
+@pytest.mark.parametrize(
+    ("transform", "source", "args"),
+    [
+        (
+            remove_unused_import_cst,
+            "import os\nimport sys\nprint(sys)\n",
+            ("os", 1),
+        ),
+        (
+            comment_out_unused_import_cst,
+            "import os\nimport sys\nprint(sys)\n",
+            ("os", 1),
+        ),
+        (
+            remove_unused_function_cst,
+            "# header\ndef unused():\n    return 1\n\n\nprint(2)\n",
+            ("unused", 2),
+        ),
+        (
+            comment_out_unused_function_cst,
+            "# header\ndef unused():\n    return 1\n\n\nprint(2)\n",
+            ("unused", 2),
+        ),
+        (
+            remove_unused_class_cst,
+            "class Unused:\n    pass\n\n\nprint(1)\n",
+            ("Unused", 1),
+        ),
+        (
+            remove_unused_variable_cst,
+            "unused = 1\nprint(2)\n",
+            ("unused", 1),
+        ),
+    ],
+    ids=[
+        "remove-import",
+        "comment-out-import",
+        "remove-function",
+        "comment-out-function",
+        "remove-class",
+        "remove-variable",
+    ],
+)
+def test_codemods_keep_a_leading_utf8_bom(transform, source, args):
+    expected, changed = transform(source, *args)
+    assert changed is True
+
+    marked, marked_changed = transform(BOM + source, *args)
+
+    assert marked_changed is True
+    assert marked.startswith(BOM)
+    assert marked.count(BOM) == 1
+    assert marked[1:] == expected
+
+
+def test_codemods_keep_a_leading_utf8_bom_when_nothing_matches():
+    code = BOM + "import os\nprint(1)\n"
+    new, changed = remove_unused_import_cst(code, "sys", 1)
+
+    assert changed is False
+    assert new == code

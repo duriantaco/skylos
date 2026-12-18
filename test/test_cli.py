@@ -1476,6 +1476,30 @@ def test_dead_code_edits_keep_line_endings(tmp_path, edit, name, line, newline):
     assert written.count(b"\n") == written.count(newline)
 
 
+@pytest.mark.parametrize(
+    ("edit", "name", "line"),
+    [
+        (cli.remove_unused_import, "os", 1),
+        (cli.comment_out_unused_import, "os", 1),
+        (cli.remove_unused_function, "old", 4),
+        (cli.comment_out_unused_function, "old", 4),
+    ],
+)
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_dead_code_edits_keep_a_leading_utf8_bom(tmp_path, edit, name, line, newline):
+    target = tmp_path / "sample.py"
+    bom = b"\xef\xbb\xbf"
+    lines = [b"import os", b"import sys", b"", b"def old():", b"    return 1", b""]
+    target.write_bytes(bom + newline.join(lines))
+
+    assert edit(target, name, line, root_path=tmp_path) is True
+
+    written = target.read_bytes()
+    assert written.startswith(bom)
+    assert written.count(bom) == 1
+    assert b"import sys" + newline in written
+
+
 def test_generate_llm_report_formats_findings_and_defaults_dead_code(tmp_path):
     src = tmp_path / "app.py"
     src.write_text(
