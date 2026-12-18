@@ -1,12 +1,20 @@
 {
   "name": "skylos",
-  "version": "5.12.2",
+  "version": "5.13.0",
   "description": "Find dead code, security issues and exposed secrets. Check your edits and run the project's tests with the local Skylos CLI.",
-  "author": { "name": "Aaron Oh", "url": "https://github.com/duriantaco" },
+  "author": {
+    "name": "Aaron Oh",
+    "url": "https://github.com/duriantaco"
+  },
   "homepage": "https://skylos.dev",
   "repository": "https://github.com/duriantaco/skylos",
   "license": "Apache-2.0",
-  "keywords": ["code-review", "static-analysis", "dead-code", "testing"],
+  "keywords": [
+    "code-review",
+    "static-analysis",
+    "dead-code",
+    "testing"
+  ],
   "icon": "./assets/logo.png",
   "documentationUrl": "https://docs.skylos.dev",
   "supportUrl": "https://github.com/duriantaco/skylos/issues",

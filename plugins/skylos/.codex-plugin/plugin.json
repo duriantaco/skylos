@@ -1,8 +1,11 @@
 {
   "name": "skylos",
-  "version": "5.12.2",
+  "version": "5.13.0",
   "description": "Scan a codebase, verify changed lines and check test results with the local Skylos CLI.",
-  "author": { "name": "Aaron Oh", "url": "https://github.com/duriantaco" },
+  "author": {
+    "name": "Aaron Oh",
+    "url": "https://github.com/duriantaco"
+  },
   "homepage": "https://skylos.dev",
   "repository": "https://github.com/duriantaco/skylos",
   "license": "Apache-2.0",
