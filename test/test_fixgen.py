@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
 from skylos.remediation.fixgen import (
     RemovalPatch,
     _build_dependency_dag,
@@ -8,6 +12,7 @@ from skylos.remediation.fixgen import (
     _find_block_end,
     _find_import_range,
     _topological_sort,
+    _validate_with_tempfile,
     apply_patches,
     generate_fix_summary,
     generate_removal_plan,
@@ -420,7 +425,7 @@ class TestGenerateRemovalPlan:
 
         assert [
             {
-                "file_path": p.file_path.split("/")[-1],
+                "file_path": Path(p.file_path).name,
                 "line_range": p.line_range,
                 "replacement": p.replacement,
                 "finding_name": p.finding_name,
@@ -488,10 +493,12 @@ class TestGenerateRemovalPlan:
         assert [(patch.line_range, patch.replacement) for patch in patches] == [
             (
                 (1, 4),
-                "# DEAD CODE: @dec\n"
-                "# DEAD CODE: def dead():\n"
-                "# DEAD CODE:     helper()\n"
-                "# DEAD CODE: ",
+                (
+                    "# DEAD CODE: @dec\n"
+                    "# DEAD CODE: def dead():\n"
+                    "# DEAD CODE:     helper()\n"
+                    "# DEAD CODE: "
+                ),
             )
         ]
 
@@ -572,8 +579,8 @@ class TestGenerateUnifiedDiff:
 class TestApplyPatches:
     def test_dry_run(self, tmp_path):
         src = tmp_path / "mod.py"
-        src.write_text("import os\nx = 1\n")
-        original = src.read_text()
+        src.write_bytes(b"import os\nx = 1\n")
+        original = src.read_bytes()
         patch = RemovalPatch(
             file_path=str(src),
             line_range=(1, 1),
@@ -584,11 +591,11 @@ class TestApplyPatches:
         result = apply_patches([patch], tmp_path, dry_run=True)
         assert str(src) in result
         assert result[str(src)] == "x = 1\n"
-        assert src.read_text() == original
+        assert src.read_bytes() == original
 
     def test_actual_apply(self, tmp_path):
         src = tmp_path / "mod.py"
-        src.write_text("import os\nx = 1\n")
+        src.write_bytes(b"import os\nx = 1\n")
         patch = RemovalPatch(
             file_path=str(src),
             line_range=(1, 1),
@@ -597,12 +604,12 @@ class TestApplyPatches:
             finding_type="import",
         )
         apply_patches([patch], tmp_path, dry_run=False, backup=True)
-        assert src.read_text() == "x = 1\n"
+        assert src.read_bytes() == b"x = 1\n"
         assert (tmp_path / "mod.py.bak").exists()
 
     def test_apply_no_backup(self, tmp_path):
         src = tmp_path / "mod.py"
-        src.write_text("import os\nx = 1\n")
+        src.write_bytes(b"import os\nx = 1\n")
         patch = RemovalPatch(
             file_path=str(src),
             line_range=(1, 1),
@@ -611,7 +618,7 @@ class TestApplyPatches:
             finding_type="import",
         )
         apply_patches([patch], tmp_path, dry_run=False, backup=False)
-        assert src.read_text() == "x = 1\n"
+        assert src.read_bytes() == b"x = 1\n"
         assert not (tmp_path / "mod.py.bak").exists()
 
     def test_apply_with_replacement(self, tmp_path):
@@ -640,14 +647,153 @@ class TestApplyPatches:
 
     def test_multiple_patches_same_file(self, tmp_path):
         src = tmp_path / "mod.py"
-        src.write_text("import os\nimport sys\nx = 1\n")
+        src.write_bytes(b"import os\nimport sys\nx = 1\n")
         p1 = RemovalPatch(str(src), (1, 1), "", "os", "import")
         p2 = RemovalPatch(str(src), (2, 2), "", "sys", "import")
         result = apply_patches([p1, p2], tmp_path, dry_run=True)
         assert result[str(src)] == "x = 1\n"
 
 
+class TestApplyPatchesLineEndings:
+    """A patch keeps the line endings of every line it does not replace."""
+
+    def test_lf_file_keeps_lf_line_endings(self, tmp_path):
+        src = tmp_path / "mod.py"
+        src.write_bytes(b"import os\nimport sys\nprint(sys)\n")
+        patch = RemovalPatch(str(src), (1, 1), "", "os", "import")
+        apply_patches([patch], tmp_path, dry_run=False, backup=False)
+        assert src.read_bytes() == b"import sys\nprint(sys)\n"
+
+    def test_crlf_file_keeps_crlf_line_endings(self, tmp_path):
+        src = tmp_path / "mod.py"
+        src.write_bytes(b"import os\r\nimport sys\r\nprint(sys)\r\n")
+        patch = RemovalPatch(str(src), (1, 1), "", "os", "import")
+        apply_patches([patch], tmp_path, dry_run=False, backup=False)
+        assert src.read_bytes() == b"import sys\r\nprint(sys)\r\n"
+
+    def test_mixed_file_keeps_each_line_ending(self, tmp_path):
+        src = tmp_path / "mod.py"
+        src.write_bytes(b"import os\r\nimport sys\nprint(sys)\n")
+        patch = RemovalPatch(str(src), (1, 1), "", "os", "import")
+        apply_patches([patch], tmp_path, dry_run=False, backup=False)
+        assert src.read_bytes() == b"import sys\nprint(sys)\n"
+
+    def test_replacement_lines_keep_the_file_line_endings(self, tmp_path):
+        src = tmp_path / "mod.py"
+        src.write_bytes(b"import os\r\nimport sys\r\nprint(sys)\r\n")
+        patch = RemovalPatch(str(src), (1, 1), "# DEAD CODE: import os", "os", "import")
+        apply_patches([patch], tmp_path, dry_run=False, backup=False)
+        assert src.read_bytes() == (
+            b"# DEAD CODE: import os\r\nimport sys\r\nprint(sys)\r\n"
+        )
+
+    def test_replacement_line_keeps_its_own_ending_in_a_mixed_file(self, tmp_path):
+        src = tmp_path / "mod.py"
+        src.write_bytes(b"import os\r\nimport sys\nprint(sys)\n")
+        patch = RemovalPatch(
+            str(src), (2, 2), "# DEAD CODE: import sys", "sys", "import"
+        )
+        apply_patches([patch], tmp_path, dry_run=False, backup=False)
+        assert src.read_bytes() == (
+            b"import os\r\n# DEAD CODE: import sys\nprint(sys)\n"
+        )
+
+    def test_cr_only_file_keeps_cr_line_endings(self, tmp_path):
+        src = tmp_path / "mod.py"
+        src.write_bytes(b"import os\rimport sys\rprint(sys)\r")
+        patch = RemovalPatch(str(src), (1, 1), "# DEAD CODE: import os", "os", "import")
+        apply_patches([patch], tmp_path, dry_run=False, backup=False)
+        assert src.read_bytes() == (b"# DEAD CODE: import os\rimport sys\rprint(sys)\r")
+
+    def test_dry_run_reports_the_unchanged_endings(self, tmp_path):
+        src = tmp_path / "mod.py"
+        src.write_bytes(b"import os\r\nimport sys\r\nprint(sys)\r\n")
+        patch = RemovalPatch(str(src), (1, 1), "", "os", "import")
+        result = apply_patches([patch], tmp_path, dry_run=True)
+        assert result[str(src)] == "import sys\r\nprint(sys)\r\n"
+
+    @pytest.mark.parametrize("last", [b"", b"\r", b"\n", b"\r\n"])
+    def test_comment_block_preserves_each_ending_and_eof(self, tmp_path, last):
+        src = tmp_path / "mod.py"
+        original = b"def dead():\r\n    x = 1\n    return x" + last
+        src.write_bytes(original)
+        findings = [{"name": "dead", "type": "function", "file": src.name, "line": 1}]
+        patches = generate_removal_plan(findings, {}, tmp_path, mode="comment")
+        expected = (
+            b"# DEAD CODE: def dead():\r\n"
+            b"# DEAD CODE:     x = 1\n"
+            b"# DEAD CODE:     return x" + last
+        )
+        assert apply_patches(patches, tmp_path)[str(src)].encode() == expected
+        assert validate_patches(patches, tmp_path) == []
+        apply_patches(patches, tmp_path, dry_run=False)
+        assert src.read_bytes() == expected
+        assert (tmp_path / "mod.py.bak").read_bytes() == original
+
+    def test_comment_only_line_without_final_newline(self, tmp_path):
+        src = tmp_path / "mod.py"
+        src.write_bytes(b"import os")
+        patch = RemovalPatch(str(src), (1, 1), "# DEAD CODE: import os", "os", "import")
+        apply_patches([patch], tmp_path, dry_run=False, backup=False)
+        assert src.read_bytes() == b"# DEAD CODE: import os"
+
+    @pytest.mark.parametrize(
+        "original,span,replacement,expected",
+        [
+            (b"x = 1\r\ny = 2", (2, 2), "# one\n# two", b"x = 1\r\n# one\r\n# two"),
+            (b"x = 1\r\ny = 2\nz = 3", (1, 2), "# both", b"# both\nz = 3"),
+        ],
+    )
+    def test_resized_replacement_keeps_the_boundary(
+        self, tmp_path, original, span, replacement, expected
+    ):
+        src = tmp_path / "mod.py"
+        src.write_bytes(original)
+        patch = RemovalPatch(str(src), span, replacement, "y", "variable")
+        apply_patches([patch], tmp_path, dry_run=False, backup=False)
+        assert src.read_bytes() == expected
+
+    @pytest.mark.parametrize("separator", ["\f", "\u2028"])
+    def test_only_physical_newlines_count_for_removals(self, tmp_path, separator):
+        src = tmp_path / "mod.py"
+        kept = f"# heading{separator}continued\r\nimport sys\n".encode()
+        src.write_bytes(kept + b"from os import (\r\n    getcwd,\n)\r\nprint(sys)")
+        findings = [{"name": "os", "type": "import", "file": src.name, "line": 3}]
+        patches = generate_removal_plan(findings, {}, tmp_path)
+        assert [patch.line_range for patch in patches] == [(3, 5)]
+        diff = generate_unified_diff(patches, tmp_path)
+        assert "-from os import (" in diff
+        assert "-import sys" not in diff
+        apply_patches(patches, tmp_path, dry_run=False, backup=False)
+        assert src.read_bytes() == kept + b"print(sys)"
+
+
 class TestValidatePatches:
+    def test_external_validator_receives_exact_patch_bytes(self, tmp_path):
+        src = tmp_path / "mod.js"
+        expected = b'const kept = "first\\\r\nsecond";\r\nconsole.log(kept);\n'
+        src.write_bytes(b"const unused = 1;\r\n" + expected)
+        patch = RemovalPatch(str(src), (1, 1), "", "unused", "variable")
+        preview = apply_patches([patch], tmp_path)[str(src)]
+        observed = tmp_path / "validator-input.js"
+        errors = _validate_with_tempfile(
+            str(src),
+            preview,
+            tool=sys.executable,
+            suffix=".js",
+            command=[
+                sys.executable,
+                "-c",
+                "import shutil, sys; shutil.copyfile(sys.argv[2], sys.argv[1])",
+                str(observed),
+            ],
+            label="JS",
+        )
+        assert errors == []
+        assert observed.read_bytes() == expected
+        apply_patches([patch], tmp_path, dry_run=False, backup=False)
+        assert src.read_bytes() == expected
+
     def test_valid_removal(self, tmp_path):
         src = tmp_path / "mod.py"
         src.write_text("import os\nx = 1\n")
@@ -674,11 +820,15 @@ class TestValidatePatches:
         errors = validate_patches([], tmp_path)
         assert errors == []
 
-    def test_invalid_python_error_text_is_stable(self, tmp_path):
+    @pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"\r"])
+    def test_invalid_python_error_text_is_stable(self, tmp_path, ending):
         src = tmp_path / "broken.py"
-        src.write_text("if True:\n    pass\n")
+        src.write_bytes(b"if True:" + ending + b"    pass" + ending)
         patch = RemovalPatch(str(src), (2, 2), "", "pass_stmt", "variable")
 
+        assert (
+            apply_patches([patch], tmp_path)[str(src)].encode() == b"if True:" + ending
+        )
         errors = validate_patches([patch], tmp_path)
 
         assert errors == [

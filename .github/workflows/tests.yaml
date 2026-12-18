@@ -52,6 +52,14 @@ jobs:
           .venv/Scripts/python.exe -m pytest -q
           test/test_typescript_resolve.py
 
+      - name: Verify removal planning, validation and application on Windows
+        shell: bash
+        run: >-
+          .venv/Scripts/python.exe -m pytest -q
+          test/test_fixgen.py
+          test/test_fixgen_ordering.py
+          test/test_fixgen_multilang.py
+
       - name: Verify the CLI and agent hooks on the runner's own code page
         shell: bash
         run: .venv/Scripts/python.exe -m pytest -q test/test_code_pages.py

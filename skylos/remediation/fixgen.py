@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -75,8 +76,11 @@ def _find_brace_block_end(lines: list[str], start_idx: int) -> int:
 
 
 def _validate_python_syntax(file_path: str, content: str) -> list[str]:
+    # Python 3.11 can report a phantom line at EOF after CRLF. Give the
+    # parser universal newlines while preserving the patch's original text.
+    source = content.replace("\r\n", "\n").replace("\r", "\n")
     try:
-        ast.parse(content, filename=file_path)
+        ast.parse(source, filename=file_path)
     except SyntaxError as e:
         return [f"{file_path}: Python syntax error after removal: {e}"]
     return []
@@ -96,6 +100,7 @@ def _validate_with_tempfile(
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
+            newline="",
             suffix=suffix,
             delete=False,
             encoding=TEXT_ENCODING,
@@ -104,6 +109,7 @@ def _validate_with_tempfile(
             tmp_path = tmp.name
         result = subprocess.run(
             command + [tmp_path],
+            check=False,
             capture_output=True,
             text=True,
             encoding="locale",
@@ -328,11 +334,10 @@ def _load_file_lines(
     if abs_path in file_cache:
         return file_cache[abs_path]
     try:
-        file_cache[abs_path] = (
-            Path(abs_path)
-            .read_text(encoding=TEXT_ENCODING)
-            .splitlines()  # skylos: ignore[SKY-D215] validated finding source path
-        )
+        # File iteration counts CR, LF and CRLF. splitlines() also splits
+        # source lines at form feeds and Unicode separators.
+        with open(abs_path, encoding=TEXT_ENCODING) as handle:
+            file_cache[abs_path] = [line.removesuffix("\n") for line in handle]
     except (OSError, UnicodeDecodeError):
         return None
     return file_cache[abs_path]
@@ -472,31 +477,18 @@ def generate_unified_diff(
 ) -> str:
     root = Path(project_root).resolve()
     diffs: list[str] = []
-    file_cache: dict[str, list[str]] = {}
-
     patches_by_file: dict[str, list[RemovalPatch]] = {}
     for patch in patches:
         patches_by_file.setdefault(patch.file_path, []).append(patch)
 
     for file_path, file_patches in sorted(patches_by_file.items()):
         try:
-            original_lines = (
-                Path(file_path).read_text(encoding="utf-8").splitlines(keepends=True)
-            )
+            with open(file_path, encoding=TEXT_ENCODING) as handle:
+                original_lines = handle.readlines()
         except (OSError, UnicodeDecodeError):
             continue
 
-        modified_lines = list(original_lines)
-        for patch in sorted(file_patches, key=lambda p: -p.line_range[0]):
-            start = patch.line_range[0] - 1
-            end = patch.line_range[1]
-            if patch.replacement:
-                replacement_lines = [
-                    line + "\n" for line in patch.replacement.splitlines()
-                ]
-                modified_lines[start:end] = replacement_lines
-            else:
-                modified_lines[start:end] = []
+        modified_lines = _patched_lines(original_lines.copy(), file_patches)
 
         try:
             rel_path = str(Path(file_path).resolve().relative_to(root))
@@ -517,6 +509,43 @@ def generate_unified_diff(
     return "\n".join(diffs)
 
 
+def _line_ending(line: str) -> str:
+    if line.endswith("\r\n"):
+        return "\r\n"
+    if line.endswith("\n"):
+        return "\n"
+    if line.endswith("\r"):
+        return "\r"
+    return ""
+
+
+def _replacement_lines(text: str, replaced: list[str], fallback: str) -> list[str]:
+    parts = [line.removesuffix("\n") for line in StringIO(text, newline=None)]
+    endings = [_line_ending(line) for line in replaced]
+    if len(parts) != len(endings):
+        # Extra lines need a separator, but the last line keeps the original
+        # boundary, including an unterminated end of file.
+        separator = next((ending for ending in endings if ending), fallback)
+        endings = [separator] * len(parts)
+        if replaced and parts:
+            endings[-1] = _line_ending(replaced[-1])
+    return [line + ending for line, ending in zip(parts, endings, strict=True)]
+
+
+def _patched_lines(lines: list[str], patches: list[RemovalPatch]) -> list[str]:
+    fallback = (_line_ending(lines[0]) if lines else "") or "\n"
+    for patch in sorted(patches, key=lambda p: -p.line_range[0]):
+        start = patch.line_range[0] - 1
+        end = patch.line_range[1]
+        if patch.replacement:
+            lines[start:end] = _replacement_lines(
+                patch.replacement, lines[start:end], fallback
+            )
+        else:
+            del lines[start:end]
+    return lines
+
+
 def apply_patches(
     patches: list[RemovalPatch],
     project_root: str | Path,
@@ -532,30 +561,22 @@ def apply_patches(
 
     for file_path, file_patches in patches_by_file.items():
         try:
-            content = Path(file_path).read_text(encoding="utf-8")
-            lines = content.splitlines(keepends=True)
+            # newline="" keeps the file's own line endings: a patch must not
+            # rewrite the lines the report did not name.
+            with open(file_path, encoding=TEXT_ENCODING, newline="") as handle:
+                lines = handle.readlines()
         except (OSError, UnicodeDecodeError) as e:
             logger.warning("Cannot read %s: %s", file_path, e)
             continue
 
-        for patch in sorted(file_patches, key=lambda p: -p.line_range[0]):
-            start = patch.line_range[0] - 1
-            end = patch.line_range[1]
-            if patch.replacement:
-                replacement_lines = [
-                    line + "\n" for line in patch.replacement.splitlines()
-                ]
-                lines[start:end] = replacement_lines
-            else:
-                lines[start:end] = []
-
-        new_content = "".join(lines)
+        new_content = "".join(_patched_lines(lines, file_patches))
         results[file_path] = new_content
 
         if not dry_run:
             if backup:
                 shutil.copy2(file_path, file_path + ".bak")
-            Path(file_path).write_text(new_content, encoding="utf-8")
+            with open(file_path, "w", encoding=TEXT_ENCODING, newline="") as handle:
+                handle.write(new_content)
             logger.info("Applied %d patches to %s", len(file_patches), file_path)
 
     return results

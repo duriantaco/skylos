@@ -115,7 +115,7 @@ def _removal_fixture(tmp_path, cross_file):
     definitions = {name: {"calls": list(callees)} for name, callees in CHAIN.items()}
     for filename, source in sources.items():
         path = tmp_path / filename
-        with path.open("x", encoding="utf-8") as stream:
+        with path.open("x", encoding="utf-8", newline="") as stream:
             stream.write(source)
         originals[str(path)] = source
         for node in ast.parse(source).body:
