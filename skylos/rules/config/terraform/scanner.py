@@ -5,12 +5,35 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
-from skylos.rules.config.terraform import aws, high_risk
+from skylos.rules.config.terraform import (
+    aws,
+    cloud_exposure,
+    ecs_task,
+    high_risk,
+    iam_identity,
+    iam_trust,
+    oidc_workflows,
+)
 from skylos.rules.config.terraform.model import load_project
 
 
-SUPPORTED_RULES = aws.SUPPORTED_RULES | high_risk.SUPPORTED_RULES
-SUPPORTED_RESOURCES = aws.SUPPORTED_RESOURCES | high_risk.SUPPORTED_RESOURCES
+SUPPORTED_RULES = (
+    aws.SUPPORTED_RULES
+    | high_risk.SUPPORTED_RULES
+    | iam_identity.SUPPORTED_RULES
+    | iam_trust.SUPPORTED_RULES
+    | cloud_exposure.SUPPORTED_RULES
+    | ecs_task.SUPPORTED_RULES
+    | oidc_workflows.SUPPORTED_RULES
+)
+SUPPORTED_RESOURCES = (
+    aws.SUPPORTED_RESOURCES
+    | high_risk.SUPPORTED_RESOURCES
+    | iam_identity.SUPPORTED_RESOURCES
+    | iam_trust.SUPPORTED_RESOURCES
+    | cloud_exposure.SUPPORTED_RESOURCES
+    | ecs_task.SUPPORTED_RESOURCES
+)
 
 
 def scan_terraform(
@@ -31,11 +54,21 @@ def scan_terraform(
         exclude_folders=exclude_folders,
     )
     checks, findings = aws.evaluate_project(project, ignore=ignore)
-    additional_checks, additional_findings = high_risk.evaluate_project(
-        project, ignore=ignore
+    for evaluator in (high_risk, iam_identity, iam_trust, cloud_exposure, ecs_task):
+        extra_checks, extra_findings = evaluator.evaluate_project(
+            project, ignore=ignore
+        )
+        checks.extend(extra_checks)
+        findings.extend(extra_findings)
+    findings.extend(
+        oidc_workflows.scan_github_terraform_oidc(
+            root,
+            project=project if changed_files is None and scan_paths is None else None,
+            changed_files=changed_files,
+            ignore=ignore,
+            exclude_folders=exclude_folders,
+        )
     )
-    checks.extend(additional_checks)
-    findings.extend(additional_findings)
     errors = list(project.analysis_errors)
     module_calls = project.coverage.get("module_calls", [])
     discovery_errors = project.coverage.get("discovery_errors", [])

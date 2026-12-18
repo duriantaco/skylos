@@ -1,0 +1,206 @@
+id: SKY-D440
+title: GitHub Actions workflow can assume an overbroad Terraform AWS OIDC role
+family: infrastructure
+severity: HIGH
+languages: [GitHub Actions YAML, Terraform]
+gate:
+  full: counted
+  note: >-
+    Reported under security (`danger`). It counts toward `max_high` and
+    `max_security`; the rule never reports CRITICAL.
+
+what_it_is: >-
+  SKY-D440 links `.github/workflows/*.yml` jobs that request `id-token: write`
+  and call `aws-actions/configure-aws-credentials` with the Terraform
+  `aws_iam_role` trust policy they assume. It reports when an untrusted
+  workflow trigger (`pull_request_target`, `issue_comment`, `pull_request`,
+  `workflow_dispatch` or unrestricted branch pushes) can mint a GitHub OIDC
+  token accepted by that role's `assume_role_policy`.
+
+why_it_matters: >-
+  Single-file checks miss cross-layer OIDC takeovers. Even a Terraform trust
+  policy pinned to `repo:acme/app:ref:refs/heads/main` is bypassed when a
+  `pull_request_target` workflow assumes the role without an approval-gated
+  environment, because GitHub mints base-branch OIDC tokens during
+  `pull_request_target`.
+
+flagged_example:
+  language: yaml
+  expect_file: .github/workflows/pr.yml
+  expect_line: 11
+  files:
+    - filename: .github/workflows/pr.yml
+      language: yaml
+      code: |
+        name: PR Check
+        on: pull_request_target
+        permissions:
+          id-token: write
+          contents: read
+        jobs:
+          deploy:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
+              - uses: aws-actions/configure-aws-credentials@v4
+                with:
+                  role-to-assume: arn:aws:iam::123456789012:role/github-deploy
+                  aws-region: us-east-1
+    - filename: infra/iam.tf
+      language: terraform
+      code: |
+        resource "aws_iam_openid_connect_provider" "github" {
+          url             = "https://token.actions.githubusercontent.com"
+          client_id_list  = ["sts.amazonaws.com"]
+          thumbprint_list = ["6938fd4d98bab03faadb97b34396831e3780aea1"]
+        }
+        resource "aws_iam_role" "deploy" {
+          name = "github-deploy"
+          assume_role_policy = jsonencode({
+            Version = "2012-10-17"
+            Statement = [{
+              Effect    = "Allow"
+              Action    = "sts:AssumeRoleWithWebIdentity"
+              Principal = { Federated = aws_iam_openid_connect_provider.github.arn }
+              Condition = {
+                StringEquals = {
+                  "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+                  "token.actions.githubusercontent.com:sub" = (
+                    "repo:acme/app:ref:refs/heads/main"
+                  )
+                }
+              }
+            }]
+          })
+        }
+
+not_flagged_example:
+  language: yaml
+  files:
+    - filename: .github/workflows/deploy.yml
+      language: yaml
+      code: |
+        name: Deploy
+        on:
+          push:
+            branches: [main]
+        permissions:
+          id-token: write
+          contents: read
+        jobs:
+          deploy:
+            runs-on: ubuntu-latest
+            environment: production
+            steps:
+              - uses: aws-actions/configure-aws-credentials@v4
+                with:
+                  role-to-assume: arn:aws:iam::123456789012:role/github-deploy
+                  aws-region: us-east-1
+    - filename: infra/iam.tf
+      language: terraform
+      code: |
+        resource "aws_iam_openid_connect_provider" "github" {
+          url             = "https://token.actions.githubusercontent.com"
+          client_id_list  = ["sts.amazonaws.com"]
+          thumbprint_list = ["6938fd4d98bab03faadb97b34396831e3780aea1"]
+        }
+        resource "aws_iam_role" "deploy" {
+          name = "github-deploy"
+          assume_role_policy = jsonencode({
+            Version = "2012-10-17"
+            Statement = [{
+              Effect    = "Allow"
+              Action    = "sts:AssumeRoleWithWebIdentity"
+              Principal = { Federated = aws_iam_openid_connect_provider.github.arn }
+              Condition = {
+                StringEquals = {
+                  "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+                  "token.actions.githubusercontent.com:sub" = (
+                    "repo:acme/app:environment:production"
+                  )
+                }
+              }
+            }]
+          })
+        }
+  why: >-
+    The workflow runs only on pushes to `main` inside the `production`
+    environment, and the Terraform role trusts only that environment.
+
+how_skylos_decides:
+  - >-
+    Runs with `--danger` (or `-a`) across `.github/workflows/*.yml` and
+    Terraform `.tf`/`.tf.json` files in the same repository.
+  - >-
+    Links jobs requesting `id-token: write` and calling
+    `aws-actions/configure-aws-credentials` to a Terraform `aws_iam_role` by
+    matching the literal `:role/<name>` suffix (including via workflow/job
+    `env:` or `name_prefix`) or when the repository declares a single
+    unambiguous GitHub OIDC role.
+  - >-
+    Reports when `pull_request_target` or `issue_comment` can mint base-branch
+    tokens accepted by the role, when `pull_request` matches a role allowing
+    `pull_request` or `*`, or when unrestricted branch pushes /
+    `workflow_dispatch` without a deployment `environment:` match a wildcard
+    ref trust policy.
+  - >-
+    Respects job/step `if:` event exclusions, maintainer/same-repo gates and
+    environment-locked trust policies.
+  - >-
+    Reports HIGH on the `aws-actions/configure-aws-credentials` step line with
+    cross-layer metadata pointing to the linked Terraform role.
+
+source_refs:
+  - path: skylos/rules/config/terraform/oidc_workflows.py
+    symbol: "def scan_github_terraform_oidc("
+  - path: skylos/rules/config/terraform/oidc_workflows.py
+    symbol: "def _prove_cross_layer_takeover("
+
+fix:
+  explanation: >-
+    Restrict the workflow trigger to protected branches or a GitHub
+    Environment with required reviewers, and lock the Terraform OIDC `:sub`
+    claim to `:environment:<name>` or `:ref:refs/heads/main`.
+  filename: .github/workflows/pr.yml
+  language: yaml
+  code: |
+    name: Deploy
+    on:
+      push:
+        branches: [main]
+    permissions:
+      id-token: write
+      contents: read
+    jobs:
+      deploy:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: aws-actions/configure-aws-credentials@v4
+            with:
+              role-to-assume: arn:aws:iam::123456789012:role/github-deploy
+              aws-region: us-east-1
+
+false_alarms_and_suppression:
+  misfires:
+    - >-
+      When multiple GitHub OIDC roles exist and `role-to-assume` comes purely
+      from a secret (`${{ secrets.AWS_ROLE_ARN }}`) without a literal role
+      name, Skylos does not guess which role is linked.
+    - >-
+      Jobs gated by `author_association`, `github.actor ==`, same-repo PR
+      checks, or locked to a matching GitHub `environment:` in both workflow
+      and Terraform are not reported.
+  suppress:
+    - check: {kind: inline, expect: reported}
+      text: >-
+        SKY-D440 reads no inline marker; use project config or a baseline.
+    - check: config
+      text: >-
+        `[tool.skylos] ignore = ["SKY-D440"]` turns the rule off for the
+        project.
+    - check: baseline
+      text: >-
+        A baseline (`skylos baseline .`, then `--baseline`) accepts existing
+        findings and reports new ones.
+
+related: [SKY-D439, SKY-D438, SKY-D290]

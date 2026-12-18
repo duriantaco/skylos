@@ -88,7 +88,7 @@ families:
 
   - id: infrastructure
     title: Deployment and infrastructure
-    prefixes: "`SKY-DEP`, `SKY-GPU`, `SKY-D330`–`SKY-D336`, `SKY-D342`, `SKY-D343`, `SKY-D400`–`SKY-D411`, `SKY-D413`, `SKY-D414`, `SKY-D421`, `SKY-D423`"
+    prefixes: "`SKY-DEP`, `SKY-GPU`, `SKY-D330`–`SKY-D336`, `SKY-D342`, `SKY-D343`, `SKY-D400`–`SKY-D411`, `SKY-D413`, `SKY-D414`, `SKY-D421`, `SKY-D423`, `SKY-D438`–`SKY-D443`"
     match:
       categories: [reliability]
       ids:
@@ -104,6 +104,12 @@ families:
         - SKY-D414
         - SKY-D421
         - SKY-D423
+        - SKY-D438
+        - SKY-D439
+        - SKY-D440
+        - SKY-D441
+        - SKY-D442
+        - SKY-D443
     intro: |
       Rules for the files that describe how code is deployed: Kubernetes
       manifests, Docker Compose files, systemd units, Dockerfiles, Terraform

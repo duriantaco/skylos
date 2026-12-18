@@ -1,0 +1,135 @@
+id: SKY-D438
+title: Terraform AWS IAM policy grants wildcard or privilege-escalation permissions
+family: infrastructure
+severity: HIGH
+languages: [Terraform]
+gate:
+  full: counted
+  note: >-
+    Reported under security (`danger`). It counts toward `max_high` and
+    `max_security`; the rule never reports CRITICAL.
+
+what_it_is: >-
+  An AWS IAM policy controls what actions a role, user or group can perform.
+  SKY-D438 reports a Terraform IAM policy that unconditionally allows wildcard
+  administrative actions (`*`), IAM privilege-escalation actions (`iam:*`,
+  `iam:PutRolePolicy`, `iam:AttachRolePolicy`, `iam:UpdateAssumeRolePolicy`),
+  wildcard `sts:AssumeRole`, `Allow` with `NotAction` on `*`, or unscoped
+  `iam:PassRole` paired with service-creation permissions on wildcard resources.
+
+why_it_matters: >-
+  A single overbroad policy lets a compromised workload or CI job escalate to
+  full AWS account administrator by attaching policies, creating keys, assuming
+  privileged roles or passing an admin role to a new Lambda function or EC2
+  instance.
+
+flagged_example:
+  language: terraform
+  filename: main.tf
+  expect_line: 1
+  code: |
+    resource "aws_iam_policy" "deploy" {
+      name = "deploy-policy"
+      policy = jsonencode({
+        Version = "2012-10-17"
+        Statement = [{
+          Effect   = "Allow"
+          Action   = "*"
+          Resource = "*"
+        }]
+      })
+    }
+
+not_flagged_example:
+  language: terraform
+  filename: main.tf
+  code: |
+    resource "aws_iam_policy" "deploy" {
+      name = "deploy-policy"
+      policy = jsonencode({
+        Version = "2012-10-17"
+        Statement = [{
+          Effect   = "Allow"
+          Action   = ["s3:PutObject", "s3:GetObject"]
+          Resource = "arn:aws:s3:::release-artifacts/*"
+        }]
+      })
+    }
+  why: >-
+    Only the required S3 actions on a single artifact bucket are allowed, with
+    no wildcard admin or IAM privilege-escalation grants.
+
+how_skylos_decides:
+  - >-
+    Runs with `--danger` (or `-a`) on `.tf` and `.tf.json` files without
+    executing Terraform or contacting AWS.
+  - >-
+    Checks `aws_iam_policy`, `aws_iam_role_policy`, `aws_iam_user_policy`,
+    `aws_iam_group_policy` and `inline_policy` blocks on `aws_iam_role`.
+  - >-
+    Resolves literal JSON strings, `jsonencode(...)`, module-local `local.*`
+    bindings and local `data "aws_iam_policy_document"` blocks (including
+    `source_policy_documents` and `override_policy_documents`).
+  - >-
+    Matches IAM action wildcards case-insensitively and reports unconditional
+    `Allow` grants of `*` on `*`, IAM mutation escalation primitives, wildcard
+    `sts:AssumeRole`, `NotAction` on `*`, or unscoped `iam:PassRole` paired
+    with compute/service creation actions in the same policy.
+  - >-
+    Explicit `Deny` statements, non-empty `Condition` blocks and unresolved
+    variables or dynamic blocks remain unknown rather than producing false
+    alarms.
+  - >-
+    Reports HIGH on the `resource` line.
+
+source_refs:
+  - path: skylos/rules/config/terraform/iam_identity.py
+    symbol: "def _evaluate_identity_policy("
+  - path: skylos/rules/config/terraform/iam_identity.py
+    symbol: "def _classify_identity_statement("
+  - path: skylos/rules/config/terraform/policy_doc.py
+    symbol: "def resolve_iam_policy_document("
+
+fix:
+  explanation: >-
+    Replace wildcard actions and resources with the specific service actions
+    and resource ARNs the workload needs, and constrain `iam:PassRole` with
+    specific role ARNs and `iam:PassedToService`.
+  filename: main.tf
+  language: terraform
+  code: |
+    resource "aws_iam_policy" "deploy" {
+      name = "deploy-policy"
+      policy = jsonencode({
+        Version = "2012-10-17"
+        Statement = [{
+          Effect   = "Allow"
+          Action   = ["s3:PutObject", "s3:GetObject"]
+          Resource = "arn:aws:s3:::release-artifacts/*"
+        }]
+      })
+    }
+
+false_alarms_and_suppression:
+  misfires:
+    - >-
+      Statements gated by a non-empty `Condition` or paired with an explicit
+      `Deny` in the same policy are marked unknown rather than reported.
+    - >-
+      Policies sourced from input variables, `file(...)` or `templatefile(...)`
+      remain unknown because Skylos does not run Terraform.
+  suppress:
+    - check: {kind: inline, expect: reported}
+      text: >-
+        Terraform rules read no inline marker: `# skylos: ignore[SKY-D438]` on
+        the resource line does not hide the finding.
+    - check: config
+      text: >-
+        `[tool.skylos] ignore = ["SKY-D438"]` turns the rule off for the
+        project.
+    - check: baseline
+      text: >-
+        A baseline (`skylos baseline .`, then `--baseline`) accepts existing
+        declarations and reports new ones.
+
+related: [SKY-D439, SKY-D440, SKY-D441]
