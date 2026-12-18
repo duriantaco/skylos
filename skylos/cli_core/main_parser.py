@@ -230,8 +230,9 @@ def build_main_parser(*, version: str) -> argparse.ArgumentParser:
             "(verdict, top risks with fixes, counts, coverage gaps; see "
             "skylos report), or "
             "'concise' for IDE-friendly file:line findings only. Without "
-            "--gate, 'concise' exits 1 when it lists findings (repository-policy "
-            "advice alone does not count; --force exits 0). "
+            "--gate, 'concise' exits 1 when it lists findings or when display "
+            "filters or --limit hide them. If all are hidden, stderr explains why. "
+            "Repository-policy advice alone does not count. --force exits 0. "
             "'json-ci' is a compact JSON for CI and agents: it keeps "
             "findings, per-finding evidence and summary counts but omits "
             "the top-level 'dead_code_evidence' and 'definitions' bulk. "
@@ -574,6 +575,7 @@ def build_main_parser(*, version: str) -> argparse.ArgumentParser:
         default=None,
         metavar="PATTERN",
         help="Only show findings in files matching this substring. "
+        "This changes the display only. The exit code still covers the full scan. "
         "Example: --file-filter auth/ or --file-filter models.py",
     )
     parser.add_argument(
@@ -581,7 +583,8 @@ def build_main_parser(*, version: str) -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="N",
-        help="Max findings to display per category. Remaining shown as summary. "
+        help="Max findings to display per category. In concise output, "
+        "--limit 0 hides all findings without changing the exit code. "
         "Example: --limit 20",
     )
 

@@ -58,7 +58,9 @@ Setting `fail_on_critical = false`, or `max_critical` or `max_secrets` above
 - `--strict` fails on any listed finding, with or without `--gate`.
   `strict = true` under `[tool.skylos.gate]` does the same for `--gate`
   runs. Advice the report does not list does not count.
-- `--format concise` exits 1 when it lists findings, even without `--gate`.
+- Without `--gate`, `--format concise` exits 1 for findings even when
+  `--file-filter`, `--severity`, `--category`, or `--limit` hides them.
+  If these options hide every finding that caused exit 1, check stderr for a hint.
 - `--force` turns a FAILED gate into exit 0. It never overrides INCOMPLETE.
 
 ## Exit codes
@@ -66,7 +68,7 @@ Setting `fail_on_critical = false`, or `max_critical` or `max_secrets` above
 | Code | When |
 |:--|:--|
 | 0 | The scan finished. With `--gate`, the gate passed. |
-| 1 | `--gate` failed, `--strict` found something, `--format concise` listed findings, or `--type-check` found type errors. |
+| 1 | `--gate` failed, `--strict` or `--format concise` found issues, or `--type-check` found type errors. |
 | 2 | A usage error (a missing path, a mistyped command) or incomplete analysis. |
 
 ## Incomplete analysis

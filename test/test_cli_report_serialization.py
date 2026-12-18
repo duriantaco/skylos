@@ -306,6 +306,7 @@ def test_default_credential_material_view_keeps_signers_and_the_full_upload(
         ("json", ["--strict", "--secrets-credential-material-only"]),
         ("pretty", ["--strict"]),
         ("concise", ["--strict"]),
+        ("concise", ["--strict", "--file-filter", "app.py"]),
     ],
 )
 def test_default_credential_material_view_keeps_the_identifier_blocking(
@@ -336,6 +337,26 @@ def test_default_credential_material_view_keeps_the_identifier_blocking(
         assert "Quality Gate: FAILED" in captured.out
     else:
         assert aws_identifier_finding["message"] not in captured.out
+        assert captured.err == ""
+
+
+def test_concise_limit_can_leave_only_advice_visible(capsys):
+    advice = {"rule_id": "SKY-R103", "kind": "repo_policy", "file": "pyproject.toml"}
+    issue = {"rule_id": "SKY-Q301", "file": "source.py", "line": 2}
+    result = {"quality": [advice, issue]}
+    args = SimpleNamespace(limit=1)
+
+    output = cli._format_concise_results(result, limit=args.limit)
+    assert "SKY-R103" in output
+    assert "SKY-Q301" not in output
+    assert cli._concise_scan_exit_code(result, {}, args, display_result=result) == 1
+    assert capsys.readouterr().err == (
+        "--limit hid the findings that caused exit 1. Rerun without --limit.\n"
+    )
+
+    result["quality"].reverse()
+    assert cli._concise_scan_exit_code(result, {}, args, display_result=result) == 1
+    assert capsys.readouterr().err == ""
 
 
 def test_secret_scan_without_standalone_identifiers_preserves_report_shape(
