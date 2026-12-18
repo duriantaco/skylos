@@ -39,6 +39,18 @@
 * **clean:** keep decorators, the comments and blank lines above, and comments that end a function body when `--comment-out` replaces an unused function or import, so uncommenting the block restores the original code.
 * **clean:** stop leaving a trailing comma when the last name of an import without parentheses is removed or commented out. `from os import getcwd, sep` became invalid Python, and `import os, sys` failed to edit.
 
+## [5.14.0](https://github.com/duriantaco/skylos/compare/v5.13.0...v5.14.0) (2026-12-18)
+
+
+### Features
+
+* **terraform:** add AWS IAM, OIDC, EKS, ECS and GitHub Actions rules ([#1384](https://github.com/duriantaco/skylos/issues/1384)) ([5cc9922](https://github.com/duriantaco/skylos/commit/5cc99229e9c9e69146fe23172cd511e68a9aa4f0))
+
+
+### Bug Fixes
+
+* **cli:** explain concise exit 1 when display filters hide findings ([#1385](https://github.com/duriantaco/skylos/issues/1385)) ([1fa38b0](https://github.com/duriantaco/skylos/commit/1fa38b03733509eae1cbc63761455aa0b4ca3a2a))
+
 ## [5.13.0](https://github.com/duriantaco/skylos/compare/v5.12.2...v5.13.0) (2026-12-18)
 
 
