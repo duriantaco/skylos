@@ -301,6 +301,15 @@ jobs:
         with:
           skip-existing: true
 
+  publish-mcp:
+    needs: [build, publish]
+    uses: ./.github/workflows/publish-mcp.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      release_tag: ${{ needs.build.outputs.release_tag }}
+
   container:
     name: container (Python ${{ matrix.python-version }})
     needs: build

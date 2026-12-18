@@ -1,0 +1,103 @@
+name: Publish to MCP Registry
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Run from main and enter an existing PyPI release tag (e.g. v5.12.3)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository == 'duriantaco/skylos' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the tagged MCP manifest
+        id: manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || {
+            echo "Expected a release tag such as v5.12.2" >&2
+            exit 1
+          }
+          tag_ref="refs/tags/$RELEASE_TAG"
+          git merge-base --is-ancestor "$tag_ref" HEAD || {
+            echo "$RELEASE_TAG must be a tag on main" >&2
+            exit 1
+          }
+          git show "$tag_ref:server.json" > "$RUNNER_TEMP/server.json"
+          jq -e --arg version "${RELEASE_TAG#v}" '
+            .name == "io.github.duriantaco/skylos" and .version == $version and
+            (.packages | length == 1) and
+            (.packages[0] | .registryType == "pypi" and .identifier == "skylos" and .version == $version)
+          ' "$RUNNER_TEMP/server.json" || {
+            echo "server.json must point to the Skylos PyPI package for $RELEASE_TAG" >&2
+            exit 1
+          }
+          # The publisher omits isRequired=false on upload but compares the input
+          # JSON with the stored record on --skip-existing. Keep the two identical.
+          jq 'del(.packages[].environmentVariables[]? | select(.isRequired == false) | .isRequired)' \
+            "$RUNNER_TEMP/server.json" > "$RUNNER_TEMP/submission.json"
+
+      - name: Fetch the published PyPI package metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --max-time 15 \
+            "https://pypi.org/pypi/skylos/${RELEASE_TAG#v}/json" -o "$RUNNER_TEMP/pypi.json"
+
+      - name: Verify the PyPI release and MCP ownership marker
+        id: pypi
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -e --arg version "${RELEASE_TAG#v}" '
+            .info.name == "skylos" and .info.version == $version and
+            (.info.description | contains("<!-- mcp-name: io.github.duriantaco/skylos -->"))
+          ' "$RUNNER_TEMP/pypi.json" || {
+            echo "Check the PyPI release version and mcp-name marker for $RELEASE_TAG" >&2
+            exit 1
+          }
+
+      - name: Download and verify mcp-publisher
+        shell: bash
+        env:
+          VERSION: v1.8.36
+          SHA256: 3d76bc8282264915d92b5a6ca4b9936f30ab4198224934252e1ca7938b10cde4
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o publisher.tar.gz \
+            "https://github.com/modelcontextprotocol/registry/releases/download/$VERSION/mcp-publisher_linux_amd64.tar.gz"
+          echo "$SHA256  publisher.tar.gz" | sha256sum -c -
+          tar -xzf publisher.tar.gz mcp-publisher
+
+      - name: Publish the release to the MCP Registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish --skip-existing submission.json

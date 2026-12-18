@@ -7,6 +7,7 @@ This document defines how Skylos releases are prepared, created, and published.
 - Automated semantic versioning with Release Please
 - GitHub release creation
 - PyPI package build and publish
+- MCP Registry updates after PyPI publication
 - Required repo guardrails and ownership responsibilities
 
 ## Who Is Involved
@@ -22,6 +23,7 @@ This document defines how Skylos releases are prepared, created, and published.
   - Generates release PRs.
   - Creates tags/releases after required checks pass on the current `main` commit.
   - Publishes packages to PyPI from release tags.
+  - Publishes the tagged `server.json` to the MCP Registry once PyPI has the package.
 
 ## Required Guardrails and Prerequisites
 
@@ -35,8 +37,8 @@ These must be enabled for predictable releases:
    - Keep the publish workflow's required release checks in sync with branch
      protection. Release Please waits for these checks, and `publish.yml`
      blocks PyPI/GHCR publish unless `test`,
-     `analyzer-speed`, `corpus`, `quality-benchmark`, and `scan` have passed
-     for the release commit.
+     `analyzer-speed`, `corpus`, `quality-benchmark`, `scan`, and
+     `dependency-audit` have passed for the release commit.
 
 2. **PR title policy enabled**
    - Workflow: `.github/workflows/pr-title.yml`
@@ -59,9 +61,14 @@ These must be enabled for predictable releases:
    - Config: `tools/release/release-please-config.json`
    - Manifest: `tools/release/.release-please-manifest.json`
 
-4. **PyPI token configured**
-   - Repo secret required: `PYPI_TOKEN`
-   - Must be a valid token with publish access for `skylos`.
+4. **Publishing identities**
+   - Configure PyPI Trusted Publishing for `duriantaco/skylos` and the `pypi`
+     environment. The top-level workflow is `release-please.yml` for automated
+     releases and `publish.yml` for manual releases.
+   - The MCP publisher uses GitHub OIDC for `io.github.duriantaco/skylos`.
+     Keep `<!-- mcp-name: io.github.duriantaco/skylos -->` in the PyPI
+     description. No MCP token is needed.
+   - Both publishers need `id-token: write` on their jobs.
 
 5. **GitHub Actions permissions**
    - `contents: write`
@@ -86,17 +93,22 @@ This prevents retroactive release generation for older history and starts automa
 ## End-to-End Release Flow
 
 1. Contributors merge PRs to `main` with semantic titles.
-2. A push to `main` starts the five required CI workflows and
-   `release-please.yml`. Release Please waits for all five checks to pass on
-   that commit and confirms it is still the current `main` commit before
-   creating a release PR or tag.
+2. A push to `main` starts the six required CI workflows. Each completion
+   triggers `release-please.yml`. Release Please waits for all six checks to
+   pass and confirms the commit is still the tip of `main`.
 3. Release Please updates or opens a release PR.
 4. Maintainer reviews and merges the Release Please PR. CI runs on that merge
    commit, then Release Please creates the GitHub tag/release (`vX.Y.Z`).
 5. `release-please.yml` calls `.github/workflows/publish.yml` with the tag.
 6. `publish.yml` checks out the generated tag, verifies its provenance,
-   version, and required checks, builds wheel + sdist, validates the artifacts
-   with `twine check`, then publishes to PyPI using `PYPI_TOKEN`.
+   version, and required checks, builds wheels and an sdist, validates them
+   with `twine check`, and uploads the build artifacts.
+7. `release-please.yml` publishes the artifacts to PyPI. For a manual run
+   of **Build and publish** from `main`, `publish.yml` handles this step.
+8. After PyPI succeeds, the same workflow calls `publish-mcp.yml`. It reads
+   `server.json` from the tag, checks the server and package versions against
+   the tag, verifies the PyPI version and ownership marker, and publishes
+   the listing to the MCP Registry.
 
 ## Version Bump Rules
 
@@ -104,14 +116,6 @@ This prevents retroactive release generation for older history and starts automa
 - `fix` -> **patch** bump
 - Breaking change notes (`BREAKING CHANGE` footer) -> **major** bump
 - Other allowed types usually do not trigger a version bump unless accompanied by breaking metadata.
-
-## Operational Notes
-
-- Release orchestration and publishing are intentionally split:
-  - `release-please.yml` manages release PRs and tags.
-  - `publish.yml` publishes from immutable tags.
-- `publish.yml` runs as a reusable workflow and through `workflow_dispatch`.
-- Publish uses `--skip-existing` to reduce failure risk on re-runs.
 
 ## Manual Validation (Optional)
 
@@ -130,8 +134,15 @@ If automated publish fails:
 
 1. Check the failed job. If `Verify required release checks` reports a pending
    check, wait for that check to complete successfully before rerunning.
-2. Fix any other cause (token, package metadata, transient registry error).
-3. Re-run the failed publish job. If the release tag exists but publish did not
-   run, trigger `.github/workflows/publish.yml` manually with `ref=vX.Y.Z`.
-   Do not publish from a branch ref.
-4. Confirm version appears on PyPI and matches the GitHub release tag.
+2. If the build or PyPI upload failed, fix the cause and rerun the failed job.
+   If the release tag exists but the build never ran, run **Build and publish**
+   from `main` with the release tag as the `ref` input.
+3. If PyPI succeeded and only the MCP update failed, open **Actions** →
+   **Publish to MCP Registry** → **Run workflow**. Select `main`, enter the
+   existing tag (for example, `v5.12.3`) as `release_tag`, and click **Run workflow**.
+   This retries only the registry update. An identical active listing is
+   skipped. Investigate any conflicting listing before trying again.
+4. Compare [PyPI](https://pypi.org/project/skylos/) with the
+   [latest MCP listing](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.duriantaco%2Fskylos/versions/latest).
+   Check that `server.version` and `server.packages[0].version` match the
+   released PyPI version and the official registry status is `active`.
