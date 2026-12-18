@@ -104,6 +104,8 @@ def test_project_claude_hooks_pass_self_test(project, home, tmp_path):
     assert item["hooks"] == item["expected_hooks"] == 9
     assert item["missing_hooks"] == []
     assert item["executables"] == [{"command": exe, "path": exe, "exists": True}]
+    assert "/steward" in " ".join(item["notes"])
+    assert "inside this checkout" not in " ".join(item["notes"])
     assert item["self_test"]["status"] == "passed"
     assert item["self_test"]["allow"]["decision"] == "allow"
     assert item["self_test"]["deny"]["decision"] == "deny"
@@ -136,6 +138,29 @@ def test_missing_binary_is_broken_with_reinstall_command(project, home, tmp_path
     assert item["install_command"] == "skylos agent install-hooks"
     assert item["self_test"]["status"] == "skipped"
     assert runner.calls == []
+
+
+def test_doctor_explains_steward_only_for_project_shell_guard(project, home):
+    exe = _fake_skylos(project / ".venv")
+    for root in (project, home):
+        _install(root / ".claude" / "settings.json", "claude", [exe])
+
+    report = check_agent_hooks(project, home, run_self_test=False)
+    assert report["status"] == "ok"
+    shared, personal = report["clients"]["claude"]["installs"]
+    note = " ".join(shared["notes"])
+    assert "/steward" in note and "--user" in note and "inside this checkout" in note
+    assert "/steward" not in " ".join(personal["notes"])
+
+    path = project / ".claude" / "settings.json"
+    config = json.loads(path.read_bytes())
+    for group in config["hooks"]["PreToolUse"]:
+        if group["matcher"] == "Bash|PowerShell":
+            group["matcher"] = "Read"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    report = check_agent_hooks(project, home, run_self_test=False)
+    shared, _ = report["clients"]["claude"]["installs"]
+    assert "/steward" not in " ".join(shared["notes"])
 
 
 def test_user_scope_codex_and_cursor_detected(project, home, tmp_path):
@@ -322,4 +347,5 @@ def test_doctor_json_and_text_include_agent_hooks(
         "FAIL Claude Code: .claude/settings.json (project): points at a missing" in text
     )
     assert "Reinstall: skylos agent install-hooks" in text
+    assert "/steward" in text
     assert "Codex: not installed (optional: skylos agent install-hooks --codex)" in text

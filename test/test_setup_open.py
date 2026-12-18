@@ -494,6 +494,7 @@ def test_setup_without_codex_installs_only_claude_hooks(repo):
     assert (repo / ".claude/settings.json").is_file()
     assert not (repo / ".codex").exists()
     assert _row("Agent hooks", ".claude/settings.json: Skylos checks every edit and the finished change", NARROW) in output
+    assert "/steward" in output and "skylos agent install-hooks --claude --user" in output
 
 
 def test_setup_refuses_hooks_when_the_path_skylos_lacks_hook_support(repo, monkeypatch):
@@ -503,6 +504,7 @@ def test_setup_refuses_hooks_when_the_path_skylos_lacks_hook_support(repo, monke
 
     assert code == 1
     assert not (repo / ".claude").exists() and not (repo / ".codex").exists()
+    assert "/steward" not in output
     assert _row("Agent hooks", "not installed: the `skylos` on PATH does not support `skylos hook`", NARROW, mark="!") in output
 
 

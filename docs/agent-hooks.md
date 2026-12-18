@@ -38,6 +38,10 @@ only for install commands, MCP servers and new imports.
 
 ## Install
 
+If you use Claude Code's `/steward`, [install the shell guard in your user
+settings](#claude-code-pr-watches). Running `skylos setup` adds a project
+hook that can prevent a watch from starting.
+
 `skylos setup` installs the Claude Code and Codex hooks for the project
 (`.claude/settings.json` and `.codex/hooks.json`; `--no-codex` skips Codex)
 with the hook command `skylos`, resolved on each machine's PATH, so the
@@ -94,6 +98,68 @@ out of Git: it appends `.skylos/cache/`, `.skylos/agent-session.*` and
   and trust the Skylos entries.
 - **Cursor:** Cursor reloads `hooks.json` automatically.
 
+### Claude Code PR watches
+
+Claude Code can [refuse to start a `/steward` watch](https://code.claude.com/docs/en/ship-command-troubleshooting#a-tool-rule-or-hook-blocks-a-watch)
+when the project's `.claude/settings.json` has a `PreToolUse` or
+`PermissionRequest` hook for shell commands. Both `skylos setup` and the
+default Claude install add a `PreToolUse` hook matching `Bash|PowerShell`
+that runs `skylos hook pre-bash`. A commit pulled during a watch could change
+that file. Setting `SKYLOS_HOOKS_DISABLE=pre-bash` leaves the matcher in place.
+
+For watches, install Skylos **outside any checkout**. Start in a shell
+outside the project. This example uses
+[uv](https://docs.astral.sh/uv/guides/tools/#installing-tools) and pins
+Skylos to 5.12.2. Choose a version you trust.
+
+```bash
+uv tool install 'skylos==5.12.2'
+skylos_bin="$(uv tool dir --bin)/skylos"
+"$skylos_bin" agent install-hooks --claude --user --skylos-bin "$skylos_bin" --dry-run
+```
+
+Review the preview before installing. Check that the executable and its
+environment are outside the checkout. Avoid a project `.venv`, a wrapper
+that runs `uv run` in the project, or a bare `skylos` that the project's
+`PATH` could redirect. Choose one of the two options below.
+
+#### Move all Skylos hooks to your Claude Code user settings
+
+```bash
+"$skylos_bin" agent install-hooks --claude --user --skylos-bin "$skylos_bin"
+```
+
+`--user` installs **all** Skylos hooks in `~/.claude/settings.json` for you
+across projects. It leaves any existing project hooks in place. If you
+already share hooks, agree with your team before removing them. Each
+teammate who wants the same checks will need a user install. After the user
+install, go to the project root in the same shell. Preview the removal of
+all Skylos project hooks before applying it.
+
+```bash
+"$skylos_bin" agent install-hooks --claude --project --uninstall --dry-run
+"$skylos_bin" agent install-hooks --claude --project --uninstall
+git diff -- .claude/settings.json
+```
+
+Other hooks and settings stay in place.
+
+#### Keep the other checks in the project
+
+To move only the shell guard, use the user preview above instead of the
+full install and uninstall commands. Add just the `PreToolUse` group with
+the `Bash|PowerShell` matcher and `skylos hook pre-bash` to your user
+settings. Keep existing entries. With your team's agreement, remove just
+that Skylos handler from the project settings. Delete the group if it is
+now empty. Each teammate needs their own copy of the shell guard.
+`skylos doctor` checks each file separately, so it lists hooks from the
+other file as missing.
+
+For either option, run `/hooks` in Claude Code to review the active hooks.
+Check for other matching shell hooks if Claude Code still refuses the
+watch. Running `skylos setup` or a default project install again restores
+the project shell hook.
+
 ## Uninstall
 
 ```bash
@@ -120,6 +186,9 @@ current directory) and user scope (`~`), it reports:
 - whether Skylos hooks are installed, in which file, and how many of the
   installer's hooks are there (`9 of 9`); missing ones are named;
 - whether the Skylos executable the hook commands call still exists;
+- a note when the installer's Claude Code project `pre-bash` hook can block
+  `/steward`. Doctor also flags an executable inside this checkout. Neither
+  note changes the check status.
 - a self-test of the pre-bash hook. Doctor sends it two payloads in a
   throwaway directory: `ls` (expected: allowed) and `cat .env`, where `.env`
   holds a token generated for the test (expected: blocked). The commands are

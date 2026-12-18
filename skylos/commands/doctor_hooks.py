@@ -35,11 +35,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from skylos.core.git_safety import (
-    read_only_git_command,
-    read_only_git_environment,
-)
-
+from skylos.commands import claude_hook_scope
 from skylos.commands.install_hooks_cmd import (
     CLAUDE_HOOKS,
     CODEX_HOOKS,
@@ -50,6 +46,10 @@ from skylos.commands.install_hooks_cmd import (
     config_path_for,
     hook_command,
 )
+from skylos.core.git_safety import (
+    read_only_git_command,
+    read_only_git_environment,
+)
 
 CLIENTS = (
     ("claude", "Claude Code", CLAUDE_HOOKS),
@@ -59,6 +59,7 @@ CLIENTS = (
 INSTALL_FLAGS = {"claude": "", "codex": " --codex", "cursor": " --cursor"}
 SELF_TEST_TIMEOUT_SECONDS = 10
 _HOOK_NAME_RE = re.compile(r"\bhook\s+([a-z-]+)\b")
+_PRE_BASH_RE = re.compile(r"\bhook\s+pre-bash\b")
 _SKYLOS_EXECUTABLES = {"skylos", "skylos.exe"}
 _DISABLE_ENV = "SKYLOS_HOOKS_DISABLE"
 
@@ -289,6 +290,26 @@ def self_test(
     return {"status": "passed" if passed else "failed", "detail": detail, **results}
 
 
+def _hook_executables(
+    commands: list[str], agent: str
+) -> tuple[dict[str, str | None], dict[str, list[str]], int]:
+    """Resolve each executable once and keep the pre-bash prefixes in file order."""
+    executables: dict[str, str | None] = {}
+    pre_bash: dict[str, list[str]] = {}
+    custom = 0
+    for command in commands:
+        prefix = command_prefix(command, agent)
+        if prefix is None:
+            custom += 1
+            continue
+        executable = prefix[0]
+        if executable not in executables:
+            executables[executable] = resolve_executable(executable)
+        if _PRE_BASH_RE.search(command):
+            pre_bash[command] = prefix
+    return executables, pre_bash, custom
+
+
 def _install_report(
     agent: str,
     scope: str,
@@ -330,19 +351,7 @@ def _install_report(
         "problems": [],
         "notes": [],
     }
-    executables: dict[str, str | None] = {}
-    custom = 0
-    pre_bash_prefix = None
-    for command in commands:
-        prefix = command_prefix(command, agent)
-        if prefix is None:
-            custom += 1
-            continue
-        for part in prefix[:1]:
-            if part not in executables:
-                executables[part] = resolve_executable(part)
-        if pre_bash_prefix is None and re.search(r"\bhook\s+pre-bash\b", command):
-            pre_bash_prefix = prefix
+    executables, pre_bash, custom = _hook_executables(commands, agent)
     report["executables"] = [
         {"command": name, "path": resolved, "exists": resolved is not None}
         for name, resolved in executables.items()
@@ -361,7 +370,11 @@ def _install_report(
         )
     if missing:
         report["notes"].append("missing hooks: " + ", ".join(missing))
+    if agent == "claude" and scope == "project":
+        paths = {cmd: executables[args[0]] or args[0] for cmd, args in pre_bash.items()}
+        report["notes"].extend(claude_hook_scope.project_notes(config, project, paths))
 
+    pre_bash_prefix = next(iter(pre_bash.values()), None)
     if not run_self_test:
         report["self_test"] = {"status": "skipped", "detail": "self-test off"}
     elif pre_bash_prefix is None:
