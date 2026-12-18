@@ -1,4 +1,5 @@
 import ast
+import errno
 import pickle
 
 import pytest
@@ -572,3 +573,170 @@ def test_python_danger_worker_results_do_not_need_parent_retry(monkeypatch, tmp_
             node for node in ast.walk(definition.node) if isinstance(node, ast.Call)
         )
         assert callable_names(call, None, module, definition.filename) == ("os.system",)
+
+
+def _no_locks(**_kwargs):
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+def _record_parent_scans(monkeypatch):
+    import skylos.analyzer
+
+    scanned = []
+
+    def fake_proc_file(file, mod, **_kwargs):
+        scanned.append(file.name)
+        return f"parent:{file.name}"
+
+    monkeypatch.setattr(skylos.analyzer, "proc_file", fake_proc_file)
+    return scanned
+
+
+def _worker_result(file, *_args, **_kwargs):
+    return str(file), f"worker:{file.name}"
+
+
+def _python_files(tmp_path, *names):
+    files = [tmp_path / name for name in names]
+    for file in files:
+        file.write_text("x = 1\n")
+    return files, {file: file.stem for file in files}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(errno.ENOSPC, "No space left on device"),
+        NotImplementedError("system provides too few semaphores"),
+        ImportError("This platform lacks a functioning sem_open implementation"),
+    ],
+)
+def test_scan_runs_in_one_process_when_the_pool_cannot_be_created(
+    monkeypatch, tmp_path, caplog, error
+):
+    def refuse(**_kwargs):
+        raise error
+
+    monkeypatch.setattr(ps, "ProcessPoolExecutor", refuse)
+    scanned = _record_parent_scans(monkeypatch)
+    files, modmap = _python_files(tmp_path, "b.py", "a.py", "c.py")
+    seen = []
+
+    with caplog.at_level("WARNING", logger="Skylos"):
+        outs = ps.run_proc_file_parallel(
+            files,
+            modmap,
+            jobs=2,
+            progress_callback=lambda done, total, file: seen.append((done, total)),
+            _worker_fn=_worker_result,
+        )
+
+    assert outs == ["parent:b.py", "parent:a.py", "parent:c.py"]
+    assert scanned == ["b.py", "a.py", "c.py"]
+    assert seen == [(1, 3), (2, 3), (3, 3)]
+    assert caplog.text.count("scanning in one process") == 1
+
+
+def test_mixed_project_is_scanned_when_the_pool_cannot_be_created(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(ps, "ProcessPoolExecutor", _no_locks)
+    _record_parent_scans(monkeypatch)
+    files, modmap = _python_files(tmp_path, "a.py", "main.go", "b.py")
+
+    outs = ps.run_proc_file_parallel(
+        files, modmap, jobs=2, _worker_fn=_worker_result
+    )
+
+    assert outs == ["parent:a.py", "parent:main.go", "parent:b.py"]
+
+
+class LimitedExecutor(DummyExecutor):
+    """Cannot launch more than a number of processes, one for each queued file."""
+
+    processes = 0
+
+    def submit(self, fn, *args, **kwargs):
+        if min(len(self.futures) + 1, self.max_workers) > self.processes:
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+        return super().submit(fn, *args, **kwargs)
+
+
+@pytest.mark.parametrize("processes, ran_in", [(0, "parent"), (1, "worker")])
+def test_only_a_pool_that_never_started_is_replaced_by_the_parent(
+    monkeypatch, tmp_path, processes, ran_in
+):
+    monkeypatch.setattr(LimitedExecutor, "processes", processes)
+    monkeypatch.setattr(ps, "ProcessPoolExecutor", LimitedExecutor)
+    monkeypatch.setattr(ps, "_completed_futures", _fake_completed_futures)
+    _record_parent_scans(monkeypatch)
+    files, modmap = _python_files(tmp_path, "a.py", "b.py", "c.py")
+
+    outs = ps.run_proc_file_parallel(files, modmap, jobs=2, _worker_fn=_worker_result)
+
+    assert outs == [f"{ran_in}:{name}" for name in ("a.py", "b.py", "c.py")]
+
+
+def test_a_queued_file_never_runs_in_the_parent_when_later_pools_fail(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(LimitedExecutor, "processes", 1)
+    pools = iter([LimitedExecutor])
+    monkeypatch.setattr(
+        ps,
+        "ProcessPoolExecutor",
+        lambda **options: next(pools, _no_locks)(**options),
+    )
+    monkeypatch.setattr(ps, "_completed_futures", _fake_completed_futures)
+    scanned = _record_parent_scans(monkeypatch)
+    files, modmap = _python_files(tmp_path, "a.py", "crash.py", "b.py")
+
+    outs = ps.run_proc_file_parallel(files, modmap, jobs=2, _worker_fn=_worker_result)
+
+    assert scanned == []
+    assert [type(out) for out in outs] == [ps.WorkerCrash] * 3
+
+
+def test_a_missing_main_guard_is_not_taken_for_a_refusal(monkeypatch, tmp_path):
+    class UnguardedExecutor(DummyExecutor):
+        def submit(self, fn, *args, **kwargs):
+            raise RuntimeError("An attempt has been made to start a new process")
+
+    monkeypatch.setattr(ps, "ProcessPoolExecutor", UnguardedExecutor)
+    scanned = _record_parent_scans(monkeypatch)
+    files, modmap = _python_files(tmp_path, "a.py", "b.py")
+
+    with pytest.raises(RuntimeError, match="start a new process"):
+        ps.run_proc_file_parallel(files, modmap, jobs=2, _worker_fn=_worker_result)
+
+    assert scanned == []
+
+
+def test_crashed_files_stay_out_of_the_parent_when_no_retry_pool_starts(
+    monkeypatch, tmp_path
+):
+    class BrokenFuture:
+        def result(self):
+            raise ps.BrokenProcessPool("a worker died")
+
+    class BreakingExecutor(DummyExecutor):
+        def submit(self, fn, *args, **kwargs):
+            self.futures.append(BrokenFuture())
+            return self.futures[-1]
+
+    pools = iter([BreakingExecutor])
+    monkeypatch.setattr(
+        ps,
+        "ProcessPoolExecutor",
+        lambda **options: next(pools, _no_locks)(**options),
+    )
+    monkeypatch.setattr(ps, "_completed_futures", _fake_completed_futures)
+    scanned = _record_parent_scans(monkeypatch)
+    files, modmap = _python_files(tmp_path, "a.py", "b.py", "c.py")
+
+    outs = ps.run_proc_file_parallel(
+        files, modmap, jobs=2, _worker_fn=_worker_result
+    )
+
+    assert scanned == []
+    assert [type(out) for out in outs] == [ps.WorkerCrash] * 3

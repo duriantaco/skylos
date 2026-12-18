@@ -40,6 +40,17 @@ class WorkerTimeout(WorkerCrash):
     """An isolated worker exceeded the pool's completion deadline."""
 
 
+class _WorkersUnavailable(Exception):
+    """The system refused the processes or locks a worker pool needs."""
+
+    def __init__(self, cause, *, may_have_run=False):
+        super().__init__(str(cause))
+        self.may_have_run = may_have_run
+
+
+_REFUSALS = (ImportError, NotImplementedError, OSError)
+
+
 class _PoolTimeout(Exception):
     def __init__(self, files):
         self.files = files
@@ -177,6 +188,13 @@ def _pool_activity_options(files, worker_fn, activity_hook):
     return None, worker_fn, {"initializer": initializer}
 
 
+def _create_pool(jobs, options):
+    try:
+        return ProcessPoolExecutor(max_workers=jobs, **options)
+    except _REFUSALS as exc:
+        raise _WorkersUnavailable(exc) from exc
+
+
 def _run_pool_in_safe_env(
     files, modmap, changed_files, jobs, worker_fn, proc_kwargs, progress
 ):
@@ -186,7 +204,7 @@ def _run_pool_in_safe_env(
     flags, worker_fn, pool_options = _pool_activity_options(
         files, worker_fn, activity_hook
     )
-    ex = ProcessPoolExecutor(max_workers=jobs, **pool_options)
+    ex = _create_pool(jobs, pool_options)
     stopped = False
     timed_out = False
     try:
@@ -208,7 +226,7 @@ def _run_pool_in_safe_env(
         stopped = timed_out = True
         broken.extend(exc.files)
         _abort_pool(ex, kill=True)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, _WorkersUnavailable):
         # Ctrl-C: drop queued files and stop the workers now. Leaving the
         # executor's context would wait for every queued file first.
         stopped = True
@@ -288,6 +306,21 @@ def _file_security_options(file, credential_sources, csharp_routes):
     return options
 
 
+def _submission_options(file, index, proc_kwargs, activity_flags):
+    options = _file_security_options(
+        file,
+        proc_kwargs.get("credential_source_locations"),
+        proc_kwargs.get("csharp_routes"),
+    )
+    if activity_flags is not None:
+        options["_activity_index"] = index
+    if not proc_kwargs.get("enable_dead_code", True):
+        options["enable_dead_code"] = False
+    if not proc_kwargs.get("include_source_lines", True):
+        options["include_source_lines"] = False
+    return options
+
+
 def _drain_pool(
     ex, files, modmap, changed_files, worker_fn, proc_kwargs, progress, results, broken,
     activity_flags=None,
@@ -296,17 +329,6 @@ def _drain_pool(
     for index, f in enumerate(files):
         full_scan = changed_files is None or str(f) in changed_files
         try:
-            file_options = _file_security_options(
-                f,
-                proc_kwargs.get("credential_source_locations"),
-                proc_kwargs.get("csharp_routes"),
-            )
-            if activity_flags is not None:
-                file_options["_activity_index"] = index
-            if not proc_kwargs.get("enable_dead_code", True):
-                file_options["enable_dead_code"] = False
-            if not proc_kwargs.get("include_source_lines", True):
-                file_options["include_source_lines"] = False
             fut = ex.submit(
                 worker_fn,
                 f,
@@ -320,11 +342,15 @@ def _drain_pool(
                 proc_kwargs["enable_danger_rules"],
                 proc_kwargs["config_file"],
                 proc_kwargs["project_root"],
-                **file_options,
+                **_submission_options(f, index, proc_kwargs, activity_flags),
             )
         except BrokenProcessPool:
             broken.append(f)
             continue
+        except _REFUSALS as exc:
+            # submit() queues the file before it starts a process, so a worker
+            # that already runs can still take this file.
+            raise _WorkersUnavailable(exc, may_have_run=index > 0) from exc
         fut_to_file[fut] = f
 
     for fut in _completed_futures(fut_to_file):
@@ -442,49 +468,32 @@ def run_proc_file_parallel(
     if len(files) <= 1:
         jobs = 1
 
+    options = {
+        "extra_visitors": extra_visitors,
+        "changed_files": changed_files,
+        "collect_clone_fragments": collect_clone_fragments,
+        "clone_cfg": clone_cfg,
+        "collect_architecture_metrics": collect_architecture_metrics,
+        "enable_quality_rules": enable_quality_rules,
+        "enable_danger_rules": enable_danger_rules,
+        "config_file": config_file,
+        "project_root": project_root,
+        "credential_source_locations": credential_source_locations,
+        "enable_dead_code": enable_dead_code,
+        "include_source_lines": include_source_lines,
+    }
     if jobs <= 1:
-        token = security_units.set(SecurityUnitCache())
-        try:
-            return _run_proc_files_serial(
-                files,
-                modmap,
-                extra_visitors=extra_visitors,
-                progress_callback=progress_callback,
-                changed_files=changed_files,
-                collect_clone_fragments=collect_clone_fragments,
-                clone_cfg=clone_cfg,
-                collect_architecture_metrics=collect_architecture_metrics,
-                enable_quality_rules=enable_quality_rules,
-                enable_danger_rules=enable_danger_rules,
-                config_file=config_file,
-                project_root=project_root,
-                credential_source_locations=credential_source_locations,
-                enable_dead_code=enable_dead_code,
-                include_source_lines=include_source_lines,
-            )
-        finally:
-            security_units.reset(token)
+        return _run_in_one_process(files, modmap, progress_callback, options)
 
     if any(str(f).endswith(".go") for f in files):
         return _run_mixed_files_with_serial_go(
             files,
             modmap,
-            extra_visitors=extra_visitors,
             jobs=jobs,
             progress_callback=progress_callback,
             custom_rules_data=custom_rules_data,
-            changed_files=changed_files,
-            collect_clone_fragments=collect_clone_fragments,
-            clone_cfg=clone_cfg,
-            collect_architecture_metrics=collect_architecture_metrics,
-            enable_quality_rules=enable_quality_rules,
-            enable_danger_rules=enable_danger_rules,
-            config_file=config_file,
-            project_root=project_root,
             _worker_fn=_worker_fn,
-            credential_source_locations=credential_source_locations,
-            enable_dead_code=enable_dead_code,
-            include_source_lines=include_source_lines,
+            **options,
         )
 
     proc_kwargs = {
@@ -512,25 +521,41 @@ def run_proc_file_parallel(
             progress_callback(done, total, f)
 
     forward_activity(progress_callback, _progress)
-    results, suspects, _timed_out = _run_pool(
-        files, modmap, changed_files, jobs, worker_fn, proc_kwargs, _progress
-    )
+
+    def _retry_pool(retried, workers):
+        try:
+            return _run_pool(
+                retried, modmap, changed_files, workers, worker_fn, proc_kwargs, _progress
+            )
+        except _WorkersUnavailable:
+            return {}, list(retried), False
+
+    try:
+        results, suspects, _timed_out = _run_pool(
+            files, modmap, changed_files, jobs, worker_fn, proc_kwargs, _progress
+        )
+    except _WorkersUnavailable as exc:
+        if not exc.may_have_run:
+            logger.warning(
+                "Worker processes could not start (%s); scanning in one process", exc
+            )
+            return _run_in_one_process(files, modmap, progress_callback, options)
+        logger.warning(
+            "Only some worker processes could start (%s); scanning with one", exc
+        )
+        results, suspects, _timed_out = _retry_pool(files, 1)
 
     # A stopped pool leaves unfinished work with ambiguous ownership. Retry
     # in fresh pools, then isolate any remaining files in single-worker pools.
     while suspects:
         chunk, suspects = suspects[:jobs], suspects[jobs:]
-        chunk_results, broken, chunk_timed_out = _run_pool(
-            chunk, modmap, changed_files, jobs, worker_fn, proc_kwargs, _progress
-        )
+        chunk_results, broken, chunk_timed_out = _retry_pool(chunk, jobs)
         results.update(chunk_results)
         if chunk_timed_out and len(chunk) == 1:
             _mark_worker_failure(results, chunk[0], True, _progress)
             continue
         for f in broken:
-            solo_results, solo_broken, solo_timed_out = _run_pool(
-                [f], modmap, changed_files, 1, worker_fn, proc_kwargs, _progress
-            )
+            solo_results, solo_broken, solo_timed_out = _retry_pool([f], 1)
             results.update(solo_results)
             if solo_broken:
                 _mark_worker_failure(results, f, solo_timed_out, _progress)
@@ -540,6 +565,16 @@ def run_proc_file_parallel(
         ordered.append(results.get(str(f)))
 
     return ordered
+
+
+def _run_in_one_process(files, modmap, progress_callback, options):
+    token = security_units.set(SecurityUnitCache())
+    try:
+        return _run_proc_files_serial(
+            files, modmap, progress_callback=progress_callback, **options
+        )
+    finally:
+        security_units.reset(token)
 
 
 def _run_mixed_files_with_serial_go(
