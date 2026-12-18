@@ -279,46 +279,82 @@ def _js_unescape(raw: str) -> str:
     return _JS_ESCAPE_RE.sub(replace, raw)
 
 
+_CONFIG_WRAPPERS = frozenset(
+    {
+        "parenthesized_expression",
+        "as_expression",
+        "satisfies_expression",
+        "non_null_expression",
+        "type_assertion",
+    }
+)
+_STRING_NODE_TYPE = "string"
+_SCALAR_LITERAL_TYPES = frozenset({_STRING_NODE_TYPE, "template_string"})
+
+
+def _merge_js_option_dicts(target: dict, incoming: dict) -> None:
+    for key, item in incoming.items():
+        if key not in target:
+            target[key] = item
+        elif isinstance(target[key], list) and isinstance(item, list):
+            target[key] = [*target[key], *item]
+        elif isinstance(target[key], dict) and isinstance(item, dict):
+            target[key] = {**target[key], **item}
+        elif item is not None:
+            target[key] = item
+
+
+def _scalar_config_literal(source: bytes, node) -> str | None:
+    from .analysis import _string_node_value
+
+    if node.type == _STRING_NODE_TYPE:
+        value = _string_node_value(source, node)
+        return _js_unescape(value) if value is not None else None
+    if any(child.type == "template_substitution" for child in node.named_children):
+        return None
+    raw = source[node.start_byte : node.end_byte].decode("utf-8", "replace")
+    return _js_unescape(raw[1:-1]) if len(raw) >= 2 else None
+
+
+def _object_literal_value(source: bytes, node) -> dict:
+    from .analysis import _iter_object_pairs, _pair_key_text, _pair_value_node
+
+    values = {}
+    for pair in _iter_object_pairs(node):
+        key = _pair_key_text(source, pair)
+        if key is None:
+            continue
+        if pair.named_children[0].type == _STRING_NODE_TYPE:
+            key = _js_unescape(key)
+        values[key] = _config_literal_value(source, _pair_value_node(pair))
+    return values
+
+
+def _config_literal_value(source: bytes, node):
+    while node is not None and node.type in _CONFIG_WRAPPERS:
+        node = next(iter(node.named_children), None)
+    if node is None:
+        return None
+    if node.type in _SCALAR_LITERAL_TYPES:
+        return _scalar_config_literal(source, node)
+    if node.type == "array":
+        return [_config_literal_value(source, child) for child in node.named_children]
+    return _object_literal_value(source, node) if node.type == "object" else None
+
+
 def _js_config_options(config_path: str) -> dict:
     """Literal options of a ``module.exports``/``export default`` config."""
-    from .analysis import (
-        _find_config_root_objects,
-        _iter_object_pairs,
-        _load_entry_config_ast,
-        _pair_key_text,
-        _pair_value_node,
-        _string_node_value,
-    )
+    from .analysis import _find_config_root_objects, _load_entry_config_ast
 
     source, root_node = _load_entry_config_ast(config_path)
     if source is None or root_node is None:
         return {}
 
-    def literal(node):
-        if node is None:
-            return None
-        if node.type == "string":
-            value = _string_node_value(source, node)
-            return _js_unescape(value) if value is not None else None
-        if node.type == "array":
-            return [literal(child) for child in node.named_children]
-        if node.type == "object":
-            values = {}
-            for pair in _iter_object_pairs(node):
-                key = _pair_key_text(source, pair)
-                if key is not None and pair.named_children[0].type == "string":
-                    key = _js_unescape(key)
-                if key is not None:
-                    values[key] = literal(_pair_value_node(pair))
-            return values
-        return None
-
     options: dict = {}
     for object_node in _find_config_root_objects(source, root_node):
-        value = literal(object_node)
+        value = _config_literal_value(source, object_node)
         if isinstance(value, dict):
-            for key, item in value.items():
-                options.setdefault(key, item)
+            _merge_js_option_dicts(options, value)
     return options
 
 
@@ -344,10 +380,6 @@ def load_jest_configs(package_root: str) -> list[JestConfig]:
     return configs
 
 
-def _within(path: str, directory: str) -> bool:
-    return path.startswith(directory.rstrip(os.sep) + os.sep)
-
-
 def bundler_module_mappings(files, project_root: str) -> list[JestModuleMapping]:
     """Modules a bundler config swaps for one project file, as exact mappings."""
     from .bundler_aliases import swapped_modules
@@ -365,8 +397,9 @@ def resolve_jest_mapping(
     """The file a Jest ``moduleNameMapper`` entry maps ``source`` to."""
     if len(source) > _MAX_SPECIFIER_CHARS:
         return None
+    abs_importer = os.path.abspath(importer)
     for mapping in mappings:
-        if not _within(os.path.abspath(importer), mapping.root_dir):
+        if not abs_importer.startswith(mapping.root_dir.rstrip(os.sep) + os.sep):
             continue
         match = mapping.pattern.search(source)
         if match is None:

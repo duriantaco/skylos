@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 
 _PYTHON_EXTS = {".py", ".pyi"}
-_TS_EXTS = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+_TS_EXTS = {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
 _GO_EXTS = {".go"}
 _JAVA_EXTS = {".java"}
 _CPP_EXTS = {".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx"}
@@ -55,6 +55,8 @@ _ALL_SOURCE_GLOBS = [
     "*.pyi",
     "*.ts",
     "*.tsx",
+    "*.mts",
+    "*.cts",
     "*.js",
     "*.jsx",
     "*.mjs",
@@ -91,7 +93,16 @@ _ALL_SOURCE_GLOBS = [
 
 _LANG_GLOBS: dict[str, list[str]] = {
     "python": ["*.py", "*.pyi"],
-    "typescript": ["*.ts", "*.tsx", "*.js", "*.jsx", "*.mjs", "*.cjs"],
+    "typescript": [
+        "*.ts",
+        "*.tsx",
+        "*.mts",
+        "*.cts",
+        "*.js",
+        "*.jsx",
+        "*.mjs",
+        "*.cjs",
+    ],
     "go": ["*.go"],
     "java": ["*.java"],
     # Ambiguous .h files are not parsed as C++, but can still refer to C++ symbols.
@@ -2919,7 +2930,7 @@ def module_candidates(file_path: str, project_root: str | Path) -> list[str]:
         return list(dict.fromkeys(candidates))
 
     elif lang == "typescript":
-        for ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+        for ext in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"):
             if rel.endswith(ext):
                 stem = rel[: -len(ext)]
                 break

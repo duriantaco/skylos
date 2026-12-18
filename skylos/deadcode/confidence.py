@@ -174,7 +174,9 @@ def _definition_factors(definition: Any, definitions: dict, demoted: set[int]):
         if not getattr(definition, "direct_call_owner", False):
             factors.append("signature_parameter")
     elif kind == "method":
-        if not simple.startswith(("_", "#")):
+        if not simple.startswith(("_", "#")) and not getattr(
+            definition, "is_private_member", False
+        ):
             factors.append("public_method")
     elif kind == "variable" and "." in name:
         owner_name = name.rsplit(".", 1)[0]

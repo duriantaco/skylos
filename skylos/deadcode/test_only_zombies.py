@@ -32,6 +32,7 @@ _LANG_BY_SUFFIX = {
     ".js": LANG_TYPESCRIPT,
     ".jsx": LANG_TYPESCRIPT,
     ".mts": LANG_TYPESCRIPT,
+    ".cts": LANG_TYPESCRIPT,
     ".mjs": LANG_TYPESCRIPT,
     ".cjs": LANG_TYPESCRIPT,
     ".rs": LANG_RUST,

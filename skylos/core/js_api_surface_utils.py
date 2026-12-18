@@ -10,7 +10,7 @@ from skylos.core.safe_cache_io import read_text_no_symlink, strip_utf8_bom
 MAX_JS_API_PACKAGE_JSON_BYTES = 1_000_000
 MAX_JS_API_SURFACE_SOURCE_BYTES = 1_000_000
 MAX_JS_API_PACKAGES = 128
-MAX_JS_API_ENTRYPOINTS_PER_PACKAGE = 64
+MAX_JS_API_ENTRYPOINTS_PER_PACKAGE = 512
 MAX_JS_API_REEXPORT_DEPTH = 8
 
 JS_SOURCE_SUFFIXES = (
@@ -23,6 +23,8 @@ JS_SOURCE_SUFFIXES = (
     ".mjs",
     ".cjs",
     ".d.ts",
+    ".d.mts",
+    ".d.cts",
 )
 EXCLUDED_JS_API_DIRS = {
     ".git",
@@ -75,71 +77,38 @@ def nearest_package_type(root: Path, entrypoint: Path) -> str | None:
         current = current.parent
 
 
+def _first_safe_candidate(root: Path, base: Path) -> Path | None:
+    for candidate in _candidate_files_for_base(base):
+        safe_candidate = _safe_source_file(root, candidate)
+        if safe_candidate is not None:
+            return safe_candidate
+    return None
+
+
 def resolve_entrypoint_target(root: Path, package_dir: Path, target: str) -> Path | None:
     if not isinstance(target, str) or not target.strip():
         return None
     if "://" in target or target.startswith("node:"):
         return None
 
-    for candidate_target in _candidate_package_targets(target.strip()):
-        resolved_base = package_dir / candidate_target
-        for candidate in _candidate_files_for_base(resolved_base):
-            safe_candidate = _safe_source_file(root, candidate)
-            if safe_candidate is not None:
-                return safe_candidate
-    return None
-def _candidate_package_targets(target: str) -> list[str]:
-    base_target = (
-        target.replace("dist/", "src/")
-        .replace("out/", "src/")
-        .replace("/prod/", "/")
-    )
-    candidates = [base_target]
-    if base_target.endswith(".d.ts"):
-        base_no_dts = base_target[: -len(".d.ts")]
-        candidates.extend(
-            [
-                base_no_dts + ".ts",
-                base_no_dts + ".tsx",
-                base_no_dts + ".js",
-                base_no_dts + ".jsx",
-            ]
-        )
-    elif base_target.endswith(".js"):
-        base_no_ext = base_target[:-3]
-        candidates.extend(
-            [
-                base_no_ext + ".ts",
-                base_no_ext + ".tsx",
-                base_no_ext + ".mts",
-                base_no_ext + ".cts",
-                base_no_ext + ".jsx",
-            ]
-        )
-    elif base_target.endswith(".jsx"):
-        base_no_ext = base_target[:-4]
-        candidates.extend([base_no_ext + ".tsx", base_no_ext + ".js"])
-    elif base_target.endswith((".mjs", ".cjs")):
-        base_no_ext = base_target.rsplit(".", 1)[0]
-        candidates.extend(
-            [
-                base_no_ext + ".mts",
-                base_no_ext + ".cts",
-                base_no_ext + ".ts",
-                base_no_ext + ".tsx",
-                base_no_ext + ".js",
-                base_no_ext + ".jsx",
-            ]
-        )
+    stripped = target.strip()
+    from skylos.visitors.languages.typescript.resolve import _reverse_map_via_tsconfig
 
-    ordered: list[str] = []
-    seen: set[str] = set()
-    for candidate in candidates:
-        if candidate in seen:
-            continue
-        seen.add(candidate)
-        ordered.append(candidate)
-    return ordered
+    bases = [Path(mapped) for mapped in _reverse_map_via_tsconfig(str(package_dir), stripped)]
+    bases.extend(package_dir / candidate for candidate in _candidate_package_targets(stripped))
+    for base in bases:
+        resolved = _first_safe_candidate(root, base)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _candidate_package_targets(target: str) -> list[str]:
+    from skylos.visitors.languages.typescript.resolve import (
+        _candidate_package_targets as _resolve_candidate_targets,
+    )
+
+    return _resolve_candidate_targets(target)
 def _candidate_files_for_base(base: Path) -> list[Path]:
     candidates = [base]
     if not has_js_source_suffix(base):

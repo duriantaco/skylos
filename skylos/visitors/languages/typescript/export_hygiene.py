@@ -183,7 +183,7 @@ def unused_type_export_findings(surface):
         facts = surface.modules[path].facts
         if facts is None or not facts.type_exports:
             continue
-        if not path.endswith(_TYPESCRIPT_SUFFIXES):
+        if not path.lower().endswith(_TYPESCRIPT_SUFFIXES):
             continue
         if path in surface.types_public:
             continue
@@ -266,7 +266,7 @@ def duplicate_export_findings(surface, reexports=()):
             continue
         if path in surface.enumerated:
             continue
-        if path.endswith(_DECLARATION_SUFFIXES) or is_text_fixture(path):
+        if path.lower().endswith(_DECLARATION_SUFFIXES) or is_text_fixture(path):
             continue
         if is_framework_loaded_file(path) or _is_tool_or_story(path):
             continue

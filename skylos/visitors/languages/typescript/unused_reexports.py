@@ -386,7 +386,7 @@ def _build_surface(
                 entry_scripts.add(target)
     for module in modules.values():
         for entry in module.entries:
-            if entry.kind == "alias" or entry.target is None:
+            if entry.kind in {"alias", "local_alias"} or entry.target is None:
                 continue
             resolved = resolve(entry.target, module.path)
             if resolved is None:
@@ -425,7 +425,7 @@ def _build_surface(
         and importers.get(path)
         and _ALL not in demand[path]
         and not module.commonjs_export
-        and not path.endswith(_DECLARATION_SUFFIXES)
+        and not path.lower().endswith(_DECLARATION_SUFFIXES)
         and not _is_ts_entry_or_infra(path)
         and not is_framework_loaded_file(path)
         and not is_text_fixture(path)
@@ -482,7 +482,14 @@ def _enumerated_modules(modules, demand_seeds, public):
 
 def _finding(path, entry):
     confidence, factors = export_finding_confidence()
-    if entry.kind == "alias":
+    finding_type = "reexport"
+    if entry.kind == "local_alias":
+        finding_type = "export"
+        message = (
+            f"Unused export `{entry.exported}` of `{entry.local}` "
+            "(no file imports it from this module)"
+        )
+    elif entry.kind == "alias":
         message = (
             f"Unused export `{entry.exported}` of `{entry.local}` "
             f"(no file imports it from this module; `{entry.local}` "
@@ -505,7 +512,7 @@ def _finding(path, entry):
         "message": message,
         "file": path,
         "line": entry.line,
-        "type": "reexport",
+        "type": finding_type,
         "severity": "LOW",
         "category": "DEAD_CODE",
     }
@@ -524,11 +531,12 @@ def _error_files(analysis_errors):
 
 def _item_paths(item, module, source):
     reads = item.get("namespace_dotted_reads") or ()
+    is_type_request = bool(item.get("type_only") or item.get("type_import"))
     if (
         module is not None
         and item.get("consume_all_exports")
         and item.get("names") == ["*"]
-        and not item.get("type_only")
+        and not is_type_request
     ):
         loads = module.dynamic_loads.get((source, item.get("line")))
         if loads:
@@ -551,9 +559,9 @@ def _runtime_whole_load(item, module):
     values only. JavaScript importers may still name types in JSDoc, and
     type-only or mixed imports keep the whole surface.
     """
-    if not module.path.endswith(_TYPESCRIPT_SUFFIXES):
+    if not module.path.lower().endswith(_TYPESCRIPT_SUFFIXES):
         return False
-    if not item.get("consume_all_exports") or item.get("type_only"):
+    if not item.get("consume_all_exports") or item.get("type_only") or item.get("type_import"):
         return False
     if "namespace_dotted_reads" in item:
         return item.get("names") == []
@@ -725,7 +733,11 @@ def _propagate(modules, analysed, public, importers, seeds):
             continue
         if name == _VALUES:
             for entry in module.entries:
-                if entry.type_only or entry.target is None or entry.kind == "alias":
+                if (
+                    entry.type_only
+                    or entry.target is None
+                    or entry.kind in {"alias", "local_alias"}
+                ):
                     continue
                 if entry.kind == "star":
                     request(entry.target, (_STAR,))
@@ -746,7 +758,7 @@ def _propagate(modules, analysed, public, importers, seeds):
 
 
 def _forward(entry, tail, request):
-    if entry.target is None or entry.kind == "alias":
+    if entry.target is None or entry.kind in {"alias", "local_alias"}:
         return
     if entry.kind == "star":
         request(entry.target, (_STAR,))
@@ -1187,6 +1199,7 @@ def _iter_named(node):
 def _collect_exports(source, root, module):
     bindings = {}
     declared = set()
+    declared_values = set()
     for statement in root.named_children:
         if statement.type == "ambient_declaration":
             for child in statement.named_children:
@@ -1220,8 +1233,20 @@ def _collect_exports(source, root, module):
                 continue
             for binding in iter_import_clause_bindings(source, clause):
                 bindings[binding.local] = (specifier, binding)
-        elif statement.type not in {"export_statement", "expression_statement"}:
-            declared.update(_declared_names(source, statement))
+        elif statement.type == "expression_statement":
+            inner = next(
+                (child for child in statement.named_children if child.type != "comment"),
+                None,
+            )
+            if inner is not None and inner.type == "internal_module":
+                names = _declared_names(source, inner)
+                declared.update(names)
+                declared_values.update(names)
+        elif statement.type != "export_statement":
+            names = _declared_names(source, statement)
+            declared.update(names)
+            if not _is_type_only_declaration(statement):
+                declared_values.update(names)
     local_exports = defaultdict(list)
     defaults = []
     exported_declarations = set()
@@ -1245,6 +1270,8 @@ def _collect_exports(source, root, module):
         if declaration is not None:
             names = _declared_names(source, declaration)
             declared.update(names)
+            if not _is_type_only_declaration(declaration):
+                declared_values.update(names)
             if is_default:
                 module.own_exports.add("default")
             else:
@@ -1296,6 +1323,16 @@ def _collect_exports(source, root, module):
                 module.entries.append(
                     _Entry(exported, line, "alias", type_only=type_only, local=local)
                 )
+            elif (
+                local in declared_values
+                and exported != local
+                and exported != "default"
+                and not type_only
+            ):
+                module.entries.append(
+                    _Entry(exported, line, "local_alias", type_only=False, local=local)
+                )
+                module.own_exports.add(exported)
             else:
                 module.own_exports.add(exported)
     for local, line in defaults:
@@ -1309,10 +1346,24 @@ def _collect_exports(source, root, module):
         if local in declared and names:
             module.entries.append(_Entry("default", line, "alias", local=local))
     module.own_exports.update(
-        entry.exported for entry in module.entries if entry.kind != "alias"
+        entry.exported
+        for entry in module.entries
+        if entry.kind not in {"alias", "local_alias"}
     )
     for entry in module.entries:
         entry.tagged = any(start <= entry.line <= end for start, end in tagged_spans)
+
+
+def _is_type_only_declaration(node) -> bool:
+    if node.type in {"type_alias_declaration", "interface_declaration"}:
+        return True
+    if node.type == "ambient_declaration":
+        children = [child for child in node.named_children if child.type != "comment"]
+        return bool(children) and all(
+            child.type in {"type_alias_declaration", "interface_declaration"}
+            for child in children
+        )
+    return False
 
 
 def _export_names(local, exports, exported_declarations):

@@ -6,6 +6,7 @@ from tree_sitter import Language, Query, QueryCursor
 
 from skylos.constants import get_non_library_dir_kind
 
+from .core import dead_branch_node
 from .quality_signals import scan_quality_signals
 from .type_safety import _is_generated_file, scan_type_safety
 
@@ -815,31 +816,89 @@ def _is_batched_or_delayed_await(await_node, source: bytes) -> bool:
     return False
 
 
+def _first_executable_statement(branch_node):
+    """First non-empty executable statement inside a branch, or None."""
+    current = branch_node
+    if current is not None and current.type == "else_clause":
+        current = next(
+            (child for child in current.named_children if child.type != "comment"),
+            None,
+        )
+    if current is None:
+        return None
+    if current.type == "statement_block":
+        for child in current.children:
+            if child.type not in ("{", "}", "comment", "empty_statement", "ERROR"):
+                return child
+        return None
+    if current.type in ("comment", "empty_statement", "ERROR"):
+        return None
+    return current
+
+
+def _dead_branch_message(node, dead_branch) -> str:
+    if node.type == "while_statement":
+        return "Unreachable loop body: condition is always false."
+    if dead_branch == node.child_by_field_name("alternative"):
+        return "Unreachable else branch: condition is always true."
+    return "Unreachable branch: condition is always false."
+
+
+def _check_block_unreachable(block_node, file_path: str, findings: list[dict]) -> None:
+    found_terminator = False
+    for child in block_node.children:
+        if child.type in ("{", "}"):
+            continue
+        if found_terminator and child.type not in ("comment", "ERROR"):
+            findings.append(
+                {
+                    "rule_id": "SKY-UC002",
+                    "severity": "MEDIUM",
+                    "message": "Unreachable code after return/throw/break/continue.",
+                    "file": str(file_path),
+                    "line": child.start_point[0] + 1,
+                    "col": 0,
+                }
+            )
+            return
+        if child.type in _TERMINATOR_TYPES:
+            found_terminator = True
+
+
+def _check_dead_branch(node, source: bytes, file_path: str, findings: list[dict]):
+    dead = dead_branch_node(node, source)
+    if dead is None:
+        return None
+    first_stmt = _first_executable_statement(dead)
+    if first_stmt is not None:
+        findings.append(
+            {
+                "rule_id": "SKY-UC002",
+                "severity": "MEDIUM",
+                "message": _dead_branch_message(node, dead),
+                "file": str(file_path),
+                "line": first_stmt.start_point[0] + 1,
+                "col": 0,
+            }
+        )
+    return dead
+
+
 def _check_unreachable_code(
     root_node, source: bytes, file_path: str, findings: list[dict]
 ) -> None:
-    """SKY-UC002: Flag statements after return/throw/break/continue in a block."""
+    """SKY-UC002: Flag code after terminators or inside constant-false branches."""
     stack = [root_node]
     while stack:
         node = stack.pop()
+        dead = (
+            _check_dead_branch(node, source, file_path, findings)
+            if node.type in ("if_statement", "while_statement")
+            else None
+        )
+        if dead is not None:
+            stack.extend(child for child in node.children if child.id != dead.id)
+            continue
         if node.type == "statement_block":
-            found_terminator = False
-            for child in node.children:
-                if child.type in ("{", "}"):
-                    continue
-                if found_terminator and child.type not in ("comment", "ERROR"):
-                    findings.append(
-                        {
-                            "rule_id": "SKY-UC002",
-                            "severity": "MEDIUM",
-                            "message": "Unreachable code after return/throw/break/continue.",
-                            "file": str(file_path),
-                            "line": child.start_point[0] + 1,
-                            "col": 0,
-                        }
-                    )
-                    break
-                if child.type in _TERMINATOR_TYPES:
-                    found_terminator = True
-        for child in node.children:
-            stack.append(child)
+            _check_block_unreachable(node, file_path, findings)
+        stack.extend(node.children)

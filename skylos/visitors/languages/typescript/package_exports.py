@@ -11,8 +11,9 @@ from .safe_glob import MAX_TYPESCRIPT_GLOB_MATCHES, safe_glob_paths
 from .workspace import _load_jsonc
 
 _SOURCE_SUFFIXES = {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
-_MAX_PATTERNS = 64
-_MAX_EXPORT_KEYS = 128
+_MAX_PATTERNS = 128
+_MAX_EXPORT_KEYS = 512
+_MAX_EXTENDS_PARENTS = 16
 
 
 def _target_strings(value):
@@ -43,51 +44,107 @@ def _inside(path, root):
     return Path(path).resolve().is_relative_to(root)
 
 
-def _config(path, root, seen=None):
+def _expand_config_dir(value: str, config_dir: Path) -> str:
+    if "${configDir}" in value:
+        return value.replace("${configDir}", str(config_dir))
+    return value
+
+
+def _extends_list(data: dict) -> list[str] | None:
+    if "extends" not in data:
+        return []
+    parent = data["extends"]
+    if isinstance(parent, str):
+        return [parent]
+    if (
+        isinstance(parent, list)
+        and len(parent) <= _MAX_EXTENDS_PARENTS
+        and all(isinstance(item, str) for item in parent)
+    ):
+        return parent
+    return None
+
+
+_PATH_COMPILER_OPTIONS = frozenset({"rootDir", "outDir", "declarationDir", "baseUrl"})
+
+
+def _apply_compiler_options(
+    options: dict,
+    own_options: object,
+    config_parent: Path,
+    effective_config_dir: Path,
+    root: Path,
+) -> bool:
+    if not isinstance(own_options, dict):
+        return False
+    for key, value in own_options.items():
+        if key not in _PATH_COMPILER_OPTIONS:
+            options[key] = value
+            continue
+        if not isinstance(value, str):
+            return False
+        expanded = _expand_config_dir(value, effective_config_dir)
+        if "${" in expanded:
+            options[key] = expanded
+            continue
+        resolved_value = (config_parent / expanded).resolve()
+        if not resolved_value.is_relative_to(root):
+            return False
+        options[key] = resolved_value
+    return True
+
+
+def _apply_selection_fields(
+    selection: dict,
+    data: dict,
+    config_parent: Path,
+    effective_config_dir: Path,
+) -> bool:
+    for key in ("include", "exclude", "files"):
+        if key not in data:
+            continue
+        raw = data[key]
+        if not isinstance(raw, list) or any(not isinstance(value, str) for value in raw):
+            return False
+        selection[key] = [
+            os.path.normpath(
+                str(config_parent / _expand_config_dir(value, effective_config_dir))
+            )
+            for value in raw
+        ]
+    return True
+
+
+def _config(path, root, seen=None, config_dir: Path | None = None):
     seen = set() if seen is None else seen
     path = Path(path).resolve()
     if path in seen or len(seen) >= 8 or not path.is_relative_to(root):
         return None
-    seen.add(path)
+    effective_config_dir = path.parent if config_dir is None else config_dir
     data = _load_jsonc(path)
     if not data:
         return None
-    inherited = ({}, {})
-    if "extends" in data:
-        parent = data["extends"]
-        if not isinstance(parent, str):
-            return None
+    parents = _extends_list(data)
+    if parents is None:
+        return None
+    options: dict = {}
+    selection: dict = {}
+    next_seen = seen | {path}
+    for parent in parents:
         parent_path = _resolve_extends_path(str(path.parent), parent)
         if parent_path is None:
             return None
-        inherited = _config(parent_path, root, seen)
+        inherited = _config(parent_path, root, next_seen, effective_config_dir)
         if inherited is None:
             return None
-    options, selection = inherited
-    options, selection = dict(options), dict(selection)
-    own_options = data.get("compilerOptions", {})
-    if not isinstance(own_options, dict):
+        options.update(inherited[0])
+        selection.update(inherited[1])
+    if not _apply_compiler_options(
+        options, data.get("compilerOptions", {}), path.parent, effective_config_dir, root
+    ):
         return None
-    for key, value in own_options.items():
-        if key in {"rootDir", "outDir", "declarationDir"}:
-            if not isinstance(value, str):
-                return None
-            if "${" in value:
-                options[key] = value
-                continue
-            value = (path.parent / value).resolve()
-            if not value.is_relative_to(root):
-                return None
-        options[key] = value
-    for key in ["include", "exclude", "files"]:
-        if key in data:
-            if not isinstance(data[key], list) or any(
-                not isinstance(value, str) for value in data[key]
-            ):
-                return None
-            selection[key] = [
-                os.path.normpath(str(path.parent / value)) for value in data[key]
-            ]
+    if not _apply_selection_fields(selection, data, path.parent, effective_config_dir):
+        return None
     return options, selection
 
 

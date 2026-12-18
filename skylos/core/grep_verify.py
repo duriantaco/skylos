@@ -148,7 +148,7 @@ class _PendingBatchFinding:
     requests: tuple[GrepRequest, ...]
 
 
-_GREP_VERIFY_CACHE_VERSION = "v13"
+_GREP_VERIFY_CACHE_VERSION = "v14"
 _GREP_FINDING_BATCH_SIZE = 32
 _GREP_CACHE_MAX_STRATEGIES = 64
 _GREP_CACHE_MAX_LINES_PER_STRATEGY = 256
@@ -162,6 +162,16 @@ _DETERMINISTIC_RULES: list[tuple[str, str, str]] = [
     ("test_references", "test_reference", "Tests reference this symbol"),
     ("config_references", "config_reference", "Referenced in config files"),
     ("cast_protocol", "protocol_required", "Cast to protocol type requires this"),
+    (
+        "ts_imports",
+        "ts_imported",
+        "TypeScript/JavaScript import references this symbol",
+    ),
+    ("ts_require", "ts_required", "CommonJS require references this symbol"),
+    ("ts_jsx_usage", "ts_jsx_usage", "JSX element usage found via grep"),
+    ("ts_barrel_export", "ts_barrel_export", "Re-exported in a barrel export"),
+    ("ts_decorator", "ts_decorator", "Decorator usage found via grep"),
+    ("ts_implements", "ts_implements", "Implemented by a class via grep"),
 ]
 
 
@@ -315,6 +325,8 @@ def multi_strategy_search(
     early_exit_threshold: int = 5,
     stop_after_strong_evidence: bool = True,
 ) -> dict[str, list[str]]:
+    if _finding_language(finding) == "typescript":
+        return _run_ts_strategies(finding, project_root, max_per_strategy)
     return _multi_strategy_search_impl(
         finding,
         project_root,
@@ -419,7 +431,9 @@ def _filter_evidence(finding, results, evidence_filter):
         raise _GrepExecutionIncomplete("Source ownership verification failed") from exc
 
 
-_TYPESCRIPT_BINDING_EXTENSIONS = frozenset({".ts", ".tsx", ".mts", ".cts"})
+_TYPESCRIPT_BINDING_EXTENSIONS = frozenset(
+    {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
+)
 _PYTHON_LOCAL_BINDING_EXTENSIONS = frozenset({".py", ".pyi"})
 
 
@@ -515,6 +529,16 @@ def _search_verification_evidence(
 ):
     if _finding_language(finding) in {"ruby", "swift", "csharp"}:
         return GrepSearchResults({})
+    finding_file = str(finding.get("file", ""))
+    if Path(finding_file).suffix.lower() in _TYPESCRIPT_BINDING_EXTENSIONS:
+        if finding.get("type") == "import":
+            return GrepSearchResults({})
+        search_root = (
+            finding_file
+            if finding_file and Path(finding_file).is_file()
+            else project_root
+        )
+        return multi_strategy_search(finding, search_root)
     if search_all_strategies and _finding_language(finding) == "python":
         # Search every strategy; retained evidence is still bounded. A lost
         # match must not silently become a negative ownership conclusion.

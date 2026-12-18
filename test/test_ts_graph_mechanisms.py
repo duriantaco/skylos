@@ -665,7 +665,7 @@ def _contract_methods(root: Path, header: str, implements: str) -> set[str]:
 def test_public_methods_of_an_external_contract_are_not_judged(tmp_path):
     header = 'import type { Disposable } from "some-lib";\n'
     assert _contract_methods(tmp_path, header, " implements Disposable") == {
-        "unusedHelper"
+        "Base.unusedHelper"
     }
 
 
@@ -680,9 +680,9 @@ def test_methods_of_project_contracts_and_plain_classes_stay_judged(
     tmp_path, header, implements
 ):
     assert _contract_methods(tmp_path, header, implements) == {
-        "dispose",
-        "refresh",
-        "unusedHelper",
+        "Base.dispose",
+        "Base.refresh",
+        "Base.unusedHelper",
     }
 
 

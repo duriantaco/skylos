@@ -202,7 +202,9 @@
      "astro.config.{ts,js,mjs,mts,cjs,cts}"
     ],
     "extra_production": [
-     "src/pages/**/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}"
+     "src/pages/**/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
+     "src/actions.{ts,js,mjs,mts,cjs,cts}",
+     "src/actions/index.{ts,js,mjs,mts,cjs,cts}"
     ],
     "export_rules": [
      {
@@ -244,6 +246,7 @@
      },
      {
       "globs": [
+       "src/actions.{ts,js,mjs,mts,cjs,cts}",
        "src/actions/index.{ts,js,mjs,mts,cjs,cts}"
       ],
       "exports": [
@@ -256,6 +259,7 @@
      "src/content/config.{ts,js,mjs,mts,cjs,cts}",
      "src/middleware.{ts,js,mjs,mts,cjs,cts}",
      "src/middleware/index.{ts,js,mjs,mts,cjs,cts}",
+     "src/actions.{ts,js,mjs,mts,cjs,cts}",
      "src/actions/index.{ts,js,mjs,mts,cjs,cts}"
     ]
    }
@@ -1196,7 +1200,7 @@
     "drizzle-orm"
    ],
    "config": [
-    "drizzle.config.{ts,js,json}"
+    "drizzle.config.{ts,mts,cts,js,mjs,cjs,json}"
    ],
    "entry": [],
    "production": [],
@@ -1204,7 +1208,20 @@
    "source": [
     "https://orm.drizzle.team/docs/drizzle-config-file",
     "https://cdn.jsdelivr.net/npm/drizzle-kit@0.31.11/bin.cjs"
-   ]
+   ],
+   "skylos": {
+    "enable_files": [
+     "drizzle.config.{ts,mts,cts,js,mjs,cjs,json}"
+    ],
+    "entry_keys": [
+     {
+      "key": "schema",
+      "kind": "glob",
+      "base": "config",
+      "production": true
+     }
+    ]
+   }
   },
   {
    "name": "dts-bundle-generator",
@@ -3547,7 +3564,8 @@
    "title": "Playwright Test",
    "origin": "skylos",
    "enablers": [
-    "@playwright/test"
+    "@playwright/test",
+    "playwright"
    ],
    "config": [
     "playwright.config.{ts,js,mts,mjs,cts,cjs}"
@@ -3761,7 +3779,31 @@
     "https://www.prisma.io/docs/orm/reference/prisma-config-reference",
     "https://www.prisma.io/docs/orm/v7/prisma-schema/overview/location",
     "https://www.prisma.io/docs/prisma-orm/from-scratch"
-   ]
+   ],
+   "skylos": {
+    "enable_files": [
+     "prisma.config.{js,ts,mjs,cjs,mts,cts}",
+     ".config/prisma.{js,ts,mjs,cjs,mts,cts}"
+    ],
+    "entry_keys": [
+     {
+      "key": "schema",
+      "kind": "glob",
+      "base": "config",
+      "production": true
+     },
+     {
+      "key": "migrations.seed",
+      "kind": "file",
+      "base": "config"
+     },
+     {
+      "key": "seed",
+      "kind": "file",
+      "base": "config"
+     }
+    ]
+   }
   },
   {
    "name": "pulumi",

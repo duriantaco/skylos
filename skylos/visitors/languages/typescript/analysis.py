@@ -41,7 +41,11 @@ from .resolve import (
     _find_nearest_tsconfig,
     _package_target_variants,
     _parse_tsconfig_references,
+    _parse_tsconfig_root_dirs,
+    _resolve_directory_package_entry,
     _resolve_path_target,
+    _resolve_via_root_dirs,
+    _source_file as _resolve_source_file,
 )
 from .safe_glob import (
     MAX_TYPESCRIPT_GLOB_MATCHES,
@@ -71,6 +75,7 @@ _NEXTJS_CONVENTION_FILES = NEXTJS_CONVENTION_FILES
 _is_nextjs_convention_file = is_nextjs_convention_file
 _TS_JS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
 _TYPESCRIPT_SOURCE_EXTENSIONS = (".ts", ".tsx", ".mts", ".cts")
+_DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
 _TS_JS_ENTRY_SUFFIXES = (
     ".ts",
     ".tsx",
@@ -112,9 +117,29 @@ except Exception:
     _ENTRY_TSX_LANG = None
 
 _ENTRY_PARSER_CACHE: dict[int, Parser] = {}
-_CONFIG_OBJECT_CALLS = frozenset({"defineConfig", "defineProject", "defineWorkspace"})
-_RUNNER_CONFIG_TOOLS = frozenset({"vite", "vitest", "playwright", "tsup"})
+_CONFIG_OBJECT_CALLS = frozenset(
+    {"defineConfig", "defineProject", "defineWorkspace", "mergeConfig"}
+)
+_CONFIG_WRAPPER_TYPES = frozenset(
+    {
+        "parenthesized_expression",
+        "as_expression",
+        "satisfies_expression",
+        "non_null_expression",
+        "type_assertion",
+    }
+)
+_RUNNER_CONFIG_TOOLS = frozenset({"vite", "vitest", "playwright", "tsup", "tsdown"})
 _CONFIG_READERS = _RUNNER_CONFIG_TOOLS | {"jest"}
+_WORKSPACE_DISCOVERY_SOURCES = frozenset(
+    {
+        "package.json:workspaces",
+        "pnpm-workspace.yaml",
+        "lerna.json:packages",
+        "rush.json:projects",
+        "tsconfig.json:references",
+    }
+)
 _PLAYWRIGHT_TEST_GLOB = "**/*.@(spec|test).?(c|m)[jt]s?(x)"
 _SCRIPT_RUNTIME_TOOLS = frozenset(
     {"node", "bun", "deno", "tsx", "ts-node", "ts-node-esm"}
@@ -190,9 +215,71 @@ def _without_loader(source: str) -> str:
     return source.rpartition("!")[2].partition("?")[0]
 
 
+def _resolve_within_dir(directory: str, relative: str) -> str | None:
+    candidate = os.path.normpath(os.path.join(directory, relative))
+    try:
+        if os.path.commonpath((candidate, directory)) != directory:
+            return None
+    except ValueError:
+        return None
+    return _resolve_source_file(candidate)
+
+
+def _resolve_root_relative_fallback(source: str, importer: str) -> str | None:
+    relative = source.lstrip("/")
+    if not relative:
+        return None
+    directory = os.path.dirname(os.path.abspath(importer))
+    while True:
+        has_manifest = os.path.isfile(
+            os.path.join(directory, "package.json")
+        ) or os.path.isfile(os.path.join(directory, "tsconfig.json"))
+        if has_manifest:
+            if resolved := _resolve_within_dir(directory, relative):
+                return resolved
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return None
+        directory = parent
+
+
+def _first_existing_file(candidates: list[str]) -> str | None:
+    for candidate in dict.fromkeys(candidates):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _resolve_dir_target(target: str) -> str | None:
+    if pkg_entry := _resolve_directory_package_entry(target):
+        return pkg_entry
+    return _first_existing_file(
+        [os.path.join(target, "index" + ext) for ext in _TS_JS_EXTENSIONS]
+    )
+
+
+def _resolve_relative_target_file(target: str, base: str) -> str | None:
+    if not os.path.splitext(target)[1] and docusaurus_site_root(base) is not None:
+        # Inside a Docusaurus site, webpack tries ``.js`` before ``.tsx``.
+        if resolved := resolve_with_extensions(target):
+            return resolved
+
+    candidates = (
+        _package_target_variants(target, source_first=True)
+        if target.endswith((".js", ".jsx", ".mjs", ".cjs"))
+        else [target]
+    )
+    candidates.extend(target + ext for ext in _TS_JS_EXTENSIONS)
+    if existing := _first_existing_file(candidates):
+        return existing
+    return _resolve_dir_target(target) if os.path.isdir(target) else None
+
+
 def _resolve_ts_module_spelling(
     source: str, importer: str, monorepo_resolver=None
 ) -> str | None:
+    if not source:
+        return None
     if not source.startswith("."):
         if isinstance(monorepo_resolver, MonorepoResolver):
             return monorepo_resolver.resolve(source, importer)
@@ -206,32 +293,21 @@ def _resolve_ts_module_spelling(
             return resolve_sveltekit_alias(source, importer)
         if monorepo_resolver:
             return monorepo_resolver.resolve(source, importer)
+        if source.startswith("/"):
+            return _resolve_root_relative_fallback(source, importer)
         return None
     base = os.path.dirname(importer)
     target = os.path.normpath(os.path.join(base, source))
-    if not os.path.splitext(target)[1] and docusaurus_site_root(base) is not None:
-        # Inside a Docusaurus site, webpack tries ``.js`` before ``.tsx``.
-        resolved = resolve_with_extensions(target)
-        if resolved is not None:
-            return resolved
-
-    candidates = (
-        _package_target_variants(target, source_first=True)
-        if target.endswith((".js", ".jsx", ".mjs", ".cjs"))
-        else [target]
-    )
-
-    for suffix in _TS_JS_ENTRY_SUFFIXES:
-        candidate = target + suffix
-        candidates.append(candidate)
-
-    seen: set[str] = set()
-    for candidate in candidates:
-        if candidate in seen:
-            continue
-        seen.add(candidate)
-        if os.path.isfile(candidate):
-            return candidate
+    resolved = _resolve_relative_target_file(target, base)
+    if resolved is not None:
+        return resolved
+    if monorepo_resolver is not None and hasattr(monorepo_resolver, "resolve_root_dirs"):
+        return monorepo_resolver.resolve_root_dirs(source, importer)
+    tsconfig = _find_nearest_tsconfig(importer)
+    if tsconfig is not None:
+        root_dirs = _parse_tsconfig_root_dirs(tsconfig)
+        if len(root_dirs) >= 2:
+            return _resolve_via_root_dirs(source, importer, root_dirs)
     return None
 
 
@@ -425,6 +501,7 @@ def _build_ts_import_graph(
                 for name in imp["names"]:
                     if name == "*":
                         wildcard_edges[str(importer_file)].add(resolved)
+                        actual_name = "*"
                     else:
                         actual_name = (
                             name.split(" as ")[0].strip() if " as " in name else name
@@ -435,19 +512,23 @@ def _build_ts_import_graph(
                         ):
                             for defn in default_export_defs.get(resolved, ()):
                                 consumed_exports[resolved].add(defn.simple_name)
-                                if defs.get(f"{resolved}:{name}") is not defn:
+                                if defs.get(f"{resolved}:{actual_name}") is not defn:
                                     defn.references += 1
-                    target_key = f"{resolved}:{name}"
+                    target_key = f"{resolved}:{actual_name}"
                     if target_key in defs and not (
                         defs[target_key].type == "import"
-                        and name in source_reexported_names.get(resolved, ())
+                        and actual_name in source_reexported_names.get(resolved, ())
                     ):
                         defs[target_key].references += 1
 
     if consume_all_exports or namespace_export_surfaces:
         for defn in defs.values():
             filename = str(defn.filename)
-            if filename in consume_all_exports and defn.type != "import":
+            if (
+                filename in consume_all_exports
+                and defn.type != "import"
+                and defn.is_exported
+            ):
                 consumed_exports[filename].add(defn.simple_name)
                 defn.references = max(defn.references, 1)
             if filename in namespace_export_surfaces and defn.is_exported:
@@ -695,7 +776,7 @@ def demote_unconsumed_ts_exports(
             continue
         if defn.type == "import":
             continue
-        if str(defn.filename).endswith(".d.ts"):
+        if str(defn.filename).endswith(_DECLARATION_SUFFIXES):
             continue
         signals = getattr(defn, "framework_signals", ())
         if "ambient declaration" in signals:
@@ -817,7 +898,7 @@ def _is_ts_entry_or_infra(
         return True
     if path_roots and ("/example/" in sf or "/examples/" in sf):
         return True
-    if sf.endswith(".d.ts"):
+    if sf.endswith(_DECLARATION_SUFFIXES):
         return True
     if path_roots and "/scripts/" in sf:
         return True
@@ -858,7 +939,7 @@ def _is_ts_dev_or_test_root(sf: str) -> bool:
         return True
     if "/example/" in sf or "/examples/" in sf:
         return True
-    if sf.endswith(".d.ts"):
+    if sf.endswith(_DECLARATION_SUFFIXES):
         return True
     if "/scripts/" in sf:
         return True
@@ -1017,23 +1098,222 @@ def _iter_object_pairs(object_node):
             yield child
 
 
+def _unwrap_config_expr(node):
+    while node is not None and node.type in _CONFIG_WRAPPER_TYPES:
+        node = node.named_children[0] if node.named_children else None
+    return node
+
+
+def _callee_short_name(source: bytes, call_node) -> str | None:
+    function_node = call_node.child_by_field_name("function")
+    if function_node is None:
+        return None
+    if function_node.type == "identifier":
+        return _node_text(source, function_node)
+    if function_node.type == "member_expression":
+        prop = function_node.child_by_field_name("property")
+        if prop is not None:
+            return _node_text(source, prop)
+    return None
+
+
+_CONFIG_FUNC_NODE_TYPES = frozenset(
+    {"arrow_function", "function_expression", "function", "function_declaration"}
+)
+
+
+def _collect_var_bindings(
+    source: bytes, decl_node, bindings: dict[str, object]
+) -> None:
+    for declarator in decl_node.named_children:
+        if declarator.type != "variable_declarator":
+            continue
+        name_node = declarator.child_by_field_name("name")
+        value_node = declarator.child_by_field_name("value")
+        if (
+            name_node is not None
+            and name_node.type == "identifier"
+            and value_node is not None
+        ):
+            bindings[_node_text(source, name_node)] = value_node
+
+
+def _top_level_config_bindings(source: bytes, root_node) -> dict[str, object]:
+    bindings: dict[str, object] = {}
+    for statement in root_node.named_children:
+        node = (
+            statement.child_by_field_name("declaration") or statement
+            if statement.type == "export_statement"
+            else statement
+        )
+        if node.type in {"lexical_declaration", "variable_declaration"}:
+            _collect_var_bindings(source, node, bindings)
+        elif node.type == "function_declaration":
+            name_node = node.child_by_field_name("name")
+            if name_node is not None:
+                bindings[_node_text(source, name_node)] = node
+    return bindings
+
+
+def _function_return_exprs(func_node) -> list:
+    body = func_node.child_by_field_name("body")
+    if body is None:
+        return []
+    if body.type != "statement_block":
+        return [body]
+    results: list = []
+    stack = list(reversed(body.named_children))
+    while stack:
+        current = stack.pop()
+        if current.type in {
+            *_CONFIG_FUNC_NODE_TYPES,
+            "class_declaration",
+            "class",
+            "method_definition",
+        }:
+            continue
+        if current.type == "return_statement":
+            expr = next(
+                (child for child in current.named_children if child.type != "comment"),
+                None,
+            )
+            if expr is not None:
+                results.append(expr)
+            continue
+        stack.extend(reversed(current.named_children))
+    return results
+
+
+def _function_local_bindings(source: bytes, func_node) -> dict[str, object]:
+    body = func_node.child_by_field_name("body")
+    if body is None or body.type != "statement_block":
+        return {}
+    local_bindings: dict[str, object] = {}
+    for statement in body.named_children:
+        if statement.type in {"lexical_declaration", "variable_declaration"}:
+            _collect_var_bindings(source, statement, local_bindings)
+    return local_bindings
+
+
+def _array_branch_items(node) -> list:
+    return [
+        next(iter(c.named_children), None) if c.type == "spread_element" else c
+        for c in node.named_children
+    ]
+
+
+def _call_branch_items(source: bytes, node) -> list:
+    if _callee_short_name(source, node) not in _CONFIG_OBJECT_CALLS:
+        return []
+    arguments = node.child_by_field_name("arguments")
+    return list(arguments.named_children) if arguments is not None else []
+
+
+def _config_node_branches(
+    source: bytes, node, bindings: dict[str, object], seen: frozenset[str]
+) -> tuple[list, dict[str, object], frozenset[str]]:
+    if node.type == "array":
+        return _array_branch_items(node), bindings, seen
+    if node.type == "identifier":
+        name = _node_text(source, node)
+        return ([bindings[name]], bindings, seen | {name}) if name in bindings and name not in seen else ([], bindings, seen)
+    if node.type == "call_expression":
+        return _call_branch_items(source, node), bindings, seen
+    if node.type in _CONFIG_FUNC_NODE_TYPES:
+        return _function_return_exprs(node), {**bindings, **_function_local_bindings(source, node)}, seen
+    if node.type == "ternary_expression":
+        return [node.child_by_field_name("consequence"), node.child_by_field_name("alternative")], bindings, seen
+    return [], bindings, seen
+
+
+def _extract_config_objects(
+    source: bytes,
+    node,
+    bindings: dict[str, object],
+    *,
+    seen: frozenset[str] = frozenset(),
+    depth: int = 0,
+) -> list:
+    if node is None or depth > 12:
+        return []
+    node = _unwrap_config_expr(node)
+    if node is None:
+        return []
+    if node.type == "object":
+        return [node]
+    children, next_bindings, next_seen = _config_node_branches(
+        source, node, bindings, seen
+    )
+    found: list = []
+    for child in children:
+        found.extend(
+            _extract_config_objects(
+                source, child, next_bindings, seen=next_seen, depth=depth + 1
+            )
+        )
+    return found
+
+
+def _export_statement_expr(statement):
+    child_types = {child.type for child in statement.children}
+    if "default" in child_types:
+        if (value := statement.child_by_field_name("value")) is not None:
+            return value
+    elif "=" not in child_types:
+        return None
+    named = [c for c in statement.named_children if c.type != "comment"]
+    return named[-1] if named else None
+
+
+def _module_exports_expr(source: bytes, statement):
+    expr = statement.named_children[0] if statement.named_children else None
+    if expr is None or expr.type != "assignment_expression":
+        return None
+    left = expr.child_by_field_name("left")
+    if left is None or _node_text(source, left).replace(" ", "") != "module.exports":
+        return None
+    return expr.child_by_field_name("right")
+
+
+def _find_exported_config_exprs(source: bytes, root_node) -> list:
+    exprs: list = []
+    for statement in root_node.named_children:
+        if statement.type == "export_statement":
+            value = _export_statement_expr(statement)
+        elif statement.type == "expression_statement":
+            value = _module_exports_expr(source, statement)
+        else:
+            continue
+        if value is not None:
+            exprs.append(value)
+    return exprs
+
+
+def _dedupe_nodes(nodes: list) -> list:
+    seen: set[tuple[int, int]] = set()
+    ordered: list = []
+    for node in nodes:
+        key = (node.start_byte, node.end_byte)
+        if key not in seen:
+            seen.add(key)
+            ordered.append(node)
+    return ordered
+
+
 def _find_config_root_objects(source: bytes, root_node) -> list:
+    bindings = _top_level_config_bindings(source, root_node)
     objects: list = []
+    for expr in _find_exported_config_exprs(source, root_node):
+        objects.extend(_extract_config_objects(source, expr, bindings))
+
     for node in _iter_ts_nodes(root_node):
         if node.type != "call_expression":
             continue
-        function_node = node.child_by_field_name("function")
-        if function_node is None:
+        if _callee_short_name(source, node) not in _CONFIG_OBJECT_CALLS:
             continue
-        function_name = _node_text(source, function_node)
-        if function_name not in _CONFIG_OBJECT_CALLS:
-            continue
-        arguments = node.child_by_field_name("arguments")
-        if arguments is None:
-            continue
-        for child in arguments.named_children:
-            if child.type == "object":
-                objects.append(child)
+        objects.extend(_extract_config_objects(source, node, bindings))
+
+    objects = _dedupe_nodes(objects)
     if objects:
         return objects
 
@@ -1360,46 +1640,354 @@ def _laravel_vite_plugin_inputs(source: bytes, root_node) -> list:
     return inputs
 
 
-def _discover_vitest_config_entries(
-    config_path: str, ts_files: set[str], default_base_dir: str
+_VITEST_PROJECT_CONFIG_NAMES = tuple(
+    f"{tool}.config.{ext}"
+    for tool in ("vitest", "vite")
+    for ext in ("ts", "mts", "cts", "js", "mjs", "cjs")
+)
+
+
+def _extract_workspace_array_strings(
+    source: bytes,
+    node,
+    bindings: dict[str, object],
+    *,
+    seen: frozenset[str] = frozenset(),
+    depth: int = 0,
+) -> list[str]:
+    if node is None or depth > 10:
+        return []
+    node = _unwrap_config_expr(node)
+    if node is None:
+        return []
+    if node.type == "string":
+        val = _string_node_value(source, node)
+        return [val] if val else []
+    children, next_bindings, next_seen = _config_node_branches(
+        source, node, bindings, seen
+    )
+    values: list[str] = []
+    for child in children:
+        values.extend(
+            _extract_workspace_array_strings(
+                source, child, next_bindings, seen=next_seen, depth=depth + 1
+            )
+        )
+    return values
+
+
+def _vitest_configs_for_matched_path(
+    matched: str, real_base: str
+) -> list[tuple[str, str]]:
+    real_matched = os.path.realpath(matched)
+    try:
+        if os.path.commonpath([real_matched, real_base]) != real_base:
+            return []
+    except ValueError:
+        return []
+    if os.path.isfile(real_matched):
+        return [(real_matched, os.path.dirname(real_matched))]
+    if not os.path.isdir(real_matched):
+        return []
+    return [
+        (os.path.realpath(cfg_path), real_matched)
+        for cfg_name in _VITEST_PROJECT_CONFIG_NAMES
+        if os.path.isfile(cfg_path := os.path.join(real_matched, cfg_name))
+    ]
+
+
+def _expand_vitest_project_pattern(real_base: str, raw: str) -> list[str]:
+    from .safe_glob import iter_bounded_glob
+
+    if not isinstance(raw, str) or not raw or raw.startswith("!"):
+        return []
+    if any(char in raw for char in "*?[]{}"):
+        return list(iter_bounded_glob(real_base, raw))
+    bounded = resolve_bounded_base(real_base, raw)
+    return [bounded] if bounded is not None else []
+
+
+def _discover_vitest_project_refs(
+    base_dir: str,
+    patterns: list[str],
+    ts_files: set[str],
+    seen_configs: set[str],
+    depth: int,
 ) -> set[str]:
+    if depth >= 2 or not patterns:
+        return set()
+    real_base = os.path.realpath(base_dir)
+    config_candidates: list[tuple[str, str]] = []
+    for raw in patterns:
+        for matched in _expand_vitest_project_pattern(real_base, raw):
+            config_candidates.extend(_vitest_configs_for_matched_path(matched, real_base))
+
+    matches: set[str] = set()
+    for cfg_path, cfg_base in dict.fromkeys(config_candidates):
+        if cfg_path in ts_files:
+            matches.add(cfg_path)
+        matches.update(
+            _discover_vitest_config_entries(
+                cfg_path,
+                ts_files,
+                cfg_base,
+                _seen=seen_configs,
+                _depth=depth + 1,
+            )
+        )
+    return matches
+
+
+_VITEST_TEST_KEYS = (
+    ("include", True),
+    ("setupFiles", False),
+    ("globalSetup", False),
+    ("globalTeardown", False),
+)
+
+
+def _resolve_vitest_dict_values(
+    raw_value: object, base_dir: str, ts_files: set[str], *, allow_glob: bool
+) -> set[str]:
+    items = (
+        [raw_value]
+        if isinstance(raw_value, str)
+        else raw_value
+        if isinstance(raw_value, list)
+        else []
+    )
+    found: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or not item:
+            continue
+        if allow_glob and any(char in item for char in "*?[]"):
+            found.update(_expand_relative_entry_glob(base_dir, item, ts_files))
+        elif resolved := _resolve_relative_entry_file(base_dir, item, ts_files):
+            found.add(resolved)
+    return found
+
+
+def _discover_vitest_dict_projects(
+    projects: object,
+    base_dir: str,
+    ts_files: set[str],
+    seen_configs: set[str],
+    depth: int,
+) -> set[str]:
+    if not isinstance(projects, list):
+        return set()
+    matches = _discover_vitest_project_refs(
+        base_dir,
+        [p for p in projects if isinstance(p, str)],
+        ts_files,
+        seen_configs,
+        depth,
+    )
+    for project in projects:
+        if isinstance(project, dict):
+            matches.update(
+                _discover_vitest_dict_entries(
+                    project, base_dir, ts_files, seen_configs, depth
+                )
+            )
+    return matches
+
+
+def _discover_vitest_dict_entries(
+    options: dict,
+    default_base_dir: str,
+    ts_files: set[str],
+    seen_configs: set[str],
+    depth: int,
+) -> set[str]:
+    raw_root = options.get("root")
+    bounded_root = (
+        resolve_bounded_base(default_base_dir, raw_root)
+        if isinstance(raw_root, str) and raw_root
+        else None
+    )
+    base_dir = bounded_root or os.path.realpath(default_base_dir)
+    test_opts = options.get("test")
+    if not isinstance(test_opts, dict):
+        return set()
+    matches: set[str] = set()
+    for key, allow_glob in _VITEST_TEST_KEYS:
+        matches.update(
+            _resolve_vitest_dict_values(
+                test_opts.get(key), base_dir, ts_files, allow_glob=allow_glob
+            )
+        )
+    matches.update(
+        _discover_vitest_dict_projects(
+            test_opts.get("projects"), base_dir, ts_files, seen_configs, depth
+        )
+    )
+    return matches
+
+
+def _discover_vitest_projects_node(
+    source: bytes,
+    projects_node,
+    bindings: dict[str, object],
+    base_dir: str,
+    ts_files: set[str],
+    seen_configs: set[str],
+    depth: int,
+) -> set[str]:
+    unwrapped = _unwrap_config_expr(projects_node)
+    if unwrapped is None:
+        return set()
+    elements = list(unwrapped.named_children) if unwrapped.type == "array" else [unwrapped]
+    str_refs: list[str] = []
+    matches: set[str] = set()
+    for element in elements:
+        item = _unwrap_config_expr(element)
+        if item is None:
+            continue
+        if item.type == "string":
+            if val := _string_node_value(source, item):
+                str_refs.append(val)
+            continue
+        for nested_obj in _extract_config_objects(source, item, bindings):
+            matches.update(
+                _discover_vitest_object_entries(
+                    source, nested_obj, bindings, base_dir, ts_files, seen_configs, depth
+                )
+            )
+    if str_refs:
+        matches.update(
+            _discover_vitest_project_refs(base_dir, str_refs, ts_files, seen_configs, depth)
+        )
+    return matches
+
+
+def _discover_vitest_object_entries(
+    source: bytes,
+    object_node,
+    bindings: dict[str, object],
+    default_base_dir: str,
+    ts_files: set[str],
+    seen_configs: set[str],
+    depth: int,
+) -> set[str]:
+    base_dir = _resolve_config_root_base(source, [object_node], default_base_dir)
+    matches: set[str] = set()
+    for key, allow_glob in _VITEST_TEST_KEYS:
+        matches.update(
+            _literal_entries_from_nodes(
+                source,
+                _find_object_path_values(source, [object_node], ("test", key)),
+                base_dir,
+                ts_files,
+                allow_glob=allow_glob,
+            )
+        )
+    for projects_node in _find_object_path_values(
+        source, [object_node], ("test", "projects")
+    ):
+        matches.update(
+            _discover_vitest_projects_node(
+                source, projects_node, bindings, base_dir, ts_files, seen_configs, depth
+            )
+        )
+    return matches
+
+
+def _discover_vitest_json_entries(
+    config_path: str,
+    ts_files: set[str],
+    default_base_dir: str,
+    seen_configs: set[str],
+    depth: int,
+) -> set[str]:
+    try:
+        raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if isinstance(raw, dict):
+        return _discover_vitest_dict_entries(
+            raw, default_base_dir, ts_files, seen_configs, depth
+        )
+    if not isinstance(raw, list):
+        return set()
+    matches = _discover_vitest_project_refs(
+        default_base_dir,
+        [item for item in raw if isinstance(item, str)],
+        ts_files,
+        seen_configs,
+        depth,
+    )
+    for item in raw:
+        if isinstance(item, dict):
+            matches.update(
+                _discover_vitest_dict_entries(
+                    item, default_base_dir, ts_files, seen_configs, depth
+                )
+            )
+    return matches
+
+
+def _discover_vitest_config_entries(
+    config_path: str,
+    ts_files: set[str],
+    default_base_dir: str,
+    *,
+    _seen: set[str] | None = None,
+    _depth: int = 0,
+) -> set[str]:
+    seen_configs = set() if _seen is None else _seen
+    real_config = os.path.realpath(config_path)
+    if real_config in seen_configs:
+        return set()
+    seen_configs.add(real_config)
+
+    if config_path.lower().endswith(".json"):
+        return _discover_vitest_json_entries(
+            config_path, ts_files, default_base_dir, seen_configs, _depth
+        )
+
     source, root_node = _load_entry_config_ast(config_path)
     if source is None or root_node is None:
         return set()
 
-    objects = _find_config_root_objects(source, root_node)
-    if not objects:
-        return set()
-
-    base_dir = _resolve_config_root_base(source, objects, default_base_dir)
-
-    matches: set[str] = set()
-    matches.update(
-        _literal_entries_from_nodes(
-            source,
-            _find_object_path_values(source, objects, ("test", "include")),
-            base_dir,
-            ts_files,
-            allow_glob=True,
+    bindings = _top_level_config_bindings(source, root_node)
+    matches = set()
+    for object_node in _find_config_root_objects(source, root_node):
+        matches.update(
+            _discover_vitest_object_entries(
+                source, object_node, bindings, default_base_dir, ts_files, seen_configs, _depth
+            )
         )
-    )
-    matches.update(
-        _literal_entries_from_nodes(
-            source,
-            _find_object_path_values(source, objects, ("test", "setupFiles")),
-            base_dir,
-            ts_files,
+    workspace_refs = [
+        ref
+        for expr in _find_exported_config_exprs(source, root_node)
+        for ref in _extract_workspace_array_strings(source, expr, bindings)
+    ]
+    if workspace_refs:
+        matches.update(
+            _discover_vitest_project_refs(
+                default_base_dir, workspace_refs, ts_files, seen_configs, _depth
+            )
         )
-    )
-    matches.update(
-        _literal_entries_from_nodes(
-            source,
-            _find_object_path_values(source, objects, ("test", "globalSetup")),
-            base_dir,
-            ts_files,
-        )
-    )
     return matches
+
+
+def _resolve_tsup_entry_literals(
+    literals: list[str], base_dir: str, ts_files: set[str]
+) -> set[str]:
+    positive: set[str] = set()
+    excluded: set[str] = set()
+    for literal in literals:
+        is_negated = literal.startswith("!")
+        pattern = literal[1:] if is_negated else literal
+        if not pattern:
+            continue
+        target_set = excluded if is_negated else positive
+        if any(char in pattern for char in "*?[]"):
+            target_set.update(_expand_relative_entry_glob(base_dir, pattern, ts_files))
+        elif resolved := _resolve_relative_entry_file(base_dir, pattern, ts_files):
+            target_set.add(resolved)
+    return positive - excluded
 
 
 def _discover_tsup_config_entries(
@@ -1409,17 +1997,78 @@ def _discover_tsup_config_entries(
     if source is None or root_node is None:
         return set()
 
-    objects = _find_config_root_objects(source, root_node)
-    if not objects:
-        return set()
+    matches: set[str] = set()
+    for object_node in _find_config_root_objects(source, root_node):
+        base_dir = _resolve_config_root_base(source, [object_node], default_base_dir)
+        literals = [
+            lit
+            for entry_node in _find_object_path_values(source, [object_node], ("entry",))
+            for lit in _collect_string_literals(source, entry_node)
+            if lit
+        ]
+        matches.update(_resolve_tsup_entry_literals(literals, base_dir, ts_files))
+    return matches
 
-    base_dir = _resolve_config_root_base(source, objects, default_base_dir)
-    return _literal_entries_from_nodes(
-        source,
-        _find_object_path_values(source, objects, ("entry",)),
-        base_dir,
-        ts_files,
-    )
+
+def _is_require_esbuild_call(source: bytes, node) -> bool:
+    node = _unwrap_config_expr(node)
+    if node is None or node.type != "call_expression":
+        return False
+    fn = node.child_by_field_name("function")
+    if fn is None or fn.type != "identifier" or _node_text(source, fn) != "require":
+        return False
+    first = first_call_argument(node.child_by_field_name("arguments"))
+    return first is not None and _string_node_value(source, first) == "esbuild"
+
+
+def _collect_esbuild_pattern_bindings(
+    source: bytes, pattern_node, direct: set[str]
+) -> None:
+    for prop in pattern_node.named_children:
+        if prop.type == "shorthand_property_identifier_pattern":
+            ident = _node_text(source, prop)
+            if ident in _ESBUILD_BUILD_METHODS:
+                direct.add(ident)
+        elif prop.type == "pair_pattern":
+            key_node = prop.child_by_field_name("key")
+            val_node = prop.child_by_field_name("value")
+            if (
+                key_node is not None
+                and val_node is not None
+                and val_node.type == "identifier"
+                and _node_text(source, key_node) in _ESBUILD_BUILD_METHODS
+            ):
+                direct.add(_node_text(source, val_node))
+
+
+def _collect_esbuild_cjs_declarator(
+    source: bytes, declarator, direct: set[str], namespaces: set[str]
+) -> None:
+    if declarator.type != "variable_declarator":
+        return
+    name_node = declarator.child_by_field_name("name")
+    if name_node is None or not _is_require_esbuild_call(
+        source, declarator.child_by_field_name("value")
+    ):
+        return
+    if name_node.type == "identifier":
+        namespaces.add(_node_text(source, name_node))
+    elif name_node.type == "object_pattern":
+        _collect_esbuild_pattern_bindings(source, name_node, direct)
+
+
+def _esbuild_cjs_bindings(source: bytes, root_node) -> tuple[set[str], set[str]]:
+    """Return immutable CommonJS ``const ... = require('esbuild')`` bindings."""
+    direct: set[str] = set()
+    namespaces: set[str] = set()
+    for statement in root_node.named_children:
+        if statement.type != "lexical_declaration" or not any(
+            child.type == "const" for child in statement.children
+        ):
+            continue
+        for declarator in statement.named_children:
+            _collect_esbuild_cjs_declarator(source, declarator, direct, namespaces)
+    return direct, namespaces
 
 
 def _esbuild_import_bindings(source: bytes, root_node) -> tuple[set[str], set[str]]:
@@ -1450,8 +2099,43 @@ def _esbuild_import_bindings(source: bytes, root_node) -> tuple[set[str], set[st
     return direct, namespaces
 
 
-def _is_top_level_esbuild_call(source: bytes, call_node) -> bool:
-    """Accept only calls that a package script evaluates directly at module load."""
+def _top_level_iife_call(source: bytes, func_node):
+    """If ``func_node`` is an IIFE callee expression, return its call_expression."""
+    if func_node is None or func_node.type not in {
+        "arrow_function",
+        "function_expression",
+        "function",
+    }:
+        return None
+    current = func_node
+    while current.parent is not None and current.parent.type == "parenthesized_expression":
+        current = current.parent
+    parent = current.parent
+    if (
+        parent is not None
+        and parent.type == "call_expression"
+        and parent.child_by_field_name("function") == current
+    ):
+        return parent
+    return None
+
+
+def _chained_promise_call(source: bytes, current, parent):
+    property_node = parent.child_by_field_name("property")
+    chained_call = parent.parent
+    if (
+        property_node is None
+        or property_node.type != "property_identifier"
+        or _node_text(source, property_node) not in _ESBUILD_PROMISE_METHODS
+        or chained_call is None
+        or chained_call.type != "call_expression"
+        or chained_call.child_by_field_name("function") != parent
+    ):
+        return None
+    return chained_call
+
+
+def _climb_esbuild_call_expr(source: bytes, call_node):
     current = call_node
     while current.parent is not None:
         parent = current.parent
@@ -1469,24 +2153,49 @@ def _is_top_level_esbuild_call(source: bytes, call_node) -> bool:
             parent.type == "member_expression"
             and parent.child_by_field_name("object") == current
         ):
-            property_node = parent.child_by_field_name("property")
-            chained_call = parent.parent
-            if (
-                property_node is None
-                or property_node.type != "property_identifier"
-                or _node_text(source, property_node) not in _ESBUILD_PROMISE_METHODS
-                or chained_call is None
-                or chained_call.type != "call_expression"
-                or chained_call.child_by_field_name("function") != parent
-            ):
-                return False
-            current = chained_call
+            chained = _chained_promise_call(source, current, parent)
+            if chained is None:
+                return None
+            current = chained
             continue
         break
-    statement = current.parent
+    return current
+
+
+def _is_program_or_top_level_iife(
+    source: bytes, container, *, allow_iife: bool
+) -> bool:
+    if container is None:
+        return False
+    if container.type == "program":
+        return True
+    if allow_iife and container.type == "statement_block":
+        iife = _top_level_iife_call(source, container.parent)
+        return iife is not None and _is_top_level_esbuild_call(
+            source, iife, allow_iife=False
+        )
+    return False
+
+
+def _is_top_level_esbuild_call(
+    source: bytes, call_node, *, allow_iife: bool = True
+) -> bool:
+    """Accept calls that a package script evaluates directly at module load."""
+    current = _climb_esbuild_call_expr(source, call_node)
+    statement = current.parent if current is not None else None
+    if statement is None:
+        return False
     if (
-        statement is not None
-        and statement.type == "variable_declarator"
+        allow_iife
+        and statement.type == "arrow_function"
+        and statement.child_by_field_name("body") == current
+    ):
+        iife = _top_level_iife_call(source, statement)
+        return iife is not None and _is_top_level_esbuild_call(
+            source, iife, allow_iife=False
+        )
+    if (
+        statement.type == "variable_declarator"
         and statement.child_by_field_name("value") == current
     ):
         declaration = statement.parent
@@ -1498,13 +2207,12 @@ def _is_top_level_esbuild_call(source: bytes, call_node) -> bool:
         container = declaration.parent
         if container is not None and container.type == "export_statement":
             container = container.parent
-        return container is not None and container.type == "program"
-    return (
-        statement is not None
-        and statement.type == "expression_statement"
-        and statement.parent is not None
-        and statement.parent.type == "program"
-    )
+        return _is_program_or_top_level_iife(source, container, allow_iife=allow_iife)
+    if statement.type == "expression_statement":
+        return _is_program_or_top_level_iife(
+            source, statement.parent, allow_iife=allow_iife
+        )
+    return False
 
 
 def _is_esbuild_call(
@@ -1512,6 +2220,8 @@ def _is_esbuild_call(
     call_node,
     direct_bindings: set[str],
     namespace_bindings: set[str],
+    *,
+    allow_cjs: bool = False,
 ) -> bool:
     if not _is_top_level_esbuild_call(source, call_node):
         return False
@@ -1522,36 +2232,51 @@ def _is_esbuild_call(
         return _node_text(source, function) in direct_bindings
     if function.type != "member_expression":
         return False
-    object_node = function.child_by_field_name("object")
     property_node = function.child_by_field_name("property")
-    return (
-        object_node is not None
-        and object_node.type == "identifier"
-        and _node_text(source, object_node) in namespace_bindings
-        and property_node is not None
-        and _node_text(source, property_node) in _ESBUILD_BUILD_METHODS
-    )
+    if property_node is None or _node_text(source, property_node) not in _ESBUILD_BUILD_METHODS:
+        return False
+    object_node = function.child_by_field_name("object")
+    if object_node is not None and object_node.type == "identifier":
+        return _node_text(source, object_node) in namespace_bindings
+    return allow_cjs and _is_require_esbuild_call(source, object_node)
+
+
+def _esbuild_module_modes(config_path: str, default_base_dir: str) -> tuple[bool, bool]:
+    suffix = Path(config_path).suffix.lower()
+    if suffix in {".mjs", ".mts"}:
+        return True, False
+    if suffix in {".cjs", ".cts"}:
+        return False, True
+    if suffix in {".js", ".jsx"}:
+        is_esm = (
+            _read_json_file(os.path.join(default_base_dir, "package.json")).get("type")
+            == "module"
+        )
+        return is_esm, not is_esm
+    return True, True
 
 
 def _discover_esbuild_config_entries(
     config_path: str, ts_files: set[str], default_base_dir: str
 ) -> set[str]:
-    """Discover only statically proven top-level esbuild entry points."""
-    suffix = Path(config_path).suffix.lower()
-    if suffix in {".cjs", ".cts"}:
-        return set()
-    if (
-        suffix in {".js", ".jsx"}
-        and _read_json_file(os.path.join(default_base_dir, "package.json")).get("type")
-        != "module"
-    ):
-        return set()
+    """Discover statically proven top-level esbuild entry points."""
+    allow_esm, allow_cjs = _esbuild_module_modes(config_path, default_base_dir)
     source, root_node = _load_entry_config_ast(config_path)
     if source is None or root_node is None or root_node.has_error:
         return set()
 
-    direct_bindings, namespace_bindings = _esbuild_import_bindings(source, root_node)
-    if not direct_bindings and not namespace_bindings:
+    direct_bindings: set[str] = set()
+    namespace_bindings: set[str] = set()
+    if allow_esm:
+        esm_direct, esm_ns = _esbuild_import_bindings(source, root_node)
+        direct_bindings.update(esm_direct)
+        namespace_bindings.update(esm_ns)
+    if allow_cjs:
+        cjs_direct, cjs_ns = _esbuild_cjs_bindings(source, root_node)
+        direct_bindings.update(cjs_direct)
+        namespace_bindings.update(cjs_ns)
+    has_inline_require = allow_cjs and b"require" in source and b"esbuild" in source
+    if not direct_bindings and not namespace_bindings and not has_inline_require:
         return set()
     static_options = EsbuildStaticOptions(
         source,
@@ -1570,7 +2295,11 @@ def _discover_esbuild_config_entries(
     glob_requests: set[tuple[str, str]] = set()
     for node in _iter_ts_nodes(root_node):
         if node.type != "call_expression" or not _is_esbuild_call(
-            source, node, direct_bindings, namespace_bindings
+            source,
+            node,
+            direct_bindings,
+            namespace_bindings,
+            allow_cjs=allow_cjs,
         ):
             continue
         first = first_call_argument(node.child_by_field_name("arguments"))
@@ -1840,6 +2569,20 @@ def _token_file_candidate(package_root: str, token: str) -> str | None:
     return None
 
 
+def _script_token_file(package_root: str, token: str) -> str | None:
+    candidate = _token_file_candidate(package_root, token)
+    if candidate is not None:
+        return candidate
+    if not token or token.startswith("-") or "/" not in token:
+        return None
+    if any(ch in token for ch in ("?", "#", "$", "://")):
+        return None
+    cleaned = token.strip().strip("'\"")
+    if not cleaned or Path(cleaned).suffix.lower() not in _ENTRY_FILE_SUFFIXES:
+        return None
+    return _resolve_path_target(package_root, cleaned)
+
+
 def _discover_script_entry_candidates(
     package_root: str,
 ) -> tuple[set[str], set[str], dict[str, tuple[str, str]]]:
@@ -1869,7 +2612,7 @@ def _discover_script_entry_candidates(
         allow_execution_proof = len(segments) == 1
         for segment in segments:
             for token in segment:
-                file_candidate = _token_file_candidate(package_root, token)
+                file_candidate = _script_token_file(package_root, token)
                 if (
                     file_candidate
                     and Path(file_candidate).suffix.lower() in _ENTRY_FILE_SUFFIXES
@@ -2140,12 +2883,12 @@ def _iter_entry_discoveries(
 
     default_configs: dict[str, tuple[str, str]] = {}
     for package_root in package_roots:
-        for config_name in _RUNNER_CONFIG_FILES | _CONFIG_FILES:
+        for config_name in _RUNNER_CONFIG_FILES | _CONFIG_FILES | {"vitest.workspace.json"}:
             candidate = os.path.join(str(package_root), config_name)
             if os.path.isfile(candidate):
                 tool = config_name.partition(".")[0]
                 default_configs[os.path.realpath(candidate)] = (
-                    tool if tool in _CONFIG_READERS else "vite",
+                    tool,
                     str(package_root),
                 )
 
@@ -2167,13 +2910,12 @@ def _iter_entry_discoveries(
             )
         elif tool == "playwright":
             entry_files = _discover_playwright_config_entries(config_path, ts_files)
-        elif tool == "tsup":
+        elif tool in {"tsup", "tsdown"}:
             entry_files = _discover_tsup_config_entries(config_path, ts_files, base_dir)
-        elif tool == "jest":
-            # Jest options are read by _build_config_entry_files.
-            entry_files = set()
-        else:
+        elif tool == "vite":
             entry_files = _discover_vite_config_entries(config_path, ts_files, base_dir)
+        else:
+            entry_files = set()
         for entry_file in sorted(entry_files):
             reason = f"{tool}-derived-root"
             discoveries.append(
@@ -2555,8 +3297,7 @@ def _workspace_package_roots(workspace_inventory) -> list[Path]:
     if workspace_inventory:
         for workspace in workspace_inventory.packages:
             if workspace.has_package_json and (
-                "package.json:workspaces" in workspace.discovered_from
-                or "pnpm-workspace.yaml" in workspace.discovered_from
+                workspace.discovered_from & _WORKSPACE_DISCOVERY_SOURCES
             ):
                 package_roots.add(workspace.root.resolve())
     return sorted(package_roots, key=lambda path: len(str(path)), reverse=True)
@@ -2831,10 +3572,14 @@ def mark_package_api_ts_exports_consumed(
             str(package_root), fields=_TS_PACKAGE_API_FIELDS
         )
         browser_entry = package_data.get("browser")
-        if isinstance(browser_entry, str):
+        for target in _iter_package_entry_targets(browser_entry):
             resolved_browser_entry = _resolve_path_target(
-                str(package_root), browser_entry
+                str(package_root), target
             )
+            if resolved_browser_entry is None:
+                resolved_browser_entry = built_output_source(
+                    str(package_root), target
+                )
             if resolved_browser_entry:
                 entry_files.add(os.path.realpath(resolved_browser_entry))
         if package_root in members and package_data.get("private") is True:
@@ -2862,6 +3607,7 @@ def mark_package_api_ts_exports_consumed(
 
     definitions_by_name = defaultdict(list)
     definitions_by_line = defaultdict(list)
+    default_defs_by_file = defaultdict(list)
     methods_by_class = defaultdict(list)
     for defn in defs.values():
         if not defn.is_exported or defn.type == "import":
@@ -2876,6 +3622,8 @@ def mark_package_api_ts_exports_consumed(
             continue
         definitions_by_name[(filename, defn.simple_name)].append(defn)
         definitions_by_line[(filename, defn.line)].append(defn)
+        if _has_default_export(defn):
+            default_defs_by_file[filename].append(defn)
 
     from skylos.core.js_api_surface import inspect_js_file_api_surface
 
@@ -2951,7 +3699,12 @@ def mark_package_api_ts_exports_consumed(
                     if isinstance(line, int) and not isinstance(line, bool)
                     else ()
                 )
-                candidates = line_candidates if len(line_candidates) == 1 else ()
+                if len(line_candidates) == 1:
+                    candidates = line_candidates
+                elif not line_candidates:
+                    candidates = tuple(default_defs_by_file.get(filename, ()))
+                else:
+                    candidates = ()
             else:
                 candidates = definitions_by_name.get((filename, exported_name), ())
 
@@ -3665,7 +4418,11 @@ def mark_source_data_ts_exports_consumed(
     for importer, imports in (raw_imports or {}).items():
         importer = os.path.realpath(str(importer))
         for record in imports:
-            if record.get("type_only") or record.get("is_reexport"):
+            if (
+                record.get("type_only")
+                or record.get("type_import")
+                or record.get("is_reexport")
+            ):
                 continue
             target = _resolve_ts_import(record, importer, monorepo_resolver)
             if target is None:

@@ -17,7 +17,7 @@ from skylos.deadcode._zombie_py import (
     python_is_library_project,
 )
 
-_TS_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cjs"})
+_TS_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"})
 
 __all__ = ["ExtractedProject", "ProdSymbol", "extract_project_for_zombies"]
 

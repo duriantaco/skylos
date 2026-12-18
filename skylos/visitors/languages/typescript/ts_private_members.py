@@ -15,7 +15,7 @@ from skylos.visitors.base import Definition
 
 from ._pattern_imports import node_text as _text
 from .build_configs import _js_unescape
-from .core import _member_write_target
+from .core import _member_write_target, _method_decorators, dead_branch_node
 from .eager_effects import eager_this_write_names, has_eager_effect
 from .namespace_references import _pattern_names
 
@@ -54,17 +54,24 @@ def has_ts_private_modifier(member_node, source: bytes) -> bool:
             is_private = True
         elif child.type in {"abstract", "declare", "decorator", "override_modifier", "get", "set"}:
             return False
+    if is_private and member_node.type == "method_definition":
+        if any(True for _ in _method_decorators(member_node)):
+            return False
     return is_private
 
 
-def _iter_class_nodes(body_node):
+def _iter_class_nodes(body_node, source: bytes):
     stack = list(body_node.named_children)
     while stack:
         curr = stack.pop()
         if curr.type in _CLASS_NODES:
             continue
         yield curr
-        stack.extend(curr.named_children)
+        dead = dead_branch_node(curr, source)
+        dead_id = dead.id if dead is not None else None
+        stack.extend(
+            child for child in curr.named_children if child.id != dead_id
+        )
 
 
 _WRAPPER_EXPRS = frozenset(
@@ -167,7 +174,7 @@ def _disjoint_parameter_receivers(nodes, source: bytes) -> dict[str, set[str]]:
 
 
 def _collect_class_member_reads(body_node, source: bytes) -> set[str]:
-    nodes = list(_iter_class_nodes(body_node))
+    nodes = list(_iter_class_nodes(body_node, source))
     disjoint = _disjoint_parameter_receivers(nodes, source)
     reads: set[str] = set()
     for curr in nodes:
@@ -256,7 +263,13 @@ def _class_scoped_nodes(root, source: bytes):
             name = cls.child_by_field_name("name") if cls is not None else None
             owner = _text(name, source) if name is not None else ""
         yield node, owner
-        stack.extend((child, owner) for child in node.named_children)
+        dead = dead_branch_node(node, source)
+        dead_id = dead.id if dead is not None else None
+        stack.extend(
+            (child, owner)
+            for child in node.named_children
+            if child.id != dead_id
+        )
 
 
 def _constructor_name(node, source: bytes) -> str:
@@ -301,6 +314,29 @@ class _ReceiverContext:
             return self.bindings.get(_text(node, self.source), set())
         constructor = _constructor_name(node, self.source)
         return {self.aliases.get(constructor, constructor)} if constructor else set()
+
+
+    def is_self_method_read(self, node, receiver, prop_name: str) -> bool:
+        if receiver is None or receiver.type != "this":
+            return False
+        boundary = _CLASS_NODES | {
+            "function_declaration",
+            "generator_function_declaration",
+            "function_expression",
+            "generator_function",
+        }
+        current = node.parent
+        while current is not None:
+            if current.type == "method_definition":
+                name_node = current.child_by_field_name("name")
+                return (
+                    name_node is not None
+                    and _js_unescape(_text(name_node, self.source)) == prop_name
+                )
+            if current.type in boundary:
+                return False
+            current = current.parent
+        return False
 
 
 def _constructed_bindings(nodes, source: bytes):
@@ -366,7 +402,9 @@ def _record_property_observation(node, owner, context, observations):
     elif classes:
         prop = node.child_by_field_name("property")
         if prop is not None and prop.type == "property_identifier":
-            observations.add(_PROPERTY_READ + _js_unescape(_text(prop, context.source)))
+            prop_name = _js_unescape(_text(prop, context.source))
+            if not context.is_self_method_read(node, receiver, prop_name):
+                observations.add(_PROPERTY_READ + prop_name)
 
 
 def _record_reflection_observation(node, owner, context, observations):

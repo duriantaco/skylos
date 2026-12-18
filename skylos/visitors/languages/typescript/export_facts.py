@@ -140,16 +140,27 @@ def _pattern_names(source, node):
     return names
 
 
+def _unwrap_expression_namespace(node):
+    inner = next(
+        (child for child in node.named_children if child.type != "comment"),
+        None,
+    )
+    return inner if inner is not None and inner.type == "internal_module" else node
+
+
 def _unwrap_ambient(node):
-    if node is not None and node.type == "ambient_declaration":
+    if node is None:
+        return None
+    if node.type == "expression_statement":
+        return _unwrap_expression_namespace(node)
+    if node.type == "ambient_declaration":
+        decl_types = (
+            set(_TYPE_KINDS)
+            | set(_VALUE_KINDS)
+            | {"lexical_declaration", "variable_declaration"}
+        )
         return next(
-            (
-                child
-                for child in node.named_children
-                if child.type in _TYPE_KINDS
-                or child.type in _VALUE_KINDS
-                or child.type in {"lexical_declaration", "variable_declaration"}
-            ),
+            (child for child in node.named_children if child.type in decl_types),
             None,
         )
     return node
@@ -212,28 +223,19 @@ def _specifier_pairs(source, statement):
             yield _text(source, name), _text(source, exported), specifier
 
 
-@dataclass
-class _Pending:
-    """Module facts resolved after every top-level statement is read."""
-
-    specifier_exports: dict = field(default_factory=dict)
-    declaration_exports: set = field(default_factory=set)
-    constant_names: set = field(default_factory=set)
-
-
 def collect_module_facts(source: bytes, root) -> ModuleFacts:
     facts = ModuleFacts()
     statements = [node for node in root.named_children if node.type != "comment"]
     imports = _import_locals(source, statements)
-    pending = _Pending()
+    collector = _StatementCollector(source, facts)
     for index, statement in enumerate(statements):
-        _record_statement(source, facts, pending, index, statement)
-    _record_specifier_exports(facts, pending, imports)
+        collector.record_statement(index, statement)
+    collector.finish(imports)
     stable_locals = {
         name
         for name, entries in facts.declarations.items()
         if entries and all(kind in {"function", "class"} for _i, kind in entries)
-    } | pending.constant_names
+    } | collector.constant_names
     facts.duplicates = _DuplicateScanner(source, root, imports, stable_locals).scan(
         statements
     )
@@ -277,88 +279,117 @@ def _is_augmentation(statement):
     )
 
 
-def _declare(facts, index, declared):
-    for name, kind in declared:
-        facts.declarations.setdefault(name, []).append((index, kind))
+class _StatementCollector:
+    """Collects per-statement declarations and exports into ``ModuleFacts``."""
 
+    def __init__(self, source: bytes, facts: ModuleFacts):
+        self.source = source
+        self.facts = facts
+        self.specifier_exports: dict = {}
+        self.default_exports: list = []
+        self.declaration_exports: set = set()
+        self.constant_names: set = set()
 
-def _record_statement(source, facts, pending, index, statement):
-    lexical = statement
-    if statement.type == "export_statement":
-        lexical = statement.child_by_field_name("declaration")
-    if _is_const(lexical):
-        pending.constant_names.update(
-            name for name, _kind in _declared(source, lexical)
+    def _declare(self, index, declared):
+        for name, kind in declared:
+            self.facts.declarations.setdefault(name, []).append((index, kind))
+
+    def record_statement(self, index, statement):
+        lexical = (
+            statement.child_by_field_name("declaration")
+            if statement.type == "export_statement"
+            else statement
         )
-    refs, shape_refs = _statement_names(source, statement)
-    facts.statement_refs.append(refs)
-    facts.statement_shape_refs.append(shape_refs)
-    if _is_augmentation(statement):
-        facts.augmentation_statements.add(index)
-    if statement.type != "export_statement":
-        _declare(facts, index, _declared(source, _unwrap_ambient(statement)))
-        return
-    if statement.child_by_field_name("source") is not None:
-        return
-    tagged = has_public_api_tag(leading_comment_tags(source, statement))
-    declaration = _unwrap_ambient(statement.child_by_field_name("declaration"))
-    if _is_default(statement):
-        facts.exported_statements.setdefault("default", set()).add(index)
-        if tagged:
-            facts.tagged_exports.add("default")
-        _declare(facts, index, _declared(source, declaration))
-    elif declaration is None:
-        facts.clause_statements.add(index)
-        for local, exported, specifier in _specifier_pairs(source, statement):
-            pending.specifier_exports.setdefault(local, []).append(
-                (exported, specifier.start_point[0] + 1, tagged)
+        if _is_const(lexical):
+            self.constant_names.update(
+                name for name, _kind in _declared(self.source, lexical)
             )
-    else:
-        _record_declaration_export(
-            source, facts, pending, index, statement, declaration, tagged
-        )
+        refs, shape_refs = _statement_names(self.source, statement)
+        self.facts.statement_refs.append(refs)
+        self.facts.statement_shape_refs.append(shape_refs)
+        if _is_augmentation(statement):
+            self.facts.augmentation_statements.add(index)
+        if statement.type != "export_statement":
+            self._declare(index, _declared(self.source, _unwrap_ambient(statement)))
+            return
+        if statement.child_by_field_name("source") is None:
+            self._record_export(index, statement)
 
-
-def _record_declaration_export(
-    source, facts, pending, index, statement, declaration, tagged
-):
-    for name, kind in _declared(source, declaration):
-        facts.declarations.setdefault(name, []).append((index, kind))
-        facts.exported_statements.setdefault(name, set()).add(index)
-        pending.declaration_exports.add(name)
-        if kind == "enum":
-            facts.exported_enums.add(name)
-        if tagged:
-            facts.tagged_exports.add(name)
-        if kind in {"type", "interface"}:
-            line = statement.start_point[0] + 1
-            facts.type_exports.append(TypeExport(name, name, line, kind, tagged))
-    if declaration.type == "internal_module":
-        namespace = _namespace_facts(source, statement, declaration)
-        if declaration.parent is not None and (
-            declaration.parent.type == "ambient_declaration"
-        ):
-            namespace.unsupported = "ambient_namespace"
-        facts.namespaces.append(namespace)
-
-
-def _record_specifier_exports(facts, pending, imports):
-    for local, exports in pending.specifier_exports.items():
-        for exported, _line, tagged in exports:
-            for index, _kind in facts.declarations.get(local, ()):
-                facts.exported_statements.setdefault(exported, set()).add(index)
+    def _record_export(self, index, statement):
+        tagged = has_public_api_tag(leading_comment_tags(self.source, statement))
+        declaration = _unwrap_ambient(statement.child_by_field_name("declaration"))
+        if _is_default(statement):
+            self.facts.exported_statements.setdefault("default", set()).add(index)
             if tagged:
-                facts.tagged_exports.add(exported)
-        kinds = {kind for _index, kind in facts.declarations.get(local, ())}
-        if local in imports or not kinds or not kinds <= {"type", "interface"}:
-            continue
+                self.facts.tagged_exports.add("default")
+            if declaration is not None:
+                self._declare(index, _declared(self.source, declaration))
+                return
+            value = statement.child_by_field_name("value")
+            if value is not None and value.type == "identifier":
+                self.default_exports.append((_text(self.source, value), tagged))
+            return
+        if declaration is None:
+            self.facts.clause_statements.add(index)
+            for local, exported, specifier in _specifier_pairs(self.source, statement):
+                self.specifier_exports.setdefault(local, []).append(
+                    (exported, specifier.start_point[0] + 1, tagged)
+                )
+            return
+        self._record_declaration_export(index, statement, declaration, tagged)
+
+    def _record_declaration_export(self, index, statement, declaration, tagged):
+        for name, kind in _declared(self.source, declaration):
+            self.facts.declarations.setdefault(name, []).append((index, kind))
+            self.facts.exported_statements.setdefault(name, set()).add(index)
+            self.declaration_exports.add(name)
+            if kind == "enum":
+                self.facts.exported_enums.add(name)
+            if tagged:
+                self.facts.tagged_exports.add(name)
+            if kind in {"type", "interface"}:
+                line = statement.start_point[0] + 1
+                self.facts.type_exports.append(
+                    TypeExport(name, name, line, kind, tagged)
+                )
+        if declaration.type == "internal_module":
+            namespace = _namespace_facts(self.source, statement, declaration)
+            if declaration.parent is not None and (
+                declaration.parent.type == "ambient_declaration"
+            ):
+                namespace.unsupported = "ambient_namespace"
+            self.facts.namespaces.append(namespace)
+
+    def _mark_exported(self, exported, local, tagged):
+        for index, _kind in self.facts.declarations.get(local, ()):
+            self.facts.exported_statements.setdefault(exported, set()).add(index)
+        if tagged:
+            self.facts.tagged_exports.add(exported)
+
+    def _record_specifier_type_export(self, local, entries, exports):
+        kinds = {kind for _index, kind in entries}
+        if not kinds or not kinds <= {"type", "interface"}:
+            return
         names = {exported for exported, _line, _tagged in exports}
         # Two names for one local are alias entries of the re-export check.
-        if len(names) != 1 or local in pending.declaration_exports:
-            continue
+        if len(names) != 1 or local in self.declaration_exports:
+            return
         kind = "interface" if kinds == {"interface"} else "type"
         exported, line, tagged = exports[0]
-        facts.type_exports.append(TypeExport(exported, local, line, kind, tagged))
+        self.facts.type_exports.append(TypeExport(exported, local, line, kind, tagged))
+
+    def finish(self, imports):
+        for local, tagged in self.default_exports:
+            if local in imports:
+                continue
+            self._mark_exported("default", local, tagged)
+        for local, exports in self.specifier_exports.items():
+            for exported, _line, tagged in exports:
+                self._mark_exported(exported, local, tagged)
+            if local not in imports:
+                self._record_specifier_type_export(
+                    local, self.facts.declarations.get(local, ()), exports
+                )
 
 
 class _DuplicateScanner:
@@ -390,7 +421,7 @@ class _DuplicateScanner:
             if statement.child_by_field_name("source") is not None:
                 continue
             aliased = "@alias" in leading_comment_tags(self.source, statement)
-            declaration = statement.child_by_field_name("declaration")
+            declaration = _unwrap_ambient(statement.child_by_field_name("declaration"))
             if _is_default(statement):
                 if declaration is None and not aliased:
                     self._default(statement)
@@ -507,7 +538,7 @@ def _namespace_members(source, body, prefix, facts, declared_ids, tagged_scope):
     for statement in body.named_children:
         if statement.type == "comment" or statement.type != "export_statement":
             continue
-        declaration = statement.child_by_field_name("declaration")
+        declaration = _unwrap_ambient(statement.child_by_field_name("declaration"))
         tagged = tagged_scope or has_public_api_tag(
             leading_comment_tags(source, statement)
         )

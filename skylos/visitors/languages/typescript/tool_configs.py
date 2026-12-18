@@ -10,56 +10,48 @@ from __future__ import annotations
 import os
 
 _ALL_CONFIG_EXTS = ("js", "mjs", "cjs", "ts", "mts", "cts")
+_SOURCE_CONFIG_EXTS = (*_ALL_CONFIG_EXTS, "jsx", "tsx")
+
+_RUNNER_CONFIG_TOOLS = ("playwright", "tsup", "tsdown")
+_TOOL_CONFIG_TOOLS = (
+    "vitest",
+    "jest",
+    "eslint",
+    "vite",
+    "playwright",
+    "next",
+    "postcss",
+    "tailwind",
+    "tsup",
+    "tsdown",
+    "rollup",
+    "rolldown",
+    "webpack",
+    "babel",
+    "prettier",
+    "drizzle",
+    "prisma",
+)
 
 # Test runners and bundlers whose configs also name further entry files.
 RUNNER_CONFIG_FILES = frozenset(
     {
-        "playwright.config.ts",
-        "playwright.config.js",
-        "playwright.config.mts",
-        "playwright.config.mjs",
-        "tsup.config.ts",
-        "tsup.config.mts",
-        "tsup.config.js",
-        "tsup.config.mjs",
-        "tsup.config.cjs",
+        f"{tool}.config.{ext}"
+        for tool in _RUNNER_CONFIG_TOOLS
+        for ext in _ALL_CONFIG_EXTS
     }
+    | {f"vitest.workspace.{ext}" for ext in _ALL_CONFIG_EXTS}
 )
 
 TOOL_CONFIG_FILES = frozenset(
-    {
-        "vitest.config.ts",
-        "vitest.config.mts",
-        "vitest.config.js",
-        "vitest.config.mjs",
-        "jest.config.ts",
-        "jest.config.js",
-        "jest.config.cjs",
-        "tsconfig.ts",
-        "source.config.ts",
-        "source.config.tsx",
-        "source.config.js",
-        "source.config.jsx",
-        "eslint.config.ts",
-        "eslint.config.mts",
-        "eslint.config.js",
-        "eslint.config.mjs",
-        "vite.config.ts",
-        "vite.config.mts",
-        "vite.config.js",
-        "vite.config.mjs",
-        "playwright.config.ts",
-        "playwright.config.js",
-        "playwright.config.mts",
-        "playwright.config.mjs",
-    }
-    # Next.js, PostCSS (postcss-load-config) and Tailwind accept every
-    # module flavour, and create-next-app writes the .mjs/.ts variants.
+    {"tsconfig.ts"}
+    | {f"source.config.{ext}" for ext in _SOURCE_CONFIG_EXTS}
     | {
         f"{tool}.config.{ext}"
-        for tool in ("next", "postcss", "tailwind")
+        for tool in _TOOL_CONFIG_TOOLS
         for ext in _ALL_CONFIG_EXTS
     }
+    | {f"vitest.workspace.{ext}" for ext in _ALL_CONFIG_EXTS}
 )
 
 

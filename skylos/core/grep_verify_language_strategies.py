@@ -149,7 +149,12 @@ def _run_ts_strategies(
     results: dict[str, list[str]] = {}
     ts_globs = _LANG_GLOBS["typescript"]
 
-    if not simple_name or len(simple_name) <= 1:
+    if (
+        not simple_name
+        or len(simple_name) <= 1
+        or simple_name.startswith("#")
+        or kind in ("import", "parameter", "method")
+    ):
         return results
 
     import_pattern = rf"import\s+.*\b{re.escape(simple_name)}\b"
@@ -179,7 +184,7 @@ def _run_ts_strategies(
             results["ts_require"] = usages[:max_per_strategy]
 
     if kind in ("class", "function", "variable") and simple_name[0].isupper():
-        jsx_pattern = rf"<{re.escape(simple_name)}[\s/>]"
+        jsx_pattern = rf"<{re.escape(simple_name)}[ \t/>]"
         jsx_refs = _run_grep(
             jsx_pattern,
             project_root,
@@ -208,7 +213,7 @@ def _run_ts_strategies(
 
     # Decorator usage: @Decorator
     if kind in ("class", "function"):
-        dec_pattern = rf"@{re.escape(simple_name)}"
+        dec_pattern = rf"@{re.escape(simple_name)}\b"
         dec_refs = _run_grep(
             dec_pattern,
             project_root,

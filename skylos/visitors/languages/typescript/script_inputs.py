@@ -132,13 +132,28 @@ def _source_file(path: str | None) -> str | None:
     return None
 
 
+def _is_started_script_candidate(script: str) -> bool:
+    if not script or script.startswith("-"):
+        return False
+    return not any(token in script for token in ("$", "://", "?", "#"))
+
+
 def _started_file(cwd: str, script: str) -> str | None:
-    """``node tools/seed`` runs ``tools/seed.js`` or ``tools/seed/index.js``."""
-    for name in (script, *(script + suffix for suffix in _SOURCE_SUFFIXES)):
+    """``node tools/seed`` or ``node dist/seed.js`` resolved back to source."""
+    if not _is_started_script_candidate(script):
+        return None
+    from .resolve import _resolve_path_target
+
+    source = _source_file(_resolve_path_target(cwd, script))
+    if source:
+        return source
+    candidates = [
+        script,
+        *(script + suffix for suffix in _SOURCE_SUFFIXES),
+        *(f"{script}/index{suffix}" for suffix in _SOURCE_SUFFIXES),
+    ]
+    for name in candidates:
         if source := _source_file(_existing(cwd, name)):
-            return source
-    for suffix in _SOURCE_SUFFIXES:
-        if source := _source_file(_existing(cwd, f"{script}/index{suffix}")):
             return source
     return None
 
@@ -204,7 +219,7 @@ def read_arguments(tool: str, args, cwd: str, inputs: ScriptInputs) -> None:
             if config and os.path.isfile(config):
                 inputs.configs.setdefault(os.path.realpath(config), (tool, cwd))
         else:
-            source = _source_file(_existing(cwd, value))
+            source = _started_file(cwd, value)
             if source:
                 inputs.entries.setdefault(source, "command-preload")
     if build:
@@ -217,7 +232,7 @@ def read_arguments(tool: str, args, cwd: str, inputs: ScriptInputs) -> None:
             inputs.projects.setdefault(project, (tool, cwd))
     if spec.entries:
         for value in positionals:
-            source = _source_file(_existing(cwd, value))
+            source = _started_file(cwd, value)
             if source:
                 inputs.entries.setdefault(source, "command-entry")
 
@@ -314,18 +329,47 @@ def _mtime(path: str) -> int | None:
         return None
 
 
+_PRISMA_CONFIG_CANDIDATES = tuple(
+    f"{prefix}.{ext}"
+    for prefix in ("prisma.config", os.path.join(".config", "prisma"))
+    for ext in ("ts", "mts", "cts", "js", "mjs", "cjs")
+)
+
+
+def _prisma_config_seed_commands(package_root: str) -> list[str]:
+    from .static_config import lookup, read_static_config
+
+    commands: list[str] = []
+    for rel in _PRISMA_CONFIG_CANDIDATES:
+        candidate = os.path.join(package_root, rel)
+        if not os.path.isfile(candidate):
+            continue
+        data = read_static_config(candidate)
+        if not isinstance(data, dict):
+            continue
+        for key in ("migrations.seed", "seed"):
+            value = lookup(data, key)
+            if isinstance(value, str) and value.strip():
+                commands.append(value)
+    return commands
+
+
 def package_script_inputs(package_root: str, inputs: ScriptInputs) -> None:
     manifest = os.path.join(package_root, "package.json")
     mtime = _mtime(manifest)
-    if mtime is None:
-        return
-    scripts, hooks = _manifest_scripts(manifest, mtime)
-    names = tuple(name for name, _ in scripts)
-    for _name, command in scripts:
-        read_command_line(
-            command, package_root, inputs, lenient=False, script_names=names
-        )
-    for command in hooks:
+    names: tuple[str, ...] = ()
+    if mtime is not None:
+        scripts, hooks = _manifest_scripts(manifest, mtime)
+        names = tuple(name for name, _ in scripts)
+        for _name, command in scripts:
+            read_command_line(
+                command, package_root, inputs, lenient=False, script_names=names
+            )
+        for command in hooks:
+            read_command_line(
+                command, package_root, inputs, lenient=True, script_names=names
+            )
+    for command in _prisma_config_seed_commands(package_root):
         read_command_line(
             command, package_root, inputs, lenient=True, script_names=names
         )
@@ -440,7 +484,21 @@ def collect_script_inputs(package_roots, project_root: str | None) -> ScriptInpu
 
 # --- Bundler entries in build scripts -------------------------------------
 
-_ENTRY_KEYS = frozenset({"entry", "input"})
+_ENTRY_KEYS = frozenset({"entry", "input", "entryPoints"})
+
+
+def _object_string_values(source: bytes, node, depth: int) -> list[str]:
+    pairs = [
+        (_key_name(source, child.child_by_field_name("key")), child.child_by_field_name("value"))
+        for child in node.named_children
+        if child.type == "pair"
+    ]
+    keys = {key for key, _ in pairs if key is not None}
+    selected = (val for key, val in pairs if keys != {"in", "out"} or key == "in")
+    values: list[str] = []
+    for val in selected:
+        values.extend(_string_values(source, val, depth + 1))
+    return values
 
 
 def _string_values(source: bytes, node, depth: int = 0) -> list[str]:
@@ -459,20 +517,13 @@ def _string_values(source: bytes, node, depth: int = 0) -> list[str]:
         text = source[node.start_byte : node.end_byte].decode("utf-8", "replace")
         return [text.strip("`")]
     if node.type == "array":
-        values = []
-        for child in node.named_children:
-            values.extend(_string_values(source, child, depth + 1))
-        return values
+        return [
+            item
+            for child in node.named_children
+            for item in _string_values(source, child, depth + 1)
+        ]
     if node.type == "object":
-        values = []
-        for child in node.named_children:
-            if child.type == "pair":
-                values.extend(
-                    _string_values(
-                        source, child.child_by_field_name("value"), depth + 1
-                    )
-                )
-        return values
+        return _object_string_values(source, node, depth)
     return []
 
 
@@ -531,7 +582,11 @@ def bundler_script_entries(script: str, cwd: str, ts_files: set[str]) -> set[str
     for value in _bundler_entry_strings(script, stat.st_mtime_ns, stat.st_size):
         if "*" in value or "://" in value or "\n" in value:
             continue
-        if not value.startswith((".", "/")) and "/" not in value:
+        if (
+            not value.startswith((".", "/"))
+            and "/" not in value
+            and not value.endswith(_SOURCE_SUFFIXES)
+        ):
             continue  # A bare name is a package, not a project file.
         for base in (os.path.dirname(script), cwd):
             resolved = _resolve_path_target(base, value)
@@ -582,12 +637,133 @@ class TsconfigProject:
         )
 
 
-def _local_pattern(pattern: str) -> bool:
+def _expand_project_value(value: str, directory: str, config_dir: str) -> str:
+    if "${configDir}" in value:
+        expanded = value.replace("${configDir}", config_dir)
+        return os.path.normpath(expanded)
+    return os.path.normpath(os.path.join(directory, value))
+
+
+_TSCONFIG_PATH_OPTION_KEYS = frozenset(
+    {"baseUrl", "rootDir", "outDir", "declarationDir"}
+)
+
+
+def _expand_paths_map(paths: dict, config_dir: str) -> dict:
+    expanded = {}
+    for pattern, targets in paths.items():
+        if not isinstance(targets, list):
+            expanded[pattern] = targets
+            continue
+        expanded[pattern] = [
+            item.replace("${configDir}", config_dir)
+            if isinstance(item, str) and "${configDir}" in item
+            else item
+            for item in targets
+        ]
+    return expanded
+
+
+def _expand_compiler_options(options: dict, directory: str, config_dir: str) -> dict:
+    expanded: dict = {}
+    for key, value in options.items():
+        if key in _TSCONFIG_PATH_OPTION_KEYS and isinstance(value, str):
+            expanded[key] = _expand_project_value(value, directory, config_dir)
+        elif key == "rootDirs" and isinstance(value, list):
+            expanded[key] = [
+                _expand_project_value(item, directory, config_dir)
+                if isinstance(item, str)
+                else item
+                for item in value
+            ]
+        elif key == "paths" and isinstance(value, dict):
+            expanded[key] = _expand_paths_map(value, config_dir)
+        else:
+            expanded[key] = value
+    return expanded
+
+
+def _local_pattern(pattern: str, resolved: str | None = None, config_dir: str | None = None) -> bool:
+    if "${configDir}" in pattern and resolved is not None and config_dir is not None:
+        base = os.path.normpath(config_dir)
+        norm = os.path.normpath(resolved)
+        return norm == base or norm.startswith(base.rstrip(os.sep) + os.sep)
     return not any(part == ".." for part in pattern.replace("\\", "/").split("/"))
 
 
-def read_tsconfig_project(path: str, _depth: int = 0) -> TsconfigProject | None:
+def _merge_inherited_tsconfig(project: TsconfigProject, inherited: TsconfigProject) -> None:
+    project.options.update(inherited.options)
+    project.options_complete &= inherited.options_complete
+    for key in ("files", "include", "local_include", "exclude"):
+        if (value := getattr(inherited, key)) is not None:
+            setattr(project, key, value)
+
+
+def _apply_tsconfig_extends(
+    project: TsconfigProject,
+    raw_parents: object,
+    directory: str,
+    config_dir: str,
+    depth: int,
+) -> bool:
     from .resolve import _resolve_extends_path
+
+    if raw_parents is None:
+        return True
+    parents = [raw_parents] if isinstance(raw_parents, str) else raw_parents
+    if not isinstance(parents, list) or not all(isinstance(p, str) for p in parents):
+        return False
+    for parent in parents:
+        parent_path = _resolve_extends_path(directory, parent)
+        if parent_path is None:
+            project.options_complete = False  # An uninstalled shared base.
+            continue
+        inherited = read_tsconfig_project(
+            parent_path, depth + 1, _config_dir=config_dir
+        )
+        if inherited is None:
+            return False
+        _merge_inherited_tsconfig(project, inherited)
+    return True
+
+
+def _apply_tsconfig_lists(
+    project: TsconfigProject, data: dict, directory: str, config_dir: str
+) -> bool:
+    for key in ("files", "include", "exclude"):
+        if key not in data:
+            continue
+        values = data[key]
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            return False
+        absolute = [_expand_project_value(v, directory, config_dir) for v in values]
+        setattr(project, key, absolute)
+        if key == "include":
+            project.local_include = [
+                resolved
+                for raw, resolved in zip(values, absolute, strict=True)
+                if _local_pattern(raw, resolved, config_dir)
+            ]
+    return True
+
+
+def _collect_tsconfig_references(data: dict, directory: str) -> list[str]:
+    references = data.get("references")
+    if not isinstance(references, list):
+        return []
+    found: list[str] = []
+    for reference in references:
+        target = reference.get("path") if isinstance(reference, dict) else None
+        if isinstance(target, str):
+            config_file = _project_config(directory, target)
+            if config_file:
+                found.append(config_file)
+    return found
+
+
+def read_tsconfig_project(
+    path: str, _depth: int = 0, *, _config_dir: str | None = None
+) -> TsconfigProject | None:
     from .workspace import _load_jsonc
 
     if _depth > _MAX_EXTENDS_DEPTH:
@@ -596,52 +772,19 @@ def read_tsconfig_project(path: str, _depth: int = 0) -> TsconfigProject | None:
     if not data:
         return None
     directory = os.path.dirname(path)
+    config_dir = _config_dir if _config_dir is not None else (directory or ".")
     project = TsconfigProject(path)
-    parents = data.get("extends")
-    parents = [parents] if isinstance(parents, str) else parents
-    if parents is not None and not isinstance(parents, list):
+    if not _apply_tsconfig_extends(
+        project, data.get("extends"), directory, config_dir, _depth
+    ):
         return None
-    for parent in parents or ():
-        if not isinstance(parent, str):
-            return None
-        parent_path = _resolve_extends_path(directory, parent)
-        if parent_path is None:
-            project.options_complete = False  # An uninstalled shared base.
-            continue
-        inherited = read_tsconfig_project(parent_path, _depth + 1)
-        if inherited is None:
-            return None
-        project.options.update(inherited.options)
-        project.options_complete &= inherited.options_complete
-        for key in ("files", "include", "local_include", "exclude"):
-            if getattr(inherited, key) is not None:
-                setattr(project, key, getattr(inherited, key))
     options = data.get("compilerOptions", {})
     if not isinstance(options, dict):
         return None
-    project.options.update(options)
-    for key in ("files", "include", "exclude"):
-        if key not in data:
-            continue
-        values = data[key]
-        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
-            return None
-        absolute = [os.path.normpath(os.path.join(directory, v)) for v in values]
-        setattr(project, key, absolute)
-        if key == "include":
-            project.local_include = [
-                os.path.normpath(os.path.join(directory, v))
-                for v in values
-                if _local_pattern(v)
-            ]
-    references = data.get("references")
-    if isinstance(references, list):
-        for reference in references:
-            target = reference.get("path") if isinstance(reference, dict) else None
-            if isinstance(target, str):
-                found = _project_config(directory, target)
-                if found:
-                    project.references.append(found)
+    project.options.update(_expand_compiler_options(options, directory, config_dir))
+    if not _apply_tsconfig_lists(project, data, directory, config_dir):
+        return None
+    project.references.extend(_collect_tsconfig_references(data, directory))
     if project.include is None and project.files is None:
         # TypeScript's default: every source under the config's folder.
         project.include = [os.path.join(directory, "**", "*")]

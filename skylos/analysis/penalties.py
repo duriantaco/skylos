@@ -73,6 +73,13 @@ from skylos.analysis.external_bases import (
 from skylos.visitors.framework_aware import detect_framework_usage
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+_TS_JS_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+
+
+def _is_ts_js_file(filename) -> bool:
+    return str(filename or "").lower().endswith(_TS_JS_SUFFIXES)
+
+
 _FOLDER_ROLE_REASONS = {
     "test": "test-only path",
     "example": "standalone example path",
@@ -1536,7 +1543,11 @@ def _check_protocol_abc(def_obj, analyzer, framework):
     if simple_name in _PYTEST_HOOKS_LOCAL:
         return _suppress(def_obj)
 
-    if def_obj.type == "method" and "." in def_obj.name:
+    if (
+        def_obj.type == "method"
+        and "." in def_obj.name
+        and not _is_ts_js_file(def_obj.filename)
+    ):
         class_name = def_obj.name.rsplit(".", 1)[0].split(".")[-1]
         if class_name.startswith("Base") or class_name.endswith(
             ("Base", "ABC", "Interface", "Adapter")
@@ -1586,7 +1597,11 @@ def _check_protocol_abc(def_obj, analyzer, framework):
             ):
                 return _suppress(def_obj, "Protocol class member")
 
-    if def_obj.type == "method" and "." in def_obj.name:
+    if (
+        def_obj.type == "method"
+        and "." in def_obj.name
+        and not _is_ts_js_file(def_obj.filename)
+    ):
         parts = def_obj.name.split(".")
         method_name = parts[-1]
         abc_implementers = {
@@ -1607,7 +1622,11 @@ def _check_protocol_abc(def_obj, analyzer, framework):
                                 f"Implements abstract method from {parent_abc}",
                             )
 
-    if def_obj.type == "method" and "." in def_obj.name:
+    if (
+        def_obj.type == "method"
+        and "." in def_obj.name
+        and not _is_ts_js_file(def_obj.filename)
+    ):
         parts = def_obj.name.split(".")
         for part in parts[:-1]:
             if part.endswith("Mixin"):
@@ -1617,7 +1636,7 @@ def _check_protocol_abc(def_obj, analyzer, framework):
 
 
 def _check_event_methods(def_obj):
-    if def_obj.type != "method":
+    if def_obj.type != "method" or _is_ts_js_file(def_obj.filename):
         return None
     simple_name = def_obj.simple_name
     if simple_name.startswith("on_") and len(simple_name) > 3:
@@ -1689,7 +1708,7 @@ def _check_base_class_parameters(def_obj):
 
 
 def _check_settings_config(def_obj):
-    if "." not in def_obj.name:
+    if "." not in def_obj.name or _is_ts_js_file(def_obj.filename):
         return None
     owner, attr = def_obj.name.rsplit(".", 1)
     owner_simple = owner.split(".")[-1]
@@ -1725,7 +1744,7 @@ def _is_cross_file_enum_owner(def_obj, analyzer) -> bool:
 
 def _check_data_model_fields(def_obj, analyzer, framework):
     simple_name = def_obj.simple_name
-    _is_ts = str(def_obj.filename).endswith((".ts", ".tsx", ".js", ".jsx"))
+    _is_ts = _is_ts_js_file(def_obj.filename)
 
     if def_obj.type == "variable" and simple_name == "_" and not _is_ts:
         return _suppress(def_obj)
@@ -1761,7 +1780,7 @@ def _check_data_model_fields(def_obj, analyzer, framework):
         if _class_base_names(parent_simple, framework) & SQLALCHEMY_TYPE_BASES:
             return _suppress(def_obj, "SQLAlchemy column type option")
 
-    if def_obj.type == "variable" and "." in def_obj.name:
+    if def_obj.type == "variable" and "." in def_obj.name and not _is_ts:
         parts = def_obj.name.split(".")
         var_name = parts[-1]
         if var_name.isupper() and len(var_name) > 1:
@@ -1881,14 +1900,21 @@ def _owner_has_open_external_base(def_obj, analyzer) -> bool:
     return False
 
 
+def _is_owner_scoped_class_attr(def_obj) -> bool:
+    if str(def_obj.filename).endswith((".dart", ".cs")):
+        return True
+    return _is_ts_js_file(def_obj.filename) and (
+        getattr(def_obj, "is_private_member", False)
+        or def_obj.simple_name.startswith("#")
+    )
+
+
 def _suppress_colliding_class_attr(def_obj, analyzer) -> bool:
     if (
         def_obj.type != "variable"
         or "." not in def_obj.name
         or def_obj.name in getattr(analyzer, "_module_variable_names", ())
-        # These visitors resolve reads against the declared member owner.
-        # A same-named field on another type is not a read of this field.
-        or str(def_obj.filename).endswith((".dart", ".cs"))
+        or _is_owner_scoped_class_attr(def_obj)
     ):
         return False
     _, attr = def_obj.name.rsplit(".", 1)
@@ -1904,9 +1930,23 @@ def _suppress_colliding_class_attr(def_obj, analyzer) -> bool:
     return receiver_evidence is None or not receiver_evidence.rules_out(def_obj)
 
 
+def _parameter_and_import_zero_confidence(def_obj, simple_name, is_ts) -> bool:
+    if def_obj.type == "import":
+        return (
+            def_obj.name.startswith("__future__.")
+            and simple_name in _FUTURE_IMPORTS
+        )
+    if def_obj.type != "parameter":
+        return False
+    if simple_name in ("self", "cls"):
+        return True
+    method_name = def_obj.name.split(".")[-2] if "." in def_obj.name else ""
+    return not is_ts and method_name.startswith("__") and method_name.endswith("__")
+
+
 def _apply_standard_reductions(def_obj, analyzer, visitor, framework, confidence):
     simple_name = def_obj.simple_name
-    _is_ts = str(def_obj.filename).endswith((".ts", ".tsx", ".js", ".jsx"))
+    _is_ts = _is_ts_js_file(def_obj.filename)
 
     if simple_name.startswith("_") and not simple_name.startswith("__") and not _is_ts:
         confidence -= PENALTIES["private_name"]
@@ -1944,25 +1984,13 @@ def _apply_standard_reductions(def_obj, analyzer, visitor, framework, confidence
     if framework_confidence is not None:
         confidence = min(confidence, framework_confidence)
 
-    if simple_name.startswith("__") and simple_name.endswith("__"):
+    if simple_name.startswith("__") and simple_name.endswith("__") and not _is_ts:
         confidence = 0
-
-    if def_obj.type == "parameter":
-        if simple_name in ("self", "cls"):
-            confidence = 0
-        elif "." in def_obj.name:
-            method_name = def_obj.name.split(".")[-2]
-            if method_name.startswith("__") and method_name.endswith("__"):
-                confidence = 0
 
     if def_obj.line in visitor.test_decorated_lines:
         confidence = 0
 
-    if (
-        def_obj.type == "import"
-        and def_obj.name.startswith("__future__.")
-        and simple_name in _FUTURE_IMPORTS
-    ):
+    if _parameter_and_import_zero_confidence(def_obj, simple_name, _is_ts):
         confidence = 0
 
     return confidence
@@ -1977,7 +2005,11 @@ def _check_heuristic_refs(def_obj, analyzer, confidence):
                 confidence -= 40
                 break
 
-    if def_obj.type == "method" and "." in def_obj.name:
+    if (
+        def_obj.type == "method"
+        and "." in def_obj.name
+        and not _is_ts_js_file(def_obj.filename)
+    ):
         parts = def_obj.name.split(".")
         duck_typed = getattr(analyzer, "_duck_typed_implementers", set())
         for part in parts[:-1]:

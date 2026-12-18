@@ -167,7 +167,12 @@ class _ConfigReader(ConfigNames):
         ):
             return None
         relative = string_value(self.source, arguments[0])
-        if relative is None or not relative.startswith("."):
+        if (
+            relative is None
+            or not relative
+            or relative.startswith("/")
+            or "://" in relative
+        ):
             return None
         return os.path.normpath(os.path.join(self.directory, relative))
 
@@ -230,17 +235,58 @@ class _ConfigReader(ConfigNames):
         """``(find, value node)`` pairs of an alias object or array."""
         if node is None or depth > _MAX_DEPTH:
             return
-        if node.type in _WRAPPERS:
-            yield from self.alias_entries(next(iter(node.named_children), None), depth + 1)
-        elif node.type == "identifier":
+        node = self._unwrap(node)
+        if node is None:
+            return
+        if node.type == "identifier":
             yield from self.alias_entries(self.value_of(self.text(node)), depth + 1)
         elif node.type == "object":
-            for child in node.named_children:
-                yield from self._object_entry(child, depth)
+            yield from self._object_alias_entries(node, depth)
         elif node.type == "array":
-            for child in node.named_children:
-                if child.type == "object":
-                    yield from self._array_entry(child)
+            yield from self._array_alias_entries(node, depth)
+        elif node.type == "ternary_expression":
+            yield from self._ternary_alias_entries(node, depth)
+        elif node.type in _FUNCTIONS:
+            yield from self.alias_entries(_single_result(node), depth + 1)
+        elif node.type == "call_expression":
+            yield from self._call_alias_entries(node, depth)
+
+    def _unwrap(self, node):
+        while node is not None and node.type in _WRAPPERS:
+            node = next(iter(node.named_children), None)
+        return node
+
+    def _object_alias_entries(self, node, depth: int):
+        for child in node.named_children:
+            yield from self._object_entry(child, depth)
+
+    def _array_alias_entries(self, node, depth: int):
+        for child in node.named_children:
+            if child.type == "spread_element":
+                yield from self.alias_entries(
+                    next(iter(child.named_children), None), depth + 1
+                )
+                continue
+            unwrapped = self._unwrap(child)
+            if unwrapped is not None and unwrapped.type == "object":
+                yield from self._array_entry(unwrapped)
+
+    def _ternary_alias_entries(self, node, depth: int):
+        yield from self.alias_entries(
+            node.child_by_field_name("consequence"), depth + 1
+        )
+        yield from self.alias_entries(
+            node.child_by_field_name("alternative"), depth + 1
+        )
+
+    def _call_alias_entries(self, node, depth: int):
+        callee = node.child_by_field_name("function")
+        if callee is None:
+            return
+        if self.text(callee).replace(" ", "") not in {"Object.assign", "mergeConfig"}:
+            return
+        for arg in call_arguments(node):
+            yield from self.alias_entries(arg, depth + 1)
 
     def _object_entry(self, node, depth: int):
         if node.type == "spread_element":
