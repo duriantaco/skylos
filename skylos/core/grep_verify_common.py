@@ -3029,6 +3029,87 @@ def _grep_paths_equal(first: str, second: str) -> bool:
     return normalized_first == normalized_second
 
 
+_TS_LOCAL_NAMED_EXPORT_RE = re.compile(
+    r"^\s*export(?:\s+type)?\s*\{(?P<clause>[^}]*)\}\s*;?\s*$"
+)
+_TS_LOCAL_DEFAULT_OR_ASSIGN_EXPORT_RE = re.compile(
+    r"^\s*export(?:\s+default\s+|\s*=\s*)(?P<target>[A-Za-z_$][\w$]*)\s*;?\s*$"
+)
+
+
+def _advance_ts_quoted(content: str, start: int, quote: str) -> int:
+    idx = start + 1
+    length = len(content)
+    while idx < length:
+        ch = content[idx]
+        if ch == "\\":
+            idx += 2
+            continue
+        if ch == quote:
+            return idx + 1
+        idx += 1
+    return length
+
+
+def _strip_ts_line_comments(content: str) -> str:
+    """Remove // and /* ... */ comments outside string literals on one line."""
+    out: list[str] = []
+    idx = 0
+    length = len(content)
+    while idx < length:
+        ch = content[idx]
+        if ch in ("'", '"', "`"):
+            end = _advance_ts_quoted(content, idx, ch)
+            out.append(content[idx:end])
+            idx = end
+            continue
+        if content.startswith("//", idx):
+            break
+        if content.startswith("/*", idx):
+            close = content.find("*/", idx + 2)
+            if close == -1:
+                break
+            out.append(" ")
+            idx = close + 2
+            continue
+        out.append(ch)
+        idx += 1
+    return "".join(out)
+
+
+def _contains_ts_ident(text: str, simple_name: str) -> bool:
+    if not simple_name:
+        return False
+    return (
+        re.search(rf"(?<![\w$]){re.escape(simple_name)}(?![\w$])", text) is not None
+    )
+
+
+def _is_ts_local_export_line(content: str, simple_name: str) -> bool:
+    """Return True for a separated local TS/JS export with no ``from`` clause."""
+    code = _strip_ts_line_comments(content)
+    named = _TS_LOCAL_NAMED_EXPORT_RE.match(code)
+    if named is not None:
+        return _contains_ts_ident(named.group("clause"), simple_name)
+    direct = _TS_LOCAL_DEFAULT_OR_ASSIGN_EXPORT_RE.match(code)
+    if direct is not None:
+        return direct.group("target") == simple_name
+    return False
+
+
+def _is_same_file_ts_local_export(
+    file_path: str, path: str, content: str, finding: dict
+) -> bool:
+    target_name = str(finding.get("simple_name") or finding.get("name") or "")
+    if not file_path or not target_name:
+        return False
+    if detect_language(str(file_path)) != "typescript":
+        return False
+    return _grep_paths_equal(str(file_path), path) and _is_ts_local_export_line(
+        content, target_name
+    )
+
+
 def is_definition_line(grep_line: str, finding: dict) -> bool:
     file_path = finding.get("file", "")
     line_num = finding.get("line", 0)
@@ -3040,6 +3121,9 @@ def is_definition_line(grep_line: str, finding: dict) -> bool:
         and _grep_paths_equal(str(file_path), path)
         and abs(match_line - line_num) <= 2
     ):
+        return True
+
+    if _is_same_file_ts_local_export(str(file_path), path, content, finding):
         return True
 
     simple_name = finding.get("simple_name", "")

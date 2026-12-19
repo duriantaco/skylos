@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import ast
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from operator import attrgetter
 import sys
 import json
@@ -11,10 +11,10 @@ import stat
 import subprocess
 import traceback
 from pathlib import Path
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable
 from functools import partial
-from typing import TypeVar
+from typing import NamedTuple, TypeVar
 
 try:
     from skylos_fast import discover_files as _fast_discover
@@ -70,6 +70,7 @@ from skylos.visitors.languages.typescript.build_configs import (
 )
 from skylos.visitors.languages.typescript.framework import is_framework_loaded_file
 from skylos.visitors.languages.typescript.computed_imports import expand_computed_imports
+from skylos.visitors.languages.typescript.module_scope import is_ts_js_module_file
 from skylos.analysis.ast_cache import (
     MODE_IGNORE,
     load_python_module,
@@ -231,6 +232,7 @@ _OPTIONAL_RUN_STATE_ATTRIBUTES = (
     "_ts_reexport_ref_counts",
     "_ts_demoted_exports",
     "_ts_synthetic_export_method_refs",
+    "_ts_dynamic_computed_call_files",
     "_ts_module_requests",
     "_ts_module_resolver",
     "_unresolved_import_analysis",
@@ -2445,7 +2447,34 @@ def _ts_parse_file_for_private_methods(file_path: str):
     return tree.root_node, source
 
 
-def _ts_collect_class_bodies(root_node) -> list:
+_TS_DYNAMIC_COMPUTED_CALL_MARKER = "~.<computed_call>"
+
+
+class _TsBodyForest(NamedTuple):
+    bodies: list
+    starts: list[int]
+    parents: list[int]
+    names: list[str]
+    by_name: dict[str, list[int]]
+
+
+class _TsFileDefIndex(NamedTuple):
+    classes_by_span: dict[tuple[int, int], object]
+    classes_by_name_line: dict[tuple[str, int], object]
+    live_public_method_bodies: set[int]
+    dead_member_spans: set[tuple[int, int]]
+    dead_member_fallback_by_body: dict[int, set[tuple[int, str]]]
+
+
+def _ts_class_body_name(class_body, source: bytes) -> str:
+    from skylos.core.js_ast import node_text
+
+    cls_node = class_body.parent
+    name_node = cls_node.child_by_field_name("name") if cls_node is not None else None
+    return node_text(source, name_node) if name_node is not None else ""
+
+
+def _ts_collect_class_bodies(root_node, source: bytes) -> _TsBodyForest:
     bodies = []
     stack = [root_node]
     while stack:
@@ -2455,26 +2484,82 @@ def _ts_collect_class_bodies(root_node) -> list:
         if node.type == "class_body":
             bodies.append(node)
         stack.extend(reversed(node.named_children))
-    bodies.sort(key=lambda body: body.end_byte - body.start_byte)
-    return bodies
+    bodies.sort(key=lambda body: (body.start_byte, -body.end_byte))
+    starts: list[int] = []
+    parents: list[int] = []
+    names: list[str] = []
+    by_name: dict[str, list[int]] = defaultdict(list)
+    open_stack: list[int] = []
+    for idx, body in enumerate(bodies):
+        while open_stack and bodies[open_stack[-1]].end_byte < body.start_byte:
+            open_stack.pop()
+        parents.append(open_stack[-1] if open_stack else -1)
+        open_stack.append(idx)
+        starts.append(body.start_byte)
+        cls_name = _ts_class_body_name(body, source)
+        names.append(cls_name)
+        if cls_name:
+            by_name[cls_name].append(idx)
+    return _TsBodyForest(bodies, starts, parents, names, by_name)
 
 
-def _ts_enclosing_class_body(line: int, bodies: list):
-    for body in bodies:
-        if body.start_point[0] + 1 <= line <= body.end_point[0] + 1:
+def _ts_enclosing_body_for_span(span: tuple[int, int], forest: _TsBodyForest):
+    start_byte, end_byte = span
+    idx = bisect_right(forest.starts, start_byte) - 1
+    while idx >= 0:
+        body = forest.bodies[idx]
+        if body.start_byte <= start_byte and end_byte <= body.end_byte:
             return body
+        idx = forest.parents[idx]
     return None
 
 
-def _ts_iter_region_nodes(region_node) -> list:
+def _ts_enclosing_body_for_line(defn, forest: _TsBodyForest):
+    line = defn.line
+    owner_name = defn.name.rpartition(".")[0].rsplit(".", 1)[-1]
+    candidates = (
+        [forest.bodies[idx] for idx in forest.by_name[owner_name]]
+        if owner_name and owner_name in forest.by_name
+        else []
+    )
+    for pool in (candidates, forest.bodies):
+        best = None
+        for body in pool:
+            if body.start_point[0] + 1 <= line <= body.end_point[0] + 1:
+                if best is None or (
+                    body.end_byte - body.start_byte
+                    < best.end_byte - best.start_byte
+                ):
+                    best = body
+        if best is not None:
+            return best
+    return None
+
+
+def _ts_enclosing_class_body(defn, forest: _TsBodyForest):
+    if not forest.bodies:
+        return None
+    span = getattr(defn, "decl_span", None)
+    if span is not None:
+        return _ts_enclosing_body_for_span(span, forest)
+    return _ts_enclosing_body_for_line(defn, forest)
+
+
+def _ts_iter_region_nodes(region_node, source: bytes) -> list:
+    from skylos.visitors.languages.typescript.core import dead_branch_node
+
     nodes = []
-    stack = list(region_node.named_children)
+    dead = dead_branch_node(region_node, source)
+    dead_id = dead.id if dead is not None else None
+    stack = [child for child in region_node.named_children if child.id != dead_id]
     while stack:
         curr = stack.pop()
         if curr.type in _TS_CLASS_NODE_TYPES:
             continue
         nodes.append(curr)
-        stack.extend(curr.named_children)
+        dead = dead_branch_node(curr, source)
+        dead_id = dead.id if dead is not None else None
+        stack.extend(child for child in curr.named_children if child.id != dead_id)
     return nodes
 
 
@@ -2547,19 +2632,44 @@ def _ts_record_this_destructure(curr, source: bytes, reads: set[str]) -> None:
             reads.add(name)
 
 
-def _ts_region_member_reads(region_node, source: bytes) -> set[str]:
+def _ts_is_unrelated_constructed_receiver(
+    receiver, source: bytes, owner_class_name: str
+) -> bool:
+    if not owner_class_name or receiver is None:
+        return False
+    unwrapped = _ts_unwrap_expr(receiver)
+    if unwrapped is None or unwrapped.type != "new_expression":
+        return False
+    constructor = unwrapped.child_by_field_name("constructor")
+    if constructor is None:
+        return False
+    if constructor.type == "member_expression":
+        constructor = constructor.child_by_field_name("property")
+    if constructor is None:
+        return False
+    from skylos.core.js_ast import node_text
+
+    ctor_name = node_text(source, constructor)
+    return bool(ctor_name) and ctor_name != owner_class_name
+
+
+def _ts_region_member_reads(
+    region_node, source: bytes, owner_class_name: str = ""
+) -> set[str]:
     from skylos.core.js_ast import node_text
     from skylos.visitors.languages.typescript.build_configs import _js_unescape
     from skylos.visitors.languages.typescript.core import _member_write_target
 
-    nodes = _ts_iter_region_nodes(region_node)
+    nodes = _ts_iter_region_nodes(region_node, source)
     disjoint = _ts_disjoint_param_members(nodes, source)
     reads: set[str] = set()
     for curr in nodes:
         if curr.type == "member_expression" and not _member_write_target(curr):
             receiver = curr.child_by_field_name("object")
             prop = curr.child_by_field_name("property")
-            if prop is None:
+            if prop is None or _ts_is_unrelated_constructed_receiver(
+                receiver, source, owner_class_name
+            ):
                 continue
             name = _js_unescape(node_text(source, prop))
             other_members = (
@@ -2574,96 +2684,235 @@ def _ts_region_member_reads(region_node, source: bytes) -> set[str]:
     return reads
 
 
-def _ts_class_member_line(member_node) -> int | None:
-    name_node = member_node.child_by_field_name("name")
+def _ts_member_name_node(member_node):
+    return member_node.child_by_field_name(
+        "name"
+    ) or member_node.child_by_field_name("property")
+
+
+def _ts_child_identity(child, source: bytes):
+    from skylos.core.js_ast import node_text
+    from skylos.visitors.languages.typescript.build_configs import _js_unescape
+
+    name_node = _ts_member_name_node(child)
+    full_span = (child.start_byte, child.end_byte)
     if name_node is None:
-        return None
-    return name_node.start_point[0] + 1
+        return None, full_span, None
+    name_span = (name_node.start_byte, name_node.end_byte)
+    fallback_key = (
+        name_node.start_point[0] + 1,
+        _js_unescape(node_text(source, name_node)),
+    )
+    return name_span, full_span, fallback_key
 
 
-def _ts_find_owner_class_def(class_body, source: bytes, file_defs: list):
+def _ts_index_member_def(
+    defn,
+    forest: _TsBodyForest,
+    live_public_method_bodies: set[int],
+    dead_member_spans: set[tuple[int, int]],
+    dead_member_fallback_by_body: dict[int, set[tuple[int, str]]],
+) -> None:
+    is_live = defn.references > 0 or defn.is_exported
+    if (
+        defn.type == "method"
+        and not getattr(defn, "is_private_member", False)
+        and is_live
+    ):
+        body = _ts_enclosing_class_body(defn, forest)
+        if body is not None:
+            live_public_method_bodies.add(body.id)
+        return
+    if is_live:
+        return
+    span = getattr(defn, "decl_span", None)
+    if span is not None:
+        dead_member_spans.add(span)
+        return
+    body = _ts_enclosing_class_body(defn, forest)
+    if body is not None:
+        dead_member_fallback_by_body[body.id].add((defn.line, defn.simple_name))
+
+
+def _ts_index_file_defs(
+    file_defs: list, forest: _TsBodyForest
+) -> _TsFileDefIndex:
+    classes_by_span: dict[tuple[int, int], object] = {}
+    classes_by_name_line: dict[tuple[str, int], object] = {}
+    live_public_method_bodies: set[int] = set()
+    dead_member_spans: set[tuple[int, int]] = set()
+    dead_member_fallback_by_body: dict[int, set[tuple[int, str]]] = defaultdict(set)
+
+    for defn in file_defs:
+        if defn.type == "class":
+            span = getattr(defn, "decl_span", None)
+            if span is not None:
+                classes_by_span[span] = defn
+            classes_by_name_line[(defn.simple_name, defn.line)] = defn
+            classes_by_name_line[(defn.name, defn.line)] = defn
+        elif defn.type in ("method", "variable"):
+            _ts_index_member_def(
+                defn,
+                forest,
+                live_public_method_bodies,
+                dead_member_spans,
+                dead_member_fallback_by_body,
+            )
+
+    return _TsFileDefIndex(
+        classes_by_span,
+        classes_by_name_line,
+        live_public_method_bodies,
+        dead_member_spans,
+        dead_member_fallback_by_body,
+    )
+
+
+def _ts_find_owner_class_def(
+    class_body, source: bytes, file_index: _TsFileDefIndex
+):
     from skylos.core.js_ast import node_text
 
     cls_node = class_body.parent
     name_node = cls_node.child_by_field_name("name") if cls_node is not None else None
     if name_node is None:
         return None
+    owner = file_index.classes_by_span.get((name_node.start_byte, name_node.end_byte))
+    if owner is not None:
+        return owner
+    owner = file_index.classes_by_span.get((cls_node.start_byte, cls_node.end_byte))
+    if owner is not None:
+        return owner
     class_name = node_text(source, name_node)
     class_line = name_node.start_point[0] + 1
-    for defn in file_defs:
-        if defn.type == "class" and defn.name == class_name and defn.line == class_line:
-            return defn
-    return None
+    return file_index.classes_by_name_line.get((class_name, class_line))
 
 
-def _ts_has_live_public_member(class_body, file_defs: list) -> bool:
-    start_line = class_body.start_point[0] + 1
-    end_line = class_body.end_point[0] + 1
-    for defn in file_defs:
-        if defn.type != "method" or getattr(defn, "is_private_member", False):
-            continue
-        if start_line <= defn.line <= end_line and (
-            defn.references > 0 or defn.is_exported
-        ):
-            return True
-    return False
-
-
-def _ts_owner_class_is_live(class_body, source: bytes, file_defs: list) -> bool:
-    owner_def = _ts_find_owner_class_def(class_body, source, file_defs)
+def _ts_owner_class_is_live(
+    class_body, source: bytes, file_index: _TsFileDefIndex
+) -> bool:
+    owner_def = _ts_find_owner_class_def(class_body, source, file_index)
     if owner_def is None or owner_def.references > 0 or owner_def.is_exported:
         return True
-    return _ts_has_live_public_member(class_body, file_defs)
+    return class_body.id in file_index.live_public_method_bodies
+
+
+def _ts_match_candidates(
+    name_span,
+    full_span,
+    fallback_key,
+    candidate_by_span: dict[tuple[int, int], list],
+    candidate_by_fallback: dict[tuple[int, str], list],
+) -> list:
+    matched = []
+    if name_span is not None and name_span in candidate_by_span:
+        matched.extend(candidate_by_span[name_span])
+    if full_span in candidate_by_span and full_span != name_span:
+        matched.extend(candidate_by_span[full_span])
+    if not matched and fallback_key is not None and fallback_key in candidate_by_fallback:
+        matched.extend(candidate_by_fallback[fallback_key])
+    return matched
+
+
+def _ts_build_candidate_maps(
+    candidates: list,
+) -> tuple[dict[tuple[int, int], list], dict[tuple[int, str], list]]:
+    by_span: dict[tuple[int, int], list] = defaultdict(list)
+    by_fallback: dict[tuple[int, str], list] = defaultdict(list)
+    for defn in candidates:
+        span = getattr(defn, "decl_span", None)
+        if span is not None:
+            by_span[span].append(defn)
+        else:
+            by_fallback[(defn.line, defn.simple_name)].append(defn)
+    return by_span, by_fallback
+
+
+def _ts_child_is_dead_member(
+    name_span, full_span, fallback_key, dead_spans, dead_fallbacks
+) -> bool:
+    return (
+        (name_span is not None and name_span in dead_spans)
+        or full_span in dead_spans
+        or (fallback_key is not None and fallback_key in dead_fallbacks)
+    )
 
 
 def _ts_partition_class_members(
-    class_body, source: bytes, candidates: list, file_defs: list
+    class_body,
+    source: bytes,
+    candidates: list,
+    file_index: _TsFileDefIndex,
+    owner_class_name: str,
 ) -> tuple[set[str], list]:
-    candidate_by_line = {defn.line: defn for defn in candidates}
-    dead_member_lines = {
-        defn.line
-        for defn in file_defs
-        if defn.type in ("method", "variable")
-        and defn.references == 0
-        and not defn.is_exported
-    }
+    candidate_by_span, candidate_by_fallback = _ts_build_candidate_maps(candidates)
+    dead_spans = file_index.dead_member_spans
+    dead_fallbacks = file_index.dead_member_fallback_by_body.get(class_body.id, ())
     live_reads: set[str] = set()
     pending = []
     for child in class_body.named_children:
-        member_line = _ts_class_member_line(child)
-        if member_line in candidate_by_line:
-            pending.append((candidate_by_line[member_line], child))
-        elif member_line not in dead_member_lines:
-            live_reads.update(_ts_region_member_reads(child, source))
+        name_span, full_span, fallback_key = _ts_child_identity(child, source)
+        matched = _ts_match_candidates(
+            name_span,
+            full_span,
+            fallback_key,
+            candidate_by_span,
+            candidate_by_fallback,
+        )
+        if matched:
+            pending.extend((defn, child) for defn in matched)
+        elif not _ts_child_is_dead_member(
+            name_span, full_span, fallback_key, dead_spans, dead_fallbacks
+        ):
+            live_reads.update(
+                _ts_region_member_reads(child, source, owner_class_name)
+            )
     return live_reads, pending
 
 
-def _ts_propagate_private_method_reads(
-    pending: list, live_reads: set[str], source: bytes
+def _ts_enqueue_new_reads(
+    reads: set[str],
+    visited: set[str],
+    pending_by_name: dict[str, list],
+    queue: deque[str],
 ) -> None:
-    changed = True
-    while changed and pending:
-        changed = False
-        remaining = []
-        for defn, child in pending:
-            if defn.simple_name in live_reads:
-                defn.references = max(defn.references, 1)
-                live_reads.update(_ts_region_member_reads(child, source))
-                changed = True
-            else:
-                remaining.append((defn, child))
-        pending = remaining
+    fresh = reads - visited
+    visited.update(fresh)
+    queue.extend(name for name in fresh if name in pending_by_name)
+
+
+def _ts_propagate_private_method_reads(
+    pending: list,
+    live_reads: set[str],
+    source: bytes,
+    owner_class_name: str = "",
+) -> None:
+    pending_by_name: dict[str, list] = defaultdict(list)
+    for defn, child in pending:
+        pending_by_name[defn.simple_name].append((defn, child))
+    queue: deque[str] = deque(name for name in live_reads if name in pending_by_name)
+    visited = set(live_reads)
+    while queue:
+        name = queue.popleft()
+        for defn, child in pending_by_name.pop(name, ()):
+            defn.references = max(defn.references, 1)
+            reads = _ts_region_member_reads(child, source, owner_class_name)
+            _ts_enqueue_new_reads(reads, visited, pending_by_name, queue)
 
 
 def _credit_ts_class_private_methods(
-    class_body, source: bytes, candidates: list, file_defs: list
+    class_body,
+    source: bytes,
+    candidates: list,
+    file_index: _TsFileDefIndex,
+    owner_class_name: str,
 ) -> None:
-    if not _ts_owner_class_is_live(class_body, source, file_defs):
+    if not _ts_owner_class_is_live(class_body, source, file_index):
         return
     live_reads, pending = _ts_partition_class_members(
-        class_body, source, candidates, file_defs
+        class_body, source, candidates, file_index, owner_class_name
     )
-    _ts_propagate_private_method_reads(pending, live_reads, source)
+    _ts_propagate_private_method_reads(pending, live_reads, source, owner_class_name)
 
 
 def _credit_file_ts_private_methods(
@@ -2672,16 +2921,24 @@ def _credit_file_ts_private_methods(
     root_node, source = _ts_parse_file_for_private_methods(file_path)
     if root_node is None:
         return
-    bodies = _ts_collect_class_bodies(root_node)
+    forest = _ts_collect_class_bodies(root_node, source)
+    if not forest.bodies:
+        return
+    file_index = _ts_index_file_defs(file_defs, forest)
+    name_by_body_id = {
+        body.id: cls_name for body, cls_name in zip(forest.bodies, forest.names)
+    }
     by_body = {}
     for defn in candidates:
-        body = _ts_enclosing_class_body(defn.line, bodies)
+        body = _ts_enclosing_class_body(defn, forest)
         if body is None:
             continue
         entry = by_body.setdefault(body.id, (body, []))
         entry[1].append(defn)
-    for body, body_candidates in by_body.values():
-        _credit_ts_class_private_methods(body, source, body_candidates, file_defs)
+    for body_id, (body, body_candidates) in by_body.items():
+        _credit_ts_class_private_methods(
+            body, source, body_candidates, file_index, name_by_body_id.get(body_id, "")
+        )
 
 
 def _is_ts_test_source_file(filename: str) -> bool:
@@ -3558,12 +3815,67 @@ class Skylos:
         )
         self._consume_deployed_exports()
 
+    def _ts_canon_importers(self) -> dict[str, set[str]]:
+        importers_of = (
+            getattr(self, "_ts_importers_of", None)
+            or getattr(self, "_ts_file_importers_of", None)
+            or {}
+        )
+        canon: dict[str, set[str]] = defaultdict(set)
+        for target, importers in importers_of.items():
+            target_real = os.path.realpath(str(target))
+            for importer in importers:
+                canon[target_real].add(os.path.realpath(str(importer)))
+        return canon
+
+    def _ts_file_reaches_dynamic_computed_call(
+        self,
+        file_path: str,
+        canon_importers: dict[str, set[str]],
+        dynamic_call_files: set[str],
+        memo: dict[str, bool],
+    ) -> bool:
+        start_real = os.path.realpath(str(file_path))
+        if start_real in memo:
+            return memo[start_real]
+        visited = {start_real}
+        queue = deque([start_real])
+        found = False
+        while queue:
+            curr = queue.popleft()
+            if curr in dynamic_call_files:
+                found = True
+                break
+            for importer in canon_importers.get(curr, ()):
+                if importer not in visited:
+                    visited.add(importer)
+                    queue.append(importer)
+        memo[start_real] = found
+        return found
+
     def _revoke_demoted_ts_synthetic_method_refs(self) -> None:
-        for method_def, owner_class_def in getattr(
-            self, "_ts_synthetic_export_method_refs", ()
-        ):
-            if not owner_class_def.is_exported:
-                method_def.references = max(0, method_def.references - 1)
+        synthetic_refs = getattr(self, "_ts_synthetic_export_method_refs", ())
+        if not synthetic_refs:
+            return
+        dynamic_call_files = (
+            getattr(self, "_ts_dynamic_computed_call_files", None) or set()
+        )
+        canon_importers = None
+        reaches_memo: dict[str, bool] = {}
+        for method_def, owner_class_def in synthetic_refs:
+            if owner_class_def.is_exported:
+                continue
+            if owner_class_def.references > 0 and dynamic_call_files:
+                if canon_importers is None:
+                    canon_importers = self._ts_canon_importers()
+                if self._ts_file_reaches_dynamic_computed_call(
+                    str(owner_class_def.filename),
+                    canon_importers,
+                    dynamic_call_files,
+                    reaches_memo,
+                ):
+                    continue
+            method_def.references = max(0, method_def.references - 1)
 
     def _demote_unconsumed_ts_exports(
         self,
@@ -5057,10 +5369,42 @@ class Skylos:
             if os.getenv("SKYLOS_DEBUG"):
                 logger.error(traceback.format_exc())
 
+    def _collect_ts_dynamic_computed_call_files(self) -> None:
+        dynamic_call_files: set[str] = set()
+        if any(ref == _TS_DYNAMIC_COMPUTED_CALL_MARKER for ref, _ in self.refs):
+            filtered_refs = []
+            for ref, ref_file in self.refs:
+                if ref == _TS_DYNAMIC_COMPUTED_CALL_MARKER:
+                    if ref_file:
+                        dynamic_call_files.add(os.path.realpath(str(ref_file)))
+                else:
+                    filtered_refs.append((ref, ref_file))
+            self.refs = filtered_refs
+        self._ts_dynamic_computed_call_files = dynamic_call_files
+
     def _mark_refs(self, progress_callback=None, *, scan_root=None):
+        self._collect_ts_dynamic_computed_call_files()
         import_to_original = {}
         file_families = {}
         family_candidates = {}
+        ts_module_scope_cache: dict[str, bool] = {}
+
+        def _is_ts_module_file(filename) -> bool:
+            key = str(filename)
+            cached = ts_module_scope_cache.get(key)
+            if cached is None:
+                cached = is_ts_js_module_file(key)
+                ts_module_scope_cache[key] = cached
+            return cached
+
+        def _ts_cross_file_ref_visible(defn, source_file) -> bool:
+            if str(defn.filename) == str(source_file):
+                return True
+            if getattr(defn, "is_private_member", False) or defn.simple_name.startswith("#"):
+                return False
+            if defn.type == "method":
+                return True
+            return not _is_ts_module_file(defn.filename)
 
         def _source_family(filename):
             if not isinstance(filename, (str, Path)):
@@ -5585,14 +5929,7 @@ class Skylos:
                 )
                 if ref_family == "typescript":
                     candidates = [
-                        d
-                        for d in candidates
-                        if str(d.filename) == str(ref_file)
-                        or (
-                            d.type == "method"
-                            and not getattr(d, "is_private_member", False)
-                            and not d.simple_name.startswith("#")
-                        )
+                        d for d in candidates if _ts_cross_file_ref_visible(d, ref_file)
                     ]
 
             if len(candidates) > 1:
@@ -5674,12 +6011,7 @@ class Skylos:
                 non_import_defs_fallback = [
                     d
                     for d in non_import_defs_fallback
-                    if str(d.filename) == str(ref_file)
-                    or (
-                        d.type == "method"
-                        and not getattr(d, "is_private_member", False)
-                        and not d.simple_name.startswith("#")
-                    )
+                    if _ts_cross_file_ref_visible(d, ref_file)
                 ]
             if (
                 ref_mod
@@ -8007,6 +8339,8 @@ class Skylos:
                 )
 
             for defs, test_flags, framework_flags, file, mod, cfg in file_contexts:
+                if not _is_python_source_file(file):
+                    continue
                 self._global_dependency_alias_names.update(
                     getattr(framework_flags, "dependency_alias_names", set())
                 )
@@ -8047,7 +8381,11 @@ class Skylos:
 
             class_methods = {}
             for def_obj in self.defs.values():
-                if def_obj.type == "method" and "." in def_obj.name:
+                if (
+                    def_obj.type == "method"
+                    and "." in def_obj.name
+                    and _is_python_source_file(def_obj.filename)
+                ):
                     parts = def_obj.name.split(".")
                     if len(parts) >= 2:
                         class_name = parts[-2]
@@ -8075,19 +8413,23 @@ class Skylos:
                         break
 
             class_names = {
-                definition.name
+                (_reference_language_family(definition.filename), definition.name)
                 for definition in self.defs.values()
                 if definition.type == "class"
             }
             self._dotted_variable_simple_name_counts = Counter(
-                definition.simple_name
+                (_reference_language_family(definition.filename), definition.simple_name)
                 for definition in self.defs.values()
                 if definition.type == "variable"
                 and "." in definition.name
                 and (
                     getattr(definition, "python_class_owner", None) is not None
                     if _is_python_source_file(definition.filename)
-                    else definition.name.rsplit(".", 1)[0] in class_names
+                    else (
+                        _reference_language_family(definition.filename),
+                        definition.name.rsplit(".", 1)[0],
+                    )
+                    in class_names
                 )
             )
             module_by_file = {
@@ -9528,7 +9870,7 @@ class Skylos:
                     self._generated_file_scope and self._generated_file_scope.excluded
                 )
             )
-            if any(str(file).endswith(_TS_JS_SOURCE_EXTS) for file in files):
+            if any(str(file).lower().endswith(_TS_JS_SOURCE_EXTS) for file in files):
                 from skylos.visitors.languages.typescript.ts_private_members import (
                     apply_private_member_observations,
                 )

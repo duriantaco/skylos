@@ -20,9 +20,11 @@ from .eager_effects import eager_this_write_names, has_eager_effect
 from .namespace_references import _pattern_names
 
 _TS_SUFFIXES = (".ts", ".tsx", ".mts", ".cts")
+_TS_JS_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 _CLASS_NODES = frozenset({"class_declaration", "abstract_class_declaration", "class"})
 _FIELD_NODES = frozenset({"public_field_definition", "field_definition"})
 _PROPERTY_READ = "@ts-private-read:"
+_OWNER_PROPERTY_READ = "@ts-private-owner-prop:"
 _REFLECTED_CLASS = "@ts-private-reflect:"
 _REFLECTED_FIELDS = "@ts-private-enumerate:"
 _ENUMERABLE_READS = frozenset(
@@ -173,25 +175,29 @@ def _disjoint_parameter_receivers(nodes, source: bytes) -> dict[str, set[str]]:
     return {name: fields for name, fields in object_parameters.items() if bindings[name] == 1}
 
 
-def _collect_class_member_reads(body_node, source: bytes) -> set[str]:
+def _collect_class_member_reads(
+    body_node, source: bytes, class_name: str = ""
+) -> set[str]:
     nodes = list(_iter_class_nodes(body_node, source))
     disjoint = _disjoint_parameter_receivers(nodes, source)
     reads: set[str] = set()
     for curr in nodes:
-        if curr.type == "member_expression" and _member_write_target(curr):
-            receiver = _unwrap_expr(curr.child_by_field_name("object"))
-            reads.update(eager_this_write_names(curr, receiver, source))
-        elif curr.type == "member_expression":
-            receiver = curr.child_by_field_name("object")
-            prop = curr.child_by_field_name("property")
-            if prop is None:
-                continue
-            name = _js_unescape(_text(prop, source))
-            other_fields = disjoint.get(_text(receiver, source), ()) if receiver is not None else ()
-            if name not in other_fields:
-                reads.add(name)
-        elif curr.type == "variable_declarator":
+        if curr.type == "variable_declarator":
             _record_destructure_reads(curr, source, reads)
+            continue
+        if curr.type != "member_expression":
+            continue
+        receiver = curr.child_by_field_name("object")
+        if _member_write_target(curr):
+            reads.update(eager_this_write_names(curr, _unwrap_expr(receiver), source))
+            continue
+        prop = curr.child_by_field_name("property")
+        if prop is None or _ReceiverContext.is_unrelated_new(receiver, source, class_name):
+            continue
+        name = _js_unescape(_text(prop, source))
+        other_fields = disjoint.get(_text(receiver, source), ()) if receiver is not None else ()
+        if name not in other_fields:
+            reads.add(name)
     return reads
 
 
@@ -209,7 +215,11 @@ def _private_field_entry(child, source: bytes):
     fname = _js_unescape(_text(fname_node, source))
     if not fname or fname.startswith("_"):
         return None
-    return fname, fname_node.start_point[0] + 1
+    return (
+        fname,
+        fname_node.start_point[0] + 1,
+        (fname_node.start_byte, fname_node.end_byte),
+    )
 
 
 def _scan_class_private_fields(body_node, source: bytes, file_path: str) -> list[Definition]:
@@ -222,15 +232,16 @@ def _scan_class_private_fields(body_node, source: bytes, file_path: str) -> list
     cls = body_node.parent
     name_node = cls.child_by_field_name("name") if cls is not None else None
     class_name = _text(name_node, source) if name_node is not None else ""
-    reads = _collect_class_member_reads(body_node, source)
+    reads = _collect_class_member_reads(body_node, source, class_name)
     out: list[Definition] = []
-    for fname, line in fields:
+    for fname, line, decl_span in fields:
         if fname in reads:
             continue
         qual = f"{class_name}.{fname}" if class_name else fname
         defn = Definition(qual, "variable", file_path, line)
         defn.is_exported = False
         defn.is_private_member = True
+        defn.decl_span = decl_span
         out.append(defn)
     return out
 
@@ -316,6 +327,25 @@ class _ReceiverContext:
         return {self.aliases.get(constructor, constructor)} if constructor else set()
 
 
+    @staticmethod
+    def is_unrelated_new(receiver, source: bytes, class_name: str) -> bool:
+        unwrapped = _unwrap_expr(receiver)
+        ctor = _constructor_name(unwrapped, source) if unwrapped is not None else ""
+        return bool(class_name and ctor and ctor != class_name)
+
+    def record_property(self, observations, classes: set[str], prop_name: str) -> None:
+        if classes:
+            observations.update(_OWNER_PROPERTY_READ + f"{cls}.{prop_name}" for cls in classes)
+        else:
+            observations.add(_PROPERTY_READ + prop_name)
+
+    def record_subscript(self, node, receiver, classes: set[str], observations) -> None:
+        key = _literal_key(node.child_by_field_name("index"), self.source)
+        if key is None:
+            observations.update(_REFLECTED_CLASS + cls for cls in classes)
+        elif not self.is_self_method_read(node, receiver, key):
+            self.record_property(observations, classes, key)
+
     def is_self_method_read(self, node, receiver, prop_name: str) -> bool:
         if receiver is None or receiver.type != "this":
             return False
@@ -394,17 +424,13 @@ def _record_property_observation(node, owner, context, observations):
     receiver = _unwrap_expr(node.child_by_field_name("object"))
     classes = context.classes(receiver, owner)
     if node.type == "subscript_expression":
-        key = _literal_key(node.child_by_field_name("index"), context.source)
-        if key is not None:
-            observations.add(_PROPERTY_READ + key)
-        else:
-            observations.update(_REFLECTED_CLASS + cls for cls in classes)
-    elif classes:
-        prop = node.child_by_field_name("property")
-        if prop is not None and prop.type == "property_identifier":
-            prop_name = _js_unescape(_text(prop, context.source))
-            if not context.is_self_method_read(node, receiver, prop_name):
-                observations.add(_PROPERTY_READ + prop_name)
+        context.record_subscript(node, receiver, classes, observations)
+        return
+    if not classes or receiver is None or receiver.type == "this":
+        return
+    prop = node.child_by_field_name("property")
+    if prop is not None and prop.type == "property_identifier":
+        context.record_property(observations, classes, _js_unescape(_text(prop, context.source)))
 
 
 def _record_reflection_observation(node, owner, context, observations):
@@ -418,7 +444,8 @@ def _record_reflection_observation(node, owner, context, observations):
     if name in _REFLECTIVE_KEYS and len(arguments) >= 2:
         key = _literal_key(arguments[1], context.source)
         if key is not None:
-            observations.add(_PROPERTY_READ + key)
+            classes = context.classes(_unwrap_expr(arguments[0]), owner)
+            context.record_property(observations, classes, key)
             return
     if name == "JSON.stringify":
         observations.add(_PROPERTY_READ + "toJSON")
@@ -455,7 +482,10 @@ def apply_private_member_observations(definitions, references, *, complete_scope
         else:
             ordinary.append((name, filename))
     for definition in definitions:
-        if getattr(definition, "is_private_member", False):
+        if (
+            getattr(definition, "is_private_member", False)
+            and str(definition.filename).lower().endswith(_TS_JS_SUFFIXES)
+        ):
             if not complete_scope or _private_member_may_be_read(definition, observations):
                 definition.references = max(definition.references, 1)
     return ordinary
@@ -466,8 +496,10 @@ def _private_member_may_be_read(definition, observations):
     reflected = observations[_REFLECTED_CLASS]
     if definition.type == "variable":
         reflected = reflected | observations[_REFLECTED_FIELDS]
+    owner_prop = f"{owner}.{definition.simple_name}" if owner else ""
     return (
         "*" in reflected
         or owner in reflected
+        or (bool(owner_prop) and owner_prop in observations[_OWNER_PROPERTY_READ])
         or definition.simple_name in observations[_PROPERTY_READ]
     )

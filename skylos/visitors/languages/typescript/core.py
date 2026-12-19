@@ -110,7 +110,39 @@ _CALLABLE_VAR_VALUES = frozenset(
 )
 _URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 _URL_GLOBAL_OWNERS = frozenset({"globalThis", "window", "self"})
+_WORKER_CONSTRUCTORS = frozenset({"Worker", "SharedWorker"})
+_WORKLET_OWNERS = frozenset(
+    {"audioWorklet", "paintWorklet", "layoutWorklet", "animationWorklet"}
+)
 _ZERO_NUMBER_RE = re.compile(r"^0+(?:\.0*)?$")
+_JS_IDENT_RE = re.compile(r"^[A-Za-z_$][\w$]*$")
+_MAX_QUALIFIED_DEPTH = 16
+_CALL_CALLEE_WRAPPERS = frozenset(
+    {
+        "parenthesized_expression",
+        "non_null_expression",
+        "as_expression",
+        "satisfies_expression",
+        "type_assertion",
+    }
+)
+_CONST_SCOPE_NODES = frozenset(
+    {
+        "program",
+        "statement_block",
+        "function_declaration",
+        "generator_function_declaration",
+        "function_expression",
+        "generator_function",
+        "arrow_function",
+        "method_definition",
+        "for_statement",
+        "for_in_statement",
+        "catch_clause",
+        "switch_body",
+    }
+)
+_SUBSCRIPT_REFS_PATTERN = "(subscript_expression) @subscript"
 _PRIVATE_MEMBER_DECLARATIONS = frozenset(
     {"field_definition", "method_definition", "public_field_definition"}
 )
@@ -586,22 +618,33 @@ def _is_zero_literal(node, source: bytes) -> bool:
     )
 
 
+def _static_bool_leaf(node, source: bytes) -> bool | None:
+    if node.type == "true":
+        return True
+    if node.type == "false":
+        return False
+    if node.type == "number":
+        return False if _is_zero_literal(node, source) else None
+    return None
+
+
 def static_bool_condition(node, source: bytes) -> bool | None:
     """Evaluate a literal boolean condition, returning None for dynamic expressions."""
-    current = _unwrap_parens(node)
-    if current is None:
-        return None
-    if current.type == "true":
-        return True
-    if current.type == "false":
-        return False
-    if current.type == "number":
-        return False if _is_zero_literal(current, source) else None
-    if current.type == "unary_expression":
-        op = current.child_by_field_name("operator")
-        if op is not None and source[op.start_byte : op.end_byte] == b"!":
-            inner = static_bool_condition(current.child_by_field_name("argument"), source)
-            return None if inner is None else not inner
+    current = node
+    negated = False
+    while current is not None:
+        if current.type == "parenthesized_expression":
+            current = _unwrap_parens(current)
+            continue
+        if current.type == "unary_expression":
+            op = current.child_by_field_name("operator")
+            if op is None or source[op.start_byte : op.end_byte] != b"!":
+                return None
+            negated = not negated
+            current = current.child_by_field_name("argument")
+            continue
+        leaf = _static_bool_leaf(current, source)
+        return None if leaf is None else (not leaf if negated else leaf)
     return None
 
 
@@ -618,24 +661,6 @@ def dead_branch_node(node, source: bytes):
         if value is False:
             return node.child_by_field_name("body")
     return None
-
-
-def _decorator_leaf_name(decorator_node, source: bytes) -> str:
-    expr = next(
-        (child for child in decorator_node.named_children if child.type != "comment"),
-        None,
-    )
-    if expr is not None and expr.type == "call_expression":
-        expr = expr.child_by_field_name("function")
-    if expr is not None and expr.type == "member_expression":
-        expr = expr.child_by_field_name("property")
-    if expr is None:
-        return ""
-    return source[expr.start_byte : expr.end_byte].decode("utf-8", "replace")
-
-
-def _is_runtime_decorator(decorator_node, source: bytes) -> bool:
-    return _decorator_leaf_name(decorator_node, source).lower() != "deprecated"
 
 
 def _decorator_target_class(decorator_node):
@@ -666,8 +691,71 @@ def _method_decorators(method_node):
         sibling = sibling.prev_named_sibling
 
 
-def _method_has_runtime_decorator(method_node, source: bytes) -> bool:
-    return any(_is_runtime_decorator(dec, source) for dec in _method_decorators(method_node))
+def _method_has_decorator(method_node) -> bool:
+    return any(_method_decorators(method_node))
+
+
+def _is_static_number_literal(node) -> bool:
+    current = _unwrap_parens(node)
+    if current is None:
+        return False
+    if current.type == "number":
+        return True
+    if current.type == "unary_expression":
+        op = current.child_by_field_name("operator")
+        arg = current.child_by_field_name("argument")
+        return (
+            op is not None
+            and op.type in {"+", "-"}
+            and arg is not None
+            and arg.type == "number"
+        )
+    return False
+
+
+def _is_call_callee(node) -> bool:
+    current = node
+    while (
+        current.parent is not None and current.parent.type in _CALL_CALLEE_WRAPPERS
+    ):
+        current = current.parent
+    parent = current.parent
+    return (
+        parent is not None
+        and parent.type == "call_expression"
+        and parent.child_by_field_name("function") == current
+    )
+
+
+def _pattern_bound_identifiers(pattern):
+    if pattern is None:
+        return
+    stack = [pattern]
+    while stack:
+        current = stack.pop()
+        if current.type in {"identifier", "shorthand_property_identifier_pattern"}:
+            yield current
+        elif current.type in {
+            "pair_pattern",
+            "assignment_pattern",
+            "object_assignment_pattern",
+        }:
+            value = current.child_by_field_name("value") or current.child_by_field_name(
+                "left"
+            )
+            if value is not None:
+                stack.append(value)
+        elif current.type in {"required_parameter", "optional_parameter"}:
+            value = current.child_by_field_name("pattern")
+            if value is not None:
+                stack.append(value)
+        elif current.type in {
+            "formal_parameters",
+            "array_pattern",
+            "object_pattern",
+            "rest_pattern",
+        }:
+            stack.extend(reversed(current.named_children))
 
 
 class TypeScriptCore:
@@ -682,8 +770,13 @@ class TypeScriptCore:
         self.refs: list[tuple[str, str]] = []
         self.imports: list[dict[str, str | int]] = []
         self._namespace_reads = None
+        self._binding_reads = None
         self._shadowed_namespace_properties: set[int] = set()
         self._local_value_reads: set[int] = set()
+        self._member_chain_cache: dict[int, tuple[int, str | None]] = {}
+        self._type_chain_cache: dict[int, tuple[int, str | None]] = {}
+        self._const_string_scopes: dict[int, dict[str, str | None]] | None = None
+        self._local_namespace_names: set[str] = set()
         self._self_ref_index: (
             dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None
         ) = None
@@ -694,18 +787,24 @@ class TypeScriptCore:
         self._class_bases: dict[str, str] | None = None
         self._import_bindings: tuple[set[str], set[str], set[str]] | None = None
         self._import_origins: dict[str, str] | None = None
-        self._top_level_defs: dict[str, list[Definition]] = {}
-        self._class_methods: dict[str, list[Definition]] = {}
-        self._suppressed_export_ref_ids: set[int] = set()
-        self._default_exported_names: set[str] = set()
-        self._dead_branch_spans: tuple[tuple[int, ...], tuple[int, ...]] | None = None
+        self._init_definition_indexes()
 
         self._suffix = Path(str(file_path)).suffix.lower()
         self._uses_jsx_parser = self._suffix in _JSX_EXTENSIONS
         self._is_declaration_file = str(file_path).lower().endswith(
             _DECLARATION_SUFFIXES
         )
+        self._init_parse_tree(source_bytes)
 
+    def _init_definition_indexes(self) -> None:
+        self._top_level_defs: dict[str, list[Definition]] = {}
+        self._class_methods: dict[str, list[Definition]] = {}
+        self._class_names: set[str] = set()
+        self._suppressed_export_ref_ids: set[int] = set()
+        self._default_exported_names: set[str] = set()
+        self._dead_branch_spans: tuple[tuple[int, ...], tuple[int, ...]] | None = None
+
+    def _init_parse_tree(self, source_bytes: bytes) -> None:
         if self._uses_jsx_parser and TSX_LANG:
             self.lang: Language | None = TSX_LANG
         else:
@@ -716,7 +815,7 @@ class TypeScriptCore:
             self.tree = parse_typescript_source(
                 self.parser,
                 source_bytes,
-                file_path=str(file_path),
+                file_path=str(self.file_path),
                 jsx=self._uses_jsx_parser,
             )
             self.root_node = self.tree.root_node
@@ -822,20 +921,31 @@ class TypeScriptCore:
             return False
         return self._get_text(receiver) == self._find_containing_class(enclosing_method)
 
-    def _is_method_self_prop_ref(self, node, name: str) -> bool:
-        """True for `this.rec()` or `ClassName.rec()` inside method `rec`."""
-        member = node.parent
-        if member is None or member.type != "member_expression":
+    def _is_method_self_access(self, container, receiver, name: str) -> bool:
+        if receiver is None or receiver.type not in {"this", "identifier"}:
             return False
-        receiver = member.child_by_field_name("object")
-        enclosing_method = self._enclosing_method_definition(member)
-        if receiver is None or enclosing_method is None:
+        if (
+            receiver.type == "identifier"
+            and self._get_text(receiver) not in self._class_names
+        ):
+            return False
+        enclosing_method = self._enclosing_method_definition(container)
+        if enclosing_method is None:
             return False
         method_name = enclosing_method.child_by_field_name("name")
         if method_name is None or self._get_text(method_name) != name:
             return False
         return receiver.type == "this" or self._is_static_self_receiver(
             receiver, enclosing_method
+        )
+
+    def _is_method_self_prop_ref(self, node, name: str) -> bool:
+        """True for `this.rec()` or `ClassName.rec()` inside method `rec`."""
+        member = node.parent
+        if member is None or member.type != "member_expression":
+            return False
+        return self._is_method_self_access(
+            member, member.child_by_field_name("object"), name
         )
 
     def _collect_dead_branch_spans(
@@ -1052,14 +1162,17 @@ class TypeScriptCore:
                 if member.used:
                     continue
                 qualified = f"{class_name}.{name}" if class_name else name
-                self.defs.append(
-                    Definition(
-                        qualified,
-                        member.kind,
-                        self.file_path,
-                        member.name_node.start_point[0] + 1,
-                    )
+                defn = Definition(
+                    qualified,
+                    member.kind,
+                    self.file_path,
+                    member.name_node.start_point[0] + 1,
                 )
+                defn.decl_span = (
+                    member.name_node.start_byte,
+                    member.name_node.end_byte,
+                )
+                self.defs.append(defn)
 
     def _mark_default_export_defs(self) -> None:
         """Tag the module's default export: frameworks and tools load a module
@@ -1082,11 +1195,10 @@ class TypeScriptCore:
             return
         for name in names:
             for definition in self._top_level_defs.get(name, ()):
-                if (
-                    definition.type in {"function", "class", "variable"}
-                    and "default_export" not in definition.confidence_factors
-                ):
-                    definition.confidence_factors.append("default_export")
+                if definition.type in {"function", "class", "variable"}:
+                    definition.exported_names.add("default")
+                    if "default_export" not in definition.confidence_factors:
+                        definition.confidence_factors.append("default_export")
 
     def _is_automation_handler(self, name: Node) -> bool:
         """JavaScript for Automation calls the script's global run function."""
@@ -1143,6 +1255,7 @@ class TypeScriptCore:
                 self._add_ref_forced(node)
 
         for node in c.get("class_def", []):
+            self._class_names.add(self._get_text(node))
             self._add_def(node, "class")
 
         for node in c.get("iface_def", []):
@@ -1156,11 +1269,10 @@ class TypeScriptCore:
 
         for node in c.get("ns_def", []):
             if self._is_top_level_def(node):
+                self._local_namespace_names.add(self._get_text(node))
                 self._add_def(node, "variable")
 
         for decorator_node in c.get("decorator", []):
-            if not _is_runtime_decorator(decorator_node, self.source):
-                continue
             class_node = _decorator_target_class(decorator_node)
             if class_node is not None:
                 name_node = class_node.child_by_field_name("name")
@@ -1191,12 +1303,16 @@ class TypeScriptCore:
             if not getattr(method, "is_private_member", False):
                 method.is_exported = True
 
-    def _mark_local_exported(self, name: str, statement) -> None:
+    def _mark_local_exported(
+        self, name: str, statement, *, exported_name: str | None = None
+    ) -> None:
         tags = leading_comment_tags(self.source, statement)
         public_tag = has_public_api_tag(tags)
         deprecated_tag = "@deprecated" in tags
         for defn in self._top_level_defs.get(name, ()):
             defn.is_exported = True
+            if exported_name:
+                defn.exported_names.add(exported_name)
             if public_tag and "public api tag" not in defn.framework_signals:
                 defn.framework_signals.append("public api tag")
             if deprecated_tag and "deprecated export" not in defn.framework_signals:
@@ -1231,7 +1347,9 @@ class TypeScriptCore:
             None,
         )
         if expr is not None and expr.type == "identifier":
-            self._mark_local_exported(self._get_text(expr), statement)
+            self._mark_local_exported(
+                self._get_text(expr), statement, exported_name="default"
+            )
             self._add_ref_forced(expr)
 
     def _apply_separated_default_export(
@@ -1242,9 +1360,19 @@ class TypeScriptCore:
             return
         local_name = self._get_text(value)
         if local_name in self._top_level_defs and local_name not in import_bindings:
-            self._mark_local_exported(local_name, statement)
+            self._mark_local_exported(
+                local_name, statement, exported_name="default"
+            )
             self._default_exported_names.add(local_name)
             self._suppressed_export_ref_ids.add(value.id)
+
+    @staticmethod
+    def _should_mark_local_specifier_exported(
+        exported_name: str, local_name: str, local_defs: list[Definition]
+    ) -> bool:
+        return exported_name in {local_name, "default"} or all(
+            "type-only declaration" in defn.framework_signals for defn in local_defs
+        )
 
     def _apply_local_export_specifier(
         self, spec, statement, import_bindings: set[str]
@@ -1260,11 +1388,14 @@ class TypeScriptCore:
         exported_name = (
             self._module_export_name(alias_node) if alias_node is not None else local_name
         )
-        direct_names = {local_name, "default"}
-        if exported_name in direct_names or all(
-            "type-only declaration" in defn.framework_signals for defn in local_defs
+        for defn in local_defs:
+            defn.exported_names.add(exported_name)
+        if self._should_mark_local_specifier_exported(
+            exported_name, local_name, local_defs
         ):
-            self._mark_local_exported(local_name, statement)
+            self._mark_local_exported(
+                local_name, statement, exported_name=exported_name
+            )
             self._suppressed_export_ref_ids.add(name_node.id)
             if exported_name == "default":
                 self._default_exported_names.add(local_name)
@@ -1296,11 +1427,28 @@ class TypeScriptCore:
             return False
         return any(child.type in {"const", "let", "var"} for child in parent.children)
 
+    @staticmethod
+    def _is_type_context_value_ref(node) -> bool:
+        current = node.parent
+        while current is not None:
+            if current.type in {"type_query", "nested_type_identifier"}:
+                return True
+            if (
+                current.type in _FUNCTION_SCOPE_NODES
+                or current.type == "statement_block"
+            ):
+                return False
+            current = current.parent
+        return False
+
     def _scan_value_refs(self, nodes) -> None:
         import_bindings = self._import_binding_names()
         for node in nodes:
             if (
-                self._in_dead_branch(node)
+                (
+                    self._in_dead_branch(node)
+                    and not self._is_type_context_value_ref(node)
+                )
                 or node.id in self._suppressed_export_ref_ids
                 or self._is_for_in_declaration_binding(node)
             ):
@@ -1319,7 +1467,7 @@ class TypeScriptCore:
         # analyzer also credits same-named methods on any class, since the
         # receiver type is unknown and dispatch may reach any of them.
         for node in nodes:
-            if self._in_dead_branch(node):
+            if self._in_dead_branch(node) and not self._is_type_context_value_ref(node):
                 continue
             name = self._get_text(node)
             if self._is_method_self_prop_ref(node, name):
@@ -1338,8 +1486,6 @@ class TypeScriptCore:
 
     def _scan_type_refs(self, nodes) -> None:
         for node in nodes:
-            if self._in_dead_branch(node):
-                continue
             parent = node.parent
             is_parent_name = (
                 parent is not None and parent.child_by_field_name("name") == node
@@ -1362,8 +1508,274 @@ class TypeScriptCore:
 
         self._scan_value_refs(c.get("ref", ()))
         self._scan_prop_refs(c.get("prop_ref", ()))
+        self._scan_subscript_refs()
+        self._scan_namespace_binding_refs()
         self._scan_type_refs(c.get("type_ref", ()))
         self._scan_default_parameter_refs()
+
+    def _namespace_import_locals(self) -> set[str]:
+        return {
+            raw.split(" as ", 1)[1].strip()
+            for statement in self.root_node.named_children
+            if statement.type == "import_statement"
+            for raw in self._extract_import_names_from_stmt(statement)
+            if raw.startswith("* as ") and raw.split(" as ", 1)[1].strip()
+        }
+
+    def _live_ref_names_if_dead_branches(self) -> set[str] | None:
+        if not self._collect_dead_branch_spans()[0]:
+            return None
+        return {
+            self._get_text(node)
+            for node in self._refs_captures.get("ref", ())
+            if not self._in_dead_branch(node)
+        }
+
+    def _emit_member_path_refs(self, root_name: str, members: set) -> None:
+        for path_tuple in sorted(members):
+            if not isinstance(path_tuple, tuple) or not path_tuple:
+                continue
+            prefix = root_name
+            for segment in path_tuple[:_MAX_QUALIFIED_DEPTH]:
+                prefix = f"{prefix}.{segment}"
+                self.refs.append((prefix, self.file_path))
+
+    def _emit_local_namespace_escape(self, prefix: str) -> None:
+        prefix_dot = f"{prefix}."
+        for defn in self.defs:
+            if (
+                not defn.is_exported
+                and defn.type in {"function", "class"}
+                and defn.name.startswith(prefix_dot)
+            ):
+                self.refs.append((defn.name, self.file_path))
+
+    def _emit_namespace_import_member_paths(self, members) -> None:
+        for path_tuple in sorted(members):
+            if isinstance(path_tuple, tuple) and len(path_tuple) >= 2:
+                self._emit_member_path_refs(path_tuple[0], {path_tuple[1:]})
+
+    def _scan_imported_namespace_refs(
+        self, reads: dict, live_names: set[str] | None
+    ) -> None:
+        for local, origin in self._import_original_names().items():
+            if live_names is not None and local not in live_names:
+                continue
+            members = reads.get(local)
+            if members:
+                self._emit_member_path_refs(origin, members)
+        for ns_local in self._namespace_import_locals():
+            if live_names is not None and ns_local not in live_names:
+                continue
+            members = reads.get(ns_local)
+            if members:
+                self._emit_namespace_import_member_paths(members)
+
+    def _scan_local_namespace_refs(
+        self, reads: dict, live_names: set[str] | None
+    ) -> None:
+        for ns_name in self._local_namespace_names:
+            if live_names is not None and ns_name not in live_names:
+                continue
+            members = reads.get(ns_name)
+            if members is None:
+                self._emit_local_namespace_escape(ns_name)
+                continue
+            if not members:
+                continue
+            self._emit_member_path_refs(ns_name, members)
+            for path_tuple in sorted(members):
+                if isinstance(path_tuple, tuple) and path_tuple:
+                    full = f"{ns_name}.{'.'.join(path_tuple[:_MAX_QUALIFIED_DEPTH])}"
+                    self._emit_local_namespace_escape(full)
+
+    def _scan_namespace_binding_refs(self) -> None:
+        if (
+            not self._import_original_names()
+            and not self._namespace_import_locals()
+            and not self._local_namespace_names
+        ):
+            return
+        reads = self._binding_member_reads()
+        live_names = self._live_ref_names_if_dead_branches()
+        self._scan_imported_namespace_refs(reads, live_names)
+        self._scan_local_namespace_refs(reads, live_names)
+
+    def _record_scope_const_binding(
+        self,
+        scopes: dict[int, dict[str, str | None]],
+        owner_id: int,
+        name: str,
+        value: str | None,
+    ) -> None:
+        bucket = scopes.setdefault(owner_id, {})
+        bucket[name] = None if name in bucket else value
+
+    def _record_declarator_const_binding(
+        self,
+        scopes: dict[int, dict[str, str | None]],
+        node,
+        block_id: int,
+        func_id: int,
+    ) -> None:
+        parent = node.parent
+        is_const = bool(
+            parent is not None
+            and parent.type == "lexical_declaration"
+            and any(c.type == "const" for c in parent.children)
+        )
+        owner_id = (
+            func_id
+            if parent is not None and parent.type == "variable_declaration"
+            else block_id
+        )
+        pattern = node.child_by_field_name("name")
+        val_node = node.child_by_field_name("value")
+        literal = (
+            self._static_string_literal(val_node)
+            if is_const and pattern is not None and pattern.type == "identifier"
+            else None
+        )
+        for ident in _pattern_bound_identifiers(pattern):
+            self._record_scope_const_binding(
+                scopes, owner_id, self._get_text(ident), literal
+            )
+
+    def _record_non_const_scope_pattern(
+        self, scopes: dict[int, dict[str, str | None]], scope_id: int, pattern
+    ) -> None:
+        for ident in _pattern_bound_identifiers(pattern):
+            self._record_scope_const_binding(scopes, scope_id, self._get_text(ident), None)
+
+    def _record_scope_node_bindings(
+        self,
+        scopes: dict[int, dict[str, str | None]],
+        node,
+        scope_ids: tuple[int, int, int],
+    ) -> None:
+        block_id, next_block, func_id = scope_ids
+        if node.type == "variable_declarator":
+            self._record_declarator_const_binding(scopes, node, block_id, func_id)
+            return
+        if node.type in _FUNCTION_SCOPE_NODES:
+            params = node.child_by_field_name("parameters") or node.child_by_field_name(
+                "parameter"
+            )
+            self._record_non_const_scope_pattern(scopes, next_block, params)
+            return
+        if node.type == "catch_clause":
+            self._record_non_const_scope_pattern(
+                scopes, next_block, node.child_by_field_name("parameter")
+            )
+            return
+        if node.type == "for_in_statement":
+            self._record_non_const_scope_pattern(
+                scopes, next_block, node.child_by_field_name("left")
+            )
+
+    def _build_const_string_scopes(self) -> dict[int, dict[str, str | None]]:
+        if self._const_string_scopes is not None:
+            return self._const_string_scopes
+        scopes: dict[int, dict[str, str | None]] = {}
+        if self.root_node is None:
+            self._const_string_scopes = scopes
+            return scopes
+        stack: list[tuple[Node, int, int]] = [
+            (self.root_node, self.root_node.id, self.root_node.id)
+        ]
+        while stack:
+            node, block_id, func_id = stack.pop()
+            next_block = node.id if node.type in _CONST_SCOPE_NODES else block_id
+            next_func = node.id if node.type in _FUNCTION_SCOPE_NODES else func_id
+            self._record_scope_node_bindings(
+                scopes, node, (block_id, next_block, func_id)
+            )
+            stack.extend(
+                (child, next_block, next_func)
+                for child in reversed(node.named_children)
+            )
+        self._const_string_scopes = scopes
+        return scopes
+
+    def _resolve_static_string_const(self, ident_node) -> str | None:
+        if ident_node is None or ident_node.type != "identifier":
+            return None
+        name = self._get_text(ident_node)
+        scopes = self._build_const_string_scopes()
+        current = ident_node.parent
+        while current is not None:
+            if current.type in _CONST_SCOPE_NODES:
+                bucket = scopes.get(current.id)
+                if bucket is not None and name in bucket:
+                    return bucket[name]
+            current = current.parent
+        return None
+
+    def _static_subscript_string(self, index_node) -> str | None:
+        unwrapped = _unwrap_parens(index_node)
+        if unwrapped is None:
+            return None
+        literal = self._static_string_literal(unwrapped)
+        if literal is not None:
+            return literal
+        if unwrapped.type == "identifier":
+            return self._resolve_static_string_const(unwrapped)
+        return None
+
+    def _static_subscript_ident(self, sub_node) -> str | None:
+        raw = self._static_subscript_string(sub_node.child_by_field_name("index"))
+        if raw is not None and _JS_IDENT_RE.fullmatch(raw):
+            return raw
+        return None
+
+    def _is_method_self_subscript_ref(self, sub_node, key: str) -> bool:
+        return self._is_method_self_access(
+            sub_node, sub_node.child_by_field_name("object"), key
+        )
+
+    def _emit_static_subscript_ref(self, sub_node, raw_key: str) -> None:
+        if not _JS_IDENT_RE.fullmatch(raw_key):
+            return
+        if self._is_method_self_subscript_ref(sub_node, raw_key):
+            return
+        if self._is_self_ref(sub_node, raw_key):
+            self.refs.append((f"~method.{raw_key}", self.file_path))
+            return
+        self.refs.append((raw_key, self.file_path))
+        self.refs.append((f"~.{raw_key}", self.file_path))
+        _depth, qualified = self._resolve_member_chain(sub_node)
+        if qualified is not None:
+            self.refs.append((qualified, self.file_path))
+
+    def _skip_subscript_ref(self, sub_node) -> bool:
+        if _member_write_target(sub_node):
+            return True
+        return self._in_dead_branch(sub_node) and not self._is_type_context_value_ref(
+            sub_node
+        )
+
+    def _scan_subscript_refs(self) -> None:
+        if self.root_node is None or b"[" not in self.source:
+            return
+        subscripts = self._run_batch("refs_subscript", _SUBSCRIPT_REFS_PATTERN).get(
+            "subscript", ()
+        )
+        has_computed_call = False
+        for sub_node in subscripts:
+            if self._skip_subscript_ref(sub_node):
+                continue
+            index_node = sub_node.child_by_field_name("index")
+            if index_node is None:
+                continue
+            raw_key = self._static_subscript_string(index_node)
+            if raw_key is not None:
+                self._emit_static_subscript_ref(sub_node, raw_key)
+            elif not _is_static_number_literal(index_node) and _is_call_callee(
+                sub_node
+            ):
+                has_computed_call = True
+        if has_computed_call:
+            self.refs.append(("~.<computed_call>", self.file_path))
 
     def _import_original_names(self) -> dict[str, str]:
         if self._import_origins is not None:
@@ -1382,47 +1794,111 @@ class TypeScriptCore:
         self._import_origins = mapping
         return mapping
 
-    def _resolve_qualified_root(self, root_node, parts: list[str]) -> str | None:
+    def _resolve_root_prefix(self, root_node) -> tuple[int, str | None]:
         if root_node is None or root_node.type != "identifier":
-            return None
+            return _MAX_QUALIFIED_DEPTH + 1, None
         root_name = self._get_text(root_node)
         origin = self._import_original_names().get(root_name)
         if origin is None and root_name not in self._top_level_defs:
-            return None
-        parts.append(origin or root_name)
-        return ".".join(reversed(parts))
+            return _MAX_QUALIFIED_DEPTH + 1, None
+        return 0, origin or root_name
+
+    @staticmethod
+    def _finalize_chain_cache(
+        cache: dict[int, tuple[int, str | None]],
+        pending: list[tuple[Node, str]],
+        base_depth: int,
+        base_prefix: str | None,
+    ) -> tuple[int, str | None]:
+        depth = base_depth
+        prefix = base_prefix
+        for node, segment in reversed(pending):
+            depth += 1
+            prefix = (
+                f"{prefix}.{segment}"
+                if prefix is not None and depth <= _MAX_QUALIFIED_DEPTH
+                else None
+            )
+            cache[node.id] = (depth, prefix)
+        return depth, prefix
+
+    def _step_member_chain(self, current) -> tuple[str | None, Node | None]:
+        if current.type == "member_expression":
+            prop = current.child_by_field_name("property")
+            if prop is None or prop.type != "property_identifier":
+                return None, None
+            return self._get_text(prop), current.child_by_field_name("object")
+        if current.type == "subscript_expression":
+            key = self._static_subscript_ident(current)
+            return (key, current.child_by_field_name("object")) if key else (None, None)
+        return None, None
+
+    def _resolve_member_chain(self, expr_node) -> tuple[int, str | None]:
+        current = expr_node
+        pending: list[tuple[Node, str]] = []
+        base_depth = _MAX_QUALIFIED_DEPTH + 1
+        base_prefix: str | None = None
+        while current is not None:
+            cached = self._member_chain_cache.get(current.id)
+            if cached is not None:
+                base_depth, base_prefix = cached
+                break
+            if current.type in {"member_expression", "subscript_expression"}:
+                segment, next_node = self._step_member_chain(current)
+                if segment is None:
+                    self._member_chain_cache[current.id] = (base_depth, None)
+                    break
+                pending.append((current, segment))
+                current = next_node
+                continue
+            if current.id not in self._local_value_reads:
+                base_depth, base_prefix = self._resolve_root_prefix(current)
+            self._member_chain_cache[current.id] = (base_depth, base_prefix)
+            break
+        return self._finalize_chain_cache(
+            self._member_chain_cache, pending, base_depth, base_prefix
+        )
 
     def _qualified_member_ref(self, prop_node, prop_name: str) -> str | None:
         member = prop_node.parent
         if member is None or member.type != "member_expression":
             return None
-        parts = [prop_name]
-        current = member.child_by_field_name("object")
-        while current is not None and current.type == "member_expression":
-            prop = current.child_by_field_name("property")
-            if prop is None or prop.type != "property_identifier":
-                return None
-            parts.append(self._get_text(prop))
-            current = current.child_by_field_name("object")
-        if current is not None and current.id in self._local_value_reads:
-            return None
-        return self._resolve_qualified_root(current, parts)
+        _depth, qualified = self._resolve_member_chain(member)
+        return qualified
+
+    def _step_type_chain(self, current) -> tuple[str | None, Node | None]:
+        field = "name" if current.type == "nested_type_identifier" else "property"
+        next_field = "module" if current.type == "nested_type_identifier" else "object"
+        tail = current.child_by_field_name(field)
+        if tail is None:
+            return None, None
+        return self._get_text(tail), current.child_by_field_name(next_field)
 
     def _qualified_type_ref(self, nested_type_node) -> str | None:
-        parts: list[str] = []
         current = nested_type_node
-        while current is not None and current.type in {
-            "nested_type_identifier",
-            "nested_identifier",
-        }:
-            field = "name" if current.type == "nested_type_identifier" else "property"
-            next_field = "module" if current.type == "nested_type_identifier" else "object"
-            tail = current.child_by_field_name(field)
-            if tail is None:
-                return None
-            parts.append(self._get_text(tail))
-            current = current.child_by_field_name(next_field)
-        return self._resolve_qualified_root(current, parts)
+        pending: list[tuple[Node, str]] = []
+        base_depth = _MAX_QUALIFIED_DEPTH + 1
+        base_prefix: str | None = None
+        while current is not None:
+            cached = self._type_chain_cache.get(current.id)
+            if cached is not None:
+                base_depth, base_prefix = cached
+                break
+            if current.type in {"nested_type_identifier", "nested_identifier"}:
+                segment, next_node = self._step_type_chain(current)
+                if segment is None:
+                    self._type_chain_cache[current.id] = (base_depth, None)
+                    break
+                pending.append((current, segment))
+                current = next_node
+                continue
+            base_depth, base_prefix = self._resolve_root_prefix(current)
+            self._type_chain_cache[current.id] = (base_depth, base_prefix)
+            break
+        _depth, qualified = self._finalize_chain_cache(
+            self._type_chain_cache, pending, base_depth, base_prefix
+        )
+        return qualified
 
     def _import_require_locals(self, clause) -> list[str]:
         return [
@@ -1721,11 +2197,25 @@ class TypeScriptCore:
         )
         return self._get_text(ns_name), tagged
 
-    def _enclosing_exported_namespace_path(self, node) -> tuple[str | None, bool]:
-        """Return ``('Ns.Inner', tagged)`` if ``node`` is exported inside a namespace."""
+    @staticmethod
+    def _namespace_export_statement(node):
         declaration = node.parent
+        if (
+            declaration is not None
+            and declaration.type == "variable_declarator"
+            and declaration.parent is not None
+            and declaration.parent.type in {"lexical_declaration", "variable_declaration"}
+        ):
+            declaration = declaration.parent
         export_stmt = declaration.parent if declaration is not None else None
         if export_stmt is None or export_stmt.type != "export_statement":
+            return None
+        return export_stmt
+
+    def _enclosing_exported_namespace_path(self, node) -> tuple[str | None, bool]:
+        """Return ``('Ns.Inner', tagged)`` if ``node`` is exported inside a namespace."""
+        export_stmt = self._namespace_export_statement(node)
+        if export_stmt is None:
             return None, False
         parts: list[str] = []
         tagged = False
@@ -1754,7 +2244,7 @@ class TypeScriptCore:
         if node.parent is not None and node.parent.type == "method_definition":
             from .ts_private_members import has_ts_private_modifier
 
-            decorated_method = _method_has_runtime_decorator(node.parent, self.source)
+            decorated_method = _method_has_decorator(node.parent)
             is_ts_private = has_ts_private_modifier(node.parent, self.source)
         class_name = self._find_containing_class(node)
         qualified_name = f"{class_name}.{name}" if class_name else name
@@ -1831,12 +2321,19 @@ class TypeScriptCore:
 
         is_ambient = self._is_ambient_declaration(node)
         d = Definition(name, type_name, self.file_path, node.start_point[0] + 1)
+        d.decl_span = (node.start_byte, node.end_byte)
         if is_ts_private:
             d.is_private_member = True
         else:
+            export_stmt = self._enclosing_export_statement(node)
             d.is_exported = (
-                self._is_exported(node) or self._is_declaration_file or is_ambient
+                export_stmt is not None or self._is_declaration_file or is_ambient
             )
+            if export_stmt is not None and type_name != "method":
+                if any(child.type == "default" for child in export_stmt.children):
+                    d.exported_names.add("default")
+                else:
+                    d.exported_names.add(d.simple_name)
         self._apply_def_signals(
             d, node, is_ambient=is_ambient, extra_signal=extra_signal
         )
@@ -2056,22 +2553,25 @@ class TypeScriptCore:
             ancestor = ancestor.parent
         return False
 
-    def _is_exported(self, node) -> bool:
+    def _enclosing_export_statement(self, node):
         try:
             current = node.parent
             for _ in range(4):
                 if current is None:
                     break
                 if "export" in current.type:
-                    return not self._inside_namespace_body(current)
+                    return None if self._inside_namespace_body(current) else current
                 # A function body is a scope boundary: a helper declared
                 # inside an exported function is not exported itself.
                 if current.type == "statement_block":
-                    return False
+                    return None
                 current = current.parent
         except Exception:
             pass
-        return False
+        return None
+
+    def _is_exported(self, node) -> bool:
+        return self._enclosing_export_statement(node) is not None
 
     def _is_ambient_declaration(self, node) -> bool:
         current = node.parent
@@ -2140,6 +2640,7 @@ class TypeScriptCore:
             name = self._get_text(node)
             line = node.start_point[0] + 1
             d = Definition(name, "import", self.file_path, line)
+            d.decl_span = (node.start_byte, node.end_byte)
             if node.id in unread:
                 d.confidence_factors.append("unread_named_test_import")
             self.defs.append(d)
@@ -2170,6 +2671,7 @@ class TypeScriptCore:
             name = self._get_text(alias_node)
             line = alias_node.start_point[0] + 1
             d = Definition(name, "import", self.file_path, line)
+            d.decl_span = (alias_node.start_byte, alias_node.end_byte)
             self.defs.append(d)
             self.imports.append(
                 {"name": name, "file": str(self.file_path), "line": line}
@@ -2178,17 +2680,8 @@ class TypeScriptCore:
     def _scan_raw_imports(self, sources, references) -> None:
         self.raw_imports: list[dict] = []
         self._raw_import_seen: set[tuple] = set()
-        from .namespace_references import namespace_member_reads
-
         import_reads = (
-            namespace_member_reads(
-                self.root_node,
-                self.source,
-                include_named_imports=True,
-                member_paths=True,
-            )
-            if sources.get("import_src")
-            else {}
+            self._binding_member_reads() if sources.get("import_src") else {}
         )
         reexport_refs: dict[int, list[tuple[int, str]]] = {}
         import_bindings = self._import_binding_names()
@@ -2279,6 +2772,7 @@ class TypeScriptCore:
                             selected_names.extend(sorted(members))
                     raw_import["names"] = selected_names
                 paths = []
+                escaped_exports = []
                 for name in names:
                     original, _, alias = name.partition(" as ")
                     local = alias or original
@@ -2298,8 +2792,12 @@ class TypeScriptCore:
                             )
                         else:
                             paths.append((exported,))
+                            if members is None and local in import_reads:
+                                escaped_exports.append(exported)
                 if paths:
                     raw_import["export_paths"] = paths
+                if escaped_exports:
+                    raw_import["escaped_exports"] = escaped_exports
                 self.raw_imports.append(raw_import)
 
         for src_node in sources.get("import_require_src", []):
@@ -2388,6 +2886,19 @@ class TypeScriptCore:
                 local_value_reads=self._local_value_reads,
             )
         return self._namespace_reads
+
+    def _binding_member_reads(self):
+        if self._binding_reads is None:
+            from .namespace_references import namespace_member_reads
+
+            self._binding_reads = namespace_member_reads(
+                self.root_node,
+                self.source,
+                include_named_imports=True,
+                include_local_namespaces=True,
+                member_paths=True,
+            )
+        return self._binding_reads
 
     def _module_export_name(self, node) -> str:
         # ModuleExportName accepts quoted identifiers. Preserve arbitrary
@@ -3096,21 +3607,129 @@ class TypeScriptCore:
         literal = self._static_string_literal(arg_node)
         return [literal] if literal else []
 
+    def _step_url_member_wrapper(self, current, parent):
+        if (
+            parent.type != "member_expression"
+            or parent.child_by_field_name("object") != current
+        ):
+            return None
+        prop = parent.child_by_field_name("property")
+        prop_name = self._get_text(prop) if prop is not None else ""
+        if prop_name in {"href", "pathname"}:
+            return parent
+        outer = parent.parent
+        if (
+            prop_name == "toString"
+            and outer is not None
+            and outer.type == "call_expression"
+            and outer.child_by_field_name("function") == parent
+        ):
+            return outer
+        return None
+
+    def _unwrap_url_expr_to_call_arg(self, new_node):
+        current = new_node
+        while current.parent is not None:
+            parent = current.parent
+            if parent.type in _CALL_CALLEE_WRAPPERS:
+                current = parent
+                continue
+            stepped = self._step_url_member_wrapper(current, parent)
+            if stepped is None:
+                break
+            current = stepped
+        return current
+
+    def _is_worker_constructor(self, constructor) -> bool:
+        if constructor is None:
+            return False
+        if constructor.type == "identifier":
+            return self._get_text(constructor) in _WORKER_CONSTRUCTORS
+        if constructor.type != "member_expression":
+            return False
+        obj = constructor.child_by_field_name("object")
+        prop = constructor.child_by_field_name("property")
+        return (
+            obj is not None
+            and prop is not None
+            and obj.type == "identifier"
+            and self._get_text(obj) in _URL_GLOBAL_OWNERS
+            and self._get_text(prop) in _WORKER_CONSTRUCTORS
+        )
+
+    def _member_leaf_name(self, node) -> str:
+        if node.type == "member_expression":
+            prop = node.child_by_field_name("property")
+            return self._get_text(prop) if prop is not None else ""
+        return self._get_text(node) if node.type == "identifier" else ""
+
+    def _is_worker_loader_call(self, callee) -> bool:
+        if callee is None:
+            return False
+        if callee.type == "identifier":
+            return self._get_text(callee) == "importScripts"
+        if callee.type != "member_expression":
+            return False
+        prop = callee.child_by_field_name("property")
+        obj = callee.child_by_field_name("object")
+        if prop is None or obj is None:
+            return False
+        prop_name = self._get_text(prop)
+        owner_name = self._member_leaf_name(obj)
+        if prop_name == "importScripts":
+            return obj.type == "identifier" and owner_name in _URL_GLOBAL_OWNERS
+        if prop_name == "register":
+            return owner_name == "serviceWorker"
+        return prop_name == "addModule" and owner_name in _WORKLET_OWNERS
+
+    def _classify_url_call_owner(self, owner, is_first: bool) -> str:
+        if owner.type == "call_expression":
+            callee = owner.child_by_field_name("function")
+            if is_first and callee is not None and callee.type == "import":
+                return "dynamic_import"
+            return "worker_loader" if self._is_worker_loader_call(callee) else "url_asset"
+        if is_first and owner.type == "new_expression":
+            if self._is_worker_constructor(owner.child_by_field_name("constructor")):
+                return "worker_loader"
+        return "url_asset"
+
+    def _new_url_enclosing_context(self, new_node) -> tuple[str, Node | None]:
+        arg_expr = self._unwrap_url_expr_to_call_arg(new_node)
+        args_node = arg_expr.parent
+        owner = args_node.parent if args_node and args_node.type == "arguments" else None
+        if owner is None:
+            return "url_asset", None
+        kind = self._classify_url_call_owner(
+            owner, first_call_argument(args_node) == arg_expr
+        )
+        return kind, (owner if kind != "url_asset" else None)
+
     def _scan_dynamic_raw_imports(self) -> None:
         if not self.root_node:
             return
 
         for node in self._iter_nodes(self.root_node):
-            if self._in_dead_branch(node):
+            if self._in_dead_branch(node) and not _inside_type_context(node):
                 continue
             if node.type == "new_expression":
                 url_source = self._new_url_import_source(node)
                 if url_source:
-                    self._append_raw_import(
-                        url_source,
-                        node.start_point[0] + 1,
-                        consume_all_exports=True,
-                    )
+                    context_kind, enclosing = self._new_url_enclosing_context(node)
+                    if context_kind == "dynamic_import":
+                        self._append_raw_import(
+                            url_source,
+                            node.start_point[0] + 1,
+                            consume_all_exports=True,
+                            call_node=enclosing,
+                            import_kind="dynamic",
+                        )
+                    else:
+                        self._append_raw_import(
+                            url_source,
+                            node.start_point[0] + 1,
+                            consume_all_exports=False,
+                            names=[],
+                        )
                 continue
             if node.type == "lookup_type" and len(node.named_children) == 2:
                 query, literal = node.named_children

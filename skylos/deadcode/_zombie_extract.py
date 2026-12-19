@@ -18,6 +18,7 @@ from skylos.deadcode._zombie_py import (
 )
 
 _TS_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"})
+_TS_DECL_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
 
 __all__ = ["ExtractedProject", "ProdSymbol", "extract_project_for_zombies"]
 
@@ -70,13 +71,22 @@ def extract_project_for_zombies(
     """Extract production symbols, call tokens, and test references across languages."""
     out = ExtractedProject()
     _extract_py_group(
-        [p for p in files if p.suffix in {".py", ".pyw"}], project_root, out
+        [p for p in files if p.suffix.lower() in {".py", ".pyw"}], project_root, out
     )
     for p in files:
-        if p.suffix == ".go":
+        if p.suffix.lower() == ".go":
             extract_go_file(p, project_root, out)
-    _extract_ts_group([p for p in files if p.suffix in _TS_SUFFIXES], project_root, out)
+    _extract_ts_group(
+        [
+            p
+            for p in files
+            if p.suffix.lower() in _TS_SUFFIXES
+            and not p.name.lower().endswith(_TS_DECL_SUFFIXES)
+        ],
+        project_root,
+        out,
+    )
     _extract_rs_group(
-        [p for p in files if p.suffix == ".rs"], project_root, out, rust_project
+        [p for p in files if p.suffix.lower() == ".rs"], project_root, out, rust_project
     )
     return out

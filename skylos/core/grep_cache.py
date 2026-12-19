@@ -15,7 +15,7 @@ CACHE_DIR = ".skylos/cache"
 CACHE_FILE = "grep_results.json"
 MAX_ENTRIES = 10_000
 MAX_RESULT_CHARS = 5 * 1024 * 1024
-HASH_BYTES = 8192
+HASH_BYTES = 64 * 1024
 
 
 def file_content_hash(file_path: str | Path) -> str:
@@ -28,7 +28,8 @@ def file_content_hash(file_path: str | Path) -> str:
         with open(
             path, "rb"
         ) as f:  # skylos: ignore[SKY-D215] analyzer hashes discovered files
-            h.update(f.read(HASH_BYTES))
+            while chunk := f.read(HASH_BYTES):
+                h.update(chunk)
         return h.hexdigest()[:16]
     except (OSError, IOError):
         return ""
@@ -118,8 +119,19 @@ def _make_key(
     full_name: str,
     finding_type: str,
     content_hash: str,
+    *,
+    file_path: str = "",
+    line: int | str | None = None,
+    scope: str = "",
 ) -> str:
-    return f"{strategy}:{simple_name}:{full_name}:{finding_type}:{content_hash}"
+    key = f"{strategy}:{simple_name}:{full_name}:{finding_type}:{content_hash}"
+    if file_path:
+        key += f":file:{file_path}"
+    if line not in (None, ""):
+        key += f":line:{line}"
+    if scope:
+        key += f":scope:{scope}"
+    return key
 
 
 class GrepCache:
@@ -134,6 +146,11 @@ class GrepCache:
     def repository_fingerprint(self) -> str | None:
         with self._lock:
             return self._repository_fingerprint
+
+    @property
+    def repository_root(self) -> Path | None:
+        with self._lock:
+            return self._fingerprint_root
 
     def bind_repository(self, project_root: str | Path) -> str | None:
         try:
@@ -244,8 +261,18 @@ class GrepCache:
         simple_name = finding.get("simple_name", finding.get("name", ""))
         full_name = finding.get("full_name", "")
         finding_type = finding.get("type", "")
+        file_path = str(finding.get("file", "") or "")
+        line = finding.get("line")
 
-        key = _make_key(strategy, simple_name, full_name, finding_type, content_hash)
+        key = _make_key(
+            strategy,
+            simple_name,
+            full_name,
+            finding_type,
+            content_hash,
+            file_path=file_path,
+            line=line,
+        )
         cached = self.get(key)
         if cached is not None:
             return cached

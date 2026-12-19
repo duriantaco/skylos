@@ -96,7 +96,7 @@ _INSTALLED_BIN_SCRIPT = re.compile(
 )
 
 _BUNDLER_HINT = re.compile(
-    rb"webpack|rollup|rolldown|react-scripts|rspack|parcel|\bvite\b|esbuild"
+    rb"webpack|rollup|rolldown|react-scripts|rspack|parcel|\bvite\b"
 )
 
 
@@ -142,11 +142,20 @@ def _started_file(cwd: str, script: str) -> str | None:
     """``node tools/seed`` or ``node dist/seed.js`` resolved back to source."""
     if not _is_started_script_candidate(script):
         return None
-    from .resolve import _resolve_path_target
+    from .bundler_entries import built_output_source
+    from .resolve import (
+        _first_existing_candidate,
+        _resolve_speculative_path_target,
+        _reverse_map_via_tsconfig,
+    )
 
-    source = _source_file(_resolve_path_target(cwd, script))
-    if source:
-        return source
+    proven = _reverse_map_via_tsconfig(cwd, script)
+    if proven:
+        if source := _source_file(_first_existing_candidate(proven)):
+            return source
+    if bundler_source := _source_file(built_output_source(cwd, script)):
+        return bundler_source
+
     candidates = [
         script,
         *(script + suffix for suffix in _SOURCE_SUFFIXES),
@@ -155,7 +164,7 @@ def _started_file(cwd: str, script: str) -> str | None:
     for name in candidates:
         if source := _source_file(_existing(cwd, name)):
             return source
-    return None
+    return _source_file(_resolve_speculative_path_target(cwd, script))
 
 
 def _installed_binary(script: str | None) -> str | None:
@@ -484,26 +493,37 @@ def collect_script_inputs(package_roots, project_root: str | None) -> ScriptInpu
 
 # --- Bundler entries in build scripts -------------------------------------
 
-_ENTRY_KEYS = frozenset({"entry", "input", "entryPoints"})
+_ENTRY_KEYS = frozenset({"entry", "input"})
+_FUNC_NODE_TYPES = frozenset(
+    {"arrow_function", "function_expression", "function", "function_declaration"}
+)
+_MAX_BUNDLER_AST_NODES = 100_000
 
 
-def _object_string_values(source: bytes, node, depth: int) -> list[str]:
+def _object_string_values(
+    source: bytes, node, depth: int, *, allow_esbuild_in_out: bool = False
+) -> list[str]:
     pairs = [
-        (_key_name(source, child.child_by_field_name("key")), child.child_by_field_name("value"))
+        (
+            _key_name(source, child.child_by_field_name("key")),
+            child.child_by_field_name("value"),
+        )
         for child in node.named_children
         if child.type == "pair"
     ]
     keys = {key for key, _ in pairs if key is not None}
-    selected = (val for key, val in pairs if keys != {"in", "out"} or key == "in")
+    selected = (
+        val
+        for key, val in pairs
+        if not allow_esbuild_in_out or keys != {"in", "out"} or key == "in"
+    )
     values: list[str] = []
     for val in selected:
         values.extend(_string_values(source, val, depth + 1))
     return values
 
 
-def _string_values(source: bytes, node, depth: int = 0) -> list[str]:
-    if node is None or depth > 3:
-        return []
+def _string_literal_value(source: bytes, node) -> list[str]:
     if node.type == "string":
         parts = [
             source[child.start_byte : child.end_byte].decode("utf-8", "replace")
@@ -511,19 +531,34 @@ def _string_values(source: bytes, node, depth: int = 0) -> list[str]:
             if child.type in {"string_fragment", "escape_sequence"}
         ]
         return ["".join(parts)]
-    if node.type == "template_string":
-        if any(child.type == "template_substitution" for child in node.children):
-            return []
-        text = source[node.start_byte : node.end_byte].decode("utf-8", "replace")
-        return [text.strip("`")]
+    if any(child.type == "template_substitution" for child in node.children):
+        return []
+    text = source[node.start_byte : node.end_byte].decode("utf-8", "replace")
+    return [text.strip("`")]
+
+
+def _string_values(
+    source: bytes, node, depth: int = 0, *, allow_esbuild_in_out: bool = False
+) -> list[str]:
+    if node is None or depth > 3:
+        return []
+    if node.type in {"string", "template_string"}:
+        return _string_literal_value(source, node)
     if node.type == "array":
         return [
             item
             for child in node.named_children
-            for item in _string_values(source, child, depth + 1)
+            for item in _string_values(
+                source,
+                child,
+                depth + 1,
+                allow_esbuild_in_out=allow_esbuild_in_out,
+            )
         ]
     if node.type == "object":
-        return _object_string_values(source, node, depth)
+        return _object_string_values(
+            source, node, depth, allow_esbuild_in_out=allow_esbuild_in_out
+        )
     return []
 
 
@@ -538,33 +573,216 @@ def _key_name(source: bytes, node) -> str | None:
     return None
 
 
+def _unwrap_parens(node):
+    while node is not None and node.type in {
+        "parenthesized_expression",
+        "as_expression",
+        "satisfies_expression",
+        "non_null_expression",
+    }:
+        node = node.named_children[0] if node.named_children else None
+    return node
+
+
+def _node_text(source: bytes, node) -> str:
+    return source[node.start_byte : node.end_byte].decode("utf-8", "replace")
+
+
+def _collect_decl_functions(source: bytes, stmt, functions: dict[str, object]) -> None:
+    for decl in stmt.named_children:
+        if decl.type != "variable_declarator":
+            continue
+        name_node = decl.child_by_field_name("name")
+        val_node = _unwrap_parens(decl.child_by_field_name("value"))
+        if name_node is None or name_node.type != "identifier":
+            continue
+        if val_node is not None and val_node.type in _FUNC_NODE_TYPES:
+            functions[_node_text(source, name_node)] = val_node
+
+
+def _collect_top_level_functions(source: bytes, root) -> dict[str, object]:
+    functions: dict[str, object] = {}
+    for stmt in root.named_children:
+        if stmt.type == "function_declaration":
+            name_node = stmt.child_by_field_name("name")
+            if name_node is not None:
+                functions[_node_text(source, name_node)] = stmt
+        elif stmt.type in {"lexical_declaration", "variable_declaration"}:
+            _collect_decl_functions(source, stmt, functions)
+    return functions
+
+
+def _non_function_declarators(stmt) -> list:
+    roots: list = []
+    for decl in stmt.named_children:
+        if decl.type != "variable_declarator":
+            continue
+        val_node = _unwrap_parens(decl.child_by_field_name("value"))
+        if val_node is not None and val_node.type not in _FUNC_NODE_TYPES:
+            roots.append(decl)
+    return roots
+
+
+def _top_level_reachable_roots(root) -> list:
+    roots: list = []
+    for stmt in root.named_children:
+        if stmt.type == "function_declaration":
+            continue
+        if stmt.type in {"lexical_declaration", "variable_declaration"}:
+            roots.extend(_non_function_declarators(stmt))
+            continue
+        roots.append(stmt)
+    return roots
+
+
+def _is_module_exports_rhs(source: bytes, node) -> bool:
+    parent = node.parent
+    if parent is None or parent.type != "assignment_expression":
+        return False
+    if parent.child_by_field_name("right") != node:
+        return False
+    left = parent.child_by_field_name("left")
+    if left is None:
+        return False
+    return _node_text(source, left).replace(" ", "") in {
+        "module.exports",
+        "exports.default",
+    }
+
+
+def _should_descend_into_function(source: bytes, node) -> bool:
+    parent = node.parent
+    if parent is None:
+        return False
+    if parent.type in {"export_statement", "arguments", "parenthesized_expression"}:
+        if parent.type == "parenthesized_expression":
+            return _should_descend_into_function(source, parent)
+        return True
+    if parent.type == "call_expression" and parent.child_by_field_name("function") == node:
+        return True
+    return _is_module_exports_rhs(source, node)
+
+
+def _enqueue_called_function(
+    source: bytes,
+    node,
+    top_funcs: dict[str, object],
+    visited_funcs: set[tuple[int, int]],
+    stack: list,
+) -> None:
+    callee = _unwrap_parens(node.child_by_field_name("function"))
+    if callee is None or callee.type != "identifier":
+        return
+    target_fn = top_funcs.get(_node_text(source, callee))
+    if target_fn is None:
+        return
+    fn_key = (target_fn.start_byte, target_fn.end_byte)
+    if fn_key in visited_funcs:
+        return
+    visited_funcs.add(fn_key)
+    body = target_fn.child_by_field_name("body")
+    if body is not None:
+        stack.append(body)
+
+
+def _iter_reachable_bundler_nodes(source: bytes, root):
+    top_funcs = _collect_top_level_functions(source, root)
+    visited_funcs: set[tuple[int, int]] = set()
+    stack = list(reversed(_top_level_reachable_roots(root)))
+    steps = 0
+    while stack and steps < _MAX_BUNDLER_AST_NODES:
+        node = stack.pop()
+        steps += 1
+        yield node
+        if node.type == "call_expression":
+            _enqueue_called_function(source, node, top_funcs, visited_funcs, stack)
+        for child in reversed(node.named_children):
+            if child.type in _FUNC_NODE_TYPES and not _should_descend_into_function(
+                source, child
+            ):
+                continue
+            stack.append(child)
+
+
+def _entry_value_node(source: bytes, node, keys: frozenset[str] = _ENTRY_KEYS):
+    if node.type == "pair":
+        key = _key_name(source, node.child_by_field_name("key"))
+        if key in keys:
+            return key, node.child_by_field_name("value")
+        return None
+    if node.type == "assignment_expression":
+        left = node.child_by_field_name("left")
+        if left is not None and left.type == "member_expression":
+            key = _key_name(source, left.child_by_field_name("property"))
+            if key in keys:
+                return key, node.child_by_field_name("right")
+    return None
+
+
+_ESBUILD_ENTRY_KEY = "entryPoints"
+_ESBUILD_HINT = re.compile(rb"\besbuild\b")
+
+
 @lru_cache(maxsize=1024)
-def _bundler_entry_strings(path: str, mtime_ns: int, size: int) -> tuple:
-    """String values of ``entry``/``input`` keys and ``x.entry = ...``."""
+def _bundler_entry_strings(
+    path: str, mtime_ns: int, size: int, include_esbuild: bool = False
+) -> tuple:
+    """String values of ``entry``/``input`` keys in reachable bundler code.
+
+    ``include_esbuild`` also reads esbuild ``entryPoints``; callers use it only
+    when the dedicated esbuild analysis could not prove the script complete.
+    """
     if size > _MAX_BUNDLER_SCRIPT_BYTES:
         return ()
-    from .analysis import _iter_ts_nodes, _load_entry_config_ast
+    from .analysis import _load_entry_config_ast
 
     source, root = _load_entry_config_ast(path)
-    if source is None or root is None or not _BUNDLER_HINT.search(source):
+    if source is None or root is None:
         return ()
+    has_hint = bool(_BUNDLER_HINT.search(source)) or (
+        include_esbuild and bool(_ESBUILD_HINT.search(source))
+    )
+    if not has_hint:
+        return ()
+    keys = _ENTRY_KEYS | {_ESBUILD_ENTRY_KEY} if include_esbuild else _ENTRY_KEYS
     values = []
-    for node in _iter_ts_nodes(root):
-        if node.type == "pair":
-            if _key_name(source, node.child_by_field_name("key")) in _ENTRY_KEYS:
-                values.extend(_string_values(source, node.child_by_field_name("value")))
-        elif node.type == "assignment_expression":
-            left = node.child_by_field_name("left")
-            if left is not None and left.type == "member_expression":
-                prop = left.child_by_field_name("property")
-                if _key_name(source, prop) in _ENTRY_KEYS:
-                    values.extend(
-                        _string_values(source, node.child_by_field_name("right"))
-                    )
+    for node in _iter_reachable_bundler_nodes(source, root):
+        found = _entry_value_node(source, node, keys)
+        if found is not None:
+            key, value_node = found
+            values.extend(
+                _string_values(
+                    source, value_node, allow_esbuild_in_out=key == _ESBUILD_ENTRY_KEY
+                )
+            )
     return tuple(dict.fromkeys(value for value in values if value))
 
 
-def bundler_script_entries(script: str, cwd: str, ts_files: set[str]) -> set[str]:
+def _is_entry_path_candidate(value: str) -> bool:
+    if "*" in value or "://" in value or "\n" in value:
+        return False
+    return (
+        value.startswith((".", "/"))
+        or "/" in value
+        or value.endswith(_SOURCE_SUFFIXES)
+    )
+
+
+def _resolve_script_entry(
+    value: str, script_dir: str, cwd: str, ts_files: set[str]
+) -> str | None:
+    from .resolve import _resolve_path_target
+
+    for base in (script_dir, cwd):
+        resolved = _resolve_path_target(base, value)
+        if resolved and os.path.realpath(resolved) in ts_files:
+            return os.path.realpath(resolved)
+    return None
+
+
+def bundler_script_entries(
+    script: str, cwd: str, ts_files: set[str], *, include_esbuild: bool = False
+) -> set[str]:
     """Analysed files a build script hands to webpack/rollup as entries.
 
     ``config.entry = "../packages/app/index-node"`` in a script that a
@@ -572,27 +790,19 @@ def bundler_script_entries(script: str, cwd: str, ts_files: set[str]) -> set[str
     and the folder the command runs in, the way bundlers resolve an entry
     against their context.
     """
-    from .resolve import _resolve_path_target
-
     try:
         stat = os.stat(script)
     except OSError:
         return set()
+    script_dir = os.path.dirname(script)
     found = set()
-    for value in _bundler_entry_strings(script, stat.st_mtime_ns, stat.st_size):
-        if "*" in value or "://" in value or "\n" in value:
+    for value in _bundler_entry_strings(
+        script, stat.st_mtime_ns, stat.st_size, include_esbuild
+    ):
+        if not _is_entry_path_candidate(value):
             continue
-        if (
-            not value.startswith((".", "/"))
-            and "/" not in value
-            and not value.endswith(_SOURCE_SUFFIXES)
-        ):
-            continue  # A bare name is a package, not a project file.
-        for base in (os.path.dirname(script), cwd):
-            resolved = _resolve_path_target(base, value)
-            if resolved and os.path.realpath(resolved) in ts_files:
-                found.add(os.path.realpath(resolved))
-                break
+        if resolved := _resolve_script_entry(value, script_dir, cwd, ts_files):
+            found.add(resolved)
     return found
 
 
@@ -601,6 +811,7 @@ def bundler_script_entries(script: str, cwd: str, ts_files: set[str]) -> set[str
 _TS_SUFFIXES = (".ts", ".tsx", ".mts", ".cts")
 _JS_SUFFIXES = (".js", ".jsx", ".mjs", ".cjs")
 _MAX_EXTENDS_DEPTH = 8
+_MAX_EXTENDS_STEPS = 256
 
 
 @dataclass
@@ -705,6 +916,10 @@ def _apply_tsconfig_extends(
     directory: str,
     config_dir: str,
     depth: int,
+    *,
+    seen: set[str],
+    memo: dict[tuple[str, str], TsconfigProject | None],
+    budget: list[int],
 ) -> bool:
     from .resolve import _resolve_extends_path
 
@@ -714,12 +929,19 @@ def _apply_tsconfig_extends(
     if not isinstance(parents, list) or not all(isinstance(p, str) for p in parents):
         return False
     for parent in parents:
+        if budget[0] >= _MAX_EXTENDS_STEPS:
+            return False
         parent_path = _resolve_extends_path(directory, parent)
         if parent_path is None:
             project.options_complete = False  # An uninstalled shared base.
             continue
         inherited = read_tsconfig_project(
-            parent_path, depth + 1, _config_dir=config_dir
+            parent_path,
+            depth + 1,
+            _config_dir=config_dir,
+            _seen=seen,
+            _memo=memo,
+            _budget=budget,
         )
         if inherited is None:
             return False
@@ -761,21 +983,26 @@ def _collect_tsconfig_references(data: dict, directory: str) -> list[str]:
     return found
 
 
-def read_tsconfig_project(
-    path: str, _depth: int = 0, *, _config_dir: str | None = None
+def _populate_tsconfig_project(
+    path: str,
+    data: dict,
+    directory: str,
+    config_dir: str,
+    depth: int,
+    next_seen: set[str],
+    shared_memo: dict[tuple[str, str], TsconfigProject | None],
+    shared_budget: list[int],
 ) -> TsconfigProject | None:
-    from .workspace import _load_jsonc
-
-    if _depth > _MAX_EXTENDS_DEPTH:
-        return None
-    data = _load_jsonc(Path(path))
-    if not data:
-        return None
-    directory = os.path.dirname(path)
-    config_dir = _config_dir if _config_dir is not None else (directory or ".")
     project = TsconfigProject(path)
     if not _apply_tsconfig_extends(
-        project, data.get("extends"), directory, config_dir, _depth
+        project,
+        data.get("extends"),
+        directory,
+        config_dir,
+        depth,
+        seen=next_seen,
+        memo=shared_memo,
+        budget=shared_budget,
     ):
         return None
     options = data.get("compilerOptions", {})
@@ -786,10 +1013,67 @@ def read_tsconfig_project(
         return None
     project.references.extend(_collect_tsconfig_references(data, directory))
     if project.include is None and project.files is None:
-        # TypeScript's default: every source under the config's folder.
         project.include = [os.path.join(directory, "**", "*")]
         project.local_include = list(project.include)
     return project
+
+
+def _read_tsconfig_project_inner(
+    path: str,
+    depth: int,
+    config_dir: str,
+    seen: set[str],
+    memo: dict[tuple[str, str], TsconfigProject | None],
+    budget: list[int],
+) -> TsconfigProject | None:
+    from .workspace import _load_jsonc
+
+    real_path = os.path.realpath(path)
+    if real_path in seen or budget[0] >= _MAX_EXTENDS_STEPS:
+        return None
+    cache_key = (real_path, config_dir)
+    if cache_key in memo:
+        return memo[cache_key]
+
+    budget[0] += 1
+    data = _load_jsonc(Path(path))
+    if not data:
+        return None
+    project = _populate_tsconfig_project(
+        path,
+        data,
+        os.path.dirname(path),
+        config_dir,
+        depth,
+        seen | {real_path},
+        memo,
+        budget,
+    )
+    if project is not None and budget[0] < _MAX_EXTENDS_STEPS:
+        memo[cache_key] = project
+    return project
+
+
+def read_tsconfig_project(
+    path: str,
+    _depth: int = 0,
+    *,
+    _config_dir: str | None = None,
+    _seen: set[str] | None = None,
+    _memo: dict[tuple[str, str], TsconfigProject | None] | None = None,
+    _budget: list[int] | None = None,
+) -> TsconfigProject | None:
+    if _depth > _MAX_EXTENDS_DEPTH:
+        return None
+    directory = os.path.dirname(path)
+    return _read_tsconfig_project_inner(
+        path,
+        _depth,
+        _config_dir if _config_dir is not None else (directory or "."),
+        set() if _seen is None else _seen,
+        {} if _memo is None else _memo,
+        [0] if _budget is None else _budget,
+    )
 
 
 @lru_cache(maxsize=4096)

@@ -4,6 +4,7 @@ import json
 import os
 import posixpath
 import re
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from pathlib import Path
@@ -47,8 +48,11 @@ _TSCONFIG_OUTPUT_NAMES = (
     "tsconfig.cjs.json",
     "tsconfig.lib.json",
 )
-_UNAMBIGUOUS_OUTPUT_DIRS = ("dist", "out", "build", "cjs", "esm")
+_SPECULATIVE_OUTPUT_DIRS = ("dist", "out", "build", "lib", "cjs", "esm")
 _NESTED_FORMAT_DIRS = ("esm", "cjs", "es", "umd", "browser", "node", "types")
+_MAX_TSCONFIG_EXTENDS_STEPS = 256
+_MAX_EXPORT_CONDITION_STEPS = 256
+_MAX_OUTPUT_SPECS_CACHE = 2048
 
 
 def _sanitize_module_specifier(source: str) -> str:
@@ -169,21 +173,27 @@ def _parse_tsconfig_paths(
     tsconfig_path: str,
 ) -> tuple[str | None, dict[str, list[str]]]:
     base, paths = _inherited_paths(tsconfig_path, set())
-    return base, paths
+    return base, (paths or {})
 
 
 def _load_tsconfig_step(
-    tsconfig_path: str, seen: set[str], config_dir: str | None
-) -> tuple[dict, str, str, set[str]] | None:
+    tsconfig_path: str,
+    seen: set[str],
+    config_dir: str | None,
+    budget: list[int],
+) -> tuple[dict, str, str, str, set[str]] | None:
+    if budget[0] >= _MAX_TSCONFIG_EXTENDS_STEPS:
+        return None
     real_path = os.path.realpath(tsconfig_path)
     if real_path in seen or len(seen) >= 16:
         return None
+    budget[0] += 1
     data = _load_jsonc(Path(tsconfig_path))
     if not data:
         return None
     tsconfig_dir = os.path.dirname(tsconfig_path)
     effective_config_dir = config_dir if config_dir is not None else (tsconfig_dir or ".")
-    return data, tsconfig_dir, effective_config_dir, seen | {real_path}
+    return data, real_path, tsconfig_dir, effective_config_dir, seen | {real_path}
 
 
 def _collect_tsconfig_paths(
@@ -203,45 +213,99 @@ def _collect_tsconfig_paths(
     }
 
 
-def _inherited_paths(
-    tsconfig_path: str, seen: set[str], *, config_dir: str | None = None
-) -> tuple[str | None, dict[str, list[str]]]:
-    """An explicit baseUrl is inherited. A default directory stays local."""
-    step = _load_tsconfig_step(tsconfig_path, seen, config_dir)
-    if step is None:
-        return None, {}
-    data, tsconfig_dir, effective_config_dir, next_seen = step
+def _tsconfig_cache_key(
+    tsconfig_path: str, config_dir: str | None
+) -> tuple[str, str, tuple[str, str]]:
+    real_path = os.path.realpath(tsconfig_path)
+    tsconfig_dir = os.path.dirname(tsconfig_path)
+    effective_config_dir = config_dir if config_dir is not None else (tsconfig_dir or ".")
+    return real_path, effective_config_dir, (real_path, effective_config_dir)
 
+
+def _inherit_parent_paths(
+    data: dict,
+    tsconfig_dir: str,
+    effective_config_dir: str,
+    next_seen: set[str],
+    shared_memo: dict[tuple[str, str], tuple[str | None, dict[str, list[str]] | None]],
+    shared_budget: list[int],
+) -> tuple[str | None, dict[str, list[str]] | None]:
     parent_base: str | None = None
-    parent_paths: dict[str, list[str]] = {}
+    parent_paths: dict[str, list[str]] | None = None
     for ext in _extends_entries(data):
+        if shared_budget[0] >= _MAX_TSCONFIG_EXTENDS_STEPS:
+            break
         ext_path = _resolve_extends_path(tsconfig_dir, ext)
         if not ext_path:
             continue
         ext_base, ext_paths = _inherited_paths(
-            ext_path, next_seen, config_dir=effective_config_dir
+            ext_path,
+            next_seen,
+            config_dir=effective_config_dir,
+            memo=shared_memo,
+            budget=shared_budget,
         )
         if ext_base is not None:
             parent_base = ext_base
-        parent_paths.update(ext_paths)
+        if ext_paths is not None:
+            parent_paths = ext_paths
+    return parent_base, parent_paths
 
+
+def _apply_own_paths(
+    data: dict,
+    tsconfig_dir: str,
+    effective_config_dir: str,
+    parent_base: str | None,
+    parent_paths: dict[str, list[str]] | None,
+) -> tuple[str | None, dict[str, list[str]] | None]:
     compiler_opts = data.get("compilerOptions")
     if not isinstance(compiler_opts, dict):
         return parent_base, parent_paths
-
     base_url = compiler_opts.get("baseUrl")
     base_url_abs = (
         _resolve_tsconfig_option_path(tsconfig_dir, base_url, effective_config_dir)
         if isinstance(base_url, str)
         else parent_base
     )
-    paths = dict(parent_paths)
-    paths.update(
-        _collect_tsconfig_paths(
+    if isinstance(compiler_opts.get("paths"), dict):
+        effective_paths: dict[str, list[str]] | None = _collect_tsconfig_paths(
             compiler_opts, base_url_abs or tsconfig_dir, effective_config_dir
         )
+        return base_url_abs, effective_paths
+    return base_url_abs, parent_paths
+
+
+def _inherited_paths(
+    tsconfig_path: str,
+    seen: set[str],
+    *,
+    config_dir: str | None = None,
+    memo: dict[tuple[str, str], tuple[str | None, dict[str, list[str]] | None]] | None = None,
+    budget: list[int] | None = None,
+) -> tuple[str | None, dict[str, list[str]] | None]:
+    """TypeScript 5.9 extends semantics: later `paths` replace earlier maps."""
+    shared_memo = {} if memo is None else memo
+    shared_budget = [0] if budget is None else budget
+    real_path, effective_config_dir, cache_key = _tsconfig_cache_key(
+        tsconfig_path, config_dir
     )
-    return base_url_abs, paths
+    if real_path not in seen and cache_key in shared_memo:
+        return shared_memo[cache_key]
+
+    step = _load_tsconfig_step(tsconfig_path, seen, effective_config_dir, shared_budget)
+    if step is None:
+        return None, None
+    data, _real, tsconfig_dir, effective_config_dir, next_seen = step
+    parent_base, parent_paths = _inherit_parent_paths(
+        data, tsconfig_dir, effective_config_dir, next_seen, shared_memo, shared_budget
+    )
+    result = _apply_own_paths(
+        data, tsconfig_dir, effective_config_dir, parent_base, parent_paths
+    )
+    if shared_budget[0] < _MAX_TSCONFIG_EXTENDS_STEPS:
+        shared_memo[cache_key] = result
+    return result
 
 
 def _resolve_tsconfig_dir_list(
@@ -257,30 +321,79 @@ def _resolve_tsconfig_dir_list(
 
 
 def _parse_tsconfig_root_dirs(
-    tsconfig_path: str, seen: set[str] | None = None, *, config_dir: str | None = None
+    tsconfig_path: str,
+    seen: set[str] | None = None,
+    *,
+    config_dir: str | None = None,
+    memo: dict[tuple[str, str], list[str] | None] | None = None,
+    budget: list[int] | None = None,
 ) -> list[str]:
-    step = _load_tsconfig_step(tsconfig_path, set() if seen is None else seen, config_dir)
+    result = _parse_tsconfig_root_dirs_opt(
+        tsconfig_path,
+        set() if seen is None else seen,
+        config_dir=config_dir,
+        memo={} if memo is None else memo,
+        budget=[0] if budget is None else budget,
+    )
+    return result or []
+
+
+def _inherit_parent_root_dirs(
+    data: dict,
+    tsconfig_dir: str,
+    effective_config_dir: str,
+    next_seen: set[str],
+    memo: dict[tuple[str, str], list[str] | None],
+    budget: list[int],
+) -> list[str] | None:
+    inherited: list[str] | None = None
+    for ext in _extends_entries(data):
+        if budget[0] >= _MAX_TSCONFIG_EXTENDS_STEPS:
+            break
+        ext_path = _resolve_extends_path(tsconfig_dir, ext)
+        if not ext_path:
+            continue
+        parent_dirs = _parse_tsconfig_root_dirs_opt(
+            ext_path,
+            next_seen,
+            config_dir=effective_config_dir,
+            memo=memo,
+            budget=budget,
+        )
+        if parent_dirs is not None:
+            inherited = parent_dirs
+    return inherited
+
+
+def _parse_tsconfig_root_dirs_opt(
+    tsconfig_path: str,
+    seen: set[str],
+    *,
+    config_dir: str | None,
+    memo: dict[tuple[str, str], list[str] | None],
+    budget: list[int],
+) -> list[str] | None:
+    real_path, effective_config_dir, cache_key = _tsconfig_cache_key(
+        tsconfig_path, config_dir
+    )
+    if real_path not in seen and cache_key in memo:
+        return memo[cache_key]
+
+    step = _load_tsconfig_step(tsconfig_path, seen, effective_config_dir, budget)
     if step is None:
-        return []
-    data, tsconfig_dir, effective_config_dir, next_seen = step
+        return None
+    data, _real, tsconfig_dir, effective_config_dir, next_seen = step
 
     compiler_opts = data.get("compilerOptions")
-    own = _resolve_tsconfig_dir_list(
-        compiler_opts.get("rootDirs") if isinstance(compiler_opts, dict) else None,
-        tsconfig_dir,
-        effective_config_dir,
-    )
-    if own is not None:
-        return own
-
-    inherited: list[str] = []
-    for ext in _extends_entries(data):
-        if ext_path := _resolve_extends_path(tsconfig_dir, ext):
-            if parent_dirs := _parse_tsconfig_root_dirs(
-                ext_path, next_seen, config_dir=effective_config_dir
-            ):
-                inherited = parent_dirs
-    return inherited
+    raw_dirs = compiler_opts.get("rootDirs") if isinstance(compiler_opts, dict) else None
+    result = _resolve_tsconfig_dir_list(raw_dirs, tsconfig_dir, effective_config_dir)
+    if result is None:
+        result = _inherit_parent_root_dirs(
+            data, tsconfig_dir, effective_config_dir, next_seen, memo, budget
+        )
+    if budget[0] < _MAX_TSCONFIG_EXTENDS_STEPS:
+        memo[cache_key] = result
+    return result
 
 
 def _resolve_optional_dir_option(
@@ -296,42 +409,234 @@ def _resolve_optional_dir_option(
     return fallback
 
 
+@dataclass(frozen=True)
+class _TsconfigOutputSpec:
+    out_dir: str | None
+    decl_dir: str | None
+    root_dir: str | None
+    tsconfig_dir: str
+    no_emit: bool | None
+    has_out_file: bool | None
+    emits_declarations: bool | None
+    files: tuple[str, ...] | None
+    include: tuple[str, ...] | None
+    exclude: tuple[str, ...] | None
+
+
+def _resolve_abs_glob_pattern(
+    tsconfig_dir: str, pattern: str, effective_config_dir: str
+) -> str:
+    resolved = _resolve_tsconfig_option_path(tsconfig_dir, pattern, effective_config_dir)
+    posix = resolved.replace(os.sep, "/")
+    static_parts: list[str] = []
+    rest_parts: list[str] = []
+    found_glob = False
+    for part in posix.split("/"):
+        if not found_glob and not any(ch in part for ch in "*?"):
+            static_parts.append(part)
+        else:
+            found_glob = True
+            rest_parts.append(part)
+    prefix = "/".join(static_parts)
+    if prefix and os.path.exists(prefix):
+        prefix = os.path.realpath(prefix).replace(os.sep, "/")
+    if rest_parts:
+        joined = f"{prefix}/{'/'.join(rest_parts)}" if prefix else "/".join(rest_parts)
+        return joined
+    return prefix
+
+
+def _resolve_selection_option(
+    data: dict,
+    key: str,
+    tsconfig_dir: str,
+    effective_config_dir: str,
+    fallback: tuple[str, ...] | None,
+) -> tuple[str, ...] | None:
+    if key not in data:
+        return fallback
+    raw = data.get(key)
+    if not isinstance(raw, list):
+        return fallback
+    if key == "files":
+        return tuple(
+            os.path.realpath(
+                _resolve_tsconfig_option_path(tsconfig_dir, item, effective_config_dir)
+            )
+            for item in raw
+            if isinstance(item, str) and item
+        )
+    return tuple(
+        _resolve_abs_glob_pattern(tsconfig_dir, item, effective_config_dir)
+        for item in raw
+        if isinstance(item, str) and item
+    )
+
+
+def _record_missing_extends_candidates(
+    tsconfig_dir: str, ext: str, deps: set[str]
+) -> None:
+    if not ext or (not os.path.isabs(ext) and not ext.startswith(".")):
+        return
+    base = ext if os.path.isabs(ext) else os.path.normpath(os.path.join(tsconfig_dir, ext))
+    deps.add(base)
+    if not ext.endswith(".json"):
+        deps.add(base + ".json")
+
+
+def _pick_opt(new_val, old_val):
+    return old_val if new_val is None else new_val
+
+
+def _coalesce_output_spec(
+    state: _TsconfigOutputSpec, parent: _TsconfigOutputSpec, tsconfig_dir: str
+) -> _TsconfigOutputSpec:
+    return _TsconfigOutputSpec(
+        out_dir=_pick_opt(parent.out_dir, state.out_dir),
+        decl_dir=_pick_opt(parent.decl_dir, state.decl_dir),
+        root_dir=_pick_opt(parent.root_dir, state.root_dir),
+        tsconfig_dir=tsconfig_dir,
+        no_emit=_pick_opt(parent.no_emit, state.no_emit),
+        has_out_file=_pick_opt(parent.has_out_file, state.has_out_file),
+        emits_declarations=_pick_opt(
+            parent.emits_declarations, state.emits_declarations
+        ),
+        files=_pick_opt(parent.files, state.files),
+        include=_pick_opt(parent.include, state.include),
+        exclude=_pick_opt(parent.exclude, state.exclude),
+    )
+
+
+def _merge_output_spec_parents(
+    data: dict,
+    tsconfig_dir: str,
+    effective_config_dir: str,
+    next_seen: set[str],
+    shared_memo: dict[tuple[str, str], _TsconfigOutputSpec | None],
+    shared_budget: list[int],
+    deps: set[str] | None,
+) -> _TsconfigOutputSpec:
+    state = _TsconfigOutputSpec(
+        None, None, None, tsconfig_dir, None, None, None, None, None, None
+    )
+    for ext in _extends_entries(data):
+        if shared_budget[0] >= _MAX_TSCONFIG_EXTENDS_STEPS:
+            break
+        ext_path = _resolve_extends_path(tsconfig_dir, ext)
+        if not ext_path:
+            if deps is not None:
+                _record_missing_extends_candidates(tsconfig_dir, ext, deps)
+            continue
+        parent = _parse_tsconfig_output_spec(
+            ext_path,
+            next_seen,
+            config_dir=effective_config_dir,
+            memo=shared_memo,
+            budget=shared_budget,
+            deps=deps,
+        )
+        if parent is not None:
+            state = _coalesce_output_spec(state, parent, tsconfig_dir)
+    return state
+
+
+def _apply_output_spec_own(
+    state: _TsconfigOutputSpec,
+    data: dict,
+    tsconfig_dir: str,
+    effective_config_dir: str,
+) -> _TsconfigOutputSpec:
+    compiler_opts = data.get("compilerOptions")
+    out_dir, decl_dir, root_dir = state.out_dir, state.decl_dir, state.root_dir
+    no_emit = state.no_emit
+    has_out_file = state.has_out_file
+    emits_declarations = state.emits_declarations
+    if isinstance(compiler_opts, dict):
+        out_dir = _resolve_optional_dir_option(
+            compiler_opts, "outDir", tsconfig_dir, effective_config_dir, out_dir
+        )
+        decl_dir = _resolve_optional_dir_option(
+            compiler_opts, "declarationDir", tsconfig_dir, effective_config_dir, decl_dir
+        )
+        root_dir = _resolve_optional_dir_option(
+            compiler_opts, "rootDir", tsconfig_dir, effective_config_dir, root_dir
+        )
+        if "noEmit" in compiler_opts:
+            no_emit = compiler_opts.get("noEmit") is True
+        if "outFile" in compiler_opts:
+            has_out_file = bool(compiler_opts.get("outFile"))
+        decl_keys = ("declaration", "composite", "emitDeclarationOnly")
+        if any(key in compiler_opts for key in decl_keys):
+            emits_declarations = any(compiler_opts.get(key) is True for key in decl_keys)
+    return _TsconfigOutputSpec(
+        out_dir=out_dir,
+        decl_dir=decl_dir,
+        root_dir=root_dir,
+        tsconfig_dir=tsconfig_dir,
+        no_emit=no_emit,
+        has_out_file=has_out_file,
+        emits_declarations=emits_declarations,
+        files=_resolve_selection_option(
+            data, "files", tsconfig_dir, effective_config_dir, state.files
+        ),
+        include=_resolve_selection_option(
+            data, "include", tsconfig_dir, effective_config_dir, state.include
+        ),
+        exclude=_resolve_selection_option(
+            data, "exclude", tsconfig_dir, effective_config_dir, state.exclude
+        ),
+    )
+
+
+def _parse_tsconfig_output_spec(
+    tsconfig_path: str,
+    seen: set[str] | None = None,
+    *,
+    config_dir: str | None = None,
+    memo: dict[tuple[str, str], _TsconfigOutputSpec | None] | None = None,
+    budget: list[int] | None = None,
+    deps: set[str] | None = None,
+) -> _TsconfigOutputSpec | None:
+    shared_memo = {} if memo is None else memo
+    shared_budget = [0] if budget is None else budget
+    shared_seen = set() if seen is None else seen
+    real_path, effective_config_dir, cache_key = _tsconfig_cache_key(
+        tsconfig_path, config_dir
+    )
+    if deps is not None:
+        deps.add(real_path)
+    if real_path not in shared_seen and cache_key in shared_memo:
+        return shared_memo[cache_key]
+
+    step = _load_tsconfig_step(
+        tsconfig_path, shared_seen, effective_config_dir, shared_budget
+    )
+    if step is None:
+        return None
+    data, _real, tsconfig_dir, effective_config_dir, next_seen = step
+
+    parent_state = _merge_output_spec_parents(
+        data,
+        tsconfig_dir,
+        effective_config_dir,
+        next_seen,
+        shared_memo,
+        shared_budget,
+        deps,
+    )
+    spec = _apply_output_spec_own(parent_state, data, tsconfig_dir, effective_config_dir)
+    if shared_budget[0] < _MAX_TSCONFIG_EXTENDS_STEPS:
+        shared_memo[cache_key] = spec
+    return spec
+
+
 def _parse_tsconfig_output_dirs(
     tsconfig_path: str, seen: set[str] | None = None, *, config_dir: str | None = None
 ) -> tuple[str | None, str | None, str | None]:
-    step = _load_tsconfig_step(tsconfig_path, set() if seen is None else seen, config_dir)
-    if step is None:
+    spec = _parse_tsconfig_output_spec(tsconfig_path, seen, config_dir=config_dir)
+    if spec is None:
         return None, None, None
-    data, tsconfig_dir, effective_config_dir, next_seen = step
-
-    out_dir: str | None = None
-    decl_dir: str | None = None
-    root_dir: str | None = None
-    for ext in _extends_entries(data):
-        ext_path = _resolve_extends_path(tsconfig_dir, ext)
-        if not ext_path:
-            continue
-        p_out, p_decl, p_root = _parse_tsconfig_output_dirs(
-            ext_path, next_seen, config_dir=effective_config_dir
-        )
-        out_dir = p_out if p_out is not None else out_dir
-        decl_dir = p_decl if p_decl is not None else decl_dir
-        root_dir = p_root if p_root is not None else root_dir
-
-    compiler_opts = data.get("compilerOptions")
-    if not isinstance(compiler_opts, dict):
-        return out_dir, decl_dir, root_dir
-    return (
-        _resolve_optional_dir_option(
-            compiler_opts, "outDir", tsconfig_dir, effective_config_dir, out_dir
-        ),
-        _resolve_optional_dir_option(
-            compiler_opts, "declarationDir", tsconfig_dir, effective_config_dir, decl_dir
-        ),
-        _resolve_optional_dir_option(
-            compiler_opts, "rootDir", tsconfig_dir, effective_config_dir, root_dir
-        ),
-    )
+    return spec.out_dir, spec.decl_dir, spec.root_dir
 
 
 def _parse_tsconfig_references(tsconfig_path: str) -> list[str]:
@@ -544,107 +849,226 @@ def _tsconfig_output_configs(base_dir: str) -> list[str]:
     return configs
 
 
-def _tsconfig_output_mappings(base_dir: str) -> tuple[tuple[str, str], ...]:
-    configs = _tsconfig_output_configs(base_dir)
+_OUTPUT_SPECS_CACHE: dict[
+    str,
+    tuple[
+        tuple[str, ...],
+        tuple[tuple[str, tuple[int, ...] | None], ...],
+        tuple[_TsconfigOutputSpec, ...],
+    ],
+] = {}
+
+
+def _file_stamp(path: str) -> tuple[int, ...] | None:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _tsconfig_output_specs(base_dir: str) -> tuple[_TsconfigOutputSpec, ...]:
+    configs = tuple(_tsconfig_output_configs(base_dir))
     if not configs:
         return ()
-    stamps: list[tuple[str, int, int]] = []
+    cached = _OUTPUT_SPECS_CACHE.get(base_dir)
+    if (
+        cached is not None
+        and cached[0] == configs
+        and all(_file_stamp(dep) == stamp for dep, stamp in cached[1])
+    ):
+        return cached[2]
+
+    deps: set[str] = set()
+    specs: list[_TsconfigOutputSpec] = []
     for config in configs:
-        try:
-            info = os.stat(config)
-            stamps.append((config, info.st_mtime_ns, info.st_size))
-        except OSError:
+        spec = _parse_tsconfig_output_spec(config, deps=deps)
+        if spec is not None:
+            specs.append(spec)
+    dep_stamps = tuple((dep, _file_stamp(dep)) for dep in sorted(deps))
+    result = tuple(specs)
+    if len(_OUTPUT_SPECS_CACHE) >= _MAX_OUTPUT_SPECS_CACHE:
+        _OUTPUT_SPECS_CACHE.clear()
+    _OUTPUT_SPECS_CACHE[base_dir] = (configs, dep_stamps, result)
+    return result
+
+
+def _spec_source_dirs(spec: _TsconfigOutputSpec) -> tuple[str, ...]:
+    if spec.root_dir is not None:
+        return (spec.root_dir,)
+    return (
+        os.path.normpath(os.path.join(spec.tsconfig_dir, "src")),
+        spec.tsconfig_dir,
+    )
+
+
+def _spec_output_mapping_pairs(spec: _TsconfigOutputSpec) -> list[tuple[str, str]]:
+    if spec.no_emit is True or spec.has_out_file is True:
+        return []
+    source_dirs = tuple(os.path.normpath(d) for d in _spec_source_dirs(spec))
+    pairs: list[tuple[str, str]] = []
+    for emitted_dir in (spec.out_dir, spec.decl_dir):
+        if not emitted_dir:
             continue
-    if not stamps:
-        return ()
-    return _cached_tsconfig_output_mappings(base_dir, tuple(stamps))
-
-
-@lru_cache(maxsize=2048)
-def _cached_tsconfig_output_mappings(
-    base_dir: str, stamps: tuple[tuple[str, int, int], ...]
-) -> tuple[tuple[str, str], ...]:
-    mappings: list[tuple[str, str]] = []
-    for config, _mtime, _size in stamps:
-        out_dir, decl_dir, root_dir = _parse_tsconfig_output_dirs(config)
-        tsconfig_dir = os.path.dirname(config)
-        source_dirs = (
-            (root_dir,)
-            if root_dir is not None
-            else (os.path.normpath(os.path.join(tsconfig_dir, "src")), tsconfig_dir)
+        emitted_norm = os.path.normpath(emitted_dir)
+        pairs.extend(
+            (emitted_norm, src_norm)
+            for src_norm in source_dirs
+            if emitted_norm != src_norm
         )
-        for emitted_dir in (out_dir, decl_dir):
-            if not emitted_dir:
-                continue
-            emitted_norm = os.path.normpath(emitted_dir)
-            for src_dir in source_dirs:
-                src_norm = os.path.normpath(src_dir)
-                if emitted_norm != src_norm:
-                    mappings.append((emitted_norm, src_norm))
+    return pairs
+
+
+def _tsconfig_output_mappings(base_dir: str) -> tuple[tuple[str, str], ...]:
+    mappings: list[tuple[str, str]] = []
+    for spec in _tsconfig_output_specs(base_dir):
+        mappings.extend(_spec_output_mapping_pairs(spec))
     return tuple(dict.fromkeys(mappings))
+
+
+def _is_path_within(real_path: str, real_dir: str) -> bool:
+    try:
+        return os.path.commonpath((real_path, real_dir)) == real_dir
+    except ValueError:
+        return False
+
+
+def _matches_abs_globs(real_path: str, patterns: tuple[str, ...]) -> bool:
+    text = real_path.replace(os.sep, "/")
+    for pattern in patterns:
+        norm = pattern.rstrip("/")
+        if text == norm or text.startswith(norm + "/"):
+            return True
+        if _include_pattern(pattern).fullmatch(text) is not None:
+            return True
+    return False
+
+
+def _spec_includes_source(spec: _TsconfigOutputSpec, candidate_file: str) -> bool:
+    real_candidate = os.path.realpath(candidate_file)
+    if "node_modules" in Path(real_candidate).parts:
+        return False
+    if spec.root_dir is not None and not _is_path_within(
+        real_candidate, os.path.realpath(spec.root_dir)
+    ):
+        return False
+    if spec.files is not None and real_candidate in spec.files:
+        return True
+    if spec.exclude and _matches_abs_globs(real_candidate, spec.exclude):
+        return False
+    if spec.include is not None:
+        return _matches_abs_globs(real_candidate, spec.include)
+    if spec.files is not None:
+        return False
+    return _is_path_within(real_candidate, os.path.realpath(spec.tsconfig_dir))
+
+
+def _spec_emitted_dirs(spec: _TsconfigOutputSpec, is_decl: bool) -> tuple[str, ...]:
+    if spec.no_emit is True or spec.has_out_file is True:
+        return ()
+    if is_decl:
+        if spec.emits_declarations is not True and spec.decl_dir is None:
+            return ()
+        return tuple(d for d in (spec.decl_dir, spec.out_dir) if d)
+    return (spec.out_dir,) if spec.out_dir else ()
+
+
+def _map_emitted_target(
+    real_target: str, emitted_dir: str, src_dir: str
+) -> str | None:
+    real_emitted = os.path.realpath(emitted_dir)
+    if real_emitted == os.path.realpath(src_dir):
+        return None
+    if real_target == real_emitted:
+        return src_dir
+    prefix = real_emitted.rstrip(os.sep) + os.sep
+    if not real_target.startswith(prefix):
+        return None
+    rel = os.path.relpath(real_target, real_emitted)
+    return os.path.normpath(os.path.join(src_dir, rel))
+
+
+def _existing_included_variants(
+    spec: _TsconfigOutputSpec, mapped: str
+) -> list[str]:
+    found_list: list[str] = []
+    for variant in _package_target_variants(mapped, source_first=True):
+        found = _first_existing_candidate([variant])
+        if found is not None and _spec_includes_source(spec, found):
+            found_list.append(found)
+    return found_list
+
+
+def _reverse_map_spec_candidates(
+    spec: _TsconfigOutputSpec, real_target: str, is_decl: bool
+) -> list[str]:
+    emitted_dirs = _spec_emitted_dirs(spec, is_decl)
+    if not emitted_dirs:
+        return []
+    source_dirs = _spec_source_dirs(spec)
+    candidates: list[str] = []
+    for emitted_dir in emitted_dirs:
+        for src_dir in source_dirs:
+            mapped = _map_emitted_target(real_target, emitted_dir, src_dir)
+            if mapped is not None:
+                candidates.extend(_existing_included_variants(spec, mapped))
+    return candidates
 
 
 def _reverse_map_via_tsconfig(base_dir: str, target: str) -> list[str]:
     if not target or os.path.isabs(target):
         return []
-    abs_target = os.path.normpath(os.path.join(base_dir, target))
+    real_target = os.path.normpath(os.path.join(os.path.realpath(base_dir), target))
+    is_decl = target.endswith((".d.ts", ".d.mts", ".d.cts"))
     candidates: list[str] = []
-    for out_dir, root_dir in _tsconfig_output_mappings(base_dir):
-        prefix = out_dir.rstrip(os.sep) + os.sep
-        if abs_target == out_dir:
-            mapped = root_dir
-        elif abs_target.startswith(prefix):
-            rel = os.path.relpath(abs_target, out_dir)
-            mapped = os.path.normpath(os.path.join(root_dir, rel))
-        else:
-            continue
-        candidates.extend(_package_target_variants(mapped, source_first=True))
+    for spec in _tsconfig_output_specs(base_dir):
+        candidates.extend(_reverse_map_spec_candidates(spec, real_target, is_decl))
     return list(dict.fromkeys(candidates))
 
 
-def _output_dir_rewrites(parts: list[str], prefix: str) -> tuple[list[str], list[str]]:
+def _speculative_dir_rewrites(parts: list[str], prefix: str) -> list[str]:
     head = parts[0] if parts else ""
-    if head not in _UNAMBIGUOUS_OUTPUT_DIRS and head != "lib":
-        return [], []
+    if head not in _SPECULATIVE_OUTPUT_DIRS:
+        return []
     if len(parts) == 1:
-        return [prefix + "src"], []
+        return [prefix + "src"]
     rest = "/".join(parts[1:])
     nested_rest = (
         "/".join(parts[2:])
         if len(parts) >= 3 and parts[1] in _NESTED_FORMAT_DIRS
         else None
     )
-    if head in _UNAMBIGUOUS_OUTPUT_DIRS:
-        before = [prefix + "src/" + rest, prefix + rest]
-        if nested_rest is not None:
-            before.extend([prefix + "src/" + nested_rest, prefix + nested_rest])
-        return before, []
-    before = [prefix + "src/" + rest]
-    after = [prefix + rest]
+    rewrites = [prefix + "src/" + rest, prefix + rest]
     if nested_rest is not None:
-        before.append(prefix + "src/" + nested_rest)
-        after.insert(0, prefix + nested_rest)
-    return before, after
+        rewrites.extend([prefix + "src/" + nested_rest, prefix + nested_rest])
+    return rewrites
 
 
-def _candidate_package_targets(target: str) -> list[str]:
+def _literal_package_targets(target: str) -> list[str]:
     relative_target = posixpath.normpath(target.replace("/prod/", "/"))
     prefix = "./" if target.startswith("./") else ""
     base_target = prefix + relative_target
-    # Only a leading output directory is special: checkout and src/out
-    # are literal source directories, not names to rewrite.
-    before_literal, after_literal = _output_dir_rewrites(
-        relative_target.split("/"), prefix
-    )
-
     ordered: list[str] = []
-    for base in before_literal:
-        ordered.extend(_package_target_variants(base, source_first=True))
     for base in (base_target, target):
         ordered.extend(_package_target_variants(base))
-    for base in after_literal:
+    return list(dict.fromkeys(ordered))
+
+
+def _speculative_package_targets(target: str) -> list[str]:
+    relative_target = posixpath.normpath(target.replace("/prod/", "/"))
+    prefix = "./" if target.startswith("./") else ""
+    ordered: list[str] = []
+    for base in _speculative_dir_rewrites(relative_target.split("/"), prefix):
         ordered.extend(_package_target_variants(base, source_first=True))
     return list(dict.fromkeys(ordered))
+
+
+def _candidate_package_targets(target: str) -> list[str]:
+    return list(
+        dict.fromkeys(
+            [*_literal_package_targets(target), *_speculative_package_targets(target)]
+        )
+    )
 
 
 # Matching TypeScript sources and, separately, cross-format fallbacks.
@@ -693,6 +1117,22 @@ def _first_existing_candidate(resolved_bases: list[str]) -> str | None:
     return None
 
 
+def _resolve_literal_path_target(base_dir: str, target: str) -> str | None:
+    resolved_bases = [
+        os.path.normpath(os.path.join(base_dir, candidate_target))
+        for candidate_target in _literal_package_targets(target)
+    ]
+    return _first_existing_candidate(resolved_bases)
+
+
+def _resolve_speculative_path_target(base_dir: str, target: str) -> str | None:
+    resolved_bases = [
+        os.path.normpath(os.path.join(base_dir, candidate_target))
+        for candidate_target in _speculative_package_targets(target)
+    ]
+    return _first_existing_candidate(resolved_bases)
+
+
 def _resolve_path_target(base_dir: str, target: str) -> str | None:
     tsconfig_bases = _reverse_map_via_tsconfig(base_dir, target)
     if tsconfig_bases:
@@ -700,18 +1140,39 @@ def _resolve_path_target(base_dir: str, target: str) -> str | None:
         if found is not None:
             return found
 
-    resolved_bases = [
-        os.path.normpath(os.path.join(base_dir, candidate_target))
-        for candidate_target in _candidate_package_targets(target)
-    ]
-    return _first_existing_candidate(resolved_bases)
+    if literal := _resolve_literal_path_target(base_dir, target):
+        return literal
+
+    return _resolve_speculative_path_target(base_dir, target)
 
 
-def _resolve_directory_package_entry(directory: str) -> str | None:
+def _resolve_proven_or_path_target(base_dir: str, target: str) -> str | None:
+    tsconfig_bases = _reverse_map_via_tsconfig(base_dir, target)
+    if tsconfig_bases:
+        found = _first_existing_candidate(tsconfig_bases)
+        if found is not None:
+            return found
+
+    from .bundler_entries import built_output_source
+
+    if bundler_source := built_output_source(base_dir, target):
+        return bundler_source
+
+    if literal := _resolve_literal_path_target(base_dir, target):
+        return literal
+
+    return _resolve_speculative_path_target(base_dir, target)
+
+
+def _resolve_directory_package_entry(
+    directory: str, *, import_kind: str | None = None
+) -> str | None:
     pkg_json = os.path.join(directory, "package.json")
     if not os.path.isfile(pkg_json):
         return None
-    resolved, excluded = _resolve_package_exports_with_status(directory, None)
+    resolved, excluded = _resolve_package_exports_with_status(
+        directory, None, import_kind=import_kind
+    )
     if resolved is not None:
         return resolved
     if excluded:
@@ -720,19 +1181,16 @@ def _resolve_directory_package_entry(directory: str) -> str | None:
     for field in ("source", "module", "main", "types"):
         val = data.get(field)
         if isinstance(val, str) and val:
-            candidate = _resolve_path_target(directory, val)
-            if candidate is not None:
-                return candidate
-            from .bundler_entries import built_output_source
-
-            candidate = built_output_source(directory, val)
+            candidate = _resolve_proven_or_path_target(directory, val)
             if candidate is not None:
                 return candidate
     return None
 
 
-def _resolve_directory_entry(target: str) -> str | None:
-    pkg_entry = _resolve_directory_package_entry(target)
+def _resolve_directory_entry(
+    target: str, *, import_kind: str | None = None
+) -> str | None:
+    pkg_entry = _resolve_directory_package_entry(target, import_kind=import_kind)
     if pkg_entry is not None:
         return pkg_entry
     for ext in _SOURCE_EXTENSIONS:
@@ -742,7 +1200,7 @@ def _resolve_directory_entry(target: str) -> str | None:
     return None
 
 
-def _source_file(target: str) -> str | None:
+def _source_file(target: str, *, import_kind: str | None = None) -> str | None:
     """Resolve an alias to a file, including a TS source imported as emitted JS."""
     if target.endswith((".js", ".jsx", ".mjs", ".cjs")):
         for candidate in _package_target_variants(target):
@@ -754,38 +1212,32 @@ def _source_file(target: str) -> str | None:
         if os.path.isfile(target + ext):
             return target + ext
     if os.path.isdir(target):
-        return _resolve_directory_entry(target)
+        return _resolve_directory_entry(target, import_kind=import_kind)
     return None
 
 
-def _extract_package_target(entry) -> str | None:
-    if isinstance(entry, str):
-        return entry
-    if isinstance(entry, list):
-        for item in entry:
-            target = _extract_package_target(item)
-            if target:
-                return target
-    if isinstance(entry, dict):
-        for key in (
-            "import",
-            "default",
-            "require",
-            "node",
-            "browser",
-            "module",
-            "source",
-            "types",
-        ):
-            if key in entry:
-                target = _extract_package_target(entry[key])
-                if target:
-                    return target
-        for value in entry.values():
-            target = _extract_package_target(value)
-            if target:
-                return target
-    return None
+def _export_condition_sets(
+    import_kind: str | None,
+) -> tuple[frozenset[str], frozenset[str]]:
+    if import_kind == "require":
+        return (
+            frozenset({"node", "require", "module-sync", "default"}),
+            frozenset({"import", "browser"}),
+        )
+    if import_kind in {"import", "dynamic", "reexport"}:
+        return (
+            frozenset({"node", "import", "default"}),
+            frozenset({"require", "browser"}),
+        )
+    return (
+        frozenset({"node", "import", "default"}),
+        frozenset({"browser"}),
+    )
+
+
+def _extract_package_target(entry, *, import_kind: str | None = None) -> str | None:
+    targets = _package_targets(entry, import_kind=import_kind)
+    return targets[0] if targets else None
 
 
 def _match_single_wildcard(source: str, pattern: str) -> tuple[int, int, str] | None:
@@ -800,20 +1252,35 @@ def _match_single_wildcard(source: str, pattern: str) -> tuple[int, int, str] | 
     return len(prefix), len(pattern), source[len(prefix) : end]
 
 
-def _match_wildcard_targets(source: str, mapping: dict) -> tuple[list[str], bool]:
-    """Return ``(targets, excluded)`` for the longest-prefix matching wildcard."""
+def _match_wildcard_entry(
+    source: str, mapping: dict
+) -> tuple[str, object] | None:
     matches: list[tuple[int, int, str, object]] = []
     for pattern, target_entry in mapping.items():
         match = _match_single_wildcard(source, pattern)
         if match is not None:
             matches.append((*match, target_entry))
     if not matches:
-        return [], False
+        return None
     matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
     _, _, matched, target_entry = matches[0]
+    return matched, target_entry
+
+
+def _match_wildcard_targets(
+    source: str, mapping: dict, *, import_kind: str | None = None
+) -> tuple[list[str], bool]:
+    """Return ``(targets, excluded)`` for the longest-prefix matching wildcard."""
+    matched_entry = _match_wildcard_entry(source, mapping)
+    if matched_entry is None:
+        return [], False
+    matched, target_entry = matched_entry
     if target_entry is None:
         return [], True
-    return [target.replace("*", matched) for target in _package_targets(target_entry)], False
+    return [
+        target.replace("*", matched)
+        for target in _package_targets(target_entry, import_kind=import_kind)
+    ], False
 
 
 def _match_wildcard_map(source: str, mapping: dict) -> str | None:
@@ -823,62 +1290,215 @@ def _match_wildcard_map(source: str, mapping: dict) -> str | None:
     return targets[0]
 
 
-def _package_targets(entry) -> list[str]:
-    """Every target of an export entry, the preferred condition first."""
-    targets: list[str] = []
+def _condition_matches(
+    cond: object, active: frozenset[str] | None, disallowed: frozenset[str]
+) -> bool:
+    if not isinstance(cond, str) or cond in disallowed:
+        return False
+    return active is None or cond in active
 
-    def visit(value) -> None:
-        if isinstance(value, str):
-            if value not in targets:
-                targets.append(value)
-        elif isinstance(value, list):
-            for item in value:
-                visit(item)
-        elif isinstance(value, dict):
-            preferred = [
-                key
-                for key in (
-                    "import",
-                    "default",
-                    "require",
-                    "node",
-                    "browser",
-                    "module",
-                    "source",
-                    "types",
+
+def _collect_targets_from_dict(
+    mapping: dict,
+    targets: list[str],
+    *,
+    active: frozenset[str] | None,
+    disallowed: frozenset[str],
+    budget: list[int],
+) -> bool:
+    for cond, sub_value in mapping.items():
+        if not _condition_matches(cond, active, disallowed):
+            continue
+        if _collect_targets_in_order(
+            sub_value, targets, active=active, disallowed=disallowed, budget=budget
+        ):
+            return True
+        if cond == "default":
+            break
+    return False
+
+
+def _collect_targets_in_order(
+    value,
+    targets: list[str],
+    *,
+    active: frozenset[str] | None,
+    disallowed: frozenset[str],
+    budget: list[int],
+) -> bool:
+    """Return True if an explicit ``null`` exclusion stopped traversal."""
+    if budget[0] >= _MAX_EXPORT_CONDITION_STEPS:
+        return False
+    budget[0] += 1
+    if value is None:
+        return True
+    if isinstance(value, str):
+        if value not in targets:
+            targets.append(value)
+        return False
+    if isinstance(value, list):
+        for item in value:
+            if item is not None:
+                _collect_targets_in_order(
+                    item, targets, active=active, disallowed=disallowed, budget=budget
                 )
-                if key in value
-            ]
-            for key in [*preferred, *(key for key in value if key not in preferred)]:
-                visit(value[key])
+        return False
+    if isinstance(value, dict):
+        return _collect_targets_from_dict(
+            value, targets, active=active, disallowed=disallowed, budget=budget
+        )
+    return False
 
-    visit(entry)
+
+def _package_targets(entry, *, import_kind: str | None = None) -> list[str]:
+    """Targets of an export entry in JSON declaration order for ``import_kind``."""
+    active, disallowed = _export_condition_sets(import_kind)
+    targets: list[str] = []
+    budget = [0]
+    excluded = _collect_targets_in_order(
+        entry, targets, active=active, disallowed=frozenset(), budget=budget
+    )
+    if not excluded and not targets:
+        _collect_targets_in_order(
+            entry, targets, active=None, disallowed=disallowed, budget=budget
+        )
     return targets
+
+
+def _eval_conditional_list(
+    pkg_dir: str,
+    items: list,
+    *,
+    active: frozenset[str] | None,
+    disallowed: frozenset[str],
+    matched_star: str | None,
+    budget: list[int],
+) -> tuple[str | None, bool]:
+    for item in items:
+        if item is None:
+            continue
+        resolved, _excluded = _eval_conditional_entry(
+            pkg_dir,
+            item,
+            active=active,
+            disallowed=disallowed,
+            matched_star=matched_star,
+            budget=budget,
+        )
+        if resolved is not None:
+            return resolved, False
+    return None, False
+
+
+def _eval_conditional_dict(
+    pkg_dir: str,
+    mapping: dict,
+    *,
+    active: frozenset[str] | None,
+    disallowed: frozenset[str],
+    matched_star: str | None,
+    budget: list[int],
+) -> tuple[str | None, bool]:
+    for cond, sub_entry in mapping.items():
+        if not _condition_matches(cond, active, disallowed):
+            continue
+        resolved, excluded = _eval_conditional_entry(
+            pkg_dir,
+            sub_entry,
+            active=active,
+            disallowed=disallowed,
+            matched_star=matched_star,
+            budget=budget,
+        )
+        if excluded:
+            return None, True
+        if resolved is not None:
+            return resolved, False
+        if cond == "default":
+            break
+    return None, False
+
+
+def _eval_conditional_entry(
+    pkg_dir: str,
+    entry,
+    *,
+    active: frozenset[str] | None,
+    disallowed: frozenset[str],
+    matched_star: str | None,
+    budget: list[int],
+) -> tuple[str | None, bool]:
+    if budget[0] >= _MAX_EXPORT_CONDITION_STEPS:
+        return None, False
+    budget[0] += 1
+    if entry is None:
+        return None, True
+    if isinstance(entry, str):
+        target = entry.replace("*", matched_star) if matched_star is not None else entry
+        return _resolve_proven_or_path_target(pkg_dir, target), False
+    if isinstance(entry, list):
+        return _eval_conditional_list(
+            pkg_dir,
+            entry,
+            active=active,
+            disallowed=disallowed,
+            matched_star=matched_star,
+            budget=budget,
+        )
+    if isinstance(entry, dict):
+        return _eval_conditional_dict(
+            pkg_dir,
+            entry,
+            active=active,
+            disallowed=disallowed,
+            matched_star=matched_star,
+            budget=budget,
+        )
+    return None, False
 
 
 def _resolve_export_targets(pkg_dir: str, targets: list[str]) -> str | None:
     for target in targets:
-        resolved = _resolve_path_target(pkg_dir, target)
-        if resolved is not None:
-            return resolved
-    from .bundler_entries import built_output_source
-
-    for target in targets:
-        resolved = built_output_source(pkg_dir, target)
+        resolved = _resolve_proven_or_path_target(pkg_dir, target)
         if resolved is not None:
             return resolved
     return None
 
 
-def _resolve_export_entry(pkg_dir: str, entry) -> str | None:
-    """The first target of ``entry`` that names a project source.
+def _resolve_export_entry_with_status(
+    pkg_dir: str,
+    entry,
+    *,
+    import_kind: str | None = None,
+    matched_star: str | None = None,
+) -> tuple[str | None, bool]:
+    active, disallowed = _export_condition_sets(import_kind)
+    budget = [0]
+    resolved, excluded = _eval_conditional_entry(
+        pkg_dir,
+        entry,
+        active=active,
+        disallowed=frozenset(),
+        matched_star=matched_star,
+        budget=budget,
+    )
+    if excluded or resolved is not None:
+        return resolved, excluded
+    return _eval_conditional_entry(
+        pkg_dir,
+        entry,
+        active=None,
+        disallowed=disallowed,
+        matched_star=matched_star,
+        budget=budget,
+    )
 
-    A conditions-only object (no ``.`` key) is the ``.`` entry. Built
-    outputs (``./build/index.js``) map back to the bundler entry that emits
-    them; a custom source condition (``"@scope/source": "./src/index.ts"``)
-    names the source directly.
-    """
-    return _resolve_export_targets(pkg_dir, _package_targets(entry))
+
+def _resolve_export_entry(
+    pkg_dir: str, entry, *, import_kind: str | None = None
+) -> str | None:
+    """Resolve ``entry`` in JSON condition declaration order for ``import_kind``."""
+    return _resolve_export_entry_with_status(pkg_dir, entry, import_kind=import_kind)[0]
 
 
 def _is_condition_only_exports(exports: dict) -> bool:
@@ -888,7 +1508,10 @@ def _is_condition_only_exports(exports: dict) -> bool:
 
 
 def _resolve_package_exports_with_status(
-    pkg_dir: str, subpath: str | None = None
+    pkg_dir: str,
+    subpath: str | None = None,
+    *,
+    import_kind: str | None = None,
 ) -> tuple[str | None, bool]:
     exports = _read_json_file(os.path.join(pkg_dir, "package.json")).get("exports")
     if exports is None:
@@ -896,42 +1519,40 @@ def _resolve_package_exports_with_status(
 
     if not isinstance(exports, dict):
         return (
-            (_resolve_export_entry(pkg_dir, exports), False)
+            _resolve_export_entry_with_status(pkg_dir, exports, import_kind=import_kind)
             if subpath is None
             else (None, False)
         )
 
     if subpath is None and _is_condition_only_exports(exports):
-        return _resolve_export_entry(pkg_dir, exports), False
+        return _resolve_export_entry_with_status(
+            pkg_dir, exports, import_kind=import_kind
+        )
 
     export_key = f"./{subpath}" if subpath else "."
     if export_key in exports:
-        entry = exports[export_key]
-        return (
-            (None, True)
-            if entry is None
-            else (_resolve_export_entry(pkg_dir, entry), False)
+        return _resolve_export_entry_with_status(
+            pkg_dir, exports[export_key], import_kind=import_kind
         )
 
-    targets, excluded = _match_wildcard_targets(export_key, exports)
-    return (_resolve_export_targets(pkg_dir, targets), False) if targets else (None, excluded)
+    matched_entry = _match_wildcard_entry(export_key, exports)
+    if matched_entry is None:
+        return None, False
+    matched, target_entry = matched_entry
+    return _resolve_export_entry_with_status(
+        pkg_dir, target_entry, import_kind=import_kind, matched_star=matched
+    )
 
 
-def _resolve_package_exports(pkg_dir: str, subpath: str | None = None) -> str | None:
-    return _resolve_package_exports_with_status(pkg_dir, subpath)[0]
-
-
-def _read_package_imports_status(directory: str) -> tuple[str, dict | None]:
-    from .workspace import is_marker_manifest
-
-    pkg_json = os.path.join(directory, "package.json")
-    if not os.path.isfile(pkg_json):
-        return "missing", None
-    data = _read_json_file(pkg_json)
-    imports = data.get("imports")
-    if isinstance(imports, dict):
-        return "found", imports
-    return ("marker", None) if is_marker_manifest(data) else ("stop", None)
+def _resolve_package_exports(
+    pkg_dir: str,
+    subpath: str | None = None,
+    *,
+    import_kind: str | None = None,
+) -> str | None:
+    return _resolve_package_exports_with_status(
+        pkg_dir, subpath, import_kind=import_kind
+    )[0]
 
 
 def _ancestor_dirs(start_path: str, stop_real: str) -> list[str]:
@@ -951,18 +1572,23 @@ def _ancestor_dirs(start_path: str, stop_real: str) -> list[str]:
 def _find_package_dir_with_imports(
     start_path: str, stop_dir: str
 ) -> tuple[str, dict] | None:
+    """Per Node.js ``PACKAGE_IMPORTS_RESOLVE``, stop at the nearest ``package.json``."""
     stop_real = os.path.realpath(stop_dir) if stop_dir else ""
     for directory in _ancestor_dirs(start_path, stop_real):
-        status, imports = _read_package_imports_status(directory)
-        if status == "found" and imports is not None:
-            return directory, imports
-        if status == "stop":
-            return None
+        pkg_json = os.path.join(directory, "package.json")
+        if not os.path.isfile(pkg_json):
+            continue
+        imports = _read_json_file(pkg_json).get("imports")
+        return (directory, imports) if isinstance(imports, dict) else None
     return None
 
 
 def _resolve_package_imports(
-    project_root: str, importer: str, source: str
+    project_root: str,
+    importer: str,
+    source: str,
+    *,
+    import_kind: str | None = None,
 ) -> str | None:
     found = _find_package_dir_with_imports(importer, project_root)
     if found is None:
@@ -970,70 +1596,82 @@ def _resolve_package_imports(
     pkg_dir, imports = found
 
     if source in imports:
-        entry = imports.get(source)
-        if entry is None:
-            return None
-        return _resolve_export_entry(pkg_dir, entry)
+        resolved, _excluded = _resolve_export_entry_with_status(
+            pkg_dir, imports.get(source), import_kind=import_kind
+        )
+        return resolved
 
-    targets, excluded = _match_wildcard_targets(source, imports)
-    if excluded or not targets:
+    matched_entry = _match_wildcard_entry(source, imports)
+    if matched_entry is None:
         return None
-    return _resolve_export_targets(pkg_dir, targets)
-
-
-def _resolve_from_pkg_dir(pkg_dir: str, subpath: str | None = None) -> str | None:
-    resolved_via_exports, excluded = _resolve_package_exports_with_status(
-        pkg_dir, subpath
+    matched, target_entry = matched_entry
+    resolved, _excluded = _resolve_export_entry_with_status(
+        pkg_dir, target_entry, import_kind=import_kind, matched_star=matched
     )
-    if resolved_via_exports:
-        return resolved_via_exports
-    if excluded:
-        return None
+    return resolved
 
-    if subpath:
-        for target in (f"src/{subpath}", subpath):
-            resolved = _resolve_path_target(pkg_dir, target)
-            if resolved:
-                return resolved
-        return None
 
-    for entry in (
-        "src/index.ts",
-        "src/index.tsx",
-        "src/index.js",
-        "src/index.jsx",
-        "src/index.mts",
-        "src/index.cts",
-        "src/index.mjs",
-        "src/index.cjs",
-        "index.ts",
-        "index.tsx",
-        "index.js",
-        "index.jsx",
-        "index.mts",
-        "index.cts",
-        "index.mjs",
-        "index.cjs",
-    ):
+_DEFAULT_PKG_INDEXES = (
+    "src/index.ts",
+    "src/index.tsx",
+    "src/index.js",
+    "src/index.jsx",
+    "src/index.mts",
+    "src/index.cts",
+    "src/index.mjs",
+    "src/index.cjs",
+    "index.ts",
+    "index.tsx",
+    "index.js",
+    "index.jsx",
+    "index.mts",
+    "index.cts",
+    "index.mjs",
+    "index.cjs",
+)
+
+
+def _resolve_pkg_default_index(pkg_dir: str) -> str | None:
+    for entry in _DEFAULT_PKG_INDEXES:
         candidate = os.path.normpath(os.path.join(pkg_dir, entry))
         if os.path.isfile(candidate):
             return candidate
-
-    pkg_json = os.path.join(pkg_dir, "package.json")
-    if os.path.isfile(pkg_json):
-        data = _read_json_file(pkg_json)
-        for field in ("source", "module", "main", "types"):
-            val = data.get(field)
-            if isinstance(val, str) and val:
-                candidate = _resolve_path_target(pkg_dir, val)
-                if candidate is not None:
-                    return candidate
-                from .bundler_entries import built_output_source
-
-                candidate = built_output_source(pkg_dir, val)
-                if candidate is not None:
-                    return candidate
     return None
+
+
+def _resolve_pkg_manifest_fields(pkg_dir: str) -> str | None:
+    pkg_json = os.path.join(pkg_dir, "package.json")
+    if not os.path.isfile(pkg_json):
+        return None
+    data = _read_json_file(pkg_json)
+    for field in ("source", "module", "main", "types"):
+        val = data.get(field)
+        if isinstance(val, str) and val:
+            candidate = _resolve_proven_or_path_target(pkg_dir, val)
+            if candidate is not None:
+                return candidate
+    return None
+
+
+def _resolve_from_pkg_dir(
+    pkg_dir: str,
+    subpath: str | None = None,
+    *,
+    import_kind: str | None = None,
+) -> str | None:
+    resolved_via_exports, excluded = _resolve_package_exports_with_status(
+        pkg_dir, subpath, import_kind=import_kind
+    )
+    if resolved_via_exports or excluded:
+        return resolved_via_exports
+
+    if subpath:
+        for target in (f"src/{subpath}", subpath):
+            if resolved := _resolve_path_target(pkg_dir, target):
+                return resolved
+        return None
+
+    return _resolve_pkg_default_index(pkg_dir) or _resolve_pkg_manifest_fields(pkg_dir)
 
 
 def _relative_in_dir(real_target: str, base: str) -> str | None:
@@ -1096,8 +1734,8 @@ class MonorepoResolver:
         self._root_dirs_cache: dict[str, list[str]] = {}
         self._real_importer_dir: dict[str, str] = {}
         self._nearest_tsconfig_cache: dict[str, str | None] = {}
-        self._bare_resolve_cache: dict[tuple[str, str | None], str | None] = {}
-        self._dir_resolve_cache: dict[tuple[str, str], str | None] = {}
+        self._bare_resolve_cache: dict[tuple[str, str | None, str | None], str | None] = {}
+        self._dir_resolve_cache: dict[tuple[str, str, str | None], str | None] = {}
         self._ref_pkg_name_cache: dict[str, str | None] = {}
         self._directory_aliases: dict[str, tuple] = {}
         self._extra_configs: dict[str, tuple[list[str], list[str]]] = {}
@@ -1259,28 +1897,36 @@ class MonorepoResolver:
                 return resolved
         return None
 
-    def _resolve_leading_slash(self, source: str, importer: str) -> str | None:
+    def _resolve_leading_slash(
+        self, source: str, importer: str, *, import_kind: str | None = None
+    ) -> str | None:
         return (
-            self._resolve_bare_for_tsconfig(source, self._nearest_tsconfig(importer))
+            self._resolve_bare_for_tsconfig(
+                source, self._nearest_tsconfig(importer), import_kind=import_kind
+            )
             or self._resolve_root_relative(source, importer)
             or self._resolve_configured_alias(source, importer)
         )
 
-    def resolve(self, source: str, importer: str) -> str | None:
+    def resolve(
+        self, source: str, importer: str, *, import_kind: str | None = None
+    ) -> str | None:
         source = _sanitize_module_specifier(source)
         if not source:
             return None
         if source.startswith("."):
             return self.resolve_root_dirs(source, importer)
         if source.startswith("/"):
-            return self._resolve_leading_slash(source, importer)
+            return self._resolve_leading_slash(source, importer, import_kind=import_kind)
 
         if source.startswith(("@site/", "@theme/", "#")):
-            if result := self._resolve_scoped_alias(source, importer):
+            if result := self._resolve_scoped_alias(
+                source, importer, import_kind=import_kind
+            ):
                 return result
 
         if result := self._resolve_bare_for_tsconfig(
-            source, self._nearest_tsconfig(importer)
+            source, self._nearest_tsconfig(importer), import_kind=import_kind
         ):
             return result
         if (
@@ -1405,8 +2051,10 @@ class MonorepoResolver:
             for pattern in self._tsconfig_context(config)[1]
         ) or any(True for _ in self._bundler_targets(source, importer))
 
-    def _resolve_scoped_alias(self, source: str, importer: str) -> str | None:
-        key = (source, os.path.dirname(importer))
+    def _resolve_scoped_alias(
+        self, source: str, importer: str, *, import_kind: str | None = None
+    ) -> str | None:
+        key = (source, os.path.dirname(importer), import_kind)
         if key in self._dir_resolve_cache:
             return self._dir_resolve_cache[key]
 
@@ -1415,16 +2063,22 @@ class MonorepoResolver:
 
             result = resolve_docusaurus_alias(source, importer)
         else:
-            result = _resolve_package_imports(self.project_root, importer, source)
+            result = _resolve_package_imports(
+                self.project_root, importer, source, import_kind=import_kind
+            )
 
         if self._snapshot:
             self._dir_resolve_cache[key] = result
         return result
 
     def _resolve_bare_for_tsconfig(
-        self, source: str, tsconfig: str | None
+        self,
+        source: str,
+        tsconfig: str | None,
+        *,
+        import_kind: str | None = None,
     ) -> str | None:
-        cache_key = (source, tsconfig)
+        cache_key = (source, tsconfig, import_kind)
         if cache_key in self._bare_resolve_cache:
             return self._bare_resolve_cache[cache_key]
 
@@ -1436,10 +2090,10 @@ class MonorepoResolver:
             result = self._resolve_via_tsconfig(source, base_url, tsconfig_paths)
             if result is None:
                 result = self._resolve_via_project_references(
-                    source, project_references
+                    source, project_references, import_kind=import_kind
                 )
         if not result:
-            result = self._resolve_via_packages(source)
+            result = self._resolve_via_packages(source, import_kind=import_kind)
         if self._snapshot:
             self._bare_resolve_cache[cache_key] = result
         return result
@@ -1458,32 +2112,49 @@ class MonorepoResolver:
                 return candidate
         return None
 
+    @staticmethod
+    def _best_tsconfig_wildcard(
+        source: str, tsconfig_paths: dict[str, list[str]]
+    ) -> tuple[str, list[str]] | None:
+        best_prefix = -1
+        best: tuple[str, list[str]] | None = None
+        for pattern, targets in tsconfig_paths.items():
+            match = _match_single_wildcard(source, pattern)
+            if match is None:
+                continue
+            prefix_len, _pattern_len, matched = match
+            if prefix_len > best_prefix:
+                best_prefix = prefix_len
+                best = (matched, targets)
+        return best
+
     def _resolve_via_tsconfig(
         self,
         source: str,
         base_url: str | None,
         tsconfig_paths: dict[str, list[str]],
     ) -> str | None:
-        for resolved in tsconfig_paths.get(source, ()):
-            if candidate := _source_file(resolved):
-                return candidate
-
-        wildcard_matches = [
-            (*match, targets)
-            for pattern, targets in tsconfig_paths.items()
-            if (match := _match_single_wildcard(source, pattern)) is not None
-        ]
-        wildcard_matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        for _, _, matched, targets in wildcard_matches:
-            if candidate := self._resolve_wildcard_path_targets(matched, targets):
-                return candidate
+        if source in tsconfig_paths and source.count("*") != 1:
+            for resolved in tsconfig_paths[source]:
+                if candidate := _source_file(resolved):
+                    return candidate
+        else:
+            best = self._best_tsconfig_wildcard(source, tsconfig_paths)
+            if best is not None:
+                matched, targets = best
+                if candidate := self._resolve_wildcard_path_targets(matched, targets):
+                    return candidate
 
         if base_url and not source.startswith("/"):
             return _source_file(os.path.normpath(os.path.join(base_url, source)))
         return None
 
     def _resolve_via_project_references(
-        self, source: str, project_references: list[str]
+        self,
+        source: str,
+        project_references: list[str],
+        *,
+        import_kind: str | None = None,
     ) -> str | None:
         if not project_references:
             return None
@@ -1507,17 +2178,21 @@ class MonorepoResolver:
         for reference_root in project_references:
             if self._reference_package_name(reference_root) != package_name:
                 continue
-            return _resolve_from_pkg_dir(reference_root, subpath)
+            return _resolve_from_pkg_dir(
+                reference_root, subpath, import_kind=import_kind
+            )
 
         return None
 
-    def _resolve_via_packages(self, source: str) -> str | None:
+    def _resolve_via_packages(
+        self, source: str, *, import_kind: str | None = None
+    ) -> str | None:
         pkg_map = self._ensure_package_map()
         if not pkg_map:
             return None
 
         if source in pkg_map:
-            return _resolve_from_pkg_dir(pkg_map[source])
+            return _resolve_from_pkg_dir(pkg_map[source], import_kind=import_kind)
 
         parts = source.split("/")
         if parts[0].startswith("@") and len(parts) >= 2:
@@ -1527,11 +2202,15 @@ class MonorepoResolver:
             else:
                 subpath = None
             if pkg_name in pkg_map:
-                return _resolve_from_pkg_dir(pkg_map[pkg_name], subpath)
+                return _resolve_from_pkg_dir(
+                    pkg_map[pkg_name], subpath, import_kind=import_kind
+                )
         elif len(parts) >= 2:
             pkg_name = parts[0]
             subpath = "/".join(parts[1:])
             if pkg_name in pkg_map:
-                return _resolve_from_pkg_dir(pkg_map[pkg_name], subpath)
+                return _resolve_from_pkg_dir(
+                    pkg_map[pkg_name], subpath, import_kind=import_kind
+                )
 
         return None

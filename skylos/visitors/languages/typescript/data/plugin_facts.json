@@ -203,8 +203,8 @@
     ],
     "extra_production": [
      "src/pages/**/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
-     "src/actions.{ts,js,mjs,mts,cjs,cts}",
-     "src/actions/index.{ts,js,mjs,mts,cjs,cts}"
+     "src/actions.{ts,js,mjs,mts}",
+     "src/actions/index.{ts,js,mjs,mts}"
     ],
     "export_rules": [
      {
@@ -246,8 +246,8 @@
      },
      {
       "globs": [
-       "src/actions.{ts,js,mjs,mts,cjs,cts}",
-       "src/actions/index.{ts,js,mjs,mts,cjs,cts}"
+       "src/actions.{ts,js,mjs,mts}",
+       "src/actions/index.{ts,js,mjs,mts}"
       ],
       "exports": [
        "server"
@@ -259,8 +259,8 @@
      "src/content/config.{ts,js,mjs,mts,cjs,cts}",
      "src/middleware.{ts,js,mjs,mts,cjs,cts}",
      "src/middleware/index.{ts,js,mjs,mts,cjs,cts}",
-     "src/actions.{ts,js,mjs,mts,cjs,cts}",
-     "src/actions/index.{ts,js,mjs,mts,cjs,cts}"
+     "src/actions.{ts,js,mjs,mts}",
+     "src/actions/index.{ts,js,mjs,mts}"
     ]
    }
   },

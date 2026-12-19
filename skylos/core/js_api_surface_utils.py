@@ -85,6 +85,43 @@ def _first_safe_candidate(root: Path, base: Path) -> Path | None:
     return None
 
 
+def _first_safe_from_candidates(
+    root: Path, package_dir: Path, candidates: list[str]
+) -> Path | None:
+    for candidate in candidates:
+        resolved = _first_safe_candidate(root, package_dir / candidate)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _resolve_proven_entrypoint(
+    root: Path, package_dir: Path, stripped: str
+) -> Path | None:
+    from skylos.visitors.languages.typescript.bundler_entries import built_output_source
+    from skylos.visitors.languages.typescript.resolve import _reverse_map_via_tsconfig
+
+    proven_bases = [
+        Path(mapped) for mapped in _reverse_map_via_tsconfig(str(package_dir), stripped)
+    ]
+    bundler_source = built_output_source(str(package_dir), stripped)
+    if bundler_source is not None:
+        proven_bases.append(Path(bundler_source))
+    for base in proven_bases:
+        resolved = _first_safe_candidate(root, base)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _is_existing_literal_file(package_dir: Path, stripped: str) -> bool:
+    literal_path = package_dir / stripped
+    try:
+        return literal_path.is_file() and not literal_path.is_symlink()
+    except OSError:
+        return False
+
+
 def resolve_entrypoint_target(root: Path, package_dir: Path, target: str) -> Path | None:
     if not isinstance(target, str) or not target.strip():
         return None
@@ -92,15 +129,23 @@ def resolve_entrypoint_target(root: Path, package_dir: Path, target: str) -> Pat
         return None
 
     stripped = target.strip()
-    from skylos.visitors.languages.typescript.resolve import _reverse_map_via_tsconfig
+    if proven := _resolve_proven_entrypoint(root, package_dir, stripped):
+        return proven
 
-    bases = [Path(mapped) for mapped in _reverse_map_via_tsconfig(str(package_dir), stripped)]
-    bases.extend(package_dir / candidate for candidate in _candidate_package_targets(stripped))
-    for base in bases:
-        resolved = _first_safe_candidate(root, base)
-        if resolved is not None:
-            return resolved
-    return None
+    from skylos.visitors.languages.typescript.resolve import (
+        _literal_package_targets,
+        _speculative_package_targets,
+    )
+
+    if literal := _first_safe_from_candidates(
+        root, package_dir, _literal_package_targets(stripped)
+    ):
+        return literal
+    if _is_existing_literal_file(package_dir, stripped):
+        return None
+    return _first_safe_from_candidates(
+        root, package_dir, _speculative_package_targets(stripped)
+    )
 
 
 def _candidate_package_targets(target: str) -> list[str]:

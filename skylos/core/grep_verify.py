@@ -148,7 +148,7 @@ class _PendingBatchFinding:
     requests: tuple[GrepRequest, ...]
 
 
-_GREP_VERIFY_CACHE_VERSION = "v14"
+_GREP_VERIFY_CACHE_VERSION = "v15"
 _GREP_FINDING_BATCH_SIZE = 32
 _GREP_CACHE_MAX_STRATEGIES = 64
 _GREP_CACHE_MAX_LINES_PER_STRATEGY = 256
@@ -189,6 +189,27 @@ def _cached_group_results(
     return results
 
 
+def _cache_finding_file_key(cache: Any, finding_file: str) -> str:
+    if not finding_file:
+        return ""
+    raw = Path(finding_file)
+    try:
+        resolved = raw.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        resolved = raw
+    root = getattr(cache, "repository_root", None)
+    if isinstance(root, Path):
+        try:
+            return resolved.relative_to(root).as_posix()
+        except ValueError:
+            pass
+    return resolved.as_posix()
+
+
+def _cache_search_scope(finding_file: str) -> str:
+    return "file_local" if _is_file_local_ts_js_file(finding_file) else "repo"
+
+
 def _cache_key(cache: Any, group_name: str, finding: dict) -> str | None:
     if cache is None or not group_name:
         return None
@@ -200,12 +221,16 @@ def _cache_key(cache: Any, group_name: str, finding: dict) -> str | None:
     from skylos.core.grep_cache import file_content_hash as _fch
 
     simple_name = finding.get("simple_name", finding.get("name", ""))
-    finding_file = finding.get("file", "")
+    finding_file = str(finding.get("file", "") or "")
     content_hash = _fch(finding_file) if finding_file else ""
+    file_key = _cache_finding_file_key(cache, finding_file)
+    line_num = finding.get("line", "")
+    search_scope = _cache_search_scope(finding_file)
     key = (
         f"{_GREP_VERIFY_CACHE_VERSION}:group:{group_name}:"
         f"{simple_name}:{finding.get('full_name', '')}:"
         f"{finding.get('type', '')}:{content_hash}:"
+        f"file:{_json.dumps(file_key)}:line:{line_num}:scope:{search_scope}:"
         f"repo:{repository_fingerprint}"
     )
     if finding.get("attribute_reads_resolved"):
@@ -476,46 +501,75 @@ def _filter_python_local_binding_evidence(
     )
 
 
+def _is_file_local_ts_js_file(finding_file: str) -> bool:
+    """Return True when ``finding_file`` has file-local TS/JS module scope.
+
+    Explicit module extensions (.mjs/.cjs/.mts/.cts) are always file-local.
+    Existing script-capable files (.js/.jsx/.ts/.tsx) use ``is_ts_js_module_file``
+    so classic scripts retain cross-file global scope; unreadable or virtual
+    paths stay file-local.
+    """
+    if not finding_file:
+        return False
+    path = Path(finding_file)
+    if path.suffix.lower() not in _TYPESCRIPT_BINDING_EXTENSIONS:
+        return False
+    from skylos.visitors.languages.typescript.module_scope import is_ts_js_module_file
+
+    if is_ts_js_module_file(finding_file):
+        return True
+    try:
+        return not path.is_file()
+    except OSError:
+        return True
+
+
+def _evidence_belongs_to_file(
+    evidence_path: str, finding_file: str, resolved_finding_file: Path | None
+) -> bool:
+    if not evidence_path:
+        return False
+    if _grep_paths_equal(finding_file, evidence_path):
+        return True
+    if resolved_finding_file is None:
+        return False
+    try:
+        return Path(evidence_path).resolve(strict=False) == resolved_finding_file
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _filter_typescript_binding_evidence(
     finding: dict, results: dict[str, list[str]]
 ) -> dict[str, list[str]]:
-    """Keep grep rescues within the lexical owner of a TypeScript binding.
+    """Keep grep rescues within the lexical owner of a TS/JS module binding.
 
-    TypeScript imports and non-exported declarations are file-local bindings.
-    The AST reference pass and resolved import graph establish their real uses;
-    an equal spelling in another file cannot make the binding live.  Grep is
-    therefore only allowed to supplement non-import findings with evidence
-    from the defining file, and cannot override an unused-import decision.
+    TypeScript/JavaScript module imports and non-exported declarations are
+    file-local bindings. Classic scripts share global scope across files and
+    therefore keep cross-file evidence.
     """
     finding_file = str(finding.get("file", ""))
     if Path(finding_file).suffix.lower() not in _TYPESCRIPT_BINDING_EXTENSIONS:
         return results
     if finding.get("type") == "import":
         return {}
+    if not _is_file_local_ts_js_file(finding_file):
+        return results
 
-    filtered: dict[str, list[str]] = {}
     try:
         resolved_finding_file = Path(finding_file).resolve(strict=False)
     except (OSError, RuntimeError, ValueError):
         resolved_finding_file = None
 
+    filtered: dict[str, list[str]] = {}
     for strategy, evidence in results.items():
-        owned_evidence = []
-        for line in evidence:
-            evidence_path = _grep_line_path(line)
-            if not evidence_path:
-                continue
-            same_file = _grep_paths_equal(finding_file, evidence_path)
-            if not same_file and resolved_finding_file is not None:
-                try:
-                    same_file = (
-                        Path(evidence_path).resolve(strict=False)
-                        == resolved_finding_file
-                    )
-                except (OSError, RuntimeError, ValueError):
-                    same_file = False
-            if same_file:
-                owned_evidence.append(line)
+        owned_evidence = [
+            line
+            for line in evidence
+            if _evidence_belongs_to_file(
+                _grep_line_path(line), finding_file, resolved_finding_file
+            )
+        ]
         if owned_evidence:
             filtered[strategy] = owned_evidence
     return GrepSearchResults(
@@ -535,7 +589,9 @@ def _search_verification_evidence(
             return GrepSearchResults({})
         search_root = (
             finding_file
-            if finding_file and Path(finding_file).is_file()
+            if _is_file_local_ts_js_file(finding_file)
+            and finding_file
+            and Path(finding_file).is_file()
             else project_root
         )
         return multi_strategy_search(finding, search_root)

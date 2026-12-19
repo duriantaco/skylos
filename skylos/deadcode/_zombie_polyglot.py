@@ -72,7 +72,7 @@ _TS_SKIP_METHOD_NAMES = frozenset(
     }
 )
 _TS_LOCAL_EXPORT_LIST_RE = re.compile(
-    r"^[ \t]*export[ \t]+(?:\{[^}\n]*\}|default[ \t]+[A-Za-z_$][\w$]*)[ \t]*;?",
+    r"^[ \t]*export[ \t]+(?:\{[^}\n]*\}|(?:default|=)[ \t]+[A-Za-z_$][\w$]*)[ \t]*;?",
     re.MULTILINE,
 )
 _RUST_FN_RE = re.compile(
@@ -114,17 +114,14 @@ _GO_STDLIB_METHODS = frozenset(
 _TS_ROUTE_PATTERNS = re.compile(
     r"\b(?:app|router|server|fastify|hono)\.(?:get|post|put|patch|delete|use|all|route|listen)\s*\("
 )
+_TS_ENTRY_STEMS = frozenset({"index", "server", "app", "main", "cli"})
+_TS_ENTRY_SUFFIXES = frozenset(
+    {".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"}
+)
 _TS_ENTRY_NAMES = frozenset(
-    {
-        "index.ts",
-        "index.js",
-        "server.ts",
-        "server.js",
-        "app.ts",
-        "app.js",
-        "main.ts",
-        "main.js",
-    }
+    f"{stem}{suffix}"
+    for stem in _TS_ENTRY_STEMS
+    for suffix in _TS_ENTRY_SUFFIXES
 )
 _TS_ROOT_NAMES = frozenset(
     {"GET", "POST", "PUT", "PATCH", "DELETE", "default", "handler", "main"}
@@ -331,6 +328,23 @@ def _record_ts_decl(
         _record_ts_class_methods(symbol, brace_pos, end_pos, cleaned, out)
 
 
+def _ts_matches_entry_path(rel: str, entry_paths: set[str]) -> bool:
+    if rel in entry_paths:
+        return True
+    rel_stem = Path(rel).with_suffix("").as_posix()
+    for ep in entry_paths:
+        normalized = ep.replace("\\", "/")
+        if normalized == rel:
+            return True
+        ep_path = Path(normalized)
+        if (
+            ep_path.suffix.lower() in _TS_ENTRY_SUFFIXES
+            and ep_path.with_suffix("").as_posix() == rel_stem
+        ):
+            return True
+    return False
+
+
 def extract_ts_file(
     path: Path,
     root: Path,
@@ -350,13 +364,9 @@ def extract_ts_file(
         return
 
     out.prod_file_paths.add(rel)
-    rel_stem = Path(rel).with_suffix("").as_posix()
-    is_entry_file = (
-        rel in entry_paths
-        or any(Path(ep).with_suffix("").as_posix() == rel_stem for ep in entry_paths)
-        or path.name in _TS_ENTRY_NAMES
-    )
-    pub_scope = is_library or rel in entry_paths
+    matches_entry_path = _ts_matches_entry_path(rel, entry_paths)
+    is_entry_file = matches_entry_path or path.name.lower() in _TS_ENTRY_NAMES
+    pub_scope = is_library or matches_entry_path
     has_routes = bool(_TS_ROUTE_PATTERNS.search(cleaned))
     top_masked = list(cleaned)
     for pattern, kind in (
