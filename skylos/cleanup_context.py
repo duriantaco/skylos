@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from skylos.core.file_discovery import discover_source_files
-from skylos.core.safe_cache_io import read_project_text_no_symlink
+from skylos.core.safe_cache_io import read_project_text_no_symlink, strip_utf8_bom
 
 
 def build_cleanup_context(
@@ -53,9 +53,10 @@ def build_cleanup_context(
             raise ValueError("Graph source changed while gathering cleanup context")
         dependencies[relative] = digest
         tree = None
+        parse_source = strip_utf8_bom(source) if path.suffix == ".py" else source
         if path.suffix == ".py":
             try:
-                tree = ast.parse(source)
+                tree = ast.parse(parse_source)
             except (SyntaxError, ValueError, RecursionError):
                 limitations.append(f"Python context could not be parsed: {relative}")
                 continue
@@ -63,7 +64,7 @@ def build_cleanup_context(
         module_imports = []
         for node in ast.walk(tree) if tree is not None else ():
             if isinstance(node, (ast.Import, ast.ImportFrom)):
-                module_imports.append(ast.get_source_segment(source, node) or "")
+                module_imports.append(ast.get_source_segment(parse_source, node) or "")
             if isinstance(node, ast.Call):
                 function = node.func
                 name = (

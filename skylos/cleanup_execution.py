@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from skylos.analysis.errors import analysis_result_incomplete
 from skylos.cleanup_identity import source_anchor_digest, source_anchor_from_text
+from skylos.core.safe_cache_io import strip_utf8_bom
 from skylos.reporting.finding_types import get_finding_type, iter_result_findings
 from skylos.reporting.rollups import FINDING_SECTIONS
 
@@ -299,7 +300,9 @@ def plan_cleanup_edit(task: dict[str, Any], root: str | Path) -> dict[str, Any]:
     original = _read_source(root, relative)
     if task.get("source_sha256") != _hash(original):
         raise ValueError("cleanup task is stale or has no source hash; scan again")
-    source = original.decode("utf-8")
+    raw_source = original.decode("utf-8")
+    source = strip_utf8_bom(raw_source) if relative.suffix == ".py" else raw_source
+    bom = raw_source[: len(raw_source) - len(source)]
     baseline = task.get("_baseline_report", task.get("baseline_report"))
     if not isinstance(baseline, dict):
         raise ValueError("cleanup edits require their originating analyzer report")
@@ -423,7 +426,8 @@ def plan_cleanup_edit(task: dict[str, Any], root: str | Path) -> dict[str, Any]:
         raise ValueError("cleanup edit would not change this source")
     if relative.suffix == ".py":
         ast.parse(changed)
-    replacement = changed.encode("utf-8")
+    replacement_text = bom + changed
+    replacement = replacement_text.encode("utf-8")
     return {
         "version": 1,
         "status": "planned",
@@ -434,8 +438,8 @@ def plan_cleanup_edit(task: dict[str, Any], root: str | Path) -> dict[str, Any]:
         "applied_sha256": _hash(replacement),
         "patch": "".join(
             difflib.unified_diff(
-                source.splitlines(True),
-                changed.splitlines(True),
+                (bom + source).splitlines(True),
+                replacement_text.splitlines(True),
                 fromfile=f"a/{relative.as_posix()}",
                 tofile=f"b/{relative.as_posix()}",
             )
@@ -446,8 +450,8 @@ def plan_cleanup_edit(task: dict[str, Any], root: str | Path) -> dict[str, Any]:
             for key, value in task.items()
             if key not in {"_baseline_report", "baseline_report"}
         },
-        "_source": source,
-        "_replacement": changed,
+        "_source": bom + source,
+        "_replacement": replacement_text,
         "_target_anchor": anchor,
         "_typescript_proof": typescript_proof,
         "limitations": typescript_proof["limitations"] if typescript_proof else [],
@@ -639,7 +643,7 @@ def compare_cleanup_reports(
                 source, anchor, file_path=target_file.as_posix()
             )
         else:
-            tree = ast.parse(source)
+            tree = ast.parse(strip_utf8_bom(source))
             original_present = any(
                 _anchor(tree, node) == anchor for node in ast.walk(tree)
             )

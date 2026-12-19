@@ -7,11 +7,11 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
-from skylos.core.safe_cache_io import read_project_text_no_symlink
+from skylos.core.safe_cache_io import read_project_text_no_symlink, strip_utf8_bom
 
 
 def _syntax(source: str):
-    tree = ast.parse(source)
+    tree = ast.parse(strip_utf8_bom(source))
     statements = tuple(node for node in ast.walk(tree) if isinstance(node, ast.stmt))
     parents = {
         child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
