@@ -17,6 +17,7 @@ from skylos.changemap.facts import (
     params_of,
     rejections_of,
 )
+from skylos.core.safe_cache_io import strip_utf8_bom
 from skylos.visitors.base import Visitor
 
 KIND_FUNCTION = "function"
@@ -240,6 +241,7 @@ def _imported(tree: ast.Module) -> set[str]:
 
 
 def parse_source(module: str, path: str, source: str) -> ParsedFile | None:
+    source = strip_utf8_bom(source)
     try:
         tree = ast.parse(source)
         visit_tree = ast.parse(source)
