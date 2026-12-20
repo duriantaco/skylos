@@ -2605,7 +2605,8 @@ def _ts_disjoint_param_members(nodes: list, source: bytes) -> dict[str, set[str]
     object_params: dict[str, set[str]] = {}
     for node in nodes:
         field = _TS_BINDING_PATTERN_FIELDS.get(node.type)
-        pattern = node.child_by_field_name(field) if field is not None else None
+        raw_pattern = node.child_by_field_name(field) if field is not None else None
+        pattern = _ts_unwrap_expr(raw_pattern) if raw_pattern is not None else None
         if pattern is None:
             continue
         bindings.update(node_text(source, part) for part in _pattern_names(pattern))
@@ -3882,14 +3883,16 @@ class Skylos:
     def _ts_class_may_escape_file(
         file_path: str,
         class_name: str,
-        escape_cache: dict[tuple[str, str], bool],
+        escape_cache: dict[tuple[str, str, bool], bool],
         parsed_cache: dict[str, tuple[object, bytes]],
+        *,
+        allow_dynamic_this_subscript: bool = True,
     ) -> bool:
         from skylos.visitors.languages.typescript.ts_private_members import (
             ts_class_may_escape_ast,
         )
 
-        key = (file_path, class_name)
+        key = (file_path, class_name, allow_dynamic_this_subscript)
         cached = escape_cache.get(key)
         if cached is not None:
             return cached
@@ -3898,7 +3901,12 @@ class Skylos:
             parsed = _ts_parse_file_for_private_methods(file_path)
             parsed_cache[file_path] = parsed
         root_node, source = parsed
-        may_escape = ts_class_may_escape_ast(root_node, source, class_name)
+        may_escape = ts_class_may_escape_ast(
+            root_node,
+            source,
+            class_name,
+            allow_dynamic_this_subscript=allow_dynamic_this_subscript,
+        )
         escape_cache[key] = may_escape
         return may_escape
 
@@ -3909,7 +3917,7 @@ class Skylos:
         dynamic_call_files: set[str],
         files_reaching_dynamic: set[str],
         realpath_cache: dict[str, str],
-        escape_cache: dict[tuple[str, str], bool],
+        escape_cache: dict[tuple[str, str, bool], bool],
         parsed_cache: dict[str, tuple[object, bytes]],
     ) -> bool:
         if owner_class_def.references <= 0 or not dynamic_call_files:
@@ -3920,7 +3928,13 @@ class Skylos:
             owner_real = os.path.realpath(raw_file)
             realpath_cache[raw_file] = owner_real
         if owner_real in dynamic_call_files:
-            return True
+            return cls._ts_class_may_escape_file(
+                owner_real,
+                owner_class_def.simple_name,
+                escape_cache,
+                parsed_cache,
+                allow_dynamic_this_subscript=False,
+            )
         return owner_real in files_reaching_dynamic and cls._ts_class_may_escape_file(
             owner_real,
             owner_class_def.simple_name,
@@ -3939,7 +3953,7 @@ class Skylos:
             dynamic_call_files
         )
         realpath_cache: dict[str, str] = {}
-        escape_cache: dict[tuple[str, str], bool] = {}
+        escape_cache: dict[tuple[str, str, bool], bool] = {}
         parsed_cache: dict[str, tuple[object, bytes]] = {}
         for method_def, owner_class_def in synthetic_refs:
             if owner_class_def.is_exported:
@@ -9954,7 +9968,10 @@ class Skylos:
                 )
 
                 self.refs = apply_private_member_observations(
-                    self.defs.values(), self.refs, complete_scope=complete_ts_scope
+                    self.defs.values(),
+                    self.refs,
+                    complete_scope=complete_ts_scope,
+                    importers_of=getattr(self, "_ts_importers_of", None),
                 )
             self._mark_refs(progress_callback=progress_callback, scan_root=root)
             if has_rust_files:

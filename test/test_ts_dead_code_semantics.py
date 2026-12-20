@@ -43,7 +43,7 @@ def _in(res: dict, category: str, fname: str) -> set[str]:
     return {
         (x.get("full_name") or x["name"])
         for x in res.get(category, ())
-        if Path(x["file"]).name == fname and not x.get("folded_into")
+        if Path(x["file"]).name == fname
     }
 
 
@@ -100,35 +100,55 @@ def test_separated_named_aliased_and_default_exports(tmp_path: Path):
 
 
 def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp_path: Path):
+    deep_url = "String(\n" * 1050 + 'new URL("./lazy_deep.js", import.meta.url)' + "\n)" * 1050
     _project(
         tmp_path,
         {
-            "src/legacy.ts": "class LegacyApi { run() { return 1; } }\nexport = LegacyApi;\n",
+            "src/legacy.cts": "class LegacyApi { run() { return 1; } }\nexport = LegacyApi;\n",
             "src/asset.ts": "export function neverCalled() { return 1; }\n",
             "src/worker.ts": "export function workerHelper() { return 1; }\nself.postMessage('ready');\n",
             "src/lazy.ts": "export function lazyFn() { return 1; }\n",
             "src/lazy2.ts": "export function lazyFn2() { return 2; }\n",
+            "src/lazy3.ts": "export function lazyFn3() { return 3; }\n",
+            "src/lazy_deep.ts": "export function lazyDeepFn() { return 4; }\n",
+            "src/mut_orig.ts": "export function staleOrig() { return 0; }\n",
             "src/orphan.ts": "export function orphanFn() { return 0; }\n",
             "src/main.ts": (
-                'import LegacyApi = require("./legacy");\n'
-                'import UnusedReq = require("./legacy");\n'
-                'const url = new URL("./asset.js", import.meta.url).href;\n'
+                'import { readFileSync } from "node:fs";\n'
+                'import LegacyApi = require("./legacy.cjs");\n'
+                'import UnusedReq = require("./legacy.cjs");\n'
+                'const assetUrl = new URL("./asset.js", import.meta.url);\n'
+                "const assetData = readFileSync(assetUrl);\n"
                 'const worker = new Worker(new URL("./worker.js", import.meta.url));\n'
                 'const lazy = import(new URL("./lazy.js", import.meta.url).href);\n'
                 'const u = new URL("./lazy2.js", import.meta.url);\n'
+                "function h(u: number) { u = 1; return u; }\n"
                 "const lazy2 = import(u.href);\n"
-                "console.log(new LegacyApi().run(), url, worker, lazy, lazy2);\n"
+                'const u3 = new URL("./lazy3.js", import.meta.url);\n'
+                "const { href: link3 } = u3;\n"
+                "const lazy3 = import(link3);\n"
+                f"const deepVal = {deep_url};\n"
+                "const lazyDeep = import(deepVal);\n"
+                'const mutUrl = new URL("./mut_orig.js", import.meta.url);\n'
+                'mutUrl.pathname = "./other.js";\n'
+                "const mutImp = import(mutUrl.href);\n"
+                "console.log(new LegacyApi().run(), h(2), assetData, worker, lazy, lazy2, lazy3, lazyDeep, mutImp);\n"
             ),
         },
     )
     res = _scan(tmp_path)
-    assert "LegacyApi" not in _in(res, "unused_classes", "legacy.ts")
+    assert "LegacyApi" not in _dead_anywhere(res, "legacy.cts")
     assert "UnusedReq" in _in(res, "unused_imports", "main.ts")
+    assert "asset.ts" not in _unused_files(res)
     assert "neverCalled" in _dead_anywhere(res, "asset.ts")
     assert "workerHelper" in _dead_anywhere(res, "worker.ts")
     assert "worker.ts" not in _unused_files(res)
     assert "lazyFn" not in _dead_anywhere(res, "lazy.ts")
     assert "lazyFn2" not in _dead_anywhere(res, "lazy2.ts")
+    assert "lazyFn3" not in _dead_anywhere(res, "lazy3.ts")
+    assert "lazyDeepFn" not in _dead_anywhere(res, "lazy_deep.ts")
+    assert "mut_orig.ts" in _unused_files(res)
+    assert "staleOrig" in _dead_anywhere(res, "mut_orig.ts")
     assert "orphan.ts" in _unused_files(res)
 
 
@@ -139,7 +159,7 @@ def test_generators_abstract_classes_recursion_decorators_and_overrides(tmp_path
             "src/core.ts": (
                 "const registry: unknown[] = [];\n"
                 "function deprecated<T extends abstract new (...args: any) => any>(value: T, _ctx: ClassDecoratorContext) { registry.push(value); }\n"
-                "function Get(path: string) { return (_value: unknown, _ctx: ClassMethodDecoratorContext) => { registry.push(path); }; }\n"
+                "function Get(path: string) { return (value: unknown, _ctx: ClassMethodDecoratorContext) => { registry.push([path, value]); }; }\n"
                 "function* deadGen() { yield 1; }\n"
                 "abstract class DeadBase { deadM() { return 1; } }\n"
                 "@deprecated class Registered { }\n"
@@ -161,7 +181,7 @@ def test_generators_abstract_classes_recursion_decorators_and_overrides(tmp_path
     fns = _in(res, "unused_functions", "core.ts")
     assert {"deadGen", "Svc.rec", "Svc.plainUnused", "deadExpr"} <= fns
     assert "DeadBase" in _in(res, "unused_classes", "core.ts")
-    assert "Registered" not in _in(res, "unused_classes", "core.ts")
+    assert "Registered" not in _dead_anywhere(res, "core.ts")
     assert not {"Svc.routeHandler", "Svc.describe", "BaseSvc.describe"} & fns
 
 
@@ -194,8 +214,8 @@ def test_jsx_runtime_modes_underscore_components_and_ambient_dmts(tmp_path: Path
     assert _emitted_suffix(tmp_path / "malformed/src/Button.tsx", False, {"jsx": []}) == ".js"
     package_export_pattern_files(str(tmp_path / "malformed"), {"./*": "./dist/*.js"})
     res = _scan(tmp_path)
-    assert "React" not in _in(res, "unused_imports", "main.tsx")
-    assert "_Badge" not in _in(res, "unused_functions", "main.tsx")
+    assert "React" not in _dead_anywhere(res, "main.tsx")
+    assert "_Badge" not in _dead_anywhere(res, "main.tsx")
     assert "$Dead" in _in(res, "unused_functions", "main.tsx")
     assert "types.d.mts" not in _unused_files(res)
 
@@ -218,28 +238,40 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
             "src/left.ts": 'export { default as common } from "./shared";\n',
             "src/right.ts": 'export { default as common } from "./shared";\n',
             "src/diamond.ts": 'export * from "./left";\nexport * from "./right";\n',
-            "src/ambig1.ts": "export function clash() { return 1; }\nexport function uniqueEnum() { return 2; }\n",
-            "src/ambig2.ts": "export function clash() { return 3; }\n",
-            "src/ambig_barrel.ts": 'export * from "./ambig1";\nexport * from "./ambig2";\n',
+            "src/ambig1.mjs": "export function clash() { return 1; }\nexport function uniqueEnum() { return 2; }\n",
+            "src/ambig2.mjs": "export function clash() { return 3; }\n",
+            "src/ambig_barrel.mjs": 'export * from "./ambig1.mjs";\nexport * from "./ambig2.mjs";\n',
             "src/ns.ts": "export namespace API {\n  export function go() { return 29; }\n  export function stay() { return 0; }\n}\n",
             "src/ns2.ts": "export namespace NS2 {\n  export function run() { return 7; }\n  export function idle() { return 0; }\n}\n",
             "src/ns2_barrel.ts": 'export * from "./ns2";\n',
             "src/types.ts": "export interface Shape { x: number; }\n",
-            "src/dead_branch_lib.ts": "export function keepCall() { return 1; }\n",
+            "src/dead_branch_lib.ts": (
+                "export function keepCall() { return 1; }\n"
+                "export function keepParam() { return 2; }\n"
+                "export function shadowImp() { return 3; }\n"
+            ),
             "src/main.ts": (
                 'import { usedA, twice } from "./barrel";\n'
                 'import * as diamond from "./diamond";\n'
-                'import * as ab from "./ambig_barrel";\n'
+                'import * as ab from "./ambig_barrel.mjs";\n'
                 'import { API } from "./ns";\n'
                 'import * as ns2Barrel from "./ns2_barrel";\n'
                 'import type { Shape } from "./types";\n'
-                'import { keepCall } from "./dead_branch_lib";\n'
+                'import { keepCall, keepParam, shadowImp } from "./dead_branch_lib";\n'
                 "function onlyInDeadBranch() { return 9; }\n"
-                "if (false) { const s: Shape = { x: 1 }; onlyInDeadBranch(); keepCall(); console.log(s); }\n"
+                "if (false) {\n"
+                "  const s: Shape = { x: 1 };\n"
+                "  onlyInDeadBranch();\n"
+                "  keepCall();\n"
+                "  API.stay();\n"
+                "  function log(x = keepParam) { return x; }\n"
+                "  let shadowImp = () => 0;\n"
+                "  console.log(s, log(), shadowImp());\n"
+                "}\n"
                 "const key = 'common';\n"
                 "const { go } = API;\n"
-                "const { run } = ns2Barrel.NS2;\n"
-                "console.log(usedA({ x: 1 }), twice(4), (diamond as any)[key](), Object.keys(ab), go(), run());\n"
+                'const runVal = ns2Barrel.NS2["r\\u0075n"]();\n'
+                "console.log(usedA({ x: 1 }), twice(4), (diamond as any)[key](), Object.keys(ab), go(), runVal);\n"
             ),
         },
     )
@@ -249,15 +281,15 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
     assert "DeadType" in _in(res, "unused_exports", "a.ts")
     assert not {"usedA", "twice", "UsedParam"} & _dead_anywhere(res, "a.ts")
     assert "common" not in _dead_anywhere(res, "shared.ts")
-    assert "uniqueEnum" not in _dead_anywhere(res, "ambig1.ts")
-    assert "clash" in _in(res, "unused_functions", "ambig1.ts")
-    assert "clash" in _in(res, "unused_functions", "ambig2.ts")
+    assert "uniqueEnum" not in _dead_anywhere(res, "ambig1.mjs")
+    assert "clash" in _in(res, "unused_functions", "ambig1.mjs")
+    assert "clash" in _in(res, "unused_functions", "ambig2.mjs")
     assert "API.go" not in _dead_anywhere(res, "ns.ts")
     assert "API.stay" in _in(res, "unused_functions", "ns.ts")
     assert "NS2.run" not in _dead_anywhere(res, "ns2.ts")
     assert "NS2.idle" in _in(res, "unused_functions", "ns2.ts")
-    assert "Shape" not in _in(res, "unused_imports", "main.ts")
-    assert "keepCall" not in _in(res, "unused_imports", "main.ts")
+    assert not {"Shape", "keepCall", "keepParam"} & _in(res, "unused_imports", "main.ts")
+    assert "shadowImp" in _in(res, "unused_imports", "main.ts")
     assert "onlyInDeadBranch" in _in(res, "unused_functions", "main.ts")
     assert any(
         item.get("rule_id") == "SKY-UC002" and Path(item["file"]).name == "main.ts"

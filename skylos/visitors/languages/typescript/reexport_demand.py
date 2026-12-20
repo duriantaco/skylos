@@ -6,6 +6,7 @@ from .reexport_names import (
     ALL_EXPORTS as _ALL,
     MAX_EXPORT_DEMAND_ITEMS as _MAX_EXPORT_DEMAND_ITEMS,
     STAR_EXPORTS as _STAR,
+    build_namespace_member_index as _build_namespace_member_index,
     consume_namespace_members as _consume_namespace_members,
     consume_namespace_path as _consume_namespace_path,
     definition_exported_names as _definition_exported_names,
@@ -177,6 +178,8 @@ def build_reexport_demand(
     local_names, local_roots, local_defaults, ns_members = (
         _collect_local_export_surfaces(by_file)
     )
+    ns_index = _build_namespace_member_index(ns_members)
+    expanded_ns_prefixes = set()
     star_graph = _StarGraph(local_names, local_defaults, named, namespaces, stars)
     star_surfaces = (
         _compute_star_surfaces(local_names, named, namespaces, stars)
@@ -223,7 +226,14 @@ def build_reexport_demand(
             consumed[file].update(exported_local)
             for exp_name in exported_local:
                 for root_name in local_roots.get(file, {}).get(exp_name, (exp_name,)):
-                    _consume_namespace_members(file, root_name, ns_members, consumed)
+                    _consume_namespace_members(
+                        file,
+                        root_name,
+                        ns_members,
+                        consumed,
+                        ns_index=ns_index,
+                        expanded_prefixes=expanded_ns_prefixes,
+                    )
             if name == _ALL:
                 if file in local_defaults:
                     consumed[file].add("default")
@@ -234,7 +244,12 @@ def build_reexport_demand(
                             and "default" in _definition_exported_names(definition)
                         ):
                             _consume_namespace_members(
-                                file, definition.simple_name, ns_members, consumed
+                                file,
+                                definition.simple_name,
+                                ns_members,
+                                consumed,
+                                ns_index=ns_index,
+                                expanded_prefixes=expanded_ns_prefixes,
                             )
                 consumed[file].update(named[file])
                 consumed[file].update(namespaces[file])
@@ -255,11 +270,25 @@ def build_reexport_demand(
                         and "default" in _definition_exported_names(definition)
                     ):
                         _consume_namespace_path(
-                            file, definition.simple_name, tail, ns_members, consumed
+                            file,
+                            definition.simple_name,
+                            tail,
+                            ns_members,
+                            consumed,
+                            ns_index=ns_index,
+                            expanded_prefixes=expanded_ns_prefixes,
                         )
         elif name in local_names.get(file, ()):
             for root_name in local_roots.get(file, {}).get(name, (name,)):
-                _consume_namespace_path(file, root_name, tail, ns_members, consumed)
+                _consume_namespace_path(
+                    file,
+                    root_name,
+                    tail,
+                    ns_members,
+                    consumed,
+                    ns_index=ns_index,
+                    expanded_prefixes=expanded_ns_prefixes,
+                )
         else:
             if len(stars[file]) > 1 and star_surfaces is not None:
                 targets.extend(

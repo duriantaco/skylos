@@ -107,11 +107,20 @@ def _strip_ts_comments_and_strings(content: str) -> str:
     return "".join(out)
 
 
-def _ts_live_code_line(grep_line: str, *, strip_strings: bool, mask_imports: bool = False) -> str:
+def _ts_live_code_line(
+    grep_line: str,
+    *,
+    strip_strings: bool,
+    mask_imports: bool = False,
+    shadowed_name: str = "",
+) -> str:
     path, line_num, content = _split_grep_evidence(grep_line)
     masked = _TsFileAstIndex.mask_line(
         path, line_num, content,
-        include_comments=True, include_noncode=strip_strings, include_imports=mask_imports,
+        include_comments=True,
+        include_noncode=strip_strings,
+        include_imports=mask_imports,
+        shadowed_name=shadowed_name,
     )
     return _strip_ts_comments_and_strings(masked) if strip_strings else _strip_ts_line_comments(masked)
 
@@ -170,7 +179,9 @@ def _is_ts_classic_script_reference(grep_line: str, simple_name: str, finding: d
         return False
     if _TsFileAstIndex.is_bound_in_other_module(_grep_line_path(grep_line), simple_name, finding):
         return False
-    code = _ts_live_code_line(grep_line, strip_strings=True, mask_imports=True)
+    code = _ts_live_code_line(
+        grep_line, strip_strings=True, mask_imports=True, shadowed_name=simple_name
+    )
     if code.lstrip().startswith("*") or _TS_IMPORT_OR_REEXPORT_LINE_RE.match(code):
         return False
     return _contains_ts_ident(code, simple_name)

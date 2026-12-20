@@ -129,8 +129,23 @@ def _is_member_mutation(node) -> bool:
 
 
 def _plain_string(source, node):
-    value = string_literal_value(source, node)
-    return value if value is not None and "\\" not in value else None
+    if node is None:
+        return None
+    if node.type == "template_string":
+        if any(c.type == "template_substitution" for c in node.named_children):
+            return None
+        raw = node_text(source, node)
+        value = raw[1:-1] if len(raw) >= 2 else None
+    else:
+        value = string_literal_value(source, node)
+    if value is None:
+        return None
+    if "\\" not in value:
+        return value
+    from .build_configs import _js_unescape
+
+    decoded = _js_unescape(value.replace("\r\n", "\n"))
+    return decoded if "\\" not in decoded else None
 
 
 def _static_member_key(node, source: bytes) -> str | None:
@@ -139,7 +154,7 @@ def _static_member_key(node, source: bytes) -> str | None:
         return None
     if key.type == "property_identifier":
         return node_text(source, key)
-    return _plain_string(source, key)
+    return _plain_string(source, _unwrap(key))
 
 
 def _is_module_namespace(node):
@@ -467,16 +482,30 @@ class _ScopeBuilder:
                 node, scope, self.bind, self.source, self.include_named_imports
             )
 
+    def _dead_branch_id(self, node, in_dead: bool) -> int | None:
+        if in_dead or node.type not in {"if_statement", "while_statement"}:
+            return None
+        from .core import dead_branch_node
+
+        dead = dead_branch_node(node, self.source)
+        return dead.id if dead is not None else None
+
     def build(self) -> tuple[dict[int, _Scope], set[int], list[_Binding]]:
         module = _Scope(None, function=True)
-        stack = [(self.root, module)]
+        stack = [(self.root, module, False)]
         while stack:
-            node, outer = stack.pop()
-            self._bind_outer_declaration(node, outer)
+            node, outer, in_dead = stack.pop()
+            if not in_dead:
+                self._bind_outer_declaration(node, outer)
             scope = self._enter_scope(node, outer)
             self.scopes[node.id] = scope
-            self._bind_node_declarations(node, scope)
-            stack.extend((child, scope) for child in reversed(node.named_children))
+            if not in_dead:
+                self._bind_node_declarations(node, scope)
+            dead_id = self._dead_branch_id(node, in_dead)
+            stack.extend(
+                (child, scope, in_dead or child.id == dead_id)
+                for child in reversed(node.named_children)
+            )
         return self.scopes, self.declarations, self.bindings
 
 

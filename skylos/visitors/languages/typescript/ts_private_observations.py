@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
-from dataclasses import dataclass
+import os
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
 
-from skylos.core.js_ast import call_arguments, iter_import_clause_bindings
+from skylos.core.js_ast import call_arguments
 
 from ._pattern_imports import node_text as _text
 from .build_configs import _js_unescape
 from .core import _member_write_target, dead_branch_node
 from .ts_private_context import (
     _CLASS_NODES,
-    _class_extends_info,
+    ClassRef,
+    TsFileClassContext,
     _literal_key,
     _unwrap_expr,
+    build_ts_file_class_context,
 )
 
 _TS_JS_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
@@ -22,6 +25,9 @@ _PROPERTY_READ = "@ts-private-read:"
 _OWNER_PROPERTY_READ = "@ts-private-owner-prop:"
 _REFLECTED_CLASS = "@ts-private-reflect:"
 _REFLECTED_FIELDS = "@ts-private-enumerate:"
+_LOCAL_OWNER_PROPERTY_READ = "@ts-private-local-owner-prop:"
+_LOCAL_REFLECTED_CLASS = "@ts-private-local-reflect:"
+_LOCAL_REFLECTED_FIELDS = "@ts-private-local-enumerate:"
 _ENUMERABLE_READS = frozenset(
     {"JSON.stringify", "Object.assign", "Object.entries", "Object.keys", "Object.values"}
 )
@@ -39,250 +45,56 @@ _DIRECT_VALUES = frozenset(
     {"array", "false", "null", "number", "object", "string", "true", "undefined"}
 )
 _REFLECTIVE_CALLS = _ENUMERABLE_READS | _REFLECTIVE_COLLECTIONS | _REFLECTIVE_KEYS
+_METHOD_BOUNDARIES = _CLASS_NODES | {
+    "function_declaration",
+    "generator_function_declaration",
+    "function_expression",
+    "generator_function",
+}
+_FAST_MARKERS = (b"[", b"new", b"Object", b"Reflect", b"JSON", b"...", b"extends")
 
 
-def _class_scoped_nodes(root, source: bytes):
-    stack = [(root, "")]
+def _encode_class_obs(
+    cls_ref: ClassRef, *, local_prefix: str, ext_prefix: str, prop: str = ""
+) -> str:
+    if cls_ref[0] == "local":
+        _, start, end, name = cls_ref
+        if prop:
+            return f"{local_prefix}{start}:{end}:{name}.{prop}"
+        return f"{local_prefix}{start}:{end}:{name}"
+    _, name = cls_ref
+    return f"{ext_prefix}{name}.{prop}" if prop else f"{ext_prefix}{name}"
+
+
+def _iter_live_nodes(root, source: bytes):
+    stack = [root]
     while stack:
-        node, owner = stack.pop()
+        node = stack.pop()
         if node.type == "ambient_declaration":
             continue
-        if node.type == "class_body":
-            cls = node.parent
-            name = cls.child_by_field_name("name") if cls is not None else None
-            owner = _text(name, source) if name is not None else ""
-        yield node, owner
+        yield node
         dead = dead_branch_node(node, source)
         dead_id = dead.id if dead is not None else None
         stack.extend(
-            (child, owner)
-            for child in node.named_children
-            if child.id != dead_id
+            child for child in node.named_children if child.id != dead_id
         )
 
 
-def _constructor_name(node, source: bytes) -> str:
-    if node.type != "new_expression":
-        return ""
-    constructor = _unwrap_expr(node.child_by_field_name("constructor"))
-    if constructor is None:
-        return ""
-    if constructor.type == "member_expression":
-        constructor = constructor.child_by_field_name("property")
-    return _text(constructor, source) if constructor is not None else ""
-
-
-def _instance_binding(node, owner, source: bytes) -> tuple[str, str] | None:
-    name = node.child_by_field_name("name")
-    value = _unwrap_expr(node.child_by_field_name("value"))
-    if name is None or name.type != "identifier" or value is None:
-        return None
-    constructor = owner if value.type == "this" else _constructor_name(value, source)
-    return (_text(name, source), constructor) if constructor else None
-
-
-def _expand_alias_targets(
-    seeds: set[str], aliases: dict[str, set[str]], declared_classes: set[str]
-) -> set[str]:
-    resolved: set[str] = set()
-    visited: set[str] = set()
-    stack = list(seeds)
-    while stack:
-        curr = stack.pop()
-        if not curr or curr in visited:
-            continue
-        visited.add(curr)
-        targets = aliases.get(curr)
-        if not targets or curr in declared_classes:
-            resolved.add(curr)
-        if targets:
-            stack.extend(targets)
-    return resolved or visited
-
-
-def _expand_observed_classes(
-    seeds: set[str],
-    aliases: dict[str, set[str]],
-    class_bases: dict[str, set[str]],
-    declared_classes: set[str],
-) -> set[str]:
-    expanded = _expand_alias_targets(seeds, aliases, declared_classes)
-    stack = list(expanded)
-    while stack:
-        curr = stack.pop()
-        bases = class_bases.get(curr)
-        if not bases:
-            continue
-        for ancestor in _expand_alias_targets(bases, aliases, declared_classes):
-            if ancestor not in expanded:
-                expanded.add(ancestor)
-                stack.append(ancestor)
-    return expanded
-
-
-@dataclass
-class _ReceiverContext:
-    source: bytes
-    bindings: dict[str, set[str]]
-    aliases: dict[str, set[str]]
-    class_bases: dict[str, set[str]]
-    declared_classes: set[str]
-
-    def _expand(self, seeds: set[str]) -> set[str]:
-        return _expand_observed_classes(
-            seeds, self.aliases, self.class_bases, self.declared_classes
-        )
-
-    def classes(self, node, owner) -> set[str]:
-        if node is None:
-            return set()
-        if node.type == "this":
-            return self._expand({owner}) if owner else set()
-        if node.type == "identifier":
-            return self.bindings.get(_text(node, self.source), set())
-        constructor = _constructor_name(node, self.source)
-        return self._expand({constructor}) if constructor else set()
-
-    def record_property(self, observations, classes: set[str], prop_name: str) -> None:
-        if classes:
-            observations.update(_OWNER_PROPERTY_READ + f"{cls}.{prop_name}" for cls in classes)
-        else:
-            observations.add(_PROPERTY_READ + prop_name)
-
-    def record_subscript(self, node, receiver, classes: set[str], observations) -> None:
-        key = _literal_key(node.child_by_field_name("index"), self.source)
-        if key is None:
-            observations.update(_REFLECTED_CLASS + cls for cls in classes)
-        elif not self.is_self_method_read(node, receiver, key):
-            self.record_property(observations, classes, key)
-
-    def is_self_method_read(self, node, receiver, prop_name: str) -> bool:
-        if receiver is None or receiver.type != "this":
-            return False
-        boundary = _CLASS_NODES | {
-            "function_declaration",
-            "generator_function_declaration",
-            "function_expression",
-            "generator_function",
-        }
-        current = node.parent
-        while current is not None:
-            if current.type == "method_definition":
-                name_node = current.child_by_field_name("name")
-                return (
-                    name_node is not None
-                    and _js_unescape(_text(name_node, self.source)) == prop_name
-                )
-            if current.type in boundary:
-                return False
-            current = current.parent
+def _is_self_method_read(node, receiver, prop_name: str, source: bytes) -> bool:
+    if receiver is None or receiver.type != "this":
         return False
-
-
-class _ObservedBindingsBuilder:
-    def __init__(self, source: bytes) -> None:
-        self.source = source
-        self.aliases: dict[str, set[str]] = defaultdict(set)
-        self.receivers: dict[str, set[str]] = defaultdict(set)
-        self.class_bases: dict[str, set[str]] = defaultdict(set)
-        self.declared_classes: set[str] = set()
-
-    def _record_class(self, cls_name: str, cls_node) -> None:
-        if not cls_name:
-            return
-        self.declared_classes.add(cls_name)
-        self.receivers[cls_name].add(cls_name)
-        bases, _ = _class_extends_info(cls_node, self.source)
-        if bases:
-            self.class_bases[cls_name].update(bases)
-
-    def _record_var_decl(self, node, owner: str) -> None:
-        name_node = node.child_by_field_name("name")
-        value = _unwrap_expr(node.child_by_field_name("value"))
-        if name_node is None or name_node.type != "identifier" or value is None:
-            return
-        var_name = _text(name_node, self.source)
-        if not var_name:
-            return
-        if value.type in _CLASS_NODES:
-            self._record_class(var_name, value)
-        elif value.type == "identifier":
-            target = _text(value, self.source)
-            if target:
-                self.aliases[var_name].add(target)
-        else:
-            binding = _instance_binding(node, owner, self.source)
-            if binding is not None:
-                name, constructor = binding
-                self.receivers[name].add(constructor)
-
-    def _record_assignment(self, node, owner: str) -> None:
-        left = _unwrap_expr(node.child_by_field_name("left"))
-        right = _unwrap_expr(node.child_by_field_name("right"))
-        if left is None or left.type != "identifier" or right is None:
-            return
-        constructor = (
-            owner if right.type == "this" else _constructor_name(right, self.source)
-        )
-        if constructor:
-            self.receivers[_text(left, self.source)].add(constructor)
-
-    def visit(self, node, owner: str) -> None:
-        if node.type == "import_clause":
-            for item in iter_import_clause_bindings(self.source, node):
-                if item.kind == "named" and item.local and item.imported:
-                    self.aliases[item.local].add(item.imported)
-        elif node.type in _CLASS_NODES:
-            name = node.child_by_field_name("name")
-            if name is not None:
-                self._record_class(_text(name, self.source), node)
-        elif node.type == "variable_declarator":
-            self._record_var_decl(node, owner)
-        elif node.type == "assignment_expression":
-            self._record_assignment(node, owner)
-
-    def build(self) -> _ReceiverContext:
-        merged = _propagate_receiver_aliases(self.receivers, self.aliases)
-        bindings = {
-            name: _expand_observed_classes(
-                owners, self.aliases, self.class_bases, self.declared_classes
+    current = node.parent
+    while current is not None:
+        if current.type == "method_definition":
+            name_node = current.child_by_field_name("name")
+            return (
+                name_node is not None
+                and _js_unescape(_text(name_node, source)) == prop_name
             )
-            for name, owners in merged.items()
-        }
-        return _ReceiverContext(
-            self.source,
-            bindings,
-            dict(self.aliases),
-            dict(self.class_bases),
-            self.declared_classes,
-        )
-
-
-def _propagate_receiver_aliases(
-    receivers: dict[str, set[str]], aliases: dict[str, set[str]]
-) -> dict[str, set[str]]:
-    merged: dict[str, set[str]] = defaultdict(set)
-    for name, owners in receivers.items():
-        merged[name].update(owners)
-    for name in aliases:
-        visited: set[str] = set()
-        stack = list(aliases[name])
-        while stack:
-            target = stack.pop()
-            if not target or target in visited:
-                continue
-            visited.add(target)
-            if target in receivers:
-                merged[name].update(receivers[target])
-            stack.extend(aliases.get(target, ()))
-    return merged
-
-
-def _constructed_bindings(nodes, source: bytes):
-    builder = _ObservedBindingsBuilder(source)
-    for node, owner in nodes:
-        builder.visit(node, owner)
-    return builder.build()
+        if current.type in _METHOD_BOUNDARIES:
+            return False
+        current = current.parent
+    return False
 
 
 def _reflection_receivers(call, source: bytes):
@@ -299,103 +111,400 @@ def _reflection_receivers(call, source: bytes):
     return name, call_arguments(call.child_by_field_name("arguments"))
 
 
+def _record_property_classes(
+    observations: set[str],
+    classes: frozenset[ClassRef],
+    is_unknown: bool,
+    prop_name: str,
+) -> None:
+    if is_unknown or not classes:
+        observations.add(_PROPERTY_READ + prop_name)
+        return
+    for cls_ref in classes:
+        observations.add(
+            _encode_class_obs(
+                cls_ref,
+                local_prefix=_LOCAL_OWNER_PROPERTY_READ,
+                ext_prefix=_OWNER_PROPERTY_READ,
+                prop=prop_name,
+            )
+        )
+
+
 def _mark_observed_receivers(
-    receivers, owner, context, observations, *, prefix
-):
+    receivers,
+    owner: ClassRef | None,
+    index: TsFileClassContext,
+    observations: set[str],
+    *,
+    enumerable: bool,
+) -> None:
+    local_prefix = _LOCAL_REFLECTED_FIELDS if enumerable else _LOCAL_REFLECTED_CLASS
+    ext_prefix = _REFLECTED_FIELDS if enumerable else _REFLECTED_CLASS
     for value in receivers:
         receiver = _unwrap_expr(value)
         if receiver is None or receiver.type in _DIRECT_VALUES:
             continue
-        classes = context.classes(receiver, owner)
-        observations.update(prefix + cls for cls in (classes or {"*"}))
+        classes, is_unknown = index.resolve_expr(receiver, owner)
+        if is_unknown or not classes:
+            observations.add(ext_prefix + "*")
+            continue
+        for cls_ref in classes:
+            observations.add(
+                _encode_class_obs(
+                    cls_ref, local_prefix=local_prefix, ext_prefix=ext_prefix
+                )
+            )
 
 
-def _record_property_observation(node, owner, context, observations):
-    if _member_write_target(node):
-        return
+def _record_subscript_observation(
+    node,
+    owner: ClassRef | None,
+    index: TsFileClassContext,
+    observations: set[str],
+) -> None:
     receiver = _unwrap_expr(node.child_by_field_name("object"))
-    classes = context.classes(receiver, owner)
-    if node.type == "subscript_expression":
-        context.record_subscript(node, receiver, classes, observations)
+    classes, is_unknown = index.resolve_expr(receiver, owner)
+    key = _literal_key(node.child_by_field_name("index"), index.source)
+    if key is None:
+        if not is_unknown and classes:
+            for cls_ref in classes:
+                observations.add(
+                    _encode_class_obs(
+                        cls_ref,
+                        local_prefix=_LOCAL_REFLECTED_CLASS,
+                        ext_prefix=_REFLECTED_CLASS,
+                    )
+                )
         return
-    if not classes or receiver is None:
+    if not _is_self_method_read(node, receiver, key, index.source):
+        _record_property_classes(observations, classes, is_unknown, key)
+
+
+def _record_member_observation(
+    node,
+    owner: ClassRef | None,
+    index: TsFileClassContext,
+    observations: set[str],
+) -> None:
+    receiver = _unwrap_expr(node.child_by_field_name("object"))
+    if receiver is None:
         return
-    if receiver.type == "this":
+    classes, _is_unknown = index.resolve_expr(receiver, owner)
+    if not classes:
+        return
+    if receiver.type == "this" and owner is not None:
         classes = classes - {owner}
         if not classes:
             return
     prop = node.child_by_field_name("property")
     if prop is not None and prop.type == "property_identifier":
-        context.record_property(observations, classes, _js_unescape(_text(prop, context.source)))
+        prop_name = _js_unescape(_text(prop, index.source))
+        for cls_ref in classes:
+            observations.add(
+                _encode_class_obs(
+                    cls_ref,
+                    local_prefix=_LOCAL_OWNER_PROPERTY_READ,
+                    ext_prefix=_OWNER_PROPERTY_READ,
+                    prop=prop_name,
+                )
+            )
 
 
-def _record_reflection_observation(node, owner, context, observations):
+def _record_property_observation(
+    node,
+    owner: ClassRef | None,
+    index: TsFileClassContext,
+    observations: set[str],
+) -> None:
+    if _member_write_target(node):
+        return
+    if node.type == "subscript_expression":
+        _record_subscript_observation(node, owner, index, observations)
+    else:
+        _record_member_observation(node, owner, index, observations)
+
+
+def _record_reflection_observation(
+    node,
+    owner: ClassRef | None,
+    index: TsFileClassContext,
+    observations: set[str],
+) -> None:
     if node.type == "spread_element":
         if node.parent is not None and node.parent.type == "object":
             _mark_observed_receivers(
-                node.named_children, owner, context, observations, prefix=_REFLECTED_FIELDS
+                node.named_children, owner, index, observations, enumerable=True
             )
         return
-    name, arguments = _reflection_receivers(node, context.source)
+    name, arguments = _reflection_receivers(node, index.source)
+    if not name:
+        return
     if name in _REFLECTIVE_KEYS and len(arguments) >= 2:
-        key = _literal_key(arguments[1], context.source)
+        key = _literal_key(arguments[1], index.source)
         if key is not None:
-            classes = context.classes(_unwrap_expr(arguments[0]), owner)
-            context.record_property(observations, classes, key)
+            classes, is_unknown = index.resolve_expr(arguments[0], owner)
+            _record_property_classes(observations, classes, is_unknown, key)
             return
     if name == "JSON.stringify":
         observations.add(_PROPERTY_READ + "toJSON")
-    prefix = _REFLECTED_FIELDS if name in _ENUMERABLE_READS else _REFLECTED_CLASS
     receivers = arguments[1:] if name == "Object.assign" else arguments[:1]
-    _mark_observed_receivers(receivers, owner, context, observations, prefix=prefix)
+    _mark_observed_receivers(
+        receivers,
+        owner,
+        index,
+        observations,
+        enumerable=name in _ENUMERABLE_READS,
+    )
 
 
 def private_member_observations(root_node, source: bytes) -> set[str]:
     """Collect property evidence because TS `private` is accessible at runtime."""
-    if root_node is None or not any(
-        marker in source for marker in (b"[", b"new", b"Object", b"Reflect", b"JSON", b"...")
-    ):
+    if root_node is None or not any(marker in source for marker in _FAST_MARKERS):
         return set()
-    nodes = list(_class_scoped_nodes(root_node, source))
-    context = _constructed_bindings(nodes, source)
+    index = build_ts_file_class_context(root_node, source)
     observations: set[str] = set()
-    for node, owner in nodes:
+    for node in _iter_live_nodes(root_node, source):
+        owner = index.node_owners.get(node.id)
         if node.type in {"member_expression", "subscript_expression"}:
-            _record_property_observation(node, owner, context, observations)
+            _record_property_observation(node, owner, index, observations)
         elif node.type in {"call_expression", "spread_element"}:
-            _record_reflection_observation(node, owner, context, observations)
+            _record_reflection_observation(node, owner, index, observations)
     return observations
 
 
-def apply_private_member_observations(definitions, references, *, complete_scope):
-    """Credit soft-private candidates before resolving ordinary references."""
-    observations = defaultdict(set)
+def _parse_local_span(value: str) -> tuple[int, int, str] | None:
+    parts = value.split(":", 2)
+    if len(parts) != 3:
+        return None
+    try:
+        return int(parts[0]), int(parts[1]), parts[2]
+    except ValueError:
+        return None
+
+
+def _local_class_matches(
+    decl_span: tuple[int, int] | None,
+    owner: str,
+    c_start: int,
+    c_end: int,
+    c_name: str,
+) -> bool:
+    if owner and c_name and owner != c_name:
+        return False
+    if decl_span is not None:
+        return c_start <= decl_span[0] and decl_span[1] <= c_end
+    return bool(owner and owner == c_name)
+
+
+@dataclass
+class _ObservationTable:
+    wildcard_props: set[str] = field(default_factory=set)
+    wildcard_reflected: bool = False
+    wildcard_enumerated: bool = False
+    local_owner_props: dict[tuple[str, str], set[tuple[int, int, str]]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    local_reflected: dict[str, set[tuple[int, int, str]]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    local_enumerated: dict[str, set[tuple[int, int, str]]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    ext_owner_props: dict[tuple[str, str], set[str]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    ext_reflected: dict[str, set[str]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    ext_enumerated: dict[str, set[str]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+
+    def _add_local(self, prefix: str, value: str, obs_real: str) -> None:
+        parsed = _parse_local_span(value)
+        if parsed is None:
+            return
+        if prefix == _LOCAL_OWNER_PROPERTY_READ:
+            c_start, c_end, rest = parsed
+            c_name, sep, prop = rest.partition(".")
+            if sep and prop:
+                self.local_owner_props[(obs_real, prop)].add((c_start, c_end, c_name))
+        elif prefix == _LOCAL_REFLECTED_CLASS:
+            self.local_reflected[obs_real].add(parsed)
+        elif prefix == _LOCAL_REFLECTED_FIELDS:
+            self.local_enumerated[obs_real].add(parsed)
+
+    @staticmethod
+    def _record_external_flag(target: dict[str, set[str]], value: str, obs_real: str) -> bool:
+        if value == "*":
+            return True
+        if value:
+            target[value].add(obs_real)
+        return False
+
+    def _add_external(self, prefix: str, value: str, obs_real: str) -> None:
+        if prefix == _OWNER_PROPERTY_READ:
+            c_name, sep, prop = value.partition(".")
+            if sep and c_name and prop:
+                self.ext_owner_props[(c_name, prop)].add(obs_real)
+        elif prefix == _REFLECTED_CLASS:
+            if self._record_external_flag(self.ext_reflected, value, obs_real):
+                self.wildcard_reflected = True
+        elif prefix == _REFLECTED_FIELDS:
+            if self._record_external_flag(self.ext_enumerated, value, obs_real):
+                self.wildcard_enumerated = True
+
+    def add(self, prefix: str, value: str, obs_real: str) -> None:
+        if prefix == _PROPERTY_READ:
+            self.wildcard_props.add(value)
+        elif prefix.startswith("@ts-private-local-"):
+            self._add_local(prefix, value, obs_real)
+        else:
+            self._add_external(prefix, value, obs_real)
+
+
+class _ImportReachability:
+    def __init__(self, importers_of) -> None:
+        self.canon_importers: dict[str, set[str]] | None = None
+        if importers_of is not None:
+            canon: dict[str, set[str]] = defaultdict(set)
+            for target, importers in importers_of.items():
+                target_real = os.path.realpath(str(target))
+                for importer in importers:
+                    canon[target_real].add(os.path.realpath(str(importer)))
+            self.canon_importers = canon
+        self._reachable_cache: dict[str, frozenset[str]] = {}
+        self._module_cache: dict[str, bool] = {}
+
+    def _is_module(self, real_file: str) -> bool:
+        cached = self._module_cache.get(real_file)
+        if cached is not None:
+            return cached
+        from .module_scope import is_ts_js_module_file
+
+        result = is_ts_js_module_file(real_file)
+        self._module_cache[real_file] = result
+        return result
+
+    def _transitive_importers(self, def_real: str) -> frozenset[str]:
+        cached = self._reachable_cache.get(def_real)
+        if cached is not None:
+            return cached
+        seen: set[str] = set()
+        queue: deque[str] = deque(self.canon_importers.get(def_real, ()))
+        while queue:
+            curr = queue.popleft()
+            if curr in seen:
+                continue
+            seen.add(curr)
+            queue.extend(self.canon_importers.get(curr, ()))
+        result = frozenset(seen)
+        self._reachable_cache[def_real] = result
+        return result
+
+    def any_reaches(self, obs_files: set[str], def_real: str) -> bool:
+        if not obs_files:
+            return False
+        if self.canon_importers is None:
+            return True
+        if "" in obs_files or def_real in obs_files:
+            return True
+        if not self._is_module(def_real):
+            return True
+        return bool(obs_files & self._transitive_importers(def_real))
+
+
+def _matches_local_observation(
+    definition, owner: str, def_real: str, table: _ObservationTable
+) -> bool:
+    decl_span = getattr(definition, "decl_span", None)
+    buckets = [
+        table.local_reflected.get(def_real, ()),
+        table.local_owner_props.get((def_real, definition.simple_name), ()),
+    ]
+    if definition.type == "variable":
+        buckets.append(table.local_enumerated.get(def_real, ()))
+    return any(
+        _local_class_matches(decl_span, owner, *entry)
+        for bucket in buckets
+        for entry in bucket
+    )
+
+
+def _matches_external_observation(
+    definition,
+    owner: str,
+    def_real: str,
+    table: _ObservationTable,
+    reachability: _ImportReachability,
+) -> bool:
+    if not owner:
+        return False
+    obs_sets = [
+        table.ext_reflected.get(owner, set()),
+        table.ext_owner_props.get((owner, definition.simple_name), set()),
+    ]
+    if definition.type == "variable":
+        obs_sets.append(table.ext_enumerated.get(owner, set()))
+    return any(reachability.any_reaches(files, def_real) for files in obs_sets)
+
+
+def _private_member_may_be_read(
+    definition,
+    def_real: str,
+    table: _ObservationTable,
+    reachability: _ImportReachability,
+) -> bool:
+    is_field = definition.type == "variable"
+    if table.wildcard_reflected or (is_field and table.wildcard_enumerated):
+        return True
+    if definition.simple_name in table.wildcard_props:
+        return True
+    owner = definition.name.rpartition(".")[0].rsplit(".", 1)[-1]
+    if _matches_local_observation(definition, owner, def_real, table):
+        return True
+    return _matches_external_observation(definition, owner, def_real, table, reachability)
+
+
+def _partition_private_references(
+    references, canon
+) -> tuple[_ObservationTable, list]:
+    table = _ObservationTable()
     ordinary = []
     for name, filename in references:
         if name.startswith("@ts-private-"):
             kind, sep, value = name.partition(":")
-            observations[kind + sep].add(value)
+            table.add(kind + sep, value, canon(filename))
         else:
             ordinary.append((name, filename))
+    return table, ordinary
+
+
+def apply_private_member_observations(
+    definitions, references, *, complete_scope, importers_of=None
+):
+    """Credit soft-private candidates before resolving ordinary references."""
+    realpath_cache: dict[str, str] = {}
+
+    def canon(path) -> str:
+        raw = str(path or "")
+        if not raw:
+            return ""
+        if (cached := realpath_cache.get(raw)) is None:
+            cached = realpath_cache[raw] = os.path.realpath(raw)
+        return cached
+
+    table, ordinary = _partition_private_references(references, canon)
+    reachability = _ImportReachability(importers_of)
     for definition in definitions:
-        if (
-            getattr(definition, "is_private_member", False)
-            and str(definition.filename).lower().endswith(_TS_JS_SUFFIXES)
+        if not getattr(definition, "is_private_member", False):
+            continue
+        if not str(definition.filename).lower().endswith(_TS_JS_SUFFIXES):
+            continue
+        def_real = canon(definition.filename)
+        if not complete_scope or _private_member_may_be_read(
+            definition, def_real, table, reachability
         ):
-            if not complete_scope or _private_member_may_be_read(definition, observations):
-                definition.references = max(definition.references, 1)
+            definition.references = max(definition.references, 1)
     return ordinary
-
-
-def _private_member_may_be_read(definition, observations):
-    owner = definition.name.rpartition(".")[0].rsplit(".", 1)[-1]
-    reflected = observations[_REFLECTED_CLASS]
-    if definition.type == "variable":
-        reflected = reflected | observations[_REFLECTED_FIELDS]
-    owner_prop = f"{owner}.{definition.simple_name}" if owner else ""
-    return (
-        "*" in reflected
-        or owner in reflected
-        or (bool(owner_prop) and owner_prop in observations[_OWNER_PROPERTY_READ])
-        or definition.simple_name in observations[_PROPERTY_READ]
-    )

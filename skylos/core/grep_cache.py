@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from fnmatch import fnmatch
 from pathlib import Path
@@ -18,8 +20,11 @@ MAX_ENTRIES = 10_000
 MAX_RESULT_CHARS = 5 * 1024 * 1024
 HASH_BYTES = 64 * 1024
 _FILE_HASH_CACHE_MAX = 4096
+_MAX_TSCONFIG_EXTENDS_FILES = 32
+_MAX_TSCONFIG_BYTES = 1_000_000
 _FILE_HASH_LOCK = threading.Lock()
 _FILE_HASH_CACHE: dict[tuple[str, int, int, int, int], str] = {}
+_TSCONFIG_EXTENDS_CACHE: dict[tuple[str, int, int, int, int], tuple[str, ...]] = {}
 
 _EVIDENCE_SUFFIXES = frozenset(
     {
@@ -79,10 +84,51 @@ def _resolve_repository_root(project_root: str | Path) -> Path | None:
     return root
 
 
+def _is_repo_evidence_filename(filename: str) -> bool:
+    return _is_stat_evidence_filename(filename) or any(
+        fnmatch(filename, pattern) for pattern in _ALL_SOURCE_GLOBS
+    )
+
+
+def _append_inherited_evidence(
+    seed_configs: list[Path],
+    root: Path,
+    seen_rel: set[str],
+    evidence_files: list[tuple[str, Path]],
+) -> None:
+    for rel, path in _collect_inherited_tsconfigs(seed_configs, root):
+        if rel not in seen_rel:
+            seen_rel.add(rel)
+            evidence_files.append((rel, path))
+
+
+def _collect_dir_evidence_files(
+    directory_path: Path,
+    filenames: list[str],
+    root: Path,
+    state: tuple[set[str], list[tuple[str, Path]], list[Path]],
+) -> None:
+    seen_rel, evidence_files, seed_configs = state
+    for filename in filenames:
+        if not _is_repo_evidence_filename(filename):
+            continue
+        path = directory_path / filename
+        if path.is_symlink():
+            continue
+        rel = path.relative_to(root).as_posix()
+        seen_rel.add(rel)
+        evidence_files.append((rel, path))
+        if _is_ts_js_config_filename(filename):
+            seed_configs.append(path)
+
+
 def _collect_repository_evidence_files(
     root: Path,
 ) -> list[tuple[str, Path]] | None:
     evidence_files: list[tuple[str, Path]] = []
+    seen_rel: set[str] = set()
+    seed_configs: list[Path] = []
+    state = (seen_rel, evidence_files, seed_configs)
 
     try:
         for directory, dirnames, filenames in os.walk(root, followlinks=False):
@@ -93,12 +139,9 @@ def _collect_repository_evidence_files(
                 if not _is_excluded_dir_name(name)
                 and not (directory_path / name).is_symlink()
             )
-            for filename in filenames:
-                if not any(fnmatch(filename, pattern) for pattern in _ALL_SOURCE_GLOBS):
-                    continue
-                path = directory_path / filename
-                if not path.is_symlink():
-                    evidence_files.append((path.relative_to(root).as_posix(), path))
+            _collect_dir_evidence_files(directory_path, filenames, root, state)
+        if seed_configs:
+            _append_inherited_evidence(seed_configs, root, seen_rel, evidence_files)
     except (OSError, ValueError):
         return None
     return evidence_files
@@ -170,14 +213,114 @@ def _is_excluded_dir_name(name: str) -> bool:
     )
 
 
+def _is_ts_js_config_filename(name: str) -> bool:
+    lower = name.lower()
+    if lower in {"tsconfig.json", "jsconfig.json"}:
+        return True
+    return lower.endswith(".json") and (
+        lower.startswith("tsconfig.") or lower.startswith("jsconfig.")
+    )
+
+
 def _is_stat_evidence_filename(name: str) -> bool:
     lower = name.lower()
-    if lower in _EVIDENCE_EXACT_NAMES:
-        return True
-    if lower.startswith("tsconfig.") and lower.endswith(".json"):
+    if lower in _EVIDENCE_EXACT_NAMES or _is_ts_js_config_filename(lower):
         return True
     dot = lower.rfind(".")
     return dot != -1 and lower[dot:] in _EVIDENCE_SUFFIXES
+
+
+def _extract_extends_specs(raw: object) -> tuple[str, ...]:
+    extends = raw.get("extends") if isinstance(raw, dict) else None
+    if isinstance(extends, str):
+        return (extends,) if extends else ()
+    if isinstance(extends, list):
+        return tuple(item for item in extends if isinstance(item, str) and item)
+    return ()
+
+
+def _read_tsconfig_extends(config_path: Path) -> tuple[str, ...]:
+    try:
+        st = config_path.lstat()
+    except OSError:
+        return ()
+    if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_TSCONFIG_BYTES:
+        return ()
+    cache_key = (str(config_path), st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    with _FILE_HASH_LOCK:
+        if (cached := _TSCONFIG_EXTENDS_CACHE.get(cache_key)) is not None:
+            return cached
+    from skylos.visitors.languages.typescript.workspace import _load_jsonc
+
+    specs = _extract_extends_specs(_load_jsonc(config_path))
+    with _FILE_HASH_LOCK:
+        if len(_TSCONFIG_EXTENDS_CACHE) >= _FILE_HASH_CACHE_MAX:
+            _TSCONFIG_EXTENDS_CACHE.clear()
+        _TSCONFIG_EXTENDS_CACHE[cache_key] = specs
+    return specs
+
+
+def _resolve_in_root_extends_target(
+    base_dir: Path, spec: str, root: Path
+) -> tuple[str, Path] | None:
+    from skylos.visitors.languages.typescript.resolve import _resolve_extends_path
+
+    candidate_str = _resolve_extends_path(str(base_dir), spec)
+    if candidate_str is None:
+        return None
+    try:
+        candidate = Path(candidate_str)
+        if candidate.is_symlink():
+            return None
+        resolved = candidate.resolve(strict=True)
+        rel = resolved.relative_to(root)
+        curr = root
+        for part in rel.parts:
+            curr = curr / part
+            if curr.is_symlink():
+                return None
+        return (rel.as_posix(), resolved) if resolved.is_file() else None
+    except (OSError, ValueError):
+        return None
+
+
+def _seed_visited_paths(seed_configs: list[Path]) -> set[Path]:
+    visited: set[Path] = set()
+    for seed in seed_configs:
+        try:
+            visited.add(seed.resolve(strict=True))
+        except OSError:
+            continue
+    return visited
+
+
+def _expand_config_extends(
+    curr: Path,
+    root: Path,
+    visited: set[Path],
+    discovered: list[tuple[str, Path]],
+    queue: deque[Path],
+) -> None:
+    for spec in _read_tsconfig_extends(curr):
+        if len(discovered) >= _MAX_TSCONFIG_EXTENDS_FILES:
+            return
+        target = _resolve_in_root_extends_target(curr.parent, spec, root)
+        if target is None or target[1] in visited:
+            continue
+        visited.add(target[1])
+        discovered.append(target)
+        queue.append(target[1])
+
+
+def _collect_inherited_tsconfigs(
+    seed_configs: list[Path], root: Path
+) -> list[tuple[str, Path]]:
+    queue: deque[Path] = deque(seed_configs)
+    visited = _seed_visited_paths(seed_configs)
+    discovered: list[tuple[str, Path]] = []
+    while queue and len(discovered) < _MAX_TSCONFIG_EXTENDS_FILES:
+        _expand_config_extends(queue.popleft(), root, visited, discovered, queue)
+    return discovered
 
 
 def _scan_stat_directory(
@@ -185,6 +328,7 @@ def _scan_stat_directory(
     prefix: str,
     entries: list[tuple[str, int, int, int, int]],
     stack: list[tuple[str, str]],
+    seed_configs: list[Path],
 ) -> None:
     with os.scandir(directory) as iterator:
         for entry in iterator:
@@ -207,15 +351,25 @@ def _scan_stat_directory(
                         st.st_ctime_ns,
                     )
                 )
+                if _is_ts_js_config_filename(name):
+                    seed_configs.append(Path(entry.path))
 
 
 def _repository_stat_fingerprint(root: Path) -> str | None:
     entries: list[tuple[str, int, int, int, int]] = []
     stack: list[tuple[str, str]] = [(str(root), "")]
+    seed_configs: list[Path] = []
     try:
         while stack:
             directory, prefix = stack.pop()
-            _scan_stat_directory(directory, prefix, entries, stack)
+            _scan_stat_directory(directory, prefix, entries, stack, seed_configs)
+        if seed_configs:
+            seen_rel = {item[0] for item in entries}
+            for rel_path, target_path in _collect_inherited_tsconfigs(seed_configs, root):
+                if rel_path not in seen_rel:
+                    seen_rel.add(rel_path)
+                    st = target_path.lstat()
+                    entries.append((rel_path, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
     except OSError:
         return None
     entries.sort()

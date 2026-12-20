@@ -70,6 +70,7 @@ class _ReadContext:
     result: dict[str, set[str | tuple[str, ...]] | None]
     member_paths: bool
     local_value_reads: set[int] | None
+    dead_nodes: set[int] = field(default_factory=set)
     unrelated_properties: dict[str, set[int]] = field(default_factory=dict)
     used_aliases: set[_Binding] = field(default_factory=set)
 
@@ -84,8 +85,10 @@ class _ReadContext:
         return None
 
 
-def _has_opaque_syntax(nodes, source: bytes) -> bool:
+def _has_opaque_syntax(nodes, source: bytes, dead_nodes: set[int]) -> bool:
     for node in nodes:
+        if node.id in dead_nodes:
+            continue
         if node.type in _ESCAPED_IDENT_TYPES and "\\" in node_text(source, node):
             return True
         if node.type == "call_expression":
@@ -147,6 +150,15 @@ def _append_namespace_targets(
         )
 
 
+def _dead_branch_id(node, source: bytes, in_dead: bool) -> int | None:
+    if in_dead or node.type not in {"if_statement", "while_statement"}:
+        return None
+    from .core import dead_branch_node
+
+    dead = dead_branch_node(node, source)
+    return dead.id if dead is not None else None
+
+
 def _collect_nodes_and_namespaces(
     root,
     source: bytes,
@@ -157,21 +169,29 @@ def _collect_nodes_and_namespaces(
 ):
     namespace_nodes = []
     nodes = []
-    stack = [root]
+    dead_nodes: set[int] = set()
+    stack = [(root, False)]
     while stack:
-        node = stack.pop()
+        node, in_dead = stack.pop()
         nodes.append(node)
-        _append_namespace_targets(
-            node,
-            namespace_nodes,
-            include_named_imports=include_named_imports,
-            include_local_enums=include_local_enums,
-            include_local_namespaces=include_local_namespaces,
-        )
+        if in_dead:
+            dead_nodes.add(node.id)
+        else:
+            _append_namespace_targets(
+                node,
+                namespace_nodes,
+                include_named_imports=include_named_imports,
+                include_local_enums=include_local_enums,
+                include_local_namespaces=include_local_namespaces,
+            )
         if len(nodes) > _MAX_NODES:
-            return None, namespace_nodes
-        stack.extend(reversed(node.named_children))
-    return nodes, namespace_nodes
+            return None, namespace_nodes, dead_nodes
+        dead_id = _dead_branch_id(node, source, in_dead)
+        stack.extend(
+            (child, in_dead or child.id == dead_id)
+            for child in reversed(node.named_children)
+        )
+    return nodes, namespace_nodes, dead_nodes
 
 
 def _type_member_parent_step(
@@ -389,6 +409,17 @@ def _record_namespace_node_read(node, binding: _Binding, ctx: _ReadContext) -> N
         )
 
 
+def _is_dead_type_ref(node) -> bool:
+    current = node.parent
+    while current is not None:
+        if current.type in {"nested_type_identifier", "type_query"}:
+            return True
+        if current.type not in _WRAPPERS and current.type != "nested_identifier":
+            return False
+        current = current.parent
+    return False
+
+
 def _process_identifier_nodes(
     nodes, declarations: set[int], ctx: _ReadContext
 ) -> None:
@@ -396,6 +427,7 @@ def _process_identifier_nodes(
         if (
             node.type not in {"identifier", "shorthand_property_identifier"}
             or node.id in declarations
+            or (node.id in ctx.dead_nodes and not _is_dead_type_ref(node))
         ):
             continue
         binding = ctx.resolve(node)
@@ -447,7 +479,7 @@ def namespace_member_reads(
     member_paths: bool = False,
 ) -> dict[str, set[str | tuple[str, ...]] | None]:
     """Map namespace locals to read export names; ``None`` means opaque use."""
-    nodes, namespace_nodes = _collect_nodes_and_namespaces(
+    nodes, namespace_nodes, dead_nodes = _collect_nodes_and_namespaces(
         root,
         source,
         include_named_imports=include_named_imports,
@@ -461,7 +493,7 @@ def namespace_member_reads(
     result: dict[str, set[str | tuple[str, ...]] | None] = {
         node_text(source, n): set() for n in namespace_nodes
     }
-    if root.has_error or _has_opaque_syntax(nodes, source):
+    if root.has_error or _has_opaque_syntax(nodes, source, dead_nodes):
         return dict.fromkeys(result)
 
     scopes, declarations, bindings = _build_scopes(
@@ -471,7 +503,9 @@ def namespace_member_reads(
         include_local_enums=include_local_enums,
         include_local_namespaces=include_local_namespaces,
     )
-    ctx = _ReadContext(source, scopes, result, member_paths, local_value_reads)
+    ctx = _ReadContext(
+        source, scopes, result, member_paths, local_value_reads, dead_nodes
+    )
     _propagate_aliases(bindings, ctx.resolve, source)
     _process_identifier_nodes(nodes, declarations, ctx)
     _finalize_namespace_reads(bindings, ctx, shadowed_properties)

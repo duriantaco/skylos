@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +27,16 @@ _TS_NAMED_DECL_NODES = frozenset(
         "internal_module",
     }
 )
+_TS_VALUE_DECL_NODES = frozenset(
+    {
+        "function_declaration",
+        "generator_function_declaration",
+        "class_declaration",
+        "abstract_class_declaration",
+        "enum_declaration",
+        "internal_module",
+    }
+)
 _TS_FUNC_BOUNDARIES = frozenset(
     {
         "function_declaration",
@@ -34,9 +45,14 @@ _TS_FUNC_BOUNDARIES = frozenset(
         "generator_function",
         "arrow_function",
         "method_definition",
+        "class_static_block",
     }
 )
+_TS_BLOCK_SCOPES = frozenset({"statement_block", "switch_body"})
 _TS_NONCODE_LEAF_NODES = frozenset({"string", "regex", "jsx_text", "string_fragment"})
+_TS_SHADOWABLE_IDENT_NODES = frozenset(
+    {"identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern"}
+)
 _AST_CACHE_MAX_SIZE = 2048
 
 _Span = tuple[int, int, int, int]
@@ -61,6 +77,7 @@ class _TsFileAstInfo:
     noncode_spans: tuple[_Span, ...]
     import_reexport_spans: tuple[_Span, ...]
     module_bindings: frozenset[str]
+    shadowed_ident_spans: dict[str, tuple[_Span, ...]]
 
 
 class _TsFileAstIndex:
@@ -176,14 +193,9 @@ class _TsFileAstIndex:
         return set()
 
     @classmethod
-    def _collect_module_bindings(cls, root_node, source: bytes) -> frozenset[str]:
+    def _hoisted_var_names(cls, body_node, source: bytes) -> set[str]:
         names: set[str] = set()
-        for child in root_node.named_children:
-            if child.type == "import_statement":
-                names.update(cls._import_bindings(child, source))
-            else:
-                names.update(cls._decl_bindings(child, source))
-        stack = list(root_node.named_children)
+        stack = list(body_node.named_children)
         while stack:
             curr = stack.pop()
             if curr.type in _TS_FUNC_BOUNDARIES:
@@ -196,7 +208,150 @@ class _TsFileAstIndex:
                     names.update(cls._pattern_names(curr.child_by_field_name("left"), source))
             stack.extend(curr.named_children)
         names.discard("")
+        return names
+
+    @classmethod
+    def _collect_module_bindings(cls, root_node, source: bytes) -> frozenset[str]:
+        names: set[str] = set()
+        for child in root_node.named_children:
+            if child.type == "import_statement":
+                names.update(cls._import_bindings(child, source))
+            else:
+                names.update(cls._decl_bindings(child, source))
+        names.update(cls._hoisted_var_names(root_node, source))
+        names.discard("")
         return frozenset(names)
+
+    @classmethod
+    def _block_local_bindings(cls, block_node, source: bytes) -> set[str]:
+        from skylos.core.js_ast import node_text
+
+        stmts = list(block_node.named_children)
+        if block_node.type == "switch_body":
+            stmts = [stmt for case in stmts for stmt in case.named_children]
+        names: set[str] = set()
+        for stmt in stmts:
+            if stmt.type == "lexical_declaration":
+                names.update(cls._declarator_names(stmt, source))
+            elif stmt.type in _TS_VALUE_DECL_NODES:
+                name_node = stmt.child_by_field_name("name")
+                if name_node is not None and (text := node_text(source, name_node)):
+                    names.add(text)
+        return names
+
+    @classmethod
+    def _function_shadow_sets(
+        cls, node, shadowed: frozenset[str], source: bytes
+    ) -> tuple[frozenset[str], frozenset[str], object | None]:
+        from skylos.core.js_ast import node_text
+
+        fn_shadowed = shadowed
+        if node.type in {"function_expression", "generator_function"}:
+            name_node = node.child_by_field_name("name")
+            if name_node is not None and (text := node_text(source, name_node)):
+                fn_shadowed = fn_shadowed | {text}
+        param_names = cls._pattern_names(node.child_by_field_name("parameters"), source)
+        param_names |= cls._pattern_names(node.child_by_field_name("parameter"), source)
+        if param_names:
+            fn_shadowed = fn_shadowed | param_names
+        body = node.child_by_field_name("body")
+        hoisted = cls._hoisted_var_names(body, source) if body is not None else set()
+        body_shadowed = fn_shadowed | hoisted if hoisted else fn_shadowed
+        return fn_shadowed, body_shadowed, body
+
+    @classmethod
+    def _push_function_shadow_children(
+        cls, stack: list, node, shadowed: frozenset[str], source: bytes, dead_id: int | None
+    ) -> None:
+        fn_shadowed, body_shadowed, body = cls._function_shadow_sets(node, shadowed, source)
+        decl_name = (
+            node.child_by_field_name("name")
+            if node.type in {"function_declaration", "generator_function_declaration"}
+            else None
+        )
+        decl_id = decl_name.id if decl_name is not None else None
+        body_id = body.id if body is not None else None
+        for child in node.named_children:
+            if child.id == dead_id:
+                continue
+            child_shadowed = (
+                shadowed
+                if child.id == decl_id
+                else (body_shadowed if child.id == body_id else fn_shadowed)
+            )
+            stack.append((child, child_shadowed))
+
+    @classmethod
+    def _push_for_in_shadow_children(
+        cls, stack: list, node, shadowed: frozenset[str], source: bytes, dead_id: int | None
+    ) -> None:
+        kind = node.child_by_field_name("kind")
+        right = node.child_by_field_name("right")
+        right_id = right.id if right is not None else None
+        is_lexical = kind is not None and kind.type != "var"
+        added = cls._pattern_names(node.child_by_field_name("left"), source) if is_lexical else set()
+        nxt = shadowed | added if added else shadowed
+        for child in node.named_children:
+            if child.id != dead_id:
+                stack.append((child, shadowed if child.id == right_id else nxt))
+
+    @classmethod
+    def _for_or_class_shadow_names(cls, node, source: bytes) -> set[str]:
+        from skylos.core.js_ast import node_text
+
+        if node.type == "for_statement":
+            init = node.child_by_field_name("initializer")
+            if init is not None and init.type == "lexical_declaration":
+                return cls._declarator_names(init, source)
+            return set()
+        if node.type == "class":
+            name_node = node.child_by_field_name("name")
+            if name_node is not None and (text := node_text(source, name_node)):
+                return {text}
+        return set()
+
+    @classmethod
+    def _extra_shadow_bindings(cls, node, shadowed: frozenset[str], source: bytes) -> frozenset[str]:
+        if node.type in _TS_BLOCK_SCOPES:
+            added = cls._block_local_bindings(node, source)
+        elif node.type == "catch_clause":
+            added = cls._pattern_names(node.child_by_field_name("parameter"), source)
+        else:
+            added = cls._for_or_class_shadow_names(node, source)
+        return shadowed | added if added else shadowed
+
+    @classmethod
+    def _push_shadow_children(
+        cls, stack: list, node, shadowed: frozenset[str], source: bytes, dead_id: int | None
+    ) -> None:
+        if node.type in _TS_FUNC_BOUNDARIES:
+            cls._push_function_shadow_children(stack, node, shadowed, source, dead_id)
+            return
+        if node.type == "for_in_statement":
+            cls._push_for_in_shadow_children(stack, node, shadowed, source, dead_id)
+            return
+        nxt = cls._extra_shadow_bindings(node, shadowed, source)
+        stack.extend((c, nxt) for c in node.named_children if c.id != dead_id)
+
+    @classmethod
+    def _record_shadowed_ident(
+        cls, curr, shadowed: frozenset[str], source: bytes, out: dict[str, list[_Span]]
+    ) -> None:
+        if not shadowed:
+            return
+        from skylos.core.js_ast import node_text
+
+        if curr.type in _TS_SHADOWABLE_IDENT_NODES:
+            if (name := node_text(source, curr)) in shadowed:
+                out[name].append(cls._node_span(curr))
+        elif (
+            curr.type == "property_identifier"
+            and curr.parent is not None
+            and curr.parent.type == "pair"
+            and curr.parent.child_by_field_name("key") == curr
+        ):
+            if (name := node_text(source, curr)) in shadowed:
+                out[name].append(cls._node_span(curr))
 
     @classmethod
     def _collect_import_reexport_spans(cls, root_node) -> tuple[_Span, ...]:
@@ -218,20 +373,22 @@ class _TsFileAstIndex:
         dead_spans: list[_Span] = []
         comment_spans: list[_Span] = []
         noncode_spans: list[_Span] = []
-        stack = [root_node]
+        shadowed_by_name: dict[str, list[_Span]] = defaultdict(list)
+        stack: list[tuple[object, frozenset[str]]] = [(root_node, frozenset())]
         while stack:
-            curr = stack.pop()
+            curr, shadowed = stack.pop()
             if curr.type == "comment":
                 comment_spans.append(cls._node_span(curr))
                 continue
             if curr.type in _TS_NONCODE_LEAF_NODES:
                 noncode_spans.append(cls._node_span(curr))
                 continue
+            cls._record_shadowed_ident(curr, shadowed, source, shadowed_by_name)
             dead = dead_branch_node(curr, source)
             dead_id = dead.id if dead is not None else None
             if dead is not None:
                 dead_spans.append(cls._node_span(dead))
-            stack.extend(child for child in curr.named_children if child.id != dead_id)
+            cls._push_shadow_children(stack, curr, shadowed, source, dead_id)
 
         return _TsFileAstInfo(
             dead_spans=tuple(dead_spans),
@@ -239,6 +396,7 @@ class _TsFileAstIndex:
             noncode_spans=tuple(noncode_spans),
             import_reexport_spans=cls._collect_import_reexport_spans(root_node),
             module_bindings=cls._collect_module_bindings(root_node, source),
+            shadowed_ident_spans={k: tuple(v) for k, v in shadowed_by_name.items()},
         )
 
     @classmethod
@@ -306,6 +464,7 @@ class _TsFileAstIndex:
         include_comments: bool = True,
         include_noncode: bool = False,
         include_imports: bool = False,
+        shadowed_name: str = "",
     ) -> str:
         if line_num is None or not file_path:
             return content
@@ -317,6 +476,7 @@ class _TsFileAstIndex:
             (include_comments, info.comment_spans),
             (include_noncode, info.noncode_spans),
             (include_imports, info.import_reexport_spans),
+            (bool(shadowed_name), info.shadowed_ident_spans.get(shadowed_name, ())),
         )
         ranges = [
             r

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import unquote
 
 from skylos.visitors.languages.typescript.workspace import (
     _load_jsonc,
@@ -1080,6 +1081,46 @@ def _reverse_map_spec_candidates(
     return candidates
 
 
+_JS_TARGET_SUFFIXES = (".js", ".jsx", ".mjs", ".cjs")
+_DECL_TARGET_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
+
+
+def _spec_emits_js_to_target(spec: _TsconfigOutputSpec, real_target: str) -> bool:
+    if (
+        spec.no_emit is True
+        or spec.has_out_file is True
+        or spec.emit_declaration_only is True
+        or not spec.out_dir
+    ):
+        return False
+    return _is_path_within(real_target, os.path.realpath(spec.out_dir))
+
+
+def _spec_suppresses_js_to_target(spec: _TsconfigOutputSpec, real_target: str) -> bool:
+    if spec.no_emit is True:
+        return True
+    if spec.emit_declaration_only is True:
+        return spec.out_dir is None or _is_path_within(
+            real_target, os.path.realpath(spec.out_dir)
+        )
+    return False
+
+
+def _tsconfig_suppresses_js_emit(base_dir: str, target: str) -> bool:
+    if not target or os.path.isabs(target):
+        return False
+    lowered = target.lower()
+    if lowered.endswith(_DECL_TARGET_SUFFIXES) or not lowered.endswith(_JS_TARGET_SUFFIXES):
+        return False
+    specs = _tsconfig_output_specs(base_dir)
+    if not specs:
+        return False
+    real_target = os.path.normpath(os.path.join(os.path.realpath(base_dir), target))
+    if any(_spec_emits_js_to_target(spec, real_target) for spec in specs):
+        return False
+    return any(_spec_suppresses_js_to_target(spec, real_target) for spec in specs)
+
+
 def _reverse_map_via_tsconfig(base_dir: str, target: str) -> list[str]:
     if not target or os.path.isabs(target):
         return []
@@ -1230,11 +1271,19 @@ def _resolve_bundler_path_target(base_dir: str, target: str) -> str | None:
 def _resolve_path_target(base_dir: str, target: str) -> str | None:
     if found := _resolve_tsconfig_path_target(base_dir, target):
         return found
-    for candidates in (
-        _compiled_output_source_targets(target),
-        _literal_package_targets(target),
-        _speculative_package_targets(target),
-    ):
+    candidate_groups = (
+        (
+            _literal_package_targets(target),
+            _speculative_package_targets(target),
+        )
+        if _tsconfig_suppresses_js_emit(base_dir, target)
+        else (
+            _compiled_output_source_targets(target),
+            _literal_package_targets(target),
+            _speculative_package_targets(target),
+        )
+    )
+    for candidates in candidate_groups:
         if found := _resolve_target_candidates(base_dir, candidates):
             return found
     return None
@@ -1243,7 +1292,11 @@ def _resolve_path_target(base_dir: str, target: str) -> str | None:
 def _resolve_proven_or_path_target(base_dir: str, target: str) -> str | None:
     if found := _resolve_tsconfig_path_target(base_dir, target):
         return found
-    compiled = _compiled_output_source_targets(target)
+    compiled = (
+        []
+        if _tsconfig_suppresses_js_emit(base_dir, target)
+        else _compiled_output_source_targets(target)
+    )
     if compiled:
         found = _resolve_bundler_path_target(base_dir, target) or _resolve_target_candidates(
             base_dir, compiled
@@ -1314,16 +1367,16 @@ def _export_condition_sets(
 ) -> tuple[frozenset[str], frozenset[str]]:
     if import_kind == "require":
         return (
-            frozenset({"node", "require", "module-sync", "default"}),
+            frozenset({"node", "node-addons", "require", "module-sync", "default"}),
             frozenset({"import", "browser"}),
         )
     if import_kind in {"import", "dynamic", "reexport"}:
         return (
-            frozenset({"node", "import", "module-sync", "default"}),
+            frozenset({"node", "node-addons", "import", "module-sync", "default"}),
             frozenset({"require", "browser"}),
         )
     return (
-        frozenset({"node", "import", "module-sync", "default"}),
+        frozenset({"node", "node-addons", "import", "module-sync", "default"}),
         frozenset({"browser"}),
     )
 
@@ -1397,8 +1450,6 @@ def _collect_targets_from_dict(
             sub_value, targets, active=active, budget=budget
         ):
             return True
-        if cond == "default":
-            break
     return False
 
 
@@ -1442,89 +1493,120 @@ def _package_targets(entry, *, import_kind: str | None = None) -> list[str]:
     return targets
 
 
+_EXPORT_OUTCOME_UNMATCHED = "unmatched"
+_EXPORT_OUTCOME_MATCHED = "matched"
+_EXPORT_OUTCOME_NULL = "null"
+_EXPORT_OUTCOME_INVALID = "invalid"
+
+
+@dataclass(frozen=True)
+class _ConditionalEvalCtx:
+    pkg_dir: str
+    active: frozenset[str]
+    matched_star: str | None
+    is_imports: bool
+
+
+def _is_invalid_relative_segment(segment: str) -> bool:
+    if segment in {"", ".", ".."} or segment.lower() == "node_modules":
+        return True
+    if "%" not in segment:
+        return False
+    decoded = unquote(segment)
+    return (
+        decoded.lower() in {".", "..", "node_modules"}
+        or "/" in decoded
+        or "\\" in decoded
+    )
+
+
+def _is_valid_package_export_target(target: str) -> bool:
+    if not isinstance(target, str) or not target.startswith("./") or "\\" in target:
+        return False
+    return not any(
+        _is_invalid_relative_segment(segment) for segment in target[2:].split("/")
+    )
+
+
+def _is_valid_package_import_target(target: str) -> bool:
+    if not isinstance(target, str) or not target or "\\" in target:
+        return False
+    if target.startswith("./"):
+        return _is_valid_package_export_target(target)
+    return not target.startswith((".", "/"))
+
+
+def _eval_conditional_str(
+    entry: str,
+    ctx: _ConditionalEvalCtx,
+) -> tuple[str | None, str]:
+    validator = (
+        _is_valid_package_import_target
+        if ctx.is_imports
+        else _is_valid_package_export_target
+    )
+    if not validator(entry):
+        return None, _EXPORT_OUTCOME_INVALID
+    target = (
+        entry.replace("*", ctx.matched_star)
+        if ctx.matched_star is not None
+        else entry
+    )
+    if ctx.matched_star is not None and not validator(target):
+        return None, _EXPORT_OUTCOME_INVALID
+    if ctx.is_imports and not target.startswith("./"):
+        return None, _EXPORT_OUTCOME_MATCHED
+    return _resolve_proven_or_path_target(ctx.pkg_dir, target), _EXPORT_OUTCOME_MATCHED
+
+
 def _eval_conditional_list(
-    pkg_dir: str,
     items: list,
-    *,
-    active: frozenset[str],
-    matched_star: str | None,
+    ctx: _ConditionalEvalCtx,
     budget: list[int],
-) -> tuple[str | None, bool]:
-    any_committed = False
+) -> tuple[str | None, str]:
+    if not items:
+        return None, _EXPORT_OUTCOME_NULL
+    last_failure = _EXPORT_OUTCOME_UNMATCHED
     for item in items:
-        if item is None:
-            continue
-        resolved, committed = _eval_conditional_entry(
-            pkg_dir,
-            item,
-            active=active,
-            matched_star=matched_star,
-            budget=budget,
-        )
-        if resolved is not None:
-            return resolved, True
-        any_committed |= committed
-    return None, any_committed or not items
+        resolved, outcome = _eval_conditional_entry(item, ctx, budget)
+        if outcome == _EXPORT_OUTCOME_MATCHED:
+            return resolved, _EXPORT_OUTCOME_MATCHED
+        if outcome != _EXPORT_OUTCOME_UNMATCHED:
+            last_failure = outcome
+    return None, last_failure
 
 
 def _eval_conditional_dict(
-    pkg_dir: str,
     mapping: dict,
-    *,
-    active: frozenset[str],
-    matched_star: str | None,
+    ctx: _ConditionalEvalCtx,
     budget: list[int],
-) -> tuple[str | None, bool]:
+) -> tuple[str | None, str]:
     for cond, sub_entry in mapping.items():
-        if not isinstance(cond, str) or cond not in active:
+        if not isinstance(cond, str) or cond not in ctx.active:
             continue
-        resolved, committed = _eval_conditional_entry(
-            pkg_dir,
-            sub_entry,
-            active=active,
-            matched_star=matched_star,
-            budget=budget,
-        )
-        if committed:
-            return resolved, True
-        if cond == "default":
-            break
-    return None, False
+        resolved, outcome = _eval_conditional_entry(sub_entry, ctx, budget)
+        if outcome != _EXPORT_OUTCOME_UNMATCHED:
+            return resolved, outcome
+    return None, _EXPORT_OUTCOME_UNMATCHED
 
 
 def _eval_conditional_entry(
-    pkg_dir: str,
     entry,
-    *,
-    active: frozenset[str],
-    matched_star: str | None,
+    ctx: _ConditionalEvalCtx,
     budget: list[int],
-) -> tuple[str | None, bool]:
+) -> tuple[str | None, str]:
     if budget[0] >= _MAX_EXPORT_CONDITION_STEPS:
-        return None, True
+        return None, _EXPORT_OUTCOME_NULL
     budget[0] += 1
     if entry is None:
-        return None, True
+        return None, _EXPORT_OUTCOME_NULL
     if isinstance(entry, str):
-        target = entry.replace("*", matched_star) if matched_star is not None else entry
-        return _resolve_proven_or_path_target(pkg_dir, target), True
+        return _eval_conditional_str(entry, ctx)
     if isinstance(entry, list):
-        return _eval_conditional_list(
-            pkg_dir,
-            entry,
-            active=active,
-            matched_star=matched_star,
-            budget=budget,
-        )
+        return _eval_conditional_list(entry, ctx, budget)
     if isinstance(entry, dict):
-        return _eval_conditional_dict(
-            pkg_dir,
-            entry,
-            active=active,
-            matched_star=matched_star,
-            budget=budget,
-        )
-    return None, True
+        return _eval_conditional_dict(entry, ctx, budget)
+    return None, _EXPORT_OUTCOME_INVALID
 
 
 def _resolve_export_targets(pkg_dir: str, targets: list[str]) -> str | None:
@@ -1541,15 +1623,17 @@ def _resolve_export_entry_with_status(
     *,
     import_kind: str | None = None,
     matched_star: str | None = None,
+    is_imports: bool = False,
 ) -> tuple[str | None, bool]:
     active, _disallowed = _export_condition_sets(import_kind)
-    return _eval_conditional_entry(
-        pkg_dir,
-        entry,
+    ctx = _ConditionalEvalCtx(
+        pkg_dir=pkg_dir,
         active=active,
         matched_star=matched_star,
-        budget=[0],
+        is_imports=is_imports,
     )
+    resolved, outcome = _eval_conditional_entry(entry, ctx, [0])
+    return resolved, outcome != _EXPORT_OUTCOME_UNMATCHED
 
 
 def _resolve_export_entry(
@@ -1659,7 +1743,7 @@ def _resolve_package_imports(
 
     if source in imports:
         resolved, _excluded = _resolve_export_entry_with_status(
-            pkg_dir, imports.get(source), import_kind=import_kind
+            pkg_dir, imports.get(source), import_kind=import_kind, is_imports=True
         )
         return resolved
 
@@ -1668,7 +1752,11 @@ def _resolve_package_imports(
         return None
     matched, target_entry = matched_entry
     resolved, _excluded = _resolve_export_entry_with_status(
-        pkg_dir, target_entry, import_kind=import_kind, matched_star=matched
+        pkg_dir,
+        target_entry,
+        import_kind=import_kind,
+        matched_star=matched,
+        is_imports=True,
     )
     return resolved
 
@@ -1800,6 +1888,7 @@ class MonorepoResolver:
         self._dir_resolve_cache: dict[tuple[str, str, str | None], str | None] = {}
         self._ref_pkg_name_cache: dict[str, str | None] = {}
         self._directory_aliases: dict[str, tuple] = {}
+        self._bundler_aliases_truncated: bool = False
         self._extra_configs: dict[str, tuple[list[str], list[str]]] = {}
         self._config_filters: dict[str, dict] = {}
         self._scoped_configs: dict[str, _AliasScope] = {}
@@ -2073,14 +2162,23 @@ class MonorepoResolver:
                 return next(iter(targets))
         return None
 
+    @property
+    def bundler_aliases_truncated(self) -> bool:
+        return self._bundler_aliases_truncated
+
     def _bundler_targets(self, source: str, importer: str):
         """Paths the bundler aliases above the importer give, nearest first."""
-        from .bundler_aliases import directory_aliases, enclosing_directories
+        from .bundler_aliases import (
+            directory_aliases_with_status,
+            enclosing_directories,
+        )
 
         for folder in enclosing_directories(importer, self.project_root):
             aliases = self._directory_aliases.get(folder)
             if aliases is None:
-                aliases = directory_aliases(folder)
+                aliases, truncated = directory_aliases_with_status(folder)
+                if truncated:
+                    self._bundler_aliases_truncated = True
                 if self._snapshot:
                     self._directory_aliases[folder] = aliases
             for alias in aliases:

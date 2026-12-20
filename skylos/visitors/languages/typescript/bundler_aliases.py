@@ -148,10 +148,10 @@ def _inside(path: str, directory: str) -> bool:
 
 
 @lru_cache(maxsize=512)
-def _read_config(
+def _read_config_with_status(
     path: str, _stamp: tuple[int, ...], working_directory: str = ""
-) -> tuple[tuple[str, str], ...]:
-    """Cache config expressions only. The project files may change independently."""
+) -> tuple[tuple[tuple[str, str], ...], bool]:
+    """Cache config expressions and truncation status."""
     from .analysis import _entry_parser_for_path, _parse_entry_source
 
     parser = _entry_parser_for_path(path)
@@ -159,50 +159,74 @@ def _read_config(
         path, max_bytes=_MAX_CONFIG_BYTES, project_root=os.path.dirname(path)
     )
     if parser is None or not text or "alias" not in text:
-        return ()
+        return (), False
     source = text.encode("utf-8")
     root = _parse_entry_source(parser, source, path).root_node
     reader = _ConfigReader(path, source, root, working_directory)
-    aliases = []
+    aliases: list[tuple[str, str]] = []
     seen_pairs: set[tuple[str, tuple[int, int] | None]] = set()
+    truncated = False
     for find, node in _config_entries(reader, root):
         node_key = (node.start_byte, node.end_byte) if node is not None else None
         pair_key = (find, node_key)
         if pair_key in seen_pairs:
             continue
         seen_pairs.add(pair_key)
+        if len(aliases) >= _MAX_ALIAS_ENTRIES:
+            truncated = True
+            break
         if value := reader.evaluate(node):
             aliases.append((find, value))
-        if len(aliases) >= _MAX_ALIAS_ENTRIES:
-            break
-    return tuple(dict.fromkeys(aliases))
+    return tuple(dict.fromkeys(aliases)), truncated or reader.truncated
 
 
-def _configured_aliases(directory: str) -> list[Alias]:
+def _read_config(
+    path: str, _stamp: tuple[int, ...], working_directory: str = ""
+) -> tuple[tuple[str, str], ...]:
+    """Cache config expressions only. The project files may change independently."""
+    return _read_config_with_status(path, _stamp, working_directory)[0]
+
+
+def _configured_aliases_with_status(directory: str) -> tuple[list[Alias], bool]:
     from .unresolved_imports import _BUNDLER_CONFIG_NAME
 
     try:
         names = [name for name in os.listdir(directory) if _BUNDLER_CONFIG_NAME.match(name)]
     except OSError:
-        return []
+        return [], False
     aliases: list[Alias] = []
+    truncated = False
     for name in sorted(names, key=lambda item: (bool(_TEST_CONFIG.match(item)), item)):
-        aliases.extend(_file_aliases(os.path.join(directory, name)))
-    return aliases
+        file_aliases, file_truncated = _file_aliases_with_status(
+            os.path.join(directory, name)
+        )
+        aliases.extend(file_aliases)
+        truncated = truncated or file_truncated
+    return aliases, truncated
 
 
-def _file_aliases(path: str, working_directory: str = "") -> list[Alias]:
+def _configured_aliases(directory: str) -> list[Alias]:
+    return _configured_aliases_with_status(directory)[0]
+
+
+def _file_aliases_with_status(
+    path: str, working_directory: str = ""
+) -> tuple[list[Alias], bool]:
     directory = os.path.dirname(path)
     try:
         stat = os.lstat(path)
         stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
-        found = [
-            _alias(find, value, directory)
-            for find, value in _read_config(path, stamp, working_directory)
-        ]
+        raw_aliases, truncated = _read_config_with_status(
+            path, stamp, working_directory
+        )
+        found = [_alias(find, value, directory) for find, value in raw_aliases]
     except (OSError, UnicodeError, ValueError):
-        return []
-    return [alias for alias in found if alias is not None]
+        return [], False
+    return [alias for alias in found if alias is not None], truncated
+
+
+def _file_aliases(path: str, working_directory: str = "") -> list[Alias]:
+    return _file_aliases_with_status(path, working_directory)[0]
 
 
 def _package_directory(path: str, project_root: str) -> str:
@@ -258,9 +282,15 @@ def _framework_aliases(directory: str) -> list[Alias]:
     ]
 
 
+def directory_aliases_with_status(directory: str) -> tuple[tuple[Alias, ...], bool]:
+    """Return ``(aliases, truncated)`` for configs in ``directory``."""
+    configured, truncated = _configured_aliases_with_status(directory)
+    return (*configured, *_framework_aliases(directory)), truncated
+
+
 def directory_aliases(directory: str) -> tuple[Alias, ...]:
     """Aliases the configs in ``directory`` declare, the explicit ones first."""
-    return (*_configured_aliases(directory), *_framework_aliases(directory))
+    return directory_aliases_with_status(directory)[0]
 
 
 def enclosing_directories(importer: str, project_root: str) -> list[str]:

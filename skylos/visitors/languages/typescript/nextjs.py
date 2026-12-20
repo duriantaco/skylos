@@ -5,10 +5,13 @@ import re
 
 from .nextjs_project import (
     has_enclosing_manifest as _has_enclosing_manifest,
+    has_local_nextjs_evidence as _has_local_nextjs_evidence,
     has_nextjs_router_dir as _has_nextjs_router_dir,
+    is_app_router_fallback_path as _is_app_router_fallback_path,
     nextjs_page_extensions as _nextjs_page_extensions,
     nextjs_project_locations as _nextjs_project_locations,
     nextjs_project_paths,
+    relative_to_project_root as _relative_to_project_root,
     router_relative_path as _router_relative_path,
 )
 
@@ -36,7 +39,6 @@ _NEXTJS_DEFAULT_EXPORT_BASENAMES = frozenset(
 
 _NEXTJS_TS_INFRA_BASENAMES = frozenset(
     {
-        "route",
         "middleware",
         "instrumentation",
         "instrumentation-client",
@@ -356,7 +358,10 @@ _NEXTJS_ROUTE_HANDLER_BASENAMES = frozenset({"route"})
 
 
 def _matches_app_convention(
-    fname: str | os.PathLike[str], stems: frozenset[str]
+    fname: str | os.PathLike[str],
+    stems: frozenset[str],
+    *,
+    project_root: str | os.PathLike[str] | None = None,
 ) -> bool:
     stem, sep, ext = os.path.basename(fname).partition(".")
     if not sep or stem not in stems:
@@ -364,15 +369,16 @@ def _matches_app_convention(
 
     locations = _nextjs_project_locations(fname)
     if not locations:
-        return ext in _SCRIPT_EXTS
+        return ext in _SCRIPT_EXTS and (
+            stem != "route"
+            or _is_app_router_fallback_path(fname, project_root=project_root)
+        )
 
-    for root, relative in locations:
-        if _app_router_basename(root, relative) is None:
-            continue
-        extensions = _nextjs_page_extensions(root) or _SCRIPT_EXTS
-        if ext in extensions:
-            return True
-    return False
+    return any(
+        _app_router_basename(root, relative) is not None
+        and ext in (_nextjs_page_extensions(root) or _SCRIPT_EXTS)
+        for root, relative in locations
+    )
 
 
 def _matches_root_location(
@@ -407,17 +413,12 @@ def _matches_project_root_fallback(
     *,
     require_project: bool,
 ) -> bool:
-    root_abs = os.path.realpath(os.fspath(project_root))
-    file_abs = os.path.realpath(os.fspath(fname))
-    try:
-        if os.path.commonpath((file_abs, root_abs)) != root_abs:
-            return False
-    except ValueError:
+    relative = _relative_to_project_root(fname, project_root)
+    if relative is None or not _matches_root_location(relative, stem, _SCRIPT_EXTS):
         return False
-    relative = os.path.relpath(file_abs, root_abs).replace(os.sep, "/")
-    if not _matches_root_location(relative, stem, _SCRIPT_EXTS):
-        return False
-    if require_project and not _has_nextjs_router_dir(root_abs):
+    if require_project and not _has_nextjs_router_dir(
+        os.path.realpath(os.fspath(project_root))
+    ):
         return False
     return True
 
@@ -433,7 +434,8 @@ def _matches_root_convention(
 
     With ``require_project`` a file inside a package that is not a Next.js
     project never matches. Only when no manifest exists at all, so the
-    project kind is unknown, does the basename or project root decide.
+    project kind is unknown, does the project root or adjacent Next.js router
+    directory decide.
     """
     locations = _nextjs_project_locations(fname)
     if not locations:
@@ -444,7 +446,9 @@ def _matches_root_convention(
                 fname, stem, project_root, require_project=require_project
             )
         basename = os.path.basename(fname)
-        return any(basename == f"{stem}.{ext}" for ext in _SCRIPT_EXTS)
+        if not any(basename == f"{stem}.{ext}" for ext in _SCRIPT_EXTS):
+            return False
+        return not require_project or _has_local_nextjs_evidence(fname)
 
     return any(
         _matches_root_location(relative, stem, _nextjs_page_extensions(root) or _SCRIPT_EXTS)
@@ -452,8 +456,14 @@ def _matches_root_convention(
     )
 
 
-def is_nextjs_route_segment_file(fname: str | os.PathLike[str]) -> bool:
-    return _matches_app_convention(fname, _NEXTJS_ROUTE_SEGMENT_BASENAMES)
+def is_nextjs_route_segment_file(
+    fname: str | os.PathLike[str],
+    *,
+    project_root: str | os.PathLike[str] | None = None,
+) -> bool:
+    return _matches_app_convention(
+        fname, _NEXTJS_ROUTE_SEGMENT_BASENAMES, project_root=project_root
+    )
 
 
 def is_nextjs_metadata_file(fname: str | os.PathLike[str]) -> bool:
@@ -481,15 +491,22 @@ def _is_nextjs_root_named_export(
     return _is_nextjs_root_file_export(name, fname)
 
 
-def _is_nextjs_app_named_export(name: str, fname: str | os.PathLike[str]) -> bool:
+def _is_nextjs_app_named_export(
+    name: str,
+    fname: str | os.PathLike[str],
+    *,
+    project_root: str | os.PathLike[str] | None = None,
+) -> bool:
     if name in _NEXTJS_ROUTE_HANDLER_EXPORTS and _matches_app_convention(
-        fname, _NEXTJS_ROUTE_HANDLER_BASENAMES
+        fname, _NEXTJS_ROUTE_HANDLER_BASENAMES, project_root=project_root
     ):
         return True
     if name in _NEXTJS_METADATA_EXPORTS and is_nextjs_metadata_file(fname):
         return True
     segment_exports = _NEXTJS_ROUTE_SEGMENT_CONFIG_EXPORTS | _NEXTJS_DYNAMIC_ROUTE_EXPORTS
-    return name in segment_exports and is_nextjs_route_segment_file(fname)
+    return name in segment_exports and is_nextjs_route_segment_file(
+        fname, project_root=project_root
+    )
 
 
 def _is_nextjs_pages_named_export(name: str, fname: str | os.PathLike[str]) -> bool:
@@ -511,7 +528,7 @@ def is_nextjs_convention_export(
     if name == "default":
         return is_nextjs_default_export_file(fname, project_root=project_root)
     return (
-        _is_nextjs_app_named_export(name, fname)
+        _is_nextjs_app_named_export(name, fname, project_root=project_root)
         or _is_nextjs_root_named_export(name, fname, project_root=project_root)
         or _is_nextjs_pages_named_export(name, fname)
         or _is_nextjs_metadata_route_export(name, fname)

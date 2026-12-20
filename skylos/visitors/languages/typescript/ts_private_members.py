@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 
 from skylos.core.js_ast import node_text
 from skylos.visitors.base import Definition
@@ -15,16 +16,12 @@ from .namespace_references import _pattern_names
 from .ts_private_context import (
     _CLASS_NODES,
     _WRAPPER_EXPRS,
+    ClassRef,
     TsFileClassContext,
-    TsRegionReceiverResolver,
-    _binding_pattern,
     _iter_extends_clauses,
     _literal_key,
     _unwrap_expr,
-    are_classes_related,
     build_ts_file_class_context,
-    build_ts_region_receiver_resolver,
-    class_ancestors,
 )
 from .ts_private_observations import (
     apply_private_member_observations,
@@ -55,6 +52,118 @@ _REBOUND_THIS_FUNCTIONS = frozenset(
         "generator_function",
     }
 )
+_BINDING_FIELDS = {
+    "abstract_class_declaration": "name",
+    "arrow_function": "parameter",
+    "assignment_expression": "left",
+    "augmented_assignment_expression": "left",
+    "catch_clause": "parameter",
+    "class_declaration": "name",
+    "for_in_statement": "left",
+    "function_declaration": "name",
+    "generator_function_declaration": "name",
+    "optional_parameter": "pattern",
+    "required_parameter": "pattern",
+    "update_expression": "argument",
+    "variable_declarator": "name",
+}
+
+
+def _binding_pattern(node):
+    field_name = _BINDING_FIELDS.get(node.type)
+    return node.child_by_field_name(field_name) if field_name is not None else None
+
+
+def _resolve_alias_chain(name: str, aliases: dict[str, str] | None) -> str:
+    if not name or not aliases:
+        return name
+    curr = name
+    seen = {curr}
+    while curr in aliases:
+        nxt = aliases[curr]
+        if not nxt or nxt in seen:
+            break
+        seen.add(nxt)
+        curr = nxt
+    return curr
+
+
+def class_ancestors(
+    cls_name: str,
+    class_bases: dict[str, set[str]],
+    ctor_aliases: dict[str, str] | None = None,
+) -> set[str]:
+    start = _resolve_alias_chain(cls_name, ctor_aliases)
+    if not start:
+        return set()
+    ancestors = {start}
+    stack = [start]
+    while stack:
+        curr = stack.pop()
+        for base in class_bases.get(curr, ()):
+            resolved = _resolve_alias_chain(base, ctor_aliases)
+            if resolved and resolved not in ancestors:
+                ancestors.add(resolved)
+                stack.append(resolved)
+    return ancestors
+
+
+def are_classes_related(
+    cls_a: str,
+    cls_b: str,
+    class_bases: dict[str, set[str]],
+    ctor_aliases: dict[str, str] | None = None,
+) -> bool:
+    a = _resolve_alias_chain(cls_a, ctor_aliases)
+    b = _resolve_alias_chain(cls_b, ctor_aliases)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    return b in class_ancestors(a, class_bases, ctor_aliases) or a in class_ancestors(
+        b, class_bases, ctor_aliases
+    )
+
+
+@dataclass
+class TsRegionReceiverResolver:
+    file_ctx: TsFileClassContext | None
+    owner_ref: ClassRef | None
+
+    def _ref_is_unrelated(self, cls_ref: ClassRef, owner_class_name: str) -> bool:
+        ctx = self.file_ctx
+        if cls_ref[0] != "local" or cls_ref not in ctx.local_classes:
+            return False
+        ancestors = ctx.class_ancestors_map.get(cls_ref, frozenset({cls_ref}))
+        if self.owner_ref is not None:
+            if self.owner_ref in ancestors or cls_ref in ctx.class_ancestors_map.get(self.owner_ref, ()):
+                return False
+        elif any(ref[-1] == owner_class_name for ref in ancestors):
+            return False
+        return not any(ref[0] != "local" or ref in ctx.unknown_base_classes for ref in ancestors)
+
+    def is_unrelated_receiver(self, receiver, owner_class_name: str) -> bool:
+        if not owner_class_name or receiver is None or self.file_ctx is None:
+            return False
+        classes, is_unknown = self.file_ctx.resolve_expr(receiver, self.owner_ref)
+        if is_unknown or not classes:
+            return False
+        return all(self._ref_is_unrelated(cls_ref, owner_class_name) for cls_ref in classes)
+
+
+def build_ts_region_receiver_resolver(
+    region_node,
+    nodes: list,
+    source: bytes,
+    file_ctx: TsFileClassContext | None,
+) -> TsRegionReceiverResolver:
+    del nodes, source
+    owner_ref = (
+        file_ctx.node_owners.get(region_node.id)
+        if file_ctx is not None and region_node is not None
+        else None
+    )
+    return TsRegionReceiverResolver(file_ctx=file_ctx, owner_ref=owner_ref)
 
 
 def has_ts_private_modifier(member_node, source: bytes) -> bool:
@@ -107,7 +216,7 @@ def _disjoint_parameter_receivers(nodes, source: bytes) -> dict[str, set[str]]:
     bindings = Counter()
     object_parameters = {}
     for node in nodes:
-        pattern = _binding_pattern(node)
+        pattern = _unwrap_expr(_binding_pattern(node))
         names = {_text(part, source) for part in _pattern_names(pattern)}
         bindings.update(names)
         fields = _parameter_object_fields(node, pattern, source)
@@ -288,7 +397,9 @@ class _TsClassEscapeAnalyzer:
         )
 
     @classmethod
-    def _this_use_is_non_escaping(cls, this_node, source: bytes) -> bool:
+    def _this_use_is_non_escaping(
+        cls, this_node, source: bytes, *, allow_dynamic_subscript: bool = True
+    ) -> bool:
         expr = cls._climb_wrappers(this_node)
         parent = expr.parent
         if parent is None:
@@ -297,19 +408,25 @@ class _TsClassEscapeAnalyzer:
             prop = parent.child_by_field_name("property")
             return prop is not None and node_text(source, prop) != "constructor"
         if parent.type == "subscript_expression" and parent.child_by_field_name("object") == expr:
-            return True
+            if allow_dynamic_subscript:
+                return True
+            return _literal_key(parent.child_by_field_name("index"), source) is not None
         if cls._is_non_escaping_this_destructure(parent, expr):
             return True
         return parent.type in {"binary_expression", "unary_expression"}
 
     @classmethod
-    def _class_body_may_escape_this(cls, body_node, source: bytes) -> bool:
+    def _class_body_may_escape_this(
+        cls, body_node, source: bytes, *, allow_dynamic_subscript: bool = True
+    ) -> bool:
         stack = list(body_node.named_children)
         while stack:
             curr = stack.pop()
             if curr.type in _CLASS_NODES or curr.type in _REBOUND_THIS_FUNCTIONS:
                 continue
-            if curr.type == "this" and not cls._this_use_is_non_escaping(curr, source):
+            if curr.type == "this" and not cls._this_use_is_non_escaping(
+                curr, source, allow_dynamic_subscript=allow_dynamic_subscript
+            ):
                 return True
             stack.extend(curr.named_children)
         return False
@@ -412,7 +529,14 @@ class _TsClassEscapeAnalyzer:
         return False
 
     @classmethod
-    def may_escape(cls, root_node, source: bytes, class_name: str) -> bool:
+    def may_escape(
+        cls,
+        root_node,
+        source: bytes,
+        class_name: str,
+        *,
+        allow_dynamic_this_subscript: bool = True,
+    ) -> bool:
         if root_node is None or not class_name:
             return True
         class_nodes = cls._matching_class_nodes(root_node, source, class_name)
@@ -422,11 +546,24 @@ class _TsClassEscapeAnalyzer:
             if any(_iter_extends_clauses(cls_node)):
                 return True
             body = cls_node.child_by_field_name("body")
-            if body is not None and cls._class_body_may_escape_this(body, source):
+            if body is not None and cls._class_body_may_escape_this(
+                body, source, allow_dynamic_subscript=allow_dynamic_this_subscript
+            ):
                 return True
         return cls._any_reference_escapes(root_node, source, class_name)
 
 
-def ts_class_may_escape_ast(root_node, source: bytes, class_name: str) -> bool:
+def ts_class_may_escape_ast(
+    root_node,
+    source: bytes,
+    class_name: str,
+    *,
+    allow_dynamic_this_subscript: bool = True,
+) -> bool:
     """Return True if a TypeScript class or its instances may escape the file."""
-    return _TsClassEscapeAnalyzer.may_escape(root_node, source, class_name)
+    return _TsClassEscapeAnalyzer.may_escape(
+        root_node,
+        source,
+        class_name,
+        allow_dynamic_this_subscript=allow_dynamic_this_subscript,
+    )

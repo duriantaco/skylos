@@ -12,7 +12,9 @@ from .package_types_exports import (
     MAX_EXPORT_TRAVERSAL_DEPTH as _MAX_EXPORT_TRAVERSAL_DEPTH,
     MAX_EXPORT_TRAVERSAL_STEPS as _MAX_EXPORT_TRAVERSAL_STEPS,
     is_types_only_export as _is_types_only,
+    pattern_capture as _pattern_capture,
     safe_relative_target as _safe_relative,
+    selected_export_key as _selected_key,
     types_only_pattern_files,
     types_only_pattern_files_with_status,
 )
@@ -54,8 +56,7 @@ def _iter_condition_targets(
             seen_values=emitted,
             depth=depth + 1,
         )
-        # Later conditions cannot follow an unconditional default arm.
-        if condition == "default":
+        if condition == "default" and (target is None or isinstance(target, str)):
             break
 
 
@@ -145,39 +146,6 @@ def _emitted_suffix(path, declaration, options):
     return {".ts": ".js", ".tsx": ".js", ".mts": ".mjs", ".cts": ".cjs"}.get(
         path.suffix
     )
-
-
-def _pattern_capture(pattern, value):
-    if pattern.count("*") != 1:
-        return None
-    before, after = pattern.split("*")
-    if not value.startswith(before) or not value.endswith(after):
-        return None
-    end = len(value) - len(after) if after else len(value)
-    capture = value[len(before) : end]
-    return (
-        capture
-        if capture
-        and "%" not in capture
-        and not any(part in {".", "..", "node_modules"} for part in capture.split("/"))
-        else None
-    )
-
-
-def _selected_key(exports, key, subpath):
-    if subpath in exports:
-        return key == subpath
-    patterns = [
-        candidate
-        for candidate in exports
-        if _pattern_capture(candidate, subpath) is not None
-    ]
-    if not patterns:
-        return False
-    winner = max(
-        patterns, key=lambda candidate: (len(candidate.split("*")[0]), len(candidate))
-    )
-    return key == winner
 
 
 def _direct_pattern_candidates(root: Path, target: str, sources_fn) -> list:

@@ -12,6 +12,16 @@ MAX_EXPORT_TRAVERSAL_STEPS = 512
 MAX_EXPORT_TRAVERSAL_DEPTH = 16
 _DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
 _TYPE_CONDITIONS = frozenset({"types", "typings"})
+_SOURCE_TO_DECL_SUFFIX = {
+    ".ts": ".d.ts",
+    ".tsx": ".d.ts",
+    ".js": ".d.ts",
+    ".jsx": ".d.ts",
+    ".mts": ".d.mts",
+    ".mjs": ".d.mts",
+    ".cts": ".d.cts",
+    ".cjs": ".d.cts",
+}
 
 
 def safe_relative_target(value) -> bool:
@@ -24,6 +34,58 @@ def safe_relative_target(value) -> bool:
             part in {".", "..", "node_modules"} for part in value.split("/")[1:]
         )
     )
+
+
+def _is_valid_capture(capture: str) -> bool:
+    if not capture or "%" in capture:
+        return False
+    return not any(
+        part in {".", "..", "node_modules"} for part in capture.split("/")
+    )
+
+
+def pattern_capture(pattern: str, value: str) -> str | None:
+    if not isinstance(pattern, str) or pattern.count("*") != 1:
+        return None
+    before, after = pattern.split("*")
+    if len(value) < len(before) + len(after):
+        return None
+    if not (value.startswith(before) and value.endswith(after)):
+        return None
+    end = len(value) - len(after) if after else len(value)
+    capture = value[len(before) : end]
+    return capture if _is_valid_capture(capture) else None
+
+
+def selected_export_key(
+    exports: dict,
+    key: str,
+    subpath: str,
+    *,
+    wildcard_keys: tuple[str, ...] | None = None,
+) -> bool:
+    if subpath in exports:
+        return key == subpath
+    candidates = (
+        wildcard_keys
+        if wildcard_keys is not None
+        else tuple(
+            candidate
+            for candidate in exports
+            if isinstance(candidate, str) and candidate.count("*") == 1
+        )
+    )
+    patterns = [
+        candidate
+        for candidate in candidates
+        if pattern_capture(candidate, subpath) is not None
+    ]
+    if not patterns:
+        return False
+    winner = max(
+        patterns, key=lambda candidate: (len(candidate.split("*")[0]), len(candidate))
+    )
+    return key == winner
 
 
 def _capturing_dict_targets(mapping: dict, condition, budget: dict, visited: set[int], depth: int):
@@ -43,6 +105,8 @@ def _capturing_dict_targets(mapping: dict, condition, budget: dict, visited: set
                 seen_ids=visited,
                 depth=depth + 1,
             )
+            if key == "default" and (target is None or isinstance(target, str)):
+                break
 
 
 def _capturing_list_targets(items: list, condition, budget: dict, visited: set[int], depth: int):
@@ -100,7 +164,7 @@ def _wildcard_export_keys(exports: dict) -> list[str]:
     return [
         key
         for key in exports
-        if isinstance(key, str) and key.startswith("./") and key.count("*") == 1
+        if safe_relative_target(key) and key.count("*") == 1
     ]
 
 
@@ -116,6 +180,25 @@ def _declaration_targets_for_value(value, traversal_state: dict) -> list[str]:
     ]
 
 
+def _types_only_key_targets_with_status(
+    exports,
+) -> tuple[list[tuple[str, str]], bool]:
+    """``(export_key, declaration_target)`` pairs for types-only wildcard keys."""
+    if not isinstance(exports, dict):
+        return [], False
+    wildcard_keys = _wildcard_export_keys(exports)
+    truncated = len(wildcard_keys) > MAX_EXPORT_PATTERNS
+    traversal_state = {"steps": 0, "truncated": False}
+    found: list[tuple[str, str]] = []
+    for key in wildcard_keys[:MAX_EXPORT_PATTERNS]:
+        for target in _declaration_targets_for_value(exports[key], traversal_state):
+            found.append((key, target))
+        if traversal_state["truncated"]:
+            truncated = True
+            break
+    return found, truncated or bool(traversal_state["truncated"])
+
+
 def _types_only_targets_with_status(exports) -> tuple[list[str], bool]:
     """Declaration targets of wildcard keys that expose types, not values.
 
@@ -123,22 +206,34 @@ def _types_only_targets_with_status(exports) -> tuple[list[str], bool]:
     per module; a runtime target that does not capture the module
     (``"default": "./dist/index.js"``) does not expose its values either.
     """
-    if not isinstance(exports, dict):
-        return [], False
-    wildcard_keys = _wildcard_export_keys(exports)
-    truncated = len(wildcard_keys) > MAX_EXPORT_PATTERNS
-    traversal_state = {"steps": 0, "truncated": False}
-    found: list[str] = []
-    for key in wildcard_keys[:MAX_EXPORT_PATTERNS]:
-        found.extend(_declaration_targets_for_value(exports[key], traversal_state))
-        if traversal_state["truncated"]:
-            truncated = True
-            break
-    return found, truncated or bool(traversal_state["truncated"])
+    key_targets, truncated = _types_only_key_targets_with_status(exports)
+    return [target for _key, target in key_targets], truncated
 
 
 def _within(path, directory):
     return path == directory or path.startswith(directory.rstrip(os.sep) + os.sep)
+
+
+def _options_emit_declarations(options: dict) -> bool:
+    if options.get("noEmit") is True or "outFile" in options:
+        return False
+    return (
+        options.get("declaration") is not False
+        or options.get("emitDeclarationOnly") is True
+    )
+
+
+def _config_decl_base(options: dict, emitted: Path, analysed) -> str | None:
+    if not _options_emit_declarations(options):
+        return None
+    out_dir = options.get("declarationDir", options.get("outDir"))
+    root_dir = options.get("rootDir")
+    if not isinstance(out_dir, Path) or not isinstance(root_dir, Path):
+        return None
+    if emitted != out_dir and not emitted.is_relative_to(out_dir):
+        return None
+    base = str(root_dir / emitted.relative_to(out_dir))
+    return base if any(_within(path, base) for path in analysed) else None
 
 
 def _tsconfig_decl_base(
@@ -158,19 +253,16 @@ def _tsconfig_decl_base(
         config = _config(cfg_path, project, memo=config_memo, state=config_state)
         if config is None:
             continue
-        options = config[0]
-        out_dir = options.get("declarationDir", options.get("outDir"))
-        root_dir = options.get("rootDir")
-        if not isinstance(out_dir, Path) or not isinstance(root_dir, Path):
-            continue
-        if emitted == out_dir or emitted.is_relative_to(out_dir):
-            base = str(root_dir / emitted.relative_to(out_dir))
-            if any(_within(path, base) for path in analysed):
-                return [base]
+        base = _config_decl_base(config[0], emitted, analysed)
+        if base is not None:
+            return [base]
     return []
 
 
 def _ancestor_decl_base(root: Path, project: Path, parts: list[str], analysed) -> list[str]:
+    if not parts:
+        base = str(root)
+        return [base] if any(_within(path, base) for path in analysed) else []
     ancestors = [root, *(parent for parent in root.parents if parent.is_relative_to(project))]
     for start in range(len(parts)):
         tail = parts[start:]
@@ -203,19 +295,70 @@ def _declaration_source_bases(
     return found if found else _ancestor_decl_base(root, project, parts, analysed)
 
 
+def _target_directory(target: str) -> str:
+    before_star = target[2:].split("*", 1)[0]
+    return before_star.rsplit("/", 1)[0] + "/" if "/" in before_star else ""
+
+
+def _emitted_declaration_rel(rel_path: str) -> str | None:
+    if rel_path.endswith(_DECLARATION_SUFFIXES):
+        return None
+    stem, ext = os.path.splitext(rel_path)
+    decl_ext = _SOURCE_TO_DECL_SUFFIX.get(ext.lower())
+    return None if decl_ext is None else stem + decl_ext
+
+
+def _matched_decl_subpath(
+    path: str, base: str, directory: str, target: str
+) -> str | None:
+    if not _within(path, base):
+        return None
+    rel = os.path.relpath(path, base).replace(os.sep, "/")
+    if not rel or rel == "." or rel.startswith(".."):
+        return None
+    decl_rel = _emitted_declaration_rel(rel)
+    if decl_rel is None:
+        return None
+    return pattern_capture(target, f"./{directory}{decl_rel}")
+
+
+def _collect_types_only_for_base(
+    exports: dict,
+    key_target: tuple[str, str],
+    base_dir: tuple[str, str],
+    analysed,
+    wildcard_keys: tuple[str, ...],
+) -> set[str]:
+    key, target = key_target
+    directory, base = base_dir
+    matched: set[str] = set()
+    for path in analysed:
+        capture = _matched_decl_subpath(path, base, directory, target)
+        if capture is None:
+            continue
+        subpath = key.replace("*", capture)
+        if selected_export_key(exports, key, subpath, wildcard_keys=wildcard_keys):
+            matched.add(path)
+    return matched
+
+
 def types_only_pattern_files_with_status(
     package_root, exports, analysed, project_root
 ) -> tuple[set[str], bool]:
     """Return ``(matched_files, truncated)`` for types-only wildcard exports."""
-    targets, truncated = _types_only_targets_with_status(exports)
-    if not targets:
+    key_targets, truncated = _types_only_key_targets_with_status(exports)
+    if not key_targets:
         return set(), truncated
-    result = set()
+    wildcard_keys = tuple(
+        candidate
+        for candidate in exports
+        if isinstance(candidate, str) and candidate.count("*") == 1
+    )
+    result: set[str] = set()
     config_memo: dict = {}
     config_state = {"steps": 0, "truncated": False}
-    for target in targets:
-        prefix = target[2:].split("*")[0]
-        directory = prefix if prefix.endswith("/") else prefix.rsplit("/", 1)[0] + "/"
+    for key, target in key_targets:
+        directory = _target_directory(target)
         for base in _declaration_source_bases(
             package_root,
             directory,
@@ -225,9 +368,9 @@ def types_only_pattern_files_with_status(
             config_state=config_state,
         ):
             result.update(
-                path
-                for path in analysed
-                if _within(path, base) and not path.endswith(_DECLARATION_SUFFIXES)
+                _collect_types_only_for_base(
+                    exports, (key, target), (directory, base), analysed, wildcard_keys
+                )
             )
     return result, truncated or bool(config_state["truncated"])
 

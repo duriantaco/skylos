@@ -150,13 +150,21 @@ def _existing_started_literal(cwd: str, script: str) -> str | None:
     return None
 
 
+def _compiled_script_targets(cwd: str, script: str) -> list[str]:
+    from . import resolve as resolve_mod
+
+    suppresses_js_emit = getattr(resolve_mod, "_tsconfig_suppresses_js_emit", None)
+    if callable(suppresses_js_emit) and suppresses_js_emit(cwd, script):
+        return []
+    return resolve_mod._compiled_output_source_targets(script)
+
+
 def _started_file(cwd: str, script: str) -> str | None:
     """``node tools/seed`` or ``node dist/seed.js`` resolved back to source."""
     if not _is_started_script_candidate(script):
         return None
     from .bundler_entries import built_output_source
     from .resolve import (
-        _compiled_output_source_targets,
         _resolve_speculative_path_target,
         _resolve_target_candidates,
         _resolve_tsconfig_path_target,
@@ -164,7 +172,7 @@ def _started_file(cwd: str, script: str) -> str | None:
 
     if source := _source_file(_resolve_tsconfig_path_target(cwd, script)):
         return source
-    compiled = _compiled_output_source_targets(script)
+    compiled = _compiled_script_targets(cwd, script)
     if compiled:
         found = _source_file(built_output_source(cwd, script)) or _source_file(
             _resolve_target_candidates(cwd, compiled)
@@ -508,6 +516,12 @@ _ENTRY_KEYS = frozenset({"entry", "input"})
 _FUNC_NODE_TYPES = frozenset(
     {"arrow_function", "function_expression", "function", "function_declaration"}
 )
+_GENERATOR_NODE_TYPES = frozenset(
+    {"generator_function", "generator_function_declaration"}
+)
+_TERMINATING_STMTS = frozenset(
+    {"return_statement", "throw_statement", "break_statement", "continue_statement"}
+)
 _MAX_BUNDLER_AST_NODES = 100_000
 
 
@@ -629,7 +643,11 @@ def _non_function_declarators(stmt) -> list:
         if decl.type != "variable_declarator":
             continue
         val_node = _unwrap_parens(decl.child_by_field_name("value"))
-        if val_node is not None and val_node.type not in _FUNC_NODE_TYPES:
+        if (
+            val_node is not None
+            and val_node.type not in _FUNC_NODE_TYPES
+            and val_node.type not in _GENERATOR_NODE_TYPES
+        ):
             roots.append(decl)
     return roots
 
@@ -637,12 +655,14 @@ def _non_function_declarators(stmt) -> list:
 def _top_level_reachable_roots(root) -> list:
     roots: list = []
     for stmt in root.named_children:
-        if stmt.type == "function_declaration":
+        if stmt.type in {"function_declaration", "generator_function_declaration"}:
             continue
         if stmt.type in {"lexical_declaration", "variable_declaration"}:
             roots.extend(_non_function_declarators(stmt))
             continue
         roots.append(stmt)
+        if stmt.type in {"return_statement", "throw_statement"}:
+            break
     return roots
 
 
@@ -698,6 +718,24 @@ def _enqueue_called_function(
         stack.append(body)
 
 
+def _reachable_bundler_children(source: bytes, node) -> list:
+    from .core import dead_branch_node
+
+    dead = dead_branch_node(node, source)
+    children: list = []
+    for child in node.named_children:
+        if child == dead or child.type in _GENERATOR_NODE_TYPES:
+            continue
+        if child.type in _FUNC_NODE_TYPES and not _should_descend_into_function(
+            source, child
+        ):
+            continue
+        children.append(child)
+        if node.type == "statement_block" and child.type in _TERMINATING_STMTS:
+            break
+    return children
+
+
 def _iter_reachable_bundler_nodes(source: bytes, root):
     top_funcs = _collect_top_level_functions(source, root)
     visited_funcs: set[tuple[int, int]] = set()
@@ -709,12 +747,7 @@ def _iter_reachable_bundler_nodes(source: bytes, root):
         yield node
         if node.type == "call_expression":
             _enqueue_called_function(source, node, top_funcs, visited_funcs, stack)
-        for child in reversed(node.named_children):
-            if child.type in _FUNC_NODE_TYPES and not _should_descend_into_function(
-                source, child
-            ):
-                continue
-            stack.append(child)
+        stack.extend(reversed(_reachable_bundler_children(source, node)))
 
 
 def _entry_value_node(source: bytes, node, keys: frozenset[str] = _ENTRY_KEYS):

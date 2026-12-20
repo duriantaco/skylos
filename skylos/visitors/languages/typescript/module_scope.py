@@ -10,8 +10,10 @@ top-level scope) from classic scripts (shared global scope):
   classic scripts even inside a package with ``"type": "module"``.
 - Effective ``tsconfig.json`` options (following ``extends``) govern
   ``moduleDetection`` (``"force"`` / ``"legacy"``), ``module: "none"``, and
-  automatic JSX (``"react-jsx"`` / ``"react-jsxdev"``).
-- Otherwise, ``package.json`` ``"type": "module"``, top-level ``import`` /
+  automatic JSX (``"react-jsx"`` / ``"react-jsxdev"``) when JSX syntax is
+  present in the file.
+- Otherwise, ``package.json`` ``"type": "module"``, explicit
+  ``"type": "commonjs"`` for JS/JSX files, top-level ``import`` /
   ``export`` syntax (excluding internal TS namespace aliases
   ``import Other = N``), ``import.meta``, or unshadowed CommonJS bindings
   (``require(...)``, ``module.exports``, ``exports.x = ...``) make the file a
@@ -32,7 +34,7 @@ from .module_scope_config import (
     _TsConfigResolver,
     _bounded_put,
     _nearest_file,
-    _package_is_esm,
+    _package_type,
     _stat_key,
 )
 
@@ -47,7 +49,9 @@ __all__ = [
 _ALWAYS_MODULE_EXTS = frozenset({".mjs", ".cjs", ".mts", ".cts"})
 _SCRIPT_CAPABLE_EXTS = frozenset({".js", ".jsx", ".ts", ".tsx"})
 _TS_EXTS = frozenset({".ts", ".tsx"})
+_JS_EXTS = frozenset({".js", ".jsx"})
 _JSX_EXTS = frozenset({".tsx", ".jsx"})
+_JSX_SYNTAX_NODES = frozenset({"jsx_element", "jsx_self_closing_element", "jsx_fragment"})
 _TOP_LEVEL_MODULE_NODES = frozenset({"import_statement", "export_statement", "export_assignment"})
 _CJS_NAMES = frozenset({"require", "module", "exports"})
 _FUNCTION_LIKE_NODES = frozenset({
@@ -259,6 +263,19 @@ class _ScopeSyntaxChecker:
                 stack.extend(curr.named_children)
         return False
 
+    @staticmethod
+    def has_jsx_syntax(root_node) -> bool:
+        stack = list(root_node.named_children)
+        while stack:
+            curr = stack.pop()
+            if curr.type == "ambient_declaration":
+                continue
+            if curr.type in _JSX_SYNTAX_NODES:
+                return True
+            if curr.named_children:
+                stack.extend(curr.named_children)
+        return False
+
     @classmethod
     def has_module_syntax(cls, root_node, source: bytes) -> bool:
         if cls.has_top_level_module_syntax(root_node):
@@ -292,13 +309,25 @@ def _parse_for_module_scope(file_path: str):
 
 
 def _config_forces_module(
-    suffix: str, pkg_path: str | None, module_detection: str, module_opt: str, jsx_opt: str
+    suffix: str, pkg_path: str | None, module_detection: str, module_opt: str
 ) -> bool:
     if module_detection == "force":
         return True
-    if suffix in _JSX_EXTS and jsx_opt in _AUTO_JSX_MODES and module_detection != "legacy":
-        return True
-    return _package_is_esm(pkg_path) and not (suffix in _TS_EXTS and module_opt == "none")
+    pkg_type = _package_type(pkg_path)
+    if pkg_type == "module":
+        return not (suffix in _TS_EXTS and module_opt == "none")
+    return pkg_type == "commonjs" and suffix in _JS_EXTS
+
+
+def _has_auto_jsx_module(
+    root_node, suffix: str, jsx_opt: str, module_detection: str
+) -> bool:
+    return (
+        suffix in _JSX_EXTS
+        and jsx_opt in _AUTO_JSX_MODES
+        and module_detection != "legacy"
+        and _ScopeSyntaxChecker.has_jsx_syntax(root_node)
+    )
 
 
 def _classify_module_scope(
@@ -315,10 +344,14 @@ def _classify_module_scope(
     if loaded_as_classic_html or (suffix in _TS_EXTS and module_detection == "legacy"):
         root_node, source = _parse_for_module_scope(real_path)
         return root_node is not None and _ScopeSyntaxChecker.has_esm_syntax(root_node, source)
-    if _config_forces_module(suffix, pkg_path, module_detection, module_opt, jsx_opt):
+    if _config_forces_module(suffix, pkg_path, module_detection, module_opt):
         return True
     root_node, source = _parse_for_module_scope(real_path)
-    return root_node is not None and _ScopeSyntaxChecker.has_module_syntax(root_node, source)
+    if root_node is None:
+        return False
+    if _has_auto_jsx_module(root_node, suffix, jsx_opt, module_detection):
+        return True
+    return _ScopeSyntaxChecker.has_module_syntax(root_node, source)
 
 
 def is_ts_js_module_file(file_path: str | Path) -> bool:

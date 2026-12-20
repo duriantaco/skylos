@@ -20,6 +20,9 @@ _MAX_DEPTH = 40
 _MAX_ITEMS = 1_024
 _MAX_STRING = 16_384
 _PATH_METHODS = frozenset({"join", "resolve", "dirname"})
+_BLOCK_SCOPES = frozenset(
+    {"statement_block", "for_statement", "for_in_statement", "switch_body"}
+)
 
 
 def path_dirname(value):
@@ -211,57 +214,76 @@ class EsbuildStaticOptions:
         return names
 
     def _declaration_scope(self, declaration):
-        scope = declaration.parent
-        while scope is not None and scope != self.root:
-            function_scope = scope.type != "catch_clause" and (
-                scope.child_by_field_name("parameters") is not None
-                or scope.child_by_field_name("parameter") is not None
-            )
-            block_scope = scope.type in {
-                "statement_block",
-                "for_statement",
-                "for_in_statement",
-                "switch_body",
-            }
-            if function_scope or (
-                block_scope and declaration.type != "variable_declaration"
-            ):
-                break
-            scope = scope.parent
-        return scope or self.root
+        if declaration is None:
+            return self.root
+        if declaration.type == "variable_declaration":
+            return self.node_var_scope.get(declaration.id, self.root)
+        return self.node_lex_scope.get(declaration.id, self.root)
 
     def _index_bindings(self, root):
         """Keep local parameters and variables separate from module constants."""
         self.scopes = defaultdict(set)
         self.scoped_constants = {}
-        for node in self._walk(root):
+        self.node_scope = {}
+        self.node_lex_scope = {}
+        self.node_var_scope = {}
+        self.scope_parent = {}
+        pending = [(root, None, root, root, root)]
+        while pending:
+            node, parent, cur_scope, cur_lex, cur_var = pending.pop()
+            self.steps += 1
+            if self.steps > _MAX_STEPS:
+                break
             parameters = node.child_by_field_name(
                 "parameters"
             ) or node.child_by_field_name("parameter")
+            is_fn_scope = node.type != "catch_clause" and parameters is not None
+            is_block_scope = node.type in _BLOCK_SCOPES
+            if node != root and (parameters is not None or is_block_scope):
+                child_scope = node
+                self.scope_parent[node] = cur_scope
+            else:
+                child_scope = cur_scope
+            self.node_scope[node.id] = child_scope
+            self.node_lex_scope[node.id] = cur_lex
+            self.node_var_scope[node.id] = cur_var
             if parameters is not None:
                 self.scopes[node].update(self._pattern_names(parameters))
-            if node.type in {
-                "function_declaration",
-                "generator_function_declaration",
-                "class_declaration",
-            }:
-                name = node.child_by_field_name("name")
-                if name is not None:
-                    self.scopes[self._declaration_scope(node)].add(self._text(name))
-            if node.type != "variable_declarator" or node.parent is None:
-                continue
-            declaration = node.parent
-            scope = self._declaration_scope(declaration)
+            self._record_indexed_decl(node, parent, cur_lex, cur_var)
+            child_lex = node if (node != root and (is_fn_scope or is_block_scope)) else cur_lex
+            child_var = node if (node != root and is_fn_scope) else cur_var
+            for child in reversed(node.named_children):
+                pending.append((child, node, child_scope, child_lex, child_var))
+        self._propagate_primitives()
+
+    def _record_const_declarator(self, node, parent, scope, name):
+        value = _unwrap(node.child_by_field_name("value"))
+        if (
+            value is not None
+            and name is not None
+            and name.type == "identifier"
+            and any(child.type == "const" for child in parent.children)
+        ):
+            self.scoped_constants[(scope, self._text(name))] = value
+
+    def _record_indexed_decl(self, node, parent, cur_lex, cur_var):
+        if node.type in {
+            "function_declaration",
+            "generator_function_declaration",
+            "class_declaration",
+        }:
             name = node.child_by_field_name("name")
-            self.scopes[scope].update(self._pattern_names(name))
-            value = _unwrap(node.child_by_field_name("value"))
-            if (
-                value is not None
-                and name is not None
-                and name.type == "identifier"
-                and any(child.type == "const" for child in declaration.children)
-            ):
-                self.scoped_constants[(scope, self._text(name))] = value
+            if name is not None:
+                self.scopes[cur_lex].add(self._text(name))
+            return
+        if node.type != "variable_declarator" or parent is None:
+            return
+        scope = cur_var if parent.type == "variable_declaration" else cur_lex
+        name = node.child_by_field_name("name")
+        self.scopes[scope].update(self._pattern_names(name))
+        self._record_const_declarator(node, parent, scope, name)
+
+    def _propagate_primitives(self):
         self.primitives = set()
         aliases = defaultdict(set)
         for binding, value in self.scoped_constants.items():
@@ -287,11 +309,11 @@ class EsbuildStaticOptions:
                     pending.append(binding)
 
     def _resolve(self, node, name):
-        current = node
+        current = self.node_scope.get(node.id, self.root) if node is not None else self.root
         while current is not None:
             if name in self.scopes.get(current, ()):
                 return current, name
-            current = current.parent
+            current = self.scope_parent.get(current)
         return self.root, name
 
     def _container_references(self, value):
@@ -324,9 +346,11 @@ class EsbuildStaticOptions:
             return None
         if node.type == "identifier":
             name = self._text(node)
+            helper = self.helpers.get(name)
             return (
-                self.helpers.get(name)
-                if name not in self.unsafe
+                helper
+                if helper is not None
+                and name not in self.unsafe
                 and name not in local
                 and self._resolve(node, name)[0] == self.root
                 else None
@@ -390,6 +414,7 @@ class EsbuildStaticOptions:
         # happens later; this sacrifices some precision instead of inventing roots.
         unsafe = set()
         neighbors = defaultdict(set)
+        seen_arg_nodes = set()
         for node in self._walk(root):
             if node.type == "assignment_expression" and self._is_additive_key_write(
                 node.child_by_field_name("left")
@@ -468,7 +493,7 @@ class EsbuildStaticOptions:
                         unsafe.add(self._resolve(function, name))
                 arguments = node.child_by_field_name("arguments")
                 if arguments:
-                    unsafe.update(self._aliased_references(arguments))
+                    unsafe.update(self._aliased_references(arguments, seen_arg_nodes))
         # Undirected dependency propagation also catches shared mutable values
         # hidden inside objects, arrays, or aliases, without conflating shadows
         # or treating a copied primitive as a shared mutable container.
@@ -480,15 +505,28 @@ class EsbuildStaticOptions:
                     pending.append(neighbor)
         self.unsafe = {name for scope, name in unsafe if scope == root}
 
-    def _aliased_references(self, node):
+    @staticmethod
+    def _skip_seen_node(node, seen_nodes):
+        if node is None:
+            return True
+        if seen_nodes is None:
+            return False
+        if node.id in seen_nodes:
+            return True
+        seen_nodes.add(node.id)
+        return False
+
+    def _aliased_references(self, node, seen_nodes=None):
         """References a value can alias; ``path.join(...)`` returns a fresh
         string, so its arguments are not shared with the assigned value."""
         names = set()
         pending = [node]
         while pending:
+            if self.steps > _MAX_STEPS:
+                break
             current = pending.pop()
             self.steps += 1
-            if current is None or self.steps > _MAX_STEPS:
+            if self._skip_seen_node(current, seen_nodes):
                 continue
             if current.type == "call_expression" and self._helper(
                 current.child_by_field_name("function")

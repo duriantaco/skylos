@@ -6,6 +6,7 @@ from .reexport_names import (
     ALL_EXPORTS as _ALL,
     MAX_EXPORT_DEMAND_ITEMS as _MAX_EXPORT_DEMAND_ITEMS,
     STAR_EXPORTS as _STAR,
+    build_namespace_member_index as _build_namespace_member_index,
     consume_namespace_members as _consume_namespace_members,
     consume_namespace_path as _consume_namespace_path,
     definition_exported_names as _definition_exported_names,
@@ -112,12 +113,22 @@ def _consume_ns_wildcard_locals(file, name, state):
     for roots in state["local_exports"].get(file, {}).values():
         for root_name in roots:
             _consume_namespace_members(
-                file, root_name, state["ns_members"], state["matched"]
+                file,
+                root_name,
+                state["ns_members"],
+                state["matched"],
+                ns_index=state["ns_index"],
+                expanded_prefixes=state["expanded_prefixes"],
             )
     if name == _ALL:
         for defn in state["defaults"].get(file, ()):
             _consume_namespace_members(
-                file, defn.simple_name, state["ns_members"], state["matched"]
+                file,
+                defn.simple_name,
+                state["ns_members"],
+                state["matched"],
+                ns_index=state["ns_index"],
+                expanded_prefixes=state["expanded_prefixes"],
             )
 
 
@@ -142,7 +153,13 @@ def _consume_local_ns_step(file, name, tail, state):
         return False
     for root_name in roots:
         _consume_namespace_path(
-            file, root_name, tail, state["ns_members"], state["matched"]
+            file,
+            root_name,
+            tail,
+            state["ns_members"],
+            state["matched"],
+            ns_index=state["ns_index"],
+            expanded_prefixes=state["expanded_prefixes"],
         )
     return True
 
@@ -204,7 +221,12 @@ def _consume_file_opaque_namespaces(file, names, state, tracked_all):
         )
         for root_name in roots:
             _consume_namespace_members(
-                file, root_name, state["ns_members"], state["matched"]
+                file,
+                root_name,
+                state["ns_members"],
+                state["matched"],
+                ns_index=state["ns_index"],
+                expanded_prefixes=state["expanded_prefixes"],
             )
 
 
@@ -235,6 +257,8 @@ def credit_namespace_member_demand(raw_imports, definitions, resolve, roots, con
     )
     state = {
         "ns_members": ns_members,
+        "ns_index": _build_namespace_member_index(ns_members),
+        "expanded_prefixes": set(),
         "local_exports": local_exports,
         "defaults": defaults,
         "named": named,

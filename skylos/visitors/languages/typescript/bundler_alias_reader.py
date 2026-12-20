@@ -8,8 +8,8 @@ from .config_names import ConfigNames, call_arguments, key_name, string_value
 
 _MAX_DEPTH = 12
 _MAX_ALIAS_EXPANSION_STEPS = 512
-_MAX_ALIAS_ENTRIES = 512
-_MAX_EVAL_STEPS = 512
+_MAX_ALIAS_ENTRIES = 4096
+_MAX_EVAL_STEPS = 16384
 _FUNCTIONS = frozenset(
     {"arrow_function", "function_declaration", "function_expression"}
 )
@@ -68,6 +68,7 @@ class _ConfigReader(ConfigNames):
         ] = {}
         self._eval_active: set[tuple[tuple[tuple[str, str], ...], int, int]] = set()
         self._eval_budget: list[int] = [0]
+        self.truncated: bool = False
 
     def evaluate(self, node, scope=None, depth: int = 0) -> str | None:
         """The string this expression builds, or ``None`` when it is not known."""
@@ -86,6 +87,7 @@ class _ConfigReader(ConfigNames):
         self, node, scope_dict: dict, depth: int, eval_key
     ) -> str | None:
         if self._eval_budget[0] >= _MAX_EVAL_STEPS:
+            self.truncated = True
             return None
         self._eval_budget[0] += 1
         handler = _EVAL_HANDLERS.get(node.type)
@@ -221,17 +223,30 @@ class _ConfigReader(ConfigNames):
             result, dict(zip(parameters, values, strict=True)), depth + 1
         )
 
+    def alias_entries_with_status(
+        self, node, depth: int = 0, scope_key: tuple[int, int] = (0, 0)
+    ) -> tuple[list[tuple[str, object]], bool]:
+        """Return ``(entries, truncated)`` for an alias object or array."""
+        entries, complete = self._collect_alias_entries(node, depth, scope_key)
+        truncated = self.truncated or not complete
+        if truncated:
+            self.truncated = True
+        return entries, truncated
+
     def alias_entries(
         self, node, depth: int = 0, scope_key: tuple[int, int] = (0, 0)
     ):
         """``(find, value node)`` pairs of an alias object or array."""
-        entries, _ = self._collect_alias_entries(node, depth, scope_key)
+        entries, _truncated = self.alias_entries_with_status(node, depth, scope_key)
         yield from entries
 
     def _collect_alias_entries(
         self, node, depth: int, scope_key: tuple[int, int]
     ) -> tuple[list[tuple[str, object]], bool]:
-        if node is None or depth > _MAX_DEPTH:
+        if node is None:
+            return [], True
+        if depth > _MAX_DEPTH:
+            self.truncated = True
             return [], False
         node = self._unwrap(node)
         if node is None:
@@ -249,6 +264,7 @@ class _ConfigReader(ConfigNames):
         if node.type == "identifier":
             return self._collect_identifier_aliases(node, depth, scope_key, cache_key)
         if self._alias_budget[0] >= _MAX_ALIAS_EXPANSION_STEPS:
+            self.truncated = True
             return [], False
         self._alias_budget[0] += 1
         return self._run_cached_alias_expansion(
@@ -309,6 +325,7 @@ class _ConfigReader(ConfigNames):
             if entry_key in seen:
                 continue
             if len(found) >= _MAX_ALIAS_ENTRIES:
+                self.truncated = True
                 return True
             seen.add(entry_key)
             found.append((find, val))

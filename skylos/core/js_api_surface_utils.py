@@ -152,9 +152,11 @@ def _resolve_non_tsconfig_entrypoint(
         _compiled_output_source_targets,
         _literal_package_targets,
         _speculative_package_targets,
+        _tsconfig_suppresses_js_emit,
     )
 
-    compiled = _compiled_output_source_targets(stripped)
+    suppressed = _tsconfig_suppresses_js_emit(str(package_dir), stripped)
+    compiled = [] if suppressed else _compiled_output_source_targets(stripped)
     if found := _resolve_compiled_entrypoint(root, package_dir, stripped, compiled):
         return found
     if literal := _first_safe_from_candidates(

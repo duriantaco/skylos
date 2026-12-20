@@ -336,7 +336,19 @@ def _record_ts_decl(
         _record_ts_class_methods(symbol, brace_pos, end_pos, cleaned, out)
 
 
-def _ts_matches_entry_path(rel: str, entry_paths: set[str]) -> bool:
+def _is_existing_entry_file(root: Path, normalized: str) -> bool:
+    ep_path = Path(normalized)
+    if ep_path.is_absolute():
+        return False
+    try:
+        return (root / ep_path).is_file()
+    except OSError:
+        return False
+
+
+def _ts_matches_entry_path(
+    rel: str, entry_paths: set[str], *, root: Path | None = None
+) -> bool:
     if rel in entry_paths:
         return True
     rel_path = Path(rel)
@@ -352,6 +364,8 @@ def _ts_matches_entry_path(rel: str, entry_paths: set[str]) -> bool:
             and ep_path.suffix.lower() in rel_group
             and ep_path.with_suffix("").as_posix() == rel_stem
         ):
+            if root is not None and _is_existing_entry_file(root, normalized):
+                continue
             return True
     return False
 
@@ -375,7 +389,7 @@ def extract_ts_file(
         return
 
     out.prod_file_paths.add(rel)
-    matches_entry_path = _ts_matches_entry_path(rel, entry_paths)
+    matches_entry_path = _ts_matches_entry_path(rel, entry_paths, root=root)
     is_entry_file = matches_entry_path or path.name.lower() in _TS_ENTRY_NAMES
     pub_scope = is_library or matches_entry_path
     has_routes = bool(_TS_ROUTE_PATTERNS.search(cleaned))

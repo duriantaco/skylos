@@ -667,20 +667,43 @@ def _collect_namespace_export_name(source: bytes, clause, names: set[str]) -> No
         names.add(_node_text(source, ident))
 
 
-def _collect_export_stmt_names(source: bytes, stmt, names: set[str]) -> bool:
+def _is_type_only_export_stmt(source: bytes, stmt) -> bool:
     if is_type_only(stmt):
+        return True
+    if (
+        len(stmt.children) >= 2
+        and stmt.children[0].type == "export"
+        and stmt.children[1].type in {"*", "namespace_export"}
+    ):
+        gap = source[stmt.children[0].end_byte : stmt.children[1].start_byte].strip()
+        if gap == b"type":
+            return True
+    return False
+
+
+def _collect_export_clause_or_ns(source: bytes, stmt, names: set[str]) -> bool:
+    for child in stmt.named_children:
+        if child.type == "export_clause":
+            _collect_export_clause_names(source, child, names)
+            return True
+        if child.type == "namespace_export":
+            _collect_namespace_export_name(source, child, names)
+            return True
+    return False
+
+
+def _collect_export_stmt_names(source: bytes, stmt, names: set[str]) -> bool:
+    if _is_type_only_export_stmt(source, stmt):
+        return False
+    if any(child.type == "default" for child in stmt.children):
+        names.add("default")
         return False
     declaration = stmt.child_by_field_name("declaration")
     if declaration is not None:
         _collect_decl_export_names(source, declaration, names)
         return False
-    for child in stmt.named_children:
-        if child.type == "export_clause":
-            _collect_export_clause_names(source, child, names)
-            return False
-        if child.type == "namespace_export":
-            _collect_namespace_export_name(source, child, names)
-            return False
+    if _collect_export_clause_or_ns(source, stmt, names):
+        return False
     return stmt.child_by_field_name("source") is not None and any(
         child.type == "*" for child in stmt.children
     )

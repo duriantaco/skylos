@@ -72,26 +72,60 @@ def test_ts_private_method_identity_receivers_and_dead_branches(tmp_path: Path):
             "export class Alias { private square(x: number) { return x * x; } run() { const C = Alias; return new C().square(4); } }\n"
             "export class SubBase { #val = 7; private pull() { return this.#val; } run(s: SubChild) { return s.pull(); } }\n"
             "export class SubChild extends SubBase {}\n"
-            "export class Alt { hidden() { return 0; } }\n"
+            "export class Alt { hidden() { return 0; } val = 3; }\n"
             "export class Unrel { private hidden() { return 1; } run() { const a = new Alt(); return a.hidden(); } }\n"
+            "export function otherScope() { const a = new Unrel(); return typeof a; }\n"
+            "class PubControl { deadPub() { return 1; } livePub() { return 2; } }\n"
+            "export function runPub() { return new PubControl().livePub(); }\n"
         ),
     )
-    _w(tmp_path, "src/other.ts", "export function callProp(obj: any) { return obj.deadSecret(); }\n")
+    _w(
+        tmp_path,
+        "src/reassign.ts",
+        (
+            "class Alt2 { square() { return 2; } val = 3; }\n"
+            "export class Reassign {\n"
+            "  private square() { return 16; }\n"
+            "  private val = 9;\n"
+            "  private spare() { return 0; }\n"
+            "  run() { let a: Alt2 | Reassign = new Alt2(); a = makeReassign(); return a['square']() + a['val']; }\n"
+            "}\n"
+            "function makeReassign() { return new Reassign(); }\n"
+        ),
+    )
+    _w(tmp_path, "src/other.ts", "export function callProp(obj: { deadSecret: () => number }) { return obj.deadSecret(); }\n")
     _w(
         tmp_path,
         "src/index.ts",
-        'import { Service, Calc, Helper, Solo, Alias, SubBase, SubChild, Unrel } from "./service";\n'
+        'import { Service, Calc, Helper, Solo, Alias, SubBase, SubChild, Unrel, otherScope, runPub } from "./service";\n'
+        'import { Reassign } from "./reassign";\n'
         'import { callProp } from "./other";\n'
         "console.log(new Service().run(), new Calc().run(), new Helper().square(), new Solo().run(), "
-        "new Alias().run(), new SubBase().run(new SubChild()), new Unrel().run(), callProp({ deadSecret: () => 0 }));\n",
+        "new Alias().run(), new SubBase().run(new SubChild()), new Unrel().run(), otherScope(), "
+        "new Reassign().run(), runPub(), callProp({ deadSecret: () => 0 }));\n",
     )
     res = _scan(tmp_path, conf=0)
     fns = _names(res, "unused_functions")
-    assert {"Service.deadSecret", "Service.onlyInDeadBranch", "Solo.square", "Unrel.hidden"} <= set(fns)
-    assert not {"Service.liveHelper", "Calc.square", "Alias.square", "SubBase.pull"} & set(fns)
-    assert "SubBase.#val" not in _names(res, "unused_variables")
+    assert {
+        "Service.deadSecret",
+        "Service.onlyInDeadBranch",
+        "Solo.square",
+        "Unrel.hidden",
+        "Reassign.spare",
+        "PubControl.deadPub",
+    } <= set(fns)
+    assert not {
+        "Service.liveHelper",
+        "Calc.square",
+        "Alias.square",
+        "SubBase.pull",
+        "Reassign.square",
+    } & set(fns)
+    vars_dead = _names(res, "unused_variables")
+    assert "SubBase.#val" not in vars_dead and "Reassign.val" not in vars_dead
     assert fns["Service.deadSecret"]["confidence"] == 100
     assert "public_method" not in (fns["Service.deadSecret"].get("confidence_factors") or ())
+    assert "public_method" in (fns["PubControl.deadPub"].get("confidence_factors") or ())
 
 
 def test_module_scope_is_file_local_but_classic_scripts_share_globals(tmp_path: Path):
@@ -110,7 +144,13 @@ def test_module_scope_is_file_local_but_classic_scripts_share_globals(tmp_path: 
         tmp_path,
         "src/index.ts",
         'import { live } from "./dead";\nimport { onlyScriptDead } from "./mod.mjs";\n'
-        "const api: any = {};\nconsole.log(live, onlyScriptDead, api.unexportedDead(), api.exportedDead());\n",
+        "const api = { unexportedDead: () => 0, exportedDead: () => 0 };\n"
+        "console.log(live, onlyScriptDead, api.unexportedDead(), api.exportedDead());\n",
+    )
+    _w(
+        tmp_path,
+        "web/index.html",
+        '<!doctype html><script data-type="module" src="definitions.js"></script><script src="startup.js"></script>\n',
     )
     _w(
         tmp_path,
@@ -121,18 +161,31 @@ def test_module_scope_is_file_local_but_classic_scripts_share_globals(tmp_path: 
             "function scriptLive() { return shadowWrap(function () {}, {}); }\n"
             "function neverCalled() { return 0; }\n"
             "function onlyScriptDead() { return 0; }\n"
+            "function shadowedByParam() { return 0; }\n"
         ),
     )
-    _w(tmp_path, "web/startup.js", "initWidgets();\nscriptLive();\n")
+    _w(
+        tmp_path,
+        "web/startup.js",
+        "function callLocal(shadowedByParam) { return shadowedByParam(); }\n"
+        "initWidgets();\nscriptLive();\ncallLocal(function () { return 1; });\n",
+    )
     res = _scan(tmp_path, conf=0, grep_verify=True)
     fns = _names(res, "unused_functions")
     assert {"unexportedDead", "exportedDead"} <= set(fns)
     every_fn = {item["name"] for item in res.get("unused_functions", ())}
-    assert "initWidgets" not in every_fn
-    assert "scriptLive" not in every_fn
-    assert {"neverCalled", "onlyScriptDead"} <= every_fn
+    assert not {"initWidgets", "scriptLive"} & every_fn
+    assert {"neverCalled", "onlyScriptDead", "shadowedByParam"} <= every_fn
     vars_dead = _names(res, "unused_variables")
     assert "__sentinel__" in vars_dead and vars_dead["__sentinel__"]["confidence"] == 100
+
+    jsx_free = tmp_path / "jsx_free_tsx"
+    _w(jsx_free, "tsconfig.json", {"compilerOptions": {"jsx": "react-jsx"}})
+    _w(jsx_free, "a.tsx", "function boot() { return 42; }\nfunction spare() { return 0; }\n")
+    _w(jsx_free, "b.tsx", "boot();\n")
+    jf_res = _scan(jsx_free, conf=0, grep_verify=True)
+    jf_fns = {item["name"] for item in jf_res.get("unused_functions", ())}
+    assert "boot" not in jf_fns and "spare" in jf_fns
 
 
 def test_demoted_class_methods_and_computed_calls_on_escaping_instances(tmp_path: Path):
@@ -144,24 +197,35 @@ def test_demoted_class_methods_and_computed_calls_on_escaping_instances(tmp_path
             "export class LiveClass { apiMethod() { return 1; } }\n"
             "export class InternalClass { deadMethod() { return 2; } liveMethod() { return 3; } }\n"
             "export function useInternal() { return new InternalClass().liveMethod(); }\n"
-            "export class Escaping { computeRate() { return 1; } }\n"
+            "export class Escaping { computeLiteral() { return 1; } }\n"
             "export function create() { return new Escaping(); }\n"
-            "export class DynTarget { computeRate() { return 5; } }\n"
+            "export class DynTarget { computeDyn() { return 5; } }\n"
             "export function createDyn() { return new DynTarget(); }\n"
+            "export class UnicodeEngine { étude() { return 1; } a𐐀() { return 2; } }\n"
+            "export function createUni() { return new UnicodeEngine(); }\n"
             "class NonEscaping { spare() { return 9; } live() { return 2; } }\n"
-            "export function useNonEsc() { return new NonEscaping().live(); }\n"
+            "const tab = [1]; const idx = 0;\n"
+            "export function useNonEsc() { console.log(tab[idx]); return new NonEscaping().live(); }\n"
         ),
     )
     _w(
         tmp_path,
         "src/index.ts",
-        'import { LiveClass, useInternal, create, createDyn, useNonEsc } from "./models";\n'
-        'function callDyn(k: "computeRate") { const fn = createDyn()[k]; return fn(); }\n'
-        'console.log(new LiveClass(), useInternal(), create()["computeRate"](), callDyn("computeRate"), useNonEsc());\n',
+        'import { LiveClass, useInternal, create, createDyn, createUni, useNonEsc } from "./models";\n'
+        'function callDyn(k: "computeDyn") { const fn = createDyn()[k]; return fn(); }\n'
+        'console.log(new LiveClass(), useInternal(), create()["computeLiteral"](), callDyn("computeDyn"), '
+        'createUni()["\\u00e9tude"](), createUni()["a\\uD801\\uDC00"](), useNonEsc());\n',
     )
     fns = _names(_scan(tmp_path, grep_verify=False), "unused_functions")
     assert {"InternalClass.deadMethod", "NonEscaping.spare"} <= set(fns)
-    assert not {"InternalClass.liveMethod", "LiveClass.apiMethod", "Escaping.computeRate", "DynTarget.computeRate"} & set(fns)
+    assert not {
+        "InternalClass.liveMethod",
+        "LiveClass.apiMethod",
+        "Escaping.computeLiteral",
+        "DynTarget.computeDyn",
+        "UnicodeEngine.étude",
+        "UnicodeEngine.a𐐀",
+    } & set(fns)
 
 
 def _find_item(res: dict, category: str, full_name: str, suffix: str) -> dict | None:
@@ -192,7 +256,7 @@ def test_private_fields_and_cross_language_isolation(tmp_path: Path):
         app,
         "src/index.ts",
         'import { A, B, runBase, make } from "./fields";\n'
-        "const probe: any = {};\n"
+        "const probe = { amount: 0, pkgField: 0 };\n"
         "console.log(new A(), new B(), runBase(), make(), probe.amount, probe.pkgField);\n",
     )
     res = _scan(app, conf=0, grep_verify=False)
@@ -201,15 +265,17 @@ def test_private_fields_and_cross_language_isolation(tmp_path: Path):
     ts_hover = _find_item(res, "unused_functions", "Engine.hover", ".ts")
     assert ts_hover is not None
 
+    _w(app, "py/impl.py", "def pyShared():\n    return 1\n")
     _w(
         app,
         "py/engine.py",
-        "from abc import ABC, abstractmethod\n\n__all__ = ['pyShared']\n\n\n"
+        "from abc import ABC, abstractmethod\nfrom impl import pyShared\n\n__all__ = ['pyShared']\n\n\n"
         "class Engine(ABC):\n    @abstractmethod\n    def hover(self):\n        raise NotImplementedError\n",
     )
     mixed_py = _scan(app, conf=0, grep_verify=False)
     assert _find_item(mixed_py, "unused_functions", "Engine.hover", ".ts")["confidence"] == ts_hover["confidence"]
     assert _find_item(mixed_py, "unused_functions", "pyShared", ".ts") is not None
+    assert _find_item(mixed_py, "unused_functions", "pyShared", ".py") is None
 
     java_src = "public class Widget {\n  private static int amount = 1;\n  public static void main(String[] args) { System.out.println(42); }\n}\n"
     java_only = tmp_path / "java_only"
@@ -239,6 +305,9 @@ def test_grep_ts_js_extensions_tsx_cache_and_cts_zombies(tmp_path: Path):
     _w(zroot, "package.json", {"name": "z", "private": True, "main": "./src/lib.cjs"})
     findings_entry, _ = find_test_only_zombies([zlib, ztest], zroot)
     assert not any(f["name"] == "ctsOnly" for f in findings_entry)
+    zcjs = _w(zroot, "src/lib.cjs", "module.exports = { real: 1 };\n")
+    findings_sibling, _ = find_test_only_zombies([zlib, zcjs, ztest], zroot)
+    assert any(f["name"] == "ctsOnly" for f in findings_sibling)
 
     js = _w(tmp_path, "src/mod.js", "function localDead() { return 1; }\nexport const ok = 1;\n")
     _w(tmp_path, "src/other.js", "export function localDead() { return 2; }\nconsole.log(localDead());\n")
@@ -253,12 +322,16 @@ def test_grep_ts_js_extensions_tsx_cache_and_cts_zombies(tmp_path: Path):
     verdict = _grep({"name": "client", "simple_name": "client", "type": "variable", "file": str(client), "line": 2}, tmp_path)
     assert verdict is None or not verdict.alive
 
-    widget = _w(tmp_path, "src/w.tsx", "export function Widget() { return null; }\n")
-    _w(tmp_path, "src/notes.tsx", 'export const doc = "<Widget />";\nexport const App = () => <div>{/* <Widget /> */}</div>;\n')
+    widget = _w(tmp_path, "src/w.tsx", "export function Widget() { return null; }\nexport function LiveWidget() { return null; }\n")
+    _w(tmp_path, "src/notes.tsx", 'export const doc = "<Widget />";\nexport const App = () => <div>{/* <Widget /> */}<LiveWidget /></div>;\n')
     assert multi_strategy_search(
         {"name": "Widget", "simple_name": "Widget", "type": "function", "file": str(widget), "line": 1},
         str(tmp_path),
     ) == {}
+    assert "ts_jsx_usage" in multi_strategy_search(
+        {"name": "LiveWidget", "simple_name": "LiveWidget", "type": "function", "file": str(widget), "line": 2},
+        str(tmp_path),
+    )
 
     croot = tmp_path / "cache_case"
     ca = _w(croot, "a.js", "function boot() { return 1; }\n")
@@ -270,3 +343,16 @@ def test_grep_ts_js_extensions_tsx_cache_and_cts_zombies(tmp_path: Path):
     cb.unlink()
     second = _grep(finding, croot, cache=cache)
     assert second is None or not second.alive
+
+    iroot = tmp_path / "inherited_cache"
+    _w(iroot, "base.json", {"compilerOptions": {"moduleDetection": "legacy"}})
+    _w(iroot, "tsconfig.json", {"extends": "./base.json"})
+    ia = _w(iroot, "a.ts", "function boot() { return 1; }\n")
+    _w(iroot, "b.ts", "boot();\n")
+    icache = GrepCache()
+    ifinding = {"name": "boot", "simple_name": "boot", "type": "function", "file": str(ia), "line": 1}
+    v1 = _grep(ifinding, iroot, cache=icache)
+    assert v1 is not None and v1.alive
+    _w(iroot, "base.json", {"compilerOptions": {"moduleDetection": "force"}})
+    v2 = _grep(ifinding, iroot, cache=icache)
+    assert v2 is None or not v2.alive

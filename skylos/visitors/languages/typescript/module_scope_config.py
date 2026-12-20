@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 _TSCONFIG_NAMES = ("tsconfig.json", "jsconfig.json")
@@ -47,12 +48,8 @@ _CLASSIC_JS_MIME_TYPES = frozenset(
 
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _SCRIPT_OPEN_RE = re.compile(r"<script\b(?P<attrs>[^>]*)>", re.IGNORECASE)
-_SCRIPT_SRC_RE = re.compile(
-    r"""\bsrc\s*=\s*(?:"(?P<double>[^"]*)"|'(?P<single>[^']*)'|(?P<bare>[^\s>]+))""",
-    re.IGNORECASE,
-)
-_SCRIPT_TYPE_RE = re.compile(
-    r"""\btype\s*=\s*(?:"(?P<double>[^"]*)"|'(?P<single>[^']*)'|(?P<bare>[^\s>]+))""",
+_HTML_ATTR_RE = re.compile(
+    r"""(?:^|[\s/]+)(?P<name>[^\s=/>"']+)(?:\s*=\s*(?:"(?P<double>[^"]*)"|'(?P<single>[^']*)'|(?P<bare>[^\s>]+)))?""",
     re.IGNORECASE,
 )
 _EXTERNAL_URL_RE = re.compile(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)")
@@ -65,6 +62,9 @@ _MAX_HTML_BYTES = 2_000_000
 _CACHE_MAX_SIZE = 4096
 
 _StatKey = tuple[str, int, int, int, int]
+_HtmlTargetEntry = tuple[tuple[str, ...], tuple[_StatKey | None, ...], frozenset[str]]
+
+_package_type_cache: dict[_StatKey, str] = {}
 
 
 def _bounded_put(cache: dict, key, value) -> None:
@@ -94,14 +94,31 @@ def _nearest_file(directory: str, filenames: tuple[str, ...]) -> str | None:
         current = parent
 
 
-def _package_is_esm(pkg_path: str | None) -> bool:
+def _package_type(pkg_path: str | None) -> str:
     if not pkg_path:
-        return False
+        return ""
+    stat_key = _stat_key(pkg_path)
+    if stat_key is None:
+        return ""
+    cached = _package_type_cache.get(stat_key)
+    if cached is not None:
+        return cached
     try:
-        data = json.loads(Path(pkg_path).read_text(encoding="utf-8"))
+        data = json.loads(Path(stat_key[0]).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
-    return isinstance(data, dict) and data.get("type") == "module"
+        return ""
+    raw = data.get("type") if isinstance(data, dict) else None
+    pkg_type = raw.strip().lower() if isinstance(raw, str) else ""
+    _bounded_put(_package_type_cache, stat_key, pkg_type)
+    return pkg_type
+
+
+@dataclass
+class _TsConfigWalkState:
+    active: set[str] = field(default_factory=set)
+    memo: dict[str, dict] = field(default_factory=dict)
+    recorded: set[str] = field(default_factory=set)
+    fingerprints: list = field(default_factory=list)
 
 
 class _TsConfigResolver:
@@ -139,51 +156,70 @@ class _TsConfigResolver:
         parents: list[str],
         base_dir: str,
         depth: int,
-        seen: set[str],
-        fingerprints: list,
-    ) -> dict:
+        state: _TsConfigWalkState,
+    ) -> tuple[dict, bool]:
         from .resolve import _resolve_extends_path
 
         merged: dict = {}
+        truncated = False
         for parent_spec in parents:
             parent_path = _resolve_extends_path(base_dir, parent_spec)
             if parent_path is None:
-                fingerprints.append((base_dir, parent_spec, None))
-            else:
-                merged.update(cls._merge_chain(parent_path, depth + 1, seen, fingerprints))
-        return merged
+                state.fingerprints.append((base_dir, parent_spec, None))
+                continue
+            parent_opts, parent_trunc = cls._merge_chain(parent_path, depth + 1, state)
+            merged.update(parent_opts)
+            truncated = truncated or parent_trunc
+        return merged, truncated
 
     @classmethod
-    def _merge_chain(cls, tsconfig_path: str, depth: int, seen: set[str], fingerprints: list) -> dict:
+    def _merge_chain(
+        cls, tsconfig_path: str, depth: int, state: _TsConfigWalkState
+    ) -> tuple[dict, bool]:
         real = os.path.realpath(tsconfig_path)
-        if real in seen or len(fingerprints) >= _MAX_EXTENDS_FILES:
-            return {}
-        seen.add(real)
-        data, fingerprint = cls._load(tsconfig_path)
-        fingerprints.append(fingerprint)
-        if not data:
-            return {}
-        merged: dict = {}
-        parents = cls._extends_parents(data)
-        if depth < _MAX_EXTENDS_DEPTH and parents:
-            merged.update(
-                cls._merge_extends(
-                    parents, os.path.dirname(tsconfig_path), depth, seen, fingerprints
-                )
-            )
-        opts = data.get("compilerOptions")
-        if isinstance(opts, dict):
-            merged.update(opts)
-        return merged
+        if real in state.active:
+            return {}, True
+        if real in state.memo:
+            return state.memo[real], False
+        if len(state.fingerprints) >= _MAX_EXTENDS_FILES:
+            return {}, True
+        state.active.add(real)
+        try:
+            data, fingerprint = cls._load(tsconfig_path)
+            if real not in state.recorded:
+                state.recorded.add(real)
+                state.fingerprints.append(fingerprint)
+            if not data:
+                state.memo[real] = {}
+                return {}, False
+            merged: dict = {}
+            truncated = False
+            parents = cls._extends_parents(data)
+            if parents:
+                if depth >= _MAX_EXTENDS_DEPTH:
+                    truncated = True
+                else:
+                    parent_opts, truncated = cls._merge_extends(
+                        parents, os.path.dirname(tsconfig_path), depth, state
+                    )
+                    merged.update(parent_opts)
+            opts = data.get("compilerOptions")
+            if isinstance(opts, dict):
+                merged.update(opts)
+            if not truncated:
+                state.memo[real] = merged
+            return merged, truncated
+        finally:
+            state.active.discard(real)
 
     @classmethod
     def resolve(cls, tsconfig_path: str | None) -> tuple[tuple[str, str, str], tuple]:
         if not tsconfig_path:
             return ("", "", ""), ()
-        fingerprints: list = []
-        opts = cls._merge_chain(tsconfig_path, 0, set(), fingerprints)
+        state = _TsConfigWalkState()
+        opts, _ = cls._merge_chain(tsconfig_path, 0, state)
         norm = lambda k: opts[k].strip().lower() if isinstance(opts.get(k), str) else ""
-        return (norm("moduleDetection"), norm("module"), norm("jsx")), tuple(fingerprints)
+        return (norm("moduleDetection"), norm("module"), norm("jsx")), tuple(state.fingerprints)
 
 
 class _HtmlClassicScriptIndex:
@@ -191,12 +227,19 @@ class _HtmlClassicScriptIndex:
 
     _dir_cache: dict[_StatKey, tuple[tuple[str, ...], tuple[str, ...]]] = {}
     _targets_cache: dict[tuple[_StatKey, str | None], frozenset[str]] = {}
+    _dir_targets_cache: dict[tuple[_StatKey, str | None], _HtmlTargetEntry] = {}
+    _root_html_cache: dict[_StatKey, _HtmlTargetEntry] = {}
 
     @staticmethod
-    def _classify_entry(entry: os.DirEntry[str], html_files: list[str], child_dirs: list[str]) -> None:
+    def _classify_entry(
+        entry: os.DirEntry[str], html_files: list[str], child_dirs: list[str]
+    ) -> None:
         if entry.is_symlink():
             return
-        if entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() in _HTML_SUFFIXES:
+        if (
+            entry.is_file(follow_symlinks=False)
+            and Path(entry.name).suffix.lower() in _HTML_SUFFIXES
+        ):
             html_files.append(entry.path)
         elif (
             entry.is_dir(follow_symlinks=False)
@@ -232,57 +275,125 @@ class _HtmlClassicScriptIndex:
         except ValueError:
             return False
 
+    @staticmethod
+    def _html_entry_fresh(entry: _HtmlTargetEntry) -> bool:
+        html_files, html_stats, _targets = entry
+        return all(_stat_key(h) == st for h, st in zip(html_files, html_stats))
+
     @classmethod
-    def _collect_ancestor_html(
-        cls, curr: str, real_root: str | None, bounded: bool, seen: set[str]
+    def _build_html_entry(
+        cls, html_files: tuple[str, ...], root_dir: str | None
+    ) -> _HtmlTargetEntry:
+        html_stats = tuple(_stat_key(h) for h in html_files)
+        targets: set[str] = set()
+        for html_path in html_files:
+            targets.update(cls._extract_classic_targets(html_path, root_dir))
+        return html_files, html_stats, frozenset(targets)
+
+    @classmethod
+    def _dir_html_entry(cls, directory: str, real_root: str | None) -> _HtmlTargetEntry:
+        dir_stat = _stat_key(directory)
+        if dir_stat is None:
+            return (), (), frozenset()
+        cache_key = (dir_stat, real_root)
+        cached = cls._dir_targets_cache.get(cache_key)
+        if cached is not None and cls._html_entry_fresh(cached):
+            return cached
+        html_files, _ = cls._scan_dir(directory)
+        entry = cls._build_html_entry(html_files[:_MAX_HTML_FILES], real_root)
+        _bounded_put(cls._dir_targets_cache, cache_key, entry)
+        return entry
+
+    @classmethod
+    def _root_html_entry(cls, real_root: str) -> _HtmlTargetEntry:
+        root_stat = _stat_key(real_root)
+        if root_stat is None:
+            return (), (), frozenset()
+        cached = cls._root_html_cache.get(root_stat)
+        if cached is not None and cls._html_entry_fresh(cached):
+            return cached
+        root_html, subdirs = cls._scan_dir(real_root)
+        found: list[str] = list(root_html[:_MAX_HTML_FILES])
+        seen_dirs = {real_root}
+        for subdir in subdirs:
+            if len(found) >= _MAX_HTML_FILES:
+                break
+            real_sub = os.path.realpath(subdir)
+            if real_sub in seen_dirs:
+                continue
+            seen_dirs.add(real_sub)
+            sub_html, _ = cls._scan_dir(real_sub)
+            found.extend(sub_html[: _MAX_HTML_FILES - len(found)])
+        entry = cls._build_html_entry(tuple(found), real_root)
+        _bounded_put(cls._root_html_cache, root_stat, entry)
+        return entry
+
+    @classmethod
+    def _iter_ancestors(
+        cls, curr: str, real_root: str | None, bounded: bool
     ) -> list[str]:
-        found: list[str] = []
+        ancestors: list[str] = []
+        seen: set[str] = set()
         for _ in range(_MAX_HTML_ANCESTORS):
-            if curr in seen or len(found) >= _MAX_HTML_FILES:
+            if curr in seen:
+                break
+            if bounded and curr == real_root:
                 break
             seen.add(curr)
-            html_files, _ = cls._scan_dir(curr)
-            found.extend(html_files[: _MAX_HTML_FILES - len(found)])
+            ancestors.append(curr)
             parent = os.path.dirname(curr)
-            if not bounded or curr == real_root or parent == curr:
+            if not bounded or parent == curr:
                 break
             curr = parent
-        return found
+        return ancestors
+
+    @staticmethod
+    def _extend_unique_html(
+        found: list[str], seen_files: set[str], html_files: tuple[str, ...]
+    ) -> None:
+        for html_file in html_files:
+            if len(found) >= _MAX_HTML_FILES:
+                break
+            if html_file not in seen_files:
+                seen_files.add(html_file)
+                found.append(html_file)
 
     @classmethod
     def _nearby_html_files(cls, parent_dir: str, root_dir: str | None) -> list[str]:
-        seen: set[str] = set()
         curr = os.path.realpath(parent_dir)
         real_root = os.path.realpath(root_dir) if root_dir else None
         bounded = real_root is not None and cls._is_within(curr, real_root)
-        found = cls._collect_ancestor_html(curr, real_root, bounded, seen)
-        if not bounded or real_root is None or len(found) >= _MAX_HTML_FILES:
-            return found
-        _, subdirs = cls._scan_dir(real_root)
-        for subdir in subdirs:
-            real_sub = os.path.realpath(subdir)
-            if real_sub in seen:
-                continue
-            seen.add(real_sub)
-            html_files, _ = cls._scan_dir(real_sub)
-            found.extend(html_files[: _MAX_HTML_FILES - len(found)])
-            if len(found) >= _MAX_HTML_FILES:
-                break
+        found: list[str] = []
+        seen_files: set[str] = set()
+        for ancestor in cls._iter_ancestors(curr, real_root, bounded):
+            html_files, _, _ = cls._dir_html_entry(ancestor, real_root)
+            cls._extend_unique_html(found, seen_files, html_files)
+        if bounded and real_root is not None and len(found) < _MAX_HTML_FILES:
+            root_html, _, _ = cls._root_html_entry(real_root)
+            cls._extend_unique_html(found, seen_files, root_html)
         return found
 
     @staticmethod
-    def _attr_value(pattern: re.Pattern[str], attrs: str) -> str | None:
-        match = pattern.search(attrs)
-        if match is None:
-            return None
-        return next((v for g in ("double", "single", "bare") if (v := match.group(g)) is not None), None)
+    def _parse_script_attrs(attrs: str) -> dict[str, str]:
+        parsed: dict[str, str] = {}
+        for match in _HTML_ATTR_RE.finditer(attrs):
+            name = match.group("name").lower()
+            if name in parsed:
+                continue
+            value = next(
+                (v for g in ("double", "single", "bare") if (v := match.group(g)) is not None),
+                "",
+            )
+            parsed[name] = value
+        return parsed
 
     @classmethod
     def _classic_script_src(cls, attrs: str) -> str:
-        src = cls._attr_value(_SCRIPT_SRC_RE, attrs)
+        parsed = cls._parse_script_attrs(attrs)
+        src = parsed.get("src", "")
         if not src:
             return ""
-        raw_type = cls._attr_value(_SCRIPT_TYPE_RE, attrs) or ""
+        raw_type = parsed.get("type", "")
         if raw_type.split(";", 1)[0].strip().lower() not in _CLASSIC_JS_MIME_TYPES:
             return ""
         cleaned = re.split(r"[?#]", src.strip(), maxsplit=1)[0]
@@ -329,7 +440,15 @@ class _HtmlClassicScriptIndex:
 
     @classmethod
     def is_classic_html_script(cls, real_path: str, parent_dir: str, root_dir: str | None) -> bool:
-        return any(
-            real_path in cls._extract_classic_targets(html_path, root_dir)
-            for html_path in cls._nearby_html_files(parent_dir, root_dir)
-        )
+        curr = os.path.realpath(parent_dir)
+        real_root = os.path.realpath(root_dir) if root_dir else None
+        bounded = real_root is not None and cls._is_within(curr, real_root)
+        for ancestor in cls._iter_ancestors(curr, real_root, bounded):
+            _, _, targets = cls._dir_html_entry(ancestor, real_root)
+            if real_path in targets:
+                return True
+        if bounded and real_root is not None:
+            _, _, root_targets = cls._root_html_entry(real_root)
+            if real_path in root_targets:
+                return True
+        return False

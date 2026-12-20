@@ -2563,7 +2563,9 @@ def _esbuild_config_entries_with_status(
     """Return esbuild entry points and whether the analysis was complete."""
     allow_esm, allow_cjs = _esbuild_module_modes(config_path, default_base_dir)
     source, root_node = _load_entry_config_ast(config_path)
-    if source is None or root_node is None or root_node.has_error:
+    if source is None or root_node is None or b"esbuild" not in source:
+        return set(), True
+    if root_node.has_error:
         return set(), False
     return discover_esbuild_ast_entries(
         source,
@@ -3051,28 +3053,49 @@ def _config_tool_entries_with_status(
     return set(), False
 
 
+def _esbuild_script_discoveries(
+    script: str,
+    cwd: str,
+    ts_files: set[str],
+    ordered_roots: list[Path],
+) -> list[_TsEntryDiscovery]:
+    esbuild_entries, esbuild_complete = _esbuild_config_entries_with_status(
+        script, ts_files, cwd
+    )
+    discoveries: list[_TsEntryDiscovery] = []
+    if not esbuild_complete:
+        scope_anchor = script if _path_is_inside(script, cwd) else cwd
+        discoveries.extend(
+            _truncated_config_discoveries(
+                ts_files, ordered_roots, scope_anchor, cwd, "esbuild"
+            )
+        )
+    for build_entry in sorted(esbuild_entries):
+        build_reason = "esbuild-derived-root"
+        discoveries.append(
+            _TsEntryDiscovery(
+                build_entry,
+                "config",
+                build_reason,
+                _classify_entry_scope(build_entry, "config", build_reason),
+            )
+        )
+    return discoveries
+
+
 def _bundler_script_discoveries(
     executed_scripts: dict[str, str],
     esbuild_checked_scripts: set[tuple[str, str]],
     ts_files: set[str],
+    ordered_roots: list[Path],
 ) -> list[_TsEntryDiscovery]:
     discoveries: list[_TsEntryDiscovery] = []
     for script, cwd in sorted(executed_scripts.items()):
         script_key = (os.path.realpath(script), os.path.realpath(cwd))
         if script_key not in esbuild_checked_scripts:
-            esbuild_entries, _ = _esbuild_config_entries_with_status(
-                script, ts_files, cwd
+            discoveries.extend(
+                _esbuild_script_discoveries(script, cwd, ts_files, ordered_roots)
             )
-            for build_entry in sorted(esbuild_entries):
-                build_reason = "esbuild-derived-root"
-                discoveries.append(
-                    _TsEntryDiscovery(
-                        build_entry,
-                        "config",
-                        build_reason,
-                        _classify_entry_scope(build_entry, "config", build_reason),
-                    )
-                )
         entries = bundler_script_entries(script, cwd, ts_files, include_esbuild=False)
         for build_entry in sorted(entries):
             build_reason = "bundler-script-root"
@@ -3135,6 +3158,7 @@ def _iter_entry_discoveries(
     package_roots = _entry_package_roots(
         ts_files, project_root, workspace_inventory, exclude_folders
     )
+    ordered_package_roots = _ordered_package_roots(package_roots)
 
     for entry_file, reason in _build_config_entry_files(package_roots, project_root):
         if entry_file in ts_files:
@@ -3203,28 +3227,14 @@ def _iter_entry_discoveries(
             # entry points it names are still roots of the analysed sources.
             if entry_file not in executable_entries:
                 continue
-            esbuild_entries, _esbuild_complete = _esbuild_config_entries_with_status(
-                entry_file,
-                ts_files,
-                str(package_root),
+            discoveries.extend(
+                _esbuild_script_discoveries(
+                    entry_file, str(package_root), ts_files, ordered_package_roots
+                )
             )
             esbuild_checked_scripts.add(
                 (os.path.realpath(entry_file), os.path.realpath(str(package_root)))
             )
-            for build_entry in sorted(esbuild_entries):
-                build_reason = "esbuild-derived-root"
-                discoveries.append(
-                    _TsEntryDiscovery(
-                        build_entry,
-                        "config",
-                        build_reason,
-                        _classify_entry_scope(
-                            build_entry,
-                            "config",
-                            build_reason,
-                        ),
-                    )
-                )
         custom_config_tools.update(script_configs)
 
     discoveries.extend(
@@ -3244,7 +3254,10 @@ def _iter_entry_discoveries(
             )
     discoveries.extend(
         _bundler_script_discoveries(
-            script_inputs.executed, esbuild_checked_scripts, ts_files
+            script_inputs.executed,
+            esbuild_checked_scripts,
+            ts_files,
+            ordered_package_roots,
         )
     )
     for config_path, (tool, cwd) in sorted(script_inputs.configs.items()):
@@ -3272,7 +3285,6 @@ def _iter_entry_discoveries(
                     str(package_root),
                 )
 
-    ordered_package_roots = _ordered_package_roots(package_roots)
     config_tools = {**default_configs, **custom_config_tools}
     for config_path, (tool, base_dir) in config_tools.items():
         if config_path in ts_files:
@@ -3464,6 +3476,7 @@ def discover_ts_build_aliases(
     package_roots = _entry_package_roots(
         ts_files, project_root, workspace_inventory, exclude_folders
     )
+    ordered_package_roots = _ordered_package_roots(package_roots)
     mappings = []
     replacements = []
     for directory in _build_config_directories(package_roots, project_root):
@@ -3883,6 +3896,47 @@ def discover_ts_bundle_entry_files(
     }
 
 
+def _tool_config_entry_files(entry_discoveries, ts_files: set[str]) -> set[str]:
+    entries = {
+        discovery.file
+        for discovery in entry_discoveries
+        if discovery.kind == "config"
+        and discovery.reason.endswith("-config")
+        and discovery.file in ts_files
+    }
+    for ts_file in ts_files:
+        if convention_reason(ts_file) in {"tool-config", "rc-config", "conf-config"}:
+            entries.add(ts_file)
+    return entries
+
+
+def _consume_tool_config_default_exports(
+    defs: dict,
+    consumed_exports: dict,
+    config_entries: set[str],
+) -> set[tuple[str, str]]:
+    """Mark default exports of discovered tool/runner config files as consumed."""
+    marked: set[tuple[str, str]] = set()
+    if not config_entries:
+        return marked
+    for defn in defs.values():
+        if defn.type == "import" or not defn.is_exported:
+            continue
+        if not (
+            _has_default_export(defn)
+            or "default" in getattr(defn, "exported_names", ())
+        ):
+            continue
+        if os.path.realpath(str(defn.filename)) not in config_entries:
+            continue
+        defn.references = max(defn.references, 1)
+        consumed = consumed_exports.setdefault(str(defn.filename), set())
+        consumed.add("default")
+        consumed.add(defn.simple_name)
+        marked.add((str(defn.filename), defn.simple_name))
+    return marked
+
+
 def mark_package_api_ts_exports_consumed(
     defs,
     consumed_exports,
@@ -4016,20 +4070,23 @@ def mark_package_api_ts_exports_consumed(
         for entry_file in sorted_entries[:MAX_JS_API_ENTRYPOINTS_PER_PACKAGE]:
             if entry_file in ts_files:
                 package_entries.add(entry_file)
+    entry_discoveries = _iter_entry_discoveries(
+        ts_files,
+        project_root=project_root,
+        workspace_inventory=workspace_inventory,
+        exclude_folders=exclude_folders,
+    )
+    config_entries = _tool_config_entry_files(entry_discoveries, ts_files)
+    marked = _consume_tool_config_default_exports(defs, consumed_exports, config_entries)
     # A project that a package script compiles with declaration emit
     # publishes the exports of the files it compiles as entries.
     package_entries.update(
         discovery.file
-        for discovery in _iter_entry_discoveries(
-            ts_files,
-            project_root=project_root,
-            workspace_inventory=workspace_inventory,
-            exclude_folders=exclude_folders,
-        )
+        for discovery in entry_discoveries
         if discovery.reason == "tsconfig-emit-root" and discovery.file in ts_files
     )
     if not package_entries and not truncated_packages:
-        return set()
+        return marked
 
     (
         definitions_by_name,
@@ -4042,7 +4099,6 @@ def mark_package_api_ts_exports_consumed(
 
     from skylos.core.js_api_surface import inspect_js_file_api_surface
 
-    marked: set[tuple[str, str]] = set()
     inspected_surfaces: set[str] = set()
     surface_budget = MAX_JS_API_PACKAGES * MAX_JS_API_ENTRYPOINTS_PER_PACKAGE
     surface_truncated = False

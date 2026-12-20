@@ -21,7 +21,29 @@ _PACKAGE_DEPENDENCY_FIELDS = (
 _MAX_NEXT_CONFIG_BYTES = 256 * 1024
 _PAGE_EXTENSIONS_RE = re.compile(r"\bpageExtensions\s*:\s*\[([^\]]*)\]")
 _PAGE_EXTENSION_ITEM_RE = re.compile(r"""\s*(['"`])([^'"`\s]+)\1\s*""")
+_JS_COMMENT_OR_STRING_RE = re.compile(
+    r"""
+    '(?:\\.|[^'\\\n])*'
+    | "(?:\\.|[^"\\\n])*"
+    | `(?:\\.|[^`\\])*`
+    | //[^\n]*
+    | /\*[\s\S]*?(?:\*/|\Z)
+    """,
+    re.VERBOSE,
+)
 _ROUTER_DIRS = ("app", "pages", "src/app", "src/pages")
+
+
+def _strip_js_comments(source: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith("//"):
+            return ""
+        if token.startswith("/*"):
+            return " "
+        return token
+
+    return _JS_COMMENT_OR_STRING_RE.sub(_replace, source)
 
 
 def _file_stamp(path: str) -> tuple[int, ...] | None:
@@ -111,7 +133,7 @@ def _parse_nextjs_page_extensions(
             source = handle.read(_MAX_NEXT_CONFIG_BYTES)
     except (OSError, UnicodeDecodeError):
         return None
-    match = _PAGE_EXTENSIONS_RE.search(source)
+    match = _PAGE_EXTENSIONS_RE.search(_strip_js_comments(source))
     if match is None:
         return None
     items = [item for item in match.group(1).split(",") if item.strip()]
@@ -152,3 +174,52 @@ def router_relative_path(root: str, relative_path: str, router: str) -> str | No
     ):
         return relative_path[len(router) + 5 :]
     return None
+
+
+def relative_to_project_root(
+    fname: str | os.PathLike[str],
+    project_root: str | os.PathLike[str],
+) -> str | None:
+    root_abs = os.path.realpath(os.fspath(project_root))
+    file_abs = os.path.realpath(os.fspath(fname))
+    try:
+        if os.path.commonpath((file_abs, root_abs)) != root_abs:
+            return None
+    except ValueError:
+        return None
+    return os.path.relpath(file_abs, root_abs).replace(os.sep, "/")
+
+
+def _app_inside_from_path(
+    fname: str | os.PathLike[str],
+    project_root: str | os.PathLike[str] | None,
+) -> str | None:
+    if project_root is not None:
+        relative = relative_to_project_root(fname, project_root)
+        if relative is None:
+            return None
+        if relative.startswith("app/"):
+            return relative[4:]
+        return relative[8:] if relative.startswith("src/app/") else None
+    normalized = os.fspath(fname).replace(os.sep, "/")
+    if normalized.startswith("app/"):
+        return normalized[4:]
+    idx = normalized.rfind("/app/")
+    return None if idx < 0 else normalized[idx + 5 :]
+
+
+def is_app_router_fallback_path(
+    fname: str | os.PathLike[str],
+    *,
+    project_root: str | os.PathLike[str] | None = None,
+) -> bool:
+    inside = _app_inside_from_path(fname, project_root)
+    if inside is None:
+        return False
+    *folders, _basename = inside.split("/")
+    return not any(folder.startswith("_") for folder in folders)
+
+
+def has_local_nextjs_evidence(fname: str | os.PathLike[str]) -> bool:
+    parent_dir = os.path.dirname(os.path.abspath(os.fspath(fname)))
+    return has_nextjs_router_dir(parent_dir)
