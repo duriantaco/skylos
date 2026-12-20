@@ -7,6 +7,10 @@ from pathlib import Path
 
 from skylos.analyzer import analyze
 from skylos.visitors.languages.typescript.jsx_runtime import classic_jsx_bindings
+from skylos.visitors.languages.typescript.package_exports import (
+    _emitted_suffix,
+    package_export_pattern_files,
+)
 
 PKG = {"name": "app", "private": True, "type": "module", "main": "src/main.ts"}
 
@@ -20,20 +24,39 @@ def _project(root: Path, files: dict[str, str], package: dict | None = None) -> 
 
 def _scan(root: Path, *, enable_quality: bool = False) -> dict:
     res = json.loads(
-        analyze(str(root), conf=0, grep_verify=True, grep_cache=False, enable_danger=False, enable_quality=enable_quality, enable_secrets=False, enable_dependency_hallucinations=False)
+        analyze(
+            str(root),
+            conf=0,
+            grep_verify=True,
+            grep_cache=False,
+            enable_danger=False,
+            enable_quality=enable_quality,
+            enable_secrets=False,
+            enable_dependency_hallucinations=False,
+        )
     )
     assert not res.get("analysis_errors"), res.get("analysis_errors")
     return res
 
 
 def _in(res: dict, category: str, fname: str) -> set[str]:
-    return {x["name"] for x in res.get(category, ()) if Path(x["file"]).name == fname}
+    return {
+        (x.get("full_name") or x["name"])
+        for x in res.get(category, ())
+        if Path(x["file"]).name == fname and not x.get("folded_into")
+    }
 
 
 def _dead_anywhere(res: dict, fname: str) -> set[str]:
     return {
-        x["name"]
-        for category in ("unused_functions", "unused_exports", "unused_variables", "unused_classes", "unused_imports")
+        (x.get("full_name") or x["name"])
+        for category in (
+            "unused_functions",
+            "unused_exports",
+            "unused_variables",
+            "unused_classes",
+            "unused_imports",
+        )
         for x in res.get(category, ())
         if Path(x["file"]).name == fname
     }
@@ -84,13 +107,17 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
             "src/asset.ts": "export function neverCalled() { return 1; }\n",
             "src/worker.ts": "export function workerHelper() { return 1; }\nself.postMessage('ready');\n",
             "src/lazy.ts": "export function lazyFn() { return 1; }\n",
+            "src/lazy2.ts": "export function lazyFn2() { return 2; }\n",
+            "src/orphan.ts": "export function orphanFn() { return 0; }\n",
             "src/main.ts": (
                 'import LegacyApi = require("./legacy");\n'
                 'import UnusedReq = require("./legacy");\n'
                 'const url = new URL("./asset.js", import.meta.url).href;\n'
                 'const worker = new Worker(new URL("./worker.js", import.meta.url));\n'
                 'const lazy = import(new URL("./lazy.js", import.meta.url).href);\n'
-                "console.log(new LegacyApi().run(), url, worker, lazy);\n"
+                'const u = new URL("./lazy2.js", import.meta.url);\n'
+                "const lazy2 = import(u.href);\n"
+                "console.log(new LegacyApi().run(), url, worker, lazy, lazy2);\n"
             ),
         },
     )
@@ -100,6 +127,9 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
     assert "neverCalled" in _dead_anywhere(res, "asset.ts")
     assert "workerHelper" in _dead_anywhere(res, "worker.ts")
     assert "worker.ts" not in _unused_files(res)
+    assert "lazyFn" not in _dead_anywhere(res, "lazy.ts")
+    assert "lazyFn2" not in _dead_anywhere(res, "lazy2.ts")
+    assert "orphan.ts" in _unused_files(res)
 
 
 def test_generators_abstract_classes_recursion_decorators_and_overrides(tmp_path: Path):
@@ -108,19 +138,20 @@ def test_generators_abstract_classes_recursion_decorators_and_overrides(tmp_path
         {
             "src/core.ts": (
                 "const registry: unknown[] = [];\n"
-                "function deprecated(target: any) { registry.push(target); }\n"
-                "function Get(path: string) { return (_t: any, _k: string) => { registry.push(path); }; }\n"
+                "function deprecated<T extends abstract new (...args: any) => any>(value: T, _ctx: ClassDecoratorContext) { registry.push(value); }\n"
+                "function Get(path: string) { return (_value: unknown, _ctx: ClassMethodDecoratorContext) => { registry.push(path); }; }\n"
                 "function* deadGen() { yield 1; }\n"
                 "abstract class DeadBase { deadM() { return 1; } }\n"
                 "@deprecated class Registered { }\n"
                 "class BaseSvc { describe() { return 'base'; } }\n"
+                "function renderBase(b: BaseSvc) { return b.describe(); }\n"
                 "class Svc extends BaseSvc {\n"
                 "  private rec(): number { return this.rec(); }\n"
                 "  @Get('/x') routeHandler() { return 1; }\n"
                 "  plainUnused() { return 2; }\n"
                 "  override describe() { return 'svc'; }\n"
                 "}\n"
-                "export function make() { const base: BaseSvc = new Svc(); return [base.describe(), registry]; }\n"
+                "export function make() { return [renderBase(new Svc()), registry]; }\n"
                 "export const deadExpr = function () { return 1; };\n"
             ),
             "src/main.ts": 'import { make } from "./core";\nconsole.log(make());\n',
@@ -148,14 +179,20 @@ def test_jsx_runtime_modes_underscore_components_and_ambient_dmts(tmp_path: Path
                 "console.log(App());\n"
             ),
             "preserve/tsconfig.json": '{"compilerOptions":{"jsx":"preserve"}}',
+            "rn/tsconfig.json": '{"compilerOptions":{"jsx":"react-native"}}',
             "malformed/tsconfig.json": '{"compilerOptions":{"jsx":[]}}',
+            "malformed/src/Button.tsx": "export const Button = () => <div />;\n",
         },
         package={**PKG, "main": "src/main.tsx"},
     )
     jsx = b"const x = <div />;"
     assert classic_jsx_bindings(str(tmp_path / "src/main.tsx"), jsx, has_fragment=False) == ("React",)
     assert classic_jsx_bindings(str(tmp_path / "preserve/a.tsx"), jsx, has_fragment=False) == ()
+    assert classic_jsx_bindings(str(tmp_path / "rn/a.tsx"), jsx, has_fragment=False) == ()
     assert classic_jsx_bindings(str(tmp_path / "malformed/a.tsx"), jsx, has_fragment=False) == ()
+    assert _emitted_suffix(tmp_path / "rn/a.tsx", False, {"jsx": "react-native"}) == ".js"
+    assert _emitted_suffix(tmp_path / "malformed/src/Button.tsx", False, {"jsx": []}) == ".js"
+    package_export_pattern_files(str(tmp_path / "malformed"), {"./*": "./dist/*.js"})
     res = _scan(tmp_path)
     assert "React" not in _in(res, "unused_imports", "main.tsx")
     assert "_Badge" not in _in(res, "unused_functions", "main.tsx")
@@ -181,18 +218,28 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
             "src/left.ts": 'export { default as common } from "./shared";\n',
             "src/right.ts": 'export { default as common } from "./shared";\n',
             "src/diamond.ts": 'export * from "./left";\nexport * from "./right";\n',
+            "src/ambig1.ts": "export function clash() { return 1; }\nexport function uniqueEnum() { return 2; }\n",
+            "src/ambig2.ts": "export function clash() { return 3; }\n",
+            "src/ambig_barrel.ts": 'export * from "./ambig1";\nexport * from "./ambig2";\n',
             "src/ns.ts": "export namespace API {\n  export function go() { return 29; }\n  export function stay() { return 0; }\n}\n",
+            "src/ns2.ts": "export namespace NS2 {\n  export function run() { return 7; }\n  export function idle() { return 0; }\n}\n",
+            "src/ns2_barrel.ts": 'export * from "./ns2";\n',
             "src/types.ts": "export interface Shape { x: number; }\n",
+            "src/dead_branch_lib.ts": "export function keepCall() { return 1; }\n",
             "src/main.ts": (
                 'import { usedA, twice } from "./barrel";\n'
                 'import * as diamond from "./diamond";\n'
+                'import * as ab from "./ambig_barrel";\n'
                 'import { API } from "./ns";\n'
+                'import * as ns2Barrel from "./ns2_barrel";\n'
                 'import type { Shape } from "./types";\n'
+                'import { keepCall } from "./dead_branch_lib";\n'
                 "function onlyInDeadBranch() { return 9; }\n"
-                "if (false) { const s: Shape = { x: 1 }; onlyInDeadBranch(); console.log(s); }\n"
+                "if (false) { const s: Shape = { x: 1 }; onlyInDeadBranch(); keepCall(); console.log(s); }\n"
                 "const key = 'common';\n"
                 "const { go } = API;\n"
-                "console.log(usedA({ x: 1 }), twice(4), (diamond as any)[key](), go());\n"
+                "const { run } = ns2Barrel.NS2;\n"
+                "console.log(usedA({ x: 1 }), twice(4), (diamond as any)[key](), Object.keys(ab), go(), run());\n"
             ),
         },
     )
@@ -202,10 +249,32 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
     assert "DeadType" in _in(res, "unused_exports", "a.ts")
     assert not {"usedA", "twice", "UsedParam"} & _dead_anywhere(res, "a.ts")
     assert "common" not in _dead_anywhere(res, "shared.ts")
-    assert "go" not in _dead_anywhere(res, "ns.ts")
+    assert "uniqueEnum" not in _dead_anywhere(res, "ambig1.ts")
+    assert "clash" in _in(res, "unused_functions", "ambig1.ts")
+    assert "clash" in _in(res, "unused_functions", "ambig2.ts")
+    assert "API.go" not in _dead_anywhere(res, "ns.ts")
+    assert "API.stay" in _in(res, "unused_functions", "ns.ts")
+    assert "NS2.run" not in _dead_anywhere(res, "ns2.ts")
+    assert "NS2.idle" in _in(res, "unused_functions", "ns2.ts")
     assert "Shape" not in _in(res, "unused_imports", "main.ts")
+    assert "keepCall" not in _in(res, "unused_imports", "main.ts")
     assert "onlyInDeadBranch" in _in(res, "unused_functions", "main.ts")
     assert any(
         item.get("rule_id") == "SKY-UC002" and Path(item["file"]).name == "main.ts"
         for item in res.get("quality", ())
     )
+
+    pub_pkg = tmp_path / "pub_pkg"
+    _project(
+        pub_pkg,
+        {
+            "src/pub.ts": (
+                "export namespace PubAPI { export function pubGo() { return 1; } }\n"
+                "function internalDead() { return 0; }\n"
+            )
+        },
+        package={"name": "pub-pkg", "main": "./src/pub.ts"},
+    )
+    pub_res = _scan(pub_pkg)
+    assert "PubAPI.pubGo" not in _dead_anywhere(pub_res, "pub.ts")
+    assert "internalDead" in _in(pub_res, "unused_functions", "pub.ts")

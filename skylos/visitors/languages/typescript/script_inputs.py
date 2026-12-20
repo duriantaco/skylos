@@ -138,24 +138,7 @@ def _is_started_script_candidate(script: str) -> bool:
     return not any(token in script for token in ("$", "://", "?", "#"))
 
 
-def _started_file(cwd: str, script: str) -> str | None:
-    """``node tools/seed`` or ``node dist/seed.js`` resolved back to source."""
-    if not _is_started_script_candidate(script):
-        return None
-    from .bundler_entries import built_output_source
-    from .resolve import (
-        _first_existing_candidate,
-        _resolve_speculative_path_target,
-        _reverse_map_via_tsconfig,
-    )
-
-    proven = _reverse_map_via_tsconfig(cwd, script)
-    if proven:
-        if source := _source_file(_first_existing_candidate(proven)):
-            return source
-    if bundler_source := _source_file(built_output_source(cwd, script)):
-        return bundler_source
-
+def _existing_started_literal(cwd: str, script: str) -> str | None:
     candidates = [
         script,
         *(script + suffix for suffix in _SOURCE_SUFFIXES),
@@ -164,6 +147,34 @@ def _started_file(cwd: str, script: str) -> str | None:
     for name in candidates:
         if source := _source_file(_existing(cwd, name)):
             return source
+    return None
+
+
+def _started_file(cwd: str, script: str) -> str | None:
+    """``node tools/seed`` or ``node dist/seed.js`` resolved back to source."""
+    if not _is_started_script_candidate(script):
+        return None
+    from .bundler_entries import built_output_source
+    from .resolve import (
+        _compiled_output_source_targets,
+        _resolve_speculative_path_target,
+        _resolve_target_candidates,
+        _resolve_tsconfig_path_target,
+    )
+
+    if source := _source_file(_resolve_tsconfig_path_target(cwd, script)):
+        return source
+    compiled = _compiled_output_source_targets(script)
+    if compiled:
+        found = _source_file(built_output_source(cwd, script)) or _source_file(
+            _resolve_target_candidates(cwd, compiled)
+        )
+        if found is not None:
+            return found
+    if literal := _existing_started_literal(cwd, script):
+        return literal
+    if not compiled and (bundler := _source_file(built_output_source(cwd, script))):
+        return bundler
     return _source_file(_resolve_speculative_path_target(cwd, script))
 
 
@@ -651,16 +662,18 @@ def _is_module_exports_rhs(source: bytes, node) -> bool:
 
 
 def _should_descend_into_function(source: bytes, node) -> bool:
-    parent = node.parent
+    current = node
+    parent = current.parent
+    while parent is not None and parent.type == "parenthesized_expression":
+        current = parent
+        parent = current.parent
     if parent is None:
         return False
-    if parent.type in {"export_statement", "arguments", "parenthesized_expression"}:
-        if parent.type == "parenthesized_expression":
-            return _should_descend_into_function(source, parent)
+    if parent.type in {"export_statement", "arguments"}:
         return True
-    if parent.type == "call_expression" and parent.child_by_field_name("function") == node:
+    if parent.type == "call_expression" and parent.child_by_field_name("function") == current:
         return True
-    return _is_module_exports_rhs(source, node)
+    return _is_module_exports_rhs(source, current)
 
 
 def _enqueue_called_function(

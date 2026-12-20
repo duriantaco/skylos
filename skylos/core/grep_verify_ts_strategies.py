@@ -10,20 +10,35 @@ from skylos.core.grep_verify_common import (
     _LANG_GLOBS,
     _advance_ts_quoted,
     _contains_ts_ident,
-    _grep_line_content,
     _grep_line_path,
-    _grep_paths_equal,
     _run_grep,
+    _split_grep_evidence,
     _strip_ts_line_comments,
     filter_grep_results,
     is_substring_match,
 )
+from skylos.core.grep_verify_ts_ast import (
+    _TsFileAstIndex,
+    _TsFileAstInfo,
+    _paths_refer_to_same_file,
+    ts_evidence_outside_dead_branch,
+)
+
+__all__ = [
+    "_TsFileAstIndex",
+    "_TsFileAstInfo",
+    "run_ts_strategies",
+    "ts_evidence_outside_dead_branch",
+]
 
 _TS_IMPORT_CLAUSE_RE = re.compile(
     r"^\s*import(?:\s+type)?(?=\s|\{)(?P<clause>[^'\"`]+?)(?:(?<=[\s}])|\b)from\s*['\"`]"
 )
 _TS_BARREL_REEXPORT_RE = re.compile(
     r"\bexport(?:\s+type)?\s*\{(?P<clause>[^}]*)\}\s*from\s*['\"]"
+)
+_TS_IMPORT_OR_REEXPORT_LINE_RE = re.compile(
+    r"^\s*(?:import\b|export(?:\s+type)?\s*(?:\{|\*))"
 )
 _TS_SCRIPT_EXTS = frozenset({".ts", ".tsx", ".js", ".jsx"})
 
@@ -35,27 +50,12 @@ def _ts_ident_grep_pattern(simple_name: str) -> str:
     return f"{prefix}{escaped}{suffix}"
 
 
-def _paths_refer_to_same_file(first: str, second: str) -> bool:
-    if not first or not second:
-        return False
-    if _grep_paths_equal(first, second):
-        return True
-    try:
-        return Path(first).resolve(strict=False) == Path(second).resolve(strict=False)
-    except (OSError, RuntimeError, ValueError):
-        return False
-
-
 def _is_same_finding_file(grep_line: str, finding: dict) -> bool:
-    finding_file = str(finding.get("file", "") or "")
-    evidence_path = _grep_line_path(grep_line)
-    return _paths_refer_to_same_file(finding_file, evidence_path)
+    return _paths_refer_to_same_file(str(finding.get("file", "") or ""), _grep_line_path(grep_line))
 
 
 def _scan_ts_braced_expr(content: str, start: int) -> tuple[str, int]:
-    depth = 1
-    idx = start
-    length = len(content)
+    depth, idx, length = 1, start, len(content)
     while idx < length and depth > 0:
         ch = content[idx]
         if ch in ("'", '"', "`"):
@@ -73,8 +73,7 @@ def _scan_ts_braced_expr(content: str, start: int) -> tuple[str, int]:
 
 def _extract_ts_template_exprs(content: str, start: int) -> tuple[str, int]:
     out: list[str] = []
-    idx = start + 1
-    length = len(content)
+    idx, length = start + 1, len(content)
     while idx < length:
         ch = content[idx]
         if ch == "\\":
@@ -84,9 +83,7 @@ def _extract_ts_template_exprs(content: str, start: int) -> tuple[str, int]:
             return "".join(out), idx + 1
         if ch == "$" and idx + 1 < length and content[idx + 1] == "{":
             expr, idx = _scan_ts_braced_expr(content, idx + 2)
-            out.append(" ")
-            out.append(expr)
-            out.append(" ")
+            out.extend((" ", _strip_ts_comments_and_strings(expr), " "))
             continue
         idx += 1
     return "".join(out), length
@@ -95,69 +92,68 @@ def _extract_ts_template_exprs(content: str, start: int) -> tuple[str, int]:
 def _strip_ts_comments_and_strings(content: str) -> str:
     stripped = _strip_ts_line_comments(content)
     out: list[str] = []
-    idx = 0
-    length = len(stripped)
+    idx, length = 0, len(stripped)
     while idx < length:
         ch = stripped[idx]
         if ch in ("'", '"'):
             out.append(" ")
             idx = _advance_ts_quoted(stripped, idx, ch)
-            continue
-        if ch == "`":
+        elif ch == "`":
             exprs, idx = _extract_ts_template_exprs(stripped, idx)
-            out.append(" ")
-            out.append(exprs)
-            out.append(" ")
-            continue
-        out.append(ch)
-        idx += 1
+            out.extend((" ", exprs, " "))
+        else:
+            out.append(ch)
+            idx += 1
     return "".join(out)
+
+
+def _ts_live_code_line(grep_line: str, *, strip_strings: bool, mask_imports: bool = False) -> str:
+    path, line_num, content = _split_grep_evidence(grep_line)
+    masked = _TsFileAstIndex.mask_line(
+        path, line_num, content,
+        include_comments=True, include_noncode=strip_strings, include_imports=mask_imports,
+    )
+    return _strip_ts_comments_and_strings(masked) if strip_strings else _strip_ts_line_comments(masked)
 
 
 def _is_ts_import_usage(grep_line: str, simple_name: str, finding: dict) -> bool:
     if _is_same_finding_file(grep_line, finding):
         return False
-    code = _strip_ts_line_comments(_grep_line_content(grep_line))
+    code = _ts_live_code_line(grep_line, strip_strings=False)
     match = _TS_IMPORT_CLAUSE_RE.match(code)
-    if match is None:
-        return False
-    return _contains_ts_ident(match.group("clause"), simple_name)
+    return match is not None and _contains_ts_ident(match.group("clause"), simple_name)
 
 
 def _is_ts_require_usage(grep_line: str, simple_name: str, finding: dict) -> bool:
     if _is_same_finding_file(grep_line, finding):
         return False
-    code = _strip_ts_line_comments(_grep_line_content(grep_line))
+    code = _ts_live_code_line(grep_line, strip_strings=False)
     if code.lstrip().startswith("*"):
         return False
-    pattern = (
-        rf'require\s*\(\s*["\'][^"\']*'
-        rf"(?<![\w$]){re.escape(simple_name)}(?![\w$])"
-        rf'[^"\']*["\']\s*\)'
-    )
+    pattern = rf'require\s*\(\s*["\'][^"\']*(?<![\w$]){re.escape(simple_name)}(?![\w$])[^"\']*["\']\s*\)'
     return re.search(pattern, code) is not None
 
 
-def _is_ts_barrel_reexport_usage(
-    grep_line: str, simple_name: str, finding: dict
-) -> bool:
+def _is_ts_barrel_reexport_usage(grep_line: str, simple_name: str, finding: dict) -> bool:
     if _is_same_finding_file(grep_line, finding):
         return False
-    code = _strip_ts_line_comments(_grep_line_content(grep_line))
+    code = _ts_live_code_line(grep_line, strip_strings=False)
     if code.lstrip().startswith("*"):
         return False
-    return any(
-        _contains_ts_ident(match.group("clause"), simple_name)
-        for match in _TS_BARREL_REEXPORT_RE.finditer(code)
-    )
+    return any(_contains_ts_ident(m.group("clause"), simple_name) for m in _TS_BARREL_REEXPORT_RE.finditer(code))
+
+
+def _matches_ts_code_pattern(grep_line: str, simple_name: str, finding: dict, pattern: str) -> bool:
+    if _TsFileAstIndex.is_bound_in_other_module(_grep_line_path(grep_line), simple_name, finding):
+        return False
+    code = _ts_live_code_line(grep_line, strip_strings=True)
+    return not code.lstrip().startswith("*") and re.search(pattern, code) is not None
 
 
 def _is_ts_classic_script_finding(finding: dict) -> bool:
     finding_file = str(finding.get("file", "") or "")
-    if not finding_file:
-        return False
     path = Path(finding_file)
-    if path.suffix.lower() not in _TS_SCRIPT_EXTS:
+    if not finding_file or path.suffix.lower() not in _TS_SCRIPT_EXTS:
         return False
     try:
         if not path.is_file():
@@ -169,20 +165,19 @@ def _is_ts_classic_script_finding(finding: dict) -> bool:
     return not is_ts_js_module_file(finding_file)
 
 
-def _is_ts_classic_script_reference(grep_line: str, simple_name: str) -> bool:
+def _is_ts_classic_script_reference(grep_line: str, simple_name: str, finding: dict) -> bool:
     if is_substring_match(grep_line, simple_name):
         return False
-    code = _strip_ts_comments_and_strings(_grep_line_content(grep_line))
-    if code.lstrip().startswith("*"):
+    if _TsFileAstIndex.is_bound_in_other_module(_grep_line_path(grep_line), simple_name, finding):
+        return False
+    code = _ts_live_code_line(grep_line, strip_strings=True, mask_imports=True)
+    if code.lstrip().startswith("*") or _TS_IMPORT_OR_REEXPORT_LINE_RE.match(code):
         return False
     return _contains_ts_ident(code, simple_name)
 
 
 def _filter_ts_usages(
-    refs: list[str],
-    finding: dict,
-    max_per_strategy: int,
-    predicate: Callable[[str], bool] | None = None,
+    refs: list[str], finding: dict, max_per_strategy: int, predicate: Callable[[str], bool] | None = None
 ) -> list[str]:
     if not refs:
         return []
@@ -193,119 +188,62 @@ def _filter_ts_usages(
 
 
 def _run_ts_cross_file_strategies(
-    finding: dict,
-    project_root: str,
-    simple_name: str,
-    max_per_strategy: int,
+    finding: dict, project_root: str, simple_name: str, max_per_strategy: int
 ) -> dict[str, list[str]]:
     results: dict[str, list[str]] = {}
     ts_globs = _LANG_GLOBS["typescript"]
     ident_pat = _ts_ident_grep_pattern(simple_name)
     specs: tuple[tuple[str, str, Callable[[str], bool]], ...] = (
-        (
-            "ts_imports",
-            rf"^[[:space:]]*import\b[^'\"`]*{ident_pat}[^'\"`]*\bfrom\b",
-            lambda line: _is_ts_import_usage(line, simple_name, finding),
-        ),
-        (
-            "ts_require",
-            rf'require[[:space:]]*\(["\x27][^"\x27]*{ident_pat}[^"\x27]*["\x27]\)',
-            lambda line: _is_ts_require_usage(line, simple_name, finding),
-        ),
-        (
-            "ts_barrel_export",
-            (
-                rf"export([[:space:]]+type)?[[:space:]]*\{{[^}}]*{ident_pat}"
-                rf"[^}}]*\}}[[:space:]]*from[[:space:]]*[\"']"
-            ),
-            lambda line: _is_ts_barrel_reexport_usage(line, simple_name, finding),
-        ),
+        ("ts_imports", rf"^[[:space:]]*import\b[^'\"`]*{ident_pat}[^'\"`]*\bfrom\b",
+         lambda line: _is_ts_import_usage(line, simple_name, finding)),
+        ("ts_require", rf'require[[:space:]]*\(["\x27][^"\x27]*{ident_pat}[^"\x27]*["\x27]\)',
+         lambda line: _is_ts_require_usage(line, simple_name, finding)),
+        ("ts_barrel_export",
+         rf"export([[:space:]]+type)?[[:space:]]*\{{[^}}]*{ident_pat}[^}}]*\}}[[:space:]]*from[[:space:]]*[\"']",
+         lambda line: _is_ts_barrel_reexport_usage(line, simple_name, finding)),
     )
     for key, pattern, predicate in specs:
-        refs = _run_grep(
-            pattern,
-            project_root,
-            use_regex=True,
-            include_globs=ts_globs,
-            max_results=max_per_strategy,
-        )
-        usages = _filter_ts_usages(refs, finding, max_per_strategy, predicate)
-        if usages:
+        refs = _run_grep(pattern, project_root, use_regex=True, include_globs=ts_globs, max_results=max_per_strategy)
+        if usages := _filter_ts_usages(refs, finding, max_per_strategy, predicate):
             results[key] = usages
     return results
 
 
 def _run_ts_same_file_strategies(
-    finding: dict,
-    project_root: str,
-    simple_name: str,
-    max_per_strategy: int,
+    finding: dict, project_root: str, simple_name: str, max_per_strategy: int
 ) -> dict[str, list[str]]:
     results: dict[str, list[str]] = {}
     kind = finding.get("type", "")
     ts_globs = _LANG_GLOBS["typescript"]
-
+    escaped = re.escape(simple_name)
+    specs: list[tuple[str, str, list[str], str]] = []
     if kind in ("class", "function", "variable") and simple_name[0].isupper():
-        jsx_pattern = rf"<{re.escape(simple_name)}[ \t/>]"
-        jsx_refs = _run_grep(
-            jsx_pattern,
-            project_root,
-            use_regex=True,
-            include_globs=["*.tsx", "*.jsx"],
-            max_results=max_per_strategy,
-        )
-        jsx_usages = _filter_ts_usages(jsx_refs, finding, max_per_strategy)
-        if jsx_usages:
-            results["ts_jsx_usage"] = jsx_usages
-
+        specs.append(("ts_jsx_usage", rf"<{escaped}[ \t/>]", ["*.tsx", "*.jsx"], rf"<{escaped}(?=[\s/>])"))
     if kind in ("class", "function"):
-        dec_pattern = rf"@{re.escape(simple_name)}\b"
-        dec_refs = _run_grep(
-            dec_pattern,
-            project_root,
-            use_regex=True,
-            include_globs=ts_globs,
-            max_results=max_per_strategy,
-        )
-        dec_usages = _filter_ts_usages(dec_refs, finding, max_per_strategy)
-        if dec_usages:
-            results["ts_decorator"] = dec_usages
-
+        specs.append(("ts_decorator", rf"@{escaped}\b", ts_globs, rf"(?<![\w$])@{escaped}(?![\w$])"))
     if kind in ("class", "interface"):
-        impl_pattern = rf"implements\s+.*\b{re.escape(simple_name)}\b"
-        impl_refs = _run_grep(
-            impl_pattern,
-            project_root,
-            use_regex=True,
-            include_globs=ts_globs,
-            max_results=max_per_strategy,
+        specs.append(("ts_implements", rf"implements\s+.*\b{escaped}\b", ts_globs, rf"\bimplements\b.*\b{escaped}(?![\w$])"))
+    for key, grep_pat, globs, code_pat in specs:
+        refs = _run_grep(grep_pat, project_root, use_regex=True, include_globs=globs, max_results=max_per_strategy)
+        usages = _filter_ts_usages(
+            refs, finding, max_per_strategy,
+            lambda line, pat=code_pat: _matches_ts_code_pattern(line, simple_name, finding, pat),
         )
-        impl_usages = _filter_ts_usages(impl_refs, finding, max_per_strategy)
-        if impl_usages:
-            results["ts_implements"] = impl_usages
-
+        if usages:
+            results[key] = usages
     return results
 
 
 def _run_ts_classic_script_refs(
-    finding: dict,
-    project_root: str,
-    simple_name: str,
-    max_per_strategy: int,
+    finding: dict, project_root: str, simple_name: str, max_per_strategy: int
 ) -> list[str]:
-    ident_pat = _ts_ident_grep_pattern(simple_name)
     refs = _run_grep(
-        ident_pat,
-        project_root,
-        use_regex=True,
-        include_globs=_LANG_GLOBS["typescript"],
-        max_results=max_per_strategy * 2,
+        _ts_ident_grep_pattern(simple_name), project_root,
+        use_regex=True, include_globs=_LANG_GLOBS["typescript"], max_results=max_per_strategy * 2,
     )
     return _filter_ts_usages(
-        refs,
-        finding,
-        max_per_strategy,
-        lambda line: _is_ts_classic_script_reference(line, simple_name),
+        refs, finding, max_per_strategy,
+        lambda line: _is_ts_classic_script_reference(line, simple_name, finding),
     )
 
 
@@ -319,41 +257,21 @@ def _is_single_finding_root(project_root: str, finding: dict) -> bool:
         return False
 
 
-def run_ts_strategies(
-    finding: dict,
-    project_root: str,
-    max_per_strategy: int,
-) -> dict[str, list[str]]:
+def run_ts_strategies(finding: dict, project_root: str, max_per_strategy: int) -> dict[str, list[str]]:
     simple_name = finding.get("simple_name", finding.get("name", ""))
     kind = finding.get("type", "")
     results: dict[str, list[str]] = {}
-
-    if (
-        not simple_name
-        or len(simple_name) <= 1
-        or simple_name.startswith("#")
-        or kind in ("import", "parameter", "method")
-    ):
+    if not simple_name or len(simple_name) <= 1 or simple_name.startswith("#") or kind in ("import", "parameter", "method"):
         return results
 
-    if not _is_single_finding_root(project_root, finding):
-        results.update(
-            _run_ts_cross_file_strategies(
-                finding, project_root, simple_name, max_per_strategy
-            )
-        )
+    is_classic_script = _is_ts_classic_script_finding(finding)
+    if not is_classic_script and not _is_single_finding_root(project_root, finding):
+        results.update(_run_ts_cross_file_strategies(finding, project_root, simple_name, max_per_strategy))
 
-    results.update(
-        _run_ts_same_file_strategies(
-            finding, project_root, simple_name, max_per_strategy
-        )
-    )
+    results.update(_run_ts_same_file_strategies(finding, project_root, simple_name, max_per_strategy))
 
-    if _is_ts_classic_script_finding(finding):
-        script_refs = _run_ts_classic_script_refs(
-            finding, project_root, simple_name, max_per_strategy
-        )
-        if script_refs:
+    if is_classic_script:
+        if script_refs := _run_ts_classic_script_refs(finding, project_root, simple_name, max_per_strategy):
             results["references"] = script_refs
 
     return results

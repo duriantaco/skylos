@@ -1,0 +1,416 @@
+"""AST expression evaluation and alias-entry collection for bundler configs."""
+
+from __future__ import annotations
+
+import os
+
+from .config_names import ConfigNames, call_arguments, key_name, string_value
+
+_MAX_DEPTH = 12
+_MAX_ALIAS_EXPANSION_STEPS = 512
+_MAX_ALIAS_ENTRIES = 512
+_MAX_EVAL_STEPS = 512
+_FUNCTIONS = frozenset(
+    {"arrow_function", "function_declaration", "function_expression"}
+)
+_WRAPPERS = frozenset(
+    {
+        "as_expression",
+        "non_null_expression",
+        "parenthesized_expression",
+        "satisfies_expression",
+    }
+)
+
+
+def _parameter_names(source: bytes, function) -> list[str] | None:
+    single = function.child_by_field_name("parameter")
+    parameters = function.child_by_field_name("parameters")
+    nodes = [single] if single is not None else []
+    if parameters is not None:
+        nodes = list(parameters.named_children)
+    names = []
+    for node in nodes:
+        pattern = node.child_by_field_name("pattern") or node
+        if pattern.type != "identifier":
+            return None
+        names.append(source[pattern.start_byte : pattern.end_byte].decode("utf-8"))
+    return names
+
+
+def _single_result(function):
+    body = function.child_by_field_name("body")
+    if body is None or body.type != "statement_block":
+        return body
+    statements = [child for child in body.named_children if child.type != "comment"]
+    if len(statements) != 1 or statements[0].type != "return_statement":
+        return None
+    return next(iter(statements[0].named_children), None)
+
+
+class _ConfigReader(ConfigNames):
+    """Evaluates the few path expressions an alias value is written with.
+
+    ``working_directory`` is where the command that loads the config runs:
+    ``process.cwd()`` and a relative ``path.resolve`` start there.
+    """
+
+    def __init__(self, path, source, root, working_directory: str = "") -> None:
+        super().__init__(path, source, root)
+        self.working_directory = working_directory or self.directory
+        self._alias_memo: dict[
+            tuple[tuple[int, int], int, int], list[tuple[str, object]]
+        ] = {}
+        self._alias_active: set[tuple[tuple[int, int], int, int]] = set()
+        self._alias_budget: list[int] = [0]
+        self._eval_memo: dict[
+            tuple[tuple[tuple[str, str], ...], int, int], str | None
+        ] = {}
+        self._eval_active: set[tuple[tuple[tuple[str, str], ...], int, int]] = set()
+        self._eval_budget: list[int] = [0]
+
+    def evaluate(self, node, scope=None, depth: int = 0) -> str | None:
+        """The string this expression builds, or ``None`` when it is not known."""
+        node = self._unwrap(node) if depth <= _MAX_DEPTH else None
+        if node is None:
+            return None
+        scope_dict = scope or {}
+        eval_key = (tuple(sorted(scope_dict.items())), node.start_byte, node.end_byte)
+        if eval_key in self._eval_active:
+            return None
+        if eval_key in self._eval_memo:
+            return self._eval_memo[eval_key]
+        return self._evaluate_uncached(node, scope_dict, depth, eval_key)
+
+    def _evaluate_uncached(
+        self, node, scope_dict: dict, depth: int, eval_key
+    ) -> str | None:
+        if self._eval_budget[0] >= _MAX_EVAL_STEPS:
+            return None
+        self._eval_budget[0] += 1
+        handler = _EVAL_HANDLERS.get(node.type)
+        if handler is None:
+            return None
+        self._eval_active.add(eval_key)
+        result = handler(self, node, scope_dict, depth)
+        self._eval_active.discard(eval_key)
+        if self._eval_budget[0] < _MAX_EVAL_STEPS:
+            self._eval_memo[eval_key] = result
+        return result
+
+    def _literal(self, node, scope, depth: int) -> str | None:
+        return string_value(self.source, node)
+
+    def _identifier(self, node, scope, depth: int) -> str | None:
+        name = self.text(node)
+        if name in scope:
+            return scope[name]
+        value = self.value_of(name)
+        if value is not None:
+            return self.evaluate(value, {}, depth + 1)
+        if name == "__dirname" and name not in self.reassigned:
+            return self.directory
+        return None
+
+    def _member(self, node, scope, depth: int) -> str | None:
+        text = self.text(node)
+        if text == "import.meta.dirname":
+            return self.directory
+        if text in {"import.meta.url", "import.meta.filename"}:
+            return self.path
+        prop = node.child_by_field_name("property")
+        if prop is not None and self.text(prop) == "pathname":
+            return self.evaluate(node.child_by_field_name("object"), scope, depth + 1)
+        return None
+
+    def _template(self, node, scope, depth: int) -> str | None:
+        parts = []
+        for child in node.named_children:
+            if child.type == "string_fragment":
+                parts.append(self.text(child))
+            elif child.type == "template_substitution":
+                inner = next(iter(child.named_children), None)
+                value = self.evaluate(inner, scope, depth + 1)
+                if value is None:
+                    return None
+                parts.append(value)
+            else:
+                return None
+        return "".join(parts)
+
+    def _concatenation(self, node, scope, depth: int) -> str | None:
+        operator = node.child_by_field_name("operator")
+        if operator is None or self.text(operator) != "+":
+            return None
+        left = self.evaluate(node.child_by_field_name("left"), scope, depth + 1)
+        right = self.evaluate(node.child_by_field_name("right"), scope, depth + 1)
+        return None if left is None or right is None else left + right
+
+    def _file_url(self, node, scope, depth: int) -> str | None:
+        constructor = node.child_by_field_name("constructor")
+        arguments = call_arguments(node)
+        if (
+            constructor is None
+            or self.text(constructor) != "URL"
+            or len(arguments) != 2
+            or self.text(arguments[1]) != "import.meta.url"
+        ):
+            return None
+        relative = string_value(self.source, arguments[0])
+        if (
+            relative is None
+            or not relative
+            or relative.startswith("/")
+            or "://" in relative
+        ):
+            return None
+        return os.path.normpath(os.path.join(self.directory, relative))
+
+    def _call(self, node, scope, depth: int) -> str | None:
+        function = node.child_by_field_name("function")
+        if function is None:
+            return None
+        arguments = call_arguments(node)
+        if self.text(function) == "process.cwd" and not arguments:
+            return self.working_directory
+        operation = self._path_operation(function)
+        if operation is not None:
+            values = [self.evaluate(item, scope, depth + 1) for item in arguments]
+            known = bool(values) and None not in values
+            return self._path_result(operation, values) if known else None
+        if self.text(function) == "fileURLToPath" and len(arguments) == 1:
+            return self.evaluate(arguments[0], scope, depth + 1)
+        return self._helper(function, arguments, scope, depth)
+
+    def _path_operation(self, function) -> str | None:
+        if function.type == "identifier":
+            return self.path_functions.get(self.text(function))
+        if function.type != "member_expression":
+            return None
+        owner = function.child_by_field_name("object")
+        prop = function.child_by_field_name("property")
+        if owner is None or prop is None:
+            return None
+        if owner.type == "member_expression":
+            owner = owner.child_by_field_name("object")
+        return self.text(prop) if self.is_path_object(owner) else None
+
+    def _path_result(self, operation: str, values: list[str]) -> str | None:
+        if operation == "dirname" and len(values) == 1:
+            return os.path.dirname(values[0])
+        if operation == "resolve":
+            return os.path.normpath(os.path.join(self.working_directory, *values))
+        if operation == "join":
+            rest = [value.lstrip("/") for value in values[1:]]
+            return os.path.normpath(os.path.join(values[0], *rest))
+        return None
+
+    def _helper(self, callee, arguments, scope, depth: int) -> str | None:
+        """``const r = (dir) => path.join(__dirname, dir)`` applied to a value."""
+        function = self.value_of(self.text(callee))
+        if function is None or function.type not in _FUNCTIONS:
+            return None
+        parameters = _parameter_names(self.source, function)
+        result = _single_result(function)
+        if parameters is None or result is None or len(parameters) != len(arguments):
+            return None
+        values = [self.evaluate(item, scope, depth + 1) for item in arguments]
+        if None in values:
+            return None
+        return self.evaluate(
+            result, dict(zip(parameters, values, strict=True)), depth + 1
+        )
+
+    def alias_entries(
+        self, node, depth: int = 0, scope_key: tuple[int, int] = (0, 0)
+    ):
+        """``(find, value node)`` pairs of an alias object or array."""
+        entries, _ = self._collect_alias_entries(node, depth, scope_key)
+        yield from entries
+
+    def _collect_alias_entries(
+        self, node, depth: int, scope_key: tuple[int, int]
+    ) -> tuple[list[tuple[str, object]], bool]:
+        if node is None or depth > _MAX_DEPTH:
+            return [], False
+        node = self._unwrap(node)
+        if node is None:
+            return [], True
+        cache_key = (scope_key, node.start_byte, node.end_byte)
+        if cache_key in self._alias_active:
+            return [], False
+        if cache_key in self._alias_memo:
+            return self._alias_memo[cache_key], True
+        return self._collect_alias_entries_uncached(node, depth, scope_key, cache_key)
+
+    def _collect_alias_entries_uncached(
+        self, node, depth: int, scope_key: tuple[int, int], cache_key
+    ) -> tuple[list[tuple[str, object]], bool]:
+        if node.type == "identifier":
+            return self._collect_identifier_aliases(node, depth, scope_key, cache_key)
+        if self._alias_budget[0] >= _MAX_ALIAS_EXPANSION_STEPS:
+            return [], False
+        self._alias_budget[0] += 1
+        return self._run_cached_alias_expansion(
+            cache_key, lambda: self._expand_alias_node(node, depth, scope_key)
+        )
+
+    def _collect_identifier_aliases(
+        self, node, depth: int, scope_key: tuple[int, int], cache_key
+    ) -> tuple[list[tuple[str, object]], bool]:
+        target = self.value_of(self.text(node))
+        if target is None:
+            return [], True
+        return self._run_cached_alias_expansion(
+            cache_key, lambda: self._collect_alias_entries(target, depth + 1, scope_key)
+        )
+
+    def _run_cached_alias_expansion(
+        self, cache_key, expand
+    ) -> tuple[list[tuple[str, object]], bool]:
+        self._alias_active.add(cache_key)
+        entries, cacheable = expand()
+        self._alias_active.discard(cache_key)
+        if cacheable:
+            self._alias_memo[cache_key] = entries
+        return entries, cacheable
+
+    def _expand_alias_node(
+        self, node, depth: int, scope_key: tuple[int, int]
+    ) -> tuple[list[tuple[str, object]], bool]:
+        if node.type == "object":
+            return self._object_alias_entries(node, depth, scope_key)
+        if node.type == "array":
+            return self._array_alias_entries(node, depth, scope_key)
+        if node.type == "ternary_expression":
+            return self._ternary_alias_entries(node, depth, scope_key)
+        if node.type in _FUNCTIONS:
+            return self._collect_alias_entries(
+                _single_result(node), depth + 1, scope_key
+            )
+        if node.type == "call_expression":
+            return self._call_alias_entries(node, depth, scope_key)
+        return [], True
+
+    def _unwrap(self, node):
+        while node is not None and node.type in _WRAPPERS:
+            node = next(iter(node.named_children), None)
+        return node
+
+    def _append_alias_entries(
+        self,
+        items: list[tuple[str, object]],
+        found: list[tuple[str, object]],
+        seen: set[tuple[str, tuple[int, int] | None]],
+    ) -> bool:
+        for find, val in items:
+            val_key = (val.start_byte, val.end_byte) if val is not None else None
+            entry_key = (find, val_key)
+            if entry_key in seen:
+                continue
+            if len(found) >= _MAX_ALIAS_ENTRIES:
+                return True
+            seen.add(entry_key)
+            found.append((find, val))
+        return False
+
+    def _object_alias_entries(
+        self, node, depth: int, scope_key: tuple[int, int]
+    ) -> tuple[list[tuple[str, object]], bool]:
+        found: list[tuple[str, object]] = []
+        seen: set[tuple[str, tuple[int, int] | None]] = set()
+        cacheable = True
+        for child in node.named_children:
+            if child.type == "spread_element":
+                items, child_ok = self._collect_alias_entries(
+                    next(iter(child.named_children), None), depth + 1, scope_key
+                )
+                cacheable &= child_ok
+            elif child.type == "pair":
+                find = key_name(self.source, child.child_by_field_name("key"))
+                items = [(find, child.child_by_field_name("value"))] if find else []
+            else:
+                continue
+            if self._append_alias_entries(items, found, seen):
+                return found, False
+        return found, cacheable
+
+    def _array_alias_entries(
+        self, node, depth: int, scope_key: tuple[int, int]
+    ) -> tuple[list[tuple[str, object]], bool]:
+        found: list[tuple[str, object]] = []
+        seen: set[tuple[str, tuple[int, int] | None]] = set()
+        cacheable = True
+        for child in node.named_children:
+            if child.type == "spread_element":
+                items, child_ok = self._collect_alias_entries(
+                    next(iter(child.named_children), None), depth + 1, scope_key
+                )
+                cacheable &= child_ok
+            else:
+                unwrapped = self._unwrap(child)
+                if unwrapped is None or unwrapped.type != "object":
+                    continue
+                items = list(self._array_entry(unwrapped))
+            if self._append_alias_entries(items, found, seen):
+                return found, False
+        return found, cacheable
+
+    def _ternary_alias_entries(
+        self, node, depth: int, scope_key: tuple[int, int]
+    ) -> tuple[list[tuple[str, object]], bool]:
+        found: list[tuple[str, object]] = []
+        seen: set[tuple[str, tuple[int, int] | None]] = set()
+        cacheable = True
+        for branch in (
+            node.child_by_field_name("consequence"),
+            node.child_by_field_name("alternative"),
+        ):
+            items, child_ok = self._collect_alias_entries(
+                branch, depth + 1, scope_key
+            )
+            cacheable &= child_ok
+            if self._append_alias_entries(items, found, seen):
+                return found, False
+        return found, cacheable
+
+    def _call_alias_entries(
+        self, node, depth: int, scope_key: tuple[int, int]
+    ) -> tuple[list[tuple[str, object]], bool]:
+        callee = node.child_by_field_name("function")
+        if callee is None:
+            return [], True
+        if self.text(callee).replace(" ", "") not in {"Object.assign", "mergeConfig"}:
+            return [], True
+        found: list[tuple[str, object]] = []
+        seen: set[tuple[str, tuple[int, int] | None]] = set()
+        cacheable = True
+        for arg in call_arguments(node):
+            items, child_ok = self._collect_alias_entries(arg, depth + 1, scope_key)
+            cacheable &= child_ok
+            if self._append_alias_entries(items, found, seen):
+                return found, False
+        return found, cacheable
+
+    def _array_entry(self, node):
+        fields = {
+            key_name(
+                self.source, child.child_by_field_name("key")
+            ): child.child_by_field_name("value")
+            for child in node.named_children
+            if child.type == "pair"
+        }
+        find = string_value(self.source, fields.get("find"))
+        if find:
+            yield find, fields.get("replacement")
+
+
+_EVAL_HANDLERS = {
+    "string": _ConfigReader._literal,
+    "template_string": _ConfigReader._template,
+    "identifier": _ConfigReader._identifier,
+    "member_expression": _ConfigReader._member,
+    "binary_expression": _ConfigReader._concatenation,
+    "call_expression": _ConfigReader._call,
+    "new_expression": _ConfigReader._file_url,
+}

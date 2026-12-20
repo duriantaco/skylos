@@ -5,6 +5,7 @@ import re
 
 from .nextjs_project import (
     has_enclosing_manifest as _has_enclosing_manifest,
+    has_nextjs_router_dir as _has_nextjs_router_dir,
     nextjs_page_extensions as _nextjs_page_extensions,
     nextjs_project_locations as _nextjs_project_locations,
     nextjs_project_paths,
@@ -327,10 +328,16 @@ def _matches_project_default_export(
     return bool(_NEXTJS_METADATA_ROUTE_FILE_RE.match(basename)) and is_nextjs_metadata_route_file(fname)
 
 
-def is_nextjs_default_export_file(fname: str | os.PathLike[str]) -> bool:
-    if _matches_root_convention(fname, "proxy", require_project=True):
+def is_nextjs_default_export_file(
+    fname: str | os.PathLike[str],
+    *,
+    project_root: str | os.PathLike[str] | None = None,
+) -> bool:
+    if _matches_root_convention(
+        fname, "proxy", require_project=True, project_root=project_root
+    ):
         return True
-    if _matches_root_convention(fname, "middleware"):
+    if _matches_root_convention(fname, "middleware", project_root=project_root):
         return True
     basename = os.path.basename(fname)
     locations = _nextjs_project_locations(fname)
@@ -360,14 +367,10 @@ def _matches_app_convention(
         return ext in _SCRIPT_EXTS
 
     for root, relative in locations:
-        page_extensions = _nextjs_page_extensions(root)
-        matched = (
-            ext in _SCRIPT_EXTS
-            if page_extensions is None
-            else ext in page_extensions
-            and _app_router_basename(root, relative) is not None
-        )
-        if matched:
+        if _app_router_basename(root, relative) is None:
+            continue
+        extensions = _nextjs_page_extensions(root) or _SCRIPT_EXTS
+        if ext in extensions:
             return True
     return False
 
@@ -386,9 +389,37 @@ def _matches_root_location(
     return False
 
 
-def is_nextjs_proxy_file(fname: str | os.PathLike[str]) -> bool:
+def is_nextjs_proxy_file(
+    fname: str | os.PathLike[str],
+    *,
+    project_root: str | os.PathLike[str] | None = None,
+) -> bool:
     """``proxy.ts`` at a Next.js project root (or with no manifest at all)."""
-    return _matches_root_convention(fname, "proxy", require_project=True)
+    return _matches_root_convention(
+        fname, "proxy", require_project=True, project_root=project_root
+    )
+
+
+def _matches_project_root_fallback(
+    fname: str | os.PathLike[str],
+    stem: str,
+    project_root: str | os.PathLike[str],
+    *,
+    require_project: bool,
+) -> bool:
+    root_abs = os.path.realpath(os.fspath(project_root))
+    file_abs = os.path.realpath(os.fspath(fname))
+    try:
+        if os.path.commonpath((file_abs, root_abs)) != root_abs:
+            return False
+    except ValueError:
+        return False
+    relative = os.path.relpath(file_abs, root_abs).replace(os.sep, "/")
+    if not _matches_root_location(relative, stem, _SCRIPT_EXTS):
+        return False
+    if require_project and not _has_nextjs_router_dir(root_abs):
+        return False
+    return True
 
 
 def _matches_root_convention(
@@ -396,17 +427,22 @@ def _matches_root_convention(
     stem: str,
     *,
     require_project: bool = False,
+    project_root: str | os.PathLike[str] | None = None,
 ) -> bool:
     """Match a root-level Next.js convention file such as ``proxy.ts``.
 
     With ``require_project`` a file inside a package that is not a Next.js
     project never matches. Only when no manifest exists at all, so the
-    project kind is unknown, does the basename alone decide.
+    project kind is unknown, does the basename or project root decide.
     """
     locations = _nextjs_project_locations(fname)
     if not locations:
         if require_project and _has_enclosing_manifest(fname):
             return False
+        if project_root is not None:
+            return _matches_project_root_fallback(
+                fname, stem, project_root, require_project=require_project
+            )
         basename = os.path.basename(fname)
         return any(basename == f"{stem}.{ext}" for ext in _SCRIPT_EXTS)
 
@@ -424,17 +460,22 @@ def is_nextjs_metadata_file(fname: str | os.PathLike[str]) -> bool:
     return _matches_app_convention(fname, _NEXTJS_METADATA_BASENAMES)
 
 
-def _is_nextjs_root_named_export(name: str, fname: str | os.PathLike[str]) -> bool:
+def _is_nextjs_root_named_export(
+    name: str,
+    fname: str | os.PathLike[str],
+    *,
+    project_root: str | os.PathLike[str] | None = None,
+) -> bool:
     if name in _NEXTJS_MIDDLEWARE_EXPORTS and _matches_root_convention(
-        fname, "middleware"
+        fname, "middleware", project_root=project_root
     ):
         return True
     if name in _NEXTJS_PROXY_EXPORTS and _matches_root_convention(
-        fname, "proxy", require_project=True
+        fname, "proxy", require_project=True, project_root=project_root
     ):
         return True
     if name in _NEXTJS_INSTRUMENTATION_EXPORTS and _matches_root_convention(
-        fname, "instrumentation"
+        fname, "instrumentation", project_root=project_root
     ):
         return True
     return _is_nextjs_root_file_export(name, fname)
@@ -461,12 +502,17 @@ def _is_nextjs_pages_named_export(name: str, fname: str | os.PathLike[str]) -> b
     return _is_nextjs_pages_config_export(name, fname)
 
 
-def is_nextjs_convention_export(name: str, fname: str | os.PathLike[str]) -> bool:
+def is_nextjs_convention_export(
+    name: str,
+    fname: str | os.PathLike[str],
+    *,
+    project_root: str | os.PathLike[str] | None = None,
+) -> bool:
     if name == "default":
-        return is_nextjs_default_export_file(fname)
+        return is_nextjs_default_export_file(fname, project_root=project_root)
     return (
         _is_nextjs_app_named_export(name, fname)
-        or _is_nextjs_root_named_export(name, fname)
+        or _is_nextjs_root_named_export(name, fname, project_root=project_root)
         or _is_nextjs_pages_named_export(name, fname)
         or _is_nextjs_metadata_route_export(name, fname)
     )

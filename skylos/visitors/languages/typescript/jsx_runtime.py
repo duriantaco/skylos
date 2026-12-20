@@ -27,6 +27,7 @@ _RUNTIME_PRAGMA_RE = re.compile(rb"@jsxRuntime\s+(classic|automatic)\b")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_$][\w$]*")
 _CONFIG_FILENAMES = ("tsconfig.json", "jsconfig.json")
 _MAX_EXTENDS_DEPTH = 8
+_MAX_EXTENDS_STEPS = 256
 _MAX_REFERENCES = 32
 _MAX_CACHE_ENTRIES = 2048
 _JSON_CACHE: dict[tuple[str, int, int, int, int], dict] = {}
@@ -77,30 +78,84 @@ def _load_tsconfig_data(tsconfig_path: str) -> dict:
     return parsed
 
 
-def _compiler_options(
-    tsconfig_path: str, depth: int = 0, seen: frozenset[str] = frozenset()
-) -> dict:
-    real = os.path.realpath(tsconfig_path)
-    if real in seen:
-        return {}
-    data = _load_tsconfig_data(tsconfig_path)
-    if not data:
-        return {}
-    next_seen = seen | {real}
-    merged: dict = {}
+def _extends_entries(data: dict) -> list[str] | None:
     extends = data.get("extends")
     if isinstance(extends, str):
-        extends = [extends]
-    if isinstance(extends, list) and depth < _MAX_EXTENDS_DEPTH:
-        for parent in extends:
-            if not isinstance(parent, str):
-                continue
-            parent_path = _resolve_extends_path(os.path.dirname(tsconfig_path), parent)
-            if parent_path:
-                merged.update(_compiler_options(parent_path, depth + 1, next_seen))
+        return [extends]
+    if isinstance(extends, list):
+        return [parent for parent in extends if isinstance(parent, str)]
+    return None
+
+
+def _merge_extends_options(
+    tsconfig_path: str,
+    parents: list[str] | None,
+    depth: int,
+    state: tuple[frozenset[str], dict[str, dict], list[int]],
+) -> tuple[dict, bool]:
+    if parents is None:
+        return {}, True
+    if depth >= _MAX_EXTENDS_DEPTH:
+        return {}, False
+    next_seen, memo, steps = state
+    merged: dict = {}
+    complete = True
+    base_dir = os.path.dirname(tsconfig_path)
+    for parent in parents:
+        if steps[0] >= _MAX_EXTENDS_STEPS:
+            return merged, False
+        parent_path = _resolve_extends_path(base_dir, parent)
+        if not parent_path:
+            continue
+        parent_opts, parent_ok = _compiler_options_bounded(
+            parent_path, depth + 1, next_seen, memo, steps
+        )
+        merged.update(parent_opts)
+        complete = complete and parent_ok
+    return merged, complete
+
+
+def _compiler_options_bounded(
+    tsconfig_path: str,
+    depth: int,
+    seen: frozenset[str],
+    memo: dict[str, dict],
+    steps: list[int],
+) -> tuple[dict, bool]:
+    real = os.path.realpath(tsconfig_path)
+    if real in seen or steps[0] >= _MAX_EXTENDS_STEPS:
+        return {}, False
+    steps[0] += 1
+    cached = memo.get(real)
+    if cached is not None:
+        return dict(cached), True
+    data = _load_tsconfig_data(tsconfig_path)
+    if not data:
+        memo[real] = {}
+        return {}, True
+    merged, complete = _merge_extends_options(
+        tsconfig_path, _extends_entries(data), depth, (seen | {real}, memo, steps)
+    )
     options = data.get("compilerOptions")
     if isinstance(options, dict):
         merged.update(options)
+    if complete:
+        memo[real] = dict(merged)
+    return merged, complete
+
+
+def _compiler_options(
+    tsconfig_path: str,
+    depth: int = 0,
+    seen: frozenset[str] = frozenset(),
+    memo: dict[str, dict] | None = None,
+    steps: list[int] | None = None,
+) -> dict:
+    shared_memo = {} if memo is None else memo
+    budget = [0] if steps is None else steps
+    merged, _complete = _compiler_options_bounded(
+        tsconfig_path, depth, seen, shared_memo, budget
+    )
     return merged
 
 

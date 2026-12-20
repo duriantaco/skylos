@@ -27,6 +27,7 @@ _DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
 
 def _collect_file_export_surface(values):
     names = set()
+    roots = defaultdict(set)
     has_default = False
     members = []
     for definition in values:
@@ -38,22 +39,27 @@ def _collect_file_export_surface(values):
             continue
         exported = _definition_exported_names(definition)
         has_default = has_default or "default" in exported
-        names.update(exported - {"default"})
-    return names, has_default, members
+        for name in exported:
+            if name != "default":
+                names.add(name)
+                roots[name].add(definition.simple_name)
+    return names, roots, has_default, members
 
 
 def _collect_local_export_surfaces(by_file):
     local_names = {}
+    local_roots = {}
     local_defaults = set()
     ns_members = defaultdict(list)
     for file, values in by_file.items():
-        names, has_default, members = _collect_file_export_surface(values)
+        names, roots, has_default, members = _collect_file_export_surface(values)
         local_names[file] = names
+        local_roots[file] = roots
         if has_default:
             local_defaults.add(file)
         if members:
             ns_members[file] = members
-    return local_names, local_defaults, ns_members
+    return local_names, local_roots, local_defaults, ns_members
 
 
 def _credit_consumed_definitions(by_file, consumed):
@@ -91,7 +97,7 @@ def build_reexport_demand(
     consumed = defaultdict(set)
     requests = defaultdict(set)
     for file, names in (framework_reexport_reads or {}).items():
-        requests[file].update((name,) for name in names)
+        requests[file].update((name, _ALL) for name in names)
     importers = defaultdict(set)
     wildcard = defaultdict(set)
     named = defaultdict(lambda: defaultdict(list))
@@ -159,7 +165,7 @@ def build_reexport_demand(
                     if original == "*":
                         requests[target].add((_ALL,))
                     else:
-                        requests[target].add((original,))
+                        requests[target].add((original, _ALL))
     # A source-only export with no source consumer may itself be public. Known
     # package, framework, script and browser entry points are also roots.
     has_multi_star = False
@@ -168,7 +174,9 @@ def build_reexport_demand(
             requests[exporter].add((_ALL,))
         if len(stars[exporter]) > 1:
             has_multi_star = True
-    local_names, local_defaults, ns_members = _collect_local_export_surfaces(by_file)
+    local_names, local_roots, local_defaults, ns_members = (
+        _collect_local_export_surfaces(by_file)
+    )
     star_graph = _StarGraph(local_names, local_defaults, named, namespaces, stars)
     star_surfaces = (
         _compute_star_surfaces(local_names, named, namespaces, stars)
@@ -214,7 +222,8 @@ def build_reexport_demand(
             exported_local = local_names.get(file, ())
             consumed[file].update(exported_local)
             for exp_name in exported_local:
-                _consume_namespace_members(file, exp_name, ns_members, consumed)
+                for root_name in local_roots.get(file, {}).get(exp_name, (exp_name,)):
+                    _consume_namespace_members(file, root_name, ns_members, consumed)
             if name == _ALL:
                 if file in local_defaults:
                     consumed[file].add("default")
@@ -249,7 +258,8 @@ def build_reexport_demand(
                             file, definition.simple_name, tail, ns_members, consumed
                         )
         elif name in local_names.get(file, ()):
-            _consume_namespace_path(file, name, tail, ns_members, consumed)
+            for root_name in local_roots.get(file, {}).get(name, (name,)):
+                _consume_namespace_path(file, root_name, tail, ns_members, consumed)
         else:
             if len(stars[file]) > 1 and star_surfaces is not None:
                 targets.extend(

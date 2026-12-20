@@ -160,6 +160,12 @@ def _recorded_factors(definition: Any) -> list[str]:
     return [factor for factor in recorded if isinstance(factor, str)]
 
 
+def _is_ts_private_field_definition(definition: Any, suffix: str, simple: str) -> bool:
+    return suffix in _TS_JS_SUFFIXES and (
+        getattr(definition, "is_private_member", False) or simple.startswith("#")
+    )
+
+
 def _definition_factors(definition: Any, definitions: dict, demoted: set[int]):
     factors = _recorded_factors(definition)
     suffix = Path(str(definition.filename)).suffix.lower()
@@ -190,9 +196,7 @@ def _definition_factors(definition: Any, definitions: dict, demoted: set[int]):
         ):
             factors.append("public_method")
     elif kind == "variable" and "." in name:
-        if not getattr(definition, "is_private_member", False) and not simple.startswith(
-            "#"
-        ):
+        if not _is_ts_private_field_definition(definition, suffix, simple):
             owner_name = name.rsplit(".", 1)[0]
             owner = definitions.get(owner_name)
             if owner is None and suffix == ".cs":

@@ -14,6 +14,7 @@ from .package_types_exports import (
     is_types_only_export as _is_types_only,
     safe_relative_target as _safe_relative,
     types_only_pattern_files,
+    types_only_pattern_files_with_status,
 )
 from .resolve import _package_target_variants
 from .safe_glob import MAX_TYPESCRIPT_GLOB_MATCHES, safe_glob_paths
@@ -22,6 +23,7 @@ __all__ = (
     "package_export_pattern_files",
     "package_export_pattern_files_with_status",
     "types_only_pattern_files",
+    "types_only_pattern_files_with_status",
 )
 
 _SOURCE_SUFFIXES = {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
@@ -137,7 +139,8 @@ def _emitted_suffix(path, declaration, options):
         }.get(path.suffix)
     if options.get("emitDeclarationOnly") is True:
         return None
-    if path.suffix == ".tsx" and options.get("jsx") in {"preserve", "react-native"}:
+    jsx = options.get("jsx")
+    if path.suffix == ".tsx" and isinstance(jsx, str) and jsx == "preserve":
         return ".jsx"
     return {".ts": ".js", ".tsx": ".js", ".mts": ".mjs", ".cts": ".cjs"}.get(
         path.suffix

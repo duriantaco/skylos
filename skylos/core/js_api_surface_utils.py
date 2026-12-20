@@ -95,23 +95,27 @@ def _first_safe_from_candidates(
     return None
 
 
-def _resolve_proven_entrypoint(
+def _resolve_tsconfig_entrypoint(
     root: Path, package_dir: Path, stripped: str
 ) -> Path | None:
-    from skylos.visitors.languages.typescript.bundler_entries import built_output_source
     from skylos.visitors.languages.typescript.resolve import _reverse_map_via_tsconfig
 
-    proven_bases = [
-        Path(mapped) for mapped in _reverse_map_via_tsconfig(str(package_dir), stripped)
-    ]
-    bundler_source = built_output_source(str(package_dir), stripped)
-    if bundler_source is not None:
-        proven_bases.append(Path(bundler_source))
-    for base in proven_bases:
-        resolved = _first_safe_candidate(root, base)
+    for mapped in _reverse_map_via_tsconfig(str(package_dir), stripped):
+        resolved = _first_safe_candidate(root, Path(mapped))
         if resolved is not None:
             return resolved
     return None
+
+
+def _resolve_bundler_entrypoint(
+    root: Path, package_dir: Path, stripped: str
+) -> Path | None:
+    from skylos.visitors.languages.typescript.bundler_entries import built_output_source
+
+    bundler_source = built_output_source(str(package_dir), stripped)
+    if bundler_source is None:
+        return None
+    return _first_safe_candidate(root, Path(bundler_source))
 
 
 def _is_existing_literal_file(package_dir: Path, stripped: str) -> bool:
@@ -122,30 +126,58 @@ def _is_existing_literal_file(package_dir: Path, stripped: str) -> bool:
         return False
 
 
-def resolve_entrypoint_target(root: Path, package_dir: Path, target: str) -> Path | None:
-    if not isinstance(target, str) or not target.strip():
+def _normalize_entrypoint_target(target: str) -> str | None:
+    if not isinstance(target, str):
         return None
-    if "://" in target or target.startswith("node:"):
-        return None
-
     stripped = target.strip()
-    if proven := _resolve_proven_entrypoint(root, package_dir, stripped):
-        return proven
+    if not stripped or "://" in target or target.startswith("node:"):
+        return None
+    return stripped
 
+
+def _resolve_compiled_entrypoint(
+    root: Path, package_dir: Path, stripped: str, compiled: list[str]
+) -> Path | None:
+    if not compiled:
+        return None
+    return _resolve_bundler_entrypoint(
+        root, package_dir, stripped
+    ) or _first_safe_from_candidates(root, package_dir, compiled)
+
+
+def _resolve_non_tsconfig_entrypoint(
+    root: Path, package_dir: Path, stripped: str
+) -> Path | None:
     from skylos.visitors.languages.typescript.resolve import (
+        _compiled_output_source_targets,
         _literal_package_targets,
         _speculative_package_targets,
     )
 
+    compiled = _compiled_output_source_targets(stripped)
+    if found := _resolve_compiled_entrypoint(root, package_dir, stripped, compiled):
+        return found
     if literal := _first_safe_from_candidates(
         root, package_dir, _literal_package_targets(stripped)
     ):
         return literal
-    if _is_existing_literal_file(package_dir, stripped):
+    existing_literal = _is_existing_literal_file(package_dir, stripped)
+    if existing_literal and not path_has_excluded_part(package_dir / stripped, root):
         return None
-    return _first_safe_from_candidates(
+    if not compiled and (bundler := _resolve_bundler_entrypoint(root, package_dir, stripped)):
+        return bundler
+    return None if existing_literal else _first_safe_from_candidates(
         root, package_dir, _speculative_package_targets(stripped)
     )
+
+
+def resolve_entrypoint_target(root: Path, package_dir: Path, target: str) -> Path | None:
+    stripped = _normalize_entrypoint_target(target)
+    if stripped is None:
+        return None
+    if tsconfig := _resolve_tsconfig_entrypoint(root, package_dir, stripped):
+        return tsconfig
+    return _resolve_non_tsconfig_entrypoint(root, package_dir, stripped)
 
 
 def _candidate_package_targets(target: str) -> list[str]:

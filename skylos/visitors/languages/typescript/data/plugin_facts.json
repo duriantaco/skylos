@@ -251,7 +251,8 @@
       ],
       "exports": [
        "server"
-      ]
+      ],
+      "require_export": true
      }
     ],
     "extra_entry": [

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from functools import lru_cache
 
 from .resolve import _read_json_file
@@ -20,22 +21,39 @@ _PACKAGE_DEPENDENCY_FIELDS = (
 _MAX_NEXT_CONFIG_BYTES = 256 * 1024
 _PAGE_EXTENSIONS_RE = re.compile(r"\bpageExtensions\s*:\s*\[([^\]]*)\]")
 _PAGE_EXTENSION_ITEM_RE = re.compile(r"""\s*(['"`])([^'"`\s]+)\1\s*""")
+_ROUTER_DIRS = ("app", "pages", "src/app", "src/pages")
+
+
+def _file_stamp(path: str) -> tuple[int, ...] | None:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
 @lru_cache(maxsize=4096)
-def _directory_is_nextjs_root(directory: str) -> bool:
-    if any(
-        os.path.isfile(os.path.join(directory, name)) for name in NEXT_CONFIG_FILES
-    ):
-        return True
-    package_json = os.path.join(directory, "package.json")
-    if not os.path.isfile(package_json):
-        return False
+def _package_has_next_dep(package_json: str, _stamp: tuple[int, ...]) -> bool:
     data = _read_json_file(package_json)
     return any(
         isinstance(data.get(field), dict) and "next" in data[field]
         for field in _PACKAGE_DEPENDENCY_FIELDS
     )
+
+
+def _directory_is_nextjs_root(directory: str) -> bool:
+    if any(
+        _file_stamp(os.path.join(directory, name)) is not None
+        for name in NEXT_CONFIG_FILES
+    ):
+        return True
+    package_json = os.path.join(directory, "package.json")
+    stamp = _file_stamp(package_json)
+    if stamp is None:
+        return False
+    return _package_has_next_dep(package_json, stamp)
 
 
 def nextjs_project_locations(
@@ -76,12 +94,36 @@ def has_enclosing_manifest(fname: str | os.PathLike[str]) -> bool:
         current = parent
 
 
-@lru_cache(maxsize=4096)
 def _root_has_directory(root: str, name: str) -> bool:
     return os.path.isdir(os.path.join(root, name))
 
 
+def has_nextjs_router_dir(root: str) -> bool:
+    return any(_root_has_directory(root, name) for name in _ROUTER_DIRS)
+
+
 @lru_cache(maxsize=1024)
+def _parse_nextjs_page_extensions(
+    path: str, _stamp: tuple[int, ...]
+) -> tuple[str, ...] | None:
+    try:
+        with open(path, encoding="utf-8") as handle:  # skylos: ignore[SKY-D215] analyzer reads the scanned project's next.config
+            source = handle.read(_MAX_NEXT_CONFIG_BYTES)
+    except (OSError, UnicodeDecodeError):
+        return None
+    match = _PAGE_EXTENSIONS_RE.search(source)
+    if match is None:
+        return None
+    items = [item for item in match.group(1).split(",") if item.strip()]
+    extensions = []
+    for item in items:
+        literal = _PAGE_EXTENSION_ITEM_RE.fullmatch(item)
+        if literal is None:
+            return None
+        extensions.append(literal.group(2).lstrip("."))
+    return tuple(extensions) or None
+
+
 def nextjs_page_extensions(root: str) -> tuple[str, ...] | None:
     """The literal ``pageExtensions`` of the project's ``next.config.*``.
 
@@ -90,24 +132,10 @@ def nextjs_page_extensions(root: str) -> tuple[str, ...] | None:
     """
     for name in NEXT_CONFIG_FILES:
         path = os.path.join(root, name)
-        if not os.path.isfile(path):
+        stamp = _file_stamp(path)
+        if stamp is None:
             continue
-        try:
-            with open(path, encoding="utf-8") as handle:  # skylos: ignore[SKY-D215] analyzer reads the scanned project's next.config
-                source = handle.read(_MAX_NEXT_CONFIG_BYTES)
-        except (OSError, UnicodeDecodeError):
-            return None
-        match = _PAGE_EXTENSIONS_RE.search(source)
-        if match is None:
-            return None
-        items = [item for item in match.group(1).split(",") if item.strip()]
-        extensions = []
-        for item in items:
-            literal = _PAGE_EXTENSION_ITEM_RE.fullmatch(item)
-            if literal is None:
-                return None
-            extensions.append(literal.group(2).lstrip("."))
-        return tuple(extensions) or None
+        return _parse_nextjs_page_extensions(path, stamp)
     return None
 
 

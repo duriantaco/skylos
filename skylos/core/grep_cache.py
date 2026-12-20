@@ -4,6 +4,7 @@ import hashlib
 import os
 import threading
 import time
+from contextlib import contextmanager
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,21 @@ CACHE_FILE = "grep_results.json"
 MAX_ENTRIES = 10_000
 MAX_RESULT_CHARS = 5 * 1024 * 1024
 HASH_BYTES = 64 * 1024
+_FILE_HASH_CACHE_MAX = 4096
+_FILE_HASH_LOCK = threading.Lock()
+_FILE_HASH_CACHE: dict[tuple[str, int, int, int, int], str] = {}
+
+_EVIDENCE_SUFFIXES = frozenset(
+    {
+        glob[1:].lower()
+        for glob in _ALL_SOURCE_GLOBS
+        if glob.startswith("*.") and "*" not in glob[2:]
+    }
+    | {".html", ".htm"}
+)
+_EVIDENCE_EXACT_NAMES = frozenset({"package.json", "tsconfig.json", "jsconfig.json"})
+_EXCLUDE_DIR_EXACT = frozenset(pat for pat in _GREP_EXCLUDE_DIRS if "*" not in pat)
+_EXCLUDE_DIR_PATTERNS = tuple(pat for pat in _GREP_EXCLUDE_DIRS if "*" in pat)
 
 
 def file_content_hash(file_path: str | Path) -> str:
@@ -23,6 +39,17 @@ def file_content_hash(file_path: str | Path) -> str:
     try:
         stat = path.stat()
         size = stat.st_size
+        cache_key = (
+            os.path.realpath(path),
+            stat.st_ino,
+            stat.st_mtime_ns,
+            stat.st_ctime_ns,
+            size,
+        )
+        with _FILE_HASH_LOCK:
+            cached = _FILE_HASH_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
         h = hashlib.sha256()
         h.update(str(size).encode())
         with open(
@@ -30,7 +57,12 @@ def file_content_hash(file_path: str | Path) -> str:
         ) as f:  # skylos: ignore[SKY-D215] analyzer hashes discovered files
             while chunk := f.read(HASH_BYTES):
                 h.update(chunk)
-        return h.hexdigest()[:16]
+        digest = h.hexdigest()[:16]
+        with _FILE_HASH_LOCK:
+            if len(_FILE_HASH_CACHE) >= _FILE_HASH_CACHE_MAX:
+                _FILE_HASH_CACHE.clear()
+            _FILE_HASH_CACHE[cache_key] = digest
+        return digest
     except (OSError, IOError):
         return ""
 
@@ -58,17 +90,15 @@ def _collect_repository_evidence_files(
             dirnames[:] = sorted(
                 name
                 for name in dirnames
-                if not any(fnmatch(name, pattern) for pattern in _GREP_EXCLUDE_DIRS)
+                if not _is_excluded_dir_name(name)
                 and not (directory_path / name).is_symlink()
             )
             for filename in filenames:
                 if not any(fnmatch(filename, pattern) for pattern in _ALL_SOURCE_GLOBS):
                     continue
                 path = directory_path / filename
-                if path.is_symlink():
-                    continue
-                relative_path = path.relative_to(root).as_posix()
-                evidence_files.append((relative_path, path))
+                if not path.is_symlink():
+                    evidence_files.append((path.relative_to(root).as_posix(), path))
     except (OSError, ValueError):
         return None
     return evidence_files
@@ -134,6 +164,70 @@ def _make_key(
     return key
 
 
+def _is_excluded_dir_name(name: str) -> bool:
+    return name in _EXCLUDE_DIR_EXACT or any(
+        fnmatch(name, pattern) for pattern in _EXCLUDE_DIR_PATTERNS
+    )
+
+
+def _is_stat_evidence_filename(name: str) -> bool:
+    lower = name.lower()
+    if lower in _EVIDENCE_EXACT_NAMES:
+        return True
+    if lower.startswith("tsconfig.") and lower.endswith(".json"):
+        return True
+    dot = lower.rfind(".")
+    return dot != -1 and lower[dot:] in _EVIDENCE_SUFFIXES
+
+
+def _scan_stat_directory(
+    directory: str,
+    prefix: str,
+    entries: list[tuple[str, int, int, int, int]],
+    stack: list[tuple[str, str]],
+) -> None:
+    with os.scandir(directory) as iterator:
+        for entry in iterator:
+            if entry.is_symlink():
+                continue
+            name = entry.name
+            if entry.is_dir(follow_symlinks=False):
+                if not _is_excluded_dir_name(name):
+                    stack.append((entry.path, f"{prefix}{name}/"))
+            elif entry.is_file(follow_symlinks=False) and _is_stat_evidence_filename(
+                name
+            ):
+                st = entry.stat(follow_symlinks=False)
+                entries.append(
+                    (
+                        f"{prefix}{name}",
+                        st.st_ino,
+                        st.st_size,
+                        st.st_mtime_ns,
+                        st.st_ctime_ns,
+                    )
+                )
+
+
+def _repository_stat_fingerprint(root: Path) -> str | None:
+    entries: list[tuple[str, int, int, int, int]] = []
+    stack: list[tuple[str, str]] = [(str(root), "")]
+    try:
+        while stack:
+            directory, prefix = stack.pop()
+            _scan_stat_directory(directory, prefix, entries, stack)
+    except OSError:
+        return None
+    entries.sort()
+    digest = hashlib.sha256(
+        b"c521ad4ce36d34e54947131e\0" + os.fsencode(root) + b"\0"
+    )
+    for rel_path, ino, size, mtime_ns, ctime_ns in entries:
+        digest.update(rel_path.encode("utf-8", errors="surrogateescape"))
+        digest.update(f"\0{ino}:{size}:{mtime_ns}:{ctime_ns}\0".encode("ascii"))
+    return digest.hexdigest()[:20]
+
+
 class GrepCache:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -141,9 +235,35 @@ class GrepCache:
         self._result_chars = 0
         self._repository_fingerprint: str | None = None
         self._fingerprint_root: Path | None = None
+        self._snapshot_pin_depth = 0
+
+    @contextmanager
+    def pin_repository_snapshot(self):
+        with self._lock:
+            self._snapshot_pin_depth += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._snapshot_pin_depth = max(0, self._snapshot_pin_depth - 1)
+
+    def _refresh_repository_state(self) -> None:
+        with self._lock:
+            root = self._fingerprint_root
+            if root is None or self._snapshot_pin_depth > 0:
+                return
+        fresh = _repository_stat_fingerprint(root)
+        with self._lock:
+            if self._fingerprint_root != root:
+                return
+            if fresh != self._repository_fingerprint:
+                self._entries.clear()
+                self._result_chars = 0
+                self._repository_fingerprint = fresh
 
     @property
     def repository_fingerprint(self) -> str | None:
+        self._refresh_repository_state()
         with self._lock:
             return self._repository_fingerprint
 
@@ -165,20 +285,20 @@ class GrepCache:
         if root.is_file():
             root = root.parent
 
+        fresh = _repository_stat_fingerprint(root)
         with self._lock:
-            if self._fingerprint_root == root:
-                return self._repository_fingerprint
-            if self._fingerprint_root is not None:
+            if self._fingerprint_root is not None and (
+                self._fingerprint_root != root
+                or self._repository_fingerprint != fresh
+            ):
                 self._entries.clear()
                 self._result_chars = 0
-            namespace = hashlib.sha256(
-                b"c521ad4ce36d34e54947131e\0" + os.fsencode(root)
-            ).hexdigest()[:20]
             self._fingerprint_root = root
-            self._repository_fingerprint = namespace
-            return namespace
+            self._repository_fingerprint = fresh
+            return fresh
 
     def get(self, key: str) -> list[str] | None:
+        self._refresh_repository_state()
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
@@ -193,6 +313,7 @@ class GrepCache:
         result_chars = sum(len(result) for result in stored_results)
         if result_chars > MAX_RESULT_CHARS:
             return
+        self._refresh_repository_state()
         with self._lock:
             previous = self._entries.pop(key, None)
             if previous is not None:

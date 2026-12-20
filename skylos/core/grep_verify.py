@@ -3,8 +3,12 @@ from __future__ import annotations
 import concurrent.futures
 import json as _json
 import logging
+import os
+import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -54,6 +58,7 @@ from skylos.core.grep_verify_strategies import (
     _MAX_RESULTS_PER_STRATEGY,
     _STRONG_ALIVE_STRATEGIES,
 )
+from skylos.core.grep_verify_ts_strategies import ts_evidence_outside_dead_branch
 
 logger = logging.getLogger(__name__)
 
@@ -148,11 +153,49 @@ class _PendingBatchFinding:
     requests: tuple[GrepRequest, ...]
 
 
-_GREP_VERIFY_CACHE_VERSION = "v15"
+_GREP_VERIFY_CACHE_VERSION = "v16"
 _GREP_FINDING_BATCH_SIZE = 32
 _GREP_CACHE_MAX_STRATEGIES = 64
 _GREP_CACHE_MAX_LINES_PER_STRATEGY = 256
 _GREP_CACHE_MAX_EVIDENCE_CHARS = 1_000_000
+
+
+class _FileHashMemo:
+    __slots__ = ("_lock", "_hashes")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hashes: dict[tuple[str, int, int, int, int], str] = {}
+
+    def get_hash(self, file_path: str) -> str:
+        if not file_path:
+            return ""
+        from skylos.core.grep_cache import file_content_hash as _fch
+
+        try:
+            st = os.stat(file_path)
+            stat_key = (
+                os.path.realpath(file_path),
+                st.st_ino,
+                st.st_mtime_ns,
+                st.st_ctime_ns,
+                st.st_size,
+            )
+        except OSError:
+            return _fch(file_path)
+        with self._lock:
+            cached = self._hashes.get(stat_key)
+            if cached is not None:
+                return cached
+        digest = _fch(file_path)
+        with self._lock:
+            self._hashes[stat_key] = digest
+        return digest
+
+
+_ACTIVE_FILE_HASH_MEMO: ContextVar[_FileHashMemo | None] = ContextVar(
+    "active_file_hash_memo", default=None
+)
 
 _DETERMINISTIC_RULES: list[tuple[str, str, str]] = [
     ("method_calls", "real_method_call", "Direct method-call usage found via grep"),
@@ -218,11 +261,15 @@ def _cache_key(cache: Any, group_name: str, finding: dict) -> str | None:
     if not isinstance(repository_fingerprint, str) or not repository_fingerprint:
         return None
 
-    from skylos.core.grep_cache import file_content_hash as _fch
-
     simple_name = finding.get("simple_name", finding.get("name", ""))
     finding_file = str(finding.get("file", "") or "")
-    content_hash = _fch(finding_file) if finding_file else ""
+    memo = _ACTIVE_FILE_HASH_MEMO.get()
+    if memo is not None:
+        content_hash = memo.get_hash(finding_file)
+    else:
+        from skylos.core.grep_cache import file_content_hash as _fch
+
+        content_hash = _fch(finding_file) if finding_file else ""
     file_key = _cache_finding_file_key(cache, finding_file)
     line_num = finding.get("line", "")
     search_scope = _cache_search_scope(finding_file)
@@ -539,6 +586,21 @@ def _evidence_belongs_to_file(
         return False
 
 
+def _ts_evidence_line_kept(
+    line: str,
+    *,
+    file_local: bool,
+    finding_file: str,
+    resolved_finding_file: Path | None,
+    simple_name: str,
+) -> bool:
+    if file_local and not _evidence_belongs_to_file(
+        _grep_line_path(line), finding_file, resolved_finding_file
+    ):
+        return False
+    return ts_evidence_outside_dead_branch(line, simple_name)
+
+
 def _filter_typescript_binding_evidence(
     finding: dict, results: dict[str, list[str]]
 ) -> dict[str, list[str]]:
@@ -553,21 +615,26 @@ def _filter_typescript_binding_evidence(
         return results
     if finding.get("type") == "import":
         return {}
-    if not _is_file_local_ts_js_file(finding_file):
-        return results
-
-    try:
-        resolved_finding_file = Path(finding_file).resolve(strict=False)
-    except (OSError, RuntimeError, ValueError):
-        resolved_finding_file = None
+    file_local = _is_file_local_ts_js_file(finding_file)
+    simple_name = _finding_simple_name(finding)
+    resolved_finding_file: Path | None = None
+    if file_local:
+        try:
+            resolved_finding_file = Path(finding_file).resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            resolved_finding_file = None
 
     filtered: dict[str, list[str]] = {}
     for strategy, evidence in results.items():
         owned_evidence = [
             line
             for line in evidence
-            if _evidence_belongs_to_file(
-                _grep_line_path(line), finding_file, resolved_finding_file
+            if _ts_evidence_line_kept(
+                line,
+                file_local=file_local,
+                finding_file=finding_file,
+                resolved_finding_file=resolved_finding_file,
+                simple_name=simple_name,
             )
         ]
         if owned_evidence:
@@ -982,6 +1049,38 @@ def _grep_verify_findings_parallel(
     )
 
 
+def _run_parallel_grep_verification(
+    findings: list[dict],
+    project_root: str,
+    time_budget: float,
+    max_workers: int,
+    cache: Any,
+    evidence_filter: GrepEvidenceFilter | None,
+    progress_callback,
+    start_time: float,
+    hash_memo: _FileHashMemo,
+) -> GrepVerificationResult:
+    base_search_fn = _build_grep_search_fn(
+        project_root,
+        parallel=False,
+        max_workers=max_workers,
+        cache=cache,
+        search_all_strategies=evidence_filter is not None,
+    )
+
+    def search_fn(finding):
+        worker_token = _ACTIVE_FILE_HASH_MEMO.set(hash_memo)
+        try:
+            raw = base_search_fn(finding)
+            return _filter_evidence(finding, raw, evidence_filter) if evidence_filter is not None else raw
+        finally:
+            _ACTIVE_FILE_HASH_MEMO.reset(worker_token)
+
+    return _grep_verify_findings_parallel(
+        findings, search_fn, time_budget, max_workers, start_time, progress_callback
+    )
+
+
 def grep_verify_findings(
     findings: list[dict],
     project_root: str,
@@ -996,38 +1095,31 @@ def grep_verify_findings(
     cache_binder = getattr(type(cache), "bind_repository", None)
     if callable(cache_binder):
         cache_binder(cache, project_root)
+    pin_fn = getattr(cache, "pin_repository_snapshot", None)
+    snapshot_ctx = pin_fn() if callable(pin_fn) else nullcontext()
+    hash_memo = _FileHashMemo()
+    memo_token = _ACTIVE_FILE_HASH_MEMO.set(hash_memo)
     start_time = time.monotonic()
-    if not parallel:
-        try:
-            return _grep_verify_findings_batched(
-                findings, project_root, time_budget, cache, start_time, evidence_filter,
-                progress_callback,
+    try:
+        with snapshot_ctx:
+            if not parallel:
+                try:
+                    return _grep_verify_findings_batched(
+                        findings, project_root, time_budget, cache, start_time, evidence_filter, progress_callback
+                    )
+                except _GrepExecutionIncomplete:
+                    return GrepVerificationResult(
+                        {},
+                        candidate_count=sum(bool(_finding_verdict_key(f)) for f in findings),
+                        verified_count=0,
+                        time_budget=time_budget,
+                        incomplete_reason="verification_incomplete",
+                    )
+            return _run_parallel_grep_verification(
+                findings, project_root, time_budget, max_workers, cache, evidence_filter, progress_callback, start_time, hash_memo
             )
-        except _GrepExecutionIncomplete:
-            return GrepVerificationResult(
-                {},
-                candidate_count=sum(bool(_finding_verdict_key(f)) for f in findings),
-                verified_count=0,
-                time_budget=time_budget,
-                incomplete_reason="verification_incomplete",
-            )
-
-    search_fn = _build_grep_search_fn(
-        project_root,
-        parallel=False,
-        max_workers=max_workers,
-        cache=cache,
-        search_all_strategies=evidence_filter is not None,
-    )
-    if evidence_filter is not None:
-        raw_search_fn = search_fn
-
-        def search_fn(finding):
-            return _filter_evidence(finding, raw_search_fn(finding), evidence_filter)
-
-    return _grep_verify_findings_parallel(
-        findings, search_fn, time_budget, max_workers, start_time, progress_callback
-    )
+    finally:
+        _ACTIVE_FILE_HASH_MEMO.reset(memo_token)
 
 
 def _build_grep_search_fn(

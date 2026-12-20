@@ -713,18 +713,32 @@ def _is_static_number_literal(node) -> bool:
     return False
 
 
-def _is_call_callee(node) -> bool:
+def _unwrap_expr_wrappers(node):
     current = node
-    while (
-        current.parent is not None and current.parent.type in _CALL_CALLEE_WRAPPERS
-    ):
-        current = current.parent
-    parent = current.parent
-    return (
-        parent is not None
-        and parent.type == "call_expression"
-        and parent.child_by_field_name("function") == current
-    )
+    while current is not None and current.type in _CALL_CALLEE_WRAPPERS:
+        current = next(
+            (
+                child
+                for child in current.named_children
+                if child.type
+                not in {
+                    "comment",
+                    "type_identifier",
+                    "predefined_type",
+                    "type_arguments",
+                }
+            ),
+            None,
+        )
+    return current
+
+
+def _unescape_static_literal(raw: str) -> str:
+    if "\\" not in raw:
+        return raw
+    from .build_configs import _js_unescape
+
+    return _js_unescape(raw.replace("\r\n", "\n"))
 
 
 def _pattern_bound_identifiers(pattern):
@@ -802,6 +816,7 @@ class TypeScriptCore:
         self._class_names: set[str] = set()
         self._suppressed_export_ref_ids: set[int] = set()
         self._default_exported_names: set[str] = set()
+        self._dead_branch_import_refs: set[str] = set()
         self._dead_branch_spans: tuple[tuple[int, ...], tuple[int, ...]] | None = None
 
     def _init_parse_tree(self, source_bytes: bytes) -> None:
@@ -1441,15 +1456,28 @@ class TypeScriptCore:
             current = current.parent
         return False
 
+    def _record_dead_branch_import_ref(
+        self, node, import_bindings: set[str]
+    ) -> None:
+        if (
+            not import_bindings
+            or node.id in self._local_value_reads
+            or node.type not in {"identifier", "shorthand_property_identifier"}
+            or self._is_for_in_declaration_binding(node)
+        ):
+            return
+        name = self._get_text(node)
+        if name in import_bindings:
+            self._dead_branch_import_refs.add(name)
+
     def _scan_value_refs(self, nodes) -> None:
         import_bindings = self._import_binding_names()
         for node in nodes:
+            if self._in_dead_branch(node) and not self._is_type_context_value_ref(node):
+                self._record_dead_branch_import_ref(node, import_bindings)
+                continue
             if (
-                (
-                    self._in_dead_branch(node)
-                    and not self._is_type_context_value_ref(node)
-                )
-                or node.id in self._suppressed_export_ref_ids
+                node.id in self._suppressed_export_ref_ids
                 or self._is_for_in_declaration_binding(node)
             ):
                 continue
@@ -1537,18 +1565,39 @@ class TypeScriptCore:
                 continue
             prefix = root_name
             for segment in path_tuple[:_MAX_QUALIFIED_DEPTH]:
+                if segment == "*":
+                    break
                 prefix = f"{prefix}.{segment}"
                 self.refs.append((prefix, self.file_path))
 
-    def _emit_local_namespace_escape(self, prefix: str) -> None:
-        prefix_dot = f"{prefix}."
+    def _index_local_namespace_members(self) -> dict[str, list[Definition]]:
+        by_prefix: dict[str, list[Definition]] = {}
         for defn in self.defs:
             if (
-                not defn.is_exported
-                and defn.type in {"function", "class"}
-                and defn.name.startswith(prefix_dot)
+                defn.is_exported
+                or defn.type not in {"function", "class"}
+                or "." not in defn.name
             ):
-                self.refs.append((defn.name, self.file_path))
+                continue
+            parts = defn.name.split(".")
+            prefix = parts[0]
+            by_prefix.setdefault(prefix, []).append(defn)
+            for segment in parts[1:-1][:_MAX_QUALIFIED_DEPTH]:
+                prefix = f"{prefix}.{segment}"
+                by_prefix.setdefault(prefix, []).append(defn)
+        return by_prefix
+
+    def _emit_local_namespace_escape(
+        self,
+        prefix: str,
+        members_by_prefix: dict[str, list[Definition]],
+        emitted: set[str],
+    ) -> None:
+        if prefix in emitted:
+            return
+        emitted.add(prefix)
+        for defn in members_by_prefix.get(prefix, ()):
+            self.refs.append((defn.name, self.file_path))
 
     def _emit_namespace_import_member_paths(self, members) -> None:
         for path_tuple in sorted(members):
@@ -1571,23 +1620,42 @@ class TypeScriptCore:
             if members:
                 self._emit_namespace_import_member_paths(members)
 
+    def _emit_wildcard_namespace_escapes(
+        self,
+        ns_name: str,
+        members: set,
+        members_by_prefix: dict,
+        emitted: set[str],
+    ) -> None:
+        for path_tuple in sorted(members):
+            if not (
+                isinstance(path_tuple, tuple) and path_tuple and path_tuple[-1] == "*"
+            ):
+                continue
+            prefix_parts = path_tuple[:-1][:_MAX_QUALIFIED_DEPTH]
+            full = f"{ns_name}.{'.'.join(prefix_parts)}" if prefix_parts else ns_name
+            self._emit_local_namespace_escape(full, members_by_prefix, emitted)
+
     def _scan_local_namespace_refs(
         self, reads: dict, live_names: set[str] | None
     ) -> None:
+        if not self._local_namespace_names:
+            return
+        members_by_prefix = self._index_local_namespace_members()
+        emitted: set[str] = set()
         for ns_name in self._local_namespace_names:
             if live_names is not None and ns_name not in live_names:
                 continue
             members = reads.get(ns_name)
             if members is None:
-                self._emit_local_namespace_escape(ns_name)
+                self._emit_local_namespace_escape(ns_name, members_by_prefix, emitted)
                 continue
             if not members:
                 continue
             self._emit_member_path_refs(ns_name, members)
-            for path_tuple in sorted(members):
-                if isinstance(path_tuple, tuple) and path_tuple:
-                    full = f"{ns_name}.{'.'.join(path_tuple[:_MAX_QUALIFIED_DEPTH])}"
-                    self._emit_local_namespace_escape(full)
+            self._emit_wildcard_namespace_escapes(
+                ns_name, members, members_by_prefix, emitted
+            )
 
     def _scan_namespace_binding_refs(self) -> None:
         if (
@@ -1770,7 +1838,7 @@ class TypeScriptCore:
             raw_key = self._static_subscript_string(index_node)
             if raw_key is not None:
                 self._emit_static_subscript_ref(sub_node, raw_key)
-            elif not _is_static_number_literal(index_node) and _is_call_callee(
+            elif not _is_static_number_literal(index_node) and not self._in_dead_branch(
                 sub_node
             ):
                 has_computed_call = True
@@ -2641,6 +2709,8 @@ class TypeScriptCore:
             line = node.start_point[0] + 1
             d = Definition(name, "import", self.file_path, line)
             d.decl_span = (node.start_byte, node.end_byte)
+            if name in self._dead_branch_import_refs:
+                d.references += 1
             if node.id in unread:
                 d.confidence_factors.append("unread_named_test_import")
             self.defs.append(d)
@@ -2672,6 +2742,8 @@ class TypeScriptCore:
             line = alias_node.start_point[0] + 1
             d = Definition(name, "import", self.file_path, line)
             d.decl_span = (alias_node.start_byte, alias_node.end_byte)
+            if name in self._dead_branch_import_refs:
+                d.references += 1
             self.defs.append(d)
             self.imports.append(
                 {"name": name, "file": str(self.file_path), "line": line}
@@ -3541,15 +3613,17 @@ class TypeScriptCore:
         if node is None:
             return None
         if node.type == "string":
-            return self._string_literal_value(node)
+            raw = string_literal_value(self.source, node)
+            return _unescape_static_literal(raw) if raw is not None else None
         if node.type == "template_string" and not any(
             child.type == "template_substitution" for child in node.named_children
         ):
-            return "".join(
+            raw = "".join(
                 self._get_text(child)
                 for child in node.named_children
-                if child.type == "string_fragment"
+                if child.type in {"string_fragment", "escape_sequence"}
             )
+            return _unescape_static_literal(raw)
         return None
 
     def _is_import_meta_url(self, node) -> bool:
@@ -3607,38 +3681,242 @@ class TypeScriptCore:
         literal = self._static_string_literal(arg_node)
         return [literal] if literal else []
 
-    def _step_url_member_wrapper(self, current, parent):
-        if (
-            parent.type != "member_expression"
-            or parent.child_by_field_name("object") != current
-        ):
-            return None
-        prop = parent.child_by_field_name("property")
-        prop_name = self._get_text(prop) if prop is not None else ""
-        if prop_name in {"href", "pathname"}:
-            return parent
-        outer = parent.parent
-        if (
-            prop_name == "toString"
-            and outer is not None
-            and outer.type == "call_expression"
-            and outer.child_by_field_name("function") == parent
-        ):
-            return outer
+    def _is_string_converter(self, fn) -> bool:
+        if fn is None:
+            return False
+        if fn.type == "identifier":
+            return self._get_text(fn) == "String"
+        if fn.type != "member_expression":
+            return False
+        obj = fn.child_by_field_name("object")
+        prop = fn.child_by_field_name("property")
+        return (
+            obj is not None
+            and prop is not None
+            and obj.type == "identifier"
+            and self._get_text(obj) in _URL_GLOBAL_OWNERS
+            and self._get_text(prop) == "String"
+        )
+
+    def _collect_reassigned_names(self) -> set[str]:
+        reassigned: set[str] = set()
+        for node in self._iter_nodes(self.root_node):
+            if node.type in {
+                "assignment_expression",
+                "augmented_assignment_expression",
+                "for_in_statement",
+            }:
+                for ident in _pattern_bound_identifiers(node.child_by_field_name("left")):
+                    reassigned.add(self._get_text(ident))
+            elif node.type == "update_expression":
+                arg = node.child_by_field_name("argument")
+                if arg is not None and arg.type == "identifier":
+                    reassigned.add(self._get_text(arg))
+        return reassigned
+
+    def _resolve_url_binding(
+        self, ident_node, scopes: dict[int, dict[str, tuple[str, str] | None]]
+    ) -> tuple[str, str] | None:
+        name = self._get_text(ident_node)
+        current = ident_node.parent
+        while current is not None:
+            if current.type in _CONST_SCOPE_NODES:
+                bucket = scopes.get(current.id)
+                if bucket is not None and name in bucket:
+                    return bucket[name]
+            current = current.parent
         return None
 
-    def _unwrap_url_expr_to_call_arg(self, new_node):
-        current = new_node
-        while current.parent is not None:
-            parent = current.parent
-            if parent.type in _CALL_CALLEE_WRAPPERS:
-                current = parent
-                continue
-            stepped = self._step_url_member_wrapper(current, parent)
-            if stepped is None:
+    def _is_zero_arg_to_string(self, fn, args) -> bool:
+        if fn is None or fn.type != "member_expression" or args:
+            return False
+        prop = fn.child_by_field_name("property")
+        return prop is not None and self._get_text(prop) == "toString"
+
+    def _url_spec_from_call(
+        self, expr, scopes: dict[int, dict[str, tuple[str, str] | None]], allow_href: bool
+    ) -> tuple[str, str] | None:
+        if not allow_href:
+            return None
+        fn = _unwrap_expr_wrappers(expr.child_by_field_name("function"))
+        args = call_arguments(expr.child_by_field_name("arguments"))
+        if self._is_zero_arg_to_string(fn, args):
+            base = self._url_spec_from_expr(
+                fn.child_by_field_name("object"), scopes, allow_href=False
+            )
+            return ("href", base[1]) if base is not None and base[0] == "url" else None
+        if len(args) == 1 and self._is_string_converter(fn):
+            base = self._url_spec_from_expr(args[0], scopes, allow_href=True)
+            return ("href", base[1]) if base is not None else None
+        return None
+
+    def _url_spec_from_member(
+        self,
+        expr,
+        scopes: dict[int, dict[str, tuple[str, str] | None]],
+        allow_href: bool,
+        depth: int,
+    ) -> tuple[str, str] | None:
+        if not allow_href:
+            return None
+        prop = expr.child_by_field_name("property")
+        if prop is None or self._get_text(prop) not in {"href", "pathname"}:
+            return None
+        base = self._url_spec_from_expr(
+            expr.child_by_field_name("object"),
+            scopes,
+            allow_href=False,
+            depth=depth + 1,
+        )
+        return ("href", base[1]) if base is not None and base[0] == "url" else None
+
+    def _url_spec_from_ident(
+        self,
+        expr,
+        scopes: dict[int, dict[str, tuple[str, str] | None]],
+        allow_href: bool,
+    ) -> tuple[str, str] | None:
+        bound = self._resolve_url_binding(expr, scopes)
+        if bound is None or (bound[0] == "href" and not allow_href):
+            return None
+        return bound
+
+    def _url_spec_from_expr(
+        self,
+        node,
+        scopes: dict[int, dict[str, tuple[str, str] | None]],
+        *,
+        allow_href: bool = True,
+        depth: int = 0,
+    ) -> tuple[str, str] | None:
+        if depth > 8:
+            return None
+        expr = _unwrap_expr_wrappers(node)
+        if expr is None:
+            return None
+        if expr.type == "new_expression":
+            spec = self._new_url_import_source(expr)
+            return ("url", spec) if spec else None
+        if expr.type == "identifier":
+            return self._url_spec_from_ident(expr, scopes, allow_href)
+        if expr.type == "member_expression":
+            return self._url_spec_from_member(expr, scopes, allow_href, depth)
+        if expr.type == "call_expression":
+            return self._url_spec_from_call(expr, scopes, allow_href)
+        return None
+
+    def _shadow_url_pattern(
+        self,
+        scopes: dict[int, dict[str, tuple[str, str] | None]],
+        scope_id: int,
+        pattern,
+    ) -> None:
+        bucket = scopes.setdefault(scope_id, {})
+        for ident in _pattern_bound_identifiers(pattern):
+            bucket[self._get_text(ident)] = None
+
+    def _record_url_var_declarator(
+        self,
+        scopes: dict[int, dict[str, tuple[str, str] | None]],
+        candidates: list[tuple[int, str, Node]],
+        reassigned: set[str],
+        node,
+        scope_ids: tuple[int, int, int],
+    ) -> None:
+        block_id, _next_block, func_id = scope_ids
+        parent = node.parent
+        owner_id = (
+            func_id
+            if parent is not None and parent.type == "variable_declaration"
+            else block_id
+        )
+        pattern = node.child_by_field_name("name")
+        val_node = node.child_by_field_name("value")
+        is_simple_live = (
+            pattern is not None
+            and pattern.type == "identifier"
+            and val_node is not None
+            and not self._in_dead_branch(node)
+        )
+        if not is_simple_live:
+            self._shadow_url_pattern(scopes, owner_id, pattern)
+            return
+        bucket = scopes.setdefault(owner_id, {})
+        name = self._get_text(pattern)
+        if name not in bucket and name not in reassigned:
+            candidates.append((owner_id, name, val_node))
+        bucket[name] = None
+
+    def _record_url_scope_binding(
+        self,
+        scopes: dict[int, dict[str, tuple[str, str] | None]],
+        candidates: list[tuple[int, str, Node]],
+        reassigned: set[str],
+        node,
+        scope_ids: tuple[int, int, int],
+    ) -> None:
+        if node.type == "variable_declarator":
+            self._record_url_var_declarator(
+                scopes, candidates, reassigned, node, scope_ids
+            )
+            return
+        next_block = scope_ids[1]
+        if node.type in _FUNCTION_SCOPE_NODES:
+            params = node.child_by_field_name("parameters") or node.child_by_field_name(
+                "parameter"
+            )
+            self._shadow_url_pattern(scopes, next_block, params)
+        elif node.type == "catch_clause":
+            self._shadow_url_pattern(
+                scopes, next_block, node.child_by_field_name("parameter")
+            )
+        elif node.type == "for_in_statement":
+            self._shadow_url_pattern(
+                scopes, next_block, node.child_by_field_name("left")
+            )
+
+    def _resolve_url_binding_candidates(
+        self,
+        scopes: dict[int, dict[str, tuple[str, str] | None]],
+        candidates: list[tuple[int, str, Node]],
+    ) -> None:
+        for _ in range(4):
+            changed = False
+            for owner_id, name, val_node in candidates:
+                bucket = scopes[owner_id]
+                if bucket.get(name) is not None:
+                    continue
+                resolved = self._url_spec_from_expr(val_node, scopes)
+                if resolved is not None:
+                    bucket[name] = resolved
+                    changed = True
+            if not changed:
                 break
-            current = stepped
-        return current
+
+    def _collect_url_binding_scopes(
+        self,
+    ) -> dict[int, dict[str, tuple[str, str] | None]]:
+        if self.root_node is None or b"URL" not in self.source:
+            return {}
+        reassigned = self._collect_reassigned_names()
+        scopes: dict[int, dict[str, tuple[str, str] | None]] = {}
+        candidates: list[tuple[int, str, Node]] = []
+        stack: list[tuple[Node, int, int]] = [
+            (self.root_node, self.root_node.id, self.root_node.id)
+        ]
+        while stack:
+            node, block_id, func_id = stack.pop()
+            next_block = node.id if node.type in _CONST_SCOPE_NODES else block_id
+            next_func = node.id if node.type in _FUNCTION_SCOPE_NODES else func_id
+            self._record_url_scope_binding(
+                scopes, candidates, reassigned, node, (block_id, next_block, func_id)
+            )
+            stack.extend(
+                (child, next_block, next_func)
+                for child in reversed(node.named_children)
+            )
+        self._resolve_url_binding_candidates(scopes, candidates)
+        return scopes
 
     def _is_worker_constructor(self, constructor) -> bool:
         if constructor is None:
@@ -3682,53 +3960,60 @@ class TypeScriptCore:
             return owner_name == "serviceWorker"
         return prop_name == "addModule" and owner_name in _WORKLET_OWNERS
 
-    def _classify_url_call_owner(self, owner, is_first: bool) -> str:
-        if owner.type == "call_expression":
-            callee = owner.child_by_field_name("function")
-            if is_first and callee is not None and callee.type == "import":
-                return "dynamic_import"
-            return "worker_loader" if self._is_worker_loader_call(callee) else "url_asset"
-        if is_first and owner.type == "new_expression":
-            if self._is_worker_constructor(owner.child_by_field_name("constructor")):
-                return "worker_loader"
-        return "url_asset"
-
-    def _new_url_enclosing_context(self, new_node) -> tuple[str, Node | None]:
-        arg_expr = self._unwrap_url_expr_to_call_arg(new_node)
-        args_node = arg_expr.parent
-        owner = args_node.parent if args_node and args_node.type == "arguments" else None
-        if owner is None:
-            return "url_asset", None
-        kind = self._classify_url_call_owner(
-            owner, first_call_argument(args_node) == arg_expr
+    def _append_worker_url_import(self, source_path: str, line: int) -> None:
+        if any(
+            entry.get("source") == source_path and entry.get("consume_all_exports")
+            for entry in self.raw_imports
+        ):
+            return
+        self._append_raw_import(
+            source_path,
+            line,
+            consume_all_exports=False,
+            names=[],
         )
-        return kind, (owner if kind != "url_asset" else None)
+
+    def _record_dynamic_url_import(
+        self, source_path: str, line: int, *, call_node, type_only: bool
+    ) -> None:
+        if not type_only:
+            self.raw_imports = [
+                entry
+                for entry in self.raw_imports
+                if not (
+                    entry.get("source") == source_path
+                    and not entry.get("is_reexport")
+                    and not entry.get("consume_all_exports")
+                    and not entry.get("type_only")
+                    and entry.get("names") == []
+                )
+            ]
+        self._append_raw_import(
+            source_path,
+            line,
+            consume_all_exports=True,
+            type_only=type_only,
+            call_node=call_node,
+            import_kind="dynamic",
+        )
 
     def _scan_dynamic_raw_imports(self) -> None:
         if not self.root_node:
             return
+        url_scopes = self._collect_url_binding_scopes()
 
         for node in self._iter_nodes(self.root_node):
             if self._in_dead_branch(node) and not _inside_type_context(node):
                 continue
             if node.type == "new_expression":
-                url_source = self._new_url_import_source(node)
-                if url_source:
-                    context_kind, enclosing = self._new_url_enclosing_context(node)
-                    if context_kind == "dynamic_import":
-                        self._append_raw_import(
-                            url_source,
-                            node.start_point[0] + 1,
-                            consume_all_exports=True,
-                            call_node=enclosing,
-                            import_kind="dynamic",
-                        )
-                    else:
-                        self._append_raw_import(
-                            url_source,
-                            node.start_point[0] + 1,
-                            consume_all_exports=False,
-                            names=[],
+                if self._is_worker_constructor(node.child_by_field_name("constructor")):
+                    worker_arg = first_call_argument(
+                        node.child_by_field_name("arguments")
+                    )
+                    resolved = self._url_spec_from_expr(worker_arg, url_scopes)
+                    if resolved is not None:
+                        self._append_worker_url_import(
+                            resolved[1], node.start_point[0] + 1
                         )
                 continue
             if node.type == "lookup_type" and len(node.named_children) == 2:
@@ -3794,7 +4079,28 @@ class TypeScriptCore:
                         import_kind="dynamic",
                     )
                 if not found:
-                    self._append_pattern_import(first_arg, line)
+                    url_resolved = self._url_spec_from_expr(first_arg, url_scopes)
+                    if url_resolved is not None:
+                        self._record_dynamic_url_import(
+                            url_resolved[1],
+                            line,
+                            call_node=None if _inside_type_context(node) else node,
+                            type_only=type_only,
+                        )
+                    else:
+                        self._append_pattern_import(first_arg, line)
+                continue
+
+            if self._is_worker_loader_call(function_node):
+                loader_args = (
+                    call_arguments(arguments_node)
+                    if self._member_leaf_name(function_node) == "importScripts"
+                    else [first_arg]
+                )
+                for loader_arg in loader_args:
+                    url_resolved = self._url_spec_from_expr(loader_arg, url_scopes)
+                    if url_resolved is not None:
+                        self._append_worker_url_import(url_resolved[1], line)
                 continue
 
             if (

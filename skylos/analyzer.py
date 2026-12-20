@@ -2378,6 +2378,13 @@ def _is_python_source_file(filename) -> bool:
     return str(filename).endswith(_PYTHON_SOURCE_EXTS)
 
 
+def _is_python_export_def(definition) -> bool:
+    filename = getattr(definition, "filename", None)
+    if isinstance(filename, (str, Path)):
+        return _is_python_source_file(filename)
+    return True
+
+
 _TS_CLASS_NODE_TYPES = frozenset(
     {"class_declaration", "abstract_class_declaration", "class"}
 )
@@ -2448,6 +2455,12 @@ def _ts_parse_file_for_private_methods(file_path: str):
 
 
 _TS_DYNAMIC_COMPUTED_CALL_MARKER = "~.<computed_call>"
+
+
+class _TsClassReadContext(NamedTuple):
+    source: bytes
+    owner_class_name: str
+    file_ctx: object = None
 
 
 class _TsBodyForest(NamedTuple):
@@ -2632,43 +2645,29 @@ def _ts_record_this_destructure(curr, source: bytes, reads: set[str]) -> None:
             reads.add(name)
 
 
-def _ts_is_unrelated_constructed_receiver(
-    receiver, source: bytes, owner_class_name: str
-) -> bool:
-    if not owner_class_name or receiver is None:
-        return False
-    unwrapped = _ts_unwrap_expr(receiver)
-    if unwrapped is None or unwrapped.type != "new_expression":
-        return False
-    constructor = unwrapped.child_by_field_name("constructor")
-    if constructor is None:
-        return False
-    if constructor.type == "member_expression":
-        constructor = constructor.child_by_field_name("property")
-    if constructor is None:
-        return False
-    from skylos.core.js_ast import node_text
-
-    ctor_name = node_text(source, constructor)
-    return bool(ctor_name) and ctor_name != owner_class_name
-
-
 def _ts_region_member_reads(
-    region_node, source: bytes, owner_class_name: str = ""
+    region_node,
+    source: bytes,
+    owner_class_name: str = "",
+    file_ctx=None,
 ) -> set[str]:
     from skylos.core.js_ast import node_text
     from skylos.visitors.languages.typescript.build_configs import _js_unescape
     from skylos.visitors.languages.typescript.core import _member_write_target
+    from skylos.visitors.languages.typescript.ts_private_members import (
+        build_ts_region_receiver_resolver,
+    )
 
     nodes = _ts_iter_region_nodes(region_node, source)
     disjoint = _ts_disjoint_param_members(nodes, source)
+    resolver = build_ts_region_receiver_resolver(region_node, nodes, source, file_ctx)
     reads: set[str] = set()
     for curr in nodes:
         if curr.type == "member_expression" and not _member_write_target(curr):
             receiver = curr.child_by_field_name("object")
             prop = curr.child_by_field_name("property")
-            if prop is None or _ts_is_unrelated_constructed_receiver(
-                receiver, source, owner_class_name
+            if prop is None or resolver.is_unrelated_receiver(
+                receiver, owner_class_name
             ):
                 continue
             name = _js_unescape(node_text(source, prop))
@@ -2840,10 +2839,9 @@ def _ts_child_is_dead_member(
 
 def _ts_partition_class_members(
     class_body,
-    source: bytes,
     candidates: list,
     file_index: _TsFileDefIndex,
-    owner_class_name: str,
+    read_ctx: _TsClassReadContext,
 ) -> tuple[set[str], list]:
     candidate_by_span, candidate_by_fallback = _ts_build_candidate_maps(candidates)
     dead_spans = file_index.dead_member_spans
@@ -2851,7 +2849,7 @@ def _ts_partition_class_members(
     live_reads: set[str] = set()
     pending = []
     for child in class_body.named_children:
-        name_span, full_span, fallback_key = _ts_child_identity(child, source)
+        name_span, full_span, fallback_key = _ts_child_identity(child, read_ctx.source)
         matched = _ts_match_candidates(
             name_span,
             full_span,
@@ -2865,7 +2863,12 @@ def _ts_partition_class_members(
             name_span, full_span, fallback_key, dead_spans, dead_fallbacks
         ):
             live_reads.update(
-                _ts_region_member_reads(child, source, owner_class_name)
+                _ts_region_member_reads(
+                    child,
+                    read_ctx.source,
+                    read_ctx.owner_class_name,
+                    read_ctx.file_ctx,
+                )
             )
     return live_reads, pending
 
@@ -2884,8 +2887,7 @@ def _ts_enqueue_new_reads(
 def _ts_propagate_private_method_reads(
     pending: list,
     live_reads: set[str],
-    source: bytes,
-    owner_class_name: str = "",
+    read_ctx: _TsClassReadContext,
 ) -> None:
     pending_by_name: dict[str, list] = defaultdict(list)
     for defn, child in pending:
@@ -2896,28 +2898,36 @@ def _ts_propagate_private_method_reads(
         name = queue.popleft()
         for defn, child in pending_by_name.pop(name, ()):
             defn.references = max(defn.references, 1)
-            reads = _ts_region_member_reads(child, source, owner_class_name)
+            reads = _ts_region_member_reads(
+                child,
+                read_ctx.source,
+                read_ctx.owner_class_name,
+                read_ctx.file_ctx,
+            )
             _ts_enqueue_new_reads(reads, visited, pending_by_name, queue)
 
 
 def _credit_ts_class_private_methods(
     class_body,
-    source: bytes,
     candidates: list,
     file_index: _TsFileDefIndex,
-    owner_class_name: str,
+    read_ctx: _TsClassReadContext,
 ) -> None:
-    if not _ts_owner_class_is_live(class_body, source, file_index):
+    if not _ts_owner_class_is_live(class_body, read_ctx.source, file_index):
         return
     live_reads, pending = _ts_partition_class_members(
-        class_body, source, candidates, file_index, owner_class_name
+        class_body, candidates, file_index, read_ctx
     )
-    _ts_propagate_private_method_reads(pending, live_reads, source, owner_class_name)
+    _ts_propagate_private_method_reads(pending, live_reads, read_ctx)
 
 
 def _credit_file_ts_private_methods(
     file_path: str, candidates: list, file_defs: list
 ) -> None:
+    from skylos.visitors.languages.typescript.ts_private_members import (
+        build_ts_file_class_context,
+    )
+
     root_node, source = _ts_parse_file_for_private_methods(file_path)
     if root_node is None:
         return
@@ -2925,6 +2935,7 @@ def _credit_file_ts_private_methods(
     if not forest.bodies:
         return
     file_index = _ts_index_file_defs(file_defs, forest)
+    file_ctx = build_ts_file_class_context(root_node, source)
     name_by_body_id = {
         body.id: cls_name for body, cls_name in zip(forest.bodies, forest.names)
     }
@@ -2936,9 +2947,10 @@ def _credit_file_ts_private_methods(
         entry = by_body.setdefault(body.id, (body, []))
         entry[1].append(defn)
     for body_id, (body, body_candidates) in by_body.items():
-        _credit_ts_class_private_methods(
-            body, source, body_candidates, file_index, name_by_body_id.get(body_id, "")
+        read_ctx = _TsClassReadContext(
+            source, name_by_body_id.get(body_id, ""), file_ctx
         )
+        _credit_ts_class_private_methods(body, body_candidates, file_index, read_ctx)
 
 
 def _is_ts_test_source_file(filename: str) -> bool:
@@ -3533,6 +3545,35 @@ class Skylos:
                 all_files.extend(p.glob(f"**/*{ext}"))
         return all_files
 
+    def _resolve_explicit_module_export_def(
+        self, qualified_name: str, non_import_by_name: dict[str, list]
+    ):
+        matches = non_import_by_name.get(qualified_name)
+        if matches:
+            return matches[0] if len(matches) == 1 else None
+        def_obj = self.defs.get(qualified_name)
+        if (
+            def_obj is None
+            or def_obj.type == "import"
+            or not _is_python_export_def(def_obj)
+        ):
+            return None
+        return def_obj
+
+    def _apply_explicit_module_exports(
+        self, non_import_by_name: dict[str, list]
+    ) -> None:
+        for mod, export_names in self.exports.items():
+            for name in export_names:
+                qualified_name = f"{mod}.{name}" if mod else name
+                def_obj = self._resolve_explicit_module_export_def(
+                    qualified_name, non_import_by_name
+                )
+                if def_obj is None:
+                    continue
+                def_obj.is_exported = True
+                def_obj.references = max(def_obj.references, 1)
+
     def _mark_exports(self):
         explicit_exports_by_file = getattr(self, "_explicit_all_exports_by_file", {})
         source_keys = {}
@@ -3555,7 +3596,7 @@ class Skylos:
                 and not local_variable
             ):
                 definition.is_exported = True
-            if not str(definition.filename).endswith(_TS_JS_SOURCE_EXTS):
+            if _is_python_export_def(definition):
                 export_names = explicit_exports_by_file.get(source_key)
                 if (
                     export_names is not None
@@ -3563,20 +3604,13 @@ class Skylos:
                 ):
                     definition.is_exported = True
                     definition.references = max(definition.references, 1)
-            if definition.type != "import":
-                non_import_by_name[definition.name].append(definition)
-                non_import_by_simple[definition.simple_name].append(definition)
+                if definition.type != "import":
+                    non_import_by_name[definition.name].append(definition)
+                    non_import_by_simple[definition.simple_name].append(definition)
 
         # Keep direct callers and older worker tuples compatible while matching
         # each export to its own module instead of every same-named definition.
-        for mod, export_names in self.exports.items():
-            for name in export_names:
-                qualified_name = f"{mod}.{name}" if mod else name
-                def_obj = self.defs.get(qualified_name)
-                if def_obj is None or def_obj.type == "import":
-                    continue
-                def_obj.is_exported = True
-                def_obj.references = max(def_obj.references, 1)
+        self._apply_explicit_module_exports(non_import_by_name)
 
         def resolve_reexport_target(target_name):
             exact = non_import_by_name.get(target_name, ())
@@ -3608,7 +3642,7 @@ class Skylos:
             return None
 
         for def_obj in self.defs.values():
-            if def_obj.type != "import":
+            if def_obj.type != "import" or not _is_python_export_def(def_obj):
                 continue
             source_key = source_keys[id(def_obj)]
             export_names = explicit_exports_by_file.get(source_key)
@@ -3688,7 +3722,7 @@ class Skylos:
         # reverse lookup: simple class name -> set of qualified def names
         class_by_simple: dict[str, set[str]] = defaultdict(set)
         for def_obj in self.defs.values():
-            if def_obj.type == "class":
+            if def_obj.type == "class" and _is_python_export_def(def_obj):
                 class_by_simple[def_obj.simple_name].add(def_obj.name)
 
         queue = list(exported_classes)
@@ -3715,13 +3749,13 @@ class Skylos:
             return
 
         for def_obj in self.defs.values():
+            if not _is_python_export_def(def_obj):
+                continue
             target_name = def_obj.name
             if def_obj.type == "class" and target_name in transitive_classes:
                 def_obj.is_exported = True
                 def_obj.references = max(def_obj.references, 1)
             elif def_obj.type in ("function", "method") and "." in target_name:
-                if str(def_obj.filename).endswith(".java"):
-                    continue
                 parent = target_name.rsplit(".", 1)[0]
                 if (
                     parent in transitive_classes
@@ -3815,43 +3849,84 @@ class Skylos:
         )
         self._consume_deployed_exports()
 
-    def _ts_canon_importers(self) -> dict[str, set[str]]:
+    def _ts_canon_imports_of(self) -> dict[str, set[str]]:
         importers_of = (
             getattr(self, "_ts_importers_of", None)
             or getattr(self, "_ts_file_importers_of", None)
             or {}
         )
-        canon: dict[str, set[str]] = defaultdict(set)
+        imports_of: dict[str, set[str]] = defaultdict(set)
         for target, importers in importers_of.items():
             target_real = os.path.realpath(str(target))
             for importer in importers:
-                canon[target_real].add(os.path.realpath(str(importer)))
-        return canon
+                imports_of[os.path.realpath(str(importer))].add(target_real)
+        return imports_of
 
-    def _ts_file_reaches_dynamic_computed_call(
-        self,
-        file_path: str,
-        canon_importers: dict[str, set[str]],
-        dynamic_call_files: set[str],
-        memo: dict[str, bool],
-    ) -> bool:
-        start_real = os.path.realpath(str(file_path))
-        if start_real in memo:
-            return memo[start_real]
-        visited = {start_real}
-        queue = deque([start_real])
-        found = False
+    def _ts_files_reaching_dynamic_computed_call(
+        self, dynamic_call_files: set[str]
+    ) -> set[str]:
+        if not dynamic_call_files:
+            return set()
+        imports_of = self._ts_canon_imports_of()
+        reachable = set(dynamic_call_files)
+        queue = deque(dynamic_call_files)
         while queue:
             curr = queue.popleft()
-            if curr in dynamic_call_files:
-                found = True
-                break
-            for importer in canon_importers.get(curr, ()):
-                if importer not in visited:
-                    visited.add(importer)
-                    queue.append(importer)
-        memo[start_real] = found
-        return found
+            for target in imports_of.get(curr, ()):
+                if target not in reachable:
+                    reachable.add(target)
+                    queue.append(target)
+        return reachable
+
+    @staticmethod
+    def _ts_class_may_escape_file(
+        file_path: str,
+        class_name: str,
+        escape_cache: dict[tuple[str, str], bool],
+        parsed_cache: dict[str, tuple[object, bytes]],
+    ) -> bool:
+        from skylos.visitors.languages.typescript.ts_private_members import (
+            ts_class_may_escape_ast,
+        )
+
+        key = (file_path, class_name)
+        cached = escape_cache.get(key)
+        if cached is not None:
+            return cached
+        parsed = parsed_cache.get(file_path)
+        if parsed is None:
+            parsed = _ts_parse_file_for_private_methods(file_path)
+            parsed_cache[file_path] = parsed
+        root_node, source = parsed
+        may_escape = ts_class_may_escape_ast(root_node, source, class_name)
+        escape_cache[key] = may_escape
+        return may_escape
+
+    @classmethod
+    def _ts_owner_protected_by_dynamic_call(
+        cls,
+        owner_class_def,
+        dynamic_call_files: set[str],
+        files_reaching_dynamic: set[str],
+        realpath_cache: dict[str, str],
+        escape_cache: dict[tuple[str, str], bool],
+        parsed_cache: dict[str, tuple[object, bytes]],
+    ) -> bool:
+        if owner_class_def.references <= 0 or not dynamic_call_files:
+            return False
+        raw_file = str(owner_class_def.filename)
+        owner_real = realpath_cache.get(raw_file)
+        if owner_real is None:
+            owner_real = os.path.realpath(raw_file)
+            realpath_cache[raw_file] = owner_real
+        if owner_real in dynamic_call_files:
+            return True
+        return owner_real in files_reaching_dynamic and cls._ts_class_may_escape_file(
+            owner_real,
+            owner_class_def.simple_name,
+            escape_cache,
+            parsed_cache,
+        )
 
     def _revoke_demoted_ts_synthetic_method_refs(self) -> None:
         synthetic_refs = getattr(self, "_ts_synthetic_export_method_refs", ())
@@ -3860,21 +3935,24 @@ class Skylos:
         dynamic_call_files = (
             getattr(self, "_ts_dynamic_computed_call_files", None) or set()
         )
-        canon_importers = None
-        reaches_memo: dict[str, bool] = {}
+        files_reaching_dynamic = self._ts_files_reaching_dynamic_computed_call(
+            dynamic_call_files
+        )
+        realpath_cache: dict[str, str] = {}
+        escape_cache: dict[tuple[str, str], bool] = {}
+        parsed_cache: dict[str, tuple[object, bytes]] = {}
         for method_def, owner_class_def in synthetic_refs:
             if owner_class_def.is_exported:
                 continue
-            if owner_class_def.references > 0 and dynamic_call_files:
-                if canon_importers is None:
-                    canon_importers = self._ts_canon_importers()
-                if self._ts_file_reaches_dynamic_computed_call(
-                    str(owner_class_def.filename),
-                    canon_importers,
-                    dynamic_call_files,
-                    reaches_memo,
-                ):
-                    continue
+            if self._ts_owner_protected_by_dynamic_call(
+                owner_class_def,
+                dynamic_call_files,
+                files_reaching_dynamic,
+                realpath_cache,
+                escape_cache,
+                parsed_cache,
+            ):
+                continue
             method_def.references = max(0, method_def.references - 1)
 
     def _demote_unconsumed_ts_exports(

@@ -39,10 +39,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from skylos.core.js_ast import is_type_only
 from skylos.core.safe_cache_io import read_project_text_no_symlink
 
 from .conventions import (
@@ -83,6 +85,7 @@ class PluginEntry:
 class _ExportRule:
     globs: GlobSet
     exports: frozenset[str]
+    require_export: bool = False
 
 
 class Plugin:
@@ -122,7 +125,13 @@ class Plugin:
         for rule in skylos.get("export_rules") or ():
             exports = rule.get("exports")
             exports = ALL_EXPORTS if exports == "*" else frozenset(exports or ())
-            rules.append(_ExportRule(GlobSet(rule.get("globs") or ()), exports))
+            rules.append(
+                _ExportRule(
+                    GlobSet(rule.get("globs") or ()),
+                    exports,
+                    require_export=bool(rule.get("require_export")),
+                )
+            )
         self.export_rules = tuple(rules)
         self.entry_keys = tuple(skylos.get("entry_keys") or ())
         self.dir_keys = dict(skylos.get("dir_keys") or {})
@@ -139,6 +148,12 @@ class Plugin:
             if rule.globs.matches(relative):
                 return rule.exports
         return self.entry_exports if kind == "entry" else self.exports_default
+
+    def required_exports_for(self, relative: str) -> frozenset[str] | None:
+        for rule in self.export_rules:
+            if rule.require_export and rule.globs.matches(relative):
+                return rule.exports if rule.exports != ALL_EXPORTS else None
+        return None
 
     def enabled_here(self, package_root: str, data: dict | None, declared: frozenset[str]) -> bool:
         if self.enabler_names & declared:
@@ -583,7 +598,271 @@ def _is_mod_hook(absolute: str) -> bool:
     )
 
 
+def _file_stamp(path: str) -> tuple[int, ...] | None:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _node_text(source: bytes, node) -> str:
+    return source[node.start_byte : node.end_byte].decode("utf-8", "replace")
+
+
+def _collect_binding_names(source: bytes, pattern, names: set[str]) -> None:
+    pending = [pattern]
+    while pending:
+        node = pending.pop()
+        if node is None:
+            continue
+        if node.type in {"identifier", "shorthand_property_identifier_pattern"}:
+            names.add(_node_text(source, node))
+        elif node.type == "pair_pattern":
+            pending.append(node.child_by_field_name("value"))
+        elif node.type in {"assignment_pattern", "object_assignment_pattern"}:
+            pending.append(node.child_by_field_name("left"))
+        elif node.type in {"object_pattern", "array_pattern", "rest_pattern"}:
+            pending.extend(node.named_children)
+
+
+_VALUE_DECL_TYPES = frozenset(
+    {
+        "function_declaration",
+        "generator_function_declaration",
+        "class_declaration",
+        "abstract_class_declaration",
+        "enum_declaration",
+        "internal_module",
+        "module",
+    }
+)
+
+
+def _collect_decl_export_names(source: bytes, declaration, names: set[str]) -> None:
+    if declaration.type in {"lexical_declaration", "variable_declaration"}:
+        for decl in declaration.named_children:
+            if decl.type == "variable_declarator":
+                _collect_binding_names(source, decl.child_by_field_name("name"), names)
+    elif declaration.type in _VALUE_DECL_TYPES:
+        name_node = declaration.child_by_field_name("name")
+        if name_node is not None:
+            names.add(_node_text(source, name_node))
+
+
+def _collect_export_clause_names(source: bytes, clause, names: set[str]) -> None:
+    for spec in clause.named_children:
+        if spec.type != "export_specifier" or is_type_only(spec):
+            continue
+        target = spec.child_by_field_name("alias") or spec.child_by_field_name("name")
+        if target is not None:
+            names.add(_node_text(source, target))
+
+
+def _collect_namespace_export_name(source: bytes, clause, names: set[str]) -> None:
+    ident = next((c for c in clause.named_children if c.type == "identifier"), None)
+    if ident is not None:
+        names.add(_node_text(source, ident))
+
+
+def _collect_export_stmt_names(source: bytes, stmt, names: set[str]) -> bool:
+    if is_type_only(stmt):
+        return False
+    declaration = stmt.child_by_field_name("declaration")
+    if declaration is not None:
+        _collect_decl_export_names(source, declaration, names)
+        return False
+    for child in stmt.named_children:
+        if child.type == "export_clause":
+            _collect_export_clause_names(source, child, names)
+            return False
+        if child.type == "namespace_export":
+            _collect_namespace_export_name(source, child, names)
+            return False
+    return stmt.child_by_field_name("source") is not None and any(
+        child.type == "*" for child in stmt.children
+    )
+
+
+def _collect_cjs_object_keys(source: bytes, obj_node, names: set[str]) -> None:
+    if obj_node is None or obj_node.type != "object":
+        return
+    for child in obj_node.named_children:
+        if child.type == "shorthand_property_identifier":
+            names.add(_node_text(source, child))
+        elif child.type == "pair":
+            key = child.child_by_field_name("key")
+            if key is not None:
+                names.add(_node_text(source, key).strip("'\""))
+
+
+def _collect_cjs_prop_export(left_text: str, names: set[str]) -> None:
+    for prefix in ("exports.", "module.exports."):
+        if left_text.startswith(prefix):
+            prop = left_text[len(prefix) :]
+            if prop and "." not in prop:
+                names.add(prop)
+            return
+
+
+def _collect_cjs_export_names(source: bytes, stmt, names: set[str]) -> None:
+    expr = stmt.named_children[0] if stmt.named_children else None
+    if expr is None or expr.type != "assignment_expression":
+        return
+    left = expr.child_by_field_name("left")
+    if left is None or left.type != "member_expression":
+        return
+    left_text = _node_text(source, left).replace(" ", "")
+    if left_text == "module.exports":
+        _collect_cjs_object_keys(source, expr.child_by_field_name("right"), names)
+        return
+    _collect_cjs_prop_export(left_text, names)
+
+
+@lru_cache(maxsize=4096)
+def _exported_value_names(
+    path: str, _stamp: tuple[int, ...]
+) -> frozenset[str] | None:
+    from .analysis import _load_entry_config_ast
+
+    source, root = _load_entry_config_ast(path)
+    if source is None or root is None:
+        return frozenset()
+    names: set[str] = set()
+    for stmt in root.named_children:
+        if stmt.type == "export_statement":
+            if _collect_export_stmt_names(source, stmt, names):
+                return None
+        elif stmt.type == "expression_statement":
+            _collect_cjs_export_names(source, stmt, names)
+    return frozenset(names)
+
+
+def _file_exports_any(path: str, required: frozenset[str]) -> bool:
+    stamp = _file_stamp(path)
+    if stamp is None:
+        return False
+    exported = _exported_value_names(path, stamp)
+    return exported is None or bool(exported & required)
+
+
+def _configured_match_kind(configured, relative: str) -> str | None:
+    if configured is None:
+        return None
+    if relative in configured.production_files or configured.production.matches(relative):
+        return "production"
+    if relative in configured.files or configured.entry.matches(relative):
+        return "entry"
+    if configured.abstain.matches(relative):
+        return "abstain"
+    return None
+
+
+def _plugin_match_kind(plugin: Plugin, package_root: str, relative: str) -> str | None:
+    if plugin.production.matches(relative):
+        return "production"
+    if plugin.config.matches(relative):
+        return "config"
+    if plugin.entry.matches(relative):
+        return "entry"
+    return _configured_match_kind(_config_entries(plugin.name, package_root), relative)
+
+
+def _is_superseded_sveltekit_entry(
+    package_root: str, package_roots: list[str], relative: str
+) -> bool:
+    from skylos.deadcode.sveltekit import supersedes_default_entry
+
+    manifest = _package_data(package_root) or {}
+    has_kit = any(
+        isinstance(manifest.get(field), dict) and "@sveltejs/kit" in manifest[field]
+        for field in _DEPENDENCY_FIELDS
+    )
+    if package_root != package_roots[0] or not has_kit:
+        return True
+    return supersedes_default_entry(package_root, relative)
+
+
+def _plugin_match_exports(
+    plugin: Plugin, relative: str, kind: str
+) -> frozenset[str]:
+    if kind == "config":
+        return ALL_EXPORTS if plugin.exports_default else NO_EXPORTS
+    if kind == "abstain":
+        return ALL_EXPORTS
+    return plugin.exports_for(relative, kind)
+
+
+def _plugin_entry_match(
+    plugin: Plugin, package_root: str, package_roots: list[str], relative: str, absolute: str
+) -> tuple[str, str, frozenset[str]] | None:
+    kind = _plugin_match_kind(plugin, package_root, relative)
+    if kind is None:
+        return None
+    if plugin.name == "sveltekit" and kind in {"production", "entry"}:
+        if _is_superseded_sveltekit_entry(package_root, package_roots, relative):
+            return None
+    if kind in {"production", "entry"}:
+        required = plugin.required_exports_for(relative)
+        if required and not _file_exports_any(absolute, required):
+            return None
+    return plugin.name, kind, _plugin_match_exports(plugin, relative, kind)
+
+
+def _collect_package_plugin_matches(
+    absolute: str,
+) -> list[tuple[str, str, frozenset[str]]]:
+    matches: list[tuple[str, str, frozenset[str]]] = []
+    package_roots = _enclosing_package_roots(absolute)
+    for package_root in package_roots:
+        relative = _relative(absolute, package_root)
+        if relative is None:
+            continue
+        for plugin in _ordered_plugins(enabled_plugins(package_root)):
+            matched = _plugin_entry_match(
+                plugin, package_root, package_roots, relative, absolute
+            )
+            if matched is not None:
+                matches.append(matched)
+    return matches
+
+
+def _merge_plugin_matches(
+    matches: list[tuple[str, str, frozenset[str]]],
+) -> PluginEntry:
+    rank = {"production": 0, "config": 1, "entry": 2, "abstain": 3}
+    matches.sort(key=lambda item: rank[item[1]])
+    plugin_name, kind, _ = matches[0]
+    exports: set[str] = set()
+    for _name, _kind, names in matches:
+        exports |= names
+    return PluginEntry(
+        plugin_name, kind, ALL_EXPORTS if "*" in exports else frozenset(exports)
+    )
+
+
 @lru_cache(maxsize=65536)
+def _plugin_entry_cached(
+    absolute: str, _stamp: tuple[int, ...] | None
+) -> PluginEntry | None:
+    if absolute.endswith(_DECLARATION_SUFFIXES):
+        return None
+    matches: list[tuple[str, str, frozenset[str]]] = []
+    if _is_mod_hook(absolute):
+        matches.append(("claude-code-mod", "production", frozenset({"register"})))
+    matches.extend(_collect_package_plugin_matches(absolute))
+    from .knip_config import knip_entry
+
+    if knip_entry(absolute):
+        matches.append(("knip-config", "production", ALL_EXPORTS))
+    if not matches:
+        name = _test_call_entry(absolute)
+        return PluginEntry(name, "entry", ALL_EXPORTS) if name is not None else None
+    return _merge_plugin_matches(matches)
+
+
 def plugin_entry(path: str | os.PathLike[str]) -> PluginEntry | None:
     """Why a tool in the table loads ``path``, or None.
 
@@ -591,69 +870,10 @@ def plugin_entry(path: str | os.PathLike[str]) -> PluginEntry | None:
     config match outranks a development entry, which outranks abstention.
     """
     absolute = _normalized(path)
-    if absolute.endswith(_DECLARATION_SUFFIXES):
-        return None
-    matches: list[tuple[str, str, frozenset[str]]] = []
-    if _is_mod_hook(absolute):
-        matches.append(("claude-code-mod", "production", frozenset({"register"})))
-    package_roots = _enclosing_package_roots(absolute)
-    for package_root in package_roots:
-        relative = _relative(absolute, package_root)
-        if relative is None:
-            continue
-        for plugin in _ordered_plugins(enabled_plugins(package_root)):
-            kind = None
-            if plugin.production.matches(relative):
-                kind = "production"
-            elif plugin.config.matches(relative):
-                kind = "config"
-            elif plugin.entry.matches(relative):
-                kind = "entry"
-            configured = _config_entries(plugin.name, package_root)
-            if kind is None and configured is not None:
-                if relative in configured.production_files or configured.production.matches(relative):
-                    kind = "production"
-                elif relative in configured.files or configured.entry.matches(relative):
-                    kind = "entry"
-                elif configured.abstain.matches(relative):
-                    kind = "abstain"
-            if kind is None:
-                continue
-            if plugin.name == "sveltekit" and kind in {"production", "entry"}:
-                from skylos.deadcode.sveltekit import supersedes_default_entry
+    return _plugin_entry_cached(absolute, _file_stamp(absolute))
 
-                manifest = _package_data(package_root) or {}
-                if package_root != package_roots[0] or not any(
-                    isinstance(manifest.get(field), dict)
-                    and "@sveltejs/kit" in manifest[field]
-                    for field in _DEPENDENCY_FIELDS
-                ):
-                    continue
-                if supersedes_default_entry(package_root, relative):
-                    continue
-            # An abstained file may be an entry whose exports the tool reads.
-            exports = ALL_EXPORTS if kind == "abstain" else plugin.exports_for(relative, kind)
-            if kind == "config":
-                exports = ALL_EXPORTS if plugin.exports_default else NO_EXPORTS
-            matches.append((plugin.name, kind, exports))
-    from .knip_config import knip_entry
 
-    if knip_entry(absolute):
-        # The project's own Knip config declares it an entry: an entry file's
-        # exports are public.
-        matches.append(("knip-config", "production", ALL_EXPORTS))
-    if not matches:
-        name = _test_call_entry(absolute)
-        if name is not None:
-            return PluginEntry(name, "entry", ALL_EXPORTS)
-        return None
-    rank = {"production": 0, "config": 1, "entry": 2, "abstain": 3}
-    matches.sort(key=lambda item: rank[item[1]])
-    plugin, kind, _ = matches[0]
-    exports: set[str] = set()
-    for _name, _kind, names in matches:
-        exports |= names
-    return PluginEntry(plugin, kind, ALL_EXPORTS if "*" in exports else frozenset(exports))
+plugin_entry.cache_clear = _plugin_entry_cached.cache_clear
 
 
 def plugin_entry_exports(path: str | os.PathLike[str]) -> frozenset[str] | None:
@@ -763,6 +983,7 @@ def clear_caches() -> None:
         config_file_names,
         _config_globs,
         text_fixture_directories,
-        plugin_entry,
+        _exported_value_names,
+        _plugin_entry_cached,
     ):
         function.cache_clear()

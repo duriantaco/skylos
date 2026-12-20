@@ -86,6 +86,7 @@ def _merge_config_parents(
     config_parent: Path,
     root: Path,
     next_seen: set[Path],
+    *,
     effective_config_dir: Path,
     shared_memo: dict[tuple[Path, Path], tuple[dict, dict] | None],
     budget: dict,
@@ -111,6 +112,51 @@ def _merge_config_parents(
     return options, selection
 
 
+def _load_config_data(
+    path: Path, root: Path, seen: set, budget: dict
+) -> tuple[dict, list[str]] | None:
+    if budget["steps"] >= _MAX_EXTENDS_STEPS:
+        budget["truncated"] = True
+        return None
+    if path in seen or len(seen) >= 8 or not path.is_relative_to(root):
+        return None
+    budget["steps"] += 1
+    data = _load_jsonc(path)
+    parents = _extends_list(data) if data else None
+    return (data, parents) if parents is not None else None
+
+
+def _apply_config_data(
+    merged: tuple[dict, dict] | None,
+    data: dict,
+    config_parent: Path,
+    *,
+    effective_config_dir: Path,
+    root: Path,
+) -> tuple[dict, dict] | None:
+    if merged is None:
+        return None
+    options, selection = merged
+    if not _apply_compiler_options(
+        options, data.get("compilerOptions", {}), config_parent, effective_config_dir, root
+    ):
+        return None
+    if not _apply_selection_fields(selection, data, config_parent, effective_config_dir):
+        return None
+    return options, selection
+
+
+def _init_config_state(path, seen, config_dir, memo, state):
+    resolved = Path(path).resolve()
+    return (
+        resolved,
+        set() if seen is None else seen,
+        resolved.parent if config_dir is None else config_dir,
+        {} if memo is None else memo,
+        state if state is not None else {"steps": 0, "truncated": False},
+    )
+
+
 def _config(
     path,
     root,
@@ -120,37 +166,32 @@ def _config(
     memo: dict[tuple[Path, Path], tuple[dict, dict] | None] | None = None,
     state: dict | None = None,
 ):
-    seen = set() if seen is None else seen
-    shared_memo = {} if memo is None else memo
-    budget = state if state is not None else {"steps": 0, "truncated": False}
-    path = Path(path).resolve()
-    effective_config_dir = path.parent if config_dir is None else config_dir
+    path, seen, effective_config_dir, shared_memo, budget = _init_config_state(
+        path, seen, config_dir, memo, state
+    )
     cache_key = (path, effective_config_dir)
     if path not in seen and cache_key in shared_memo:
         return shared_memo[cache_key]
-    if budget["steps"] >= _MAX_EXTENDS_STEPS:
-        budget["truncated"] = True
+    loaded = _load_config_data(path, root, seen, budget)
+    if loaded is None:
         return None
-    if path in seen or len(seen) >= 8 or not path.is_relative_to(root):
-        return None
-    budget["steps"] += 1
-    data = _load_jsonc(path)
-    parents = _extends_list(data) if data else None
-    if parents is None:
-        return None
+    data, parents = loaded
     merged = _merge_config_parents(
-        parents, path.parent, root, seen | {path}, effective_config_dir, shared_memo, budget
+        parents,
+        path.parent,
+        root,
+        seen | {path},
+        effective_config_dir=effective_config_dir,
+        shared_memo=shared_memo,
+        budget=budget,
     )
-    if merged is None:
-        return None
-    options, selection = merged
-    if not _apply_compiler_options(
-        options, data.get("compilerOptions", {}), path.parent, effective_config_dir, root
-    ):
-        return None
-    if not _apply_selection_fields(selection, data, path.parent, effective_config_dir):
-        return None
-    result = (options, selection)
-    if not budget["truncated"]:
+    result = _apply_config_data(
+        merged,
+        data,
+        path.parent,
+        effective_config_dir=effective_config_dir,
+        root=root,
+    )
+    if result is not None and not budget["truncated"]:
         shared_memo[cache_key] = result
     return result
