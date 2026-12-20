@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .core import dead_branch_node
-from .esbuild_param_helpers import array_literal_min_yields
+from .esbuild_param_helpers import static_iterable_min_yields
 from .esbuild_scope_helpers import (
     _ASSIGNS,
     _DECL_STMTS,
@@ -362,10 +362,10 @@ class _BoundedWalkRunner:
         iter_expr, _ = consumed
         insts = self.walker._resolve_gen_instances(iter_expr, caller_byte, self.state)
         if not insts:
-            unwrapped = _unwrap(iter_expr)
-            if unwrapped is not None and unwrapped.type == "array":
-                return max(0, remaining - array_literal_min_yields(unwrapped))
-            return remaining
+            min_yields = static_iterable_min_yields(
+                self.walker.source, iter_expr, self.walker._const_resolver(self.state)
+            )
+            return max(0, remaining - min_yields)
         return self._delegate_yield_star(insts, node, remaining, caller_byte, active_fn_key, in_branch)
 
     def _on_after_delegate(self, frame: tuple, remaining: int) -> int:

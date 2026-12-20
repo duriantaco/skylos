@@ -14,6 +14,7 @@ from .bundler_alias_reader import (
     _single_result,
 )
 from .config_names import call_arguments, key_name, string_value
+from .core import dead_branch_node, static_bool_condition
 
 _MAX_STREAM_NODES = 200_000
 _SKIP_SCAN_TYPES = frozenset({"string", "number", "template_string", "regex", "comment"})
@@ -41,6 +42,76 @@ def _member_prop(reader: _ConfigReader, node):
     return node.child_by_field_name("object"), reader.text(node.child_by_field_name("property"))
 
 
+def _obj_key_name(source: bytes, node) -> str | None:
+    if node is None:
+        return None
+    if node.type == "computed_property_name":
+        inner = next((c for c in node.named_children if c.type != "comment"), None)
+        return string_value(source, inner)
+    return key_name(source, node)
+
+
+def _unwrap_const_ternary(reader: _ConfigReader, node):
+    depth = 0
+    while node is not None and depth <= _MAX_DEPTH:
+        node = reader._unwrap(node)
+        if node is None or node.type != "ternary_expression":
+            return node
+        cond = static_bool_condition(node.child_by_field_name("condition"), reader.source)
+        if cond is None:
+            return node
+        node = node.child_by_field_name("consequence" if cond else "alternative")
+        depth += 1
+    return node
+
+
+def _live_scan_children(source: bytes, node) -> list:
+    if node.type == "ternary_expression":
+        cond = static_bool_condition(node.child_by_field_name("condition"), source)
+        skip = None if cond is None else node.child_by_field_name("alternative" if cond else "consequence")
+    else:
+        skip = dead_branch_node(node, source)
+    return list(node.named_children) if skip is None else [c for c in node.named_children if c != skip]
+
+
+def _merge_dynamic_obj_branches(
+    left: tuple[dict[str, object], bool, bool],
+    right: tuple[dict[str, object], bool, bool],
+    source: bytes,
+) -> tuple[dict[str, object], bool, bool]:
+    l_ent, l_clr, l_ok = left
+    r_ent, r_clr, r_ok = right
+    merged: dict[str, object] = {}
+    conflict = l_clr or r_clr or not (l_ok and r_ok)
+    for key in l_ent.keys() | r_ent.keys():
+        lv, rv = l_ent.get(key), r_ent.get(key)
+        same = (
+            key in l_ent
+            and key in r_ent
+            and (source[lv.start_byte : lv.end_byte].strip() if lv is not None else None)
+            == (source[rv.start_byte : rv.end_byte].strip() if rv is not None else None)
+        )
+        if same:
+            merged[key] = lv
+        else:
+            conflict = True
+    return merged, conflict, not conflict
+
+
+def _merge_dynamic_arr_branches(
+    left: tuple[list[tuple[str, object]], bool, bool],
+    right: tuple[list[tuple[str, object]], bool, bool],
+    source: bytes,
+) -> tuple[list[tuple[str, object]], bool, bool]:
+    l_ent, l_blk, l_ok = left
+    r_ent, r_blk, r_ok = right
+    if l_blk or r_blk or not (l_ok and r_ok):
+        return [], True, False
+    l_sig = [(k, source[v.start_byte : v.end_byte].strip() if v is not None else None) for k, v in l_ent]
+    r_sig = [(k, source[v.start_byte : v.end_byte].strip() if v is not None else None) for k, v in r_ent]
+    return (list(l_ent), False, True) if l_sig == r_sig else ([], True, False)
+
+
 class _TargetedAliasStream:
     """Streams bundler alias entries matching a small set of unresolved specifiers."""
 
@@ -50,125 +121,278 @@ class _TargetedAliasStream:
         self.matched: list[tuple[str, object]] = []
         self.complete = True
         self._container_steps = 0
-        self._seen_containers: set[tuple[int, int]] = set()
+        self._active: set[tuple[int, int]] = set()
+        self._obj_memo: dict[tuple[int, int], tuple[dict[str, object], bool, bool]] = {}
+        self._arr_memo: dict[tuple[int, int], tuple[list[tuple[str, object]], bool, bool]] = {}
+        self._seen_chain_calls: set[int] = set()
 
-    def _record_if_wanted(self, find: str | None, val_node) -> None:
-        if find is None:
-            self.complete = False
-            return
-        if _norm_find(find) in self.wanted:
-            self.matched.append((find, val_node))
+    def _collect_set_chain(self, node) -> list[tuple[object, object]]:
+        chain: list[tuple[object, object]] = []
+        curr, owner = node, None
+        while curr is not None and curr.type == "call_expression":
+            owner, method = _member_prop(self.reader, curr.child_by_field_name("function"))
+            args = call_arguments(curr)
+            if method != "set" or len(args) != 2:
+                return []
+            self._seen_chain_calls.add(curr.id)
+            chain.append((args[0], args[1]))
+            curr = owner
+        return chain if chain and _member_prop(self.reader, owner)[1] == "alias" else []
 
     def _scan_chained_set(self, node) -> None:
-        owner, method = _member_prop(self.reader, node.child_by_field_name("function"))
-        args = call_arguments(node)
-        if method != "set" or len(args) != 2:
+        if node.id in self._seen_chain_calls:
             return
-        while owner is not None and owner.type == "call_expression":
-            owner, _ = _member_prop(self.reader, owner.child_by_field_name("function"))
-        if _member_prop(self.reader, owner)[1] == "alias":
-            self._record_if_wanted(string_value(self.reader.source, args[0]), args[1])
+        chain = self._collect_set_chain(node)
+        if not chain:
+            return
+        entries: dict[str, object] = {}
+        for key_arg, val_arg in reversed(chain):
+            find = string_value(self.reader.source, key_arg)
+            if find is None:
+                entries.clear()
+                self.complete = False
+            elif _norm_find(find) in self.wanted:
+                entries[find] = val_arg
+        self.matched.extend(entries.items())
 
-    def _stream_object(self, node, depth: int, stack: list) -> None:
+    def _eval_cached(self, raw_node, depth: int, *, memo: dict, empty, copy_fn, dispatch):
+        if raw_node is None:
+            return copy_fn(empty), False, True
+        if depth > _MAX_DEPTH:
+            return copy_fn(empty), True, False
+        node = self.reader._unwrap(raw_node)
+        if node is None:
+            return copy_fn(empty), False, True
+        key = (node.start_byte, node.end_byte)
+        if key in memo:
+            ent, flag, ok = memo[key]
+            return copy_fn(ent), flag, ok
+        if key in self._active or self._container_steps >= _MAX_ALIAS_EXPANSION_STEPS:
+            return copy_fn(empty), True, False
+        self._container_steps += 1
+        self._active.add(key)
+        try:
+            ent, flag, ok = dispatch(node, depth)
+        finally:
+            self._active.discard(key)
+        if self._container_steps < _MAX_ALIAS_EXPANSION_STEPS:
+            memo[key] = (copy_fn(ent), flag, ok)
+        return ent, flag, ok
+
+    def _eval_ternary(self, node, depth: int, *, eval_fn, merge_fn):
+        cond = static_bool_condition(node.child_by_field_name("condition"), self.reader.source)
+        if cond is not None:
+            branch = node.child_by_field_name("consequence" if cond else "alternative")
+            return eval_fn(branch, depth + 1)
+        left = eval_fn(node.child_by_field_name("consequence"), depth + 1)
+        right = eval_fn(node.child_by_field_name("alternative"), depth + 1)
+        return merge_fn(left, right, self.reader.source)
+
+    def _step_obj_pair(self, child, entries: dict[str, object]) -> tuple[bool, bool]:
+        find = _obj_key_name(self.reader.source, child.child_by_field_name("key"))
+        if find is None:
+            entries.clear()
+            return True, False
+        if _norm_find(find) in self.wanted:
+            entries[find] = child.child_by_field_name("value")
+        return False, True
+
+    def _step_obj_child(self, child, depth: int, entries: dict[str, object]) -> tuple[bool, bool]:
+        kind = child.type
+        if kind == "comment":
+            return False, True
+        if kind == "pair":
+            return self._step_obj_pair(child, entries)
+        if kind == "shorthand_property_identifier":
+            find = self.reader.text(child)
+            if _norm_find(find) in self.wanted:
+                entries[find] = child
+            return False, True
+        if kind == "spread_element":
+            inner = next((c for c in child.named_children if c.type != "comment"), None)
+            s_ent, s_clr, s_ok = self._eval_obj_node(inner, depth + 1)
+            if s_clr:
+                entries.clear()
+            entries.update(s_ent)
+            return s_clr, s_ok
+        entries.clear()
+        return True, False
+
+    def _eval_obj_literal(self, node, depth: int) -> tuple[dict[str, object], bool, bool]:
+        entries: dict[str, object] = {}
+        cleared, complete = False, True
         for child in node.named_children:
-            if child.type == "comment":
-                continue
-            if child.type == "spread_element":
-                stack.append((next(iter(child.named_children), None), depth + 1))
-            elif child.type == "pair":
-                find = key_name(self.reader.source, child.child_by_field_name("key"))
-                self._record_if_wanted(find, child.child_by_field_name("value"))
-            elif child.type == "shorthand_property_identifier":
-                self._record_if_wanted(self.reader.text(child), child)
-            else:
-                self.complete = False
+            c_clr, c_ok = self._step_obj_child(child, depth, entries)
+            cleared |= c_clr
+            complete &= c_ok
+        return entries, cleared, complete
 
-    def _stream_array_obj(self, obj_node) -> None:
-        fields: dict[str | None, object] = {}
-        for child in obj_node.named_children:
-            if child.type == "comment":
-                continue
-            if child.type != "pair":
-                self.complete = False
-                return
-            fields[key_name(self.reader.source, child.child_by_field_name("key"))] = (
-                child.child_by_field_name("value")
-            )
-        find = string_value(self.reader.source, fields.get("find"))
-        self._record_if_wanted(find, fields.get("replacement"))
-
-    def _stream_array(self, node, depth: int, stack: list) -> None:
-        for child in node.named_children:
-            if child.type == "comment":
-                continue
-            if child.type == "spread_element":
-                stack.append((next(iter(child.named_children), None), depth + 1))
-                continue
-            unwrapped = self.reader._unwrap(child)
-            if unwrapped is not None and unwrapped.type == "object":
-                self._stream_array_obj(unwrapped)
-            else:
-                self.complete = False
-
-    def _stream_call(self, node, depth: int, stack: list) -> None:
+    def _eval_obj_call(self, node, depth: int) -> tuple[dict[str, object], bool, bool]:
         callee = node.child_by_field_name("function")
-        if callee is None or self.reader.text(callee).replace(" ", "") not in {
-            "Object.assign",
-            "mergeConfig",
-        }:
-            self.complete = False
-            return
-        for arg in reversed(call_arguments(node)):
-            stack.append((arg, depth + 1))
+        if callee is None or self.reader.text(callee).replace(" ", "") not in {"Object.assign", "mergeConfig"}:
+            return {}, True, False
+        entries: dict[str, object] = {}
+        cleared, complete = False, True
+        for arg in call_arguments(node):
+            a_ent, a_clr, a_ok = self._eval_obj_node(arg, depth + 1)
+            if a_clr:
+                entries.clear()
+                cleared = True
+            entries.update(a_ent)
+            complete &= a_ok
+        return entries, cleared, complete
 
-    def _stream_container_step(self, node, depth: int, stack: list) -> None:
+    def _dispatch_obj_node(self, node, depth: int) -> tuple[dict[str, object], bool, bool]:
         kind = node.type
         if kind == "identifier":
             target = self.reader.value_of(self.reader.text(node))
-            if target is None:
-                self.complete = False
-            else:
-                stack.append((target, depth + 1))
-        elif kind == "object":
-            self._stream_object(node, depth, stack)
-        elif kind == "array":
-            self._stream_array(node, depth, stack)
-        elif kind == "ternary_expression":
-            stack.append((node.child_by_field_name("alternative"), depth + 1))
-            stack.append((node.child_by_field_name("consequence"), depth + 1))
-        elif kind in _FUNCTIONS:
+            return ({}, True, False) if target is None else self._eval_obj_node(target, depth + 1)
+        if kind == "object":
+            return self._eval_obj_literal(node, depth)
+        if kind == "call_expression":
+            return self._eval_obj_call(node, depth)
+        if kind == "ternary_expression":
+            return self._eval_ternary(
+                node, depth, eval_fn=self._eval_obj_node, merge_fn=_merge_dynamic_obj_branches
+            )
+        if kind in _FUNCTIONS:
             result = _single_result(node)
-            if result is None:
-                self.complete = False
+            return ({}, True, False) if result is None else self._eval_obj_node(result, depth + 1)
+        return {}, True, False
+
+    def _eval_obj_node(self, raw_node, depth: int) -> tuple[dict[str, object], bool, bool]:
+        return self._eval_cached(
+            raw_node, depth, memo=self._obj_memo, empty={}, copy_fn=dict, dispatch=self._dispatch_obj_node
+        )
+
+    def _parse_array_obj(self, obj_node) -> tuple[tuple[str, object] | None, bool]:
+        fields: dict[str, object] = {}
+        for child in obj_node.named_children:
+            if child.type == "comment":
+                continue
+            if child.type == "pair":
+                key = _obj_key_name(self.reader.source, child.child_by_field_name("key"))
+                if key is None:
+                    return None, False
+                fields[key] = child.child_by_field_name("value")
+            elif child.type == "shorthand_property_identifier":
+                fields[self.reader.text(child)] = child
             else:
-                stack.append((result, depth + 1))
-        elif kind == "call_expression":
-            self._stream_call(node, depth, stack)
+                return None, False
+        find = string_value(self.reader.source, fields.get("find"))
+        if find is None:
+            return None, False
+        return ((find, fields.get("replacement")), True) if _norm_find(find) in self.wanted else (None, True)
+
+    def _step_arr_obj(self, child, blocked: bool, entries: list) -> tuple[bool, bool]:
+        unwrapped = self.reader._unwrap(child)
+        if unwrapped is None or unwrapped.type != "object":
+            return True, False
+        entry, entry_ok = self._parse_array_obj(unwrapped)
+        if not entry_ok:
+            return True, False
+        if entry is not None and not blocked:
+            entries.append(entry)
+        return blocked, True
+
+    def _step_arr_child(self, child, depth: int, blocked: bool, entries: list) -> tuple[bool, bool]:
+        if child.type == "comment":
+            return blocked, True
+        if child.type == "spread_element":
+            inner = next((c for c in child.named_children if c.type != "comment"), None)
+            s_ent, s_blk, s_ok = self._eval_arr_node(inner, depth + 1)
+            if not blocked:
+                entries.extend(s_ent)
+            return blocked or s_blk, s_ok
+        return self._step_arr_obj(child, blocked, entries)
+
+    def _eval_arr_literal(self, node, depth: int) -> tuple[list[tuple[str, object]], bool, bool]:
+        entries: list[tuple[str, object]] = []
+        blocked, complete = False, True
+        for child in node.named_children:
+            blocked, c_ok = self._step_arr_child(child, depth, blocked, entries)
+            complete &= c_ok
+        return entries, blocked, complete
+
+    def _dispatch_arr_node(self, node, depth: int) -> tuple[list[tuple[str, object]], bool, bool]:
+        kind = node.type
+        if kind == "identifier":
+            target = self.reader.value_of(self.reader.text(node))
+            return ([], True, False) if target is None else self._eval_arr_node(target, depth + 1)
+        if kind == "array":
+            return self._eval_arr_literal(node, depth)
+        if kind == "ternary_expression":
+            return self._eval_ternary(
+                node, depth, eval_fn=self._eval_arr_node, merge_fn=_merge_dynamic_arr_branches
+            )
+        if kind in _FUNCTIONS:
+            result = _single_result(node)
+            return ([], True, False) if result is None else self._eval_arr_node(result, depth + 1)
+        return [], True, False
+
+    def _eval_arr_node(self, raw_node, depth: int) -> tuple[list[tuple[str, object]], bool, bool]:
+        return self._eval_cached(
+            raw_node, depth, memo=self._arr_memo, empty=[], copy_fn=list, dispatch=self._dispatch_arr_node
+        )
+
+    def _step_root_kind(self, node) -> tuple[str, object]:
+        kind = node.type
+        if kind in {"object", "call_expression"}:
+            return "obj", node
+        if kind == "array":
+            return "arr", node
+        if kind == "identifier":
+            nxt = self.reader.value_of(self.reader.text(node))
+            return ("next", nxt) if nxt is not None else ("opaque", None)
+        if kind in _FUNCTIONS:
+            nxt = _single_result(node)
+            return ("next", nxt) if nxt is not None else ("opaque", None)
+        if kind == "ternary_expression":
+            cond = static_bool_condition(node.child_by_field_name("condition"), self.reader.source)
+            if cond is None:
+                return "ternary", node
+            return "next", node.child_by_field_name("consequence" if cond else "alternative")
+        return "opaque", None
+
+    def _resolve_root_kind(self, raw_node) -> tuple[str | None, object]:
+        seen: set[tuple[int, int]] = set()
+        curr = raw_node
+        for _ in range(_MAX_DEPTH + 1):
+            node = self.reader._unwrap(curr)
+            if node is None:
+                return None, None
+            key = (node.start_byte, node.end_byte)
+            if key in seen:
+                return "opaque", None
+            seen.add(key)
+            tag, target = self._step_root_kind(node)
+            if tag != "next":
+                return tag, target
+            curr = target
+        return "opaque", None
+
+    def _stream_container(self, root_node) -> None:
+        kind, target = self._resolve_root_kind(root_node)
+        if kind is None:
+            return
+        if kind == "ternary":
+            lk, _ = self._resolve_root_kind(target.child_by_field_name("consequence"))
+            rk, _ = self._resolve_root_kind(target.child_by_field_name("alternative"))
+            kind = lk if lk == rk and lk in {"obj", "arr"} else "opaque"
+        if kind == "obj":
+            ent, _clr, ok = self._eval_obj_node(target, 0)
+            self.matched.extend(ent.items())
+            self.complete &= ok
+        elif kind == "arr":
+            ent, _blk, ok = self._eval_arr_node(target, 0)
+            self.matched.extend(ent)
+            self.complete &= ok
         else:
             self.complete = False
 
-    def _stream_container(self, root_node) -> None:
-        stack: list[tuple[object, int]] = [(root_node, 0)]
-        while stack:
-            raw_node, depth = stack.pop()
-            if raw_node is None:
-                continue
-            if depth > _MAX_DEPTH or self._container_steps >= _MAX_ALIAS_EXPANSION_STEPS:
-                self.complete = False
-                return
-            node = self.reader._unwrap(raw_node)
-            if node is None:
-                continue
-            key = (node.start_byte, node.end_byte)
-            if key in self._seen_containers:
-                continue
-            self._seen_containers.add(key)
-            self._container_steps += 1
-            self._stream_container_step(node, depth, stack)
-
     def _visit_top_node(self, node) -> bool:
         if node.type == "pair":
-            key = key_name(self.reader.source, node.child_by_field_name("key"))
+            key = _obj_key_name(self.reader.source, node.child_by_field_name("key"))
             if key == "define":
                 return False
             if key == "alias":
@@ -196,7 +420,7 @@ class _TargetedAliasStream:
             if node.type in _SKIP_SCAN_TYPES:
                 continue
             if self._visit_top_node(node):
-                pending.extend(reversed(node.named_children))
+                pending.extend(reversed(_live_scan_children(self.reader.source, node)))
         return self.matched, self.complete
 
 
@@ -208,7 +432,7 @@ def _eval_targeted_matches(
     aliases = []
     complete = True
     for find, val_node in matched:
-        val = reader.evaluate(val_node)
+        val = reader.evaluate(_unwrap_const_ternary(reader, val_node))
         if val is None:
             complete = False
             continue
@@ -239,6 +463,35 @@ def _scan_config_file_targeted(
     matched, stream_complete = _TargetedAliasStream(reader, wanted).scan(tree.root_node)
     aliases, eval_complete = _eval_targeted_matches(reader, matched, directory)
     return aliases, stream_complete and eval_complete
+
+
+class _AliasIndex:
+    """Exact and prefix index over resolved ``Alias`` objects preserving priority order."""
+
+    def __init__(self, aliases: list) -> None:
+        self._exact: dict[str, list[tuple[int, object]]] = {}
+        self._prefix: dict[str, list[tuple[int, object]]] = {}
+        for idx, alias in enumerate(aliases):
+            self._exact.setdefault(alias.find, []).append((idx, alias))
+            if not alias.exact:
+                self._prefix.setdefault(alias.find, []).append((idx, alias))
+
+    def candidates(self, spec: str) -> list:
+        buckets: list[list[tuple[int, object]]] = []
+        if (exact := self._exact.get(spec)) is not None:
+            buckets.append(exact)
+        slash = spec.find("/")
+        while slash != -1:
+            if (pref := self._prefix.get(spec[:slash])) is not None:
+                buckets.append(pref)
+            slash = spec.find("/", slash + 1)
+        if not buckets:
+            return []
+        if len(buckets) == 1:
+            return [alias for _, alias in buckets[0]]
+        merged = [item for bucket in buckets for item in bucket]
+        merged.sort(key=lambda item: item[0])
+        return [alias for _, alias in merged]
 
 
 def _resolve_spec_via_aliases(spec: str, aliases: list, project_root: str) -> str | None:
@@ -289,9 +542,15 @@ def resolve_targeted_bundler_aliases(
         )
         aliases.extend(file_aliases)
         complete &= file_complete
+    alias_index = _AliasIndex(aliases)
     resolved_by_spec = {
         spec: resolved
         for spec in specs
-        if (resolved := _resolve_spec_via_aliases(spec, aliases, project_root)) is not None
+        if (
+            resolved := _resolve_spec_via_aliases(
+                spec, alias_index.candidates(spec), project_root
+            )
+        )
+        is not None
     }
     return resolved_by_spec, complete

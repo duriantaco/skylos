@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import defaultdict
 import posixpath
 import re
+from urllib.parse import unquote
 
 from skylos.core.js_ast import call_arguments
 
@@ -12,6 +13,7 @@ from .require_provenance_ast import (
     BindingInfo,
     BindingKey,
     RequireScopeCollector,
+    ident_text,
     resolve_scope_name,
     static_prop,
     unwrap_expr,
@@ -19,8 +21,6 @@ from .require_provenance_ast import (
 from .url_scope_timing import file_base_dir
 
 _URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
-_URL_PASSTHROUGH_FNS = frozenset({"pathToFileURL", "fileURLToPath", "String"})
-_PATH_JOIN_FNS = frozenset({"join", "resolve"})
 _MAX_BASE_DEPTH = 16
 
 
@@ -54,44 +54,46 @@ def _abs_path_to_rel_dir(core, abs_path: str) -> str | None:
         return None
 
 
+def _has_encoded_slash(raw: str) -> bool:
+    low = raw.lower()
+    return "%2f" in low or "%5c" in low
+
+
+def _decode_file_url_path(cleaned: str) -> str | None:
+    rest = cleaned[len("file://") :]
+    if rest.startswith("localhost/"):
+        rest = rest[len("localhost") :]
+    if not rest.startswith("/") or _has_encoded_slash(rest):
+        return None
+    return unquote(rest)
+
+
 def _file_url_or_abs_to_rel_dir(core, raw: str) -> str | None:
     cleaned = _clean_url_path(raw)
     if cleaned.startswith("file://"):
-        return _abs_path_to_rel_dir(core, cleaned[len("file://") :])
+        decoded = _decode_file_url_path(cleaned)
+        return _abs_path_to_rel_dir(core, decoded) if decoded is not None else None
     if cleaned.startswith("/"):
         return _abs_path_to_rel_dir(core, cleaned)
     return None
 
 
-def _is_dirname_expr(core, node) -> bool:
-    expr = unwrap_expr(node)
-    if expr is None:
-        return False
-    if expr.type == "identifier":
-        return core._get_text(expr) == "__dirname"
-    if expr.type == "member_expression":
-        obj = expr.child_by_field_name("object")
-        prop = expr.child_by_field_name("property")
-        return (
-            obj is not None
-            and prop is not None
-            and obj.type == "meta_property"
-            and core._get_text(obj) == "import.meta"
-            and core._get_text(prop) == "dirname"
-        )
-    return False
+def _url_spec_to_rel_dir(core, spec: str) -> str | None:
+    cleaned = _clean_url_path(spec)
+    if not cleaned or _has_encoded_slash(cleaned):
+        return None
+    if cleaned.startswith("file://"):
+        return _file_url_or_abs_to_rel_dir(core, cleaned)
+    decoded = unquote(cleaned)
+    if decoded.startswith("/"):
+        return _abs_path_to_rel_dir(core, decoded)
+    if _URL_SCHEME_RE.match(decoded):
+        return None
+    return _dir_from_relative_target(".", decoded)
 
 
-def _is_current_file_meta(core, expr) -> bool:
-    obj = expr.child_by_field_name("object")
-    prop = expr.child_by_field_name("property")
-    return (
-        obj is not None
-        and prop is not None
-        and obj.type == "meta_property"
-        and core._get_text(obj) == "import.meta"
-        and core._get_text(prop) in {"url", "filename"}
-    )
+def _single(val: str | None) -> tuple[str, ...]:
+    return (val,) if val is not None else ()
 
 
 def _dir_from_relative_target(parent_dir: str, rel_target: str) -> str:
@@ -102,165 +104,248 @@ def _dir_from_relative_target(parent_dir: str, rel_target: str) -> str:
     return posixpath.normpath(posixpath.dirname(joined))
 
 
-def _extract_new_url_base(
-    core, expr, collector: RequireScopeCollector, seen: frozenset[BindingKey], depth: int
-) -> str | None:
-    if not core._is_url_constructor(expr.child_by_field_name("constructor")):
-        return None
-    args = call_arguments(expr.child_by_field_name("arguments"))
-    if len(args) == 1:
-        return _extract_base(core, args[0], collector, seen, depth + 1)
-    if len(args) != 2:
-        return None
-    raw = core._static_string_literal(unwrap_expr(args[0]))
-    if not raw:
-        return None
-    cleaned = _clean_url_path(raw)
-    if not cleaned:
-        return None
-    if cleaned.startswith("file://") or cleaned.startswith("/"):
-        return _file_url_or_abs_to_rel_dir(core, cleaned)
-    if _URL_SCHEME_RE.match(cleaned):
-        return None
-    parent_dir = _extract_base(core, args[1], collector, seen, depth + 1)
-    if parent_dir is None:
-        return None
-    return _dir_from_relative_target(parent_dir, cleaned)
+class _BaseDirExtractor:
+    """Resolve ``createRequire(base)`` arguments to relative directory candidates."""
 
+    def __init__(self, core, collector: RequireScopeCollector, helpers) -> None:
+        self.core = core
+        self.c = collector
+        self.helpers = helpers
 
-def _extract_path_join_base(core, args: list) -> str | None:
-    if len(args) < 2 or not _is_dirname_expr(core, args[0]):
-        return None
-    parts: list[str] = []
-    for arg in args[1:]:
-        piece = core._static_string_literal(unwrap_expr(arg))
-        if piece is None:
+    def _is_dirname_expr(self, node) -> bool:
+        expr = unwrap_expr(node)
+        if expr is None:
+            return False
+        if expr.type == "identifier":
+            return (
+                self.core._get_text(expr) == "__dirname"
+                and resolve_scope_name(self.c.node_scopes.get(expr.id), "__dirname") is None
+            )
+        if expr.type == "member_expression":
+            obj = expr.child_by_field_name("object")
+            prop = expr.child_by_field_name("property")
+            return (
+                obj is not None
+                and prop is not None
+                and obj.type == "meta_property"
+                and self.core._get_text(obj) == "import.meta"
+                and self.core._get_text(prop) == "dirname"
+            )
+        return False
+
+    def _is_current_file_meta(self, expr) -> bool:
+        obj = expr.child_by_field_name("object")
+        prop = expr.child_by_field_name("property")
+        return (
+            obj is not None
+            and prop is not None
+            and obj.type == "meta_property"
+            and self.core._get_text(obj) == "import.meta"
+            and self.core._get_text(prop) in {"url", "filename"}
+        )
+
+    def _is_unshadowed_url_ctor(self, ctor) -> bool:
+        if not self.core._is_url_constructor(ctor):
+            return False
+        if ctor.type == "identifier":
+            return resolve_scope_name(self.c.node_scopes.get(ctor.id), "URL") is None
+        return True
+
+    def _extract_two_arg_url(
+        self, args: list, seen: frozenset[BindingKey], depth: int
+    ) -> tuple[str, ...]:
+        raw = self.core._static_string_literal(unwrap_expr(args[0]))
+        cleaned = _clean_url_path(raw) if raw else ""
+        if not cleaned or _has_encoded_slash(cleaned):
+            return ()
+        if cleaned.startswith("file://"):
+            return _single(_file_url_or_abs_to_rel_dir(self.core, cleaned))
+        if cleaned.startswith("/"):
+            return _single(_abs_path_to_rel_dir(self.core, unquote(cleaned)))
+        if _URL_SCHEME_RE.match(cleaned):
+            return ()
+        decoded = unquote(cleaned)
+        parents = self.extract(args[1], seen, depth + 1)
+        return tuple(dict.fromkeys(_dir_from_relative_target(p, decoded) for p in parents))
+
+    def _extract_new_url(self, expr, seen: frozenset[BindingKey], depth: int) -> tuple[str, ...]:
+        ctor = unwrap_expr(expr.child_by_field_name("constructor"))
+        if not self._is_unshadowed_url_ctor(ctor):
+            return ()
+        args = call_arguments(expr.child_by_field_name("arguments"))
+        if len(args) == 1:
+            return self.extract(args[0], seen, depth + 1)
+        if len(args) == 2:
+            return self._extract_two_arg_url(args, seen, depth)
+        return ()
+
+    def _resolve_abs_path_parts(self, parts: list[str]) -> str | None:
+        last_abs = -1
+        for idx, piece in enumerate(parts):
+            if piece.startswith("/"):
+                last_abs = idx
+        if last_abs < 0:
             return None
-        parts.append(piece.replace("\\", "/"))
-    if not parts:
-        return None
-    trailing = parts[-1].endswith("/")
-    joined = posixpath.join(".", *(p.lstrip("/") for p in parts if p))
-    if trailing and not joined.endswith("/"):
-        joined += "/"
-    return posixpath.normpath(posixpath.dirname(joined))
+        tail = parts[last_abs:]
+        trailing = tail[-1].endswith("/")
+        joined = posixpath.join(tail[0], *(p.lstrip("/") for p in tail[1:] if p))
+        if trailing and not joined.endswith("/"):
+            joined += "/"
+        return _abs_path_to_rel_dir(self.core, joined)
+
+    def _static_path_parts(self, args: list) -> list[str] | None:
+        parts: list[str] = []
+        for arg in args:
+            piece = self.core._static_string_literal(unwrap_expr(arg))
+            if piece is None:
+                return None
+            parts.append(piece.replace("\\", "/"))
+        return parts or None
+
+    def _extract_path_join(self, args: list, *, is_resolve: bool = False) -> str | None:
+        if len(args) < 2 or not self._is_dirname_expr(args[0]):
+            return None
+        parts = self._static_path_parts(args[1:])
+        if parts is None:
+            return None
+        if is_resolve and (abs_rel := self._resolve_abs_path_parts(parts)) is not None:
+            return abs_rel
+        trailing = parts[-1].endswith("/")
+        joined = posixpath.join(".", *(p.lstrip("/") for p in parts if p))
+        if trailing and not joined.endswith("/"):
+            joined += "/"
+        return posixpath.normpath(posixpath.dirname(joined))
+
+    def _extract_call(self, expr, seen: frozenset[BindingKey], depth: int) -> tuple[str, ...]:
+        fn = unwrap_expr(expr.child_by_field_name("function"))
+        args = call_arguments(expr.child_by_field_name("arguments"))
+        if fn is None:
+            return ()
+        if self.core._is_zero_arg_to_string(fn, args):
+            return self.extract(fn.child_by_field_name("object"), seen, depth + 1)
+        if self.helpers is None:
+            return ()
+        if len(args) == 1 and self.helpers.is_proven_url_passthrough(fn, expr):
+            return self.extract(args[0], seen, depth + 1)
+        if (path_fn := self.helpers.expr_path_fn_kind(fn)) is not None:
+            return _single(self._extract_path_join(args, is_resolve=(path_fn == "resolve")))
+        return ()
+
+    def _extract_binary(self, expr) -> str | None:
+        op = expr.child_by_field_name("operator")
+        if op is None or self.core._get_text(op) != "+":
+            return None
+        left = expr.child_by_field_name("left")
+        right = self.core._static_string_literal(unwrap_expr(expr.child_by_field_name("right")))
+        if right is None or not self._is_dirname_expr(left):
+            return None
+        cleaned = right.replace("\\", "/")
+        if not cleaned.startswith("/"):
+            return None
+        rel = cleaned.lstrip("/")
+        return "." if not rel else _dir_from_relative_target(".", rel)
+
+    def _extract_template(self, expr) -> str | None:
+        subs = [c for c in expr.named_children if c.type == "template_substitution"]
+        if len(subs) != 1:
+            return None
+        sub = subs[0]
+        if self.core.source[expr.start_byte + 1 : sub.start_byte]:
+            return None
+        if not self._is_dirname_expr(next(iter(sub.named_children), None)):
+            return None
+        tail = (
+            self.core.source[sub.end_byte : expr.end_byte - 1]
+            .decode("utf-8", "replace")
+            .replace("\\", "/")
+        )
+        if not tail.startswith("/"):
+            return None
+        rel = tail.lstrip("/")
+        return "." if not rel else _dir_from_relative_target(".", rel)
+
+    def _extract_url_binding(self, expr) -> tuple[bool, tuple[str, ...]]:
+        url_ctx = self.core._get_url_binding_context()
+        bound = url_ctx._resolve_binding(expr)
+        if bound is None:
+            return False, ()
+        root = bound.root_binding()
+        if root.resolved_all:
+            resolved = url_ctx.eval_expr_all(expr, allow_href=True, snapshot=True)
+            dirs = [
+                d for _, spec in resolved if (d := _url_spec_to_rel_dir(self.core, spec)) is not None
+            ]
+            return True, tuple(dict.fromkeys(dirs))
+        if root.mutated:
+            return True, ()
+        return False, ()
+
+    def _extract_ident(self, expr, seen: frozenset[BindingKey], depth: int) -> tuple[str, ...]:
+        handled, url_dirs = self._extract_url_binding(expr)
+        if handled:
+            return url_dirs
+        name = ident_text(self.core, expr)
+        key = resolve_scope_name(self.c.node_scopes.get(expr.id), name)
+        if key is None:
+            if name == "__filename":
+                return (".",)
+            return ("..",) if name == "__dirname" else ()
+        if key in seen:
+            return ()
+        info = self.c.bindings.get(key)
+        if info is None or info.reassigned or info.kind != "var" or info.init_expr is None:
+            return ()
+        return self.extract(info.init_expr, seen | {key}, depth + 1)
+
+    def _extract_member(self, expr, seen: frozenset[BindingKey], depth: int) -> tuple[str, ...]:
+        if self._is_current_file_meta(expr):
+            return (".",)
+        if self._is_dirname_expr(expr):
+            return ("..",)
+        if static_prop(self.core, expr) in {"href", "pathname"}:
+            return self.extract(expr.child_by_field_name("object"), seen, depth + 1)
+        return ()
+
+    def extract(self, node, seen: frozenset[BindingKey], depth: int) -> tuple[str, ...]:
+        if depth > _MAX_BASE_DEPTH:
+            return ()
+        expr = unwrap_expr(node)
+        if expr is None:
+            return ()
+        if (lit := self.core._static_string_literal(expr)) is not None:
+            return _single(_file_url_or_abs_to_rel_dir(self.core, lit))
+        etype = expr.type
+        if etype == "identifier":
+            return self._extract_ident(expr, seen, depth)
+        if etype in {"member_expression", "subscript_expression"}:
+            return self._extract_member(expr, seen, depth)
+        if etype == "new_expression":
+            return self._extract_new_url(expr, seen, depth)
+        if etype == "call_expression":
+            return self._extract_call(expr, seen, depth)
+        if etype == "binary_expression":
+            return _single(self._extract_binary(expr))
+        if etype == "template_string":
+            return _single(self._extract_template(expr))
+        return ()
 
 
-def _extract_call_base(
-    core, expr, collector: RequireScopeCollector, seen: frozenset[BindingKey], depth: int
-) -> str | None:
-    fn = unwrap_expr(expr.child_by_field_name("function"))
-    args = call_arguments(expr.child_by_field_name("arguments"))
-    if fn is None:
-        return None
-    if core._is_zero_arg_to_string(fn, args):
-        return _extract_base(core, fn.child_by_field_name("object"), collector, seen, depth + 1)
-    fn_name = core._get_text(fn) if fn.type == "identifier" else static_prop(core, fn)
-    if len(args) == 1 and fn_name in _URL_PASSTHROUGH_FNS:
-        return _extract_base(core, args[0], collector, seen, depth + 1)
-    if fn_name in _PATH_JOIN_FNS:
-        return _extract_path_join_base(core, args)
-    return None
-
-
-def _extract_binary_base(core, expr) -> str | None:
-    op = expr.child_by_field_name("operator")
-    if op is None or core._get_text(op) != "+":
-        return None
-    left = expr.child_by_field_name("left")
-    right = core._static_string_literal(unwrap_expr(expr.child_by_field_name("right")))
-    if right is None or not _is_dirname_expr(core, left):
-        return None
-    cleaned = right.replace("\\", "/")
-    if not cleaned.startswith("/"):
-        return None
-    rel = cleaned.lstrip("/")
-    if not rel:
-        return "."
-    return _dir_from_relative_target(".", rel)
-
-
-def _extract_template_base(core, expr) -> str | None:
-    subs = [c for c in expr.named_children if c.type == "template_substitution"]
-    if len(subs) != 1:
-        return None
-    sub = subs[0]
-    prefix = core.source[expr.start_byte + 1 : sub.start_byte].decode("utf-8", "replace")
-    if prefix:
-        return None
-    inner = next(iter(sub.named_children), None)
-    if not _is_dirname_expr(core, inner):
-        return None
-    tail = core.source[sub.end_byte : expr.end_byte - 1].decode("utf-8", "replace").replace("\\", "/")
-    if not tail.startswith("/"):
-        return None
-    rel = tail.lstrip("/")
-    return "." if not rel else _dir_from_relative_target(".", rel)
-
-
-def _extract_ident_base(
-    core, expr, collector: RequireScopeCollector, seen: frozenset[BindingKey], depth: int
-) -> str | None:
-    name = core._get_text(expr)
-    if name == "__filename":
-        return "."
-    if name == "__dirname":
-        return ".."
-    key = resolve_scope_name(collector.node_scopes.get(expr.id), name)
-    if key is None or key in seen:
-        return None
-    info = collector.bindings.get(key)
-    if info is None or info.reassigned or info.kind != "var" or info.init_expr is None:
-        return None
-    return _extract_base(core, info.init_expr, collector, seen | {key}, depth + 1)
-
-
-def _extract_member_base(
-    core, expr, collector: RequireScopeCollector, seen: frozenset[BindingKey], depth: int
-) -> str | None:
-    if _is_current_file_meta(core, expr):
-        return "."
-    if _is_dirname_expr(core, expr):
-        return ".."
-    if static_prop(core, expr) in {"href", "pathname"}:
-        return _extract_base(core, expr.child_by_field_name("object"), collector, seen, depth + 1)
-    return None
-
-
-def _extract_base(
-    core, node, collector: RequireScopeCollector, seen: frozenset[BindingKey], depth: int
-) -> str | None:
-    if depth > _MAX_BASE_DEPTH:
-        return None
-    expr = unwrap_expr(node)
-    if expr is None:
-        return None
-    if (lit := core._static_string_literal(expr)) is not None:
-        return _file_url_or_abs_to_rel_dir(core, lit)
-    etype = expr.type
-    if etype == "identifier":
-        return _extract_ident_base(core, expr, collector, seen, depth)
-    if etype in {"member_expression", "subscript_expression"}:
-        return _extract_member_base(core, expr, collector, seen, depth)
-    if etype == "new_expression":
-        return _extract_new_url_base(core, expr, collector, seen, depth)
-    if etype == "call_expression":
-        return _extract_call_base(core, expr, collector, seen, depth)
-    if etype == "binary_expression":
-        return _extract_binary_base(core, expr)
-    if etype == "template_string":
-        return _extract_template_base(core, expr)
-    return None
+def extract_create_require_base_dirs(
+    core, base_arg, collector: RequireScopeCollector, helpers=None
+) -> tuple[str, ...]:
+    """Return candidate resolution directories relative to ``core.file_path``'s directory."""
+    return _BaseDirExtractor(core, collector, helpers).extract(base_arg, frozenset(), 0)
 
 
 def extract_create_require_base_dir(
-    core, base_arg, collector: RequireScopeCollector
+    core, base_arg, collector: RequireScopeCollector, helpers=None
 ) -> str | None:
-    """Return resolution directory relative to ``core.file_path``'s directory, or ``None``."""
-    return _extract_base(core, base_arg, collector, frozenset(), 0)
+    """Return single resolution directory relative to ``core.file_path``'s directory, or ``None``."""
+    dirs = extract_create_require_base_dirs(core, base_arg, collector, helpers)
+    return dirs[0] if len(dirs) == 1 else None
 
 
-def _unwrap_url_base_step(core, expr):
+def _unwrap_url_base_step(core, expr, helpers):
     if expr.type in {"member_expression", "subscript_expression"}:
         if static_prop(core, expr) in {"href", "pathname"}:
             return unwrap_expr(expr.child_by_field_name("object"))
@@ -271,17 +356,12 @@ def _unwrap_url_base_step(core, expr):
     args = call_arguments(expr.child_by_field_name("arguments"))
     if core._is_zero_arg_to_string(fn, args):
         return unwrap_expr(fn.child_by_field_name("object"))
-    fn_name = (
-        core._get_text(fn)
-        if fn is not None and fn.type == "identifier"
-        else (static_prop(core, fn) if fn is not None else None)
-    )
-    if len(args) == 1 and fn_name in _URL_PASSTHROUGH_FNS:
+    if len(args) == 1 and helpers is not None and helpers.is_proven_url_passthrough(fn, expr):
         return unwrap_expr(args[0])
     return None
 
 
-def direct_base_url_node_id(core, base_arg) -> int | None:
+def direct_base_url_node_id(core, base_arg, helpers=None) -> int | None:
     """Return the ``new URL(...)`` node ID if ``base_arg`` directly wraps one."""
     expr = unwrap_expr(base_arg)
     for _ in range(4):
@@ -291,47 +371,8 @@ def direct_base_url_node_id(core, base_arg) -> int | None:
             expr.child_by_field_name("constructor")
         ):
             return expr.id
-        expr = _unwrap_url_base_step(core, expr)
+        expr = _unwrap_url_base_step(core, expr, helpers)
     return None
-
-
-def _bfs_reachable(
-    seeds: set[BindingKey], adj: dict[BindingKey, list[BindingKey]]
-) -> set[BindingKey]:
-    seen = set(seeds)
-    queue = deque(seeds)
-    while queue:
-        curr = queue.popleft()
-        for nxt in adj.get(curr, ()):
-            if nxt not in seen:
-                seen.add(nxt)
-                queue.append(nxt)
-    return seen
-
-
-def _alias_target_key(
-    core, collector: RequireScopeCollector, key: BindingKey, info: BindingInfo
-) -> BindingKey | None:
-    if info.reassigned or info.kind != "var" or info.init_expr is None:
-        return None
-    expr = unwrap_expr(info.init_expr)
-    if expr is None or expr.type != "identifier":
-        return None
-    rhs_key = resolve_scope_name(collector.node_scopes.get(expr.id), core._get_text(expr))
-    return rhs_key if rhs_key is not None and rhs_key != key else None
-
-
-def build_mutated_obj_keys(core, collector: RequireScopeCollector) -> set[BindingKey]:
-    """Compute bindings whose ``createRequire`` property was mutated or aliased to one."""
-    seeds = {k for k, info in collector.bindings.items() if info.prop_mutated}
-    if not seeds:
-        return set()
-    adj: dict[BindingKey, list[BindingKey]] = defaultdict(list)
-    for key, info in collector.bindings.items():
-        if (rhs_key := _alias_target_key(core, collector, key, info)) is not None:
-            adj[key].append(rhs_key)
-            adj[rhs_key].append(key)
-    return _bfs_reachable(seeds, adj)
 
 
 def _expr_dep_keys(core, collector: RequireScopeCollector, expr) -> set[BindingKey]:

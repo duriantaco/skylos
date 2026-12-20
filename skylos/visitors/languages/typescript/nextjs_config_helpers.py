@@ -80,21 +80,75 @@ def _clean_page_ext(source: bytes, child) -> str | None:
     return _clean_ext_str(_cfg_string_literal(source, child))
 
 
+_MAX_ARRAY_INDEX = 1024
+_MAX_ARRAY_INDEX_DIGITS = 7
+_MAX_ECMA_ARRAY_INDEX = 0xFFFFFFFE
+_MAX_ECMA_INDEX_DIGITS = 10
+
+
+def _is_canonical_ascii_index(text: str) -> bool:
+    if not text or not text.isascii() or not text.isdigit():
+        return False
+    return text == "0" or not text.startswith("0")
+
+
 def _cfg_array_index(source: bytes, node) -> int | None:
     expr = _unwrap_cfg(node)
     if expr is None:
         return None
     if expr.type == "number":
         text = node_text(source, expr).replace("_", "")
-        if not text.isdigit():
+        if len(text) > _MAX_ARRAY_INDEX_DIGITS or not _is_canonical_ascii_index(text):
             return None
         idx = int(text)
-        return idx if 0 <= idx <= 1024 else None
+        return idx if 0 <= idx <= _MAX_ARRAY_INDEX else None
     text = _cfg_string_literal(source, expr)
-    if text is not None and (text == "0" or (text.isdigit() and not text.startswith("0"))):
-        idx = int(text)
-        return idx if 0 <= idx <= 1024 else None
-    return None
+    if (
+        text is None
+        or len(text) > _MAX_ARRAY_INDEX_DIGITS
+        or not _is_canonical_ascii_index(text)
+    ):
+        return None
+    idx = int(text)
+    return idx if 0 <= idx <= _MAX_ARRAY_INDEX else None
+
+
+def _is_large_ecma_index(text: str) -> bool:
+    return (
+        len(text) <= _MAX_ECMA_INDEX_DIGITS
+        and _is_canonical_ascii_index(text)
+        and int(text) <= _MAX_ECMA_ARRAY_INDEX
+    )
+
+
+def _classify_subscript_index(source: bytes, idx_node) -> tuple[str, int | None]:
+    if idx_node is None:
+        return "mutating", None
+    if (idx := _cfg_array_index(source, idx_node)) is not None:
+        return "index", idx
+    if (text := _cfg_string_literal(source, idx_node)) is not None:
+        if "\\" in text or text == "length" or _is_large_ecma_index(text):
+            return "mutating", None
+        return "non_index", None
+    if idx_node.type == "number":
+        raw_num = node_text(source, idx_node).replace("_", "")
+        if _is_canonical_ascii_index(raw_num) and not _is_large_ecma_index(raw_num):
+            return "non_index", None
+    return "mutating", None
+
+
+def _classify_array_prop_write(source: bytes, target) -> tuple[str, int | None]:
+    """Classify an array property write as ``'index'``, ``'non_index'``, or ``'mutating'``."""
+    expr = _unwrap_cfg(target)
+    if expr is None:
+        return "mutating", None
+    if expr.type == "member_expression":
+        prop = expr.child_by_field_name("property")
+        name = node_text(source, prop) if prop is not None else None
+        return ("mutating", None) if name in {None, "length"} else ("non_index", None)
+    if expr.type != "subscript_expression":
+        return "mutating", None
+    return _classify_subscript_index(source, _unwrap_cfg(expr.child_by_field_name("index")))
 
 
 def _array_literal_exts(source: bytes, array_node) -> tuple[str, ...] | None:

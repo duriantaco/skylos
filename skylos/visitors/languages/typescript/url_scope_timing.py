@@ -121,6 +121,22 @@ def pathname_to_specifier(
     return _rel_specifier(pathname, base_dir)
 
 
+def normalize_mutated_path(
+    prop: str, op: str, cur_path: str | None, rhs_val: str
+) -> str | None:
+    if op == "+=" and cur_path is None:
+        return None
+    if prop == "pathname":
+        raw = (cur_path + rhs_val) if op == "+=" else rhs_val
+    else:
+        raw_href = (f"file://{cur_path}" + rhs_val) if op == "+=" else rhs_val
+        if not raw_href.startswith("file://"):
+            return None
+        raw = raw_href[len("file://") :]
+    cleaned = raw.split("?", 1)[0].split("#", 1)[0]
+    return posixpath.normpath("/" + cleaned.lstrip("/")) if cleaned else "/"
+
+
 def paths_to_specs(
     paths: list[str], base_dir: str, initial_pathname: str, initial_spec: str
 ) -> list[str]:
@@ -333,3 +349,50 @@ class UrlTimingIndex:
         if nested_fn.type == "function_declaration":
             return ("range", 0)
         return ("range", self._effective_byte_in_fn(nested_fn, root_fn.node_id))
+
+
+class TimelineDepCollector:
+    """Iterative dependency collector for cross-URL timeline evaluation."""
+
+    def __init__(self, ctx, target_root) -> None:
+        self._ctx = ctx
+        self._target_root = target_root
+        self._seen_bindings: set[int] = {id(target_root)}
+        self._seen_keys: set[tuple[int, str]] = set()
+        self.deps: list[tuple[object, str]] = []
+
+    def _record_dep_root(self, dep_root) -> bool:
+        if dep_root is self._target_root or dep_root.reassigned or not dep_root.mutations:
+            return False
+        for kind, spec in dep_root.resolved_all:
+            if kind == "href":
+                continue
+            key = (id(dep_root), spec)
+            if key not in self._seen_keys:
+                self._seen_keys.add(key)
+                self.deps.append((dep_root, spec))
+        return True
+
+    def _visit_ident(self, node, stack: list) -> None:
+        bound = self._ctx._resolve_binding(node)
+        if bound is None or bound.reassigned:
+            return
+        if self._record_dep_root(bound.root_binding()):
+            return
+        if id(bound) in self._seen_bindings or bound.value_node is None:
+            return
+        if bound.kind in {"expr", "destructured_prop"}:
+            self._seen_bindings.add(id(bound))
+            stack.append(bound.value_node)
+
+    def collect(self, roots: list) -> list[tuple[object, str]]:
+        stack = list(roots)
+        while stack:
+            node = stack.pop()
+            if node is None:
+                continue
+            if node.type == "identifier":
+                self._visit_ident(node, stack)
+            else:
+                stack.extend(node.named_children)
+        return self.deps

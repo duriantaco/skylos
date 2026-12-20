@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-from skylos.core.js_ast import call_arguments, first_call_argument
+from skylos.core.js_ast import first_call_argument
+
+from .ts_computed_call_defaults import (
+    _EMPTY_FLOW_CTX,
+    CallbackParamChecker,
+    FlowContext,
+    ident_text,
+)
 
 _CALLABLE_METHODS = frozenset({"call", "apply", "bind"})
 _ESCAPING_VALUE_PARENTS = frozenset(
@@ -67,18 +74,6 @@ _FUNCTION_SCOPES = frozenset(
         "class_static_block",
     }
 )
-_NON_ARROW_FNS = frozenset(
-    {
-        "function_declaration",
-        "function_expression",
-        "generator_function",
-        "generator_function_declaration",
-        "method_definition",
-    }
-)
-_PRIMITIVE_NON_CALLABLES = frozenset(
-    {"null", "undefined", "number", "string", "template_string", "true", "false", "regex"}
-)
 FlowTarget = tuple[str, object, str | None]
 
 
@@ -117,7 +112,7 @@ def unwrap_value_combinators(core, node):
 def static_member_prop(core, node) -> str | None:
     if node.type == "member_expression":
         prop = node.child_by_field_name("property")
-        return core._get_text(prop) if prop is not None and prop.type == "property_identifier" else None
+        return ident_text(core, prop) if prop is not None and prop.type == "property_identifier" else None
     if node.type == "subscript_expression":
         return core._static_subscript_string(node.child_by_field_name("index"))
     return None
@@ -131,7 +126,7 @@ def _static_object_key(core, key_node) -> str | None:
         "shorthand_property_identifier",
         "shorthand_property_identifier_pattern",
     }:
-        return core._get_text(key_node)
+        return ident_text(core, key_node)
     if key_node.type == "computed_property_name":
         inner = next((c for c in key_node.named_children if c.type != "comment"), None)
         return core._static_subscript_string(inner) if inner is not None else None
@@ -152,8 +147,8 @@ def _is_reflect_apply_first_arg(core, expr, parent) -> bool:
     return (
         obj is not None
         and prop is not None
-        and core._get_text(obj) == "Reflect"
-        and core._get_text(prop) == "apply"
+        and ident_text(core, obj) == "Reflect"
+        and ident_text(core, prop) == "apply"
     )
 
 
@@ -189,25 +184,33 @@ class _TargetExtractor:
             return curr.id
         return None
 
-    @classmethod
-    def rhs_target_pattern(cls, expr, parent, uncalled_fn_ids: frozenset[int]):
+    @staticmethod
+    def _default_target_field(expr, parent) -> str | None:
         ptype = parent.type
-        if ptype == "variable_declarator" and parent.child_by_field_name("value") == expr:
-            return parent.child_by_field_name("name")
-        is_param_def = (
+        if (
             ptype in {"required_parameter", "optional_parameter"}
             and parent.child_by_field_name("value") == expr
-        )
-        is_assign_def = (
+        ):
+            return "pattern"
+        if (
             ptype in {"assignment_pattern", "object_assignment_pattern"}
             and parent.child_by_field_name("right") == expr
-        )
-        if not (is_param_def or is_assign_def):
+        ):
+            return "left"
+        return None
+
+    @classmethod
+    def rhs_target_pattern(cls, expr, parent, flow_ctx: FlowContext):
+        if parent.type == "variable_declarator" and parent.child_by_field_name("value") == expr:
+            return parent.child_by_field_name("name")
+        if (target_field := cls._default_target_field(expr, parent)) is None:
+            return None
+        if parent.id in flow_ctx.suppressed_param_ids:
             return None
         owner_fn_id = cls._param_default_owner_fn(parent)
-        if owner_fn_id is not None and owner_fn_id in uncalled_fn_ids:
+        if owner_fn_id is not None and owner_fn_id in flow_ctx.uncalled_fn_ids:
             return None
-        return parent.child_by_field_name("pattern" if is_param_def else "left")
+        return parent.child_by_field_name(target_field)
 
     @staticmethod
     def _root_member_ident(node):
@@ -258,7 +261,7 @@ class _TargetExtractor:
         left = child.child_by_field_name("left")
         if left is None or left.type != "shorthand_property_identifier_pattern":
             return []
-        if cls._prop_matches(core._get_text(left), box_prop):
+        if cls._prop_matches(ident_text(core, left), box_prop):
             return [("val", left, None), ("box", left, None)]
         return []
 
@@ -268,7 +271,7 @@ class _TargetExtractor:
 
         ctype = child.type
         if ctype == "shorthand_property_identifier_pattern":
-            return [("val", child, None), ("box", child, None)] if cls._prop_matches(core._get_text(child), box_prop) else []
+            return [("val", child, None), ("box", child, None)] if cls._prop_matches(ident_text(core, child), box_prop) else []
         if ctype == "pair_pattern":
             return cls._pair_pattern_targets(core, child, box_prop)
         if ctype == "rest_pattern":
@@ -328,12 +331,12 @@ class _TargetExtractor:
 
     @classmethod
     def assigned_targets(
-        cls, core, expr, state: tuple[bool, str | None, bool], uncalled_fn_ids: frozenset[int]
+        cls, core, expr, state: tuple[bool, str | None, bool], flow_ctx: FlowContext
     ) -> list[FlowTarget]:
         parent = expr.parent
         if parent is None:
             return []
-        if (pat := cls.rhs_target_pattern(expr, parent, uncalled_fn_ids)) is not None:
+        if (pat := cls.rhs_target_pattern(expr, parent, flow_ctx)) is not None:
             return cls.targets_for_pattern(core, pat, state)
         if parent.type == "assignment_expression" and parent.child_by_field_name("right") == expr:
             return cls._assignment_expr_targets(core, parent, state)
@@ -342,55 +345,6 @@ class _TargetExtractor:
 
 
 class _ContainerStepper:
-    @staticmethod
-    def _fn_body_uses_arguments(core, fn_node) -> bool:
-        body = fn_node.child_by_field_name("body")
-        if body is None:
-            return False
-        stack = [body]
-        while stack:
-            node = stack.pop()
-            if node is not body and node.type in _NON_ARROW_FNS:
-                continue
-            if node.type == "identifier" and core._get_text(node) == "arguments":
-                return True
-            stack.extend(node.named_children)
-        return False
-
-    @staticmethod
-    def _is_ts_this_param(core, param) -> bool:
-        is_ts_param = param.type in {"required_parameter", "optional_parameter"}
-        pat = param.child_by_field_name("pattern") if is_ts_param else param
-        return pat is not None and (pat.type == "this" or core._get_text(pat) == "this")
-
-    @classmethod
-    def _fn_has_runtime_param(cls, core, fn_node) -> bool:
-        if fn_node.child_by_field_name("parameter") is not None:
-            return True
-        params = fn_node.child_by_field_name("parameters")
-        if params is None:
-            return False
-        return any(
-            child.type != "comment" and not cls._is_ts_this_param(core, child)
-            for child in params.named_children
-        )
-
-    @classmethod
-    def callback_receives_arg(cls, core, call_node) -> bool:
-        from .core import _unwrap_expr_wrappers
-
-        args = call_arguments(call_node.child_by_field_name("arguments"))
-        if not args:
-            return False
-        cb = _unwrap_expr_wrappers(args[0])
-        if cb is None or cb.type in _PRIMITIVE_NON_CALLABLES:
-            return False
-        if cb.type not in {"arrow_function", "function_expression", "generator_function"}:
-            return True
-        if cls._fn_has_runtime_param(core, cb):
-            return True
-        return cb.type != "arrow_function" and cls._fn_body_uses_arguments(core, cb)
-
     @staticmethod
     def _step_spread_container(grand, in_box: bool, box_prop: str | None):
         if grand.type == "array":
@@ -419,7 +373,7 @@ class _ContainerStepper:
         if parent.type == "array":
             return parent, True, None
         if expr.type == "shorthand_property_identifier" and parent.type == "object":
-            return parent, True, (core._get_text(expr) if not in_box else None)
+            return parent, True, (ident_text(core, expr) if not in_box else None)
         return cls._step_grand_container(core, expr, parent, in_box, box_prop)
 
     @staticmethod
@@ -434,12 +388,15 @@ class _ContainerStepper:
         return None
 
     @classmethod
-    def _step_array_box_member(cls, core, member, call_node) -> tuple[str, object | None]:
+    def _step_array_box_member(
+        cls, core, member, call_node, node_scopes
+    ) -> tuple[str, object | None]:
         if call_node is None:
             return "extract", member
         prop = static_member_prop(core, member)
         if prop in _ARRAY_CALLBACK_METHODS:
-            return ("callable", None) if cls.callback_receives_arg(core, call_node) else ("dead", None)
+            received = CallbackParamChecker.receives_arg(core, call_node, prop, node_scopes)
+            return ("callable", None) if received else ("dead", None)
         if prop in _NON_INVOKING_CONTAINER_METHODS:
             return "dead", None
         if prop in _ARRAY_EXTRACT_METHODS:
@@ -449,7 +406,9 @@ class _ContainerStepper:
         return "callable", None
 
     @classmethod
-    def step_box_member(cls, core, expr, box_prop: str | None) -> tuple[str, object | None]:
+    def step_box_member(
+        cls, core, expr, box_prop: str | None, node_scopes=None
+    ) -> tuple[str, object | None]:
         parent = expr.parent
         if parent is None or parent.type not in {"member_expression", "subscript_expression"}:
             return "none", None
@@ -462,7 +421,7 @@ class _ContainerStepper:
             if prop is not None and prop != box_prop:
                 return "dead", None
             return ("callable", None) if call_node is not None else ("unbox", member)
-        return cls._step_array_box_member(core, member, call_node)
+        return cls._step_array_box_member(core, member, call_node, node_scopes)
 
     @staticmethod
     def apply_box_action(action: str, nxt, state: tuple):
@@ -481,7 +440,7 @@ def analyze_expr_flow(
     start_node,
     *,
     is_box: bool,
-    uncalled_fn_ids: frozenset[int] = frozenset(),
+    flow_ctx: FlowContext = _EMPTY_FLOW_CTX,
 ) -> tuple[bool, list[FlowTarget]]:
     """Trace upward value/container flow from ``start_node`` in O(1) AST hops."""
     expr, in_box, box_prop, extracted = start_node, is_box, None, False
@@ -493,7 +452,7 @@ def analyze_expr_flow(
             continue
         if not in_box:
             break
-        action, nxt = _ContainerStepper.step_box_member(core, expr, box_prop)
+        action, nxt = _ContainerStepper.step_box_member(core, expr, box_prop, flow_ctx.node_scopes)
         if action in {"callable", "dead"}:
             return action == "callable", []
         updated = _ContainerStepper.apply_box_action(action, nxt, (expr, in_box, box_prop, extracted))
@@ -503,7 +462,7 @@ def analyze_expr_flow(
     if is_direct_callable_use_expr(core, expr):
         return True, []
     return False, _TargetExtractor.assigned_targets(
-        core, expr, (in_box, box_prop, extracted), uncalled_fn_ids
+        core, expr, (in_box, box_prop, extracted), flow_ctx
     )
 
 
@@ -539,7 +498,7 @@ def object_destructure_entries(core, pat) -> tuple[list[tuple[str | None, object
     for child in pat.named_children:
         ctype = child.type
         if ctype == "shorthand_property_identifier_pattern":
-            pairs.append((core._get_text(child), child))
+            pairs.append((ident_text(core, child), child))
         elif ctype == "pair_pattern":
             kname = _static_object_key(core, child.child_by_field_name("key"))
             for ident in _pattern_bound_identifiers(child.child_by_field_name("value")):
@@ -549,16 +508,16 @@ def object_destructure_entries(core, pat) -> tuple[list[tuple[str | None, object
         elif ctype == "object_assignment_pattern":
             left = child.child_by_field_name("left")
             if left is not None and left.type == "shorthand_property_identifier_pattern":
-                pairs.append((core._get_text(left), left))
+                pairs.append((ident_text(core, left), left))
     return pairs, rests
 
 
-def rhs_pattern_for_obj(expr, uncalled_fn_ids: frozenset[int]):
+def rhs_pattern_for_obj(expr, flow_ctx: FlowContext = _EMPTY_FLOW_CTX):
     """Return assignment/declarator pattern if ``expr`` is directly bound/assigned."""
     parent = expr.parent
     if parent is None:
         return None
-    if (pat := _TargetExtractor.rhs_target_pattern(expr, parent, uncalled_fn_ids)) is not None:
+    if (pat := _TargetExtractor.rhs_target_pattern(expr, parent, flow_ctx)) is not None:
         return pat
     if parent.type == "assignment_expression" and parent.child_by_field_name("right") == expr:
         return parent.child_by_field_name("left")

@@ -150,7 +150,7 @@ def test_tsconfig_paths_replace_on_extends_and_longest_prefix_wins(tmp_path):
     nm_ext = tmp_path / "nm_ext"
     _w(
         nm_ext / "node_modules/cfg/package.json",
-        '{"name":"cfg","exports":{"./*":{"node":["./missing/*.json","./profiles/*.json"],"default":"./fallback/*.json"}}}',
+        '{"name":"cfg","exports":{"./*":{"node":[null,"./missing/*.json","./profiles/*.json"],"default":"./fallback/*.json"}}}',
     )
     _w(
         nm_ext / "node_modules/cfg/profiles/base.json",
@@ -160,6 +160,20 @@ def test_tsconfig_paths_replace_on_extends_and_longest_prefix_wins(tmp_path):
     nm_target = _w(nm_ext / "src/target.ts", "export const t = 1;\n")
     nm_app = _w(nm_ext / "src/app.ts", 'import { t } from "@nm-alias/target";\n')
     assert MonorepoResolver(str(nm_ext)).resolve("@nm-alias/target", str(nm_app)) == str(nm_target.resolve())
+
+    nm_req = tmp_path / "nm_req"
+    _w(
+        nm_req / "node_modules/rcfg/package.json",
+        '{"name":"rcfg","exports":{"./*":{"types":null,"require":"./req/*.json","default":"./def/*.json"}}}',
+    )
+    _w(
+        nm_req / "node_modules/rcfg/req/base.json",
+        '{"compilerOptions":{"baseUrl":".","paths":{"@req-alias/*":["../../../src/*"]}}}',
+    )
+    _w(nm_req / "tsconfig.json", '{"extends":"rcfg/base"}')
+    nm_req_target = _w(nm_req / "src/target.ts", "export const r = 1;\n")
+    nm_req_app = _w(nm_req / "src/app.ts", 'import { r } from "@req-alias/target";\n')
+    assert MonorepoResolver(str(nm_req)).resolve("@req-alias/target", str(nm_req_app)) == str(nm_req_target.resolve())
 
 
 def test_root_dirs_root_relative_query_suffix_and_nested_package_dir(tmp_path):
@@ -372,14 +386,17 @@ def test_config_entry_discovery_tsup_vitest_jest_and_esbuild_roots(tmp_path):
     elide_gen_e = _w(pkg / "src/elide_gen.ts", "")
     alias_gen_e = _w(pkg / "src/alias_gen.ts", "")
     ret_gen_e = _w(pkg / "src/ret_gen.ts", "")
+    rec_gen_e = _w(pkg / "src/rec_gen.ts", "")
     param_def_e = _w(pkg / "src/param_def.ts", "")
     destr_def_e = _w(pkg / "src/destr_def.ts", "")
+    absent_def_e = _w(pkg / "src/absent_def.ts", "")
     nested_e = _w(pkg / "src/nested.ts", "")
     wp_e = _w(pkg / "src/wp.ts", "")
     ghost = _w(pkg / "src/ghost.ts", "")
     ghost_gen = _w(pkg / "src/ghost_gen.ts", "")
     ghost_second_yield = _w(pkg / "src/ghost_second_yield.ts", "")
     ghost_delegated = _w(pkg / "src/ghost_delegated.ts", "")
+    ghost_str_yield = _w(pkg / "src/ghost_str_yield.ts", "")
     ghost_destr = _w(pkg / "src/ghost_destr.ts", "")
     ghost_ret = _w(pkg / "src/ghost_ret.ts", "")
     ghost_shadow = _w(pkg / "src/ghost_shadow.ts", "")
@@ -404,15 +421,24 @@ def test_config_entry_discovery_tsup_vitest_jest_and_esbuild_roots(tmp_path):
         'function* retGen() { yield esbuild.build({entryPoints:["src/ret_gen.ts"]}); }\n'
         'function wrapRetGen() { return retGen(); }\n'
         'wrapRetGen().next();\n'
+        'function* recGen() { yield esbuild.build({entryPoints:["src/rec_gen.ts"]}); }\n'
+        'function passId(x) { return x; }\n'
+        'function recGo(flag) { if (flag) return passId(recGo(false)); return recGen(); }\n'
+        'recGo(true).next();\n'
         'function* twoYields() { yield 1; yield esbuild.build({entryPoints:["src/ghost_second_yield.ts"]}); }\n'
         'twoYields().next();\n'
         'function* delA() { yield 1; }\n'
         'function* delB() { yield* delA(); yield esbuild.build({entryPoints:["src/ghost_delegated.ts"]}); }\n'
         'delB().next();\n'
+        'function* delStr() { yield* "ab"; yield esbuild.build({entryPoints:["src/ghost_str_yield.ts"]}); }\n'
+        'delStr().next();\n'
         'function withDef(job = esbuild.build({entryPoints:["src/param_def.ts"]})) { return job; }\n'
         'withDef();\n'
         'function withDestr({ job = esbuild.build({entryPoints:["src/destr_def.ts"]}) }) { return job; }\n'
         'withDestr({});\n'
+        'const absentVal = undefined;\n'
+        'function withAbsent({ job = esbuild.build({entryPoints:["src/absent_def.ts"]}) }) { return job; }\n'
+        'withAbsent({ job: absentVal });\n'
         'function withDestrSupplied({ job = esbuild.build({entryPoints:["src/ghost_destr.ts"]}) }) { return job; }\n'
         'withDestrSupplied({ job: 1 });\n'
         'function outerRun() { function innerStart() { return esbuild.build({entryPoints:["src/nested.ts"]}); } return innerStart(); }\n'
@@ -447,19 +473,19 @@ def test_config_entry_discovery_tsup_vitest_jest_and_esbuild_roots(tmp_path):
     _w(pkg / "vite.config.ts", f"export default () => ({{resolve:{{alias:{{{aliases_src}}}}}}});\n")
     sources = (
         e1, e2, e3, called_e, cond_e, alias_e, local_alias_e, bracket_e, deferred_e,
-        esm_e, mixed_eb_e, iter_gen_e, elide_gen_e, alias_gen_e, ret_gen_e, param_def_e, destr_def_e, nested_e, wp_e,
-        ghost, ghost_gen, ghost_second_yield, ghost_delegated, ghost_destr, ghost_ret, ghost_shadow, ghost_wp, teardown, setup,
+        esm_e, mixed_eb_e, iter_gen_e, elide_gen_e, alias_gen_e, ret_gen_e, rec_gen_e, param_def_e, destr_def_e, absent_def_e, nested_e, wp_e,
+        ghost, ghost_gen, ghost_second_yield, ghost_delegated, ghost_str_yield, ghost_destr, ghost_ret, ghost_shadow, ghost_wp, teardown, setup,
     )
     ts_files = {str(p.resolve()) for p in sources}
     assert _discover_tsup_config_entries(str(tsup_cfg), ts_files, str(pkg)) == {str(e1.resolve())}
     assert _discover_vitest_config_entries(str(vitest_cfg), ts_files, str(pkg)) == {str(teardown.resolve()), str(setup.resolve())}
     assert _discover_vitest_config_entries(str(loop_cfg), ts_files, str(pkg / "loop")) == set()
     assert _discover_esbuild_config_entries(str(build_cjs), ts_files, str(pkg)) == {
-        str(p.resolve()) for p in (e3, called_e, cond_e, alias_e, local_alias_e, bracket_e, deferred_e, iter_gen_e, elide_gen_e, alias_gen_e, ret_gen_e, param_def_e, destr_def_e, nested_e)
+        str(p.resolve()) for p in (e3, called_e, cond_e, alias_e, local_alias_e, bracket_e, deferred_e, iter_gen_e, elide_gen_e, alias_gen_e, ret_gen_e, rec_gen_e, param_def_e, destr_def_e, absent_def_e, nested_e)
     }
     roots = _discover_ts_reachability_entry_files([str(p) for p in sources], project_root=str(pkg))
-    assert {str(p.resolve()) for p in (e3, called_e, cond_e, alias_e, local_alias_e, bracket_e, deferred_e, esm_e, mixed_eb_e, iter_gen_e, elide_gen_e, alias_gen_e, ret_gen_e, param_def_e, destr_def_e, nested_e, wp_e)} <= roots
-    assert not {str(p.resolve()) for p in (ghost, ghost_gen, ghost_second_yield, ghost_delegated, ghost_destr, ghost_ret, ghost_shadow, ghost_wp)} & roots
+    assert {str(p.resolve()) for p in (e3, called_e, cond_e, alias_e, local_alias_e, bracket_e, deferred_e, esm_e, mixed_eb_e, iter_gen_e, elide_gen_e, alias_gen_e, ret_gen_e, rec_gen_e, param_def_e, destr_def_e, absent_def_e, nested_e, wp_e)} <= roots
+    assert not {str(p.resolve()) for p in (ghost, ghost_gen, ghost_second_yield, ghost_delegated, ghost_str_yield, ghost_destr, ghost_ret, ghost_shadow, ghost_wp)} & roots
     assert str(setup.resolve()) in load_jest_configs(str(pkg))[0].entry_files
     assert MonorepoResolver(str(pkg)).resolve("@a599", str(e2)) == str(e1.resolve())
 
@@ -534,6 +560,8 @@ def test_nextjs_custom_page_extensions_and_proxy_convention(tmp_path):
         ("shared_ref", 'const cfg = {};\nmodule.exports = cfg;\nmodule.exports.pageExtensions = ["foo.ts"];\ncfg.pageExtensions = ["api.ts"];\n'),
         ("lexical_closure", 'const ext = ["api.ts"];\nfunction get() { return { pageExtensions: ext }; }\nfunction make(ext) { return get(); }\nmodule.exports = make(["foo.ts"]);\n'),
         ("array_elem", 'const cfg = { pageExtensions: ["foo.ts"] };\nmodule.exports = cfg;\ncfg.pageExtensions[0] = "api.ts";\n'),
+        ("array_meta", 'const cfg = { pageExtensions: ["api.ts"] };\nmodule.exports = cfg;\ncfg.pageExtensions["\u00b2"] = "foo.ts";\ncfg.pageExtensions["\u0660"] = "foo.ts";\ncfg.pageExtensions["' + "1" * 4301 + '"] = "foo.ts";\n'),
+        ("rec_branch", 'function get(flag) { if (flag) get(false).pageExtensions = ["foo.ts"]; return { pageExtensions: ["api.ts"] }; }\nmodule.exports = get(false);\n'),
     ):
         app = tmp_path / f"next_{label}"
         _w(app / "package.json", '{"dependencies":{"next":"16.0.0"}}')

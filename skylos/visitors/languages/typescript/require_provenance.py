@@ -20,11 +20,11 @@ from .require_provenance_ast import (
     unwrap_expr,
 )
 from .require_provenance_base import (
-    build_mutated_obj_keys,
     build_var_dependents,
     direct_base_url_node_id,
-    extract_create_require_base_dir,
+    extract_create_require_base_dirs,
 )
+from .require_provenance_timing import BuiltinHelperProvenance
 from .ts_private_graph import _LexScope
 
 _LITERAL_NON_LOADERS = frozenset(
@@ -58,8 +58,8 @@ class RequireProvenance:
     shadow_scopes: dict[int, bool] = field(default_factory=dict)
     node_scopes: dict[int, _LexScope] = field(default_factory=dict)
     proven_loaders: frozenset[BindingKey] = frozenset()
-    loader_base_dirs: dict[BindingKey, str] = field(default_factory=dict)
-    direct_cr_call_bases: dict[int, str | None] = field(default_factory=dict)
+    loader_base_dirs: dict[BindingKey, tuple[str, ...]] = field(default_factory=dict)
+    direct_cr_call_bases: dict[int, tuple[str, ...]] = field(default_factory=dict)
     create_require_base_url_ids: frozenset[int] = frozenset()
 
     def is_shadowed_require(self, ident_node) -> bool:
@@ -81,24 +81,30 @@ class RequireProvenance:
         if not self.loader_base_dirs:
             return None
         key = self._ident_key(core, ident_node)
-        return self.loader_base_dirs.get(key) if key is not None else None
+        dirs = self.loader_base_dirs.get(key) if key is not None else None
+        return dirs[0] if dirs and len(dirs) == 1 else None
 
-    def live_require_call_info(self, core, fn_node) -> tuple[bool, str | None]:
+    def live_require_call_bases(self, core, fn_node) -> tuple[bool, tuple[str, ...]]:
         expr = unwrap_expr(fn_node)
         if expr is None:
-            return False, None
+            return False, ()
         if expr.type == "identifier":
             if core._get_text(expr) == "require":
                 if self.is_shadowed_require(expr):
-                    return False, None
-                return True, self.loader_base_dir(core, expr)
+                    return False, ()
+                key = self._ident_key(core, expr)
+                return True, (self.loader_base_dirs.get(key, ()) if key is not None else ())
             key = self._ident_key(core, expr)
             if key is not None and key in self.proven_loaders:
-                return True, self.loader_base_dirs.get(key)
-            return False, None
+                return True, self.loader_base_dirs.get(key, ())
+            return False, ()
         if expr.type == "call_expression" and expr.id in self.direct_cr_call_bases:
             return True, self.direct_cr_call_bases[expr.id]
-        return False, None
+        return False, ()
+
+    def live_require_call_info(self, core, fn_node) -> tuple[bool, str | None]:
+        is_live, dirs = self.live_require_call_bases(core, fn_node)
+        return is_live, (dirs[0] if len(dirs) == 1 else None)
 
 
 class _RequireProvenanceAnalyzer:
@@ -108,9 +114,8 @@ class _RequireProvenanceAnalyzer:
         self.proven_node_mod: set[BindingKey] = set()
         self.proven_cr: set[BindingKey] = set()
         self.proven_loaders: set[BindingKey] = set()
-        self.loader_base_dirs: dict[BindingKey, str] = {}
-        self.mutated_obj_keys: set[BindingKey] = set()
-        self.node_module_cr_mutated: bool = False
+        self.loader_base_dirs: dict[BindingKey, tuple[str, ...]] = {}
+        self.helpers = BuiltinHelperProvenance(self)
 
     def _is_unshadowed_require_ident(self, ident, exclude_key: BindingKey | None = None) -> bool:
         if ident is None or ident.type != "identifier" or self.core._get_text(ident) != "require":
@@ -125,13 +130,19 @@ class _RequireProvenanceAnalyzer:
             return False
         return key in self.proven_loaders
 
-    def _expr_is_node_module(self, expr, exclude_key: BindingKey | None = None) -> bool:
+    def _expr_is_builtin_mod(
+        self,
+        expr,
+        specs: frozenset[str],
+        proven_set: set[BindingKey],
+        exclude_key: BindingKey | None = None,
+    ) -> bool:
         expr = unwrap_expr(expr)
         if expr is None:
             return False
         if expr.type == "identifier":
             key = resolve_scope_name(self.c.node_scopes.get(expr.id), self.core._get_text(expr))
-            return key is not None and key != exclude_key and key in self.proven_node_mod
+            return key is not None and key != exclude_key and key in proven_set
         if expr.type != "call_expression":
             return False
         fn = unwrap_expr(expr.child_by_field_name("function"))
@@ -140,17 +151,17 @@ class _RequireProvenanceAnalyzer:
         args = call_arguments(expr.child_by_field_name("arguments"))
         return (
             len(args) == 1
-            and string_literal_value(self.core.source, unwrap_expr(args[0])) in _NODE_MODULE_SPECS
+            and string_literal_value(self.core.source, unwrap_expr(args[0])) in specs
         )
 
-    def _can_read_node_module_cr(self, obj_expr, exclude_key: BindingKey | None = None) -> bool:
-        if self.node_module_cr_mutated:
+    def _expr_is_node_module(self, expr, exclude_key: BindingKey | None = None) -> bool:
+        return self._expr_is_builtin_mod(expr, _NODE_MODULE_SPECS, self.proven_node_mod, exclude_key)
+
+    def _can_read_node_module_cr(
+        self, obj_expr, read_node, exclude_key: BindingKey | None = None
+    ) -> bool:
+        if self.helpers.is_prop_mutated_before("module", obj_expr, "createRequire", read_node):
             return False
-        obj = unwrap_expr(obj_expr)
-        if obj is not None and obj.type == "identifier":
-            key = resolve_scope_name(self.c.node_scopes.get(obj.id), self.core._get_text(obj))
-            if key is not None and key in self.mutated_obj_keys:
-                return False
         return self._expr_is_node_module(obj_expr, exclude_key)
 
     def _expr_is_create_require(self, expr, exclude_key: BindingKey | None = None) -> bool:
@@ -162,7 +173,9 @@ class _RequireProvenanceAnalyzer:
             return key is not None and key != exclude_key and key in self.proven_cr
         if expr.type in {"member_expression", "subscript_expression"}:
             if static_prop(self.core, expr) == "createRequire":
-                return self._can_read_node_module_cr(expr.child_by_field_name("object"), exclude_key)
+                return self._can_read_node_module_cr(
+                    expr.child_by_field_name("object"), expr, exclude_key
+                )
         return False
 
     def _expr_is_proven_loader(self, expr, exclude_key: BindingKey | None = None) -> bool:
@@ -181,37 +194,18 @@ class _RequireProvenanceAnalyzer:
             return bool(call_arguments(expr.child_by_field_name("arguments")))
         return False
 
-    def _loader_expr_base_dir(self, expr, exclude_key: BindingKey | None = None) -> str | None:
-        expr = unwrap_expr(expr)
-        if expr is None:
-            return None
-        if expr.type == "identifier":
-            key = resolve_scope_name(self.c.node_scopes.get(expr.id), self.core._get_text(expr))
-            if key is not None and key != exclude_key:
-                return self.loader_base_dirs.get(key)
-            return None
-        if expr.type == "call_expression":
-            args = call_arguments(expr.child_by_field_name("arguments"))
-            if args:
-                return extract_create_require_base_dir(self.core, args[0], self.c)
-        return None
-
-    def _record_loader_base(self, key: BindingKey, init_expr) -> None:
-        base_dir = self._loader_expr_base_dir(init_expr, key)
-        if base_dir and base_dir != ".":
-            self.loader_base_dirs[key] = base_dir
-
-    def _step_destructured_cr(self, key: BindingKey, info: BindingInfo) -> bool:
-        if info.destructured_from is None or key in self.proven_cr:
+    def _step_destructured(self, key: BindingKey, info: BindingInfo) -> bool:
+        if info.destructured_from is None:
             return False
         rhs, prop = info.destructured_from
-        if prop != "createRequire" or not self._can_read_node_module_cr(rhs, key):
-            return False
-        self.proven_cr.add(key)
-        return True
+        if prop == "createRequire" and key not in self.proven_cr:
+            if self._can_read_node_module_cr(rhs, rhs, key):
+                self.proven_cr.add(key)
+                return True
+        return self.helpers.step_destructured(key, rhs, prop)
 
     def _step_var_provenance(self, key: BindingKey, info: BindingInfo) -> bool:
-        changed = self._step_destructured_cr(key, info)
+        changed = self._step_destructured(key, info)
         if info.init_expr is None:
             return changed
         checks = (
@@ -223,9 +217,7 @@ class _RequireProvenanceAnalyzer:
             if key not in bucket and predicate(info.init_expr, key):
                 bucket.add(key)
                 changed = True
-        if key in self.proven_loaders and key not in self.loader_base_dirs:
-            self._record_loader_base(key, info.init_expr)
-        return changed
+        return self.helpers.step_var(key, info.init_expr) or changed
 
     def _seed_import_provenance(self) -> None:
         for key, info in self.c.bindings.items():
@@ -235,6 +227,8 @@ class _RequireProvenanceAnalyzer:
                 self.proven_node_mod.add(key)
             elif info.kind == "import_create_require":
                 self.proven_cr.add(key)
+            else:
+                self.helpers.seed_import(key, info.kind)
 
     def _run_worklist(
         self,
@@ -249,19 +243,51 @@ class _RequireProvenanceAnalyzer:
             in_queue.discard(key)
             if not self._step_var_provenance(key, var_map[key]):
                 continue
-            if key in self.proven_node_mod and key in self.mutated_obj_keys:
-                self.node_module_cr_mutated = True
             for dep in dependents.get(key, ()):
                 if dep not in in_queue:
                     in_queue.add(dep)
                     queue.append(dep)
 
+    def _seed_loader_base_entry(
+        self,
+        key: BindingKey,
+        expr,
+        queue: deque[BindingKey],
+        alias_dependents: dict[BindingKey, list[BindingKey]],
+    ) -> None:
+        if expr.type == "call_expression":
+            args = call_arguments(expr.child_by_field_name("arguments"))
+            if not args:
+                return
+            dirs = extract_create_require_base_dirs(self.core, args[0], self.c, self.helpers)
+            if dirs and dirs != (".",):
+                self.loader_base_dirs[key] = dirs
+                queue.append(key)
+        elif expr.type == "identifier":
+            src_key = resolve_scope_name(self.c.node_scopes.get(expr.id), self.core._get_text(expr))
+            if src_key is not None and src_key != key:
+                alias_dependents.setdefault(src_key, []).append(key)
+
+    def _resolve_loader_base_dirs(self) -> None:
+        alias_dependents: dict[BindingKey, list[BindingKey]] = {}
+        queue: deque[BindingKey] = deque()
+        for key in self.proven_loaders:
+            info = self.c.bindings.get(key)
+            expr = unwrap_expr(info.init_expr) if (info is not None and info.init_expr is not None) else None
+            if expr is not None:
+                self._seed_loader_base_entry(key, expr, queue, alias_dependents)
+        while queue:
+            src_key = queue.popleft()
+            dirs = self.loader_base_dirs[src_key]
+            for dst_key in alias_dependents.get(src_key, ()):
+                if dst_key not in self.loader_base_dirs:
+                    self.loader_base_dirs[dst_key] = dirs
+                    queue.append(dst_key)
+
     def _propagate_provenance(self) -> None:
-        self.mutated_obj_keys = build_mutated_obj_keys(self.core, self.c)
-        self.node_module_cr_mutated = self.c.direct_module_cr_mutated
+        self.helpers.init_mutations()
         self._seed_import_provenance()
-        if self.proven_node_mod & self.mutated_obj_keys:
-            self.node_module_cr_mutated = True
+        self.helpers.sync_singleton_mutations(self.proven_node_mod)
         var_items = [
             (key, info)
             for key, info in self.c.bindings.items()
@@ -269,15 +295,15 @@ class _RequireProvenanceAnalyzer:
         ]
         var_map = dict(var_items)
         dependents = build_var_dependents(self.core, self.c, var_items)
-        was_mutated = self.node_module_cr_mutated
         self._run_worklist(var_items, var_map, dependents)
-        if not was_mutated and self.node_module_cr_mutated:
+        if self.helpers.sync_singleton_mutations(self.proven_node_mod):
             self.proven_node_mod.clear()
             self.proven_cr.clear()
             self.proven_loaders.clear()
-            self.loader_base_dirs.clear()
+            self.helpers.clear()
             self._seed_import_provenance()
             self._run_worklist(var_items, var_map, dependents)
+        self._resolve_loader_base_dirs()
 
     def _node_may_load(self, node) -> bool:
         if node.type == "import":
@@ -434,8 +460,8 @@ class _RequireProvenanceAnalyzer:
             return False
         return True
 
-    def _collect_direct_cr_calls(self) -> tuple[dict[int, str | None], set[int]]:
-        call_bases: dict[int, str | None] = {}
+    def _collect_direct_cr_calls(self) -> tuple[dict[int, tuple[str, ...]], set[int]]:
+        call_bases: dict[int, tuple[str, ...]] = {}
         base_url_ids: set[int] = set()
         for node in self.c.nodes:
             if node.type != "call_expression" or self.core._in_dead_branch(node):
@@ -445,10 +471,10 @@ class _RequireProvenanceAnalyzer:
             args = call_arguments(node.child_by_field_name("arguments"))
             if not args:
                 continue
-            if (url_id := direct_base_url_node_id(self.core, args[0])) is not None:
+            if (url_id := direct_base_url_node_id(self.core, args[0], self.helpers)) is not None:
                 base_url_ids.add(url_id)
-            base_dir = extract_create_require_base_dir(self.core, args[0], self.c)
-            call_bases[node.id] = base_dir if (base_dir and base_dir != ".") else None
+            dirs = extract_create_require_base_dirs(self.core, args[0], self.c, self.helpers)
+            call_bases[node.id] = dirs if (dirs and dirs != (".",)) else ()
         return call_bases, base_url_ids
 
     def build(self) -> RequireProvenance:

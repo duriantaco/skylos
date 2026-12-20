@@ -16,6 +16,7 @@ _EXPORT_MATCHED = "matched"
 _EXPORT_MISSING = "missing"
 _EXPORT_NULL = "null"
 _EXPORT_INVALID = "invalid"
+_EXPORT_BUDGET = "budget"
 
 
 def _safe_file_inside(candidate: str, real_pkg_dir: str) -> str | None:
@@ -99,6 +100,33 @@ class _WorkspaceExportsResolver:
         return (found, _EXPORT_MATCHED) if found is not None else (None, _EXPORT_MISSING)
 
     @classmethod
+    def _eval_alternatives(
+        cls,
+        entries,
+        pkg_dir: str,
+        matched_star: str | None,
+        budget: list[int],
+        depth: int,
+    ) -> tuple[str | None, str]:
+        last_failure = _EXPORT_UNMATCHED
+        saw_null = False
+        for item in entries:
+            resolved, outcome = cls._eval_target(
+                item, pkg_dir, matched_star, budget, depth + 1
+            )
+            if outcome == _EXPORT_MATCHED and resolved is not None:
+                return resolved, _EXPORT_MATCHED
+            if outcome == _EXPORT_BUDGET:
+                return None, _EXPORT_BUDGET
+            if outcome == _EXPORT_NULL:
+                saw_null = True
+            elif outcome != _EXPORT_UNMATCHED:
+                last_failure = outcome
+        if last_failure == _EXPORT_UNMATCHED and saw_null:
+            return None, _EXPORT_NULL
+        return None, last_failure
+
+    @classmethod
     def _eval_list(
         cls,
         items: list,
@@ -109,18 +137,7 @@ class _WorkspaceExportsResolver:
     ) -> tuple[str | None, str]:
         if not items:
             return None, _EXPORT_NULL
-        last_failure = _EXPORT_UNMATCHED
-        for item in items:
-            resolved, outcome = cls._eval_target(
-                item, pkg_dir, matched_star, budget, depth + 1
-            )
-            if resolved is not None and outcome == _EXPORT_MATCHED:
-                return resolved, _EXPORT_MATCHED
-            if outcome == _EXPORT_NULL:
-                return None, _EXPORT_NULL
-            if outcome != _EXPORT_UNMATCHED:
-                last_failure = outcome
-        return None, last_failure
+        return cls._eval_alternatives(items, pkg_dir, matched_star, budget, depth)
 
     @classmethod
     def _eval_dict(
@@ -131,20 +148,12 @@ class _WorkspaceExportsResolver:
         budget: list[int],
         depth: int,
     ) -> tuple[str | None, str]:
-        last_failure = _EXPORT_UNMATCHED
-        for cond, sub_entry in mapping.items():
-            if cond not in _TSCONFIG_EXPORT_CONDITIONS:
-                continue
-            resolved, outcome = cls._eval_target(
-                sub_entry, pkg_dir, matched_star, budget, depth + 1
-            )
-            if resolved is not None and outcome == _EXPORT_MATCHED:
-                return resolved, _EXPORT_MATCHED
-            if outcome == _EXPORT_NULL:
-                return None, _EXPORT_NULL
-            if outcome != _EXPORT_UNMATCHED:
-                last_failure = outcome
-        return None, last_failure
+        candidates = (
+            sub_entry
+            for cond, sub_entry in mapping.items()
+            if cond in _TSCONFIG_EXPORT_CONDITIONS
+        )
+        return cls._eval_alternatives(candidates, pkg_dir, matched_star, budget, depth)
 
     @classmethod
     def _eval_target(
@@ -156,7 +165,7 @@ class _WorkspaceExportsResolver:
         depth: int,
     ) -> tuple[str | None, str]:
         if depth > _MAX_EXPORT_DEPTH or budget[0] >= _MAX_EXPORT_STEPS:
-            return None, _EXPORT_NULL
+            return None, _EXPORT_BUDGET
         budget[0] += 1
         if entry is None:
             return None, _EXPORT_NULL
@@ -227,7 +236,7 @@ class _WorkspaceExportsResolver:
             resolved, outcome = cls._lookup_key(pkg_dir, exports, export_key)
             if resolved is not None:
                 return resolved, True
-            if outcome == _EXPORT_NULL:
+            if outcome in {_EXPORT_NULL, _EXPORT_BUDGET}:
                 return None, True
         return None, True
 

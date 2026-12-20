@@ -15,6 +15,15 @@ from skylos.core.js_ast import (
 from .ts_private_graph import _LexScope
 
 _NODE_MODULE_SPECS = frozenset({"module", "node:module"})
+_NODE_PATH_SPECS = frozenset(
+    {"path", "node:path", "path/posix", "node:path/posix", "path/win32", "node:path/win32"}
+)
+_NODE_URL_SPECS = frozenset({"url", "node:url"})
+_PATH_HELPER_NAMES = frozenset({"join", "resolve"})
+_URL_HELPER_NAMES = frozenset({"pathToFileURL", "fileURLToPath"})
+_TRACKED_MUTATED_PROPS = frozenset(
+    {"createRequire", "join", "resolve", "pathToFileURL", "fileURLToPath", "posix", "win32"}
+)
 _FUNCTION_SCOPES = frozenset(
     {
         "arrow_function",
@@ -80,7 +89,7 @@ class BindingInfo:
     reassigned: bool = False
     reassigned_rhs: list[object | None] = field(default_factory=list)
     exported: bool = False
-    prop_mutated: bool = False
+    prop_mutations: list[tuple[str | None, object]] = field(default_factory=list)
 
 
 def resolve_scope_name(scope: _LexScope | None, name: str) -> BindingKey | None:
@@ -105,10 +114,19 @@ def unwrap_expr(node):
     return _unwrap_expr_wrappers(node)
 
 
+def ident_text(core, node) -> str:
+    text = core._get_text(node)
+    if "\\" in text:
+        from .build_configs import _js_unescape
+
+        return _js_unescape(text)
+    return text
+
+
 def static_prop(core, node) -> str | None:
     if node.type == "member_expression":
         prop = node.child_by_field_name("property")
-        return core._get_text(prop) if prop is not None and prop.type == "property_identifier" else None
+        return ident_text(core, prop) if prop is not None and prop.type == "property_identifier" else None
     if node.type == "subscript_expression":
         return core._static_subscript_string(node.child_by_field_name("index"))
     return None
@@ -223,9 +241,10 @@ class RequireScopeCollector:
         self.node_scopes: dict[int, _LexScope] = {}
         self.bindings: dict[BindingKey, BindingInfo] = {}
         self.fn_owner_key: dict[int, BindingKey] = {}
+        self.node_enclosing_fn: dict[int, object | None] = {}
         self.nodes: list = []
         self.reads_by_key: dict[BindingKey, list] = defaultdict(list)
-        self.direct_module_cr_mutated: bool = False
+        self.direct_module_mutations: dict[str, list[tuple[str | None, object]]] = defaultdict(list)
 
     def _new_scope(self, parent: _LexScope | None, *, is_function: bool, node_id: int) -> _LexScope:
         scope = _LexScope(self.next_id, parent, is_function)
@@ -317,13 +336,33 @@ class RequireScopeCollector:
         return outer
 
     @staticmethod
-    def _classify_import_binding(src: str | None, item, type_stmt: bool) -> str:
-        if type_stmt or item.type_only or src not in _NODE_MODULE_SPECS:
+    def _classify_named_import(src: str, imported: str | None) -> str:
+        if src in _NODE_MODULE_SPECS and imported == "createRequire":
+            return "import_create_require"
+        if src in _NODE_PATH_SPECS and imported in _PATH_HELPER_NAMES:
+            return f"import_path_{imported}"
+        if src in _NODE_URL_SPECS and imported in _URL_HELPER_NAMES:
+            return "import_url_passthrough"
+        return "import"
+
+    @classmethod
+    def _classify_import_binding(cls, src: str | None, item, type_stmt: bool) -> str:
+        if type_stmt or item.type_only or src is None:
             return "import"
         if item.kind in {"default", "namespace"}:
+            return cls._builtin_mod_import_kind(src)
+        if item.kind == "named":
+            return cls._classify_named_import(src, item.imported)
+        return "import"
+
+    @staticmethod
+    def _builtin_mod_import_kind(src: str | None) -> str:
+        if src in _NODE_MODULE_SPECS:
             return "import_node_module"
-        if item.kind == "named" and item.imported == "createRequire":
-            return "import_create_require"
+        if src in _NODE_PATH_SPECS:
+            return "import_node_path"
+        if src in _NODE_URL_SPECS:
+            return "import_node_url"
         return "import"
 
     def _record_import_require_clause(self, clause, outer: _LexScope, type_stmt: bool) -> None:
@@ -331,7 +370,7 @@ class RequireScopeCollector:
         if ident is None:
             return
         src = string_literal_value(self.core.source, clause.child_by_field_name("source"))
-        kind = "import_node_module" if (not type_stmt and src in _NODE_MODULE_SPECS) else "import"
+        kind = "import" if type_stmt else self._builtin_mod_import_kind(src)
         self._bind(outer, self.core._get_text(ident), kind)
 
     def _record_import_stmt(self, stmt, outer: _LexScope) -> None:
@@ -440,96 +479,26 @@ class RequireScopeCollector:
                 info.reassigned = True
                 info.reassigned_rhs.append(rhs if target.type == "identifier" else None)
 
-    def _mark_obj_cr_mutated(self, obj_expr) -> None:
-        obj = unwrap_expr(obj_expr)
-        if obj is None:
+    def _mark_export_specifier(self, node) -> None:
+        name_node = node.child_by_field_name("name")
+        if name_node is None or name_node.type != "identifier":
             return
-        if obj.type == "identifier":
-            key = resolve_scope_name(self.node_scopes.get(obj.id), self.core._get_text(obj))
-            if key is not None and (info := self.bindings.get(key)) is not None:
-                info.prop_mutated = True
-            return
-        if obj.type == "call_expression":
-            args = call_arguments(obj.child_by_field_name("arguments"))
-            if len(args) == 1 and string_literal_value(self.core.source, unwrap_expr(args[0])) in _NODE_MODULE_SPECS:
-                self.direct_module_cr_mutated = True
-
-    def _record_member_cr_mutation(self, target) -> None:
-        expr = unwrap_expr(target)
-        if expr is None or expr.type not in {"member_expression", "subscript_expression"}:
-            return
-        prop = static_prop(self.core, expr)
-        if prop is None or prop == "createRequire":
-            self._mark_obj_cr_mutated(expr.child_by_field_name("object"))
-
-    def _obj_prop_excludes_cr(self, child) -> bool:
-        if child.type == "shorthand_property_identifier":
-            return self.core._get_text(child) != "createRequire"
-        if child.type not in {"pair", "method_definition"}:
-            return False
-        key_node = child.child_by_field_name("key" if child.type == "pair" else "name")
-        if key_node is None:
-            return False
-        if key_node.type == "property_identifier":
-            kname = self.core._get_text(key_node)
-        else:
-            kname = self.core._static_string_literal(key_node)
-        return kname is not None and kname != "createRequire"
-
-    def _obj_literal_excludes_cr(self, obj) -> bool:
-        if obj is None or obj.type != "object":
-            return False
-        return all(self._obj_prop_excludes_cr(child) for child in obj.named_children)
-
-    def _call_owner_pair(self, call_node) -> tuple[str, str] | None:
-        fn = unwrap_expr(call_node.child_by_field_name("function"))
-        if fn is None or fn.type != "member_expression":
-            return None
-        owner = unwrap_expr(fn.child_by_field_name("object"))
-        prop = fn.child_by_field_name("property")
-        if owner is None or prop is None or owner.type != "identifier":
-            return None
-        return self.core._get_text(owner), self.core._get_text(prop)
-
-    def _record_call_cr_mutation(self, call_node) -> None:
-        pair = self._call_owner_pair(call_node)
-        if pair is None:
-            return
-        args = call_arguments(call_node.child_by_field_name("arguments"))
-        if len(args) < 2:
-            return
-        if pair in {
-            ("Object", "defineProperty"),
-            ("Reflect", "set"),
-            ("Reflect", "defineProperty"),
-            ("Reflect", "deleteProperty"),
-        }:
-            key_str = self.core._static_string_literal(unwrap_expr(args[1]))
-            if key_str is None or key_str == "createRequire":
-                self._mark_obj_cr_mutated(args[0])
-        elif pair in {("Object", "assign"), ("Object", "defineProperties")}:
-            if not (len(args) == 2 and self._obj_literal_excludes_cr(unwrap_expr(args[1]))):
-                self._mark_obj_cr_mutated(args[0])
-
-    def _record_prop_mutation(self, node) -> None:
-        ntype = node.type
-        if ntype in {"assignment_expression", "augmented_assignment_expression"}:
-            self._record_member_cr_mutation(node.child_by_field_name("left"))
-        elif ntype == "unary_expression":
-            op = node.child_by_field_name("operator")
-            if op is not None and self.core._get_text(op) == "delete":
-                self._record_member_cr_mutation(node.child_by_field_name("argument"))
-        elif ntype == "call_expression":
-            self._record_call_cr_mutation(node)
+        key = resolve_scope_name(self.node_scopes.get(name_node.id), self.core._get_text(name_node))
+        if key is not None and (info := self.bindings.get(key)) is not None:
+            info.exported = True
 
     def _scan_reads_and_writes(self) -> None:
         from .core import _pattern_bound_identifiers
         from .core_scopes import _reassignment_target
+        from .require_provenance_timing import PropMutationRecorder
 
+        recorder = PropMutationRecorder(self)
         for node in self.nodes:
             if self.core._in_dead_branch(node):
                 continue
-            self._record_prop_mutation(node)
+            if node.type == "export_specifier":
+                self._mark_export_specifier(node)
+            recorder.record(node)
             if (target := _reassignment_target(node)) is not None:
                 self._record_reassignment(node, target, _pattern_bound_identifiers)
             if node.type in {"identifier", "shorthand_property_identifier"} and is_ident_read(node):
@@ -540,12 +509,14 @@ class RequireScopeCollector:
     def collect(self) -> None:
         root = self.core.root_node
         root_scope = self._new_scope(None, is_function=True, node_id=root.id)
-        stack = [(root, root_scope)]
+        stack: list[tuple[object, _LexScope, object | None]] = [(root, root_scope, None)]
         while stack:
-            node, outer = stack.pop()
+            node, outer, enc_fn = stack.pop()
             scope = self._enter_scope(node, outer)
             self.node_scopes[node.id] = scope
+            self.node_enclosing_fn[node.id] = enc_fn
             self.nodes.append(node)
             self._record_node(node, outer, scope)
-            stack.extend((c, scope) for c in reversed(node.named_children))
+            next_fn = node if node.type in _FUNCTION_SCOPES else enc_fn
+            stack.extend((c, scope, next_fn) for c in reversed(node.named_children))
         self._scan_reads_and_writes()

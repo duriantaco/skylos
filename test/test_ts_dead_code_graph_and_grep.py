@@ -325,6 +325,7 @@ def test_demoted_class_methods_and_computed_calls_on_escaping_instances(tmp_path
         ("ternary_cb", 'function use(k: "inc") { const o = make(); return [1].map(true ? o[k] : () => 0); }\nconsole.log(use("inc"), runOther());\n'),
         ("array_box", 'function use(k: "inc") { const o = make(); return [o[k]].map(f => f()); }\nconsole.log(use("inc"), runOther());\n'),
         ("obj_box", 'function use(k: "inc") { const o = make(); const table = { f: o[k] }; return table.f(); }\nconsole.log(use("inc"), runOther());\n'),
+        ("obj_box_esc", 'function use(k: "inc") { const o = make(); const table = { \\u0066: o[k] }; return table.\\u0066(); }\nconsole.log(use("inc"), runOther());\n'),
         ("bracket_call", 'function use(k: "inc") { const o = make(); return o[k]["call"](o); }\nconsole.log(use("inc"), runOther());\n'),
         ("param_default", 'function use(k: "inc") { const o = make(); function invoke(f = o[k]) { return f(); } return invoke(); }\nconsole.log(use("inc"), runOther());\n'),
     ):
@@ -352,7 +353,9 @@ def test_demoted_class_methods_and_computed_calls_on_escaping_instances(tmp_path
     for neg_label, neg_consumer in (
         ("wrong_prop", 'function use(k: "inc") { const o = make(); const table = { f: o[k], g: () => 1 }; return table.g(); }\nconsole.log(use("inc"));\n'),
         ("zero_arg_map", 'function use(k: "inc") { const o = make(); return [o[k]].map(() => 1); }\nconsole.log(use("inc"));\n'),
+        ("unused_param_map", 'function use(k: "inc") { const o = make(); return [o[k]].map(f => 1); }\nconsole.log(use("inc"));\n'),
         ("uncalled_default", 'function use(k: "inc") { const o = make(); function invoke(f = o[k]) { return f(); } return 0; }\nconsole.log(use("inc"));\n'),
+        ("supplied_default", 'function use(k: "inc") { const o = make(); function invoke(f = o[k]) { return f(); } return invoke(() => 1); }\nconsole.log(use("inc"));\n'),
     ):
         nproj = tmp_path / f"dyn_neg_{neg_label}"
         _w(nproj, "package.json", {"name": f"dyn-neg-{neg_label}", "private": True, "main": "./src/index.ts"})
@@ -485,7 +488,9 @@ def test_grep_ts_js_extensions_tsx_cache_and_cts_zombies(tmp_path: Path):
     )
     assert "ts_jsx_usage" in live_hits and "ts_imports" in live_hits
     jsx_files = {Path(line.split(":", 1)[0]).resolve() for line in live_hits["ts_jsx_usage"]}
+    imp_files = {Path(line.split(":", 1)[0]).resolve() for line in live_hits["ts_imports"]}
     assert notes.resolve() in jsx_files and shadow_notes.resolve() not in jsx_files
+    assert notes.resolve() in imp_files
 
     croot = tmp_path / "cache_case"
     ca = _w(croot, "a.js", "function boot() { return 1; }\n")
@@ -538,3 +543,13 @@ def test_grep_ts_js_extensions_tsx_cache_and_cts_zombies(tmp_path: Path):
     (utf16_ts / "package.json").write_bytes("{}".encode("utf-16"))
     utf16_ts_res = _scan(utf16_ts, conf=0, grep_verify=True)
     assert "unusedTs" in _all_names(utf16_ts_res, "unused_functions")
+
+    from skylos.visitors.languages.typescript.module_scope import is_ts_js_module_file
+
+    sib_root = tmp_path / "sib_html_20"
+    _w(sib_root, "package.json", {"name": "sib-html", "type": "module"})
+    for idx in range(20):
+        _w(sib_root, f"s{idx}/a.js", f"function fn{idx}() {{ return {idx}; }}\n")
+    assert is_ts_js_module_file(sib_root / "s0/a.js") is True
+    _w(sib_root, "s2/index.html", '<script src="../s1/a.js"></script>\n')
+    assert is_ts_js_module_file(sib_root / "s1/a.js") is False

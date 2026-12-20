@@ -19,7 +19,7 @@ from .url_mutations import (
     mutable_url_prop_name,
     step_url_wrapper,
 )
-from .url_scope_timing import UrlTimingIndex
+from .url_scope_timing import UrlTimingIndex, _hoist_fn_scope as _hoist_function_scope
 
 _LOOP_NODES = frozenset(
     {"for_statement", "for_in_statement", "while_statement", "do_statement"}
@@ -104,13 +104,6 @@ class _UrlBinding:
         self.mutations.append(mutation)
         if self.mutated_at is None or mutation.byte_pos < self.mutated_at:
             self.mutated_at = mutation.byte_pos
-
-
-def _hoist_function_scope(scope: _UrlScope) -> _UrlScope:
-    owner = scope
-    while owner.parent is not None and not owner.function:
-        owner = owner.parent
-    return owner
 
 
 class UrlBindingContext:
@@ -401,7 +394,20 @@ class UrlBindingContext:
             return tuple(("href", spec) for kind, spec in bases if kind == "url")
         return ()
 
+    def _resolve_direct_new_urls(self) -> None:
+        from .core import _unwrap_expr_wrappers
+
+        for binding in self._bindings:
+            if binding.reassigned or binding.kind != "expr":
+                continue
+            val = _unwrap_expr_wrappers(binding.value_node)
+            if val is not None and val.type == "new_expression":
+                resolved = self._resolve_single_binding(binding)
+                if resolved:
+                    binding.resolved_all = resolved
+
     def _resolve_candidates(self) -> None:
+        self._resolve_direct_new_urls()
         max_passes = min(len(self._bindings) + 1, 64)
         for _ in range(max_passes):
             changed = False

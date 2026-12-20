@@ -133,6 +133,9 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
             "src/cond_b.ts": "export function condBFn() { return 13; }\n",
             "src/loop_orig.ts": "export function loopLive() { return 14; }\n",
             "src/rep_snap.ts": "export function repSnapFn() { return 15; }\n",
+            "src/unk_restore.ts": "export function unkRestoreFn() { return 16; }\n",
+            "src/chain_orig.ts": "export function chainOrigFn() { return 17; }\n",
+            "src/chain_other.ts": "export function chainOtherFn() { return 0; }\n",
             "src/orphan.ts": "export function orphanFn() { return 0; }\n",
             "src/main.ts": (
                 'import { readFileSync } from "node:fs";\n'
@@ -185,7 +188,15 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
                 'const repUrl = new URL("./rep_snap.js", import.meta.url);\n'
                 + "".join(f"const rs{i} = repUrl.pathname; repUrl.pathname = rs{i};\n" for i in range(15))
                 + "const repImp = import(repUrl);\n"
-                "console.log(new LegacyApi().run(), h(2), assetData, worker, lazy, lazy2, lazy3, lazyDeep, lazyQ, lazySp, lazySnap, lazyDir, mutImp, restImp, clsImp, condImp, loopImp, repImp);\n"
+                + 'const unkUrl = new URL("./unk_restore.js", import.meta.url);\n'
+                + "const unkSaved = unkUrl.pathname;\n"
+                + "unkUrl.pathname = Date.now().toString();\n"
+                + "unkUrl.pathname = unkSaved;\n"
+                + "const unkImp = import(unkUrl);\n"
+                + 'const cu0 = new URL("./chain_orig.js", import.meta.url);\n'
+                + "".join(f'const cu{i} = new URL("./chain_other.js", import.meta.url); cu{i}.pathname = cu{i - 1}.pathname;\n' for i in range(1, 161))
+                + "const cuImp = import(cu160);\n"
+                + "console.log(new LegacyApi().run(), h(2), assetData, worker, lazy, lazy2, lazy3, lazyDeep, lazyQ, lazySp, lazySnap, lazyDir, mutImp, restImp, clsImp, condImp, loopImp, repImp, unkImp, cuImp);\n"
             ),
         },
     )
@@ -221,6 +232,11 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
     assert "loopLive" not in _dead_anywhere(res, "loop_orig.ts")
     assert "rep_snap.ts" not in _unused_files(res)
     assert "repSnapFn" not in _dead_anywhere(res, "rep_snap.ts")
+    assert "unk_restore.ts" not in _unused_files(res)
+    assert "unkRestoreFn" not in _dead_anywhere(res, "unk_restore.ts")
+    assert "chain_orig.ts" not in _unused_files(res)
+    assert "chainOrigFn" not in _dead_anywhere(res, "chain_orig.ts")
+    assert "chain_other.ts" in _unused_files(res)
     assert "orphan.ts" in _unused_files(res)
 
 
@@ -413,11 +429,17 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
                 'import { createRequire } from "node:module";\n'
                 + "".join(f"const loader{i} = createRequire(import.meta.url);\n" for i in range(16))
                 + 'const subReq = createRequire(new URL("./sub/anchor.cjs", import.meta.url));\n'
+                + 'const pctReq = createRequire(new URL("./sub%20dir/anchor.cjs", import.meta.url));\n'
+                + "const fakePath = { join: () => import.meta.filename };\n"
+                + 'const fakePathReq = createRequire(fakePath.join(import.meta.dirname, "sub", "anchor.cjs"));\n'
                 + 'const lastReq = createRequire(import.meta.url);\n'
-                + 'console.log(loader0, subReq("./target.cjs").subPing(), lastReq("./after16.cjs").liveAfter16());\n'
+                + 'console.log(loader0, subReq("./target.cjs").subPing(), pctReq("./pct.cjs").pctPing(), fakePathReq("./fake_path_root.cjs").rootLive(), lastReq("./after16.cjs").liveAfter16());\n'
             ),
             "src/target.cjs": "exports.rootPing = function rootPing() { return 0; };\n",
             "src/sub/target.cjs": "exports.subPing = function subPing() { return 1; };\n",
+            "src/sub dir/pct.cjs": "exports.pctPing = function pctPing() { return 1; };\n",
+            "src/fake_path_root.cjs": "exports.rootLive = function rootLive() { return 1; };\n",
+            "src/sub/fake_path_root.cjs": "exports.subDead = function subDead() { return 0; };\n",
             "src/after16.cjs": "exports.liveAfter16 = function liveAfter16() { return 2; };\n",
         },
         package={"name": "cr-prov", "private": True, "type": "module", "main": "./src/index.mjs"},
@@ -429,6 +451,9 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
     }
     assert "src/sub/target.cjs" not in cr_unused
     assert "src/target.cjs" in cr_unused
+    assert "src/sub dir/pct.cjs" not in cr_unused
+    assert "src/fake_path_root.cjs" not in cr_unused
+    assert "src/sub/fake_path_root.cjs" in cr_unused
     assert "src/after16.cjs" not in cr_unused
 
     cr_mut = tmp_path / "cr_mutated"
@@ -437,14 +462,19 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
         {
             "src/index.cjs": (
                 'const mod = require("node:module");\n'
+                'const earlyLoad = mod.createRequire(__filename);\n'
+                'console.log(earlyLoad("./early_live.cjs").earlyLive());\n'
                 "mod.createRequire = () => () => ({ mutDead() { return 7; } });\n"
                 'const load = mod.createRequire(__filename);\n'
                 'console.log(load("./mut_dead.cjs").mutDead());\n'
             ),
+            "src/early_live.cjs": "function earlyLive() { return 1; }\nexports.earlyLive = earlyLive;\n",
             "src/mut_dead.cjs": "function mutDead() { return 1; }\nexports.mutDead = mutDead;\n",
         },
         package={"name": "cr-mut", "private": True, "main": "./src/index.cjs"},
     )
     cr_mut_res = _scan(cr_mut)
+    assert "early_live.cjs" not in _unused_files(cr_mut_res)
+    assert "earlyLive" not in _dead_anywhere(cr_mut_res, "early_live.cjs")
     assert "mut_dead.cjs" in _unused_files(cr_mut_res)
     assert "mutDead" in _dead_anywhere(cr_mut_res, "mut_dead.cjs")

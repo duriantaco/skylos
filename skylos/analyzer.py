@@ -71,6 +71,9 @@ from skylos.visitors.languages.typescript.build_configs import (
 from skylos.visitors.languages.typescript.framework import is_framework_loaded_file
 from skylos.visitors.languages.typescript.computed_imports import expand_computed_imports
 from skylos.visitors.languages.typescript.module_scope import is_ts_js_module_file
+from skylos.visitors.languages.typescript.module_scope_config import (
+    pin_html_index_snapshot,
+)
 from skylos.analysis.ast_cache import (
     MODE_IGNORE,
     load_python_module,
@@ -5499,6 +5502,7 @@ class Skylos:
         self._ts_dynamic_computed_call_files = dynamic_call_files
         self._ts_dynamic_computed_call_targets = dynamic_call_targets
 
+    @pin_html_index_snapshot()
     def _mark_refs(self, progress_callback=None, *, scan_root=None):
         self._collect_ts_dynamic_computed_call_files()
         import_to_original = {}
@@ -6981,6 +6985,7 @@ class Skylos:
         )
 
     @releases_python_ast_cache
+    @pin_html_index_snapshot()
     def analyze(
         self,
         path,

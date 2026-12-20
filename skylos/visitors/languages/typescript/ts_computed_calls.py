@@ -5,6 +5,13 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 
+from .require_provenance_ast import enclosing_direct_call
+from .ts_computed_call_defaults import (
+    DefaultParamSuppressor,
+    FlowContext,
+    ident_text,
+    in_suppressed_default,
+)
 from .ts_computed_call_flow import (
     _FUNCTION_SCOPES,
     FlowTarget,
@@ -79,17 +86,20 @@ _OUTER_DECL_NODES = frozenset(
 _LOCAL_FN_EXPR_TYPES = frozenset({"arrow_function", "function_expression", "generator_function"})
 
 
+_LHS_BINDING_FIELDS = {
+    "variable_declarator": "name",
+    "assignment_expression": "left",
+    "augmented_assignment_expression": "left",
+    "required_parameter": "pattern",
+    "optional_parameter": "pattern",
+    "assignment_pattern": "left",
+    "object_assignment_pattern": "left",
+}
+
+
 def _is_binding_lhs(node, parent) -> bool:
-    ptype = parent.type
-    if ptype == "variable_declarator":
-        return parent.child_by_field_name("name") == node
-    if ptype in {"assignment_expression", "augmented_assignment_expression"}:
-        return parent.child_by_field_name("left") == node
-    if ptype in {"required_parameter", "optional_parameter"}:
-        return parent.child_by_field_name("pattern") == node
-    if ptype in {"assignment_pattern", "object_assignment_pattern"}:
-        return parent.child_by_field_name("left") == node
-    return False
+    field_name = _LHS_BINDING_FIELDS.get(parent.type)
+    return field_name is not None and parent.child_by_field_name(field_name) == node
 
 
 def _is_identifier_read(node) -> bool:
@@ -146,6 +156,7 @@ class _ComputedCallableIndex:
     callable_states: frozenset[FlowState] = frozenset()
     single_init: dict[BindingKey, object | None] = field(default_factory=dict)
     uncalled_fn_ids: frozenset[int] = frozenset()
+    suppressed_param_ids: frozenset[int] = frozenset()
 
     def resolve_ident(self, core, ident) -> BindingKey | None:
         if ident is None or ident.type not in {
@@ -155,7 +166,7 @@ class _ComputedCallableIndex:
         }:
             return None
         scope = self.node_scopes.get(ident.id)
-        name = core._get_text(ident)
+        name = ident_text(core, ident)
         return TsFileClassContext.resolve_name(scope, name) if name else None
 
     def _target_is_callable(self, tag: str, key: BindingKey, prop: str | None) -> bool:
@@ -173,8 +184,13 @@ class _ComputedCallableIndex:
             core, sub_node.child_by_field_name("object"), non_object_scopes
         ):
             return False
+        if in_suppressed_default(sub_node, self.suppressed_param_ids):
+            return False
+        flow_ctx = FlowContext(
+            self.uncalled_fn_ids, self.suppressed_param_ids, self.node_scopes
+        )
         is_direct, targets = analyze_expr_flow(
-            core, sub_node, is_box=False, uncalled_fn_ids=self.uncalled_fn_ids
+            core, sub_node, is_box=False, flow_ctx=flow_ctx
         )
         if is_direct:
             return True
@@ -192,7 +208,12 @@ class _CallableIndexBuilder:
         self.node_scopes: dict[int, _LexScope] = {}
         self.node_enclosing_fn: dict[int, int | None] = {}
         self.single_init: dict[BindingKey, object | None] = {}
+        self.reassigned_keys: set[BindingKey] = set()
+        self.decl_kinds: dict[BindingKey, str] = {}
         self.local_fn_by_node: dict[int, BindingKey] = {}
+        self.fn_nodes_by_id: dict[int, object] = {}
+        self.iife_fn_nodes: list = []
+        self.reads_by_key: dict[BindingKey, list] = defaultdict(list)
         self.bare_unused_fn_ids: set[int] = set()
         self.exported_keys: set[BindingKey] = set()
         self.nodes: list = []
@@ -206,17 +227,21 @@ class _CallableIndexBuilder:
         if ident is None:
             return None
         return TsFileClassContext.resolve_name(
-            self.node_scopes.get(ident.id), self.core._get_text(ident)
+            self.node_scopes.get(ident.id), ident_text(self.core, ident)
         )
 
-    def _bind_name(self, scope: _LexScope, name: str, init_val=None) -> BindingKey:
+    def _bind_name(
+        self, scope: _LexScope, name: str, init_val=None, *, decl_kind: str = "other"
+    ) -> BindingKey:
         existing = scope.bindings.get(name)
         if existing is not None:
             self.single_init[existing] = None
+            self.reassigned_keys.add(existing)
             return existing
         key = (scope.scope_id, name)
         scope.bindings[name] = key
         self.single_init[key] = init_val
+        self.decl_kinds[key] = decl_kind
         return key
 
     def _bind_pattern(self, scope: _LexScope, pattern) -> None:
@@ -225,13 +250,13 @@ class _CallableIndexBuilder:
         if pattern is None:
             return
         for ident in _pattern_bound_identifiers(pattern):
-            self._bind_name(scope, self.core._get_text(ident), None)
+            self._bind_name(scope, ident_text(self.core, ident), None)
 
     def _enter_function_scope(self, node, outer: _LexScope) -> _LexScope:
         fn_scope = self._new_scope(outer, is_function=True)
         if node.type in {"function_expression", "generator_function"}:
             if (name_node := node.child_by_field_name("name")) is not None:
-                self._bind_name(fn_scope, self.core._get_text(name_node), None)
+                self._bind_name(fn_scope, ident_text(self.core, name_node), None, decl_kind="fn")
         params = node.child_by_field_name("parameters") or node.child_by_field_name("parameter")
         self._bind_pattern(fn_scope, params)
         return fn_scope
@@ -245,7 +270,7 @@ class _CallableIndexBuilder:
         )
         blk = self._new_scope(outer, is_function=fn_body)
         if node.type == "class" and (name_node := node.child_by_field_name("name")) is not None:
-            self._bind_name(blk, self.core._get_text(name_node), None)
+            self._bind_name(blk, ident_text(self.core, name_node), None, decl_kind="class")
         elif node.type == "catch_clause":
             self._bind_pattern(blk, node.child_by_field_name("parameter"))
         return blk
@@ -268,22 +293,27 @@ class _CallableIndexBuilder:
         if pattern is None or pattern.type != "identifier":
             self._bind_pattern(target, pattern)
             return
-        key = self._bind_name(target, self.core._get_text(pattern), value)
+        key = self._bind_name(target, ident_text(self.core, pattern), value, decl_kind="var")
         if parent is not None and parent.parent is not None and parent.parent.type == "export_statement":
             self.exported_keys.add(key)
         unwrapped = _unwrap_expr_wrappers(value)
         if unwrapped is not None and unwrapped.type in _LOCAL_FN_EXPR_TYPES:
             self.local_fn_by_node[unwrapped.id] = key
+            self.fn_nodes_by_id[unwrapped.id] = unwrapped
 
     def _record_outer_decl(self, node, outer: _LexScope) -> None:
         name_node = node.child_by_field_name("name")
         if name_node is None:
             return
-        key = self._bind_name(outer, self.core._get_text(name_node), None)
+        is_fn = node.type in {"function_declaration", "generator_function_declaration"}
+        is_cls = node.type in {"class_declaration", "abstract_class_declaration"}
+        dkind = "fn" if is_fn else ("class" if is_cls else "other")
+        key = self._bind_name(outer, ident_text(self.core, name_node), None, decl_kind=dkind)
         if node.parent is not None and node.parent.type == "export_statement":
             self.exported_keys.add(key)
-        if node.type in {"function_declaration", "generator_function_declaration"}:
+        if is_fn:
             self.local_fn_by_node[node.id] = key
+            self.fn_nodes_by_id[node.id] = node
 
     def _record_decl(self, node, outer: _LexScope, scope: _LexScope) -> None:
         ntype = node.type
@@ -298,6 +328,8 @@ class _CallableIndexBuilder:
             wrapped = unwrap_upward_wrappers(node)
             if wrapped.parent is not None and wrapped.parent.type == "expression_statement":
                 self.bare_unused_fn_ids.add(node.id)
+            elif enclosing_direct_call(node) is not None:
+                self.iife_fn_nodes.append(node)
 
     def _collect_scopes(self) -> None:
         if self.core.root_node is None:
@@ -328,6 +360,7 @@ class _CallableIndexBuilder:
             for ident in _pattern_bound_identifiers(target):
                 if (key := self._resolve_ident(ident)) is not None:
                     self.single_init[key] = None
+                    self.reassigned_keys.add(key)
 
     def _record_fn_ref_node(
         self, node, live_roots: set[BindingKey], fn_calls: dict[BindingKey, set[BindingKey]]
@@ -335,11 +368,13 @@ class _CallableIndexBuilder:
         if node.type == "export_specifier":
             if (ekey := self._resolve_ident(node.child_by_field_name("name"))) is not None:
                 live_roots.add(ekey)
+                self.exported_keys.add(ekey)
             return
         if node.type not in {"identifier", "shorthand_property_identifier"} or not _is_identifier_read(node):
             return
         if (key := self._resolve_ident(node)) is None:
             return
+        self.reads_by_key[key].append(node)
         enc_id = self.node_enclosing_fn.get(node.id)
         enc_key = self.local_fn_by_node.get(enc_id) if enc_id is not None else None
         if enc_key is None:
@@ -362,7 +397,7 @@ class _CallableIndexBuilder:
         return live
 
     def _compute_uncalled_fn_ids(self) -> frozenset[int]:
-        if not self.local_fn_by_node and not self.bare_unused_fn_ids:
+        if not self.local_fn_by_node and not self.bare_unused_fn_ids and not self.iife_fn_nodes:
             return frozenset()
         live_roots: set[BindingKey] = set(self.exported_keys)
         fn_calls: dict[BindingKey, set[BindingKey]] = defaultdict(set)
@@ -386,13 +421,13 @@ class _CallableIndexBuilder:
                 graph.wire_target(dst_tag, dst_key, dst_prop, src_state)
 
     def _record_obj_member_read(
-        self, parent, src_key: BindingKey, graph: _FlowGraph, uncalled_fn_ids: frozenset[int]
+        self, parent, src_key: BindingKey, graph: _FlowGraph, flow_ctx: FlowContext
     ) -> None:
         prop = static_member_prop(self.core, parent)
         src_state: FlowState = ("prop", src_key, prop) if prop is not None else ("any_prop", src_key)
         for is_box in (False, True):
             is_direct, targets = analyze_expr_flow(
-                self.core, parent, is_box=is_box, uncalled_fn_ids=uncalled_fn_ids
+                self.core, parent, is_box=is_box, flow_ctx=flow_ctx
             )
             if is_direct:
                 graph.callable_states.add(src_state)
@@ -427,7 +462,7 @@ class _CallableIndexBuilder:
             self._wire_targets(targets, ("any_prop", src_key), graph)
 
     def _record_obj_flow_for_read(
-        self, node, src_key: BindingKey, graph: _FlowGraph, uncalled_fn_ids: frozenset[int]
+        self, node, src_key: BindingKey, graph: _FlowGraph, flow_ctx: FlowContext
     ) -> None:
         expr = unwrap_object_spreads(self.core, node)
         parent = expr.parent
@@ -436,16 +471,16 @@ class _CallableIndexBuilder:
             and parent.type in {"member_expression", "subscript_expression"}
             and parent.child_by_field_name("object") == expr
         ):
-            self._record_obj_member_read(parent, src_key, graph, uncalled_fn_ids)
+            self._record_obj_member_read(parent, src_key, graph, flow_ctx)
             return
         if is_direct_callable_use_expr(self.core, expr):
             graph.callable_states.add(("any_prop", src_key))
             return
-        if (pat := rhs_pattern_for_obj(expr, uncalled_fn_ids)) is not None:
+        if (pat := rhs_pattern_for_obj(expr, flow_ctx)) is not None:
             self._record_obj_pattern_bind(pat, src_key, graph)
             return
         is_direct, targets = analyze_expr_flow(
-            self.core, expr, is_box=False, uncalled_fn_ids=uncalled_fn_ids
+            self.core, expr, is_box=False, flow_ctx=flow_ctx
         )
         if is_direct:
             graph.callable_states.add(("any_prop", src_key))
@@ -453,26 +488,26 @@ class _CallableIndexBuilder:
             self._wire_targets(targets, ("any_prop", src_key), graph)
 
     def _record_flow_for_read(
-        self, node, src_key: BindingKey, graph: _FlowGraph, uncalled_fn_ids: frozenset[int]
+        self, node, src_key: BindingKey, graph: _FlowGraph, flow_ctx: FlowContext
     ) -> None:
         for is_box in (False, True):
             src_state: FlowState = ("box" if is_box else "val", src_key)
             is_direct, targets = analyze_expr_flow(
-                self.core, node, is_box=is_box, uncalled_fn_ids=uncalled_fn_ids
+                self.core, node, is_box=is_box, flow_ctx=flow_ctx
             )
             if is_direct:
                 graph.callable_states.add(src_state)
             else:
                 self._wire_targets(targets, src_state, graph)
-        self._record_obj_flow_for_read(node, src_key, graph, uncalled_fn_ids)
+        self._record_obj_flow_for_read(node, src_key, graph, flow_ctx)
 
-    def _collect_alias_graph(self, uncalled_fn_ids: frozenset[int]) -> _FlowGraph:
+    def _collect_alias_graph(self, flow_ctx: FlowContext) -> _FlowGraph:
         graph = _FlowGraph()
         for node in self.nodes:
             if node.type not in {"identifier", "shorthand_property_identifier"} or not _is_identifier_read(node):
                 continue
             if (src_key := self._resolve_ident(node)) is not None:
-                self._record_flow_for_read(node, src_key, graph, uncalled_fn_ids)
+                self._record_flow_for_read(node, src_key, graph, flow_ctx)
         return graph
 
     @staticmethod
@@ -508,9 +543,13 @@ class _CallableIndexBuilder:
         self._collect_scopes()
         self._mark_reassignments()
         uncalled_fn_ids = self._compute_uncalled_fn_ids()
-        graph = self._collect_alias_graph(uncalled_fn_ids)
+        suppressed_param_ids = DefaultParamSuppressor(self).compute(uncalled_fn_ids)
+        flow_ctx = FlowContext(uncalled_fn_ids, suppressed_param_ids, self.node_scopes)
+        graph = self._collect_alias_graph(flow_ctx)
         reached = self._propagate_graph(graph)
-        return _ComputedCallableIndex(self.node_scopes, reached, self.single_init, uncalled_fn_ids)
+        return _ComputedCallableIndex(
+            self.node_scopes, reached, self.single_init, uncalled_fn_ids, suppressed_param_ids
+        )
 
 
 def get_computed_callable_index(core) -> _ComputedCallableIndex:

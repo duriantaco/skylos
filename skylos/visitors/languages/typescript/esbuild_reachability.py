@@ -9,9 +9,10 @@ from skylos.core.js_ast import call_arguments
 from .core import dead_branch_node
 from .esbuild_bounded_walk import callable_return_exprs, walk_bounded_generator
 from .esbuild_param_helpers import (
+    _DEFINED_PROP,
     array_pattern_pulls,
+    classify_arg_definedness,
     function_params_info,
-    is_undefined_arg,
     matched_pattern_defaults,
 )
 from .esbuild_scope_helpers import (
@@ -39,7 +40,21 @@ _SHORT_CIRCUIT_OPS = frozenset({"&&", "||", "??", "&&=", "||=", "??="})
 _BRANCH_TYPES = frozenset({"if_statement", "ternary_expression", "switch_statement", "catch_clause"})
 _MAX_STEPS = 100_000
 _MAX_REVISITS = 8
+_MAX_GEN_RETURN_DEPTH = 32
 _UNVISITED = object()
+
+
+@dataclass(frozen=True)
+class _CallParamCtx:
+    """Call-site context and shared generator-resolution budget for param binding."""
+
+    target: object
+    call_node: object
+    caller_byte: int | None
+    state: _WalkState
+    depth: int = 0
+    active: frozenset = frozenset()
+    default_active: frozenset = frozenset()
 
 
 @dataclass
@@ -72,6 +87,8 @@ class _WalkState:
     )
     steps: int = 0
     exhausted: bool = False
+    incomplete: bool = False
+    has_generators: bool = False
     next_gen_id: int = 1
 
 
@@ -103,22 +120,23 @@ class _EsbuildReachabilityWalker:
             return None
         return (self.static_options._declaration_scope(node.parent), _text(self.source, name_node)), target
 
-    def _index_scoped_functions(self) -> dict[tuple[object, str], object]:
+    def _index_scoped_functions(self) -> tuple[dict[tuple[object, str], object], bool, bool]:
         seen, dupes, candidates = set(), set(self._analyzer.dupes), []
-        pending, steps = [self.root], 0
+        pending, steps, has_generators = [self.root], 0, False
         while pending and steps < _MAX_STEPS:
             node = pending.pop()
             steps += 1
+            has_generators |= node.type in _GENERATORS
             if (entry := self._scoped_func_entry(node)) is not None:
                 key, target = entry
-                if key in seen:
-                    dupes.add(key)
+                dupes.update({key} & seen)
                 seen.add(key)
                 candidates.append((key, target))
             dead = dead_branch_node(node, self.source)
             pending.extend(c for c in reversed(node.named_children) if c != dead)
-        excluded = dupes | self._analyzer.reassigned_bindings
-        return {key: target for key, target in candidates if key not in excluded}
+        excluded, exhausted = dupes | self._analyzer.reassigned_bindings, bool(pending)
+        funcs = {key: target for key, target in candidates if key not in excluded}
+        return funcs, has_generators or exhausted, exhausted
 
     def _initial_reachable_roots(self) -> list:
         roots: list = []
@@ -147,17 +165,27 @@ class _EsbuildReachabilityWalker:
             return state.func_vars[binding]
         return state.scoped_funcs.get(binding)
 
+    def _const_resolver(self, state: _WalkState):
+        def _resolve(node):
+            binding = self.static_options._resolve(node, _text(self.source, node))
+            if binding in self._analyzer.dupes or binding in self._analyzer.reassigned_bindings:
+                return None
+            if (init := self.static_options.scoped_constants.get(binding)) is not None:
+                return init
+            return _DEFINED_PROP if binding in state.scoped_funcs else None
+
+        return _resolve
+
     def _resolve_callable_returned_gens(
         self, target, expr, caller_byte: int | None, state: _WalkState, depth: int, active: frozenset
     ) -> tuple[_GenInstance, ...]:
         target_key = (target.start_byte, target.end_byte)
         if target_key in active:
             return ()
-        self._apply_call_params(target, expr, caller_byte, state)
-        next_caller = expr.start_byte
         next_active = active | {target_key}
-        found: list[_GenInstance] = []
-        seen_ids: set[int] = set()
+        self._apply_call_params(target, expr, caller_byte, state, depth + 1, active, next_active)
+        next_caller = expr.start_byte
+        found, seen_ids = [], set()
         for ret_expr in callable_return_exprs(self.source, target):
             for inst in self._resolve_gen_instances(
                 ret_expr, next_caller, state, _depth=depth + 1, _active=next_active
@@ -167,35 +195,44 @@ class _EsbuildReachabilityWalker:
                     found.append(inst)
         return tuple(found)
 
-    def _resolve_gen_instances(
-        self, expr, caller_byte: int | None, state: _WalkState,
-        *, _depth: int = 0, _active: frozenset = frozenset(),
+    def _resolve_call_gen_target(
+        self, expr, key, caller_byte: int | None, state: _WalkState, depth: int, active: frozenset
     ) -> tuple[_GenInstance, ...]:
-        expr = _unwrap(expr)
-        if expr is None or _depth > 8:
-            return ()
-        if expr.type == "identifier":
-            return state.gen_vars.get(self.static_options._resolve(expr, _text(self.source, expr)), ())
-        if expr.type != "call_expression":
-            return ()
-        key = (expr.id, caller_byte)
-        if (existing := state.call_gen_insts.get(key)) is not None:
-            return existing
         target = self._resolve_func_expr(expr.child_by_field_name("function"), state)
         if target is None:
             return ()
         if target.type in _GENERATORS:
             inst = _GenInstance(state.next_gen_id, target)
             state.next_gen_id += 1
-            res = (inst,)
-            state.call_gen_insts[key] = res
-            return res
+            state.call_gen_insts[key] = (inst,)
+            return (inst,)
         if target.type not in _CALLABLE_FUNCS:
             return ()
-        res = self._resolve_callable_returned_gens(target, expr, caller_byte, state, _depth, _active)
+        res = self._resolve_callable_returned_gens(target, expr, caller_byte, state, depth, active)
         if res:
             state.call_gen_insts[key] = res
         return res
+
+    def _resolve_gen_instances(
+        self, expr, caller_byte: int | None, state: _WalkState,
+        *, _depth: int = 0, _active: frozenset = frozenset(),
+    ) -> tuple[_GenInstance, ...]:
+        expr = _unwrap(expr) if state.has_generators else None
+        if expr is None or expr.type not in {"identifier", "call_expression"}:
+            return ()
+        state.steps += 1
+        if state.steps > _MAX_STEPS:
+            state.exhausted = True
+            return ()
+        if _depth > _MAX_GEN_RETURN_DEPTH:
+            state.incomplete = True
+            return ()
+        if expr.type == "identifier":
+            return state.gen_vars.get(self.static_options._resolve(expr, _text(self.source, expr)), ())
+        key = (expr.id, caller_byte)
+        if (existing := state.call_gen_insts.get(key)) is not None:
+            return existing
+        return self._resolve_call_gen_target(expr, key, caller_byte, state, _depth, _active)
 
     def _enqueue_target_body(
         self, target, site_byte: int, caller_byte: int | None, state: _WalkState,
@@ -225,67 +262,83 @@ class _EsbuildReachabilityWalker:
         next_caller = site_byte if caller_byte is None else caller_byte
         state.worklist.append((expr, next_caller, None, False, None))
 
-    def _bind_param_arg(self, binding, arg, caller_byte: int | None, state: _WalkState) -> bool:
+    def _bind_param_arg(
+        self, binding, arg, caller_byte: int | None, state: _WalkState,
+        *, depth: int = 0, active: frozenset = frozenset(),
+    ) -> bool:
         changed = False
         if (fn := self._resolve_func_expr(arg, state)) is not None and state.func_vars.get(binding) != fn:
-            state.func_vars[binding] = fn
-            changed = True
-        if (insts := self._resolve_gen_instances(arg, caller_byte, state)) and state.gen_vars.get(binding) != insts:
-            state.gen_vars[binding] = insts
-            changed = True
+            state.func_vars[binding], changed = fn, True
+        insts = self._resolve_gen_instances(arg, caller_byte, state, _depth=depth, _active=active)
+        if insts and state.gen_vars.get(binding) != insts:
+            state.gen_vars[binding], changed = insts, True
         if self._analyzer._is_trusted_require_expr(arg) and binding not in self._analyzer.trusted_requires:
             self._analyzer.trusted_requires.add(binding)
             changed = True
         return changed
 
-    def _param_uses_default(self, idx: int, raw_args: list, spread_at: int | None) -> bool:
-        if (spread_at is not None and idx >= spread_at) or idx >= len(raw_args):
-            return True
-        return is_undefined_arg(self.source, raw_args[idx], self._analyzer._is_unshadowed_global)
-
-    def _resolve_param_val_expr(
-        self, idx: int, default_expr, raw_args: list, spread_at: int | None,
-        call_node, caller_byte: int | None, state: _WalkState,
-    ) -> tuple[bool, object | None]:
-        if not self._param_uses_default(idx, raw_args, spread_at):
-            return True, raw_args[idx]
-        if default_expr is not None:
-            self._enqueue_default_expr(default_expr, call_node.start_byte, caller_byte, state)
-            return True, default_expr
-        return (spread_at is not None and idx >= spread_at), None
-
-    def _apply_single_param(
-        self, target, idx: int, param_info, raw_args: list, spread_at: int | None,
-        call_node, caller_byte: int | None, state: _WalkState,
-    ) -> bool:
-        pname, pat, default_expr = param_info
-        ok, val_expr = self._resolve_param_val_expr(
-            idx, default_expr, raw_args, spread_at, call_node, caller_byte, state
+    def _resolve_param_vals(
+        self, idx: int, default_expr, raw_args: list, spread_at: int | None, ctx: _CallParamCtx
+    ) -> tuple[object | None, object | None, bool]:
+        in_spread = spread_at is not None and idx >= spread_at
+        if in_spread or idx >= len(raw_args):
+            if default_expr is not None:
+                self._enqueue_default_expr(default_expr, ctx.call_node.start_byte, ctx.caller_byte, ctx.state)
+            return None, default_expr, in_spread
+        arg = raw_args[idx]
+        status = classify_arg_definedness(
+            self.source, arg, self._analyzer._is_unshadowed_global, self._const_resolver(ctx.state)
         )
-        if not ok:
-            return False
-        changed = pname is not None and val_expr is not None and self._bind_param_arg(
-            (target, pname), val_expr, caller_byte, state
+        if status == "defined":
+            return arg, None, False
+        if default_expr is not None:
+            self._enqueue_default_expr(default_expr, ctx.call_node.start_byte, ctx.caller_byte, ctx.state)
+        return (None, default_expr, False) if status == "undefined" else (arg, default_expr, False)
+
+    def _bind_param_slot(self, pname, pat, val_expr, ctx: _CallParamCtx, active: frozenset) -> bool:
+        changed = bool(
+            pname is not None and val_expr is not None
+            and self._bind_param_arg(
+                (ctx.target, pname), val_expr, ctx.caller_byte, ctx.state, depth=ctx.depth, active=active
+            )
         )
         if pat is None or pat.type not in {"object_pattern", "array_pattern"}:
             return changed
         defaults, pairs = matched_pattern_defaults(
-            self.source, pat, val_expr, self._analyzer._is_unshadowed_global
+            self.source, pat, val_expr, self._analyzer._is_unshadowed_global, self._const_resolver(ctx.state)
         )
         for nested in defaults:
-            self._enqueue_default_expr(nested, call_node.start_byte, caller_byte, state)
+            self._enqueue_default_expr(nested, ctx.call_node.start_byte, ctx.caller_byte, ctx.state)
         for local_name, local_val in pairs:
-            changed |= self._bind_param_arg((target, local_name), local_val, caller_byte, state)
+            changed |= self._bind_param_arg(
+                (ctx.target, local_name), local_val, ctx.caller_byte, ctx.state, depth=ctx.depth, active=active
+            )
         return changed
 
-    def _apply_call_params(self, target, call_node, caller_byte: int | None, state: _WalkState) -> bool:
+    def _apply_single_param(
+        self, idx: int, param_info, raw_args: list, spread_at: int | None, ctx: _CallParamCtx
+    ) -> bool:
+        pname, pat, default_expr = param_info
+        supplied, trig_default, spread_fb = self._resolve_param_vals(idx, default_expr, raw_args, spread_at, ctx)
+        changed = False
+        if supplied is not None:
+            changed |= self._bind_param_slot(pname, pat, supplied, ctx, ctx.active)
+        if trig_default is not None:
+            changed |= self._bind_param_slot(pname, pat, trig_default, ctx, ctx.default_active)
+        elif spread_fb and supplied is None:
+            changed |= self._bind_param_slot(None, pat, None, ctx, ctx.default_active)
+        return changed
+
+    def _apply_call_params(
+        self, target, call_node, caller_byte: int | None, state: _WalkState,
+        depth: int = 0, active: frozenset = frozenset(), default_active: frozenset = frozenset(),
+    ) -> bool:
         raw_args = call_arguments(call_node.child_by_field_name("arguments"))
         spread_at = next((i for i, a in enumerate(raw_args) if a.type == "spread_element"), None)
+        ctx = _CallParamCtx(target, call_node, caller_byte, state, depth, active, default_active)
         changed = False
         for idx, info in enumerate(function_params_info(self.source, target)):
-            changed |= self._apply_single_param(
-                target, idx, info, raw_args, spread_at, call_node, caller_byte, state
-            )
+            changed |= self._apply_single_param(idx, info, raw_args, spread_at, ctx)
         return changed
 
     def _consume_gen_instance(
@@ -473,7 +526,8 @@ class _EsbuildReachabilityWalker:
             state.exhausted = True
 
     def walk(self) -> tuple[list[tuple[object, int | None]], bool]:
-        state = _WalkState(self._index_scoped_functions())
+        scoped_funcs, has_generators, idx_exhausted = self._index_scoped_functions()
+        state = _WalkState(scoped_funcs, exhausted=idx_exhausted, has_generators=has_generators)
         for stmt in reversed(self._initial_reachable_roots()):
             state.worklist.append((stmt, None, None, False, None))
         while state.worklist and not state.exhausted and state.steps < _MAX_STEPS:
@@ -482,4 +536,4 @@ class _EsbuildReachabilityWalker:
                 self._walk_unbounded(node, caller_byte, in_loop, active_fn_key, state)
             else:
                 self._walk_bounded(node, budget, caller_byte, state, in_loop, active_fn_key, False)
-        return state.collected, state.exhausted or bool(state.worklist)
+        return state.collected, state.exhausted or state.incomplete or bool(state.worklist)

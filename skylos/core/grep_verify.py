@@ -1092,6 +1092,10 @@ def grep_verify_findings(
     evidence_filter: GrepEvidenceFilter | None = None,
     progress_callback=None,
 ) -> GrepVerificationResult:
+    from skylos.visitors.languages.typescript.module_scope_config import (
+        pin_html_index_snapshot,
+    )
+
     cache_binder = getattr(type(cache), "bind_repository", None)
     if callable(cache_binder):
         cache_binder(cache, project_root)
@@ -1101,7 +1105,7 @@ def grep_verify_findings(
     memo_token = _ACTIVE_FILE_HASH_MEMO.set(hash_memo)
     start_time = time.monotonic()
     try:
-        with snapshot_ctx:
+        with pin_html_index_snapshot(), snapshot_ctx:
             if not parallel:
                 try:
                     return _grep_verify_findings_batched(

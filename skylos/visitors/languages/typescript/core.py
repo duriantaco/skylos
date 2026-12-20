@@ -821,6 +821,7 @@ class TypeScriptCore:
         self._non_object_scopes: dict[int, dict[str, bool]] | None = None
         self._require_shadow_scopes: dict[int, bool] | None = None
         self._require_provenance = None
+        self._url_binding_context = None
         self._computed_callable_index = None
 
     def _init_parse_tree(self, source_bytes: bytes) -> None:
@@ -1475,6 +1476,13 @@ class TypeScriptCore:
             self._local_binding_scopes = build_local_binding_scopes(self)
         return self._local_binding_scopes
 
+    def _get_url_binding_context(self):
+        if self._url_binding_context is None:
+            from .url_bindings import UrlBindingContext
+
+            self._url_binding_context = UrlBindingContext(self)
+        return self._url_binding_context
+
     def _get_require_provenance(self):
         if self._require_provenance is None:
             from .core_scopes import build_require_provenance
@@ -1487,7 +1495,10 @@ class TypeScriptCore:
         return self._get_require_provenance().is_shadowed_require(ident_node)
 
     def _is_live_require_callee(self, ident_node) -> bool:
-        return self._live_require_call_info(ident_node)[0]
+        return self._live_require_call_bases(ident_node)[0]
+
+    def _live_require_call_bases(self, fn_node) -> tuple[bool, tuple[str, ...]]:
+        return self._get_require_provenance().live_require_call_bases(self, fn_node)
 
     def _live_require_call_info(self, fn_node) -> tuple[bool, str | None]:
         return self._get_require_provenance().live_require_call_info(self, fn_node)
@@ -1495,22 +1506,24 @@ class TypeScriptCore:
     def _try_record_require_call(
         self, call_node, fn_node, first_arg, line: int
     ) -> bool:
-        is_live, base_dir = self._live_require_call_info(fn_node)
+        is_live, base_dirs = self._live_require_call_bases(fn_node)
         if not is_live:
             return False
         from .require_provenance_base import rebase_relative_specifier
 
         literal = first_arg.type == "string"
         found = self._string_sources_from_node(first_arg)
+        targets = base_dirs or (None,)
         for source_path in found:
-            rebased = rebase_relative_specifier(source_path, base_dir)
-            self._append_raw_import(
-                rebased,
-                line,
-                consume_all_exports=True,
-                call_node=call_node if literal else None,
-                import_kind="require",
-            )
+            for base_dir in targets:
+                rebased = rebase_relative_specifier(source_path, base_dir)
+                self._append_raw_import(
+                    rebased,
+                    line,
+                    consume_all_exports=True,
+                    call_node=call_node if literal else None,
+                    import_kind="require",
+                )
         if not found:
             self._append_pattern_import(first_arg, line)
         return True
@@ -1523,11 +1536,13 @@ class TypeScriptCore:
             return
         from .require_provenance_base import rebase_relative_specifier
 
-        _, base_dir = self._live_require_call_info(object_node)
+        _, base_dirs = self._live_require_call_bases(object_node)
+        targets = base_dirs or (None,)
         first_arg = first_call_argument(arguments_node)
         for source_path in self._resolve_call_sources(first_arg):
-            rebased = rebase_relative_specifier(source_path, base_dir)
-            self._append_raw_import(rebased, line, consume_all_exports=True)
+            for base_dir in targets:
+                rebased = rebase_relative_specifier(source_path, base_dir)
+                self._append_raw_import(rebased, line, consume_all_exports=True)
 
     def _record_dead_branch_import_ref(
         self, node, import_bindings: set[str]
@@ -3993,9 +4008,7 @@ class TypeScriptCore:
     def _scan_dynamic_raw_imports(self) -> None:
         if not self.root_node:
             return
-        from .url_bindings import UrlBindingContext
-
-        url_ctx = UrlBindingContext(self)
+        url_ctx = self._get_url_binding_context()
 
         for node in self._iter_nodes(self.root_node):
             if self._in_dead_branch(node) and not _inside_type_context(node):

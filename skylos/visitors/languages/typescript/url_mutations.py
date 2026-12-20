@@ -8,9 +8,11 @@ from dataclasses import dataclass, field
 
 from skylos.core.js_ast import call_arguments
 
+from .url_scope_timing import TimelineDepCollector
 from .url_scope_timing import apply_replace_method as _apply_replace_method
 from .url_scope_timing import apply_slice_method as _apply_slice_method
 from .url_scope_timing import file_base_dir as _file_base_dir
+from .url_scope_timing import normalize_mutated_path as _normalize_mutated_path
 from .url_scope_timing import paths_to_specs as _paths_to_specs
 
 _MAX_URL_EXPR_STEPS = 2048
@@ -320,18 +322,6 @@ class _StringExprEvaluator:
         return handler(expr, depth) if handler is not None else []
 
 
-def _normalize_mutated_path(prop: str, op: str, cur_path: str, rhs_val: str) -> str | None:
-    if prop == "pathname":
-        raw = (cur_path + rhs_val) if op == "+=" else rhs_val
-    else:
-        raw_href = (f"file://{cur_path}" + rhs_val) if op == "+=" else rhs_val
-        if not raw_href.startswith("file://"):
-            return None
-        raw = raw_href[len("file://") :]
-    cleaned = raw.split("?", 1)[0].split("#", 1)[0]
-    return posixpath.normpath("/" + cleaned.lstrip("/")) if cleaned else "/"
-
-
 def _is_evaluable_mutation(mut: UrlMutation) -> bool:
     return (
         mut.ordered
@@ -415,63 +405,126 @@ def _eval_snapshot_event(env: _TimelineEnv, paths: list[str], bound) -> None:
     env.snap_cache[id(bound)] = _dedup_cap(out)
 
 
-def _step_paths_with_mutation(env: _TimelineEnv, paths: list[str], mut: UrlMutation) -> list[str]:
-    if not _is_evaluable_mutation(mut):
-        return list(paths) if mut.conditional else []
-    next_paths: list[str] = []
-    for cur_path in paths:
-        evaluator = _StringExprEvaluator(env, cur_path, mut.byte_pos)
-        for rhs_val in evaluator.eval_all(mut.rhs_node):
-            updated = _normalize_mutated_path(mut.prop, mut.op, cur_path, rhs_val)
-            if updated is not None:
-                next_paths.append(updated)
-    combined = [*paths, *next_paths] if mut.conditional else next_paths
-    return _dedup_cap(combined)
+class _UrlTimelineRunner:
+    """Iterative topological URL timeline builder and mutation stepper."""
 
+    @staticmethod
+    def _eval_rhs_paths(
+        env: _TimelineEnv, cur_states: list[str | None], mut: UrlMutation
+    ) -> list[str]:
+        next_paths: list[str] = []
+        for cur_path in cur_states:
+            evaluator = _StringExprEvaluator(env, cur_path, mut.byte_pos)
+            for rhs_val in evaluator.eval_all(mut.rhs_node):
+                updated = _normalize_mutated_path(mut.prop, mut.op, cur_path, rhs_val)
+                if updated is not None:
+                    next_paths.append(updated)
+        return next_paths
 
-def _sweep_url_timeline(
-    env: _TimelineEnv, initial_spec: str, mutations: list[UrlMutation]
-) -> tuple[list[int], list[tuple[str, ...]]]:
-    initial_pathname = posixpath.normpath(posixpath.join(env.base_dir, initial_spec))
-    needed_snaps = _collect_needed_snapshots(env.ctx, mutations, env.target_root)
-    events: list[tuple[int, int, object]] = [(snap.decl_byte, 0, snap) for snap in needed_snaps]
-    events.extend((mut.byte_pos, 1, mut) for mut in mutations)
-    events.sort(key=lambda item: (item[0], item[1]))
-    paths: list[str] = [initial_pathname]
-    mut_bytes: list[int] = []
-    states: list[tuple[str, ...]] = [(initial_pathname,)]
-    for byte_pos, kind, payload in events:
-        if kind == 0:
-            _eval_snapshot_event(env, paths, payload)
-            continue
-        paths = _step_paths_with_mutation(env, paths, payload)
-        mut_bytes.append(byte_pos)
-        states.append(tuple(paths))
-        if not paths:
-            break
-    return mut_bytes, states
+    @staticmethod
+    def _blocked_result(
+        paths: list[str], mut: UrlMutation, origin_corrupted: bool
+    ) -> tuple[list[str], bool] | None:
+        kept = list(paths) if mut.conditional else []
+        if not _is_evaluable_mutation(mut):
+            corrupted = origin_corrupted or (not mut.conditional and mut.prop != "pathname")
+            return kept, corrupted
+        if origin_corrupted and not (mut.prop == "href" and mut.op == "="):
+            return kept, True
+        return None
 
+    @staticmethod
+    def _next_corrupted(mut: UrlMutation, origin_corrupted: bool, has_next: bool) -> bool:
+        if mut.conditional:
+            return origin_corrupted
+        if not has_next and mut.prop == "href":
+            return True
+        return origin_corrupted and not has_next
 
-def _build_url_timeline(
-    ctx,
-    target_root,
-    initial_spec: str,
-    mutations: list[UrlMutation],
-    base_dir: str,
-) -> tuple[list[int], list[tuple[str, ...]]]:
-    cache_key = (id(target_root), initial_spec)
-    if (cached := ctx._timeline_cache.get(cache_key)) is not None:
-        return cached
-    if cache_key in ctx._timeline_in_progress:
-        return [], [()]
-    ctx._timeline_in_progress.add(cache_key)
-    try:
-        env = _TimelineEnv(core=ctx._core, base_dir=base_dir, target_root=target_root, ctx=ctx)
-        timeline = _sweep_url_timeline(env, initial_spec, mutations)
-    finally:
-        ctx._timeline_in_progress.discard(cache_key)
-    ctx._timeline_cache[cache_key] = timeline
-    return timeline
+    @classmethod
+    def _step_mutation(
+        cls,
+        env: _TimelineEnv,
+        paths: list[str],
+        mut: UrlMutation,
+        origin_corrupted: bool,
+    ) -> tuple[list[str], bool]:
+        if (blocked := cls._blocked_result(paths, mut, origin_corrupted)) is not None:
+            return blocked
+        cur_states: list[str | None] = list(paths) if paths else ([None] if mut.op == "=" else [])
+        next_paths = cls._eval_rhs_paths(env, cur_states, mut)
+        combined = [*paths, *next_paths] if mut.conditional else next_paths
+        return _dedup_cap(combined), cls._next_corrupted(mut, origin_corrupted, bool(next_paths))
+
+    @classmethod
+    def _sweep(
+        cls, env: _TimelineEnv, initial_spec: str, mutations: list[UrlMutation]
+    ) -> tuple[list[int], list[tuple[str, ...]]]:
+        initial_pathname = posixpath.normpath(posixpath.join(env.base_dir, initial_spec))
+        needed_snaps = _collect_needed_snapshots(env.ctx, mutations, env.target_root)
+        events: list[tuple[int, int, object]] = [(snap.decl_byte, 0, snap) for snap in needed_snaps]
+        events.extend((mut.byte_pos, 1, mut) for mut in mutations)
+        events.sort(key=lambda item: (item[0], item[1]))
+        paths: list[str] = [initial_pathname]
+        origin_corrupted = False
+        mut_bytes: list[int] = []
+        states: list[tuple[str, ...]] = [(initial_pathname,)]
+        for byte_pos, kind, payload in events:
+            if kind == 0:
+                _eval_snapshot_event(env, paths, payload)
+                continue
+            paths, origin_corrupted = cls._step_mutation(env, paths, payload, origin_corrupted)
+            mut_bytes.append(byte_pos)
+            states.append(tuple(paths))
+            if not paths and not payload.ordered:
+                break
+        return mut_bytes, states
+
+    @staticmethod
+    def _expand_frame(
+        ctx, frame: tuple[object, str, list[UrlMutation]], work: list, pushed: list
+    ) -> None:
+        cur_root, cur_spec, cur_muts = frame
+        key = (id(cur_root), cur_spec)
+        if key in ctx._timeline_cache or key in ctx._timeline_in_progress:
+            return
+        ctx._timeline_in_progress.add(key)
+        pushed.append(key)
+        work.append((cur_root, cur_spec, cur_muts, True))
+        roots = [mut.rhs_node for mut in cur_muts if _is_evaluable_mutation(mut)]
+        for dep_root, dep_spec in TimelineDepCollector(ctx, cur_root).collect(roots):
+            dep_key = (id(dep_root), dep_spec)
+            if dep_key not in ctx._timeline_cache and dep_key not in ctx._timeline_in_progress:
+                work.append((dep_root, dep_spec, dep_root.mutations, False))
+
+    @classmethod
+    def build(
+        cls, ctx, target_root, initial_spec: str, mutations: list[UrlMutation], base_dir: str
+    ) -> tuple[list[int], list[tuple[str, ...]]]:
+        root_key = (id(target_root), initial_spec)
+        if (cached := ctx._timeline_cache.get(root_key)) is not None:
+            return cached
+        if root_key in ctx._timeline_in_progress:
+            return [], [()]
+        work: list[tuple[object, str, list[UrlMutation], bool]] = [
+            (target_root, initial_spec, mutations, False)
+        ]
+        pushed: list[tuple[int, str]] = []
+        try:
+            while work:
+                cur_root, cur_spec, cur_muts, ready = work.pop()
+                if not ready:
+                    cls._expand_frame(ctx, (cur_root, cur_spec, cur_muts), work, pushed)
+                    continue
+                key = (id(cur_root), cur_spec)
+                if key not in ctx._timeline_cache:
+                    env = _TimelineEnv(core=ctx._core, base_dir=base_dir, target_root=cur_root, ctx=ctx)
+                    ctx._timeline_cache[key] = cls._sweep(env, cur_spec, cur_muts)
+                ctx._timeline_in_progress.discard(key)
+        finally:
+            for key in pushed:
+                ctx._timeline_in_progress.discard(key)
+        return ctx._timeline_cache.get(root_key, ([], [()]))
 
 
 def evaluate_mutated_url_specs(
@@ -485,7 +538,7 @@ def evaluate_mutated_url_specs(
     """Fold straight-line URL mutations prior to ``read_byte`` into module specifiers."""
     base_dir = _file_base_dir(str(core.file_path))
     initial_pathname = posixpath.normpath(posixpath.join(base_dir, initial_spec))
-    mut_bytes, states = _build_url_timeline(ctx, target_root, initial_spec, mutations, base_dir)
+    mut_bytes, states = _UrlTimelineRunner.build(ctx, target_root, initial_spec, mutations, base_dir)
     idx = bisect_left(mut_bytes, read_byte)
     return _paths_to_specs(list(states[idx]), base_dir, initial_pathname, initial_spec)
 
@@ -501,7 +554,7 @@ def evaluate_mutated_url_specs_range(
     """Collect reachable URL specifiers across states from ``start_byte`` onward."""
     base_dir = _file_base_dir(str(core.file_path))
     initial_pathname = posixpath.normpath(posixpath.join(base_dir, initial_spec))
-    mut_bytes, states = _build_url_timeline(ctx, target_root, initial_spec, mutations, base_dir)
+    mut_bytes, states = _UrlTimelineRunner.build(ctx, target_root, initial_spec, mutations, base_dir)
     idx = bisect_left(mut_bytes, start_byte)
     all_paths = [p for st in states[idx:] for p in st]
     return _paths_to_specs(_dedup_cap(all_paths), base_dir, initial_pathname, initial_spec)
