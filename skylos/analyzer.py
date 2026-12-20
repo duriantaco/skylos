@@ -3916,17 +3916,20 @@ class Skylos:
         owner_class_def,
         dynamic_call_files: set[str],
         files_reaching_dynamic: set[str],
+        targeted_classes: set[tuple[str, str]],
         realpath_cache: dict[str, str],
         escape_cache: dict[tuple[str, str, bool], bool],
         parsed_cache: dict[str, tuple[object, bytes]],
     ) -> bool:
-        if owner_class_def.references <= 0 or not dynamic_call_files:
+        if owner_class_def.references <= 0 or not (dynamic_call_files or targeted_classes):
             return False
         raw_file = str(owner_class_def.filename)
         owner_real = realpath_cache.get(raw_file)
         if owner_real is None:
             owner_real = os.path.realpath(raw_file)
             realpath_cache[raw_file] = owner_real
+        if (owner_real, owner_class_def.simple_name) in targeted_classes:
+            return True
         if owner_real in dynamic_call_files:
             return cls._ts_class_may_escape_file(
                 owner_real,
@@ -3944,24 +3947,48 @@ class Skylos:
 
     def _revoke_demoted_ts_synthetic_method_refs(self) -> None:
         synthetic_refs = getattr(self, "_ts_synthetic_export_method_refs", ())
-        if not synthetic_refs:
+        dynamic_call_targets = (
+            getattr(self, "_ts_dynamic_computed_call_targets", None) or []
+        )
+        if not synthetic_refs and not dynamic_call_targets:
             return
+        from skylos.visitors.languages.typescript.ts_computed_call_targets import (
+            credit_ts_targeted_dynamic_call_methods,
+            resolve_ts_dynamic_call_protection,
+        )
+
         dynamic_call_files = (
             getattr(self, "_ts_dynamic_computed_call_files", None) or set()
         )
+        parsed_cache: dict[str, tuple[object, bytes]] = {}
+        broad_call_files, targeted_classes = resolve_ts_dynamic_call_protection(
+            dynamic_call_files,
+            dynamic_call_targets,
+            defs=self.defs.values(),
+            ts_raw_imports=(
+                getattr(self, "_ts_source_raw_imports", None)
+                or getattr(self, "_ts_all_raw_imports", None)
+            ),
+            ts_resolver=getattr(self, "_ts_source_resolver", None),
+            parsed_cache=parsed_cache,
+            parse_fn=_ts_parse_file_for_private_methods,
+        )
         files_reaching_dynamic = self._ts_files_reaching_dynamic_computed_call(
-            dynamic_call_files
+            broad_call_files
         )
         realpath_cache: dict[str, str] = {}
         escape_cache: dict[tuple[str, str, bool], bool] = {}
-        parsed_cache: dict[str, tuple[object, bytes]] = {}
+        credit_ts_targeted_dynamic_call_methods(
+            self.defs.values(), targeted_classes, realpath_cache
+        )
         for method_def, owner_class_def in synthetic_refs:
             if owner_class_def.is_exported:
                 continue
             if self._ts_owner_protected_by_dynamic_call(
                 owner_class_def,
-                dynamic_call_files,
+                broad_call_files,
                 files_reaching_dynamic,
+                targeted_classes,
                 realpath_cache,
                 escape_cache,
                 parsed_cache,
@@ -5462,17 +5489,15 @@ class Skylos:
                 logger.error(traceback.format_exc())
 
     def _collect_ts_dynamic_computed_call_files(self) -> None:
-        dynamic_call_files: set[str] = set()
-        if any(ref == _TS_DYNAMIC_COMPUTED_CALL_MARKER for ref, _ in self.refs):
-            filtered_refs = []
-            for ref, ref_file in self.refs:
-                if ref == _TS_DYNAMIC_COMPUTED_CALL_MARKER:
-                    if ref_file:
-                        dynamic_call_files.add(os.path.realpath(str(ref_file)))
-                else:
-                    filtered_refs.append((ref, ref_file))
-            self.refs = filtered_refs
+        from skylos.visitors.languages.typescript.ts_computed_call_targets import (
+            partition_ts_dynamic_call_refs,
+        )
+
+        self.refs, dynamic_call_files, dynamic_call_targets = (
+            partition_ts_dynamic_call_refs(self.refs)
+        )
         self._ts_dynamic_computed_call_files = dynamic_call_files
+        self._ts_dynamic_computed_call_targets = dynamic_call_targets
 
     def _mark_refs(self, progress_callback=None, *, scan_root=None):
         self._collect_ts_dynamic_computed_call_files()
@@ -9972,6 +9997,11 @@ class Skylos:
                     self.refs,
                     complete_scope=complete_ts_scope,
                     importers_of=getattr(self, "_ts_importers_of", None),
+                    ts_raw_imports=(
+                        getattr(self, "_ts_source_raw_imports", None)
+                        or getattr(self, "_ts_all_raw_imports", None)
+                    ),
+                    ts_resolver=getattr(self, "_ts_source_resolver", None),
                 )
             self._mark_refs(progress_callback=progress_callback, scan_root=root)
             if has_rust_files:

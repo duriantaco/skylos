@@ -819,6 +819,8 @@ class TypeScriptCore:
         self._dead_branch_spans: tuple[tuple[int, ...], tuple[int, ...]] | None = None
         self._local_binding_scopes: dict[int, set[str]] | None = None
         self._non_object_scopes: dict[int, dict[str, bool]] | None = None
+        self._require_shadow_scopes: dict[int, bool] | None = None
+        self._computed_callable_index = None
 
     def _init_parse_tree(self, source_bytes: bytes) -> None:
         if self._uses_jsx_parser and TSX_LANG:
@@ -1472,6 +1474,13 @@ class TypeScriptCore:
             self._local_binding_scopes = build_local_binding_scopes(self)
         return self._local_binding_scopes
 
+    def _is_shadowed_require(self, ident_node) -> bool:
+        from .core_scopes import build_require_shadow_scopes, is_shadowed_require_at
+
+        if self._require_shadow_scopes is None:
+            self._require_shadow_scopes = build_require_shadow_scopes(self)
+        return is_shadowed_require_at(self._require_shadow_scopes, ident_node)
+
     def _record_dead_branch_import_ref(
         self, node, import_bindings: set[str]
     ) -> None:
@@ -1777,12 +1786,22 @@ class TypeScriptCore:
         while stack:
             node, block_id, func_id = stack.pop()
             next_block = node.id if node.type in _CONST_SCOPE_NODES else block_id
-            next_func = node.id if node.type in _FUNCTION_SCOPE_NODES else func_id
+            body = (
+                node.child_by_field_name("body")
+                if node.type in _FUNCTION_SCOPE_NODES
+                else None
+            )
             self._record_scope_node_bindings(
                 scopes, node, (block_id, next_block, func_id)
             )
             stack.extend(
-                (child, next_block, next_func)
+                (
+                    child,
+                    next_block,
+                    body.id
+                    if body is not None and child.id == body.id
+                    else (node.id if node.type in _FUNCTION_SCOPE_NODES else func_id),
+                )
                 for child in reversed(node.named_children)
             )
         self._const_string_scopes = scopes
@@ -1868,13 +1887,24 @@ class TypeScriptCore:
             self._get_local_binding_scopes(),
         )
 
+    def _emit_dynamic_computed_call_markers(self, dynamic_candidates: list) -> None:
+        if not dynamic_candidates:
+            return
+        from .ts_computed_calls import collect_computed_callable_markers
+
+        markers = collect_computed_callable_markers(
+            self, dynamic_candidates, self._get_non_object_scopes()
+        )
+        for marker in sorted(markers):
+            self.refs.append((marker, self.file_path))
+
     def _scan_subscript_refs(self) -> None:
         if self.root_node is None or b"[" not in self.source:
             return
         subscripts = self._run_batch("refs_subscript", _SUBSCRIPT_REFS_PATTERN).get(
             "subscript", ()
         )
-        has_computed_call = False
+        dynamic_candidates = []
         for sub_node in subscripts:
             if self._skip_subscript_ref(sub_node):
                 continue
@@ -1884,12 +1914,11 @@ class TypeScriptCore:
             raw_key = self._static_subscript_string(index_node)
             if raw_key is not None:
                 self._emit_static_subscript_ref(sub_node, raw_key)
-            elif not has_computed_call and self._is_dynamic_callable_subscript(
-                sub_node, index_node
+            elif not _is_static_number_literal(index_node) and not self._in_dead_branch(
+                sub_node
             ):
-                has_computed_call = True
-        if has_computed_call:
-            self.refs.append(("~.<computed_call>", self.file_path))
+                dynamic_candidates.append(sub_node)
+        self._emit_dynamic_computed_call_markers(dynamic_candidates)
 
     def _import_original_names(self) -> dict[str, str]:
         if self._import_origins is not None:
@@ -3917,11 +3946,8 @@ class TypeScriptCore:
                     worker_arg = first_call_argument(
                         node.child_by_field_name("arguments")
                     )
-                    resolved = url_ctx.eval_expr(worker_arg)
-                    if resolved is not None:
-                        self._append_worker_url_import(
-                            resolved[1], node.start_point[0] + 1
-                        )
+                    for _kind, spec in url_ctx.eval_expr_all(worker_arg, snapshot=True):
+                        self._append_worker_url_import(spec, node.start_point[0] + 1)
                 elif node.id not in url_ctx.invalidated_new_expr_ids:
                     url_source = self._new_url_import_source(node)
                     if url_source:
@@ -3992,14 +4018,15 @@ class TypeScriptCore:
                         import_kind="dynamic",
                     )
                 if not found:
-                    url_resolved = url_ctx.eval_expr(first_arg)
-                    if url_resolved is not None:
-                        self._record_dynamic_url_import(
-                            url_resolved[1],
-                            line,
-                            call_node=None if _inside_type_context(node) else node,
-                            type_only=type_only,
-                        )
+                    url_resolved = url_ctx.eval_expr_all(first_arg, snapshot=True)
+                    if url_resolved:
+                        for _kind, spec in url_resolved:
+                            self._record_dynamic_url_import(
+                                spec,
+                                line,
+                                call_node=None if _inside_type_context(node) else node,
+                                type_only=type_only,
+                            )
                     else:
                         self._append_pattern_import(first_arg, line)
                 continue
@@ -4011,14 +4038,14 @@ class TypeScriptCore:
                     else [first_arg]
                 )
                 for loader_arg in loader_args:
-                    url_resolved = url_ctx.eval_expr(loader_arg)
-                    if url_resolved is not None:
-                        self._append_worker_url_import(url_resolved[1], line)
+                    for _kind, spec in url_ctx.eval_expr_all(loader_arg, snapshot=True):
+                        self._append_worker_url_import(spec, line)
                 continue
 
             if (
                 function_node.type == "identifier"
                 and self._get_text(function_node) == "require"
+                and not self._is_shadowed_require(function_node)
             ):
                 literal = first_arg.type == "string"
                 found = self._string_sources_from_node(first_arg)
@@ -4048,6 +4075,7 @@ class TypeScriptCore:
                 object_node.type == "identifier"
                 and self._get_text(object_node) == "require"
                 and property_name in {"context", "resolve"}
+                and not self._is_shadowed_require(object_node)
             ):
                 if property_name == "context":
                     self._append_context_import(arguments_node, line)

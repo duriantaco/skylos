@@ -137,7 +137,7 @@ def _read_json_file(path: Path) -> dict:
             data = json.load(f)
         if isinstance(data, dict):
             return data
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError, UnicodeError):
         pass
     return {}
 
@@ -339,20 +339,35 @@ def _strip_trailing_commas(text: str) -> str:
     return "".join(out)
 
 
-def _load_jsonc(path: Path) -> dict:
+def _decode_config_bytes(raw_bytes: bytes) -> str:
+    if raw_bytes.startswith(b"\xfe\xff"):
+        return raw_bytes[2:].decode("utf-16-be")
+    if raw_bytes.startswith(b"\xff\xfe"):
+        return raw_bytes[2:].decode("utf-16-le")
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        return raw_bytes[3:].decode("utf-8")
+    return raw_bytes.decode("utf-8")
+
+
+def _load_jsonc_optional(path: Path) -> dict | None:
     try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError:
-        return {}
+        raw = _decode_config_bytes(path.read_bytes())
+    except (OSError, UnicodeError):
+        return None
 
     cleaned = _strip_trailing_commas(_strip_json_comments(raw.lstrip("\ufeff")))
+    if not cleaned.strip():
+        return {}
     try:
         data = json.loads(cleaned)
-        if isinstance(data, dict):
-            return data
     except json.JSONDecodeError:
-        pass
-    return {}
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _load_jsonc(path: Path) -> dict:
+    data = _load_jsonc_optional(path)
+    return data if data is not None else {}
 
 
 def _parse_tsconfig_references(root: Path) -> tuple[list[Path], list[str]]:
@@ -532,7 +547,7 @@ def discover_workspace_inventory(project_root: Path) -> WorkspaceInventory:
             patterns.extend(pnpm_patterns)
             if pnpm_patterns:
                 pattern_sources.append((pnpm_patterns, "pnpm-workspace.yaml"))
-        except OSError:
+        except (OSError, UnicodeError):
             pass
 
     lerna_patterns = _extract_lerna_patterns(root)

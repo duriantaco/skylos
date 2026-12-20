@@ -134,13 +134,17 @@ class TsRegionReceiverResolver:
         ctx = self.file_ctx
         if cls_ref[0] != "local" or cls_ref not in ctx.local_classes:
             return False
-        ancestors = ctx.class_ancestors_map.get(cls_ref, frozenset({cls_ref}))
-        if self.owner_ref is not None:
-            if self.owner_ref in ancestors or cls_ref in ctx.class_ancestors_map.get(self.owner_ref, ()):
+        for ref in ctx.iter_ancestors(cls_ref):
+            if ref[0] != "local" or ref in ctx.unknown_base_classes:
                 return False
-        elif any(ref[-1] == owner_class_name for ref in ancestors):
-            return False
-        return not any(ref[0] != "local" or ref in ctx.unknown_base_classes for ref in ancestors)
+            if self.owner_ref is not None:
+                if ref == self.owner_ref:
+                    return False
+            elif ref[-1] == owner_class_name:
+                return False
+        if self.owner_ref is not None:
+            return cls_ref not in ctx.ancestors_of(self.owner_ref)
+        return True
 
     def is_unrelated_receiver(self, receiver, owner_class_name: str) -> bool:
         if not owner_class_name or receiver is None or self.file_ctx is None:

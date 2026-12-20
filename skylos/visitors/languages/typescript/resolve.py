@@ -847,18 +847,18 @@ def _read_json_file(path: str) -> dict:
         info = os.stat(path)
         stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         return _read_json_snapshot(path, stamp)
-    except OSError:
+    except (OSError, UnicodeError, ValueError):
         return {}
 
 
 @lru_cache(maxsize=4096)
 def _read_json_snapshot(path: str, stamp: tuple[int, ...]) -> dict:
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
         if isinstance(data, dict):
             return data
-    except json.JSONDecodeError:
+    except (OSError, UnicodeError, ValueError):
         pass
     return {}
 
@@ -1154,15 +1154,8 @@ def _speculative_dir_rewrites(parts: list[str], prefix: str) -> list[str]:
 
 
 def _compiled_output_source_targets(target: str) -> list[str]:
-    relative_target = posixpath.normpath(target)
-    prefix = "./" if target.startswith("./") and not relative_target.startswith(".") else ""
-    parts = relative_target.split("/")
-    if not parts or parts[0] not in _COMPILED_OUTPUT_DIRS:
-        return []
-    ordered: list[str] = []
-    for base in _speculative_dir_rewrites(parts, prefix):
-        ordered.extend(_package_target_variants(base, source_first=True))
-    return list(dict.fromkeys(ordered))
+    del target
+    return []
 
 
 def _literal_package_targets(target: str) -> list[str]:
@@ -1274,19 +1267,10 @@ def _resolve_bundler_path_target(base_dir: str, target: str) -> str | None:
 def _resolve_path_target(base_dir: str, target: str) -> str | None:
     if found := _resolve_tsconfig_path_target(base_dir, target):
         return found
-    candidate_groups = (
-        (
-            _literal_package_targets(target),
-            _speculative_package_targets(target),
-        )
-        if _tsconfig_suppresses_js_emit(base_dir, target)
-        else (
-            _compiled_output_source_targets(target),
-            _literal_package_targets(target),
-            _speculative_package_targets(target),
-        )
-    )
-    for candidates in candidate_groups:
+    for candidates in (
+        _literal_package_targets(target),
+        _speculative_package_targets(target),
+    ):
         if found := _resolve_target_candidates(base_dir, candidates):
             return found
     return None
@@ -1295,20 +1279,12 @@ def _resolve_path_target(base_dir: str, target: str) -> str | None:
 def _resolve_proven_or_path_target(base_dir: str, target: str) -> str | None:
     if found := _resolve_tsconfig_path_target(base_dir, target):
         return found
-    compiled = (
-        []
-        if _tsconfig_suppresses_js_emit(base_dir, target)
-        else _compiled_output_source_targets(target)
-    )
-    if compiled:
-        found = _resolve_bundler_path_target(base_dir, target) or _resolve_target_candidates(
-            base_dir, compiled
-        )
-        if found is not None:
-            return found
+    suppressed = _tsconfig_suppresses_js_emit(base_dir, target)
+    if not suppressed and (bundler := _resolve_bundler_path_target(base_dir, target)):
+        return bundler
     if literal := _resolve_target_candidates(base_dir, _literal_package_targets(target)):
         return literal
-    if not compiled and (bundler := _resolve_bundler_path_target(base_dir, target)):
+    if suppressed and (bundler := _resolve_bundler_path_target(base_dir, target)):
         return bundler
     return _resolve_target_candidates(base_dir, _speculative_package_targets(target))
 
@@ -1892,6 +1868,7 @@ class MonorepoResolver:
         self._ref_pkg_name_cache: dict[str, str | None] = {}
         self._directory_aliases: dict[str, tuple] = {}
         self._bundler_aliases_truncated: bool = False
+        self._truncated_alias_dirs: set[str] = set()
         self._extra_configs: dict[str, tuple[list[str], list[str]]] = {}
         self._config_filters: dict[str, dict] = {}
         self._scoped_configs: dict[str, _AliasScope] = {}
@@ -2169,6 +2146,18 @@ class MonorepoResolver:
     def bundler_aliases_truncated(self) -> bool:
         return self._bundler_aliases_truncated
 
+    def truncated_alias_dir_for(self, importer: str) -> str | None:
+        """Nearest enclosing directory whose bundler aliases were truncated."""
+        if not self._truncated_alias_dirs or not self.project_root:
+            return None
+        from .bundler_aliases import enclosing_directories
+
+        for folder in enclosing_directories(importer, self.project_root):
+            real_folder = os.path.realpath(folder)
+            if real_folder in self._truncated_alias_dirs:
+                return real_folder
+        return None
+
     def _bundler_targets(self, source: str, importer: str):
         """Paths the bundler aliases above the importer give, nearest first."""
         from .bundler_aliases import (
@@ -2182,6 +2171,7 @@ class MonorepoResolver:
                 aliases, truncated = directory_aliases_with_status(folder)
                 if truncated:
                     self._bundler_aliases_truncated = True
+                    self._truncated_alias_dirs.add(os.path.realpath(folder))
                 if self._snapshot:
                     self._directory_aliases[folder] = aliases
             for alias in aliases:

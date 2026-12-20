@@ -5,8 +5,22 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .tsconfig_scope import (
+    _CACHE_MAX_SIZE,
+    _MAX_EXTENDS_DEPTH,
+    _MAX_EXTENDS_FILES,
+    _MAX_TSCONFIG_BYTES,
+    _StatKey,
+    _TsConfigResolver,
+    _TsConfigWalkState,
+    _bounded_put,
+    _stat_key,
+)
 
 _TSCONFIG_NAMES = ("tsconfig.json", "jsconfig.json")
 _HTML_SUFFIXES = frozenset({".html", ".htm"})
@@ -54,14 +68,12 @@ _HTML_ATTR_RE = re.compile(
 )
 _EXTERNAL_URL_RE = re.compile(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)")
 
-_MAX_EXTENDS_DEPTH = 8
-_MAX_EXTENDS_FILES = 16
 _MAX_HTML_ANCESTORS = 8
 _MAX_HTML_FILES = 64
 _MAX_HTML_BYTES = 2_000_000
-_CACHE_MAX_SIZE = 4096
+_SMALL_DIR_WATCH_LIMIT = 16
+_MAX_SEEN_QUERIES = 16_384
 
-_StatKey = tuple[str, int, int, int, int]
 _HtmlTargetEntry = tuple[
     tuple[str, ...],
     tuple[_StatKey | None, ...],
@@ -69,21 +81,51 @@ _HtmlTargetEntry = tuple[
     tuple[tuple[str, _StatKey | None], ...],
 ]
 
+
+@dataclass
+class _RootHtmlEntry:
+    html_files: tuple[str, ...]
+    html_stats: tuple[_StatKey | None, ...]
+    targets: frozenset[str]
+    dir_stats: tuple[tuple[str, _StatKey | None], ...]
+    seen_queries: set[str] = field(default_factory=set)
+    verified_generation: int = -1
+
+
+_HTML_SNAPSHOT_LOCK = threading.Lock()
+_HTML_SNAPSHOT_PIN_DEPTH = 0
+_HTML_SNAPSHOT_GENERATION = 0
+
 _package_type_cache: dict[_StatKey, str] = {}
 
 
-def _bounded_put(cache: dict, key, value) -> None:
-    if len(cache) >= _CACHE_MAX_SIZE:
-        cache.clear()
-    cache[key] = value
-
-
-def _stat_key(path: str) -> _StatKey | None:
+@contextmanager
+def pin_html_index_snapshot():
+    global _HTML_SNAPSHOT_PIN_DEPTH, _HTML_SNAPSHOT_GENERATION
+    with _HTML_SNAPSHOT_LOCK:
+        if _HTML_SNAPSHOT_PIN_DEPTH == 0:
+            _HTML_SNAPSHOT_GENERATION += 1
+        _HTML_SNAPSHOT_PIN_DEPTH += 1
     try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return (os.path.realpath(path), st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+        yield
+    finally:
+        with _HTML_SNAPSHOT_LOCK:
+            _HTML_SNAPSHOT_PIN_DEPTH = max(0, _HTML_SNAPSHOT_PIN_DEPTH - 1)
+
+
+def invalidate_html_index_root(root: str | Path) -> None:
+    global _HTML_SNAPSHOT_GENERATION
+    real_root = os.path.realpath(str(root))
+    with _HTML_SNAPSHOT_LOCK:
+        _HTML_SNAPSHOT_GENERATION += 1
+        stale_keys = [
+            key
+            for key in _HtmlClassicScriptIndex._root_html_cache
+            if key[0] == real_root
+            or _HtmlClassicScriptIndex._is_within(key[0], real_root)
+        ]
+        for key in stale_keys:
+            _HtmlClassicScriptIndex._root_html_cache.pop(key, None)
 
 
 def _nearest_file(directory: str, filenames: tuple[str, ...]) -> str | None:
@@ -109,122 +151,13 @@ def _package_type(pkg_path: str | None) -> str:
     if cached is not None:
         return cached
     try:
-        data = json.loads(Path(stat_key[0]).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(Path(stat_key[0]).read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, ValueError):
         return ""
     raw = data.get("type") if isinstance(data, dict) else None
     pkg_type = raw.strip().lower() if isinstance(raw, str) else ""
     _bounded_put(_package_type_cache, stat_key, pkg_type)
     return pkg_type
-
-
-@dataclass
-class _TsConfigWalkState:
-    active: set[str] = field(default_factory=set)
-    memo: dict[str, dict] = field(default_factory=dict)
-    recorded: set[str] = field(default_factory=set)
-    fingerprints: list = field(default_factory=list)
-
-
-class _TsConfigResolver:
-    """Resolve inherited TypeScript compiler options with full ancestor stats."""
-
-    _jsonc_cache: dict[_StatKey, dict] = {}
-
-    @classmethod
-    def _load(cls, tsconfig_path: str) -> tuple[dict, _StatKey | None]:
-        fingerprint = _stat_key(tsconfig_path)
-        if fingerprint is None:
-            return {}, None
-        cached = cls._jsonc_cache.get(fingerprint)
-        if cached is not None:
-            return cached, fingerprint
-        from .workspace import _load_jsonc
-
-        raw = _load_jsonc(Path(tsconfig_path))
-        data = raw if isinstance(raw, dict) else {}
-        _bounded_put(cls._jsonc_cache, fingerprint, data)
-        return data, fingerprint
-
-    @staticmethod
-    def _extends_parents(data: dict) -> list[str]:
-        extends = data.get("extends")
-        if isinstance(extends, str):
-            return [extends]
-        if isinstance(extends, list):
-            return [p for p in extends if isinstance(p, str)]
-        return []
-
-    @classmethod
-    def _merge_extends(
-        cls,
-        parents: list[str],
-        base_dir: str,
-        depth: int,
-        state: _TsConfigWalkState,
-    ) -> tuple[dict, bool]:
-        from .resolve import _resolve_extends_path
-
-        merged: dict = {}
-        truncated = False
-        for parent_spec in parents:
-            parent_path = _resolve_extends_path(base_dir, parent_spec)
-            if parent_path is None:
-                state.fingerprints.append((base_dir, parent_spec, None))
-                continue
-            parent_opts, parent_trunc = cls._merge_chain(parent_path, depth + 1, state)
-            merged.update(parent_opts)
-            truncated = truncated or parent_trunc
-        return merged, truncated
-
-    @classmethod
-    def _merge_chain(
-        cls, tsconfig_path: str, depth: int, state: _TsConfigWalkState
-    ) -> tuple[dict, bool]:
-        real = os.path.realpath(tsconfig_path)
-        if real in state.active:
-            return {}, True
-        if real in state.memo:
-            return state.memo[real], False
-        if len(state.fingerprints) >= _MAX_EXTENDS_FILES:
-            return {}, True
-        state.active.add(real)
-        try:
-            data, fingerprint = cls._load(tsconfig_path)
-            if real not in state.recorded:
-                state.recorded.add(real)
-                state.fingerprints.append(fingerprint)
-            if not data:
-                state.memo[real] = {}
-                return {}, False
-            merged: dict = {}
-            truncated = False
-            parents = cls._extends_parents(data)
-            if parents:
-                if depth >= _MAX_EXTENDS_DEPTH:
-                    truncated = True
-                else:
-                    parent_opts, truncated = cls._merge_extends(
-                        parents, os.path.dirname(tsconfig_path), depth, state
-                    )
-                    merged.update(parent_opts)
-            opts = data.get("compilerOptions")
-            if isinstance(opts, dict):
-                merged.update(opts)
-            if not truncated:
-                state.memo[real] = merged
-            return merged, truncated
-        finally:
-            state.active.discard(real)
-
-    @classmethod
-    def resolve(cls, tsconfig_path: str | None) -> tuple[tuple[str, str, str], tuple]:
-        if not tsconfig_path:
-            return ("", "", ""), ()
-        state = _TsConfigWalkState()
-        opts, _ = cls._merge_chain(tsconfig_path, 0, state)
-        norm = lambda k: opts[k].strip().lower() if isinstance(opts.get(k), str) else ""
-        return (norm("moduleDetection"), norm("module"), norm("jsx")), tuple(state.fingerprints)
 
 
 class _HtmlClassicScriptIndex:
@@ -233,7 +166,7 @@ class _HtmlClassicScriptIndex:
     _dir_cache: dict[_StatKey, tuple[tuple[str, ...], tuple[str, ...]]] = {}
     _targets_cache: dict[tuple[_StatKey, str | None], frozenset[str]] = {}
     _dir_targets_cache: dict[tuple[_StatKey, str | None], _HtmlTargetEntry] = {}
-    _root_html_cache: dict[_StatKey, _HtmlTargetEntry] = {}
+    _root_html_cache: dict[_StatKey, _RootHtmlEntry] = {}
 
     @staticmethod
     def _classify_entry(
@@ -254,11 +187,13 @@ class _HtmlClassicScriptIndex:
             child_dirs.append(entry.path)
 
     @classmethod
-    def _scan_dir(cls, directory: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        stat_key = _stat_key(directory)
-        if stat_key is None:
+    def _scan_dir(
+        cls, directory: str, *, stat_key: _StatKey | None = None
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        resolved_stat = stat_key if stat_key is not None else _stat_key(directory)
+        if resolved_stat is None:
             return (), ()
-        cached = cls._dir_cache.get(stat_key)
+        cached = cls._dir_cache.get(resolved_stat)
         if cached is not None:
             return cached
         html_files: list[str] = []
@@ -270,7 +205,7 @@ class _HtmlClassicScriptIndex:
         except OSError:
             return (), ()
         result = (tuple(sorted(html_files)), tuple(sorted(child_dirs)))
-        _bounded_put(cls._dir_cache, stat_key, result)
+        _bounded_put(cls._dir_cache, resolved_stat, result)
         return result
 
     @staticmethod
@@ -281,11 +216,19 @@ class _HtmlClassicScriptIndex:
             return False
 
     @staticmethod
-    def _html_entry_fresh(entry: _HtmlTargetEntry) -> bool:
+    def _html_files_fresh(
+        html_files: tuple[str, ...], html_stats: tuple[_StatKey | None, ...]
+    ) -> bool:
+        return all(_stat_key(h) == st for h, st in zip(html_files, html_stats))
+
+    @staticmethod
+    def _dirs_fresh(dir_stats: tuple[tuple[str, _StatKey | None], ...]) -> bool:
+        return all(_stat_key(d) == st for d, st in dir_stats)
+
+    @classmethod
+    def _html_entry_fresh(cls, entry: _HtmlTargetEntry) -> bool:
         html_files, html_stats, _targets, dir_stats = entry
-        return all(_stat_key(d) == st for d, st in dir_stats) and all(
-            _stat_key(h) == st for h, st in zip(html_files, html_stats)
-        )
+        return cls._dirs_fresh(dir_stats) and cls._html_files_fresh(html_files, html_stats)
 
     @classmethod
     def _build_html_entry(
@@ -310,34 +253,116 @@ class _HtmlClassicScriptIndex:
         cached = cls._dir_targets_cache.get(cache_key)
         if cached is not None and cls._html_entry_fresh(cached):
             return cached
-        html_files, _ = cls._scan_dir(directory)
+        html_files, _ = cls._scan_dir(directory, stat_key=dir_stat)
         entry = cls._build_html_entry(html_files[:_MAX_HTML_FILES], real_root)
         _bounded_put(cls._dir_targets_cache, cache_key, entry)
         return entry
 
+    @staticmethod
+    def _record_query(entry: _RootHtmlEntry, query_path: str | None) -> None:
+        if query_path is not None and len(entry.seen_queries) < _MAX_SEEN_QUERIES:
+            entry.seen_queries.add(query_path)
+
     @classmethod
-    def _root_html_entry(cls, real_root: str) -> _HtmlTargetEntry:
-        root_stat = _stat_key(real_root)
-        if root_stat is None:
-            return (), (), frozenset(), ()
-        cached = cls._root_html_cache.get(root_stat)
-        if cached is not None and cls._html_entry_fresh(cached):
-            return cached
-        root_html, subdirs = cls._scan_dir(real_root)
+    def _is_pinned_entry_fresh(
+        cls, entry: _RootHtmlEntry, query_path: str | None, gen: int
+    ) -> bool:
+        with _HTML_SNAPSHOT_LOCK:
+            if entry.verified_generation == gen:
+                cls._record_query(entry, query_path)
+                return True
+        if not cls._html_files_fresh(entry.html_files, entry.html_stats):
+            return False
+        if not cls._dirs_fresh(entry.dir_stats):
+            return False
+        with _HTML_SNAPSHOT_LOCK:
+            entry.verified_generation = gen
+            entry.seen_queries.clear()
+            cls._record_query(entry, query_path)
+        return True
+
+    @classmethod
+    def _is_unpinned_entry_fresh(
+        cls, entry: _RootHtmlEntry, query_path: str | None
+    ) -> bool:
+        if not cls._html_files_fresh(entry.html_files, entry.html_stats):
+            return False
+        with _HTML_SNAPSHOT_LOCK:
+            must_check_dirs = (
+                len(entry.dir_stats) <= _SMALL_DIR_WATCH_LIMIT
+                or query_path is None
+                or query_path in entry.seen_queries
+            )
+            if not must_check_dirs:
+                cls._record_query(entry, query_path)
+                return True
+        if not cls._dirs_fresh(entry.dir_stats):
+            return False
+        with _HTML_SNAPSHOT_LOCK:
+            entry.seen_queries.clear()
+            cls._record_query(entry, query_path)
+        return True
+
+    @classmethod
+    def _is_root_entry_fresh(
+        cls, entry: _RootHtmlEntry, query_path: str | None
+    ) -> bool:
+        with _HTML_SNAPSHOT_LOCK:
+            pinned = _HTML_SNAPSHOT_PIN_DEPTH > 0
+            gen = _HTML_SNAPSHOT_GENERATION
+        if pinned:
+            return cls._is_pinned_entry_fresh(entry, query_path, gen)
+        return cls._is_unpinned_entry_fresh(entry, query_path)
+
+    @classmethod
+    def _collect_root_html_and_dirs(
+        cls, real_root: str, root_stat: _StatKey
+    ) -> tuple[tuple[str, ...], tuple[tuple[str, _StatKey | None], ...]]:
+        root_html, subdirs = cls._scan_dir(real_root, stat_key=root_stat)
         found: list[str] = list(root_html[:_MAX_HTML_FILES])
-        watched: list[str] = []
+        dir_stats: list[tuple[str, _StatKey | None]] = []
         seen_dirs = {real_root}
         for subdir in subdirs:
             real_sub = os.path.realpath(subdir)
             if real_sub in seen_dirs:
                 continue
             seen_dirs.add(real_sub)
-            watched.append(real_sub)
-            if len(found) < _MAX_HTML_FILES:
-                sub_html, _ = cls._scan_dir(real_sub)
+            sub_stat = _stat_key(real_sub)
+            dir_stats.append((real_sub, sub_stat))
+            if sub_stat is not None and len(found) < _MAX_HTML_FILES:
+                sub_html, _ = cls._scan_dir(real_sub, stat_key=sub_stat)
                 found.extend(sub_html[: _MAX_HTML_FILES - len(found)])
-        entry = cls._build_html_entry(tuple(found), real_root, tuple(watched))
-        _bounded_put(cls._root_html_cache, root_stat, entry)
+        return tuple(found), tuple(dir_stats)
+
+    @classmethod
+    def _root_html_entry(
+        cls, real_root: str, *, query_path: str | None = None
+    ) -> _RootHtmlEntry:
+        root_stat = _stat_key(real_root)
+        if root_stat is None:
+            return _RootHtmlEntry((), (), frozenset(), ())
+        with _HTML_SNAPSHOT_LOCK:
+            cached = cls._root_html_cache.get(root_stat)
+        if cached is not None and cls._is_root_entry_fresh(cached, query_path):
+            return cached
+        with _HTML_SNAPSHOT_LOCK:
+            gen = _HTML_SNAPSHOT_GENERATION if _HTML_SNAPSHOT_PIN_DEPTH > 0 else -1
+        found, dir_stats = cls._collect_root_html_and_dirs(real_root, root_stat)
+        html_stats = tuple(_stat_key(h) for h in found)
+        targets: set[str] = set()
+        for html_path in found:
+            targets.update(cls._extract_classic_targets(html_path, real_root))
+        seen = {query_path} if query_path is not None else set()
+        entry = _RootHtmlEntry(
+            html_files=found,
+            html_stats=html_stats,
+            targets=frozenset(targets),
+            dir_stats=dir_stats,
+            seen_queries=seen,
+            verified_generation=gen,
+        )
+        with _HTML_SNAPSHOT_LOCK:
+            _bounded_put(cls._root_html_cache, root_stat, entry)
         return entry
 
     @classmethod
@@ -381,7 +406,7 @@ class _HtmlClassicScriptIndex:
             html_files, _, _, _ = cls._dir_html_entry(ancestor, real_root)
             cls._extend_unique_html(found, seen_files, html_files)
         if bounded and real_root is not None and len(found) < _MAX_HTML_FILES:
-            root_html, _, _, _ = cls._root_html_entry(real_root)
+            root_html = cls._root_html_entry(real_root).html_files
             cls._extend_unique_html(found, seen_files, root_html)
         return found
 
@@ -460,7 +485,7 @@ class _HtmlClassicScriptIndex:
             if real_path in targets:
                 return True
         if bounded and real_root is not None:
-            _, _, root_targets, _ = cls._root_html_entry(real_root)
+            root_targets = cls._root_html_entry(real_root, query_path=real_path).targets
             if real_path in root_targets:
                 return True
         return False

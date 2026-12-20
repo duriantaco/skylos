@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from skylos.core.js_ast import iter_import_clause_bindings
+from skylos.core.js_ast import iter_import_clause_bindings, string_literal_value
 
 from ._pattern_imports import node_text as _text
 from .core import dead_branch_node
@@ -12,20 +12,22 @@ from .namespace_references import _pattern_names
 from .ts_private_graph import (
     _CLASS_NODES,
     _FUNCTION_SCOPE_NODES,
-    _MAX_EXPR_STEPS,
     _WRAPPER_EXPRS,
     BindingKey,
     ClassRef,
     TsFileClassContext,
     ValNode,
-    _expand_compound_expr,
-    _expand_ref_set,
+    _cjs_destructured_entries,
+    _cjs_require_specifier,
+    _expand_expr_leaves,
+    _import_clause_spec,
     _is_async_fn,
     _iter_extends_clauses,
     _iter_return_exprs,
     _LexScope,
     _literal_key,
     _member_prop_name,
+    _private_member_names_of_class,
     _unwrap_expr,
     propagate_graph_values,
 )
@@ -60,11 +62,16 @@ class _LexicalIndexBuilder:
         self.root_node = root_node
         self.source = source
         self.next_scope_id = 0
+        self.root_scope: _LexScope | None = None
         self.node_scopes: dict[int, _LexScope] = {}
         self.node_owners: dict[int, ClassRef | None] = {}
         self.class_ref_by_node: dict[int, ClassRef] = {}
         self.class_nodes: dict[ClassRef, tuple[object, _LexScope]] = {}
         self.local_classes: set[ClassRef] = set()
+        self.private_local_classes: set[ClassRef] = set()
+        self.local_private_member_names: set[str] = set()
+        self.namespace_imports: dict[BindingKey, str] = {}
+        self.imported_bindings: dict[BindingKey, tuple[str, str]] = {}
         self.ctor_edges: dict[BindingKey, set[BindingKey]] = defaultdict(set)
         self.own_ctors: dict[BindingKey, set[ClassRef]] = defaultdict(set)
         self.val_edges: dict[ValNode, set[ValNode]] = defaultdict(set)
@@ -108,6 +115,9 @@ class _LexicalIndexBuilder:
         self.class_ref_by_node[cls_node.id] = cls_ref
         self.class_nodes[cls_ref] = (cls_node, outer)
         self.local_classes.add(cls_ref)
+        if priv_names := _private_member_names_of_class(cls_node, self.source):
+            self.private_local_classes.add(cls_ref)
+            self.local_private_member_names.update(priv_names)
         return cls_ref
 
     def _bind_class(self, scope: _LexScope, name: str, cls_ref: ClassRef) -> BindingKey:
@@ -117,17 +127,40 @@ class _LexicalIndexBuilder:
         self.unknown_vals.add(("ret", key))
         return key
 
+    def _bind_imported(
+        self, outer: _LexScope, local: str, spec: str | None, imported: str, kind: str
+    ) -> BindingKey:
+        key = outer.bindings.setdefault(local, (outer.scope_id, local))
+        self.unknown_vals.add(("val", key))
+        self.unknown_vals.add(("ret", key))
+        if kind == "namespace" and spec:
+            self.namespace_imports[key] = spec
+            self.unknown_ctors.add(key)
+        elif kind in {"named", "default"} and imported and spec:
+            self.own_ctors[key].add(("imp", spec, imported))
+            self.imported_bindings[key] = (spec, imported)
+        elif kind == "named" and imported:
+            self.own_ctors[key].add(("ext", imported))
+        else:
+            self.unknown_ctors.add(key)
+        return key
+
     def _record_import_clause(self, node, outer: _LexScope) -> None:
+        spec, stmt_type_only = _import_clause_spec(node, self.source)
         for item in iter_import_clause_bindings(self.source, node):
-            if not item.local:
-                continue
-            key = outer.bindings.setdefault(item.local, (outer.scope_id, item.local))
-            self.unknown_vals.add(("val", key))
-            self.unknown_vals.add(("ret", key))
-            if item.kind == "named" and item.imported:
-                self.own_ctors[key].add(("ext", item.imported))
-            else:
-                self.unknown_ctors.add(key)
+            if item.local:
+                kind = "opaque" if (stmt_type_only or item.type_only) else item.kind
+                self._bind_imported(outer, item.local, spec, item.imported, kind)
+
+    def _record_import_require(self, node, outer: _LexScope) -> None:
+        ident = next((c for c in node.named_children if c.type == "identifier"), None)
+        if ident is None or not (local := _text(ident, self.source)):
+            return
+        src_node = node.child_by_field_name("source")
+        spec = string_literal_value(self.source, src_node) if src_node is not None else None
+        key = self._bind_imported(outer, local, spec, "default", "default")
+        if spec:
+            self.namespace_imports[key] = spec
 
     def _record_function_decl(self, node, outer: _LexScope) -> None:
         name_node = node.child_by_field_name("name")
@@ -141,21 +174,26 @@ class _LexicalIndexBuilder:
         else:
             self.fn_body_nodes.append((key, node))
 
+    def _record_class_decl(self, node, outer: _LexScope) -> None:
+        name_node = node.child_by_field_name("name")
+        cls_name = _text(name_node, self.source) if name_node is not None else ""
+        cls_ref = self._register_class_ref(node, cls_name, outer)
+        if cls_name:
+            self._bind_class(outer, cls_name, cls_ref)
+
     def _record_outer_decl(self, node, outer: _LexScope) -> None:
         ntype = node.type
         if ntype in {"class_declaration", "abstract_class_declaration"}:
-            name_node = node.child_by_field_name("name")
-            cls_name = _text(name_node, self.source) if name_node is not None else ""
-            cls_ref = self._register_class_ref(node, cls_name, outer)
-            if cls_name:
-                self._bind_class(outer, cls_name, cls_ref)
+            self._record_class_decl(node, outer)
         elif ntype == "function_declaration":
             self._record_function_decl(node, outer)
         elif ntype in _OUTER_UNKNOWN_DECLS:
             self._bind_node_unknown(outer, node.child_by_field_name("name"))
         elif ntype == "import_clause":
             self._record_import_clause(node, outer)
-        elif ntype in {"import_require_clause", "import_alias"}:
+        elif ntype == "import_require_clause":
+            self._record_import_require(node, outer)
+        elif ntype == "import_alias":
             ident = next((c for c in node.named_children if c.type == "identifier"), None)
             self._bind_node_unknown(outer, ident)
 
@@ -177,11 +215,37 @@ class _LexicalIndexBuilder:
                 self._bind_class(cls_scope, inner_name, cls_ref)
             return cls_scope
         if ntype in _BLOCK_SCOPE_NODES:
-            blk = self._new_scope(outer, is_function=False)
+            fn_body = bool(
+                node.parent is not None
+                and node.parent.type in _FUNCTION_SCOPE_NODES
+                and node.parent.child_by_field_name("body") == node
+            )
+            blk = self._new_scope(outer, is_function=fn_body)
             if ntype == "catch_clause":
                 self._bind_pattern_unknown(blk, node.child_by_field_name("parameter"))
             return blk
         return outer
+
+    def _try_bind_cjs_require(
+        self, target: _LexScope, pattern, value, scope: _LexScope
+    ) -> bool:
+        req_spec = _cjs_require_specifier(value, scope, self.source)
+        if req_spec is None:
+            return False
+        if pattern.type == "identifier" and (var_name := _text(pattern, self.source)):
+            key = self._bind_imported(target, var_name, req_spec, "default", "default")
+            self.namespace_imports[key] = req_spec
+            return True
+        if pattern.type != "object_pattern":
+            return False
+        entries = _cjs_destructured_entries(pattern, self.source)
+        bound = {ident_id for ident_id, _, _ in entries}
+        for _, local, prop in entries:
+            self._bind_imported(target, local, req_spec, prop, "named")
+        for ident in _pattern_names(pattern):
+            if ident.id not in bound:
+                self._bind_node_unknown(target, ident)
+        return True
 
     def _record_var_decl(self, node, scope: _LexScope, owner: ClassRef | None) -> None:
         is_var = node.parent is not None and node.parent.type == "variable_declaration"
@@ -189,12 +253,14 @@ class _LexicalIndexBuilder:
         pattern = node.child_by_field_name("name")
         if pattern is None:
             return
+        value = _unwrap_expr(node.child_by_field_name("value"))
+        if self._try_bind_cjs_require(target, pattern, value, scope):
+            return
         if pattern.type != "identifier":
             self._bind_pattern_unknown(target, pattern)
             return
         if not (var_name := _text(pattern, self.source)):
             return
-        value = _unwrap_expr(node.child_by_field_name("value"))
         if value is not None and value.type in _CLASS_NODES:
             inner = value.child_by_field_name("name")
             cls_name = _text(inner, self.source) if inner is not None else var_name
@@ -222,8 +288,9 @@ class _LexicalIndexBuilder:
             self.reassignments.append(("unknown", _unwrap_expr(node.child_by_field_name(field_name)), None, scope, owner))
 
     def _collect_scopes(self) -> None:
+        self.root_scope = self._new_scope(None, is_function=True)
         stack: list[tuple[object, _LexScope, ClassRef | None]] = [
-            (self.root_node, self._new_scope(None, is_function=True), None)
+            (self.root_node, self.root_scope, None)
         ]
         while stack:
             node, outer, owner = stack.pop()
@@ -244,6 +311,15 @@ class _LexicalIndexBuilder:
                 child_owner = owner
             stack.extend((c, scope, child_owner) for c in reversed(node.named_children) if c.id != dead_id)
 
+    def _namespace_member_ref(self, expr, scope: _LexScope) -> ClassRef | None:
+        obj = _unwrap_expr(expr.child_by_field_name("object"))
+        prop = _member_prop_name(expr, self.source)
+        if obj is None or obj.type != "identifier" or not prop:
+            return None
+        obj_key = TsFileClassContext.resolve_name(scope, _text(obj, self.source))
+        spec = self.namespace_imports.get(obj_key) if obj_key is not None else None
+        return ("imp", spec, prop) if spec else None
+
     def _resolve_new_target(self, target: ValNode, new_node, scope: _LexScope) -> None:
         ctor = _unwrap_expr(new_node.child_by_field_name("constructor"))
         if ctor is None:
@@ -257,7 +333,7 @@ class _LexicalIndexBuilder:
                 self.own_vals[target].add(("ext", ctor_name))
             return
         if ctor.type == "member_expression" and (name := _member_prop_name(ctor, self.source)):
-            self.own_vals[target].add(("ext", name))
+            self.own_vals[target].add(self._namespace_member_ref(ctor, scope) or ("ext", name))
             return
         self.unknown_vals.add(target)
 
@@ -298,22 +374,24 @@ class _LexicalIndexBuilder:
     def _resolve_expr_into(
         self, target: ValNode, value, scope: _LexScope, owner: ClassRef | None
     ) -> None:
-        pending = [value]
-        steps = 0
-        while pending:
-            steps += 1
-            if steps > _MAX_EXPR_STEPS:
-                self.unknown_vals.add(target)
-                return
-            expr = _unwrap_expr(pending.pop())
-            if expr is None:
-                self.unknown_vals.add(target)
-                continue
-            children, expanded = _expand_compound_expr(expr, self.source)
-            if expanded:
-                pending.extend(children)
-                continue
+        leaves, hit_unknown = _expand_expr_leaves(value, self.source)
+        if hit_unknown:
+            self.unknown_vals.add(target)
+        for expr in leaves:
             self._resolve_expr_leaf(target, expr, scope, owner)
+
+    def _resolve_ident_assignment(self, key: BindingKey, value, scope: _LexScope) -> None:
+        rhs_name = _text(value, self.source)
+        rhs_key = TsFileClassContext.resolve_name(scope, rhs_name) if rhs_name else None
+        if rhs_key is not None:
+            self.ctor_edges[key].add(rhs_key)
+            self.val_edges[("val", key)].add(("val", rhs_key))
+            self.val_edges[("ret", key)].add(("ret", rhs_key))
+            return
+        if rhs_name:
+            self.own_ctors[key].add(("ext", rhs_name))
+        self.unknown_vals.add(("val", key))
+        self.unknown_vals.add(("ret", key))
 
     def _resolve_value_assignment(
         self, key: BindingKey, value, scope: _LexScope, owner: ClassRef | None
@@ -321,17 +399,12 @@ class _LexicalIndexBuilder:
         if value is None:
             return
         if value.type == "identifier":
-            rhs_name = _text(value, self.source)
-            rhs_key = TsFileClassContext.resolve_name(scope, rhs_name) if rhs_name else None
-            if rhs_key is not None:
-                self.ctor_edges[key].add(rhs_key)
-                self.val_edges[("val", key)].add(("val", rhs_key))
-                self.val_edges[("ret", key)].add(("ret", rhs_key))
-            else:
-                if rhs_name:
-                    self.own_ctors[key].add(("ext", rhs_name))
-                self.unknown_vals.add(("val", key))
-                self.unknown_vals.add(("ret", key))
+            self._resolve_ident_assignment(key, value, scope)
+            return
+        if value.type == "member_expression" and (imp_ref := self._namespace_member_ref(value, scope)) is not None:
+            self.own_ctors[key].add(imp_ref)
+            self.unknown_vals.add(("val", key))
+            self.unknown_vals.add(("ret", key))
             return
         self.unknown_ctors.add(key)
         if value.type in _LOCAL_FN_EXPRS:
@@ -388,25 +461,22 @@ class _LexicalIndexBuilder:
                 unknown_bases.add(cls_ref)
             return
         if value.type == "member_expression" and (name := _member_prop_name(value, self.source)):
+            if (imp_ref := self._namespace_member_ref(value, outer)) is not None:
+                class_bases[cls_ref].add(imp_ref)
+                return
             class_bases[cls_ref].add(("ext", name))
         unknown_bases.add(cls_ref)
 
-    def _resolve_class_ancestors(
+    def _resolve_class_bases(
         self, resolved_ctors: dict[BindingKey, frozenset[ClassRef]], unknown_ctors: set[BindingKey]
     ) -> tuple[dict[ClassRef, frozenset[ClassRef]], set[ClassRef]]:
         class_bases: dict[ClassRef, set[ClassRef]] = defaultdict(set)
         unknown_bases: set[ClassRef] = set()
-        own_self: dict[ClassRef, set[ClassRef]] = {}
         state = (resolved_ctors, unknown_ctors, class_bases, unknown_bases)
         for cls_ref, (cls_node, outer) in self.class_nodes.items():
-            own_self[cls_ref] = {cls_ref}
             for heritage in _iter_extends_clauses(cls_node):
                 self._resolve_heritage_base(cls_ref, heritage, outer, state)
-        for targets in class_bases.values():
-            for ref in targets:
-                own_self.setdefault(ref, {ref})
-        ancestors, _ = propagate_graph_values(own_self.keys(), class_bases, own_self, set())
-        return ancestors, unknown_bases
+        return {k: frozenset(v) for k, v in class_bases.items() if v}, unknown_bases
 
     def _seed_vals_from_ctors(
         self, resolved_ctors: dict[BindingKey, frozenset[ClassRef]], unknown_ctors: set[BindingKey]
@@ -431,19 +501,11 @@ class _LexicalIndexBuilder:
                 ret_owner = self.node_owners.get(ret_expr.id)
                 self._resolve_expr_into(("ret", fn_key), ret_expr, ret_scope, ret_owner)
 
-    @staticmethod
     def _partition_resolved_vals(
-        resolved_vals: dict[ValNode, frozenset[ClassRef]],
-        ancestors_map: dict[ClassRef, frozenset[ClassRef]],
+        self, resolved_vals: dict[ValNode, frozenset[ClassRef]]
     ) -> tuple[dict[BindingKey, frozenset[ClassRef]], dict[BindingKey, frozenset[ClassRef]]]:
-        cache: dict[frozenset[ClassRef], frozenset[ClassRef]] = {}
-        binding_classes: dict[BindingKey, frozenset[ClassRef]] = {}
-        binding_returns: dict[BindingKey, frozenset[ClassRef]] = {}
-        for (tag, key), refs in resolved_vals.items():
-            if not refs:
-                continue
-            expanded = cache.setdefault(refs, _expand_ref_set(refs, ancestors_map))
-            (binding_classes if tag == "val" else binding_returns)[key] = expanded
+        binding_classes = {k: r for (t, k), r in resolved_vals.items() if t == "val" and r}
+        binding_returns = {k: r for (t, k), r in resolved_vals.items() if t == "ret" and r}
         return binding_classes, binding_returns
 
     def build(self) -> TsFileClassContext:
@@ -458,19 +520,26 @@ class _LexicalIndexBuilder:
         resolved_ctors, unknown_ctors = propagate_graph_values(
             ctor_keys, self.ctor_edges, self.own_ctors, self.unknown_ctors
         )
-        ancestors_map, unknown_bases = self._resolve_class_ancestors(resolved_ctors, unknown_ctors)
+        class_bases, unknown_bases = self._resolve_class_bases(resolved_ctors, unknown_ctors)
         val_unknown = self._seed_vals_from_ctors(resolved_ctors, unknown_ctors)
         val_nodes = set(self.val_edges) | set(self.own_vals) | val_unknown
         resolved_vals, resolved_unknown = propagate_graph_values(
             val_nodes, self.val_edges, self.own_vals, val_unknown
         )
-        binding_classes, binding_returns = self._partition_resolved_vals(resolved_vals, ancestors_map)
-        unknown_bindings = {key for tag, key in resolved_unknown if tag == "val"}
-        unknown_returns = {key for tag, key in resolved_unknown if tag == "ret"}
+        binding_classes, binding_returns = self._partition_resolved_vals(resolved_vals)
+        top_level = dict(self.root_scope.bindings) if self.root_scope is not None else {}
         return TsFileClassContext(
             self.source, self.node_scopes, self.node_owners, self.local_classes,
-            ancestors_map, unknown_bases, binding_classes, unknown_bindings,
-            binding_returns, unknown_returns, resolved_ctors, unknown_ctors,
+            class_bases, unknown_bases, binding_classes,
+            {key for tag, key in resolved_unknown if tag == "val"},
+            binding_returns,
+            {key for tag, key in resolved_unknown if tag == "ret"},
+            resolved_ctors, unknown_ctors,
+            namespace_imports=self.namespace_imports,
+            imported_bindings=self.imported_bindings,
+            private_local_classes=frozenset(self.private_local_classes),
+            local_private_member_names=frozenset(self.local_private_member_names),
+            top_level_bindings=top_level,
         )
 
 

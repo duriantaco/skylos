@@ -43,6 +43,7 @@ EXCLUDED_JS_API_DIRS = {
     "vendor",
     "__pycache__",
 }
+_LITERAL_OUTPUT_DIRS = frozenset({"dist", "out", "build"})
 
 
 def read_package_json(path: Path) -> dict[str, Any]:
@@ -77,19 +78,29 @@ def nearest_package_type(root: Path, entrypoint: Path) -> str | None:
         current = current.parent
 
 
-def _first_safe_candidate(root: Path, base: Path) -> Path | None:
+def _first_safe_candidate(
+    root: Path, base: Path, *, allow_output_dirs: bool = False
+) -> Path | None:
     for candidate in _candidate_files_for_base(base):
-        safe_candidate = _safe_source_file(root, candidate)
+        safe_candidate = _safe_source_file(
+            root, candidate, allow_output_dirs=allow_output_dirs
+        )
         if safe_candidate is not None:
             return safe_candidate
     return None
 
 
 def _first_safe_from_candidates(
-    root: Path, package_dir: Path, candidates: list[str]
+    root: Path,
+    package_dir: Path,
+    candidates: list[str],
+    *,
+    allow_output_dirs: bool = False,
 ) -> Path | None:
     for candidate in candidates:
-        resolved = _first_safe_candidate(root, package_dir / candidate)
+        resolved = _first_safe_candidate(
+            root, package_dir / candidate, allow_output_dirs=allow_output_dirs
+        )
         if resolved is not None:
             return resolved
     return None
@@ -135,40 +146,34 @@ def _normalize_entrypoint_target(target: str) -> str | None:
     return stripped
 
 
-def _resolve_compiled_entrypoint(
-    root: Path, package_dir: Path, stripped: str, compiled: list[str]
-) -> Path | None:
-    if not compiled:
-        return None
-    return _resolve_bundler_entrypoint(
-        root, package_dir, stripped
-    ) or _first_safe_from_candidates(root, package_dir, compiled)
-
-
 def _resolve_non_tsconfig_entrypoint(
     root: Path, package_dir: Path, stripped: str
 ) -> Path | None:
     from skylos.visitors.languages.typescript.resolve import (
-        _compiled_output_source_targets,
         _literal_package_targets,
         _speculative_package_targets,
         _tsconfig_suppresses_js_emit,
     )
 
     suppressed = _tsconfig_suppresses_js_emit(str(package_dir), stripped)
-    compiled = [] if suppressed else _compiled_output_source_targets(stripped)
-    if found := _resolve_compiled_entrypoint(root, package_dir, stripped, compiled):
-        return found
+    if not suppressed and (
+        bundler := _resolve_bundler_entrypoint(root, package_dir, stripped)
+    ):
+        return bundler
     if literal := _first_safe_from_candidates(
-        root, package_dir, _literal_package_targets(stripped)
+        root,
+        package_dir,
+        _literal_package_targets(stripped),
+        allow_output_dirs=True,
     ):
         return literal
-    existing_literal = _is_existing_literal_file(package_dir, stripped)
-    if existing_literal and not path_has_excluded_part(package_dir / stripped, root):
+    if _is_existing_literal_file(package_dir, stripped):
         return None
-    if not compiled and (bundler := _resolve_bundler_entrypoint(root, package_dir, stripped)):
+    if suppressed and (
+        bundler := _resolve_bundler_entrypoint(root, package_dir, stripped)
+    ):
         return bundler
-    return None if existing_literal else _first_safe_from_candidates(
+    return _first_safe_from_candidates(
         root, package_dir, _speculative_package_targets(stripped)
     )
 
@@ -194,7 +199,9 @@ def _candidate_files_for_base(base: Path) -> list[Path]:
         candidates.extend(Path(str(base) + suffix) for suffix in JS_SOURCE_SUFFIXES)
     candidates.extend(base / f"index{suffix}" for suffix in JS_SOURCE_SUFFIXES)
     return candidates
-def _safe_source_file(root: Path, candidate: Path) -> Path | None:
+def _safe_source_file(
+    root: Path, candidate: Path, *, allow_output_dirs: bool = False
+) -> Path | None:
     try:
         if candidate.is_symlink():
             return None
@@ -204,7 +211,7 @@ def _safe_source_file(root: Path, candidate: Path) -> Path | None:
         resolved.relative_to(root)
     except (OSError, ValueError):
         return None
-    if path_has_excluded_part(resolved, root):
+    if _path_has_disallowed_part(resolved, root, allow_output_dirs=allow_output_dirs):
         return None
     if not resolved.is_file():
         return None
@@ -240,12 +247,23 @@ def safe_name(value: Any) -> str | None:
 def has_js_source_suffix(path: Path) -> bool:
     name = path.name.lower()
     return any(name.endswith(suffix) for suffix in JS_SOURCE_SUFFIXES)
-def path_has_excluded_part(path: Path, root: Path) -> bool:
+def _path_has_disallowed_part(
+    path: Path, root: Path, *, allow_output_dirs: bool = False
+) -> bool:
     try:
         relative = path.resolve(strict=False).relative_to(root)
     except ValueError:
         return True
-    return any(part in EXCLUDED_JS_API_DIRS for part in relative.parts)
+    disallowed = (
+        EXCLUDED_JS_API_DIRS - _LITERAL_OUTPUT_DIRS
+        if allow_output_dirs
+        else EXCLUDED_JS_API_DIRS
+    )
+    return any(part in disallowed for part in relative.parts)
+
+
+def path_has_excluded_part(path: Path, root: Path) -> bool:
+    return _path_has_disallowed_part(path, root, allow_output_dirs=False)
 def relative_posix(root: Path, path: Path) -> str:
     try:
         return path.resolve(strict=False).relative_to(root).as_posix()

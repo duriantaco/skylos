@@ -2,15 +2,21 @@ from __future__ import annotations
 
 import hashlib
 import os
-import stat
 import threading
 import time
-from collections import deque
 from contextlib import contextmanager
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
 
+from skylos.core.grep_cache_tsconfig import (
+    _MAX_TSCONFIG_BYTES,
+    _MAX_TSCONFIG_EXTENDS_FILES,
+    _TSCONFIG_EXTENDS_CACHE,
+    _append_discovered_stat_entries,
+    _collect_inherited_tsconfigs,
+    _is_ts_js_config_filename,
+)
 from skylos.core.grep_verify_common import _ALL_SOURCE_GLOBS, _GREP_EXCLUDE_DIRS
 
 # Legacy identifiers remain importable, but GrepCache never reads or writes them.
@@ -20,11 +26,8 @@ MAX_ENTRIES = 10_000
 MAX_RESULT_CHARS = 5 * 1024 * 1024
 HASH_BYTES = 64 * 1024
 _FILE_HASH_CACHE_MAX = 4096
-_MAX_TSCONFIG_EXTENDS_FILES = 2048
-_MAX_TSCONFIG_BYTES = 1_000_000
 _FILE_HASH_LOCK = threading.Lock()
 _FILE_HASH_CACHE: dict[tuple[str, int, int, int, int], str] = {}
-_TSCONFIG_EXTENDS_CACHE: dict[tuple[str, int, int, int, int], tuple[str, ...]] = {}
 
 _EVIDENCE_SUFFIXES = frozenset(
     {
@@ -219,116 +222,12 @@ def _is_excluded_dir_name(name: str) -> bool:
     )
 
 
-def _is_ts_js_config_filename(name: str) -> bool:
-    lower = name.lower()
-    if lower in {"tsconfig.json", "jsconfig.json"}:
-        return True
-    return lower.endswith(".json") and (
-        lower.startswith("tsconfig.") or lower.startswith("jsconfig.")
-    )
-
-
 def _is_stat_evidence_filename(name: str) -> bool:
     lower = name.lower()
     if lower in _EVIDENCE_EXACT_NAMES or _is_ts_js_config_filename(lower):
         return True
     dot = lower.rfind(".")
     return dot != -1 and lower[dot:] in _EVIDENCE_SUFFIXES
-
-
-def _extract_extends_specs(raw: object) -> tuple[str, ...]:
-    extends = raw.get("extends") if isinstance(raw, dict) else None
-    if isinstance(extends, str):
-        return (extends,) if extends else ()
-    if isinstance(extends, list):
-        return tuple(item for item in extends if isinstance(item, str) and item)
-    return ()
-
-
-def _read_tsconfig_extends(config_path: Path) -> tuple[str, ...]:
-    try:
-        st = config_path.lstat()
-    except OSError:
-        return ()
-    if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_TSCONFIG_BYTES:
-        return ()
-    cache_key = (str(config_path), st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
-    with _FILE_HASH_LOCK:
-        if (cached := _TSCONFIG_EXTENDS_CACHE.get(cache_key)) is not None:
-            return cached
-    from skylos.visitors.languages.typescript.workspace import _load_jsonc
-
-    specs = _extract_extends_specs(_load_jsonc(config_path))
-    with _FILE_HASH_LOCK:
-        if len(_TSCONFIG_EXTENDS_CACHE) >= _FILE_HASH_CACHE_MAX:
-            _TSCONFIG_EXTENDS_CACHE.clear()
-        _TSCONFIG_EXTENDS_CACHE[cache_key] = specs
-    return specs
-
-
-def _resolve_in_root_extends_target(
-    base_dir: Path, spec: str, root: Path
-) -> tuple[str, Path] | None:
-    from skylos.visitors.languages.typescript.resolve import _resolve_extends_path
-
-    candidate_str = _resolve_extends_path(str(base_dir), spec)
-    if candidate_str is None:
-        return None
-    try:
-        candidate = Path(candidate_str)
-        if candidate.is_symlink():
-            return None
-        resolved = candidate.resolve(strict=True)
-        rel = resolved.relative_to(root)
-        curr = root
-        for part in rel.parts:
-            curr = curr / part
-            if curr.is_symlink():
-                return None
-        return (rel.as_posix(), resolved) if resolved.is_file() else None
-    except (OSError, ValueError):
-        return None
-
-
-def _seed_visited_paths(seed_configs: list[Path]) -> set[Path]:
-    visited: set[Path] = set()
-    for seed in seed_configs:
-        try:
-            visited.add(seed.resolve(strict=True))
-        except OSError:
-            continue
-    return visited
-
-
-def _expand_config_extends(
-    curr: Path,
-    root: Path,
-    visited: set[Path],
-    discovered: list[tuple[str, Path]],
-    queue: deque[Path],
-) -> bool:
-    for spec in _read_tsconfig_extends(curr):
-        target = _resolve_in_root_extends_target(curr.parent, spec, root)
-        if target is None or target[1] in visited:
-            continue
-        if len(discovered) >= _MAX_TSCONFIG_EXTENDS_FILES:
-            return True
-        visited.add(target[1])
-        discovered.append(target)
-        queue.append(target[1])
-    return False
-
-
-def _collect_inherited_tsconfigs(
-    seed_configs: list[Path], root: Path
-) -> tuple[list[tuple[str, Path]], bool]:
-    queue: deque[Path] = deque(seed_configs)
-    visited = _seed_visited_paths(seed_configs)
-    discovered: list[tuple[str, Path]] = []
-    while queue:
-        if _expand_config_extends(queue.popleft(), root, visited, discovered, queue):
-            return discovered, True
-    return discovered, False
 
 
 def _scan_stat_directory(
@@ -365,6 +264,7 @@ def _scan_stat_directory(
 
 def _repository_stat_fingerprint(root: Path) -> str | None:
     entries: list[tuple[str, int, int, int, int]] = []
+    content_hashes: list[tuple[str, str]] = []
     stack: list[tuple[str, str]] = [(str(root), "")]
     seed_configs: list[Path] = []
     try:
@@ -374,13 +274,10 @@ def _repository_stat_fingerprint(root: Path) -> str | None:
         if seed_configs:
             seen_rel = {item[0] for item in entries}
             discovered, truncated = _collect_inherited_tsconfigs(seed_configs, root)
-            if truncated:
+            if truncated or not _append_discovered_stat_entries(
+                discovered, seen_rel, entries, content_hashes
+            ):
                 return None
-            for rel_path, target_path in discovered:
-                if rel_path not in seen_rel:
-                    seen_rel.add(rel_path)
-                    st = target_path.lstat()
-                    entries.append((rel_path, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
     except OSError:
         return None
     entries.sort()
@@ -390,6 +287,9 @@ def _repository_stat_fingerprint(root: Path) -> str | None:
     for rel_path, ino, size, mtime_ns, ctime_ns in entries:
         digest.update(rel_path.encode("utf-8", errors="surrogateescape"))
         digest.update(f"\0{ino}:{size}:{mtime_ns}:{ctime_ns}\0".encode("ascii"))
+    for rel_path, content_digest in sorted(content_hashes):
+        digest.update(rel_path.encode("utf-8", errors="surrogateescape"))
+        digest.update(f"\0sha256:{content_digest}\0".encode("ascii"))
     return digest.hexdigest()[:20]
 
 
@@ -404,13 +304,18 @@ class GrepCache:
 
     @contextmanager
     def pin_repository_snapshot(self):
+        from skylos.visitors.languages.typescript.module_scope_config import (
+            pin_html_index_snapshot,
+        )
+
         with self._lock:
             self._snapshot_pin_depth += 1
-        try:
-            yield
-        finally:
-            with self._lock:
-                self._snapshot_pin_depth = max(0, self._snapshot_pin_depth - 1)
+        with pin_html_index_snapshot():
+            try:
+                yield
+            finally:
+                with self._lock:
+                    self._snapshot_pin_depth = max(0, self._snapshot_pin_depth - 1)
 
     def _refresh_repository_state(self) -> None:
         with self._lock:
@@ -450,6 +355,11 @@ class GrepCache:
         if root.is_file():
             root = root.parent
 
+        from skylos.visitors.languages.typescript.module_scope_config import (
+            invalidate_html_index_root,
+        )
+
+        invalidate_html_index_root(root)
         fresh = _repository_stat_fingerprint(root)
         with self._lock:
             if self._fingerprint_root is not None and (

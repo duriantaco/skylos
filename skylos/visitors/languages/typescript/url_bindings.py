@@ -6,30 +6,21 @@ from dataclasses import dataclass, field
 
 from skylos.core.js_ast import call_arguments
 
-_MAX_URL_EXPR_STEPS = 2048
-_URL_MUTABLE_PROPS = frozenset(
-    {
-        "href",
-        "pathname",
-        "host",
-        "hostname",
-        "protocol",
-        "port",
-        "username",
-        "password",
-    }
+from .url_mutations import (
+    _MAX_URL_EXPR_STEPS,
+    _URL_HREF_PROPS,
+    UrlMutation,
+    destructured_url_props,
+    evaluate_mutated_url_specs,
+    find_origin_new_expr_id,
+    is_conditional_mutation,
+    is_object_mutator_fn,
+    mutable_url_prop_name,
+    step_url_wrapper,
 )
+
 _LOOP_NODES = frozenset(
     {"for_statement", "for_in_statement", "while_statement", "do_statement"}
-)
-_OBJECT_MUTATOR_PAIRS = frozenset(
-    {
-        ("Object", "assign"),
-        ("Object", "defineProperty"),
-        ("Object", "defineProperties"),
-        ("Reflect", "set"),
-        ("Reflect", "defineProperty"),
-    }
 )
 _FUNCTIONS = frozenset(
     {
@@ -61,13 +52,13 @@ _OUTER_DECLS = frozenset(
     }
 )
 _CLASS_SCOPES = frozenset({"class", "class_declaration", "abstract_class_declaration"})
-_URL_HREF_PROPS = frozenset({"href", "pathname"})
 
 
 @dataclass(eq=False)
 class _UrlScope:
     parent: _UrlScope | None
     function: bool = False
+    node_id: int | None = None
     bindings: dict[str, list[_UrlBinding]] = field(default_factory=dict)
 
 
@@ -80,8 +71,18 @@ class _UrlBinding:
     prop_name: str | None = None
     reassigned: bool = False
     mutated_at: int | None = None
+    mutations: list[UrlMutation] = field(default_factory=list)
+    alias_of: _UrlBinding | None = None
     resolved: tuple[str, str] | None = None
     origin_new_expr_id: int | None = None
+
+    def root_binding(self) -> _UrlBinding:
+        curr = self
+        seen: set[int] = set()
+        while curr.alias_of is not None and id(curr) not in seen:
+            seen.add(id(curr))
+            curr = curr.alias_of
+        return curr
 
     @property
     def mutated(self) -> bool:
@@ -91,9 +92,10 @@ class _UrlBinding:
     def invalidated(self) -> bool:
         return self.reassigned or self.mutated_at is not None
 
-    def record_mutation(self, byte_pos: int) -> None:
-        if self.mutated_at is None or byte_pos < self.mutated_at:
-            self.mutated_at = byte_pos
+    def record_mutation(self, mutation: UrlMutation) -> None:
+        self.mutations.append(mutation)
+        if self.mutated_at is None or mutation.byte_pos < self.mutated_at:
+            self.mutated_at = mutation.byte_pos
 
 
 def _hoist_function_scope(scope: _UrlScope) -> _UrlScope:
@@ -101,104 +103,6 @@ def _hoist_function_scope(scope: _UrlScope) -> _UrlScope:
     while owner.parent is not None and not owner.function:
         owner = owner.parent
     return owner
-
-
-def _step_url_call(core, expr):
-    from .core import _unwrap_expr_wrappers
-
-    fn = _unwrap_expr_wrappers(expr.child_by_field_name("function"))
-    args = call_arguments(expr.child_by_field_name("arguments"))
-    if core._is_zero_arg_to_string(fn, args):
-        return fn.child_by_field_name("object"), False, True
-    if len(args) == 1 and core._is_string_converter(fn):
-        return args[0], True, True
-    return None
-
-
-def _step_url_wrapper(core, expr, allow_href: bool):
-    """Peel one ``.href`` / ``.pathname`` / ``.toString()`` / ``String(...)`` wrapper."""
-    if not allow_href:
-        return None
-    if expr.type == "member_expression":
-        prop = expr.child_by_field_name("property")
-        if prop is None or core._get_text(prop) not in _URL_HREF_PROPS:
-            return None
-        return expr.child_by_field_name("object"), False, True
-    if expr.type == "subscript_expression":
-        key = core._static_subscript_string(expr.child_by_field_name("index"))
-        if key not in _URL_HREF_PROPS:
-            return None
-        return expr.child_by_field_name("object"), False, True
-    if expr.type == "call_expression":
-        return _step_url_call(core, expr)
-    return None
-
-
-def _find_origin_new_expr_id(core, node) -> int | None:
-    """Iteratively unwrap URL-producing wrappers to locate a ``new URL(...)`` node."""
-    from .core import _unwrap_expr_wrappers
-
-    current = node
-    allow_href = True
-    for _ in range(_MAX_URL_EXPR_STEPS):
-        expr = _unwrap_expr_wrappers(current)
-        if expr is None:
-            return None
-        if expr.type == "new_expression":
-            return expr.id if core._new_url_import_source(expr) else None
-        step = _step_url_wrapper(core, expr, allow_href)
-        if step is None:
-            return None
-        current, allow_href, _becomes = step
-    return None
-
-
-def _object_pattern_prop_key(core, key_node) -> str | None:
-    if key_node is None:
-        return None
-    if key_node.type in {"property_identifier", "shorthand_property_identifier_pattern"}:
-        return core._get_text(key_node)
-    if key_node.type == "string":
-        return core._static_string_literal(key_node)
-    return None
-
-
-def _destructured_url_props(core, pattern) -> dict[int, str]:
-    """Map identifier node IDs in ``{ href, href: link }`` to property names."""
-    if pattern is None or pattern.type != "object_pattern":
-        return {}
-    found: dict[int, str] = {}
-    for child in pattern.named_children:
-        if child.type == "shorthand_property_identifier_pattern":
-            name = core._get_text(child)
-            if name in _URL_HREF_PROPS:
-                found[child.id] = name
-        elif child.type == "pair_pattern":
-            key = _object_pattern_prop_key(core, child.child_by_field_name("key"))
-            val = child.child_by_field_name("value")
-            if key in _URL_HREF_PROPS and val is not None and val.type == "identifier":
-                found[val.id] = key
-    return found
-
-
-def _is_mutable_url_member(core, target) -> bool:
-    if target.type == "member_expression":
-        prop = target.child_by_field_name("property")
-        return prop is not None and core._get_text(prop) in _URL_MUTABLE_PROPS
-    key = core._static_subscript_string(target.child_by_field_name("index"))
-    return key is None or key in _URL_MUTABLE_PROPS
-
-
-def _is_object_mutator_fn(core, fn) -> bool:
-    from .core import _unwrap_expr_wrappers
-
-    if fn is None or fn.type != "member_expression":
-        return False
-    owner = _unwrap_expr_wrappers(fn.child_by_field_name("object"))
-    prop = fn.child_by_field_name("property")
-    if owner is None or prop is None or owner.type != "identifier":
-        return False
-    return (core._get_text(owner), core._get_text(prop)) in _OBJECT_MUTATOR_PAIRS
 
 
 class UrlBindingContext:
@@ -252,8 +156,8 @@ class UrlBindingContext:
     def _bind_destructured(self, owner: _UrlScope, pattern, val_node) -> None:
         from .core import _pattern_bound_identifiers
 
-        props = _destructured_url_props(self._core, pattern)
-        origin_id = _find_origin_new_expr_id(self._core, val_node) if props else None
+        props = destructured_url_props(self._core, pattern)
+        origin_id = find_origin_new_expr_id(self._core, val_node) if props else None
         for ident in _pattern_bound_identifiers(pattern):
             prop_name = props.get(ident.id)
             if prop_name is not None:
@@ -286,7 +190,7 @@ class UrlBindingContext:
                 self._core._get_text(pattern),
                 "expr",
                 value_node=val_node,
-                origin_new_expr_id=_find_origin_new_expr_id(self._core, val_node),
+                origin_new_expr_id=find_origin_new_expr_id(self._core, val_node),
             )
             return
         self._bind_destructured(owner, pattern, val_node)
@@ -297,7 +201,7 @@ class UrlBindingContext:
             self._add_binding(scope, self._core._get_text(name_node), "opaque")
 
     def _enter_function_scope(self, node, outer: _UrlScope) -> _UrlScope:
-        scope = _UrlScope(outer, function=True)
+        scope = _UrlScope(outer, function=True, node_id=node.id)
         if node.type in {"function_expression", "generator_function"}:
             self._bind_name_field(scope, node)
         params = node.child_by_field_name("parameters") or node.child_by_field_name(
@@ -312,7 +216,7 @@ class UrlBindingContext:
             and node.parent.type in _FUNCTIONS
             and node.parent.child_by_field_name("body") == node
         )
-        scope = _UrlScope(outer, function=fn_body)
+        scope = _UrlScope(outer, function=fn_body, node_id=node.id)
         if node.type == "catch_clause":
             self._bind_opaque_pattern(scope, node.child_by_field_name("parameter"))
         return scope
@@ -321,7 +225,7 @@ class UrlBindingContext:
         if node.type in _FUNCTIONS:
             return self._enter_function_scope(node, outer)
         if node.type in _CLASS_SCOPES:
-            scope = _UrlScope(outer)
+            scope = _UrlScope(outer, node_id=node.id)
             if node.type == "class":
                 self._bind_name_field(scope, node)
             return scope
@@ -340,7 +244,7 @@ class UrlBindingContext:
 
     def _build_scopes(self) -> list:
         nodes = []
-        module = _UrlScope(None, function=True)
+        module = _UrlScope(None, function=True, node_id=self._core.root_node.id)
         stack: list[tuple[object, _UrlScope, bool]] = [(self._core.root_node, module, False)]
         while stack:
             node, outer, in_loop = stack.pop()
@@ -386,6 +290,18 @@ class UrlBindingContext:
             return 0
         return mut_node.start_byte
 
+    def _build_member_mutation(
+        self, binding: _UrlBinding, prop_name: str | None, stmt_node
+    ) -> UrlMutation:
+        byte_pos = self._mutation_byte(binding, stmt_node)
+        op_node = stmt_node.child_by_field_name("operator")
+        op = self._core._get_text(op_node) if op_node is not None else "="
+        if op not in {"=", "+="} or prop_name not in _URL_HREF_PROPS:
+            op = "opaque"
+        rhs = stmt_node.child_by_field_name("right") if op != "opaque" else None
+        conditional = is_conditional_mutation(stmt_node, binding.scope.node_id)
+        return UrlMutation(byte_pos, prop_name, op, rhs, conditional)
+
     def _check_member_mutation(self, left, stmt_node) -> None:
         from .core import _unwrap_expr_wrappers
 
@@ -393,21 +309,24 @@ class UrlBindingContext:
         if target is None or target.type not in {"member_expression", "subscript_expression"}:
             return
         obj = _unwrap_expr_wrappers(target.child_by_field_name("object"))
-        if obj is None or obj.type != "identifier" or not _is_mutable_url_member(self._core, target):
+        is_mutable, prop_name = mutable_url_prop_name(self._core, target)
+        if not is_mutable or obj is None or obj.type != "identifier":
             return
         binding = self._resolve_binding(obj)
         if binding is not None:
-            binding.record_mutation(self._mutation_byte(binding, stmt_node))
+            binding.record_mutation(self._build_member_mutation(binding, prop_name, stmt_node))
 
     def _check_call_mutation(self, node) -> None:
         from .core import _unwrap_expr_wrappers
 
         fn = _unwrap_expr_wrappers(node.child_by_field_name("function"))
         args = call_arguments(node.child_by_field_name("arguments"))
-        if args and _is_object_mutator_fn(self._core, fn):
+        if args and is_object_mutator_fn(self._core, fn):
             binding = self._resolve_binding(_unwrap_expr_wrappers(args[0]))
             if binding is not None:
-                binding.record_mutation(self._mutation_byte(binding, node))
+                byte_pos = self._mutation_byte(binding, node)
+                conditional = is_conditional_mutation(node, binding.scope.node_id)
+                binding.record_mutation(UrlMutation(byte_pos, None, "opaque", None, conditional))
 
     def _scan_mutations_and_reassignments(self, nodes: list) -> None:
         for node in nodes:
@@ -426,31 +345,34 @@ class UrlBindingContext:
             elif node.type == "call_expression":
                 self._check_call_mutation(node)
 
-    def _propagate_alias_mutation_pass(self) -> bool:
+    def _propagate_alias_mutations(self, binding: _UrlBinding) -> None:
+        root = binding.root_binding()
+        if root is binding or not binding.mutations:
+            return
+        same_fn = _hoist_function_scope(binding.scope) is _hoist_function_scope(root.scope)
+        for mut in binding.mutations:
+            root.record_mutation(mut if same_fn else UrlMutation(0, None, "opaque", None, False))
+
+    def _link_url_aliases(self) -> None:
         from .core import _unwrap_expr_wrappers
 
-        changed = False
         for binding in self._bindings:
-            if binding.mutated_at is None or binding.kind != "expr":
+            if binding.reassigned or binding.kind != "expr":
                 continue
-            val = _unwrap_expr_wrappers(binding.value_node)
-            target = self._resolve_binding(val)
-            if target is None:
-                continue
-            same_fn = _hoist_function_scope(binding.scope) is _hoist_function_scope(target.scope)
-            propagated = binding.mutated_at if same_fn else 0
-            if target.mutated_at is None or propagated < target.mutated_at:
-                target.mutated_at = propagated
-                changed = True
-        return changed
+            target = self._resolve_binding(_unwrap_expr_wrappers(binding.value_node))
+            if target is not None and target is not binding and not target.reassigned:
+                binding.alias_of = target
+        for binding in self._bindings:
+            self._propagate_alias_mutations(binding)
 
     def _resolve_single_binding(self, binding: _UrlBinding) -> tuple[str, str] | None:
+        if binding.alias_of is not None:
+            return binding.root_binding().resolved
         if binding.kind == "expr":
-            return self.eval_expr(binding.value_node, allow_href=True)
+            return self.eval_expr(binding.value_node, allow_href=True, snapshot=True)
         if binding.kind == "destructured_prop":
             base = self.eval_expr(binding.value_node, allow_href=False, snapshot=True)
-            if base is not None and base[0] == "url":
-                return ("href", base[1])
+            return ("href", base[1]) if base is not None and base[0] == "url" else None
         return None
 
     def _resolve_candidates(self) -> None:
@@ -470,55 +392,67 @@ class UrlBindingContext:
     def _build(self) -> None:
         nodes = self._build_scopes()
         self._scan_mutations_and_reassignments(nodes)
-        for _ in range(min(len(self._bindings) + 1, 64)):
-            if not self._propagate_alias_mutation_pass():
-                break
+        self._link_url_aliases()
         self._resolve_candidates()
         self._invalidated_new_expr_ids = {
             binding.origin_new_expr_id
             for binding in self._bindings
-            if binding.invalidated and binding.origin_new_expr_id is not None
+            if (binding.invalidated or binding.root_binding().invalidated)
+            and binding.origin_new_expr_id is not None
         }
 
-    def _binding_valid_at(self, binding: _UrlBinding, expr, *, snapshot: bool) -> bool:
-        if binding.reassigned:
-            return False
-        if binding.mutated_at is None:
-            return True
+    def _can_order_mutations_at(self, root: _UrlBinding, expr, *, snapshot: bool) -> bool:
         if not snapshot or expr.id in self._in_loop:
             return False
         read_scope = self._scopes.get(expr.id)
-        if read_scope is None or _hoist_function_scope(read_scope) is not _hoist_function_scope(binding.scope):
-            return False
-        return expr.end_byte < binding.mutated_at
+        return (
+            read_scope is not None
+            and _hoist_function_scope(read_scope) is _hoist_function_scope(root.scope)
+        )
 
-    def _eval_binding_url(
-        self, expr, *, allow_href: bool, need_href: bool, snapshot: bool
-    ) -> tuple[str, str] | None:
+    def _active_binding_info(
+        self, expr, *, allow_href: bool
+    ) -> tuple[_UrlBinding, str, str] | None:
         binding = self._resolve_binding(expr)
-        if binding is None or binding.resolved is None:
+        if binding is None or binding.reassigned or binding.resolved is None:
             return None
-        if not self._binding_valid_at(binding, expr, snapshot=snapshot or need_href):
-            return None
+        root = binding.root_binding()
         kind, spec = binding.resolved
-        if kind == "href" and not allow_href:
+        if root.reassigned or (kind == "href" and not allow_href):
             return None
-        return ("href" if need_href else kind, spec)
+        return root, kind, spec
 
-    def _eval_leaf_url(
+    def _eval_binding_urls(
         self, expr, *, allow_href: bool, need_href: bool, snapshot: bool
-    ) -> tuple[str, str] | None:
+    ) -> list[tuple[str, str]]:
+        info = self._active_binding_info(expr, allow_href=allow_href)
+        if info is None:
+            return []
+        root, kind, spec = info
+        out_kind = "href" if need_href else kind
+        if kind == "href" or not root.mutations:
+            return [(out_kind, spec)]
+        if not self._can_order_mutations_at(root, expr, snapshot=snapshot or need_href):
+            return []
+        specs = evaluate_mutated_url_specs(
+            self._core, spec, root.mutations, root, expr.end_byte, self
+        )
+        return [(out_kind, s) for s in specs]
+
+    def _eval_leaf_urls(
+        self, expr, *, allow_href: bool, need_href: bool, snapshot: bool
+    ) -> list[tuple[str, str]]:
         if expr.type == "new_expression":
             spec = self._core._new_url_import_source(expr)
-            return ("href" if need_href else "url", spec) if spec else None
-        return self._eval_binding_url(
+            return [("href" if need_href else "url", spec)] if spec else []
+        return self._eval_binding_urls(
             expr, allow_href=allow_href, need_href=need_href, snapshot=snapshot
         )
 
-    def eval_expr(
+    def eval_expr_all(
         self, node, *, allow_href: bool = True, snapshot: bool = False
-    ) -> tuple[str, str] | None:
-        """Iteratively evaluate a URL / href expression without recursion."""
+    ) -> list[tuple[str, str]]:
+        """Iteratively evaluate a URL / href expression to all reachable specifiers."""
         from .core import _unwrap_expr_wrappers
 
         current = node
@@ -526,14 +460,21 @@ class UrlBindingContext:
         for _ in range(_MAX_URL_EXPR_STEPS):
             expr = _unwrap_expr_wrappers(current)
             if expr is None:
-                return None
+                return []
             if expr.type in {"new_expression", "identifier"}:
-                return self._eval_leaf_url(
+                return self._eval_leaf_urls(
                     expr, allow_href=allow_href, need_href=need_href, snapshot=snapshot
                 )
-            step = _step_url_wrapper(self._core, expr, allow_href)
+            step = step_url_wrapper(self._core, expr, allow_href)
             if step is None:
-                return None
+                return []
             current, allow_href, becomes_href = step
             need_href = need_href or becomes_href
-        return None
+        return []
+
+    def eval_expr(
+        self, node, *, allow_href: bool = True, snapshot: bool = False
+    ) -> tuple[str, str] | None:
+        """Iteratively evaluate a URL / href expression without recursion."""
+        results = self.eval_expr_all(node, allow_href=allow_href, snapshot=snapshot)
+        return results[0] if results else None

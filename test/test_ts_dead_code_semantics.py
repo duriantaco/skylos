@@ -43,6 +43,14 @@ def _in(res: dict, category: str, fname: str) -> set[str]:
     return {
         (x.get("full_name") or x["name"])
         for x in res.get(category, ())
+        if not x.get("folded_into") and Path(x["file"]).name == fname
+    }
+
+
+def _all_in(res: dict, category: str, fname: str) -> set[str]:
+    return {
+        (x.get("full_name") or x["name"])
+        for x in res.get(category, ())
         if Path(x["file"]).name == fname
     }
 
@@ -114,7 +122,9 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
             "src/lazy_q.ts": "export function lazyQFn() { return 5; }\n",
             "src/lazy_sp.ts": "export function lazySpFn() { return 6; }\n",
             "src/lazy_snap.ts": "export function lazySnapFn() { return 7; }\n",
+            "src/lazy_dir.ts": "export function lazyDirFn() { return 8; }\n",
             "src/mut_orig.ts": "export function staleOrig() { return 0; }\n",
+            "src/mut_other.ts": "export function mutTarget() { return 9; }\n",
             "src/orphan.ts": "export function orphanFn() { return 0; }\n",
             "src/main.ts": (
                 'import { readFileSync } from "node:fs";\n'
@@ -140,12 +150,15 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
                 "const lazySp = import(spUrl.href);\n"
                 'const snapUrl = new URL("./lazy_snap.js", import.meta.url);\n'
                 "const snapHref = snapUrl.href;\n"
-                'snapUrl.pathname = "./other.js";\n'
+                'snapUrl.pathname = "/elsewhere.js";\n'
                 "const lazySnap = import(snapHref);\n"
+                'const dirUrl = new URL("./lazy_dir.js", import.meta.url);\n'
+                "const lazyDir = import(dirUrl);\n"
+                'dirUrl.pathname = "/elsewhere.js";\n'
                 'const mutUrl = new URL("./mut_orig.js", import.meta.url);\n'
-                'mutUrl.pathname = "./other.js";\n'
+                'mutUrl.pathname = mutUrl.pathname.replace("mut_orig", "mut_other");\n'
                 "const mutImp = import(mutUrl.href);\n"
-                "console.log(new LegacyApi().run(), h(2), assetData, worker, lazy, lazy2, lazy3, lazyDeep, lazyQ, lazySp, lazySnap, mutImp);\n"
+                "console.log(new LegacyApi().run(), h(2), assetData, worker, lazy, lazy2, lazy3, lazyDeep, lazyQ, lazySp, lazySnap, lazyDir, mutImp);\n"
             ),
         },
     )
@@ -163,8 +176,12 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
     assert "lazyQFn" not in _dead_anywhere(res, "lazy_q.ts")
     assert "lazySpFn" not in _dead_anywhere(res, "lazy_sp.ts")
     assert "lazySnapFn" not in _dead_anywhere(res, "lazy_snap.ts")
+    assert "lazy_dir.ts" not in _unused_files(res)
+    assert "lazyDirFn" not in _dead_anywhere(res, "lazy_dir.ts")
     assert "mut_orig.ts" in _unused_files(res)
     assert "staleOrig" in _dead_anywhere(res, "mut_orig.ts")
+    assert "mut_other.ts" not in _unused_files(res)
+    assert "mutTarget" not in _dead_anywhere(res, "mut_other.ts")
     assert "orphan.ts" in _unused_files(res)
 
 
@@ -198,7 +215,7 @@ def test_generators_abstract_classes_recursion_decorators_and_overrides(tmp_path
     assert {"deadGen", "Svc.rec", "Svc.plainUnused", "deadExpr"} <= fns
     assert "DeadBase" in _in(res, "unused_classes", "core.ts")
     assert "Registered" not in _dead_anywhere(res, "core.ts")
-    assert not {"Svc.routeHandler", "Svc.describe", "BaseSvc.describe"} & fns
+    assert not {"Svc.routeHandler", "Svc.describe", "BaseSvc.describe"} & _all_in(res, "unused_functions", "core.ts")
 
 
 def test_jsx_runtime_modes_underscore_components_and_ambient_dmts(tmp_path: Path):
@@ -264,8 +281,10 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
             "src/dead_branch_lib.ts": (
                 "export function keepCall() { return 1; }\n"
                 "export function keepParam() { return 2; }\n"
+                "export function keepVarParam() { return 4; }\n"
                 "export function shadowImp() { return 3; }\n"
             ),
+            "src/shadow_req.ts": "export function unusedReq() { return 1; }\n",
             "src/main.ts": (
                 'import { usedA, twice } from "./barrel";\n'
                 'import * as diamond from "./diamond";\n'
@@ -273,21 +292,25 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
                 'import { API } from "./ns";\n'
                 'import * as ns2Barrel from "./ns2_barrel";\n'
                 'import type { Shape } from "./types";\n'
-                'import { keepCall, keepParam, shadowImp } from "./dead_branch_lib";\n'
+                'import { keepCall, keepParam, keepVarParam, shadowImp } from "./dead_branch_lib";\n'
                 "function onlyInDeadBranch() { return 9; }\n"
+                "function fakeLoader(require: (spec: string) => { unusedReq: () => number }) {\n"
+                '  return require("./shadow_req").unusedReq();\n'
+                "}\n"
                 "if (false) {\n"
                 "  const s: Shape = { x: 1 };\n"
                 "  onlyInDeadBranch();\n"
                 "  keepCall();\n"
                 "  API.stay();\n"
                 "  function log(x = keepParam) { return x; }\n"
+                "  function logVar(a = keepVarParam) { var keepVarParam = 1; return a; }\n"
                 "  let shadowImp = () => 0;\n"
-                "  console.log(s, log(), shadowImp());\n"
+                "  console.log(s, log(), logVar(), shadowImp());\n"
                 "}\n"
                 "const key = 'common';\n"
                 "const { go } = API;\n"
                 'const runVal = ns2Barrel.NS2["r\\u0075n"]();\n'
-                "console.log(usedA({ x: 1 }), twice(4), (diamond as any)[key](), Object.keys(ab), go(), runVal);\n"
+                "console.log(usedA({ x: 1 }), twice(4), (diamond as any)[key](), Object.keys(ab), go(), runVal, fakeLoader(() => ({ unusedReq: () => 0 })));\n"
             ),
         },
     )
@@ -304,8 +327,10 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
     assert "API.stay" in _in(res, "unused_functions", "ns.ts")
     assert "NS2.run" not in _dead_anywhere(res, "ns2.ts")
     assert "NS2.idle" in _in(res, "unused_functions", "ns2.ts")
-    assert not {"Shape", "keepCall", "keepParam"} & _in(res, "unused_imports", "main.ts")
+    assert not {"Shape", "keepCall", "keepParam", "keepVarParam"} & _all_in(res, "unused_imports", "main.ts")
     assert "shadowImp" in _in(res, "unused_imports", "main.ts")
+    assert "shadow_req.ts" in _unused_files(res)
+    assert "unusedReq" in _dead_anywhere(res, "shadow_req.ts")
     assert "onlyInDeadBranch" in _in(res, "unused_functions", "main.ts")
     assert any(
         item.get("rule_id") == "SKY-UC002" and Path(item["file"]).name == "main.ts"

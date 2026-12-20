@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from .package_export_config import _config
+from .resolve import _matches_abs_globs
 
 MAX_EXPORT_PATTERNS = 128
 MAX_EXPORT_TRAVERSAL_STEPS = 512
@@ -214,26 +215,78 @@ def _within(path, directory):
     return path == directory or path.startswith(directory.rstrip(os.sep) + os.sep)
 
 
-def _options_emit_declarations(options: dict) -> bool:
-    if options.get("noEmit") is True or "outFile" in options:
-        return False
-    return (
-        options.get("declaration") is not False
-        or options.get("emitDeclarationOnly") is True
-    )
+_DEFAULT_EXCLUDED_PARTS = frozenset({"node_modules", "bower_components", "jspm_packages"})
 
 
-def _config_decl_base(options: dict, emitted: Path, analysed) -> str | None:
-    if not _options_emit_declarations(options):
-        return None
-    out_dir = options.get("declarationDir", options.get("outDir"))
-    root_dir = options.get("rootDir")
-    if not isinstance(out_dir, Path) or not isinstance(root_dir, Path):
-        return None
-    if emitted != out_dir and not emitted.is_relative_to(out_dir):
-        return None
-    base = str(root_dir / emitted.relative_to(out_dir))
-    return base if any(_within(path, base) for path in analysed) else None
+class _DeclSourceSelection:
+    """Tsconfig ``files``/``include``/``exclude`` source membership."""
+
+    __slots__ = ("files", "exclude", "include")
+
+    def __init__(self, selection: dict) -> None:
+        self.files = (
+            frozenset(os.path.realpath(path) for path in selection["files"])
+            if "files" in selection
+            else None
+        )
+        self.exclude = tuple(selection.get("exclude", ()))
+        self.include = tuple(selection["include"]) if "include" in selection else None
+
+    def matches(self, path: str) -> bool:
+        real_path = os.path.realpath(path)
+        if any(part in _DEFAULT_EXCLUDED_PARTS for part in Path(real_path).parts):
+            return False
+        if self.files is not None and real_path in self.files:
+            return True
+        if self.exclude and _matches_abs_globs(real_path, self.exclude):
+            return False
+        if self.include is not None:
+            return _matches_abs_globs(real_path, self.include)
+        return self.files is None
+
+    def inferred_root_dir(self, root: Path, analysed) -> Path | None:
+        root_str = str(root)
+        parents = [
+            os.path.dirname(os.path.realpath(path))
+            for path in analysed
+            if _within(path, root_str)
+            and not path.endswith(_DECLARATION_SUFFIXES)
+            and self.matches(path)
+        ]
+        if not parents:
+            return None
+        try:
+            return Path(os.path.commonpath(parents))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def emits_declarations(options: dict) -> bool:
+        if options.get("noEmit") is True or "outFile" in options:
+            return False
+        return (
+            options.get("declaration") is not False
+            or options.get("emitDeclarationOnly") is True
+        )
+
+    def decl_base(
+        self, options: dict, root: Path, emitted: Path, analysed
+    ) -> tuple[str | None, bool]:
+        if not self.emits_declarations(options):
+            return None, True
+        out_dir = options.get("declarationDir", options.get("outDir"))
+        if not isinstance(out_dir, Path):
+            return None, False
+        if emitted != out_dir and not emitted.is_relative_to(out_dir):
+            return None, False
+        root_dir = options.get("rootDir")
+        if not isinstance(root_dir, Path):
+            root_dir = self.inferred_root_dir(root, analysed)
+        if not isinstance(root_dir, Path):
+            return None, True
+        base = str(root_dir / emitted.relative_to(out_dir))
+        has_match = any(_within(path, base) and self.matches(path) for path in analysed)
+        return (base if has_match else None), True
 
 
 def _tsconfig_decl_base(
@@ -244,8 +297,9 @@ def _tsconfig_decl_base(
     *,
     config_memo: dict | None,
     config_state: dict | None,
-) -> list[str]:
+) -> tuple[list[tuple[str, _DeclSourceSelection | None]], bool]:
     emitted = root.joinpath(*parts)
+    saw_authoritative = False
     for name in ("tsconfig.build.json", "tsconfig.json"):
         cfg_path = root / name
         if not cfg_path.is_file():
@@ -253,23 +307,27 @@ def _tsconfig_decl_base(
         config = _config(cfg_path, project, memo=config_memo, state=config_state)
         if config is None:
             continue
-        base = _config_decl_base(config[0], emitted, analysed)
+        selection = _DeclSourceSelection(config[1])
+        base, authoritative = selection.decl_base(config[0], root, emitted, analysed)
+        saw_authoritative |= authoritative
         if base is not None:
-            return [base]
-    return []
+            return [(base, selection)], True
+    return [], saw_authoritative
 
 
-def _ancestor_decl_base(root: Path, project: Path, parts: list[str], analysed) -> list[str]:
+def _ancestor_decl_base(
+    root: Path, project: Path, parts: list[str], analysed
+) -> list[tuple[str, _DeclSourceSelection | None]]:
     if not parts:
         base = str(root)
-        return [base] if any(_within(path, base) for path in analysed) else []
+        return [(base, None)] if any(_within(path, base) for path in analysed) else []
     ancestors = [root, *(parent for parent in root.parents if parent.is_relative_to(project))]
     for start in range(len(parts)):
         tail = parts[start:]
         for ancestor in ancestors:
             base = str(ancestor.joinpath(*tail))
             if any(_within(path, base) for path in analysed):
-                return [base]
+                return [(base, None)]
     return []
 
 
@@ -289,10 +347,12 @@ def _declaration_source_bases(
     root = Path(package_root).resolve()
     project = Path(project_root).resolve()
     parts = [part for part in prefix.strip("/").split("/") if part]
-    found = _tsconfig_decl_base(
+    found, saw_authoritative = _tsconfig_decl_base(
         root, project, parts, analysed, config_memo=config_memo, config_state=config_state
     )
-    return found if found else _ancestor_decl_base(root, project, parts, analysed)
+    if found or saw_authoritative:
+        return found
+    return _ancestor_decl_base(root, project, parts, analysed)
 
 
 def _target_directory(target: str) -> str:
@@ -325,14 +385,16 @@ def _matched_decl_subpath(
 def _collect_types_only_for_base(
     exports: dict,
     key_target: tuple[str, str],
-    base_dir: tuple[str, str],
+    base_dir: tuple[str, str, _DeclSourceSelection | None],
     analysed,
     wildcard_keys: tuple[str, ...],
 ) -> set[str]:
     key, target = key_target
-    directory, base = base_dir
+    directory, base, selection = base_dir
     matched: set[str] = set()
     for path in analysed:
+        if selection is not None and not selection.matches(path):
+            continue
         capture = _matched_decl_subpath(path, base, directory, target)
         if capture is None:
             continue
@@ -359,7 +421,7 @@ def types_only_pattern_files_with_status(
     config_state = {"steps": 0, "truncated": False}
     for key, target in key_targets:
         directory = _target_directory(target)
-        for base in _declaration_source_bases(
+        for base, selection in _declaration_source_bases(
             package_root,
             directory,
             analysed,
@@ -369,7 +431,11 @@ def types_only_pattern_files_with_status(
         ):
             result.update(
                 _collect_types_only_for_base(
-                    exports, (key, target), (directory, base), analysed, wildcard_keys
+                    exports,
+                    (key, target),
+                    (directory, base, selection),
+                    analysed,
+                    wildcard_keys,
                 )
             )
     return result, truncated or bool(config_state["truncated"])

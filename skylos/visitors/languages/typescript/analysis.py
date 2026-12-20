@@ -386,6 +386,136 @@ def _record_enum_import(
         enum_items.append({"opaque_local_exports": True, "source": "", "names": []})
 
 
+def _truncated_alias_unresolved_by_dir(ts_raw_imports, monorepo_resolver):
+    if monorepo_resolver is None or not getattr(
+        monorepo_resolver, "bundler_aliases_truncated", False
+    ):
+        return {}
+    truncated_dir_for = getattr(monorepo_resolver, "truncated_alias_dir_for", None)
+    if truncated_dir_for is None:
+        return {}
+    by_dir: dict[str, list[tuple[str, dict]]] = defaultdict(list)
+    for importer_file, raw_imports in ts_raw_imports.items():
+        importer_str = str(importer_file)
+        trunc_dir = truncated_dir_for(importer_str)
+        if trunc_dir is None:
+            continue
+        for imp in raw_imports:
+            source = imp.get("source", "")
+            if not source or source.startswith((".", "node:")):
+                continue
+            if _resolve_ts_import(imp, importer_str, monorepo_resolver) is None:
+                by_dir[trunc_dir].append((importer_str, imp))
+    return by_dir
+
+
+def _index_truncated_dir_exports(defs: dict, ts_raw_imports: dict, trunc_dir: str):
+    candidates: set[str] = set()
+    all_exported: list = []
+    by_name: dict[str, list] = defaultdict(list)
+    defaults: list = []
+    for defn in defs.values():
+        filename = str(defn.filename)
+        if not filename.endswith(_TS_JS_EXTENSIONS):
+            continue
+        if not _path_is_inside(os.path.realpath(filename), trunc_dir):
+            continue
+        candidates.add(filename)
+        if defn.type == "import" or not defn.is_exported:
+            continue
+        all_exported.append(defn)
+        by_name[defn.simple_name].append(defn)
+        if _has_default_export(defn):
+            defaults.append(defn)
+    for path in ts_raw_imports:
+        path_str = str(path)
+        if path_str.endswith(_TS_JS_EXTENSIONS) and _path_is_inside(
+            os.path.realpath(path_str), trunc_dir
+        ):
+            candidates.add(path_str)
+    return candidates, all_exported, by_name, defaults
+
+
+def _credit_defs_for_truncated_alias(target_defs, consumed_exports, extra_name=None):
+    for defn in target_defs:
+        fname = str(defn.filename)
+        consumed_exports[fname].add(defn.simple_name)
+        if extra_name is not None:
+            consumed_exports[fname].add(extra_name)
+        defn.references += 1
+
+
+def _is_consume_all_imp(imp: dict) -> bool:
+    names = imp.get("names", ())
+    if imp.get("consume_all_exports") or "*" in names:
+        return True
+    return bool(imp.get("is_reexport")) and any(n.startswith("* as ") for n in names)
+
+
+def _credit_truncated_alias_imp(imp, index, consumed_exports, wildcard_edges) -> None:
+    candidates, all_exported, by_name, defaults = index
+    if _is_consume_all_imp(imp):
+        _credit_defs_for_truncated_alias(all_exported, consumed_exports)
+        return
+    default_import = imp.get("default_import")
+    wildcard_candidates = [c for c in candidates if c in wildcard_edges]
+    for name in imp.get("names", ()):
+        actual = name.split(" as ")[0].strip() if " as " in name else name
+        if actual == "default" or name == default_import:
+            _credit_defs_for_truncated_alias(defaults, consumed_exports, "default")
+        _credit_defs_for_truncated_alias(by_name.get(actual, ()), consumed_exports, actual)
+        for candidate in wildcard_candidates:
+            consumed_exports[candidate].add(actual)
+
+
+def _apply_truncated_bundler_alias_demand(
+    ts_raw_imports,
+    defs,
+    monorepo_resolver,
+    consumed_exports,
+    wildcard_edges,
+    importers_of,
+) -> None:
+    by_dir = _truncated_alias_unresolved_by_dir(ts_raw_imports, monorepo_resolver)
+    if not by_dir:
+        return
+    for trunc_dir, items in by_dir.items():
+        index = _index_truncated_dir_exports(defs, ts_raw_imports, trunc_dir)
+        candidates = index[0]
+        for importer_str, imp in items:
+            for candidate in candidates:
+                if candidate != importer_str:
+                    importers_of[candidate].add(importer_str)
+            _credit_truncated_alias_imp(imp, index, consumed_exports, wildcard_edges)
+    _resolve_wildcard_consumed(consumed_exports, wildcard_edges, defs)
+    _resolve_reexport_aliases(consumed_exports, ts_raw_imports, defs, monorepo_resolver)
+
+
+def _build_refined_reexport_graph(
+    ts_raw_imports,
+    defs,
+    monorepo_resolver,
+    reexport_context,
+    discarded_reexport_refs,
+    framework_reexport_reads,
+):
+    from .reexport_demand import build_reexport_demand
+
+    refined = build_reexport_demand(
+        _pre_resolve_ts_imports(ts_raw_imports, monorepo_resolver),
+        defs,
+        lambda _source, _importer: None,
+        reexport_context,
+        framework_reexport_reads=framework_reexport_reads,
+    )
+    if refined is None:
+        return None
+    consumed, wildcard, importers, discarded = refined
+    if discarded_reexport_refs is not None:
+        discarded_reexport_refs.update(discarded)
+    return consumed, wildcard, importers
+
+
 def build_ts_import_graph(
     ts_raw_imports: dict,
     defs: dict,
@@ -410,24 +540,24 @@ def build_ts_import_graph(
     )
 
     def build():
+        result = None
         if reexport_context is not None:
-            from .reexport_demand import build_reexport_demand
-
-            refined = build_reexport_demand(
-                _pre_resolve_ts_imports(ts_raw_imports, monorepo_resolver),
+            result = _build_refined_reexport_graph(
+                ts_raw_imports,
                 defs,
-                lambda _source, _importer: None,
+                monorepo_resolver,
                 reexport_context,
-                framework_reexport_reads=framework_reexport_reads,
+                discarded_reexport_refs,
+                framework_reexport_reads,
             )
-            if refined is not None:
-                consumed, wildcard, importers, discarded = refined
-                if discarded_reexport_refs is not None:
-                    discarded_reexport_refs.update(discarded)
-                return consumed, wildcard, importers
-        return _build_ts_import_graph(
-            ts_raw_imports, defs, monorepo_resolver, framework_reexport_reads
+        if result is None:
+            result = _build_ts_import_graph(
+                ts_raw_imports, defs, monorepo_resolver, framework_reexport_reads
+            )
+        _apply_truncated_bundler_alias_demand(
+            ts_raw_imports, defs, monorepo_resolver, *result
         )
+        return result
 
     if credit_references or not ts_raw_imports:
         return build()
@@ -1366,10 +1496,19 @@ def _expand_config_object_children(
 ) -> tuple[list, bool, bool]:
     found: list = []
     seen_objs: set[tuple[int, int]] = set()
+    seen_raw: set[bytes] = set()
     truncated = False
-    for index, child in enumerate(children):
-        if index >= _MAX_CONFIG_EXPANSION_VISITS or len(found) >= _MAX_CONFIG_EXPANSION_ITEMS:
+    visits = 0
+    for child in children:
+        if child is None:
+            continue
+        raw = source[child.start_byte : child.end_byte].strip()
+        if raw in seen_raw:
+            continue
+        seen_raw.add(raw)
+        if visits >= _MAX_CONFIG_EXPANSION_VISITS or len(found) >= _MAX_CONFIG_EXPANSION_ITEMS:
             return found, True, cyclic
+        visits += 1
         child_objs, child_truncated, child_cyclic = _extract_config_objects_bounded(
             source,
             child,
@@ -1651,13 +1790,15 @@ def _collect_string_literals(source: bytes, node) -> list[str]:
     values: list[str] = []
     if node is None:
         return values
-    if node.type == "string":
-        value = _string_node_value(source, node)
-        if value:
-            values.append(value)
-        return values
-    for child in node.named_children:
-        values.extend(_collect_string_literals(source, child))
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if current.type == "string":
+            value = _string_node_value(source, current)
+            if value:
+                values.append(value)
+        else:
+            stack.extend(reversed(current.named_children))
     return values
 
 
@@ -1978,10 +2119,19 @@ def _expand_workspace_string_children(
 ) -> tuple[list[str], bool, bool]:
     values: list[str] = []
     seen_vals: set[str] = set()
+    seen_raw: set[bytes] = set()
     truncated = False
-    for index, child in enumerate(children):
-        if index >= _MAX_CONFIG_EXPANSION_VISITS or len(values) >= _MAX_CONFIG_EXPANSION_ITEMS:
+    visits = 0
+    for child in children:
+        if child is None:
+            continue
+        raw = source[child.start_byte : child.end_byte].strip()
+        if raw in seen_raw:
+            continue
+        seen_raw.add(raw)
+        if visits >= _MAX_CONFIG_EXPANSION_VISITS or len(values) >= _MAX_CONFIG_EXPANSION_ITEMS:
             return values, True, cyclic
+        visits += 1
         child_vals, child_truncated, child_cyclic = (
             _extract_workspace_array_strings_bounded(
                 source,
@@ -2507,12 +2657,14 @@ def _discover_tsup_config_entries_with_status(
     matches: set[str] = set()
     for object_node in objects:
         base_dir = _resolve_config_root_base(source, [object_node], default_base_dir)
-        literals = [
-            lit
-            for entry_node in _find_object_path_values(source, [object_node], ("entry",))
-            for lit in _collect_string_literals(source, entry_node)
-            if lit
-        ]
+        literals = list(
+            dict.fromkeys(
+                lit
+                for entry_node in _find_object_path_values(source, [object_node], ("entry",))
+                for lit in _collect_string_literals(source, entry_node)
+                if lit
+            )
+        )
         matches.update(_resolve_tsup_entry_literals(literals, base_dir, ts_files))
     return matches, incomplete
 
@@ -3180,7 +3332,7 @@ def _iter_entry_discoveries(
         pkg_entries, pkg_truncated = _discover_package_entry_files_with_status(
             str(package_root)
         )
-        if pkg_truncated or len(pkg_entries) > MAX_JS_API_ENTRYPOINTS_PER_PACKAGE:
+        if pkg_truncated:
             truncated_packages.add(package_root)
         for entry_file in pkg_entries:
             if entry_file in ts_files:
@@ -4043,6 +4195,7 @@ def mark_package_api_ts_exports_consumed(
     } if workspace_importers else set()
     members = set(_workspace_package_roots(workspace_inventory)) - {root}
     package_entries: set[str] = set()
+    uninspected_entries: set[str] = set()
     for package_root, package_data in manifests.items():
         if _has_vscode_extension_metadata(package_data):
             continue
@@ -4066,11 +4219,14 @@ def mark_package_api_ts_exports_consumed(
                     package_root, entry_files & consumed_paths, workspace_importers
                 )
         sorted_entries = sorted(entry_files)
-        if pkg_truncated or len(sorted_entries) > MAX_JS_API_ENTRYPOINTS_PER_PACKAGE:
+        if pkg_truncated:
             truncated_packages.add(package_root)
         for entry_file in sorted_entries[:MAX_JS_API_ENTRYPOINTS_PER_PACKAGE]:
             if entry_file in ts_files:
                 package_entries.add(entry_file)
+        for entry_file in sorted_entries[MAX_JS_API_ENTRYPOINTS_PER_PACKAGE:]:
+            if entry_file in ts_files:
+                uninspected_entries.add(entry_file)
     entry_discoveries = _iter_entry_discoveries(
         ts_files,
         project_root=project_root,
@@ -4086,7 +4242,7 @@ def mark_package_api_ts_exports_consumed(
         for discovery in entry_discoveries
         if discovery.reason == "tsconfig-emit-root" and discovery.file in ts_files
     )
-    if not package_entries and not truncated_packages:
+    if not package_entries and not truncated_packages and not uninspected_entries:
         return marked
 
     (
@@ -4195,12 +4351,10 @@ def mark_package_api_ts_exports_consumed(
         consume_surface(entry_file)
 
     if surface_truncated:
-        truncated_packages.update(
-            owner
-            for entry_file in package_entries - inspected_surfaces
-            if (owner := _find_owning_package_root(Path(entry_file), all_ordered_roots))
-            is not None
-        )
+        uninspected_entries.update(package_entries - inspected_surfaces)
+    _consume_uninspected_entry_defs(
+        defs, uninspected_entries, importers_of, consume_definition
+    )
     _consume_truncated_package_defs(
         defs, all_ordered_roots, truncated_packages, consume_definition
     )
@@ -4285,6 +4439,44 @@ def _consume_namespace_api_members(
                 marked.add((str(method.filename), method.name))
 
 
+def _reachable_from_entries(
+    entry_files: set[str], importers_of: dict | None
+) -> set[str]:
+    reached = {os.path.realpath(path) for path in entry_files}
+    if not importers_of:
+        return reached
+    imports_of: dict[str, set[str]] = defaultdict(set)
+    for target, importers in importers_of.items():
+        real_target = os.path.realpath(str(target))
+        for importer in importers:
+            imports_of[os.path.realpath(str(importer))].add(real_target)
+    stack = list(reached)
+    while stack:
+        curr = stack.pop()
+        for nxt in imports_of.get(curr, ()):
+            if nxt not in reached:
+                reached.add(nxt)
+                stack.append(nxt)
+    return reached
+
+
+def _consume_uninspected_entry_defs(
+    defs: dict,
+    uninspected_entries: set[str],
+    importers_of: dict | None,
+    consume_definition,
+) -> None:
+    if not uninspected_entries:
+        return
+    reachable = _reachable_from_entries(uninspected_entries, importers_of)
+    for defn in defs.values():
+        if not defn.is_exported or defn.type == "import":
+            continue
+        filename = os.path.realpath(str(defn.filename))
+        if filename in reachable and filename.endswith(_TS_JS_EXTENSIONS):
+            consume_definition(defn)
+
+
 def _consume_truncated_package_defs(
     defs: dict,
     all_ordered_roots: list[Path],
@@ -4293,13 +4485,15 @@ def _consume_truncated_package_defs(
 ) -> None:
     if not truncated_packages:
         return
+    ownership_roots = _ordered_package_roots(all_ordered_roots)
+    truncated_real = {Path(os.path.realpath(str(root))) for root in truncated_packages}
     for defn in defs.values():
         if not defn.is_exported or defn.type == "import":
             continue
         filename = os.path.realpath(str(defn.filename))
         if not filename.endswith(_TS_JS_EXTENSIONS):
             continue
-        if _find_owning_package_root(Path(filename), all_ordered_roots) in truncated_packages:
+        if _find_owning_package_root(Path(filename), ownership_roots) in truncated_real:
             consume_definition(defn)
 
 

@@ -317,10 +317,14 @@ class _ConfigReader(ConfigNames):
         self,
         items: list[tuple[str, object]],
         found: list[tuple[str, object]],
-        seen: set[tuple[str, tuple[int, int] | None]],
+        seen: set[tuple[str, bytes | None]],
     ) -> bool:
         for find, val in items:
-            val_key = (val.start_byte, val.end_byte) if val is not None else None
+            val_key = (
+                self.source[val.start_byte : val.end_byte].strip()
+                if val is not None
+                else None
+            )
             entry_key = (find, val_key)
             if entry_key in seen:
                 continue

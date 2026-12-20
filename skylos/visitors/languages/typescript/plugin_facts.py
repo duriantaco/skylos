@@ -44,7 +44,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from skylos.core.js_ast import is_type_only
+from skylos.core.js_ast import is_type_only, iter_import_clause_bindings
 from skylos.core.safe_cache_io import read_project_text_no_symlink
 
 from .conventions import (
@@ -652,11 +652,67 @@ def _collect_decl_export_names(source: bytes, declaration, names: set[str]) -> N
             names.add(_node_text(source, name_node))
 
 
-def _collect_export_clause_names(source: bytes, clause, names: set[str]) -> None:
+_TYPE_ONLY_DECL_TYPES = frozenset({"type_alias_declaration", "interface_declaration"})
+
+
+def _record_top_level_import_kinds(
+    source: bytes, stmt, local_values: set[str], local_types: set[str]
+) -> None:
+    stmt_type_only = is_type_only(stmt)
+    for clause in stmt.named_children:
+        if clause.type == "import_clause":
+            for binding in iter_import_clause_bindings(source, clause):
+                target = local_types if stmt_type_only or binding.type_only else local_values
+                target.add(binding.local)
+        elif clause.type == "import_require_clause":
+            ident = next((c for c in clause.named_children if c.type == "identifier"), None)
+            if ident is not None:
+                local_values.add(_node_text(source, ident))
+
+
+def _record_top_level_decl_kinds(
+    source: bytes, decl, local_values: set[str], local_types: set[str]
+) -> None:
+    if decl.type == "ambient_declaration":
+        for child in decl.named_children:
+            _record_top_level_decl_kinds(source, child, local_values, local_types)
+        return
+    if decl.type in _TYPE_ONLY_DECL_TYPES:
+        name_node = decl.child_by_field_name("name")
+        if name_node is not None:
+            local_types.add(_node_text(source, name_node))
+        return
+    _collect_decl_export_names(source, decl, local_values)
+
+
+def _collect_type_only_local_names(source: bytes, root) -> frozenset[str]:
+    local_values: set[str] = set()
+    local_types: set[str] = set()
+    for stmt in root.named_children:
+        if stmt.type == "import_statement":
+            _record_top_level_import_kinds(source, stmt, local_values, local_types)
+            continue
+        if stmt.type == "import_alias":
+            name_node = stmt.child_by_field_name("name")
+            if name_node is not None:
+                local_values.add(_node_text(source, name_node))
+            continue
+        decl = stmt.child_by_field_name("declaration") if stmt.type == "export_statement" else stmt
+        if decl is not None:
+            _record_top_level_decl_kinds(source, decl, local_values, local_types)
+    return frozenset(local_types - local_values)
+
+
+def _collect_export_clause_names(
+    source: bytes, clause, names: set[str], type_only_locals: frozenset[str] = frozenset()
+) -> None:
     for spec in clause.named_children:
         if spec.type != "export_specifier" or is_type_only(spec):
             continue
-        target = spec.child_by_field_name("alias") or spec.child_by_field_name("name")
+        local_node = spec.child_by_field_name("name")
+        if local_node is not None and _node_text(source, local_node) in type_only_locals:
+            continue
+        target = spec.child_by_field_name("alias") or local_node
         if target is not None:
             names.add(_node_text(source, target))
 
@@ -681,10 +737,15 @@ def _is_type_only_export_stmt(source: bytes, stmt) -> bool:
     return False
 
 
-def _collect_export_clause_or_ns(source: bytes, stmt, names: set[str]) -> bool:
+def _collect_export_clause_or_ns(
+    source: bytes, stmt, names: set[str], type_only_locals: frozenset[str]
+) -> bool:
+    local_filter = (
+        type_only_locals if stmt.child_by_field_name("source") is None else frozenset()
+    )
     for child in stmt.named_children:
         if child.type == "export_clause":
-            _collect_export_clause_names(source, child, names)
+            _collect_export_clause_names(source, child, names, local_filter)
             return True
         if child.type == "namespace_export":
             _collect_namespace_export_name(source, child, names)
@@ -692,17 +753,34 @@ def _collect_export_clause_or_ns(source: bytes, stmt, names: set[str]) -> bool:
     return False
 
 
-def _collect_export_stmt_names(source: bytes, stmt, names: set[str]) -> bool:
+def _is_type_only_default_export(
+    source: bytes, stmt, type_only_locals: frozenset[str]
+) -> bool:
+    val = stmt.child_by_field_name("value") or stmt.child_by_field_name("declaration")
+    if val is None:
+        return False
+    if val.type in _TYPE_ONLY_DECL_TYPES:
+        return True
+    return val.type == "identifier" and _node_text(source, val) in type_only_locals
+
+
+def _collect_export_stmt_names(
+    source: bytes,
+    stmt,
+    names: set[str],
+    type_only_locals: frozenset[str] = frozenset(),
+) -> bool:
     if _is_type_only_export_stmt(source, stmt):
         return False
     if any(child.type == "default" for child in stmt.children):
-        names.add("default")
+        if not _is_type_only_default_export(source, stmt, type_only_locals):
+            names.add("default")
         return False
     declaration = stmt.child_by_field_name("declaration")
     if declaration is not None:
         _collect_decl_export_names(source, declaration, names)
         return False
-    if _collect_export_clause_or_ns(source, stmt, names):
+    if _collect_export_clause_or_ns(source, stmt, names, type_only_locals):
         return False
     return stmt.child_by_field_name("source") is not None and any(
         child.type == "*" for child in stmt.children
@@ -754,9 +832,10 @@ def _exported_value_names(
     if source is None or root is None:
         return frozenset()
     names: set[str] = set()
+    type_only_locals = _collect_type_only_local_names(source, root)
     for stmt in root.named_children:
         if stmt.type == "export_statement":
-            if _collect_export_stmt_names(source, stmt, names):
+            if _collect_export_stmt_names(source, stmt, names, type_only_locals):
                 return None
         elif stmt.type == "expression_statement":
             _collect_cjs_export_names(source, stmt, names)

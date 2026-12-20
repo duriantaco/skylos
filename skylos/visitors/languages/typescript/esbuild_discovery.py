@@ -3,15 +3,36 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass, field
 from itertools import islice, repeat
 
-from skylos.core.js_ast import (
-    first_call_argument,
-    is_type_only,
-    iter_import_clause_bindings,
-)
+from skylos.core.js_ast import first_call_argument
 
 from .core import dead_branch_node
+from .esbuild_scope_helpers import (
+    _BUILD_METHODS,
+    _CALLABLE_FUNCS,
+    _DECL_STMTS,
+    _FUNC_DECLS,
+    _FUNCS,
+    _GENERATORS,
+    _MEMBER_ACCESS,
+    _cjs_bindings,
+    _duplicate_top_names,
+    _is_name_shadowed_at,
+    _is_require_esbuild,
+    _mutated_target,
+    _node_shadows_name_in_expr_ancestor,
+    _pattern_methods,
+    _prop_name,
+    _text,
+    _top_declarators,
+    _top_import_names,
+    _top_level_shadows_name,
+    _unwrap_export,
+    esbuild_import_bindings,
+    iterated_expr_for_node,
+)
 from .esbuild_static import (
     _MAX_STEPS as _STATIC_MAX_STEPS,
     UNKNOWN,
@@ -22,179 +43,11 @@ from .esbuild_static import (
 )
 from .safe_glob import resolve_bounded_base
 
-_BUILD_METHODS = frozenset({"build", "buildSync", "context"})
-_MEMBER_ACCESS = frozenset({"member_expression", "subscript_expression"})
-_STR_FRAGS = frozenset({"string_fragment", "escape_sequence"})
-_CALLABLE_FUNCS = frozenset(
-    {"arrow_function", "function_expression", "function", "function_declaration"}
-)
-_GENERATORS = frozenset({"generator_function", "generator_function_declaration"})
-_FUNCS = _CALLABLE_FUNCS | _GENERATORS
-_FUNC_DECLS = frozenset({"function_declaration", "generator_function_declaration"})
-_DECL_STMTS = frozenset({"lexical_declaration", "variable_declaration"})
 _TERMINATING_STMTS = frozenset(
     {"return_statement", "throw_statement", "break_statement", "continue_statement"}
 )
 _SKIP_WALK = frozenset({*_FUNCS, "class_declaration", "class", "method_definition"})
-_ASSIGNS = frozenset({"assignment_expression", "augmented_assignment_expression"})
-_PATTERN_FIELD = {
-    "pair_pattern": "value",
-    "assignment_pattern": "left",
-    "object_assignment_pattern": "left",
-}
-_PATTERN_CONTAINERS = frozenset({"object_pattern", "array_pattern", "rest_pattern"})
 _MAX_STEPS = 100_000
-
-
-def _text(source: bytes, node) -> str:
-    return source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
-
-
-def _unwrap_export(stmt):
-    if stmt.type == "export_statement":
-        return stmt.child_by_field_name("declaration") or stmt
-    return stmt
-
-
-def _str_val(source: bytes, node, *, reject_escapes: bool = False) -> str | None:
-    node = _unwrap(node)
-    if node is None or node.type != "string":
-        return None
-    if reject_escapes:
-        val = _text(source, node)[1:-1]
-        return val if "\\" not in val else None
-    parts = [_text(source, c) for c in node.children if c.type in _STR_FRAGS]
-    return "".join(parts) if parts else _text(source, node).strip("'\"")
-
-
-def _prop_name(source: bytes, node) -> str | None:
-    if node.type == "member_expression":
-        prop = node.child_by_field_name("property")
-        return _text(source, prop) if prop and prop.type == "property_identifier" else None
-    if node.type == "subscript_expression":
-        return _str_val(source, node.child_by_field_name("index"), reject_escapes=True)
-    return None
-
-
-def _pattern_methods(source: bytes, pattern) -> list[str]:
-    names: list[str] = []
-    for prop in pattern.named_children:
-        if prop.type == "shorthand_property_identifier_pattern":
-            ident = _text(source, prop)
-            if ident in _BUILD_METHODS:
-                names.append(ident)
-        elif prop.type == "pair_pattern":
-            key, val = prop.child_by_field_name("key"), prop.child_by_field_name("value")
-            key_name = (
-                _text(source, key)
-                if key and key.type in {"property_identifier", "identifier"}
-                else _str_val(source, key, reject_escapes=True)
-            )
-            if val and val.type == "identifier" and key_name in _BUILD_METHODS:
-                names.append(_text(source, val))
-    return names
-
-
-def _top_declarators(root) -> list:
-    return [
-        child
-        for stmt in root.named_children
-        if (node := _unwrap_export(stmt)).type in _DECL_STMTS
-        for child in node.named_children
-        if child.type == "variable_declarator"
-    ]
-
-
-def _is_require_esbuild(source: bytes, node) -> bool:
-    node = _unwrap(node)
-    if node is None or node.type != "call_expression":
-        return False
-    fn = _unwrap(node.child_by_field_name("function"))
-    if fn is None or fn.type != "identifier" or _text(source, fn) != "require":
-        return False
-    first = first_call_argument(node.child_by_field_name("arguments"))
-    return first is not None and _str_val(source, first) == "esbuild"
-
-
-def _esbuild_import_clauses(source: bytes, root_node) -> list:
-    clauses = []
-    for stmt in root_node.named_children:
-        if stmt.type != "import_statement" or is_type_only(stmt):
-            continue
-        if _str_val(source, stmt.child_by_field_name("source")) == "esbuild":
-            clauses.extend(c for c in stmt.named_children if c.type == "import_clause")
-    return clauses
-
-
-def esbuild_import_bindings(source: bytes, root_node) -> tuple[set[str], set[str]]:
-    """Return named-call, default, and namespace bindings imported from esbuild."""
-    direct, namespaces = set(), set()
-    for clause in _esbuild_import_clauses(source, root_node):
-        for binding in iter_import_clause_bindings(source, clause):
-            if binding.type_only:
-                continue
-            if binding.kind in {"namespace", "default"}:
-                namespaces.add(binding.local)
-            elif binding.kind == "named" and binding.imported in _BUILD_METHODS:
-                direct.add(binding.local)
-    return direct, namespaces
-
-
-def _duplicate_top_names(source: bytes, root) -> set[str]:
-    seen, dupes = set(), set()
-    pending = [d.child_by_field_name("name") for d in _top_declarators(root)]
-    pending.extend(
-        _unwrap_export(stmt).child_by_field_name("name")
-        for stmt in root.named_children
-        if _unwrap_export(stmt).type in _FUNC_DECLS
-    )
-    for _ in range(2048):
-        if not pending:
-            break
-        node = pending.pop()
-        if node is None:
-            continue
-        if node.type in {"identifier", "shorthand_property_identifier_pattern"}:
-            name = _text(source, node)
-            dupes.update({name} & seen)
-            seen.add(name)
-        elif field := _PATTERN_FIELD.get(node.type):
-            pending.append(node.child_by_field_name(field))
-        elif node.type in _PATTERN_CONTAINERS:
-            pending.extend(node.named_children)
-    return dupes
-
-
-def _cjs_bindings(source: bytes, root) -> tuple[set[str], set[str]]:
-    direct, namespaces = set(), set()
-    dupes = _duplicate_top_names(source, root)
-    for decl in _top_declarators(root):
-        name, val = decl.child_by_field_name("name"), _unwrap(decl.child_by_field_name("value"))
-        if None in (name, val):
-            continue
-        if name.type == "object_pattern":
-            if _is_require_esbuild(source, val):
-                direct.update(_pattern_methods(source, name))
-            continue
-        if name.type != "identifier":
-            continue
-        if _is_require_esbuild(source, val):
-            namespaces.add(_text(source, name))
-        elif val.type in _MEMBER_ACCESS and _prop_name(source, val) in _BUILD_METHODS and _is_require_esbuild(source, val.child_by_field_name("object")):
-            direct.add(_text(source, name))
-    return direct - dupes, namespaces - dupes
-
-
-def _mutated_target(source: bytes, node):
-    if node.type in _ASSIGNS:
-        target = node.child_by_field_name("left")
-        unwrapped = _unwrap(target)
-        return target, unwrapped is not None and unwrapped.type == "identifier"
-    if node.type == "update_expression":
-        return node.child_by_field_name("argument"), False
-    if node.type == "unary_expression" and _text(source, node.child_by_field_name("operator")) == "delete":
-        return node.child_by_field_name("argument"), False
-    return None, False
 
 
 class _ReachableEsbuildStaticOptions(EsbuildStaticOptions):
@@ -231,6 +84,16 @@ class _ReachableEsbuildStaticOptions(EsbuildStaticOptions):
         return super().evaluate(node, before=before, local=local, depth=depth)
 
 
+@dataclass
+class _WalkState:
+    """Mutable traversal state for reachable-call and generator discovery."""
+
+    scoped_funcs: dict
+    stack: list[tuple[object, int | None]]
+    gen_vars: dict[tuple[object, str], object] = field(default_factory=dict)
+    visited: set[tuple[int, int]] = field(default_factory=set)
+
+
 class _EsbuildScriptAnalyzer:
     """Bounded reachable-call analyzer for one esbuild script AST."""
 
@@ -243,10 +106,32 @@ class _EsbuildScriptAnalyzer:
         self.alias_parent: dict[tuple[object, str], tuple[object, str]] = {}
         self.decl_end: dict[tuple[object, str], int] = {}
         self.top_dupes = _duplicate_top_names(source, root_node)
+        self.top_imports = _top_import_names(source, root_node)
         self.dupes: set[tuple[object, str]] = {(root_node, name) for name in self.top_dupes}
         self.reassigned: set[str] = set()
+        self.reassigned_bindings: set[tuple[object, str]] = set()
+        self.require_derived: set[tuple[object, str]] = set()
         self.static_options: EsbuildStaticOptions | None = None
         self.alias_exhausted = False
+
+    def _is_unshadowed_global(self, ident_node, name: str) -> bool:
+        if self.static_options is None:
+            return not _top_level_shadows_name(self.source, self.root, name)
+        scope, _ = self.static_options._resolve(ident_node, name)
+        if scope != self.root:
+            return False
+        if name in self.static_options.scopes.get(self.root, ()) or name in self.top_imports:
+            return False
+        if (self.root, name) in self.reassigned_bindings:
+            return False
+        return not _node_shadows_name_in_expr_ancestor(self.source, ident_node, name)
+
+    def _is_require_esbuild(self, node) -> bool:
+        if not self.allow_cjs or not _is_require_esbuild(self.source, node):
+            return False
+        call_node = _unwrap(node)
+        fn = _unwrap(call_node.child_by_field_name("function"))
+        return self._is_unshadowed_global(fn, "require")
 
     def _binding_ready(self, ident_node, tracked: set[tuple[object, str]]) -> tuple[object, str] | None:
         binding = self.static_options._resolve(ident_node, _text(self.source, ident_node))
@@ -255,22 +140,29 @@ class _EsbuildScriptAnalyzer:
         decl_end = self.decl_end.get(binding)
         return binding if decl_end is None or decl_end < ident_node.start_byte else None
 
-    def _add_alias(self, scope, local: str, src, target: set[tuple[object, str]], end_byte: int) -> bool:
+    def _add_alias(self, scope, local: str, src, target: set[tuple[object, str]], end_byte: int, *, from_require: bool = False) -> bool:
         binding = (scope, local)
         if binding in self.dupes or binding in self.direct or binding in self.namespaces:
             return False
         target.add(binding)
+        if from_require:
+            self.require_derived.add(binding)
         if src is not None:
             self.alias_parent[binding] = src
         if scope != self.root:
             self.decl_end[binding] = end_byte
         return True
 
-    def _bind_ns_target(self, scope, name, src, end_byte: int) -> bool:
+    def _bind_ns_target(self, scope, name, src, end_byte: int, *, from_require: bool = False) -> bool:
         if name.type == "identifier":
-            return self._add_alias(scope, _text(self.source, name), src, self.namespaces, end_byte)
+            return self._add_alias(
+                scope, _text(self.source, name), src, self.namespaces, end_byte, from_require=from_require
+            )
         if name.type == "object_pattern":
-            return any(self._add_alias(scope, loc, src, self.direct, end_byte) for loc in _pattern_methods(self.source, name))
+            return any(
+                self._add_alias(scope, loc, src, self.direct, end_byte, from_require=from_require)
+                for loc in _pattern_methods(self.source, name)
+            )
         return False
 
     def _apply_alias_decl(self, scope, decl) -> bool:
@@ -278,8 +170,8 @@ class _EsbuildScriptAnalyzer:
         if name is None or val is None:
             return False
         end_byte = decl.end_byte
-        if self.allow_cjs and _is_require_esbuild(self.source, val):
-            return self._bind_ns_target(scope, name, None, end_byte)
+        if self._is_require_esbuild(val):
+            return self._bind_ns_target(scope, name, None, end_byte, from_require=True)
         if val.type == "identifier":
             if (src := self._binding_ready(val, self.namespaces)) is not None:
                 return self._bind_ns_target(scope, name, src, end_byte)
@@ -297,7 +189,9 @@ class _EsbuildScriptAnalyzer:
         if obj is not None and obj.type == "identifier":
             src = self._binding_ready(obj, self.namespaces)
             return src is not None and self._add_alias(scope, local, src, self.direct, end_byte)
-        return self.allow_cjs and _is_require_esbuild(self.source, obj) and self._add_alias(scope, local, None, self.direct, end_byte)
+        return self._is_require_esbuild(obj) and self._add_alias(
+            scope, local, None, self.direct, end_byte, from_require=True
+        )
 
     def _record_local_decl(self, node, seen: set[tuple[object, str]], declarators: list) -> None:
         scope = self.static_options._declaration_scope(node.parent)
@@ -343,7 +237,7 @@ class _EsbuildScriptAnalyzer:
         obj = _unwrap(fn.child_by_field_name("object"))
         if obj is not None and obj.type == "identifier":
             return self._binding_ready(obj, self.namespaces) is not None
-        return self.allow_cjs and _is_require_esbuild(self.source, obj)
+        return self._is_require_esbuild(obj)
 
     def _escaped_ns_args(self, arguments) -> set[tuple[object, str]]:
         if not self.namespaces:
@@ -366,70 +260,147 @@ class _EsbuildScriptAnalyzer:
         return escaped
 
     def _propagate_mutated_aliases(self, mutated: set[tuple[object, str]]) -> set[tuple[object, str]]:
-        changed = True
-        while changed:
-            changed = False
-            for child, parent in self.alias_parent.items():
-                if parent in mutated and child not in mutated:
-                    mutated.add(child)
-                    changed = True
-                elif child in mutated and child in self.namespaces and parent not in mutated:
-                    mutated.add(parent)
-                    changed = True
+        if not mutated or not self.alias_parent:
+            return mutated
+        neighbors: dict[tuple[object, str], list[tuple[object, str]]] = {}
+        for child, parent in self.alias_parent.items():
+            neighbors.setdefault(parent, []).append(child)
+            if child in self.namespaces:
+                neighbors.setdefault(child, []).append(parent)
+        worklist = list(mutated)
+        while worklist:
+            for nxt in neighbors.get(worklist.pop(), ()):
+                if nxt not in mutated:
+                    mutated.add(nxt)
+                    worklist.append(nxt)
         return mutated
+
+    def _record_node_mutation(self, node, tracked, mutated) -> None:
+        target, is_ident_assign = _mutated_target(self.source, node)
+        if target is not None and (name := self.static_options._root_name(target)):
+            binding = self.static_options._resolve(target, name)
+            if binding in tracked:
+                mutated.add(binding)
+            if is_ident_assign:
+                self.reassigned_bindings.add(binding)
+                if binding[0] == self.root:
+                    self.reassigned.add(name)
+            return
+        if node.type in {"call_expression", "new_expression"} and not self._is_build_callee(
+            node.child_by_field_name("function")
+        ):
+            mutated.update(self._escaped_ns_args(node.child_by_field_name("arguments")))
 
     def _find_mutated_bindings(self) -> tuple[set[tuple[object, str]], bool]:
         tracked, mutated = self.direct | self.namespaces, set()
         for steps, node in enumerate(_nodes(self.root), 1):
             if steps > _MAX_STEPS:
                 return mutated, True
-            target, is_ident_assign = _mutated_target(self.source, node)
-            if target is not None and (name := self.static_options._root_name(target)):
-                binding = self.static_options._resolve(target, name)
-                if binding in tracked:
-                    mutated.add(binding)
-                if is_ident_assign and binding[0] == self.root:
-                    self.reassigned.add(name)
-            elif node.type in {"call_expression", "new_expression"} and not self._is_build_callee(node.child_by_field_name("function")):
-                mutated.update(self._escaped_ns_args(node.child_by_field_name("arguments")))
+            self._record_node_mutation(node, tracked, mutated)
+        if (self.root, "require") in self.reassigned_bindings:
+            mutated.update(self.require_derived)
         return self._propagate_mutated_aliases(mutated), False
 
-    def _top_level_functions(self) -> dict[str, object]:
-        excluded = self.top_dupes | self.reassigned
-        candidates: list[tuple[object, object]] = []
-        for stmt in self.root.named_children:
-            node = _unwrap_export(stmt)
-            if node.type == "function_declaration":
-                candidates.append((node.child_by_field_name("name"), node))
-        for decl in _top_declarators(self.root):
-            val = _unwrap(decl.child_by_field_name("value"))
-            if val is not None and val.type in _CALLABLE_FUNCS:
-                candidates.append((decl.child_by_field_name("name"), val))
-        return {
-            ident: target
-            for name_node, target in candidates
-            if name_node is not None and name_node.type == "identifier"
-            and (ident := _text(self.source, name_node)) not in excluded
-        }
+    def _scoped_func_entry(self, node):
+        if node.type in _FUNC_DECLS:
+            name_node = node.child_by_field_name("name")
+            if name_node is None or name_node.type != "identifier":
+                return None
+            return (self.static_options.node_lex_scope.get(node.id, self.root), _text(self.source, name_node)), node
+        if node.type != "variable_declarator" or node.parent is None:
+            return None
+        name_node = node.child_by_field_name("name")
+        target = _unwrap(node.child_by_field_name("value"))
+        if name_node is None or name_node.type != "identifier" or target is None or target.type not in _FUNCS:
+            return None
+        return (self.static_options._declaration_scope(node.parent), _text(self.source, name_node)), target
 
-    def _enqueue_call(self, call_node, caller_byte, top_funcs, visited, stack) -> None:
+    def _index_scoped_functions(self) -> dict[tuple[object, str], object]:
+        seen, dupes, candidates = set(), set(self.dupes), []
+        pending, steps = [self.root], 0
+        while pending and steps < _MAX_STEPS:
+            node = pending.pop()
+            steps += 1
+            if (entry := self._scoped_func_entry(node)) is not None:
+                key, target = entry
+                if key in seen:
+                    dupes.add(key)
+                seen.add(key)
+                candidates.append((key, target))
+            dead = dead_branch_node(node, self.source)
+            pending.extend(c for c in reversed(node.named_children) if c != dead)
+        excluded = dupes | self.reassigned_bindings
+        return {key: target for key, target in candidates if key not in excluded}
+
+    def _enqueue_target_body(self, target, site_byte: int, caller_byte, state: _WalkState) -> None:
+        key = (target.start_byte, target.end_byte)
+        if key not in state.visited and (body := target.child_by_field_name("body")) is not None:
+            state.visited.add(key)
+            state.stack.append((body, site_byte if caller_byte is None else caller_byte))
+
+    def _enqueue_call(self, call_node, caller_byte, state: _WalkState) -> None:
         callee = _unwrap(call_node.child_by_field_name("function"))
         if callee is None:
             return
         if callee.type in _CALLABLE_FUNCS:
             if (body := callee.child_by_field_name("body")) is not None:
-                stack.append((body, caller_byte))
+                state.stack.append((body, caller_byte))
             return
         if callee.type != "identifier":
             return
-        fn_name = _text(self.source, callee)
-        target = top_funcs.get(fn_name)
-        if target is None or self.static_options._resolve(callee, fn_name)[0] != self.root:
+        binding = self.static_options._resolve(callee, _text(self.source, callee))
+        target = state.scoped_funcs.get(binding)
+        if target is not None and target.type in _CALLABLE_FUNCS:
+            self._enqueue_target_body(target, call_node.start_byte, caller_byte, state)
+
+    def _resolve_generator_expr(self, expr, state: _WalkState):
+        expr = _unwrap(expr)
+        if expr is None:
+            return None
+        if expr.type == "call_expression":
+            return self._generator_call_target(expr, state.scoped_funcs)
+        if expr.type == "identifier":
+            return state.gen_vars.get(self.static_options._resolve(expr, _text(self.source, expr)))
+        return None
+
+    def _generator_call_target(self, call_node, scoped_funcs):
+        callee = _unwrap(call_node.child_by_field_name("function"))
+        if callee is None:
+            return None
+        if callee.type in _GENERATORS:
+            return callee
+        if callee.type != "identifier":
+            return None
+        target = scoped_funcs.get(self.static_options._resolve(callee, _text(self.source, callee)))
+        return target if target is not None and target.type in _GENERATORS else None
+
+    def _binding_parts(self, node):
+        if node.type == "variable_declarator" and node.parent is not None:
+            left, right = node.child_by_field_name("name"), node.child_by_field_name("value")
+            if left is not None and left.type == "identifier":
+                return (self.static_options._declaration_scope(node.parent), _text(self.source, left)), left, right
+            return None, left, right
+        left, right = _unwrap(node.child_by_field_name("left")), node.child_by_field_name("right")
+        if left is not None and left.type == "identifier":
+            return self.static_options._resolve(left, _text(self.source, left)), left, right
+        return None, left, right
+
+    def _track_generator_binding(self, node, caller_byte, state: _WalkState) -> None:
+        binding, left, right = self._binding_parts(node)
+        gen_target = self._resolve_generator_expr(right, state)
+        if binding is not None:
+            if gen_target is not None:
+                state.gen_vars[binding] = gen_target
+            else:
+                state.gen_vars.pop(binding, None)
             return
-        key = (target.start_byte, target.end_byte)
-        if key not in visited and (body := target.child_by_field_name("body")) is not None:
-            visited.add(key)
-            stack.append((body, call_node.start_byte if caller_byte is None else caller_byte))
+        if (
+            gen_target is not None
+            and left is not None
+            and left.type == "array_pattern"
+            and any(c.type != "comment" for c in left.named_children)
+        ):
+            self._enqueue_target_body(gen_target, node.start_byte, caller_byte, state)
 
     def _initial_reachable_roots(self) -> list:
         roots: list = []
@@ -450,27 +421,39 @@ class _EsbuildScriptAnalyzer:
                 break
         return roots
 
+    def _visit_reachable_node(self, node, caller_byte, state: _WalkState) -> None:
+        if node.type == "call_expression":
+            self._enqueue_call(node, caller_byte, state)
+        if node.type in {"variable_declarator", "assignment_expression"}:
+            self._track_generator_binding(node, caller_byte, state)
+        iter_expr = iterated_expr_for_node(self.source, node, self._is_unshadowed_global)
+        if iter_expr is not None:
+            gen_target = self._resolve_generator_expr(iter_expr, state)
+            if gen_target is not None:
+                self._enqueue_target_body(gen_target, node.start_byte, caller_byte, state)
+
+    def _reachable_children(self, node) -> list:
+        dead = dead_branch_node(node, self.source)
+        children: list = []
+        for child in node.named_children:
+            if child != dead and child.type not in _SKIP_WALK:
+                children.append(child)
+            if node.type == "statement_block" and child.type in _TERMINATING_STMTS:
+                break
+        return children
+
     def _walk_reachable(self) -> tuple[list[tuple[object, int | None]], bool]:
-        top_funcs = self._top_level_functions()
-        visited: set[tuple[int, int]] = set()
-        stack: list[tuple[object, int | None]] = list(zip(reversed(self._initial_reachable_roots()), repeat(None)))
+        initial = list(zip(reversed(self._initial_reachable_roots()), repeat(None)))
+        state = _WalkState(self._index_scoped_functions(), initial)
         collected: list[tuple[object, int | None]] = []
         steps = 0
-        while stack and steps < _MAX_STEPS:
-            node, caller_byte = stack.pop()
+        while state.stack and steps < _MAX_STEPS:
+            node, caller_byte = state.stack.pop()
             steps += 1
             collected.append((node, caller_byte))
-            if node.type == "call_expression":
-                self._enqueue_call(node, caller_byte, top_funcs, visited, stack)
-            dead = dead_branch_node(node, self.source)
-            children: list = []
-            for child in node.named_children:
-                if child != dead and child.type not in _SKIP_WALK:
-                    children.append(child)
-                if node.type == "statement_block" and child.type in _TERMINATING_STMTS:
-                    break
-            stack.extend(zip(reversed(children), repeat(caller_byte)))
-        return collected, bool(stack)
+            self._visit_reachable_node(node, caller_byte, state)
+            state.stack.extend(zip(reversed(self._reachable_children(node)), repeat(caller_byte)))
+        return collected, bool(state.stack)
 
     def _extract_call_entries(self, call_node, caller_byte: int | None = None) -> tuple[bool, list[str], str]:
         first = first_call_argument(call_node.child_by_field_name("arguments"))
@@ -498,8 +481,11 @@ class _EsbuildScriptAnalyzer:
             self.namespaces.update(zip(repeat(self.root), esm_n))
         if self.allow_cjs:
             cjs_d, cjs_n = _cjs_bindings(self.source, self.root)
-            self.direct.update(zip(repeat(self.root), cjs_d))
-            self.namespaces.update(zip(repeat(self.root), cjs_n))
+            cjs_direct = {(self.root, name) for name in cjs_d}
+            cjs_ns = {(self.root, name) for name in cjs_n}
+            self.direct.update(cjs_direct)
+            self.namespaces.update(cjs_ns)
+            self.require_derived.update(cjs_direct | cjs_ns)
         return bool(self.direct or self.namespaces or (self.allow_cjs and b"require" in self.source and b"esbuild" in self.source))
 
     def discover(self, ts_files: set[str], resolve_entry, expand_globs) -> tuple[set[str], bool]:
@@ -543,7 +529,9 @@ def script_references_esbuild_ast(source: bytes, root_node, *, allow_esm: bool, 
     if any(_cjs_bindings(source, root_node)):
         return True
     return b"require" in source and any(
-        n.type == "call_expression" and _is_require_esbuild(source, n)
+        n.type == "call_expression"
+        and _is_require_esbuild(source, n)
+        and not _is_name_shadowed_at(source, n, root_node, "require")
         for n in islice(_nodes(root_node), _MAX_STEPS)
     )
 

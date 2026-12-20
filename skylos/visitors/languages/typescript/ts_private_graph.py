@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from skylos.core.js_ast import string_literal_value
+from skylos.core.js_ast import call_arguments, string_literal_value
 
 from ._pattern_imports import node_text as _text
 from .build_configs import _js_unescape
@@ -34,8 +34,106 @@ _FUNCTION_SCOPE_NODES = frozenset(
 )
 _RETURN_STOP_NODES = _FUNCTION_SCOPE_NODES | _CLASS_NODES | {"ambient_declaration"}
 _MAX_EXPR_STEPS = 256
+_PRIVATE_MEMBER_NODES = frozenset(
+    {"method_definition", "public_field_definition", "field_definition"}
+)
+_EXCLUDED_PRIVATE_MODS = frozenset(
+    {"abstract", "declare", "decorator", "override_modifier", "get", "set"}
+)
 
-ClassRef = tuple[str, int, int, str] | tuple[str, str]
+
+def _is_soft_private_member(child, source: bytes) -> bool:
+    if child.type not in _PRIVATE_MEMBER_NODES:
+        return False
+    has_priv = any(
+        p.type == "accessibility_modifier" and _text(p, source).strip() == "private"
+        for p in child.children
+    )
+    return has_priv and not any(p.type in _EXCLUDED_PRIVATE_MODS for p in child.children)
+
+
+def _private_member_names_of_class(cls_node, source: bytes) -> set[str]:
+    body = cls_node.child_by_field_name("body")
+    if body is None:
+        return set()
+    names: set[str] = set()
+    for child in body.named_children:
+        if not _is_soft_private_member(child, source):
+            continue
+        name_node = child.child_by_field_name("name")
+        if name_node is not None and (raw := _text(name_node, source)):
+            names.add(_js_unescape(raw))
+    return names
+
+
+def _object_pattern_key_name(key_node, source: bytes) -> str | None:
+    if key_node is None:
+        return None
+    if key_node.type in {"property_identifier", "shorthand_property_identifier_pattern"}:
+        return _text(key_node, source)
+    return string_literal_value(source, key_node) if key_node.type == "string" else None
+
+
+def _cjs_require_specifier(value, scope: _LexScope, source: bytes) -> str | None:
+    if value is None or value.type != "call_expression":
+        return None
+    fn = _unwrap_expr(value.child_by_field_name("function"))
+    if fn is None or fn.type != "identifier" or _text(fn, source) != "require":
+        return None
+    if TsFileClassContext.resolve_name(scope, "require") is not None:
+        return None
+    args = call_arguments(value.child_by_field_name("arguments"))
+    return string_literal_value(source, args[0]) if len(args) == 1 and args[0].type == "string" else None
+
+
+def _cjs_destructured_entries(pattern, source: bytes) -> list[tuple[int, str, str]]:
+    entries: list[tuple[int, str, str]] = []
+    for child in pattern.named_children:
+        if child.type == "shorthand_property_identifier_pattern":
+            if name := _text(child, source):
+                entries.append((child.id, name, name))
+        elif child.type == "pair_pattern":
+            prop = _object_pattern_key_name(child.child_by_field_name("key"), source)
+            val = child.child_by_field_name("value")
+            if prop and val is not None and val.type == "identifier" and (local := _text(val, source)):
+                entries.append((val.id, local, prop))
+    return entries
+
+
+def _import_clause_spec(node, source: bytes) -> tuple[str | None, bool]:
+    from skylos.core.js_ast import is_type_only
+
+    stmt = node.parent
+    stmt_type_only = stmt is not None and is_type_only(stmt)
+    src_node = (
+        stmt.child_by_field_name("source")
+        if stmt is not None and stmt.type == "import_statement"
+        else None
+    )
+    spec = string_literal_value(source, src_node) if src_node is not None else None
+    return spec, stmt_type_only
+
+
+def _expand_expr_leaves(value, source: bytes) -> tuple[list, bool]:
+    """Iteratively expand compound value expressions into leaf nodes."""
+    leaves: list = []
+    pending = [value]
+    steps = 0
+    while pending:
+        steps += 1
+        if steps > _MAX_EXPR_STEPS:
+            return leaves, True
+        expr = _unwrap_expr(pending.pop())
+        if expr is None:
+            return leaves, True
+        children, expanded = _expand_compound_expr(expr, source)
+        if expanded:
+            pending.extend(children)
+        else:
+            leaves.append(expr)
+    return leaves, False
+
+ClassRef = tuple[str, int, int, str] | tuple[str, str, str] | tuple[str, str]
 BindingKey = tuple[int, str]
 ValNode = tuple[str, BindingKey]
 
@@ -207,14 +305,6 @@ def propagate_graph_values(
     return resolved_vals, resolved_flags
 
 
-def _expand_ref_set(
-    refs: frozenset[ClassRef], ancestors_map: dict[ClassRef, frozenset[ClassRef]]
-) -> frozenset[ClassRef]:
-    if len(refs) <= 1:
-        return ancestors_map.get(next(iter(refs)), refs) if refs else frozenset()
-    return frozenset().union(*(ancestors_map.get(r, (r,)) for r in refs))
-
-
 def _member_prop_name(node, source: bytes) -> str:
     prop = node.child_by_field_name("property")
     return _text(prop, source) if prop is not None and prop.type == "property_identifier" else ""
@@ -226,7 +316,7 @@ class TsFileClassContext:
     node_scopes: dict[int, _LexScope]
     node_owners: dict[int, ClassRef | None]
     local_classes: set[ClassRef]
-    class_ancestors_map: dict[ClassRef, frozenset[ClassRef]]
+    class_bases: dict[ClassRef, frozenset[ClassRef]]
     unknown_base_classes: set[ClassRef]
     binding_classes: dict[BindingKey, frozenset[ClassRef]]
     unknown_bindings: set[BindingKey]
@@ -234,6 +324,14 @@ class TsFileClassContext:
     unknown_returns: set[BindingKey]
     binding_ctors: dict[BindingKey, frozenset[ClassRef]]
     unknown_ctors: set[BindingKey]
+    namespace_imports: dict[BindingKey, str] = field(default_factory=dict)
+    imported_bindings: dict[BindingKey, tuple[str, str]] = field(default_factory=dict)
+    private_local_classes: frozenset[ClassRef] = frozenset()
+    local_private_member_names: frozenset[str] = frozenset()
+    top_level_bindings: dict[str, BindingKey] = field(default_factory=dict)
+    _ancestor_cache: dict[ClassRef, frozenset[ClassRef]] = field(
+        default_factory=dict, repr=False
+    )
 
     @staticmethod
     def resolve_name(scope: _LexScope | None, name: str) -> BindingKey | None:
@@ -244,6 +342,40 @@ class TsFileClassContext:
             curr = curr.parent
         return None
 
+    def iter_ancestors(self, cls_ref: ClassRef):
+        """Yield ``cls_ref`` and its transitive bases on demand without O(N^2) precomputation."""
+        seen: set[ClassRef] = set()
+        stack = [cls_ref]
+        while stack:
+            curr = stack.pop()
+            if curr in seen:
+                continue
+            seen.add(curr)
+            yield curr
+            bases = self.class_bases.get(curr)
+            if bases:
+                stack.extend(bases)
+
+    def ancestors_of(self, cls_ref: ClassRef) -> frozenset[ClassRef]:
+        if cls_ref not in self.class_bases:
+            return frozenset({cls_ref})
+        cached = self._ancestor_cache.get(cls_ref)
+        if cached is None:
+            cached = frozenset(self.iter_ancestors(cls_ref))
+            self._ancestor_cache[cls_ref] = cached
+        return cached
+
+    def _resolve_namespace_member(self, expr, scope: _LexScope | None) -> ClassRef | None:
+        obj = _unwrap_expr(expr.child_by_field_name("object"))
+        prop = _member_prop_name(expr, self.source)
+        if obj is None or obj.type != "identifier" or not prop:
+            return None
+        obj_key = self.resolve_name(scope, _text(obj, self.source))
+        if obj_key is None:
+            return None
+        spec = self.namespace_imports.get(obj_key)
+        return ("imp", spec, prop) if spec else None
+
     def _resolve_new_expr(self, expr, scope: _LexScope | None) -> tuple[frozenset[ClassRef], bool]:
         ctor = _unwrap_expr(expr.child_by_field_name("constructor"))
         if ctor is None:
@@ -253,11 +385,10 @@ class TsFileClassContext:
             if key is None:
                 return frozenset({("ext", ctor_name)}), False
             ctors = self.binding_ctors.get(key, frozenset())
-            return _expand_ref_set(ctors, self.class_ancestors_map), (
-                key in self.unknown_ctors or not ctors
-            )
+            return ctors, (key in self.unknown_ctors or not ctors)
         if ctor.type == "member_expression" and (name := _member_prop_name(ctor, self.source)):
-            return frozenset({("ext", name)}), False
+            imp_ref = self._resolve_namespace_member(ctor, scope)
+            return frozenset({imp_ref or ("ext", name)}), False
         return frozenset(), True
 
     def _resolve_call_expr(self, expr, scope: _LexScope | None) -> tuple[frozenset[ClassRef], bool]:
@@ -274,7 +405,7 @@ class TsFileClassContext:
             owner = owner_ref if owner_ref is not None else self.node_owners.get(expr.id)
             if owner is None:
                 return frozenset(), True
-            return self.class_ancestors_map.get(owner, frozenset({owner})), False
+            return frozenset({owner}), False
         if expr.type == "identifier":
             name = _text(expr, self.source)
             key = self.resolve_name(scope, name) if name else None

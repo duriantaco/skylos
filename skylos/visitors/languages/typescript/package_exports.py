@@ -29,7 +29,6 @@ __all__ = (
 )
 
 _SOURCE_SUFFIXES = {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
-_MAX_EXPORT_KEYS = 512
 
 
 def _is_condition_mapping(value) -> bool:
@@ -107,15 +106,15 @@ def _selected_source(path, selection):
         for part in path.parts
     ):
         return False
+    files = selection.get("files", [])
+    if str(path) in files:
+        return True
     if any(
         _glob_matches(path, pattern) or str(path).startswith(pattern.rstrip("/") + "/")
         for pattern in selection.get("exclude", [])
     ):
         return False
     includes = selection.get("include")
-    files = selection.get("files", [])
-    if str(path) in files:
-        return True
     if includes is not None:
         return any(_glob_matches(path, pattern) for pattern in includes)
     return "files" not in selection
@@ -228,8 +227,12 @@ def _load_emit_layouts(root: Path, config_state: dict) -> list:
 
 
 def _accepted_pattern_sources(
-    exports: dict, key: str, target: str, root: Path, layouts: list, sources_fn
+    exports: dict,
+    key: str,
+    target: str,
+    context: tuple,
 ) -> set[str]:
+    root, layouts, sources_fn, _traversal_state, wildcard_keys = context
     found: set[str] = set()
     for source, emitted in _pattern_target_candidates(root, target, layouts, sources_fn):
         if (
@@ -240,7 +243,7 @@ def _accepted_pattern_sources(
             continue
         captured = _pattern_capture(target, emitted)
         if captured is not None and _selected_key(
-            exports, key, key.replace("*", captured)
+            exports, key, key.replace("*", captured), wildcard_keys=wildcard_keys
         ):
             found.add(str(source.resolve()))
     return found
@@ -249,25 +252,25 @@ def _accepted_pattern_sources(
 def _wildcard_key_sources(
     exports: dict, key: str, value, context: tuple
 ) -> tuple[set[str], bool]:
-    root, layouts, sources_fn, traversal_state = context
+    traversal_state = context[3]
     targets = list(_target_strings(value, state=traversal_state))
     truncated = len(targets) > _MAX_PATTERNS
     found: set[str] = set()
     for target in targets[:_MAX_PATTERNS]:
         if _safe_relative(target) and target.count("*") == 1:
-            found.update(
-                _accepted_pattern_sources(exports, key, target, root, layouts, sources_fn)
-            )
+            found.update(_accepted_pattern_sources(exports, key, target, context))
     return found, truncated
 
 
 def _collect_wildcard_export_files(
-    exports: dict, root: Path, layouts: list, sources_fn, traversal_state: dict
+    exports: dict,
+    wildcard_keys: tuple[str, ...],
+    root: Path,
+    layouts: list,
+    sources_fn,
+    traversal_state: dict,
 ) -> tuple[set[str], bool]:
-    context = (root, layouts, sources_fn, traversal_state)
-    wildcard_keys = [
-        key for key in exports if _safe_relative(key) and key.count("*") == 1
-    ]
+    context = (root, layouts, sources_fn, traversal_state, wildcard_keys)
     truncated = len(wildcard_keys) > _MAX_PATTERNS
     result: set[str] = set()
     for key in wildcard_keys[:_MAX_PATTERNS]:
@@ -279,16 +282,23 @@ def _collect_wildcard_export_files(
     return result, truncated
 
 
+def _extract_wildcard_keys(exports) -> tuple[str, ...] | None:
+    if not isinstance(exports, dict) or any(
+        not isinstance(key, str) or not key.startswith(".") for key in exports
+    ):
+        return None
+    return tuple(
+        key for key in exports if _safe_relative(key) and key.count("*") == 1
+    )
+
+
 def package_export_pattern_files_with_status(
     package_root, exports
 ) -> tuple[set[str], bool]:
     """Return ``(matched_files, truncated)`` for declared wildcard exports."""
-    if not isinstance(exports, dict) or any(
-        not isinstance(key, str) or not key.startswith(".") for key in exports
-    ):
+    wildcard_keys = _extract_wildcard_keys(exports)
+    if not wildcard_keys:
         return set(), False
-    if len(exports) > _MAX_EXPORT_KEYS:
-        return set(), True
 
     root = Path(package_root).resolve()
     config_state = {"steps": 0, "truncated": False}
@@ -314,7 +324,7 @@ def package_export_pattern_files_with_status(
 
     traversal_state = {"steps": 0, "truncated": False}
     result, pattern_truncated = _collect_wildcard_export_files(
-        exports, root, layouts, sources, traversal_state
+        exports, wildcard_keys, root, layouts, sources, traversal_state
     )
     truncated = (
         glob_state["truncated"]
