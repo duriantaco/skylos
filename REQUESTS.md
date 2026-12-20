@@ -16,7 +16,7 @@ For a big change, open an issue first.
 | [Fewer warnings on shell scripts](#fewer-warnings-on-shell-scripts) | `skylos/visitors/languages/shell/` |
 | [Catch more real issues](#catch-more-real-issues) | `skylos/rules/danger/danger_cors/` |
 | [Good first issue: add a missing test case](#good-first-issue-add-a-missing-test-case) | `benchmarks/security/` |
-| [Support more package managers and languages](#support-more-package-managers-and-languages) | `skylos/rules/sca/`, `benchmarks/holdouts/` |
+| [Support more package managers and languages](#support-more-package-managers-and-languages) | `skylos/rules/sca/`, `skylos/benchmarks/security_holdouts.py` |
 | [Make Skylos faster](#make-skylos-faster) | `scripts/analyzer_speed_check.py` |
 
 ## How to work on any request
@@ -193,7 +193,8 @@ python scripts/security_benchmark.py --case <your-case-id>
   way. Tests: `test/test_*_lockfile.py`.
 - **Real-repository dead-code labels** for C#, Kotlin, Rust, Dart, PHP and
   C++: pinned public repositories with hand-checked used and unused symbols.
-  See `benchmarks/holdouts/README.md`.
+  The runner is `skylos/benchmarks/security_holdouts.py`. The existing label
+  sets are private, so ask the maintainer for the manifest format.
 
 The full list of known gaps is in `benchmarks/GAPS.md`.
 

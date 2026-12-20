@@ -65,8 +65,8 @@ All fields must match the same finding. Paths are relative to the fixture root
 source lines. Legacy string labels still match rule presence anywhere in the
 case. Unmatched findings remain unreviewed; selected-label precision does not
 measure all emitted warnings. The new source-reviewed pairs and competitor
-audit are in the [final November 17 results](../review_2026_11_17/ground_truth_audit/confirmed_results.md);
-detailed historical runs are [archived](../review_2026_11_17/ARTIFACTS.md).
+audit are in the private November 17 results, with the
+detailed historical runs. The maintainer shares them on request.
 
 ## Run
 
@@ -117,8 +117,8 @@ The optional manifest also preserves six Go regressions involving captured
 function/method values, an HTTP request alias and a TLS field assignment, plus
 two Dart regressions where a local identity helper named `canonicalize` must
 not hide unsafe input. The November 17 repairs detect all eight positives and
-retain the Kotlin quiet control. Their original labels are unchanged. See the
-[final results and regression evidence](../review_2026_11_17/ground_truth_audit/confirmed_results.md).
+retain the Kotlin quiet control. Their original labels are unchanged. The final results and regression evidence are
+private.
 
 ## Adding Cases
 
@@ -235,8 +235,8 @@ identifies that hash. Ambiguous algorithms stay unmapped. Adapter tests use
 recorded-format JSON; they do not establish a live Bandit comparison score.
 
 Independent, pinned Ruby and Terraform facts have an
-[offline runner](../holdouts/README.md). Those are selected upstream facts, not
-additional synthetic cases or whole-repository accuracy labels.
+offline runner, `scripts/security_holdouts.py`. Those are selected upstream facts, not
+additional synthetic cases or whole-repository accuracy labels. Their manifest is private.
 
 Seven PHP/C# review cases add strict versus loose include guards,
 attacker-controlled allowlists, actual Json.NET settings, data-only JSON and

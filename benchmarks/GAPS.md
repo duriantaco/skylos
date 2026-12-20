@@ -1,6 +1,10 @@
 # Remaining corpus and capability gaps
 
-The [completed detector repairs](review_2026_11_17/ground_truth_audit/confirmed_results.md)
+The source labels, reports and archives from these real repositories are private
+since 20 December 2026. The maintainer shares them on request. The numbers here
+are unchanged.
+
+The completed detector repairs
 supersede the audit-only status below. Corrected default dead code now has
 TP300/FP0/FN0/TN469, security TP150/FP0/FN0/TN140; both challenge suites pass.
 Source-confirmed callback, dispatch, identity/extraction, CI, Dart/Kotlin/Go
@@ -12,12 +16,12 @@ This inventory separates missing benchmark evidence from missing detectors.
 It records the state reviewed in November 2026. A unit test, shared synthetic
 corpus and independent repository holdout answer different questions.
 
-The [source-reviewed audit and repairs](review_2026_11_17/ground_truth_audit/confirmed_results.md)
+The source-reviewed audit and repairs
 include five source-labelled repositories and competitor reruns. The audit
 exposed three mistakes in old used labels: two JS files whose paths reach a
 no-op helper and an unreachable Python backend. These corrections now live in
 the canonical dead-code manifest; previous manifests and detailed comparison
-runs are [archived](review_2026_11_17/ARTIFACTS.md).
+runs are archived.
 Only 17/44 Vulture and 6/28 Knip legacy FP labels were confirmed directly;
 other mismatches include incorrect labels, retention policies and unresolved
 framework contracts. These columns are not independent tool precision.
@@ -31,7 +35,7 @@ default security labels still use legacy rule-only matching. F1 arithmetic and
 Bandit pickle/eval matching are corrected. Real-repository security positives
 remain insufficient to measure recall.
 
-The [archived 73-fact follow-up](review_2026_11_17/ARTIFACTS.md)
+The archived 73-fact follow-up
 confirms two Slim callback false positives (fixed), two unused PHP imports
 (still detected), and one conditional tiny-http example security miss (retained).
 All labels were independently checked and frozen before scored reruns; the
@@ -42,11 +46,11 @@ Explicit Go SDK discovery restores the earlier seven default misses with the
 same binary, so they are an environment/completeness-reporting issue, not seven
 remaining detector defects. Both challenge suites now pass; their earlier
 failures remain in the archive. The
-[corpus inventory](review_2026_11_17/CORPUS_INVENTORY.md) and
-[dead-code](review_2026_11_17/DEAD_CODE_GAP_EVIDENCE.md) /
-[security](review_2026_11_17/SECURITY_GAP_EVIDENCE.md) gap matrices give the
+corpus inventory and
+dead-code /
+security gap matrices give the
 source, test and manifest evidence; detailed historical runs are
-[archived](review_2026_11_17/ARTIFACTS.md). Unsupported, unknown and
+archived. Unsupported, unknown and
 missing-extraction outcomes receive no pass credit.
 
 | Area | Evidence we have | Gap and next useful contract |
@@ -91,7 +95,7 @@ its conservative all-identifier reference policy: a same-named local may retain
 an otherwise unused helper until owner/binding evidence is modelled. Neither
 limit should be hidden by a repository-specific suppression.
 
-The [pinned upstream runner](holdouts/README.md) verifies checkout identity,
+The pinned upstream runner verifies checkout identity,
 source hashes and positive parse coverage before matching selected facts.
 Unreviewed findings have no FP/TN label, and unknown/not-applicable Terraform
 checks do not earn safe credit. Rake checks five used helpers only; TerraGoat

@@ -13,7 +13,11 @@ state of the art.
 
 ## Implemented repairs — 17 November 2026
 
-The [completed repair results](benchmarks/review_2026_11_17/ground_truth_audit/confirmed_results.md)
+The source labels, reports and archives from these real repositories are private
+since 20 December 2026. The maintainer shares them on request. The numbers here
+are unchanged.
+
+The completed repair results
 supersede the audit-only status below. Default dead code passes **151/151**
 with TP300/FP0/FN0/TN469, security **277/277** with TP150/FP0/FN0/TN140,
 and the shared corpus **84/84**. Both challenge suites pass: dead code
@@ -30,19 +34,18 @@ and four selected dead-code positives are detected. These are development result
 
 Matched runs use the same SDK/workspace configuration. No earlier required
 detection was lost on these labels. Real-repository security recall remains
-unmeasured. Repeated full scans and historical reports stay in the
-[archive](benchmarks/review_2026_11_17/ARTIFACTS.md); compact final evidence,
-source truth and regressions are versioned in Git.
+unmeasured. Repeated full scans, historical reports, source truth and the final evidence
+are private. The regressions are versioned in Git.
 
 ## Earlier source audit — 17 November 2026
 
-The [new confirmed-results report](benchmarks/review_2026_11_17/ground_truth_audit/confirmed_results.md)
+The new confirmed-results report
 adds five fresh source-labelled repositories and reruns Vulture, Ruff, Bandit,
 Knip, ESLint security, Staticcheck and Gosec. Three agents read the assigned
-source trees before scans. Source labels and compact final evidence remain
-versioned. The [complete corpus inventory](benchmarks/review_2026_11_17/CORPUS_INVENTORY.md)
+source trees before scans. Source labels and the final evidence are
+private. The complete corpus inventory
 lists existing cases and recovered Desktop targets; the
-[archive inventory](benchmarks/review_2026_11_17/ARTIFACTS.md) locates historical
+archive inventory locates historical
 reports and full raw results.
 
 Source review found incorrect old labels and hidden Skylos misses. Only 17 of
@@ -57,7 +60,7 @@ pickle/eval matching are corrected; nine new paired location controls pass.
 
 ## Independently reviewed precision follow-up — 17 November 2026
 
-The [archived precision follow-up](benchmarks/review_2026_11_17/ARTIFACTS.md) preserves
+The archived precision follow-up preserves
 73 facts across Mux, Hono, Slim, Petclinic and tiny-http, each independently
 source-reviewed and frozen before reruns. The cohort was previously explored,
 so this is not a new blind study. Unknown and incomplete facts stay unscored.
@@ -73,7 +76,7 @@ false positives while retaining five unused positives and seven required
 warnings on dynamic controls. Those warnings are policy contracts, not seven
 confirmed vulnerabilities. The PHP fixture retains six unused positives.
 
-The [archived PHP-only rerun](benchmarks/review_2026_11_17/ARTIFACTS.md)
+The archived PHP-only rerun
 preserved expectations and recorded finding counts for 538 existing regression
 cases after that patch. Shared corpus: 84/84; default dead code: 151/151,
 TP297/FP0/FN0/TN472; default security: 277/277, TP150/FP0/FN0/TN140.
@@ -85,11 +88,11 @@ The earlier seven default Go misses came from unavailable SDK discovery.
 Explicit SDK restores them with the same engine; this is an environment
 correction, not detector improvement. Saved source snapshots isolate the
 three detector changes from concurrent scorer edits. The
-[corpus inventory](benchmarks/review_2026_11_17/CORPUS_INVENTORY.md) and
-[dead-code](benchmarks/review_2026_11_17/DEAD_CODE_GAP_EVIDENCE.md) /
-[security](benchmarks/review_2026_11_17/SECURITY_GAP_EVIDENCE.md) gap matrices
+corpus inventory and
+dead-code /
+security gap matrices
 separate coverage omissions, unsupported scopes, measurement limits and observed
-defects. Historical snapshots are [archived](benchmarks/review_2026_11_17/ARTIFACTS.md);
+defects. Historical snapshots are archived;
 the completed repair results above supersede these earlier outcomes.
 
 ## Current Regression Suites
