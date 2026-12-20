@@ -5,18 +5,24 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 
-from skylos.core.js_ast import first_call_argument
-
+from .ts_computed_call_flow import (
+    _FUNCTION_SCOPES,
+    FlowTarget,
+    analyze_expr_flow,
+    is_direct_callable_use_expr,
+    member_assignment_target,
+    object_destructure_entries,
+    rhs_pattern_for_obj,
+    static_member_prop,
+    unwrap_object_spreads,
+    unwrap_upward_wrappers,
+)
 from .ts_computed_call_markers import collect_computed_callable_markers
 from .ts_private_graph import BindingKey, TsFileClassContext, _LexScope
 
 __all__ = ["collect_computed_callable_markers", "get_computed_callable_index"]
 
-FlowState = tuple[str, BindingKey]
-_CALLABLE_METHODS = frozenset({"call", "apply", "bind"})
-_ESCAPING_VALUE_PARENTS = frozenset(
-    {"arguments", "return_statement", "yield_expression", "await_expression"}
-)
+FlowState = tuple[str, BindingKey] | tuple[str, BindingKey, str]
 _DECL_NAME_PARENTS = frozenset(
     {
         "function_declaration",
@@ -48,17 +54,6 @@ _NON_READ_PARENTS = frozenset(
         "continue_statement",
     }
 )
-_FUNCTION_SCOPES = frozenset(
-    {
-        "arrow_function",
-        "function_declaration",
-        "function_expression",
-        "generator_function",
-        "generator_function_declaration",
-        "method_definition",
-        "class_static_block",
-    }
-)
 _BLOCK_SCOPES = frozenset(
     {
         "statement_block",
@@ -81,212 +76,7 @@ _OUTER_DECL_NODES = frozenset(
         "internal_module",
     }
 )
-
-
-def _unwrap_upward_wrappers(node):
-    from .core import _CALL_CALLEE_WRAPPERS
-
-    expr = node
-    while expr.parent is not None and expr.parent.type in _CALL_CALLEE_WRAPPERS:
-        expr = expr.parent
-    return expr
-
-
-def _is_combinator_parent(core, parent, expr) -> bool:
-    if parent.type == "binary_expression":
-        op = parent.child_by_field_name("operator")
-        op_text = core._get_text(op) if op is not None else ""
-        return op_text in {"||", "??"} or (
-            op_text == "&&" and parent.child_by_field_name("right") == expr
-        )
-    if parent.type == "ternary_expression":
-        return parent.child_by_field_name("condition") != expr
-    return (
-        parent.type == "sequence_expression"
-        and bool(parent.named_children)
-        and parent.named_children[-1] == expr
-    )
-
-
-def _unwrap_value_combinators(core, node):
-    expr = _unwrap_upward_wrappers(node)
-    while expr.parent is not None and _is_combinator_parent(core, expr.parent, expr):
-        expr = _unwrap_upward_wrappers(expr.parent)
-    return expr
-
-
-def _is_reflect_apply_first_arg(core, expr, parent) -> bool:
-    if parent.type != "arguments" or parent.parent is None:
-        return False
-    call = parent.parent
-    if call.type != "call_expression" or first_call_argument(parent) != expr:
-        return False
-    fn = call.child_by_field_name("function")
-    if fn is None or fn.type != "member_expression":
-        return False
-    obj = fn.child_by_field_name("object")
-    prop = fn.child_by_field_name("property")
-    return (
-        obj is not None
-        and prop is not None
-        and core._get_text(obj) == "Reflect"
-        and core._get_text(prop) == "apply"
-    )
-
-
-def _is_callable_method_access(core, expr, parent) -> bool:
-    if parent.child_by_field_name("object") != expr:
-        return False
-    if parent.type == "member_expression":
-        prop = parent.child_by_field_name("property")
-        return prop is not None and core._get_text(prop) in _CALLABLE_METHODS
-    if parent.type == "subscript_expression":
-        return core._static_subscript_string(parent.child_by_field_name("index")) in _CALLABLE_METHODS
-    return False
-
-
-def _is_direct_callable_use_expr(core, expr) -> bool:
-    parent = expr.parent
-    if parent is None:
-        return False
-    ptype = parent.type
-    if ptype in _ESCAPING_VALUE_PARENTS:
-        return True
-    field_matches = {
-        "arrow_function": "body",
-        "call_expression": "function",
-        "new_expression": "constructor",
-    }
-    if (field_name := field_matches.get(ptype)) is not None:
-        return parent.child_by_field_name(field_name) == expr
-    return _is_callable_method_access(core, expr, parent) or _is_reflect_apply_first_arg(
-        core, expr, parent
-    )
-
-
-def _grand_container(expr, parent):
-    grand = parent.parent
-    if grand is None:
-        return None
-    if parent.type == "spread_element" and grand.type in {"array", "object"}:
-        return grand
-    if parent.type == "pair" and grand.type == "object" and parent.child_by_field_name("value") == expr:
-        return grand
-    return None
-
-
-def _step_enclosing_container(expr):
-    parent = expr.parent
-    if parent is None:
-        return None
-    if parent.type == "array":
-        return parent
-    if expr.type == "shorthand_property_identifier" and parent.type == "object":
-        return parent
-    return _grand_container(expr, parent)
-
-
-def _root_member_ident(node):
-    from .core import _unwrap_expr_wrappers
-
-    curr = _unwrap_expr_wrappers(node)
-    for _ in range(16):
-        if curr is None:
-            return None
-        if curr.type == "identifier":
-            return curr
-        if curr.type in {"member_expression", "subscript_expression"}:
-            curr = _unwrap_expr_wrappers(curr.child_by_field_name("object"))
-            continue
-        return None
-    return None
-
-
-def _rhs_target_pattern(expr, parent):
-    ptype = parent.type
-    if ptype == "variable_declarator" and parent.child_by_field_name("value") == expr:
-        return parent.child_by_field_name("name")
-    if ptype in {"required_parameter", "optional_parameter"} and parent.child_by_field_name("value") == expr:
-        return parent.child_by_field_name("pattern")
-    if ptype in {"assignment_pattern", "object_assignment_pattern"} and parent.child_by_field_name("right") == expr:
-        return parent.child_by_field_name("left")
-    return None
-
-
-def _assignment_targets(parent, tags: tuple[str, ...], *, in_box: bool, pat_fn) -> list[tuple[str, object]]:
-    left = parent.child_by_field_name("left")
-    if left is not None and left.type in {"member_expression", "subscript_expression"}:
-        base = _root_member_ident(left)
-        return [("box", base)] if base is not None else []
-    return _targets_for_pattern(left, tags, in_box=in_box, pat_fn=pat_fn)
-
-
-def _for_in_box_targets(parent, pat_fn) -> list[tuple[str, object]]:
-    left = parent.child_by_field_name("left")
-    return [(t, ident) for ident in pat_fn(left) for t in ("val", "box")]
-
-
-def _assigned_targets(expr, *, in_box: bool, extracted: bool) -> list[tuple[str, object]]:
-    from .core import _pattern_bound_identifiers
-
-    parent = expr.parent
-    if parent is None:
-        return []
-    tags = ("val", "box") if extracted else (("box",) if in_box else ("val",))
-    if (pat := _rhs_target_pattern(expr, parent)) is not None:
-        return _targets_for_pattern(pat, tags, in_box=in_box, pat_fn=_pattern_bound_identifiers)
-    if parent.type == "assignment_expression" and parent.child_by_field_name("right") == expr:
-        return _assignment_targets(parent, tags, in_box=in_box, pat_fn=_pattern_bound_identifiers)
-    if in_box and parent.type == "for_in_statement" and parent.child_by_field_name("right") == expr:
-        return _for_in_box_targets(parent, _pattern_bound_identifiers)
-    return []
-
-
-def _targets_for_pattern(pat, tags: tuple[str, ...], *, in_box: bool, pat_fn) -> list[tuple[str, object]]:
-    if pat is None:
-        return []
-    if pat.type in {"identifier", "shorthand_property_identifier_pattern"}:
-        return [(t, pat) for t in tags]
-    if in_box and pat.type in {"object_pattern", "array_pattern"}:
-        return [(t, ident) for ident in pat_fn(pat) for t in ("val", "box")]
-    return []
-
-
-def _step_box_member(expr):
-    parent = expr.parent
-    if parent is None or parent.type not in {"member_expression", "subscript_expression"}:
-        return None, False
-    if parent.child_by_field_name("object") != expr:
-        return None, False
-    member = _unwrap_upward_wrappers(parent)
-    called = (
-        member.parent is not None
-        and member.parent.type == "call_expression"
-        and member.parent.child_by_field_name("function") == member
-    )
-    return member, called
-
-
-def _analyze_expr_flow(core, start_node, *, is_box: bool) -> tuple[bool, list[tuple[str, object]]]:
-    expr = start_node
-    in_box = is_box
-    extracted = False
-    for _ in range(32):
-        expr = _unwrap_value_combinators(core, expr)
-        if (box := _step_enclosing_container(expr)) is not None:
-            expr, in_box, extracted = box, True, False
-            continue
-        if in_box:
-            member, called = _step_box_member(expr)
-            if called:
-                return True, []
-            if member is not None:
-                expr, extracted = member, True
-                continue
-        break
-    if _is_direct_callable_use_expr(core, expr):
-        return True, []
-    return False, _assigned_targets(expr, in_box=in_box, extracted=extracted)
+_LOCAL_FN_EXPR_TYPES = frozenset({"arrow_function", "function_expression", "generator_function"})
 
 
 def _is_binding_lhs(node, parent) -> bool:
@@ -324,17 +114,57 @@ def _hoist_var_scope(scope: _LexScope) -> _LexScope:
 
 
 @dataclass
+class _FlowGraph:
+    callable_states: set[FlowState] = field(default_factory=set)
+    rev_alias: dict[FlowState, set[FlowState]] = field(default_factory=lambda: defaultdict(set))
+    obj_alias: dict[BindingKey, set[BindingKey]] = field(default_factory=lambda: defaultdict(set))
+    prop_sub_links: dict[BindingKey, set[FlowState]] = field(default_factory=lambda: defaultdict(set))
+
+    def wire_extracted(self, dst_key: BindingKey, src_state: FlowState) -> None:
+        for tag in ("val", "box", "any_prop"):
+            dst_state: FlowState = (tag, dst_key)
+            if dst_state != src_state:
+                self.rev_alias[dst_state].add(src_state)
+        self.prop_sub_links[dst_key].add(src_state)
+
+    def wire_target(
+        self, dst_tag: str, dst_key: BindingKey, dst_prop: str | None, src_state: FlowState
+    ) -> None:
+        if dst_tag == "prop" and dst_prop is not None:
+            for dst_state in (("prop", dst_key, dst_prop), ("any_prop", dst_key)):
+                if dst_state != src_state:
+                    self.rev_alias[dst_state].add(src_state)
+            return
+        dst_state = (dst_tag, dst_key)
+        if dst_state != src_state:
+            self.rev_alias[dst_state].add(src_state)
+
+
+@dataclass
 class _ComputedCallableIndex:
     node_scopes: dict[int, _LexScope] = field(default_factory=dict)
     callable_states: frozenset[FlowState] = frozenset()
     single_init: dict[BindingKey, object | None] = field(default_factory=dict)
+    uncalled_fn_ids: frozenset[int] = frozenset()
 
     def resolve_ident(self, core, ident) -> BindingKey | None:
-        if ident is None or ident.type not in {"identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern"}:
+        if ident is None or ident.type not in {
+            "identifier",
+            "shorthand_property_identifier",
+            "shorthand_property_identifier_pattern",
+        }:
             return None
         scope = self.node_scopes.get(ident.id)
         name = core._get_text(ident)
         return TsFileClassContext.resolve_name(scope, name) if name else None
+
+    def _target_is_callable(self, tag: str, key: BindingKey, prop: str | None) -> bool:
+        if tag == "prop" and prop is not None:
+            return ("prop", key, prop) in self.callable_states or (
+                "any_prop",
+                key,
+            ) in self.callable_states
+        return (tag, key) in self.callable_states
 
     def is_callable_subscript(self, core, sub_node, non_object_scopes) -> bool:
         from .core_scopes import _is_known_non_object_receiver
@@ -343,12 +173,14 @@ class _ComputedCallableIndex:
             core, sub_node.child_by_field_name("object"), non_object_scopes
         ):
             return False
-        is_direct, targets = _analyze_expr_flow(core, sub_node, is_box=False)
+        is_direct, targets = analyze_expr_flow(
+            core, sub_node, is_box=False, uncalled_fn_ids=self.uncalled_fn_ids
+        )
         if is_direct:
             return True
-        for tag, ident in targets:
+        for tag, ident, prop in targets:
             key = self.resolve_ident(core, ident)
-            if key is not None and (tag, key) in self.callable_states:
+            if key is not None and self._target_is_callable(tag, key, prop):
                 return True
         return False
 
@@ -358,13 +190,24 @@ class _CallableIndexBuilder:
         self.core = core
         self.next_id = 0
         self.node_scopes: dict[int, _LexScope] = {}
+        self.node_enclosing_fn: dict[int, int | None] = {}
         self.single_init: dict[BindingKey, object | None] = {}
+        self.local_fn_by_node: dict[int, BindingKey] = {}
+        self.bare_unused_fn_ids: set[int] = set()
+        self.exported_keys: set[BindingKey] = set()
         self.nodes: list = []
 
     def _new_scope(self, parent: _LexScope | None, *, is_function: bool) -> _LexScope:
         scope = _LexScope(self.next_id, parent, is_function)
         self.next_id += 1
         return scope
+
+    def _resolve_ident(self, ident) -> BindingKey | None:
+        if ident is None:
+            return None
+        return TsFileClassContext.resolve_name(
+            self.node_scopes.get(ident.id), self.core._get_text(ident)
+        )
 
     def _bind_name(self, scope: _LexScope, name: str, init_val=None) -> BindingKey:
         existing = scope.bindings.get(name)
@@ -415,38 +258,64 @@ class _CallableIndexBuilder:
         return outer
 
     def _record_var_decl(self, node, scope: _LexScope) -> None:
+        from .core import _unwrap_expr_wrappers
+
         parent = node.parent
         is_var = parent is not None and parent.type == "variable_declaration"
         target = _hoist_var_scope(scope) if is_var else scope
         pattern = node.child_by_field_name("name")
-        if pattern is not None and pattern.type == "identifier":
-            self._bind_name(target, self.core._get_text(pattern), node.child_by_field_name("value"))
-        else:
+        value = node.child_by_field_name("value")
+        if pattern is None or pattern.type != "identifier":
             self._bind_pattern(target, pattern)
+            return
+        key = self._bind_name(target, self.core._get_text(pattern), value)
+        if parent is not None and parent.parent is not None and parent.parent.type == "export_statement":
+            self.exported_keys.add(key)
+        unwrapped = _unwrap_expr_wrappers(value)
+        if unwrapped is not None and unwrapped.type in _LOCAL_FN_EXPR_TYPES:
+            self.local_fn_by_node[unwrapped.id] = key
+
+    def _record_outer_decl(self, node, outer: _LexScope) -> None:
+        name_node = node.child_by_field_name("name")
+        if name_node is None:
+            return
+        key = self._bind_name(outer, self.core._get_text(name_node), None)
+        if node.parent is not None and node.parent.type == "export_statement":
+            self.exported_keys.add(key)
+        if node.type in {"function_declaration", "generator_function_declaration"}:
+            self.local_fn_by_node[node.id] = key
 
     def _record_decl(self, node, outer: _LexScope, scope: _LexScope) -> None:
         ntype = node.type
-        if ntype in _OUTER_DECL_NODES and (name_node := node.child_by_field_name("name")) is not None:
-            self._bind_name(outer, self.core._get_text(name_node), None)
+        if ntype in _OUTER_DECL_NODES:
+            self._record_outer_decl(node, outer)
         elif ntype == "variable_declarator":
             self._record_var_decl(node, scope)
         elif ntype == "for_in_statement" and (kind := node.child_by_field_name("kind")) is not None:
             target = _hoist_var_scope(scope) if kind.type == "var" else scope
             self._bind_pattern(target, node.child_by_field_name("left"))
+        elif ntype in _LOCAL_FN_EXPR_TYPES:
+            wrapped = unwrap_upward_wrappers(node)
+            if wrapped.parent is not None and wrapped.parent.type == "expression_statement":
+                self.bare_unused_fn_ids.add(node.id)
 
     def _collect_scopes(self) -> None:
         if self.core.root_node is None:
             return
-        stack = [(self.core.root_node, self._new_scope(None, is_function=True))]
+        stack: list[tuple[object, _LexScope, int | None]] = [
+            (self.core.root_node, self._new_scope(None, is_function=True), None)
+        ]
         while stack:
-            node, outer = stack.pop()
+            node, outer, enc_fn = stack.pop()
             if self.core._in_dead_branch(node):
                 continue
             scope = self._enter_scope(node, outer)
             self.node_scopes[node.id] = scope
+            self.node_enclosing_fn[node.id] = enc_fn
             self.nodes.append(node)
             self._record_decl(node, outer, scope)
-            stack.extend((child, scope) for child in reversed(node.named_children))
+            next_fn = node.id if node.id in self.local_fn_by_node else enc_fn
+            stack.extend((child, scope, next_fn) for child in reversed(node.named_children))
 
     def _mark_reassignments(self) -> None:
         from .core import _pattern_bound_identifiers
@@ -457,53 +326,191 @@ class _CallableIndexBuilder:
             if target is None:
                 continue
             for ident in _pattern_bound_identifiers(target):
-                scope = self.node_scopes.get(ident.id)
-                key = TsFileClassContext.resolve_name(scope, self.core._get_text(ident))
-                if key is not None:
+                if (key := self._resolve_ident(ident)) is not None:
                     self.single_init[key] = None
 
+    def _record_fn_ref_node(
+        self, node, live_roots: set[BindingKey], fn_calls: dict[BindingKey, set[BindingKey]]
+    ) -> None:
+        if node.type == "export_specifier":
+            if (ekey := self._resolve_ident(node.child_by_field_name("name"))) is not None:
+                live_roots.add(ekey)
+            return
+        if node.type not in {"identifier", "shorthand_property_identifier"} or not _is_identifier_read(node):
+            return
+        if (key := self._resolve_ident(node)) is None:
+            return
+        enc_id = self.node_enclosing_fn.get(node.id)
+        enc_key = self.local_fn_by_node.get(enc_id) if enc_id is not None else None
+        if enc_key is None:
+            live_roots.add(key)
+        elif enc_key != key:
+            fn_calls[enc_key].add(key)
+
+    @staticmethod
+    def _bfs_live_keys(
+        live_roots: set[BindingKey], fn_calls: dict[BindingKey, set[BindingKey]]
+    ) -> set[BindingKey]:
+        live = set(live_roots)
+        queue = deque(live_roots)
+        while queue:
+            curr = queue.popleft()
+            for nxt in fn_calls.get(curr, ()):
+                if nxt not in live:
+                    live.add(nxt)
+                    queue.append(nxt)
+        return live
+
+    def _compute_uncalled_fn_ids(self) -> frozenset[int]:
+        if not self.local_fn_by_node and not self.bare_unused_fn_ids:
+            return frozenset()
+        live_roots: set[BindingKey] = set(self.exported_keys)
+        fn_calls: dict[BindingKey, set[BindingKey]] = defaultdict(set)
+        for node in self.nodes:
+            self._record_fn_ref_node(node, live_roots, fn_calls)
+        live = self._bfs_live_keys(live_roots, fn_calls)
+        uncalled = set(self.bare_unused_fn_ids)
+        uncalled.update(fid for fid, fkey in self.local_fn_by_node.items() if fkey not in live)
+        return frozenset(uncalled)
+
+    def _wire_targets(
+        self, targets: list[FlowTarget], src_state: FlowState, graph: _FlowGraph, *, extracted: bool = False
+    ) -> None:
+        for dst_tag, dst_ident, dst_prop in targets:
+            dst_key = self._resolve_ident(dst_ident)
+            if dst_key is None:
+                continue
+            if extracted and dst_tag == "val":
+                graph.wire_extracted(dst_key, src_state)
+            else:
+                graph.wire_target(dst_tag, dst_key, dst_prop, src_state)
+
+    def _record_obj_member_read(
+        self, parent, src_key: BindingKey, graph: _FlowGraph, uncalled_fn_ids: frozenset[int]
+    ) -> None:
+        prop = static_member_prop(self.core, parent)
+        src_state: FlowState = ("prop", src_key, prop) if prop is not None else ("any_prop", src_key)
+        for is_box in (False, True):
+            is_direct, targets = analyze_expr_flow(
+                self.core, parent, is_box=is_box, uncalled_fn_ids=uncalled_fn_ids
+            )
+            if is_direct:
+                graph.callable_states.add(src_state)
+            else:
+                self._wire_targets(targets, src_state, graph, extracted=not is_box)
+
+    def _bind_object_destructure(self, pat, src_key: BindingKey, graph: _FlowGraph) -> None:
+        pairs, rests = object_destructure_entries(self.core, pat)
+        for kname, ident in pairs:
+            if (dst_key := self._resolve_ident(ident)) is None:
+                continue
+            src_state: FlowState = (
+                ("prop", src_key, kname) if kname is not None else ("any_prop", src_key)
+            )
+            graph.wire_extracted(dst_key, src_state)
+        for ident in rests:
+            dst_key = self._resolve_ident(ident)
+            if dst_key is not None and dst_key != src_key:
+                graph.obj_alias[dst_key].add(src_key)
+
+    def _record_obj_pattern_bind(self, pat, src_key: BindingKey, graph: _FlowGraph) -> None:
+        if pat.type in {"identifier", "shorthand_property_identifier_pattern"}:
+            dst_key = self._resolve_ident(pat)
+            if dst_key is not None and dst_key != src_key:
+                graph.obj_alias[dst_key].add(src_key)
+            return
+        if pat.type == "object_pattern":
+            self._bind_object_destructure(pat, src_key, graph)
+            return
+        if pat.type in {"member_expression", "subscript_expression"}:
+            targets = member_assignment_target(self.core, pat, in_box=False)
+            self._wire_targets(targets, ("any_prop", src_key), graph)
+
+    def _record_obj_flow_for_read(
+        self, node, src_key: BindingKey, graph: _FlowGraph, uncalled_fn_ids: frozenset[int]
+    ) -> None:
+        expr = unwrap_object_spreads(self.core, node)
+        parent = expr.parent
+        if (
+            parent is not None
+            and parent.type in {"member_expression", "subscript_expression"}
+            and parent.child_by_field_name("object") == expr
+        ):
+            self._record_obj_member_read(parent, src_key, graph, uncalled_fn_ids)
+            return
+        if is_direct_callable_use_expr(self.core, expr):
+            graph.callable_states.add(("any_prop", src_key))
+            return
+        if (pat := rhs_pattern_for_obj(expr, uncalled_fn_ids)) is not None:
+            self._record_obj_pattern_bind(pat, src_key, graph)
+            return
+        is_direct, targets = analyze_expr_flow(
+            self.core, expr, is_box=False, uncalled_fn_ids=uncalled_fn_ids
+        )
+        if is_direct:
+            graph.callable_states.add(("any_prop", src_key))
+        else:
+            self._wire_targets(targets, ("any_prop", src_key), graph)
+
     def _record_flow_for_read(
-        self, node, src_key: BindingKey, callable_states: set[FlowState], rev_alias: dict[FlowState, set[FlowState]]
+        self, node, src_key: BindingKey, graph: _FlowGraph, uncalled_fn_ids: frozenset[int]
     ) -> None:
         for is_box in (False, True):
             src_state: FlowState = ("box" if is_box else "val", src_key)
-            is_direct, targets = _analyze_expr_flow(self.core, node, is_box=is_box)
+            is_direct, targets = analyze_expr_flow(
+                self.core, node, is_box=is_box, uncalled_fn_ids=uncalled_fn_ids
+            )
             if is_direct:
-                callable_states.add(src_state)
-                continue
-            for dst_tag, dst_ident in targets:
-                dst_key = TsFileClassContext.resolve_name(
-                    self.node_scopes.get(dst_ident.id), self.core._get_text(dst_ident)
-                )
-                if dst_key is not None and (dst_tag, dst_key) != src_state:
-                    rev_alias[(dst_tag, dst_key)].add(src_state)
+                graph.callable_states.add(src_state)
+            else:
+                self._wire_targets(targets, src_state, graph)
+        self._record_obj_flow_for_read(node, src_key, graph, uncalled_fn_ids)
 
-    def _collect_alias_graph(self) -> tuple[set[FlowState], dict[FlowState, set[FlowState]]]:
-        callable_states: set[FlowState] = set()
-        rev_alias: dict[FlowState, set[FlowState]] = defaultdict(set)
+    def _collect_alias_graph(self, uncalled_fn_ids: frozenset[int]) -> _FlowGraph:
+        graph = _FlowGraph()
         for node in self.nodes:
             if node.type not in {"identifier", "shorthand_property_identifier"} or not _is_identifier_read(node):
                 continue
-            src_key = TsFileClassContext.resolve_name(
-                self.node_scopes.get(node.id), self.core._get_text(node)
-            )
-            if src_key is not None:
-                self._record_flow_for_read(node, src_key, callable_states, rev_alias)
-        return callable_states, rev_alias
+            if (src_key := self._resolve_ident(node)) is not None:
+                self._record_flow_for_read(node, src_key, graph, uncalled_fn_ids)
+        return graph
+
+    @staticmethod
+    def _expand_obj_state(graph: _FlowGraph, curr: FlowState, enqueue) -> None:
+        tag = curr[0]
+        if tag not in {"prop", "any_prop"}:
+            return
+        dst_key = curr[1]
+        for src_key in graph.obj_alias.get(dst_key, ()):
+            nxt: FlowState = ("prop", src_key, curr[2]) if tag == "prop" else ("any_prop", src_key)
+            enqueue(nxt)
+        for parent_state in graph.prop_sub_links.get(dst_key, ()):
+            enqueue(parent_state)
+
+    @classmethod
+    def _propagate_graph(cls, graph: _FlowGraph) -> frozenset[FlowState]:
+        reached = set(graph.callable_states)
+        queue = deque(graph.callable_states)
+
+        def enqueue(state: FlowState) -> None:
+            if state not in reached:
+                reached.add(state)
+                queue.append(state)
+
+        while queue:
+            curr = queue.popleft()
+            for prev in graph.rev_alias.get(curr, ()):
+                enqueue(prev)
+            cls._expand_obj_state(graph, curr, enqueue)
+        return frozenset(reached)
 
     def build(self) -> _ComputedCallableIndex:
         self._collect_scopes()
         self._mark_reassignments()
-        callable_states, rev_alias = self._collect_alias_graph()
-        reached = set(callable_states)
-        queue = deque(callable_states)
-        while queue:
-            curr = queue.popleft()
-            for prev in rev_alias.get(curr, ()):
-                if prev not in reached:
-                    reached.add(prev)
-                    queue.append(prev)
-        return _ComputedCallableIndex(self.node_scopes, frozenset(reached), self.single_init)
+        uncalled_fn_ids = self._compute_uncalled_fn_ids()
+        graph = self._collect_alias_graph(uncalled_fn_ids)
+        reached = self._propagate_graph(graph)
+        return _ComputedCallableIndex(self.node_scopes, reached, self.single_init, uncalled_fn_ids)
 
 
 def get_computed_callable_index(core) -> _ComputedCallableIndex:

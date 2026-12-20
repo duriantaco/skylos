@@ -386,6 +386,17 @@ def _record_enum_import(
         enum_items.append({"opaque_local_exports": True, "source": "", "names": []})
 
 
+def _resolve_non_relative_cached(
+    imp: dict, importer_str: str, importer_dir: str, monorepo_resolver, cache: dict
+):
+    if resolved := imp.get("resolved_file"):
+        return resolved
+    key = (importer_dir, imp.get("source", ""), imp.get("import_kind"))
+    if key not in cache:
+        cache[key] = _resolve_ts_import(imp, importer_str, monorepo_resolver)
+    return cache[key]
+
+
 def _truncated_alias_unresolved_by_dir(ts_raw_imports, monorepo_resolver):
     if monorepo_resolver is None or not getattr(
         monorepo_resolver, "bundler_aliases_truncated", False
@@ -395,16 +406,20 @@ def _truncated_alias_unresolved_by_dir(ts_raw_imports, monorepo_resolver):
     if truncated_dir_for is None:
         return {}
     by_dir: dict[str, list[tuple[str, dict]]] = defaultdict(list)
+    cache: dict[tuple[str, str, str | None], str | None] = {}
     for importer_file, raw_imports in ts_raw_imports.items():
         importer_str = str(importer_file)
         trunc_dir = truncated_dir_for(importer_str)
         if trunc_dir is None:
             continue
+        importer_dir = os.path.dirname(importer_str)
         for imp in raw_imports:
             source = imp.get("source", "")
             if not source or source.startswith((".", "node:")):
                 continue
-            if _resolve_ts_import(imp, importer_str, monorepo_resolver) is None:
+            if _resolve_non_relative_cached(
+                imp, importer_str, importer_dir, monorepo_resolver, cache
+            ) is None:
                 by_dir[trunc_dir].append((importer_str, imp))
     return by_dir
 
@@ -499,20 +514,125 @@ def _is_consume_all_imp(imp: dict) -> bool:
     return bool(imp.get("is_reexport")) and any(n.startswith("* as ") for n in names)
 
 
-def _credit_truncated_alias_imp(imp, index, consumed_exports, wildcard_edges) -> None:
+def _collect_truncated_requested_names(items: list[tuple[str, dict]]) -> tuple[set[str], bool]:
+    need_default = False
+    needed_names: set[str] = set()
+    for _, imp in items:
+        default_import = imp.get("default_import")
+        for name in imp.get("names", ()):
+            actual = name.split(" as ")[0].strip() if " as " in name else name
+            if actual == "default" or name == default_import:
+                need_default = True
+            needed_names.add(actual)
+    return needed_names, need_default
+
+
+def _credit_truncated_alias_demand(
+    items: list[tuple[str, dict]], index, consumed_exports, wildcard_edges
+) -> None:
     candidates_by_real, all_exported, by_name, defaults = index
-    if _is_consume_all_imp(imp):
+    if any(_is_consume_all_imp(imp) for _, imp in items):
         _credit_defs_for_truncated_alias(all_exported, consumed_exports)
         return
-    default_import = imp.get("default_import")
+    needed_names, need_default = _collect_truncated_requested_names(items)
+    if need_default:
+        _credit_defs_for_truncated_alias(defaults, consumed_exports, "default")
     wildcard_candidates = [c for c in candidates_by_real.values() if c in wildcard_edges]
-    for name in imp.get("names", ()):
-        actual = name.split(" as ")[0].strip() if " as " in name else name
-        if actual == "default" or name == default_import:
-            _credit_defs_for_truncated_alias(defaults, consumed_exports, "default")
+    for actual in needed_names:
         _credit_defs_for_truncated_alias(by_name.get(actual, ()), consumed_exports, actual)
         for candidate in wildcard_candidates:
             consumed_exports[candidate].add(actual)
+
+
+def _credit_targeted_resolved_imp(
+    importer_str: str,
+    imp: dict,
+    resolved: str,
+    defs_by_real: dict[str, list],
+    consumed_exports,
+    wildcard_edges,
+    importers_of,
+) -> None:
+    real_resolved = os.path.realpath(resolved)
+    target_defs = defs_by_real.get(real_resolved, ())
+    canonical = str(target_defs[0].filename) if target_defs else resolved
+    importers_of[canonical].add(importer_str)
+    if _is_consume_all_imp(imp):
+        for defn in target_defs:
+            if defn.is_exported and defn.type != "import":
+                consumed_exports[canonical].add(defn.simple_name)
+                defn.references = max(defn.references, 1)
+    default_import = imp.get("default_import")
+    for name in imp.get("names", ()):
+        if name == "*":
+            wildcard_edges[importer_str].add(canonical)
+            continue
+        actual = name.split(" as ")[0].strip() if " as " in name else name
+        consumed_exports[canonical].add(actual)
+        _credit_targeted_name_defs(target_defs, canonical, actual, name == default_import, consumed_exports)
+
+
+def _credit_targeted_name_defs(
+    target_defs, canonical: str, actual: str, is_default_alias: bool, consumed_exports
+) -> None:
+    want_default = actual == "default" or is_default_alias
+    for defn in target_defs:
+        if defn.simple_name == actual:
+            defn.references += 1
+        elif want_default and _has_default_export(defn):
+            consumed_exports[canonical].add(defn.simple_name)
+            defn.references += 1
+
+
+def _link_truncated_hub_edges(
+    unique_importers: dict[str, str], candidates_by_real: dict[str, str], importers_of
+) -> None:
+    if not unique_importers:
+        return
+    rep_real, rep_str = next(iter(unique_importers.items()))
+    for real_imp, importer_str in unique_importers.items():
+        if real_imp != rep_real:
+            importers_of[rep_str].add(importer_str)
+    for real_cand, candidate in candidates_by_real.items():
+        if real_cand != rep_real:
+            importers_of[candidate].add(rep_str)
+
+
+def _apply_truncated_dir_demand(
+    trunc_dir: str,
+    items: list[tuple[str, dict]],
+    defs: dict,
+    defs_by_real: dict[str, list],
+    ts_raw_imports,
+    monorepo_resolver,
+    consumed_exports,
+    wildcard_edges,
+    importers_of,
+    files,
+) -> None:
+    from .bundler_alias_targeted import resolve_targeted_bundler_aliases
+
+    specs = {imp.get("source", "") for _, imp in items if imp.get("source")}
+    resolved_by_spec, scan_complete = resolve_targeted_bundler_aliases(
+        trunc_dir, specs, getattr(monorepo_resolver, "project_root", None)
+    )
+    still_unresolved: list[tuple[str, dict]] = []
+    for importer_str, imp in items:
+        resolved = resolved_by_spec.get(imp.get("source", ""))
+        if resolved is not None:
+            _credit_targeted_resolved_imp(
+                importer_str, imp, resolved, defs_by_real, consumed_exports, wildcard_edges, importers_of
+            )
+        elif not scan_complete:
+            still_unresolved.append((importer_str, imp))
+    if not still_unresolved:
+        return
+    index = _index_truncated_dir_exports(defs, ts_raw_imports, trunc_dir, files)
+    unique_importers = {
+        os.path.realpath(importer_str): importer_str for importer_str, _ in still_unresolved
+    }
+    _link_truncated_hub_edges(unique_importers, index[0], importers_of)
+    _credit_truncated_alias_demand(still_unresolved, index, consumed_exports, wildcard_edges)
 
 
 def _apply_truncated_bundler_alias_demand(
@@ -528,18 +648,22 @@ def _apply_truncated_bundler_alias_demand(
     by_dir = _truncated_alias_unresolved_by_dir(ts_raw_imports, monorepo_resolver)
     if not by_dir:
         return
+    defs_by_real: dict[str, list] = defaultdict(list)
+    for defn in defs.values():
+        defs_by_real[os.path.realpath(str(defn.filename))].append(defn)
     for trunc_dir, items in by_dir.items():
-        index = _index_truncated_dir_exports(defs, ts_raw_imports, trunc_dir, files)
-        candidates_by_real = index[0]
-        unique_importers = {
-            os.path.realpath(importer_str): importer_str for importer_str, _ in items
-        }
-        for real_imp, importer_str in unique_importers.items():
-            for real_cand, candidate in candidates_by_real.items():
-                if real_cand != real_imp:
-                    importers_of[candidate].add(importer_str)
-        for _, imp in items:
-            _credit_truncated_alias_imp(imp, index, consumed_exports, wildcard_edges)
+        _apply_truncated_dir_demand(
+            trunc_dir,
+            items,
+            defs,
+            defs_by_real,
+            ts_raw_imports,
+            monorepo_resolver,
+            consumed_exports,
+            wildcard_edges,
+            importers_of,
+            files,
+        )
     _resolve_wildcard_consumed(consumed_exports, wildcard_edges, defs)
     _resolve_reexport_aliases(consumed_exports, ts_raw_imports, defs, monorepo_resolver)
 

@@ -6,6 +6,8 @@ import os
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 
+from .ts_private_graph import parse_anon_class_span
+
 
 def _encode_lp(text: str) -> str:
     return f"{len(text)}:{text}"
@@ -192,6 +194,11 @@ class TsPrivateExportResolver:
                 return True
             self._index.opaque_export_names.add((mod_real, ename))
             return False
+        if entry[0] == "local_class":
+            local_name = entry[1]
+            self._index.all_local_classes[mod_real].add(local_name)
+            self._index.local_class_exports[(mod_real, ename)].add(local_name)
+            return True
         if entry[0] == "local":
             local_name = entry[1]
             if local_name in self._index.all_local_classes.get(mod_real, ()):
@@ -453,13 +460,15 @@ def _resolve_imp_prop_entry(table, entry, resolver: TsPrivateExportResolver, cro
         return
     for decl_real, cname in _expand_cross_targets(classes, cross_extends):
         table.resolved_owner_props.add((decl_real, cname, prop))
+        if (span := parse_anon_class_span(cname)) is not None:
+            table.local_owner_props[(decl_real, prop)].add((span[0], span[1], cname))
     table.module_owner_props[prop].update(opaque_mods)
 
 
 def _resolve_imp_flag_entry(
     entry, resolver: TsPrivateExportResolver, cross_extends, targets
 ) -> None:
-    resolved_set, ext_map, mod_set = targets
+    resolved_set, ext_map, mod_set, local_map = targets
     obs_real, spec, imported = entry
     classes, target_mod, opaque_mods = resolver.resolve_class_export(obs_real, spec, imported)
     if target_mod is None:
@@ -468,7 +477,11 @@ def _resolve_imp_flag_entry(
         else:
             mod_set.add(obs_real)
         return
-    resolved_set.update(_expand_cross_targets(classes, cross_extends))
+    expanded = _expand_cross_targets(classes, cross_extends)
+    resolved_set.update(expanded)
+    for decl_real, cname in expanded:
+        if (span := parse_anon_class_span(cname)) is not None:
+            local_map[decl_real].add((span[0], span[1], cname))
     mod_set.update(opaque_mods)
 
 
@@ -480,8 +493,14 @@ def resolve_imported_observations(table, resolver: TsPrivateExportResolver) -> N
     for entry in table.imp_owner_props:
         _resolve_imp_prop_entry(table, entry, resolver, cross_extends)
     for entries, targets in (
-        (table.imp_reflected, (table.resolved_reflected, table.ext_reflected, table.module_reflected)),
-        (table.imp_enumerated, (table.resolved_enumerated, table.ext_enumerated, table.module_enumerated)),
+        (
+            table.imp_reflected,
+            (table.resolved_reflected, table.ext_reflected, table.module_reflected, table.local_reflected),
+        ),
+        (
+            table.imp_enumerated,
+            (table.resolved_enumerated, table.ext_enumerated, table.module_enumerated, table.local_enumerated),
+        ),
     ):
         for entry in entries:
             _resolve_imp_flag_entry(entry, resolver, cross_extends, targets)

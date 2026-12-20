@@ -9,10 +9,11 @@ from urllib.parse import unquote
 
 _MAX_EXPORT_STEPS = 128
 _MAX_EXPORT_DEPTH = 16
-_TSCONFIG_EXPORT_CONDITIONS = frozenset({"require", "default"})
+_TSCONFIG_EXPORT_CONDITIONS = frozenset({"types", "node", "require", "default"})
 
 _EXPORT_UNMATCHED = "unmatched"
 _EXPORT_MATCHED = "matched"
+_EXPORT_MISSING = "missing"
 _EXPORT_NULL = "null"
 _EXPORT_INVALID = "invalid"
 
@@ -94,7 +95,8 @@ class _WorkspaceExportsResolver:
         target = entry.replace("*", matched_star) if matched_star is not None else entry
         if matched_star is not None and not cls._is_valid_target(target):
             return None, _EXPORT_INVALID
-        return _safe_file_inside(os.path.join(pkg_dir, target), pkg_dir), _EXPORT_MATCHED
+        found = _safe_file_inside(os.path.join(pkg_dir, target), pkg_dir)
+        return (found, _EXPORT_MATCHED) if found is not None else (None, _EXPORT_MISSING)
 
     @classmethod
     def _eval_list(
@@ -112,8 +114,10 @@ class _WorkspaceExportsResolver:
             resolved, outcome = cls._eval_target(
                 item, pkg_dir, matched_star, budget, depth + 1
             )
-            if outcome == _EXPORT_MATCHED:
+            if resolved is not None and outcome == _EXPORT_MATCHED:
                 return resolved, _EXPORT_MATCHED
+            if outcome == _EXPORT_NULL:
+                return None, _EXPORT_NULL
             if outcome != _EXPORT_UNMATCHED:
                 last_failure = outcome
         return None, last_failure
@@ -127,15 +131,20 @@ class _WorkspaceExportsResolver:
         budget: list[int],
         depth: int,
     ) -> tuple[str | None, str]:
+        last_failure = _EXPORT_UNMATCHED
         for cond, sub_entry in mapping.items():
             if cond not in _TSCONFIG_EXPORT_CONDITIONS:
                 continue
             resolved, outcome = cls._eval_target(
                 sub_entry, pkg_dir, matched_star, budget, depth + 1
             )
+            if resolved is not None and outcome == _EXPORT_MATCHED:
+                return resolved, _EXPORT_MATCHED
+            if outcome == _EXPORT_NULL:
+                return None, _EXPORT_NULL
             if outcome != _EXPORT_UNMATCHED:
-                return resolved, outcome
-        return None, _EXPORT_UNMATCHED
+                last_failure = outcome
+        return None, last_failure
 
     @classmethod
     def _eval_target(

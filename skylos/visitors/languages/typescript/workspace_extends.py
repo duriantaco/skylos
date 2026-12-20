@@ -36,7 +36,6 @@ _MAX_ANCESTORS = 16
 _MAX_CACHE = 256
 _MAX_MANIFEST_BYTES = 2_000_000
 _SMALL_WATCH_DIR_LIMIT = 16
-_MAX_NEGATIVE_LOOKUPS = 1024
 _UNCACHEABLE = object()
 
 _DirStat = tuple[str, int, int, int, int]
@@ -49,8 +48,29 @@ class _WorkspaceMapEntry:
     root_digests: tuple[tuple[str, bytes | None], ...]
     dir_stats: tuple[tuple[str, _DirStat | None], ...]
     small_dir_listings: tuple[tuple[str, tuple[tuple[str, bool], ...] | None], ...] | None
-    negative_lookups: set[str] = field(default_factory=set)
+    built_generation: int = -1
     verified_generation: int = -1
+    verified_packages: set[str] = field(default_factory=set)
+    verified_packages_generation: int = -1
+
+    def is_package_verified(self, pkg_name: str, gen: int) -> bool:
+        with _WORKSPACE_CACHE_LOCK:
+            return (
+                self.verified_packages_generation == gen
+                and pkg_name in self.verified_packages
+            )
+
+    def mark_package_verified(self, pkg_name: str, gen: int) -> None:
+        with _WORKSPACE_CACHE_LOCK:
+            if self.verified_packages_generation != gen:
+                self.verified_packages.clear()
+                self.verified_packages_generation = gen
+            self.verified_packages.add(pkg_name)
+
+    def mark_generation_verified(self, gen: int) -> None:
+        with _WORKSPACE_CACHE_LOCK:
+            if _WORKSPACE_PIN_DEPTH > 0 and _WORKSPACE_GENERATION == gen:
+                self.verified_generation = gen
 
 
 _WORKSPACE_CACHE_LOCK = threading.Lock()
@@ -214,8 +234,7 @@ def _is_workspace_entry_fresh(entry: _WorkspaceMapEntry) -> bool:
     if not _small_listings_fresh(entry.small_dir_listings):
         return False
     if pinned:
-        with _WORKSPACE_CACHE_LOCK:
-            entry.verified_generation = gen
+        entry.mark_generation_verified(gen)
     return True
 
 
@@ -237,7 +256,11 @@ def _collect_inventory_mapping(inventory) -> tuple[dict[str, str], frozenset[str
 
 
 def _build_workspace_entry(
-    real_root: str, inventory, *, verified_generation: int = -1
+    real_root: str,
+    inventory,
+    *,
+    built_generation: int = -1,
+    verified_generation: int = -1,
 ) -> _WorkspaceMapEntry | None:
     mapping, manifest_packages = _collect_inventory_mapping(inventory)
     root_digests: list[tuple[str, bytes | None]] = []
@@ -262,6 +285,7 @@ def _build_workspace_entry(
         root_digests=tuple(root_digests),
         dir_stats=dir_stats,
         small_dir_listings=small_dir_listings,
+        built_generation=built_generation,
         verified_generation=verified_generation,
     )
 
@@ -318,11 +342,16 @@ def _rebuild_workspace_entry(
     with _WORKSPACE_CACHE_LOCK:
         gen = _WORKSPACE_GENERATION if _WORKSPACE_PIN_DEPTH > 0 else -1
     inventory = discover_workspace_inventory(Path(real_root))
-    entry = _build_workspace_entry(real_root, inventory, verified_generation=gen)
+    entry = _build_workspace_entry(
+        real_root, inventory, built_generation=gen, verified_generation=gen
+    )
     if entry is None:
         mapping, _ = _collect_inventory_mapping(inventory)
         return mapping, None
     with _WORKSPACE_CACHE_LOCK:
+        if _WORKSPACE_PIN_DEPTH <= 0 or _WORKSPACE_GENERATION != gen:
+            entry.built_generation = -1
+            entry.verified_generation = -1
         if len(_WORKSPACE_MAP_CACHE) >= _MAX_CACHE:
             _WORKSPACE_MAP_CACHE.clear()
         _WORKSPACE_MAP_CACHE[real_root] = entry
@@ -340,17 +369,23 @@ def _workspace_package_map(root_dir: str) -> dict[str, str]:
 
 
 def _resolve_from_cached_entry(
-    real_root: str, cached: _WorkspaceMapEntry, pkg_name: str, pinned: bool
+    real_root: str, cached: _WorkspaceMapEntry, pkg_name: str, pinned: bool, gen: int
 ) -> tuple[bool, str | None, dict | None]:
     pkg_dir = cached.mapping.get(pkg_name)
     if pkg_dir is None:
-        return (pkg_name in cached.negative_lookups), None, None
-    if pinned:
+        return (pinned and cached.built_generation == gen), None, None
+    if pinned and (
+        cached.built_generation == gen or cached.is_package_verified(pkg_name, gen)
+    ):
         return True, pkg_dir, None
     valid, pkg_data = _verify_cached_pkg_dir(
         real_root, pkg_dir, pkg_name, pkg_name in cached.manifest_packages
     )
-    return (True, pkg_dir, pkg_data) if valid else (False, None, None)
+    if not valid:
+        return False, None, None
+    if pinned:
+        cached.mark_package_verified(pkg_name, gen)
+    return True, pkg_dir, pkg_data
 
 
 def _lookup_workspace_package(
@@ -360,19 +395,15 @@ def _lookup_workspace_package(
     with _WORKSPACE_CACHE_LOCK:
         cached = _WORKSPACE_MAP_CACHE.get(real_root)
         pinned = _WORKSPACE_PIN_DEPTH > 0
+        gen = _WORKSPACE_GENERATION
     if cached is not None and _is_workspace_entry_fresh(cached):
         hit, pkg_dir, pkg_data = _resolve_from_cached_entry(
-            real_root, cached, pkg_name, pinned
+            real_root, cached, pkg_name, pinned, gen
         )
         if hit:
             return pkg_dir, pkg_data
-    mapping, entry = _rebuild_workspace_entry(real_root)
-    pkg_dir = mapping.get(pkg_name)
-    if pkg_dir is None and entry is not None:
-        with _WORKSPACE_CACHE_LOCK:
-            if len(entry.negative_lookups) < _MAX_NEGATIVE_LOOKUPS:
-                entry.negative_lookups.add(pkg_name)
-    return pkg_dir, None
+    mapping, _ = _rebuild_workspace_entry(real_root)
+    return mapping.get(pkg_name), None
 
 
 def resolve_workspace_tsconfig_extends(tsconfig_dir: str, extends: str) -> str | None:

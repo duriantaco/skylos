@@ -129,6 +129,18 @@ def lookup(value, dotted: str):
     return current
 
 
+def _expand_string_value_item(item, stack: list) -> bool:
+    if item is UNKNOWN:
+        return False
+    if isinstance(item, list):
+        stack.extend(reversed(item))
+        return True
+    if isinstance(item, dict):
+        stack.extend(reversed(list(item.values())))
+        return not isinstance(item, OpenDict)
+    return item is None or isinstance(item, (bool, int, float))
+
+
 def string_values(value) -> tuple[list[str], bool]:
     """Strings of a string or (nested) list value, and whether it was complete.
 
@@ -136,28 +148,22 @@ def string_values(value) -> tuple[list[str], bool]:
     UNKNOWN anywhere makes the result incomplete.
     """
     found: list[str] = []
+    seen_strings: set[str] = set()
     complete = True
     stack = [value]
     seen = 0
     while stack:
         item = stack.pop()
+        if isinstance(item, str):
+            if item in seen_strings:
+                continue
+            seen_strings.add(item)
+            found.append(item)
         seen += 1
         if seen > 4096:
             return found, False
-        if item is UNKNOWN:
-            complete = False
-        elif isinstance(item, str):
-            found.append(item)
-        elif isinstance(item, list):
-            stack.extend(reversed(item))
-        elif isinstance(item, dict):
-            if isinstance(item, OpenDict):
-                complete = False
-            stack.extend(reversed(list(item.values())))
-        elif item is None or isinstance(item, (bool, int, float)):
-            continue
-        else:
-            complete = False
+        if not isinstance(item, str):
+            complete &= _expand_string_value_item(item, stack)
     return found, complete
 
 
@@ -410,9 +416,14 @@ class _JsEvaluator:
 
     def _array(self, node, depth):
         values: list = []
+        seen_raw: set[bytes] = set()
         for child in node.named_children:
             if child.type == "comment":
                 continue
+            raw = self.source[child.start_byte : child.end_byte].strip()
+            if raw in seen_raw:
+                continue
+            seen_raw.add(raw)
             if child.type == "spread_element":
                 inner = self.evaluate(child.named_children[0] if child.named_children else None, depth + 1)
                 if isinstance(inner, list):

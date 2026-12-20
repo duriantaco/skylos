@@ -123,6 +123,8 @@ class UrlBindingContext:
         self._bindings: list[_UrlBinding] = []
         self._invalidated_new_expr_ids: set[int] = set()
         self._timing: UrlTimingIndex | None = None
+        self._timeline_cache: dict[tuple[int, str], tuple[list[int], list[tuple[str, ...]]]] = {}
+        self._timeline_in_progress: set[tuple[int, str]] = set()
         if core.root_node is not None and b"URL" in core.source:
             self._build()
 

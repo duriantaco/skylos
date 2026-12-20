@@ -155,7 +155,7 @@ def _is_ts_barrel_reexport_usage(grep_line: str, simple_name: str, finding: dict
 def _matches_ts_code_pattern(grep_line: str, simple_name: str, finding: dict, pattern: str) -> bool:
     if _TsFileAstIndex.is_bound_in_other_module(_grep_line_path(grep_line), simple_name, finding):
         return False
-    code = _ts_live_code_line(grep_line, strip_strings=True)
+    code = _ts_live_code_line(grep_line, strip_strings=True, shadowed_name=simple_name)
     return not code.lstrip().startswith("*") and re.search(pattern, code) is not None
 
 

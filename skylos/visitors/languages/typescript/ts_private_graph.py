@@ -138,6 +138,24 @@ BindingKey = tuple[int, str]
 ValNode = tuple[str, BindingKey]
 
 
+def anon_class_name(cls_node) -> str:
+    """Return a deterministic synthetic local identity for an unnamed class node."""
+    return f"<anon:{cls_node.start_byte}:{cls_node.end_byte}>"
+
+
+def parse_anon_class_span(cls_name: str) -> tuple[int, int] | None:
+    """Parse ``(start_byte, end_byte)`` from a synthetic anonymous class identity."""
+    if not (cls_name.startswith("<anon:") and cls_name.endswith(">")):
+        return None
+    start_s, sep, end_s = cls_name[6:-1].partition(":")
+    if not sep:
+        return None
+    try:
+        return int(start_s), int(end_s)
+    except ValueError:
+        return None
+
+
 @dataclass(eq=False, slots=True)
 class _LexScope:
     scope_id: int

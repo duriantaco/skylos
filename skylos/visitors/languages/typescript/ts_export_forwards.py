@@ -18,6 +18,7 @@ from .ts_private_graph import (
     _CLASS_NODES,
     _expand_expr_leaves,
     _unwrap_expr,
+    anon_class_name,
     propagate_graph_values,
 )
 
@@ -128,6 +129,11 @@ def _export_spec_name(node, source: bytes) -> str:
     return _text(node, source)
 
 
+def _class_expr_name(node, source: bytes) -> str:
+    inner = node.child_by_field_name("name")
+    return _text(inner, source) if inner is not None else anon_class_name(node)
+
+
 class _ModuleForwardExtractor:
     def __init__(self, root_node, source: bytes, is_shadowed_require=None) -> None:
         self.root = root_node
@@ -199,10 +205,9 @@ class _ModuleForwardExtractor:
             self.alias_edges[local].add(rhs)
             return
         if leaf.type in _CLASS_NODES:
-            inner = leaf.child_by_field_name("name")
-            cname = _text(inner, self.source) if inner is not None else local
+            cname = _class_expr_name(leaf, self.source)
             self.local_decls.add(cname)
-            self.own_targets[local].add(("local", cname))
+            self.own_targets[local].add(("local_class", cname))
             return
         if (req_spec := self._require_specifier(leaf)) is not None:
             self.own_targets[local].add(("imp", req_spec, "default"))
@@ -340,6 +345,8 @@ class _ModuleForwardExtractor:
             w_set = set(self.resolved_ns.get(name, ()))
             is_opq = name in self.resolved_opaque or (not t_set and not w_set)
             return t_set, w_set, is_opq
+        if leaf.type in _CLASS_NODES:
+            return {("local_class", _class_expr_name(leaf, self.source))}, set(), False
         if (req_spec := self._require_specifier(leaf)) is not None:
             return {("imp", req_spec, "default")}, {req_spec}, False
         if leaf.type in {"member_expression", "subscript_expression"}:
@@ -386,7 +393,9 @@ class _ModuleForwardExtractor:
     ) -> None:
         declared.add(export_name)
         unwrapped = _unwrap_expr(expr)
-        if unwrapped is None or unwrapped.type in _LOCAL_DECL_NODES or unwrapped.type in _CLASS_NODES:
+        if unwrapped is None or (
+            unwrapped.type in _LOCAL_DECL_NODES and unwrapped.type not in _CLASS_NODES
+        ):
             return
         targets, w_set, is_opq = self._eval_expr_targets(unwrapped)
         if targets:
@@ -431,12 +440,19 @@ class _ModuleForwardExtractor:
         else:
             self._record_export_expr("default", unwrapped, named, opaque_out, declared, wildcards=wildcards)
 
+    def _collect_esm_decl_export(self, stmt, decl, named: dict, opaque_out: set, declared: set) -> None:
+        if decl.type in {"lexical_declaration", "variable_declaration"}:
+            self._collect_exported_var_decl(decl, named, opaque_out, declared)
+            return
+        if decl.type in _CLASS_NODES and decl.child_by_field_name("name") is None:
+            if any(c.type == "default" for c in stmt.children):
+                self._record_export_expr("default", decl, named, opaque_out, declared)
+
     def _collect_esm_export(self, stmt, named: dict, wildcards: set, opaque_out: set, declared: set) -> None:
         if is_type_only(stmt) or stmt.child_by_field_name("source") is not None:
             return
         if (decl := stmt.child_by_field_name("declaration")) is not None:
-            if decl.type in {"lexical_declaration", "variable_declaration"}:
-                self._collect_exported_var_decl(decl, named, opaque_out, declared)
+            self._collect_esm_decl_export(stmt, decl, named, opaque_out, declared)
             return
         if any(c.type == "=" for c in stmt.children):
             self._collect_export_equals(stmt, named, wildcards, opaque_out, declared)

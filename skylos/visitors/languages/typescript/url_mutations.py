@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import posixpath
-import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from skylos.core.js_ast import call_arguments
 
+from .url_scope_timing import apply_replace_method as _apply_replace_method
+from .url_scope_timing import apply_slice_method as _apply_slice_method
 from .url_scope_timing import file_base_dir as _file_base_dir
 from .url_scope_timing import paths_to_specs as _paths_to_specs
 
@@ -30,7 +32,6 @@ _OBJECT_MUTATOR_PAIRS = frozenset(
 _CONDITIONAL_NODES = frozenset(
     {"if_statement", "switch_case", "switch_default", "ternary_expression", "catch_clause"}
 )
-_SIMPLE_REGEX_FLAGS = frozenset({"g", "i", "m", "s", "u"})
 
 
 @dataclass(frozen=True)
@@ -155,103 +156,27 @@ def is_conditional_mutation(mut_node, binding_scope_node_id: int | None) -> bool
     return False
 
 
-def _parse_int_literal(core, node) -> int | None:
-    from .core import _unwrap_expr_wrappers
-
-    expr = _unwrap_expr_wrappers(node)
-    if expr is None:
-        return None
-    sign = 1
-    if expr.type == "unary_expression":
-        op = expr.child_by_field_name("operator")
-        op_text = core._get_text(op) if op is not None else ""
-        if op_text not in {"+", "-"}:
-            return None
-        sign = -1 if op_text == "-" else 1
-        expr = _unwrap_expr_wrappers(expr.child_by_field_name("argument"))
-    if expr is None or expr.type != "number":
-        return None
-    try:
-        return sign * int(core._get_text(expr), 10)
-    except ValueError:
-        return None
-
-
-def _js_regex_flags(flags_text: str) -> tuple[int, int] | None:
-    if any(ch not in _SIMPLE_REGEX_FLAGS for ch in flags_text):
-        return None
-    re_flags = (
-        (re.IGNORECASE if "i" in flags_text else 0)
-        | (re.MULTILINE if "m" in flags_text else 0)
-        | (re.DOTALL if "s" in flags_text else 0)
-    )
-    return re_flags, (0 if "g" in flags_text else 1)
-
-
-def _apply_regex_replace(core, base: str, regex_node, replacement: str) -> str | None:
-    pattern_node = regex_node.child_by_field_name("pattern")
-    if pattern_node is None or "$" in replacement:
-        return None
-    pattern = core._get_text(pattern_node)
-    if any(tok in pattern for tok in ("\\p{", "\\P{", "\\u{")):
-        return None
-    flags_node = regex_node.child_by_field_name("flags")
-    parsed_flags = _js_regex_flags(core._get_text(flags_node) if flags_node is not None else "")
-    if parsed_flags is None:
-        return None
-    re_flags, count = parsed_flags
-    try:
-        return re.sub(pattern, lambda _m: replacement, base, count=count, flags=re_flags)
-    except re.error:
-        return None
-
-
-def _apply_replace_method(core, base: str, method: str, args: list, eval_str) -> str | None:
-    repl = eval_str(args[1])
-    if repl is None or "$" in repl:
-        return None
-    if args[0].type == "regex" and method == "replace":
-        return _apply_regex_replace(core, base, args[0], repl)
-    search = eval_str(args[0])
-    if search is None:
-        return None
-    return base.replace(search, repl, 1) if method == "replace" else base.replace(search, repl)
-
-
-def _apply_slice_method(core, base: str, method: str, args: list) -> str | None:
-    start = _parse_int_literal(core, args[0])
-    end = _parse_int_literal(core, args[1]) if len(args) == 2 else None
-    if start is None or (len(args) == 2 and end is None):
-        return None
-    if method == "slice":
-        return base[start:end]
-    s = max(0, start)
-    e = len(base) if end is None else max(0, end)
-    return base[min(s, e) : max(s, e)]
-
-
 def _dedup_cap(items: list[str]) -> list[str]:
     return list(dict.fromkeys(items))[:_MAX_STR_CANDIDATES]
 
 
+@dataclass
+class _TimelineEnv:
+    core: object
+    base_dir: str
+    target_root: object
+    ctx: object
+    snap_cache: dict[int, list[str]] = field(default_factory=dict)
+
+
 class _StringExprEvaluator:
-    def __init__(
-        self,
-        core,
-        base_dir: str,
-        cur_path: str | None,
-        target_root,
-        ctx,
-        *,
-        initial_spec: str = "",
-        eval_byte: int = 0,
-    ) -> None:
-        self.core = core
-        self.base_dir = base_dir
+    def __init__(self, env: _TimelineEnv, cur_path: str | None, eval_byte: int = 0) -> None:
+        self.env = env
+        self.core = env.core
+        self.base_dir = env.base_dir
         self.cur_path = cur_path
-        self.target_root = target_root
-        self.ctx = ctx
-        self.initial_spec = initial_spec
+        self.target_root = env.target_root
+        self.ctx = env.ctx
         self.eval_byte = eval_byte
 
     def _is_target_url(self, node) -> bool:
@@ -330,61 +255,29 @@ class _StringExprEvaluator:
         rights = self.eval_all(expr.child_by_field_name("right"), depth + 1)
         return _dedup_cap([l + r for l in lefts for r in rights])
 
-    def _eval_with_state(self, state: str | None, value_node, eval_byte: int, depth: int) -> list[str]:
-        sub = _StringExprEvaluator(
-            self.core,
-            self.base_dir,
-            state,
-            self.target_root,
-            self.ctx,
-            initial_spec=self.initial_spec,
-            eval_byte=eval_byte,
-        )
-        return sub.eval_all(value_node, depth)
-
-    def _eval_ordered_snapshot(self, bound, depth: int) -> list[str]:
-        snap_paths = _evaluate_url_paths_before(
-            self.core,
-            self.initial_spec,
-            self.target_root.mutations,
-            self.target_root,
-            bound.decl_byte,
-            self.ctx,
-            base_dir=self.base_dir,
-            depth=depth + 1,
-        )
-        if bound.kind == "destructured_prop":
-            if not self._is_target_url(bound.value_node):
-                return []
-            return snap_paths if bound.prop_name == "pathname" else [f"file://{p}" for p in snap_paths]
-        states: list[str | None] = list(snap_paths) if snap_paths else [None]
-        out = [
-            val
-            for sp in states
-            for val in self._eval_with_state(sp, bound.value_node, bound.decl_byte, depth + 1)
-        ]
-        return _dedup_cap(out)
-
-    def _eval_snapshot_binding(self, bound, depth: int) -> list[str]:
+    def _is_same_order_snapshot(self, bound) -> bool:
         from .url_scope_timing import _hoist_fn_scope
 
-        same_order = (
+        return (
             not bound.in_loop
             and _hoist_fn_scope(bound.scope) is _hoist_fn_scope(self.target_root.scope)
-            and 0 < bound.decl_byte < self.eval_byte
+            and bound.decl_byte > 0
         )
-        if same_order:
-            return self._eval_ordered_snapshot(bound, depth)
-        if bound.kind != "expr":
-            return []
-        return self._eval_with_state(None, bound.value_node, bound.decl_byte, depth + 1)
 
     def _eval_ident(self, expr, depth: int) -> list[str]:
         bound = self.ctx._resolve_binding(expr)
         if bound is not None and not bound.reassigned and bound.kind in {"expr", "destructured_prop"}:
             if bound.root_binding() is self.target_root:
                 return []
-            return self._eval_snapshot_binding(bound, depth + 1)
+            if (cached := self.env.snap_cache.get(id(bound))) is not None:
+                return list(cached)
+            if self._is_same_order_snapshot(bound):
+                return []
+            if bound.kind == "expr":
+                return _StringExprEvaluator(self.env, None, bound.decl_byte).eval_all(
+                    bound.value_node, depth + 1
+                )
+            return []
         val = self.core._resolve_static_string_const(expr)
         return [val] if val is not None else []
 
@@ -448,31 +341,87 @@ def _is_evaluable_mutation(mut: UrlMutation) -> bool:
     )
 
 
-def _step_paths_with_mutation(
-    core,
-    base_dir: str,
-    paths: list[str],
-    mut: UrlMutation,
-    target_root,
-    ctx,
-    *,
-    initial_spec: str,
-    depth: int = 0,
-) -> list[str]:
+def _is_same_fn_snapshot(bound, target_root, root_fn) -> bool:
+    from .url_scope_timing import _hoist_fn_scope
+
+    return (
+        not bound.reassigned
+        and bound.kind in {"expr", "destructured_prop"}
+        and bound.root_binding() is not target_root
+        and not bound.in_loop
+        and bound.decl_byte > 0
+        and _hoist_fn_scope(bound.scope) is root_fn
+    )
+
+
+def _enqueue_snapshot_ident(ctx, node, target_root, root_fn, state: tuple) -> None:
+    seen_ids, needed, stack = state
+    bound = ctx._resolve_binding(node)
+    if bound is None or id(bound) in seen_ids:
+        return
+    if not _is_same_fn_snapshot(bound, target_root, root_fn):
+        return
+    seen_ids.add(id(bound))
+    needed.append(bound)
+    if bound.kind == "expr" and bound.value_node is not None:
+        stack.append(bound.value_node)
+
+
+def _collect_needed_snapshots(ctx, mutations: list[UrlMutation], target_root) -> list:
+    from .url_scope_timing import _hoist_fn_scope
+
+    root_fn = _hoist_fn_scope(target_root.scope)
+    stack = [mut.rhs_node for mut in mutations if _is_evaluable_mutation(mut)]
+    seen_ids: set[int] = set()
+    needed: list = []
+    state = (seen_ids, needed, stack)
+    while stack:
+        node = stack.pop()
+        if node is None:
+            continue
+        if node.type == "identifier":
+            _enqueue_snapshot_ident(ctx, node, target_root, root_fn, state)
+            continue
+        stack.extend(node.named_children)
+    return needed
+
+
+def _eval_destructured_snapshot(env: _TimelineEnv, paths: list[str], bound) -> None:
+    from .core import _unwrap_expr_wrappers
+
+    val = _unwrap_expr_wrappers(bound.value_node)
+    src_bound = env.ctx._resolve_binding(val) if val is not None and val.type == "identifier" else None
+    if src_bound is not None and src_bound.root_binding() is env.target_root:
+        snap_paths = list(paths)
+    else:
+        resolved = env.ctx.eval_expr_all(bound.value_node, allow_href=False, snapshot=True)
+        snap_paths = _dedup_cap(
+            [posixpath.normpath(posixpath.join(env.base_dir, spec)) for _, spec in resolved]
+        )
+    vals = snap_paths if bound.prop_name == "pathname" else [f"file://{p}" for p in snap_paths]
+    env.snap_cache[id(bound)] = _dedup_cap(vals)
+
+
+def _eval_snapshot_event(env: _TimelineEnv, paths: list[str], bound) -> None:
+    if bound.kind == "destructured_prop":
+        _eval_destructured_snapshot(env, paths, bound)
+        return
+    states: list[str | None] = list(paths) if paths else [None]
+    out = [
+        val
+        for sp in states
+        for val in _StringExprEvaluator(env, sp, bound.decl_byte).eval_all(bound.value_node)
+    ]
+    env.snap_cache[id(bound)] = _dedup_cap(out)
+
+
+def _step_paths_with_mutation(env: _TimelineEnv, paths: list[str], mut: UrlMutation) -> list[str]:
     if not _is_evaluable_mutation(mut):
         return list(paths) if mut.conditional else []
     next_paths: list[str] = []
     for cur_path in paths:
-        evaluator = _StringExprEvaluator(
-            core,
-            base_dir,
-            cur_path,
-            target_root,
-            ctx,
-            initial_spec=initial_spec,
-            eval_byte=mut.byte_pos,
-        )
-        for rhs_val in evaluator.eval_all(mut.rhs_node, depth):
+        evaluator = _StringExprEvaluator(env, cur_path, mut.byte_pos)
+        for rhs_val in evaluator.eval_all(mut.rhs_node):
             updated = _normalize_mutated_path(mut.prop, mut.op, cur_path, rhs_val)
             if updated is not None:
                 next_paths.append(updated)
@@ -480,30 +429,49 @@ def _step_paths_with_mutation(
     return _dedup_cap(combined)
 
 
-def _evaluate_url_paths_before(
-    core,
+def _sweep_url_timeline(
+    env: _TimelineEnv, initial_spec: str, mutations: list[UrlMutation]
+) -> tuple[list[int], list[tuple[str, ...]]]:
+    initial_pathname = posixpath.normpath(posixpath.join(env.base_dir, initial_spec))
+    needed_snaps = _collect_needed_snapshots(env.ctx, mutations, env.target_root)
+    events: list[tuple[int, int, object]] = [(snap.decl_byte, 0, snap) for snap in needed_snaps]
+    events.extend((mut.byte_pos, 1, mut) for mut in mutations)
+    events.sort(key=lambda item: (item[0], item[1]))
+    paths: list[str] = [initial_pathname]
+    mut_bytes: list[int] = []
+    states: list[tuple[str, ...]] = [(initial_pathname,)]
+    for byte_pos, kind, payload in events:
+        if kind == 0:
+            _eval_snapshot_event(env, paths, payload)
+            continue
+        paths = _step_paths_with_mutation(env, paths, payload)
+        mut_bytes.append(byte_pos)
+        states.append(tuple(paths))
+        if not paths:
+            break
+    return mut_bytes, states
+
+
+def _build_url_timeline(
+    ctx,
+    target_root,
     initial_spec: str,
     mutations: list[UrlMutation],
-    target_root,
-    read_byte: int,
-    ctx,
-    *,
-    base_dir: str | None = None,
-    depth: int = 0,
-) -> list[str]:
-    if depth > _MAX_STR_EVAL_DEPTH:
-        return []
-    bdir = base_dir if base_dir is not None else _file_base_dir(str(core.file_path))
-    initial_pathname = posixpath.normpath(posixpath.join(bdir, initial_spec))
-    prior = sorted((m for m in mutations if m.byte_pos < read_byte), key=lambda m: m.byte_pos)
-    paths: list[str] = [initial_pathname]
-    for mut in prior:
-        paths = _step_paths_with_mutation(
-            core, bdir, paths, mut, target_root, ctx, initial_spec=initial_spec, depth=depth
-        )
-        if not paths:
-            return []
-    return paths
+    base_dir: str,
+) -> tuple[list[int], list[tuple[str, ...]]]:
+    cache_key = (id(target_root), initial_spec)
+    if (cached := ctx._timeline_cache.get(cache_key)) is not None:
+        return cached
+    if cache_key in ctx._timeline_in_progress:
+        return [], [()]
+    ctx._timeline_in_progress.add(cache_key)
+    try:
+        env = _TimelineEnv(core=ctx._core, base_dir=base_dir, target_root=target_root, ctx=ctx)
+        timeline = _sweep_url_timeline(env, initial_spec, mutations)
+    finally:
+        ctx._timeline_in_progress.discard(cache_key)
+    ctx._timeline_cache[cache_key] = timeline
+    return timeline
 
 
 def evaluate_mutated_url_specs(
@@ -517,10 +485,9 @@ def evaluate_mutated_url_specs(
     """Fold straight-line URL mutations prior to ``read_byte`` into module specifiers."""
     base_dir = _file_base_dir(str(core.file_path))
     initial_pathname = posixpath.normpath(posixpath.join(base_dir, initial_spec))
-    paths = _evaluate_url_paths_before(
-        core, initial_spec, mutations, target_root, read_byte, ctx, base_dir=base_dir
-    )
-    return _paths_to_specs(paths, base_dir, initial_pathname, initial_spec)
+    mut_bytes, states = _build_url_timeline(ctx, target_root, initial_spec, mutations, base_dir)
+    idx = bisect_left(mut_bytes, read_byte)
+    return _paths_to_specs(list(states[idx]), base_dir, initial_pathname, initial_spec)
 
 
 def evaluate_mutated_url_specs_range(
@@ -534,16 +501,7 @@ def evaluate_mutated_url_specs_range(
     """Collect reachable URL specifiers across states from ``start_byte`` onward."""
     base_dir = _file_base_dir(str(core.file_path))
     initial_pathname = posixpath.normpath(posixpath.join(base_dir, initial_spec))
-    paths = _evaluate_url_paths_before(
-        core, initial_spec, mutations, target_root, start_byte, ctx, base_dir=base_dir
-    )
-    all_paths: list[str] = list(paths)
-    after = sorted((m for m in mutations if m.byte_pos >= start_byte), key=lambda m: m.byte_pos)
-    for mut in after:
-        if not paths:
-            break
-        paths = _step_paths_with_mutation(
-            core, base_dir, paths, mut, target_root, ctx, initial_spec=initial_spec
-        )
-        all_paths.extend(paths)
+    mut_bytes, states = _build_url_timeline(ctx, target_root, initial_spec, mutations, base_dir)
+    idx = bisect_left(mut_bytes, start_byte)
+    all_paths = [p for st in states[idx:] for p in st]
     return _paths_to_specs(_dedup_cap(all_paths), base_dir, initial_pathname, initial_spec)

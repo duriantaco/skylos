@@ -1487,12 +1487,47 @@ class TypeScriptCore:
         return self._get_require_provenance().is_shadowed_require(ident_node)
 
     def _is_live_require_callee(self, ident_node) -> bool:
-        if ident_node is None or ident_node.type != "identifier":
+        return self._live_require_call_info(ident_node)[0]
+
+    def _live_require_call_info(self, fn_node) -> tuple[bool, str | None]:
+        return self._get_require_provenance().live_require_call_info(self, fn_node)
+
+    def _try_record_require_call(
+        self, call_node, fn_node, first_arg, line: int
+    ) -> bool:
+        is_live, base_dir = self._live_require_call_info(fn_node)
+        if not is_live:
             return False
-        prov = self._get_require_provenance()
-        if self._get_text(ident_node) == "require":
-            return not prov.is_shadowed_require(ident_node)
-        return prov.is_proven_loader(self, ident_node)
+        from .require_provenance_base import rebase_relative_specifier
+
+        literal = first_arg.type == "string"
+        found = self._string_sources_from_node(first_arg)
+        for source_path in found:
+            rebased = rebase_relative_specifier(source_path, base_dir)
+            self._append_raw_import(
+                rebased,
+                line,
+                consume_all_exports=True,
+                call_node=call_node if literal else None,
+                import_kind="require",
+            )
+        if not found:
+            self._append_pattern_import(first_arg, line)
+        return True
+
+    def _record_require_member_call(
+        self, object_node, property_name: str, arguments_node, line: int
+    ) -> None:
+        if property_name == "context":
+            self._append_context_import(arguments_node, line)
+            return
+        from .require_provenance_base import rebase_relative_specifier
+
+        _, base_dir = self._live_require_call_info(object_node)
+        first_arg = first_call_argument(arguments_node)
+        for source_path in self._resolve_call_sources(first_arg):
+            rebased = rebase_relative_specifier(source_path, base_dir)
+            self._append_raw_import(rebased, line, consume_all_exports=True)
 
     def _record_dead_branch_import_ref(
         self, node, import_bindings: set[str]
@@ -3972,7 +4007,11 @@ class TypeScriptCore:
                     )
                     for _kind, spec in url_ctx.eval_expr_all(worker_arg, snapshot=True):
                         self._append_worker_url_import(spec, node.start_point[0] + 1)
-                elif node.id not in url_ctx.invalidated_new_expr_ids:
+                elif (
+                    node.id not in url_ctx.invalidated_new_expr_ids
+                    and node.id
+                    not in self._get_require_provenance().create_require_base_url_ids
+                ):
                     url_source = self._new_url_import_source(node)
                     if url_source:
                         self._append_worker_url_import(
@@ -4066,22 +4105,7 @@ class TypeScriptCore:
                         self._append_worker_url_import(spec, line)
                 continue
 
-            if (
-                function_node.type == "identifier"
-                and self._is_live_require_callee(function_node)
-            ):
-                literal = first_arg.type == "string"
-                found = self._string_sources_from_node(first_arg)
-                for source_path in found:
-                    self._append_raw_import(
-                        source_path,
-                        line,
-                        consume_all_exports=True,
-                        call_node=node if literal else None,
-                        import_kind="require",
-                    )
-                if not found:
-                    self._append_pattern_import(first_arg, line)
+            if self._try_record_require_call(node, function_node, first_arg, line):
                 continue
 
             if function_node.type != "member_expression":
@@ -4099,11 +4123,9 @@ class TypeScriptCore:
                 and property_name in {"context", "resolve"}
                 and self._is_live_require_callee(object_node)
             ):
-                if property_name == "context":
-                    self._append_context_import(arguments_node, line)
-                    continue
-                for source_path in self._resolve_call_sources(first_arg):
-                    self._append_raw_import(source_path, line, consume_all_exports=True)
+                self._record_require_member_call(
+                    object_node, property_name, arguments_node, line
+                )
                 continue
 
             if object_node.type != "meta_property":

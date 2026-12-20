@@ -6,6 +6,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from skylos.core.js_ast import (
+    call_arguments,
     is_type_only,
     iter_import_clause_bindings,
     string_literal_value,
@@ -79,6 +80,7 @@ class BindingInfo:
     reassigned: bool = False
     reassigned_rhs: list[object | None] = field(default_factory=list)
     exported: bool = False
+    prop_mutated: bool = False
 
 
 def resolve_scope_name(scope: _LexScope | None, name: str) -> BindingKey | None:
@@ -223,6 +225,7 @@ class RequireScopeCollector:
         self.fn_owner_key: dict[int, BindingKey] = {}
         self.nodes: list = []
         self.reads_by_key: dict[BindingKey, list] = defaultdict(list)
+        self.direct_module_cr_mutated: bool = False
 
     def _new_scope(self, parent: _LexScope | None, *, is_function: bool, node_id: int) -> _LexScope:
         scope = _LexScope(self.next_id, parent, is_function)
@@ -437,6 +440,88 @@ class RequireScopeCollector:
                 info.reassigned = True
                 info.reassigned_rhs.append(rhs if target.type == "identifier" else None)
 
+    def _mark_obj_cr_mutated(self, obj_expr) -> None:
+        obj = unwrap_expr(obj_expr)
+        if obj is None:
+            return
+        if obj.type == "identifier":
+            key = resolve_scope_name(self.node_scopes.get(obj.id), self.core._get_text(obj))
+            if key is not None and (info := self.bindings.get(key)) is not None:
+                info.prop_mutated = True
+            return
+        if obj.type == "call_expression":
+            args = call_arguments(obj.child_by_field_name("arguments"))
+            if len(args) == 1 and string_literal_value(self.core.source, unwrap_expr(args[0])) in _NODE_MODULE_SPECS:
+                self.direct_module_cr_mutated = True
+
+    def _record_member_cr_mutation(self, target) -> None:
+        expr = unwrap_expr(target)
+        if expr is None or expr.type not in {"member_expression", "subscript_expression"}:
+            return
+        prop = static_prop(self.core, expr)
+        if prop is None or prop == "createRequire":
+            self._mark_obj_cr_mutated(expr.child_by_field_name("object"))
+
+    def _obj_prop_excludes_cr(self, child) -> bool:
+        if child.type == "shorthand_property_identifier":
+            return self.core._get_text(child) != "createRequire"
+        if child.type not in {"pair", "method_definition"}:
+            return False
+        key_node = child.child_by_field_name("key" if child.type == "pair" else "name")
+        if key_node is None:
+            return False
+        if key_node.type == "property_identifier":
+            kname = self.core._get_text(key_node)
+        else:
+            kname = self.core._static_string_literal(key_node)
+        return kname is not None and kname != "createRequire"
+
+    def _obj_literal_excludes_cr(self, obj) -> bool:
+        if obj is None or obj.type != "object":
+            return False
+        return all(self._obj_prop_excludes_cr(child) for child in obj.named_children)
+
+    def _call_owner_pair(self, call_node) -> tuple[str, str] | None:
+        fn = unwrap_expr(call_node.child_by_field_name("function"))
+        if fn is None or fn.type != "member_expression":
+            return None
+        owner = unwrap_expr(fn.child_by_field_name("object"))
+        prop = fn.child_by_field_name("property")
+        if owner is None or prop is None or owner.type != "identifier":
+            return None
+        return self.core._get_text(owner), self.core._get_text(prop)
+
+    def _record_call_cr_mutation(self, call_node) -> None:
+        pair = self._call_owner_pair(call_node)
+        if pair is None:
+            return
+        args = call_arguments(call_node.child_by_field_name("arguments"))
+        if len(args) < 2:
+            return
+        if pair in {
+            ("Object", "defineProperty"),
+            ("Reflect", "set"),
+            ("Reflect", "defineProperty"),
+            ("Reflect", "deleteProperty"),
+        }:
+            key_str = self.core._static_string_literal(unwrap_expr(args[1]))
+            if key_str is None or key_str == "createRequire":
+                self._mark_obj_cr_mutated(args[0])
+        elif pair in {("Object", "assign"), ("Object", "defineProperties")}:
+            if not (len(args) == 2 and self._obj_literal_excludes_cr(unwrap_expr(args[1]))):
+                self._mark_obj_cr_mutated(args[0])
+
+    def _record_prop_mutation(self, node) -> None:
+        ntype = node.type
+        if ntype in {"assignment_expression", "augmented_assignment_expression"}:
+            self._record_member_cr_mutation(node.child_by_field_name("left"))
+        elif ntype == "unary_expression":
+            op = node.child_by_field_name("operator")
+            if op is not None and self.core._get_text(op) == "delete":
+                self._record_member_cr_mutation(node.child_by_field_name("argument"))
+        elif ntype == "call_expression":
+            self._record_call_cr_mutation(node)
+
     def _scan_reads_and_writes(self) -> None:
         from .core import _pattern_bound_identifiers
         from .core_scopes import _reassignment_target
@@ -444,6 +529,7 @@ class RequireScopeCollector:
         for node in self.nodes:
             if self.core._in_dead_branch(node):
                 continue
+            self._record_prop_mutation(node)
             if (target := _reassignment_target(node)) is not None:
                 self._record_reassignment(node, target, _pattern_bound_identifiers)
             if node.type in {"identifier", "shorthand_property_identifier"} and is_ident_read(node):

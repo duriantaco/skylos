@@ -29,6 +29,7 @@ from .ts_private_graph import (
     _member_prop_name,
     _private_member_names_of_class,
     _unwrap_expr,
+    anon_class_name,
     propagate_graph_values,
 )
 
@@ -111,7 +112,7 @@ class _LexicalIndexBuilder:
     def _register_class_ref(self, cls_node, cls_name: str, outer: _LexScope) -> ClassRef:
         if (existing := self.class_ref_by_node.get(cls_node.id)) is not None:
             return existing
-        cls_ref: ClassRef = ("local", cls_node.start_byte, cls_node.end_byte, cls_name)
+        cls_ref: ClassRef = ("local", cls_node.start_byte, cls_node.end_byte, cls_name or anon_class_name(cls_node))
         self.class_ref_by_node[cls_node.id] = cls_ref
         self.class_nodes[cls_ref] = (cls_node, outer)
         self.local_classes.add(cls_ref)
@@ -263,7 +264,7 @@ class _LexicalIndexBuilder:
             return
         if value is not None and value.type in _CLASS_NODES:
             inner = value.child_by_field_name("name")
-            cls_name = _text(inner, self.source) if inner is not None else var_name
+            cls_name = _text(inner, self.source) if inner is not None else anon_class_name(value)
             self._bind_class(target, var_name, self._register_class_ref(value, cls_name, scope))
             return
         key = target.bindings.setdefault(var_name, (target.scope_id, var_name))

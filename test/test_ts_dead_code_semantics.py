@@ -132,6 +132,7 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
             "src/cond_a.ts": "export function condAFn() { return 12; }\n",
             "src/cond_b.ts": "export function condBFn() { return 13; }\n",
             "src/loop_orig.ts": "export function loopLive() { return 14; }\n",
+            "src/rep_snap.ts": "export function repSnapFn() { return 15; }\n",
             "src/orphan.ts": "export function orphanFn() { return 0; }\n",
             "src/main.ts": (
                 'import { readFileSync } from "node:fs";\n'
@@ -181,7 +182,10 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
                 'const loopUrl = new URL("./loop_orig.js", import.meta.url);\n'
                 "const loopImp = import(loopUrl);\n"
                 'for (const p of ["/a", "/b"]) { loopUrl.pathname = p; }\n'
-                "console.log(new LegacyApi().run(), h(2), assetData, worker, lazy, lazy2, lazy3, lazyDeep, lazyQ, lazySp, lazySnap, lazyDir, mutImp, restImp, clsImp, condImp, loopImp);\n"
+                'const repUrl = new URL("./rep_snap.js", import.meta.url);\n'
+                + "".join(f"const rs{i} = repUrl.pathname; repUrl.pathname = rs{i};\n" for i in range(15))
+                + "const repImp = import(repUrl);\n"
+                "console.log(new LegacyApi().run(), h(2), assetData, worker, lazy, lazy2, lazy3, lazyDeep, lazyQ, lazySp, lazySnap, lazyDir, mutImp, restImp, clsImp, condImp, loopImp, repImp);\n"
             ),
         },
     )
@@ -215,6 +219,8 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
     assert "condAFn" not in _dead_anywhere(res, "cond_a.ts") and "condBFn" not in _dead_anywhere(res, "cond_b.ts")
     assert "loop_orig.ts" not in _unused_files(res)
     assert "loopLive" not in _dead_anywhere(res, "loop_orig.ts")
+    assert "rep_snap.ts" not in _unused_files(res)
+    assert "repSnapFn" not in _dead_anywhere(res, "rep_snap.ts")
     assert "orphan.ts" in _unused_files(res)
 
 
@@ -398,3 +404,47 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
     pub_res = _scan(pub_pkg)
     assert "PubAPI.pubGo" not in _dead_anywhere(pub_res, "pub.ts")
     assert "internalDead" in _in(pub_res, "unused_functions", "pub.ts")
+
+    cr_pkg = tmp_path / "cr_provenance"
+    _project(
+        cr_pkg,
+        {
+            "src/index.mjs": (
+                'import { createRequire } from "node:module";\n'
+                + "".join(f"const loader{i} = createRequire(import.meta.url);\n" for i in range(16))
+                + 'const subReq = createRequire(new URL("./sub/anchor.cjs", import.meta.url));\n'
+                + 'const lastReq = createRequire(import.meta.url);\n'
+                + 'console.log(loader0, subReq("./target.cjs").subPing(), lastReq("./after16.cjs").liveAfter16());\n'
+            ),
+            "src/target.cjs": "exports.rootPing = function rootPing() { return 0; };\n",
+            "src/sub/target.cjs": "exports.subPing = function subPing() { return 1; };\n",
+            "src/after16.cjs": "exports.liveAfter16 = function liveAfter16() { return 2; };\n",
+        },
+        package={"name": "cr-prov", "private": True, "type": "module", "main": "./src/index.mjs"},
+    )
+    cr_res = _scan(cr_pkg)
+    cr_unused = {
+        str(Path(x["file"]).resolve().relative_to(cr_pkg.resolve()))
+        for x in cr_res.get("unused_files", ())
+    }
+    assert "src/sub/target.cjs" not in cr_unused
+    assert "src/target.cjs" in cr_unused
+    assert "src/after16.cjs" not in cr_unused
+
+    cr_mut = tmp_path / "cr_mutated"
+    _project(
+        cr_mut,
+        {
+            "src/index.cjs": (
+                'const mod = require("node:module");\n'
+                "mod.createRequire = () => () => ({ mutDead() { return 7; } });\n"
+                'const load = mod.createRequire(__filename);\n'
+                'console.log(load("./mut_dead.cjs").mutDead());\n'
+            ),
+            "src/mut_dead.cjs": "function mutDead() { return 1; }\nexports.mutDead = mutDead;\n",
+        },
+        package={"name": "cr-mut", "private": True, "main": "./src/index.cjs"},
+    )
+    cr_mut_res = _scan(cr_mut)
+    assert "mut_dead.cjs" in _unused_files(cr_mut_res)
+    assert "mutDead" in _dead_anywhere(cr_mut_res, "mut_dead.cjs")

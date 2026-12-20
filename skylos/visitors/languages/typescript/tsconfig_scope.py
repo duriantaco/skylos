@@ -6,8 +6,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-_MAX_EXTENDS_DEPTH = 128
-_MAX_EXTENDS_FILES = 256
+_MAX_EXTENDS_DEPTH = 512
+_MAX_EXTENDS_FILES = 1024
 _MAX_TSCONFIG_BYTES = 10_000_000
 _CACHE_MAX_SIZE = 4096
 _SCOPE_OPTION_KEYS = ("moduleDetection", "module", "jsx")
@@ -41,6 +41,15 @@ class _TsConfigWalkState:
     memo: dict[str, dict] = field(default_factory=dict)
     recorded: set[str] = field(default_factory=set)
     fingerprints: list = field(default_factory=list)
+
+
+@dataclass
+class _TsConfigFrame:
+    real: str
+    depth: int
+    base_dir: str
+    resolved: dict[str, str]
+    pending_parents: list[str]
 
 
 class _TsConfigResolver:
@@ -88,82 +97,105 @@ class _TsConfigResolver:
         return resolved
 
     @classmethod
-    def _merge_extends(
-        cls,
-        parents: list[str],
-        base_dir: str,
-        depth: int,
-        state: _TsConfigWalkState,
-    ) -> tuple[dict[str, str], bool]:
-        from .resolve import _resolve_extends_path
-
-        merged: dict[str, str] = {}
-        for parent_spec in reversed(parents):
-            parent_path = _resolve_extends_path(base_dir, parent_spec)
-            if parent_path is None:
-                state.fingerprints.append((base_dir, parent_spec, None))
-                continue
-            parent_opts, parent_trunc = cls._merge_chain(parent_path, depth + 1, state)
-            for key, value in parent_opts.items():
-                merged.setdefault(key, value)
-            if len(merged) == len(_SCOPE_OPTION_KEYS):
-                return merged, False
-            if parent_trunc:
-                return merged, True
-        return merged, False
-
-    @classmethod
-    def _merge_parents(
-        cls, data: dict, tsconfig_path: str, depth: int, state: _TsConfigWalkState
-    ) -> tuple[dict[str, str], bool]:
-        parents = cls._extends_parents(data)
-        if not parents:
-            return {}, False
-        if depth >= _MAX_EXTENDS_DEPTH:
-            return {}, True
-        return cls._merge_extends(parents, os.path.dirname(tsconfig_path), depth, state)
-
-    @classmethod
-    def _merge_active_config(
-        cls, tsconfig_path: str, real: str, depth: int, state: _TsConfigWalkState
-    ) -> tuple[dict[str, str], bool]:
+    def _load_unchecked_config(
+        cls, tsconfig_path: str, real: str, state: _TsConfigWalkState
+    ) -> tuple[dict | None, bool]:
         data, fingerprint, load_truncated = cls._load(tsconfig_path)
         if real not in state.recorded:
             state.recorded.add(real)
             state.fingerprints.append(fingerprint)
         if load_truncated:
-            return {}, True
-        if not data:
-            state.memo[real] = {}
-            return {}, False
-        resolved = cls._own_scope_options(data)
-        if len(resolved) == len(_SCOPE_OPTION_KEYS):
+            return None, True
+        return data, False
+
+    @classmethod
+    def _enter_config(
+        cls, tsconfig_path: str, depth: int, state: _TsConfigWalkState
+    ) -> tuple[_TsConfigFrame | None, dict[str, str], bool]:
+        real = os.path.realpath(tsconfig_path)
+        if real in state.active or len(state.fingerprints) >= _MAX_EXTENDS_FILES:
+            return None, {}, True
+        if real in state.memo:
+            return None, state.memo[real], False
+        data, load_truncated = cls._load_unchecked_config(tsconfig_path, real, state)
+        if load_truncated:
+            return None, {}, True
+        resolved = cls._own_scope_options(data) if data else {}
+        parents = cls._extends_parents(data) if data else []
+        if not parents or len(resolved) == len(_SCOPE_OPTION_KEYS):
             state.memo[real] = resolved
-            return resolved, False
-        parent_opts, parent_trunc = cls._merge_parents(data, tsconfig_path, depth, state)
-        for key, value in parent_opts.items():
-            resolved.setdefault(key, value)
-        truncated = parent_trunc and len(resolved) < len(_SCOPE_OPTION_KEYS)
-        if not truncated:
-            state.memo[real] = resolved
-        return resolved, truncated
+            return None, resolved, False
+        if depth >= _MAX_EXTENDS_DEPTH:
+            return None, resolved, True
+        state.active.add(real)
+        frame = _TsConfigFrame(
+            real=real,
+            depth=depth,
+            base_dir=os.path.dirname(tsconfig_path),
+            resolved=resolved,
+            pending_parents=list(parents),
+        )
+        return frame, {}, False
+
+    @staticmethod
+    def _deliver_result(
+        stack: list[_TsConfigFrame],
+        state: _TsConfigWalkState,
+        opts: dict[str, str],
+        truncated: bool,
+    ) -> tuple[dict[str, str], bool]:
+        while stack:
+            parent = stack[-1]
+            for key, value in opts.items():
+                parent.resolved.setdefault(key, value)
+            if len(parent.resolved) == len(_SCOPE_OPTION_KEYS):
+                stack.pop()
+                state.active.discard(parent.real)
+                state.memo[parent.real] = parent.resolved
+                opts, truncated = parent.resolved, False
+            elif truncated:
+                stack.pop()
+                state.active.discard(parent.real)
+                opts, truncated = parent.resolved, True
+            else:
+                return {}, False
+        return opts, truncated
 
     @classmethod
     def _merge_chain(
-        cls, tsconfig_path: str, depth: int, state: _TsConfigWalkState
+        cls, tsconfig_path: str, state: _TsConfigWalkState
     ) -> tuple[dict[str, str], bool]:
-        real = os.path.realpath(tsconfig_path)
-        if real in state.active:
-            return {}, True
-        if real in state.memo:
-            return state.memo[real], False
-        if len(state.fingerprints) >= _MAX_EXTENDS_FILES:
-            return {}, True
-        state.active.add(real)
-        try:
-            return cls._merge_active_config(tsconfig_path, real, depth, state)
-        finally:
-            state.active.discard(real)
+        from .resolve import _resolve_extends_path
+
+        frame, opts, truncated = cls._enter_config(tsconfig_path, 0, state)
+        if frame is None:
+            return opts, truncated
+        stack: list[_TsConfigFrame] = [frame]
+        while stack:
+            top = stack[-1]
+            if not top.pending_parents:
+                stack.pop()
+                state.active.discard(top.real)
+                state.memo[top.real] = top.resolved
+                opts, truncated = cls._deliver_result(stack, state, top.resolved, False)
+                continue
+            parent_spec = top.pending_parents.pop()
+            parent_path = _resolve_extends_path(top.base_dir, parent_spec)
+            if parent_path is None:
+                state.fingerprints.append((top.base_dir, parent_spec, None))
+                if len(state.fingerprints) >= _MAX_EXTENDS_FILES:
+                    opts, truncated = cls._deliver_result(stack, state, {}, True)
+                continue
+            child_frame, child_opts, child_trunc = cls._enter_config(
+                parent_path, top.depth + 1, state
+            )
+            if child_frame is not None:
+                stack.append(child_frame)
+            else:
+                opts, truncated = cls._deliver_result(
+                    stack, state, child_opts, child_trunc
+                )
+        return opts, truncated
 
     @staticmethod
     def _norm_opt(opts: dict, key: str) -> str:
@@ -175,7 +207,7 @@ class _TsConfigResolver:
         if not tsconfig_path:
             return ("", "", ""), ()
         state = _TsConfigWalkState()
-        opts, truncated = cls._merge_chain(tsconfig_path, 0, state)
+        opts, truncated = cls._merge_chain(tsconfig_path, state)
         fingerprints = tuple(state.fingerprints)
         if truncated:
             resolved_md = opts.get("moduleDetection", "")

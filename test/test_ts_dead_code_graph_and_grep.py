@@ -148,6 +148,18 @@ def test_ts_private_method_identity_receivers_and_dead_branches(tmp_path: Path):
             "export class ExportedSub extends LocalBase {}\n"
         ),
     )
+    _w(
+        tmp_path,
+        "src/anon_sub.ts",
+        (
+            "class AnonBase {\n"
+            "  private tap() { return 6; }\n"
+            "  private fee = 2;\n"
+            "  private idleAnon() { return 0; }\n"
+            "}\n"
+            "export default class extends AnonBase {}\n"
+        ),
+    )
     _w(tmp_path, "src/same_a.ts", "export class Same { private ping() { return 1; } }\n")
     _w(tmp_path, "src/same_b.ts", "export class Same { private ping() { return 2; } }\n")
     _w(tmp_path, "src/other.ts", "export function callProp(obj: { deadSecret: () => number }) { return obj.deadSecret(); }\n")
@@ -159,18 +171,20 @@ def test_ts_private_method_identity_receivers_and_dead_branches(tmp_path: Path):
         'import AliasBox from "./defbox";\n'
         'import Bag from "./wallet_barrel";\n'
         'import { ExportedSub } from "./local_sub";\n'
+        'import AnonSub from "./anon_sub";\n'
         'import { Same as SameA } from "./same_a";\n'
         'import { Same as SameB } from "./same_b";\n'
         'import { callProp } from "./other";\n'
         "const db = new AliasBox();\n"
         "const bag = new Bag();\n"
         "const esub = new ExportedSub();\n"
+        "const asub = new AnonSub();\n"
         "const sa = new SameA();\n"
         "const sb = new SameB();\n"
         "console.log(new Service().run(), new Calc().run(), new Helper().square(), new Solo().run(), "
         "new Alias().run(), new SubBase().run(new SubChild()), new Unrel().run(), otherScope(), "
         "new Reassign().run(), db['pick']() + db['val'], bag['debit']() + bag['amount'], "
-        "esub['charge']() + esub['bonus'], sa['ping'](), sb, runPub(), callProp({ deadSecret: () => 0 }));\n",
+        "esub['charge']() + esub['bonus'], asub['tap']() + asub['fee'], sa['ping'](), sb, runPub(), callProp({ deadSecret: () => 0 }));\n",
     )
     res = _scan(tmp_path, conf=0)
     fns = _names(res, "unused_functions")
@@ -183,6 +197,7 @@ def test_ts_private_method_identity_receivers_and_dead_branches(tmp_path: Path):
         "DefBox.spare",
         "Wallet.idle",
         "LocalBase.unusedBase",
+        "AnonBase.idleAnon",
         "PubControl.deadPub",
     } <= set(fns)
     assert not {
@@ -194,8 +209,9 @@ def test_ts_private_method_identity_receivers_and_dead_branches(tmp_path: Path):
         "DefBox.pick",
         "Wallet.debit",
         "LocalBase.charge",
+        "AnonBase.tap",
     } & _all_dead(res)
-    assert not {"SubBase.#val", "Reassign.val", "DefBox.val", "Wallet.amount", "LocalBase.bonus"} & _all_dead(res)
+    assert not {"SubBase.#val", "Reassign.val", "DefBox.val", "Wallet.amount", "LocalBase.bonus", "AnonBase.fee"} & _all_dead(res)
     assert _find_item(res, "unused_functions", "Same.ping", "same_a.ts") is None
     same_b_dead = _find_item(res, "unused_functions", "Same.ping", "same_b.ts")
     assert same_b_dead is not None and same_b_dead["confidence"] == 100
@@ -333,6 +349,18 @@ def test_demoted_class_methods_and_computed_calls_on_escaping_instances(tmp_path
         assert "Meter.inc" not in _all_dead(res), label
         assert "Unrelated.deadOther" in _names(res, "unused_functions"), label
 
+    for neg_label, neg_consumer in (
+        ("wrong_prop", 'function use(k: "inc") { const o = make(); const table = { f: o[k], g: () => 1 }; return table.g(); }\nconsole.log(use("inc"));\n'),
+        ("zero_arg_map", 'function use(k: "inc") { const o = make(); return [o[k]].map(() => 1); }\nconsole.log(use("inc"));\n'),
+        ("uncalled_default", 'function use(k: "inc") { const o = make(); function invoke(f = o[k]) { return f(); } return 0; }\nconsole.log(use("inc"));\n'),
+    ):
+        nproj = tmp_path / f"dyn_neg_{neg_label}"
+        _w(nproj, "package.json", {"name": f"dyn-neg-{neg_label}", "private": True, "main": "./src/index.ts"})
+        _w(nproj, "src/meter.ts", "export class Meter { inc() { return 7; } }\nexport function make() { return new Meter(); }\n")
+        _w(nproj, "src/index.ts", 'import { make } from "./meter";\n' + neg_consumer)
+        nres = _scan(nproj, conf=0, grep_verify=True)
+        assert "Meter.inc" in _names(nres, "unused_functions"), neg_label
+
 
 def _find_item(res: dict, category: str, full_name: str, suffix: str) -> dict | None:
     for item in res.get(category, ()):
@@ -442,6 +470,11 @@ def test_grep_ts_js_extensions_tsx_cache_and_cts_zombies(tmp_path: Path):
         "src/notes.tsx",
         'import { LiveWidget } from "./w";\nexport const doc2 = "<Widget />";\nexport const Page = () => <div>{/* <Widget /> */}<LiveWidget /></div>;\n',
     )
+    shadow_notes = _w(
+        tmp_path,
+        "src/shadow_notes.tsx",
+        'import { LiveWidget } from "./w";\nexport const ShadowPage = (LiveWidget: any) => <LiveWidget />;\n',
+    )
     assert multi_strategy_search(
         {"name": "Widget", "simple_name": "Widget", "type": "function", "file": str(widget), "line": 1},
         str(tmp_path),
@@ -451,7 +484,8 @@ def test_grep_ts_js_extensions_tsx_cache_and_cts_zombies(tmp_path: Path):
         str(tmp_path),
     )
     assert "ts_jsx_usage" in live_hits and "ts_imports" in live_hits
-    assert any(Path(line.split(":", 1)[0]).resolve() == notes.resolve() for line in live_hits["ts_jsx_usage"])
+    jsx_files = {Path(line.split(":", 1)[0]).resolve() for line in live_hits["ts_jsx_usage"]}
+    assert notes.resolve() in jsx_files and shadow_notes.resolve() not in jsx_files
 
     croot = tmp_path / "cache_case"
     ca = _w(croot, "a.js", "function boot() { return 1; }\n")

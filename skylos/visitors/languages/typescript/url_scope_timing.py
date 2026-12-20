@@ -4,10 +4,88 @@ from __future__ import annotations
 
 import os
 import posixpath
+import re
 from collections import defaultdict
 from pathlib import Path
 
 from .require_provenance_ast import enclosing_direct_call, is_ident_read
+
+_SIMPLE_REGEX_FLAGS = frozenset({"g", "i", "m", "s", "u"})
+
+
+def parse_int_literal(core, node) -> int | None:
+    from .core import _unwrap_expr_wrappers
+
+    expr = _unwrap_expr_wrappers(node)
+    if expr is None:
+        return None
+    sign = 1
+    if expr.type == "unary_expression":
+        op = expr.child_by_field_name("operator")
+        op_text = core._get_text(op) if op is not None else ""
+        if op_text not in {"+", "-"}:
+            return None
+        sign = -1 if op_text == "-" else 1
+        expr = _unwrap_expr_wrappers(expr.child_by_field_name("argument"))
+    if expr is None or expr.type != "number":
+        return None
+    try:
+        return sign * int(core._get_text(expr), 10)
+    except ValueError:
+        return None
+
+
+def _js_regex_flags(flags_text: str) -> tuple[int, int] | None:
+    if any(ch not in _SIMPLE_REGEX_FLAGS for ch in flags_text):
+        return None
+    re_flags = (
+        (re.IGNORECASE if "i" in flags_text else 0)
+        | (re.MULTILINE if "m" in flags_text else 0)
+        | (re.DOTALL if "s" in flags_text else 0)
+    )
+    return re_flags, (0 if "g" in flags_text else 1)
+
+
+def _apply_regex_replace(core, base: str, regex_node, replacement: str) -> str | None:
+    pattern_node = regex_node.child_by_field_name("pattern")
+    if pattern_node is None or "$" in replacement:
+        return None
+    pattern = core._get_text(pattern_node)
+    if any(tok in pattern for tok in ("\\p{", "\\P{", "\\u{")):
+        return None
+    flags_node = regex_node.child_by_field_name("flags")
+    parsed_flags = _js_regex_flags(core._get_text(flags_node) if flags_node is not None else "")
+    if parsed_flags is None:
+        return None
+    re_flags, count = parsed_flags
+    try:
+        return re.sub(pattern, lambda _m: replacement, base, count=count, flags=re_flags)
+    except re.error:
+        return None
+
+
+def apply_replace_method(core, base: str, method: str, args: list, eval_str) -> str | None:
+    repl = eval_str(args[1])
+    if repl is None or "$" in repl:
+        return None
+    if args[0].type == "regex" and method == "replace":
+        return _apply_regex_replace(core, base, args[0], repl)
+    search = eval_str(args[0])
+    if search is None:
+        return None
+    return base.replace(search, repl, 1) if method == "replace" else base.replace(search, repl)
+
+
+def apply_slice_method(core, base: str, method: str, args: list) -> str | None:
+    start = parse_int_literal(core, args[0])
+    end = parse_int_literal(core, args[1]) if len(args) == 2 else None
+    if start is None or (len(args) == 2 and end is None):
+        return None
+    if method == "slice":
+        return base[start:end]
+    s = max(0, start)
+    e = len(base) if end is None else max(0, end)
+    return base[min(s, e) : max(s, e)]
 
 
 def file_base_dir(file_path: str) -> str:

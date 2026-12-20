@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
-from skylos.core.js_ast import call_arguments, node_text, string_literal_value
+from skylos.core.js_ast import call_arguments, node_text
 
-_CONFIG_WRAPPERS = frozenset(
-    {
-        "parenthesized_expression",
-        "as_expression",
-        "satisfies_expression",
-        "type_assertion",
-        "non_null_expression",
-    }
+from .nextjs_config_helpers import (
+    _CONFIG_FN_TYPES,
+    _array_literal_exts,
+    _cfg_array_index,
+    _cfg_prop_key,
+    _cfg_string_literal,
+    _clean_ext_str,
+    _fn_param_names,
+    _fn_return_values,
+    _is_module_exports_target,
+    _member_prop_name,
+    _unwrap_cfg,
 )
-_CONFIG_FN_TYPES = frozenset(
-    {"arrow_function", "function_expression", "function_declaration"}
-)
+
 _ARRAY_MUTATORS = frozenset(
     {"push", "pop", "shift", "unshift", "splice", "reverse", "sort"}
 )
@@ -36,123 +38,14 @@ _MAX_BRANCH_NODES = 2048
 _UNKNOWN = ("unknown", None)
 
 
-def _unwrap_cfg(node):
-    while node is not None and node.type in _CONFIG_WRAPPERS:
-        inner = node.child_by_field_name("expression")
-        if inner is None:
-            inner = next((c for c in node.named_children if c.type != "comment"), None)
-        if inner is None:
-            break
-        node = inner
-    return node
+class _LexEnv:
+    """Lexical environment frame for closure-accurate Next.js config evaluation."""
 
+    __slots__ = ("bindings", "parent")
 
-def _cfg_string_literal(source: bytes, node) -> str | None:
-    expr = _unwrap_cfg(node)
-    if expr is None:
-        return None
-    if expr.type == "string":
-        return string_literal_value(source, expr)
-    if expr.type == "template_string" and not any(
-        c.type == "template_substitution" for c in expr.named_children
-    ):
-        return node_text(source, expr)[1:-1]
-    return None
-
-
-def _cfg_prop_key(source: bytes, key_node) -> str | None:
-    if key_node is None:
-        return None
-    if key_node.type == "computed_property_name":
-        inner = next((c for c in key_node.named_children if c.type != "comment"), None)
-        return _cfg_string_literal(source, inner)
-    if key_node.type in {"property_identifier", "identifier"}:
-        return node_text(source, key_node)
-    return _cfg_string_literal(source, key_node)
-
-
-def _member_prop_name(source: bytes, node) -> tuple[object, str | None]:
-    expr = _unwrap_cfg(node)
-    if expr is None:
-        return None, None
-    if expr.type == "member_expression":
-        prop = expr.child_by_field_name("property")
-        name = node_text(source, prop) if prop is not None else None
-        return _unwrap_cfg(expr.child_by_field_name("object")), name
-    if expr.type == "subscript_expression":
-        return (
-            _unwrap_cfg(expr.child_by_field_name("object")),
-            _cfg_string_literal(source, expr.child_by_field_name("index")),
-        )
-    return None, None
-
-
-def _clean_page_ext(source: bytes, child) -> str | None:
-    literal = _cfg_string_literal(source, child)
-    if literal is None:
-        return None
-    cleaned = literal.strip().lstrip(".")
-    return cleaned if cleaned and not any(ch.isspace() for ch in cleaned) else None
-
-
-def _array_literal_exts(source: bytes, array_node) -> tuple[str, ...] | None:
-    exts: list[str] = []
-    for child in array_node.named_children:
-        if child.type == "comment":
-            continue
-        cleaned = _clean_page_ext(source, child)
-        if cleaned is None:
-            return None
-        exts.append(cleaned)
-    return tuple(exts) or None
-
-
-def _is_module_exports_target(source: bytes, node) -> bool:
-    obj, prop = _member_prop_name(source, node)
-    return (
-        prop == "exports"
-        and obj is not None
-        and obj.type == "identifier"
-        and node_text(source, obj) == "module"
-    )
-
-
-def _fn_return_values(body) -> list:
-    results: list = []
-    stack = list(reversed(body.named_children))
-    while stack:
-        curr = stack.pop()
-        if curr.type in _CONFIG_FN_TYPES:
-            continue
-        if curr.type == "return_statement":
-            val = next((c for c in curr.named_children if c.type != "comment"), None)
-            if val is not None:
-                results.append(val)
-            continue
-        stack.extend(reversed(curr.named_children))
-    return results
-
-
-def _fn_param_names(source: bytes, fn_node) -> list[str]:
-    param = fn_node.child_by_field_name("parameter")
-    if param is not None and param.type == "identifier":
-        return [node_text(source, param)]
-    params = fn_node.child_by_field_name("parameters")
-    if params is None:
-        return []
-    names: list[str] = []
-    for child in params.named_children:
-        if child.type == "comment":
-            continue
-        pat = (
-            child.child_by_field_name("pattern")
-            if child.type in {"required_parameter", "optional_parameter"}
-            else child.child_by_field_name("left")
-            if child.type == "assignment_pattern"
-            else child
-        )
-        names.append(node_text(source, pat) if pat is not None and pat.type == "identifier" else "")
-    return names
+    def __init__(self, bindings: dict[str, tuple], parent: _LexEnv | None = None) -> None:
+        self.bindings = bindings
+        self.parent = parent
 
 
 class _ConfigEvalState:
@@ -162,9 +55,11 @@ class _ConfigEvalState:
         self.source = source
         self.heap: dict[int, dict[str, tuple]] = {0: {}}
         self.arrays: dict[int, tuple[str, ...] | None] = {}
+        self.wraps: dict[int, tuple] = {}
         self._next_id = 1
         self.bindings: dict[str, tuple] = {}
-        self._env_stack: list[dict[str, tuple]] = [self.bindings]
+        self._root_env = _LexEnv(self.bindings)
+        self._env: _LexEnv = self._root_env
         self.module_exports_val: tuple = ("obj", 0)
         self.exports_val: tuple = ("obj", 0)
         self.esm_export: tuple | None = None
@@ -174,28 +69,39 @@ class _ConfigEvalState:
         self._next_id += 1
         if kind == "obj":
             self.heap[item_id] = payload
+        elif kind == "wrap":
+            self.wraps[item_id] = payload
         else:
             self.arrays[item_id] = payload
         return (kind, item_id)
 
     def _lookup(self, name: str) -> tuple:
-        for env in reversed(self._env_stack):
-            if name in env:
-                return env[name]
+        env: _LexEnv | None = self._env
+        while env is not None:
+            if name in env.bindings:
+                return env.bindings[name]
+            env = env.parent
         return self.exports_val if name == "exports" else _UNKNOWN
 
     def _is_bound(self, name: str) -> bool:
-        return any(name in env for env in self._env_stack)
+        env: _LexEnv | None = self._env
+        while env is not None:
+            if name in env.bindings:
+                return True
+            env = env.parent
+        return False
 
     def _assign_var(self, name: str, val: tuple) -> None:
-        for env in reversed(self._env_stack):
-            if name in env:
-                env[name] = val
+        env: _LexEnv | None = self._env
+        while env is not None:
+            if name in env.bindings:
+                env.bindings[name] = val
                 return
+            env = env.parent
         if name == "exports":
             self.exports_val = val
             return
-        self._env_stack[-1][name] = val
+        self._env.bindings[name] = val
 
     def _apply_spread(self, props: dict[str, tuple], spread_val: tuple) -> None:
         kind, payload = spread_val
@@ -268,28 +174,66 @@ class _ConfigEvalState:
         eval_args = [self._eval_expr(a, depth + 1) for a in raw_args]
         if callee_val[0] == "fn":
             return self._call_fn(callee_val[1], eval_args, depth + 1)
-        return ("wrap", tuple(eval_args)) if eval_args else _UNKNOWN
+        return self._alloc("wrap", tuple(eval_args)) if eval_args else _UNKNOWN
+
+    def _eval_literal_or_ident(self, expr) -> tuple | None:
+        kind = expr.type
+        if kind == "array":
+            return self._alloc("arr", _array_literal_exts(self.source, expr))
+        if kind in {"string", "template_string"}:
+            lit = _cfg_string_literal(self.source, expr)
+            return ("str", lit) if lit is not None else _UNKNOWN
+        if kind == "identifier":
+            return self._lookup(node_text(self.source, expr))
+        if kind in _CONFIG_FN_TYPES:
+            return ("fn", (expr, self._env))
+        return None
 
     def _eval_expr(self, node, depth: int = 0) -> tuple:
         expr = _unwrap_cfg(node)
         if expr is None or depth > _MAX_EVAL_DEPTH:
             return _UNKNOWN
+        if (leaf := self._eval_literal_or_ident(expr)) is not None:
+            return leaf
         kind = expr.type
         if kind == "object":
             return self._eval_object(expr, depth)
-        if kind == "array":
-            return self._alloc("arr", _array_literal_exts(self.source, expr))
-        if kind == "identifier":
-            return self._lookup(node_text(self.source, expr))
         if kind in {"member_expression", "subscript_expression"}:
             return self._eval_member(expr, depth)
-        if kind in _CONFIG_FN_TYPES:
-            return ("fn", expr)
         if kind == "call_expression":
             return self._eval_call(expr, depth)
         if kind == "assignment_expression":
             return self._exec_assignment(expr, depth)
         return _UNKNOWN
+
+    def _assign_array_target(self, arr_id: int, left, rhs_val: tuple) -> None:
+        current = self.arrays.get(arr_id)
+        if current is None or left.type != "subscript_expression":
+            self.arrays[arr_id] = None
+            return
+        idx = _cfg_array_index(self.source, left.child_by_field_name("index"))
+        cleaned = _clean_ext_str(rhs_val[1]) if rhs_val[0] == "str" else None
+        if idx is None or cleaned is None or idx > len(current):
+            self.arrays[arr_id] = None
+            return
+        updated = list(current)
+        if idx == len(updated):
+            updated.append(cleaned)
+        else:
+            updated[idx] = cleaned
+        self.arrays[arr_id] = tuple(updated)
+
+    def _assign_member_target(self, left, rhs_val: tuple, depth: int) -> None:
+        obj_node, prop = _member_prop_name(self.source, left)
+        if obj_node is None:
+            return
+        obj_val = self._eval_expr(obj_node, depth + 1)
+        if obj_val[0] == "obj":
+            self.heap[obj_val[1]][prop if prop is not None else "pageExtensions"] = (
+                rhs_val if prop is not None else _UNKNOWN
+            )
+        elif obj_val[0] == "arr":
+            self._assign_array_target(obj_val[1], left, rhs_val)
 
     def _exec_assignment(self, expr, depth: int = 0) -> tuple:
         left = _unwrap_cfg(expr.child_by_field_name("left"))
@@ -303,11 +247,7 @@ class _ConfigEvalState:
         if left.type == "identifier":
             self._assign_var(node_text(self.source, left), rhs_val)
             return rhs_val
-        obj_node, prop = _member_prop_name(self.source, left)
-        if obj_node is not None and (obj_val := self._eval_expr(obj_node, depth + 1))[0] == "obj":
-            self.heap[obj_val[1]][prop if prop is not None else "pageExtensions"] = (
-                rhs_val if prop is not None else _UNKNOWN
-            )
+        self._assign_member_target(left, rhs_val, depth)
         return rhs_val
 
     def _exec_delete(self, expr, depth: int) -> None:
@@ -315,7 +255,13 @@ class _ConfigEvalState:
         if op is None or node_text(self.source, op) != "delete":
             return
         obj_node, prop = _member_prop_name(self.source, expr.child_by_field_name("argument"))
-        if obj_node is None or (obj_val := self._eval_expr(obj_node, depth + 1))[0] != "obj":
+        if obj_node is None:
+            return
+        obj_val = self._eval_expr(obj_node, depth + 1)
+        if obj_val[0] == "arr":
+            self.arrays[obj_val[1]] = None
+            return
+        if obj_val[0] != "obj":
             return
         if prop is not None:
             self.heap[obj_val[1]].pop(prop, None)
@@ -329,7 +275,17 @@ class _ConfigEvalState:
             name_n, val_n = item.child_by_field_name("name"), item.child_by_field_name("value")
             if name_n is not None and name_n.type == "identifier":
                 val = self._eval_expr(val_n, depth + 1) if val_n is not None else _UNKNOWN
-                self._env_stack[-1][node_text(self.source, name_n)] = val
+                self._env.bindings[node_text(self.source, name_n)] = val
+
+    def _invalidate_member_target(self, target) -> None:
+        obj_node, prop = _member_prop_name(self.source, target)
+        if obj_node is None:
+            return
+        obj_val = self._eval_expr(obj_node, 0)
+        if obj_val[0] == "arr":
+            self.arrays[obj_val[1]] = None
+        elif obj_val[0] == "obj" and prop in {None, "pageExtensions", "default"}:
+            self.heap[obj_val[1]][prop or "pageExtensions"] = _UNKNOWN
 
     def _invalidate_branch_target(self, target) -> None:
         target = _unwrap_cfg(target)
@@ -343,11 +299,7 @@ class _ConfigEvalState:
             if self._is_bound(name):
                 self._assign_var(name, _UNKNOWN)
             return
-        obj_node, prop = _member_prop_name(self.source, target)
-        if obj_node is None or prop not in {None, "pageExtensions", "default"}:
-            return
-        if (obj_val := self._eval_expr(obj_node, 0))[0] == "obj":
-            self.heap[obj_val[1]][prop or "pageExtensions"] = _UNKNOWN
+        self._invalidate_member_target(target)
 
     def _invalidate_branch_call(self, call_node) -> None:
         recv_node, method = _member_prop_name(
@@ -408,7 +360,7 @@ class _ConfigEvalState:
             if decl is not None and decl.type == "function_declaration":
                 name_n = decl.child_by_field_name("name")
                 if name_n is not None:
-                    self._env_stack[-1][node_text(self.source, name_n)] = ("fn", decl)
+                    self._env.bindings[node_text(self.source, name_n)] = ("fn", (decl, self._env))
 
     def _exec_stmt(self, stmt, depth: int) -> tuple | None:
         if stmt.type == "return_statement":
@@ -441,32 +393,42 @@ class _ConfigEvalState:
                 return candidate
         return _UNKNOWN
 
-    def _call_fn(self, fn_node, eval_args: tuple | list, depth: int) -> tuple:
+    def _call_fn(self, closure: tuple, eval_args: tuple | list, depth: int) -> tuple:
+        fn_node, defining_env = closure
         body = fn_node.child_by_field_name("body")
         if depth > _MAX_FN_DEPTH or body is None:
             return _UNKNOWN
-        local_env: dict[str, tuple] = {}
+        local_bindings: dict[str, tuple] = {}
         for idx, pname in enumerate(_fn_param_names(self.source, fn_node)):
             if pname:
-                local_env[pname] = eval_args[idx] if idx < len(eval_args) else _UNKNOWN
-        self._env_stack.append(local_env)
+                local_bindings[pname] = eval_args[idx] if idx < len(eval_args) else _UNKNOWN
+        prev_env = self._env
+        self._env = _LexEnv(local_bindings, defining_env)
         try:
             return self._eval_fn_body(fn_node, body, depth)
         finally:
-            self._env_stack.pop()
+            self._env = prev_env
 
-    def _wrapper_page_ext_val(self, args: tuple) -> tuple[bool, tuple]:
-        for arg in reversed(args):
-            if arg[0] == "obj" and "pageExtensions" in self.heap[arg[1]]:
-                return True, self.heap[arg[1]]["pageExtensions"]
-            if arg[0] == "wrap":
-                found, val = self._wrapper_page_ext_val(arg[1])
-                if found:
-                    return True, val
+    def _wrapper_page_ext_val(self, wrap_id: int) -> tuple[bool, tuple]:
+        stack: list[tuple] = [("wrap", wrap_id)]
+        seen_wraps: set[int] = set()
+        seen_objs: set[int] = set()
+        while stack:
+            kind, payload = stack.pop()
+            if kind == "obj":
+                if payload in seen_objs:
+                    continue
+                seen_objs.add(payload)
+                props = self.heap.get(payload, {})
+                if "pageExtensions" in props:
+                    return True, props["pageExtensions"]
+            elif kind == "wrap" and payload not in seen_wraps:
+                seen_wraps.add(payload)
+                stack.extend(self.wraps.get(payload, ()))
         return False, _UNKNOWN
 
-    def _extract_obj_page_ext(
-        self, obj_id: int, seen_objs: set[int], depth: int
+    def _extract_obj_step(
+        self, obj_id: int, fn_depth: int, seen_objs: set[int], stack: list
     ) -> tuple[bool, tuple[str, ...] | None]:
         if obj_id in seen_objs:
             return False, None
@@ -474,31 +436,32 @@ class _ConfigEvalState:
         props = self.heap.get(obj_id, {})
         if "pageExtensions" in props:
             ext_val = props["pageExtensions"]
-            return True, self.arrays.get(ext_val[1]) if ext_val[0] == "arr" else None
+            exts = self.arrays.get(ext_val[1]) if ext_val[0] == "arr" else None
+            return True, exts or None
         if obj_id == 0 and "default" in props:
-            return self._extract_page_ext(props["default"], seen_objs, depth + 1)
+            stack.append((props["default"], fn_depth))
         return False, None
 
-    def _extract_page_ext(
-        self, val: tuple, seen_objs: set[int], depth: int = 0
-    ) -> tuple[bool, tuple[str, ...] | None]:
-        if depth > _MAX_FN_DEPTH:
-            return False, None
-        kind, payload = val
-        if kind == "obj":
-            return self._extract_obj_page_ext(payload, seen_objs, depth)
-        if kind == "fn":
-            return self._extract_page_ext(self._call_fn(payload, (), depth + 1), seen_objs, depth + 1)
-        if kind == "wrap":
-            for arg in reversed(payload):
-                found, res = self._extract_page_ext(arg, seen_objs, depth + 1)
+    def _extract_page_ext(self, root_val: tuple) -> tuple[bool, tuple[str, ...] | None]:
+        stack: list[tuple[tuple, int]] = [(root_val, 0)]
+        seen_objs: set[int] = set()
+        seen_wraps: set[int] = set()
+        while stack:
+            (kind, payload), fn_depth = stack.pop()
+            if kind == "obj":
+                found, res = self._extract_obj_step(payload, fn_depth, seen_objs, stack)
                 if found:
                     return True, res
+            elif kind == "fn" and fn_depth < _MAX_FN_DEPTH:
+                stack.append((self._call_fn(payload, (), fn_depth + 1), fn_depth + 1))
+            elif kind == "wrap" and payload not in seen_wraps:
+                seen_wraps.add(payload)
+                stack.extend((arg, fn_depth) for arg in self.wraps.get(payload, ()))
         return False, None
 
     def resolve_exported_page_extensions(self) -> tuple[str, ...] | None:
         target = self.esm_export if self.esm_export is not None else self.module_exports_val
-        found, result = self._extract_page_ext(target, set())
+        found, result = self._extract_page_ext(target)
         return result if found else None
 
 
