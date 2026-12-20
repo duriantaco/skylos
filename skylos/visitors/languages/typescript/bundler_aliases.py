@@ -147,6 +147,28 @@ def _inside(path: str, directory: str) -> bool:
         return False
 
 
+def _collect_evaluated_aliases(
+    reader: _ConfigReader, root
+) -> tuple[tuple[tuple[str, str], ...], bool]:
+    aliases: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, tuple[int, int] | None]] = set()
+    for find, node in _config_entries(reader, root):
+        if reader.truncated:
+            return (), True
+        node_key = (node.start_byte, node.end_byte) if node is not None else None
+        pair_key = (find, node_key)
+        if pair_key in seen_pairs:
+            continue
+        seen_pairs.add(pair_key)
+        if len(aliases) >= _MAX_ALIAS_ENTRIES:
+            return (), True
+        if value := reader.evaluate(node):
+            aliases.append((find, value))
+    if reader.truncated:
+        return (), True
+    return tuple(dict.fromkeys(aliases)), False
+
+
 @lru_cache(maxsize=512)
 def _read_config_with_status(
     path: str, _stamp: tuple[int, ...], working_directory: str = ""
@@ -163,21 +185,7 @@ def _read_config_with_status(
     source = text.encode("utf-8")
     root = _parse_entry_source(parser, source, path).root_node
     reader = _ConfigReader(path, source, root, working_directory)
-    aliases: list[tuple[str, str]] = []
-    seen_pairs: set[tuple[str, tuple[int, int] | None]] = set()
-    truncated = False
-    for find, node in _config_entries(reader, root):
-        node_key = (node.start_byte, node.end_byte) if node is not None else None
-        pair_key = (find, node_key)
-        if pair_key in seen_pairs:
-            continue
-        seen_pairs.add(pair_key)
-        if len(aliases) >= _MAX_ALIAS_ENTRIES:
-            truncated = True
-            break
-        if value := reader.evaluate(node):
-            aliases.append((find, value))
-    return tuple(dict.fromkeys(aliases)), truncated or reader.truncated
+    return _collect_evaluated_aliases(reader, root)
 
 
 def _read_config(

@@ -14,11 +14,13 @@ from .esbuild_scope_helpers import (
     _text,
     iterated_consumption_for_node,
 )
-from .esbuild_static import _unwrap
+from .esbuild_static import _MAX_STEPS as _STATIC_MAX_STEPS, _unwrap
 
 _MAX_STEPS = 100_000
 _MAX_RETURN_SCAN_STEPS = 512
 _UNVISITED = object()
+_WRAPPER_TYPES = frozenset({"as_expression", "parenthesized_expression", "satisfies_expression"})
+_VALUE_IDENT_TYPES = frozenset({"identifier", "shorthand_property_identifier"})
 _SKIP_WALK = frozenset({*_FUNCS, "class_declaration", "class", "method_definition"})
 _TERMINATING_STMTS = frozenset(
     {"return_statement", "throw_statement", "break_statement", "continue_statement"}
@@ -363,7 +365,9 @@ class _BoundedWalkRunner:
         insts = self.walker._resolve_gen_instances(iter_expr, caller_byte, self.state)
         if not insts:
             min_yields = static_iterable_min_yields(
-                self.walker.source, iter_expr, self.walker._const_resolver(self.state)
+                self.walker.source,
+                iter_expr,
+                self.walker._const_resolver(self.state, allow_mutable_array=False),
             )
             return max(0, remaining - min_yields)
         return self._delegate_yield_star(insts, node, remaining, caller_byte, active_fn_key, in_branch)
@@ -388,6 +392,66 @@ class _BoundedWalkRunner:
             frame = self.frames.pop()
             remaining = handlers[frame[0]](frame, remaining)
         return remaining
+
+
+def _is_direct_yield_star_operand(node) -> bool:
+    curr, parent = node, node.parent
+    while parent is not None and parent.type in _WRAPPER_TYPES:
+        if parent.type != "parenthesized_expression" and parent.child_by_field_name("expression") != curr:
+            return False
+        curr, parent = parent, parent.parent
+    return (
+        parent is not None
+        and parent.type == "yield_expression"
+        and any(c.type == "*" for c in parent.children)
+    )
+
+
+def _check_yield_array_ident(node, binding, safe: set[tuple[object, str]]) -> None:
+    parent = node.parent
+    if (
+        node.type == "identifier"
+        and parent is not None
+        and parent.type == "variable_declarator"
+        and parent.child_by_field_name("name") == node
+    ):
+        decl = parent.parent
+        if decl is not None and decl.parent is not None and decl.parent.type == "export_statement":
+            safe.discard(binding)
+        return
+    if not _is_direct_yield_star_operand(node):
+        safe.discard(binding)
+
+
+def _const_array_bindings(static_options, excluded: set[tuple[object, str]]) -> set[tuple[object, str]]:
+    if static_options.steps > _STATIC_MAX_STEPS:
+        return set()
+    return {
+        binding
+        for binding, val in static_options.scoped_constants.items()
+        if val is not None and val.type == "array" and binding not in excluded
+    }
+
+
+def safe_yield_array_bindings(
+    source: bytes, root, static_options, excluded: set[tuple[object, str]]
+) -> frozenset[tuple[object, str]]:
+    """Return non-exported ``const`` array bindings used solely as direct ``yield*`` operands."""
+    safe = _const_array_bindings(static_options, excluded)
+    if not safe:
+        return frozenset()
+    pending, steps = [root], 0
+    while pending and safe:
+        steps += 1
+        if steps > _MAX_STEPS:
+            return frozenset()
+        node = pending.pop()
+        if node.type in _VALUE_IDENT_TYPES:
+            binding = static_options._resolve(node, _text(source, node))
+            if binding in safe:
+                _check_yield_array_ident(node, binding, safe)
+        pending.extend(reversed(node.named_children))
+    return frozenset(safe)
 
 
 def walk_bounded_generator(

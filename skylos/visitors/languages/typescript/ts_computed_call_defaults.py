@@ -35,7 +35,6 @@ _PROVEN_NON_UNDEFINED_TYPES = frozenset(
         "template_string",
         "true",
         "false",
-        "null",
         "new_expression",
     }
 )
@@ -245,24 +244,38 @@ class DefaultParamSuppressor:
         self.core = builder.core
 
     def _binary_non_undefined(
-        self, expr, depth: int, seen: frozenset[BindingKey]
+        self,
+        expr,
+        depth: int,
+        seen: frozenset[BindingKey],
+        reject_null: bool = False,
     ) -> bool:
         op_node = expr.child_by_field_name("operator")
         op = self.core._get_text(op_node) if op_node is not None else ""
         if op == "??":
             return self._is_non_undefined(
-                expr.child_by_field_name("left"), depth + 1, seen
-            ) or self._is_non_undefined(expr.child_by_field_name("right"), depth + 1, seen)
+                expr.child_by_field_name("left"), depth + 1, seen, reject_null=True
+            ) or self._is_non_undefined(
+                expr.child_by_field_name("right"), depth + 1, seen, reject_null=reject_null
+            )
         if op == "||":
-            return self._is_non_undefined(expr.child_by_field_name("right"), depth + 1, seen)
+            return self._is_non_undefined(
+                expr.child_by_field_name("right"), depth + 1, seen, reject_null=reject_null
+            )
         if op == "&&":
             return self._is_non_undefined(
-                expr.child_by_field_name("left"), depth + 1, seen
-            ) and self._is_non_undefined(expr.child_by_field_name("right"), depth + 1, seen)
+                expr.child_by_field_name("left"), depth + 1, seen, reject_null=reject_null
+            ) and self._is_non_undefined(
+                expr.child_by_field_name("right"), depth + 1, seen, reject_null=reject_null
+            )
         return True
 
     def _ident_non_undefined(
-        self, expr, depth: int, seen: frozenset[BindingKey]
+        self,
+        expr,
+        depth: int,
+        seen: frozenset[BindingKey],
+        reject_null: bool = False,
     ) -> bool:
         key = self.b._resolve_ident(expr)
         if key is None or key in seen or key in self.b.reassigned_keys:
@@ -270,23 +283,51 @@ class DefaultParamSuppressor:
         if self.b.decl_kinds.get(key) in {"fn", "class"}:
             return True
         init = self.b.single_init.get(key)
-        return init is not None and self._is_non_undefined(init, depth + 1, seen | {key})
+        return init is not None and self._is_non_undefined(
+            init, depth + 1, seen | {key}, reject_null=reject_null
+        )
 
-    def _unary_non_undefined(self, expr, _depth: int, _seen: frozenset[BindingKey]) -> bool:
+    def _unary_non_undefined(
+        self,
+        expr,
+        _depth: int,
+        _seen: frozenset[BindingKey],
+        _reject_null: bool = False,
+    ) -> bool:
         op = expr.child_by_field_name("operator")
         return op is not None and self.core._get_text(op) != "void"
 
-    def _ternary_non_undefined(self, expr, depth: int, seen: frozenset[BindingKey]) -> bool:
+    def _ternary_non_undefined(
+        self,
+        expr,
+        depth: int,
+        seen: frozenset[BindingKey],
+        reject_null: bool = False,
+    ) -> bool:
         return self._is_non_undefined(
-            expr.child_by_field_name("consequence"), depth + 1, seen
-        ) and self._is_non_undefined(expr.child_by_field_name("alternative"), depth + 1, seen)
-
-    def _seq_non_undefined(self, expr, depth: int, seen: frozenset[BindingKey]) -> bool:
-        return bool(expr.named_children) and self._is_non_undefined(
-            expr.named_children[-1], depth + 1, seen
+            expr.child_by_field_name("consequence"), depth + 1, seen, reject_null=reject_null
+        ) and self._is_non_undefined(
+            expr.child_by_field_name("alternative"), depth + 1, seen, reject_null=reject_null
         )
 
-    def _is_non_undefined(self, node, depth: int, seen: frozenset[BindingKey]) -> bool:
+    def _seq_non_undefined(
+        self,
+        expr,
+        depth: int,
+        seen: frozenset[BindingKey],
+        reject_null: bool = False,
+    ) -> bool:
+        return bool(expr.named_children) and self._is_non_undefined(
+            expr.named_children[-1], depth + 1, seen, reject_null=reject_null
+        )
+
+    def _is_non_undefined(
+        self,
+        node,
+        depth: int,
+        seen: frozenset[BindingKey],
+        reject_null: bool = False,
+    ) -> bool:
         from .core import _unwrap_expr_wrappers
 
         if depth > 12:
@@ -294,6 +335,8 @@ class DefaultParamSuppressor:
         expr = _unwrap_expr_wrappers(node)
         if expr is None:
             return False
+        if expr.type == "null":
+            return not reject_null
         if expr.type in _PROVEN_NON_UNDEFINED_TYPES:
             return True
         handler = {
@@ -303,7 +346,7 @@ class DefaultParamSuppressor:
             "sequence_expression": self._seq_non_undefined,
             "identifier": self._ident_non_undefined,
         }.get(expr.type)
-        return handler(expr, depth, seen) if handler is not None else False
+        return handler(expr, depth, seen, reject_null) if handler is not None else False
 
     def _call_supplies_non_undefined(self, call_node, param_idx: int) -> bool:
         args = call_arguments(call_node.child_by_field_name("arguments"))

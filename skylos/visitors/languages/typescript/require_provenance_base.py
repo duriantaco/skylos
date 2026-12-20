@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 import posixpath
 import re
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from skylos.core.js_ast import call_arguments
 
@@ -21,6 +21,7 @@ from .require_provenance_ast import (
 from .url_scope_timing import file_base_dir
 
 _URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+_URL_PATHNAME_SAFE = "/:@!$&'()*+,;=-._~%"
 _MAX_BASE_DEPTH = 16
 
 
@@ -59,37 +60,43 @@ def _has_encoded_slash(raw: str) -> bool:
     return "%2f" in low or "%5c" in low
 
 
-def _decode_file_url_path(cleaned: str) -> str | None:
+def _normalize_url_path_component(part: str, *, decode_percent: bool) -> str:
+    return unquote(part) if decode_percent else quote(part, safe=_URL_PATHNAME_SAFE)
+
+
+def _decode_file_url_path(cleaned: str, *, decode_percent: bool = True) -> str | None:
     rest = cleaned[len("file://") :]
     if rest.startswith("localhost/"):
         rest = rest[len("localhost") :]
-    if not rest.startswith("/") or _has_encoded_slash(rest):
+    if not rest.startswith("/") or (decode_percent and _has_encoded_slash(rest)):
         return None
-    return unquote(rest)
+    return _normalize_url_path_component(rest, decode_percent=decode_percent)
 
 
-def _file_url_or_abs_to_rel_dir(core, raw: str) -> str | None:
+def _file_url_or_abs_to_rel_dir(
+    core, raw: str, *, decode_percent: bool = True
+) -> str | None:
     cleaned = _clean_url_path(raw)
     if cleaned.startswith("file://"):
-        decoded = _decode_file_url_path(cleaned)
+        decoded = _decode_file_url_path(cleaned, decode_percent=decode_percent)
         return _abs_path_to_rel_dir(core, decoded) if decoded is not None else None
     if cleaned.startswith("/"):
         return _abs_path_to_rel_dir(core, cleaned)
     return None
 
 
-def _url_spec_to_rel_dir(core, spec: str) -> str | None:
+def _url_spec_to_rel_dir(core, spec: str, *, decode_percent: bool = True) -> str | None:
     cleaned = _clean_url_path(spec)
-    if not cleaned or _has_encoded_slash(cleaned):
+    if not cleaned or (decode_percent and _has_encoded_slash(cleaned)):
         return None
     if cleaned.startswith("file://"):
-        return _file_url_or_abs_to_rel_dir(core, cleaned)
-    decoded = unquote(cleaned)
-    if decoded.startswith("/"):
-        return _abs_path_to_rel_dir(core, decoded)
-    if _URL_SCHEME_RE.match(decoded):
+        return _file_url_or_abs_to_rel_dir(core, cleaned, decode_percent=decode_percent)
+    target = _normalize_url_path_component(cleaned, decode_percent=decode_percent)
+    if target.startswith("/"):
+        return _abs_path_to_rel_dir(core, target)
+    if _URL_SCHEME_RE.match(target):
         return None
-    return _dir_from_relative_target(".", decoded)
+    return _dir_from_relative_target(".", target)
 
 
 def _single(val: str | None) -> tuple[str, ...]:
@@ -152,31 +159,46 @@ class _BaseDirExtractor:
         return True
 
     def _extract_two_arg_url(
-        self, args: list, seen: frozenset[BindingKey], depth: int
+        self,
+        args: list,
+        seen: frozenset[BindingKey],
+        depth: int,
+        *,
+        decode_percent: bool = True,
     ) -> tuple[str, ...]:
         raw = self.core._static_string_literal(unwrap_expr(args[0]))
         cleaned = _clean_url_path(raw) if raw else ""
-        if not cleaned or _has_encoded_slash(cleaned):
+        if not cleaned or (decode_percent and _has_encoded_slash(cleaned)):
             return ()
         if cleaned.startswith("file://"):
-            return _single(_file_url_or_abs_to_rel_dir(self.core, cleaned))
+            return _single(
+                _file_url_or_abs_to_rel_dir(self.core, cleaned, decode_percent=decode_percent)
+            )
         if cleaned.startswith("/"):
-            return _single(_abs_path_to_rel_dir(self.core, unquote(cleaned)))
+            target = _normalize_url_path_component(cleaned, decode_percent=decode_percent)
+            return _single(_abs_path_to_rel_dir(self.core, target))
         if _URL_SCHEME_RE.match(cleaned):
             return ()
-        decoded = unquote(cleaned)
-        parents = self.extract(args[1], seen, depth + 1)
-        return tuple(dict.fromkeys(_dir_from_relative_target(p, decoded) for p in parents))
+        target = _normalize_url_path_component(cleaned, decode_percent=decode_percent)
+        parents = self.extract(args[1], seen, depth + 1, decode_percent=decode_percent)
+        return tuple(dict.fromkeys(_dir_from_relative_target(p, target) for p in parents))
 
-    def _extract_new_url(self, expr, seen: frozenset[BindingKey], depth: int) -> tuple[str, ...]:
+    def _extract_new_url(
+        self,
+        expr,
+        seen: frozenset[BindingKey],
+        depth: int,
+        *,
+        decode_percent: bool = True,
+    ) -> tuple[str, ...]:
         ctor = unwrap_expr(expr.child_by_field_name("constructor"))
         if not self._is_unshadowed_url_ctor(ctor):
             return ()
         args = call_arguments(expr.child_by_field_name("arguments"))
         if len(args) == 1:
-            return self.extract(args[0], seen, depth + 1)
+            return self.extract(args[0], seen, depth + 1, decode_percent=decode_percent)
         if len(args) == 2:
-            return self._extract_two_arg_url(args, seen, depth)
+            return self._extract_two_arg_url(args, seen, depth, decode_percent=decode_percent)
         return ()
 
     def _resolve_abs_path_parts(self, parts: list[str]) -> str | None:
@@ -216,17 +238,27 @@ class _BaseDirExtractor:
             joined += "/"
         return posixpath.normpath(posixpath.dirname(joined))
 
-    def _extract_call(self, expr, seen: frozenset[BindingKey], depth: int) -> tuple[str, ...]:
+    def _extract_call(
+        self,
+        expr,
+        seen: frozenset[BindingKey],
+        depth: int,
+        *,
+        decode_percent: bool = True,
+    ) -> tuple[str, ...]:
         fn = unwrap_expr(expr.child_by_field_name("function"))
         args = call_arguments(expr.child_by_field_name("arguments"))
         if fn is None:
             return ()
         if self.core._is_zero_arg_to_string(fn, args):
-            return self.extract(fn.child_by_field_name("object"), seen, depth + 1)
+            return self.extract(
+                fn.child_by_field_name("object"), seen, depth + 1, decode_percent=decode_percent
+            )
         if self.helpers is None:
             return ()
         if len(args) == 1 and self.helpers.is_proven_url_passthrough(fn, expr):
-            return self.extract(args[0], seen, depth + 1)
+            next_decode = decode_percent if self.core._is_string_converter(fn) else True
+            return self.extract(args[0], seen, depth + 1, decode_percent=next_decode)
         if (path_fn := self.helpers.expr_path_fn_kind(fn)) is not None:
             return _single(self._extract_path_join(args, is_resolve=(path_fn == "resolve")))
         return ()
@@ -264,24 +296,71 @@ class _BaseDirExtractor:
         rel = tail.lstrip("/")
         return "." if not rel else _dir_from_relative_target(".", rel)
 
-    def _extract_url_binding(self, expr) -> tuple[bool, tuple[str, ...]]:
+    def _unwrap_string_wrappers(self, node):
+        curr = node
+        for _ in range(_MAX_BASE_DEPTH):
+            curr = unwrap_expr(curr)
+            if curr is None or curr.type != "call_expression":
+                return curr
+            fn = unwrap_expr(curr.child_by_field_name("function"))
+            args = call_arguments(curr.child_by_field_name("arguments"))
+            if self.core._is_zero_arg_to_string(fn, args):
+                curr = fn.child_by_field_name("object")
+            elif len(args) == 1 and self.core._is_string_converter(fn):
+                curr = args[0]
+            else:
+                return curr
+        return None
+
+    def _url_binding_is_pathname(self, url_ctx, binding) -> bool:
+        seen: set[int] = set()
+        curr = binding
+        while curr is not None and len(seen) < _MAX_BASE_DEPTH:
+            root = curr.root_binding()
+            if id(root) in seen:
+                return False
+            seen.add(id(root))
+            if root.kind == "destructured_prop":
+                return root.prop_name == "pathname"
+            expr = self._unwrap_string_wrappers(root.value_node) if root.kind == "expr" else None
+            if expr is None:
+                return False
+            if expr.type in {"member_expression", "subscript_expression"}:
+                return static_prop(self.core, expr) == "pathname"
+            curr = url_ctx._resolve_binding(expr) if expr.type == "identifier" else None
+        return False
+
+    def _extract_url_binding(
+        self, expr, *, decode_percent: bool = True
+    ) -> tuple[bool, tuple[str, ...]]:
         url_ctx = self.core._get_url_binding_context()
         bound = url_ctx._resolve_binding(expr)
         if bound is None:
             return False, ()
         root = bound.root_binding()
         if root.resolved_all:
+            eff_decode = decode_percent and not self._url_binding_is_pathname(url_ctx, bound)
             resolved = url_ctx.eval_expr_all(expr, allow_href=True, snapshot=True)
             dirs = [
-                d for _, spec in resolved if (d := _url_spec_to_rel_dir(self.core, spec)) is not None
+                d
+                for _, spec in resolved
+                if (d := _url_spec_to_rel_dir(self.core, spec, decode_percent=eff_decode))
+                is not None
             ]
             return True, tuple(dict.fromkeys(dirs))
         if root.mutated:
             return True, ()
         return False, ()
 
-    def _extract_ident(self, expr, seen: frozenset[BindingKey], depth: int) -> tuple[str, ...]:
-        handled, url_dirs = self._extract_url_binding(expr)
+    def _extract_ident(
+        self,
+        expr,
+        seen: frozenset[BindingKey],
+        depth: int,
+        *,
+        decode_percent: bool = True,
+    ) -> tuple[str, ...]:
+        handled, url_dirs = self._extract_url_binding(expr, decode_percent=decode_percent)
         if handled:
             return url_dirs
         name = ident_text(self.core, expr)
@@ -295,34 +374,57 @@ class _BaseDirExtractor:
         info = self.c.bindings.get(key)
         if info is None or info.reassigned or info.kind != "var" or info.init_expr is None:
             return ()
-        return self.extract(info.init_expr, seen | {key}, depth + 1)
+        return self.extract(info.init_expr, seen | {key}, depth + 1, decode_percent=decode_percent)
 
-    def _extract_member(self, expr, seen: frozenset[BindingKey], depth: int) -> tuple[str, ...]:
+    def _extract_member(
+        self,
+        expr,
+        seen: frozenset[BindingKey],
+        depth: int,
+        *,
+        decode_percent: bool = True,
+    ) -> tuple[str, ...]:
         if self._is_current_file_meta(expr):
             return (".",)
         if self._is_dirname_expr(expr):
             return ("..",)
-        if static_prop(self.core, expr) in {"href", "pathname"}:
-            return self.extract(expr.child_by_field_name("object"), seen, depth + 1)
+        prop = static_prop(self.core, expr)
+        if prop == "pathname":
+            return self.extract(
+                expr.child_by_field_name("object"), seen, depth + 1, decode_percent=False
+            )
+        if prop == "href":
+            return self.extract(
+                expr.child_by_field_name("object"), seen, depth + 1, decode_percent=True
+            )
         return ()
 
-    def extract(self, node, seen: frozenset[BindingKey], depth: int) -> tuple[str, ...]:
+    def extract(
+        self,
+        node,
+        seen: frozenset[BindingKey],
+        depth: int,
+        *,
+        decode_percent: bool = True,
+    ) -> tuple[str, ...]:
         if depth > _MAX_BASE_DEPTH:
             return ()
         expr = unwrap_expr(node)
         if expr is None:
             return ()
         if (lit := self.core._static_string_literal(expr)) is not None:
-            return _single(_file_url_or_abs_to_rel_dir(self.core, lit))
+            return _single(
+                _file_url_or_abs_to_rel_dir(self.core, lit, decode_percent=decode_percent)
+            )
         etype = expr.type
         if etype == "identifier":
-            return self._extract_ident(expr, seen, depth)
+            return self._extract_ident(expr, seen, depth, decode_percent=decode_percent)
         if etype in {"member_expression", "subscript_expression"}:
-            return self._extract_member(expr, seen, depth)
+            return self._extract_member(expr, seen, depth, decode_percent=decode_percent)
         if etype == "new_expression":
-            return self._extract_new_url(expr, seen, depth)
+            return self._extract_new_url(expr, seen, depth, decode_percent=decode_percent)
         if etype == "call_expression":
-            return self._extract_call(expr, seen, depth)
+            return self._extract_call(expr, seen, depth, decode_percent=decode_percent)
         if etype == "binary_expression":
             return _single(self._extract_binary(expr))
         if etype == "template_string":

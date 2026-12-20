@@ -328,6 +328,7 @@ def test_demoted_class_methods_and_computed_calls_on_escaping_instances(tmp_path
         ("obj_box_esc", 'function use(k: "inc") { const o = make(); const table = { \\u0066: o[k] }; return table.\\u0066(); }\nconsole.log(use("inc"), runOther());\n'),
         ("bracket_call", 'function use(k: "inc") { const o = make(); return o[k]["call"](o); }\nconsole.log(use("inc"), runOther());\n'),
         ("param_default", 'function use(k: "inc") { const o = make(); function invoke(f = o[k]) { return f(); } return invoke(); }\nconsole.log(use("inc"), runOther());\n'),
+        ("nullish_default", 'function use(k: "inc") { const o = make(); const cb = null; function invoke(f = o[k]) { return f(); } return invoke(cb ?? undefined); }\nconsole.log(use("inc"), runOther());\n'),
     ):
         proj = tmp_path / f"dyn_{label}"
         _w(proj, "package.json", {"name": f"dyn-{label}", "private": True, "main": "./src/index.ts"})
@@ -356,6 +357,7 @@ def test_demoted_class_methods_and_computed_calls_on_escaping_instances(tmp_path
         ("unused_param_map", 'function use(k: "inc") { const o = make(); return [o[k]].map(f => 1); }\nconsole.log(use("inc"));\n'),
         ("uncalled_default", 'function use(k: "inc") { const o = make(); function invoke(f = o[k]) { return f(); } return 0; }\nconsole.log(use("inc"));\n'),
         ("supplied_default", 'function use(k: "inc") { const o = make(); function invoke(f = o[k]) { return f(); } return invoke(() => 1); }\nconsole.log(use("inc"));\n'),
+        ("null_default", 'function use(k: "inc") { const o = make(); function invoke(f = o[k]) { return f(); } return invoke(null); }\nconsole.log(use("inc"));\n'),
     ):
         nproj = tmp_path / f"dyn_neg_{neg_label}"
         _w(nproj, "package.json", {"name": f"dyn-neg-{neg_label}", "private": True, "main": "./src/index.ts"})

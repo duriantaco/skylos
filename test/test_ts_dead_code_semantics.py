@@ -430,14 +430,17 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
                 + "".join(f"const loader{i} = createRequire(import.meta.url);\n" for i in range(16))
                 + 'const subReq = createRequire(new URL("./sub/anchor.cjs", import.meta.url));\n'
                 + 'const pctReq = createRequire(new URL("./sub%20dir/anchor.cjs", import.meta.url));\n'
+                + 'const rawPathReq = createRequire(new URL("./lit%20dir/anchor.cjs", import.meta.url).pathname);\n'
                 + "const fakePath = { join: () => import.meta.filename };\n"
                 + 'const fakePathReq = createRequire(fakePath.join(import.meta.dirname, "sub", "anchor.cjs"));\n'
                 + 'const lastReq = createRequire(import.meta.url);\n'
-                + 'console.log(loader0, subReq("./target.cjs").subPing(), pctReq("./pct.cjs").pctPing(), fakePathReq("./fake_path_root.cjs").rootLive(), lastReq("./after16.cjs").liveAfter16());\n'
+                + 'console.log(loader0, subReq("./target.cjs").subPing(), pctReq("./pct.cjs").pctPing(), rawPathReq("./lit.cjs").litPing(), fakePathReq("./fake_path_root.cjs").rootLive(), lastReq("./after16.cjs").liveAfter16());\n'
             ),
             "src/target.cjs": "exports.rootPing = function rootPing() { return 0; };\n",
             "src/sub/target.cjs": "exports.subPing = function subPing() { return 1; };\n",
             "src/sub dir/pct.cjs": "exports.pctPing = function pctPing() { return 1; };\n",
+            "src/lit%20dir/lit.cjs": "exports.litPing = function litPing() { return 1; };\n",
+            "src/lit dir/lit.cjs": "exports.litDead = function litDead() { return 0; };\n",
             "src/fake_path_root.cjs": "exports.rootLive = function rootLive() { return 1; };\n",
             "src/sub/fake_path_root.cjs": "exports.subDead = function subDead() { return 0; };\n",
             "src/after16.cjs": "exports.liveAfter16 = function liveAfter16() { return 2; };\n",
@@ -452,23 +455,34 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
     assert "src/sub/target.cjs" not in cr_unused
     assert "src/target.cjs" in cr_unused
     assert "src/sub dir/pct.cjs" not in cr_unused
+    assert "src/lit%20dir/lit.cjs" not in cr_unused
+    assert "src/lit dir/lit.cjs" in cr_unused
     assert "src/fake_path_root.cjs" not in cr_unused
     assert "src/sub/fake_path_root.cjs" in cr_unused
     assert "src/after16.cjs" not in cr_unused
 
     cr_mut = tmp_path / "cr_mutated"
+    chained_cr = "require" + '("node:module")\n.createRequire(__filename)' * 200
     _project(
         cr_mut,
         {
             "src/index.cjs": (
                 'const mod = require("node:module");\n'
                 'const earlyLoad = mod.createRequire(__filename);\n'
-                'console.log(earlyLoad("./early_live.cjs").earlyLive());\n'
+                "function runTrans() {\n"
+                "  const tr = mod.createRequire(__filename);\n"
+                '  return tr("./trans_live.cjs").transLive();\n'
+                "}\n"
+                "function startTrans() { return runTrans(); }\n"
+                f'const chainVal = {chained_cr}("./chain_live.cjs").chainLive();\n'
+                'console.log(earlyLoad("./early_live.cjs").earlyLive(), startTrans(), chainVal);\n'
                 "mod.createRequire = () => () => ({ mutDead() { return 7; } });\n"
                 'const load = mod.createRequire(__filename);\n'
                 'console.log(load("./mut_dead.cjs").mutDead());\n'
             ),
             "src/early_live.cjs": "function earlyLive() { return 1; }\nexports.earlyLive = earlyLive;\n",
+            "src/trans_live.cjs": "function transLive() { return 1; }\nexports.transLive = transLive;\n",
+            "src/chain_live.cjs": "function chainLive() { return 1; }\nexports.chainLive = chainLive;\n",
             "src/mut_dead.cjs": "function mutDead() { return 1; }\nexports.mutDead = mutDead;\n",
         },
         package={"name": "cr-mut", "private": True, "main": "./src/index.cjs"},
@@ -476,5 +490,9 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
     cr_mut_res = _scan(cr_mut)
     assert "early_live.cjs" not in _unused_files(cr_mut_res)
     assert "earlyLive" not in _dead_anywhere(cr_mut_res, "early_live.cjs")
+    assert "trans_live.cjs" not in _unused_files(cr_mut_res)
+    assert "transLive" not in _dead_anywhere(cr_mut_res, "trans_live.cjs")
+    assert "chain_live.cjs" not in _unused_files(cr_mut_res)
+    assert "chainLive" not in _dead_anywhere(cr_mut_res, "chain_live.cjs")
     assert "mut_dead.cjs" in _unused_files(cr_mut_res)
     assert "mutDead" in _dead_anywhere(cr_mut_res, "mut_dead.cjs")

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from skylos.core.js_ast import call_arguments
 
 from .core import dead_branch_node
-from .esbuild_bounded_walk import callable_return_exprs, walk_bounded_generator
+from .esbuild_bounded_walk import callable_return_exprs, safe_yield_array_bindings, walk_bounded_generator
 from .esbuild_param_helpers import (
     _DEFINED_PROP,
     array_pattern_pulls,
@@ -73,6 +73,7 @@ class _WalkState:
     """Mutable traversal state for reachable-call and generator discovery."""
 
     scoped_funcs: dict[tuple[object, str], object]
+    safe_yield_arrays: frozenset[tuple[object, str]] = frozenset()
     func_vars: dict[tuple[object, str], object | None] = field(default_factory=dict)
     gen_vars: dict[tuple[object, str], tuple[_GenInstance, ...]] = field(default_factory=dict)
     call_gen_insts: dict[tuple[int, int | None], tuple[_GenInstance, ...]] = field(default_factory=dict)
@@ -165,12 +166,14 @@ class _EsbuildReachabilityWalker:
             return state.func_vars[binding]
         return state.scoped_funcs.get(binding)
 
-    def _const_resolver(self, state: _WalkState):
+    def _const_resolver(self, state: _WalkState, *, allow_mutable_array: bool = True):
         def _resolve(node):
             binding = self.static_options._resolve(node, _text(self.source, node))
             if binding in self._analyzer.dupes or binding in self._analyzer.reassigned_bindings:
                 return None
             if (init := self.static_options.scoped_constants.get(binding)) is not None:
+                if init.type == "array" and not allow_mutable_array and binding not in state.safe_yield_arrays:
+                    return None
                 return init
             return _DEFINED_PROP if binding in state.scoped_funcs else None
 
@@ -527,7 +530,12 @@ class _EsbuildReachabilityWalker:
 
     def walk(self) -> tuple[list[tuple[object, int | None]], bool]:
         scoped_funcs, has_generators, idx_exhausted = self._index_scoped_functions()
-        state = _WalkState(scoped_funcs, exhausted=idx_exhausted, has_generators=has_generators)
+        excluded = self._analyzer.dupes | self._analyzer.reassigned_bindings
+        safe_arrays = (
+            safe_yield_array_bindings(self.source, self.root, self.static_options, excluded)
+            if has_generators and not idx_exhausted else frozenset()
+        )
+        state = _WalkState(scoped_funcs, safe_arrays, exhausted=idx_exhausted, has_generators=has_generators)
         for stmt in reversed(self._initial_reachable_roots()):
             state.worklist.append((stmt, None, None, False, None))
         while state.worklist and not state.exhausted and state.steps < _MAX_STEPS:

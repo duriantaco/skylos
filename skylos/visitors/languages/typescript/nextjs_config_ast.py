@@ -36,6 +36,7 @@ _MAX_EVAL_DEPTH = 32
 _MAX_FN_DEPTH = 16
 _MAX_BRANCH_NODES = 2048
 _UNKNOWN = ("unknown", None)
+_UNSET = object()
 
 
 class _LexEnv:
@@ -65,6 +66,15 @@ class _ConfigEvalState:
         self.esm_export: tuple | None = None
         self._active_fns: set[tuple[int, int]] = set()
         self._wrap_ext_memo: dict[int, tuple[bool, tuple]] = {}
+        self._wrap_memo_deps: set[int] = set()
+
+    def _invalidate_wrap_memo(self, obj_id: int, prop: str | None = None) -> None:
+        if prop is not None and prop not in {"pageExtensions", "default"}:
+            return
+        if obj_id not in self._wrap_memo_deps:
+            return
+        self._wrap_ext_memo.clear()
+        self._wrap_memo_deps.clear()
 
     def _alloc(self, kind: str, payload) -> tuple:
         item_id = self._next_id
@@ -157,10 +167,13 @@ class _ConfigEvalState:
         eval_args = [self._eval_expr(a, depth + 1) for a in raw_args]
         if not eval_args or eval_args[0][0] != "obj":
             return _UNKNOWN
-        target_props = self.heap[eval_args[0][1]]
+        target_id = eval_args[0][1]
+        target_props = self.heap[target_id]
+        prev_ext = target_props.get("pageExtensions", _UNSET)
         for src in eval_args[1:]:
             self._apply_spread(target_props, src)
-        self._wrap_ext_memo.clear()
+        if target_props.get("pageExtensions", _UNSET) != prev_ext:
+            self._invalidate_wrap_memo(target_id)
         return eval_args[0]
 
     def _eval_call(self, expr, depth: int) -> tuple:
@@ -236,7 +249,7 @@ class _ConfigEvalState:
             self.heap[obj_val[1]][prop if prop is not None else "pageExtensions"] = (
                 rhs_val if prop is not None else _UNKNOWN
             )
-            self._wrap_ext_memo.clear()
+            self._invalidate_wrap_memo(obj_val[1], prop)
         elif obj_val[0] == "arr":
             self._assign_array_target(obj_val[1], left, rhs_val)
 
@@ -274,7 +287,7 @@ class _ConfigEvalState:
             self.heap[obj_val[1]].pop(prop, None)
         else:
             self.heap[obj_val[1]]["pageExtensions"] = _UNKNOWN
-        self._wrap_ext_memo.clear()
+        self._invalidate_wrap_memo(obj_val[1], prop)
 
     def _exec_var_decl(self, decl, depth: int) -> None:
         for item in decl.named_children:
@@ -295,7 +308,7 @@ class _ConfigEvalState:
                 self.arrays[obj_val[1]] = None
         elif obj_val[0] == "obj" and prop in {None, "pageExtensions", "default"}:
             self.heap[obj_val[1]][prop or "pageExtensions"] = _UNKNOWN
-            self._wrap_ext_memo.clear()
+            self._invalidate_wrap_memo(obj_val[1], prop)
 
     def _invalidate_branch_target(self, target, depth: int) -> None:
         target = _unwrap_cfg(target)
@@ -325,7 +338,7 @@ class _ConfigEvalState:
             raw_args = call_arguments(call_node.child_by_field_name("arguments"))
             if raw_args and (first := self._eval_expr(raw_args[0], depth + 1))[0] == "obj":
                 self.heap[first[1]]["pageExtensions"] = _UNKNOWN
-                self._wrap_ext_memo.clear()
+                self._invalidate_wrap_memo(first[1])
 
     def _invalidate_branch_mutations(self, root, depth: int) -> None:
         if depth > _MAX_EVAL_DEPTH:
@@ -430,6 +443,7 @@ class _ConfigEvalState:
     ) -> None:
         kind, payload = arg
         if kind == "obj":
+            self._wrap_memo_deps.add(payload)
             props = self.heap.get(payload, {})
             if "pageExtensions" in props:
                 self._wrap_ext_memo[wid] = (True, props["pageExtensions"])

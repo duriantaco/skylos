@@ -9,6 +9,7 @@ from .config_names import ConfigNames, call_arguments, key_name, string_value
 _MAX_DEPTH = 12
 _MAX_ALIAS_EXPANSION_STEPS = 512
 _MAX_ALIAS_ENTRIES = 4096
+_MAX_ALIAS_MERGE_STEPS = 65536
 _MAX_EVAL_STEPS = 16384
 _FUNCTIONS = frozenset(
     {"arrow_function", "function_declaration", "function_expression"}
@@ -63,6 +64,7 @@ class _ConfigReader(ConfigNames):
         ] = {}
         self._alias_active: set[tuple[tuple[int, int], int, int]] = set()
         self._alias_budget: list[int] = [0]
+        self._merge_steps: list[int] = [0]
         self._eval_memo: dict[
             tuple[tuple[tuple[str, str], ...], int, int], str | None
         ] = {}
@@ -335,39 +337,84 @@ class _ConfigReader(ConfigNames):
             found.append((find, val))
         return False
 
+    def _object_pair_key(self, key_node) -> str | None:
+        if key_node is None:
+            return None
+        if key_node.type == "computed_property_name":
+            inner = next(
+                (c for c in key_node.named_children if c.type != "comment"), None
+            )
+            return string_value(self.source, inner)
+        return key_name(self.source, key_node)
+
+    def _merge_object_entries(
+        self,
+        items: list[tuple[str, object]],
+        entries: dict[str, object],
+    ) -> bool:
+        for find, val in items:
+            self._merge_steps[0] += 1
+            if self._merge_steps[0] > _MAX_ALIAS_MERGE_STEPS:
+                self.truncated = True
+                return True
+            if find not in entries and len(entries) >= _MAX_ALIAS_ENTRIES:
+                self.truncated = True
+                return True
+            entries[find] = val
+        return False
+
+    def _object_pair_entries(self, child, entries: dict[str, object]) -> bool:
+        find = self._object_pair_key(child.child_by_field_name("key"))
+        if find is None:
+            entries.clear()
+            return False
+        return bool(find) and self._merge_object_entries(
+            [(find, child.child_by_field_name("value"))], entries
+        )
+
+    def _object_child_entries(
+        self, child, depth: int, scope_key: tuple[int, int], entries: dict[str, object]
+    ) -> bool:
+        kind = child.type
+        if kind == "comment":
+            return False
+        if kind == "pair":
+            return self._object_pair_entries(child, entries)
+        if kind == "shorthand_property_identifier":
+            return self._merge_object_entries([(self.text(child), child)], entries)
+        if kind != "spread_element":
+            entries.clear()
+            return False
+        items, child_ok = self._collect_alias_entries(
+            next(iter(child.named_children), None), depth + 1, scope_key
+        )
+        if not child_ok or self.truncated:
+            self.truncated = True
+            return True
+        return self._merge_object_entries(items, entries)
+
     def _object_alias_entries(
         self, node, depth: int, scope_key: tuple[int, int]
     ) -> tuple[list[tuple[str, object]], bool]:
-        found: list[tuple[str, object]] = []
-        seen: set[tuple[str, tuple[int, int] | None]] = set()
-        cacheable = True
+        entries: dict[str, object] = {}
         for child in node.named_children:
-            if child.type == "spread_element":
-                items, child_ok = self._collect_alias_entries(
-                    next(iter(child.named_children), None), depth + 1, scope_key
-                )
-                cacheable &= child_ok
-            elif child.type == "pair":
-                find = key_name(self.source, child.child_by_field_name("key"))
-                items = [(find, child.child_by_field_name("value"))] if find else []
-            else:
-                continue
-            if self._append_alias_entries(items, found, seen):
-                return found, False
-        return found, cacheable
+            if self._object_child_entries(child, depth, scope_key, entries):
+                return [], False
+        return list(entries.items()), True
 
     def _array_alias_entries(
         self, node, depth: int, scope_key: tuple[int, int]
     ) -> tuple[list[tuple[str, object]], bool]:
         found: list[tuple[str, object]] = []
-        seen: set[tuple[str, tuple[int, int] | None]] = set()
-        cacheable = True
+        seen: set[tuple[str, bytes | None]] = set()
         for child in node.named_children:
             if child.type == "spread_element":
                 items, child_ok = self._collect_alias_entries(
                     next(iter(child.named_children), None), depth + 1, scope_key
                 )
-                cacheable &= child_ok
+                if not child_ok or self.truncated:
+                    self.truncated = True
+                    return found, False
             else:
                 unwrapped = self._unwrap(child)
                 if unwrapped is None or unwrapped.type != "object":
@@ -375,14 +422,13 @@ class _ConfigReader(ConfigNames):
                 items = list(self._array_entry(unwrapped))
             if self._append_alias_entries(items, found, seen):
                 return found, False
-        return found, cacheable
+        return found, True
 
     def _ternary_alias_entries(
         self, node, depth: int, scope_key: tuple[int, int]
     ) -> tuple[list[tuple[str, object]], bool]:
         found: list[tuple[str, object]] = []
-        seen: set[tuple[str, tuple[int, int] | None]] = set()
-        cacheable = True
+        seen: set[tuple[str, bytes | None]] = set()
         for branch in (
             node.child_by_field_name("consequence"),
             node.child_by_field_name("alternative"),
@@ -390,10 +436,12 @@ class _ConfigReader(ConfigNames):
             items, child_ok = self._collect_alias_entries(
                 branch, depth + 1, scope_key
             )
-            cacheable &= child_ok
+            if not child_ok or self.truncated:
+                self.truncated = True
+                return [], False
             if self._append_alias_entries(items, found, seen):
-                return found, False
-        return found, cacheable
+                return [], False
+        return found, True
 
     def _call_alias_entries(
         self, node, depth: int, scope_key: tuple[int, int]
@@ -403,15 +451,15 @@ class _ConfigReader(ConfigNames):
             return [], True
         if self.text(callee).replace(" ", "") not in {"Object.assign", "mergeConfig"}:
             return [], True
-        found: list[tuple[str, object]] = []
-        seen: set[tuple[str, tuple[int, int] | None]] = set()
-        cacheable = True
+        entries: dict[str, object] = {}
         for arg in call_arguments(node):
             items, child_ok = self._collect_alias_entries(arg, depth + 1, scope_key)
-            cacheable &= child_ok
-            if self._append_alias_entries(items, found, seen):
-                return found, False
-        return found, cacheable
+            if not child_ok or self.truncated:
+                self.truncated = True
+                return [], False
+            if self._merge_object_entries(items, entries):
+                return [], False
+        return list(entries.items()), True
 
     def _array_entry(self, node):
         fields = {

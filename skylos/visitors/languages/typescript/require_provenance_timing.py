@@ -1,20 +1,16 @@
-"""Property-mutation recording, execution-order timing, and path/url provenance."""
+"""Execution-order timing, O(1) mutation index, and path/url provenance."""
 
 from __future__ import annotations
 
 from collections import defaultdict, deque
-
-from skylos.core.js_ast import call_arguments, string_literal_value
+from operator import itemgetter
 
 from .require_provenance_ast import (
     _FUNCTION_SCOPES,
-    _NODE_MODULE_SPECS,
     _NODE_PATH_SPECS,
     _NODE_URL_SPECS,
     _PATH_HELPER_NAMES,
-    _TRACKED_MUTATED_PROPS,
     _URL_HELPER_NAMES,
-    BindingInfo,
     BindingKey,
     RequireScopeCollector,
     enclosing_direct_call,
@@ -23,188 +19,43 @@ from .require_provenance_ast import (
     static_prop,
     unwrap_expr,
 )
+from .require_provenance_mutations import (
+    PropMutationRecorder,
+    bfs_reachable,
+    build_mutated_obj_mutations,
+)
+
+__all__ = [
+    "BuiltinHelperProvenance",
+    "PropMutationRecorder",
+    "PropMutationTiming",
+    "build_mutated_obj_mutations",
+]
 
 _HOISTED_FN_TYPES = frozenset({"function_declaration", "generator_function_declaration"})
-_KEYED_MUTATOR_PAIRS = frozenset(
-    {
-        ("Object", "defineProperty"),
-        ("Reflect", "set"),
-        ("Reflect", "defineProperty"),
-        ("Reflect", "deleteProperty"),
-    }
-)
-_ASSIGN_MUTATOR_PAIRS = frozenset({("Object", "assign"), ("Object", "defineProperties")})
-_BUILTIN_SPEC_TAGS = {
-    **{spec: "module" for spec in _NODE_MODULE_SPECS},
-    **{spec: "path" for spec in _NODE_PATH_SPECS},
-    **{spec: "url" for spec in _NODE_URL_SPECS},
-}
 
 
-class PropMutationRecorder:
-    """Record AST property mutations targeting module/path/url bindings."""
-
-    def __init__(self, collector: RequireScopeCollector) -> None:
-        self.c = collector
-        self.core = collector.core
-
-    def _unwrap_target_obj(self, obj_expr):
-        obj = unwrap_expr(obj_expr)
-        if (
-            obj is not None
-            and obj.type in {"member_expression", "subscript_expression"}
-            and static_prop(self.core, obj) in {"posix", "win32"}
-        ):
-            return unwrap_expr(obj.child_by_field_name("object"))
-        return obj
-
-    def _mark_obj_prop(self, obj_expr, prop: str | None, stmt_node) -> None:
-        obj = self._unwrap_target_obj(obj_expr)
-        if obj is None:
-            return
-        if obj.type == "identifier":
-            key = resolve_scope_name(self.c.node_scopes.get(obj.id), self.core._get_text(obj))
-            if key is not None and (info := self.c.bindings.get(key)) is not None:
-                info.prop_mutations.append((prop, stmt_node))
-            return
-        if obj.type != "call_expression":
-            return
-        args = call_arguments(obj.child_by_field_name("arguments"))
-        if len(args) == 1:
-            spec = string_literal_value(self.core.source, unwrap_expr(args[0]))
-            if (tag := _BUILTIN_SPEC_TAGS.get(spec)) is not None:
-                self.c.direct_module_mutations[tag].append((prop, stmt_node))
-
-    def _record_member(self, target, stmt_node) -> None:
-        expr = unwrap_expr(target)
-        if expr is None or expr.type not in {"member_expression", "subscript_expression"}:
-            return
-        prop = static_prop(self.core, expr)
-        if prop is None or prop in _TRACKED_MUTATED_PROPS:
-            self._mark_obj_prop(expr.child_by_field_name("object"), prop, stmt_node)
-
-    def _obj_prop_static_name(self, child) -> str | None:
-        if child.type == "shorthand_property_identifier":
-            return ident_text(self.core, child)
-        if child.type not in {"pair", "method_definition"}:
-            return None
-        key_node = child.child_by_field_name("key" if child.type == "pair" else "name")
-        if key_node is None:
-            return None
-        if key_node.type == "property_identifier":
-            return ident_text(self.core, key_node)
-        return self.core._static_string_literal(key_node)
-
-    def _record_obj_literal(self, target_expr, obj, call_node) -> None:
-        if obj is None or obj.type != "object":
-            self._mark_obj_prop(target_expr, None, call_node)
-            return
-        tracked: list[str] = []
-        for child in obj.named_children:
-            kname = self._obj_prop_static_name(child)
-            if kname is None:
-                self._mark_obj_prop(target_expr, None, call_node)
-                return
-            if kname in _TRACKED_MUTATED_PROPS:
-                tracked.append(kname)
-        for kname in tracked:
-            self._mark_obj_prop(target_expr, kname, call_node)
-
-    def _call_owner_pair(self, call_node) -> tuple[str, str] | None:
-        fn = unwrap_expr(call_node.child_by_field_name("function"))
-        if fn is None or fn.type != "member_expression":
-            return None
-        owner = unwrap_expr(fn.child_by_field_name("object"))
-        prop = fn.child_by_field_name("property")
-        if owner is None or prop is None or owner.type != "identifier":
-            return None
-        return self.core._get_text(owner), self.core._get_text(prop)
-
-    def _record_call(self, call_node) -> None:
-        pair = self._call_owner_pair(call_node)
-        if pair is None:
-            return
-        args = call_arguments(call_node.child_by_field_name("arguments"))
-        if len(args) < 2:
-            return
-        if pair in _KEYED_MUTATOR_PAIRS:
-            key_str = self.core._static_string_literal(unwrap_expr(args[1]))
-            if key_str is None or key_str in _TRACKED_MUTATED_PROPS:
-                self._mark_obj_prop(args[0], key_str, call_node)
-        elif pair in _ASSIGN_MUTATOR_PAIRS:
-            if len(args) == 2:
-                self._record_obj_literal(args[0], unwrap_expr(args[1]), call_node)
-            else:
-                self._mark_obj_prop(args[0], None, call_node)
-
-    def record(self, node) -> None:
-        ntype = node.type
-        if ntype in {"assignment_expression", "augmented_assignment_expression"}:
-            self._record_member(node.child_by_field_name("left"), node)
-        elif ntype == "unary_expression":
-            op = node.child_by_field_name("operator")
-            if op is not None and self.core._get_text(op) == "delete":
-                self._record_member(node.child_by_field_name("argument"), node)
-        elif ntype == "call_expression":
-            self._record_call(node)
+def _seed_min(table: dict[int, int], key: int, byte_pos: int) -> None:
+    prev = table.get(key)
+    if prev is None or byte_pos < prev:
+        table[key] = byte_pos
 
 
-def _bfs_reachable(
-    seeds: set[BindingKey], adj: dict[BindingKey, list[BindingKey]]
-) -> set[BindingKey]:
-    seen = set(seeds)
-    queue = deque(seeds)
+def _relax_min_top(
+    seeds: dict[int, int],
+    edges: dict[int, set[int]],
+    blocked: set[int] | frozenset[int] = frozenset(),
+) -> dict[int, int]:
+    top = {fid: pos for fid, pos in seeds.items() if fid not in blocked}
+    queue = deque(top)
     while queue:
-        curr = queue.popleft()
-        for nxt in adj.get(curr, ()):
-            if nxt not in seen:
-                seen.add(nxt)
-                queue.append(nxt)
-    return seen
-
-
-def _alias_target_key(
-    core, collector: RequireScopeCollector, key: BindingKey, info: BindingInfo
-) -> BindingKey | None:
-    if info.reassigned or info.kind != "var" or info.init_expr is None:
-        return None
-    expr = unwrap_expr(info.init_expr)
-    if expr is None or expr.type != "identifier":
-        return None
-    rhs_key = resolve_scope_name(collector.node_scopes.get(expr.id), core._get_text(expr))
-    return rhs_key if rhs_key is not None and rhs_key != key else None
-
-
-def _build_alias_adj(
-    core, collector: RequireScopeCollector
-) -> dict[BindingKey, list[BindingKey]]:
-    adj: dict[BindingKey, list[BindingKey]] = defaultdict(list)
-    for key, info in collector.bindings.items():
-        if (rhs_key := _alias_target_key(core, collector, key, info)) is not None:
-            adj[key].append(rhs_key)
-            adj[rhs_key].append(key)
-    return adj
-
-
-def build_mutated_obj_mutations(
-    core, collector: RequireScopeCollector
-) -> dict[BindingKey, list[tuple[str | None, object]]]:
-    """Propagate property mutation events across undirected variable alias components."""
-    mutated_keys = [k for k, info in collector.bindings.items() if info.prop_mutations]
-    if not mutated_keys:
-        return {}
-    adj = _build_alias_adj(core, collector)
-    out: dict[BindingKey, list[tuple[str | None, object]]] = {}
-    visited: set[BindingKey] = set()
-    for seed in mutated_keys:
-        if seed in visited:
-            continue
-        comp = _bfs_reachable({seed}, adj)
-        visited.update(comp)
-        events = [ev for k in comp for ev in collector.bindings[k].prop_mutations]
-        for k in comp:
-            out[k] = events
-    return out
+        src_id = queue.popleft()
+        src_byte = top[src_id]
+        for dst_id in edges.get(src_id, ()):
+            if dst_id not in blocked and (dst_id not in top or src_byte < top[dst_id]):
+                top[dst_id] = src_byte
+                queue.append(dst_id)
+    return top
 
 
 class PropMutationTiming:
@@ -213,24 +64,23 @@ class PropMutationTiming:
     def __init__(self, collector: RequireScopeCollector) -> None:
         self.c = collector
         self.fn_earliest_top: dict[int, int] = {}
+        self.fn_read_top: dict[int, int | None] = {}
         self._edges: dict[int, set[int]] = defaultdict(set)
+        self._read_edges: dict[int, set[int]] = defaultdict(set)
+        self._read_seeds: dict[int, int] = {}
+        self._read_escaped: set[int] = set()
         self._build_fn_timing()
-
-    def _seed_top(self, fn_id: int, byte_pos: int) -> None:
-        prev = self.fn_earliest_top.get(fn_id)
-        if prev is None or byte_pos < prev:
-            self.fn_earliest_top[fn_id] = byte_pos
 
     def _record_owned_fn_timing(self, fn_node, owner_key: BindingKey) -> None:
         info = self.c.bindings.get(owner_key)
         if info is None or info.exported or info.reassigned:
             byte_pos = 0 if fn_node.type in _HOISTED_FN_TYPES else fn_node.start_byte
-            self._seed_top(fn_node.id, byte_pos)
+            _seed_min(self.fn_earliest_top, fn_node.id, byte_pos)
             return
         for read in self.c.reads_by_key.get(owner_key, ()):
             enc = self.c.node_enclosing_fn.get(read.id)
             if enc is None:
-                self._seed_top(fn_node.id, read.start_byte)
+                _seed_min(self.fn_earliest_top, fn_node.id, read.start_byte)
             elif enc.id != fn_node.id:
                 self._edges[enc.id].add(fn_node.id)
 
@@ -238,7 +88,7 @@ class PropMutationTiming:
         if (iife := enclosing_direct_call(fn_node)) is not None:
             enc = self.c.node_enclosing_fn.get(iife.id)
             if enc is None:
-                self._seed_top(fn_node.id, iife.start_byte)
+                _seed_min(self.fn_earliest_top, fn_node.id, iife.start_byte)
             else:
                 self._edges[enc.id].add(fn_node.id)
             return
@@ -247,48 +97,65 @@ class PropMutationTiming:
             return
         enc = self.c.node_enclosing_fn.get(fn_node.id)
         if enc is None:
-            self._seed_top(fn_node.id, fn_node.start_byte)
+            _seed_min(self.fn_earliest_top, fn_node.id, fn_node.start_byte)
         else:
             self._edges[enc.id].add(fn_node.id)
+
+    def _inner_fn_name_reads(self, fn_node) -> list:
+        if fn_node.type not in {"function_expression", "generator_function"}:
+            return []
+        name_node = fn_node.child_by_field_name("name")
+        scope = self.c.node_scopes.get(fn_node.id)
+        if name_node is None or scope is None:
+            return []
+        inner_key = scope.bindings.get(self.c.core._get_text(name_node))
+        return list(self.c.reads_by_key.get(inner_key, ())) if inner_key is not None else []
+
+    def _record_read_calls(self, fn_node, reads: list) -> None:
+        call_bytes: list[int] = []
+        callers: list[int] = []
+        for read in reads:
+            call = enclosing_direct_call(read)
+            if call is None:
+                self._read_escaped.add(fn_node.id)
+                return
+            enc = self.c.node_enclosing_fn.get(call.id)
+            if enc is fn_node:
+                continue
+            if enc is None:
+                call_bytes.append(call.start_byte)
+            else:
+                callers.append(enc.id)
+        for byte_pos in call_bytes:
+            _seed_min(self._read_seeds, fn_node.id, byte_pos)
+        for caller_id in callers:
+            self._read_edges[caller_id].add(fn_node.id)
+
+    def _record_read_fn_node(self, fn_node) -> None:
+        if (iife := enclosing_direct_call(fn_node)) is not None:
+            enc = self.c.node_enclosing_fn.get(iife.id)
+            if enc is None:
+                _seed_min(self._read_seeds, fn_node.id, iife.start_byte)
+            else:
+                self._read_edges[enc.id].add(fn_node.id)
+            return
+        owner_key = self.c.fn_owner_key.get(fn_node.id)
+        info = self.c.bindings.get(owner_key) if owner_key is not None else None
+        if info is None or info.exported or info.reassigned:
+            self._read_escaped.add(fn_node.id)
+            return
+        reads = list(self.c.reads_by_key.get(owner_key, ())) + self._inner_fn_name_reads(fn_node)
+        if reads:
+            self._record_read_calls(fn_node, reads)
 
     def _build_fn_timing(self) -> None:
         for node in self.c.nodes:
             if node.type in _FUNCTION_SCOPES and not self.c.core._in_dead_branch(node):
                 self._record_fn_node(node)
-        queue = deque(self.fn_earliest_top)
-        while queue:
-            src_id = queue.popleft()
-            src_byte = self.fn_earliest_top[src_id]
-            for dst_id in self._edges.get(src_id, ()):
-                prev = self.fn_earliest_top.get(dst_id)
-                if prev is None or src_byte < prev:
-                    self.fn_earliest_top[dst_id] = src_byte
-                    queue.append(dst_id)
-
-    def _top_call_bytes(self, fn_node, reads: list) -> list[int] | None:
-        call_bytes: list[int] = []
-        for read in reads:
-            call = enclosing_direct_call(read)
-            if call is None:
-                return None
-            enc = self.c.node_enclosing_fn.get(call.id)
-            if enc is fn_node:
-                continue
-            if enc is not None:
-                return None
-            call_bytes.append(call.start_byte)
-        return call_bytes
-
-    def _read_fn_top_byte(self, fn_node) -> int | None:
-        if (iife := enclosing_direct_call(fn_node)) is not None:
-            return iife.start_byte if self.c.node_enclosing_fn.get(iife.id) is None else None
-        owner_key = self.c.fn_owner_key.get(fn_node.id)
-        info = self.c.bindings.get(owner_key) if owner_key is not None else None
-        if info is None or info.exported or info.reassigned:
-            return None
-        reads = self.c.reads_by_key.get(owner_key, ())
-        call_bytes = self._top_call_bytes(fn_node, list(reads)) if reads else None
-        return min(call_bytes) if call_bytes else None
+                self._record_read_fn_node(node)
+        self.fn_earliest_top = _relax_min_top(self.fn_earliest_top, self._edges)
+        escaped = bfs_reachable(self._read_escaped, self._read_edges)
+        self.fn_read_top = _relax_min_top(self._read_seeds, self._read_edges, escaped)
 
     def precedes_read(self, mut_node, read_node) -> bool:
         mut_fn = self.c.node_enclosing_fn.get(mut_node.id)
@@ -300,8 +167,68 @@ class PropMutationTiming:
         mut_top = mut_node.start_byte if mut_fn is None else self.fn_earliest_top[mut_fn.id]
         if read_fn is None:
             return mut_top < read_node.start_byte
-        read_top = self._read_fn_top_byte(read_fn)
+        read_top = self.fn_read_top.get(read_fn.id)
         return True if read_top is None else mut_top < read_top
+
+
+class _MutationIndex:
+    """O(1)-query timing index over a set of property mutation events."""
+
+    def __init__(self, timing: PropMutationTiming) -> None:
+        self._timing = timing
+        self._min_in_fn: dict[str | None, dict[int | None, int]] = {}
+        self._top2: dict[str | None, list[tuple[int, int | None]]] = {}
+
+    def add(self, prop: str | None, mut_node) -> None:
+        mut_fn = self._timing.c.node_enclosing_fn.get(mut_node.id)
+        if mut_fn is not None and mut_fn.id not in self._timing.fn_earliest_top:
+            return
+        mut_fn_id = None if mut_fn is None else mut_fn.id
+        mut_top = mut_node.start_byte if mut_fn is None else self._timing.fn_earliest_top[mut_fn_id]
+        by_fn = self._min_in_fn.setdefault(prop, {})
+        prev = by_fn.get(mut_fn_id)
+        if prev is None or mut_node.start_byte < prev:
+            by_fn[mut_fn_id] = mut_node.start_byte
+        self._update_top2(self._top2.setdefault(prop, []), mut_top, mut_fn_id)
+
+    @staticmethod
+    def _update_top2(top2: list[tuple[int, int | None]], mut_top: int, fn_id: int | None) -> None:
+        for idx, (cur_top, cur_fn) in enumerate(top2):
+            if cur_fn == fn_id:
+                top2[idx] = (min(cur_top, mut_top), fn_id)
+                top2.sort(key=itemgetter(0))
+                return
+        if len(top2) < 2:
+            top2.append((mut_top, fn_id))
+            top2.sort(key=itemgetter(0))
+        elif mut_top < top2[1][0]:
+            top2[1] = (mut_top, fn_id)
+            top2.sort(key=itemgetter(0))
+
+    def _other_fn_precedes(self, key: str | None, read_fn_id: int | None, read_byte: int) -> bool:
+        for mut_top, fn_id in self._top2.get(key, ()):
+            if fn_id == read_fn_id:
+                continue
+            if read_fn_id is None:
+                return mut_top < read_byte
+            read_top = self._timing.fn_read_top.get(read_fn_id)
+            return read_top is None or mut_top < read_top
+        return False
+
+    def has_preceding(self, prop: str, read_node) -> bool:
+        read_fn = self._timing.c.node_enclosing_fn.get(read_node.id)
+        read_fn_id = None if read_fn is None else read_fn.id
+        read_byte = read_node.start_byte
+        for key in (prop, None):
+            min_in_fn = self._min_in_fn.get(key)
+            if min_in_fn is None:
+                continue
+            same_byte = min_in_fn.get(read_fn_id)
+            if same_byte is not None and same_byte < read_byte:
+                return True
+            if self._other_fn_precedes(key, read_fn_id, read_byte):
+                return True
+        return False
 
 
 class BuiltinHelperProvenance:
@@ -318,10 +245,13 @@ class BuiltinHelperProvenance:
         self.obj_mutations: dict[BindingKey, list[tuple[str | None, object]]] = {}
         self.singleton_mutations: dict[str, list[tuple[str | None, object]]] = {}
         self._singleton_seen: dict[str, set[tuple[str | None, int]]] = {}
+        self._singleton_indices: dict[str, _MutationIndex] = {}
+        self._obj_indices: dict[int, _MutationIndex] = {}
         self.mut_timing = PropMutationTiming(analyzer.c)
 
     def init_mutations(self) -> None:
         self.obj_mutations = build_mutated_obj_mutations(self.core, self.c)
+        self._obj_indices.clear()
         for tag, events in self.c.direct_module_mutations.items():
             self.add_singleton_events(tag, events)
 
@@ -331,11 +261,13 @@ class BuiltinHelperProvenance:
         added = False
         seen = self._singleton_seen.setdefault(tag, set())
         target = self.singleton_mutations.setdefault(tag, [])
+        index = self._singleton_indices.setdefault(tag, _MutationIndex(self.mut_timing))
         for mprop, mut_node in events:
             marker = (mprop, mut_node.id)
             if marker not in seen:
                 seen.add(marker)
                 target.append((mprop, mut_node))
+                index.add(mprop, mut_node)
                 added = True
         return added
 
@@ -347,15 +279,17 @@ class BuiltinHelperProvenance:
                     added = self.add_singleton_events(tag, events) or added
         return added
 
-    def is_prop_mutated_before(self, mod_tag: str, obj_expr, prop: str, read_node) -> bool:
-        def _hit(events: list[tuple[str | None, object]]) -> bool:
-            return any(
-                (mp is None or mp == prop) and self.mut_timing.precedes_read(mn, read_node)
-                for mp, mn in events
-            )
+    def _obj_mutation_index(self, events: list[tuple[str | None, object]]) -> _MutationIndex:
+        key = id(events)
+        index = self._obj_indices.get(key)
+        if index is None:
+            index = _MutationIndex(self.mut_timing)
+            for mprop, mut_node in events:
+                index.add(mprop, mut_node)
+            self._obj_indices[key] = index
+        return index
 
-        if _hit(self.singleton_mutations.get(mod_tag, [])):
-            return True
+    def _unwrap_path_subobj(self, mod_tag: str, obj_expr):
         obj = unwrap_expr(obj_expr)
         if (
             mod_tag == "path"
@@ -363,11 +297,19 @@ class BuiltinHelperProvenance:
             and obj.type in {"member_expression", "subscript_expression"}
             and static_prop(self.core, obj) in {"posix", "win32"}
         ):
-            obj = unwrap_expr(obj.child_by_field_name("object"))
+            return unwrap_expr(obj.child_by_field_name("object"))
+        return obj
+
+    def is_prop_mutated_before(self, mod_tag: str, obj_expr, prop: str, read_node) -> bool:
+        s_idx = self._singleton_indices.get(mod_tag)
+        if s_idx is not None and s_idx.has_preceding(prop, read_node):
+            return True
+        obj = self._unwrap_path_subobj(mod_tag, obj_expr)
         if obj is None or obj.type != "identifier":
             return False
         key = resolve_scope_name(self.c.node_scopes.get(obj.id), self.core._get_text(obj))
-        return key is not None and _hit(self.obj_mutations.get(key, []))
+        events = self.obj_mutations.get(key) if key is not None else None
+        return bool(events) and self._obj_mutation_index(events).has_preceding(prop, read_node)
 
     def clear(self) -> None:
         self.path_mod.clear()

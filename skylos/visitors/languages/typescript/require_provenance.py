@@ -130,76 +130,83 @@ class _RequireProvenanceAnalyzer:
             return False
         return key in self.proven_loaders
 
-    def _expr_is_builtin_mod(
-        self,
-        expr,
-        specs: frozenset[str],
-        proven_set: set[BindingKey],
-        exclude_key: BindingKey | None = None,
-    ) -> bool:
-        expr = unwrap_expr(expr)
-        if expr is None:
-            return False
+    def _step_builtin_mod(
+        self, expr, specs: frozenset[str], proven_set: set[BindingKey], exclude_key: BindingKey | None
+    ) -> bool | tuple[str, object]:
         if expr.type == "identifier":
             key = resolve_scope_name(self.c.node_scopes.get(expr.id), self.core._get_text(expr))
             return key is not None and key != exclude_key and key in proven_set
         if expr.type != "call_expression":
             return False
-        fn = unwrap_expr(expr.child_by_field_name("function"))
-        if not self._expr_is_proven_loader(fn, exclude_key):
-            return False
         args = call_arguments(expr.child_by_field_name("arguments"))
-        return (
-            len(args) == 1
-            and string_literal_value(self.core.source, unwrap_expr(args[0])) in specs
-        )
-
-    def _expr_is_node_module(self, expr, exclude_key: BindingKey | None = None) -> bool:
-        return self._expr_is_builtin_mod(expr, _NODE_MODULE_SPECS, self.proven_node_mod, exclude_key)
-
-    def _can_read_node_module_cr(
-        self, obj_expr, read_node, exclude_key: BindingKey | None = None
-    ) -> bool:
-        if self.helpers.is_prop_mutated_before("module", obj_expr, "createRequire", read_node):
+        if len(args) != 1 or string_literal_value(self.core.source, unwrap_expr(args[0])) not in specs:
             return False
-        return self._expr_is_node_module(obj_expr, exclude_key)
+        return ("loader", expr.child_by_field_name("function"))
 
-    def _expr_is_create_require(self, expr, exclude_key: BindingKey | None = None) -> bool:
-        expr = unwrap_expr(expr)
-        if expr is None:
-            return False
+    def _step_create_require(self, expr, exclude_key: BindingKey | None) -> bool | tuple[str, object]:
         if expr.type == "identifier":
             key = resolve_scope_name(self.c.node_scopes.get(expr.id), self.core._get_text(expr))
             return key is not None and key != exclude_key and key in self.proven_cr
-        if expr.type in {"member_expression", "subscript_expression"}:
-            if static_prop(self.core, expr) == "createRequire":
-                return self._can_read_node_module_cr(
-                    expr.child_by_field_name("object"), expr, exclude_key
-                )
-        return False
-
-    def _expr_is_proven_loader(self, expr, exclude_key: BindingKey | None = None) -> bool:
-        expr = unwrap_expr(expr)
-        if expr is None:
+        if expr.type not in {"member_expression", "subscript_expression"} or static_prop(self.core, expr) != "createRequire":
             return False
+        obj = expr.child_by_field_name("object")
+        if self.helpers.is_prop_mutated_before("module", obj, "createRequire", expr):
+            return False
+        return ("builtin_mod", obj)
+
+    def _step_proven_loader(self, expr, exclude_key: BindingKey | None) -> bool | tuple[str, object]:
         if expr.type == "identifier":
             name = self.core._get_text(expr)
             if name == "require":
                 return self._is_unshadowed_require_ident(expr, exclude_key)
             key = resolve_scope_name(self.c.node_scopes.get(expr.id), name)
             return key is not None and key != exclude_key and key in self.proven_loaders
-        if expr.type == "call_expression":
-            if not self._expr_is_create_require(expr.child_by_field_name("function"), exclude_key):
-                return False
-            return bool(call_arguments(expr.child_by_field_name("arguments")))
-        return False
+        if expr.type != "call_expression" or not call_arguments(expr.child_by_field_name("arguments")):
+            return False
+        return ("create_require", expr.child_by_field_name("function"))
+
+    def _eval_provenance(
+        self, state: str, expr, exclude_key: BindingKey | None = None, *,
+        specs: frozenset[str] = _NODE_MODULE_SPECS,
+        proven_set: set[BindingKey] | None = None,
+        cache: dict[tuple[str, int], bool] | None = None,
+    ) -> bool:
+        cur_specs, cur_proven = specs, (self.proven_node_mod if proven_set is None else proven_set)
+        cur_expr, trail, result = expr, [], False
+        while (cur_expr := unwrap_expr(cur_expr)) is not None:
+            ckey = (state, cur_expr.id)
+            if cache is not None and ckey in cache:
+                result = cache[ckey]
+                break
+            trail.append(ckey)
+            if state == "builtin_mod":
+                step = self._step_builtin_mod(cur_expr, cur_specs, cur_proven, exclude_key)
+                cur_specs, cur_proven = _NODE_MODULE_SPECS, self.proven_node_mod
+            elif state == "create_require":
+                step = self._step_create_require(cur_expr, exclude_key)
+            else:
+                step = self._step_proven_loader(cur_expr, exclude_key)
+            if isinstance(step, bool):
+                result = step
+                break
+            state, cur_expr = step
+        if cache is not None:
+            cache.update(dict.fromkeys(trail, result))
+        return result
+
+    def _expr_is_builtin_mod(
+        self, expr, specs: frozenset[str], proven_set: set[BindingKey], exclude_key: BindingKey | None = None
+    ) -> bool:
+        return self._eval_provenance("builtin_mod", expr, exclude_key, specs=specs, proven_set=proven_set)
 
     def _step_destructured(self, key: BindingKey, info: BindingInfo) -> bool:
         if info.destructured_from is None:
             return False
         rhs, prop = info.destructured_from
         if prop == "createRequire" and key not in self.proven_cr:
-            if self._can_read_node_module_cr(rhs, rhs, key):
+            if not self.helpers.is_prop_mutated_before(
+                "module", rhs, "createRequire", rhs
+            ) and self._eval_provenance("builtin_mod", rhs, key):
                 self.proven_cr.add(key)
                 return True
         return self.helpers.step_destructured(key, rhs, prop)
@@ -209,12 +216,12 @@ class _RequireProvenanceAnalyzer:
         if info.init_expr is None:
             return changed
         checks = (
-            (self.proven_node_mod, self._expr_is_node_module),
-            (self.proven_cr, self._expr_is_create_require),
-            (self.proven_loaders, self._expr_is_proven_loader),
+            (self.proven_node_mod, "builtin_mod"),
+            (self.proven_cr, "create_require"),
+            (self.proven_loaders, "loader"),
         )
-        for bucket, predicate in checks:
-            if key not in bucket and predicate(info.init_expr, key):
+        for bucket, state in checks:
+            if key not in bucket and self._eval_provenance(state, info.init_expr, key):
                 bucket.add(key)
                 changed = True
         return self.helpers.step_var(key, info.init_expr) or changed
@@ -454,7 +461,7 @@ class _RequireProvenanceAnalyzer:
         if info.kind == "param":
             return self._param_require_is_shadowed(info)
         if info.reassigned and any(
-            rhs is not None and self._expr_is_proven_loader(rhs, info.key)
+            rhs is not None and self._eval_provenance("loader", rhs, info.key)
             for rhs in info.reassigned_rhs
         ):
             return False
@@ -463,10 +470,13 @@ class _RequireProvenanceAnalyzer:
     def _collect_direct_cr_calls(self) -> tuple[dict[int, tuple[str, ...]], set[int]]:
         call_bases: dict[int, tuple[str, ...]] = {}
         base_url_ids: set[int] = set()
+        chain_cache: dict[tuple[str, int], bool] = {}
         for node in self.c.nodes:
             if node.type != "call_expression" or self.core._in_dead_branch(node):
                 continue
-            if not self._expr_is_create_require(node.child_by_field_name("function")):
+            if not self._eval_provenance(
+                "create_require", node.child_by_field_name("function"), cache=chain_cache
+            ):
                 continue
             args = call_arguments(node.child_by_field_name("arguments"))
             if not args:
