@@ -13,7 +13,7 @@ from .bundler_alias_reader import (
     _ConfigReader,
     _single_result,
 )
-from .config_names import call_arguments, key_name, string_value
+from .config_names import call_arguments
 from .core import dead_branch_node, static_bool_condition
 
 _MAX_STREAM_NODES = 200_000
@@ -40,15 +40,6 @@ def _member_prop(reader: _ConfigReader, node):
     if node is None or node.type != "member_expression":
         return None, None
     return node.child_by_field_name("object"), reader.text(node.child_by_field_name("property"))
-
-
-def _obj_key_name(source: bytes, node) -> str | None:
-    if node is None:
-        return None
-    if node.type == "computed_property_name":
-        inner = next((c for c in node.named_children if c.type != "comment"), None)
-        return string_value(source, inner)
-    return key_name(source, node)
 
 
 def _unwrap_const_ternary(reader: _ConfigReader, node):
@@ -147,7 +138,7 @@ class _TargetedAliasStream:
             return
         entries: dict[str, object] = {}
         for key_arg, val_arg in reversed(chain):
-            find = string_value(self.reader.source, key_arg)
+            find = self.reader.resolve_static_key_str(key_arg)
             if find is None:
                 entries.clear()
                 self.complete = False
@@ -189,7 +180,7 @@ class _TargetedAliasStream:
         return merge_fn(left, right, self.reader.source)
 
     def _step_obj_pair(self, child, entries: dict[str, object]) -> tuple[bool, bool]:
-        find = _obj_key_name(self.reader.source, child.child_by_field_name("key"))
+        find = self.reader.object_pair_key(child.child_by_field_name("key"))
         if find is None:
             entries.clear()
             return True, False
@@ -271,7 +262,7 @@ class _TargetedAliasStream:
             if child.type == "comment":
                 continue
             if child.type == "pair":
-                key = _obj_key_name(self.reader.source, child.child_by_field_name("key"))
+                key = self.reader.object_pair_key(child.child_by_field_name("key"))
                 if key is None:
                     return None, False
                 fields[key] = child.child_by_field_name("value")
@@ -279,7 +270,7 @@ class _TargetedAliasStream:
                 fields[self.reader.text(child)] = child
             else:
                 return None, False
-        find = string_value(self.reader.source, fields.get("find"))
+        find = self.reader.resolve_static_key_str(fields.get("find"))
         if find is None:
             return None, False
         return ((find, fields.get("replacement")), True) if _norm_find(find) in self.wanted else (None, True)
@@ -392,7 +383,7 @@ class _TargetedAliasStream:
 
     def _visit_top_node(self, node) -> bool:
         if node.type == "pair":
-            key = _obj_key_name(self.reader.source, node.child_by_field_name("key"))
+            key = self.reader.object_pair_key(node.child_by_field_name("key"))
             if key == "define":
                 return False
             if key == "alias":

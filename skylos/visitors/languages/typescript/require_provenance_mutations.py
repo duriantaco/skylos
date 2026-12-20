@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+import heapq
 
 from skylos.core.js_ast import call_arguments, string_literal_value
 
@@ -68,7 +69,9 @@ class PropMutationRecorder:
         if len(args) == 1:
             spec = string_literal_value(self.core.source, unwrap_expr(args[0]))
             if (tag := _BUILTIN_SPEC_TAGS.get(spec)) is not None:
-                self.c.direct_module_mutations[tag].append((prop, stmt_node))
+                callee = obj.child_by_field_name("function")
+                if callee is not None:
+                    self.c.direct_module_mutations[tag].append((callee, prop, stmt_node))
 
     def _record_member(self, target, stmt_node) -> None:
         expr = unwrap_expr(target)
@@ -142,6 +145,59 @@ class PropMutationRecorder:
                 self._record_member(node.child_by_field_name("argument"), node)
         elif ntype == "call_expression":
             self._record_call(node)
+
+
+_MAX_TS_DEPTH = 32
+Timestamp = tuple[int, ...]
+
+
+def append_ts(ts: Timestamp, byte_pos: int) -> Timestamp:
+    return ts + (byte_pos,) if len(ts) < _MAX_TS_DEPTH else ts
+
+
+def ts_precedes(mut_ts: Timestamp, read_ts: Timestamp) -> bool:
+    if mut_ts < read_ts:
+        return True
+    return len(mut_ts) == _MAX_TS_DEPTH and read_ts[:_MAX_TS_DEPTH] == mut_ts
+
+
+def seed_min_ts(table: dict[int, Timestamp], key: int, byte_pos: int) -> None:
+    cand = (byte_pos,)
+    prev = table.get(key)
+    if prev is None or cand < prev:
+        table[key] = cand
+
+
+def add_min_edge(
+    edges: dict[int, dict[int, int]], src: int, dst: int, call_byte: int
+) -> None:
+    nbrs = edges.setdefault(src, {})
+    prev = nbrs.get(dst)
+    if prev is None or call_byte < prev:
+        nbrs[dst] = call_byte
+
+
+def relax_min_ts(
+    seeds: dict[int, Timestamp],
+    edges: dict[int, dict[int, int]],
+    blocked: set[int] | frozenset[int] = frozenset(),
+) -> dict[int, Timestamp]:
+    best = {fid: ts for fid, ts in seeds.items() if fid not in blocked}
+    heap: list[tuple[Timestamp, int]] = [(ts, fid) for fid, ts in best.items()]
+    heapq.heapify(heap)
+    while heap:
+        src_ts, src_id = heapq.heappop(heap)
+        if src_ts != best.get(src_id):
+            continue
+        for dst_id, call_byte in edges.get(src_id, {}).items():
+            if dst_id in blocked:
+                continue
+            cand = append_ts(src_ts, call_byte)
+            prev = best.get(dst_id)
+            if prev is None or cand < prev:
+                best[dst_id] = cand
+                heapq.heappush(heap, (cand, dst_id))
+    return best
 
 
 def bfs_reachable(seeds: set, adj: dict) -> set:

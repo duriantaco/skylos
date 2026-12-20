@@ -244,7 +244,9 @@ class RequireScopeCollector:
         self.node_enclosing_fn: dict[int, object | None] = {}
         self.nodes: list = []
         self.reads_by_key: dict[BindingKey, list] = defaultdict(list)
-        self.direct_module_mutations: dict[str, list[tuple[str | None, object]]] = defaultdict(list)
+        self.direct_module_mutations: dict[
+            str, list[tuple[object, str | None, object]]
+        ] = defaultdict(list)
 
     def _new_scope(self, parent: _LexScope | None, *, is_function: bool, node_id: int) -> _LexScope:
         scope = _LexScope(self.next_id, parent, is_function)

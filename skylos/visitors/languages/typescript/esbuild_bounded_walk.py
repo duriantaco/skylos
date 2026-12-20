@@ -14,7 +14,7 @@ from .esbuild_scope_helpers import (
     _text,
     iterated_consumption_for_node,
 )
-from .esbuild_static import _MAX_STEPS as _STATIC_MAX_STEPS, _unwrap
+from .esbuild_static import _MAX_STEPS as _STATIC_MAX_STEPS, _unwrap, decode_js_ident
 
 _MAX_STEPS = 100_000
 _MAX_RETURN_SCAN_STEPS = 512
@@ -424,7 +424,7 @@ def _check_yield_array_ident(node, binding, safe: set[tuple[object, str]]) -> No
 
 
 def _const_array_bindings(static_options, excluded: set[tuple[object, str]]) -> set[tuple[object, str]]:
-    if static_options.steps > _STATIC_MAX_STEPS:
+    if static_options.steps > _STATIC_MAX_STEPS or getattr(static_options, "has_malformed_ident", False):
         return set()
     return {
         binding
@@ -447,7 +447,10 @@ def safe_yield_array_bindings(
             return frozenset()
         node = pending.pop()
         if node.type in _VALUE_IDENT_TYPES:
-            binding = static_options._resolve(node, _text(source, node))
+            decoded = decode_js_ident(_text(source, node))
+            if decoded is None:
+                return frozenset()
+            binding = static_options._resolve(node, decoded)
             if binding in safe:
                 _check_yield_array_ident(node, binding, safe)
         pending.extend(reversed(node.named_children))

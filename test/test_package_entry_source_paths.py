@@ -107,26 +107,53 @@ def test_all_package_entry_fields_use_root_source_fallback(tmp_path, entry_field
 
 
 @pytest.mark.parametrize("output_dir", ["dist", "out"])
-def test_existing_src_mapping_wins_over_root_and_compiled_fallbacks(
+def test_existing_compiled_target_wins_without_tsconfig_and_tsconfig_maps_to_src(
     tmp_path, output_dir
 ):
-    expected = _write(tmp_path / "src" / "bin" / "launch.ts")
-    _write(tmp_path / "bin" / "launch.ts")
-    _write(tmp_path / output_dir / "bin" / "launch.js")
+    unmapped = tmp_path / "unmapped"
+    _write(unmapped / "src" / "bin" / "launch.ts")
+    _write(unmapped / "bin" / "launch.ts")
+    compiled = _write(unmapped / output_dir / "bin" / "launch.js")
     target = f"./{output_dir}/bin/launch.js"
-    _package(tmp_path, bin=target)
+    _package(unmapped, bin=target)
 
-    assert _resolve_path_target(str(tmp_path), target) == str(expected)
-    assert _discover_package_entry_files(str(tmp_path)) == {str(expected.resolve())}
+    assert _resolve_path_target(str(unmapped), target) == str(compiled)
+    assert _discover_package_entry_files(str(unmapped)) == {str(compiled.resolve())}
+
+    mapped = tmp_path / "mapped"
+    src_entry = _write(mapped / "src" / "bin" / "launch.ts")
+    _write(mapped / "bin" / "launch.ts")
+    _write(mapped / output_dir / "bin" / "launch.js")
+    _write(
+        mapped / "tsconfig.json",
+        json.dumps(
+            {"compilerOptions": {"rootDir": "./src", "outDir": f"./{output_dir}"}}
+        ),
+    )
+    _package(mapped, bin=target)
+
+    assert _resolve_path_target(str(mapped), target) == str(src_entry)
+    assert _discover_package_entry_files(str(mapped)) == {str(src_entry.resolve())}
 
 
 @pytest.mark.parametrize("output_dir", ["dist", "out"])
-def test_root_source_wins_over_compiled_fallback(tmp_path, output_dir):
-    expected = _write(tmp_path / "bin" / "launch.ts")
-    _write(tmp_path / output_dir / "bin" / "launch.js")
+def test_existing_compiled_target_wins_over_root_source_and_speculative_src_beats_root(
+    tmp_path, output_dir
+):
+    built = tmp_path / "built"
+    _write(built / "bin" / "launch.ts")
+    compiled = _write(built / output_dir / "bin" / "launch.js")
 
-    assert _resolve_path_target(str(tmp_path), f"{output_dir}/bin/launch.js") == str(
-        expected
+    assert _resolve_path_target(str(built), f"{output_dir}/bin/launch.js") == str(
+        compiled
+    )
+
+    unbuilt = tmp_path / "unbuilt"
+    src_entry = _write(unbuilt / "src" / "bin" / "launch.ts")
+    _write(unbuilt / "bin" / "launch.ts")
+
+    assert _resolve_path_target(str(unbuilt), f"{output_dir}/bin/launch.js") == str(
+        src_entry
     )
 
 
@@ -187,9 +214,11 @@ def test_missing_entry_does_not_root_unrelated_files(tmp_path):
 def test_candidates_preserve_family_precedence_and_are_unique():
     candidates = _candidate_package_targets("./dist/bin/launch.js")
 
-    assert candidates.index("./src/bin/launch.ts") < candidates.index("./bin/launch.ts")
-    assert candidates.index("./bin/launch.ts") < candidates.index(
-        "./dist/bin/launch.js"
+    assert candidates.index("./dist/bin/launch.js") < candidates.index(
+        "./src/bin/launch.ts"
+    )
+    assert candidates.index("./src/bin/launch.ts") < candidates.index(
+        "./bin/launch.ts"
     )
     assert len(candidates) == len(set(candidates))
 

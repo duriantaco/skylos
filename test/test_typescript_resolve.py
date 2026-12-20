@@ -523,7 +523,11 @@ def test_workspace_package_exports_mjs_target_resolves_to_mts_source(tmp_path):
 def test_package_local_tsconfig_inherits_root_paths_via_extends(tmp_path):
     app_dir = tmp_path / "packages" / "app"
     importer = app_dir / "src" / "index.ts"
+    rebased_dir = tmp_path / "packages" / "rebased"
+    rebased_importer = rebased_dir / "src" / "index.ts"
     shared_target = tmp_path / "shared" / "utils" / "format.ts"
+    only_root_target = tmp_path / "shared" / "utils" / "only-root.ts"
+    rebased_target = rebased_dir / "shared" / "utils" / "format.ts"
 
     _write(
         tmp_path / "tsconfig.json",
@@ -538,6 +542,10 @@ def test_package_local_tsconfig_inherits_root_paths_via_extends(tmp_path):
     )
     _write(
         app_dir / "tsconfig.json",
+        json.dumps({"extends": "../../tsconfig.json"}),
+    )
+    _write(
+        rebased_dir / "tsconfig.json",
         json.dumps(
             {
                 "extends": "../../tsconfig.json",
@@ -546,11 +554,22 @@ def test_package_local_tsconfig_inherits_root_paths_via_extends(tmp_path):
         ),
     )
     _write(importer, "export const main = 1;")
+    _write(rebased_importer, "export const main = 1;")
     _write(shared_target, 'export const format = () => "ok";')
+    _write(only_root_target, 'export const rootOnly = () => "root";')
+    _write(rebased_target, 'export const format = () => "rebased";')
 
     resolver = MonorepoResolver(str(tmp_path))
 
     assert resolver.resolve("@shared/utils/format", str(importer)) == str(shared_target)
+    assert resolver.resolve("@shared/utils/only-root", str(importer)) == str(
+        only_root_target
+    )
+    # In tsc 5.9, a child baseUrl rebases inherited paths relative to the child.
+    assert resolver.resolve("@shared/utils/format", str(rebased_importer)) == str(
+        rebased_target
+    )
+    assert resolver.resolve("@shared/utils/only-root", str(rebased_importer)) is None
 
 
 def test_root_package_self_import_uses_declared_root_package(tmp_path):
@@ -961,7 +980,11 @@ def test_build_ts_import_graph_uses_project_reference_resolution(tmp_path):
 def test_tsconfig_paths_support_jsonc_comments_and_trailing_commas(tmp_path):
     app_dir = tmp_path / "packages" / "app"
     importer = app_dir / "src" / "index.ts"
-    target = tmp_path / "shared" / "utils" / "format.ts"
+    inherited_dir = tmp_path / "packages" / "inherited"
+    inherited_importer = inherited_dir / "src" / "index.ts"
+    root_target = tmp_path / "shared" / "utils" / "format.ts"
+    root_only = tmp_path / "shared" / "utils" / "root-only.ts"
+    local_target = app_dir / "shared" / "utils" / "format.ts"
 
     _write(
         tmp_path / "tsconfig.json",
@@ -978,24 +1001,43 @@ def test_tsconfig_paths_support_jsonc_comments_and_trailing_commas(tmp_path):
     _write(
         app_dir / "tsconfig.json",
         "{\n"
+        "  // child config overrides baseUrl\n"
         '  "extends": "../../tsconfig.json",\n'
         '  "compilerOptions": {\n'
         '    "baseUrl": ".",\n'
         "  },\n"
         "}\n",
     )
+    _write(
+        inherited_dir / "tsconfig.json",
+        "{\n"
+        "  // child config inherits root baseUrl\n"
+        '  "extends": "../../tsconfig.json",\n'
+        "}\n",
+    )
     _write(importer, "export const main = 1;\n")
-    _write(target, 'export const format = () => "ok";\n')
+    _write(inherited_importer, "export const main = 1;\n")
+    _write(root_target, 'export const format = () => "root";\n')
+    _write(root_only, 'export const only = () => "root";\n')
+    _write(local_target, 'export const format = () => "local";\n')
 
     resolver = MonorepoResolver(str(tmp_path))
 
-    assert resolver.resolve("@shared/utils/format", str(importer)) == str(target)
+    assert resolver.resolve("@shared/utils/format", str(importer)) == str(local_target)
+    assert resolver.resolve("@shared/utils/root-only", str(importer)) is None
+    assert resolver.resolve("@shared/utils/root-only", str(inherited_importer)) == str(
+        root_only
+    )
 
 
 def test_tsconfig_extends_supports_node_modules_package_paths(tmp_path):
     app_dir = tmp_path / "packages" / "app"
     importer = app_dir / "src" / "index.ts"
+    rebased_dir = tmp_path / "packages" / "rebased"
+    rebased_importer = rebased_dir / "src" / "index.ts"
     target = tmp_path / "shared" / "utils" / "format.ts"
+    root_only = tmp_path / "shared" / "utils" / "root-only.ts"
+    rebased_target = rebased_dir / "shared" / "utils" / "format.ts"
 
     _write(
         tmp_path / "node_modules" / "@repo" / "tsconfig-base" / "tsconfig.json",
@@ -1010,6 +1052,10 @@ def test_tsconfig_extends_supports_node_modules_package_paths(tmp_path):
     )
     _write(
         app_dir / "tsconfig.json",
+        json.dumps({"extends": "@repo/tsconfig-base/tsconfig.json"}),
+    )
+    _write(
+        rebased_dir / "tsconfig.json",
         json.dumps(
             {
                 "extends": "@repo/tsconfig-base/tsconfig.json",
@@ -1018,11 +1064,18 @@ def test_tsconfig_extends_supports_node_modules_package_paths(tmp_path):
         ),
     )
     _write(importer, "export const main = 1;\n")
+    _write(rebased_importer, "export const main = 1;\n")
     _write(target, 'export const format = () => "ok";\n')
+    _write(root_only, 'export const only = () => "root";\n')
+    _write(rebased_target, 'export const format = () => "rebased";\n')
 
     resolver = MonorepoResolver(str(tmp_path))
 
     assert resolver.resolve("@shared/utils/format", str(importer)) == str(target)
+    assert resolver.resolve("@shared/utils/format", str(rebased_importer)) == str(
+        rebased_target
+    )
+    assert resolver.resolve("@shared/utils/root-only", str(rebased_importer)) is None
 
 
 @pytest.mark.parametrize(

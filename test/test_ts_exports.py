@@ -274,8 +274,13 @@ class TestNextjsConventionExports:
         findings = find_unused_ts_exports([d], {})
         assert findings == []
 
-    def test_proxy_config_not_flagged(self):
-        fname = "/project/proxy.ts"
+    def test_proxy_config_not_flagged(self, tmp_path):
+        next_dir = tmp_path / "next_app"
+        next_dir.mkdir()
+        (next_dir / "package.json").write_text(
+            '{"dependencies": {"next": "16.0.0"}}', encoding="utf-8"
+        )
+        fname = str(next_dir / "proxy.ts")
 
         d = _make_def("config", "variable", fname, exported=True)
         d.references = 1
@@ -283,6 +288,21 @@ class TestNextjsConventionExports:
 
         findings = find_unused_ts_exports([d], {})
         assert findings == []
+
+        plain_dir = tmp_path / "plain_app"
+        plain_dir.mkdir()
+        (plain_dir / "package.json").write_text(
+            '{"dependencies": {"react": "19.0.0"}}', encoding="utf-8"
+        )
+        plain_d = _make_def(
+            "config", "variable", str(plain_dir / "proxy.ts"), exported=True
+        )
+        plain_d.references = 1
+        plain_d.is_exported = False
+
+        plain_findings = find_unused_ts_exports([plain_d], {})
+        assert len(plain_findings) == 1
+        assert plain_findings[0]["name"] == "config"
 
     def test_instrumentation_register_not_flagged(self):
         fname = "/project/instrumentation.ts"

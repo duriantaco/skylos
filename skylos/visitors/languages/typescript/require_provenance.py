@@ -302,14 +302,15 @@ class _RequireProvenanceAnalyzer:
         ]
         var_map = dict(var_items)
         dependents = build_var_dependents(self.core, self.c, var_items)
-        self._run_worklist(var_items, var_map, dependents)
-        if self.helpers.sync_singleton_mutations(self.proven_node_mod):
+        for _ in range(3):
+            self._run_worklist(var_items, var_map, dependents)
+            if not self.helpers.sync_singleton_mutations(self.proven_node_mod):
+                break
             self.proven_node_mod.clear()
             self.proven_cr.clear()
             self.proven_loaders.clear()
             self.helpers.clear()
             self._seed_import_provenance()
-            self._run_worklist(var_items, var_map, dependents)
         self._resolve_loader_base_dirs()
 
     def _node_may_load(self, node) -> bool:

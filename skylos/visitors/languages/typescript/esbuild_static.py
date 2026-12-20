@@ -23,6 +23,51 @@ _PATH_METHODS = frozenset({"join", "resolve", "dirname"})
 _BLOCK_SCOPES = frozenset(
     {"statement_block", "for_statement", "for_in_statement", "switch_body"}
 )
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _decode_hex_codepoint(digits: str) -> str | None:
+    if not digits or not all(ch in _HEX_DIGITS for ch in digits):
+        return None
+    trimmed = digits.lstrip("0") or "0"
+    if len(trimmed) > 6:
+        return None
+    cp = int(trimmed, 16)
+    return None if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF else chr(cp)
+
+
+def _parse_js_unicode_escape(raw: str, idx: int) -> tuple[str, int] | None:
+    if raw[idx : idx + 2] != "\\u":
+        return None
+    if raw[idx + 2 : idx + 3] == "{":
+        end = raw.find("}", idx + 3)
+        if end == -1:
+            return None
+        ch = _decode_hex_codepoint(raw[idx + 3 : end])
+        return None if ch is None else (ch, end + 1)
+    if idx + 6 > len(raw):
+        return None
+    ch = _decode_hex_codepoint(raw[idx + 2 : idx + 6])
+    return None if ch is None else (ch, idx + 6)
+
+
+def decode_js_ident(raw: str) -> str | None:
+    """Decode ECMAScript Unicode escape sequences in an identifier, or None if invalid."""
+    if "\\" not in raw:
+        return raw
+    parts: list[str] = []
+    idx = 0
+    while idx < len(raw):
+        if raw[idx] != "\\":
+            parts.append(raw[idx])
+            idx += 1
+            continue
+        parsed = _parse_js_unicode_escape(raw, idx)
+        if parsed is None:
+            return None
+        ch, idx = parsed
+        parts.append(ch)
+    return "".join(parts)
 
 
 def path_dirname(value):
@@ -123,6 +168,7 @@ class EsbuildStaticOptions:
         self.unsafe = set()
         self.steps = 0
         self.working_directory_changed = False
+        self.has_malformed_ident = False
         self.direct_builds = direct_builds
         self.namespace_builds = namespace_builds
         self._collect_bindings(root)
@@ -135,6 +181,20 @@ class EsbuildStaticOptions:
         return self.source[node.start_byte : node.end_byte].decode(
             "utf-8", errors="replace"
         )
+
+    def _ident(self, node) -> str | None:
+        decoded = decode_js_ident(self._text(node))
+        if decoded is None:
+            self.has_malformed_ident = True
+        return decoded
+
+    def _ident_or_raw(self, node) -> str:
+        raw = self._text(node)
+        decoded = decode_js_ident(raw)
+        if decoded is None:
+            self.has_malformed_ident = True
+            return raw
+        return decoded
 
     def _collect_bindings(self, root):
         for statement in root.named_children:
@@ -164,7 +224,8 @@ class EsbuildStaticOptions:
                     name = declaration.child_by_field_name("name")
                     value = declaration.child_by_field_name("value")
                     if name is not None and name.type == "identifier" and value:
-                        self.constants[self._text(name)] = value
+                        if (ident := self._ident(name)) is not None:
+                            self.constants[ident] = value
 
     def _root_name(self, node):
         node = _unwrap(node)
@@ -174,7 +235,7 @@ class EsbuildStaticOptions:
         }:
             node = _unwrap(node.child_by_field_name("object"))
         return (
-            self._text(node) if node is not None and node.type == "identifier" else None
+            self._ident(node) if node is not None and node.type == "identifier" else None
         )
 
     def _walk(self, node):
@@ -197,7 +258,7 @@ class EsbuildStaticOptions:
             if node is None:
                 continue
             if node.type in {"identifier", "shorthand_property_identifier_pattern"}:
-                names.add(self._text(node))
+                names.add(self._ident_or_raw(node))
             elif node.type in {"required_parameter", "optional_parameter"}:
                 pending.append(node.child_by_field_name("pattern"))
             elif node.type == "pair_pattern":
@@ -264,7 +325,8 @@ class EsbuildStaticOptions:
             and name.type == "identifier"
             and any(child.type == "const" for child in parent.children)
         ):
-            self.scoped_constants[(scope, self._text(name))] = value
+            if (ident := self._ident(name)) is not None:
+                self.scoped_constants[(scope, ident)] = value
 
     def _record_indexed_decl(self, node, parent, cur_lex, cur_var):
         if node.type in {
@@ -274,7 +336,7 @@ class EsbuildStaticOptions:
         }:
             name = node.child_by_field_name("name")
             if name is not None:
-                self.scopes[cur_lex].add(self._text(name))
+                self.scopes[cur_lex].add(self._ident_or_raw(name))
             return
         if node.type != "variable_declarator" or parent is None:
             return
@@ -300,7 +362,7 @@ class EsbuildStaticOptions:
             ):
                 self.primitives.add(binding)
             elif value.type == "identifier":
-                aliases[self._resolve(value, self._text(value))].add(binding)
+                aliases[self._resolve(value, self._ident_or_raw(value))].add(binding)
         pending = list(self.primitives)
         while pending:
             for binding in aliases.get(pending.pop(), ()):
@@ -309,6 +371,12 @@ class EsbuildStaticOptions:
                     pending.append(binding)
 
     def _resolve(self, node, name):
+        if "\\" in name:
+            decoded = decode_js_ident(name)
+            if decoded is None:
+                self.has_malformed_ident = True
+                return self.root, name
+            name = decoded
         current = self.node_scope.get(node.id, self.root) if node is not None else self.root
         while current is not None:
             if name in self.scopes.get(current, ()):
@@ -329,7 +397,7 @@ class EsbuildStaticOptions:
                 continue
             name = self._root_name(node)
             if node.type == "shorthand_property_identifier":
-                name = self._text(node)
+                name = self._ident_or_raw(node)
             if name is not None:
                 reference = self._resolve(node, name)
                 if reference not in self.primitives:
@@ -403,7 +471,7 @@ class EsbuildStaticOptions:
             return names
         for child in self._walk(node):
             if child.type in {"identifier", "shorthand_property_identifier"}:
-                binding = self._resolve(child, self._text(child))
+                binding = self._resolve(child, self._ident_or_raw(child))
                 if binding not in self.primitives:
                     names.add(binding)
         return names
@@ -448,7 +516,7 @@ class EsbuildStaticOptions:
                 value = node.child_by_field_name("value")
                 name = node.child_by_field_name("name")
                 if name is not None and name.type == "identifier":
-                    local = self._resolve(node, self._text(name))
+                    local = self._resolve(node, self._ident_or_raw(name))
                     if local not in self.primitives:
                         for dependency in self._container_references(value):
                             neighbors[local].add(dependency)
@@ -457,7 +525,7 @@ class EsbuildStaticOptions:
                     value
                     and _unwrap(value).type
                     not in {"call_expression", "await_expression"}
-                    and (name is None or self.constants.get(self._text(name)) != value)
+                    and (name is None or self.constants.get(self._ident_or_raw(name)) != value)
                 ):
                     unsafe.update(self._references(value))
             elif node.type == "return_statement":
@@ -533,7 +601,7 @@ class EsbuildStaticOptions:
             ):
                 continue
             if current.type in {"identifier", "shorthand_property_identifier"}:
-                binding = self._resolve(current, self._text(current))
+                binding = self._resolve(current, self._ident_or_raw(current))
                 if binding not in self.primitives:
                     names.add(binding)
                 continue
@@ -619,7 +687,9 @@ class EsbuildStaticOptions:
                 return self.config_path
             return UNKNOWN
         if node.type == "identifier":
-            name = self._text(node)
+            name = self._ident(node)
+            if name is None:
+                return UNKNOWN
             if name in local:
                 return local[name]
             declaration = self.constants.get(name)
@@ -693,7 +763,9 @@ class EsbuildStaticOptions:
                         return UNKNOWN
                     properties.update(spread)
                 elif child.type == "shorthand_property_identifier":
-                    name = self._text(child)
+                    name = self._ident(child)
+                    if name is None:
+                        return UNKNOWN
                     declaration = self.constants.get(name)
                     if (
                         name in self.unsafe

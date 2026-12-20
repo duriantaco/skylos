@@ -4,23 +4,22 @@ from __future__ import annotations
 
 import os
 
-from .config_names import ConfigNames, call_arguments, key_name, string_value
+from .config_names import (
+    _MAX_DEPTH,
+    _MAX_EVAL_STEPS,
+    _WRAPPERS,
+    ConfigNames,
+    call_arguments,
+    key_name,
+    string_value,
+)
+from .core import static_bool_condition
 
-_MAX_DEPTH = 12
 _MAX_ALIAS_EXPANSION_STEPS = 512
 _MAX_ALIAS_ENTRIES = 4096
 _MAX_ALIAS_MERGE_STEPS = 65536
-_MAX_EVAL_STEPS = 16384
 _FUNCTIONS = frozenset(
     {"arrow_function", "function_declaration", "function_expression"}
-)
-_WRAPPERS = frozenset(
-    {
-        "as_expression",
-        "non_null_expression",
-        "parenthesized_expression",
-        "satisfies_expression",
-    }
 )
 
 
@@ -69,8 +68,6 @@ class _ConfigReader(ConfigNames):
             tuple[tuple[tuple[str, str], ...], int, int], str | None
         ] = {}
         self._eval_active: set[tuple[tuple[tuple[str, str], ...], int, int]] = set()
-        self._eval_budget: list[int] = [0]
-        self.truncated: bool = False
 
     def evaluate(self, node, scope=None, depth: int = 0) -> str | None:
         """The string this expression builds, or ``None`` when it is not known."""
@@ -209,6 +206,15 @@ class _ConfigReader(ConfigNames):
             return os.path.normpath(os.path.join(values[0], *rest))
         return None
 
+    def _ternary_value(self, node, scope, depth: int) -> str | None:
+        cond = static_bool_condition(
+            node.child_by_field_name("condition"), self.source
+        )
+        if cond is None:
+            return None
+        branch = node.child_by_field_name("consequence" if cond else "alternative")
+        return self.evaluate(branch, scope, depth + 1)
+
     def _helper(self, callee, arguments, scope, depth: int) -> str | None:
         """``const r = (dir) => path.join(__dirname, dir)`` applied to a value."""
         function = self.value_of(self.text(callee))
@@ -310,11 +316,6 @@ class _ConfigReader(ConfigNames):
             return self._call_alias_entries(node, depth, scope_key)
         return [], True
 
-    def _unwrap(self, node):
-        while node is not None and node.type in _WRAPPERS:
-            node = next(iter(node.named_children), None)
-        return node
-
     def _append_alias_entries(
         self,
         items: list[tuple[str, object]],
@@ -337,16 +338,6 @@ class _ConfigReader(ConfigNames):
             found.append((find, val))
         return False
 
-    def _object_pair_key(self, key_node) -> str | None:
-        if key_node is None:
-            return None
-        if key_node.type == "computed_property_name":
-            inner = next(
-                (c for c in key_node.named_children if c.type != "comment"), None
-            )
-            return string_value(self.source, inner)
-        return key_name(self.source, key_node)
-
     def _merge_object_entries(
         self,
         items: list[tuple[str, object]],
@@ -364,10 +355,10 @@ class _ConfigReader(ConfigNames):
         return False
 
     def _object_pair_entries(self, child, entries: dict[str, object]) -> bool:
-        find = self._object_pair_key(child.child_by_field_name("key"))
+        find = self.object_pair_key(child.child_by_field_name("key"))
         if find is None:
-            entries.clear()
-            return False
+            self.truncated = True
+            return True
         return bool(find) and self._merge_object_entries(
             [(find, child.child_by_field_name("value"))], entries
         )
@@ -383,11 +374,10 @@ class _ConfigReader(ConfigNames):
         if kind == "shorthand_property_identifier":
             return self._merge_object_entries([(self.text(child), child)], entries)
         if kind != "spread_element":
-            entries.clear()
-            return False
-        items, child_ok = self._collect_alias_entries(
-            next(iter(child.named_children), None), depth + 1, scope_key
-        )
+            self.truncated = True
+            return True
+        inner = next((c for c in child.named_children if c.type != "comment"), None)
+        items, child_ok = self._collect_alias_entries(inner, depth + 1, scope_key)
         if not child_ok or self.truncated:
             self.truncated = True
             return True
@@ -409,8 +399,11 @@ class _ConfigReader(ConfigNames):
         seen: set[tuple[str, bytes | None]] = set()
         for child in node.named_children:
             if child.type == "spread_element":
+                inner = next(
+                    (c for c in child.named_children if c.type != "comment"), None
+                )
                 items, child_ok = self._collect_alias_entries(
-                    next(iter(child.named_children), None), depth + 1, scope_key
+                    inner, depth + 1, scope_key
                 )
                 if not child_ok or self.truncated:
                     self.truncated = True
@@ -424,24 +417,46 @@ class _ConfigReader(ConfigNames):
                 return found, False
         return found, True
 
+    def _entries_signature(
+        self, items: list[tuple[str, object]]
+    ) -> list[tuple[str, bytes | None]]:
+        return [
+            (
+                find,
+                self.source[val.start_byte : val.end_byte].strip()
+                if val is not None
+                else None,
+            )
+            for find, val in items
+        ]
+
     def _ternary_alias_entries(
         self, node, depth: int, scope_key: tuple[int, int]
     ) -> tuple[list[tuple[str, object]], bool]:
-        found: list[tuple[str, object]] = []
-        seen: set[tuple[str, bytes | None]] = set()
-        for branch in (
-            node.child_by_field_name("consequence"),
-            node.child_by_field_name("alternative"),
-        ):
-            items, child_ok = self._collect_alias_entries(
-                branch, depth + 1, scope_key
+        cond = static_bool_condition(
+            node.child_by_field_name("condition"), self.source
+        )
+        if cond is not None:
+            branch = node.child_by_field_name(
+                "consequence" if cond else "alternative"
             )
-            if not child_ok or self.truncated:
-                self.truncated = True
-                return [], False
-            if self._append_alias_entries(items, found, seen):
-                return [], False
-        return found, True
+            return self._collect_alias_entries(branch, depth + 1, scope_key)
+        left, left_ok = self._collect_alias_entries(
+            node.child_by_field_name("consequence"), depth + 1, scope_key
+        )
+        if not left_ok or self.truncated:
+            self.truncated = True
+            return [], False
+        right, right_ok = self._collect_alias_entries(
+            node.child_by_field_name("alternative"), depth + 1, scope_key
+        )
+        if not right_ok or self.truncated:
+            self.truncated = True
+            return [], False
+        if self._entries_signature(left) == self._entries_signature(right):
+            return left, True
+        self.truncated = True
+        return [], False
 
     def _call_alias_entries(
         self, node, depth: int, scope_key: tuple[int, int]
@@ -482,4 +497,5 @@ _EVAL_HANDLERS = {
     "binary_expression": _ConfigReader._concatenation,
     "call_expression": _ConfigReader._call,
     "new_expression": _ConfigReader._file_url,
+    "ternary_expression": _ConfigReader._ternary_value,
 }

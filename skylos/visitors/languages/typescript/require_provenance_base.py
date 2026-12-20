@@ -21,7 +21,9 @@ from .require_provenance_ast import (
 from .url_scope_timing import file_base_dir
 
 _URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
-_URL_PATHNAME_SAFE = "/:@!$&'()*+,;=-._~%"
+_URL_PATHNAME_SAFE = "/:@!$&'()*+,;=-._~%[]|"
+_SINGLE_DOT_SEGS = frozenset({".", "%2e"})
+_DOUBLE_DOT_SEGS = frozenset({"..", ".%2e", "%2e.", "%2e%2e"})
 _MAX_BASE_DEPTH = 16
 
 
@@ -60,12 +62,37 @@ def _has_encoded_slash(raw: str) -> bool:
     return "%2f" in low or "%5c" in low
 
 
+def _sanitize_utf16_surrogates(text: str) -> str:
+    if not any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        return text
+    return "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
+
+
+def _normalize_url_dot_segments(path: str) -> str:
+    out: list[str] = []
+    for seg in path.split("/"):
+        low = seg.lower()
+        if low in _SINGLE_DOT_SEGS:
+            out.append(".")
+        elif low in _DOUBLE_DOT_SEGS:
+            out.append("..")
+        else:
+            out.append(seg)
+    if out and out[-1] in {".", ".."}:
+        out.append("")
+    return "/".join(out)
+
+
 def _normalize_url_path_component(part: str, *, decode_percent: bool) -> str:
-    return unquote(part) if decode_percent else quote(part, safe=_URL_PATHNAME_SAFE)
+    sanitized = _sanitize_utf16_surrogates(part).replace("\\", "/")
+    dot_norm = _normalize_url_dot_segments(sanitized)
+    if decode_percent:
+        return unquote(dot_norm)
+    return quote(dot_norm, safe=_URL_PATHNAME_SAFE)
 
 
 def _decode_file_url_path(cleaned: str, *, decode_percent: bool = True) -> str | None:
-    rest = cleaned[len("file://") :]
+    rest = cleaned[len("file://") :].replace("\\", "/")
     if rest.startswith("localhost/"):
         rest = rest[len("localhost") :]
     if not rest.startswith("/") or (decode_percent and _has_encoded_slash(rest)):
@@ -174,12 +201,11 @@ class _BaseDirExtractor:
             return _single(
                 _file_url_or_abs_to_rel_dir(self.core, cleaned, decode_percent=decode_percent)
             )
-        if cleaned.startswith("/"):
-            target = _normalize_url_path_component(cleaned, decode_percent=decode_percent)
-            return _single(_abs_path_to_rel_dir(self.core, target))
         if _URL_SCHEME_RE.match(cleaned):
             return ()
         target = _normalize_url_path_component(cleaned, decode_percent=decode_percent)
+        if target.startswith("/"):
+            return _single(_abs_path_to_rel_dir(self.core, target))
         parents = self.extract(args[1], seen, depth + 1, decode_percent=decode_percent)
         return tuple(dict.fromkeys(_dir_from_relative_target(p, target) for p in parents))
 

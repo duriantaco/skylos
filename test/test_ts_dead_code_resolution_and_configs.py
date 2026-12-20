@@ -388,6 +388,7 @@ def test_config_entry_discovery_tsup_vitest_jest_and_esbuild_roots(tmp_path):
     ret_gen_e = _w(pkg / "src/ret_gen.ts", "")
     rec_gen_e = _w(pkg / "src/rec_gen.ts", "")
     mut_arr_gen_e = _w(pkg / "src/mut_arr_gen.ts", "")
+    esc_mut_gen_e = _w(pkg / "src/esc_mut_gen.ts", "")
     param_def_e = _w(pkg / "src/param_def.ts", "")
     destr_def_e = _w(pkg / "src/destr_def.ts", "")
     absent_def_e = _w(pkg / "src/absent_def.ts", "")
@@ -437,6 +438,10 @@ def test_config_entry_discovery_tsup_vitest_jest_and_esbuild_roots(tmp_path):
         'mutIds.pop();\n'
         'function* mutArrGen() { yield* mutIds; esbuild.build({entryPoints:["src/mut_arr_gen.ts"]}); }\n'
         'const mig = mutArrGen(); mig.next(); mig.next();\n'
+        'const escIds = [1, 2];\n'
+        '\\u0065scIds.pop();\n'
+        'function* escMutGen() { yield* escIds; esbuild.build({entryPoints:["src/esc_mut_gen.ts"]}); }\n'
+        'const emg = escMutGen(); emg.next(); emg.next();\n'
         'function withDef(job = esbuild.build({entryPoints:["src/param_def.ts"]})) { return job; }\n'
         'withDef();\n'
         'function withDestr({ job = esbuild.build({entryPoints:["src/destr_def.ts"]}) }) { return job; }\n'
@@ -478,7 +483,7 @@ def test_config_entry_discovery_tsup_vitest_jest_and_esbuild_roots(tmp_path):
     _w(pkg / "vite.config.ts", f"export default () => ({{resolve:{{alias:{{{aliases_src}}}}}}});\n")
     sources = (
         e1, e2, e3, called_e, cond_e, alias_e, local_alias_e, bracket_e, deferred_e,
-        esm_e, mixed_eb_e, iter_gen_e, elide_gen_e, alias_gen_e, ret_gen_e, rec_gen_e, mut_arr_gen_e, param_def_e, destr_def_e, absent_def_e, nested_e, wp_e,
+        esm_e, mixed_eb_e, iter_gen_e, elide_gen_e, alias_gen_e, ret_gen_e, rec_gen_e, mut_arr_gen_e, esc_mut_gen_e, param_def_e, destr_def_e, absent_def_e, nested_e, wp_e,
         ghost, ghost_gen, ghost_second_yield, ghost_delegated, ghost_str_yield, ghost_destr, ghost_ret, ghost_shadow, ghost_wp, teardown, setup,
     )
     ts_files = {str(p.resolve()) for p in sources}
@@ -486,10 +491,10 @@ def test_config_entry_discovery_tsup_vitest_jest_and_esbuild_roots(tmp_path):
     assert _discover_vitest_config_entries(str(vitest_cfg), ts_files, str(pkg)) == {str(teardown.resolve()), str(setup.resolve())}
     assert _discover_vitest_config_entries(str(loop_cfg), ts_files, str(pkg / "loop")) == set()
     assert _discover_esbuild_config_entries(str(build_cjs), ts_files, str(pkg)) == {
-        str(p.resolve()) for p in (e3, called_e, cond_e, alias_e, local_alias_e, bracket_e, deferred_e, iter_gen_e, elide_gen_e, alias_gen_e, ret_gen_e, rec_gen_e, mut_arr_gen_e, param_def_e, destr_def_e, absent_def_e, nested_e)
+        str(p.resolve()) for p in (e3, called_e, cond_e, alias_e, local_alias_e, bracket_e, deferred_e, iter_gen_e, elide_gen_e, alias_gen_e, ret_gen_e, rec_gen_e, mut_arr_gen_e, esc_mut_gen_e, param_def_e, destr_def_e, absent_def_e, nested_e)
     }
     roots = _discover_ts_reachability_entry_files([str(p) for p in sources], project_root=str(pkg))
-    assert {str(p.resolve()) for p in (e3, called_e, cond_e, alias_e, local_alias_e, bracket_e, deferred_e, esm_e, mixed_eb_e, iter_gen_e, elide_gen_e, alias_gen_e, ret_gen_e, rec_gen_e, mut_arr_gen_e, param_def_e, destr_def_e, absent_def_e, nested_e, wp_e)} <= roots
+    assert {str(p.resolve()) for p in (e3, called_e, cond_e, alias_e, local_alias_e, bracket_e, deferred_e, esm_e, mixed_eb_e, iter_gen_e, elide_gen_e, alias_gen_e, ret_gen_e, rec_gen_e, mut_arr_gen_e, esc_mut_gen_e, param_def_e, destr_def_e, absent_def_e, nested_e, wp_e)} <= roots
     assert not {str(p.resolve()) for p in (ghost, ghost_gen, ghost_second_yield, ghost_delegated, ghost_str_yield, ghost_destr, ghost_ret, ghost_shadow, ghost_wp)} & roots
     assert str(setup.resolve()) in load_jest_configs(str(pkg))[0].entry_files
     assert MonorepoResolver(str(pkg)).resolve("@a599", str(e2)) == str(e1.resolve())
@@ -512,6 +517,22 @@ def test_config_entry_discovery_tsup_vitest_jest_and_esbuild_roots(tmp_path):
     vs_fns = {x["name"] for x in vs_res.get("unused_functions", [])}
     assert "live.ts" not in vs_unused and "orphan.ts" in vs_unused
     assert "liveVal" not in vs_fns and {"spareVal", "orphanVal"} <= vs_fns
+
+    vite_tern = tmp_path / "vite_ternary_computed"
+    _w(vite_tern / "package.json", '{"name":"vite-tc","private":true,"main":"./src/index.ts"}')
+    _w(vite_tern / "src/live.ts", "export function liveT() { return 1; }\n")
+    _w(vite_tern / "src/spare.ts", "export function spareT() { return 0; }\n")
+    _w(vite_tern / "src/other.ts", "export function otherT() { return 0; }\n")
+    _w(vite_tern / "src/index.ts", 'import { liveT } from "@t";\nconsole.log(liveT());\n')
+    _w(
+        vite_tern / "vite.config.ts",
+        'const otherKey = "@other";\n'
+        'export default {resolve:{alias:{...(true ? {"@t":"./src/live.ts"} : {"@t":"./src/spare.ts"}), [otherKey]: "./src/other.ts"}}};\n',
+    )
+    vt_res = json.loads(analyze(str(vite_tern), conf=0, grep_verify=False, exclude_folders=[]))
+    assert not vt_res.get("analysis_errors"), vt_res.get("analysis_errors")
+    vt_fns = {x["name"] for x in vt_res.get("unused_functions", [])}
+    assert "liveT" not in vt_fns and {"spareT", "otherT"} <= vt_fns
 
     static_dest = tmp_path / "static_dest"
     _w(static_dest / "package.json", '{"name":"sdest","private":true,"scripts":{"build":"node build.cjs"}}')

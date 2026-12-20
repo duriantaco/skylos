@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import defaultdict, deque
 from operator import itemgetter
 
 from .require_provenance_ast import (
@@ -21,8 +20,14 @@ from .require_provenance_ast import (
 )
 from .require_provenance_mutations import (
     PropMutationRecorder,
+    Timestamp,
+    add_min_edge,
+    append_ts,
     bfs_reachable,
     build_mutated_obj_mutations,
+    relax_min_ts,
+    seed_min_ts,
+    ts_precedes,
 )
 
 __all__ = [
@@ -35,39 +40,17 @@ __all__ = [
 _HOISTED_FN_TYPES = frozenset({"function_declaration", "generator_function_declaration"})
 
 
-def _seed_min(table: dict[int, int], key: int, byte_pos: int) -> None:
-    prev = table.get(key)
-    if prev is None or byte_pos < prev:
-        table[key] = byte_pos
-
-
-def _relax_min_top(
-    seeds: dict[int, int],
-    edges: dict[int, set[int]],
-    blocked: set[int] | frozenset[int] = frozenset(),
-) -> dict[int, int]:
-    top = {fid: pos for fid, pos in seeds.items() if fid not in blocked}
-    queue = deque(top)
-    while queue:
-        src_id = queue.popleft()
-        src_byte = top[src_id]
-        for dst_id in edges.get(src_id, ()):
-            if dst_id not in blocked and (dst_id not in top or src_byte < top[dst_id]):
-                top[dst_id] = src_byte
-                queue.append(dst_id)
-    return top
-
-
 class PropMutationTiming:
     """Execution-order and uncalled-function filter for property mutations."""
 
     def __init__(self, collector: RequireScopeCollector) -> None:
         self.c = collector
-        self.fn_earliest_top: dict[int, int] = {}
-        self.fn_read_top: dict[int, int | None] = {}
-        self._edges: dict[int, set[int]] = defaultdict(set)
-        self._read_edges: dict[int, set[int]] = defaultdict(set)
-        self._read_seeds: dict[int, int] = {}
+        self.fn_earliest_ts: dict[int, Timestamp] = {}
+        self.fn_read_ts: dict[int, Timestamp] = {}
+        self._edges: dict[int, dict[int, int]] = {}
+        self._read_edges: dict[int, dict[int, int]] = {}
+        self._earliest_seeds: dict[int, Timestamp] = {}
+        self._read_seeds: dict[int, Timestamp] = {}
         self._read_escaped: set[int] = set()
         self._build_fn_timing()
 
@@ -75,31 +58,34 @@ class PropMutationTiming:
         info = self.c.bindings.get(owner_key)
         if info is None or info.exported or info.reassigned:
             byte_pos = 0 if fn_node.type in _HOISTED_FN_TYPES else fn_node.start_byte
-            _seed_min(self.fn_earliest_top, fn_node.id, byte_pos)
+            seed_min_ts(self._earliest_seeds, fn_node.id, byte_pos)
             return
         for read in self.c.reads_by_key.get(owner_key, ()):
-            enc = self.c.node_enclosing_fn.get(read.id)
+            call = enclosing_direct_call(read)
+            site = call if call is not None else read
+            byte_pos = call.end_byte if call is not None else read.start_byte
+            enc = self.c.node_enclosing_fn.get(site.id)
             if enc is None:
-                _seed_min(self.fn_earliest_top, fn_node.id, read.start_byte)
+                seed_min_ts(self._earliest_seeds, fn_node.id, byte_pos)
             elif enc.id != fn_node.id:
-                self._edges[enc.id].add(fn_node.id)
+                add_min_edge(self._edges, enc.id, fn_node.id, byte_pos)
 
     def _record_fn_node(self, fn_node) -> None:
         if (iife := enclosing_direct_call(fn_node)) is not None:
             enc = self.c.node_enclosing_fn.get(iife.id)
             if enc is None:
-                _seed_min(self.fn_earliest_top, fn_node.id, iife.start_byte)
+                seed_min_ts(self._earliest_seeds, fn_node.id, iife.end_byte)
             else:
-                self._edges[enc.id].add(fn_node.id)
+                add_min_edge(self._edges, enc.id, fn_node.id, iife.end_byte)
             return
         if (owner_key := self.c.fn_owner_key.get(fn_node.id)) is not None:
             self._record_owned_fn_timing(fn_node, owner_key)
             return
         enc = self.c.node_enclosing_fn.get(fn_node.id)
         if enc is None:
-            _seed_min(self.fn_earliest_top, fn_node.id, fn_node.start_byte)
+            seed_min_ts(self._earliest_seeds, fn_node.id, fn_node.start_byte)
         else:
-            self._edges[enc.id].add(fn_node.id)
+            add_min_edge(self._edges, enc.id, fn_node.id, fn_node.start_byte)
 
     def _inner_fn_name_reads(self, fn_node) -> list:
         if fn_node.type not in {"function_expression", "generator_function"}:
@@ -113,7 +99,7 @@ class PropMutationTiming:
 
     def _record_read_calls(self, fn_node, reads: list) -> None:
         call_bytes: list[int] = []
-        callers: list[int] = []
+        callers: list[tuple[int, int]] = []
         for read in reads:
             call = enclosing_direct_call(read)
             if call is None:
@@ -123,21 +109,21 @@ class PropMutationTiming:
             if enc is fn_node:
                 continue
             if enc is None:
-                call_bytes.append(call.start_byte)
+                call_bytes.append(call.end_byte)
             else:
-                callers.append(enc.id)
+                callers.append((enc.id, call.end_byte))
         for byte_pos in call_bytes:
-            _seed_min(self._read_seeds, fn_node.id, byte_pos)
-        for caller_id in callers:
-            self._read_edges[caller_id].add(fn_node.id)
+            seed_min_ts(self._read_seeds, fn_node.id, byte_pos)
+        for caller_id, byte_pos in callers:
+            add_min_edge(self._read_edges, caller_id, fn_node.id, byte_pos)
 
     def _record_read_fn_node(self, fn_node) -> None:
         if (iife := enclosing_direct_call(fn_node)) is not None:
             enc = self.c.node_enclosing_fn.get(iife.id)
             if enc is None:
-                _seed_min(self._read_seeds, fn_node.id, iife.start_byte)
+                seed_min_ts(self._read_seeds, fn_node.id, iife.end_byte)
             else:
-                self._read_edges[enc.id].add(fn_node.id)
+                add_min_edge(self._read_edges, enc.id, fn_node.id, iife.end_byte)
             return
         owner_key = self.c.fn_owner_key.get(fn_node.id)
         info = self.c.bindings.get(owner_key) if owner_key is not None else None
@@ -153,22 +139,39 @@ class PropMutationTiming:
             if node.type in _FUNCTION_SCOPES and not self.c.core._in_dead_branch(node):
                 self._record_fn_node(node)
                 self._record_read_fn_node(node)
-        self.fn_earliest_top = _relax_min_top(self.fn_earliest_top, self._edges)
+        self.fn_earliest_ts = relax_min_ts(self._earliest_seeds, self._edges)
         escaped = bfs_reachable(self._read_escaped, self._read_edges)
-        self.fn_read_top = _relax_min_top(self._read_seeds, self._read_edges, escaped)
+        self.fn_read_ts = relax_min_ts(self._read_seeds, self._read_edges, escaped)
+
+    def mut_timestamp(self, mut_node) -> tuple[Timestamp, int | None] | None:
+        mut_fn = self.c.node_enclosing_fn.get(mut_node.id)
+        if mut_fn is None:
+            return (mut_node.start_byte,), None
+        fn_ts = self.fn_earliest_ts.get(mut_fn.id)
+        if fn_ts is None:
+            return None
+        return append_ts(fn_ts, mut_node.start_byte), mut_fn.id
+
+    def read_timestamp(self, read_node) -> tuple[Timestamp | None, int | None]:
+        read_fn = self.c.node_enclosing_fn.get(read_node.id)
+        if read_fn is None:
+            return (read_node.start_byte,), None
+        fn_ts = self.fn_read_ts.get(read_fn.id)
+        if fn_ts is None:
+            return None, read_fn.id
+        return append_ts(fn_ts, read_node.start_byte), read_fn.id
 
     def precedes_read(self, mut_node, read_node) -> bool:
-        mut_fn = self.c.node_enclosing_fn.get(mut_node.id)
-        if mut_fn is not None and mut_fn.id not in self.fn_earliest_top:
+        mut_info = self.mut_timestamp(mut_node)
+        if mut_info is None:
             return False
-        read_fn = self.c.node_enclosing_fn.get(read_node.id)
-        if mut_fn is read_fn:
+        mut_ts, mut_fn_id = mut_info
+        read_ts, read_fn_id = self.read_timestamp(read_node)
+        if mut_fn_id == read_fn_id:
             return mut_node.start_byte < read_node.start_byte
-        mut_top = mut_node.start_byte if mut_fn is None else self.fn_earliest_top[mut_fn.id]
-        if read_fn is None:
-            return mut_top < read_node.start_byte
-        read_top = self.fn_read_top.get(read_fn.id)
-        return True if read_top is None else mut_top < read_top
+        if read_ts is None:
+            return True
+        return ts_precedes(mut_ts, read_ts)
 
 
 class _MutationIndex:
@@ -177,47 +180,47 @@ class _MutationIndex:
     def __init__(self, timing: PropMutationTiming) -> None:
         self._timing = timing
         self._min_in_fn: dict[str | None, dict[int | None, int]] = {}
-        self._top2: dict[str | None, list[tuple[int, int | None]]] = {}
+        self._top2: dict[str | None, list[tuple[Timestamp, int | None]]] = {}
 
     def add(self, prop: str | None, mut_node) -> None:
-        mut_fn = self._timing.c.node_enclosing_fn.get(mut_node.id)
-        if mut_fn is not None and mut_fn.id not in self._timing.fn_earliest_top:
+        mut_info = self._timing.mut_timestamp(mut_node)
+        if mut_info is None:
             return
-        mut_fn_id = None if mut_fn is None else mut_fn.id
-        mut_top = mut_node.start_byte if mut_fn is None else self._timing.fn_earliest_top[mut_fn_id]
+        mut_ts, mut_fn_id = mut_info
         by_fn = self._min_in_fn.setdefault(prop, {})
         prev = by_fn.get(mut_fn_id)
         if prev is None or mut_node.start_byte < prev:
             by_fn[mut_fn_id] = mut_node.start_byte
-        self._update_top2(self._top2.setdefault(prop, []), mut_top, mut_fn_id)
+        self._update_top2(self._top2.setdefault(prop, []), mut_ts, mut_fn_id)
 
     @staticmethod
-    def _update_top2(top2: list[tuple[int, int | None]], mut_top: int, fn_id: int | None) -> None:
-        for idx, (cur_top, cur_fn) in enumerate(top2):
+    def _update_top2(
+        top2: list[tuple[Timestamp, int | None]], mut_ts: Timestamp, fn_id: int | None
+    ) -> None:
+        for idx, (cur_ts, cur_fn) in enumerate(top2):
             if cur_fn == fn_id:
-                top2[idx] = (min(cur_top, mut_top), fn_id)
-                top2.sort(key=itemgetter(0))
+                if mut_ts < cur_ts:
+                    top2[idx] = (mut_ts, fn_id)
+                    top2.sort(key=itemgetter(0))
                 return
         if len(top2) < 2:
-            top2.append((mut_top, fn_id))
+            top2.append((mut_ts, fn_id))
             top2.sort(key=itemgetter(0))
-        elif mut_top < top2[1][0]:
-            top2[1] = (mut_top, fn_id)
+        elif mut_ts < top2[1][0]:
+            top2[1] = (mut_ts, fn_id)
             top2.sort(key=itemgetter(0))
 
-    def _other_fn_precedes(self, key: str | None, read_fn_id: int | None, read_byte: int) -> bool:
-        for mut_top, fn_id in self._top2.get(key, ()):
+    def _other_fn_precedes(
+        self, key: str | None, read_fn_id: int | None, read_ts: Timestamp | None
+    ) -> bool:
+        for mut_ts, fn_id in self._top2.get(key, ()):
             if fn_id == read_fn_id:
                 continue
-            if read_fn_id is None:
-                return mut_top < read_byte
-            read_top = self._timing.fn_read_top.get(read_fn_id)
-            return read_top is None or mut_top < read_top
+            return read_ts is None or ts_precedes(mut_ts, read_ts)
         return False
 
     def has_preceding(self, prop: str, read_node) -> bool:
-        read_fn = self._timing.c.node_enclosing_fn.get(read_node.id)
-        read_fn_id = None if read_fn is None else read_fn.id
+        read_ts, read_fn_id = self._timing.read_timestamp(read_node)
         read_byte = read_node.start_byte
         for key in (prop, None):
             min_in_fn = self._min_in_fn.get(key)
@@ -226,7 +229,7 @@ class _MutationIndex:
             same_byte = min_in_fn.get(read_fn_id)
             if same_byte is not None and same_byte < read_byte:
                 return True
-            if self._other_fn_precedes(key, read_fn_id, read_byte):
+            if self._other_fn_precedes(key, read_fn_id, read_ts):
                 return True
         return False
 
@@ -247,13 +250,15 @@ class BuiltinHelperProvenance:
         self._singleton_seen: dict[str, set[tuple[str | None, int]]] = {}
         self._singleton_indices: dict[str, _MutationIndex] = {}
         self._obj_indices: dict[int, _MutationIndex] = {}
+        self._synced_obj_events: set[tuple[str, int]] = set()
+        self._synced_direct_mutations: set[tuple[str, int]] = set()
         self.mut_timing = PropMutationTiming(analyzer.c)
 
     def init_mutations(self) -> None:
         self.obj_mutations = build_mutated_obj_mutations(self.core, self.c)
         self._obj_indices.clear()
-        for tag, events in self.c.direct_module_mutations.items():
-            self.add_singleton_events(tag, events)
+        self._synced_obj_events.clear()
+        self._synced_direct_mutations.clear()
 
     def add_singleton_events(
         self, tag: str, events: list[tuple[str | None, object]]
@@ -271,13 +276,39 @@ class BuiltinHelperProvenance:
                 added = True
         return added
 
-    def sync_singleton_mutations(self, node_mod_keys: set[BindingKey]) -> bool:
+    def _sync_direct_module_mutations(self) -> bool:
         added = False
-        for tag, keys in (("module", node_mod_keys), ("path", self.path_mod), ("url", self.url_mod)):
-            for key in keys:
-                if (events := self.obj_mutations.get(key)):
-                    added = self.add_singleton_events(tag, events) or added
+        chain_cache: dict[tuple[str, int], bool] = {}
+        for tag, entries in self.c.direct_module_mutations.items():
+            for idx, (callee, prop, stmt_node) in enumerate(entries):
+                sync_key = (tag, idx)
+                if sync_key in self._synced_direct_mutations:
+                    continue
+                if self.a._eval_provenance("loader", callee, cache=chain_cache):
+                    self._synced_direct_mutations.add(sync_key)
+                    added = self.add_singleton_events(tag, [(prop, stmt_node)]) or added
         return added
+
+    def _sync_obj_mutations(self, tag: str, keys: set[BindingKey]) -> bool:
+        added = False
+        for key in keys:
+            events = self.obj_mutations.get(key)
+            if not events:
+                continue
+            ev_key = (tag, id(events))
+            if ev_key in self._synced_obj_events:
+                continue
+            self._synced_obj_events.add(ev_key)
+            added = self.add_singleton_events(tag, events) or added
+        return added
+
+    def sync_singleton_mutations(self, node_mod_keys: set[BindingKey]) -> bool:
+        mod_added = self._sync_obj_mutations("module", node_mod_keys)
+        path_added = self._sync_obj_mutations("path", self.path_mod)
+        url_added = self._sync_obj_mutations("url", self.url_mod)
+        if mod_added:
+            return True
+        return self._sync_direct_module_mutations() or path_added or url_added
 
     def _obj_mutation_index(self, events: list[tuple[str | None, object]]) -> _MutationIndex:
         key = id(events)

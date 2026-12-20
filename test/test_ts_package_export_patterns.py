@@ -6,6 +6,12 @@ import pytest
 
 from skylos.analyzer import analyze
 from skylos.visitors.languages.typescript.analysis import _discover_package_entry_files
+from skylos.visitors.languages.typescript.package_exports import (
+    package_export_pattern_files_with_status,
+)
+from skylos.visitors.languages.typescript.package_types_exports import (
+    MAX_EXPORT_PATTERNS,
+)
 from test.fixture_paths import make_fixture_directory, write_fixture
 
 
@@ -230,10 +236,24 @@ def test_url_encoded_capture_does_not_publish_literal_percent_filename(tmp_path)
     assert str(encoded.resolve()) not in _discover_package_entry_files(str(root))
 
 
-def test_oversized_export_map_supplies_no_new_pattern_proof(tmp_path, monkeypatch):
+def test_large_export_map_still_resolves_valid_wildcard_patterns(tmp_path, monkeypatch):
     exports = {
         "./utils/*": "./src/utils/*.ts",
         **{f"./blocked-{index}": None for index in range(128)},
     }
     root = _project(tmp_path, exports)
-    assert "decodeURIComponent_" in _names(root, monkeypatch)
+    assert _names(root, monkeypatch) == {"internalOnly"}
+
+
+def test_excessive_wildcard_patterns_stop_at_bounded_cap(tmp_path):
+    exports = {
+        **{
+            f"./dummy-{index}/*": f"./src/dummy-{index}/*.ts"
+            for index in range(MAX_EXPORT_PATTERNS)
+        },
+        "./utils/*": "./src/utils/*.ts",
+    }
+    root = _project(tmp_path, exports)
+    files, truncated = package_export_pattern_files_with_status(root, exports)
+    assert truncated is True
+    assert str((root / "src/utils/url.ts").resolve()) not in files

@@ -8,6 +8,7 @@ from pathlib import Path
 from skylos.core.grep_cache import (
     CACHE_DIR,
     CACHE_FILE,
+    HASH_BYTES,
     MAX_ENTRIES,
     MAX_RESULT_CHARS,
     GrepCache,
@@ -39,15 +40,15 @@ class TestFileContentHash:
         h = file_content_hash(tmp_path / "does_not_exist.py")
         assert h == ""
 
-    def test_large_file_uses_prefix(self, tmp_path: Path) -> None:
+    def test_large_file_hashes_full_content(self, tmp_path: Path) -> None:
         f = tmp_path / "big.bin"
-        data = b"A" * 16384
-        f.write_bytes(data)
+        f.write_bytes(b"A" * (HASH_BYTES * 2))
         h1 = file_content_hash(f)
-        data2 = b"A" * 8192 + b"B" * 8192
-        f.write_bytes(data2)
+        assert file_content_hash(f) == h1
+        # Editing bytes past the first read chunk must invalidate the hash.
+        f.write_bytes(b"A" * HASH_BYTES + b"B" * HASH_BYTES)
         h2 = file_content_hash(f)
-        assert h1 == h2
+        assert h1 != h2
 
     def test_large_file_different_size(self, tmp_path: Path) -> None:
         f = tmp_path / "big.bin"

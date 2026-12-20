@@ -66,15 +66,22 @@ class _ConfigEvalState:
         self.esm_export: tuple | None = None
         self._active_fns: set[tuple[int, int]] = set()
         self._wrap_ext_memo: dict[int, tuple[bool, tuple]] = {}
-        self._wrap_memo_deps: set[int] = set()
+        self._obj_to_wraps: dict[int, set[int]] = {}
+        self._wrap_to_parents: dict[int, set[int]] = {}
 
     def _invalidate_wrap_memo(self, obj_id: int, prop: str | None = None) -> None:
         if prop is not None and prop not in {"pageExtensions", "default"}:
             return
-        if obj_id not in self._wrap_memo_deps:
+        roots = self._obj_to_wraps.pop(obj_id, None)
+        if not roots:
             return
-        self._wrap_ext_memo.clear()
-        self._wrap_memo_deps.clear()
+        pending = list(roots)
+        while pending:
+            wid = pending.pop()
+            if wid in self._wrap_ext_memo:
+                del self._wrap_ext_memo[wid]
+                if parents := self._wrap_to_parents.pop(wid, None):
+                    pending.extend(parents)
 
     def _alloc(self, kind: str, payload) -> tuple:
         item_id = self._next_id
@@ -443,7 +450,7 @@ class _ConfigEvalState:
     ) -> None:
         kind, payload = arg
         if kind == "obj":
-            self._wrap_memo_deps.add(payload)
+            self._obj_to_wraps.setdefault(payload, set()).add(wid)
             props = self.heap.get(payload, {})
             if "pageExtensions" in props:
                 self._wrap_ext_memo[wid] = (True, props["pageExtensions"])
@@ -452,6 +459,7 @@ class _ConfigEvalState:
             return
         if kind != "wrap":
             return
+        self._wrap_to_parents.setdefault(payload, set()).add(wid)
         if payload in self._wrap_ext_memo:
             found, val = self._wrap_ext_memo[payload]
             if found:

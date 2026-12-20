@@ -4,7 +4,20 @@ from __future__ import annotations
 
 import os
 
+from .core import static_bool_condition
+
 _PATH_MODULES = frozenset({"path", "node:path", "pathe", "upath"})
+_MAX_DEPTH = 12
+_MAX_EVAL_STEPS = 16384
+_MAX_KEY_LEN = 1024
+_WRAPPERS = frozenset(
+    {
+        "as_expression",
+        "non_null_expression",
+        "parenthesized_expression",
+        "satisfies_expression",
+    }
+)
 
 
 def string_value(source: bytes, node) -> str | None:
@@ -40,6 +53,10 @@ class ConfigNames:
         self.path_functions: dict[str, str] = {}
         self.values: dict[str, object] = {}
         self.reassigned: set[str] = set()
+        self._eval_budget: list[int] = [0]
+        self._key_str_memo: dict[tuple[int, int], str | None] = {}
+        self._key_str_active: set[tuple[int, int]] = set()
+        self.truncated: bool = False
         self._collect(root)
 
     def text(self, node) -> str:
@@ -121,3 +138,109 @@ class ConfigNames:
         if node.type == "identifier":
             return self.text(node) in self.path_objects
         return self._required_module(node) in _PATH_MODULES
+
+    def _unwrap(self, node):
+        while node is not None and node.type in _WRAPPERS:
+            node = next(iter(node.named_children), None)
+        return node
+
+    def _eval_static_key_template(self, node, depth: int) -> str | None:
+        parts: list[str] = []
+        total = 0
+        for child in node.named_children:
+            if child.type == "string_fragment":
+                part = self.text(child)
+                if "\\" in part:
+                    return None
+            elif child.type == "template_substitution":
+                inner = next(
+                    (c for c in child.named_children if c.type != "comment"), None
+                )
+                part = self.resolve_static_key_str(inner, depth + 1)
+                if part is None:
+                    return None
+            else:
+                return None
+            total += len(part)
+            if total > _MAX_KEY_LEN:
+                return None
+            parts.append(part)
+        return "".join(parts)
+
+    def _eval_static_key_concat(self, node, depth: int) -> str | None:
+        op = node.child_by_field_name("operator")
+        if op is None or self.text(op) != "+":
+            return None
+        left = self.resolve_static_key_str(node.child_by_field_name("left"), depth + 1)
+        if left is None:
+            return None
+        right = self.resolve_static_key_str(
+            node.child_by_field_name("right"), depth + 1
+        )
+        if right is None or len(left) + len(right) > _MAX_KEY_LEN:
+            return None
+        return left + right
+
+    def _eval_static_key_node(self, node, depth: int) -> str | None:
+        kind = node.type
+        if kind == "identifier":
+            target = self.value_of(self.text(node))
+            return (
+                None
+                if target is None
+                else self.resolve_static_key_str(target, depth + 1)
+            )
+        if kind == "template_string":
+            return self._eval_static_key_template(node, depth)
+        if kind == "binary_expression":
+            return self._eval_static_key_concat(node, depth)
+        if kind == "ternary_expression":
+            cond = static_bool_condition(
+                node.child_by_field_name("condition"), self.source
+            )
+            if cond is None:
+                return None
+            branch = node.child_by_field_name("consequence" if cond else "alternative")
+            return self.resolve_static_key_str(branch, depth + 1)
+        return None
+
+    def _resolve_static_key_uncached(
+        self, node, depth: int, key: tuple[int, int]
+    ) -> str | None:
+        if self._eval_budget[0] >= _MAX_EVAL_STEPS:
+            self.truncated = True
+            return None
+        self._eval_budget[0] += 1
+        self._key_str_active.add(key)
+        result = self._eval_static_key_node(node, depth)
+        self._key_str_active.discard(key)
+        if result is not None and len(result) > _MAX_KEY_LEN:
+            result = None
+        if self._eval_budget[0] < _MAX_EVAL_STEPS:
+            self._key_str_memo[key] = result
+        return result
+
+    def resolve_static_key_str(self, node, depth: int = 0) -> str | None:
+        node = self._unwrap(node) if depth <= _MAX_DEPTH else None
+        if node is None:
+            return None
+        if node.type == "string":
+            val = string_value(self.source, node)
+            return val if val is not None and len(val) <= _MAX_KEY_LEN else None
+        key = (node.start_byte, node.end_byte)
+        if key in self._key_str_active:
+            return None
+        if key in self._key_str_memo:
+            return self._key_str_memo[key]
+        return self._resolve_static_key_uncached(node, depth, key)
+
+    def object_pair_key(self, key_node) -> str | None:
+        if key_node is None:
+            return None
+        if key_node.type == "computed_property_name":
+            inner = next(
+                (c for c in key_node.named_children if c.type != "comment"), None
+            )
+            return self.resolve_static_key_str(inner)
+        raw = key_name(self.source, key_node)
+        return None if raw is not None and "\\" in raw else raw
