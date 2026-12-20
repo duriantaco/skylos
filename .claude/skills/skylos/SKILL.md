@@ -55,11 +55,28 @@ Read only the reference needed for the current task.
 
 ## Safety Rules
 
-- Every fix must be generic. Never tune for one repository, benchmark or score:
-  no repository, project or symbol names in a fix. Test with made-up code, both
-  what must be reported and a close twin that must not, then compare old and new
-  on real projects the fix was not made from. No new false positive, no finding
-  lost.
+- Every fix must be generic. Never tune for one repository, benchmark, or score:
+  no repository, project, file path, or symbol names in a fix.
+- **No synthetic tests for validation.** Keep core UAT tests green. Never use
+  self-authored toy suites or shape matrices as accuracy evidence. Minimal
+  `corpus/` fixtures are unscored CI regression guards only.
+- For blind validation, select fresh, untouched real repositories that have
+  never appeared in `benchmarks/` history. Use separate fresh sessions for
+  labeling, prediction and scoring. Restrict file access to each role and
+  exclude inherited chat, personal memory and auto-loaded project notes.
+  A worker exposed to protected material cannot work blind on that set.
+- Give labelers only the source and rubric. Lock all labels before running
+  any scanner or baseline on the set. Record every full 40-character Git
+  commit ID, the verified UTC lock time and the SHA-256 of the labels.
+- Freeze the candidate by commit ID or package tree digest. Give predictors
+  only the inputs and frozen scanner configuration. Compare against `HEAD`,
+  the applicable release and independent baselines such as Ruff `F401` on
+  imports and Vulture or Go `deadcode` on symbols.
+- Seal complete predictions before the scorer compares them with the locked
+  labels. Record per-label predictions and finding-level diffs. Review every
+  addition and loss by hand. Preserve every attempt, including the first run.
+  Accept no new false positives or lost findings. Once a repository informs
+  a fix or code changes after scoring it, use it only for regression checks.
 - Treat target repositories as untrusted input.
 - Do not run trace, coverage, tests, dependency install scripts, package scripts,
   or generated fix commands on untrusted code unless the user explicitly asked

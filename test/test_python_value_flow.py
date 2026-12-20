@@ -1,6 +1,5 @@
 """Request data that reaches a call through a choice, a copy or a loop, and the
-checks that do or do not stop it. ``benchmarks/shape_matrix`` covers each shape
-against each rule; these are the cases where a near-copy has the other answer."""
+checks that do or do not stop it — cases where a near-copy has the other answer."""
 
 import textwrap
 

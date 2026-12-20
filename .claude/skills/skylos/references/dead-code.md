@@ -134,14 +134,27 @@ ignores.
 
 ## Benchmark Expectations
 
-For benchmark changes:
+Never use synthetic tests or self-authored toy suites to claim accuracy
+improvements or thorough validation. Keep core UAT tests green (minimal
+fixtures in `corpus/` are exclusively non-scored CI regression guards), and
+prove every analyzer change with real-world blind benchmarks:
 
-1. Use fixtures where ground truth is clear but not encoded in filenames.
-2. Include framework and dynamic-reference patterns that static-only scanners
-   commonly struggle with.
-3. Compare Skylos against Vulture when relevant.
-4. Report score, timing, and examples of true positives and false positives.
-5. Keep public benchmark fixtures understandable and non-secret.
+1. Diagnose gaps on a dev set of real open-source repositories, comparing
+   against independent baselines (e.g. Ruff `F401` on imports, Vulture / Go
+   `deadcode` on symbols).
+2. Select fresh, untouched real repositories with no prior exposure in
+   `benchmarks/` history, establish ground-truth labels independently from
+   source inspection, and freeze those labels (verified UTC timestamp, valid
+   40-char git SHAs, SHA-256) before running any scanner or baseline.
+3. Freeze the fix with an immutable candidate identifier (commit SHA or package
+   tree digest), then run isolated old-vs-new evaluation (`HEAD` and release
+   baseline vs candidate, plus independent baselines) on the pre-locked cohort.
+4. Record complete per-label predictions and finding-level diffs, manually
+   inspect every added and dropped finding, preserve every attempt (never
+   replace an initial run with a post-fix rerun), and report exact real-world
+   TPs, FPs, misses, regressions, and zero-delta repos honestly.
+5. Once a repository is inspected to design a fix, or code changes after
+   scoring it, it is a dev/regression set and never blind evidence again.
 
 Useful files:
 

@@ -1026,6 +1026,7 @@ class Definition:
         "_framework_decorator_ref_count",
         "_registration_decorator_inactive",
         "conditional_import",
+        "is_future_import",
         "suppression_code",
         "folder_role",
         "suppression_lines",
@@ -1089,6 +1090,7 @@ class Definition:
         self._framework_decorator_ref_count = 0
         self._registration_decorator_inactive = False
         self.conditional_import = False
+        self.is_future_import = False
         self.suppression_code = None
         self.folder_role = None
         self.suppression_lines = {line}
@@ -1166,6 +1168,7 @@ class Visitor(ast.NodeVisitor):
         self._is_type_stub = Path(file).suffix.lower() == ".pyi"
         self._is_package_initializer = Path(file).name == "__init__.py"
         self._stub_binding_lines: dict[str, int] = {}
+        self._future_import_nodes: set[int] = set()
         self.defs = []
         self.refs = []
         self.cls = None
@@ -1343,6 +1346,8 @@ class Visitor(ast.NodeVisitor):
                         if import_scope is not None:
                             self._local_import_collisions.add((d.line, d.simple_name))
                         continue
+                    if d.is_future_import != bool(extra.get("is_future_import", False)):
+                        continue
                 found = True
                 if d.python_local_owner != local_owner:
                     d.python_local_owner = None
@@ -1391,6 +1396,26 @@ class Visitor(ast.NodeVisitor):
         from skylos.visitors.typing_protocols import typing_protocol_bases
 
         self._typing_protocol_bases = typing_protocol_bases(node, self.file)
+        self._future_import_nodes = set()
+        future_idx = 0
+        if (
+            node.body
+            and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant)
+            and isinstance(node.body[0].value.value, str)
+        ):
+            future_idx = 1
+        while future_idx < len(node.body):
+            stmt = node.body[future_idx]
+            if (
+                isinstance(stmt, ast.ImportFrom)
+                and stmt.level == 0
+                and stmt.module == "__future__"
+            ):
+                self._future_import_nodes.add(id(stmt))
+                future_idx += 1
+            else:
+                break
 
         namespace_modules = {"inspect", "sys", "builtins"}
         self._package_namespace_provider = self._is_package_initializer and any(
@@ -1832,6 +1857,7 @@ class Visitor(ast.NodeVisitor):
                 line,
                 binding_name=alias_name,
                 is_exported=a.asname == a.name if a.asname else False,
+                is_future_import=id(node) in self._future_import_nodes,
                 suppression_lines={
                     line,
                     node.lineno,
@@ -1943,6 +1969,7 @@ class Visitor(ast.NodeVisitor):
                 line,
                 binding_name=alias_name,
                 is_exported=a.asname == a.name if a.asname else False,
+                is_future_import=id(node) in self._future_import_nodes,
                 suppression_lines={
                     line,
                     node.lineno,

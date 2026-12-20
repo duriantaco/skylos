@@ -33,25 +33,43 @@ Notes:
 - Do not add narration comments (`# Phase N`, commented-out code, restating the
   next line) or comments that excuse weakened tests or "temporary" loopholes.
 
-## Every Fix Must Be Generic
+## Real-World Blind Validation Only
 
-Never tune Skylos for one repository, one benchmark or one score. This applies
-to every rule, language and agent, including subagents.
+Never tune Skylos for one repository, one benchmark or one score, and never use
+synthetic tests or self-authored toy benchmarks to claim accuracy improvements
+or thorough validation. This applies to every rule, language and agent,
+including subagents.
 
 - Fix the cause, stated as a fact about the language, framework or tool. If the
   fix needs a repository, project, author, file or symbol name, or a word list
   taken from a studied repository, it is not a fix.
-- Write tests with your own made-up code: one case that must be reported, and a
-  close twin that must not.
-- Before keeping a fix, compare old and new output on real projects it was not
-  made from and read every finding that changed. Finding more counts only when
-  the new findings are right: no new false positive, no finding lost.
-- Passing tests are not proof, because the author of a fix writes them. Let
-  someone else try to break a dead-code fix with small programs that really run.
-  Code that ran but is reported is a false positive: close the cause for every
-  program, or drop the fix.
-- A benchmark score never decides whether a fix stays. A repository someone
-  studied is never blind again.
+- Do not write synthetic test matrices or self-written toy suites as evidence
+  that detection improved. Passing tests you authored yourself is not proof.
+  Minimal fixtures in `corpus/` are permitted exclusively as non-scored CI
+  regression guards, never as accuracy or blind-validation evidence.
+- For blind validation, select fresh, untouched real repositories that have
+  never appeared in `benchmarks/` history. Use separate fresh sessions for
+  labeling, prediction and scoring. Restrict file access to each role and
+  exclude inherited chat, personal memory and auto-loaded project notes.
+  A worker exposed to protected material cannot work blind on that set.
+  1. Give labelers only the source and rubric. Lock all labels before running
+     any scanner or baseline on the set. Record each full 40-character Git
+     commit ID, the verified UTC lock time and the SHA-256 of the labels.
+  2. Freeze the candidate by commit ID or package tree digest. Give predictors
+     only the inputs and frozen scanner configuration. Compare the candidate
+     with `HEAD`, the applicable release and independent baselines such as
+     Ruff `F401` on Python imports, Vulture or Go `deadcode` on symbols, and
+     Bandit or Semgrep where applicable.
+  3. Seal complete predictions before the scorer compares them with the locked
+     labels. Record each label's prediction and every finding that changed.
+     Review all additions and losses by hand. Preserve every attempt, including
+     the first run and any reruns. Check for new false positives and lost
+     findings. Neither is acceptable.
+- A benchmark score never decides whether a fix stays. Once a repository is
+  studied to design a fix, or once code changes after running on it, that
+  repository is permanently a regression set and is never blind again. Validate
+  generalization on fresh, untouched real repositories and report all FPs,
+  misses, regressions, and zero-delta results honestly.
 
 ## Use
 

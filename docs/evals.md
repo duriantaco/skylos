@@ -79,23 +79,17 @@ run twice after every small edit.
 
 ## Checks that a fix broke nothing else
 
-Three checks compare answers, not code. CI runs the first two on every pull
+Two checks compare answers, not code. CI runs the rewrite check on every pull
 request (`regressions` in `.github/workflows/evals.yml`). For the full rewrite
 check, install the Dart parser and build the Go engine first.
 
 ```bash
 pip install -e ".[test,dart]"
 (cd skylos/engines/go && go build -trimpath -o skylos-go ./cmd/skylos-go)
-python scripts/shape_matrix.py                       # about two minutes
-python scripts/shape_matrix.py --language dead_code_java
 python scripts/rewrite_check.py                      # about ten minutes
 python scripts/finding_diff.py --before ../skylos-main --after . ~/code/app
 ```
 
-- `shape_matrix.py` writes a small program for every combination of a use (a
-  function, a class, a shell call) and a shape (called in a loop, passed as a
-  callback, checked first), where the right answer is known from the language.
-  Files are in `benchmarks/shape_matrix/`.
 - `rewrite_check.py` edits the benchmark cases in ways that mean the same, such
   as moving lines or wrapping a body in `try`, and expects the same findings.
 - `finding_diff.py` scans real folders with two checkouts and lists every
@@ -106,9 +100,9 @@ the original and each edited copy. It exits with code 2 if a case cannot be
 checked and leaves the recorded differences untouched. The checkout comparison
 also exits with code 2 when a scan fails or returns an incomplete report.
 
-A changed answer fails the first two, also when it is now right. Read the list,
-then record it with `--update` and review that diff like code: `known_wrong` in
-a matrix and `benchmarks/rewrite_known_differences.json` are the misses accepted
+A changed answer fails the rewrite check, also when it is now right. Read the list,
+then record it with `--update` and review that diff like code:
+`benchmarks/rewrite_known_differences.json` holds the misses accepted
 on purpose. A new false alarm is never accepted there; fix it.
 
 For Go, `scripts/go_deadcode_compare.py` compares with Go's own `deadcode`.

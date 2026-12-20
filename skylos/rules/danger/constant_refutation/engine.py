@@ -3362,6 +3362,15 @@ class Engine:
             node = self.find_span(tree, md.get("path_operand"))
             if node is not None:
                 return ("plain", [node], node)
+        if rule == "SKY-D230" and "redirect_refutation_operand" in md:
+            node = self.find_span(tree, md.get("redirect_refutation_operand"))
+            return ("plain", [node], node) if node is not None else None
+        if rule == "SKY-D230" and "redirect_operand" in md:
+            node = self.find_span(tree, md.get("redirect_operand"))
+            return ("plain", [node], node) if node is not None else None
+        if rule == "SKY-D216" and "ssrf_operand" in md:
+            node = self.find_span(tree, md.get("ssrf_operand"))
+            return ("plain", [node], node) if node is not None else None
         if rule not in SINK_SPECS:
             return None
         calls = self.find_call(tree, line, col, SINK_SPECS[rule][0])

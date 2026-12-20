@@ -1321,7 +1321,9 @@ class _RedirectFlowChecker(TaintVisitor):
             return self._call_carries_request_data(node, seen, depth)
         return False
 
-    def _report_redirect(self, node, message, operand, *, native_source=False):
+    def _report_redirect(
+        self, node, message, operand, *, native_source=False, refutation_safe=True
+    ):
         if self._cfg_expr_proven_safe(operand, node):
             return
         evidence = self.redirect_evidence_sources.evidence(
@@ -1334,6 +1336,19 @@ class _RedirectFlowChecker(TaintVisitor):
         metadata = {}
         if evidence is not None:
             metadata["security_evidence"] = evidence
+        has_starred = isinstance(node, ast.Call) and any(
+            isinstance(arg, ast.Starred) for arg in node.args
+        )
+        metadata["redirect_refutation_operand"] = (
+            {
+                "line": operand.lineno,
+                "col": operand.col_offset,
+                "end_line": operand.end_lineno,
+                "end_col": operand.end_col_offset,
+            }
+            if refutation_safe and not has_starred
+            else None
+        )
         request_evidence = evidence is not None and any(
             source.startswith(
                 ("request data ", "route parameter ", "MCP/agent tool argument ")
@@ -1406,6 +1421,12 @@ class _RedirectFlowChecker(TaintVisitor):
         if _is_response_factory(node.func):
             for keyword in node.keywords:
                 if keyword.arg == "headers" and isinstance(keyword.value, ast.Dict):
+                    unambiguous = sum(
+                        1 for k in keyword.value.keys if _is_location_key(k)
+                    ) == 1 and all(
+                        isinstance(k, ast.Constant) and isinstance(k.value, str)
+                        for k in keyword.value.keys
+                    )
                     for key, value in zip(keyword.value.keys, keyword.value.values):
                         if _is_location_key(key) and self._location_value_is_open(
                             value
@@ -1415,6 +1436,7 @@ class _RedirectFlowChecker(TaintVisitor):
                                 "Possible open redirect: user-controlled URL set as the Location header.",
                                 value,
                                 native_source=True,
+                                refutation_safe=unambiguous,
                             )
                             return
         if (
@@ -1430,6 +1452,7 @@ class _RedirectFlowChecker(TaintVisitor):
                 "Possible open redirect: user-controlled URL set as the Location header.",
                 node.args[1],
                 native_source=True,
+                refutation_safe=not any(kw.arg is None for kw in node.keywords),
             )
 
     def visit_Assign(self, node):

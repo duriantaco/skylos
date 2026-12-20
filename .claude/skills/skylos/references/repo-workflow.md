@@ -20,12 +20,13 @@ Use this reference when the user asks the agent to change Skylos itself.
 
 1. Inspect existing patterns before editing.
 2. Keep the change in the smallest ownership area that solves the task.
-3. Add or update focused tests for analyzer behavior, rule behavior, or CLI
-   behavior that changed.
+3. Keep core UAT tests green; do NOT write synthetic test suites or toy
+   matrices to claim analyzer accuracy improved. Validate analyzer fixes on
+   fresh, untouched real-world repositories with real before/after diffs.
 4. Update docs when public rule IDs, output fields, commands, or workflows
    change.
-5. Run focused tests first, then broader checks if the change touches shared
-   analyzer paths.
+5. Run core focused tests first, then real-world blind repo verification when
+   changing shared analysis behavior.
 
 ## Focused Test Selection
 
@@ -51,7 +52,8 @@ When adding or renaming rule IDs:
 1. Update the rule catalog.
 2. Update `dictionary.md` and relevant docs.
 3. Run rule docs parity.
-4. Add a regression test with a minimal fixture.
+4. Add a non-scored regression guard fixture (never counted in accuracy
+   benchmarks) when needed to prevent regressions.
 
 Do not add rule IDs that overlap existing meanings. Keep severity and category
 consistent with nearby rules.

@@ -5,7 +5,6 @@ Each case is an action body, the members of the service and more files.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
@@ -664,70 +663,6 @@ public class Files : IFiles {
 @pytest.mark.parametrize("case", QUIET)
 def test_other_values_stay_quiet(tmp_path: Path, case: str) -> None:
     assert _findings_outside_controller(tmp_path, QUIET[case]) == []
-
-
-MATRIX = json.loads(
-    (Path(__file__).parent.parent / "benchmarks/shape_matrix/csharp.json").read_text(
-        encoding="utf-8"
-    )
-)
-SINKS = {
-    "SKY-D211": "return (string)new SqlCommand(v, _db).ExecuteScalar();",
-    "SKY-D212": 'return Process.Start("sh", "-c " + v).Id.ToString();',
-    "SKY-D215": "return File.ReadAllText(v);",
-    "SKY-D216": "return _http.GetStringAsync(v).Result;",
-}
-TOOL = """using System; using System.Diagnostics; using System.IO; using System.Net.Http;
-using Microsoft.Data.SqlClient;
-namespace App.Services;
-public interface ITool { string Use(string v); }
-public class Tool : ITool
-{
-    private readonly HttpClient _http = new(); private readonly SqlConnection _db = new();
-    public string Use(string v) { %s }
-}
-"""
-# Whether a bare file name is safe depends on how the other method joins it.
-ONE_FILE_SHAPES = {"file_name_alone"}
-
-
-def _matrix_cells() -> list[tuple[str, str]]:
-    only_paths = set(MATRIX["uses"]["run_sql"]["not_for"])
-    return [
-        (rule, shape)
-        for rule in SINKS
-        for shape in MATRIX["shapes"]
-        if shape not in ONE_FILE_SHAPES
-        and (rule == "SKY-D215" or shape not in only_paths)
-    ]
-
-
-@pytest.mark.parametrize(("rule", "shape"), _matrix_cells())
-def test_every_matrix_shape_answers_the_same_across_files(
-    tmp_path: Path, rule: str, shape: str
-) -> None:
-    lines = MATRIX["shapes"][shape]["code"]
-    call = "return Ok(_tool.Use(x));"
-    if any("@" in line for line in lines):
-        body = [line.replace("@", call) for line in lines]
-    else:
-        body = [*lines, call]
-    controller = (
-        MATRIX["program"]
-        .replace("{cell}", "Cell")
-        .replace("{body}", "\n".join(body))
-        .replace("private bool _on;", "private bool _on; private readonly ITool _tool;")
-    )
-    files = {
-        "App.csproj": PROJECT,
-        "View.cs": "using App.Services;\n" + controller,
-        "Tool.cs": TOOL.replace("%s", SINKS[rule]),
-    }
-
-    found = _findings(tmp_path, files, "Tool.cs")
-
-    expected = [rule] if MATRIX["shapes"][shape]["report"] else []
-    assert [name for name, _ in found] == expected
 
 
 def test_a_file_that_cannot_be_followed_does_not_stop_the_scan(

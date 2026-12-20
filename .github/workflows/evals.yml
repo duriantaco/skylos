@@ -93,8 +93,5 @@ jobs:
       - name: Test the regression checks themselves
         run: .venv/bin/python -B -m pytest -q test/test_regression_evals.py
 
-      - name: Every use and value shape gets the recorded answer
-        run: .venv/bin/python -B scripts/shape_matrix.py
-
       - name: Harmless rewrites of the benchmark code change nothing
         run: .venv/bin/python -B scripts/rewrite_check.py

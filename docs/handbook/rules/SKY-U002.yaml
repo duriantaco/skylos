@@ -180,7 +180,7 @@ source_refs:
     symbol: "def _check_inline_ignore(def_obj, visitor)"
     note: "`# noqa: F401` and skylos markers."
   - path: skylos/analysis/penalties.py
-    symbol: "_FUTURE_IMPORTS = {"
+    symbol: "_FUTURE_IMPORTS = frozenset(__future__.all_feature_names)"
   - path: skylos/analyzer.py
     symbol: "def _mark_exports(self)"
     note: "`__init__.py` re-exports and `__all__`."

@@ -2651,7 +2651,14 @@ class _SSRFFlowChecker(TaintVisitor):
             return {"source": source, "sources": [source]}
         return None
 
-    def _append_finding(self, node: ast.Call, url_arg: ast.AST, sink: str) -> None:
+    def _append_finding(
+        self,
+        node: ast.Call,
+        url_arg: ast.AST,
+        sink: str,
+        *,
+        operand: ast.AST | None = None,
+    ) -> None:
         if self._host_allowlist_guard_dominates(node, url_arg):
             return
         if self._cfg_expr_proven_safe(url_arg, node):
@@ -2661,6 +2668,16 @@ class _SSRFFlowChecker(TaintVisitor):
             return
         interpolated = _is_interpolated_string(url_arg)
         symbol = self._current_symbol()
+        operand_span = None
+        if operand is not None and not any(
+            isinstance(arg, ast.Starred) for arg in node.args
+        ):
+            operand_span = {
+                "line": operand.lineno,
+                "col": operand.col_offset,
+                "end_line": getattr(operand, "end_lineno", None),
+                "end_col": getattr(operand, "end_col_offset", None),
+            }
         self.findings.append(
             {
                 "rule_id": "SKY-D216",
@@ -2678,6 +2695,7 @@ class _SSRFFlowChecker(TaintVisitor):
                         interpolated=interpolated,
                     ),
                     "untrusted_source": source_evidence["source"],
+                    "ssrf_operand": operand_span,
                 },
             }
         )
@@ -2716,7 +2734,15 @@ class _SSRFFlowChecker(TaintVisitor):
                     if _is_interpolated_string(
                         url_arg
                     ) or _tainted_url_is_ssrf_relevant(self, url_arg):
-                        self._append_finding(node, url_arg, sink)
+                        has_url_kw = any(kw.arg == "url" for kw in node.keywords)
+                        operand = (
+                            None
+                            if func == "request"
+                            and not has_url_kw
+                            and len(node.args) < 2
+                            else url_arg
+                        )
+                        self._append_finding(node, url_arg, sink, operand=operand)
 
         if qn and (
             qn.endswith((".urlopen", ".urlretrieve"))
@@ -2730,7 +2756,7 @@ class _SSRFFlowChecker(TaintVisitor):
                         self, url_arg
                     ):
                         before = len(self.findings)
-                        self._append_finding(node, url_arg, qn)
+                        self._append_finding(node, url_arg, qn, operand=raw_arg)
                         if len(self.findings) > before:
                             break
 

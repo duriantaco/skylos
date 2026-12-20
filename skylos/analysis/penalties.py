@@ -1,3 +1,4 @@
+import __future__
 import ast
 import re
 from typing import Any, Optional, NamedTuple
@@ -426,14 +427,7 @@ _DJANGO_TEST_BASES = {
     "StaticLiveServerTestCase",
 }
 
-_FUTURE_IMPORTS = {
-    "annotations",
-    "absolute_import",
-    "division",
-    "print_function",
-    "unicode_literals",
-    "generator_stop",
-}
+_FUTURE_IMPORTS = frozenset(__future__.all_feature_names)
 
 _NOQA_DEAD_CODE_CODES_BY_TYPE = {
     "import": {"F401"},
@@ -1960,7 +1954,7 @@ def _apply_standard_reductions(def_obj, analyzer, visitor, framework, confidence
 
     if (
         def_obj.type == "import"
-        and def_obj.name.startswith("__future__.")
+        and getattr(def_obj, "is_future_import", False)
         and simple_name in _FUTURE_IMPORTS
     ):
         confidence = 0
