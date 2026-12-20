@@ -37,40 +37,43 @@ _HUMAN_RE = re.compile(r"h_[a-f0-9]{14}\Z")
 _LEGACY_RE = re.compile(r"(?:[a-f0-9]{16}|[a-f0-9]{7})\Z")
 
 
+_AGENT_ALIASES = {
+    "claude-code": "claude",
+    "claudecode": "claude",
+    "codex-cli": "codex",
+    "openai-codex": "codex",
+    "github-copilot": "copilot",
+    "copilot-swe-agent": "copilot",
+    "cursor-agent": "cursor",
+    "aider-chat": "aider",
+    "amazon-q-developer": "amazon-q",
+}
+_KNOWN_CANONICAL_AGENTS = frozenset(
+    {
+        "claude",
+        "codex",
+        "cursor",
+        "copilot",
+        "aider",
+        "devin",
+        "jules",
+        "amazon-q",
+        "codewhisperer",
+        "tabnine",
+    }
+)
+
+
 def canonical_agent_name(value):
     if not isinstance(value, str) or not value.strip():
         return None
     value = value.strip()[:128]
-    aliases = {
-        "claude-code": "claude",
-        "claude_code": "claude",
-        "Claude Code": "claude",
-        "codex-cli": "codex",
-        "codex_cli": "codex",
-        "github-copilot": "copilot",
-        "cursor-agent": "cursor",
-        "aider-chat": "aider",
-    }
-    lowered = value.lower()
-    return aliases.get(
-        value,
-        aliases.get(
-            lowered,
-            lowered
-            if lowered
-            in {
-                "claude",
-                "codex",
-                "cursor",
-                "copilot",
-                "aider",
-                "devin",
-                "jules",
-                "amazon-q",
-            }
-            else value,
-        ),
-    )
+    normalized = re.sub(r"[\s_]+", "-", value.lower()).lstrip("-")
+    if normalized in _AGENT_ALIASES:
+        return _AGENT_ALIASES[normalized]
+    if normalized in _KNOWN_CANONICAL_AGENTS:
+        return normalized
+    return value
 
 
 def content_hash(text: str) -> str:

@@ -130,13 +130,14 @@ There is no email for supply-chain alerts today.
 
 ## Coding agents and agent checks
 
-**For:** seeing what AI coding agents write and how often their pull
-requests are blocked.
+**For:** seeing what AI coding agents write, how often their pull
+requests are blocked, and what happens after merge.
 
 **Coding agents** appears in the sidebar where the Skylos service has agent
-checks switched on. It needs pull request scans from the Skylos workflow:
-the workflow's `done` job runs your tests, compares the branch with its
-base and reports which commits credit an AI agent.
+checks switched on. When the sidebar entry is off, open **Audit evidence**,
+then **Coding agents**. Pre-merge checks need pull request scans from the
+Skylos workflow: the workflow's `done` job runs your tests, compares the
+branch with its base and reports which commits credit an AI agent.
 
 Once pull requests are scanned, the page shows, for a period of 4, 12 or 26
 weeks: how many agent pull requests were checked, how many were blocked,
@@ -149,6 +150,31 @@ Repositories that run Skylos in their own CI can send the same data:
 skylos done --base origin/main
 skylos cloud --done-receipt <path it prints>
 ```
+
+**After merge** (`/dashboard/agents#merged-prs`) tracks recorded GitHub
+merges independently of pre-merge checks, grouped by contributing agent
+and overall (`All PRs`) over the same period, team and repository filters:
+
+- **Merged** counts each recorded GitHub pull request once by merge date.
+  Agents combine commit declarations with recorded edit logs from complete
+  trusted scans of the merged pull request's final head; untagged changes
+  stay under **Unknown**.
+- **Reverted** and **Reverted within 7 days** link an original pull request
+  to the earliest later pull request merged into the same repository and
+  branch whose Git revert message names the original's full merge SHA.
+- **No human approval** and **Median time to approval** use the same human
+  review data as **Review exposure**.
+- **Confirmed regressions** requires a workspace owner or admin to open a
+  pull request in the list and choose **Did this PR cause a regression?**
+  to record what broke (or **Undo confirmation** to remove it). Both
+  decisions go in the audit log; a revert never marks a regression
+  automatically.
+
+Select any number in **After merge** to inspect the matching pull requests,
+search by PR number, title, repository or author, and follow links to the
+original PR and its linked revert on GitHub. New merges arrive from the
+Skylos GitHub App webhook; owners and admins can choose **Load 90 days from
+GitHub** under **How are these numbers counted?** to backfill older merges.
 
 For a repository with the preview workflow and a reviewed replay plan on the
 default branch, open the PR result in **Agent checks** to find **Regression

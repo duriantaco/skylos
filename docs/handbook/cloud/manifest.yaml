@@ -13,8 +13,10 @@
 # destination that is not listed here, or is not at the verified commit.
 
 verified_against:
-  commit: "6118d041"
-  date: 2026-11-13
+  commit: "5b66b2c7"
+  date: 2026-12-20
+  # Navigation and After merge verified against 5b66b2c7; existing screenshots were captured at 6118d041.
+  earlier_screenshots: "6118d041"
 
 features:
   - {id: sidebar.home, source: sidebar, label: Home, chapter: 02-first-scan.md, section: Where to see the scan}
@@ -47,6 +49,7 @@ features:
   - {id: page.agent-check, source: page, label: Agent check, chapter: 07-daily-work.md, section: Coding agents and agent checks}
   - {id: page.agent-checks, source: page, label: Agent checks, chapter: 07-daily-work.md, section: Coding agents and agent checks}
   - {id: page.behind-the-number, source: page, label: Behind the number, chapter: 07-daily-work.md, section: Coding agents and agent checks}
+  - {id: feature.after-merge, source: other, label: After merge, chapter: 07-daily-work.md, section: Coding agents and agent checks}
   - {id: page.prepare-for-soc-2, source: page, label: Prepare for SOC 2, chapter: 09-evidence-compliance.md, section: Write your SOC 2 answers}
   - {id: page.questionnaire-answers, source: page, label: Questionnaire answers, chapter: 09-evidence-compliance.md, section: Questionnaire answers}
   - {id: feature.auditor-sample, source: other, label: "Answer an auditor's sample", chapter: 09-evidence-compliance.md, section: "Answer an auditor's sample"}

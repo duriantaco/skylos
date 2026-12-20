@@ -78,7 +78,7 @@ The sidebar groups the places by job.
 | Code | Pull requests | Can this change merge? |
 | Code | Issues | What is open, and who owns it? |
 | Code | Supply chain | Are our packages and installs safe? |
-| AI | Coding agents | What do AI coding agents write, and how often is it blocked? |
+| AI | Coding agents | What did AI coding agents write, what blocked them, and what happened after merge? |
 | AI | AI app safety | Do the AI features in our code have safeguards? |
 | AI | Deep scans | An AI security review of a whole repository. |
 | Governance | Policy | What do we enforce? |

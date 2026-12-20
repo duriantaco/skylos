@@ -723,8 +723,19 @@ def test_reader_limits_oversized_records_and_source_bytes(repository, monkeypatc
 
 
 def test_tool_names_are_canonicalized_without_classifying_unknown_tools(repository):
-    trace(repository, tool="claude-code")
-    assert analyze_provenance(repository).files["app.py"].agent_name == "claude"
+    for alias, expected in [
+        ("claude-code", "claude"),
+        ("claudecode", "claude"),
+        ("Claude Code", "claude"),
+        ("openai-codex", "codex"),
+        ("OpenAI Codex", "codex"),
+        ("copilot-swe-agent", "copilot"),
+        ("GitHub Copilot", "copilot"),
+        ("amazon-q-developer", "amazon-q"),
+        ("Amazon Q", "amazon-q"),
+    ]:
+        trace(repository, tool=alias)
+        assert analyze_provenance(repository).files["app.py"].agent_name == expected
     trace(repository, tool="my-custom-agent")
     assert (
         analyze_provenance(repository).files["app.py"].agent_name == "my-custom-agent"
