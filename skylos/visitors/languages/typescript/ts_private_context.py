@@ -126,8 +126,6 @@ class _LexicalIndexBuilder:
             self.unknown_vals.add(("ret", key))
             if item.kind == "named" and item.imported:
                 self.own_ctors[key].add(("ext", item.imported))
-            elif item.kind == "default":
-                self.own_ctors[key].add(("ext", item.local))
             else:
                 self.unknown_ctors.add(key)
 

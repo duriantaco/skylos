@@ -310,7 +310,8 @@ def test_config_entry_discovery_tsup_vitest_jest_and_esbuild_roots(tmp_path):
         'esbuild["build"]({entryPoints:["src/bracket.ts"]});\n'
         'if (true) { esbuild.build({entryPoints:["src/cond.ts"]}); }\n'
         'const runBuild = esbuild.build; runBuild({entryPoints:["src/alias.ts"]});\n'
-        '(async () => { await esbuild.build({entryPoints:["src/esbuild_in.ts"]}); })();\n',
+        + "".join(f"const b{i} = esbuild.build;\n" for i in range(10))
+        + '(async () => { await b9({entryPoints:["src/esbuild_in.ts"]}); })();\n',
     )
     _w(pkg / "build_esm.mjs", 'import esbuild from "esbuild";\nesbuild.build({entryPoints:["src/esm_def.ts"]});\n')
     _w(
@@ -351,7 +352,9 @@ def test_config_entry_discovery_tsup_vitest_jest_and_esbuild_roots(tmp_path):
     )
     assert _discover_esbuild_config_entries(str(m_build), {str(m_live.resolve()), str(m_ghost.resolve())}, str(mut_pkg)) == set()
     m_res = json.loads(analyze(str(mut_pkg), conf=0, grep_verify=False, exclude_folders=[]))
-    assert "live.js" not in {Path(x["file"]).name for x in m_res.get("unused_files", [])}
+    m_unused = {Path(x["file"]).name for x in m_res.get("unused_files", [])}
+    assert "live.js" not in m_unused and "ghost.js" not in m_unused
+    assert not {x["name"] for x in m_res.get("unused_functions", []) if Path(x["file"]).name == "live.js"}
 
 
 def test_nextjs_custom_page_extensions_and_proxy_convention(tmp_path):
@@ -359,7 +362,10 @@ def test_nextjs_custom_page_extensions_and_proxy_convention(tmp_path):
     _w(next_app / "package.json", '{"dependencies":{"next":"16.0.0"}}')
     _w(
         next_app / "next.config.js",
-        '// pageExtensions: ["ignored.tsx"]\nmodule.exports = { pageExtensions: ["page.tsx", "api.ts"] };\n',
+        '// pageExtensions: ["ignored.tsx"]\n'
+        'const note = \'pageExtensions: ["ignored.tsx"]\';\n'
+        'const stale = { pageExtensions: ["ignored.tsx"] };\n'
+        'module.exports = { pageExtensions: ["page.tsx", "api.ts"] };\n',
     )
     custom_page, plain_page = _w(next_app / "app/page.page.tsx", ""), _w(next_app / "app/page.tsx", "")
     custom_route = _w(next_app / "app/items/route.api.ts", "")

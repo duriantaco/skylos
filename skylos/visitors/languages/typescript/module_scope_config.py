@@ -62,7 +62,12 @@ _MAX_HTML_BYTES = 2_000_000
 _CACHE_MAX_SIZE = 4096
 
 _StatKey = tuple[str, int, int, int, int]
-_HtmlTargetEntry = tuple[tuple[str, ...], tuple[_StatKey | None, ...], frozenset[str]]
+_HtmlTargetEntry = tuple[
+    tuple[str, ...],
+    tuple[_StatKey | None, ...],
+    frozenset[str],
+    tuple[tuple[str, _StatKey | None], ...],
+]
 
 _package_type_cache: dict[_StatKey, str] = {}
 
@@ -277,24 +282,30 @@ class _HtmlClassicScriptIndex:
 
     @staticmethod
     def _html_entry_fresh(entry: _HtmlTargetEntry) -> bool:
-        html_files, html_stats, _targets = entry
-        return all(_stat_key(h) == st for h, st in zip(html_files, html_stats))
+        html_files, html_stats, _targets, dir_stats = entry
+        return all(_stat_key(d) == st for d, st in dir_stats) and all(
+            _stat_key(h) == st for h, st in zip(html_files, html_stats)
+        )
 
     @classmethod
     def _build_html_entry(
-        cls, html_files: tuple[str, ...], root_dir: str | None
+        cls,
+        html_files: tuple[str, ...],
+        root_dir: str | None,
+        watched_dirs: tuple[str, ...] = (),
     ) -> _HtmlTargetEntry:
         html_stats = tuple(_stat_key(h) for h in html_files)
+        dir_stats = tuple((d, _stat_key(d)) for d in watched_dirs)
         targets: set[str] = set()
         for html_path in html_files:
             targets.update(cls._extract_classic_targets(html_path, root_dir))
-        return html_files, html_stats, frozenset(targets)
+        return html_files, html_stats, frozenset(targets), dir_stats
 
     @classmethod
     def _dir_html_entry(cls, directory: str, real_root: str | None) -> _HtmlTargetEntry:
         dir_stat = _stat_key(directory)
         if dir_stat is None:
-            return (), (), frozenset()
+            return (), (), frozenset(), ()
         cache_key = (dir_stat, real_root)
         cached = cls._dir_targets_cache.get(cache_key)
         if cached is not None and cls._html_entry_fresh(cached):
@@ -308,23 +319,24 @@ class _HtmlClassicScriptIndex:
     def _root_html_entry(cls, real_root: str) -> _HtmlTargetEntry:
         root_stat = _stat_key(real_root)
         if root_stat is None:
-            return (), (), frozenset()
+            return (), (), frozenset(), ()
         cached = cls._root_html_cache.get(root_stat)
         if cached is not None and cls._html_entry_fresh(cached):
             return cached
         root_html, subdirs = cls._scan_dir(real_root)
         found: list[str] = list(root_html[:_MAX_HTML_FILES])
+        watched: list[str] = []
         seen_dirs = {real_root}
         for subdir in subdirs:
-            if len(found) >= _MAX_HTML_FILES:
-                break
             real_sub = os.path.realpath(subdir)
             if real_sub in seen_dirs:
                 continue
             seen_dirs.add(real_sub)
-            sub_html, _ = cls._scan_dir(real_sub)
-            found.extend(sub_html[: _MAX_HTML_FILES - len(found)])
-        entry = cls._build_html_entry(tuple(found), real_root)
+            watched.append(real_sub)
+            if len(found) < _MAX_HTML_FILES:
+                sub_html, _ = cls._scan_dir(real_sub)
+                found.extend(sub_html[: _MAX_HTML_FILES - len(found)])
+        entry = cls._build_html_entry(tuple(found), real_root, tuple(watched))
         _bounded_put(cls._root_html_cache, root_stat, entry)
         return entry
 
@@ -366,10 +378,10 @@ class _HtmlClassicScriptIndex:
         found: list[str] = []
         seen_files: set[str] = set()
         for ancestor in cls._iter_ancestors(curr, real_root, bounded):
-            html_files, _, _ = cls._dir_html_entry(ancestor, real_root)
+            html_files, _, _, _ = cls._dir_html_entry(ancestor, real_root)
             cls._extend_unique_html(found, seen_files, html_files)
         if bounded and real_root is not None and len(found) < _MAX_HTML_FILES:
-            root_html, _, _ = cls._root_html_entry(real_root)
+            root_html, _, _, _ = cls._root_html_entry(real_root)
             cls._extend_unique_html(found, seen_files, root_html)
         return found
 
@@ -444,11 +456,11 @@ class _HtmlClassicScriptIndex:
         real_root = os.path.realpath(root_dir) if root_dir else None
         bounded = real_root is not None and cls._is_within(curr, real_root)
         for ancestor in cls._iter_ancestors(curr, real_root, bounded):
-            _, _, targets = cls._dir_html_entry(ancestor, real_root)
+            _, _, targets, _ = cls._dir_html_entry(ancestor, real_root)
             if real_path in targets:
                 return True
         if bounded and real_root is not None:
-            _, _, root_targets = cls._root_html_entry(real_root)
+            _, _, root_targets, _ = cls._root_html_entry(real_root)
             if real_path in root_targets:
                 return True
         return False

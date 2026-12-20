@@ -111,6 +111,9 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
             "src/lazy2.ts": "export function lazyFn2() { return 2; }\n",
             "src/lazy3.ts": "export function lazyFn3() { return 3; }\n",
             "src/lazy_deep.ts": "export function lazyDeepFn() { return 4; }\n",
+            "src/lazy_q.ts": "export function lazyQFn() { return 5; }\n",
+            "src/lazy_sp.ts": "export function lazySpFn() { return 6; }\n",
+            "src/lazy_snap.ts": "export function lazySnapFn() { return 7; }\n",
             "src/mut_orig.ts": "export function staleOrig() { return 0; }\n",
             "src/orphan.ts": "export function orphanFn() { return 0; }\n",
             "src/main.ts": (
@@ -129,10 +132,20 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
                 "const lazy3 = import(link3);\n"
                 f"const deepVal = {deep_url};\n"
                 "const lazyDeep = import(deepVal);\n"
+                'const qUrl = new URL("./lazy_q.js", import.meta.url);\n'
+                'qUrl.search = "?v=2";\n'
+                "const lazyQ = import(qUrl.href);\n"
+                'const spUrl = new URL("./lazy_sp.js", import.meta.url);\n'
+                'spUrl.searchParams.set("v", "1");\n'
+                "const lazySp = import(spUrl.href);\n"
+                'const snapUrl = new URL("./lazy_snap.js", import.meta.url);\n'
+                "const snapHref = snapUrl.href;\n"
+                'snapUrl.pathname = "./other.js";\n'
+                "const lazySnap = import(snapHref);\n"
                 'const mutUrl = new URL("./mut_orig.js", import.meta.url);\n'
                 'mutUrl.pathname = "./other.js";\n'
                 "const mutImp = import(mutUrl.href);\n"
-                "console.log(new LegacyApi().run(), h(2), assetData, worker, lazy, lazy2, lazy3, lazyDeep, mutImp);\n"
+                "console.log(new LegacyApi().run(), h(2), assetData, worker, lazy, lazy2, lazy3, lazyDeep, lazyQ, lazySp, lazySnap, mutImp);\n"
             ),
         },
     )
@@ -147,6 +160,9 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
     assert "lazyFn2" not in _dead_anywhere(res, "lazy2.ts")
     assert "lazyFn3" not in _dead_anywhere(res, "lazy3.ts")
     assert "lazyDeepFn" not in _dead_anywhere(res, "lazy_deep.ts")
+    assert "lazyQFn" not in _dead_anywhere(res, "lazy_q.ts")
+    assert "lazySpFn" not in _dead_anywhere(res, "lazy_sp.ts")
+    assert "lazySnapFn" not in _dead_anywhere(res, "lazy_snap.ts")
     assert "mut_orig.ts" in _unused_files(res)
     assert "staleOrig" in _dead_anywhere(res, "mut_orig.ts")
     assert "orphan.ts" in _unused_files(res)

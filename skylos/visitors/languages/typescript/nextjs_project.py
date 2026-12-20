@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import os
-import re
 import stat
 from functools import lru_cache
 
+from .nextjs_config_ast import parse_nextjs_config_page_extensions
 from .resolve import _read_json_file
 
 NEXT_CONFIG_FILES = tuple(
@@ -19,31 +19,7 @@ _PACKAGE_DEPENDENCY_FIELDS = (
     "optionalDependencies",
 )
 _MAX_NEXT_CONFIG_BYTES = 256 * 1024
-_PAGE_EXTENSIONS_RE = re.compile(r"\bpageExtensions\s*:\s*\[([^\]]*)\]")
-_PAGE_EXTENSION_ITEM_RE = re.compile(r"""\s*(['"`])([^'"`\s]+)\1\s*""")
-_JS_COMMENT_OR_STRING_RE = re.compile(
-    r"""
-    '(?:\\.|[^'\\\n])*'
-    | "(?:\\.|[^"\\\n])*"
-    | `(?:\\.|[^`\\])*`
-    | //[^\n]*
-    | /\*[\s\S]*?(?:\*/|\Z)
-    """,
-    re.VERBOSE,
-)
 _ROUTER_DIRS = ("app", "pages", "src/app", "src/pages")
-
-
-def _strip_js_comments(source: str) -> str:
-    def _replace(match: re.Match[str]) -> str:
-        token = match.group(0)
-        if token.startswith("//"):
-            return ""
-        if token.startswith("/*"):
-            return " "
-        return token
-
-    return _JS_COMMENT_OR_STRING_RE.sub(_replace, source)
 
 
 def _file_stamp(path: str) -> tuple[int, ...] | None:
@@ -129,21 +105,11 @@ def _parse_nextjs_page_extensions(
     path: str, _stamp: tuple[int, ...]
 ) -> tuple[str, ...] | None:
     try:
-        with open(path, encoding="utf-8") as handle:  # skylos: ignore[SKY-D215] analyzer reads the scanned project's next.config
-            source = handle.read(_MAX_NEXT_CONFIG_BYTES)
-    except (OSError, UnicodeDecodeError):
+        with open(path, "rb") as handle:  # skylos: ignore[SKY-D215] analyzer reads the scanned project's next.config
+            raw = handle.read(_MAX_NEXT_CONFIG_BYTES)
+    except OSError:
         return None
-    match = _PAGE_EXTENSIONS_RE.search(_strip_js_comments(source))
-    if match is None:
-        return None
-    items = [item for item in match.group(1).split(",") if item.strip()]
-    extensions = []
-    for item in items:
-        literal = _PAGE_EXTENSION_ITEM_RE.fullmatch(item)
-        if literal is None:
-            return None
-        extensions.append(literal.group(2).lstrip("."))
-    return tuple(extensions) or None
+    return parse_nextjs_config_page_extensions(path, raw)
 
 
 def nextjs_page_extensions(root: str) -> tuple[str, ...] | None:

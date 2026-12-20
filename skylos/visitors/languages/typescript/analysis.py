@@ -3892,7 +3892,8 @@ def discover_ts_bundle_entry_files(
             workspace_inventory=workspace_inventory,
             exclude_folders=exclude_folders,
         )
-        if discovery.reason == "esbuild-derived-root" and discovery.file in ts_files
+        if discovery.reason in {"esbuild-derived-root", "esbuild-config-truncated"}
+        and discovery.file in ts_files
     }
 
 

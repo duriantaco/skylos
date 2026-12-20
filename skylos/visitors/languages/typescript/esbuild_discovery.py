@@ -321,9 +321,16 @@ class _EsbuildScriptAnalyzer:
                 break
             if node.type == "variable_declarator" and node.parent is not None:
                 self._record_local_decl(node, seen, declarators)
-        for _ in range(8):
-            if not any(self._apply_alias_decl(scope, decl) for scope, decl in declarators):
+        max_passes = min(len(declarators) + 1, 64)
+        for _ in range(max_passes):
+            changed = False
+            for scope, decl in declarators:
+                if self._apply_alias_decl(scope, decl):
+                    changed = True
+            if not changed:
                 break
+        else:
+            self.alias_exhausted = True
 
     def _is_build_callee(self, fn) -> bool:
         fn = _unwrap(fn)

@@ -93,16 +93,23 @@ def test_ts_private_method_identity_receivers_and_dead_branches(tmp_path: Path):
             "function makeReassign() { return new Reassign(); }\n"
         ),
     )
+    _w(
+        tmp_path,
+        "src/defbox.ts",
+        "export default class DefBox { private pick() { return 6; } private val = 7; private spare() { return 9; } }\n",
+    )
     _w(tmp_path, "src/other.ts", "export function callProp(obj: { deadSecret: () => number }) { return obj.deadSecret(); }\n")
     _w(
         tmp_path,
         "src/index.ts",
         'import { Service, Calc, Helper, Solo, Alias, SubBase, SubChild, Unrel, otherScope, runPub } from "./service";\n'
         'import { Reassign } from "./reassign";\n'
+        'import AliasBox from "./defbox";\n'
         'import { callProp } from "./other";\n'
+        "const db = new AliasBox();\n"
         "console.log(new Service().run(), new Calc().run(), new Helper().square(), new Solo().run(), "
         "new Alias().run(), new SubBase().run(new SubChild()), new Unrel().run(), otherScope(), "
-        "new Reassign().run(), runPub(), callProp({ deadSecret: () => 0 }));\n",
+        "new Reassign().run(), db['pick']() + db['val'], runPub(), callProp({ deadSecret: () => 0 }));\n",
     )
     res = _scan(tmp_path, conf=0)
     fns = _names(res, "unused_functions")
@@ -112,6 +119,7 @@ def test_ts_private_method_identity_receivers_and_dead_branches(tmp_path: Path):
         "Solo.square",
         "Unrel.hidden",
         "Reassign.spare",
+        "DefBox.spare",
         "PubControl.deadPub",
     } <= set(fns)
     assert not {
@@ -120,9 +128,10 @@ def test_ts_private_method_identity_receivers_and_dead_branches(tmp_path: Path):
         "Alias.square",
         "SubBase.pull",
         "Reassign.square",
+        "DefBox.pick",
     } & set(fns)
     vars_dead = _names(res, "unused_variables")
-    assert "SubBase.#val" not in vars_dead and "Reassign.val" not in vars_dead
+    assert not {"SubBase.#val", "Reassign.val", "DefBox.val"} & set(vars_dead)
     assert fns["Service.deadSecret"]["confidence"] == 100
     assert "public_method" not in (fns["Service.deadSecret"].get("confidence_factors") or ())
     assert "public_method" in (fns["PubControl.deadPub"].get("confidence_factors") or ())
@@ -201,6 +210,8 @@ def test_demoted_class_methods_and_computed_calls_on_escaping_instances(tmp_path
             "export function create() { return new Escaping(); }\n"
             "export class DynTarget { computeDyn() { return 5; } }\n"
             "export function createDyn() { return new DynTarget(); }\n"
+            "export class MapTarget { go() { return 7; } }\n"
+            "export function createMap() { return new MapTarget(); }\n"
             "export class UnicodeEngine { étude() { return 1; } a𐐀() { return 2; } }\n"
             "export function createUni() { return new UnicodeEngine(); }\n"
             "class NonEscaping { spare() { return 9; } live() { return 2; } }\n"
@@ -211,9 +222,10 @@ def test_demoted_class_methods_and_computed_calls_on_escaping_instances(tmp_path
     _w(
         tmp_path,
         "src/index.ts",
-        'import { LiveClass, useInternal, create, createDyn, createUni, useNonEsc } from "./models";\n'
+        'import { LiveClass, useInternal, create, createDyn, createMap, createUni, useNonEsc } from "./models";\n'
         'function callDyn(k: "computeDyn") { const fn = createDyn()[k]; return fn(); }\n'
-        'console.log(new LiveClass(), useInternal(), create()["computeLiteral"](), callDyn("computeDyn"), '
+        'function callMap(k: "go") { return [1].map(createMap()[k]); }\n'
+        'console.log(new LiveClass(), useInternal(), create()["computeLiteral"](), callDyn("computeDyn"), callMap("go"), '
         'createUni()["\\u00e9tude"](), createUni()["a\\uD801\\uDC00"](), useNonEsc());\n',
     )
     fns = _names(_scan(tmp_path, grep_verify=False), "unused_functions")
@@ -223,6 +235,7 @@ def test_demoted_class_methods_and_computed_calls_on_escaping_instances(tmp_path
         "LiveClass.apiMethod",
         "Escaping.computeLiteral",
         "DynTarget.computeDyn",
+        "MapTarget.go",
         "UnicodeEngine.étude",
         "UnicodeEngine.a𐐀",
     } & set(fns)

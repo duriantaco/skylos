@@ -20,7 +20,7 @@ MAX_ENTRIES = 10_000
 MAX_RESULT_CHARS = 5 * 1024 * 1024
 HASH_BYTES = 64 * 1024
 _FILE_HASH_CACHE_MAX = 4096
-_MAX_TSCONFIG_EXTENDS_FILES = 32
+_MAX_TSCONFIG_EXTENDS_FILES = 2048
 _MAX_TSCONFIG_BYTES = 1_000_000
 _FILE_HASH_LOCK = threading.Lock()
 _FILE_HASH_CACHE: dict[tuple[str, int, int, int, int], str] = {}
@@ -95,11 +95,15 @@ def _append_inherited_evidence(
     root: Path,
     seen_rel: set[str],
     evidence_files: list[tuple[str, Path]],
-) -> None:
-    for rel, path in _collect_inherited_tsconfigs(seed_configs, root):
+) -> bool:
+    discovered, truncated = _collect_inherited_tsconfigs(seed_configs, root)
+    if truncated:
+        return False
+    for rel, path in discovered:
         if rel not in seen_rel:
             seen_rel.add(rel)
             evidence_files.append((rel, path))
+    return True
 
 
 def _collect_dir_evidence_files(
@@ -140,8 +144,10 @@ def _collect_repository_evidence_files(
                 and not (directory_path / name).is_symlink()
             )
             _collect_dir_evidence_files(directory_path, filenames, root, state)
-        if seed_configs:
-            _append_inherited_evidence(seed_configs, root, seen_rel, evidence_files)
+        if seed_configs and not _append_inherited_evidence(
+            seed_configs, root, seen_rel, evidence_files
+        ):
+            return None
     except (OSError, ValueError):
         return None
     return evidence_files
@@ -300,27 +306,29 @@ def _expand_config_extends(
     visited: set[Path],
     discovered: list[tuple[str, Path]],
     queue: deque[Path],
-) -> None:
+) -> bool:
     for spec in _read_tsconfig_extends(curr):
-        if len(discovered) >= _MAX_TSCONFIG_EXTENDS_FILES:
-            return
         target = _resolve_in_root_extends_target(curr.parent, spec, root)
         if target is None or target[1] in visited:
             continue
+        if len(discovered) >= _MAX_TSCONFIG_EXTENDS_FILES:
+            return True
         visited.add(target[1])
         discovered.append(target)
         queue.append(target[1])
+    return False
 
 
 def _collect_inherited_tsconfigs(
     seed_configs: list[Path], root: Path
-) -> list[tuple[str, Path]]:
+) -> tuple[list[tuple[str, Path]], bool]:
     queue: deque[Path] = deque(seed_configs)
     visited = _seed_visited_paths(seed_configs)
     discovered: list[tuple[str, Path]] = []
-    while queue and len(discovered) < _MAX_TSCONFIG_EXTENDS_FILES:
-        _expand_config_extends(queue.popleft(), root, visited, discovered, queue)
-    return discovered
+    while queue:
+        if _expand_config_extends(queue.popleft(), root, visited, discovered, queue):
+            return discovered, True
+    return discovered, False
 
 
 def _scan_stat_directory(
@@ -365,7 +373,10 @@ def _repository_stat_fingerprint(root: Path) -> str | None:
             _scan_stat_directory(directory, prefix, entries, stack, seed_configs)
         if seed_configs:
             seen_rel = {item[0] for item in entries}
-            for rel_path, target_path in _collect_inherited_tsconfigs(seed_configs, root):
+            discovered, truncated = _collect_inherited_tsconfigs(seed_configs, root)
+            if truncated:
+                return None
+            for rel_path, target_path in discovered:
                 if rel_path not in seen_rel:
                     seen_rel.add(rel_path)
                     st = target_path.lstat()

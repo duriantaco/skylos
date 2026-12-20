@@ -357,11 +357,20 @@ def _is_reflect_apply_first_arg(core, expr, parent) -> bool:
     )
 
 
+_ESCAPING_VALUE_PARENTS = frozenset(
+    {"arguments", "return_statement", "yield_expression", "await_expression"}
+)
+
+
 def _is_direct_callable_use(core, node) -> bool:
     expr = _unwrap_upward_wrappers(node)
     parent = expr.parent
     if parent is None:
         return False
+    if parent.type in _ESCAPING_VALUE_PARENTS:
+        return True
+    if parent.type == "arrow_function":
+        return parent.child_by_field_name("body") == expr
     if parent.type == "call_expression":
         return parent.child_by_field_name("function") == expr
     if parent.type == "new_expression":
