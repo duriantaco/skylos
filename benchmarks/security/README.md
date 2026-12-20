@@ -2,14 +2,17 @@
 
 This benchmark suite measures deterministic Skylos security-analysis behavior against labeled fixtures.
 
+The labels, score logs and reports from real repositories are private since 20 December 2026. The maintainer
+shares them on request.
+
 The [Rust security benchmark](rust_coverage/README.md) records labeled detection
 and noise results, published fixture comparisons, and scans of 23 pinned repositories.
 
-The [registered SQLite worker replay](real_repo_scores/2026-11-25-registered-sql/README.md)
+The registered SQLite worker replay, now private,
 records same-commit PyLoad source context, an independent blind pair, and
 security-wide regression comparisons on two pinned scanner baselines.
 
-The [7 November score log](real_repo_scores/2026-11-07.md) records the latest
+The 7 November score log, now private, records the latest
 before/after corpus results and reviewed repository comparisons with Bandit and
 Semgrep, including their configuration limits and the untested Snyk comparison.
 Source checkouts must rebuild the Go engine for matching results; the score log

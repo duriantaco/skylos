@@ -2,7 +2,10 @@
 
 This benchmark suite measures Skylos dead-code detection against labeled fixtures and optional external targets.
 
-The [7 November 2026 fresh-repository comparison](real_repo_scores/2026-11-07.md)
+The labels, score logs and reports from real repositories are private since 20 December 2026. The maintainer
+shares them on request.
+
+The 7 November 2026 fresh-repository comparison, now private,
 logs eight pinned targets, competitor results, verified false positives, missed
 findings and incomplete scans. Its reviewed-set scores are separate from the
 synthetic fixture scores below.
