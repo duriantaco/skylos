@@ -20,8 +20,8 @@ def main(argv=None):
     parser.add_argument(
         "--manifest",
         type=Path,
-        default=Path(__file__).resolve().parents[1]
-        / "benchmarks/holdouts/manifest.json",
+        required=True,
+        help="Holdout manifest; the real-repository manifests are kept private",
     )
     parser.add_argument(
         "--checkout-root",

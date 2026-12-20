@@ -1,6 +1,6 @@
 """Replay frozen open-set labels without executing any target code.
 
-Historical inputs are in the verified archive described in ARTIFACTS.md.
+The historical inputs and labels are private; the maintainer shares them on request.
 Example: python run_holdouts.py --checkout-root /path/to/checkouts
   --analyzer-root /path/to/skylos --output /path/to/new-results-directory
   --manifest /path/to/extracted/blind_manifest.json

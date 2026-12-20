@@ -2,7 +2,10 @@
 
 This benchmark suite measures Skylos dead-code detection against labeled fixtures and optional external targets.
 
-The [7 November 2026 fresh-repository comparison](real_repo_scores/2026-11-07.md)
+The labels, score logs and reports from real repositories are private since 20 December 2026. The maintainer
+shares them on request.
+
+The 7 November 2026 fresh-repository comparison, now private,
 logs eight pinned targets, competitor results, verified false positives, missed
 findings and incomplete scans. Its reviewed-set scores are separate from the
 synthetic fixture scores below.
@@ -12,9 +15,9 @@ The benchmark framework lives in the Skylos repo because it must version with an
 The default manifest contains **152 cases and 772 symbol labels** (301 unused and
 471 used). The November 17 source audit corrects three mistaken used labels: two
 unloaded JS files and an unreachable Python backend. The
-[final results](../review_2026_11_17/ground_truth_audit/confirmed_results.md)
+final results
 record the repairs; historical manifests and detailed source reports are
-[archived](../review_2026_11_17/ARTIFACTS.md).
+private. The maintainer shares them on request.
 Source-reviewed label completions are recorded in `source_label_review_2026_11_16.json`; those are
 corrections to regression coverage and do not establish independent accuracy.
 Twenty-two cases (92 labels: 47 unused, 45 used) are paired TS/JS liveness

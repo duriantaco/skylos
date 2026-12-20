@@ -1,6 +1,7 @@
 """Static development remeasurement of all five frozen source-labelled repos.
 
 Labels and original scan artifacts stay immutable. Output must be a new directory.
+The source labels are private: pass the folder that holds them with --labels-dir.
 Fixes used these sources, so this is development evidence, not a new blind study.
 """
 
@@ -176,14 +177,14 @@ def evaluate(facts, report, root, issues=()):
     return results
 
 
-def load_targets():
+def load_targets(labels_dir):
     targets = []
     for name in [
         "SOURCE_LABELS_PYTHON.json",
         "SOURCE_LABELS_TYPESCRIPT.json",
         "SOURCE_LABELS_GOJI.json",
     ]:
-        path = BASE / name
+        path = labels_dir / name
         data = json.loads(path.read_text())
         for item in data.get("repositories", [data.get("repository")]):
             targets.append(
@@ -237,13 +238,23 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--go-engine", type=Path, required=True)
     parser.add_argument("--target", action="append", default=[])
+    parser.add_argument(
+        "--labels-dir",
+        type=Path,
+        required=True,
+        help="folder with the private SOURCE_LABELS_*.json files",
+    )
     args = parser.parse_args()
     sys.path.insert(0, str(REPO))
     from skylos.analyzer import analyze
     from skylos.benchmarks._analysis_validation import analysis_issues
     from skylos.benchmarks.security_holdouts import _isolated_environment
 
-    targets = [t for t in load_targets() if not args.target or t["id"] in args.target]
+    targets = [
+        t
+        for t in load_targets(args.labels_dir)
+        if not args.target or t["id"] in args.target
+    ]
     if set(args.target) - {t["id"] for t in targets}:
         raise ValueError("Unknown target selection")
     if not args.go_engine.is_file():

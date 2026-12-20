@@ -1,14 +1,8 @@
-# Retain only the immutable source labels, fixtures and concise final evidence.
-# Generated runs and archived intermediate reports stay outside this PR.
+# Retain only the fixtures, their manifests and the runners. The source labels
+# and reports from real repositories are private; generated runs stay outside.
 *
 !*/
 !/.gitignore
-!/ARTIFACTS.md
-!/CORPUS_INVENTORY.md
-!/DEAD_CODE_GAP_EVIDENCE.md
-!/SECURITY_GAP_EVIDENCE.md
-!/SOURCE_LABEL_PROTOCOL.md
-!/confirmed_results.md
 !/deadcode-preload-manifest.json
 !/fixtures/node-import-preload/launch.sh
 !/fixtures/node-import-preload/package.json
@@ -25,19 +19,6 @@
 !/fixtures/node-require-preload/src/register.js
 !/fixtures/node-require-preload/src/retired.js
 !/fixtures/node-require-preload/src/worker.js
-!/ground_truth_audit/GOJI_FREEZE_RECEIPT.json
-!/ground_truth_audit/GROUND_TRUTH_PROVENANCE.json
-!/ground_truth_audit/KNIP_SOURCE_ADJUDICATION.json
-!/ground_truth_audit/PARENT_SOURCE_REVIEW.json
-!/ground_truth_audit/PYTHON_LEGACY_LABEL_ADJUDICATION.json
-!/ground_truth_audit/RESULTS.json
-!/ground_truth_audit/SOURCE_CORRECTION_SUMMARY.json
-!/ground_truth_audit/SOURCE_LABELS_GOJI.json
-!/ground_truth_audit/SOURCE_LABELS_PYTHON.json
-!/ground_truth_audit/SOURCE_LABELS_TYPESCRIPT.json
-!/ground_truth_audit/SOURCE_SECURITY_ADJUDICATION.json
-!/ground_truth_audit/TYPESCRIPT_FREEZE_RECEIPT.json
-!/ground_truth_audit/confirmed_results.md
 !/ground_truth_audit/fixes_2026_11_17/CHALLENGE_EXTRA_LABELS_SOURCE_REVIEW.json
 !/ground_truth_audit/fixes_2026_11_17/go/bundled_binary_provenance.json
 !/ground_truth_audit/fixes_2026_11_17/suites/MAIN_MERGE_VALIDATION.json

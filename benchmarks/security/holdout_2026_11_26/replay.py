@@ -91,8 +91,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--cases",
         type=Path,
-        default=Path(__file__).with_name("cases.json"),
-        help="Path to frozen case suites in the same format",
+        required=True,
+        help="Path to frozen case suites in the same format; the real repository suites are kept private",
     )
     parser.add_argument(
         "--no-grep-verify",
