@@ -9,6 +9,7 @@ from skylos.visitors.languages.typescript.analysis import (
     _discover_ts_reachability_entry_files,
     _discover_tsup_config_entries,
     _discover_vitest_config_entries,
+    _esbuild_config_entries_with_status,
     _workspace_package_roots,
     resolve_ts_module,
 )
@@ -131,6 +132,20 @@ def test_tsconfig_paths_replace_on_extends_and_longest_prefix_wins(tmp_path):
     assert MonorepoResolver(str(ws_ext)).resolve("@only-from-ws/utils", str(ws_comp)) == str(ws_alt.resolve())
     _w(ws_ext / "packages/ui/tsconfig.json", "{}")
     assert MonorepoResolver(str(ws_ext)).resolve("@only-from-ws/utils", str(ws_comp)) is None
+
+    nm_ext = tmp_path / "nm_ext"
+    _w(
+        nm_ext / "node_modules/cfg/package.json",
+        '{"name":"cfg","exports":{"./*":{"require":"./profiles/*.json","default":"./fallback/*.json"}}}',
+    )
+    _w(
+        nm_ext / "node_modules/cfg/profiles/base.json",
+        '{"compilerOptions":{"baseUrl":".","paths":{"@nm-alias/*":["../../../src/*"]}}}',
+    )
+    _w(nm_ext / "tsconfig.json", '{"extends":"cfg/base"}')
+    nm_target = _w(nm_ext / "src/target.ts", "export const t = 1;\n")
+    nm_app = _w(nm_ext / "src/app.ts", 'import { t } from "@nm-alias/target";\n')
+    assert MonorepoResolver(str(nm_ext)).resolve("@nm-alias/target", str(nm_app)) == str(nm_target.resolve())
 
 
 def test_root_dirs_root_relative_query_suffix_and_nested_package_dir(tmp_path):
@@ -272,24 +287,26 @@ def test_package_imports_scope_conditions_and_over_64_exports(tmp_path):
         types_pkg / "tsconfig.json",
         '{"compilerOptions":{"rootDir":"src","outDir":"dist","declaration":true},"include":["src/utils/**/*","src/*.api.ts"]}',
     )
-    ok_t = _w(types_pkg / "src/utils/ok.ts", "export type Ok = string;\n")
+    ok_t = _w(types_pkg / "src/utils/ok.ts", 'import type { Trans } from "../trans/dep";\nexport type Ok = Trans;\n')
+    trans_t = _w(types_pkg / "src/trans/dep.ts", "export type Trans = string;\nexport type Extra = number;\n")
     secret_t = _w(types_pkg / "src/utils/secret.ts", "export type Secret = string;\n")
     api_t = _w(types_pkg / "src/foo.api.ts", "export type Api = number;\n")
     excluded_t = _w(types_pkg / "src/other/excluded.ts", "export type Excluded = number;\n")
     plain_t = _w(types_pkg / "src/plain.ts", "export type Plain = number;\n")
-    analysed = {str(p.resolve()) for p in (ok_t, secret_t, api_t, excluded_t, plain_t)}
+    analysed = {str(p.resolve()) for p in (ok_t, trans_t, secret_t, api_t, excluded_t, plain_t)}
     matched = types_only_pattern_files(
         str(types_pkg),
         {
             "./utils/*": {"types": "./dist/utils/*.d.ts"},
             "./utils/secret": None,
+            "./trans/*": {"types": "./dist/trans/*.d.ts"},
             "./api/*": {"types": "./dist/*.api.d.ts"},
             "./other/*": {"types": "./dist/other/*.d.ts"},
         },
         analysed,
         str(types_pkg),
     )
-    assert str(ok_t.resolve()) in matched and str(api_t.resolve()) in matched
+    assert {str(ok_t.resolve()), str(trans_t.resolve()), str(api_t.resolve())} <= matched
     assert not {str(secret_t.resolve()), str(excluded_t.resolve()), str(plain_t.resolve())} & matched
 
 
@@ -332,10 +349,14 @@ def test_config_entry_discovery_tsup_vitest_jest_and_esbuild_roots(tmp_path):
     esm_e = _w(pkg / "src/esm_def.ts", "")
     mixed_eb_e = _w(pkg / "src/mixed_eb.ts", "")
     iter_gen_e = _w(pkg / "src/iter_gen.ts", "")
+    elide_gen_e = _w(pkg / "src/elide_gen.ts", "")
+    alias_gen_e = _w(pkg / "src/alias_gen.ts", "")
+    param_def_e = _w(pkg / "src/param_def.ts", "")
     nested_e = _w(pkg / "src/nested.ts", "")
     wp_e = _w(pkg / "src/wp.ts", "")
     ghost = _w(pkg / "src/ghost.ts", "")
     ghost_gen = _w(pkg / "src/ghost_gen.ts", "")
+    ghost_second_yield = _w(pkg / "src/ghost_second_yield.ts", "")
     ghost_ret = _w(pkg / "src/ghost_ret.ts", "")
     ghost_shadow = _w(pkg / "src/ghost_shadow.ts", "")
     ghost_wp = _w(pkg / "src/ghost_wp.ts", "")
@@ -351,6 +372,15 @@ def test_config_entry_discovery_tsup_vitest_jest_and_esbuild_roots(tmp_path):
         'uniterated();\n'
         'function* iterated() { yield esbuild.build({entryPoints:["src/iter_gen.ts"]}); }\n'
         'iterated().next();\n'
+        'function* elided() { yield esbuild.build({entryPoints:["src/elide_gen.ts"]}); }\n'
+        'const [,] = elided();\n'
+        'function* aliasedGen() { yield esbuild.build({entryPoints:["src/alias_gen.ts"]}); }\n'
+        'const goGen = aliasedGen;\n'
+        'goGen().next();\n'
+        'function* twoYields() { yield 1; yield esbuild.build({entryPoints:["src/ghost_second_yield.ts"]}); }\n'
+        'twoYields().next();\n'
+        'function withDef(job = esbuild.build({entryPoints:["src/param_def.ts"]})) { return job; }\n'
+        'withDef();\n'
         'function outerRun() { function innerStart() { return esbuild.build({entryPoints:["src/nested.ts"]}); } return innerStart(); }\n'
         'outerRun();\n'
         'function shadowReq(require) { const fake = require("esbuild"); return fake.build({entryPoints:["src/ghost_shadow.ts"]}); }\n'
@@ -383,22 +413,26 @@ def test_config_entry_discovery_tsup_vitest_jest_and_esbuild_roots(tmp_path):
     _w(pkg / "vite.config.ts", f"export default () => ({{resolve:{{alias:{{{aliases_src}}}}}}});\n")
     sources = (
         e1, e2, e3, called_e, cond_e, alias_e, local_alias_e, bracket_e, deferred_e,
-        esm_e, mixed_eb_e, iter_gen_e, nested_e, wp_e, ghost, ghost_gen, ghost_ret, ghost_shadow, ghost_wp, teardown, setup,
+        esm_e, mixed_eb_e, iter_gen_e, elide_gen_e, alias_gen_e, param_def_e, nested_e, wp_e,
+        ghost, ghost_gen, ghost_second_yield, ghost_ret, ghost_shadow, ghost_wp, teardown, setup,
     )
     ts_files = {str(p.resolve()) for p in sources}
     assert _discover_tsup_config_entries(str(tsup_cfg), ts_files, str(pkg)) == {str(e1.resolve())}
     assert _discover_vitest_config_entries(str(vitest_cfg), ts_files, str(pkg)) == {str(teardown.resolve()), str(setup.resolve())}
     assert _discover_vitest_config_entries(str(loop_cfg), ts_files, str(pkg / "loop")) == set()
     assert _discover_esbuild_config_entries(str(build_cjs), ts_files, str(pkg)) == {
-        str(p.resolve()) for p in (e3, called_e, cond_e, alias_e, local_alias_e, bracket_e, deferred_e, iter_gen_e, nested_e)
+        str(p.resolve()) for p in (e3, called_e, cond_e, alias_e, local_alias_e, bracket_e, deferred_e, iter_gen_e, elide_gen_e, alias_gen_e, param_def_e, nested_e)
     }
     roots = _discover_ts_reachability_entry_files([str(p) for p in sources], project_root=str(pkg))
-    assert {str(p.resolve()) for p in (e3, called_e, cond_e, alias_e, local_alias_e, bracket_e, deferred_e, esm_e, mixed_eb_e, iter_gen_e, nested_e, wp_e)} <= roots
-    assert not {str(p.resolve()) for p in (ghost, ghost_gen, ghost_ret, ghost_shadow, ghost_wp)} & roots
+    assert {str(p.resolve()) for p in (e3, called_e, cond_e, alias_e, local_alias_e, bracket_e, deferred_e, esm_e, mixed_eb_e, iter_gen_e, elide_gen_e, alias_gen_e, param_def_e, nested_e, wp_e)} <= roots
+    assert not {str(p.resolve()) for p in (ghost, ghost_gen, ghost_second_yield, ghost_ret, ghost_shadow, ghost_wp)} & roots
     assert str(setup.resolve()) in load_jest_configs(str(pkg))[0].entry_files
     assert MonorepoResolver(str(pkg)).resolve("@a599", str(e2)) == str(e1.resolve())
 
-    mut_pkg = tmp_path / "mut_pkg"
+    mut_mono = tmp_path / "mut_mono"
+    _w(mut_mono / "package.json", '{"name":"mono","private":true,"workspaces":["packages/*"]}')
+    mut_pkg = mut_mono / "packages/mut"
+    clean_pkg = mut_mono / "packages/clean"
     _w(mut_pkg / "package.json", '{"name":"mut","private":true,"scripts":{"build":"node build.cjs"}}')
     m_live = _w(mut_pkg / "src/live.js", "function deadLocal() { return 0; }\nexport function live() { return 1; }\n")
     m_ghost = _w(mut_pkg / "src/ghost.js", "export function ghost() { return 0; }\n")
@@ -407,11 +441,17 @@ def test_config_entry_discovery_tsup_vitest_jest_and_esbuild_roots(tmp_path):
         'const esbuild = require("esbuild");\n'
         'const opts = {entryPoints:["src/ghost.js"]};\nopts.entryPoints = ["src/live.js"];\nesbuild.build(opts);\n',
     )
-    assert _discover_esbuild_config_entries(str(m_build), {str(m_live.resolve()), str(m_ghost.resolve())}, str(mut_pkg)) == set()
-    m_res = json.loads(analyze(str(mut_pkg), conf=0, grep_verify=False, exclude_folders=[]))
+    _w(clean_pkg / "package.json", '{"name":"clean","private":true,"main":"./src/index.js"}')
+    _w(clean_pkg / "src/index.js", "console.log(1);\n")
+    _w(clean_pkg / "src/orphan.js", "export function orphanFn() { return 0; }\n")
+    m_entries, m_complete = _esbuild_config_entries_with_status(
+        str(m_build), {str(m_live.resolve()), str(m_ghost.resolve())}, str(mut_pkg)
+    )
+    assert m_entries == set() and m_complete is False
+    m_res = json.loads(analyze(str(mut_mono), conf=0, grep_verify=False, exclude_folders=[]))
     assert not m_res.get("analysis_errors"), m_res.get("analysis_errors")
     m_unused = {Path(x["file"]).name for x in m_res.get("unused_files", [])}
-    assert "live.js" not in m_unused
+    assert "live.js" not in m_unused and "orphan.js" in m_unused
     m_live_fns = {x["name"] for x in m_res.get("unused_functions", []) if Path(x["file"]).name == "live.js"}
     assert "deadLocal" in m_live_fns and "live" not in m_live_fns
 
@@ -442,6 +482,8 @@ def test_nextjs_custom_page_extensions_and_proxy_convention(tmp_path):
         ("mutated", 'const cfg = { pageExtensions: ["foo.ts"] };\ncfg.pageExtensions = ["api.ts"];\nmodule.exports = cfg;\n'),
         ("shorthand", 'const pageExtensions = ["api.ts"];\nmodule.exports = { pageExtensions };\n'),
         ("reassigned", 'module.exports = { pageExtensions: ["foo.ts"] };\nmodule.exports = { pageExtensions: ["api.ts"] };\n'),
+        ("spread_copy", 'const base = { pageExtensions: ["api.ts"] };\nmodule.exports = { ...base };\nbase.pageExtensions = ["foo.ts"];\n'),
+        ("shared_ref", 'const cfg = {};\nmodule.exports = cfg;\nmodule.exports.pageExtensions = ["foo.ts"];\ncfg.pageExtensions = ["api.ts"];\n'),
     ):
         app = tmp_path / f"next_{label}"
         _w(app / "package.json", '{"dependencies":{"next":"16.0.0"}}')
@@ -450,6 +492,11 @@ def test_nextjs_custom_page_extensions_and_proxy_convention(tmp_path):
         foo_route = _w(app / "app/route.foo.ts", "export function GET() { return 2; }\n")
         assert is_nextjs_convention_export("GET", api_route), label
         assert not is_nextjs_convention_export("GET", foo_route), label
+        if label == "shorthand":
+            s_res = json.loads(analyze(str(app), conf=0, grep_verify=False, exclude_folders=[]))
+            assert not s_res.get("analysis_errors")
+            s_vars = {x["name"] for x in s_res.get("unused_variables", [])}
+            assert "pageExtensions" not in s_vars
 
     plain_pkg = tmp_path / "not-next"
     _w(plain_pkg / "package.json", '{"name":"plain"}')
@@ -486,9 +533,12 @@ def test_tool_configs_declaration_suffixes_and_framework_discovery(tmp_path):
         ("default_only", "export default function server() { return 1; }\n"),
         ("type_only", "export type server = { ok: boolean };\n"),
         ("type_alias_clause", "type Actions = { foo: string };\nexport { Actions as server };\n"),
+        ("imported_interface", 'import { Actions } from "./lib";\nexport { Actions as server };\n'),
     ):
         neg = tmp_path / f"astro_{label}"
         _w(neg / "package.json", '{"dependencies":{"astro":"5.0.0"}}')
+        if label == "imported_interface":
+            _w(neg / "src/lib.ts", "export interface Actions { foo: string; }\n")
         f = _w(neg / "src/actions.ts", content)
         assert str(f.resolve()) not in _discover_ts_reachability_entry_files([str(f)], project_root=str(neg))
 

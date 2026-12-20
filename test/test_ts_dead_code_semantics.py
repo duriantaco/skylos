@@ -125,6 +125,13 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
             "src/lazy_dir.ts": "export function lazyDirFn() { return 8; }\n",
             "src/mut_orig.ts": "export function staleOrig() { return 0; }\n",
             "src/mut_other.ts": "export function mutTarget() { return 9; }\n",
+            "src/restore_orig.ts": "export function restoreLive() { return 10; }\n",
+            "src/restore_other.ts": "export function restoreDead() { return 0; }\n",
+            "src/closure_orig.ts": "export function closureDead() { return 0; }\n",
+            "src/closure_other.ts": "export function closureLive() { return 11; }\n",
+            "src/cond_a.ts": "export function condAFn() { return 12; }\n",
+            "src/cond_b.ts": "export function condBFn() { return 13; }\n",
+            "src/loop_orig.ts": "export function loopLive() { return 14; }\n",
             "src/orphan.ts": "export function orphanFn() { return 0; }\n",
             "src/main.ts": (
                 'import { readFileSync } from "node:fs";\n'
@@ -158,7 +165,23 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
                 'const mutUrl = new URL("./mut_orig.js", import.meta.url);\n'
                 'mutUrl.pathname = mutUrl.pathname.replace("mut_orig", "mut_other");\n'
                 "const mutImp = import(mutUrl.href);\n"
-                "console.log(new LegacyApi().run(), h(2), assetData, worker, lazy, lazy2, lazy3, lazyDeep, lazyQ, lazySp, lazySnap, lazyDir, mutImp);\n"
+                'const restUrl = new URL("./restore_orig.js", import.meta.url);\n'
+                "const savedPath = restUrl.pathname;\n"
+                'restUrl.pathname = restUrl.pathname.replace("restore_orig", "restore_other");\n'
+                "restUrl.pathname = savedPath;\n"
+                "const restImp = import(restUrl);\n"
+                'const clsUrl = new URL("./closure_orig.js", import.meta.url);\n'
+                "const loadCls = () => import(clsUrl);\n"
+                'clsUrl.pathname = clsUrl.pathname.replace("closure_orig", "closure_other");\n'
+                "const clsImp = loadCls();\n"
+                'const condUrl = new URL("./cond_a.js", import.meta.url);\n'
+                'if (Math.random() > 0.5) { condUrl.pathname = condUrl.pathname.replace("cond_a", "cond_b"); }\n'
+                "const condHref = condUrl.href;\n"
+                "const condImp = import(condHref);\n"
+                'const loopUrl = new URL("./loop_orig.js", import.meta.url);\n'
+                "const loopImp = import(loopUrl);\n"
+                'for (const p of ["/a", "/b"]) { loopUrl.pathname = p; }\n'
+                "console.log(new LegacyApi().run(), h(2), assetData, worker, lazy, lazy2, lazy3, lazyDeep, lazyQ, lazySp, lazySnap, lazyDir, mutImp, restImp, clsImp, condImp, loopImp);\n"
             ),
         },
     )
@@ -182,6 +205,16 @@ def test_export_equals_import_require_and_url_loaders_do_not_consume_exports(tmp
     assert "staleOrig" in _dead_anywhere(res, "mut_orig.ts")
     assert "mut_other.ts" not in _unused_files(res)
     assert "mutTarget" not in _dead_anywhere(res, "mut_other.ts")
+    assert "restore_orig.ts" not in _unused_files(res)
+    assert "restoreLive" not in _dead_anywhere(res, "restore_orig.ts")
+    assert "restore_other.ts" in _unused_files(res)
+    assert "closure_other.ts" not in _unused_files(res)
+    assert "closureLive" not in _dead_anywhere(res, "closure_other.ts")
+    assert "closure_orig.ts" in _unused_files(res)
+    assert "cond_a.ts" not in _unused_files(res) and "cond_b.ts" not in _unused_files(res)
+    assert "condAFn" not in _dead_anywhere(res, "cond_a.ts") and "condBFn" not in _dead_anywhere(res, "cond_b.ts")
+    assert "loop_orig.ts" not in _unused_files(res)
+    assert "loopLive" not in _dead_anywhere(res, "loop_orig.ts")
     assert "orphan.ts" in _unused_files(res)
 
 
@@ -285,6 +318,8 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
                 "export function shadowImp() { return 3; }\n"
             ),
             "src/shadow_req.ts": "export function unusedReq() { return 1; }\n",
+            "src/fake_cr.ts": "export function unusedCr() { return 1; }\n",
+            "src/fwd_req.ts": "export function liveFwd() { return 2; }\n",
             "src/main.ts": (
                 'import { usedA, twice } from "./barrel";\n'
                 'import * as diamond from "./diamond";\n'
@@ -296,6 +331,14 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
                 "function onlyInDeadBranch() { return 9; }\n"
                 "function fakeLoader(require: (spec: string) => { unusedReq: () => number }) {\n"
                 '  return require("./shadow_req").unusedReq();\n'
+                "}\n"
+                "function createRequire() { return (_spec: string) => ({ unusedCr: () => 0 }); }\n"
+                "function fakeCrLoader() {\n"
+                "  const require = createRequire();\n"
+                '  return require("./fake_cr").unusedCr();\n'
+                "}\n"
+                "function forwardReal(require: NodeRequire) {\n"
+                '  return require("./fwd_req").liveFwd();\n'
                 "}\n"
                 "if (false) {\n"
                 "  const s: Shape = { x: 1 };\n"
@@ -310,7 +353,7 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
                 "const key = 'common';\n"
                 "const { go } = API;\n"
                 'const runVal = ns2Barrel.NS2["r\\u0075n"]();\n'
-                "console.log(usedA({ x: 1 }), twice(4), (diamond as any)[key](), Object.keys(ab), go(), runVal, fakeLoader(() => ({ unusedReq: () => 0 })));\n"
+                "console.log(usedA({ x: 1 }), twice(4), (diamond as any)[key](), Object.keys(ab), go(), runVal, fakeLoader(() => ({ unusedReq: () => 0 })), fakeCrLoader(), forwardReal(require));\n"
             ),
         },
     )
@@ -331,6 +374,10 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
     assert "shadowImp" in _in(res, "unused_imports", "main.ts")
     assert "shadow_req.ts" in _unused_files(res)
     assert "unusedReq" in _dead_anywhere(res, "shadow_req.ts")
+    assert "fake_cr.ts" in _unused_files(res)
+    assert "unusedCr" in _dead_anywhere(res, "fake_cr.ts")
+    assert "fwd_req.ts" not in _unused_files(res)
+    assert "liveFwd" not in _dead_anywhere(res, "fwd_req.ts")
     assert "onlyInDeadBranch" in _in(res, "unused_functions", "main.ts")
     assert any(
         item.get("rule_id") == "SKY-UC002" and Path(item["file"]).name == "main.ts"

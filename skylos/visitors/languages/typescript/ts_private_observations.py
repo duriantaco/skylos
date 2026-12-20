@@ -254,13 +254,13 @@ def _expand_observed_classes(
 
 
 def _emit_cross_file_extends(
-    index: TsFileClassContext, ext_reach: set[ClassRef], observations: set[str]
+    index: TsFileClassContext, reachable: set[ClassRef], observations: set[str]
 ) -> None:
-    for cls_ref in ext_reach:
+    for cls_ref in reachable:
         if cls_ref[0] != "local" or not cls_ref[3]:
             continue
         for base in index.class_bases.get(cls_ref, ()):
-            if base[0] != "local" or (base in ext_reach and base[3]):
+            if base[0] != "local" or (base in reachable and base[3]):
                 observations.add(encode_extends_obs(_EXTENDS_EDGE, cls_ref[3], base))
 
 
@@ -275,8 +275,8 @@ def _finalize_observations(
         if base[0] != "local"
     }
     ext_reach = _reverse_reach(index.class_bases, ext_bases)
-    _emit_cross_file_extends(index, ext_reach, observations)
     any_reach = ext_reach | _reverse_reach(index.class_bases, set(index.private_local_classes))
+    _emit_cross_file_extends(index, any_reach, observations)
     for seeds, l_pref, i_pref, e_pref in (
         (collector.reflected, _LOCAL_REFLECTED_CLASS, _IMP_REFLECTED_CLASS, _REFLECTED_CLASS),
         (collector.enumerated, _LOCAL_REFLECTED_FIELDS, _IMP_REFLECTED_FIELDS, _REFLECTED_FIELDS),

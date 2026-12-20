@@ -187,173 +187,25 @@ def is_import_shadowed_at(
     return False
 
 
-class _RequireShadowCollector:
-    """Collect lexical/module scopes declaring ``require`` and classify shadowing."""
+def build_require_provenance(core):
+    """Build lexical ``require`` shadow map and proven ``createRequire`` loader index."""
+    from .require_provenance import build_require_provenance as _build
 
-    def __init__(self, core) -> None:
-        self.core = core
-        self.scopes: dict[int, bool] = {}
-        self.aliases = self._create_require_aliases()
-
-    def _collect_stmt_aliases(self, stmt, aliases: set[str]) -> None:
-        from skylos.core.js_ast import iter_import_clause_bindings
-
-        for child in stmt.named_children:
-            if child.type != "import_clause":
-                continue
-            for item in iter_import_clause_bindings(self.core.source, child):
-                if item.kind == "named" and item.imported == "createRequire" and item.local:
-                    aliases.add(item.local)
-
-    def _create_require_aliases(self) -> set[str]:
-        from skylos.core.js_ast import string_literal_value
-
-        aliases = {"createRequire"}
-        if self.core.root_node is None or b"createRequire" not in self.core.source:
-            return aliases
-        for stmt in self.core.root_node.named_children:
-            if stmt.type != "import_statement":
-                continue
-            src = string_literal_value(self.core.source, stmt.child_by_field_name("source"))
-            if src in {"module", "node:module"}:
-                self._collect_stmt_aliases(stmt, aliases)
-        return aliases
-
-    def _is_create_require_value(self, val_node) -> bool:
-        from .core import _unwrap_expr_wrappers
-
-        expr = _unwrap_expr_wrappers(val_node)
-        if expr is None or expr.type != "call_expression":
-            return False
-        fn = _unwrap_expr_wrappers(expr.child_by_field_name("function"))
-        if fn is None:
-            return False
-        if fn.type == "identifier":
-            return self.core._get_text(fn) in self.aliases
-        if fn.type == "member_expression":
-            prop = fn.child_by_field_name("property")
-            return prop is not None and self.core._get_text(prop) == "createRequire"
-        return False
-
-    def _pattern_binds_require(self, pattern) -> bool:
-        from .core import _pattern_bound_identifiers
-
-        return pattern is not None and any(
-            self.core._get_text(ident) == "require"
-            for ident in _pattern_bound_identifiers(pattern)
-        )
-
-    def _name_is_require(self, node) -> bool:
-        name_node = node.child_by_field_name("name")
-        return name_node is not None and self.core._get_text(name_node) == "require"
-
-    def _record_function_binding(self, node, next_block: int) -> None:
-        if node.type in {"function_expression", "generator_function"} and self._name_is_require(node):
-            self.scopes[next_block] = True
-        params = node.child_by_field_name("parameters") or node.child_by_field_name("parameter")
-        if self._pattern_binds_require(params):
-            self.scopes[next_block] = True
-
-    def _record_block_binding(self, node, scope_ids: tuple[int, int, int]) -> None:
-        _block_id, next_block, func_id = scope_ids
-        if node.type in _FUNCTION_SCOPES:
-            self._record_function_binding(node, next_block)
-        elif node.type == "class" and self._name_is_require(node):
-            self.scopes[next_block] = True
-        elif node.type == "catch_clause" and self._pattern_binds_require(
-            node.child_by_field_name("parameter")
-        ):
-            self.scopes[next_block] = True
-        elif node.type == "for_in_statement":
-            kind = node.child_by_field_name("kind")
-            if kind is not None and self._pattern_binds_require(node.child_by_field_name("left")):
-                self.scopes[func_id if kind.type == "var" else next_block] = True
-
-    def _record_declarator(self, node, block_id: int, func_id: int) -> None:
-        pattern = node.child_by_field_name("name")
-        if not self._pattern_binds_require(pattern):
-            return
-        parent = node.parent
-        owner = func_id if parent is not None and parent.type == "variable_declaration" else block_id
-        is_real = pattern.type == "identifier" and self._is_create_require_value(
-            node.child_by_field_name("value")
-        )
-        self.scopes[owner] = self.scopes.get(owner, False) or (not is_real)
-
-    def _record_import(self, node, block_id: int) -> bool:
-        from skylos.core.js_ast import iter_import_clause_bindings
-
-        if node.type == "import_clause":
-            if any(item.local == "require" for item in iter_import_clause_bindings(self.core.source, node)):
-                self.scopes[block_id] = True
-            return True
-        if node.type in {"import_require_clause", "import_alias"}:
-            if any(
-                c.type == "identifier" and self.core._get_text(c) == "require"
-                for c in node.named_children
-            ):
-                self.scopes[block_id] = True
-            return True
-        return False
-
-    def _record_node(self, node, scope_ids: tuple[int, int, int]) -> None:
-        block_id, _next_block, func_id = scope_ids
-        if node.type in _OUTER_DECL_NODES and self._name_is_require(node):
-            self.scopes[block_id] = True
-        if node.type == "variable_declarator":
-            self._record_declarator(node, block_id, func_id)
-            return
-        if self._record_import(node, block_id):
-            return
-        self._record_block_binding(node, scope_ids)
-
-    def _mark_reassignments(self, nodes: list) -> None:
-        for node in nodes:
-            targets = _reassignment_target(node)
-            if targets is None or not self._pattern_binds_require(targets):
-                continue
-            curr = node.parent
-            while curr is not None:
-                if curr.id in self.scopes:
-                    self.scopes[curr.id] = True
-                    break
-                curr = curr.parent
-
-    def build(self) -> dict[int, bool]:
-        if self.core.root_node is None or b"require" not in self.core.source:
-            return self.scopes
-        root_id = self.core.root_node.id
-        nodes = []
-        stack = [(self.core.root_node, root_id, root_id)]
-        while stack:
-            node, block_id, func_id = stack.pop()
-            nodes.append(node)
-            next_block = node.id if node.type in _SCOPE_BOUNDARIES else block_id
-            body = node.child_by_field_name("body") if node.type in _FUNCTION_SCOPES else None
-            self._record_node(node, (block_id, next_block, func_id))
-            stack.extend(
-                (child, next_block, _child_func_scope_id(node, child, body, func_id))
-                for child in reversed(node.named_children)
-            )
-        self._mark_reassignments(nodes)
-        return self.scopes
+    return _build(core)
 
 
 def build_require_shadow_scopes(core) -> dict[int, bool]:
     """Map lexical/module scope IDs binding ``require`` to whether they shadow CJS ``require``."""
-    return _RequireShadowCollector(core).build()
+    from .require_provenance import build_require_shadow_scopes as _build_scopes
+
+    return _build_scopes(core)
 
 
 def is_shadowed_require_at(scopes: dict[int, bool], ident_node) -> bool:
-    """Whether ``require`` at ``ident_node`` is shadowed by a non-``createRequire`` binding."""
-    if not scopes:
-        return False
-    curr = ident_node.parent
-    while curr is not None:
-        if (shadowed := scopes.get(curr.id)) is not None:
-            return shadowed
-        curr = curr.parent
-    return False
+    """Whether ``require`` at ``ident_node`` is shadowed by a non-loader binding."""
+    from .require_provenance import is_shadowed_require_at as _is_shadowed
+
+    return _is_shadowed(scopes, ident_node)
 
 
 # ------------------------------------------------------------------- Computed calls

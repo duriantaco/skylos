@@ -87,7 +87,7 @@ def _definition_export_names(defn) -> set[str]:
         names.update(exported)
     elif getattr(defn, "is_exported", False):
         names.add(defn.simple_name)
-    if "default_export" in getattr(defn, "confidence_factors", ()):
+    if not exported and "default_export" in getattr(defn, "confidence_factors", ()):
         names.add("default")
     return names
 
@@ -109,6 +109,12 @@ class _ExportIndex:
     local_value_exports: dict[tuple[str, str], set[str]] = field(
         default_factory=lambda: defaultdict(set)
     )
+    all_local_classes: dict[str, set[str]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    all_local_values: dict[str, set[str]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
     local_exported_names: dict[str, set[str]] = field(
         default_factory=lambda: defaultdict(set)
     )
@@ -118,6 +124,8 @@ class _ExportIndex:
     wildcard_reexports: dict[str, set[str]] = field(
         default_factory=lambda: defaultdict(set)
     )
+    pure_forwarded_exports: set[tuple[str, str]] = field(default_factory=set)
+    opaque_export_names: set[tuple[str, str]] = field(default_factory=set)
     opaque_export_files: set[str] = field(default_factory=set)
     pre_resolved: dict[tuple[str, str], str] = field(default_factory=dict)
 
@@ -140,9 +148,15 @@ class TsPrivateExportResolver:
         for defn in definitions:
             if defn.type in {"import", "method"} or getattr(defn, "is_private_member", False):
                 continue
-            exports = _definition_export_names(defn)
-            f_real = self._canon(defn.filename) if exports else ""
+            f_real = self._canon(defn.filename)
             if not f_real:
+                continue
+            if defn.type == "class":
+                self._index.all_local_classes[f_real].add(defn.simple_name)
+            else:
+                self._index.all_local_values[f_real].add(defn.simple_name)
+            exports = _definition_export_names(defn)
+            if not exports:
                 continue
             self._index.local_exported_names[f_real].update(exports)
             target_map = (
@@ -153,9 +167,13 @@ class TsPrivateExportResolver:
             for ename in exports:
                 target_map[(f_real, ename)].add(defn.simple_name)
 
-    def _index_single_raw_import(self, imp_real: str, item: dict) -> None:
+    def _index_single_raw_import(
+        self, imp_real: str, item: dict, pending_forwards: list[tuple[str, dict]]
+    ) -> None:
         if item.get("opaque_local_exports"):
             self._index.opaque_export_files.add(imp_real)
+        if forwards := item.get("export_forwards"):
+            pending_forwards.append((imp_real, forwards))
         if item.get("type_only"):
             return
         spec = item.get("source") or ""
@@ -166,13 +184,52 @@ class TsPrivateExportResolver:
         if item.get("is_reexport"):
             self._record_reexport(imp_real, spec, item)
 
+    def _apply_forward_target(self, mod_real: str, ename: str, entry: tuple) -> bool:
+        if entry[0] == "imp":
+            target = self.resolve_specifier(mod_real, entry[1])
+            if target:
+                self._index.named_reexports[(mod_real, ename)].add((target, entry[2]))
+                return True
+            self._index.opaque_export_names.add((mod_real, ename))
+            return False
+        if entry[0] == "local":
+            local_name = entry[1]
+            if local_name in self._index.all_local_classes.get(mod_real, ()):
+                self._index.local_class_exports[(mod_real, ename)].add(local_name)
+                return True
+            if local_name in self._index.all_local_values.get(mod_real, ()):
+                self._index.local_value_exports[(mod_real, ename)].add(local_name)
+                return True
+        return False
+
+    def _apply_named_forward(
+        self, mod_real: str, ename: str, entries: list, opaque_set: set[str]
+    ) -> None:
+        results = [self._apply_forward_target(mod_real, ename, entry) for entry in entries]
+        if any(results) and all(results) and ename not in opaque_set:
+            if (mod_real, ename) in self._index.named_reexports:
+                self._index.pure_forwarded_exports.add((mod_real, ename))
+
+    def _apply_export_forwards(self, mod_real: str, forwards: dict) -> None:
+        self._index.local_exported_names[mod_real].update(forwards.get("declared", ()))
+        opaque_set = set(forwards.get("opaque", ()))
+        self._index.opaque_export_names.update((mod_real, e) for e in opaque_set)
+        for spec in forwards.get("wildcards", ()):
+            if target := self.resolve_specifier(mod_real, spec):
+                self._index.wildcard_reexports[mod_real].add(target)
+        for ename, entries in forwards.get("named", {}).items():
+            self._apply_named_forward(mod_real, ename, entries, opaque_set)
+
     def _index_raw_imports(self, ts_raw_imports) -> None:
+        pending_forwards: list[tuple[str, dict]] = []
         for importer, entries in ts_raw_imports.items():
             imp_real = self._canon(importer)
             if not imp_real:
                 continue
             for item in entries:
-                self._index_single_raw_import(imp_real, item)
+                self._index_single_raw_import(imp_real, item, pending_forwards)
+        for mod_real, forwards in pending_forwards:
+            self._apply_export_forwards(mod_real, forwards)
 
     def _record_reexport(self, mod_real: str, spec: str, item: dict) -> None:
         target = self.resolve_specifier(mod_real, spec, import_kind=item.get("import_kind"))
@@ -221,6 +278,9 @@ class TsPrivateExportResolver:
         if named:
             stack.extend(named)
         self._push_wildcard_targets(mod, name, stack)
+        if (mod, name) in self._index.opaque_export_names:
+            opaque_mods.add(mod)
+            return
         if not local_cls and not named:
             is_opaque = (
                 (mod, name) in self._index.local_value_exports
@@ -260,8 +320,9 @@ class TsPrivateExportResolver:
         return classes, target_real, opaque_mods
 
     def _step_value_export(self, mod: str, name: str, found: set, stack: list) -> None:
-        for local_name in self._index.local_value_exports.get((mod, name), ()):
-            found.add((mod, local_name))
+        if (mod, name) not in self._index.pure_forwarded_exports:
+            for local_name in self._index.local_value_exports.get((mod, name), ()):
+                found.add((mod, local_name))
         for local_name in self._index.local_class_exports.get((mod, name), ()):
             found.add((mod, local_name))
         stack.extend(self._index.named_reexports.get((mod, name), ()))

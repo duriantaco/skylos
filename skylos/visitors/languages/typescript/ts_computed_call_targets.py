@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections import defaultdict
 from dataclasses import dataclass, field
 
 from .ts_private_context import build_ts_file_class_context
@@ -75,6 +76,8 @@ class _TargetResolver:
     parsed_cache: dict[str, tuple[object, bytes]]
     parse_fn: object
     ctx_cache: dict[str, TsFileClassContext] = field(default_factory=dict)
+    classes_by_name_cache: dict[str, dict[str, list[ClassRef]]] = field(default_factory=dict)
+    expanded_ok: set[tuple[str, str]] = field(default_factory=set)
     broad_files: set[str] = field(default_factory=set)
     targeted: set[tuple[str, str]] = field(default_factory=set)
 
@@ -90,37 +93,91 @@ class _TargetResolver:
         self.ctx_cache[file_real] = ctx
         return ctx
 
-    def _push_ancestors_of_ref(
-        self, curr_file: str, cls_ref: ClassRef, ctx: TsFileClassContext, stack: list
+    def _local_classes_by_name(self, file_real: str) -> dict[str, list[ClassRef]]:
+        cached = self.classes_by_name_cache.get(file_real)
+        if cached is not None:
+            return cached
+        ctx = self._file_ctx(file_real)
+        by_name: dict[str, list[ClassRef]] = defaultdict(list)
+        for cls_ref in ctx.local_classes:
+            if cls_ref[0] == "local" and cls_ref[3]:
+                by_name[cls_ref[3]].append(cls_ref)
+        self.classes_by_name_cache[file_real] = by_name
+        return by_name
+
+    def _enqueue_class_name(
+        self,
+        file_real: str,
+        cls_name: str,
+        visited_names: set[tuple[str, str]],
+        visited_refs: set[tuple[str, ClassRef]],
+        ref_stack: list[tuple[str, ClassRef]],
+    ) -> None:
+        key = (file_real, cls_name)
+        if key in visited_names:
+            return
+        visited_names.add(key)
+        self.targeted.add(key)
+        if key in self.expanded_ok:
+            return
+        for cls_ref in self._local_classes_by_name(file_real).get(cls_name, ()):
+            ref_key = (file_real, cls_ref)
+            if ref_key not in visited_refs:
+                visited_refs.add(ref_key)
+                ref_stack.append(ref_key)
+
+    def _step_base_ref(
+        self,
+        curr_file: str,
+        base: ClassRef,
+        visited_names: set[tuple[str, str]],
+        visited_refs: set[tuple[str, ClassRef]],
+        ref_stack: list[tuple[str, ClassRef]],
     ) -> bool:
-        for anc in ctx.iter_ancestors(cls_ref):
-            if anc in ctx.unknown_base_classes or anc[0] == "ext":
+        if base[0] == "ext":
+            return False
+        if base[0] == "local":
+            if base[3]:
+                self.targeted.add((curr_file, base[3]))
+                visited_names.add((curr_file, base[3]))
+            base_key = (curr_file, base)
+            if base_key not in visited_refs:
+                visited_refs.add(base_key)
+                ref_stack.append(base_key)
+            return True
+        if base[0] == "imp":
+            cls_set, target_mod, opaque = self.export_resolver.resolve_class_export(
+                curr_file, base[1], base[2]
+            )
+            if target_mod is None or opaque or not cls_set:
                 return False
-            if anc[0] == "local" and anc[3]:
-                stack.append((curr_file, anc[3]))
-            elif anc[0] == "imp":
-                cls_set, target_mod, opaque = self.export_resolver.resolve_class_export(
-                    curr_file, anc[1], anc[2]
+            for decl_real, cname in cls_set:
+                self._enqueue_class_name(
+                    decl_real, cname, visited_names, visited_refs, ref_stack
                 )
-                if target_mod is None or opaque or not cls_set:
-                    return False
-                stack.extend(cls_set)
-        return True
+            return True
+        return False
 
     def _expand_class_ancestors(self, file_real: str, cls_name: str) -> bool:
-        seen: set[tuple[str, str]] = set()
-        stack = [(file_real, cls_name)]
-        while stack:
-            curr_file, curr_name = stack.pop()
-            if (curr_file, curr_name) in seen:
-                continue
-            seen.add((curr_file, curr_name))
-            self.targeted.add((curr_file, curr_name))
+        if (file_real, cls_name) in self.expanded_ok:
+            return True
+        visited_names: set[tuple[str, str]] = set()
+        visited_refs: set[tuple[str, ClassRef]] = set()
+        ref_stack: list[tuple[str, ClassRef]] = []
+        self._enqueue_class_name(
+            file_real, cls_name, visited_names, visited_refs, ref_stack
+        )
+        while ref_stack:
+            curr_file, cls_ref = ref_stack.pop()
             ctx = self._file_ctx(curr_file)
-            for cls_ref in ctx.local_classes:
-                if cls_ref[0] == "local" and cls_ref[3] == curr_name:
-                    if not self._push_ancestors_of_ref(curr_file, cls_ref, ctx, stack):
-                        return False
+            if cls_ref in ctx.unknown_base_classes:
+                return False
+            for base in ctx.class_bases.get(cls_ref, ()):
+                if not self._step_base_ref(
+                    curr_file, base, visited_names, visited_refs, ref_stack
+                ):
+                    return False
+        self.expanded_ok.update(visited_names)
         return True
 
     def _apply_single_return_ref(self, fn_real: str, ref: ClassRef) -> bool:

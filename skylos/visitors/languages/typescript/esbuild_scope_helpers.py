@@ -27,6 +27,11 @@ _ITERABLE_CALL_METHODS = {
     "Promise": frozenset({"all", "allSettled", "race", "any"}),
 }
 _ITERABLE_CTORS = frozenset({"Set", "Map"})
+_NODE_MODULE_SPECS = frozenset({"module", "node:module"})
+_ESBUILD_SPEC = frozenset({"esbuild"})
+_LOOP_NODE_TYPES = frozenset(
+    {"for_statement", "for_in_statement", "while_statement", "do_statement"}
+)
 _PATTERN_FIELD = {
     "pair_pattern": "value",
     "assignment_pattern": "left",
@@ -65,12 +70,12 @@ def _prop_name(source: bytes, node) -> str | None:
     return None
 
 
-def _pattern_methods(source: bytes, pattern) -> list[str]:
+def _pattern_methods(source: bytes, pattern, allowed: frozenset[str] = _BUILD_METHODS) -> list[str]:
     names: list[str] = []
     for prop in pattern.named_children:
         if prop.type == "shorthand_property_identifier_pattern":
             ident = _text(source, prop)
-            if ident in _BUILD_METHODS:
+            if ident in allowed:
                 names.append(ident)
         elif prop.type == "pair_pattern":
             key, val = prop.child_by_field_name("key"), prop.child_by_field_name("value")
@@ -79,7 +84,7 @@ def _pattern_methods(source: bytes, pattern) -> list[str]:
                 if key and key.type in {"property_identifier", "identifier"}
                 else _str_val(source, key, reject_escapes=True)
             )
-            if val and val.type == "identifier" and key_name in _BUILD_METHODS:
+            if val and val.type == "identifier" and key_name in allowed:
                 names.append(_text(source, val))
     return names
 
@@ -290,12 +295,13 @@ def _iterated_call_expr(source: bytes, node, is_unshadowed):
     prop = _prop_name(source, callee)
     obj = _unwrap(callee.child_by_field_name("object"))
     if prop == "next":
-        return obj
+        return (obj, 1) if obj is not None else None
     if obj is None or obj.type != "identifier":
         return None
     obj_name = _text(source, obj)
     if prop in _ITERABLE_CALL_METHODS.get(obj_name, ()) and is_unshadowed(obj, obj_name):
-        return first_call_argument(node.child_by_field_name("arguments"))
+        arg = first_call_argument(node.child_by_field_name("arguments"))
+        return (arg, None) if arg is not None else None
     return None
 
 
@@ -305,12 +311,16 @@ def _iterated_new_expr(source: bytes, node, is_unshadowed):
         return None
     name = _text(source, ctor)
     if name in _ITERABLE_CTORS and is_unshadowed(ctor, name):
-        return first_call_argument(node.child_by_field_name("arguments"))
+        arg = first_call_argument(node.child_by_field_name("arguments"))
+        return (arg, None) if arg is not None else None
     return None
 
 
 def _iterated_for_of(_source: bytes, node, _is_unshadowed):
-    return node.child_by_field_name("right") if any(c.type == "of" for c in node.children) else None
+    if not any(c.type == "of" for c in node.children):
+        return None
+    right = node.child_by_field_name("right")
+    return (right, None) if right is not None else None
 
 
 def _iterated_spread_or_yield(_source: bytes, node, _is_unshadowed):
@@ -322,7 +332,7 @@ def _iterated_spread_or_yield(_source: bytes, node, _is_unshadowed):
         return None
     for child in node.named_children:
         if child.type != "comment":
-            return child
+            return (child, None)
     return None
 
 
@@ -335,7 +345,7 @@ _ITERATED_HANDLERS = {
 }
 
 
-def iterated_expr_for_node(source: bytes, node, is_unshadowed):
-    """Return the iterable expression consumed by ``node``, if any."""
+def iterated_consumption_for_node(source: bytes, node, is_unshadowed) -> tuple[object, int | None] | None:
+    """Return ``(iterable_expr, step_count_or_None)`` consumed by ``node``, if any."""
     handler = _ITERATED_HANDLERS.get(node.type)
     return handler(source, node, is_unshadowed) if handler is not None else None

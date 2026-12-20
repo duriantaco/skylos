@@ -137,7 +137,7 @@ def _read_json_file(path: Path) -> dict:
             data = json.load(f)
         if isinstance(data, dict):
             return data
-    except (json.JSONDecodeError, OSError, UnicodeError):
+    except (OSError, UnicodeError, ValueError, RecursionError):
         pass
     return {}
 
@@ -177,7 +177,7 @@ def _parse_pnpm_workspace_yaml(content: str) -> list[str]:
                 packages = data.get("packages")
                 if isinstance(packages, list):
                     return [item for item in packages if isinstance(item, str)]
-        except yaml.YAMLError:
+        except (yaml.YAMLError, ValueError, RecursionError):
             pass
 
     patterns: list[str] = []
@@ -360,7 +360,7 @@ def _load_jsonc_optional(path: Path) -> dict | None:
         return {}
     try:
         data = json.loads(cleaned)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 

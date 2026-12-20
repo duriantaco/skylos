@@ -5,9 +5,25 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from dataclasses import dataclass
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import unquote
+
+from .workspace_extends_exports import (
+    _WorkspaceExportsResolver,
+    _package_json_dict,
+    _resolve_in_workspace_pkg,
+    resolve_tsconfig_in_package_dir_with_status,
+)
+
+__all__ = [
+    "_WorkspaceExportsResolver",
+    "invalidate_workspace_extends_root",
+    "pin_workspace_extends_snapshot",
+    "resolve_tsconfig_in_package_dir_with_status",
+    "resolve_workspace_tsconfig_extends",
+]
 
 _WORKSPACE_MANIFESTS = (
     "package.json",
@@ -19,25 +35,65 @@ _WORKSPACE_MANIFESTS = (
 _MAX_ANCESTORS = 16
 _MAX_CACHE = 256
 _MAX_MANIFEST_BYTES = 2_000_000
-_MAX_EXPORT_STEPS = 128
-_MAX_EXPORT_DEPTH = 16
+_SMALL_WATCH_DIR_LIMIT = 16
+_MAX_NEGATIVE_LOOKUPS = 1024
 _UNCACHEABLE = object()
 
-_EXPORT_UNMATCHED = "unmatched"
-_EXPORT_MATCHED = "matched"
-_EXPORT_NULL = "null"
-_EXPORT_INVALID = "invalid"
+_DirStat = tuple[str, int, int, int, int]
 
 
-@dataclass(frozen=True)
+@dataclass
 class _WorkspaceMapEntry:
     mapping: dict[str, str]
+    manifest_packages: frozenset[str]
     root_digests: tuple[tuple[str, bytes | None], ...]
-    member_digests: tuple[tuple[str, bytes | None], ...]
-    dir_listings: tuple[tuple[str, tuple[tuple[str, bool], ...] | None], ...]
+    dir_stats: tuple[tuple[str, _DirStat | None], ...]
+    small_dir_listings: tuple[tuple[str, tuple[tuple[str, bool], ...] | None], ...] | None
+    negative_lookups: set[str] = field(default_factory=set)
+    verified_generation: int = -1
 
 
+_WORKSPACE_CACHE_LOCK = threading.Lock()
+_WORKSPACE_PIN_DEPTH = 0
+_WORKSPACE_GENERATION = 0
 _WORKSPACE_MAP_CACHE: dict[str, _WorkspaceMapEntry] = {}
+
+
+@contextmanager
+def pin_workspace_extends_snapshot():
+    global _WORKSPACE_PIN_DEPTH, _WORKSPACE_GENERATION
+    with _WORKSPACE_CACHE_LOCK:
+        if _WORKSPACE_PIN_DEPTH == 0:
+            _WORKSPACE_GENERATION += 1
+        _WORKSPACE_PIN_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _WORKSPACE_CACHE_LOCK:
+            _WORKSPACE_PIN_DEPTH = max(0, _WORKSPACE_PIN_DEPTH - 1)
+
+
+def invalidate_workspace_extends_root(root: str | Path) -> None:
+    global _WORKSPACE_GENERATION
+    real_root = os.path.realpath(str(root))
+    with _WORKSPACE_CACHE_LOCK:
+        _WORKSPACE_GENERATION += 1
+        stale = [
+            key
+            for key in _WORKSPACE_MAP_CACHE
+            if key == real_root
+            or _path_within(key, real_root)
+            or _path_within(real_root, key)
+        ]
+        for key in stale:
+            _WORKSPACE_MAP_CACHE.pop(key, None)
+
+
+def _path_within(path: str, ancestor: str) -> bool:
+    try:
+        return os.path.commonpath((path, ancestor)) == ancestor
+    except ValueError:
+        return False
 
 
 def _split_bare_parts(spec: str) -> tuple[str, str] | None:
@@ -73,6 +129,20 @@ def _file_content_digest(path: str) -> bytes | None | object:
         return hashlib.sha256(Path(path).read_bytes()).digest()
     except OSError:
         return _UNCACHEABLE
+
+
+def _dir_stat_key(dir_path: str) -> _DirStat | None:
+    try:
+        st = os.stat(dir_path)
+    except OSError:
+        return None
+    return (
+        os.path.realpath(dir_path),
+        st.st_ino,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+        st.st_size,
+    )
 
 
 def _dir_listing_fingerprint(dir_path: str) -> tuple[tuple[str, bool], ...] | None:
@@ -123,32 +193,53 @@ def _watched_workspace_dirs(real_root: str, inventory) -> tuple[str, ...]:
     return tuple(sorted(watched))
 
 
+def _small_listings_fresh(
+    listings: tuple[tuple[str, tuple[tuple[str, bool], ...] | None], ...] | None,
+) -> bool:
+    if listings is None:
+        return True
+    return all(_dir_listing_fingerprint(d) == expected for d, expected in listings)
+
+
 def _is_workspace_entry_fresh(entry: _WorkspaceMapEntry) -> bool:
-    for path, expected in entry.root_digests:
-        if _file_content_digest(path) != expected:
-            return False
-    for path, expected in entry.member_digests:
-        if _file_content_digest(path) != expected:
-            return False
-    for dir_path, expected_listing in entry.dir_listings:
-        if _dir_listing_fingerprint(dir_path) != expected_listing:
-            return False
+    with _WORKSPACE_CACHE_LOCK:
+        pinned = _WORKSPACE_PIN_DEPTH > 0
+        gen = _WORKSPACE_GENERATION
+        if pinned and entry.verified_generation == gen:
+            return True
+    if any(_file_content_digest(p) != expected for p, expected in entry.root_digests):
+        return False
+    if any(_dir_stat_key(d) != expected for d, expected in entry.dir_stats):
+        return False
+    if not _small_listings_fresh(entry.small_dir_listings):
+        return False
+    if pinned:
+        with _WORKSPACE_CACHE_LOCK:
+            entry.verified_generation = gen
     return True
 
 
-def _build_workspace_entry(real_root: str, inventory) -> _WorkspaceMapEntry | None:
+def _collect_inventory_mapping(inventory) -> tuple[dict[str, str], frozenset[str]]:
     mapping: dict[str, str] = {}
-    member_paths: list[str] = []
-    if inventory.root_package is not None and inventory.root_package.name:
-        root_pkg_dir = os.path.realpath(str(inventory.root_package.root))
-        mapping[inventory.root_package.name] = root_pkg_dir
-        member_paths.append(os.path.join(root_pkg_dir, "package.json"))
-    for ws in inventory.packages:
-        pkg_dir = os.path.realpath(str(ws.root))
-        if ws.name:
-            mapping[ws.name] = pkg_dir
-        member_paths.append(os.path.join(pkg_dir, "package.json"))
+    manifest_packages: set[str] = set()
+    items = (
+        [inventory.root_package, *inventory.packages]
+        if inventory.root_package is not None
+        else list(inventory.packages)
+    )
+    for ws in items:
+        if not ws.name:
+            continue
+        mapping[ws.name] = os.path.realpath(str(ws.root))
+        if ws.has_package_json:
+            manifest_packages.add(ws.name)
+    return mapping, frozenset(manifest_packages)
 
+
+def _build_workspace_entry(
+    real_root: str, inventory, *, verified_generation: int = -1
+) -> _WorkspaceMapEntry | None:
+    mapping, manifest_packages = _collect_inventory_mapping(inventory)
     root_digests: list[tuple[str, bytes | None]] = []
     for name in _WORKSPACE_MANIFESTS:
         path = os.path.join(real_root, name)
@@ -156,23 +247,22 @@ def _build_workspace_entry(real_root: str, inventory) -> _WorkspaceMapEntry | No
         if digest is _UNCACHEABLE:
             return None
         root_digests.append((path, digest))
-
-    member_digests: list[tuple[str, bytes | None]] = []
-    for path in sorted(set(member_paths)):
-        digest = _file_content_digest(path)
-        if digest is _UNCACHEABLE:
-            return None
-        member_digests.append((path, digest))
-
-    dir_listings = tuple(
-        (dir_path, _dir_listing_fingerprint(dir_path))
-        for dir_path in _watched_workspace_dirs(real_root, inventory)
+    watched = _watched_workspace_dirs(real_root, inventory)
+    watched_for_stats = watched if len(watched) <= _SMALL_WATCH_DIR_LIMIT else (real_root,)
+    dir_stats = tuple((d, _dir_stat_key(d)) for d in watched_for_stats)
+    small_dir_listings = (
+        tuple((d, _dir_listing_fingerprint(d)) for d in watched)
+        if len(inventory.packages) <= _SMALL_WATCH_DIR_LIMIT
+        and len(watched) <= _SMALL_WATCH_DIR_LIMIT
+        else None
     )
     return _WorkspaceMapEntry(
         mapping=mapping,
+        manifest_packages=manifest_packages,
         root_digests=tuple(root_digests),
-        member_digests=tuple(member_digests),
-        dir_listings=dir_listings,
+        dir_stats=dir_stats,
+        small_dir_listings=small_dir_listings,
+        verified_generation=verified_generation,
     )
 
 
@@ -185,7 +275,7 @@ def _has_workspace_declaration(directory: str) -> bool:
         return False
     try:
         data = json.loads(Path(pkg_json).read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, ValueError):
+    except (OSError, UnicodeError, ValueError, RecursionError):
         return False
     if not isinstance(data, dict):
         return False
@@ -193,268 +283,96 @@ def _has_workspace_declaration(directory: str) -> bool:
     return isinstance(workspaces, (list, dict)) and bool(workspaces)
 
 
-def _workspace_package_map(root_dir: str) -> dict[str, str]:
-    real_root = os.path.realpath(root_dir)
-    cached = _WORKSPACE_MAP_CACHE.get(real_root)
-    if cached is not None and _is_workspace_entry_fresh(cached):
-        return cached.mapping
+def _effective_workspace_pkg_name(real_root: str, pkg_dir: str, pkg_data: dict) -> str:
+    raw_name = pkg_data.get("name")
+    if isinstance(raw_name, str) and raw_name.strip():
+        return raw_name
+    try:
+        rel = Path(pkg_dir).relative_to(Path(real_root)).as_posix()
+        return "." if rel == "." else rel
+    except ValueError:
+        return pkg_dir.replace(os.sep, "/")
+
+
+def _verify_cached_pkg_dir(
+    real_root: str, pkg_dir: str, pkg_name: str, had_manifest: bool
+) -> tuple[bool, dict]:
+    pkg_json = os.path.join(pkg_dir, "package.json")
+    has_manifest = os.path.isfile(pkg_json)
+    if had_manifest:
+        if not has_manifest:
+            return False, {}
+        pkg_data = _package_json_dict(pkg_dir)
+        return _effective_workspace_pkg_name(real_root, pkg_dir, pkg_data) == pkg_name, pkg_data
+    if not os.path.isdir(pkg_dir):
+        return False, {}
+    pkg_data = _package_json_dict(pkg_dir) if has_manifest else {}
+    return _effective_workspace_pkg_name(real_root, pkg_dir, pkg_data) == pkg_name, pkg_data
+
+
+def _rebuild_workspace_entry(
+    real_root: str,
+) -> tuple[dict[str, str], _WorkspaceMapEntry | None]:
     from .workspace import discover_workspace_inventory
 
+    with _WORKSPACE_CACHE_LOCK:
+        gen = _WORKSPACE_GENERATION if _WORKSPACE_PIN_DEPTH > 0 else -1
     inventory = discover_workspace_inventory(Path(real_root))
-    entry = _build_workspace_entry(real_root, inventory)
+    entry = _build_workspace_entry(real_root, inventory, verified_generation=gen)
     if entry is None:
-        mapping: dict[str, str] = {}
-        if inventory.root_package is not None and inventory.root_package.name:
-            mapping[inventory.root_package.name] = os.path.realpath(
-                str(inventory.root_package.root)
-            )
-        for ws in inventory.packages:
-            if ws.name:
-                mapping[ws.name] = os.path.realpath(str(ws.root))
-        return mapping
-    if len(_WORKSPACE_MAP_CACHE) >= _MAX_CACHE:
-        _WORKSPACE_MAP_CACHE.clear()
-    _WORKSPACE_MAP_CACHE[real_root] = entry
-    return entry.mapping
+        mapping, _ = _collect_inventory_mapping(inventory)
+        return mapping, None
+    with _WORKSPACE_CACHE_LOCK:
+        if len(_WORKSPACE_MAP_CACHE) >= _MAX_CACHE:
+            _WORKSPACE_MAP_CACHE.clear()
+        _WORKSPACE_MAP_CACHE[real_root] = entry
+    return entry.mapping, entry
 
 
-def _safe_file_inside(candidate: str, real_pkg_dir: str) -> str | None:
-    if not os.path.isfile(candidate):
-        return None
-    real_cand = os.path.realpath(candidate)
-    try:
-        if os.path.commonpath((real_cand, real_pkg_dir)) != real_pkg_dir:
-            return None
-    except ValueError:
-        return None
-    return real_cand
+def _workspace_package_map(root_dir: str) -> dict[str, str]:
+    real_root = os.path.realpath(root_dir)
+    with _WORKSPACE_CACHE_LOCK:
+        cached = _WORKSPACE_MAP_CACHE.get(real_root)
+    if cached is not None and _is_workspace_entry_fresh(cached):
+        return cached.mapping
+    mapping, _ = _rebuild_workspace_entry(real_root)
+    return mapping
 
 
-def _package_json_dict(pkg_dir: str) -> dict:
-    pkg_json = os.path.join(pkg_dir, "package.json")
-    try:
-        data = json.loads(Path(pkg_json).read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+def _resolve_from_cached_entry(
+    real_root: str, cached: _WorkspaceMapEntry, pkg_name: str, pinned: bool
+) -> tuple[bool, str | None, dict | None]:
+    pkg_dir = cached.mapping.get(pkg_name)
+    if pkg_dir is None:
+        return (pkg_name in cached.negative_lookups), None, None
+    if pinned:
+        return True, pkg_dir, None
+    valid, pkg_data = _verify_cached_pkg_dir(
+        real_root, pkg_dir, pkg_name, pkg_name in cached.manifest_packages
+    )
+    return (True, pkg_dir, pkg_data) if valid else (False, None, None)
 
 
-class _WorkspaceExportsResolver:
-    """Resolve ``tsconfig`` ``extends`` targets through ``package.json`` ``exports``."""
-
-    @staticmethod
-    def _is_invalid_segment(segment: str) -> bool:
-        if segment in {"", ".", ".."} or segment.lower() == "node_modules":
-            return True
-        if "%" not in segment:
-            return False
-        decoded = unquote(segment)
-        return (
-            decoded.lower() in {".", "..", "node_modules"}
-            or "/" in decoded
-            or "\\" in decoded
+def _lookup_workspace_package(
+    root_dir: str, pkg_name: str
+) -> tuple[str | None, dict | None]:
+    real_root = os.path.realpath(root_dir)
+    with _WORKSPACE_CACHE_LOCK:
+        cached = _WORKSPACE_MAP_CACHE.get(real_root)
+        pinned = _WORKSPACE_PIN_DEPTH > 0
+    if cached is not None and _is_workspace_entry_fresh(cached):
+        hit, pkg_dir, pkg_data = _resolve_from_cached_entry(
+            real_root, cached, pkg_name, pinned
         )
-
-    @classmethod
-    def _is_valid_target(cls, target: str) -> bool:
-        if not isinstance(target, str) or not target.startswith("./") or "\\" in target:
-            return False
-        return not any(
-            cls._is_invalid_segment(segment) for segment in target[2:].split("/")
-        )
-
-    @staticmethod
-    def _match_wildcard(export_key: str, exports: dict) -> tuple[str, object] | None:
-        matches: list[tuple[int, int, str, object]] = []
-        for pattern, target_entry in exports.items():
-            if not isinstance(pattern, str) or pattern.count("*") != 1:
-                continue
-            prefix, suffix = pattern.split("*", 1)
-            if len(export_key) < len(prefix) + len(suffix) or not export_key.startswith(
-                prefix
-            ):
-                continue
-            if suffix and not export_key.endswith(suffix):
-                continue
-            end = len(export_key) - len(suffix) if suffix else len(export_key)
-            matches.append(
-                (len(prefix), len(pattern), export_key[len(prefix) : end], target_entry)
-            )
-        if not matches:
-            return None
-        matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        _, _, matched, target_entry = matches[0]
-        return matched, target_entry
-
-    @classmethod
-    def _eval_str(
-        cls, entry: str, pkg_dir: str, matched_star: str | None
-    ) -> tuple[str | None, str]:
-        if not cls._is_valid_target(entry):
-            return None, _EXPORT_INVALID
-        target = entry.replace("*", matched_star) if matched_star is not None else entry
-        if matched_star is not None and not cls._is_valid_target(target):
-            return None, _EXPORT_INVALID
-        return _safe_file_inside(os.path.join(pkg_dir, target), pkg_dir), _EXPORT_MATCHED
-
-    @classmethod
-    def _eval_list(
-        cls,
-        items: list,
-        pkg_dir: str,
-        matched_star: str | None,
-        budget: list[int],
-        depth: int,
-    ) -> tuple[str | None, str]:
-        if not items:
-            return None, _EXPORT_NULL
-        last_failure = _EXPORT_UNMATCHED
-        for item in items:
-            resolved, outcome = cls._eval_target(
-                item, pkg_dir, matched_star, budget, depth + 1
-            )
-            if outcome == _EXPORT_MATCHED:
-                return resolved, _EXPORT_MATCHED
-            if outcome != _EXPORT_UNMATCHED:
-                last_failure = outcome
-        return None, last_failure
-
-    @classmethod
-    def _eval_dict(
-        cls,
-        mapping: dict,
-        pkg_dir: str,
-        matched_star: str | None,
-        budget: list[int],
-        depth: int,
-    ) -> tuple[str | None, str]:
-        for cond, sub_entry in mapping.items():
-            if cond != "default":
-                continue
-            resolved, outcome = cls._eval_target(
-                sub_entry, pkg_dir, matched_star, budget, depth + 1
-            )
-            if outcome != _EXPORT_UNMATCHED:
-                return resolved, outcome
-        return None, _EXPORT_UNMATCHED
-
-    @classmethod
-    def _eval_target(
-        cls,
-        entry: object,
-        pkg_dir: str,
-        matched_star: str | None,
-        budget: list[int],
-        depth: int,
-    ) -> tuple[str | None, str]:
-        if depth > _MAX_EXPORT_DEPTH or budget[0] >= _MAX_EXPORT_STEPS:
-            return None, _EXPORT_NULL
-        budget[0] += 1
-        if entry is None:
-            return None, _EXPORT_NULL
-        if isinstance(entry, str):
-            return cls._eval_str(entry, pkg_dir, matched_star)
-        if isinstance(entry, list):
-            return cls._eval_list(entry, pkg_dir, matched_star, budget, depth)
-        if isinstance(entry, dict):
-            return cls._eval_dict(entry, pkg_dir, matched_star, budget, depth)
-        return None, _EXPORT_INVALID
-
-    @classmethod
-    def _lookup_key(
-        cls, pkg_dir: str, exports: dict, export_key: str
-    ) -> tuple[str | None, str]:
-        if export_key in exports:
-            return cls._eval_target(exports[export_key], pkg_dir, None, [0], 0)
-        matched_entry = cls._match_wildcard(export_key, exports)
-        if matched_entry is None:
-            return None, _EXPORT_UNMATCHED
-        matched_star, target_entry = matched_entry
-        return cls._eval_target(target_entry, pkg_dir, matched_star, [0], 0)
-
-    @staticmethod
-    def _candidate_keys(subpath: str) -> tuple[str, ...]:
-        if not subpath:
-            return (".", "./tsconfig.json")
-        if subpath.endswith(".json"):
-            return (f"./{subpath}",)
-        return (f"./{subpath}", f"./{subpath}.json")
-
-    @classmethod
-    def _resolve_root_only(
-        cls, pkg_dir: str, exports: object, subpath: str
-    ) -> tuple[str | None, bool]:
-        if subpath:
-            return None, True
-        resolved, _ = cls._eval_target(exports, pkg_dir, None, [0], 0)
-        return resolved, True
-
-    @staticmethod
-    def _map_kind(exports: dict) -> str:
-        has_dot = False
-        has_non_dot = False
-        for key in exports:
-            if isinstance(key, str) and key.startswith("."):
-                has_dot = True
-            else:
-                has_non_dot = True
-        if has_dot and has_non_dot:
-            return "mixed"
-        return "subpaths" if has_dot else "conditions"
-
-    @classmethod
-    def resolve(
-        cls, pkg_dir: str, exports: object, subpath: str
-    ) -> tuple[str | None, bool]:
-        if exports is None:
-            return None, False
-        if not isinstance(exports, dict):
-            return cls._resolve_root_only(pkg_dir, exports, subpath)
-        kind = cls._map_kind(exports)
-        if kind == "mixed":
-            return None, True
-        if kind == "conditions":
-            return cls._resolve_root_only(pkg_dir, exports, subpath)
-        for export_key in cls._candidate_keys(subpath):
-            resolved, outcome = cls._lookup_key(pkg_dir, exports, export_key)
-            if resolved is not None:
-                return resolved, True
-            if outcome == _EXPORT_NULL:
-                return None, True
-        return None, True
-
-
-def _resolve_exports_subpath(
-    pkg_dir: str, exports: object, subpath: str
-) -> tuple[str | None, bool]:
-    return _WorkspaceExportsResolver.resolve(pkg_dir, exports, subpath)
-
-
-def _resolve_in_workspace_pkg(pkg_dir: str, subpath: str) -> str | None:
-    pkg_data = _package_json_dict(pkg_dir)
-    if pkg_data.get("exports") is not None:
-        resolved, handled = _resolve_exports_subpath(
-            pkg_dir, pkg_data["exports"], subpath
-        )
-        if handled:
-            return resolved
-    candidates: list[str] = []
-    if subpath:
-        base = os.path.join(pkg_dir, subpath)
-        candidates.append(base)
-        if not subpath.endswith(".json"):
-            candidates.append(base + ".json")
-        if os.path.isdir(base):
-            candidates.append(os.path.join(base, "tsconfig.json"))
-    else:
-        pkg_ts = pkg_data.get("tsconfig")
-        if isinstance(pkg_ts, str):
-            candidates.append(os.path.normpath(os.path.join(pkg_dir, pkg_ts)))
-        candidates.append(os.path.join(pkg_dir, "tsconfig.json"))
-    for cand in candidates:
-        if (found := _safe_file_inside(cand, pkg_dir)) is not None:
-            return found
-    return None
+        if hit:
+            return pkg_dir, pkg_data
+    mapping, entry = _rebuild_workspace_entry(real_root)
+    pkg_dir = mapping.get(pkg_name)
+    if pkg_dir is None and entry is not None:
+        with _WORKSPACE_CACHE_LOCK:
+            if len(entry.negative_lookups) < _MAX_NEGATIVE_LOOKUPS:
+                entry.negative_lookups.add(pkg_name)
+    return pkg_dir, None
 
 
 def resolve_workspace_tsconfig_extends(tsconfig_dir: str, extends: str) -> str | None:
@@ -466,9 +384,9 @@ def resolve_workspace_tsconfig_extends(tsconfig_dir: str, extends: str) -> str |
     current = os.path.realpath(tsconfig_dir)
     for _ in range(_MAX_ANCESTORS):
         if _has_workspace_declaration(current):
-            pkg_dir = _workspace_package_map(current).get(pkg_name)
+            pkg_dir, pkg_data = _lookup_workspace_package(current, pkg_name)
             if pkg_dir is not None:
-                return _resolve_in_workspace_pkg(pkg_dir, subpath)
+                return _resolve_in_workspace_pkg(pkg_dir, subpath, pkg_data=pkg_data)
         parent = os.path.dirname(current)
         if parent == current:
             break

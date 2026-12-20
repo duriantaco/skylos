@@ -12,7 +12,9 @@ _MAX_TSCONFIG_EXTENDS_FILES = 2048
 _MAX_TSCONFIG_BYTES = 1_000_000
 _TSCONFIG_CACHE_MAX = 4096
 _TSCONFIG_EXTENDS_LOCK = threading.Lock()
-_TSCONFIG_EXTENDS_CACHE: dict[tuple[str, int, int, int, int], tuple[str, ...]] = {}
+_TSCONFIG_EXTENDS_CACHE: dict[
+    tuple[str, int, int, int, int], tuple[tuple[str, ...], bool]
+] = {}
 
 
 def _is_ts_js_config_filename(name: str) -> bool:
@@ -49,15 +51,18 @@ def _read_tsconfig_extends(config_path: Path) -> tuple[tuple[str, ...], bool]:
     )
     with _TSCONFIG_EXTENDS_LOCK:
         if (cached := _TSCONFIG_EXTENDS_CACHE.get(cache_key)) is not None:
-            return cached, False
+            return cached
     from skylos.visitors.languages.typescript.workspace import _load_jsonc_optional
 
-    specs = _extract_extends_specs(_load_jsonc_optional(config_path))
+    raw = _load_jsonc_optional(config_path)
+    result: tuple[tuple[str, ...], bool] = (
+        ((), True) if raw is None else (_extract_extends_specs(raw), False)
+    )
     with _TSCONFIG_EXTENDS_LOCK:
         if len(_TSCONFIG_EXTENDS_CACHE) >= _TSCONFIG_CACHE_MAX:
             _TSCONFIG_EXTENDS_CACHE.clear()
-        _TSCONFIG_EXTENDS_CACHE[cache_key] = specs
-    return specs, False
+        _TSCONFIG_EXTENDS_CACHE[cache_key] = result
+    return result
 
 
 def _resolve_extends_target(

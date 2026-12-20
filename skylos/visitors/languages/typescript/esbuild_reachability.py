@@ -1,0 +1,538 @@
+"""Reachable-call, alias, default-parameter, and bounded-generator traversal for esbuild scripts."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from skylos.core.js_ast import call_arguments
+
+from .core import dead_branch_node
+from .esbuild_param_helpers import (
+    array_pattern_pulls,
+    function_params_info,
+    is_undefined_arg,
+    nested_defaults_for_empty_container,
+)
+from .esbuild_scope_helpers import (
+    _BUILD_METHODS,
+    _CALLABLE_FUNCS,
+    _DECL_STMTS,
+    _FUNC_DECLS,
+    _FUNCS,
+    _GENERATORS,
+    _LOOP_NODE_TYPES,
+    _MEMBER_ACCESS,
+    _pattern_methods,
+    _prop_name,
+    _text,
+    _unwrap_export,
+    iterated_consumption_for_node,
+)
+from .esbuild_static import _unwrap
+
+_TERMINATING_STMTS = frozenset(
+    {"return_statement", "throw_statement", "break_statement", "continue_statement"}
+)
+_SKIP_WALK = frozenset({*_FUNCS, "class_declaration", "class", "method_definition"})
+_SHORT_CIRCUIT_OPS = frozenset({"&&", "||", "??", "&&=", "||=", "??="})
+_BRANCH_TYPES = frozenset({"if_statement", "ternary_expression", "switch_statement", "catch_clause"})
+_MAX_STEPS = 100_000
+_MAX_REVISITS = 8
+_UNVISITED = object()
+
+
+@dataclass
+class _GenInstance:
+    """Single generator-iterator instance created at a call site."""
+
+    inst_id: int
+    target: object
+    pulls: int = 0
+    unbounded: bool = False
+    pulled_by: set[tuple[int, int | None]] = field(default_factory=set)
+
+
+@dataclass
+class _WalkState:
+    """Mutable traversal state for reachable-call and generator discovery."""
+
+    scoped_funcs: dict[tuple[object, str], object]
+    func_vars: dict[tuple[object, str], object | None] = field(default_factory=dict)
+    gen_vars: dict[tuple[object, str], _GenInstance] = field(default_factory=dict)
+    call_gen_insts: dict[tuple[int, int | None], _GenInstance] = field(default_factory=dict)
+    visited_budget: dict[tuple[int, int], object] = field(default_factory=dict)
+    visited_defaults: set[tuple[int, int]] = field(default_factory=set)
+    revisit_counts: dict[tuple[int, int], int] = field(default_factory=dict)
+    func_pulls: dict[tuple[int, int], list[_GenInstance]] = field(default_factory=dict)
+    collected: list[tuple[object, int | None]] = field(default_factory=list)
+    collected_ids: set[int] = field(default_factory=set)
+    worklist: list[tuple[object, int | None, int | None, bool, tuple[int, int] | None]] = field(
+        default_factory=list
+    )
+    steps: int = 0
+    exhausted: bool = False
+    next_gen_id: int = 1
+
+
+class _EsbuildReachabilityWalker:
+    """Bounded reachability walker with alias, default-arg, and yield-step precision."""
+
+    def __init__(self, analyzer) -> None:
+        self._analyzer = analyzer
+        self.source = analyzer.source
+        self.root = analyzer.root
+        self.static_options = analyzer.static_options
+
+    def _collect(self, node, caller_byte: int | None, state: _WalkState) -> None:
+        if node.id not in state.collected_ids:
+            state.collected_ids.add(node.id)
+            state.collected.append((node, caller_byte))
+
+    def _scoped_func_entry(self, node):
+        if node.type in _FUNC_DECLS:
+            name_node = node.child_by_field_name("name")
+            if name_node is None or name_node.type != "identifier":
+                return None
+            return (self.static_options.node_lex_scope.get(node.id, self.root), _text(self.source, name_node)), node
+        if node.type != "variable_declarator" or node.parent is None:
+            return None
+        name_node = node.child_by_field_name("name")
+        target = _unwrap(node.child_by_field_name("value"))
+        if name_node is None or name_node.type != "identifier" or target is None or target.type not in _FUNCS:
+            return None
+        return (self.static_options._declaration_scope(node.parent), _text(self.source, name_node)), target
+
+    def _index_scoped_functions(self) -> dict[tuple[object, str], object]:
+        seen, dupes, candidates = set(), set(self._analyzer.dupes), []
+        pending, steps = [self.root], 0
+        while pending and steps < _MAX_STEPS:
+            node = pending.pop()
+            steps += 1
+            if (entry := self._scoped_func_entry(node)) is not None:
+                key, target = entry
+                if key in seen:
+                    dupes.add(key)
+                seen.add(key)
+                candidates.append((key, target))
+            dead = dead_branch_node(node, self.source)
+            pending.extend(c for c in reversed(node.named_children) if c != dead)
+        excluded = dupes | self._analyzer.reassigned_bindings
+        return {key: target for key, target in candidates if key not in excluded}
+
+    def _initial_reachable_roots(self) -> list:
+        roots: list = []
+        for stmt in self.root.named_children:
+            node = _unwrap_export(stmt)
+            if node.type in _FUNC_DECLS or node.type == "class_declaration":
+                continue
+            if node.type in _DECL_STMTS:
+                roots.extend(d for d in node.named_children if d.type == "variable_declarator")
+                continue
+            roots.append(stmt)
+            if node.type in {"return_statement", "throw_statement"}:
+                break
+        return roots
+
+    def _resolve_func_expr(self, expr, state: _WalkState):
+        expr = _unwrap(expr)
+        if expr is None:
+            return None
+        if expr.type in _FUNCS:
+            return expr
+        if expr.type != "identifier":
+            return None
+        binding = self.static_options._resolve(expr, _text(self.source, expr))
+        if binding in state.func_vars:
+            return state.func_vars[binding]
+        return state.scoped_funcs.get(binding)
+
+    def _resolve_gen_instance(self, expr, caller_byte: int | None, state: _WalkState) -> _GenInstance | None:
+        expr = _unwrap(expr)
+        if expr is None:
+            return None
+        if expr.type == "identifier":
+            return state.gen_vars.get(self.static_options._resolve(expr, _text(self.source, expr)))
+        if expr.type != "call_expression":
+            return None
+        key = (expr.id, caller_byte)
+        if (existing := state.call_gen_insts.get(key)) is not None:
+            return existing
+        target = self._resolve_func_expr(expr.child_by_field_name("function"), state)
+        if target is None or target.type not in _GENERATORS:
+            return None
+        inst = _GenInstance(state.next_gen_id, target)
+        state.next_gen_id += 1
+        state.call_gen_insts[key] = inst
+        return inst
+
+    def _enqueue_target_body(
+        self, target, site_byte: int, caller_byte: int | None, state: _WalkState,
+        *, budget: int | None = None, force_revisit: bool = False,
+    ) -> None:
+        body = target.child_by_field_name("body")
+        if body is None:
+            return
+        key = (target.start_byte, target.end_byte)
+        prev = state.visited_budget.get(key, _UNVISITED)
+        needs_visit = prev is _UNVISITED or (prev is not None and (budget is None or budget > prev))
+        if needs_visit:
+            state.visited_budget[key] = budget
+        elif force_revisit and state.revisit_counts.get(key, 0) < _MAX_REVISITS:
+            state.revisit_counts[key] = state.revisit_counts.get(key, 0) + 1
+            budget = prev
+        else:
+            return
+        next_caller = site_byte if caller_byte is None else caller_byte
+        state.worklist.append((body, next_caller, budget, False, key))
+
+    def _enqueue_default_expr(self, expr, site_byte: int, caller_byte: int | None, state: _WalkState) -> None:
+        key = (expr.start_byte, expr.end_byte)
+        if key in state.visited_defaults:
+            return
+        state.visited_defaults.add(key)
+        next_caller = site_byte if caller_byte is None else caller_byte
+        state.worklist.append((expr, next_caller, None, False, None))
+
+    def _bind_param_arg(self, binding, arg, caller_byte: int | None, state: _WalkState) -> bool:
+        changed = False
+        if (fn := self._resolve_func_expr(arg, state)) is not None and state.func_vars.get(binding) != fn:
+            state.func_vars[binding] = fn
+            changed = True
+        if (inst := self._resolve_gen_instance(arg, caller_byte, state)) is not None and state.gen_vars.get(binding) is not inst:
+            state.gen_vars[binding] = inst
+            changed = True
+        if self._analyzer._is_trusted_require_expr(arg) and binding not in self._analyzer.trusted_requires:
+            self._analyzer.trusted_requires.add(binding)
+            changed = True
+        return changed
+
+    def _param_uses_default(self, idx: int, raw_args: list, spread_at: int | None) -> bool:
+        if (spread_at is not None and idx >= spread_at) or idx >= len(raw_args):
+            return True
+        return is_undefined_arg(self.source, raw_args[idx], self._analyzer._is_unshadowed_global)
+
+    def _apply_single_param(
+        self, target, idx: int, param_info, raw_args: list, spread_at: int | None,
+        call_node, caller_byte: int | None, state: _WalkState,
+    ) -> bool:
+        pname, pat, default_expr = param_info
+        binding = (target, pname) if pname else None
+        if self._param_uses_default(idx, raw_args, spread_at):
+            if default_expr is None:
+                return False
+            self._enqueue_default_expr(default_expr, call_node.start_byte, caller_byte, state)
+            for nested in nested_defaults_for_empty_container(pat, default_expr):
+                self._enqueue_default_expr(nested, call_node.start_byte, caller_byte, state)
+            return binding is not None and self._bind_param_arg(binding, default_expr, caller_byte, state)
+        return binding is not None and self._bind_param_arg(binding, raw_args[idx], caller_byte, state)
+
+    def _apply_call_params(self, target, call_node, caller_byte: int | None, state: _WalkState) -> bool:
+        raw_args = call_arguments(call_node.child_by_field_name("arguments"))
+        spread_at = next((i for i, a in enumerate(raw_args) if a.type == "spread_element"), None)
+        changed = False
+        for idx, info in enumerate(function_params_info(self.source, target)):
+            changed |= self._apply_single_param(
+                target, idx, info, raw_args, spread_at, call_node, caller_byte, state
+            )
+        return changed
+
+    def _consume_gen_instance(
+        self, inst: _GenInstance, steps: int | None, site_node, caller_byte: int | None,
+        state: _WalkState, active_fn_key,
+    ) -> None:
+        if active_fn_key is not None and inst not in state.func_pulls.get(active_fn_key, ()):
+            state.func_pulls.setdefault(active_fn_key, []).append(inst)
+        if steps is None:
+            inst.unbounded = True
+            self._enqueue_target_body(inst.target, site_node.start_byte, caller_byte, state, budget=None)
+            return
+        site = (site_node.id, caller_byte)
+        if site not in inst.pulled_by:
+            inst.pulled_by.add(site)
+            inst.pulls += steps
+        budget = None if inst.unbounded else inst.pulls
+        if budget is None or budget > 0:
+            self._enqueue_target_body(inst.target, site_node.start_byte, caller_byte, state, budget=budget)
+
+    def _handle_unknown_call_escapes(self, call_node, caller_byte: int | None, state: _WalkState) -> None:
+        callee = _unwrap(call_node.child_by_field_name("function"))
+        if callee is not None and callee.type in _MEMBER_ACCESS:
+            obj = _unwrap(callee.child_by_field_name("object"))
+            if obj is not None and obj.type == "identifier" and _text(self.source, obj) == "console":
+                return
+        for arg in call_arguments(call_node.child_by_field_name("arguments")):
+            unwrapped = _unwrap(arg)
+            if unwrapped is not None and unwrapped.type == "identifier":
+                inst = state.gen_vars.get(self.static_options._resolve(unwrapped, _text(self.source, unwrapped)))
+                if inst is not None:
+                    self._consume_gen_instance(inst, None, call_node, caller_byte, state, None)
+
+    def _handle_call(self, call_node, caller_byte: int | None, state: _WalkState, active_fn_key) -> None:
+        target = self._resolve_func_expr(call_node.child_by_field_name("function"), state)
+        if target is None:
+            self._handle_unknown_call_escapes(call_node, caller_byte, state)
+            return
+        changed = self._apply_call_params(target, call_node, caller_byte, state)
+        if target.type not in _CALLABLE_FUNCS:
+            return
+        key = (target.start_byte, target.end_byte)
+        if key in state.visited_budget and not changed:
+            for inst in state.func_pulls.get(key, ()):
+                self._consume_gen_instance(inst, 1, call_node, caller_byte, state, active_fn_key)
+            return
+        self._enqueue_target_body(target, call_node.start_byte, caller_byte, state, force_revisit=changed)
+
+    def _binding_parts(self, node):
+        if node.type == "variable_declarator" and node.parent is not None:
+            left, right = node.child_by_field_name("name"), node.child_by_field_name("value")
+            if left is not None and left.type == "identifier":
+                return (self.static_options._declaration_scope(node.parent), _text(self.source, left)), left, right
+            return None, left, right
+        left, right = _unwrap(node.child_by_field_name("left")), node.child_by_field_name("right")
+        if left is not None and left.type == "identifier":
+            return self.static_options._resolve(left, _text(self.source, left)), left, right
+        return None, left, right
+
+    def _binding_scope(self, node, left):
+        if node.type == "variable_declarator" and node.parent is not None:
+            return self.static_options._declaration_scope(node.parent)
+        if left.type == "identifier":
+            return self.static_options._resolve(left, _text(self.source, left))[0]
+        return None
+
+    def _track_dyn_ident(self, binding, val) -> None:
+        if binding in self._analyzer.dupes or binding in self._analyzer.reassigned_bindings:
+            return
+        if self._analyzer._is_trusted_require_expr(val):
+            self._analyzer.trusted_requires.add(binding)
+        elif self._analyzer._is_require_esbuild(val):
+            self._analyzer.namespaces.add(binding)
+        elif val.type == "identifier":
+            if self._analyzer._binding_ready(val, self._analyzer.namespaces) is not None:
+                self._analyzer.namespaces.add(binding)
+            elif self._analyzer._binding_ready(val, self._analyzer.direct) is not None:
+                self._analyzer.direct.add(binding)
+        elif val.type in _MEMBER_ACCESS and _prop_name(self.source, val) in _BUILD_METHODS:
+            self._track_dyn_member(binding, _unwrap(val.child_by_field_name("object")))
+
+    def _track_dyn_member(self, binding, obj) -> None:
+        is_ns = obj is not None and obj.type == "identifier" and (
+            self._analyzer._binding_ready(obj, self._analyzer.namespaces) is not None
+        )
+        if is_ns or self._analyzer._is_require_esbuild(obj):
+            self._analyzer.direct.add(binding)
+
+    def _track_dyn_esbuild_binding(self, node, left, right) -> None:
+        val = _unwrap(right)
+        if left is None or val is None or (scope := self._binding_scope(node, left)) is None:
+            return
+        if left.type == "identifier":
+            self._track_dyn_ident((scope, _text(self.source, left)), val)
+        elif left.type == "object_pattern" and self._analyzer._is_require_esbuild(val):
+            for loc in _pattern_methods(self.source, left):
+                self._analyzer.direct.add((scope, loc))
+
+    def _update_binding_vars(self, binding, gen_inst, fn_target, state: _WalkState, in_branch: bool) -> None:
+        if gen_inst is not None:
+            state.gen_vars[binding] = gen_inst
+        elif not in_branch:
+            state.gen_vars.pop(binding, None)
+        if fn_target is not None:
+            state.func_vars[binding] = fn_target
+        elif not in_branch:
+            state.func_vars[binding] = None
+
+    def _track_binding(
+        self, node, caller_byte: int | None, state: _WalkState, active_fn_key, in_branch: bool
+    ) -> None:
+        binding, left, right = self._binding_parts(node)
+        self._track_dyn_esbuild_binding(node, left, right)
+        gen_inst = self._resolve_gen_instance(right, caller_byte, state)
+        if binding is not None:
+            self._update_binding_vars(
+                binding, gen_inst, self._resolve_func_expr(right, state), state, in_branch
+            )
+            return
+        if gen_inst is not None and left is not None and left.type == "array_pattern":
+            pulls = array_pattern_pulls(left)
+            if pulls is None or pulls > 0:
+                self._consume_gen_instance(gen_inst, pulls, node, caller_byte, state, active_fn_key)
+
+    def _visit_node(
+        self, node, caller_byte: int | None, state: _WalkState,
+        *, in_loop: bool, active_fn_key, in_branch: bool = False, yield_budget: int | None = None,
+    ) -> None:
+        if node.type == "call_expression":
+            self._handle_call(node, caller_byte, state, active_fn_key)
+        if node.type in {"variable_declarator", "assignment_expression"}:
+            self._track_binding(node, caller_byte, state, active_fn_key, in_branch)
+        consumed = iterated_consumption_for_node(
+            self.source, node, self._analyzer._is_unshadowed_global
+        )
+        if consumed is None:
+            return
+        iter_expr, steps = consumed
+        if node.type == "yield_expression" and yield_budget is not None:
+            steps = yield_budget
+        elif in_loop and steps is not None and _unwrap(iter_expr).type == "identifier":
+            steps = None
+        if (inst := self._resolve_gen_instance(iter_expr, caller_byte, state)) is not None:
+            self._consume_gen_instance(inst, steps, node, caller_byte, state, active_fn_key)
+
+    def _reachable_children(self, node) -> list:
+        dead = dead_branch_node(node, self.source)
+        children: list = []
+        for child in node.named_children:
+            if child != dead and child.type not in _SKIP_WALK:
+                children.append(child)
+            if node.type == "statement_block" and child.type in _TERMINATING_STMTS:
+                break
+        return children
+
+    def _walk_bounded_children(
+        self, node, remaining: int, caller_byte, state: _WalkState, in_loop: bool, active_fn_key, in_branch: bool
+    ) -> int:
+        dead = dead_branch_node(node, self.source)
+        for child in node.named_children:
+            if remaining <= 0:
+                break
+            if child != dead and child.type not in _SKIP_WALK:
+                remaining = self._walk_bounded(
+                    child, remaining, caller_byte, state, in_loop, active_fn_key, in_branch
+                )
+            if node.type == "statement_block" and child.type in _TERMINATING_STMTS:
+                break
+        return remaining
+
+    def _walk_bounded_branch(
+        self, node, remaining: int, caller_byte, state: _WalkState, in_loop: bool, active_fn_key
+    ) -> int:
+        cond = node.child_by_field_name("condition")
+        remaining = self._walk_bounded(cond, remaining, caller_byte, state, in_loop, active_fn_key, False)
+        if remaining <= 0:
+            return 0
+        dead = dead_branch_node(node, self.source)
+        conseq, alt = node.child_by_field_name("consequence"), node.child_by_field_name("alternative")
+        if dead is not None:
+            live = alt if dead == conseq else conseq
+            return self._walk_bounded(live, remaining, caller_byte, state, in_loop, active_fn_key, False)
+        rem_c = self._walk_bounded(conseq, remaining, caller_byte, state, in_loop, active_fn_key, True) if conseq else remaining
+        rem_a = self._walk_bounded(alt, remaining, caller_byte, state, in_loop, active_fn_key, True) if alt else remaining
+        return max(rem_c, rem_a)
+
+    def _walk_bounded_short_circuit(
+        self, node, remaining: int, caller_byte, state: _WalkState, in_loop: bool, active_fn_key
+    ) -> int:
+        left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+        remaining = self._walk_bounded(left, remaining, caller_byte, state, in_loop, active_fn_key, False)
+        if remaining <= 0:
+            return 0
+        self._walk_bounded(right, remaining, caller_byte, state, in_loop, active_fn_key, True)
+        return remaining
+
+    def _walk_bounded_loop_or_try(
+        self, node, remaining: int, caller_byte, state: _WalkState, in_loop: bool, active_fn_key
+    ) -> int:
+        is_loop = node.type in _LOOP_NODE_TYPES
+        if is_loop and remaining > 1:
+            state.worklist.append((node, caller_byte, None, True, active_fn_key))
+            return remaining
+        child_loop = in_loop or is_loop
+        if node.type == "for_in_statement":
+            self._visit_node(node, caller_byte, state, in_loop=child_loop, active_fn_key=active_fn_key, in_branch=True)
+        for child in node.named_children:
+            if child.type not in _SKIP_WALK:
+                self._walk_bounded(child, remaining, caller_byte, state, child_loop, active_fn_key, True)
+        return remaining
+
+    def _is_short_circuit(self, node) -> bool:
+        if node.type not in {"binary_expression", "augmented_assignment_expression"}:
+            return False
+        op = node.child_by_field_name("operator")
+        return op is not None and _text(self.source, op) in _SHORT_CIRCUIT_OPS
+
+    def _walk_bounded_yield(
+        self, node, remaining: int, caller_byte, state: _WalkState, in_loop: bool, active_fn_key, in_branch: bool
+    ) -> int:
+        remaining = self._walk_bounded_children(
+            node, remaining, caller_byte, state, in_loop, active_fn_key, in_branch
+        )
+        if remaining <= 0:
+            return 0
+        if any(c.type == "*" for c in node.children):
+            self._visit_node(
+                node, caller_byte, state, in_loop=in_loop,
+                active_fn_key=active_fn_key, in_branch=in_branch, yield_budget=remaining,
+            )
+            return remaining
+        return remaining - 1
+
+    def _walk_bounded_special(
+        self, node, remaining: int, caller_byte: int | None, state: _WalkState,
+        in_loop: bool, active_fn_key, in_branch: bool,
+    ) -> int | None:
+        kind = node.type
+        if kind in {"if_statement", "ternary_expression"}:
+            return self._walk_bounded_branch(node, remaining, caller_byte, state, in_loop, active_fn_key)
+        if self._is_short_circuit(node):
+            return self._walk_bounded_short_circuit(node, remaining, caller_byte, state, in_loop, active_fn_key)
+        if kind in _LOOP_NODE_TYPES or kind in {"switch_statement", "try_statement"}:
+            return self._walk_bounded_loop_or_try(node, remaining, caller_byte, state, in_loop, active_fn_key)
+        if kind == "yield_expression":
+            return self._walk_bounded_yield(node, remaining, caller_byte, state, in_loop, active_fn_key, in_branch)
+        return None
+
+    def _walk_bounded(
+        self, node, remaining: int, caller_byte: int | None, state: _WalkState,
+        in_loop: bool, active_fn_key, in_branch: bool,
+    ) -> int:
+        if node is None or remaining <= 0 or node.type in _SKIP_WALK:
+            return remaining
+        state.steps += 1
+        if state.steps > _MAX_STEPS:
+            state.exhausted = True
+            return 0
+        special = self._walk_bounded_special(
+            node, remaining, caller_byte, state, in_loop, active_fn_key, in_branch
+        )
+        if special is not None:
+            return special
+        remaining = self._walk_bounded_children(
+            node, remaining, caller_byte, state, in_loop, active_fn_key, in_branch
+        )
+        if remaining > 0:
+            self._collect(node, caller_byte, state)
+            self._visit_node(
+                node, caller_byte, state, in_loop=in_loop,
+                active_fn_key=active_fn_key, in_branch=in_branch,
+            )
+        return remaining
+
+    def _walk_unbounded(self, root_node, caller_byte, in_loop: bool, active_fn_key, state: _WalkState) -> None:
+        stack: list[tuple[object, bool, bool]] = [(root_node, in_loop, False)]
+        while stack and state.steps < _MAX_STEPS:
+            node, loop_flag, branch_flag = stack.pop()
+            state.steps += 1
+            self._collect(node, caller_byte, state)
+            self._visit_node(
+                node, caller_byte, state, in_loop=loop_flag,
+                active_fn_key=active_fn_key, in_branch=branch_flag,
+            )
+            child_loop = loop_flag or node.type in _LOOP_NODE_TYPES
+            child_branch = branch_flag or node.type in _BRANCH_TYPES or child_loop
+            for child in reversed(self._reachable_children(node)):
+                stack.append((child, child_loop, child_branch))
+        if stack:
+            state.exhausted = True
+
+    def walk(self) -> tuple[list[tuple[object, int | None]], bool]:
+        state = _WalkState(self._index_scoped_functions())
+        for stmt in reversed(self._initial_reachable_roots()):
+            state.worklist.append((stmt, None, None, False, None))
+        while state.worklist and not state.exhausted and state.steps < _MAX_STEPS:
+            node, caller_byte, budget, in_loop, active_fn_key = state.worklist.pop()
+            if budget is None:
+                self._walk_unbounded(node, caller_byte, in_loop, active_fn_key, state)
+            else:
+                self._walk_bounded(node, budget, caller_byte, state, in_loop, active_fn_key, False)
+        return state.collected, state.exhausted or bool(state.worklist)

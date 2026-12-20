@@ -820,6 +820,7 @@ class TypeScriptCore:
         self._local_binding_scopes: dict[int, set[str]] | None = None
         self._non_object_scopes: dict[int, dict[str, bool]] | None = None
         self._require_shadow_scopes: dict[int, bool] | None = None
+        self._require_provenance = None
         self._computed_callable_index = None
 
     def _init_parse_tree(self, source_bytes: bytes) -> None:
@@ -1474,12 +1475,24 @@ class TypeScriptCore:
             self._local_binding_scopes = build_local_binding_scopes(self)
         return self._local_binding_scopes
 
-    def _is_shadowed_require(self, ident_node) -> bool:
-        from .core_scopes import build_require_shadow_scopes, is_shadowed_require_at
+    def _get_require_provenance(self):
+        if self._require_provenance is None:
+            from .core_scopes import build_require_provenance
 
-        if self._require_shadow_scopes is None:
-            self._require_shadow_scopes = build_require_shadow_scopes(self)
-        return is_shadowed_require_at(self._require_shadow_scopes, ident_node)
+            self._require_provenance = build_require_provenance(self)
+            self._require_shadow_scopes = self._require_provenance.shadow_scopes
+        return self._require_provenance
+
+    def _is_shadowed_require(self, ident_node) -> bool:
+        return self._get_require_provenance().is_shadowed_require(ident_node)
+
+    def _is_live_require_callee(self, ident_node) -> bool:
+        if ident_node is None or ident_node.type != "identifier":
+            return False
+        prov = self._get_require_provenance()
+        if self._get_text(ident_node) == "require":
+            return not prov.is_shadowed_require(ident_node)
+        return prov.is_proven_loader(self, ident_node)
 
     def _record_dead_branch_import_ref(
         self, node, import_bindings: set[str]
@@ -3062,6 +3075,17 @@ class TypeScriptCore:
                 self.raw_imports.append({"source": "", "names": [], "line": 1})
             for raw_import in self.raw_imports:
                 raw_import["opaque_local_exports"] = True
+        from .ts_export_forwards import extract_module_export_forwards
+
+        export_forwards = extract_module_export_forwards(
+            self.root_node,
+            self.source,
+            is_shadowed_require=self._is_shadowed_require,
+        )
+        if export_forwards:
+            if not self.raw_imports:
+                self.raw_imports.append({"source": "", "names": [], "line": 1})
+            self.raw_imports[0]["export_forwards"] = export_forwards
 
     def _dotted_reads(self, local: str) -> set[str]:
         """Every ``local.X`` in values, types and qualified names."""
@@ -4044,8 +4068,7 @@ class TypeScriptCore:
 
             if (
                 function_node.type == "identifier"
-                and self._get_text(function_node) == "require"
-                and not self._is_shadowed_require(function_node)
+                and self._is_live_require_callee(function_node)
             ):
                 literal = first_arg.type == "string"
                 found = self._string_sources_from_node(first_arg)
@@ -4073,9 +4096,8 @@ class TypeScriptCore:
 
             if (
                 object_node.type == "identifier"
-                and self._get_text(object_node) == "require"
                 and property_name in {"context", "resolve"}
-                and not self._is_shadowed_require(object_node)
+                and self._is_live_require_callee(object_node)
             ):
                 if property_name == "context":
                     self._append_context_import(arguments_node, line)

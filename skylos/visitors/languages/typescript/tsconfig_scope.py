@@ -6,10 +6,11 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-_MAX_EXTENDS_DEPTH = 64
-_MAX_EXTENDS_FILES = 64
+_MAX_EXTENDS_DEPTH = 128
+_MAX_EXTENDS_FILES = 256
 _MAX_TSCONFIG_BYTES = 10_000_000
 _CACHE_MAX_SIZE = 4096
+_SCOPE_OPTION_KEYS = ("moduleDetection", "module", "jsx")
 
 _StatKey = tuple[str, int, int, int, int]
 
@@ -76,33 +77,45 @@ class _TsConfigResolver:
         return []
 
     @classmethod
+    def _own_scope_options(cls, data: dict) -> dict[str, str]:
+        raw_opts = data.get("compilerOptions")
+        if not isinstance(raw_opts, dict):
+            return {}
+        resolved: dict[str, str] = {}
+        for key in _SCOPE_OPTION_KEYS:
+            if norm := cls._norm_opt(raw_opts, key):
+                resolved[key] = norm
+        return resolved
+
+    @classmethod
     def _merge_extends(
         cls,
         parents: list[str],
         base_dir: str,
         depth: int,
         state: _TsConfigWalkState,
-    ) -> tuple[dict, bool]:
+    ) -> tuple[dict[str, str], bool]:
         from .resolve import _resolve_extends_path
 
-        merged: dict = {}
-        truncated = False
-        for parent_spec in parents:
+        merged: dict[str, str] = {}
+        for parent_spec in reversed(parents):
             parent_path = _resolve_extends_path(base_dir, parent_spec)
             if parent_path is None:
                 state.fingerprints.append((base_dir, parent_spec, None))
                 continue
             parent_opts, parent_trunc = cls._merge_chain(parent_path, depth + 1, state)
-            merged.update(parent_opts)
-            truncated = truncated or parent_trunc
-            if truncated:
-                break
-        return merged, truncated
+            for key, value in parent_opts.items():
+                merged.setdefault(key, value)
+            if len(merged) == len(_SCOPE_OPTION_KEYS):
+                return merged, False
+            if parent_trunc:
+                return merged, True
+        return merged, False
 
     @classmethod
     def _merge_parents(
         cls, data: dict, tsconfig_path: str, depth: int, state: _TsConfigWalkState
-    ) -> tuple[dict, bool]:
+    ) -> tuple[dict[str, str], bool]:
         parents = cls._extends_parents(data)
         if not parents:
             return {}, False
@@ -113,7 +126,7 @@ class _TsConfigResolver:
     @classmethod
     def _merge_active_config(
         cls, tsconfig_path: str, real: str, depth: int, state: _TsConfigWalkState
-    ) -> tuple[dict, bool]:
+    ) -> tuple[dict[str, str], bool]:
         data, fingerprint, load_truncated = cls._load(tsconfig_path)
         if real not in state.recorded:
             state.recorded.add(real)
@@ -123,18 +136,22 @@ class _TsConfigResolver:
         if not data:
             state.memo[real] = {}
             return {}, False
-        merged, truncated = cls._merge_parents(data, tsconfig_path, depth, state)
-        opts = data.get("compilerOptions")
-        if isinstance(opts, dict):
-            merged.update(opts)
+        resolved = cls._own_scope_options(data)
+        if len(resolved) == len(_SCOPE_OPTION_KEYS):
+            state.memo[real] = resolved
+            return resolved, False
+        parent_opts, parent_trunc = cls._merge_parents(data, tsconfig_path, depth, state)
+        for key, value in parent_opts.items():
+            resolved.setdefault(key, value)
+        truncated = parent_trunc and len(resolved) < len(_SCOPE_OPTION_KEYS)
         if not truncated:
-            state.memo[real] = merged
-        return merged, truncated
+            state.memo[real] = resolved
+        return resolved, truncated
 
     @classmethod
     def _merge_chain(
         cls, tsconfig_path: str, depth: int, state: _TsConfigWalkState
-    ) -> tuple[dict, bool]:
+    ) -> tuple[dict[str, str], bool]:
         real = os.path.realpath(tsconfig_path)
         if real in state.active:
             return {}, True
@@ -154,14 +171,6 @@ class _TsConfigResolver:
         return val.strip().lower() if isinstance(val, str) else ""
 
     @classmethod
-    def _root_module_detection(cls, tsconfig_path: str) -> str:
-        data, _, load_truncated = cls._load(tsconfig_path)
-        if load_truncated:
-            return ""
-        opts = data.get("compilerOptions")
-        return cls._norm_opt(opts, "moduleDetection") if isinstance(opts, dict) else ""
-
-    @classmethod
     def resolve(cls, tsconfig_path: str | None) -> tuple[tuple[str, str, str], tuple]:
         if not tsconfig_path:
             return ("", "", ""), ()
@@ -169,10 +178,15 @@ class _TsConfigResolver:
         opts, truncated = cls._merge_chain(tsconfig_path, 0, state)
         fingerprints = tuple(state.fingerprints)
         if truncated:
-            effective_md = cls._root_module_detection(tsconfig_path) or "legacy"
-            return (effective_md, "", ""), (*fingerprints, ("__truncated__",))
+            resolved_md = opts.get("moduleDetection", "")
+            resolved_mod = opts.get("module", "")
+            if resolved_md == "force":
+                return ("force", "", ""), (*fingerprints, ("__truncated__",))
+            if resolved_md == "auto" and resolved_mod:
+                return ("auto", resolved_mod, ""), (*fingerprints, ("__truncated__",))
+            return ("legacy", "", ""), (*fingerprints, ("__truncated__",))
         return (
-            cls._norm_opt(opts, "moduleDetection"),
-            cls._norm_opt(opts, "module"),
-            cls._norm_opt(opts, "jsx"),
+            opts.get("moduleDetection", ""),
+            opts.get("module", ""),
+            opts.get("jsx", ""),
         ), fingerprints

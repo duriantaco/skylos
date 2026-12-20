@@ -57,7 +57,7 @@ def read_package_json(path: Path) -> dict[str, Any]:
     try:
         # npm and Node skip a leading byte-order mark.
         data = json.loads(strip_utf8_bom(text))
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
 

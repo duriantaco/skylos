@@ -219,9 +219,9 @@ _DEFAULT_EXCLUDED_PARTS = frozenset({"node_modules", "bower_components", "jspm_p
 
 
 class _DeclSourceSelection:
-    """Tsconfig ``files``/``include``/``exclude`` source membership."""
+    """Tsconfig ``files``/``include``/``exclude`` + transitive import membership."""
 
-    __slots__ = ("files", "exclude", "include")
+    __slots__ = ("files", "exclude", "include", "program_files")
 
     def __init__(self, selection: dict) -> None:
         self.files = (
@@ -231,9 +231,9 @@ class _DeclSourceSelection:
         )
         self.exclude = tuple(selection.get("exclude", ()))
         self.include = tuple(selection["include"]) if "include" in selection else None
+        self.program_files: frozenset[str] | None = None
 
-    def matches(self, path: str) -> bool:
-        real_path = os.path.realpath(path)
+    def matches_root(self, real_path: str) -> bool:
         if any(part in _DEFAULT_EXCLUDED_PARTS for part in Path(real_path).parts):
             return False
         if self.files is not None and real_path in self.files:
@@ -243,6 +243,28 @@ class _DeclSourceSelection:
         if self.include is not None:
             return _matches_abs_globs(real_path, self.include)
         return self.files is None
+
+    def expand_program(
+        self, analysed, project_root: Path, *, program_memo: dict | None = None
+    ) -> None:
+        if self.files is None and self.include is None and not self.exclude:
+            return
+        from .package_types_program import expand_tsconfig_program_files
+
+        roots = [
+            real
+            for path in analysed
+            if self.matches_root(real := os.path.realpath(path))
+        ]
+        self.program_files = expand_tsconfig_program_files(
+            roots, project_root, memo=program_memo
+        )
+
+    def matches(self, path: str) -> bool:
+        real_path = os.path.realpath(path)
+        if self.program_files is not None:
+            return real_path in self.program_files
+        return self.matches_root(real_path)
 
     def inferred_root_dir(self, root: Path, analysed) -> Path | None:
         root_str = str(root)
@@ -300,6 +322,12 @@ def _tsconfig_decl_base(
 ) -> tuple[list[tuple[str, _DeclSourceSelection | None]], bool]:
     emitted = root.joinpath(*parts)
     saw_authoritative = False
+    selection_cache = (
+        config_state.setdefault("selections", {}) if config_state is not None else {}
+    )
+    program_memo = (
+        config_state.setdefault("program_memo", {}) if config_state is not None else None
+    )
     for name in ("tsconfig.build.json", "tsconfig.json"):
         cfg_path = root / name
         if not cfg_path.is_file():
@@ -307,7 +335,11 @@ def _tsconfig_decl_base(
         config = _config(cfg_path, project, memo=config_memo, state=config_state)
         if config is None:
             continue
-        selection = _DeclSourceSelection(config[1])
+        selection = selection_cache.get(cfg_path)
+        if selection is None:
+            selection = _DeclSourceSelection(config[1])
+            selection.expand_program(analysed, project, program_memo=program_memo)
+            selection_cache[cfg_path] = selection
         base, authoritative = selection.decl_base(config[0], root, emitted, analysed)
         saw_authoritative |= authoritative
         if base is not None:

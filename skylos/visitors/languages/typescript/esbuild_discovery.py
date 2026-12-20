@@ -3,20 +3,20 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
 from itertools import islice, repeat
 
 from skylos.core.js_ast import first_call_argument
 
-from .core import dead_branch_node
+from .esbuild_param_helpers import (
+    module_create_require_imports,
+    require_call_callee,
+)
+from .esbuild_reachability import _EsbuildReachabilityWalker
 from .esbuild_scope_helpers import (
     _BUILD_METHODS,
-    _CALLABLE_FUNCS,
-    _DECL_STMTS,
-    _FUNC_DECLS,
-    _FUNCS,
-    _GENERATORS,
+    _ESBUILD_SPEC,
     _MEMBER_ACCESS,
+    _NODE_MODULE_SPECS,
     _cjs_bindings,
     _duplicate_top_names,
     _is_name_shadowed_at,
@@ -29,9 +29,7 @@ from .esbuild_scope_helpers import (
     _top_declarators,
     _top_import_names,
     _top_level_shadows_name,
-    _unwrap_export,
     esbuild_import_bindings,
-    iterated_expr_for_node,
 )
 from .esbuild_static import (
     _MAX_STEPS as _STATIC_MAX_STEPS,
@@ -43,11 +41,8 @@ from .esbuild_static import (
 )
 from .safe_glob import resolve_bounded_base
 
-_TERMINATING_STMTS = frozenset(
-    {"return_statement", "throw_statement", "break_statement", "continue_statement"}
-)
-_SKIP_WALK = frozenset({*_FUNCS, "class_declaration", "class", "method_definition"})
 _MAX_STEPS = 100_000
+_CREATE_REQUIRE_NAMES = frozenset({"createRequire"})
 
 
 class _ReachableEsbuildStaticOptions(EsbuildStaticOptions):
@@ -84,25 +79,27 @@ class _ReachableEsbuildStaticOptions(EsbuildStaticOptions):
         return super().evaluate(node, before=before, local=local, depth=depth)
 
 
-@dataclass
-class _WalkState:
-    """Mutable traversal state for reachable-call and generator discovery."""
-
-    scoped_funcs: dict
-    stack: list[tuple[object, int | None]]
-    gen_vars: dict[tuple[object, str], object] = field(default_factory=dict)
-    visited: set[tuple[int, int]] = field(default_factory=set)
-
-
 class _EsbuildScriptAnalyzer:
     """Bounded reachable-call analyzer for one esbuild script AST."""
 
-    def __init__(self, source: bytes, root_node, config_path: str, base_dir: str, *, allow_esm: bool, allow_cjs: bool) -> None:
+    def __init__(
+        self,
+        source: bytes,
+        root_node,
+        config_path: str,
+        base_dir: str,
+        *,
+        allow_esm: bool,
+        allow_cjs: bool,
+    ) -> None:
         self.source, self.root = source, root_node
         self.config_path, self.base_dir = config_path, base_dir
         self.allow_esm, self.allow_cjs = allow_esm, allow_cjs
         self.direct: set[tuple[object, str]] = set()
         self.namespaces: set[tuple[object, str]] = set()
+        self.create_require_direct: set[tuple[object, str]] = set()
+        self.module_namespaces: set[tuple[object, str]] = set()
+        self.trusted_requires: set[tuple[object, str]] = set()
         self.alias_parent: dict[tuple[object, str], tuple[object, str]] = {}
         self.decl_end: dict[tuple[object, str], int] = {}
         self.top_dupes = _duplicate_top_names(source, root_node)
@@ -126,23 +123,67 @@ class _EsbuildScriptAnalyzer:
             return False
         return not _node_shadows_name_in_expr_ancestor(self.source, ident_node, name)
 
-    def _is_require_esbuild(self, node) -> bool:
-        if not self.allow_cjs or not _is_require_esbuild(self.source, node):
+    def _is_trusted_require_ident(self, ident_node) -> bool:
+        if ident_node is None or ident_node.type != "identifier":
             return False
-        call_node = _unwrap(node)
-        fn = _unwrap(call_node.child_by_field_name("function"))
-        return self._is_unshadowed_global(fn, "require")
+        if self.allow_cjs and _text(self.source, ident_node) == "require":
+            if self._is_unshadowed_global(ident_node, "require"):
+                return True
+        if self.static_options is None:
+            return False
+        return self._binding_ready(ident_node, self.trusted_requires) is not None
 
-    def _binding_ready(self, ident_node, tracked: set[tuple[object, str]]) -> tuple[object, str] | None:
+    def _is_require_module(self, node, specs: frozenset[str]) -> bool:
+        fn = require_call_callee(self.source, node, specs)
+        return fn is not None and self._is_trusted_require_ident(fn)
+
+    def _is_require_esbuild(self, node) -> bool:
+        return self._is_require_module(node, _ESBUILD_SPEC)
+
+    def _is_create_require_callee(self, fn) -> bool:
+        fn = _unwrap(fn)
+        if fn is None:
+            return False
+        if fn.type == "identifier":
+            return self._binding_ready(fn, self.create_require_direct) is not None
+        if fn.type not in _MEMBER_ACCESS or _prop_name(self.source, fn) != "createRequire":
+            return False
+        obj = _unwrap(fn.child_by_field_name("object"))
+        if obj is not None and obj.type == "identifier":
+            return self._binding_ready(obj, self.module_namespaces) is not None
+        return self._is_require_module(obj, _NODE_MODULE_SPECS)
+
+    def _is_trusted_require_expr(self, node) -> bool:
+        expr = _unwrap(node)
+        if expr is None:
+            return False
+        if expr.type == "identifier":
+            return self._is_trusted_require_ident(expr)
+        if expr.type == "call_expression":
+            return self._is_create_require_callee(expr.child_by_field_name("function"))
+        return False
+
+    def _binding_ready(
+        self, ident_node, tracked: set[tuple[object, str]]
+    ) -> tuple[object, str] | None:
         binding = self.static_options._resolve(ident_node, _text(self.source, ident_node))
         if binding not in tracked:
             return None
         decl_end = self.decl_end.get(binding)
         return binding if decl_end is None or decl_end < ident_node.start_byte else None
 
-    def _add_alias(self, scope, local: str, src, target: set[tuple[object, str]], end_byte: int, *, from_require: bool = False) -> bool:
+    def _add_alias(
+        self,
+        scope,
+        local: str,
+        src,
+        target: set[tuple[object, str]],
+        end_byte: int,
+        *,
+        from_require: bool = False,
+    ) -> bool:
         binding = (scope, local)
-        if binding in self.dupes or binding in self.direct or binding in self.namespaces:
+        if binding in self.dupes or binding in target:
             return False
         target.add(binding)
         if from_require:
@@ -153,7 +194,9 @@ class _EsbuildScriptAnalyzer:
             self.decl_end[binding] = end_byte
         return True
 
-    def _bind_ns_target(self, scope, name, src, end_byte: int, *, from_require: bool = False) -> bool:
+    def _bind_ns_target(
+        self, scope, name, src, end_byte: int, *, from_require: bool = False
+    ) -> bool:
         if name.type == "identifier":
             return self._add_alias(
                 scope, _text(self.source, name), src, self.namespaces, end_byte, from_require=from_require
@@ -165,6 +208,18 @@ class _EsbuildScriptAnalyzer:
             )
         return False
 
+    def _bind_node_module_target(self, scope, name, end_byte: int) -> bool:
+        if name.type == "identifier":
+            return self._add_alias(
+                scope, _text(self.source, name), None, self.module_namespaces, end_byte, from_require=True
+            )
+        if name.type == "object_pattern":
+            return any(
+                self._add_alias(scope, loc, None, self.create_require_direct, end_byte, from_require=True)
+                for loc in _pattern_methods(self.source, name, _CREATE_REQUIRE_NAMES)
+            )
+        return False
+
     def _apply_alias_decl(self, scope, decl) -> bool:
         name, val = decl.child_by_field_name("name"), _unwrap(decl.child_by_field_name("value"))
         if name is None or val is None:
@@ -172,20 +227,49 @@ class _EsbuildScriptAnalyzer:
         end_byte = decl.end_byte
         if self._is_require_esbuild(val):
             return self._bind_ns_target(scope, name, None, end_byte, from_require=True)
+        if self._is_require_module(val, _NODE_MODULE_SPECS):
+            return self._bind_node_module_target(scope, name, end_byte)
+        if name.type == "identifier" and self._is_trusted_require_expr(val):
+            return self._add_alias(
+                scope, _text(self.source, name), None, self.trusted_requires, end_byte, from_require=self.allow_cjs
+            )
         if val.type == "identifier":
-            if (src := self._binding_ready(val, self.namespaces)) is not None:
-                return self._bind_ns_target(scope, name, src, end_byte)
-            if name.type == "identifier" and (src := self._binding_ready(val, self.direct)) is not None:
-                return self._add_alias(scope, _text(self.source, name), src, self.direct, end_byte)
-            return False
+            return self._apply_ident_alias(scope, name, val, end_byte)
         if val.type in _MEMBER_ACCESS:
             return self._apply_member_alias(scope, name, val, end_byte)
         return False
 
-    def _apply_member_alias(self, scope, name, val, end_byte: int) -> bool:
-        if name.type != "identifier" or _prop_name(self.source, val) not in _BUILD_METHODS:
+    def _apply_ident_alias(self, scope, name, val, end_byte: int) -> bool:
+        if (src := self._binding_ready(val, self.namespaces)) is not None:
+            return self._bind_ns_target(scope, name, src, end_byte)
+        if name.type != "identifier":
             return False
+        local = _text(self.source, name)
+        if (src := self._binding_ready(val, self.direct)) is not None:
+            return self._add_alias(scope, local, src, self.direct, end_byte)
+        if (src := self._binding_ready(val, self.create_require_direct)) is not None:
+            return self._add_alias(scope, local, src, self.create_require_direct, end_byte)
+        return False
+
+    def _apply_create_require_member(self, scope, local: str, obj, end_byte: int) -> bool:
+        if obj is not None and obj.type == "identifier":
+            src = self._binding_ready(obj, self.module_namespaces)
+            return src is not None and self._add_alias(
+                scope, local, src, self.create_require_direct, end_byte
+            )
+        return self._is_require_module(obj, _NODE_MODULE_SPECS) and self._add_alias(
+            scope, local, None, self.create_require_direct, end_byte, from_require=True
+        )
+
+    def _apply_member_alias(self, scope, name, val, end_byte: int) -> bool:
+        if name.type != "identifier":
+            return False
+        prop = _prop_name(self.source, val)
         local, obj = _text(self.source, name), _unwrap(val.child_by_field_name("object"))
+        if prop == "createRequire":
+            return self._apply_create_require_member(scope, local, obj, end_byte)
+        if prop not in _BUILD_METHODS:
+            return False
         if obj is not None and obj.type == "identifier":
             src = self._binding_ready(obj, self.namespaces)
             return src is not None and self._add_alias(scope, local, src, self.direct, end_byte)
@@ -292,7 +376,8 @@ class _EsbuildScriptAnalyzer:
             mutated.update(self._escaped_ns_args(node.child_by_field_name("arguments")))
 
     def _find_mutated_bindings(self) -> tuple[set[tuple[object, str]], bool]:
-        tracked, mutated = self.direct | self.namespaces, set()
+        tracked = self.direct | self.namespaces | self.trusted_requires
+        mutated: set[tuple[object, str]] = set()
         for steps, node in enumerate(_nodes(self.root), 1):
             if steps > _MAX_STEPS:
                 return mutated, True
@@ -300,160 +385,6 @@ class _EsbuildScriptAnalyzer:
         if (self.root, "require") in self.reassigned_bindings:
             mutated.update(self.require_derived)
         return self._propagate_mutated_aliases(mutated), False
-
-    def _scoped_func_entry(self, node):
-        if node.type in _FUNC_DECLS:
-            name_node = node.child_by_field_name("name")
-            if name_node is None or name_node.type != "identifier":
-                return None
-            return (self.static_options.node_lex_scope.get(node.id, self.root), _text(self.source, name_node)), node
-        if node.type != "variable_declarator" or node.parent is None:
-            return None
-        name_node = node.child_by_field_name("name")
-        target = _unwrap(node.child_by_field_name("value"))
-        if name_node is None or name_node.type != "identifier" or target is None or target.type not in _FUNCS:
-            return None
-        return (self.static_options._declaration_scope(node.parent), _text(self.source, name_node)), target
-
-    def _index_scoped_functions(self) -> dict[tuple[object, str], object]:
-        seen, dupes, candidates = set(), set(self.dupes), []
-        pending, steps = [self.root], 0
-        while pending and steps < _MAX_STEPS:
-            node = pending.pop()
-            steps += 1
-            if (entry := self._scoped_func_entry(node)) is not None:
-                key, target = entry
-                if key in seen:
-                    dupes.add(key)
-                seen.add(key)
-                candidates.append((key, target))
-            dead = dead_branch_node(node, self.source)
-            pending.extend(c for c in reversed(node.named_children) if c != dead)
-        excluded = dupes | self.reassigned_bindings
-        return {key: target for key, target in candidates if key not in excluded}
-
-    def _enqueue_target_body(self, target, site_byte: int, caller_byte, state: _WalkState) -> None:
-        key = (target.start_byte, target.end_byte)
-        if key not in state.visited and (body := target.child_by_field_name("body")) is not None:
-            state.visited.add(key)
-            state.stack.append((body, site_byte if caller_byte is None else caller_byte))
-
-    def _enqueue_call(self, call_node, caller_byte, state: _WalkState) -> None:
-        callee = _unwrap(call_node.child_by_field_name("function"))
-        if callee is None:
-            return
-        if callee.type in _CALLABLE_FUNCS:
-            if (body := callee.child_by_field_name("body")) is not None:
-                state.stack.append((body, caller_byte))
-            return
-        if callee.type != "identifier":
-            return
-        binding = self.static_options._resolve(callee, _text(self.source, callee))
-        target = state.scoped_funcs.get(binding)
-        if target is not None and target.type in _CALLABLE_FUNCS:
-            self._enqueue_target_body(target, call_node.start_byte, caller_byte, state)
-
-    def _resolve_generator_expr(self, expr, state: _WalkState):
-        expr = _unwrap(expr)
-        if expr is None:
-            return None
-        if expr.type == "call_expression":
-            return self._generator_call_target(expr, state.scoped_funcs)
-        if expr.type == "identifier":
-            return state.gen_vars.get(self.static_options._resolve(expr, _text(self.source, expr)))
-        return None
-
-    def _generator_call_target(self, call_node, scoped_funcs):
-        callee = _unwrap(call_node.child_by_field_name("function"))
-        if callee is None:
-            return None
-        if callee.type in _GENERATORS:
-            return callee
-        if callee.type != "identifier":
-            return None
-        target = scoped_funcs.get(self.static_options._resolve(callee, _text(self.source, callee)))
-        return target if target is not None and target.type in _GENERATORS else None
-
-    def _binding_parts(self, node):
-        if node.type == "variable_declarator" and node.parent is not None:
-            left, right = node.child_by_field_name("name"), node.child_by_field_name("value")
-            if left is not None and left.type == "identifier":
-                return (self.static_options._declaration_scope(node.parent), _text(self.source, left)), left, right
-            return None, left, right
-        left, right = _unwrap(node.child_by_field_name("left")), node.child_by_field_name("right")
-        if left is not None and left.type == "identifier":
-            return self.static_options._resolve(left, _text(self.source, left)), left, right
-        return None, left, right
-
-    def _track_generator_binding(self, node, caller_byte, state: _WalkState) -> None:
-        binding, left, right = self._binding_parts(node)
-        gen_target = self._resolve_generator_expr(right, state)
-        if binding is not None:
-            if gen_target is not None:
-                state.gen_vars[binding] = gen_target
-            else:
-                state.gen_vars.pop(binding, None)
-            return
-        if (
-            gen_target is not None
-            and left is not None
-            and left.type == "array_pattern"
-            and any(c.type != "comment" for c in left.named_children)
-        ):
-            self._enqueue_target_body(gen_target, node.start_byte, caller_byte, state)
-
-    def _initial_reachable_roots(self) -> list:
-        roots: list = []
-        for stmt in self.root.named_children:
-            node = _unwrap_export(stmt)
-            if node.type in _FUNC_DECLS or node.type == "class_declaration":
-                continue
-            if node.type in _DECL_STMTS:
-                roots.extend(
-                    decl for decl in node.named_children
-                    if decl.type == "variable_declarator"
-                    and (val := _unwrap(decl.child_by_field_name("value"))) is not None
-                    and val.type not in _FUNCS
-                )
-                continue
-            roots.append(stmt)
-            if node.type in {"return_statement", "throw_statement"}:
-                break
-        return roots
-
-    def _visit_reachable_node(self, node, caller_byte, state: _WalkState) -> None:
-        if node.type == "call_expression":
-            self._enqueue_call(node, caller_byte, state)
-        if node.type in {"variable_declarator", "assignment_expression"}:
-            self._track_generator_binding(node, caller_byte, state)
-        iter_expr = iterated_expr_for_node(self.source, node, self._is_unshadowed_global)
-        if iter_expr is not None:
-            gen_target = self._resolve_generator_expr(iter_expr, state)
-            if gen_target is not None:
-                self._enqueue_target_body(gen_target, node.start_byte, caller_byte, state)
-
-    def _reachable_children(self, node) -> list:
-        dead = dead_branch_node(node, self.source)
-        children: list = []
-        for child in node.named_children:
-            if child != dead and child.type not in _SKIP_WALK:
-                children.append(child)
-            if node.type == "statement_block" and child.type in _TERMINATING_STMTS:
-                break
-        return children
-
-    def _walk_reachable(self) -> tuple[list[tuple[object, int | None]], bool]:
-        initial = list(zip(reversed(self._initial_reachable_roots()), repeat(None)))
-        state = _WalkState(self._index_scoped_functions(), initial)
-        collected: list[tuple[object, int | None]] = []
-        steps = 0
-        while state.stack and steps < _MAX_STEPS:
-            node, caller_byte = state.stack.pop()
-            steps += 1
-            collected.append((node, caller_byte))
-            self._visit_reachable_node(node, caller_byte, state)
-            state.stack.extend(zip(reversed(self._reachable_children(node)), repeat(caller_byte)))
-        return collected, bool(state.stack)
 
     def _extract_call_entries(self, call_node, caller_byte: int | None = None) -> tuple[bool, list[str], str]:
         first = first_call_argument(call_node.child_by_field_name("arguments"))
@@ -474,19 +405,36 @@ class _EsbuildScriptAnalyzer:
         ok = base_dir is not None and entry_values is not None
         return ok, entry_values if ok else [], base_dir or self.base_dir
 
+    def _seed_esm_bindings(self) -> None:
+        esm_d, esm_n = esbuild_import_bindings(self.source, self.root)
+        self.direct.update(zip(repeat(self.root), esm_d))
+        self.namespaces.update(zip(repeat(self.root), esm_n))
+        cr_d, mod_n = module_create_require_imports(self.source, self.root)
+        self.create_require_direct.update(zip(repeat(self.root), cr_d))
+        self.module_namespaces.update(zip(repeat(self.root), mod_n))
+
+    def _seed_cjs_bindings(self) -> None:
+        cjs_d, cjs_n = _cjs_bindings(self.source, self.root)
+        cjs_direct = {(self.root, name) for name in cjs_d}
+        cjs_ns = {(self.root, name) for name in cjs_n}
+        self.direct.update(cjs_direct)
+        self.namespaces.update(cjs_ns)
+        self.require_derived.update(cjs_direct | cjs_ns)
+
     def _seed_module_bindings(self) -> bool:
         if self.allow_esm:
-            esm_d, esm_n = esbuild_import_bindings(self.source, self.root)
-            self.direct.update(zip(repeat(self.root), esm_d))
-            self.namespaces.update(zip(repeat(self.root), esm_n))
+            self._seed_esm_bindings()
         if self.allow_cjs:
-            cjs_d, cjs_n = _cjs_bindings(self.source, self.root)
-            cjs_direct = {(self.root, name) for name in cjs_d}
-            cjs_ns = {(self.root, name) for name in cjs_n}
-            self.direct.update(cjs_direct)
-            self.namespaces.update(cjs_ns)
-            self.require_derived.update(cjs_direct | cjs_ns)
-        return bool(self.direct or self.namespaces or (self.allow_cjs and b"require" in self.source and b"esbuild" in self.source))
+            self._seed_cjs_bindings()
+        if self.direct or self.namespaces:
+            return True
+        if b"esbuild" not in self.source:
+            return False
+        return bool(
+            self.create_require_direct
+            or self.module_namespaces
+            or (self.allow_cjs and b"require" in self.source)
+        )
 
     def discover(self, ts_files: set[str], resolve_entry, expand_globs) -> tuple[set[str], bool]:
         if not self._seed_module_bindings():
@@ -499,11 +447,14 @@ class _EsbuildScriptAnalyzer:
             return set(), False
         self.direct -= mutated
         self.namespaces -= mutated
-        reachable, walk_exhausted = self._walk_reachable()
+        self.trusted_requires -= mutated
+        reachable, walk_exhausted = _EsbuildReachabilityWalker(self).walk()
         complete = not (mutated or walk_exhausted or self.static_options.steps > _STATIC_MAX_STEPS)
         return self._collect_calls(reachable, complete, ts_files, resolve_entry, expand_globs)
 
-    def _collect_calls(self, reachable, complete: bool, ts_files: set[str], resolve_entry, expand_globs) -> tuple[set[str], bool]:
+    def _collect_calls(
+        self, reachable, complete: bool, ts_files: set[str], resolve_entry, expand_globs
+    ) -> tuple[set[str], bool]:
         matches, globs = set(), set()
         for node, caller_byte in reachable:
             if node.type != "call_expression" or not self._is_build_callee(node.child_by_field_name("function")):
@@ -519,16 +470,10 @@ class _EsbuildScriptAnalyzer:
         return matches, complete
 
 
-def script_references_esbuild_ast(source: bytes, root_node, *, allow_esm: bool, allow_cjs: bool) -> bool:
-    if b"esbuild" not in source:
+def _has_unshadowed_require_esbuild(source: bytes, root_node) -> bool:
+    if b"require" not in source:
         return False
-    if allow_esm and any(esbuild_import_bindings(source, root_node)):
-        return True
-    if not allow_cjs:
-        return False
-    if any(_cjs_bindings(source, root_node)):
-        return True
-    return b"require" in source and any(
+    return any(
         n.type == "call_expression"
         and _is_require_esbuild(source, n)
         and not _is_name_shadowed_at(source, n, root_node, "require")
@@ -536,9 +481,32 @@ def script_references_esbuild_ast(source: bytes, root_node, *, allow_esm: bool, 
     )
 
 
+def script_references_esbuild_ast(
+    source: bytes, root_node, *, allow_esm: bool, allow_cjs: bool
+) -> bool:
+    if b"esbuild" not in source:
+        return False
+    if allow_esm and (
+        any(esbuild_import_bindings(source, root_node))
+        or any(module_create_require_imports(source, root_node))
+    ):
+        return True
+    if not allow_cjs:
+        return False
+    return any(_cjs_bindings(source, root_node)) or _has_unshadowed_require_esbuild(source, root_node)
+
+
 def discover_esbuild_ast_entries(
-    source: bytes, root_node, config_path: str, default_base_dir: str, ts_files: set[str],
-    *, allow_esm: bool, allow_cjs: bool, resolve_entry, expand_globs,
+    source: bytes,
+    root_node,
+    config_path: str,
+    default_base_dir: str,
+    ts_files: set[str],
+    *,
+    allow_esm: bool,
+    allow_cjs: bool,
+    resolve_entry,
+    expand_globs,
 ) -> tuple[set[str], bool]:
     """Return statically proven reachable esbuild entry points and completeness."""
     return _EsbuildScriptAnalyzer(

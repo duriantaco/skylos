@@ -409,31 +409,78 @@ def _truncated_alias_unresolved_by_dir(ts_raw_imports, monorepo_resolver):
     return by_dir
 
 
-def _index_truncated_dir_exports(defs: dict, ts_raw_imports: dict, trunc_dir: str):
-    candidates: set[str] = set()
+_MAX_TRUNCATED_DIR_FILES = 50_000
+
+
+def _walk_truncated_dir_ts_files(trunc_dir: str) -> set[str]:
+    found: set[str] = set()
+    walked = 0
+    for directory, subdirectories, names in os.walk(trunc_dir):
+        subdirectories[:] = [
+            name
+            for name in subdirectories
+            if name not in _NAME_SEARCH_SKIPPED_DIRS
+            and not os.path.islink(os.path.join(directory, name))
+        ]
+        for name in names:
+            walked += 1
+            if walked > _MAX_TRUNCATED_DIR_FILES:
+                return found
+            if not name.endswith(_TS_JS_EXTENSIONS):
+                continue
+            path = os.path.join(directory, name)
+            if not os.path.islink(path) or _path_is_inside(
+                os.path.realpath(path), trunc_dir
+            ):
+                found.add(path)
+    return found
+
+
+def _truncated_dir_candidates(
+    defs: dict, ts_raw_imports: dict, trunc_dir: str, files=None
+) -> dict[str, str]:
+    by_real: dict[str, str] = {}
+
+    def record(path_str: str) -> None:
+        if not path_str.endswith(_TS_JS_EXTENSIONS):
+            return
+        real = os.path.realpath(path_str)
+        if real not in by_real and _path_is_inside(real, trunc_dir):
+            by_real[real] = path_str
+
+    for defn in defs.values():
+        record(str(defn.filename))
+    for path in ts_raw_imports:
+        record(str(path))
+    if files is not None:
+        for path in files:
+            record(str(path))
+    else:
+        for path in _walk_truncated_dir_ts_files(trunc_dir):
+            record(path)
+    return by_real
+
+
+def _index_truncated_dir_exports(
+    defs: dict, ts_raw_imports: dict, trunc_dir: str, files=None
+):
+    candidates_by_real = _truncated_dir_candidates(defs, ts_raw_imports, trunc_dir, files)
     all_exported: list = []
     by_name: dict[str, list] = defaultdict(list)
     defaults: list = []
     for defn in defs.values():
+        if defn.type == "import" or not defn.is_exported:
+            continue
         filename = str(defn.filename)
         if not filename.endswith(_TS_JS_EXTENSIONS):
             continue
-        if not _path_is_inside(os.path.realpath(filename), trunc_dir):
-            continue
-        candidates.add(filename)
-        if defn.type == "import" or not defn.is_exported:
+        if os.path.realpath(filename) not in candidates_by_real:
             continue
         all_exported.append(defn)
         by_name[defn.simple_name].append(defn)
         if _has_default_export(defn):
             defaults.append(defn)
-    for path in ts_raw_imports:
-        path_str = str(path)
-        if path_str.endswith(_TS_JS_EXTENSIONS) and _path_is_inside(
-            os.path.realpath(path_str), trunc_dir
-        ):
-            candidates.add(path_str)
-    return candidates, all_exported, by_name, defaults
+    return candidates_by_real, all_exported, by_name, defaults
 
 
 def _credit_defs_for_truncated_alias(target_defs, consumed_exports, extra_name=None):
@@ -453,12 +500,12 @@ def _is_consume_all_imp(imp: dict) -> bool:
 
 
 def _credit_truncated_alias_imp(imp, index, consumed_exports, wildcard_edges) -> None:
-    candidates, all_exported, by_name, defaults = index
+    candidates_by_real, all_exported, by_name, defaults = index
     if _is_consume_all_imp(imp):
         _credit_defs_for_truncated_alias(all_exported, consumed_exports)
         return
     default_import = imp.get("default_import")
-    wildcard_candidates = [c for c in candidates if c in wildcard_edges]
+    wildcard_candidates = [c for c in candidates_by_real.values() if c in wildcard_edges]
     for name in imp.get("names", ()):
         actual = name.split(" as ")[0].strip() if " as " in name else name
         if actual == "default" or name == default_import:
@@ -475,17 +522,23 @@ def _apply_truncated_bundler_alias_demand(
     consumed_exports,
     wildcard_edges,
     importers_of,
+    *,
+    files=None,
 ) -> None:
     by_dir = _truncated_alias_unresolved_by_dir(ts_raw_imports, monorepo_resolver)
     if not by_dir:
         return
     for trunc_dir, items in by_dir.items():
-        index = _index_truncated_dir_exports(defs, ts_raw_imports, trunc_dir)
-        candidates = index[0]
-        for importer_str, imp in items:
-            for candidate in candidates:
-                if candidate != importer_str:
+        index = _index_truncated_dir_exports(defs, ts_raw_imports, trunc_dir, files)
+        candidates_by_real = index[0]
+        unique_importers = {
+            os.path.realpath(importer_str): importer_str for importer_str, _ in items
+        }
+        for real_imp, importer_str in unique_importers.items():
+            for real_cand, candidate in candidates_by_real.items():
+                if real_cand != real_imp:
                     importers_of[candidate].add(importer_str)
+        for _, imp in items:
             _credit_truncated_alias_imp(imp, index, consumed_exports, wildcard_edges)
     _resolve_wildcard_consumed(consumed_exports, wildcard_edges, defs)
     _resolve_reexport_aliases(consumed_exports, ts_raw_imports, defs, monorepo_resolver)
@@ -525,6 +578,7 @@ def build_ts_import_graph(
     reexport_context=None,
     discarded_reexport_refs=None,
     framework_reexport_reads=None,
+    files=None,
 ):
     """Build module demand, optionally without changing symbol references.
 
@@ -555,7 +609,7 @@ def build_ts_import_graph(
                 ts_raw_imports, defs, monorepo_resolver, framework_reexport_reads
             )
         _apply_truncated_bundler_alias_demand(
-            ts_raw_imports, defs, monorepo_resolver, *result
+            ts_raw_imports, defs, monorepo_resolver, *result, files=files
         )
         return result
 
@@ -1213,15 +1267,31 @@ def _is_excluded_path(path_str: str, exclude_folders, root_path: Path | None) ->
     return should_exclude_path(path.resolve(), root_path, exclude_folders)
 
 
-def _read_json_file(path: str) -> dict:
+def _decode_json_bytes(raw: bytes) -> str:
+    if raw.startswith(b"\xff\xfe\x00\x00"):
+        return raw[4:].decode("utf-32-le")
+    if raw.startswith(b"\x00\x00\xfe\xff"):
+        return raw[4:].decode("utf-32-be")
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be")
+    if raw.startswith(b"\xff\xfe"):
+        return raw[2:].decode("utf-16-le")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw[3:].decode("utf-8")
+    return raw.decode("utf-8")
+
+
+def _read_json_value(path: str):
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            return data
-    except (json.JSONDecodeError, OSError):
-        pass
-    return {}
+        text = _decode_json_bytes(Path(path).read_bytes())
+        return json.loads(text)
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        return None
+
+
+def _read_json_file(path: str) -> dict:
+    data = _read_json_value(path)
+    return data if isinstance(data, dict) else {}
 
 
 def _entry_parser_for_path(path: str) -> Parser | None:
@@ -2512,10 +2582,7 @@ def _discover_vitest_json_entries(
     ctx: _VitestWalkCtx,
     depth: int,
 ) -> set[str]:
-    try:
-        raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return set()
+    raw = _read_json_value(config_path)
     if isinstance(raw, dict):
         return _discover_vitest_dict_entries(raw, default_base_dir, ts_files, ctx, depth)
     if not isinstance(raw, list):

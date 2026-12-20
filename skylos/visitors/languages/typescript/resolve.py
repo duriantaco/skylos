@@ -114,6 +114,50 @@ def _tsconfig_in_dir(directory: str) -> str | None:
     return None
 
 
+def _resolve_in_node_modules_dir(
+    nm_dir: str, pkg_parts: list[str], subpath: str, extends: str
+) -> tuple[str | None, bool]:
+    from .workspace_extends import resolve_tsconfig_in_package_dir_with_status
+
+    pkg_dir = os.path.join(nm_dir, *pkg_parts)
+    if os.path.isdir(pkg_dir):
+        return resolve_tsconfig_in_package_dir_with_status(
+            os.path.realpath(pkg_dir), subpath
+        )
+    if subpath:
+        return None, False
+    direct = os.path.join(nm_dir, extends)
+    for candidate in (direct, direct + ".json"):
+        if os.path.isfile(candidate):
+            return candidate, True
+    return None, False
+
+
+def _resolve_node_modules_extends(tsconfig_dir: str, extends: str) -> str | None:
+    from .workspace_extends import (
+        _split_package_specifier,
+        resolve_workspace_tsconfig_extends,
+    )
+
+    parsed = _split_package_specifier(extends)
+    if parsed is None:
+        return None
+    pkg_name, subpath = parsed
+    pkg_parts = pkg_name.split("/")
+    current = os.path.realpath(tsconfig_dir)
+    while True:
+        resolved, handled = _resolve_in_node_modules_dir(
+            os.path.join(current, "node_modules"), pkg_parts, subpath, extends
+        )
+        if resolved is not None or handled:
+            return resolved
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return resolve_workspace_tsconfig_extends(tsconfig_dir, extends)
+
+
 def _resolve_extends_path(tsconfig_dir: str, extends: str) -> str | None:
     if not extends:
         return None
@@ -141,36 +185,7 @@ def _resolve_extends_path(tsconfig_dir: str, extends: str) -> str | None:
             return candidate
 
     if not os.path.isabs(extends) and not extends.startswith("."):
-        current = os.path.realpath(tsconfig_dir)
-        while True:
-            package_root = os.path.join(current, "node_modules", extends)
-            package_candidates = [package_root, package_root + ".json"]
-
-            if os.path.isdir(package_root):
-                package_candidates.append(os.path.join(package_root, "tsconfig.json"))
-                package_json = _read_json_file(
-                    os.path.join(package_root, "package.json")
-                )
-                package_tsconfig = package_json.get("tsconfig")
-                if isinstance(package_tsconfig, str):
-                    package_candidates.append(
-                        os.path.normpath(os.path.join(package_root, package_tsconfig))
-                    )
-
-            for candidate in package_candidates:
-                if candidate in seen:
-                    continue
-                seen.add(candidate)
-                if os.path.isfile(candidate):
-                    return candidate
-
-            parent = os.path.dirname(current)
-            if parent == current:
-                break
-            current = parent
-        from .workspace_extends import resolve_workspace_tsconfig_extends
-
-        return resolve_workspace_tsconfig_extends(tsconfig_dir, extends)
+        return _resolve_node_modules_extends(tsconfig_dir, extends)
     return None
 
 
@@ -847,7 +862,7 @@ def _read_json_file(path: str) -> dict:
         info = os.stat(path)
         stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         return _read_json_snapshot(path, stamp)
-    except (OSError, UnicodeError, ValueError):
+    except (OSError, UnicodeError, ValueError, RecursionError):
         return {}
 
 
@@ -858,7 +873,7 @@ def _read_json_snapshot(path: str, stamp: tuple[int, ...]) -> dict:
             data = json.load(f)
         if isinstance(data, dict):
             return data
-    except (OSError, UnicodeError, ValueError):
+    except (OSError, UnicodeError, ValueError, RecursionError):
         pass
     return {}
 

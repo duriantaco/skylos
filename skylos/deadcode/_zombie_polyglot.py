@@ -215,7 +215,7 @@ def ts_library_profile(root: Path) -> tuple[bool, set[str]]:
         return False, set()
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return False, set()
     if not isinstance(data, dict):
         return False, set()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from skylos.core.grep_verify_common import (
@@ -78,6 +78,9 @@ class _TsFileAstInfo:
     import_reexport_spans: tuple[_Span, ...]
     module_bindings: frozenset[str]
     shadowed_ident_spans: dict[str, tuple[_Span, ...]]
+    decl_bindings: frozenset[str] = frozenset()
+    import_sources: dict[str, tuple[tuple[str, str], ...]] = field(default_factory=dict)
+    default_export_names: frozenset[str] = frozenset()
 
 
 class _TsFileAstIndex:
@@ -116,43 +119,6 @@ class _TsFileAstIndex:
             if child.type == "identifier":
                 return node_text(source, child)
         return ""
-
-    @staticmethod
-    def _named_import_names(named_imports, source: bytes) -> set[str]:
-        from skylos.core.js_ast import node_text
-
-        names: set[str] = set()
-        for spec in named_imports.named_children:
-            if spec.type == "import_specifier":
-                local = spec.child_by_field_name("alias") or spec.child_by_field_name("name")
-                if local is not None:
-                    names.add(node_text(source, local))
-        return names
-
-    @classmethod
-    def _import_clause_names(cls, clause, source: bytes) -> set[str]:
-        from skylos.core.js_ast import node_text
-
-        names: set[str] = set()
-        for part in clause.named_children:
-            if part.type == "identifier":
-                names.add(node_text(source, part))
-            elif part.type == "namespace_import":
-                names.add(cls._first_ident_name(part, source))
-            elif part.type == "named_imports":
-                names.update(cls._named_import_names(part, source))
-        return names
-
-    @classmethod
-    def _import_bindings(cls, stmt, source: bytes) -> set[str]:
-        names: set[str] = set()
-        for child in stmt.named_children:
-            if child.type == "import_require_clause":
-                names.add(cls._first_ident_name(child, source))
-            elif child.type == "import_clause":
-                names.update(cls._import_clause_names(child, source))
-        names.discard("")
-        return names
 
     @classmethod
     def _declarator_names(cls, decl_stmt, source: bytes) -> set[str]:
@@ -211,11 +177,13 @@ class _TsFileAstIndex:
         return names
 
     @classmethod
-    def _collect_module_bindings(cls, root_node, source: bytes) -> frozenset[str]:
+    def _collect_decl_bindings(cls, root_node, source: bytes) -> frozenset[str]:
         names: set[str] = set()
         for child in root_node.named_children:
             if child.type == "import_statement":
-                names.update(cls._import_bindings(child, source))
+                for part in child.named_children:
+                    if part.type == "import_require_clause":
+                        names.add(cls._first_ident_name(part, source))
             else:
                 names.update(cls._decl_bindings(child, source))
         names.update(cls._hoisted_var_names(root_node, source))
@@ -390,13 +358,23 @@ class _TsFileAstIndex:
                 dead_spans.append(cls._node_span(dead))
             cls._push_shadow_children(stack, curr, shadowed, source, dead_id)
 
+        from skylos.core.grep_verify_ts_imports import (
+            collect_default_export_names,
+            collect_import_sources,
+        )
+
+        decl_bindings = cls._collect_decl_bindings(root_node, source)
+        import_sources = collect_import_sources(root_node, source)
         return _TsFileAstInfo(
             dead_spans=tuple(dead_spans),
             comment_spans=tuple(comment_spans),
             noncode_spans=tuple(noncode_spans),
             import_reexport_spans=cls._collect_import_reexport_spans(root_node),
-            module_bindings=cls._collect_module_bindings(root_node, source),
+            module_bindings=decl_bindings | frozenset(import_sources),
             shadowed_ident_spans={k: tuple(v) for k, v in shadowed_by_name.items()},
+            decl_bindings=decl_bindings,
+            import_sources=import_sources,
+            default_export_names=collect_default_export_names(root_node, source),
         )
 
     @classmethod
@@ -496,7 +474,16 @@ class _TsFileAstIndex:
         if not is_ts_js_module_file(evidence_path):
             return False
         info = cls.get(evidence_path)
-        return info is not None and simple_name in info.module_bindings
+        if info is None or simple_name not in info.module_bindings:
+            return False
+        if simple_name in info.decl_bindings:
+            return True
+        from skylos.core.grep_verify_ts_imports import imports_finding_symbol
+
+        sources = info.import_sources or {}
+        return not imports_finding_symbol(
+            evidence_path, simple_name, sources.get(simple_name, ()), finding_file
+        )
 
 
 def ts_evidence_outside_dead_branch(grep_line: str, simple_name: str) -> bool:

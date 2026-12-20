@@ -44,7 +44,6 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from skylos.core.js_ast import is_type_only, iter_import_clause_bindings
 from skylos.core.safe_cache_io import read_project_text_no_symlink
 
 from .conventions import (
@@ -608,245 +607,12 @@ def _file_stamp(path: str) -> tuple[int, ...] | None:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _node_text(source: bytes, node) -> str:
-    return source[node.start_byte : node.end_byte].decode("utf-8", "replace")
-
-
-def _collect_binding_names(source: bytes, pattern, names: set[str]) -> None:
-    pending = [pattern]
-    while pending:
-        node = pending.pop()
-        if node is None:
-            continue
-        if node.type in {"identifier", "shorthand_property_identifier_pattern"}:
-            names.add(_node_text(source, node))
-        elif node.type == "pair_pattern":
-            pending.append(node.child_by_field_name("value"))
-        elif node.type in {"assignment_pattern", "object_assignment_pattern"}:
-            pending.append(node.child_by_field_name("left"))
-        elif node.type in {"object_pattern", "array_pattern", "rest_pattern"}:
-            pending.extend(node.named_children)
-
-
-_VALUE_DECL_TYPES = frozenset(
-    {
-        "function_declaration",
-        "generator_function_declaration",
-        "class_declaration",
-        "abstract_class_declaration",
-        "enum_declaration",
-        "internal_module",
-        "module",
-    }
-)
-
-
-def _collect_decl_export_names(source: bytes, declaration, names: set[str]) -> None:
-    if declaration.type in {"lexical_declaration", "variable_declaration"}:
-        for decl in declaration.named_children:
-            if decl.type == "variable_declarator":
-                _collect_binding_names(source, decl.child_by_field_name("name"), names)
-    elif declaration.type in _VALUE_DECL_TYPES:
-        name_node = declaration.child_by_field_name("name")
-        if name_node is not None:
-            names.add(_node_text(source, name_node))
-
-
-_TYPE_ONLY_DECL_TYPES = frozenset({"type_alias_declaration", "interface_declaration"})
-
-
-def _record_top_level_import_kinds(
-    source: bytes, stmt, local_values: set[str], local_types: set[str]
-) -> None:
-    stmt_type_only = is_type_only(stmt)
-    for clause in stmt.named_children:
-        if clause.type == "import_clause":
-            for binding in iter_import_clause_bindings(source, clause):
-                target = local_types if stmt_type_only or binding.type_only else local_values
-                target.add(binding.local)
-        elif clause.type == "import_require_clause":
-            ident = next((c for c in clause.named_children if c.type == "identifier"), None)
-            if ident is not None:
-                local_values.add(_node_text(source, ident))
-
-
-def _record_top_level_decl_kinds(
-    source: bytes, decl, local_values: set[str], local_types: set[str]
-) -> None:
-    if decl.type == "ambient_declaration":
-        for child in decl.named_children:
-            _record_top_level_decl_kinds(source, child, local_values, local_types)
-        return
-    if decl.type in _TYPE_ONLY_DECL_TYPES:
-        name_node = decl.child_by_field_name("name")
-        if name_node is not None:
-            local_types.add(_node_text(source, name_node))
-        return
-    _collect_decl_export_names(source, decl, local_values)
-
-
-def _collect_type_only_local_names(source: bytes, root) -> frozenset[str]:
-    local_values: set[str] = set()
-    local_types: set[str] = set()
-    for stmt in root.named_children:
-        if stmt.type == "import_statement":
-            _record_top_level_import_kinds(source, stmt, local_values, local_types)
-            continue
-        if stmt.type == "import_alias":
-            name_node = stmt.child_by_field_name("name")
-            if name_node is not None:
-                local_values.add(_node_text(source, name_node))
-            continue
-        decl = stmt.child_by_field_name("declaration") if stmt.type == "export_statement" else stmt
-        if decl is not None:
-            _record_top_level_decl_kinds(source, decl, local_values, local_types)
-    return frozenset(local_types - local_values)
-
-
-def _collect_export_clause_names(
-    source: bytes, clause, names: set[str], type_only_locals: frozenset[str] = frozenset()
-) -> None:
-    for spec in clause.named_children:
-        if spec.type != "export_specifier" or is_type_only(spec):
-            continue
-        local_node = spec.child_by_field_name("name")
-        if local_node is not None and _node_text(source, local_node) in type_only_locals:
-            continue
-        target = spec.child_by_field_name("alias") or local_node
-        if target is not None:
-            names.add(_node_text(source, target))
-
-
-def _collect_namespace_export_name(source: bytes, clause, names: set[str]) -> None:
-    ident = next((c for c in clause.named_children if c.type == "identifier"), None)
-    if ident is not None:
-        names.add(_node_text(source, ident))
-
-
-def _is_type_only_export_stmt(source: bytes, stmt) -> bool:
-    if is_type_only(stmt):
-        return True
-    if (
-        len(stmt.children) >= 2
-        and stmt.children[0].type == "export"
-        and stmt.children[1].type in {"*", "namespace_export"}
-    ):
-        gap = source[stmt.children[0].end_byte : stmt.children[1].start_byte].strip()
-        if gap == b"type":
-            return True
-    return False
-
-
-def _collect_export_clause_or_ns(
-    source: bytes, stmt, names: set[str], type_only_locals: frozenset[str]
-) -> bool:
-    local_filter = (
-        type_only_locals if stmt.child_by_field_name("source") is None else frozenset()
-    )
-    for child in stmt.named_children:
-        if child.type == "export_clause":
-            _collect_export_clause_names(source, child, names, local_filter)
-            return True
-        if child.type == "namespace_export":
-            _collect_namespace_export_name(source, child, names)
-            return True
-    return False
-
-
-def _is_type_only_default_export(
-    source: bytes, stmt, type_only_locals: frozenset[str]
-) -> bool:
-    val = stmt.child_by_field_name("value") or stmt.child_by_field_name("declaration")
-    if val is None:
-        return False
-    if val.type in _TYPE_ONLY_DECL_TYPES:
-        return True
-    return val.type == "identifier" and _node_text(source, val) in type_only_locals
-
-
-def _collect_export_stmt_names(
-    source: bytes,
-    stmt,
-    names: set[str],
-    type_only_locals: frozenset[str] = frozenset(),
-) -> bool:
-    if _is_type_only_export_stmt(source, stmt):
-        return False
-    if any(child.type == "default" for child in stmt.children):
-        if not _is_type_only_default_export(source, stmt, type_only_locals):
-            names.add("default")
-        return False
-    declaration = stmt.child_by_field_name("declaration")
-    if declaration is not None:
-        _collect_decl_export_names(source, declaration, names)
-        return False
-    if _collect_export_clause_or_ns(source, stmt, names, type_only_locals):
-        return False
-    return stmt.child_by_field_name("source") is not None and any(
-        child.type == "*" for child in stmt.children
-    )
-
-
-def _collect_cjs_object_keys(source: bytes, obj_node, names: set[str]) -> None:
-    if obj_node is None or obj_node.type != "object":
-        return
-    for child in obj_node.named_children:
-        if child.type == "shorthand_property_identifier":
-            names.add(_node_text(source, child))
-        elif child.type == "pair":
-            key = child.child_by_field_name("key")
-            if key is not None:
-                names.add(_node_text(source, key).strip("'\""))
-
-
-def _collect_cjs_prop_export(left_text: str, names: set[str]) -> None:
-    for prefix in ("exports.", "module.exports."):
-        if left_text.startswith(prefix):
-            prop = left_text[len(prefix) :]
-            if prop and "." not in prop:
-                names.add(prop)
-            return
-
-
-def _collect_cjs_export_names(source: bytes, stmt, names: set[str]) -> None:
-    expr = stmt.named_children[0] if stmt.named_children else None
-    if expr is None or expr.type != "assignment_expression":
-        return
-    left = expr.child_by_field_name("left")
-    if left is None or left.type != "member_expression":
-        return
-    left_text = _node_text(source, left).replace(" ", "")
-    if left_text == "module.exports":
-        _collect_cjs_object_keys(source, expr.child_by_field_name("right"), names)
-        return
-    _collect_cjs_prop_export(left_text, names)
-
-
-@lru_cache(maxsize=4096)
-def _exported_value_names(
-    path: str, _stamp: tuple[int, ...]
-) -> frozenset[str] | None:
-    from .analysis import _load_entry_config_ast
-
-    source, root = _load_entry_config_ast(path)
-    if source is None or root is None:
-        return frozenset()
-    names: set[str] = set()
-    type_only_locals = _collect_type_only_local_names(source, root)
-    for stmt in root.named_children:
-        if stmt.type == "export_statement":
-            if _collect_export_stmt_names(source, stmt, names, type_only_locals):
-                return None
-        elif stmt.type == "expression_statement":
-            _collect_cjs_export_names(source, stmt, names)
-    return frozenset(names)
-
-
 def _file_exports_any(path: str, required: frozenset[str]) -> bool:
-    stamp = _file_stamp(path)
-    if stamp is None:
+    if _file_stamp(path) is None:
         return False
-    exported = _exported_value_names(path, stamp)
+    from .ts_value_exports import exported_value_names_for_file
+
+    exported = exported_value_names_for_file(path)
     return exported is None or bool(exported & required)
 
 
@@ -1073,6 +839,9 @@ def coverage_counts() -> dict[str, int]:
 
 
 def clear_caches() -> None:
+    from .ts_value_exports import clear_value_export_caches
+
+    clear_value_export_caches()
     for function in (
         load_table,
         plugin_named,
@@ -1085,7 +854,6 @@ def clear_caches() -> None:
         config_file_names,
         _config_globs,
         text_fixture_directories,
-        _exported_value_names,
         _plugin_entry_cached,
     ):
         function.cache_clear()

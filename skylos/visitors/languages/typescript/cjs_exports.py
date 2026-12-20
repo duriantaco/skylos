@@ -72,8 +72,15 @@ def _find_existing_class_def(core, class_name: str, span: tuple[int, int]):
     return None
 
 
+def _mark_default_export_factor(core, local_name: str) -> None:
+    for defn in core._top_level_defs.get(local_name, ()):
+        if defn.type in {"function", "class", "variable"}:
+            if "default_export" not in defn.confidence_factors:
+                defn.confidence_factors.append("default_export")
+
+
 def _register_cjs_exported_class(
-    core, class_node, statement, *, exported_name: str
+    core, class_node, statement, *, exported_name: str, from_default_object: bool = False
 ) -> None:
     name_node = class_node.child_by_field_name("name")
     if name_node is None:
@@ -98,18 +105,29 @@ def _register_cjs_exported_class(
         existing.exported_names.add(exported_name)
     if exported_name == "default":
         core._default_exported_names.add(class_name)
+    elif from_default_object:
+        _mark_default_export_factor(core, class_name)
 
 
 def _apply_cjs_ident_export(
-    core, ident_node, statement, *, exported_name: str, import_bindings: set[str]
+    core,
+    ident_node,
+    statement,
+    *,
+    exported_name: str,
+    import_bindings: set[str],
+    from_default_object: bool = False,
 ) -> None:
     local_name = core._get_text(ident_node)
     if local_name not in core._top_level_defs or local_name in import_bindings:
         return
     core._mark_local_exported(local_name, statement, exported_name=exported_name)
-    core._suppressed_export_ref_ids.add(ident_node.id)
+    if exported_name in {local_name, "default"}:
+        core._suppressed_export_ref_ids.add(ident_node.id)
     if exported_name == "default":
         core._default_exported_names.add(local_name)
+    elif from_default_object:
+        _mark_default_export_factor(core, local_name)
 
 
 def _apply_cjs_object_pair(
@@ -130,10 +148,21 @@ def _apply_cjs_object_pair(
         return
     if val_node.type == "identifier":
         _apply_cjs_ident_export(
-            core, val_node, statement, exported_name=prop_name, import_bindings=import_bindings
+            core,
+            val_node,
+            statement,
+            exported_name=prop_name,
+            import_bindings=import_bindings,
+            from_default_object=True,
         )
     elif val_node.type == "class":
-        _register_cjs_exported_class(core, val_node, statement, exported_name=prop_name)
+        _register_cjs_exported_class(
+            core,
+            val_node,
+            statement,
+            exported_name=prop_name,
+            from_default_object=True,
+        )
 
 
 def _apply_cjs_object_export(
@@ -147,6 +176,7 @@ def _apply_cjs_object_export(
                 statement,
                 exported_name=core._get_text(child),
                 import_bindings=import_bindings,
+                from_default_object=True,
             )
         elif child.type == "pair":
             _apply_cjs_object_pair(core, child, statement, import_bindings)

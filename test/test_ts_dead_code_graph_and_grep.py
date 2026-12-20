@@ -131,6 +131,23 @@ def test_ts_private_method_identity_receivers_and_dead_branches(tmp_path: Path):
             "export { Wallet as Purse };\n"
         ),
     )
+    _w(
+        tmp_path,
+        "src/wallet_barrel.ts",
+        'import { Purse as W } from "./wallet";\nexport default W;\n',
+    )
+    _w(
+        tmp_path,
+        "src/local_sub.ts",
+        (
+            "class LocalBase {\n"
+            "  private charge() { return 4; }\n"
+            "  private bonus = 5;\n"
+            "  private unusedBase() { return 0; }\n"
+            "}\n"
+            "export class ExportedSub extends LocalBase {}\n"
+        ),
+    )
     _w(tmp_path, "src/same_a.ts", "export class Same { private ping() { return 1; } }\n")
     _w(tmp_path, "src/same_b.ts", "export class Same { private ping() { return 2; } }\n")
     _w(tmp_path, "src/other.ts", "export function callProp(obj: { deadSecret: () => number }) { return obj.deadSecret(); }\n")
@@ -140,17 +157,20 @@ def test_ts_private_method_identity_receivers_and_dead_branches(tmp_path: Path):
         'import { Service, Calc, Helper, Solo, Alias, SubBase, SubChild, Unrel, otherScope, runPub } from "./service";\n'
         'import { Reassign } from "./reassign";\n'
         'import AliasBox from "./defbox";\n'
-        'import { Purse as Bag } from "./wallet";\n'
+        'import Bag from "./wallet_barrel";\n'
+        'import { ExportedSub } from "./local_sub";\n'
         'import { Same as SameA } from "./same_a";\n'
         'import { Same as SameB } from "./same_b";\n'
         'import { callProp } from "./other";\n'
         "const db = new AliasBox();\n"
         "const bag = new Bag();\n"
+        "const esub = new ExportedSub();\n"
         "const sa = new SameA();\n"
         "const sb = new SameB();\n"
         "console.log(new Service().run(), new Calc().run(), new Helper().square(), new Solo().run(), "
         "new Alias().run(), new SubBase().run(new SubChild()), new Unrel().run(), otherScope(), "
-        "new Reassign().run(), db['pick']() + db['val'], bag['debit']() + bag['amount'], sa['ping'](), sb, runPub(), callProp({ deadSecret: () => 0 }));\n",
+        "new Reassign().run(), db['pick']() + db['val'], bag['debit']() + bag['amount'], "
+        "esub['charge']() + esub['bonus'], sa['ping'](), sb, runPub(), callProp({ deadSecret: () => 0 }));\n",
     )
     res = _scan(tmp_path, conf=0)
     fns = _names(res, "unused_functions")
@@ -162,6 +182,7 @@ def test_ts_private_method_identity_receivers_and_dead_branches(tmp_path: Path):
         "Reassign.spare",
         "DefBox.spare",
         "Wallet.idle",
+        "LocalBase.unusedBase",
         "PubControl.deadPub",
     } <= set(fns)
     assert not {
@@ -172,8 +193,9 @@ def test_ts_private_method_identity_receivers_and_dead_branches(tmp_path: Path):
         "Reassign.square",
         "DefBox.pick",
         "Wallet.debit",
+        "LocalBase.charge",
     } & _all_dead(res)
-    assert not {"SubBase.#val", "Reassign.val", "DefBox.val", "Wallet.amount"} & _all_dead(res)
+    assert not {"SubBase.#val", "Reassign.val", "DefBox.val", "Wallet.amount", "LocalBase.bonus"} & _all_dead(res)
     assert _find_item(res, "unused_functions", "Same.ping", "same_a.ts") is None
     same_b_dead = _find_item(res, "unused_functions", "Same.ping", "same_b.ts")
     assert same_b_dead is not None and same_b_dead["confidence"] == 100
@@ -285,6 +307,10 @@ def test_demoted_class_methods_and_computed_calls_on_escaping_instances(tmp_path
         ("alias_chain", 'function use(k: "inc") { const o = make(); const f = o[k]; const g = f; return g(); }\nconsole.log(use("inc"), runOther());\n'),
         ("map_cb", 'function use(k: "inc") { const o = make(); return [1].map(o[k]); }\nconsole.log(use("inc"), runOther());\n'),
         ("ternary_cb", 'function use(k: "inc") { const o = make(); return [1].map(true ? o[k] : () => 0); }\nconsole.log(use("inc"), runOther());\n'),
+        ("array_box", 'function use(k: "inc") { const o = make(); return [o[k]].map(f => f()); }\nconsole.log(use("inc"), runOther());\n'),
+        ("obj_box", 'function use(k: "inc") { const o = make(); const table = { f: o[k] }; return table.f(); }\nconsole.log(use("inc"), runOther());\n'),
+        ("bracket_call", 'function use(k: "inc") { const o = make(); return o[k]["call"](o); }\nconsole.log(use("inc"), runOther());\n'),
+        ("param_default", 'function use(k: "inc") { const o = make(); function invoke(f = o[k]) { return f(); } return invoke(); }\nconsole.log(use("inc"), runOther());\n'),
     ):
         proj = tmp_path / f"dyn_{label}"
         _w(proj, "package.json", {"name": f"dyn-{label}", "private": True, "main": "./src/index.ts"})
@@ -408,12 +434,10 @@ def test_grep_ts_js_extensions_tsx_cache_and_cts_zombies(tmp_path: Path):
         (
             "export function Widget() { return null; }\n"
             "export function LiveWidget() { return null; }\n"
-            "\n\n"
             'export const doc = "<Widget />";\n'
-            "export const App = () => <div>{/* <Widget /> */}<LiveWidget /></div>;\n"
         ),
     )
-    _w(
+    notes = _w(
         tmp_path,
         "src/notes.tsx",
         'import { LiveWidget } from "./w";\nexport const doc2 = "<Widget />";\nexport const Page = () => <div>{/* <Widget /> */}<LiveWidget /></div>;\n',
@@ -427,6 +451,7 @@ def test_grep_ts_js_extensions_tsx_cache_and_cts_zombies(tmp_path: Path):
         str(tmp_path),
     )
     assert "ts_jsx_usage" in live_hits and "ts_imports" in live_hits
+    assert any(Path(line.split(":", 1)[0]).resolve() == notes.resolve() for line in live_hits["ts_jsx_usage"])
 
     croot = tmp_path / "cache_case"
     ca = _w(croot, "a.js", "function boot() { return 1; }\n")
@@ -470,5 +495,12 @@ def test_grep_ts_js_extensions_tsx_cache_and_cts_zombies(tmp_path: Path):
     utf16_py = tmp_path / "utf16_aux"
     _w(utf16_py, "a.py", "def unused_py():\n    return 42\n")
     (utf16_py / "tsconfig.other.json").write_bytes("{}".encode("utf-16"))
+    _w(utf16_py, "tsconfig.big.json", '{"x":' + "1" * 4301 + "}")
     utf16_res = _scan(utf16_py, conf=0, grep_verify=True)
     assert "a.unused_py" in _names(utf16_res, "unused_functions")
+
+    utf16_ts = tmp_path / "utf16_ts_pkg"
+    _w(utf16_ts, "a.ts", "function unusedTs() { return 42; }\n")
+    (utf16_ts / "package.json").write_bytes("{}".encode("utf-16"))
+    utf16_ts_res = _scan(utf16_ts, conf=0, grep_verify=True)
+    assert "unusedTs" in _all_names(utf16_ts_res, "unused_functions")
