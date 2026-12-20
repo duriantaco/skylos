@@ -12,10 +12,12 @@ from skylos.core.js_ast import (
 
 from .esbuild_scope_helpers import (
     _NODE_MODULE_SPECS,
+    _decode_ident,
+    _ident,
     _str_val,
     _text,
 )
-from .esbuild_static import _unwrap
+from .esbuild_static import _unwrap, decode_js_ident
 
 _DEFINED_PROP = object()
 _MAX_PATTERN_STEPS = 256
@@ -62,7 +64,7 @@ class _PatternMatchCtx:
         if sub_pat is None or val_expr is None:
             return
         if sub_pat.type in {"identifier", "shorthand_property_identifier_pattern"}:
-            self.pairs.append((_text(self.source, sub_pat), val_expr))
+            self.pairs.append((_ident(self.source, sub_pat), val_expr))
         elif sub_pat.type in {"object_pattern", "array_pattern"} and depth < 16:
             self.work.append((sub_pat, val_expr, depth + 1))
 
@@ -131,10 +133,11 @@ def _record_module_clause_bindings(
     for binding in iter_import_clause_bindings(source, clause):
         if binding.type_only:
             continue
+        local = _decode_ident(binding.local)
         if binding.kind in {"namespace", "default"}:
-            namespaces.add(binding.local)
-        elif binding.kind == "named" and binding.imported == "createRequire":
-            direct.add(binding.local)
+            namespaces.add(local)
+        elif binding.kind == "named" and decode_js_ident(binding.imported) == "createRequire":
+            direct.add(local)
 
 
 def module_create_require_imports(source: bytes, root_node) -> tuple[set[str], set[str]]:
@@ -182,7 +185,7 @@ def _extract_param_parts(source: bytes, param):
         return None, pat, None, True
     if pat is not None and pat.type == "this":
         return "__ts_this__", pat, None, False
-    name = _text(source, pat) if pat is not None and pat.type == "identifier" else None
+    name = _ident(source, pat) if pat is not None and pat.type == "identifier" else None
     return name, pat, default, False
 
 
@@ -190,7 +193,7 @@ def function_params_info(source: bytes, fn_node) -> list[tuple[str | None, objec
     """Return ``(name, pattern, default_expr)`` for positional parameters of ``fn_node``."""
     single = fn_node.child_by_field_name("parameter")
     if single is not None:
-        return [(_text(source, single) if single.type == "identifier" else None, single, None)]
+        return [(_ident(source, single) if single.type == "identifier" else None, single, None)]
     params = fn_node.child_by_field_name("parameters")
     if params is None:
         return []
@@ -211,7 +214,7 @@ def _object_literal_key(source: bytes, key_node) -> str | None:
     if key_node is None:
         return None
     if key_node.type in {"property_identifier", "identifier"}:
-        return _text(source, key_node)
+        return decode_js_ident(_text(source, key_node))
     if key_node.type == "computed_property_name":
         inner = next((c for c in key_node.named_children if c.type != "comment"), None)
         return _str_val(source, inner, reject_escapes=True)
@@ -227,7 +230,11 @@ def _record_obj_literal_child(source: bytes, child, props: dict[str, object]) ->
         props[key] = child.child_by_field_name("value")
         return False
     if child.type == "shorthand_property_identifier":
-        props[_text(source, child)] = child
+        key = decode_js_ident(_text(source, child))
+        if key is None:
+            props.clear()
+            return True
+        props[key] = child
         return False
     if child.type == "method_definition":
         key = _object_literal_key(source, child.child_by_field_name("name"))
@@ -275,7 +282,7 @@ def _array_literal_elems(arr_node) -> tuple[dict[int, object], int | None]:
 def _object_pattern_entry(source: bytes, child):
     if child.type == "object_assignment_pattern":
         left = child.child_by_field_name("left")
-        key = _text(source, left) if left and left.type in {"shorthand_property_identifier_pattern", "identifier"} else None
+        key = decode_js_ident(_text(source, left)) if left and left.type in {"shorthand_property_identifier_pattern", "identifier"} else None
         return key, left, child.child_by_field_name("right")
     if child.type == "pair_pattern":
         key = _object_literal_key(source, child.child_by_field_name("key"))
@@ -284,7 +291,7 @@ def _object_pattern_entry(source: bytes, child):
             return key, val.child_by_field_name("left"), val.child_by_field_name("right")
         return key, val, None
     if child.type == "shorthand_property_identifier_pattern":
-        return _text(source, child), child, None
+        return decode_js_ident(_text(source, child)), child, None
     return None
 
 
@@ -508,7 +515,7 @@ class _ArgDefinedness:
         return left if left == right else "unknown"
 
     def _ident(self, expr, depth: int) -> str:
-        if _text(self.source, expr) == "undefined" and self.is_unshadowed(expr, "undefined"):
+        if _ident(self.source, expr) == "undefined" and self.is_unshadowed(expr, "undefined"):
             return "undefined"
         if self.resolve_const is None or expr.id in self._seen:
             return "unknown"

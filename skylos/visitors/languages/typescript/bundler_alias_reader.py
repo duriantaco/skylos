@@ -103,9 +103,11 @@ class _ConfigReader(ConfigNames):
         return string_value(self.source, node)
 
     def _identifier(self, node, scope, depth: int) -> str | None:
-        name = self.text(node)
+        name = self.ident_text(node)
         if name in scope:
             return scope[name]
+        if self.is_locally_shadowed(node, name):
+            return None
         value = self.value_of(name)
         if value is not None:
             return self.evaluate(value, {}, depth + 1)
@@ -179,13 +181,14 @@ class _ConfigReader(ConfigNames):
             values = [self.evaluate(item, scope, depth + 1) for item in arguments]
             known = bool(values) and None not in values
             return self._path_result(operation, values) if known else None
-        if self.text(function) == "fileURLToPath" and len(arguments) == 1:
+        if self.is_unshadowed_ident(function, "fileURLToPath") and len(arguments) == 1:
             return self.evaluate(arguments[0], scope, depth + 1)
         return self._helper(function, arguments, scope, depth)
 
     def _path_operation(self, function) -> str | None:
         if function.type == "identifier":
-            return self.path_functions.get(self.text(function))
+            name = self.ident_text(function)
+            return None if self.is_locally_shadowed(function, name) else self.path_functions.get(name)
         if function.type != "member_expression":
             return None
         owner = function.child_by_field_name("object")
@@ -217,7 +220,7 @@ class _ConfigReader(ConfigNames):
 
     def _helper(self, callee, arguments, scope, depth: int) -> str | None:
         """``const r = (dir) => path.join(__dirname, dir)`` applied to a value."""
-        function = self.value_of(self.text(callee))
+        function = self.unshadowed_value_of(callee)
         if function is None or function.type not in _FUNCTIONS:
             return None
         parameters = _parameter_names(self.source, function)
@@ -282,7 +285,11 @@ class _ConfigReader(ConfigNames):
     def _collect_identifier_aliases(
         self, node, depth: int, scope_key: tuple[int, int], cache_key
     ) -> tuple[list[tuple[str, object]], bool]:
-        target = self.value_of(self.text(node))
+        name = self.ident_text(node)
+        if self.is_locally_shadowed(node, name) or name in self.reassigned:
+            self.truncated = True
+            return [], False
+        target = self.value_of(name)
         if target is None:
             return [], True
         return self._run_cached_alias_expansion(

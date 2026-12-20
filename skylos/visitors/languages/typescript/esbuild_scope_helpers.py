@@ -8,7 +8,12 @@ from skylos.core.js_ast import (
     iter_import_clause_bindings,
 )
 
-from .esbuild_static import _unwrap
+from .esbuild_static import (
+    _unwrap,
+    decode_js_ident,
+    decode_js_ident_or_raw as _decode_ident,
+    decoded_ident as _ident,
+)
 
 _BUILD_METHODS = frozenset({"build", "buildSync", "context"})
 _MEMBER_ACCESS = frozenset({"member_expression", "subscript_expression"})
@@ -64,7 +69,7 @@ def _str_val(source: bytes, node, *, reject_escapes: bool = False) -> str | None
 def _prop_name(source: bytes, node) -> str | None:
     if node.type == "member_expression":
         prop = node.child_by_field_name("property")
-        return _text(source, prop) if prop and prop.type == "property_identifier" else None
+        return decode_js_ident(_text(source, prop)) if prop and prop.type == "property_identifier" else None
     if node.type == "subscript_expression":
         return _str_val(source, node.child_by_field_name("index"), reject_escapes=True)
     return None
@@ -74,18 +79,18 @@ def _pattern_methods(source: bytes, pattern, allowed: frozenset[str] = _BUILD_ME
     names: list[str] = []
     for prop in pattern.named_children:
         if prop.type == "shorthand_property_identifier_pattern":
-            ident = _text(source, prop)
+            ident = decode_js_ident(_text(source, prop))
             if ident in allowed:
                 names.append(ident)
         elif prop.type == "pair_pattern":
             key, val = prop.child_by_field_name("key"), prop.child_by_field_name("value")
             key_name = (
-                _text(source, key)
+                decode_js_ident(_text(source, key))
                 if key and key.type in {"property_identifier", "identifier"}
                 else _str_val(source, key, reject_escapes=True)
             )
             if val and val.type == "identifier" and key_name in allowed:
-                names.append(_text(source, val))
+                names.append(_ident(source, val))
     return names
 
 
@@ -107,7 +112,7 @@ def _top_import_names(source: bytes, root) -> set[str]:
         for clause in stmt.named_children:
             if clause.type == "import_clause":
                 names.update(
-                    b.local for b in iter_import_clause_bindings(source, clause) if not b.type_only
+                    _decode_ident(b.local) for b in iter_import_clause_bindings(source, clause) if not b.type_only
                 )
     return names
 
@@ -122,7 +127,7 @@ def _pattern_idents(source: bytes, root_pattern) -> set[str]:
         if node is None:
             continue
         if node.type in {"identifier", "shorthand_property_identifier_pattern"}:
-            names.add(_text(source, node))
+            names.add(_ident(source, node))
         elif node.type in {"required_parameter", "optional_parameter"}:
             pending.append(node.child_by_field_name("pattern"))
         elif field := _PATTERN_FIELD.get(node.type):
@@ -142,7 +147,7 @@ def _stmt_declares_name(source: bytes, stmt, target: str) -> bool:
         )
     if node.type in (*_FUNC_DECLS, "class_declaration"):
         name = node.child_by_field_name("name")
-        return name is not None and _text(source, name) == target
+        return name is not None and _ident(source, name) == target
     return False
 
 
@@ -157,7 +162,7 @@ def _node_shadows_name_in_expr_ancestor(source: bytes, node, target: str) -> boo
     while curr is not None:
         if curr.type in _SELF_NAMED_EXPRS:
             name = curr.child_by_field_name("name")
-            if name is not None and _text(source, name) == target:
+            if name is not None and _ident(source, name) == target:
                 return True
         curr = curr.parent
     return False
@@ -169,7 +174,7 @@ def _ancestor_binds_name(source: bytes, curr, target: str) -> bool:
         return True
     if curr.type in _SELF_NAMED_EXPRS:
         name = curr.child_by_field_name("name")
-        return name is not None and _text(source, name) == target
+        return name is not None and _ident(source, name) == target
     if curr.type == "statement_block":
         return any(_stmt_declares_name(source, stmt, target) for stmt in curr.named_children)
     return False
@@ -191,7 +196,7 @@ def _is_require_esbuild(source: bytes, node) -> bool:
     if node is None or node.type != "call_expression":
         return False
     fn = _unwrap(node.child_by_field_name("function"))
-    if fn is None or fn.type != "identifier" or _text(source, fn) != "require":
+    if fn is None or fn.type != "identifier" or _ident(source, fn) != "require":
         return False
     first = first_call_argument(node.child_by_field_name("arguments"))
     return first is not None and _str_val(source, first) == "esbuild"
@@ -214,10 +219,11 @@ def esbuild_import_bindings(source: bytes, root_node) -> tuple[set[str], set[str
         for binding in iter_import_clause_bindings(source, clause):
             if binding.type_only:
                 continue
+            local = _decode_ident(binding.local)
             if binding.kind in {"namespace", "default"}:
-                namespaces.add(binding.local)
-            elif binding.kind == "named" and binding.imported in _BUILD_METHODS:
-                direct.add(binding.local)
+                namespaces.add(local)
+            elif binding.kind == "named" and decode_js_ident(binding.imported) in _BUILD_METHODS:
+                direct.add(local)
     return direct, namespaces
 
 
@@ -236,7 +242,7 @@ def _duplicate_top_names(source: bytes, root) -> set[str]:
         if node is None:
             continue
         if node.type in {"identifier", "shorthand_property_identifier_pattern"}:
-            name = _text(source, node)
+            name = _ident(source, node)
             dupes.update({name} & seen)
             seen.add(name)
         elif field := _PATTERN_FIELD.get(node.type):
@@ -257,13 +263,13 @@ def _apply_cjs_decl(source: bytes, decl, direct: set[str], namespaces: set[str])
     if name.type != "identifier":
         return
     if _is_require_esbuild(source, val):
-        namespaces.add(_text(source, name))
+        namespaces.add(_ident(source, name))
     elif (
         val.type in _MEMBER_ACCESS
         and _prop_name(source, val) in _BUILD_METHODS
         and _is_require_esbuild(source, val.child_by_field_name("object"))
     ):
-        direct.add(_text(source, name))
+        direct.add(_ident(source, name))
 
 
 def _cjs_bindings(source: bytes, root) -> tuple[set[str], set[str]]:
@@ -298,7 +304,7 @@ def _iterated_call_expr(source: bytes, node, is_unshadowed):
         return (obj, 1) if obj is not None else None
     if obj is None or obj.type != "identifier":
         return None
-    obj_name = _text(source, obj)
+    obj_name = _ident(source, obj)
     if prop in _ITERABLE_CALL_METHODS.get(obj_name, ()) and is_unshadowed(obj, obj_name):
         arg = first_call_argument(node.child_by_field_name("arguments"))
         return (arg, None) if arg is not None else None
@@ -309,7 +315,7 @@ def _iterated_new_expr(source: bytes, node, is_unshadowed):
     ctor = _unwrap(node.child_by_field_name("constructor"))
     if ctor is None or ctor.type != "identifier":
         return None
-    name = _text(source, ctor)
+    name = _ident(source, ctor)
     if name in _ITERABLE_CTORS and is_unshadowed(ctor, name):
         arg = first_call_argument(node.child_by_field_name("arguments"))
         return (arg, None) if arg is not None else None

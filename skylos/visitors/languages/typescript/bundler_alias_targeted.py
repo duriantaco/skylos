@@ -236,7 +236,7 @@ class _TargetedAliasStream:
     def _dispatch_obj_node(self, node, depth: int) -> tuple[dict[str, object], bool, bool]:
         kind = node.type
         if kind == "identifier":
-            target = self.reader.value_of(self.reader.text(node))
+            target = self.reader.unshadowed_value_of(node)
             return ({}, True, False) if target is None else self._eval_obj_node(target, depth + 1)
         if kind == "object":
             return self._eval_obj_literal(node, depth)
@@ -308,7 +308,7 @@ class _TargetedAliasStream:
     def _dispatch_arr_node(self, node, depth: int) -> tuple[list[tuple[str, object]], bool, bool]:
         kind = node.type
         if kind == "identifier":
-            target = self.reader.value_of(self.reader.text(node))
+            target = self.reader.unshadowed_value_of(node)
             return ([], True, False) if target is None else self._eval_arr_node(target, depth + 1)
         if kind == "array":
             return self._eval_arr_literal(node, depth)
@@ -333,7 +333,7 @@ class _TargetedAliasStream:
         if kind == "array":
             return "arr", node
         if kind == "identifier":
-            nxt = self.reader.value_of(self.reader.text(node))
+            nxt = self.reader.unshadowed_value_of(node)
             return ("next", nxt) if nxt is not None else ("opaque", None)
         if kind in _FUNCTIONS:
             nxt = _single_result(node)
@@ -389,8 +389,12 @@ class _TargetedAliasStream:
             if key == "alias":
                 self._stream_container(node.child_by_field_name("value"))
                 return False
-        elif node.type == "shorthand_property_identifier" and self.reader.text(node) == "alias":
-            target = self.reader.value_of("alias")
+        elif node.type == "shorthand_property_identifier" and self.reader.ident_text(node) == "alias":
+            target = (
+                None
+                if self.reader.is_locally_shadowed(node, "alias")
+                else self.reader.value_of("alias")
+            )
             if target is None:
                 self.complete = False
             else:

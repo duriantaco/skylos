@@ -70,6 +70,19 @@ def decode_js_ident(raw: str) -> str | None:
     return "".join(parts)
 
 
+def decode_js_ident_or_raw(raw: str) -> str:
+    """Decode ECMAScript Unicode escapes, falling back to ``raw`` on malformed escapes."""
+    decoded = decode_js_ident(raw)
+    return raw if decoded is None else decoded
+
+
+def decoded_ident(source: bytes, node) -> str:
+    """Decode an identifier AST node's source text via ECMAScript Unicode escape rules."""
+    return decode_js_ident_or_raw(
+        source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+    )
+
+
 def path_dirname(value):
     """Drop the last nonempty component, preserving Node's root spelling."""
     separators = "/" if os.sep == "/" else "/\\"
@@ -209,12 +222,17 @@ class EsbuildStaticOptions:
                     for binding in iter_import_clause_bindings(self.source, clause):
                         if binding.type_only:
                             continue
+                        local = decode_js_ident(binding.local)
+                        imported = decode_js_ident(binding.imported)
+                        if local is None:
+                            self.has_malformed_ident = True
+                            continue
                         if binding.kind in {"default", "namespace"}:
-                            self.namespaces[binding.local] = module
+                            self.namespaces[local] = module
                         elif (
-                            module == "path" and binding.imported in _PATH_METHODS
-                        ) or (module == "url" and binding.imported == "fileURLToPath"):
-                            self.helpers[binding.local] = (module, binding.imported)
+                            module == "path" and imported in _PATH_METHODS
+                        ) or (module == "url" and imported == "fileURLToPath"):
+                            self.helpers[local] = (module, imported)
             if statement.type == "export_statement":
                 statement = statement.child_by_field_name("declaration") or statement
             if statement.type == "lexical_declaration" and any(
@@ -413,7 +431,7 @@ class EsbuildStaticOptions:
         if node is None:
             return None
         if node.type == "identifier":
-            name = self._text(node)
+            name = self._ident_or_raw(node)
             helper = self.helpers.get(name)
             return (
                 helper
@@ -429,9 +447,9 @@ class EsbuildStaticOptions:
         prop = node.child_by_field_name("property")
         if obj is None or obj.type != "identifier" or prop is None:
             return None
-        name = self._text(obj)
+        name = self._ident_or_raw(obj)
         module = self.namespaces.get(name)
-        method = self._text(prop)
+        method = self._ident_or_raw(prop)
         if (
             name in self.unsafe
             or name in local
@@ -448,19 +466,19 @@ class EsbuildStaticOptions:
         if node is None:
             return False
         if node.type == "identifier":
-            name = self._text(node)
+            name = self._ident_or_raw(node)
             return (
                 name in self.direct_builds and self._resolve(node, name)[0] == self.root
             )
         if node.type == "member_expression":
             obj = node.child_by_field_name("object")
-            name = self._text(obj)
+            name = self._ident_or_raw(obj)
             return (
                 obj is not None
                 and obj.type == "identifier"
                 and name in self.namespace_builds
                 and self._resolve(obj, name)[0] == self.root
-                and self._text(node.child_by_field_name("property"))
+                and self._ident_or_raw(node.child_by_field_name("property"))
                 in {"build", "buildSync", "context"}
             )
         return False
@@ -547,7 +565,7 @@ class EsbuildStaticOptions:
                     "subscript_expression",
                 }:
                     method_node = function.child_by_field_name("property")
-                    method = self._text(method_node)
+                    method = self._ident_or_raw(method_node)
                     if (
                         self._root_name(function) == "process"
                         and self._resolve(function, "process")[0] == root
@@ -612,7 +630,7 @@ class EsbuildStaticOptions:
         if target.type == "member_expression":
             prop = target.child_by_field_name("property")
             if prop is not None and prop.type == "property_identifier":
-                return self._text(prop)
+                return self._ident(prop)
             return None
         index = target.child_by_field_name("index")
         if index is not None and index.type == "string":
@@ -632,7 +650,7 @@ class EsbuildStaticOptions:
         obj = target.child_by_field_name("object")
         if obj is None or obj.type != "identifier":
             return False
-        name = self._text(obj)
+        name = self._ident_or_raw(obj)
         if self._resolve(obj, name)[0] != self.root:
             return False
         literal = _unwrap(self.constants.get(name))
@@ -646,13 +664,13 @@ class EsbuildStaticOptions:
             if child.type == "comment":
                 continue
             if child.type == "shorthand_property_identifier":
-                existing.add(self._text(child))
+                existing.add(self._ident_or_raw(child))
             elif child.type == "pair":
                 pair_key = child.child_by_field_name("key")
                 if pair_key is None:
                     return False
                 if pair_key.type in {"property_identifier", "identifier"}:
-                    existing.add(self._text(pair_key))
+                    existing.add(self._ident_or_raw(pair_key))
                 elif pair_key.type == "string":
                     existing.add(self._text(pair_key)[1:-1])
                 else:
@@ -780,7 +798,7 @@ class EsbuildStaticOptions:
                 elif child.type == "pair":
                     key = child.child_by_field_name("key")
                     if key.type in {"property_identifier", "identifier"}:
-                        key = self._text(key)
+                        key = self._ident(key)
                     elif key.type == "string":
                         key = value(key)
                     else:
@@ -819,7 +837,7 @@ class EsbuildStaticOptions:
             if (
                 function is not None
                 and function.type == "member_expression"
-                and self._text(function.child_by_field_name("property")) == "map"
+                and self._ident_or_raw(function.child_by_field_name("property")) == "map"
                 and len(args) == 1
                 and "Array" not in self.unsafe
             ):
@@ -853,7 +871,9 @@ class EsbuildStaticOptions:
                     or any(child.type == "async" for child in arrow.children)
                 ):
                     return UNKNOWN
-                name = self._text(parameter)
+                name = self._ident(parameter)
+                if name is None:
+                    return UNKNOWN
                 return [value(body, {**local, name: item}) for item in items]
         return UNKNOWN
 

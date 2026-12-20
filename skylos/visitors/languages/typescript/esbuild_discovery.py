@@ -19,13 +19,13 @@ from .esbuild_scope_helpers import (
     _NODE_MODULE_SPECS,
     _cjs_bindings,
     _duplicate_top_names,
+    _ident,
     _is_name_shadowed_at,
     _is_require_esbuild,
     _mutated_target,
     _node_shadows_name_in_expr_ancestor,
     _pattern_methods,
     _prop_name,
-    _text,
     _top_declarators,
     _top_import_names,
     _top_level_shadows_name,
@@ -69,13 +69,13 @@ class _ReachableEsbuildStaticOptions(EsbuildStaticOptions):
 
     def evaluate(self, node, *, before=None, local=None, depth=0):
         unwrapped = _unwrap(node)
-        if (
-            unwrapped is not None
-            and unwrapped.type == "identifier"
-            and (local is None or self._text(unwrapped) not in local)
-            and self._resolve(unwrapped, self._text(unwrapped))[0] != self.root
-        ):
-            return UNKNOWN
+        if unwrapped is not None and unwrapped.type == "identifier":
+            name = self._ident(unwrapped)
+            if name is None or (
+                (local is None or name not in local)
+                and self._resolve(unwrapped, name)[0] != self.root
+            ):
+                return UNKNOWN
         return super().evaluate(node, before=before, local=local, depth=depth)
 
 
@@ -126,7 +126,7 @@ class _EsbuildScriptAnalyzer:
     def _is_trusted_require_ident(self, ident_node) -> bool:
         if ident_node is None or ident_node.type != "identifier":
             return False
-        if self.allow_cjs and _text(self.source, ident_node) == "require":
+        if self.allow_cjs and _ident(self.source, ident_node) == "require":
             if self._is_unshadowed_global(ident_node, "require"):
                 return True
         if self.static_options is None:
@@ -166,7 +166,7 @@ class _EsbuildScriptAnalyzer:
     def _binding_ready(
         self, ident_node, tracked: set[tuple[object, str]]
     ) -> tuple[object, str] | None:
-        binding = self.static_options._resolve(ident_node, _text(self.source, ident_node))
+        binding = self.static_options._resolve(ident_node, _ident(self.source, ident_node))
         if binding not in tracked:
             return None
         decl_end = self.decl_end.get(binding)
@@ -199,7 +199,7 @@ class _EsbuildScriptAnalyzer:
     ) -> bool:
         if name.type == "identifier":
             return self._add_alias(
-                scope, _text(self.source, name), src, self.namespaces, end_byte, from_require=from_require
+                scope, _ident(self.source, name), src, self.namespaces, end_byte, from_require=from_require
             )
         if name.type == "object_pattern":
             return any(
@@ -211,7 +211,7 @@ class _EsbuildScriptAnalyzer:
     def _bind_node_module_target(self, scope, name, end_byte: int) -> bool:
         if name.type == "identifier":
             return self._add_alias(
-                scope, _text(self.source, name), None, self.module_namespaces, end_byte, from_require=True
+                scope, _ident(self.source, name), None, self.module_namespaces, end_byte, from_require=True
             )
         if name.type == "object_pattern":
             return any(
@@ -231,7 +231,7 @@ class _EsbuildScriptAnalyzer:
             return self._bind_node_module_target(scope, name, end_byte)
         if name.type == "identifier" and self._is_trusted_require_expr(val):
             return self._add_alias(
-                scope, _text(self.source, name), None, self.trusted_requires, end_byte, from_require=self.allow_cjs
+                scope, _ident(self.source, name), None, self.trusted_requires, end_byte, from_require=self.allow_cjs
             )
         if val.type == "identifier":
             return self._apply_ident_alias(scope, name, val, end_byte)
@@ -244,7 +244,7 @@ class _EsbuildScriptAnalyzer:
             return self._bind_ns_target(scope, name, src, end_byte)
         if name.type != "identifier":
             return False
-        local = _text(self.source, name)
+        local = _ident(self.source, name)
         if (src := self._binding_ready(val, self.direct)) is not None:
             return self._add_alias(scope, local, src, self.direct, end_byte)
         if (src := self._binding_ready(val, self.create_require_direct)) is not None:
@@ -265,7 +265,7 @@ class _EsbuildScriptAnalyzer:
         if name.type != "identifier":
             return False
         prop = _prop_name(self.source, val)
-        local, obj = _text(self.source, name), _unwrap(val.child_by_field_name("object"))
+        local, obj = _ident(self.source, name), _unwrap(val.child_by_field_name("object"))
         if prop == "createRequire":
             return self._apply_create_require_member(scope, local, obj, end_byte)
         if prop not in _BUILD_METHODS:
@@ -336,7 +336,7 @@ class _EsbuildScriptAnalyzer:
                 stack.append(curr.child_by_field_name("arguments"))
                 continue
             if curr.type == "identifier":
-                binding = self.static_options._resolve(curr, _text(self.source, curr))
+                binding = self.static_options._resolve(curr, _ident(self.source, curr))
                 if binding in self.namespaces:
                     escaped.add(binding)
                 continue
@@ -433,7 +433,7 @@ class _EsbuildScriptAnalyzer:
         return bool(
             self.create_require_direct
             or self.module_namespaces
-            or (self.allow_cjs and b"require" in self.source)
+            or (self.allow_cjs and (b"require" in self.source or b"\\u" in self.source))
         )
 
     def discover(self, ts_files: set[str], resolve_entry, expand_globs) -> tuple[set[str], bool]:
@@ -471,7 +471,7 @@ class _EsbuildScriptAnalyzer:
 
 
 def _has_unshadowed_require_esbuild(source: bytes, root_node) -> bool:
-    if b"require" not in source:
+    if b"require" not in source and b"\\u" not in source:
         return False
     return any(
         n.type == "call_expression"

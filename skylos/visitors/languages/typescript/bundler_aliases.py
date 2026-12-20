@@ -103,6 +103,15 @@ def _member(reader: _ConfigReader, node):
     return node.child_by_field_name("object"), name
 
 
+def _shorthand_alias_entries(reader: _ConfigReader, node):
+    if reader.ident_text(node) != "alias":
+        return
+    if reader.is_locally_shadowed(node, "alias"):
+        reader.truncated = True
+        return
+    yield from reader.alias_entries(reader.value_of("alias"))
+
+
 def _config_entries(reader: _ConfigReader, root):
     pending = [root]
     while pending:
@@ -115,8 +124,7 @@ def _config_entries(reader: _ConfigReader, root):
                 yield from reader.alias_entries(node.child_by_field_name("value"))
                 continue
         elif node.type == "shorthand_property_identifier":
-            if reader.text(node) == "alias":
-                yield from reader.alias_entries(reader.value_of("alias"))
+            yield from _shorthand_alias_entries(reader, node)
         elif node.type == "call_expression":
             yield from _chained_aliases(reader, node)
         pending.extend(reversed(node.named_children))

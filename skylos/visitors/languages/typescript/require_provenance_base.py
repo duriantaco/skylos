@@ -45,11 +45,11 @@ def _clean_url_path(raw: str) -> str:
     return raw.split("?", 1)[0].split("#", 1)[0]
 
 
-def _abs_path_to_rel_dir(core, abs_path: str) -> str | None:
-    cleaned = _clean_url_path(abs_path)
+def _abs_path_to_rel_dir(core, abs_path: str, *, is_dir: bool = False) -> str | None:
+    cleaned = abs_path if is_dir else _clean_url_path(abs_path)
     if not cleaned.startswith("/"):
         return None
-    target_dir = posixpath.dirname(cleaned)
+    target_dir = cleaned if is_dir else posixpath.dirname(cleaned)
     base_dir = file_base_dir(str(core.file_path))
     try:
         return posixpath.relpath(target_dir, base_dir)
@@ -68,36 +68,46 @@ def _sanitize_utf16_surrogates(text: str) -> str:
     return "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
 
 
-def _normalize_url_dot_segments(path: str) -> str:
-    out: list[str] = []
-    for seg in path.split("/"):
-        low = seg.lower()
-        if low in _SINGLE_DOT_SEGS:
-            out.append(".")
-        elif low in _DOUBLE_DOT_SEGS:
-            out.append("..")
-        else:
-            out.append(seg)
-    if out and out[-1] in {".", ".."}:
-        out.append("")
-    return "/".join(out)
+def _step_whatwg_segment(
+    stack: list[str], seg: str, *, is_last: bool, is_abs: bool, decode_percent: bool
+) -> None:
+    low = seg.lower()
+    if low in _DOUBLE_DOT_SEGS:
+        if stack and (is_abs or stack[-1] != ".."):
+            stack.pop()
+        elif not is_abs:
+            stack.append("..")
+    elif low not in _SINGLE_DOT_SEGS:
+        stack.append(unquote(seg) if decode_percent else quote(seg, safe=_URL_PATHNAME_SAFE))
+        return
+    if is_last:
+        stack.append("")
 
 
-def _normalize_url_path_component(part: str, *, decode_percent: bool) -> str:
-    sanitized = _sanitize_utf16_surrogates(part).replace("\\", "/")
-    dot_norm = _normalize_url_dot_segments(sanitized)
-    if decode_percent:
-        return unquote(dot_norm)
-    return quote(dot_norm, safe=_URL_PATHNAME_SAFE)
+def _resolve_whatwg_dir(
+    base_dir: str, raw_path: str, *, is_abs: bool, decode_percent: bool
+) -> str:
+    sanitized = _sanitize_utf16_surrogates(raw_path).replace("\\", "/")
+    parts = sanitized[1:].split("/") if is_abs else sanitized.split("/")
+    stack = [] if (is_abs or base_dir in {"", "."}) else base_dir.split("/")
+    last_idx = len(parts) - 1
+    for idx, seg in enumerate(parts):
+        _step_whatwg_segment(
+            stack, seg, is_last=(idx == last_idx), is_abs=is_abs, decode_percent=decode_percent
+        )
+    dir_segs = [s for s in stack[:-1] if s]
+    if is_abs:
+        return "/" + "/".join(dir_segs)
+    return "/".join(dir_segs) if dir_segs else "."
 
 
-def _decode_file_url_path(cleaned: str, *, decode_percent: bool = True) -> str | None:
-    rest = cleaned[len("file://") :].replace("\\", "/")
+def _decode_file_url_dir(cleaned: str, *, decode_percent: bool = True) -> str | None:
+    rest = _sanitize_utf16_surrogates(cleaned[len("file://") :]).replace("\\", "/")
     if rest.startswith("localhost/"):
         rest = rest[len("localhost") :]
     if not rest.startswith("/") or (decode_percent and _has_encoded_slash(rest)):
         return None
-    return _normalize_url_path_component(rest, decode_percent=decode_percent)
+    return _resolve_whatwg_dir("", rest, is_abs=True, decode_percent=decode_percent)
 
 
 def _file_url_or_abs_to_rel_dir(
@@ -105,25 +115,43 @@ def _file_url_or_abs_to_rel_dir(
 ) -> str | None:
     cleaned = _clean_url_path(raw)
     if cleaned.startswith("file://"):
-        decoded = _decode_file_url_path(cleaned, decode_percent=decode_percent)
-        return _abs_path_to_rel_dir(core, decoded) if decoded is not None else None
+        target_dir = _decode_file_url_dir(cleaned, decode_percent=decode_percent)
+        return (
+            _abs_path_to_rel_dir(core, target_dir, is_dir=True)
+            if target_dir is not None
+            else None
+        )
     if cleaned.startswith("/"):
         return _abs_path_to_rel_dir(core, cleaned)
     return None
+
+
+def _resolve_abs_url_spec(
+    core, cleaned: str, *, decode_percent: bool
+) -> tuple[bool, str | None]:
+    if cleaned.startswith("file://"):
+        return True, _file_url_or_abs_to_rel_dir(core, cleaned, decode_percent=decode_percent)
+    if _URL_SCHEME_RE.match(cleaned):
+        return True, None
+    sanitized = _sanitize_utf16_surrogates(cleaned).replace("\\", "/")
+    if sanitized.startswith("//"):
+        return True, _file_url_or_abs_to_rel_dir(
+            core, f"file:{sanitized}", decode_percent=decode_percent
+        )
+    if sanitized.startswith("/"):
+        target_dir = _resolve_whatwg_dir("", sanitized, is_abs=True, decode_percent=decode_percent)
+        return True, _abs_path_to_rel_dir(core, target_dir, is_dir=True)
+    return False, sanitized
 
 
 def _url_spec_to_rel_dir(core, spec: str, *, decode_percent: bool = True) -> str | None:
     cleaned = _clean_url_path(spec)
     if not cleaned or (decode_percent and _has_encoded_slash(cleaned)):
         return None
-    if cleaned.startswith("file://"):
-        return _file_url_or_abs_to_rel_dir(core, cleaned, decode_percent=decode_percent)
-    target = _normalize_url_path_component(cleaned, decode_percent=decode_percent)
-    if target.startswith("/"):
-        return _abs_path_to_rel_dir(core, target)
-    if _URL_SCHEME_RE.match(target):
-        return None
-    return _dir_from_relative_target(".", target)
+    handled, result = _resolve_abs_url_spec(core, cleaned, decode_percent=decode_percent)
+    if handled:
+        return result
+    return _resolve_whatwg_dir(".", result or "", is_abs=False, decode_percent=decode_percent)
 
 
 def _single(val: str | None) -> tuple[str, ...]:
@@ -197,17 +225,17 @@ class _BaseDirExtractor:
         cleaned = _clean_url_path(raw) if raw else ""
         if not cleaned or (decode_percent and _has_encoded_slash(cleaned)):
             return ()
-        if cleaned.startswith("file://"):
-            return _single(
-                _file_url_or_abs_to_rel_dir(self.core, cleaned, decode_percent=decode_percent)
-            )
-        if _URL_SCHEME_RE.match(cleaned):
-            return ()
-        target = _normalize_url_path_component(cleaned, decode_percent=decode_percent)
-        if target.startswith("/"):
-            return _single(_abs_path_to_rel_dir(self.core, target))
+        handled, result = _resolve_abs_url_spec(self.core, cleaned, decode_percent=decode_percent)
+        if handled:
+            return _single(result)
         parents = self.extract(args[1], seen, depth + 1, decode_percent=decode_percent)
-        return tuple(dict.fromkeys(_dir_from_relative_target(p, target) for p in parents))
+        rel_path = result or ""
+        return tuple(
+            dict.fromkeys(
+                _resolve_whatwg_dir(p, rel_path, is_abs=False, decode_percent=decode_percent)
+                for p in parents
+            )
+        )
 
     def _extract_new_url(
         self,

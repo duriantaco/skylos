@@ -11,6 +11,7 @@ from .esbuild_scope_helpers import (
     _DECL_STMTS,
     _FUNCS,
     _LOOP_NODE_TYPES,
+    _ident,
     _text,
     iterated_consumption_for_node,
 )
@@ -60,7 +61,7 @@ def _resolve_local_return_expr(
     curr = _unwrap(expr)
     seen: set[str] = set()
     while curr is not None and curr.type == "identifier":
-        name = _text(source, curr)
+        name = _ident(source, curr)
         if name in shadowed or name in seen or name not in local_vals:
             break
         seen.add(name)
@@ -76,7 +77,7 @@ def _record_decl_stmt(source: bytes, stmt, local_vals: dict[str, object]) -> Non
         if name is None or name.type != "identifier":
             continue
         val = decl.child_by_field_name("value")
-        key = _text(source, name)
+        key = _ident(source, name)
         if val is not None:
             local_vals[key] = val
         else:
@@ -89,7 +90,7 @@ def _record_assign_stmt(source: bytes, stmt, local_vals: dict[str, object]) -> N
         return
     left = _unwrap(inner.child_by_field_name("left"))
     if left is not None and left.type == "identifier":
-        local_vals[_text(source, left)] = inner.child_by_field_name("right")
+        local_vals[_ident(source, left)] = inner.child_by_field_name("right")
 
 
 def _block_declared_names(source: bytes, block) -> set[str]:
@@ -101,7 +102,7 @@ def _block_declared_names(source: bytes, block) -> set[str]:
             if decl.type == "variable_declarator":
                 name = decl.child_by_field_name("name")
                 if name is not None and name.type == "identifier":
-                    names.add(_text(source, name))
+                    names.add(_ident(source, name))
     return names
 
 
@@ -123,7 +124,7 @@ def _invalidate_nested_assign(
         return
     left = _unwrap(node.child_by_field_name("left"))
     if left is not None and left.type == "identifier":
-        name = _text(source, left)
+        name = _ident(source, left)
         if name not in shadowed:
             local_vals.pop(name, None)
 

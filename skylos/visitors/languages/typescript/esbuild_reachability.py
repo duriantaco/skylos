@@ -24,6 +24,7 @@ from .esbuild_scope_helpers import (
     _GENERATORS,
     _LOOP_NODE_TYPES,
     _MEMBER_ACCESS,
+    _ident,
     _pattern_methods,
     _prop_name,
     _text,
@@ -112,14 +113,14 @@ class _EsbuildReachabilityWalker:
             name_node = node.child_by_field_name("name")
             if name_node is None or name_node.type != "identifier":
                 return None
-            return (self.static_options.node_lex_scope.get(node.id, self.root), _text(self.source, name_node)), node
+            return (self.static_options.node_lex_scope.get(node.id, self.root), _ident(self.source, name_node)), node
         if node.type != "variable_declarator" or node.parent is None:
             return None
         name_node = node.child_by_field_name("name")
         target = _unwrap(node.child_by_field_name("value"))
         if name_node is None or name_node.type != "identifier" or target is None or target.type not in _FUNCS:
             return None
-        return (self.static_options._declaration_scope(node.parent), _text(self.source, name_node)), target
+        return (self.static_options._declaration_scope(node.parent), _ident(self.source, name_node)), target
 
     def _index_scoped_functions(self) -> tuple[dict[tuple[object, str], object], bool, bool]:
         seen, dupes, candidates = set(), set(self._analyzer.dupes), []
@@ -161,14 +162,14 @@ class _EsbuildReachabilityWalker:
             return expr
         if expr.type != "identifier":
             return None
-        binding = self.static_options._resolve(expr, _text(self.source, expr))
+        binding = self.static_options._resolve(expr, _ident(self.source, expr))
         if binding in state.func_vars:
             return state.func_vars[binding]
         return state.scoped_funcs.get(binding)
 
     def _const_resolver(self, state: _WalkState, *, allow_mutable_array: bool = True):
         def _resolve(node):
-            binding = self.static_options._resolve(node, _text(self.source, node))
+            binding = self.static_options._resolve(node, _ident(self.source, node))
             if binding in self._analyzer.dupes or binding in self._analyzer.reassigned_bindings:
                 return None
             if (init := self.static_options.scoped_constants.get(binding)) is not None:
@@ -231,7 +232,7 @@ class _EsbuildReachabilityWalker:
             state.incomplete = True
             return ()
         if expr.type == "identifier":
-            return state.gen_vars.get(self.static_options._resolve(expr, _text(self.source, expr)), ())
+            return state.gen_vars.get(self.static_options._resolve(expr, _ident(self.source, expr)), ())
         key = (expr.id, caller_byte)
         if (existing := state.call_gen_insts.get(key)) is not None:
             return existing
@@ -366,12 +367,12 @@ class _EsbuildReachabilityWalker:
         callee = _unwrap(call_node.child_by_field_name("function"))
         if callee is not None and callee.type in _MEMBER_ACCESS:
             obj = _unwrap(callee.child_by_field_name("object"))
-            if obj is not None and obj.type == "identifier" and _text(self.source, obj) == "console":
+            if obj is not None and obj.type == "identifier" and _ident(self.source, obj) == "console":
                 return
         for arg in call_arguments(call_node.child_by_field_name("arguments")):
             unwrapped = _unwrap(arg)
             if unwrapped is not None and unwrapped.type == "identifier":
-                for inst in state.gen_vars.get(self.static_options._resolve(unwrapped, _text(self.source, unwrapped)), ()):
+                for inst in state.gen_vars.get(self.static_options._resolve(unwrapped, _ident(self.source, unwrapped)), ()):
                     self._consume_gen_instance(inst, None, call_node, caller_byte, state, None)
 
     def _handle_call(self, call_node, caller_byte: int | None, state: _WalkState, active_fn_key) -> None:
@@ -393,18 +394,18 @@ class _EsbuildReachabilityWalker:
         if node.type == "variable_declarator" and node.parent is not None:
             left, right = node.child_by_field_name("name"), node.child_by_field_name("value")
             if left is not None and left.type == "identifier":
-                return (self.static_options._declaration_scope(node.parent), _text(self.source, left)), left, right
+                return (self.static_options._declaration_scope(node.parent), _ident(self.source, left)), left, right
             return None, left, right
         left, right = _unwrap(node.child_by_field_name("left")), node.child_by_field_name("right")
         if left is not None and left.type == "identifier":
-            return self.static_options._resolve(left, _text(self.source, left)), left, right
+            return self.static_options._resolve(left, _ident(self.source, left)), left, right
         return None, left, right
 
     def _binding_scope(self, node, left):
         if node.type == "variable_declarator" and node.parent is not None:
             return self.static_options._declaration_scope(node.parent)
         if left.type == "identifier":
-            return self.static_options._resolve(left, _text(self.source, left))[0]
+            return self.static_options._resolve(left, _ident(self.source, left))[0]
         return None
 
     def _track_dyn_ident(self, binding, val) -> None:
@@ -434,7 +435,7 @@ class _EsbuildReachabilityWalker:
         if left is None or val is None or (scope := self._binding_scope(node, left)) is None:
             return
         if left.type == "identifier":
-            self._track_dyn_ident((scope, _text(self.source, left)), val)
+            self._track_dyn_ident((scope, _ident(self.source, left)), val)
         elif left.type == "object_pattern" and self._analyzer._is_require_esbuild(val):
             for loc in _pattern_methods(self.source, left):
                 self._analyzer.direct.add((scope, loc))

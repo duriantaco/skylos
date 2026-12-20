@@ -19,12 +19,19 @@ from .require_provenance_ast import (
     unwrap_expr,
 )
 from .require_provenance_mutations import (
+    _GENERATOR_FN_TYPES,
+    AwaitOrderIndex,
+    EdgeMap,
     PropMutationRecorder,
     Timestamp,
     add_min_edge,
     append_ts,
     bfs_reachable,
     build_mutated_obj_mutations,
+    generator_advance_sites,
+    is_awaited_call,
+    is_lazy_generator,
+    iter_binding_alias_reads,
     relax_min_ts,
     seed_min_ts,
     ts_precedes,
@@ -45,14 +52,33 @@ class PropMutationTiming:
 
     def __init__(self, collector: RequireScopeCollector) -> None:
         self.c = collector
+        self._await_order = AwaitOrderIndex(collector.core)
         self.fn_earliest_ts: dict[int, Timestamp] = {}
         self.fn_read_ts: dict[int, Timestamp] = {}
-        self._edges: dict[int, dict[int, int]] = {}
-        self._read_edges: dict[int, dict[int, int]] = {}
+        self._edges: EdgeMap = {}
+        self._read_edges: EdgeMap = {}
         self._earliest_seeds: dict[int, Timestamp] = {}
         self._read_seeds: dict[int, Timestamp] = {}
         self._read_escaped: set[int] = set()
+        self._read_unawaited: set[int] = set()
+        self._read_unawaited_all: set[int] = set()
+        self._read_racing: set[int] = set()
         self._build_fn_timing()
+
+    def _add_site_edge(self, fn_node, site, byte_pos: int) -> None:
+        enc = self.c.node_enclosing_fn.get(site.id)
+        epoch = int(self._await_order.is_post_await(enc, site))
+        if enc is None:
+            seed_min_ts(self._earliest_seeds, fn_node.id, byte_pos, epoch)
+        elif enc.id != fn_node.id:
+            add_min_edge(self._edges, enc.id, fn_node.id, byte_pos, epoch)
+
+    def _add_call_edges(self, fn_node, call) -> None:
+        if is_lazy_generator(fn_node):
+            for site, byte_pos in generator_advance_sites(self.c, call):
+                self._add_site_edge(fn_node, site, byte_pos)
+            return
+        self._add_site_edge(fn_node, call, call.end_byte)
 
     def _record_owned_fn_timing(self, fn_node, owner_key: BindingKey) -> None:
         info = self.c.bindings.get(owner_key)
@@ -60,32 +86,21 @@ class PropMutationTiming:
             byte_pos = 0 if fn_node.type in _HOISTED_FN_TYPES else fn_node.start_byte
             seed_min_ts(self._earliest_seeds, fn_node.id, byte_pos)
             return
-        for read in self.c.reads_by_key.get(owner_key, ()):
+        for read in iter_binding_alias_reads(self.c, owner_key):
             call = enclosing_direct_call(read)
-            site = call if call is not None else read
-            byte_pos = call.end_byte if call is not None else read.start_byte
-            enc = self.c.node_enclosing_fn.get(site.id)
-            if enc is None:
-                seed_min_ts(self._earliest_seeds, fn_node.id, byte_pos)
-            elif enc.id != fn_node.id:
-                add_min_edge(self._edges, enc.id, fn_node.id, byte_pos)
+            if call is not None:
+                self._add_call_edges(fn_node, call)
+            else:
+                self._add_site_edge(fn_node, read, read.start_byte)
 
     def _record_fn_node(self, fn_node) -> None:
         if (iife := enclosing_direct_call(fn_node)) is not None:
-            enc = self.c.node_enclosing_fn.get(iife.id)
-            if enc is None:
-                seed_min_ts(self._earliest_seeds, fn_node.id, iife.end_byte)
-            else:
-                add_min_edge(self._edges, enc.id, fn_node.id, iife.end_byte)
+            self._add_call_edges(fn_node, iife)
             return
         if (owner_key := self.c.fn_owner_key.get(fn_node.id)) is not None:
             self._record_owned_fn_timing(fn_node, owner_key)
             return
-        enc = self.c.node_enclosing_fn.get(fn_node.id)
-        if enc is None:
-            seed_min_ts(self._earliest_seeds, fn_node.id, fn_node.start_byte)
-        else:
-            add_min_edge(self._edges, enc.id, fn_node.id, fn_node.start_byte)
+        self._add_site_edge(fn_node, fn_node, fn_node.start_byte)
 
     def _inner_fn_name_reads(self, fn_node) -> list:
         if fn_node.type not in {"function_expression", "generator_function"}:
@@ -95,42 +110,43 @@ class PropMutationTiming:
         if name_node is None or scope is None:
             return []
         inner_key = scope.bindings.get(self.c.core._get_text(name_node))
-        return list(self.c.reads_by_key.get(inner_key, ())) if inner_key is not None else []
+        return iter_binding_alias_reads(self.c, inner_key) if inner_key is not None else []
 
     def _record_read_calls(self, fn_node, reads: list) -> None:
-        call_bytes: list[int] = []
-        callers: list[tuple[int, int]] = []
+        call_sites: list[tuple[object | None, int, int]] = []
+        all_awaited = True
         for read in reads:
             call = enclosing_direct_call(read)
             if call is None:
                 self._read_escaped.add(fn_node.id)
                 return
+            if not is_awaited_call(call):
+                all_awaited = False
             enc = self.c.node_enclosing_fn.get(call.id)
-            if enc is fn_node:
-                continue
+            if enc is not fn_node:
+                epoch = int(self._await_order.is_post_await(enc, call))
+                call_sites.append((enc, call.end_byte, epoch))
+        if not all_awaited:
+            self._read_unawaited.add(fn_node.id)
+        for enc, byte_pos, epoch in call_sites:
             if enc is None:
-                call_bytes.append(call.end_byte)
+                seed_min_ts(self._read_seeds, fn_node.id, byte_pos, epoch)
             else:
-                callers.append((enc.id, call.end_byte))
-        for byte_pos in call_bytes:
-            seed_min_ts(self._read_seeds, fn_node.id, byte_pos)
-        for caller_id, byte_pos in callers:
-            add_min_edge(self._read_edges, caller_id, fn_node.id, byte_pos)
+                add_min_edge(self._read_edges, enc.id, fn_node.id, byte_pos, epoch)
 
     def _record_read_fn_node(self, fn_node) -> None:
-        if (iife := enclosing_direct_call(fn_node)) is not None:
-            enc = self.c.node_enclosing_fn.get(iife.id)
-            if enc is None:
-                seed_min_ts(self._read_seeds, fn_node.id, iife.end_byte)
-            else:
-                add_min_edge(self._read_edges, enc.id, fn_node.id, iife.end_byte)
+        if fn_node.type in _GENERATOR_FN_TYPES:
+            self._read_escaped.add(fn_node.id)
+            return
+        if enclosing_direct_call(fn_node) is not None:
+            self._record_read_calls(fn_node, [fn_node])
             return
         owner_key = self.c.fn_owner_key.get(fn_node.id)
         info = self.c.bindings.get(owner_key) if owner_key is not None else None
         if info is None or info.exported or info.reassigned:
             self._read_escaped.add(fn_node.id)
             return
-        reads = list(self.c.reads_by_key.get(owner_key, ())) + self._inner_fn_name_reads(fn_node)
+        reads = iter_binding_alias_reads(self.c, owner_key) + self._inner_fn_name_reads(fn_node)
         if reads:
             self._record_read_calls(fn_node, reads)
 
@@ -142,24 +158,36 @@ class PropMutationTiming:
         self.fn_earliest_ts = relax_min_ts(self._earliest_seeds, self._edges)
         escaped = bfs_reachable(self._read_escaped, self._read_edges)
         self.fn_read_ts = relax_min_ts(self._read_seeds, self._read_edges, escaped)
+        self._read_unawaited_all = bfs_reachable(self._read_unawaited | escaped, self._read_edges)
+        post_entries = {
+            dst_id
+            for src_id in self._read_unawaited_all
+            for dst_id, (_, async_b) in self._read_edges.get(src_id, {}).items()
+            if async_b is not None
+        }
+        self._read_racing = bfs_reachable(post_entries, self._read_edges)
 
     def mut_timestamp(self, mut_node) -> tuple[Timestamp, int | None] | None:
         mut_fn = self.c.node_enclosing_fn.get(mut_node.id)
+        post = int(self._await_order.is_post_await(mut_fn, mut_node))
         if mut_fn is None:
-            return (mut_node.start_byte,), None
+            return (post, mut_node.start_byte), None
         fn_ts = self.fn_earliest_ts.get(mut_fn.id)
         if fn_ts is None:
             return None
-        return append_ts(fn_ts, mut_node.start_byte), mut_fn.id
+        return append_ts(fn_ts, mut_node.start_byte, post), mut_fn.id
 
     def read_timestamp(self, read_node) -> tuple[Timestamp | None, int | None]:
         read_fn = self.c.node_enclosing_fn.get(read_node.id)
+        post = int(self._await_order.is_post_await(read_fn, read_node))
         if read_fn is None:
-            return (read_node.start_byte,), None
+            return (post, read_node.start_byte), None
         fn_ts = self.fn_read_ts.get(read_fn.id)
         if fn_ts is None:
             return None, read_fn.id
-        return append_ts(fn_ts, read_node.start_byte), read_fn.id
+        if read_fn.id in self._read_racing or (post and read_fn.id in self._read_unawaited_all):
+            return None, read_fn.id
+        return append_ts(fn_ts, read_node.start_byte, post), read_fn.id
 
     def precedes_read(self, mut_node, read_node) -> bool:
         mut_info = self.mut_timestamp(mut_node)

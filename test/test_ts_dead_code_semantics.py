@@ -434,13 +434,16 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
                 + 'const surrPathReq = createRequire(new URL("./blue\\ud800/anchor.cjs", import.meta.url).pathname);\n'
                 + 'const brPathReq = createRequire(new URL("./[1]/anchor.cjs", import.meta.url).pathname);\n'
                 + 'const dotPathReq = createRequire(new URL("./sub/%2e%2e/dotlive/anchor.cjs", import.meta.url).pathname);\n'
+                + 'const emptySegReq = createRequire(new URL("./sub//%2e%2e/anchor.cjs", import.meta.url).pathname);\n'
                 + "const fakePath = { join: () => import.meta.filename };\n"
                 + 'const fakePathReq = createRequire(fakePath.join(import.meta.dirname, "sub", "anchor.cjs"));\n'
                 + 'const lastReq = createRequire(import.meta.url);\n'
-                + 'console.log(loader0, subReq("./target.cjs").subPing(), pctReq("./pct.cjs").pctPing(), rawPathReq("./lit.cjs").litPing(), surrPathReq("./surr.cjs").surrPing(), brPathReq("./br.cjs").brPing(), dotPathReq("./dot.cjs").dotPing(), fakePathReq("./fake_path_root.cjs").rootLive(), lastReq("./after16.cjs").liveAfter16());\n'
+                + 'console.log(loader0, subReq("./target.cjs").subPing(), pctReq("./pct.cjs").pctPing(), rawPathReq("./lit.cjs").litPing(), surrPathReq("./surr.cjs").surrPing(), brPathReq("./br.cjs").brPing(), dotPathReq("./dot.cjs").dotPing(), emptySegReq("./eseg.cjs").esegPing(), fakePathReq("./fake_path_root.cjs").rootLive(), lastReq("./after16.cjs").liveAfter16());\n'
             ),
             "src/target.cjs": "exports.rootPing = function rootPing() { return 0; };\n",
             "src/sub/target.cjs": "exports.subPing = function subPing() { return 1; };\n",
+            "src/sub/eseg.cjs": "exports.esegPing = function esegPing() { return 1; };\n",
+            "src/eseg.cjs": "exports.esegDead = function esegDead() { return 0; };\n",
             "src/sub dir/pct.cjs": "exports.pctPing = function pctPing() { return 1; };\n",
             "src/lit%20dir/lit.cjs": "exports.litPing = function litPing() { return 1; };\n",
             "src/lit dir/lit.cjs": "exports.litDead = function litDead() { return 0; };\n",
@@ -466,6 +469,8 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
     assert "src/blue%EF%BF%BD/surr.cjs" not in cr_unused
     assert "src/[1]/br.cjs" not in cr_unused
     assert "src/dotlive/dot.cjs" not in cr_unused
+    assert "src/sub/eseg.cjs" not in cr_unused
+    assert "src/eseg.cjs" in cr_unused
     assert "src/fake_path_root.cjs" not in cr_unused
     assert "src/sub/fake_path_root.cjs" in cr_unused
     assert "src/after16.cjs" not in cr_unused
@@ -492,9 +497,15 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
                 '  return pr("./same_caller_live.cjs").sameCallerLive();\n'
                 "}\n"
                 "function startOrder() { poisonPath(); return runPath(); }\n"
+                "function mutLater() { mod.createRequire = () => () => ({ mutDead() { return 7; } }); }\n"
+                "function* lazyMutGen() { mod.createRequire = () => () => ({ mutDead() { return 7; } }); yield 1; }\n"
+                "async function asyncMut() { await Promise.resolve(); mod.createRequire = () => () => ({ mutDead() { return 7; } }); }\n"
+                "lazyMutGen();\n"
+                "asyncMut();\n"
+                "const laterMut = mutLater;\n"
                 f'const chainVal = {chained_cr}("./chain_live.cjs").chainLive();\n'
                 'console.log(earlyLoad("./early_live.cjs").earlyLive(), startTrans(), startOrder(), chainVal);\n'
-                "mod.createRequire = () => () => ({ mutDead() { return 7; } });\n"
+                "laterMut();\n"
                 'const load = mod.createRequire(__filename);\n'
                 'console.log(load("./mut_dead.cjs").mutDead());\n'
             ),
