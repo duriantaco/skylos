@@ -168,6 +168,9 @@ def _resolve_extends_path(tsconfig_dir: str, extends: str) -> str | None:
             if parent == current:
                 break
             current = parent
+        from .workspace_extends import resolve_workspace_tsconfig_extends
+
+        return resolve_workspace_tsconfig_extends(tsconfig_dir, extends)
     return None
 
 

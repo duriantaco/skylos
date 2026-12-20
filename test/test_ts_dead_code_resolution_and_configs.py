@@ -96,6 +96,19 @@ def test_tsconfig_paths_replace_on_extends_and_longest_prefix_wins(tmp_path):
     c_app = _w(child_base / "app.ts", "")
     assert MonorepoResolver(str(child_base)).resolve("@util", str(c_app)) == str(expected_sub.resolve())
 
+    ws_ext = tmp_path / "ws_ext"
+    _w(ws_ext / "package.json", '{"name":"mono","private":true,"workspaces":["packages/*","config"]}')
+    _w(ws_ext / "config/package.json", '{"name":"config","private":true}')
+    _w(
+        ws_ext / "config/tsconfig.base.json",
+        '{"compilerOptions":{"baseUrl":".","paths":{"@acme/ui/*":["../packages/ui/src/*"]}}}',
+    )
+    _w(ws_ext / "packages/ui/package.json", '{"name":"@acme/ui","exports":{"./utils":"./dist/utils.mjs"}}')
+    _w(ws_ext / "packages/ui/tsconfig.json", '{"extends":"config/tsconfig.base.json"}')
+    ws_utils = _w(ws_ext / "packages/ui/src/utils.ts", "export const ok = 1;\n")
+    ws_comp = _w(ws_ext / "packages/ui/src/comp.ts", 'import { ok } from "@acme/ui/utils";\n')
+    assert MonorepoResolver(str(ws_ext)).resolve("@acme/ui/utils", str(ws_comp)) == str(ws_utils.resolve())
+
 
 def test_root_dirs_root_relative_query_suffix_and_nested_package_dir(tmp_path):
     _w(tmp_path / "tsconfig.json", '{"compilerOptions":{"rootDirs":["src","generated"]}}')
