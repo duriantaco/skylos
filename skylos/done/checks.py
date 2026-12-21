@@ -18,6 +18,13 @@ from typing import TYPE_CHECKING
 
 from skylos.done.base import SKYLOS_DATA_FILES, Comparison, DoneError, _git_text, is_synced_policy_file
 from skylos.done.config import DoneConfig
+from skylos.done.go_inventory import (
+    GoTestFile,
+    GoTestItem,
+    collect_go_tests,
+    follow_package_moves,
+    is_go_test_file,
+)
 from skylos.done.inventory import (
     RewrittenTest,
     TestItem,
@@ -53,6 +60,8 @@ RULE_GATE_TAMPERING = "SKY-A114"
 # Files that hold only Skylos settings (see skylos.config.CONFIG_FILE_NAMES).
 _SKYLOS_CONFIG_FILES = (".skylos.toml", "skylos.toml")
 RULE_ASSERTION_WEAKENING = "SKY-A101"
+# Above this many Go test files on either side, Go tests are left unchecked.
+_MAX_GO_TEST_FILES = 10000
 
 
 @dataclass
@@ -92,6 +101,7 @@ class CheckContext:
     _targets: list | None = None
     _paths: tuple[list[str], list[str], set[str]] | None = None
     _js_tests: tuple[JsInventory, JsInventory, list[str]] | None = None
+    _go_tests: GoTests | None = None
     # Plainly named JS/TS test files the repository's runner selects.
     _js_located: frozenset[str] = frozenset()
     test_environment: Mapping[str, str] | None = None
@@ -351,6 +361,94 @@ class CheckContext:
             self._js_tests = (base, head, sorted({*unparsed, *unreadable}))
         return self._js_tests
 
+    def go_tests(self) -> GoTests:
+        """Go test inventories, including unchanged files, when the change
+        edits, adds or deletes a Go test file (otherwise nothing to compare).
+
+        A test file that cannot be read (not UTF-8, or over the source-size
+        limit) or parsed on either side is left out on both sides and stays
+        unchecked, as before Go tests were inventoried; only the ones the
+        change touches are listed (an unchanged one is the same on both
+        sides). Every Go test file stays unchecked when there are more than
+        ``_MAX_GO_TEST_FILES``.
+        """
+        if self._go_tests is None:
+            self._go_tests = self._collect_go_tests()
+        return self._go_tests
+
+    def _collect_go_tests(self) -> GoTests:
+        changed = {
+            path
+            for item in self.comparison.changed
+            for path in (item.path, item.base_path)
+            if path
+        }
+        if not any(is_go_test_file(path) for path in changed):
+            return GoTests()
+        base_paths, head_paths, removed_head_paths = self._repository_paths()
+        head_files = sorted(
+            p for p in head_paths if is_go_test_file(p) and p not in removed_head_paths
+        )
+        base_files = sorted(p for p in base_paths if is_go_test_file(p))
+        if max(len(base_files), len(head_files)) > _MAX_GO_TEST_FILES:
+            logger.debug("Go test inventory skipped: over %d files", _MAX_GO_TEST_FILES)
+            return GoTests()
+        head_inv = {
+            path: _go_file(path, self.comparison.head_text(path)) for path in head_files
+        }
+        # An unchanged file is the same at the base: read and parse it once.
+        base_inv = {
+            path: head_inv[path]
+            if path in head_inv and path not in changed
+            else _go_file(path, self.comparison.base_text(path))
+            for path in base_files
+        }
+        unparsed = (
+            {path for path, inv in head_inv.items() if inv is None or not inv.clean}
+            | {path for path, inv in base_inv.items() if inv is None or not inv.clean}
+        )
+        left_out = unparsed.copy()
+        for item in self.comparison.changed:
+            if item.status != "renamed" or not item.base_path:
+                continue
+            if item.base_path in unparsed or item.path in unparsed:
+                left_out.update((item.base_path, item.path))
+        head = tuple(
+            test
+            for path, inv in head_inv.items()
+            if path not in left_out
+            for test in inv.tests
+        )
+        base = tuple(
+            test
+            for path, inv in base_inv.items()
+            if path not in left_out
+            for test in inv.tests
+        )
+        return GoTests(
+            base=follow_package_moves(base, head),
+            head=head,
+            read=frozenset({*base_inv, *head_inv} - left_out),
+            unparsed=tuple(sorted(unparsed & changed)),
+        )
+
+
+def _go_file(path: str, source: str | None) -> GoTestFile | None:
+    """The file's tests, or None when it could not be read."""
+    return None if source is None else collect_go_tests(path, source)
+
+
+@dataclass(frozen=True)
+class GoTests:
+    """Go test inventories (``go_inventory.py``) for ``test_tampering``."""
+
+    base: tuple[TestItem, ...] = ()
+    head: tuple[TestItem, ...] = ()
+    # Go test files read and parsed on every side where they exist.
+    read: frozenset[str] = frozenset()
+    # Go test files that could not be read or parsed: left out on both sides.
+    unparsed: tuple[str, ...] = ()
+
 
 def _status(findings: list[Finding]) -> str:
     return "fail" if any(f.blocking for f in findings) else "pass"
@@ -358,7 +456,7 @@ def _status(findings: list[Finding]) -> str:
 
 # ---------------------------------------------------------------------------
 # test_tampering: A110 deleted, A111 skipped or focused, A112 loosened config,
-# A101 advice. Python and JavaScript/TypeScript tests.
+# A101 advice. Python, JavaScript/TypeScript and Go tests.
 # ---------------------------------------------------------------------------
 
 
@@ -369,9 +467,10 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
     comparison = ctx.comparison
     python_base, python_head = ctx.tests()
     js_base, js_head, js_unparsed = ctx.js_tests()
-    # Paths never overlap, so one comparison covers both languages.
-    base_tests = [*python_base, *js_base.tests]
-    head_tests = [*python_head, *js_head.tests]
+    go = ctx.go_tests()
+    # Paths never overlap, so one comparison covers every language.
+    base_tests = [*python_base, *js_base.tests, *go.base]
+    head_tests = [*python_head, *js_head.tests, *go.head]
     renamed = {
         c.base_path: c.path
         for c in comparison.changed
@@ -395,8 +494,22 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
     )
     findings: list[Finding] = []
 
+    go_deletions = 0
     for deleted in diff.deleted:
         test = deleted.test
+        if isinstance(test, GoTestItem):
+            go_deletions += 1
+            findings.append(
+                Finding(
+                    RULE_DELETED_TEST,
+                    test.path,
+                    test.line,
+                    f"(advice) {test.local_id} was deleted. Check whether its "
+                    "coverage moved or the feature was removed.",
+                    blocking=False,
+                )
+            )
+            continue
         if isinstance(test, JsTestItem) and not test.has_body:
             continue  # it.todo(title): nothing ran, so nothing was deleted
         if isinstance(test, JsTestItem):
@@ -573,12 +686,26 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
                 blocking=False,
             )
         )
+    if go.unparsed:
+        findings.append(
+            Finding(
+                RULE_DELETED_TEST,
+                go.unparsed[0],
+                None,
+                f"(advice) {len(go.unparsed)} Go test file(s) could not be read or "
+                "parsed and were not compared",
+                blocking=False,
+            )
+        )
     config_findings = detect_loosened_test_config(comparison)
     for item in config_findings:
         findings.append(Finding(RULE_TEST_CONFIG, item.file, item.line, item.message))
 
     weakened = _assertion_weakening(
-        comparison, head_tests, diff.matched, diff.newly_skipped
+        comparison,
+        [*python_head, *js_head.tests],
+        diff.matched,
+        diff.newly_skipped,
     )
     findings += weakened
     overwritten = sum(
@@ -587,14 +714,15 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
 
     blocking = [f for f in findings if f.blocking]
     status = _status(findings)
-    summary = (
-        f"{len(blocking)} test change(s) weaken what the tests check"
-        if blocking
-        else f"No tests deleted, skipped or loosened ({len(base_tests)} compared)"
-    )
-    # Go, Rust, Java...: no inventory, so their test changes went unchecked.
+    if blocking:
+        summary = f"{len(blocking)} test change(s) weaken what the tests check"
+    elif go_deletions:
+        summary = f"Review {go_deletions} deleted Go test(s) ({len(base_tests)} compared)"
+    else:
+        summary = f"No tests deleted, skipped or loosened ({len(base_tests)} compared)"
+    # Rust, Java...: no inventory, so their test changes went unchecked.
     extra: dict[str, str | int | float | bool] = {}
-    unchecked = uninventoried_test_changes(comparison)
+    unchecked = uninventoried_test_changes(comparison, inventoried=go.read)
     if unchecked and blocking:
         findings.append(
             Finding(
@@ -618,7 +746,8 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
         summary=summary,
         evidence={
             "tests_compared": len(base_tests),
-            "deleted": sum(f.rule == RULE_DELETED_TEST and f.blocking for f in findings)
+            "deleted": go_deletions
+            + sum(f.rule == RULE_DELETED_TEST and f.blocking for f in findings)
             - len(diff.gutted)
             - overwritten,
             "gutted": len(diff.gutted),

@@ -686,9 +686,13 @@ def _base_js_results(
 
 
 def check_junit_runs(ctx: CheckContext, result: TestRunResult) -> None:
-    """When the change edits test files Skylos has no inventory for, add to
-    ``result.stopped`` the tests that passed on the base and here were
-    reported skipped, or not at all while their class (or Go package) ran."""
+    """When the change edits test files Skylos has no full inventory for, add
+    to ``result.stopped`` the tests that passed on the base and here were
+    reported skipped, or not at all while their class (or Go package) ran.
+
+    Go test files count even when ``go_inventory.py`` read them: it sees
+    top-level tests and unconditional skips, and only a run shows subtests,
+    conditional skips and build constraints."""
     from skylos.done.other_tests import uninventoried_test_changes
     from skylos.done.runner import escalate_missing
 

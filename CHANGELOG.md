@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Features
+
+* **done:** `skylos done` now checks top-level Go tests, fuzz tests and runnable examples in `*_test.go` files. It reports deleted Go tests as advice. An existing test that loses all countable assertions (SKY-A110) or gains an unconditional skip (SKY-A111) blocks by default. The separate JUnit comparison still checks for tests that stopped running.
+
 ### Bug Fixes
 
 * **cleanup:** Preserve a leading UTF-8 byte-order mark in Python previews and edits. Cleanup now builds anchors and context, checks changed lines and rescans these files. It refuses edits that would introduce a conflicting encoding declaration.
