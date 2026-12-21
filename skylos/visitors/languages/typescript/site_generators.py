@@ -80,12 +80,15 @@ def _jekyll_entry(path: str) -> tuple[str, frozenset[str]] | None:
     return None
 
 
+_DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
+
+
 def site_generator_entry(
     path: str | os.PathLike[str],
 ) -> tuple[str, frozenset[str]] | None:
     """Why a site generator loads ``path`` and which exports it reads, or None."""
     absolute = _normalized(path)
-    if absolute.endswith(".d.ts"):
+    if absolute.endswith(_DECLARATION_SUFFIXES):
         return None
     return _jekyll_entry(absolute)
 

@@ -32,6 +32,7 @@ _LANG_BY_SUFFIX = {
     ".js": LANG_TYPESCRIPT,
     ".jsx": LANG_TYPESCRIPT,
     ".mts": LANG_TYPESCRIPT,
+    ".cts": LANG_TYPESCRIPT,
     ".mjs": LANG_TYPESCRIPT,
     ".cjs": LANG_TYPESCRIPT,
     ".rs": LANG_RUST,
@@ -53,7 +54,7 @@ def _add_top_level_roots(
     prod_roots: set[str],
 ) -> None:
     for rel, tokens in extracted.prod_top_tokens.items():
-        lang = _LANG_BY_SUFFIX.get(Path(rel).suffix, "")
+        lang = _LANG_BY_SUFFIX.get(Path(rel).suffix.lower(), "")
         if not lang:
             continue
         for tok in tokens:
@@ -94,7 +95,7 @@ def _direct_test_pins(extracted: ExtractedProject) -> dict[str, list[str]]:
     pins: dict[str, set[str]] = defaultdict(set)
     by_lang_name = _index_by_lang_name(extracted.symbols)
     for test_rel, tokens in extracted.test_file_tokens.items():
-        lang = _LANG_BY_SUFFIX.get(Path(test_rel.split("#", 1)[0]).suffix, "")
+        lang = _LANG_BY_SUFFIX.get(Path(test_rel.split("#", 1)[0]).suffix.lower(), "")
         if not lang:
             continue
         for tok in tokens:

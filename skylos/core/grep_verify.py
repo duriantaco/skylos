@@ -3,8 +3,12 @@ from __future__ import annotations
 import concurrent.futures
 import json as _json
 import logging
+import os
+import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -54,6 +58,7 @@ from skylos.core.grep_verify_strategies import (
     _MAX_RESULTS_PER_STRATEGY,
     _STRONG_ALIVE_STRATEGIES,
 )
+from skylos.core.grep_verify_ts_strategies import ts_evidence_outside_dead_branch
 
 logger = logging.getLogger(__name__)
 
@@ -148,11 +153,49 @@ class _PendingBatchFinding:
     requests: tuple[GrepRequest, ...]
 
 
-_GREP_VERIFY_CACHE_VERSION = "v13"
+_GREP_VERIFY_CACHE_VERSION = "v16"
 _GREP_FINDING_BATCH_SIZE = 32
 _GREP_CACHE_MAX_STRATEGIES = 64
 _GREP_CACHE_MAX_LINES_PER_STRATEGY = 256
 _GREP_CACHE_MAX_EVIDENCE_CHARS = 1_000_000
+
+
+class _FileHashMemo:
+    __slots__ = ("_lock", "_hashes")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hashes: dict[tuple[str, int, int, int, int], str] = {}
+
+    def get_hash(self, file_path: str) -> str:
+        if not file_path:
+            return ""
+        from skylos.core.grep_cache import file_content_hash as _fch
+
+        try:
+            st = os.stat(file_path)
+            stat_key = (
+                os.path.realpath(file_path),
+                st.st_ino,
+                st.st_mtime_ns,
+                st.st_ctime_ns,
+                st.st_size,
+            )
+        except OSError:
+            return _fch(file_path)
+        with self._lock:
+            cached = self._hashes.get(stat_key)
+            if cached is not None:
+                return cached
+        digest = _fch(file_path)
+        with self._lock:
+            self._hashes[stat_key] = digest
+        return digest
+
+
+_ACTIVE_FILE_HASH_MEMO: ContextVar[_FileHashMemo | None] = ContextVar(
+    "active_file_hash_memo", default=None
+)
 
 _DETERMINISTIC_RULES: list[tuple[str, str, str]] = [
     ("method_calls", "real_method_call", "Direct method-call usage found via grep"),
@@ -162,6 +205,16 @@ _DETERMINISTIC_RULES: list[tuple[str, str, str]] = [
     ("test_references", "test_reference", "Tests reference this symbol"),
     ("config_references", "config_reference", "Referenced in config files"),
     ("cast_protocol", "protocol_required", "Cast to protocol type requires this"),
+    (
+        "ts_imports",
+        "ts_imported",
+        "TypeScript/JavaScript import references this symbol",
+    ),
+    ("ts_require", "ts_required", "CommonJS require references this symbol"),
+    ("ts_jsx_usage", "ts_jsx_usage", "JSX element usage found via grep"),
+    ("ts_barrel_export", "ts_barrel_export", "Re-exported in a barrel export"),
+    ("ts_decorator", "ts_decorator", "Decorator usage found via grep"),
+    ("ts_implements", "ts_implements", "Implemented by a class via grep"),
 ]
 
 
@@ -179,6 +232,27 @@ def _cached_group_results(
     return results
 
 
+def _cache_finding_file_key(cache: Any, finding_file: str) -> str:
+    if not finding_file:
+        return ""
+    raw = Path(finding_file)
+    try:
+        resolved = raw.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        resolved = raw
+    root = getattr(cache, "repository_root", None)
+    if isinstance(root, Path):
+        try:
+            return resolved.relative_to(root).as_posix()
+        except ValueError:
+            pass
+    return resolved.as_posix()
+
+
+def _cache_search_scope(finding_file: str) -> str:
+    return "file_local" if _is_file_local_ts_js_file(finding_file) else "repo"
+
+
 def _cache_key(cache: Any, group_name: str, finding: dict) -> str | None:
     if cache is None or not group_name:
         return None
@@ -187,15 +261,23 @@ def _cache_key(cache: Any, group_name: str, finding: dict) -> str | None:
     if not isinstance(repository_fingerprint, str) or not repository_fingerprint:
         return None
 
-    from skylos.core.grep_cache import file_content_hash as _fch
-
     simple_name = finding.get("simple_name", finding.get("name", ""))
-    finding_file = finding.get("file", "")
-    content_hash = _fch(finding_file) if finding_file else ""
+    finding_file = str(finding.get("file", "") or "")
+    memo = _ACTIVE_FILE_HASH_MEMO.get()
+    if memo is not None:
+        content_hash = memo.get_hash(finding_file)
+    else:
+        from skylos.core.grep_cache import file_content_hash as _fch
+
+        content_hash = _fch(finding_file) if finding_file else ""
+    file_key = _cache_finding_file_key(cache, finding_file)
+    line_num = finding.get("line", "")
+    search_scope = _cache_search_scope(finding_file)
     key = (
         f"{_GREP_VERIFY_CACHE_VERSION}:group:{group_name}:"
         f"{simple_name}:{finding.get('full_name', '')}:"
         f"{finding.get('type', '')}:{content_hash}:"
+        f"file:{_json.dumps(file_key)}:line:{line_num}:scope:{search_scope}:"
         f"repo:{repository_fingerprint}"
     )
     if finding.get("attribute_reads_resolved"):
@@ -315,6 +397,8 @@ def multi_strategy_search(
     early_exit_threshold: int = 5,
     stop_after_strong_evidence: bool = True,
 ) -> dict[str, list[str]]:
+    if _finding_language(finding) == "typescript":
+        return _run_ts_strategies(finding, project_root, max_per_strategy)
     return _multi_strategy_search_impl(
         finding,
         project_root,
@@ -419,7 +503,9 @@ def _filter_evidence(finding, results, evidence_filter):
         raise _GrepExecutionIncomplete("Source ownership verification failed") from exc
 
 
-_TYPESCRIPT_BINDING_EXTENSIONS = frozenset({".ts", ".tsx", ".mts", ".cts"})
+_TYPESCRIPT_BINDING_EXTENSIONS = frozenset(
+    {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
+)
 _PYTHON_LOCAL_BINDING_EXTENSIONS = frozenset({".py", ".pyi"})
 
 
@@ -462,46 +548,95 @@ def _filter_python_local_binding_evidence(
     )
 
 
+def _is_file_local_ts_js_file(finding_file: str) -> bool:
+    """Return True when ``finding_file`` has file-local TS/JS module scope.
+
+    Explicit module extensions (.mjs/.cjs/.mts/.cts) are always file-local.
+    Existing script-capable files (.js/.jsx/.ts/.tsx) use ``is_ts_js_module_file``
+    so classic scripts retain cross-file global scope; unreadable or virtual
+    paths stay file-local.
+    """
+    if not finding_file:
+        return False
+    path = Path(finding_file)
+    if path.suffix.lower() not in _TYPESCRIPT_BINDING_EXTENSIONS:
+        return False
+    from skylos.visitors.languages.typescript.module_scope import is_ts_js_module_file
+
+    if is_ts_js_module_file(finding_file):
+        return True
+    try:
+        return not path.is_file()
+    except OSError:
+        return True
+
+
+def _evidence_belongs_to_file(
+    evidence_path: str, finding_file: str, resolved_finding_file: Path | None
+) -> bool:
+    if not evidence_path:
+        return False
+    if _grep_paths_equal(finding_file, evidence_path):
+        return True
+    if resolved_finding_file is None:
+        return False
+    try:
+        return Path(evidence_path).resolve(strict=False) == resolved_finding_file
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _ts_evidence_line_kept(
+    line: str,
+    *,
+    file_local: bool,
+    finding_file: str,
+    resolved_finding_file: Path | None,
+    simple_name: str,
+) -> bool:
+    if file_local and not _evidence_belongs_to_file(
+        _grep_line_path(line), finding_file, resolved_finding_file
+    ):
+        return False
+    return ts_evidence_outside_dead_branch(line, simple_name)
+
+
 def _filter_typescript_binding_evidence(
     finding: dict, results: dict[str, list[str]]
 ) -> dict[str, list[str]]:
-    """Keep grep rescues within the lexical owner of a TypeScript binding.
+    """Keep grep rescues within the lexical owner of a TS/JS module binding.
 
-    TypeScript imports and non-exported declarations are file-local bindings.
-    The AST reference pass and resolved import graph establish their real uses;
-    an equal spelling in another file cannot make the binding live.  Grep is
-    therefore only allowed to supplement non-import findings with evidence
-    from the defining file, and cannot override an unused-import decision.
+    TypeScript/JavaScript module imports and non-exported declarations are
+    file-local bindings. Classic scripts share global scope across files and
+    therefore keep cross-file evidence.
     """
     finding_file = str(finding.get("file", ""))
     if Path(finding_file).suffix.lower() not in _TYPESCRIPT_BINDING_EXTENSIONS:
         return results
     if finding.get("type") == "import":
         return {}
+    file_local = _is_file_local_ts_js_file(finding_file)
+    simple_name = _finding_simple_name(finding)
+    resolved_finding_file: Path | None = None
+    if file_local:
+        try:
+            resolved_finding_file = Path(finding_file).resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            resolved_finding_file = None
 
     filtered: dict[str, list[str]] = {}
-    try:
-        resolved_finding_file = Path(finding_file).resolve(strict=False)
-    except (OSError, RuntimeError, ValueError):
-        resolved_finding_file = None
-
     for strategy, evidence in results.items():
-        owned_evidence = []
-        for line in evidence:
-            evidence_path = _grep_line_path(line)
-            if not evidence_path:
-                continue
-            same_file = _grep_paths_equal(finding_file, evidence_path)
-            if not same_file and resolved_finding_file is not None:
-                try:
-                    same_file = (
-                        Path(evidence_path).resolve(strict=False)
-                        == resolved_finding_file
-                    )
-                except (OSError, RuntimeError, ValueError):
-                    same_file = False
-            if same_file:
-                owned_evidence.append(line)
+        owned_evidence = [
+            line
+            for line in evidence
+            if _ts_evidence_line_kept(
+                line,
+                file_local=file_local,
+                finding_file=finding_file,
+                resolved_finding_file=resolved_finding_file,
+                simple_name=simple_name,
+            )
+        ]
         if owned_evidence:
             filtered[strategy] = owned_evidence
     return GrepSearchResults(
@@ -515,6 +650,18 @@ def _search_verification_evidence(
 ):
     if _finding_language(finding) in {"ruby", "swift", "csharp"}:
         return GrepSearchResults({})
+    finding_file = str(finding.get("file", ""))
+    if Path(finding_file).suffix.lower() in _TYPESCRIPT_BINDING_EXTENSIONS:
+        if finding.get("type") == "import":
+            return GrepSearchResults({})
+        search_root = (
+            finding_file
+            if _is_file_local_ts_js_file(finding_file)
+            and finding_file
+            and Path(finding_file).is_file()
+            else project_root
+        )
+        return multi_strategy_search(finding, search_root)
     if search_all_strategies and _finding_language(finding) == "python":
         # Search every strategy; retained evidence is still bounded. A lost
         # match must not silently become a negative ownership conclusion.
@@ -902,6 +1049,38 @@ def _grep_verify_findings_parallel(
     )
 
 
+def _run_parallel_grep_verification(
+    findings: list[dict],
+    project_root: str,
+    time_budget: float,
+    max_workers: int,
+    cache: Any,
+    evidence_filter: GrepEvidenceFilter | None,
+    progress_callback,
+    start_time: float,
+    hash_memo: _FileHashMemo,
+) -> GrepVerificationResult:
+    base_search_fn = _build_grep_search_fn(
+        project_root,
+        parallel=False,
+        max_workers=max_workers,
+        cache=cache,
+        search_all_strategies=evidence_filter is not None,
+    )
+
+    def search_fn(finding):
+        worker_token = _ACTIVE_FILE_HASH_MEMO.set(hash_memo)
+        try:
+            raw = base_search_fn(finding)
+            return _filter_evidence(finding, raw, evidence_filter) if evidence_filter is not None else raw
+        finally:
+            _ACTIVE_FILE_HASH_MEMO.reset(worker_token)
+
+    return _grep_verify_findings_parallel(
+        findings, search_fn, time_budget, max_workers, start_time, progress_callback
+    )
+
+
 def grep_verify_findings(
     findings: list[dict],
     project_root: str,
@@ -913,41 +1092,38 @@ def grep_verify_findings(
     evidence_filter: GrepEvidenceFilter | None = None,
     progress_callback=None,
 ) -> GrepVerificationResult:
+    from skylos.visitors.languages.typescript.module_scope_config import (
+        pin_html_index_snapshot,
+    )
+
     cache_binder = getattr(type(cache), "bind_repository", None)
     if callable(cache_binder):
         cache_binder(cache, project_root)
+    pin_fn = getattr(cache, "pin_repository_snapshot", None)
+    snapshot_ctx = pin_fn() if callable(pin_fn) else nullcontext()
+    hash_memo = _FileHashMemo()
+    memo_token = _ACTIVE_FILE_HASH_MEMO.set(hash_memo)
     start_time = time.monotonic()
-    if not parallel:
-        try:
-            return _grep_verify_findings_batched(
-                findings, project_root, time_budget, cache, start_time, evidence_filter,
-                progress_callback,
+    try:
+        with pin_html_index_snapshot(), snapshot_ctx:
+            if not parallel:
+                try:
+                    return _grep_verify_findings_batched(
+                        findings, project_root, time_budget, cache, start_time, evidence_filter, progress_callback
+                    )
+                except _GrepExecutionIncomplete:
+                    return GrepVerificationResult(
+                        {},
+                        candidate_count=sum(bool(_finding_verdict_key(f)) for f in findings),
+                        verified_count=0,
+                        time_budget=time_budget,
+                        incomplete_reason="verification_incomplete",
+                    )
+            return _run_parallel_grep_verification(
+                findings, project_root, time_budget, max_workers, cache, evidence_filter, progress_callback, start_time, hash_memo
             )
-        except _GrepExecutionIncomplete:
-            return GrepVerificationResult(
-                {},
-                candidate_count=sum(bool(_finding_verdict_key(f)) for f in findings),
-                verified_count=0,
-                time_budget=time_budget,
-                incomplete_reason="verification_incomplete",
-            )
-
-    search_fn = _build_grep_search_fn(
-        project_root,
-        parallel=False,
-        max_workers=max_workers,
-        cache=cache,
-        search_all_strategies=evidence_filter is not None,
-    )
-    if evidence_filter is not None:
-        raw_search_fn = search_fn
-
-        def search_fn(finding):
-            return _filter_evidence(finding, raw_search_fn(finding), evidence_filter)
-
-    return _grep_verify_findings_parallel(
-        findings, search_fn, time_budget, max_workers, start_time, progress_callback
-    )
+    finally:
+        _ACTIVE_FILE_HASH_MEMO.reset(memo_token)
 
 
 def _build_grep_search_fn(

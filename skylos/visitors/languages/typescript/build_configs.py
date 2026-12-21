@@ -100,7 +100,7 @@ def _read_json(path: str):
         return None
     try:
         return json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
 
 
@@ -131,16 +131,22 @@ def _jest_path(root_dir: str, value: str) -> str:
     return value
 
 
+_MAX_CONFIG_AST_STEPS = 100_000
+
+
 def _json_strings(value):
     """String values (not object keys) nested in a JSON-like value."""
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, list):
-        for item in value:
-            yield from _json_strings(item)
-    elif isinstance(value, dict):
-        for item in value.values():
-            yield from _json_strings(item)
+    stack = [value]
+    steps = 0
+    while stack and steps < _MAX_CONFIG_AST_STEPS:
+        steps += 1
+        current = stack.pop()
+        if isinstance(current, str):
+            yield current
+        elif isinstance(current, list):
+            stack.extend(reversed(current))
+        elif isinstance(current, dict):
+            stack.extend(reversed(list(current.values())))
 
 
 # Mapper patterns come from the scanned repository and run against its import
@@ -208,48 +214,73 @@ def _compile_jest_pattern(pattern) -> re.Pattern[str] | None:
         return None
 
 
-def _jest_config_from_options(path: str, options: dict, base_dir: str) -> JestConfig:
-    root_dir = base_dir
-    raw_root = options.get("rootDir")
-    if isinstance(raw_root, str) and raw_root:
-        root_dir = os.path.normpath(os.path.join(base_dir, raw_root))
+class _JestOptionCollector:
+    """Iteratively gather Jest entry files and moduleNameMapper rules."""
 
-    entry_files: set[str] = set()
-    for option in _JEST_FILE_OPTIONS:
-        for value in _json_strings(options.get(option)):
-            resolved = _source_file(root_dir, _jest_path(root_dir, value))
-            if resolved:
-                entry_files.add(resolved)
+    def __init__(self) -> None:
+        self.entry_files: set[str] = set()
+        self.mappings: list[JestModuleMapping] = []
 
-    mappings: list[JestModuleMapping] = []
-    mapper = options.get("moduleNameMapper")
-    if isinstance(mapper, dict):
+    def add_entries(self, options: dict, root_dir: str) -> None:
+        for option in _JEST_FILE_OPTIONS:
+            for value in _json_strings(options.get(option)):
+                resolved = _source_file(root_dir, _jest_path(root_dir, value))
+                if resolved:
+                    self.entry_files.add(resolved)
+
+    def add_mappings(self, options: dict, root_dir: str) -> None:
+        mapper = options.get("moduleNameMapper")
+        if not isinstance(mapper, dict):
+            return
+        real_root = os.path.realpath(root_dir)
         for pattern, target in mapper.items():
+            if len(self.mappings) >= _MAX_JEST_MAPPINGS:
+                return
             compiled = _compile_jest_pattern(pattern)
             targets = tuple(
                 _jest_path(root_dir, value) for value in _json_strings(target)
             )
             if compiled is not None and targets:
-                mappings.append(
-                    JestModuleMapping(os.path.realpath(root_dir), compiled, targets)
+                self.mappings.append(JestModuleMapping(real_root, compiled, targets))
+
+    def collect(self, options: dict, base_dir: str) -> None:
+        pending: list[tuple[dict, str]] = [(options, base_dir)]
+        steps = 0
+        while pending and steps < _MAX_CONFIG_AST_STEPS:
+            steps += 1
+            current_options, current_base = pending.pop()
+            raw_root = current_options.get("rootDir")
+            root_dir = (
+                os.path.normpath(os.path.join(current_base, raw_root))
+                if isinstance(raw_root, str) and raw_root
+                else current_base
+            )
+            self.add_entries(current_options, root_dir)
+            self.add_mappings(current_options, root_dir)
+            projects = current_options.get("projects")
+            if isinstance(projects, list):
+                pending.extend(
+                    (project, root_dir)
+                    for project in reversed(projects)
+                    if isinstance(project, dict)
                 )
 
-    projects = options.get("projects")
-    for project in projects if isinstance(projects, list) else ():
-        if isinstance(project, dict):
-            nested = _jest_config_from_options(path, project, root_dir)
-            entry_files.update(nested.entry_files)
-            mappings.extend(nested.mappings)
 
+def _jest_config_from_options(path: str, options: dict, base_dir: str) -> JestConfig:
+    collector = _JestOptionCollector()
+    collector.collect(options, base_dir)
     return JestConfig(
-        path, frozenset(entry_files), tuple(mappings[:_MAX_JEST_MAPPINGS])
+        path,
+        frozenset(collector.entry_files),
+        tuple(collector.mappings[:_MAX_JEST_MAPPINGS]),
     )
 
 
 _JS_ESCAPE_RE = re.compile(
     r"\\(?:u\{(?P<code>[0-9A-Fa-f]+)\}|u(?P<u4>[0-9A-Fa-f]{4})"
-    r"|x(?P<x2>[0-9A-Fa-f]{2})|(?P<char>[\s\S]))"
+    r"|x(?P<x2>[0-9A-Fa-f]{2})|(?P<char>\r\n|[\s\S]))"
 )
+_SURROGATE_PAIR_RE = re.compile(r"[\ud800-\udbff][\udc00-\udfff]")
 _JS_SIMPLE_ESCAPES = {
     "n": "\n",
     "t": "\t",
@@ -272,53 +303,114 @@ def _js_unescape(raw: str) -> str:
             except (ValueError, OverflowError):
                 return match.group(0)
         char = match.group("char")
-        if char in "\r\n":
+        if char in {"\r", "\n", "\r\n"}:
             return ""  # line continuation
         return _JS_SIMPLE_ESCAPES.get(char, char)
 
-    return _JS_ESCAPE_RE.sub(replace, raw)
+    unescaped = _JS_ESCAPE_RE.sub(replace, raw)
+    if _SURROGATE_PAIR_RE.search(unescaped):
+        return _SURROGATE_PAIR_RE.sub(
+            lambda m: m.group(0).encode("utf-16", "surrogatepass").decode("utf-16"),
+            unescaped,
+        )
+    return unescaped
+
+
+_CONFIG_WRAPPERS = frozenset(
+    {
+        "parenthesized_expression",
+        "as_expression",
+        "satisfies_expression",
+        "non_null_expression",
+        "type_assertion",
+    }
+)
+_STRING_NODE_TYPE = "string"
+_SCALAR_LITERAL_TYPES = frozenset({_STRING_NODE_TYPE, "template_string"})
+
+
+def _merge_js_option_dicts(target: dict, incoming: dict) -> None:
+    for key, item in incoming.items():
+        if key not in target:
+            target[key] = item
+        elif isinstance(target[key], list) and isinstance(item, list):
+            target[key] = [*target[key], *item]
+        elif isinstance(target[key], dict) and isinstance(item, dict):
+            target[key] = {**target[key], **item}
+        elif item is not None:
+            target[key] = item
+
+
+def _scalar_config_literal(source: bytes, node) -> str | None:
+    from .analysis import _string_node_value
+
+    if node.type == _STRING_NODE_TYPE:
+        value = _string_node_value(source, node)
+        return _js_unescape(value) if value is not None else None
+    if any(child.type == "template_substitution" for child in node.named_children):
+        return None
+    raw = source[node.start_byte : node.end_byte].decode("utf-8", "replace")
+    return _js_unescape(raw[1:-1]) if len(raw) >= 2 else None
+
+
+def _push_object_literal_pairs(source: bytes, node, obj: dict, stack: list) -> None:
+    from .analysis import _iter_object_pairs, _pair_key_text, _pair_value_node
+
+    entries: list[tuple[str, object]] = []
+    for pair in _iter_object_pairs(node):
+        key = _pair_key_text(source, pair)
+        if key is None:
+            continue
+        if pair.named_children[0].type == _STRING_NODE_TYPE:
+            key = _js_unescape(key)
+        obj[key] = None
+        entries.append((key, _pair_value_node(pair)))
+    for key, value_node in reversed(entries):
+        stack.append((obj, key, value_node))
+
+
+def _config_literal_value(source: bytes, node):
+    root_holder = [None]
+    stack: list[tuple[list | dict, int | str, object]] = [(root_holder, 0, node)]
+    steps = 0
+    while stack and steps < _MAX_CONFIG_AST_STEPS:
+        steps += 1
+        parent, slot, current = stack.pop()
+        while current is not None and current.type in _CONFIG_WRAPPERS:
+            current = next(iter(current.named_children), None)
+        if current is None:
+            parent[slot] = None
+        elif current.type in _SCALAR_LITERAL_TYPES:
+            parent[slot] = _scalar_config_literal(source, current)
+        elif current.type == "array":
+            children = current.named_children
+            arr = [None] * len(children)
+            parent[slot] = arr
+            stack.extend(
+                (arr, idx, child) for idx, child in reversed(list(enumerate(children)))
+            )
+        elif current.type == "object":
+            obj: dict = {}
+            parent[slot] = obj
+            _push_object_literal_pairs(source, current, obj, stack)
+        else:
+            parent[slot] = None
+    return root_holder[0]
 
 
 def _js_config_options(config_path: str) -> dict:
     """Literal options of a ``module.exports``/``export default`` config."""
-    from .analysis import (
-        _find_config_root_objects,
-        _iter_object_pairs,
-        _load_entry_config_ast,
-        _pair_key_text,
-        _pair_value_node,
-        _string_node_value,
-    )
+    from .analysis import _find_config_root_objects, _load_entry_config_ast
 
     source, root_node = _load_entry_config_ast(config_path)
     if source is None or root_node is None:
         return {}
 
-    def literal(node):
-        if node is None:
-            return None
-        if node.type == "string":
-            value = _string_node_value(source, node)
-            return _js_unescape(value) if value is not None else None
-        if node.type == "array":
-            return [literal(child) for child in node.named_children]
-        if node.type == "object":
-            values = {}
-            for pair in _iter_object_pairs(node):
-                key = _pair_key_text(source, pair)
-                if key is not None and pair.named_children[0].type == "string":
-                    key = _js_unescape(key)
-                if key is not None:
-                    values[key] = literal(_pair_value_node(pair))
-            return values
-        return None
-
     options: dict = {}
     for object_node in _find_config_root_objects(source, root_node):
-        value = literal(object_node)
+        value = _config_literal_value(source, object_node)
         if isinstance(value, dict):
-            for key, item in value.items():
-                options.setdefault(key, item)
+            _merge_js_option_dicts(options, value)
     return options
 
 
@@ -344,10 +436,6 @@ def load_jest_configs(package_root: str) -> list[JestConfig]:
     return configs
 
 
-def _within(path: str, directory: str) -> bool:
-    return path.startswith(directory.rstrip(os.sep) + os.sep)
-
-
 def bundler_module_mappings(files, project_root: str) -> list[JestModuleMapping]:
     """Modules a bundler config swaps for one project file, as exact mappings."""
     from .bundler_aliases import swapped_modules
@@ -365,8 +453,9 @@ def resolve_jest_mapping(
     """The file a Jest ``moduleNameMapper`` entry maps ``source`` to."""
     if len(source) > _MAX_SPECIFIER_CHARS:
         return None
+    abs_importer = os.path.abspath(importer)
     for mapping in mappings:
-        if not _within(os.path.abspath(importer), mapping.root_dir):
+        if not abs_importer.startswith(mapping.root_dir.rstrip(os.sep) + os.sep):
             continue
         match = mapping.pattern.search(source)
         if match is None:

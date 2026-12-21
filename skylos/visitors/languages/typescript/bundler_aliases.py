@@ -26,21 +26,20 @@ from pathlib import Path
 
 from skylos.core.source_encoding import read_ecmascript_source_no_symlink
 
-from .config_names import ConfigNames, call_arguments, key_name, string_value
+from .bundler_alias_reader import (
+    _FUNCTIONS,
+    _MAX_ALIAS_ENTRIES,
+    _MAX_ALIAS_EXPANSION_STEPS,
+    _MAX_DEPTH,
+    _MAX_EVAL_STEPS,
+    _WRAPPERS,
+    _ConfigReader,
+    _parameter_names,
+    _single_result,
+)
+from .config_names import call_arguments, key_name, string_value
 
 _MAX_CONFIG_BYTES = 1_000_000
-_MAX_DEPTH = 12
-_FUNCTIONS = frozenset(
-    {"arrow_function", "function_declaration", "function_expression"}
-)
-_WRAPPERS = frozenset(
-    {
-        "as_expression",
-        "non_null_expression",
-        "parenthesized_expression",
-        "satisfies_expression",
-    }
-)
 # A test runner's config may replace a module with a stub, so the bundler that
 # builds the application is asked first.
 _TEST_CONFIG = re.compile(r"^(?:vitest|jest)\b")
@@ -79,217 +78,6 @@ FRAMEWORK_ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
 }
 
 
-class _ConfigReader(ConfigNames):
-    """Evaluates the few path expressions an alias value is written with.
-
-    ``working_directory`` is where the command that loads the config runs:
-    ``process.cwd()`` and a relative ``path.resolve`` start there.
-    """
-
-    def __init__(self, path, source, root, working_directory: str = "") -> None:
-        super().__init__(path, source, root)
-        self.working_directory = working_directory or self.directory
-
-    def evaluate(self, node, scope=None, depth: int = 0) -> str | None:
-        """The string this expression builds, or ``None`` when it is not known."""
-        if node is None or depth > _MAX_DEPTH:
-            return None
-        if node.type in _WRAPPERS:
-            inner = next(iter(node.named_children), None)
-            return self.evaluate(inner, scope, depth + 1)
-        handler = {
-            "string": self._literal,
-            "template_string": self._template,
-            "identifier": self._identifier,
-            "member_expression": self._member,
-            "binary_expression": self._concatenation,
-            "call_expression": self._call,
-            "new_expression": self._file_url,
-        }.get(node.type)
-        return handler(node, scope or {}, depth) if handler else None
-
-    def _literal(self, node, scope, depth: int) -> str | None:
-        return string_value(self.source, node)
-
-    def _identifier(self, node, scope, depth: int) -> str | None:
-        name = self.text(node)
-        if name in scope:
-            return scope[name]
-        value = self.value_of(name)
-        if value is not None:
-            return self.evaluate(value, {}, depth + 1)
-        if name == "__dirname" and name not in self.reassigned:
-            return self.directory
-        return None
-
-    def _member(self, node, scope, depth: int) -> str | None:
-        text = self.text(node)
-        if text == "import.meta.dirname":
-            return self.directory
-        if text in {"import.meta.url", "import.meta.filename"}:
-            return self.path
-        prop = node.child_by_field_name("property")
-        if prop is not None and self.text(prop) == "pathname":
-            return self.evaluate(node.child_by_field_name("object"), scope, depth + 1)
-        return None
-
-    def _template(self, node, scope, depth: int) -> str | None:
-        parts = []
-        for child in node.named_children:
-            if child.type == "string_fragment":
-                parts.append(self.text(child))
-            elif child.type == "template_substitution":
-                inner = next(iter(child.named_children), None)
-                value = self.evaluate(inner, scope, depth + 1)
-                if value is None:
-                    return None
-                parts.append(value)
-            else:
-                return None
-        return "".join(parts)
-
-    def _concatenation(self, node, scope, depth: int) -> str | None:
-        operator = node.child_by_field_name("operator")
-        if operator is None or self.text(operator) != "+":
-            return None
-        left = self.evaluate(node.child_by_field_name("left"), scope, depth + 1)
-        right = self.evaluate(node.child_by_field_name("right"), scope, depth + 1)
-        return None if left is None or right is None else left + right
-
-    def _file_url(self, node, scope, depth: int) -> str | None:
-        constructor = node.child_by_field_name("constructor")
-        arguments = call_arguments(node)
-        if (
-            constructor is None
-            or self.text(constructor) != "URL"
-            or len(arguments) != 2
-            or self.text(arguments[1]) != "import.meta.url"
-        ):
-            return None
-        relative = string_value(self.source, arguments[0])
-        if relative is None or not relative.startswith("."):
-            return None
-        return os.path.normpath(os.path.join(self.directory, relative))
-
-    def _call(self, node, scope, depth: int) -> str | None:
-        function = node.child_by_field_name("function")
-        if function is None:
-            return None
-        arguments = call_arguments(node)
-        if self.text(function) == "process.cwd" and not arguments:
-            return self.working_directory
-        operation = self._path_operation(function)
-        if operation is not None:
-            values = [self.evaluate(item, scope, depth + 1) for item in arguments]
-            known = bool(values) and None not in values
-            return self._path_result(operation, values) if known else None
-        if self.text(function) == "fileURLToPath" and len(arguments) == 1:
-            return self.evaluate(arguments[0], scope, depth + 1)
-        return self._helper(function, arguments, scope, depth)
-
-    def _path_operation(self, function) -> str | None:
-        if function.type == "identifier":
-            return self.path_functions.get(self.text(function))
-        if function.type != "member_expression":
-            return None
-        owner = function.child_by_field_name("object")
-        prop = function.child_by_field_name("property")
-        if owner is None or prop is None:
-            return None
-        if owner.type == "member_expression":
-            # ``path.posix.join`` works on the same strings.
-            owner = owner.child_by_field_name("object")
-        return self.text(prop) if self.is_path_object(owner) else None
-
-    def _path_result(self, operation: str, values: list[str]) -> str | None:
-        if operation == "dirname" and len(values) == 1:
-            return os.path.dirname(values[0])
-        if operation == "resolve":
-            return os.path.normpath(os.path.join(self.working_directory, *values))
-        if operation == "join":
-            # Unlike ``resolve``, ``join`` keeps a later ``/src`` relative.
-            rest = [value.lstrip("/") for value in values[1:]]
-            return os.path.normpath(os.path.join(values[0], *rest))
-        return None
-
-    def _helper(self, callee, arguments, scope, depth: int) -> str | None:
-        """``const r = (dir) => path.join(__dirname, dir)`` applied to a value."""
-        function = self.value_of(self.text(callee))
-        if function is None or function.type not in _FUNCTIONS:
-            return None
-        parameters = _parameter_names(self.source, function)
-        result = _single_result(function)
-        if parameters is None or result is None or len(parameters) != len(arguments):
-            return None
-        values = [self.evaluate(item, scope, depth + 1) for item in arguments]
-        if None in values:
-            return None
-        return self.evaluate(result, dict(zip(parameters, values, strict=True)), depth + 1)
-
-    def alias_entries(self, node, depth: int = 0):
-        """``(find, value node)`` pairs of an alias object or array."""
-        if node is None or depth > _MAX_DEPTH:
-            return
-        if node.type in _WRAPPERS:
-            yield from self.alias_entries(next(iter(node.named_children), None), depth + 1)
-        elif node.type == "identifier":
-            yield from self.alias_entries(self.value_of(self.text(node)), depth + 1)
-        elif node.type == "object":
-            for child in node.named_children:
-                yield from self._object_entry(child, depth)
-        elif node.type == "array":
-            for child in node.named_children:
-                if child.type == "object":
-                    yield from self._array_entry(child)
-
-    def _object_entry(self, node, depth: int):
-        if node.type == "spread_element":
-            yield from self.alias_entries(
-                next(iter(node.named_children), None), depth + 1
-            )
-        elif node.type == "pair":
-            find = key_name(self.source, node.child_by_field_name("key"))
-            if find:
-                yield find, node.child_by_field_name("value")
-
-    def _array_entry(self, node):
-        fields = {
-            key_name(self.source, child.child_by_field_name("key")): child.child_by_field_name(
-                "value"
-            )
-            for child in node.named_children
-            if child.type == "pair"
-        }
-        find = string_value(self.source, fields.get("find"))
-        if find:
-            yield find, fields.get("replacement")
-
-
-def _parameter_names(source: bytes, function) -> list[str] | None:
-    single = function.child_by_field_name("parameter")
-    parameters = function.child_by_field_name("parameters")
-    nodes = [single] if single is not None else []
-    if parameters is not None:
-        nodes = list(parameters.named_children)
-    names = []
-    for node in nodes:
-        pattern = node.child_by_field_name("pattern") or node
-        if pattern.type != "identifier":
-            return None
-        names.append(source[pattern.start_byte : pattern.end_byte].decode("utf-8"))
-    return names
-
-
-def _single_result(function):
-    body = function.child_by_field_name("body")
-    if body is None or body.type != "statement_block":
-        return body
-    statements = [child for child in body.named_children if child.type != "comment"]
-    if len(statements) != 1 or statements[0].type != "return_statement":
-        return None
-    return next(iter(statements[0].named_children), None)
-
-
 def _chained_aliases(reader: _ConfigReader, node):
     """``config.resolve.alias.set("@", path)`` of webpack-chain, any length."""
     owner, method = _method_call(reader, node)
@@ -315,6 +103,15 @@ def _member(reader: _ConfigReader, node):
     return node.child_by_field_name("object"), name
 
 
+def _shorthand_alias_entries(reader: _ConfigReader, node):
+    if reader.ident_text(node) != "alias":
+        return
+    if reader.is_locally_shadowed(node, "alias"):
+        reader.truncated = True
+        return
+    yield from reader.alias_entries(reader.value_of("alias"))
+
+
 def _config_entries(reader: _ConfigReader, root):
     pending = [root]
     while pending:
@@ -327,8 +124,7 @@ def _config_entries(reader: _ConfigReader, root):
                 yield from reader.alias_entries(node.child_by_field_name("value"))
                 continue
         elif node.type == "shorthand_property_identifier":
-            if reader.text(node) == "alias":
-                yield from reader.alias_entries(reader.value_of("alias"))
+            yield from _shorthand_alias_entries(reader, node)
         elif node.type == "call_expression":
             yield from _chained_aliases(reader, node)
         pending.extend(reversed(node.named_children))
@@ -359,11 +155,33 @@ def _inside(path: str, directory: str) -> bool:
         return False
 
 
+def _collect_evaluated_aliases(
+    reader: _ConfigReader, root
+) -> tuple[tuple[tuple[str, str], ...], bool]:
+    aliases: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, tuple[int, int] | None]] = set()
+    for find, node in _config_entries(reader, root):
+        if reader.truncated:
+            return (), True
+        node_key = (node.start_byte, node.end_byte) if node is not None else None
+        pair_key = (find, node_key)
+        if pair_key in seen_pairs:
+            continue
+        seen_pairs.add(pair_key)
+        if len(aliases) >= _MAX_ALIAS_ENTRIES:
+            return (), True
+        if value := reader.evaluate(node):
+            aliases.append((find, value))
+    if reader.truncated:
+        return (), True
+    return tuple(dict.fromkeys(aliases)), False
+
+
 @lru_cache(maxsize=512)
-def _read_config(
+def _read_config_with_status(
     path: str, _stamp: tuple[int, ...], working_directory: str = ""
-) -> tuple[tuple[str, str], ...]:
-    """Cache config expressions only. The project files may change independently."""
+) -> tuple[tuple[tuple[str, str], ...], bool]:
+    """Cache config expressions and truncation status."""
     from .analysis import _entry_parser_for_path, _parse_entry_source
 
     parser = _entry_parser_for_path(path)
@@ -371,42 +189,60 @@ def _read_config(
         path, max_bytes=_MAX_CONFIG_BYTES, project_root=os.path.dirname(path)
     )
     if parser is None or not text or "alias" not in text:
-        return ()
+        return (), False
     source = text.encode("utf-8")
     root = _parse_entry_source(parser, source, path).root_node
     reader = _ConfigReader(path, source, root, working_directory)
-    aliases = []
-    for find, node in _config_entries(reader, root):
-        if value := reader.evaluate(node):
-            aliases.append((find, value))
-    return tuple(dict.fromkeys(aliases))
+    return _collect_evaluated_aliases(reader, root)
 
 
-def _configured_aliases(directory: str) -> list[Alias]:
+def _read_config(
+    path: str, _stamp: tuple[int, ...], working_directory: str = ""
+) -> tuple[tuple[str, str], ...]:
+    """Cache config expressions only. The project files may change independently."""
+    return _read_config_with_status(path, _stamp, working_directory)[0]
+
+
+def _configured_aliases_with_status(directory: str) -> tuple[list[Alias], bool]:
     from .unresolved_imports import _BUNDLER_CONFIG_NAME
 
     try:
         names = [name for name in os.listdir(directory) if _BUNDLER_CONFIG_NAME.match(name)]
     except OSError:
-        return []
+        return [], False
     aliases: list[Alias] = []
+    truncated = False
     for name in sorted(names, key=lambda item: (bool(_TEST_CONFIG.match(item)), item)):
-        aliases.extend(_file_aliases(os.path.join(directory, name)))
-    return aliases
+        file_aliases, file_truncated = _file_aliases_with_status(
+            os.path.join(directory, name)
+        )
+        aliases.extend(file_aliases)
+        truncated = truncated or file_truncated
+    return aliases, truncated
 
 
-def _file_aliases(path: str, working_directory: str = "") -> list[Alias]:
+def _configured_aliases(directory: str) -> list[Alias]:
+    return _configured_aliases_with_status(directory)[0]
+
+
+def _file_aliases_with_status(
+    path: str, working_directory: str = ""
+) -> tuple[list[Alias], bool]:
     directory = os.path.dirname(path)
     try:
         stat = os.lstat(path)
         stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
-        found = [
-            _alias(find, value, directory)
-            for find, value in _read_config(path, stamp, working_directory)
-        ]
+        raw_aliases, truncated = _read_config_with_status(
+            path, stamp, working_directory
+        )
+        found = [_alias(find, value, directory) for find, value in raw_aliases]
     except (OSError, UnicodeError, ValueError):
-        return []
-    return [alias for alias in found if alias is not None]
+        return [], False
+    return [alias for alias in found if alias is not None], truncated
+
+
+def _file_aliases(path: str, working_directory: str = "") -> list[Alias]:
+    return _file_aliases_with_status(path, working_directory)[0]
 
 
 def _package_directory(path: str, project_root: str) -> str:
@@ -462,9 +298,15 @@ def _framework_aliases(directory: str) -> list[Alias]:
     ]
 
 
+def directory_aliases_with_status(directory: str) -> tuple[tuple[Alias, ...], bool]:
+    """Return ``(aliases, truncated)`` for configs in ``directory``."""
+    configured, truncated = _configured_aliases_with_status(directory)
+    return (*configured, *_framework_aliases(directory)), truncated
+
+
 def directory_aliases(directory: str) -> tuple[Alias, ...]:
     """Aliases the configs in ``directory`` declare, the explicit ones first."""
-    return (*_configured_aliases(directory), *_framework_aliases(directory))
+    return directory_aliases_with_status(directory)[0]
 
 
 def enclosing_directories(importer: str, project_root: str) -> list[str]:

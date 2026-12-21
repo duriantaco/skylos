@@ -1038,6 +1038,8 @@ class Definition:
         "import_scope",
         "rust_reference_facts",
         "package_namespace_uncertain",
+        "decl_span",
+        "exported_names",
     )
 
     def __init__(
@@ -1068,6 +1070,8 @@ class Definition:
         self.import_scope = None
         self.rust_reference_facts = None
         self.package_namespace_uncertain = False
+        self.decl_span = None
+        self.exported_names = set()
         self.calls = set()
         self.called_by = set()
         self.called_by_counts: dict[str, int] = {}

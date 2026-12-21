@@ -107,10 +107,14 @@ import { NextResponse } from "next/server";
 export async function GET(request) { return NextResponse.json({}); }
 export async function POST(request) { return NextResponse.json({}); }
 """
-    defs, fw = _scan(tmp_path, "route.ts", code)
+    project = _next_project(tmp_path)
+    defs, fw = _scan(project, "app/api/route.ts", code)
     names = _decorated_names(defs, fw)
     assert "GET" in names
     assert "POST" in names
+
+    non_route_defs, non_route_fw = _scan(project, "lib/route.ts", code)
+    assert _decorated_names(non_route_defs, non_route_fw) == set()
 
 
 def test_route_handler_arrow(tmp_path):
@@ -118,8 +122,12 @@ def test_route_handler_arrow(tmp_path):
 import { NextResponse } from "next/server";
 export const DELETE = async (req) => { return NextResponse.json({}); };
 """
-    defs, fw = _scan(tmp_path, "route.ts", code)
+    project = _next_project(tmp_path)
+    defs, fw = _scan(project, "app/api/route.ts", code)
     assert "DELETE" in _decorated_names(defs, fw)
+
+    non_route_defs, non_route_fw = _scan(project, "lib/route.ts", code)
+    assert "DELETE" not in _decorated_names(non_route_defs, non_route_fw)
 
 
 def test_middleware_exports(tmp_path):
@@ -150,10 +158,20 @@ def test_proxy_exports_without_next_import(tmp_path):
 export function proxy(request) { return Response.redirect(new URL("/", request.url)); }
 export const config = { matcher: ["/((?!api|_next/static).*)"] };
 """
-    defs, fw = _scan(tmp_path, "proxy.ts", code)
+    next_app = tmp_path / "next-app"
+    next_app.mkdir()
+    defs, fw = _scan(_next_project(next_app), "proxy.ts", code)
     names = _decorated_names(defs, fw)
     assert "proxy" in names
     assert "config" in names
+
+    plain_app = tmp_path / "plain-app"
+    plain_app.mkdir()
+    (plain_app / "package.json").write_text(
+        '{"dependencies": {"react": "19.0.0"}}', encoding="utf-8"
+    )
+    plain_defs, plain_fw = _scan(plain_app, "proxy.ts", code)
+    assert _decorated_names(plain_defs, plain_fw) == set()
 
 
 def test_route_segment_exports_without_next_import(tmp_path):
@@ -162,11 +180,15 @@ export const runtime = "edge";
 export const maxDuration = 30;
 export async function GET() { return Response.json({ ok: true }); }
 """
-    defs, fw = _scan(tmp_path, "route.ts", code)
+    project = _next_project(tmp_path)
+    defs, fw = _scan(project, "app/api/route.ts", code)
     names = _decorated_names(defs, fw)
     assert "runtime" in names
     assert "maxDuration" in names
     assert "GET" in names
+
+    non_route_defs, non_route_fw = _scan(project, "lib/route.ts", code)
+    assert _decorated_names(non_route_defs, non_route_fw) == set()
 
 
 def test_global_not_found_metadata_without_next_import(tmp_path):

@@ -72,7 +72,7 @@ _TS_SKIP_METHOD_NAMES = frozenset(
     }
 )
 _TS_LOCAL_EXPORT_LIST_RE = re.compile(
-    r"^[ \t]*export[ \t]+(?:\{[^}\n]*\}|default[ \t]+[A-Za-z_$][\w$]*)[ \t]*;?",
+    r"^[ \t]*export[ \t]+(?:\{[^}\n]*\}|(?:default|=)[ \t]+[A-Za-z_$][\w$]*)[ \t]*;?",
     re.MULTILINE,
 )
 _RUST_FN_RE = re.compile(
@@ -114,17 +114,22 @@ _GO_STDLIB_METHODS = frozenset(
 _TS_ROUTE_PATTERNS = re.compile(
     r"\b(?:app|router|server|fastify|hono)\.(?:get|post|put|patch|delete|use|all|route|listen)\s*\("
 )
+_TS_ENTRY_STEMS = frozenset({"index", "server", "app", "main", "cli"})
+_TS_ENTRY_FORMAT_GROUPS = (
+    frozenset({".mts", ".mjs"}),
+    frozenset({".cts", ".cjs"}),
+    frozenset({".ts", ".tsx", ".js", ".jsx"}),
+)
+_TS_ENTRY_SUFFIXES = frozenset().union(*_TS_ENTRY_FORMAT_GROUPS)
+_TS_ENTRY_FORMAT_BY_SUFFIX = {
+    suffix: group
+    for group in _TS_ENTRY_FORMAT_GROUPS
+    for suffix in group
+}
 _TS_ENTRY_NAMES = frozenset(
-    {
-        "index.ts",
-        "index.js",
-        "server.ts",
-        "server.js",
-        "app.ts",
-        "app.js",
-        "main.ts",
-        "main.js",
-    }
+    f"{stem}{suffix}"
+    for stem in _TS_ENTRY_STEMS
+    for suffix in _TS_ENTRY_SUFFIXES
 )
 _TS_ROOT_NAMES = frozenset(
     {"GET", "POST", "PUT", "PATCH", "DELETE", "default", "handler", "main"}
@@ -210,7 +215,7 @@ def ts_library_profile(root: Path) -> tuple[bool, set[str]]:
         return False, set()
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return False, set()
     if not isinstance(data, dict):
         return False, set()
@@ -331,6 +336,40 @@ def _record_ts_decl(
         _record_ts_class_methods(symbol, brace_pos, end_pos, cleaned, out)
 
 
+def _is_existing_entry_file(root: Path, normalized: str) -> bool:
+    ep_path = Path(normalized)
+    if ep_path.is_absolute():
+        return False
+    try:
+        return (root / ep_path).is_file()
+    except OSError:
+        return False
+
+
+def _ts_matches_entry_path(
+    rel: str, entry_paths: set[str], *, root: Path | None = None
+) -> bool:
+    if rel in entry_paths:
+        return True
+    rel_path = Path(rel)
+    rel_stem = rel_path.with_suffix("").as_posix()
+    rel_group = _TS_ENTRY_FORMAT_BY_SUFFIX.get(rel_path.suffix.lower())
+    for ep in entry_paths:
+        normalized = ep.replace("\\", "/")
+        if normalized == rel:
+            return True
+        ep_path = Path(normalized)
+        if (
+            rel_group is not None
+            and ep_path.suffix.lower() in rel_group
+            and ep_path.with_suffix("").as_posix() == rel_stem
+        ):
+            if root is not None and _is_existing_entry_file(root, normalized):
+                continue
+            return True
+    return False
+
+
 def extract_ts_file(
     path: Path,
     root: Path,
@@ -350,13 +389,9 @@ def extract_ts_file(
         return
 
     out.prod_file_paths.add(rel)
-    rel_stem = Path(rel).with_suffix("").as_posix()
-    is_entry_file = (
-        rel in entry_paths
-        or any(Path(ep).with_suffix("").as_posix() == rel_stem for ep in entry_paths)
-        or path.name in _TS_ENTRY_NAMES
-    )
-    pub_scope = is_library or rel in entry_paths
+    matches_entry_path = _ts_matches_entry_path(rel, entry_paths, root=root)
+    is_entry_file = matches_entry_path or path.name.lower() in _TS_ENTRY_NAMES
+    pub_scope = is_library or matches_entry_path
     has_routes = bool(_TS_ROUTE_PATTERNS.search(cleaned))
     top_masked = list(cleaned)
     for pattern, kind in (

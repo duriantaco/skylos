@@ -49,6 +49,7 @@ def _application(tmp_path, body, *, extension="ts"):
     [
         "api.used();",
         'api["used"]();',
+        'api["u\\x73ed"]();',
         "api?.used();",
         "api.used?.();",
         "api.used`value`;",
@@ -98,7 +99,6 @@ def test_jsx_namespace_component_keeps_selected_export_alive(tmp_path):
         "external(typeof api);",
         "external(api instanceof Object);",
         "api`unknown`;",
-        'api["u\\x73ed"]();',
         "const alias = api; alias.used = replacement;",
         "const alias = api; alias = replacement; alias.used();",
         'eval("api.retired()");',

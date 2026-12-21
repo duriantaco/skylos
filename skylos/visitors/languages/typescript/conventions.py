@@ -64,6 +64,7 @@ _DEPENDENCY_FIELDS = (
 )
 _ROUTE_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx")
 _SCRIPT_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
+_DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
 _REACT_EMAIL_EXTENSIONS = (".js", ".jsx", ".tsx")
 _CONFIG_EXTENSIONS = ("js", "cjs", "mjs", "ts", "cts", "mts")
 _TOOL_CONFIG_RE = re.compile(
@@ -326,7 +327,9 @@ def expo_router_root(package_root: str) -> str | None:
 
 def is_expo_router_file(path: str | os.PathLike[str]) -> bool:
     absolute = _normalized(path)
-    if not absolute.endswith(_ROUTE_EXTENSIONS) or absolute.endswith(".d.ts"):
+    if not absolute.endswith(_ROUTE_EXTENSIONS) or absolute.endswith(
+        _DECLARATION_SUFFIXES
+    ):
         return False
     for package_root in _enclosing_package_roots(absolute):
         root = expo_router_root(package_root)
@@ -360,7 +363,9 @@ def framework_convention_exports(path: str | os.PathLike[str]) -> frozenset[str]
     from .plugin_facts import plugin_entry_exports
 
     absolute = _normalized(path)
-    if not absolute.endswith(_SCRIPT_EXTENSIONS) or absolute.endswith(".d.ts"):
+    if not absolute.endswith(_SCRIPT_EXTENSIONS) or absolute.endswith(
+        _DECLARATION_SUFFIXES
+    ):
         return None
     return plugin_entry_exports(absolute)
 
@@ -371,7 +376,9 @@ def plugin_convention_kind(path: str | os.PathLike[str]) -> str | None:
     from .plugin_facts import plugin_entry
 
     absolute = _normalized(path)
-    if not absolute.endswith(_SCRIPT_EXTENSIONS) or absolute.endswith(".d.ts"):
+    if not absolute.endswith(_SCRIPT_EXTENSIONS) or absolute.endswith(
+        _DECLARATION_SUFFIXES
+    ):
         return None
     found = plugin_entry(absolute)
     return found.kind if found is not None else None

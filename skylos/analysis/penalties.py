@@ -73,6 +73,39 @@ from skylos.analysis.external_bases import (
 from skylos.visitors.framework_aware import detect_framework_usage
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+_TS_JS_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+_PYTHON_SUFFIXES = (".py", ".pyi", ".pyw")
+_LANGUAGE_FAMILY_BY_SUFFIX = {
+    **dict.fromkeys(_PYTHON_SUFFIXES, "python"),
+    **dict.fromkeys(_TS_JS_SUFFIXES, "typescript"),
+    ".java": "jvm",
+    ".kt": "jvm",
+    ".kts": "jvm",
+    ".php": "php",
+    ".phtml": "php",
+    ".inc": "php",
+    ".dart": "dart",
+    ".rb": "ruby",
+    ".cs": "csharp",
+    ".rs": "rust",
+    ".go": "go",
+    ".swift": "swift",
+}
+
+
+def _is_ts_js_file(filename) -> bool:
+    return str(filename or "").lower().endswith(_TS_JS_SUFFIXES)
+
+
+def _is_python_file(filename) -> bool:
+    return str(filename or "").lower().endswith(_PYTHON_SUFFIXES)
+
+
+def _definition_language_family(filename) -> str:
+    suffix = Path(str(filename or "")).suffix.lower()
+    return _LANGUAGE_FAMILY_BY_SUFFIX.get(suffix, suffix or "unknown")
+
+
 _FOLDER_ROLE_REASONS = {
     "test": "test-only path",
     "example": "standalone example path",
@@ -756,6 +789,8 @@ def _check_framework_decorations(def_obj, framework):
 
 
 def _check_pytest_unittest(def_obj, framework):
+    if not _is_python_file(def_obj.filename):
+        return None
     simple_name = def_obj.simple_name
     detected = getattr(framework, "detected_frameworks", set())
     filename = str(def_obj.filename)
@@ -884,6 +919,8 @@ def _is_gunicorn_config_path(filename):
 
 
 def _check_gunicorn_config(def_obj):
+    if not _is_python_file(def_obj.filename):
+        return None
     if not _is_gunicorn_config_path(def_obj.filename):
         return None
     if not _is_likely_module_level(def_obj):
@@ -898,6 +935,8 @@ def _check_gunicorn_config(def_obj):
 
 
 def _check_django_drf_structural(def_obj, framework, analyzer=None):
+    if not _is_python_file(def_obj.filename):
+        return None
     detected = getattr(framework, "detected_frameworks", set())
     simple_name = def_obj.simple_name
     _DJANGO_DRF_FRAMEWORKS = {
@@ -1037,6 +1076,8 @@ def _is_django_migration_class(def_obj, framework):
 
 
 def _check_django_methods(def_obj, framework, analyzer=None):
+    if not _is_python_file(def_obj.filename):
+        return None
     detected = getattr(framework, "detected_frameworks", set())
     simple_name = def_obj.simple_name
 
@@ -1178,7 +1219,7 @@ def _drf_validation_field_is_declared(def_obj, graph, owner):
 
 def _drf_dispatch_hook_reason(def_obj, analyzer):
     """Prove DRF dispatch separately from a method's reporting confidence."""
-    if def_obj.type != "method":
+    if not _is_python_file(def_obj.filename) or def_obj.type != "method":
         return None
     name = def_obj.simple_name
     serializer_hook = name in DRF_SERIALIZER_METHODS or name.startswith("validate_")
@@ -1213,6 +1254,8 @@ def _drf_dispatch_hook_reason(def_obj, analyzer):
 
 
 def _check_drf_methods(def_obj, framework):
+    if not _is_python_file(def_obj.filename):
+        return None
     detected = getattr(framework, "detected_frameworks", set())
     if "rest_framework" not in detected:
         return None
@@ -1257,6 +1300,8 @@ def _check_drf_methods(def_obj, framework):
 
 
 def _check_web_framework_methods(def_obj, framework):
+    if not _is_python_file(def_obj.filename):
+        return None
     simple_name = def_obj.simple_name
 
     if simple_name in STARLETTE_MIDDLEWARE_METHODS and has_base_class(
@@ -1313,13 +1358,14 @@ def _get_abstract_override_indexes(analyzer, all_defs) -> _AbstractOverrideIndex
     classes_by_name = {}
     methods_by_owner_and_name = {}
     for dobj in all_defs.values():
+        family = _definition_language_family(dobj.filename)
         if dobj.type == "class":
             classes_by_file_and_name.setdefault((dobj.filename, dobj.simple_name), dobj)
-            classes_by_name.setdefault(dobj.simple_name, dobj)
+            classes_by_name.setdefault((family, dobj.simple_name), dobj)
         elif dobj.type == "method" and "." in dobj.name:
             owner_name = dobj.name.rsplit(".", 2)[-2]
             methods_by_owner_and_name.setdefault(
-                (owner_name, dobj.simple_name), []
+                (family, owner_name, dobj.simple_name), []
             ).append(dobj)
 
     indexes = _AbstractOverrideIndexes(
@@ -1333,7 +1379,7 @@ def _get_abstract_override_indexes(analyzer, all_defs) -> _AbstractOverrideIndex
 
 
 def _check_base_class_override_or_penalty(
-    def_obj, class_def, method_name, indexes, analyzer, protocol_classes
+    def_obj, class_def, method_name, indexes, analyzer, protocol_classes, family
 ):
     external_bases = []
     for base_name in class_def.base_classes:
@@ -1341,7 +1387,7 @@ def _check_base_class_override_or_penalty(
         if base_simple in protocol_classes:
             continue
         for dobj in indexes.methods_by_owner_and_name.get(
-            (base_simple, method_name), ()
+            (family, base_simple, method_name), ()
         ):
             if dobj is not def_obj:
                 return _suppress(
@@ -1349,7 +1395,7 @@ def _check_base_class_override_or_penalty(
                     f"overrides {base_simple}.{method_name}",
                     code="parent_override",
                 )
-        if base_simple not in indexes.classes_by_name and "." in base_name:
+        if (family, base_simple) not in indexes.classes_by_name and "." in base_name:
             external_bases.append(base_name)
     if (
         external_bases
@@ -1360,41 +1406,61 @@ def _check_base_class_override_or_penalty(
     return None
 
 
-def _check_abstract_overrides(def_obj, analyzer, framework):
-    if def_obj.type != "method" or "." not in def_obj.name:
-        return None
-
-    simple_name = def_obj.simple_name
-    parts = def_obj.name.split(".")
-    method_name = parts[-1]
-
+def _check_python_abstract_and_protocol(def_obj, parts, method_name, analyzer, framework):
     abstract_methods = {
         **getattr(analyzer, "_global_abstract_methods", {}),
         **getattr(framework, "abstract_methods", {}),
     }
     for part in parts[:-1]:
         if part in abstract_methods and method_name in abstract_methods[part]:
-            return _suppress(def_obj, f"Abstract method declaration in {part}")
+            return _suppress(def_obj, f"Abstract method declaration in {part}"), set()
 
     protocol_classes = set(getattr(analyzer, "_global_protocol_classes", set()))
     protocol_classes.update(getattr(framework, "protocol_classes", set()))
 
+    simple_name = def_obj.simple_name
     if simple_name in PROTOCOL_METHOD_TO_BASES:
         candidate_bases = PROTOCOL_METHOD_TO_BASES[simple_name] - protocol_classes
         if has_base_class(def_obj, candidate_bases, framework):
-            return _suppress(def_obj, "protocol/ABC override", code="protocol_override")
+            return (
+                _suppress(def_obj, "protocol/ABC override", code="protocol_override"),
+                protocol_classes,
+            )
+    return None, protocol_classes
+
+
+def _check_abstract_overrides(def_obj, analyzer, framework):
+    if def_obj.type != "method" or "." not in def_obj.name:
+        return None
+
+    parts = def_obj.name.split(".")
+    method_name = parts[-1]
+    protocol_classes: set[str] = set()
+    if _is_python_file(def_obj.filename):
+        suppressed, protocol_classes = _check_python_abstract_and_protocol(
+            def_obj, parts, method_name, analyzer, framework
+        )
+        if suppressed is not None:
+            return suppressed
 
     all_defs = getattr(analyzer, "defs", {})
     class_name = parts[-2] if len(parts) >= 2 else None
     if not class_name:
         return None
+    family = _definition_language_family(def_obj.filename)
     indexes = _get_abstract_override_indexes(analyzer, all_defs)
     class_def = indexes.classes_by_file_and_name.get(
         (def_obj.filename, class_name)
-    ) or indexes.classes_by_name.get(class_name)
+    ) or indexes.classes_by_name.get((family, class_name))
     if class_def and getattr(class_def, "base_classes", None):
         return _check_base_class_override_or_penalty(
-            def_obj, class_def, method_name, indexes, analyzer, protocol_classes
+            def_obj,
+            class_def,
+            method_name,
+            indexes,
+            analyzer,
+            protocol_classes,
+            family,
         )
     return None
 
@@ -1404,6 +1470,8 @@ def _check_external_override(def_obj, analyzer):
     or an installed package, read from source) defines is an override that
     the library calls or reads: ``ast.NodeVisitor.generic_visit``,
     ``asyncio.Protocol.eof_received``, a Sphinx ``Domain.resolve_xref``."""
+    if not _is_python_file(def_obj.filename):
+        return None
     if def_obj.type not in ("method", "variable") or "." not in def_obj.name:
         return None
     simple_name = def_obj.simple_name
@@ -1432,6 +1500,8 @@ _TRAITLETS_MAGIC_RE = re.compile(r"^_(?P<trait>[A-Za-z_]\w*?)_(?:default|changed
 
 
 def _check_traitlets_hooks(def_obj, analyzer):
+    if not _is_python_file(def_obj.filename):
+        return None
     if def_obj.type != "method" or "." not in def_obj.name:
         return None
     graph = project_class_graph(analyzer)
@@ -1479,6 +1549,8 @@ _FIELD_FRAMEWORK_ROOTS = frozenset({"rest_framework", "django"})
 def _check_drf_inherited_hooks(def_obj, analyzer):
     """DRF names read on classes that reach a DRF base only through project
     classes, where the per-file base checks cannot see it."""
+    if not _is_python_file(def_obj.filename):
+        return None
     if def_obj.type not in ("method", "variable") or "." not in def_obj.name:
         return None
     simple_name = def_obj.simple_name
@@ -1516,108 +1588,125 @@ def _check_drf_inherited_hooks(def_obj, analyzer):
     return None
 
 
+def _soft_pattern_reduction(pattern: str, red: int, context, visitor, detected, is_python: bool) -> int:
+    if not is_python and (context == "django" or pattern == "pytest_*"):
+        return 0
+    if context == "test_file" and not visitor.is_test_file:
+        return red // 4
+    if context == "django" and "django" not in detected:
+        return red // 4
+    return red
+
+
 def _check_soft_patterns(def_obj, visitor, framework):
     detected = getattr(framework, "detected_frameworks", set())
+    is_python = _is_python_file(def_obj.filename)
     reduction = 0
     for pattern, red, context in SOFT_PATTERNS:
-        if not matches_pattern(def_obj.simple_name, pattern):
-            continue
-        if context == "test_file" and not visitor.is_test_file:
-            red = red // 4
-        elif context == "django" and "django" not in detected:
-            red = red // 4
-        reduction += red
+        if matches_pattern(def_obj.simple_name, pattern):
+            reduction += _soft_pattern_reduction(
+                pattern, red, context, visitor, detected, is_python
+            )
     return -reduction if reduction > 0 else None
 
 
-def _check_protocol_abc(def_obj, analyzer, framework):
-    simple_name = def_obj.simple_name
+def _check_python_protocol_attr(def_obj, protocol_decls):
+    if def_obj.type != "variable" or "." not in def_obj.name:
+        return None
+    owner = getattr(def_obj, "python_class_owner", None)
+    if not owner or (str(owner[0]), owner[1]) not in protocol_decls:
+        return None
+    from skylos.visitors.typing_protocols import protocol_attribute_binding
 
-    if simple_name in _PYTEST_HOOKS_LOCAL:
+    return _suppress(def_obj, "Protocol class member") if protocol_attribute_binding(def_obj) else None
+
+
+def _check_python_protocol_declarations(def_obj, framework):
+    protocol_decls = getattr(framework, "protocol_class_decls", set())
+    if def_obj.type == "variable":
+        return _check_python_protocol_attr(def_obj, protocol_decls)
+    if def_obj.type not in ("class", "method", "parameter"):
+        return None
+    if def_obj.type != "class" and "." not in def_obj.name:
+        return None
+    from skylos.visitors.typing_protocols import protocol_member_declaration
+
+    if not protocol_member_declaration(def_obj, protocol_decls):
+        return None
+    reason = "Protocol class" if def_obj.type == "class" else "Protocol class member"
+    return _suppress(def_obj, reason)
+
+
+def _check_python_abc_implementer(def_obj, parts, analyzer, framework):
+    method_name = parts[-1]
+    abc_implementers = {
+        **getattr(analyzer, "_global_abc_implementers", {}),
+        **getattr(framework, "abc_implementers", {}),
+    }
+    abstract_methods = {
+        **getattr(analyzer, "_global_abstract_methods", {}),
+        **getattr(framework, "abstract_methods", {}),
+    }
+    for part in parts[:-1]:
+        for parent_abc in abc_implementers.get(part, ()):
+            if method_name in abstract_methods.get(parent_abc, ()):
+                return _suppress(
+                    def_obj, f"Implements abstract method from {parent_abc}"
+                )
+    return None
+
+
+def _is_python_abstract_owner_name(class_name: str) -> bool:
+    return class_name.startswith("Base") or class_name.endswith(
+        ("Base", "ABC", "Interface", "Adapter")
+    )
+
+
+def _check_python_protocol_abc(def_obj, analyzer, framework):
+    if def_obj.simple_name in _PYTEST_HOOKS_LOCAL:
         return _suppress(def_obj)
-
-    if def_obj.type == "method" and "." in def_obj.name:
+    is_dotted_method = def_obj.type == "method" and "." in def_obj.name
+    if is_dotted_method:
         class_name = def_obj.name.rsplit(".", 1)[0].split(".")[-1]
-        if class_name.startswith("Base") or class_name.endswith(
-            ("Base", "ABC", "Interface", "Adapter")
-        ):
+        if _is_python_abstract_owner_name(class_name):
             return _suppress(def_obj)
+    proto_result = _check_python_protocol_declarations(def_obj, framework)
+    if proto_result is not None or not is_dotted_method:
+        return proto_result
+    parts = def_obj.name.split(".")
+    abc_result = _check_python_abc_implementer(def_obj, parts, analyzer, framework)
+    if abc_result is not None:
+        return abc_result
+    return -60 if any(part.endswith("Mixin") for part in parts[:-1]) else None
 
-    if def_obj.type == "class":
-        from skylos.visitors.typing_protocols import protocol_member_declaration
 
-        if protocol_member_declaration(
-            def_obj, getattr(framework, "protocol_class_decls", set())
-        ):
-            return _suppress(def_obj, "Protocol class")
+_TEST_DOUBLE_PREFIXES = ("InMemory", "Mock", "Fake", "Stub", "Dummy", "Fixed")
+_TEST_DOUBLE_SUFFIXES = ("Mock", "Stub", "Fake", "Double")
+
+
+def _is_test_double_part(part: str) -> bool:
+    return part.endswith(_TEST_DOUBLE_SUFFIXES) or any(
+        part.startswith(prefix)
+        and len(part) > len(prefix)
+        and part[len(prefix)].isupper()
+        for prefix in _TEST_DOUBLE_PREFIXES
+    )
+
+
+def _check_protocol_abc(def_obj, analyzer, framework):
+    if _is_python_file(def_obj.filename):
+        result = _check_python_protocol_abc(def_obj, analyzer, framework)
+        if result is not None:
+            return result
 
     if def_obj.type in ("method", "class") and "." in def_obj.name:
-        parts = def_obj.name.split(".")
-        for part in parts[:-1]:
-            if any(
-                part.startswith(prefix)
-                and len(part) > len(prefix)
-                and part[len(prefix)].isupper()
-                for prefix in ("InMemory", "Mock", "Fake", "Stub", "Dummy", "Fixed")
-            ):
-                return -40
-            if any(
-                part.endswith(suffix) for suffix in ("Mock", "Stub", "Fake", "Double")
-            ):
-                return -40
-
-    if def_obj.type in ("method", "parameter") and "." in def_obj.name:
-        from skylos.visitors.typing_protocols import protocol_member_declaration
-
-        if protocol_member_declaration(
-            def_obj, getattr(framework, "protocol_class_decls", set())
-        ):
-            return _suppress(def_obj, "Protocol class member")
-
-    if def_obj.type == "variable" and "." in def_obj.name:
-        owner = getattr(def_obj, "python_class_owner", None)
-        if owner:
-            protocol_decls = getattr(framework, "protocol_class_decls", set())
-            from skylos.visitors.typing_protocols import protocol_attribute_binding
-
-            if (
-                (str(owner[0]), owner[1]) in protocol_decls
-                and protocol_attribute_binding(def_obj)
-            ):
-                return _suppress(def_obj, "Protocol class member")
-
-    if def_obj.type == "method" and "." in def_obj.name:
-        parts = def_obj.name.split(".")
-        method_name = parts[-1]
-        abc_implementers = {
-            **getattr(analyzer, "_global_abc_implementers", {}),
-            **getattr(framework, "abc_implementers", {}),
-        }
-        abstract_methods = {
-            **getattr(analyzer, "_global_abstract_methods", {}),
-            **getattr(framework, "abstract_methods", {}),
-        }
-        for part in parts[:-1]:
-            if part in abc_implementers:
-                for parent_abc in abc_implementers[part]:
-                    if parent_abc in abstract_methods:
-                        if method_name in abstract_methods[parent_abc]:
-                            return _suppress(
-                                def_obj,
-                                f"Implements abstract method from {parent_abc}",
-                            )
-
-    if def_obj.type == "method" and "." in def_obj.name:
-        parts = def_obj.name.split(".")
-        for part in parts[:-1]:
-            if part.endswith("Mixin"):
-                return -60
-
+        if any(_is_test_double_part(part) for part in def_obj.name.split(".")[:-1]):
+            return -40
     return None
 
 
 def _check_event_methods(def_obj):
-    if def_obj.type != "method":
+    if def_obj.type != "method" or _is_ts_js_file(def_obj.filename):
         return None
     simple_name = def_obj.simple_name
     if simple_name.startswith("on_") and len(simple_name) > 3:
@@ -1633,7 +1722,7 @@ def _check_dependency_injected_parameter(def_obj, analyzer, framework):
     """FastAPI runs ``Depends()``/``Security()`` dependencies for the parameter
     even when the body never reads it (authentication, rate limits, DB
     sessions). Reporting it as unused invites deleting the guard."""
-    if def_obj.type != "parameter":
+    if not _is_python_file(def_obj.filename) or def_obj.type != "parameter":
         return None
     key = (def_obj.line, def_obj.simple_name)
     if key in getattr(framework, "fastapi_callback_parameters", ()):
@@ -1661,6 +1750,8 @@ def _check_hook_override_parameters(def_obj, framework):
     parameters stay even when the body ignores them (``emit(self, record)``
     on a logging Handler, ``process_bind_param(self, value, dialect)`` on a
     SQLAlchemy TypeDecorator)."""
+    if not _is_python_file(def_obj.filename):
+        return None
     if def_obj.type != "parameter" or "." not in def_obj.name:
         return None
     parts = def_obj.name.split(".")
@@ -1676,6 +1767,8 @@ def _check_hook_override_parameters(def_obj, framework):
 
 
 def _check_base_class_parameters(def_obj):
+    if not _is_python_file(def_obj.filename):
+        return None
     if def_obj.type != "parameter" or "." not in def_obj.name:
         return None
     parts = def_obj.name.split(".")
@@ -1689,7 +1782,7 @@ def _check_base_class_parameters(def_obj):
 
 
 def _check_settings_config(def_obj):
-    if "." not in def_obj.name:
+    if "." not in def_obj.name or _is_ts_js_file(def_obj.filename):
         return None
     owner, attr = def_obj.name.rsplit(".", 1)
     owner_simple = owner.split(".")[-1]
@@ -1725,10 +1818,19 @@ def _is_cross_file_enum_owner(def_obj, analyzer) -> bool:
 
 def _check_data_model_fields(def_obj, analyzer, framework):
     simple_name = def_obj.simple_name
-    _is_ts = str(def_obj.filename).endswith((".ts", ".tsx", ".js", ".jsx"))
+    _is_ts = _is_ts_js_file(def_obj.filename)
 
     if def_obj.type == "variable" and simple_name == "_" and not _is_ts:
         return _suppress(def_obj)
+
+    if not _is_python_file(def_obj.filename):
+        if def_obj.type == "variable" and "." in def_obj.name and not _is_ts:
+            var_name = def_obj.name.rsplit(".", 1)[-1]
+            if var_name.isupper() and len(var_name) > 1:
+                return "cap_upper"
+        if _suppress_colliding_class_attr(def_obj, analyzer):
+            return _suppress(def_obj)
+        return None
 
     if def_obj.type in ("variable", "method") and "." in def_obj.name:
         prefix = def_obj.name.rsplit(".", 1)[0]
@@ -1761,7 +1863,7 @@ def _check_data_model_fields(def_obj, analyzer, framework):
         if _class_base_names(parent_simple, framework) & SQLALCHEMY_TYPE_BASES:
             return _suppress(def_obj, "SQLAlchemy column type option")
 
-    if def_obj.type == "variable" and "." in def_obj.name:
+    if def_obj.type == "variable" and "." in def_obj.name and not _is_ts:
         parts = def_obj.name.split(".")
         var_name = parts[-1]
         if var_name.isupper() and len(var_name) > 1:
@@ -1850,16 +1952,20 @@ def _check_data_model_fields(def_obj, analyzer, framework):
 
 
 def _has_dotted_attr_collision(def_obj, attr: str, analyzer) -> bool:
+    family = _definition_language_family(def_obj.filename)
     dotted_variable_counts = getattr(
         analyzer, "_dotted_variable_simple_name_counts", None
     )
     if dotted_variable_counts is not None:
+        if (family, attr) in dotted_variable_counts:
+            return dotted_variable_counts[(family, attr)] > 1
         return dotted_variable_counts.get(attr, 0) > 1
     return any(
         other is not def_obj
         and other.type == "variable"
         and "." in other.name
         and other.simple_name == attr
+        and _definition_language_family(other.filename) == family
         for other in analyzer.defs.values()
     )
 
@@ -1881,14 +1987,21 @@ def _owner_has_open_external_base(def_obj, analyzer) -> bool:
     return False
 
 
+def _is_owner_scoped_class_attr(def_obj) -> bool:
+    if str(def_obj.filename).endswith((".dart", ".cs")):
+        return True
+    return _is_ts_js_file(def_obj.filename) and (
+        getattr(def_obj, "is_private_member", False)
+        or def_obj.simple_name.startswith("#")
+    )
+
+
 def _suppress_colliding_class_attr(def_obj, analyzer) -> bool:
     if (
         def_obj.type != "variable"
         or "." not in def_obj.name
         or def_obj.name in getattr(analyzer, "_module_variable_names", ())
-        # These visitors resolve reads against the declared member owner.
-        # A same-named field on another type is not a read of this field.
-        or str(def_obj.filename).endswith((".dart", ".cs"))
+        or _is_owner_scoped_class_attr(def_obj)
     ):
         return False
     _, attr = def_obj.name.rsplit(".", 1)
@@ -1904,9 +2017,25 @@ def _suppress_colliding_class_attr(def_obj, analyzer) -> bool:
     return receiver_evidence is None or not receiver_evidence.rules_out(def_obj)
 
 
+def _parameter_and_import_zero_confidence(def_obj, simple_name) -> bool:
+    if not _is_python_file(def_obj.filename):
+        return False
+    if def_obj.type == "import":
+        return (
+            def_obj.name.startswith("__future__.")
+            and simple_name in _FUTURE_IMPORTS
+        )
+    if def_obj.type != "parameter":
+        return False
+    if simple_name in ("self", "cls"):
+        return True
+    method_name = def_obj.name.split(".")[-2] if "." in def_obj.name else ""
+    return method_name.startswith("__") and method_name.endswith("__")
+
+
 def _apply_standard_reductions(def_obj, analyzer, visitor, framework, confidence):
     simple_name = def_obj.simple_name
-    _is_ts = str(def_obj.filename).endswith((".ts", ".tsx", ".js", ".jsx"))
+    _is_ts = _is_ts_js_file(def_obj.filename)
 
     if simple_name.startswith("_") and not simple_name.startswith("__") and not _is_ts:
         confidence -= PENALTIES["private_name"]
@@ -1944,32 +2073,21 @@ def _apply_standard_reductions(def_obj, analyzer, visitor, framework, confidence
     if framework_confidence is not None:
         confidence = min(confidence, framework_confidence)
 
-    if simple_name.startswith("__") and simple_name.endswith("__"):
+    if simple_name.startswith("__") and simple_name.endswith("__") and not _is_ts:
         confidence = 0
-
-    if def_obj.type == "parameter":
-        if simple_name in ("self", "cls"):
-            confidence = 0
-        elif "." in def_obj.name:
-            method_name = def_obj.name.split(".")[-2]
-            if method_name.startswith("__") and method_name.endswith("__"):
-                confidence = 0
 
     if def_obj.line in visitor.test_decorated_lines:
         confidence = 0
 
-    if (
-        def_obj.type == "import"
-        and def_obj.name.startswith("__future__.")
-        and simple_name in _FUTURE_IMPORTS
-    ):
+    if _parameter_and_import_zero_confidence(def_obj, simple_name):
         confidence = 0
 
     return confidence
 
 
 def _check_heuristic_refs(def_obj, analyzer, confidence):
-    if def_obj.type == "method" and confidence > 0:
+    is_python = _is_python_file(def_obj.filename)
+    if is_python and def_obj.type == "method" and confidence > 0:
         method_name = def_obj.simple_name
         abstract_methods = getattr(analyzer, "_global_abstract_methods", {})
         for abc_class, methods in abstract_methods.items():
@@ -1977,7 +2095,7 @@ def _check_heuristic_refs(def_obj, analyzer, confidence):
                 confidence -= 40
                 break
 
-    if def_obj.type == "method" and "." in def_obj.name:
+    if is_python and def_obj.type == "method" and "." in def_obj.name:
         parts = def_obj.name.split(".")
         duck_typed = getattr(analyzer, "_duck_typed_implementers", set())
         for part in parts[:-1]:

@@ -376,8 +376,8 @@ def test_jsdoc_many_closed_links_and_properties_stay_bounded(tmp_path):
         ),
         (
             "import esbuild from 'esbuild';",
-            "esbuild.build({ entryPoints: ['src/dead.js'] });",
-            set(),
+            "esbuild.build({ entryPoints: ['src/worker.js'] });",
+            {"worker.js"},
         ),
         (
             "const esbuild = require('esbuild');",
@@ -752,10 +752,27 @@ def test_esbuild_top_level_initializers_execute_the_build(tmp_path, call):
 @pytest.mark.parametrize(
     "call",
     [
-        "function run() { build({ entryPoints: ['src/dead.js'] }); } run();",
+        "function run() { build({ entryPoints: ['src/worker.js'] }); } run();",
+        "esbuild['build']({ entryPoints: ['src/worker.js'] });",
+    ],
+)
+def test_esbuild_discovers_invoked_helpers_and_static_bracket_calls(tmp_path, call):
+    code = (
+        "import { build } from 'esbuild';\n"
+        "import * as esbuild from 'esbuild';\n"
+        f"{call}\n"
+    )
+
+    assert _esbuild_entries(tmp_path, code, "worker.js", "dead.js") == {"worker.js"}
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "function run() { build({ entryPoints: ['src/dead.js'] }); }",
         "if (false) build({ entryPoints: ['src/dead.js'] });",
         "build({ get entryPoints() { return ['src/dead.js']; } });",
-        "esbuild['build']({ entryPoints: ['src/dead.js'] });",
+        "const method = runtimeMethod(); esbuild[method]({ entryPoints: ['src/dead.js'] });",
     ],
 )
 def test_esbuild_abstains_when_execution_or_options_are_not_static(tmp_path, call):

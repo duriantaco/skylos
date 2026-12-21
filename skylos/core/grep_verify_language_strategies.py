@@ -9,7 +9,16 @@ from skylos.core.grep_verify_common import (
     detect_language,
     filter_grep_results,
 )
+from skylos.core.grep_verify_ts_strategies import run_ts_strategies as _run_ts_strategies
 from skylos.core.safe_cache_io import read_text_no_symlink
+
+__all__ = (
+    "_deterministic_suppress_multilang",
+    "_run_go_strategies",
+    "_run_java_strategies",
+    "_run_rust_strategies",
+    "_run_ts_strategies",
+)
 
 _TS_INDEX_FILES = frozenset(
     f"index.{extension}"
@@ -137,105 +146,6 @@ def _deterministic_suppress_multilang(finding: dict) -> bool:
     elif lang == "kotlin":
         return _deterministic_suppress_kotlin(finding)
     return False
-
-
-def _run_ts_strategies(
-    finding: dict,
-    project_root: str,
-    max_per_strategy: int,
-) -> dict[str, list[str]]:
-    simple_name = finding.get("simple_name", finding.get("name", ""))
-    kind = finding.get("type", "")
-    results: dict[str, list[str]] = {}
-    ts_globs = _LANG_GLOBS["typescript"]
-
-    if not simple_name or len(simple_name) <= 1:
-        return results
-
-    import_pattern = rf"import\s+.*\b{re.escape(simple_name)}\b"
-    import_refs = _run_grep(
-        import_pattern,
-        project_root,
-        use_regex=True,
-        include_globs=ts_globs,
-        max_results=max_per_strategy,
-    )
-    if import_refs:
-        _defs, usages = filter_grep_results(import_refs, finding)
-        if usages:
-            results["ts_imports"] = usages[:max_per_strategy]
-
-    require_pattern = rf'require\s*\(["\x27].*{re.escape(simple_name)}["\x27]\)'
-    require_refs = _run_grep(
-        require_pattern,
-        project_root,
-        use_regex=True,
-        include_globs=ts_globs,
-        max_results=max_per_strategy,
-    )
-    if require_refs:
-        _defs, usages = filter_grep_results(require_refs, finding)
-        if usages:
-            results["ts_require"] = usages[:max_per_strategy]
-
-    if kind in ("class", "function", "variable") and simple_name[0].isupper():
-        jsx_pattern = rf"<{re.escape(simple_name)}[\s/>]"
-        jsx_refs = _run_grep(
-            jsx_pattern,
-            project_root,
-            use_regex=True,
-            include_globs=["*.tsx", "*.jsx"],
-            max_results=max_per_strategy,
-        )
-        if jsx_refs:
-            _defs, usages = filter_grep_results(jsx_refs, finding)
-            if usages:
-                results["ts_jsx_usage"] = usages[:max_per_strategy]
-
-    # Barrel exports: export { X }
-    export_pattern = rf"export\s*\{{[^}}]*\b{re.escape(simple_name)}\b"
-    export_refs = _run_grep(
-        export_pattern,
-        project_root,
-        use_regex=True,
-        include_globs=ts_globs,
-        max_results=max_per_strategy,
-    )
-    if export_refs:
-        _defs, usages = filter_grep_results(export_refs, finding)
-        if usages:
-            results["ts_barrel_export"] = usages[:max_per_strategy]
-
-    # Decorator usage: @Decorator
-    if kind in ("class", "function"):
-        dec_pattern = rf"@{re.escape(simple_name)}"
-        dec_refs = _run_grep(
-            dec_pattern,
-            project_root,
-            use_regex=True,
-            include_globs=ts_globs,
-            max_results=max_per_strategy,
-        )
-        if dec_refs:
-            _defs, usages = filter_grep_results(dec_refs, finding)
-            if usages:
-                results["ts_decorator"] = usages[:max_per_strategy]
-
-    if kind in ("class", "interface"):
-        impl_pattern = rf"implements\s+.*\b{re.escape(simple_name)}\b"
-        impl_refs = _run_grep(
-            impl_pattern,
-            project_root,
-            use_regex=True,
-            include_globs=ts_globs,
-            max_results=max_per_strategy,
-        )
-        if impl_refs:
-            _defs, usages = filter_grep_results(impl_refs, finding)
-            if usages:
-                results["ts_implements"] = usages[:max_per_strategy]
-
-    return results
 
 
 def _run_go_strategies(

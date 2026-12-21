@@ -116,6 +116,17 @@ FACTOR_LABELS = {
 EXPERIMENTAL_DEAD_CODE_SUFFIXES = {".rs": "rust"}
 
 _PYTHON_SUFFIXES = (".py", ".pyi")
+_PYTHON_SOURCE_SUFFIXES = (".py", ".pyi", ".pyw")
+_TS_JS_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+
+
+def _same_language_family(filename: str, suffix: str) -> bool:
+    other_suffix = Path(filename).suffix.lower()
+    if suffix in _PYTHON_SOURCE_SUFFIXES:
+        return other_suffix in _PYTHON_SOURCE_SUFFIXES
+    if suffix in _TS_JS_SUFFIXES:
+        return other_suffix in _TS_JS_SUFFIXES
+    return other_suffix == suffix
 
 
 def confidence_cap(factors: Iterable[str]) -> int:
@@ -149,6 +160,12 @@ def _recorded_factors(definition: Any) -> list[str]:
     return [factor for factor in recorded if isinstance(factor, str)]
 
 
+def _is_ts_private_field_definition(definition: Any, suffix: str, simple: str) -> bool:
+    return suffix in _TS_JS_SUFFIXES and (
+        getattr(definition, "is_private_member", False) or simple.startswith("#")
+    )
+
+
 def _definition_factors(definition: Any, definitions: dict, demoted: set[int]):
     factors = _recorded_factors(definition)
     suffix = Path(str(definition.filename)).suffix.lower()
@@ -174,15 +191,22 @@ def _definition_factors(definition: Any, definitions: dict, demoted: set[int]):
         if not getattr(definition, "direct_call_owner", False):
             factors.append("signature_parameter")
     elif kind == "method":
-        if not simple.startswith(("_", "#")):
+        if not simple.startswith(("_", "#")) and not getattr(
+            definition, "is_private_member", False
+        ):
             factors.append("public_method")
     elif kind == "variable" and "." in name:
-        owner_name = name.rsplit(".", 1)[0]
-        owner = definitions.get(owner_name)
-        if owner is None and suffix == ".cs":
-            owner = definitions.get(f"csharp:type:{owner_name}")
-        if owner is not None and getattr(owner, "type", None) == "class":
-            factors.append("class_attribute")
+        if not _is_ts_private_field_definition(definition, suffix, simple):
+            owner_name = name.rsplit(".", 1)[0]
+            owner = definitions.get(owner_name)
+            if owner is None and suffix == ".cs":
+                owner = definitions.get(f"csharp:type:{owner_name}")
+            if (
+                owner is not None
+                and getattr(owner, "type", None) == "class"
+                and _same_language_family(str(owner.filename), suffix)
+            ):
+                factors.append("class_attribute")
 
     if (
         suffix in _PYTHON_SUFFIXES
@@ -296,6 +320,7 @@ def mark_direct_call_parameters(definitions: dict[str, Any], report: Any) -> Non
         definition.simple_name
         for definition in definitions.values()
         if definition.type in {"function", "method"}
+        and str(definition.filename).lower().endswith(_PYTHON_SOURCE_SUFFIXES)
     )
     as_function, on_self = report.direct_call_sites(set(by_owner))
     for name, parameters in by_owner.items():

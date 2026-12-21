@@ -546,7 +546,7 @@ def _lit_methods(root: Path, controller: str) -> set[str]:
 
 
 LIT_IMPORT = 'import type { ReactiveController } from "lit";\n'
-HOOKS = {"hostConnected", "hostDisconnected", "hostUpdate"}
+HOOKS = {"Base.hostConnected", "Base.hostDisconnected", "Base.hostUpdate"}
 
 
 @pytest.mark.parametrize(
@@ -560,7 +560,7 @@ def test_lit_controller_hooks_are_called_by_the_host(
     tmp_path, header, implements, register
 ):
     assert _lit_methods(tmp_path, _controller(header, implements, register)) == {
-        "unusedHelper"
+        "Base.unusedHelper"
     }
 
 
@@ -577,7 +577,7 @@ def test_hook_names_without_a_controller_contract_stay_reported(
     tmp_path, header, implements, register
 ):
     assert _lit_methods(tmp_path, _controller(header, implements, register)) == {
-        "unusedHelper",
+        "Base.unusedHelper",
         *HOOKS,
     }
 
