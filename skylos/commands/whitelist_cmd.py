@@ -7,6 +7,12 @@ from rich.markup import escape
 from skylos.config import load_config
 
 
+def _detect_newline(content: str) -> str:
+    """Use the first line ending for inserted lines, defaulting to LF."""
+    match = re.search(r"\r\n?|\n", content)
+    return match.group() if match else "\n"
+
+
 def run_whitelist(pattern=None, reason=None, show=False):
     console = Console()
     path = Path("pyproject.toml")
@@ -54,18 +60,21 @@ def run_whitelist(pattern=None, reason=None, show=False):
         console.print("  skylos whitelist --show")
         return
 
-    content = path.read_text(encoding="utf-8")
+    with path.open(encoding="utf-8", newline="") as handle:
+        content = handle.read()
+    newline = _detect_newline(content)
 
     if reason:
         if "[tool.skylos.whitelist.documented]" in content:
             content = re.sub(
                 r"(\[tool\.skylos\.whitelist\.documented\])",
-                f'\\1\n"{pattern}" = "{reason}"',
+                f'\\1{newline}"{pattern}" = "{reason}"',
                 content,
             )
         else:
             content += (
-                f'\n[tool.skylos.whitelist.documented]\n"{pattern}" = "{reason}"\n'
+                f"{newline}[tool.skylos.whitelist.documented]"
+                f'{newline}"{pattern}" = "{reason}"{newline}'
             )
         console.print(
             f"[good]✓ Added '{escape(str(pattern))}' to whitelist.documented[/good]"
@@ -76,20 +85,23 @@ def run_whitelist(pattern=None, reason=None, show=False):
         )
         if match:
             end = match.end(2)
-            content = content[:end] + f'\n    "{pattern}",' + content[end:]
+            content = content[:end] + f'{newline}    "{pattern}",' + content[end:]
         elif "[tool.skylos.whitelist]" in content:
             content = re.sub(
                 r"(\[tool\.skylos\.whitelist\])",
-                f'\\1\nnames = [\n    "{pattern}",\n]',
+                f'\\1{newline}names = [{newline}    "{pattern}",{newline}]',
                 content,
             )
         else:
-            content += f'\n[tool.skylos.whitelist]\nnames = [\n    "{pattern}",\n]\n'
+            content += (
+                f"{newline}[tool.skylos.whitelist]{newline}names = "
+                f'[{newline}    "{pattern}",{newline}]{newline}'
+            )
         console.print(
             f"[good]✓ Added '{escape(str(pattern))}' to whitelist.names[/good]"
         )
 
-    path.write_text(content, encoding="utf-8")
+    path.write_text(content, encoding="utf-8", newline="")
     console.print("[muted]Run 'skylos whitelist --show' to see all entries[/muted]")
 
 
