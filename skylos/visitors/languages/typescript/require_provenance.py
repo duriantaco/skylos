@@ -24,7 +24,7 @@ from .require_provenance_base import (
     direct_base_url_node_id,
     extract_create_require_base_dirs,
 )
-from .require_provenance_timing import BuiltinHelperProvenance
+from .require_provenance_mutations import BuiltinHelperProvenance
 from .ts_private_graph import _LexScope
 
 _LITERAL_NON_LOADERS = frozenset(

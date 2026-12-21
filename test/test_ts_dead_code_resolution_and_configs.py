@@ -551,6 +551,20 @@ def test_config_entry_discovery_tsup_vitest_jest_and_esbuild_roots(tmp_path):
     assert not sh_res.get("analysis_errors"), sh_res.get("analysis_errors")
     assert "liveS" not in {x["name"] for x in sh_res.get("unused_functions", [])}
 
+    vite_var = tmp_path / "vite_local_var"
+    _w(vite_var / "package.json", '{"name":"vite-var","private":true,"main":"./src/index.ts"}')
+    _w(vite_var / "src/live.ts", "export function liveV() { return 1; }\n")
+    _w(vite_var / "src/dead.ts", "export function deadV() { return 0; }\n")
+    _w(vite_var / "src/index.ts", 'import { liveV } from "@v";\nconsole.log(liveV());\n')
+    _w(
+        vite_var / "vite.config.ts",
+        'export default () => { var dest = "./src/live.ts"; return {resolve:{alias:{"@v":dest}}}; };\n',
+    )
+    vv_res = json.loads(analyze(str(vite_var), conf=0, grep_verify=False, exclude_folders=[]))
+    assert not vv_res.get("analysis_errors"), vv_res.get("analysis_errors")
+    vv_fns = {x["name"] for x in vv_res.get("unused_functions", [])}
+    assert "liveV" not in vv_fns and "deadV" in vv_fns
+
     static_dest = tmp_path / "static_dest"
     _w(static_dest / "package.json", '{"name":"sdest","private":true,"scripts":{"build":"node build.cjs"}}')
     s_live = _w(static_dest / "src/live.js", "export function liveDest() { return 1; }\n")

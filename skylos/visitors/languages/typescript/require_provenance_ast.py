@@ -492,7 +492,7 @@ class RequireScopeCollector:
     def _scan_reads_and_writes(self) -> None:
         from .core import _pattern_bound_identifiers
         from .core_scopes import _reassignment_target
-        from .require_provenance_timing import PropMutationRecorder
+        from .require_provenance_mutations import PropMutationRecorder
 
         recorder = PropMutationRecorder(self)
         for node in self.nodes:

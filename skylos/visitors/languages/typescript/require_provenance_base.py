@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 import posixpath
-import re
-from urllib.parse import quote, unquote
 
 from skylos.core.js_ast import call_arguments
 
@@ -18,152 +16,34 @@ from .require_provenance_ast import (
     static_prop,
     unwrap_expr,
 )
-from .url_scope_timing import file_base_dir
+from .require_provenance_url import (
+    RawDir,
+    abs_path_to_rel_dir,
+    clean_url_path,
+    dir_from_relative_target,
+    file_url_or_abs_to_raw_dir,
+    has_encoded_slash,
+    raw_dir_to_rel_dir,
+    rebase_relative_specifier,
+    rel_str_to_raw,
+    resolve_abs_url_raw_spec,
+    resolve_whatwg_raw,
+    url_spec_to_raw_dir,
+)
 
-_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
-_URL_PATHNAME_SAFE = "/:@!$&'()*+,;=-._~%[]|"
-_SINGLE_DOT_SEGS = frozenset({".", "%2e"})
-_DOUBLE_DOT_SEGS = frozenset({"..", ".%2e", "%2e.", "%2e%2e"})
+__all__ = [
+    "build_var_dependents",
+    "direct_base_url_node_id",
+    "extract_create_require_base_dir",
+    "extract_create_require_base_dirs",
+    "rebase_relative_specifier",
+]
+
 _MAX_BASE_DEPTH = 16
 
 
-def rebase_relative_specifier(spec: str, base_rel_dir: str | None) -> str:
-    """Rebase a relative module specifier from ``base_rel_dir`` to the file's directory."""
-    if not base_rel_dir or base_rel_dir == ".":
-        return spec
-    if not (spec in {".", ".."} or spec.startswith(("./", "../"))):
-        return spec
-    joined = posixpath.normpath(posixpath.join(base_rel_dir, spec))
-    if joined == ".":
-        return "."
-    if joined == ".." or joined.startswith("../"):
-        return joined
-    return f"./{joined}"
-
-
-def _clean_url_path(raw: str) -> str:
-    return raw.split("?", 1)[0].split("#", 1)[0]
-
-
-def _abs_path_to_rel_dir(core, abs_path: str, *, is_dir: bool = False) -> str | None:
-    cleaned = abs_path if is_dir else _clean_url_path(abs_path)
-    if not cleaned.startswith("/"):
-        return None
-    target_dir = cleaned if is_dir else posixpath.dirname(cleaned)
-    base_dir = file_base_dir(str(core.file_path))
-    try:
-        return posixpath.relpath(target_dir, base_dir)
-    except ValueError:
-        return None
-
-
-def _has_encoded_slash(raw: str) -> bool:
-    low = raw.lower()
-    return "%2f" in low or "%5c" in low
-
-
-def _sanitize_utf16_surrogates(text: str) -> str:
-    if not any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
-        return text
-    return "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
-
-
-def _step_whatwg_segment(
-    stack: list[str], seg: str, *, is_last: bool, is_abs: bool, decode_percent: bool
-) -> None:
-    low = seg.lower()
-    if low in _DOUBLE_DOT_SEGS:
-        if stack and (is_abs or stack[-1] != ".."):
-            stack.pop()
-        elif not is_abs:
-            stack.append("..")
-    elif low not in _SINGLE_DOT_SEGS:
-        stack.append(unquote(seg) if decode_percent else quote(seg, safe=_URL_PATHNAME_SAFE))
-        return
-    if is_last:
-        stack.append("")
-
-
-def _resolve_whatwg_dir(
-    base_dir: str, raw_path: str, *, is_abs: bool, decode_percent: bool
-) -> str:
-    sanitized = _sanitize_utf16_surrogates(raw_path).replace("\\", "/")
-    parts = sanitized[1:].split("/") if is_abs else sanitized.split("/")
-    stack = [] if (is_abs or base_dir in {"", "."}) else base_dir.split("/")
-    last_idx = len(parts) - 1
-    for idx, seg in enumerate(parts):
-        _step_whatwg_segment(
-            stack, seg, is_last=(idx == last_idx), is_abs=is_abs, decode_percent=decode_percent
-        )
-    dir_segs = [s for s in stack[:-1] if s]
-    if is_abs:
-        return "/" + "/".join(dir_segs)
-    return "/".join(dir_segs) if dir_segs else "."
-
-
-def _decode_file_url_dir(cleaned: str, *, decode_percent: bool = True) -> str | None:
-    rest = _sanitize_utf16_surrogates(cleaned[len("file://") :]).replace("\\", "/")
-    if rest.startswith("localhost/"):
-        rest = rest[len("localhost") :]
-    if not rest.startswith("/") or (decode_percent and _has_encoded_slash(rest)):
-        return None
-    return _resolve_whatwg_dir("", rest, is_abs=True, decode_percent=decode_percent)
-
-
-def _file_url_or_abs_to_rel_dir(
-    core, raw: str, *, decode_percent: bool = True
-) -> str | None:
-    cleaned = _clean_url_path(raw)
-    if cleaned.startswith("file://"):
-        target_dir = _decode_file_url_dir(cleaned, decode_percent=decode_percent)
-        return (
-            _abs_path_to_rel_dir(core, target_dir, is_dir=True)
-            if target_dir is not None
-            else None
-        )
-    if cleaned.startswith("/"):
-        return _abs_path_to_rel_dir(core, cleaned)
-    return None
-
-
-def _resolve_abs_url_spec(
-    core, cleaned: str, *, decode_percent: bool
-) -> tuple[bool, str | None]:
-    if cleaned.startswith("file://"):
-        return True, _file_url_or_abs_to_rel_dir(core, cleaned, decode_percent=decode_percent)
-    if _URL_SCHEME_RE.match(cleaned):
-        return True, None
-    sanitized = _sanitize_utf16_surrogates(cleaned).replace("\\", "/")
-    if sanitized.startswith("//"):
-        return True, _file_url_or_abs_to_rel_dir(
-            core, f"file:{sanitized}", decode_percent=decode_percent
-        )
-    if sanitized.startswith("/"):
-        target_dir = _resolve_whatwg_dir("", sanitized, is_abs=True, decode_percent=decode_percent)
-        return True, _abs_path_to_rel_dir(core, target_dir, is_dir=True)
-    return False, sanitized
-
-
-def _url_spec_to_rel_dir(core, spec: str, *, decode_percent: bool = True) -> str | None:
-    cleaned = _clean_url_path(spec)
-    if not cleaned or (decode_percent and _has_encoded_slash(cleaned)):
-        return None
-    handled, result = _resolve_abs_url_spec(core, cleaned, decode_percent=decode_percent)
-    if handled:
-        return result
-    return _resolve_whatwg_dir(".", result or "", is_abs=False, decode_percent=decode_percent)
-
-
-def _single(val: str | None) -> tuple[str, ...]:
+def _single(val: RawDir | None) -> tuple[RawDir, ...]:
     return (val,) if val is not None else ()
-
-
-def _dir_from_relative_target(parent_dir: str, rel_target: str) -> str:
-    target = rel_target
-    if target in {".", ".."} or target.endswith(("/.", "/..")):
-        target += "/"
-    joined = posixpath.join(parent_dir, target)
-    return posixpath.normpath(posixpath.dirname(joined))
 
 
 class _BaseDirExtractor:
@@ -220,19 +100,19 @@ class _BaseDirExtractor:
         depth: int,
         *,
         decode_percent: bool = True,
-    ) -> tuple[str, ...]:
+    ) -> tuple[RawDir, ...]:
         raw = self.core._static_string_literal(unwrap_expr(args[0]))
-        cleaned = _clean_url_path(raw) if raw else ""
-        if not cleaned or (decode_percent and _has_encoded_slash(cleaned)):
+        cleaned = clean_url_path(raw) if raw else ""
+        if not cleaned or (decode_percent and has_encoded_slash(cleaned)):
             return ()
-        handled, result = _resolve_abs_url_spec(self.core, cleaned, decode_percent=decode_percent)
+        handled, result = resolve_abs_url_raw_spec(cleaned, decode_percent=decode_percent)
         if handled:
-            return _single(result)
+            return _single(result if isinstance(result, tuple) else None)
         parents = self.extract(args[1], seen, depth + 1, decode_percent=decode_percent)
-        rel_path = result or ""
+        rel_path = result if isinstance(result, str) else ""
         return tuple(
             dict.fromkeys(
-                _resolve_whatwg_dir(p, rel_path, is_abs=False, decode_percent=decode_percent)
+                resolve_whatwg_raw(p, rel_path, is_abs=False, decode_percent=decode_percent)
                 for p in parents
             )
         )
@@ -244,7 +124,7 @@ class _BaseDirExtractor:
         depth: int,
         *,
         decode_percent: bool = True,
-    ) -> tuple[str, ...]:
+    ) -> tuple[RawDir, ...]:
         ctor = unwrap_expr(expr.child_by_field_name("constructor"))
         if not self._is_unshadowed_url_ctor(ctor):
             return ()
@@ -267,7 +147,7 @@ class _BaseDirExtractor:
         joined = posixpath.join(tail[0], *(p.lstrip("/") for p in tail[1:] if p))
         if trailing and not joined.endswith("/"):
             joined += "/"
-        return _abs_path_to_rel_dir(self.core, joined)
+        return abs_path_to_rel_dir(self.core, joined)
 
     def _static_path_parts(self, args: list) -> list[str] | None:
         parts: list[str] = []
@@ -299,7 +179,7 @@ class _BaseDirExtractor:
         depth: int,
         *,
         decode_percent: bool = True,
-    ) -> tuple[str, ...]:
+    ) -> tuple[RawDir, ...]:
         fn = unwrap_expr(expr.child_by_field_name("function"))
         args = call_arguments(expr.child_by_field_name("arguments"))
         if fn is None:
@@ -314,7 +194,9 @@ class _BaseDirExtractor:
             next_decode = decode_percent if self.core._is_string_converter(fn) else True
             return self.extract(args[0], seen, depth + 1, decode_percent=next_decode)
         if (path_fn := self.helpers.expr_path_fn_kind(fn)) is not None:
-            return _single(self._extract_path_join(args, is_resolve=(path_fn == "resolve")))
+            return _single(
+                rel_str_to_raw(self._extract_path_join(args, is_resolve=(path_fn == "resolve")))
+            )
         return ()
 
     def _extract_binary(self, expr) -> str | None:
@@ -329,7 +211,7 @@ class _BaseDirExtractor:
         if not cleaned.startswith("/"):
             return None
         rel = cleaned.lstrip("/")
-        return "." if not rel else _dir_from_relative_target(".", rel)
+        return "." if not rel else dir_from_relative_target(".", rel)
 
     def _extract_template(self, expr) -> str | None:
         subs = [c for c in expr.named_children if c.type == "template_substitution"]
@@ -348,7 +230,7 @@ class _BaseDirExtractor:
         if not tail.startswith("/"):
             return None
         rel = tail.lstrip("/")
-        return "." if not rel else _dir_from_relative_target(".", rel)
+        return "." if not rel else dir_from_relative_target(".", rel)
 
     def _unwrap_string_wrappers(self, node):
         curr = node
@@ -386,7 +268,7 @@ class _BaseDirExtractor:
 
     def _extract_url_binding(
         self, expr, *, decode_percent: bool = True
-    ) -> tuple[bool, tuple[str, ...]]:
+    ) -> tuple[bool, tuple[RawDir, ...]]:
         url_ctx = self.core._get_url_binding_context()
         bound = url_ctx._resolve_binding(expr)
         if bound is None:
@@ -398,8 +280,7 @@ class _BaseDirExtractor:
             dirs = [
                 d
                 for _, spec in resolved
-                if (d := _url_spec_to_rel_dir(self.core, spec, decode_percent=eff_decode))
-                is not None
+                if (d := url_spec_to_raw_dir(spec, decode_percent=eff_decode)) is not None
             ]
             return True, tuple(dict.fromkeys(dirs))
         if root.mutated:
@@ -413,7 +294,7 @@ class _BaseDirExtractor:
         depth: int,
         *,
         decode_percent: bool = True,
-    ) -> tuple[str, ...]:
+    ) -> tuple[RawDir, ...]:
         handled, url_dirs = self._extract_url_binding(expr, decode_percent=decode_percent)
         if handled:
             return url_dirs
@@ -421,8 +302,8 @@ class _BaseDirExtractor:
         key = resolve_scope_name(self.c.node_scopes.get(expr.id), name)
         if key is None:
             if name == "__filename":
-                return (".",)
-            return ("..",) if name == "__dirname" else ()
+                return ((False, ()),)
+            return ((False, ("..",)),) if name == "__dirname" else ()
         if key in seen:
             return ()
         info = self.c.bindings.get(key)
@@ -437,11 +318,11 @@ class _BaseDirExtractor:
         depth: int,
         *,
         decode_percent: bool = True,
-    ) -> tuple[str, ...]:
+    ) -> tuple[RawDir, ...]:
         if self._is_current_file_meta(expr):
-            return (".",)
+            return ((False, ()),)
         if self._is_dirname_expr(expr):
-            return ("..",)
+            return ((False, ("..",)),)
         prop = static_prop(self.core, expr)
         if prop == "pathname":
             return self.extract(
@@ -449,7 +330,7 @@ class _BaseDirExtractor:
             )
         if prop == "href":
             return self.extract(
-                expr.child_by_field_name("object"), seen, depth + 1, decode_percent=True
+                expr.child_by_field_name("object"), seen, depth + 1, decode_percent=decode_percent
             )
         return ()
 
@@ -460,7 +341,7 @@ class _BaseDirExtractor:
         depth: int,
         *,
         decode_percent: bool = True,
-    ) -> tuple[str, ...]:
+    ) -> tuple[RawDir, ...]:
         if depth > _MAX_BASE_DEPTH:
             return ()
         expr = unwrap_expr(node)
@@ -468,7 +349,7 @@ class _BaseDirExtractor:
             return ()
         if (lit := self.core._static_string_literal(expr)) is not None:
             return _single(
-                _file_url_or_abs_to_rel_dir(self.core, lit, decode_percent=decode_percent)
+                file_url_or_abs_to_raw_dir(self.core, lit, decode_percent=decode_percent)
             )
         etype = expr.type
         if etype == "identifier":
@@ -480,9 +361,9 @@ class _BaseDirExtractor:
         if etype == "call_expression":
             return self._extract_call(expr, seen, depth, decode_percent=decode_percent)
         if etype == "binary_expression":
-            return _single(self._extract_binary(expr))
+            return _single(rel_str_to_raw(self._extract_binary(expr)))
         if etype == "template_string":
-            return _single(self._extract_template(expr))
+            return _single(rel_str_to_raw(self._extract_template(expr)))
         return ()
 
 
@@ -490,7 +371,14 @@ def extract_create_require_base_dirs(
     core, base_arg, collector: RequireScopeCollector, helpers=None
 ) -> tuple[str, ...]:
     """Return candidate resolution directories relative to ``core.file_path``'s directory."""
-    return _BaseDirExtractor(core, collector, helpers).extract(base_arg, frozenset(), 0)
+    raw_dirs = _BaseDirExtractor(core, collector, helpers).extract(base_arg, frozenset(), 0)
+    return tuple(
+        dict.fromkeys(
+            rel
+            for raw_dir in raw_dirs
+            if (rel := raw_dir_to_rel_dir(core, raw_dir)) is not None
+        )
+    )
 
 
 def extract_create_require_base_dir(

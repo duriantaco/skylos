@@ -435,15 +435,18 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
                 + 'const brPathReq = createRequire(new URL("./[1]/anchor.cjs", import.meta.url).pathname);\n'
                 + 'const dotPathReq = createRequire(new URL("./sub/%2e%2e/dotlive/anchor.cjs", import.meta.url).pathname);\n'
                 + 'const emptySegReq = createRequire(new URL("./sub//%2e%2e/anchor.cjs", import.meta.url).pathname);\n'
+                + 'const nestedEmptyReq = createRequire(new URL("../anchor.cjs", new URL("./sub//inner.cjs", import.meta.url)));\n'
                 + "const fakePath = { join: () => import.meta.filename };\n"
                 + 'const fakePathReq = createRequire(fakePath.join(import.meta.dirname, "sub", "anchor.cjs"));\n'
                 + 'const lastReq = createRequire(import.meta.url);\n'
-                + 'console.log(loader0, subReq("./target.cjs").subPing(), pctReq("./pct.cjs").pctPing(), rawPathReq("./lit.cjs").litPing(), surrPathReq("./surr.cjs").surrPing(), brPathReq("./br.cjs").brPing(), dotPathReq("./dot.cjs").dotPing(), emptySegReq("./eseg.cjs").esegPing(), fakePathReq("./fake_path_root.cjs").rootLive(), lastReq("./after16.cjs").liveAfter16());\n'
+                + 'console.log(loader0, subReq("./target.cjs").subPing(), pctReq("./pct.cjs").pctPing(), rawPathReq("./lit.cjs").litPing(), surrPathReq("./surr.cjs").surrPing(), brPathReq("./br.cjs").brPing(), dotPathReq("./dot.cjs").dotPing(), emptySegReq("./eseg.cjs").esegPing(), nestedEmptyReq("./neseg.cjs").nesegPing(), fakePathReq("./fake_path_root.cjs").rootLive(), lastReq("./after16.cjs").liveAfter16());\n'
             ),
             "src/target.cjs": "exports.rootPing = function rootPing() { return 0; };\n",
             "src/sub/target.cjs": "exports.subPing = function subPing() { return 1; };\n",
             "src/sub/eseg.cjs": "exports.esegPing = function esegPing() { return 1; };\n",
             "src/eseg.cjs": "exports.esegDead = function esegDead() { return 0; };\n",
+            "src/sub/neseg.cjs": "exports.nesegPing = function nesegPing() { return 1; };\n",
+            "src/neseg.cjs": "exports.nesegDead = function nesegDead() { return 0; };\n",
             "src/sub dir/pct.cjs": "exports.pctPing = function pctPing() { return 1; };\n",
             "src/lit%20dir/lit.cjs": "exports.litPing = function litPing() { return 1; };\n",
             "src/lit dir/lit.cjs": "exports.litDead = function litDead() { return 0; };\n",
@@ -471,6 +474,8 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
     assert "src/dotlive/dot.cjs" not in cr_unused
     assert "src/sub/eseg.cjs" not in cr_unused
     assert "src/eseg.cjs" in cr_unused
+    assert "src/sub/neseg.cjs" not in cr_unused
+    assert "src/neseg.cjs" in cr_unused
     assert "src/fake_path_root.cjs" not in cr_unused
     assert "src/sub/fake_path_root.cjs" in cr_unused
     assert "src/after16.cjs" not in cr_unused
@@ -503,14 +508,16 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
                 "lazyMutGen();\n"
                 "asyncMut();\n"
                 "const laterMut = mutLater;\n"
+                "function* genStart() { yield mod.createRequire(__filename)('./gen_read_live.cjs').genReadLive(); }\n"
                 f'const chainVal = {chained_cr}("./chain_live.cjs").chainLive();\n'
-                'console.log(earlyLoad("./early_live.cjs").earlyLive(), startTrans(), startOrder(), chainVal);\n'
+                'console.log(earlyLoad("./early_live.cjs").earlyLive(), startTrans(), startOrder(), genStart().next(), chainVal);\n'
                 "laterMut();\n"
                 'const load = mod.createRequire(__filename);\n'
                 'console.log(load("./mut_dead.cjs").mutDead());\n'
             ),
             "src/early_live.cjs": "function earlyLive() { return 1; }\nexports.earlyLive = earlyLive;\n",
             "src/trans_live.cjs": "function transLive() { return 1; }\nexports.transLive = transLive;\n",
+            "src/gen_read_live.cjs": "function genReadLive() { return 1; }\nexports.genReadLive = genReadLive;\n",
             "src/same_caller_live.cjs": "function sameCallerLive() { return 1; }\nexports.sameCallerLive = sameCallerLive;\n",
             "src/wrong/same_caller_live.cjs": "function wrongDirDead() { return 0; }\nexports.wrongDirDead = wrongDirDead;\n",
             "src/chain_live.cjs": "function chainLive() { return 1; }\nexports.chainLive = chainLive;\n",
@@ -527,6 +534,8 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
     assert "earlyLive" not in _dead_anywhere(cr_mut_res, "early_live.cjs")
     assert "trans_live.cjs" not in _unused_files(cr_mut_res)
     assert "transLive" not in _dead_anywhere(cr_mut_res, "trans_live.cjs")
+    assert "gen_read_live.cjs" not in _unused_files(cr_mut_res)
+    assert "genReadLive" not in _dead_anywhere(cr_mut_res, "gen_read_live.cjs")
     assert "src/same_caller_live.cjs" not in cr_mut_unused
     assert "sameCallerLive" not in _dead_anywhere(cr_mut_res, "same_caller_live.cjs")
     assert "src/wrong/same_caller_live.cjs" in cr_mut_unused
@@ -534,3 +543,31 @@ def test_multi_star_barrels_default_identity_namespaces_and_dead_branches(tmp_pa
     assert "chainLive" not in _dead_anywhere(cr_mut_res, "chain_live.cjs")
     assert "mut_dead.cjs" in _unused_files(cr_mut_res)
     assert "mutDead" in _dead_anywhere(cr_mut_res, "mut_dead.cjs")
+
+    cr_async = tmp_path / "cr_async_main"
+    _project(
+        cr_async,
+        {
+            "src/index.cjs": (
+                'const mod = require("node:module");\n'
+                "async function asyncStart() {\n"
+                "  await Promise.resolve();\n"
+                '  return mod.createRequire(__filename)("./async_read_live.cjs").asyncReadLive();\n'
+                "}\n"
+                "async function mainAsync() {\n"
+                "  const v = await asyncStart();\n"
+                "  mod.createRequire = () => () => ({ afterDead() { return 0; } });\n"
+                '  return [v, mod.createRequire(__filename)("./after_dead.cjs").afterDead()];\n'
+                "}\n"
+                "mainAsync();\n"
+            ),
+            "src/async_read_live.cjs": "function asyncReadLive() { return 1; }\nexports.asyncReadLive = asyncReadLive;\n",
+            "src/after_dead.cjs": "function afterDead() { return 0; }\nexports.afterDead = afterDead;\n",
+        },
+        package={"name": "cr-async", "private": True, "main": "./src/index.cjs"},
+    )
+    cr_async_res = _scan(cr_async)
+    assert "async_read_live.cjs" not in _unused_files(cr_async_res)
+    assert "asyncReadLive" not in _dead_anywhere(cr_async_res, "async_read_live.cjs")
+    assert "after_dead.cjs" in _unused_files(cr_async_res)
+    assert "afterDead" in _dead_anywhere(cr_async_res, "after_dead.cjs")

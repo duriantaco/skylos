@@ -1,27 +1,41 @@
-"""AST property-mutation recording and alias-component propagation for require provenance."""
+"""AST property-mutation recording, alias propagation, and builtin helper provenance."""
 
 from __future__ import annotations
 
-from collections import defaultdict, deque
-import heapq
+from collections import defaultdict
 
 from skylos.core.js_ast import call_arguments, string_literal_value
 
 from .require_provenance_ast import (
-    _FUNCTION_SCOPES,
     _NODE_MODULE_SPECS,
     _NODE_PATH_SPECS,
     _NODE_URL_SPECS,
+    _PATH_HELPER_NAMES,
     _TRACKED_MUTATED_PROPS,
+    _URL_HELPER_NAMES,
     BindingInfo,
     BindingKey,
     RequireScopeCollector,
-    enclosing_direct_call,
     ident_text,
     resolve_scope_name,
     static_prop,
     unwrap_expr,
 )
+from .require_provenance_order import (
+    AwaitOrderIndex,
+    bfs_reachable,
+)
+from .require_provenance_timing import (
+    PropMutationTiming,
+    _MutationIndex,
+)
+
+__all__ = [
+    "AwaitOrderIndex",
+    "BuiltinHelperProvenance",
+    "PropMutationRecorder",
+    "build_mutated_obj_mutations",
+]
 
 _KEYED_MUTATOR_PAIRS = frozenset(
     {
@@ -149,371 +163,6 @@ class PropMutationRecorder:
             self._record_call(node)
 
 
-_MAX_TS_DEPTH = 32
-Timestamp = tuple[int, ...]
-EdgeMap = dict[int, dict[int, tuple[int | None, int | None]]]
-
-_EXPR_WRAPPERS = frozenset(
-    {
-        "parenthesized_expression", "non_null_expression", "as_expression",
-        "satisfies_expression", "type_assertion",
-    }
-)
-_GENERATOR_FN_TYPES = frozenset({"generator_function", "generator_function_declaration"})
-_EFFECT_PARAM_NODES = frozenset(
-    {
-        "assignment_expression", "augmented_assignment_expression", "call_expression",
-        "new_expression", "tagged_template_expression", "unary_expression", "update_expression",
-    }
-)
-_SEQ_AWAIT_PARENTS = frozenset(
-    {
-        "program", "statement_block", "sequence_expression", "arguments",
-        "array", "lexical_declaration", "variable_declaration",
-    }
-)
-_PASS_THROUGH_AWAIT = frozenset(
-    {
-        "expression_statement", "return_statement", "throw_statement",
-        "parenthesized_expression", "unary_expression", "non_null_expression",
-        "as_expression", "satisfies_expression", "type_assertion",
-        "spread_element", "template_string", "template_substitution",
-        "yield_expression", "new_expression", "member_expression",
-        "assignment_expression", "sequence_expression", "arguments",
-        "array", "object", "pair", "computed_property_name",
-        "lexical_declaration", "variable_declaration", "export_statement",
-    }
-)
-_FIELDS_AWAIT = {
-    "variable_declarator": ("value",), "ternary_expression": ("condition",),
-    "if_statement": ("condition",), "while_statement": ("condition",),
-    "switch_statement": ("value",), "for_statement": ("initializer", "condition"),
-    "for_in_statement": ("right",),
-}
-_GUARD_AWAIT_FIELD = {
-    "ternary_expression": "condition", "if_statement": "condition",
-    "while_statement": "condition", "switch_statement": "value",
-}
-_ORDERED_PAIR_FIELDS = {
-    "binary_expression": ("left", "right"), "assignment_expression": ("left", "right"),
-    "augmented_assignment_expression": ("left", "right"),
-    "call_expression": ("function", "arguments"), "subscript_expression": ("object", "index"),
-}
-_SHORT_CIRCUIT_BIN_OPS = frozenset({"&&", "||", "??"})
-_SHORT_CIRCUIT_AUG_OPS = frozenset({"&&=", "||=", "??="})
-
-
-def append_ts(ts: Timestamp, byte_pos: int, epoch: int = 0) -> Timestamp:
-    next_epoch = 1 if (ts[0] or epoch) else 0
-    if len(ts) < _MAX_TS_DEPTH:
-        return (next_epoch, *ts[1:], byte_pos)
-    return (next_epoch, *ts[1:])
-
-
-def ts_precedes(mut_ts: Timestamp, read_ts: Timestamp) -> bool:
-    if mut_ts < read_ts:
-        return True
-    return len(mut_ts) == _MAX_TS_DEPTH and read_ts[:_MAX_TS_DEPTH] == mut_ts
-
-
-def seed_min_ts(
-    table: dict[int, Timestamp], key: int, byte_pos: int, epoch: int = 0
-) -> None:
-    cand = (epoch, byte_pos)
-    prev = table.get(key)
-    if prev is None or cand < prev:
-        table[key] = cand
-
-
-def add_min_edge(
-    edges: EdgeMap, src: int, dst: int, call_byte: int, epoch: int = 0
-) -> None:
-    nbrs = edges.setdefault(src, {})
-    sync_b, async_b = nbrs.get(dst, (None, None))
-    if epoch == 0:
-        if sync_b is None or call_byte < sync_b:
-            nbrs[dst] = (call_byte, async_b)
-    elif async_b is None or call_byte < async_b:
-        nbrs[dst] = (sync_b, call_byte)
-
-
-def _relax_edge_pair(
-    heap: list[tuple[Timestamp, int]],
-    best: dict[int, Timestamp],
-    src_ts: Timestamp,
-    dst_id: int,
-    pair: tuple[int | None, int | None],
-) -> None:
-    for edge_epoch, call_byte in enumerate(pair):
-        if call_byte is None:
-            continue
-        cand = append_ts(src_ts, call_byte, edge_epoch)
-        prev = best.get(dst_id)
-        if prev is None or cand < prev:
-            best[dst_id] = cand
-            heapq.heappush(heap, (cand, dst_id))
-
-
-def relax_min_ts(
-    seeds: dict[int, Timestamp],
-    edges: EdgeMap,
-    blocked: set[int] | frozenset[int] = frozenset(),
-) -> dict[int, Timestamp]:
-    best = {fid: ts for fid, ts in seeds.items() if fid not in blocked}
-    heap: list[tuple[Timestamp, int]] = [(ts, fid) for fid, ts in best.items()]
-    heapq.heapify(heap)
-    while heap:
-        src_ts, src_id = heapq.heappop(heap)
-        if src_ts != best.get(src_id):
-            continue
-        for dst_id, pair in edges.get(src_id, {}).items():
-            if dst_id not in blocked:
-                _relax_edge_pair(heap, best, src_ts, dst_id, pair)
-    return best
-
-
-def _unwrap_parent(node):
-    curr = node
-    while curr.parent is not None and curr.parent.type in _EXPR_WRAPPERS:
-        curr = curr.parent
-    return curr, curr.parent
-
-
-def alias_var_key(collector: RequireScopeCollector, expr_node) -> BindingKey | None:
-    _, parent = _unwrap_parent(expr_node)
-    if (
-        parent is None
-        or parent.type != "variable_declarator"
-        or unwrap_expr(parent.child_by_field_name("value")) != expr_node
-    ):
-        return None
-    name_node = parent.child_by_field_name("name")
-    if name_node is None or name_node.type != "identifier":
-        return None
-    alias_key = resolve_scope_name(
-        collector.node_scopes.get(name_node.id), collector.core._get_text(name_node)
-    )
-    info = collector.bindings.get(alias_key) if alias_key is not None else None
-    return (
-        alias_key
-        if (info is not None and (info.kind, info.exported, info.reassigned) == ("var", False, False))
-        else None
-    )
-
-
-def is_discarded_expr(collector: RequireScopeCollector, expr_node) -> bool:
-    curr, parent = _unwrap_parent(expr_node)
-    if parent is None or parent.type == "expression_statement":
-        return True
-    if parent.type == "unary_expression":
-        op = parent.child_by_field_name("operator")
-        return op is not None and collector.core._get_text(op) == "void"
-    if parent.type == "sequence_expression":
-        children = [c for c in parent.named_children if c.type != "comment"]
-        return bool(children) and curr != children[-1]
-    return False
-
-
-def is_awaited_call(call_node) -> bool:
-    _, parent = _unwrap_parent(call_node)
-    return parent is not None and parent.type == "await_expression"
-
-
-def is_lazy_generator(fn_node) -> bool:
-    if fn_node.type not in _GENERATOR_FN_TYPES:
-        return False
-    params = fn_node.child_by_field_name("parameters")
-    if params is None:
-        return True
-    stack = list(params.named_children)
-    while stack:
-        node = stack.pop()
-        if node.type in _EFFECT_PARAM_NODES:
-            return False
-        if node.type not in _FUNCTION_SCOPES:
-            stack.extend(node.named_children)
-    return True
-
-
-def iter_binding_alias_reads(
-    collector: RequireScopeCollector, start_key: BindingKey
-) -> list:
-    """Return non-alias reads reachable from ``start_key`` through local var aliases."""
-    out: list = []
-    visited: set[BindingKey] = {start_key}
-    queue: deque[BindingKey] = deque([start_key])
-    while queue:
-        key = queue.popleft()
-        for read in collector.reads_by_key.get(key, ()):
-            if enclosing_direct_call(read) is None and (
-                alias_key := alias_var_key(collector, read)
-            ) is not None:
-                if alias_key not in visited:
-                    visited.add(alias_key)
-                    queue.append(alias_key)
-                continue
-            out.append(read)
-    return out
-
-
-def generator_advance_sites(
-    collector: RequireScopeCollector, call_node
-) -> list[tuple[object, int]]:
-    """Return ``(site_node, byte_pos)`` points where a generator call's iterator may advance."""
-    if is_discarded_expr(collector, call_node):
-        return []
-    alias_key = alias_var_key(collector, call_node)
-    if alias_key is None:
-        return [(call_node, call_node.end_byte)]
-    reads = iter_binding_alias_reads(collector, alias_key)
-    return [(r, r.start_byte) for r in reads if not is_discarded_expr(collector, r)]
-
-
-class AwaitOrderIndex:
-    """Amortized O(1) check for whether an AST node is unconditionally post-``await``."""
-
-    def __init__(self, core) -> None:
-        self.core = core
-        self._has_await = b"await" in core.source
-        self._must_await_cache: dict[int, bool] = {}
-        self._first_child_await: dict[int, int | None] = {}
-
-    @staticmethod
-    def _chain_is_optional(node) -> bool:
-        curr = node
-        while curr is not None and curr.type in {
-            "call_expression",
-            "member_expression",
-            "subscript_expression",
-        }:
-            if any(c.type in {"optional_chain", "?."} for c in curr.children):
-                return True
-            field = "function" if curr.type == "call_expression" else "object"
-            curr = curr.child_by_field_name(field)
-        return False
-
-    def _binary_or_assign_children(self, node) -> tuple:
-        op = node.child_by_field_name("operator")
-        op_text = self.core._get_text(op) if op is not None else ""
-        short = _SHORT_CIRCUIT_BIN_OPS if node.type == "binary_expression" else _SHORT_CIRCUIT_AUG_OPS
-        left = node.child_by_field_name("left")
-        if op_text in short:
-            return (left,) if left is not None else ()
-        right = node.child_by_field_name("right")
-        return tuple(c for c in (left, right) if c is not None)
-
-    def _uncond_await_children(self, node) -> tuple:
-        ntype = node.type
-        if ntype in _PASS_THROUGH_AWAIT:
-            return tuple(node.named_children)
-        if (fields := _FIELDS_AWAIT.get(ntype)) is not None:
-            return tuple(c for f in fields if (c := node.child_by_field_name(f)) is not None)
-        if ntype in {"binary_expression", "augmented_assignment_expression"}:
-            return self._binary_or_assign_children(node)
-        if ntype in {"call_expression", "subscript_expression"}:
-            if self._chain_is_optional(node):
-                head = node.child_by_field_name("function" if ntype == "call_expression" else "object")
-                return (head,) if head is not None else ()
-            return tuple(node.named_children)
-        return ()
-
-    @staticmethod
-    def _is_direct_await(node) -> bool:
-        if node.type == "await_expression":
-            return True
-        return node.type == "for_in_statement" and any(c.type == "await" for c in node.children)
-
-    def node_must_await(self, root) -> bool:
-        if root is None or not self._has_await:
-            return False
-        if (cached := self._must_await_cache.get(root.id)) is not None:
-            return cached
-        stack = [root]
-        result = False
-        while stack:
-            node = stack.pop()
-            if self._is_direct_await(node):
-                result = True
-                break
-            if node.type in _FUNCTION_SCOPES or self.core._in_dead_branch(node):
-                continue
-            stack.extend(self._uncond_await_children(node))
-        self._must_await_cache[root.id] = result
-        return result
-
-    def _first_seq_await_end(self, parent) -> int | None:
-        if parent.id in self._first_child_await:
-            return self._first_child_await[parent.id]
-        found: int | None = None
-        for child in parent.named_children:
-            if child.type == "comment" or self.core._in_dead_branch(child):
-                continue
-            if self.node_must_await(child):
-                found = child.end_byte
-                break
-        self._first_child_await[parent.id] = found
-        return found
-
-    def _for_precedes_await(self, parent, curr) -> bool:
-        if parent.type == "for_in_statement":
-            return curr == parent.child_by_field_name("body") and (
-                any(c.type == "await" for c in parent.children)
-                or self.node_must_await(parent.child_by_field_name("right"))
-            )
-        init = parent.child_by_field_name("initializer")
-        if curr == init:
-            return False
-        if self.node_must_await(init):
-            return True
-        cond = parent.child_by_field_name("condition")
-        return curr != cond and self.node_must_await(cond)
-
-    def _parent_precedes_with_await(self, parent, curr) -> bool:
-        ptype = parent.type
-        if ptype in _SEQ_AWAIT_PARENTS:
-            first_end = self._first_seq_await_end(parent)
-            return first_end is not None and first_end <= curr.start_byte
-        if (field := _GUARD_AWAIT_FIELD.get(ptype)) is not None:
-            guard = parent.child_by_field_name(field)
-            return curr != guard and self.node_must_await(guard)
-        if (pair := _ORDERED_PAIR_FIELDS.get(ptype)) is not None:
-            return curr == parent.child_by_field_name(pair[1]) and self.node_must_await(
-                parent.child_by_field_name(pair[0])
-            )
-        if ptype in {"for_in_statement", "for_statement"}:
-            return self._for_precedes_await(parent, curr)
-        return False
-
-    def is_post_await(self, container_fn, node) -> bool:
-        if not self._has_await:
-            return False
-        if container_fn is not None and not any(c.type == "async" for c in container_fn.children):
-            return False
-        stop_id = container_fn.id if container_fn is not None else None
-        curr = node
-        while curr is not None and curr.id != stop_id:
-            parent = curr.parent
-            if parent is None:
-                break
-            if self._parent_precedes_with_await(parent, curr):
-                return True
-            curr = parent
-        return False
-
-
-def bfs_reachable(seeds: set, adj: dict) -> set:
-    """Return all nodes reachable from ``seeds`` along directed edges ``adj``."""
-    seen = set(seeds)
-    queue = deque(seeds)
-    while queue:
-        curr = queue.popleft()
-        for nxt in adj.get(curr, ()):
-            if nxt not in seen:
-                seen.add(nxt)
-                queue.append(nxt)
-    return seen
-
-
 def _alias_target_key(
     core, collector: RequireScopeCollector, key: BindingKey, info: BindingInfo
 ) -> BindingKey | None:
@@ -556,3 +205,229 @@ def build_mutated_obj_mutations(
         for k in comp:
             out[k] = events
     return out
+
+
+class BuiltinHelperProvenance:
+    """Strict provenance tracking for Node ``path`` and ``url`` base helpers."""
+
+    def __init__(self, analyzer) -> None:
+        self.a = analyzer
+        self.core = analyzer.core
+        self.c = analyzer.c
+        self.path_mod: set[BindingKey] = set()
+        self.path_fn: dict[BindingKey, str] = {}
+        self.url_mod: set[BindingKey] = set()
+        self.url_passthrough: set[BindingKey] = set()
+        self.obj_mutations: dict[BindingKey, list[tuple[str | None, object]]] = {}
+        self.singleton_mutations: dict[str, list[tuple[str | None, object]]] = {}
+        self._singleton_seen: dict[str, set[tuple[str | None, int]]] = {}
+        self._singleton_indices: dict[str, _MutationIndex] = {}
+        self._obj_indices: dict[int, _MutationIndex] = {}
+        self._synced_obj_events: set[tuple[str, int]] = set()
+        self._synced_direct_mutations: set[tuple[str, int]] = set()
+        self.mut_timing = PropMutationTiming(analyzer.c)
+
+    def init_mutations(self) -> None:
+        self.obj_mutations = build_mutated_obj_mutations(self.core, self.c)
+        self._obj_indices.clear()
+        self._synced_obj_events.clear()
+        self._synced_direct_mutations.clear()
+
+    def add_singleton_events(
+        self, tag: str, events: list[tuple[str | None, object]]
+    ) -> bool:
+        added = False
+        seen = self._singleton_seen.setdefault(tag, set())
+        target = self.singleton_mutations.setdefault(tag, [])
+        index = self._singleton_indices.setdefault(tag, _MutationIndex(self.mut_timing))
+        for mprop, mut_node in events:
+            marker = (mprop, mut_node.id)
+            if marker not in seen:
+                seen.add(marker)
+                target.append((mprop, mut_node))
+                index.add(mprop, mut_node)
+                added = True
+        return added
+
+    def _sync_direct_module_mutations(self) -> bool:
+        added = False
+        chain_cache: dict[tuple[str, int], bool] = {}
+        for tag, entries in self.c.direct_module_mutations.items():
+            for idx, (callee, prop, stmt_node) in enumerate(entries):
+                sync_key = (tag, idx)
+                if sync_key in self._synced_direct_mutations:
+                    continue
+                if self.a._eval_provenance("loader", callee, cache=chain_cache):
+                    self._synced_direct_mutations.add(sync_key)
+                    added = self.add_singleton_events(tag, [(prop, stmt_node)]) or added
+        return added
+
+    def _sync_obj_mutations(self, tag: str, keys: set[BindingKey]) -> bool:
+        added = False
+        for key in keys:
+            events = self.obj_mutations.get(key)
+            if not events:
+                continue
+            ev_key = (tag, id(events))
+            if ev_key in self._synced_obj_events:
+                continue
+            self._synced_obj_events.add(ev_key)
+            added = self.add_singleton_events(tag, events) or added
+        return added
+
+    def sync_singleton_mutations(self, node_mod_keys: set[BindingKey]) -> bool:
+        mod_added = self._sync_obj_mutations("module", node_mod_keys)
+        path_added = self._sync_obj_mutations("path", self.path_mod)
+        url_added = self._sync_obj_mutations("url", self.url_mod)
+        if mod_added:
+            return True
+        return self._sync_direct_module_mutations() or path_added or url_added
+
+    def _obj_mutation_index(self, events: list[tuple[str | None, object]]) -> _MutationIndex:
+        key = id(events)
+        index = self._obj_indices.get(key)
+        if index is None:
+            index = _MutationIndex(self.mut_timing)
+            for mprop, mut_node in events:
+                index.add(mprop, mut_node)
+            self._obj_indices[key] = index
+        return index
+
+    def _unwrap_path_subobj(self, mod_tag: str, obj_expr):
+        obj = unwrap_expr(obj_expr)
+        if (
+            mod_tag == "path"
+            and obj is not None
+            and obj.type in {"member_expression", "subscript_expression"}
+            and static_prop(self.core, obj) in {"posix", "win32"}
+        ):
+            return unwrap_expr(obj.child_by_field_name("object"))
+        return obj
+
+    def is_prop_mutated_before(self, mod_tag: str, obj_expr, prop: str, read_node) -> bool:
+        s_idx = self._singleton_indices.get(mod_tag)
+        if s_idx is not None and s_idx.has_preceding(prop, read_node):
+            return True
+        obj = self._unwrap_path_subobj(mod_tag, obj_expr)
+        if obj is None or obj.type != "identifier":
+            return False
+        key = resolve_scope_name(self.c.node_scopes.get(obj.id), self.core._get_text(obj))
+        events = self.obj_mutations.get(key) if key is not None else None
+        return bool(events) and self._obj_mutation_index(events).has_preceding(prop, read_node)
+
+    def clear(self) -> None:
+        self.path_mod.clear()
+        self.path_fn.clear()
+        self.url_mod.clear()
+        self.url_passthrough.clear()
+
+    def seed_import(self, key: BindingKey, kind: str) -> None:
+        if kind == "import_node_path":
+            self.path_mod.add(key)
+        elif kind == "import_path_join":
+            self.path_fn[key] = "join"
+        elif kind == "import_path_resolve":
+            self.path_fn[key] = "resolve"
+        elif kind == "import_node_url":
+            self.url_mod.add(key)
+        elif kind == "import_url_passthrough":
+            self.url_passthrough.add(key)
+
+    def expr_is_node_path(self, expr, exclude_key: BindingKey | None = None) -> bool:
+        unwrapped = unwrap_expr(expr)
+        if (
+            unwrapped is not None
+            and unwrapped.type in {"member_expression", "subscript_expression"}
+            and (sub := static_prop(self.core, unwrapped)) in {"posix", "win32"}
+        ):
+            owner = unwrapped.child_by_field_name("object")
+            if self.is_prop_mutated_before("path", owner, sub, unwrapped):
+                return False
+            return self.a._expr_is_builtin_mod(owner, _NODE_PATH_SPECS, self.path_mod, exclude_key)
+        return self.a._expr_is_builtin_mod(unwrapped, _NODE_PATH_SPECS, self.path_mod, exclude_key)
+
+    def can_read_path_prop(
+        self, obj_expr, prop: str, read_node, exclude_key: BindingKey | None = None
+    ) -> bool:
+        if self.is_prop_mutated_before("path", obj_expr, prop, read_node):
+            return False
+        return self.expr_is_node_path(obj_expr, exclude_key)
+
+    def can_read_url_prop(
+        self, obj_expr, prop: str, read_node, exclude_key: BindingKey | None = None
+    ) -> bool:
+        if self.is_prop_mutated_before("url", obj_expr, prop, read_node):
+            return False
+        return self.a._expr_is_builtin_mod(obj_expr, _NODE_URL_SPECS, self.url_mod, exclude_key)
+
+    def expr_path_fn_kind(self, expr, exclude_key: BindingKey | None = None) -> str | None:
+        expr = unwrap_expr(expr)
+        if expr is None:
+            return None
+        if expr.type == "identifier":
+            key = resolve_scope_name(self.c.node_scopes.get(expr.id), ident_text(self.core, expr))
+            return self.path_fn.get(key) if (key is not None and key != exclude_key) else None
+        if expr.type in {"member_expression", "subscript_expression"}:
+            prop = static_prop(self.core, expr)
+            if prop in _PATH_HELPER_NAMES and self.can_read_path_prop(
+                expr.child_by_field_name("object"), prop, expr, exclude_key
+            ):
+                return prop
+        return None
+
+    def expr_is_url_passthrough(self, expr, exclude_key: BindingKey | None = None) -> bool:
+        expr = unwrap_expr(expr)
+        if expr is None:
+            return False
+        if expr.type == "identifier":
+            key = resolve_scope_name(self.c.node_scopes.get(expr.id), ident_text(self.core, expr))
+            return key is not None and key != exclude_key and key in self.url_passthrough
+        if expr.type in {"member_expression", "subscript_expression"}:
+            prop = static_prop(self.core, expr)
+            return prop in _URL_HELPER_NAMES and self.can_read_url_prop(
+                expr.child_by_field_name("object"), prop, expr, exclude_key
+            )
+        return False
+
+    def is_proven_url_passthrough(self, fn_expr, _call_node) -> bool:
+        expr = unwrap_expr(fn_expr)
+        if expr is None:
+            return False
+        if self.core._is_string_converter(expr):
+            if expr.type == "identifier":
+                return resolve_scope_name(self.c.node_scopes.get(expr.id), "String") is None
+            return True
+        return self.expr_is_url_passthrough(expr)
+
+    def step_destructured(self, key: BindingKey, rhs, prop: str) -> bool:
+        if prop in _PATH_HELPER_NAMES and key not in self.path_fn:
+            if self.can_read_path_prop(rhs, prop, rhs, key):
+                self.path_fn[key] = prop
+                return True
+        if prop in {"posix", "win32"} and key not in self.path_mod:
+            if self.can_read_path_prop(rhs, prop, rhs, key):
+                self.path_mod.add(key)
+                return True
+        if prop in _URL_HELPER_NAMES and key not in self.url_passthrough:
+            if self.can_read_url_prop(rhs, prop, rhs, key):
+                self.url_passthrough.add(key)
+                return True
+        return False
+
+    def step_var(self, key: BindingKey, init_expr) -> bool:
+        changed = False
+        if key not in self.path_mod and self.expr_is_node_path(init_expr, key):
+            self.path_mod.add(key)
+            changed = True
+        if key not in self.url_mod and self.a._expr_is_builtin_mod(
+            init_expr, _NODE_URL_SPECS, self.url_mod, key
+        ):
+            self.url_mod.add(key)
+            changed = True
+        if key not in self.url_passthrough and self.expr_is_url_passthrough(init_expr, key):
+            self.url_passthrough.add(key)
+            changed = True
+        if key not in self.path_fn and (pfn := self.expr_path_fn_kind(init_expr, key)) is not None:
+            self.path_fn[key] = pfn
+            changed = True
+        return changed

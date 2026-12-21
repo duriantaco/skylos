@@ -31,7 +31,7 @@ _FUNC_SCOPES = frozenset(
 )
 _SELF_NAMED_EXPRS = frozenset({"function_expression", "generator_function", "class"})
 _BLOCK_SCOPES = frozenset({"statement_block", "for_statement", "switch_body"})
-_LOCAL_VALUE_SCOPES = frozenset({"statement_block", "switch_body"})
+_LOCAL_VALUE_SCOPES = frozenset({"statement_block", "switch_body"}) | _FUNC_SCOPES
 _PATTERN_FIELDS = {
     "required_parameter": "pattern",
     "optional_parameter": "pattern",
@@ -98,6 +98,7 @@ class ConfigNames:
         self.value_scopes: dict[str, int] = {}
         self.value_decls: dict[str, object] = {}
         self._scope_bindings: dict[int, set[str]] = {}
+        self._scope_dups: dict[int, set[str]] = {}
         self.reassigned: set[str] = set()
         self._eval_budget: list[int] = [0]
         self._key_str_memo: dict[tuple[int, int], str | None] = {}
@@ -127,8 +128,12 @@ class ConfigNames:
         return None if name in self.reassigned else self.values.get(name)
 
     def _record_scope_names(self, scope_id: int, names: set[str]) -> None:
-        if names and scope_id != self.root_id:
-            self._scope_bindings.setdefault(scope_id, set()).update(names)
+        if not names or scope_id == self.root_id:
+            return
+        bucket = self._scope_bindings.setdefault(scope_id, set())
+        if overlap := bucket & names:
+            self._scope_dups.setdefault(scope_id, set()).update(overlap)
+        bucket.update(names)
 
     def _scope_own_names(self, node) -> set[str]:
         kind = node.type
@@ -257,7 +262,11 @@ class ConfigNames:
                     self._record_value_scope(ident, decl_scope, node)
 
     def _is_same_local_binding(self, curr, node, name: str) -> bool:
-        if curr.type not in _LOCAL_VALUE_SCOPES or name in self.reassigned:
+        if (
+            curr.type not in _LOCAL_VALUE_SCOPES
+            or name in self.reassigned
+            or name in self._scope_dups.get(curr.id, ())
+        ):
             return False
         if self.value_scopes.get(name) != curr.id:
             return False
