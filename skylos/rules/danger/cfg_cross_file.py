@@ -104,17 +104,77 @@ def module_summary_key(tree: ast.AST, file_path: str) -> object:
     return id(tree)
 
 
+def _is_signed_number(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.UAdd, ast.USub))
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, (int, float))
+    )
+
+
+def _is_simple_dict(node: ast.Dict, depth: int) -> bool:
+    for key, value in zip(node.keys, node.values):
+        if key is None or not _is_simple_literal(key, depth + 1):
+            return False
+        if not _is_simple_literal(value, depth + 1):
+            return False
+    return True
+
+
+def _is_simple_literal(node: ast.AST, depth: int = 0) -> bool:
+    if depth > 4:
+        return False
+    if isinstance(node, ast.Constant) or _is_signed_number(node):
+        return True
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_is_simple_literal(elt, depth + 1) for elt in node.elts)
+    if isinstance(node, ast.Dict):
+        return _is_simple_dict(node, depth)
+    return False
+
+
+def _is_string_sequence(node: ast.AST) -> bool:
+    if not isinstance(node, (ast.List, ast.Tuple)):
+        return False
+    return all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in node.elts)
+
+
+def _plain_assign_value_ok(target_names: list[str], value: ast.AST | None) -> bool:
+    if value is None:
+        return True
+    if "__all__" in target_names:
+        return _is_string_sequence(value)
+    return _is_simple_literal(value)
+
+
+def _is_plain_init_assign(stmt: ast.AST) -> bool:
+    if isinstance(stmt, ast.Assign):
+        if not stmt.targets or not all(
+            isinstance(t, ast.Name) and t.id != "__path__" for t in stmt.targets
+        ):
+            return False
+        return _plain_assign_value_ok([t.id for t in stmt.targets], stmt.value)
+    if isinstance(stmt, ast.AnnAssign):
+        if not isinstance(stmt.target, ast.Name) or stmt.target.id == "__path__":
+            return False
+        return _plain_assign_value_ok([stmt.target.id], stmt.value)
+    return False
+
+
 def _is_plain_initializer(tree: ast.AST | None) -> bool:
     if not isinstance(tree, ast.Module):
         return False
     for stmt in tree.body:
-        if isinstance(stmt, ast.Pass):
+        if isinstance(stmt, (ast.Pass, ast.Import, ast.ImportFrom)):
             continue
         if (
             isinstance(stmt, ast.Expr)
             and isinstance(stmt.value, ast.Constant)
             and isinstance(stmt.value.value, str)
         ):
+            continue
+        if _is_plain_init_assign(stmt):
             continue
         return False
     return True

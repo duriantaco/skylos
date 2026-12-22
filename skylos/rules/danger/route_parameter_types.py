@@ -17,7 +17,7 @@ from functools import cached_property, lru_cache
 
 from skylos.analysis.ast_cache import register_dependent_clear
 from skylos.rules.danger.checked_annotations import ITEMS, SCALAR, CheckedAnnotations
-from skylos.rules.danger.module_names import FUNCTIONS, ModuleNames, dotted_name
+from skylos.rules.danger.module_names import FUNCTIONS, ModuleNames, bound_names, dotted_name
 from skylos.rules.danger.request_models import RequestModels
 
 _VALIDATING_PACKAGES = frozenset({"fastapi", "ninja"})
@@ -31,6 +31,10 @@ _VALIDATING_APPS = frozenset(
         "ninja.Router",
     }
 )
+_LITESTAR_DECORATOR_MODULES = frozenset(
+    {"litestar", "litestar.handlers", "litestar.handlers.http_handlers"}
+)
+_LITESTAR_ROUTE_NAMES = frozenset({"get", "post", "put", "patch", "delete"})
 _VALIDATING_ROUTES = frozenset(
     {"get", "post", "put", "patch", "delete", "head", "options", "trace",
      "api_route", "api_operation", "websocket"}
@@ -39,6 +43,41 @@ _CONVERTER_ROUTES = frozenset({"route", "get", "post", "put", "patch", "delete",
 _ROUTE_NAMES = _VALIDATING_ROUTES | _CONVERTER_ROUTES
 _RULE_CONVERTER = re.compile(r"<\s*(int|float|uuid)\s*(?:\([^<>]*\))?\s*:\s*(\w+)\s*>")
 _RULE_PARAMETER = re.compile(r"<(?:[^<>]*:)?\s*(\w+)\s*>")
+
+
+def _class_bound_names(cls: ast.ClassDef) -> frozenset[str]:
+    names: set[str] = set()
+    for stmt in cls.body:
+        names.update(bound_names(stmt))
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                names.update(bound_names(target))
+        elif isinstance(stmt, ast.AnnAssign):
+            names.update(bound_names(stmt.target))
+    return frozenset(names)
+
+
+def _has_staticmethod_decorator(func: ast.AST) -> bool:
+    for dec in getattr(func, "decorator_list", ()) or ():
+        if isinstance(dec, ast.Name) and dec.id == "staticmethod":
+            return True
+    return False
+
+
+def _is_super_call(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "super"
+
+
+def _collect_class_self_calls(cls: ast.ClassDef) -> set[str]:
+    calls: set[str] = set()
+    for node in ast.walk(cls):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        recv = node.func.value
+        is_self = isinstance(recv, ast.Name) and recv.id in {"self", "cls"}
+        if is_self or _is_super_call(recv):
+            calls.add(node.func.attr)
+    return calls
 
 
 @lru_cache(maxsize=8)
@@ -81,19 +120,44 @@ class _ModuleFacts:
         self.annotations = CheckedAnnotations(self.names)
         self.models = RequestModels(self.annotations)
         self.called: set[str] = set()
+        self.called_attrs: set[str] = set()
+        self.called_member_pairs: set[tuple[str, str]] = set()
         self.has_custom_converters = False
         self.imports_validating_framework = False
+        self._class_bindings: dict[int, frozenset[str]] = {}
+        self._class_self_calls: dict[int, set[str]] = {}
         for node in ast.walk(module):
             self._note(node)
 
     def _note(self, node: ast.AST) -> None:
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            self.called.add(node.func.id)
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                self.called.add(node.func.id)
+            elif isinstance(node.func, ast.Attribute):
+                self.called_attrs.add(node.func.attr)
+                if isinstance(node.func.value, ast.Name):
+                    self.called_member_pairs.add((node.func.value.id, node.func.attr))
         elif isinstance(node, ast.Attribute) and node.attr == "converters":
             self.has_custom_converters = True
         elif isinstance(node, ast.ImportFrom) and not node.level:
             package = (node.module or "").split(".")[0]
             self.imports_validating_framework |= package in _VALIDATING_PACKAGES
+
+    def class_bindings(self, cls: ast.ClassDef) -> frozenset[str]:
+        cached = self._class_bindings.get(id(cls))
+        if cached is None:
+            cached = self._class_bindings[id(cls)] = _class_bound_names(cls)
+        return cached
+
+    def method_is_called(self, cls: ast.ClassDef, method_name: str) -> bool:
+        if (cls.name, method_name) in self.called_member_pairs:
+            return True
+        if cls.name in self.called and method_name in self.called_attrs:
+            return True
+        self_calls = self._class_self_calls.get(id(cls))
+        if self_calls is None:
+            self_calls = self._class_self_calls[id(cls)] = _collect_class_self_calls(cls)
+        return method_name in self_calls
 
 
 class RouteParameterTypes:
@@ -155,10 +219,12 @@ class RouteParameterTypes:
         routes = self._routes(func)
         if not routes:
             return {}
-        if all(framework == "validating" for framework, _ in routes):
+        if all(framework in {"validating", "litestar"} for framework, _ in routes):
             self._models[id(func)] = self._request_models(func)
         first, *others = [
-            self._validated(func) if framework == "validating" else self._converted(call)
+            self._validated(func)
+            if framework in {"validating", "litestar"}
+            else self._converted(call)
             for framework, call in routes
         ]
         return {
@@ -171,24 +237,71 @@ class RouteParameterTypes:
         """The routes of ``func`` when only the framework calls it."""
         if not isinstance(func, FUNCTIONS) or not func.decorator_list:
             return []
-        is_method = isinstance(self._facts.names.parent(func), ast.ClassDef)
-        if is_method or func.name in self._facts.called:
-            return []
-        return [found for found in map(self._route, func.decorator_list) if found]
+        parent = self._facts.names.parent(func)
+        if isinstance(parent, ast.ClassDef):
+            if self._facts.method_is_called(parent, func.name):
+                return []
+            owner = parent
+        else:
+            if func.name in self._facts.called:
+                return []
+            owner = None
+        return [
+            found
+            for dec in func.decorator_list
+            if (found := self._route(dec, func, owner)) is not None
+        ]
 
-    def _route(self, decorator: ast.AST):
+    def _litestar_route(
+        self,
+        target: ast.AST,
+        call: ast.Call | None,
+        func: ast.AST,
+        owner: ast.ClassDef | None,
+    ):
+        root = (dotted_name(target) or "").split(".", 1)[0]
+        if owner is not None and root in self._facts.class_bindings(owner):
+            return None
+        qualified = self._facts.names.qualified(target, func)
+        if not qualified:
+            return None
+        package, _, name = qualified.rpartition(".")
+        if package in _LITESTAR_DECORATOR_MODULES and name in _LITESTAR_ROUTE_NAMES:
+            return ("litestar", call) if call is not None else ("unknown", None)
+        return None
+
+    def _attribute_route(
+        self,
+        target: ast.Attribute,
+        call: ast.Call | None,
+        func: ast.AST,
+        owner: ast.ClassDef | None,
+    ):
+        if call is None or not isinstance(target.value, ast.Name):
+            return "unknown", None
+        if owner is not None and target.value.id in self._facts.class_bindings(owner):
+            return "unknown", None
+        validates = self._validates(target.value.id, func)
+        if validates and target.attr in _VALIDATING_ROUTES:
+            return "validating", call
+        return ("unknown", None) if validates is None else ("converting", call)
+
+    def _route(
+        self,
+        decorator: ast.AST,
+        func: ast.AST,
+        owner: ast.ClassDef | None = None,
+    ):
         """``(framework, call)`` of a route decorator. A route whose framework
         is not known enforces nothing."""
         call = decorator if isinstance(decorator, ast.Call) else None
         target = call.func if call else decorator
+        litestar = self._litestar_route(target, call, func, owner)
+        if litestar is not None:
+            return litestar
         if not isinstance(target, ast.Attribute) or target.attr not in _ROUTE_NAMES:
             return None
-        if call is None or not isinstance(target.value, ast.Name):
-            return "unknown", None
-        validates = self._validates(target.value.id, call)
-        if validates and target.attr in _VALIDATING_ROUTES:
-            return "validating", call
-        return ("unknown", None) if validates is None else ("converting", call)
+        return self._attribute_route(target, call, func, owner)
 
     def _validates(self, router: str, call: ast.Call) -> bool | None:
         """Whether the object that registers the route checks annotations; None
@@ -237,9 +350,13 @@ class RouteParameterTypes:
         """Annotated parameters with no default, an authored one, or
         ``Query(...)``; not ``Depends(...)``."""
         defaults = _defaults(func)
+        positional = [*func.args.posonlyargs, *func.args.args]
+        is_method = isinstance(self._facts.names.parent(func), ast.ClassDef)
+        if is_method and positional and not _has_staticmethod_decorator(func):
+            positional = positional[1:]
         return [
             argument
-            for argument in (*func.args.posonlyargs, *func.args.args, *func.args.kwonlyargs)
+            for argument in (*positional, *func.args.kwonlyargs)
             if argument.annotation is not None
             and (
                 not isinstance(defaults.get(argument.arg), ast.Call)

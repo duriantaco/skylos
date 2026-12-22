@@ -1,5 +1,6 @@
 from __future__ import annotations
 import ast
+import re
 import shlex
 import sys
 from skylos.rules.danger.project_source import project_source_snapshot
@@ -96,6 +97,9 @@ _ARGV_LIST_CALLS = frozenset(
 )
 
 _SHELL_PROGRAMS = frozenset({"sh", "bash", "dash", "ksh", "zsh", "ash", "csh", "tcsh"})
+_WIN_CMD_PROGRAMS = frozenset({"cmd", "cmd.exe"})
+_POWERSHELL_PROGRAMS = frozenset({"powershell", "powershell.exe", "pwsh", "pwsh.exe"})
+_PATH_SEP_RE = re.compile(r"[/\\]")
 
 _FALSY_SHELL_VALUES = (False, None, 0)
 
@@ -143,11 +147,38 @@ def _constant_text(node) -> str | None:
     return None
 
 
-def _is_shell_program(node) -> bool:
+def _shell_program_kind(node) -> str | None:
+    text = _constant_text(node)
+    if text is None:
+        return None
+    base = _PATH_SEP_RE.split(text)[-1].lower()
+    if base in _SHELL_PROGRAMS:
+        return "posix"
+    if base in _WIN_CMD_PROGRAMS:
+        return "cmd"
+    if base in _POWERSHELL_PROGRAMS:
+        return "powershell"
+    return None
+
+
+def _is_shell_script_flag(kind: str, node: ast.AST) -> bool:
     text = _constant_text(node)
     if text is None:
         return False
-    return text.rsplit("/", 1)[-1] in _SHELL_PROGRAMS
+    if kind == "posix":
+        return text == "-c"
+    lower = text.lower()
+    if kind == "cmd":
+        return lower == "/c"
+    if kind == "powershell":
+        return lower in {"-c", "-command"}
+    return False
+
+
+def _flatten_add_terms(node: ast.AST) -> list[ast.AST]:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _flatten_add_terms(node.left) + _flatten_add_terms(node.right)
+    return [node]
 
 
 def _shell_may_be_enabled(node: ast.Call) -> bool:
@@ -346,6 +377,8 @@ class _CmdFlowChecker(TaintVisitor):
         super().__init__(file_path, findings, sanitizers=sanitizers)
         self.import_aliases = _module_import_aliases(tree)
         self._shell_values = [{}]
+        self._fixed_argv_vars: list[dict[str, bool]] = [{}]
+        self._shlex_split_vars: list[dict[str, bool]] = [{}]
 
     def _resolved_name(self, node: ast.Call) -> str | None:
         qn = _qualified_name(node)
@@ -376,12 +409,16 @@ class _CmdFlowChecker(TaintVisitor):
         self.findings.append(finding)
 
     def _shell_script_is_tainted(self, argv) -> bool:
-        """``["sh", "-c", script]``: the element after ``-c`` is a shell
-        script."""
-        if not argv or not _is_shell_program(argv[0]):
+        """``["sh", "-c", script]``, ``["cmd", "/c", script]``,
+        ``["powershell", "-Command", script]``: the element after the flag is a
+        shell script."""
+        if not argv:
+            return False
+        kind = _shell_program_kind(argv[0])
+        if kind is None:
             return False
         for index, element in enumerate(argv[1:-1], start=1):
-            if _constant_text(element) == "-c":
+            if _is_shell_script_flag(kind, element):
                 return self._shell_is_tainted(argv[index + 1])
         return False
 
@@ -434,32 +471,241 @@ class _CmdFlowChecker(TaintVisitor):
                 node, "Possible command injection (pty.spawn): tainted command."
             )
 
+    def _is_shlex_split_call(self, node: ast.AST) -> ast.Call | None:
+        if isinstance(node, ast.Call) and self._resolved_name(node) == "shlex.split":
+            return node
+        return None
+
+    def _shlex_split_arg(self, call: ast.Call) -> ast.AST | None:
+        if call.args:
+            return call.args[0]
+        for kw in call.keywords:
+            if kw.arg == "s":
+                return kw.value
+        return None
+
+    def _shlex_split_is_tainted(self, call: ast.Call, *, allow_quoted: bool) -> bool:
+        arg = self._shlex_split_arg(call)
+        if arg is None or self._cfg_expr_proven_safe(arg, universal_only=True):
+            return False
+        if (
+            allow_quoted
+            and isinstance(arg, ast.Call)
+            and self._resolved_name(arg) == "shlex.quote"
+        ):
+            return False
+        return self.is_tainted(arg)
+
+    def _expr_is_tainted_argv0(self, expr: ast.AST) -> bool:
+        if self._cfg_expr_proven_safe(expr, universal_only=True):
+            return False
+        return self.is_tainted(expr)
+
+    def _has_untrusted_source(self, expr: ast.AST) -> bool:
+        if self.untrusted_sources is None:
+            return False
+        return bool(
+            self.untrusted_sources.for_function(self._current_function()).sources_in(expr)
+        )
+
+    def _term_has_shlex_split(self, term: ast.AST) -> bool:
+        if self._is_shlex_split_call(term) is not None:
+            return True
+        if not isinstance(term, (ast.List, ast.Tuple)):
+            return False
+        return any(
+            isinstance(elt, ast.Starred) and self._is_shlex_split_call(elt.value) is not None
+            for elt in term.elts
+        )
+
+    def _is_fixed_argv_expr(self, node: ast.AST) -> bool:
+        terms = _flatten_add_terms(node)
+        if not terms or not isinstance(terms[0], (ast.List, ast.Tuple)):
+            return False
+        first_elts = terms[0].elts
+        if not first_elts or isinstance(first_elts[0], ast.Starred):
+            return False
+        if not _constant_text(first_elts[0]) or _shell_program_kind(first_elts[0]):
+            return False
+        return not any(self._term_has_shlex_split(term) for term in terms)
+
+    def _get_var_flag(self, stack: list[dict[str, bool]], name: str) -> bool:
+        for frame in reversed(stack):
+            if name in frame:
+                return frame[name]
+        return False
+
+    def _check_argv0_expr(self, node: ast.Call, name: str, first: ast.AST) -> bool:
+        if isinstance(first, ast.Starred):
+            split_call = self._is_shlex_split_call(first.value)
+            if split_call is not None:
+                if self._shlex_split_is_tainted(split_call, allow_quoted=False):
+                    self._report(
+                        node,
+                        f"Possible command injection ({name}): tainted input passed through shlex.split().",
+                    )
+                    return True
+                return False
+            first = first.value
+        if self._expr_is_tainted_argv0(first):
+            self._report(
+                node,
+                f"Possible command injection ({name}): tainted executable passed as argv[0].",
+            )
+            return True
+        return False
+
+    def _check_starred_shlex_elts(
+        self, node: ast.Call, name: str, elts: list[ast.AST], *, allow_quoted: bool
+    ) -> bool:
+        for elt in elts:
+            if not isinstance(elt, ast.Starred):
+                continue
+            split_call = self._is_shlex_split_call(elt.value)
+            if split_call is not None and self._shlex_split_is_tainted(
+                split_call, allow_quoted=allow_quoted
+            ):
+                self._report(
+                    node,
+                    f"Possible command injection ({name}): tainted input passed through shlex.split().",
+                )
+                return True
+        return False
+
+    def _check_argv_elements(self, node: ast.Call, name: str, argv: list[ast.AST]) -> bool:
+        if not argv:
+            return False
+        if self._check_argv0_expr(node, name, argv[0]):
+            return True
+        if self._shell_script_is_tainted(argv):
+            self._report(
+                node,
+                f"Possible command injection ({name}): tainted script passed to a shell.",
+            )
+            return True
+        return self._check_starred_shlex_elts(node, name, argv[1:], allow_quoted=True)
+
+    def _check_binop_shlex_terms(
+        self, node: ast.Call, name: str, terms: list[ast.AST], *, allow_quoted: bool
+    ) -> bool:
+        for term in terms:
+            split_call = self._is_shlex_split_call(term)
+            if split_call is not None and self._shlex_split_is_tainted(
+                split_call, allow_quoted=allow_quoted
+            ):
+                self._report(
+                    node,
+                    f"Possible command injection ({name}): tainted input passed through shlex.split().",
+                )
+                return True
+            if isinstance(term, (ast.List, ast.Tuple)) and self._check_starred_shlex_elts(
+                node, name, list(term.elts), allow_quoted=allow_quoted
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _list_term_has_fixed_head(term: ast.List | ast.Tuple) -> bool:
+        return (
+            bool(term.elts)
+            and not isinstance(term.elts[0], ast.Starred)
+            and bool(_constant_text(term.elts[0]))
+        )
+
+    @staticmethod
+    def _is_formatted_string(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.JoinedStr):
+            return True
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "format"
+        )
+
+    def _check_argv_binop(self, node: ast.Call, name: str, command: ast.BinOp) -> bool:
+        terms = _flatten_add_terms(command)
+        if isinstance(terms[0], (ast.List, ast.Tuple)):
+            if all(isinstance(t, (ast.List, ast.Tuple)) for t in terms):
+                combined = [elt for t in terms for elt in t.elts]
+                return self._check_argv_elements(node, name, combined)
+            if self._check_argv_elements(node, name, list(terms[0].elts)):
+                return True
+            first_fixed = self._list_term_has_fixed_head(terms[0])
+            return self._check_binop_shlex_terms(
+                node, name, terms[1:], allow_quoted=first_fixed
+            )
+        if self._check_binop_shlex_terms(node, name, terms, allow_quoted=False):
+            return True
+        if self._expr_is_tainted_argv0(command):
+            self._report(
+                node, f"Possible command injection ({name}): tainted command string."
+            )
+            return True
+        return False
+
+    def _check_nonliteral_argv(
+        self, node: ast.Call, name: str, command: ast.AST
+    ) -> bool:
+        if isinstance(command, ast.Name):
+            if self._get_var_flag(self._shlex_split_vars, command.id):
+                self._report(
+                    node,
+                    f"Possible command injection ({name}): tainted input passed through shlex.split().",
+                )
+                return True
+            if self._get_var_flag(self._fixed_argv_vars, command.id):
+                return False
+        if self._cfg_expr_proven_safe(command, universal_only=True):
+            return False
+        if not self.is_tainted(command):
+            return False
+        if self._is_formatted_string(command):
+            self._report(
+                node, f"Possible command injection ({name}): tainted command string."
+            )
+            return True
+        if self._has_untrusted_source(command):
+            self._report(
+                node, f"Possible command injection ({name}): untrusted command variable."
+            )
+            return True
+        return False
+
     def _check_argv_shell_script(self, node: ast.Call, name: str) -> bool:
         if name.startswith("asyncio.") and "create_subprocess_exec" in name:
-            argv = list(node.args)
-        else:
-            command = _command_argument(node, ("args",))
-            if not isinstance(command, (ast.List, ast.Tuple)):
-                return False
-            argv = command.elts
-        if not self._shell_script_is_tainted(argv):
+            return self._check_argv_elements(node, name, list(node.args))
+        command = _command_argument(node, ("args",))
+        if command is None:
             return False
-        self._report(
-            node,
-            f"Possible command injection ({name}): tainted script passed to a shell with -c.",
-        )
-        return True
+        if isinstance(command, (ast.List, ast.Tuple)):
+            return self._check_argv_elements(node, name, list(command.elts))
+        split_call = self._is_shlex_split_call(command)
+        if split_call is not None:
+            if self._shlex_split_is_tainted(split_call, allow_quoted=False):
+                self._report(
+                    node,
+                    f"Possible command injection ({name}): tainted input passed through shlex.split().",
+                )
+                return True
+            return False
+        if isinstance(command, ast.BinOp) and isinstance(command.op, ast.Add):
+            return self._check_argv_binop(node, name, command)
+        return self._check_nonliteral_argv(node, name, command)
 
     def _push(self):
         super()._push()
         self._shell_values.append({})
+        self._fixed_argv_vars.append({})
+        self._shlex_split_vars.append({})
 
     def _pop(self):
+        self._shlex_split_vars.pop()
+        self._fixed_argv_vars.pop()
         self._shell_values.pop()
         super()._pop()
 
     def visit_Module(self, node):
-        self.untrusted_sources = UntrustedSourceIndex(node)
+        self.untrusted_sources = UntrustedSourceIndex(node, follow_local_calls=True)
         self._module_tree = node
         self._local_factories = None
         self._project_factories = None
@@ -837,11 +1083,25 @@ class _CmdFlowChecker(TaintVisitor):
         )
         return factories
 
+    def _record_argv_binding(self, name: str, value: ast.AST) -> None:
+        split_call = self._is_shlex_split_call(value)
+        is_split = split_call is not None and self._shlex_split_is_tainted(
+            split_call, allow_quoted=False
+        )
+        if not is_split and isinstance(value, ast.Name):
+            is_split = self._get_var_flag(self._shlex_split_vars, value.id)
+        self._shlex_split_vars[-1][name] = is_split
+        is_fixed = self._is_fixed_argv_expr(value)
+        if not is_fixed and isinstance(value, ast.Name):
+            is_fixed = self._get_var_flag(self._fixed_argv_vars, value.id)
+        self._fixed_argv_vars[-1][name] = is_fixed
+
     def visit_Assign(self, node):
         parts = self._bounded_parts(self._shell_parts(node.value))
         for target in node.targets:
             if isinstance(target, ast.Name):
                 self._shell_values[-1][target.id] = parts
+                self._record_argv_binding(target.id, node.value)
         super().visit_Assign(node)
 
     def visit_AnnAssign(self, node):
@@ -849,6 +1109,7 @@ class _CmdFlowChecker(TaintVisitor):
             self._shell_values[-1][node.target.id] = self._bounded_parts(
                 self._shell_parts(node.value)
             )
+            self._record_argv_binding(node.target.id, node.value)
         super().visit_AnnAssign(node)
 
     def visit_AugAssign(self, node):
@@ -862,30 +1123,47 @@ class _CmdFlowChecker(TaintVisitor):
                 self.is_tainted(node.target) or self.is_tainted(node.value),
             )
             self._shell_values[-1][node.target.id] = self._bounded_parts(parts)
+            split_call = self._is_shlex_split_call(node.value)
+            if split_call is not None and self._shlex_split_is_tainted(
+                split_call,
+                allow_quoted=self._get_var_flag(self._fixed_argv_vars, node.target.id),
+            ):
+                self._shlex_split_vars[-1][node.target.id] = True
+                self._fixed_argv_vars[-1][node.target.id] = False
         self.generic_visit(node)
 
     def _state(self):
         return (
             [dict(values) for values in self.env_stack],
             [dict(values) for values in self._shell_values],
+            [dict(values) for values in self._fixed_argv_vars],
+            [dict(values) for values in self._shlex_split_vars],
         )
 
     def _restore(self, state):
         self.env_stack = [dict(values) for values in state[0]]
         self._shell_values = [dict(values) for values in state[1]]
+        self._fixed_argv_vars = [dict(values) for values in state[2]]
+        self._shlex_split_vars = [dict(values) for values in state[3]]
+
+    @staticmethod
+    def _merge_flag_frame(states, index: int, depth: int, reducer) -> dict[str, bool]:
+        names = set().union(*(state[index][depth] for state in states))
+        return {
+            name: reducer(state[index][depth].get(name, False) for state in states)
+            for name in names
+        }
 
     def _merge_states(self, states):
         env = []
         shell = []
+        fixed_argv = []
+        shlex_split = []
         for depth in range(len(states[0][0])):
-            names = set().union(*(state[0][depth] for state in states))
-            env.append(
-                {
-                    name: any(state[0][depth].get(name) for state in states)
-                    for name in names
-                }
-            )
-            names |= set().union(*(state[1][depth] for state in states))
+            env.append(self._merge_flag_frame(states, 0, depth, any))
+            fixed_argv.append(self._merge_flag_frame(states, 2, depth, all))
+            shlex_split.append(self._merge_flag_frame(states, 3, depth, any))
+            names = set(env[-1]).union(*(state[1][depth] for state in states))
             values = {}
             for name in names:
                 alternatives = []
@@ -906,7 +1184,10 @@ class _CmdFlowChecker(TaintVisitor):
                     else [("choice", alternatives)]
                 )
             shell.append(values)
-        self.env_stack, self._shell_values = env, shell
+        self.env_stack = env
+        self._shell_values = shell
+        self._fixed_argv_vars = fixed_argv
+        self._shlex_split_vars = shlex_split
 
     def visit_If(self, node):
         self.visit(node.test)
@@ -1101,7 +1382,13 @@ class _CmdFlowChecker(TaintVisitor):
                         "Possible command injection (subprocess with a non-constant shell= value): tainted input.",
                     )
             else:
-                self._check_argv_shell_script(node, qn)
+                if executable_tainted:
+                    self._report(
+                        node,
+                        f"Possible command injection ({qn}): tainted executable argument.",
+                    )
+                else:
+                    self._check_argv_shell_script(node, qn)
 
 
 class _ShellArgumentChecker(_CmdFlowChecker):

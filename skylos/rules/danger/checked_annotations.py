@@ -12,6 +12,7 @@ ITEMS = "items"  # A list of either, which the handler can still add to.
 
 MAX_TYPE_DEPTH = 8
 _PARAMETER_MARKERS = frozenset({"Path", "Query", "Body", "Header", "Cookie", "Form", "File"})
+_LITESTAR_PARAMETER_MARKERS = frozenset({"Parameter", "Body"})
 _INERT_METADATA = ("annotated_types.", "pydantic.Field", "pydantic.BeforeValidator")
 
 _BUILTIN_SCALARS = frozenset({"int", "float", "bool", "complex"})
@@ -151,7 +152,12 @@ class CheckedAnnotations:
         """``Query(...)`` and the like, which leave the value to its type."""
         name = self.names.qualified(call.func, scope) or ""
         package, _, last = name.rpartition(".")
-        return last in _PARAMETER_MARKERS and package.split(".")[0] in {"fastapi", "ninja"}
+        root = package.split(".")[0]
+        if root in {"fastapi", "ninja"}:
+            return last in _PARAMETER_MARKERS
+        if root == "litestar":
+            return last in _LITESTAR_PARAMETER_MARKERS
+        return False
 
     def _is_fixed_enum(self, node: ast.ClassDef) -> bool:
         bases = {self.names.qualified(base, node) for base in node.bases}

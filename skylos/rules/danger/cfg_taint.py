@@ -66,7 +66,14 @@ from skylos.rules.danger.never_returns import (
     NEVER_RETURNING_CALLS,
 )
 from skylos.rules.danger.project_helpers import whole_project_provider_is_stable
-from skylos.rules.danger.taint import XSS_SANITIZERS
+from skylos.rules.danger.taint import (
+    REQUEST_PROXY_MODULES,
+    XSS_SANITIZERS,
+    _CBV_REQUEST_FIELDS,
+    _REQUEST_PROXY_QUALIFIED,
+    _TORNADO_REQUEST_METHODS,
+    _reads_server_defined_request_field,
+)
 from skylos.rules.danger.project_imports import project_import_context
 from skylos.rules.danger.request_reads import (
     request_read_default,
@@ -232,6 +239,36 @@ _MAX_ENGINE_CACHE = 128
 # ``join_env`` keeps them only when every incoming path agrees.
 _CHECKED_READS = "\0checked reads"
 _CHECKED_READ_PREFIX = "\0read:"
+_DICT_SLOT_SEP = "\x01"
+_MAX_DICT_SLOTS = 32
+_FASTAPI_PARAM_MARKERS = frozenset(
+    {"Query", "Path", "Header", "Cookie", "Body", "Form", "File"}
+)
+_FASTAPI_PARAM_MODULES = frozenset({"fastapi", "fastapi.params"})
+_TYPING_ANNOTATED_QUALIFIED = frozenset({"typing.Annotated", "typing_extensions.Annotated"})
+_PURE_OBJECT_METHODS = frozenset(
+    {
+        "get",
+        "keys",
+        "values",
+        "items",
+        "copy",
+        "count",
+        "index",
+        "strip",
+        "lstrip",
+        "rstrip",
+        "lower",
+        "upper",
+        "casefold",
+        "startswith",
+        "endswith",
+        "split",
+        "rsplit",
+        "join",
+        "format",
+    }
+)
 
 _ENGINE_CACHE_LOCK = threading.RLock()
 _ENGINE_CACHE: OrderedDict[int, ModuleCFGTaintEngine] = OrderedDict()
@@ -461,6 +498,97 @@ def join_fact(a: VarFact, b: VarFact) -> VarFact:
     return VarFact(taint, VAL_TOP, None, safe_flags)
 
 
+def _dict_slot_key(var_name: str, key_val: object) -> str | None:
+    if isinstance(key_val, str):
+        return f"{var_name}{_DICT_SLOT_SEP}s:{key_val!r}"
+    if isinstance(key_val, bytes):
+        return f"{var_name}{_DICT_SLOT_SEP}b:{key_val!r}"
+    if key_val is None:
+        return f"{var_name}{_DICT_SLOT_SEP}n"
+    if isinstance(key_val, bool):
+        return f"{var_name}{_DICT_SLOT_SEP}i:{int(key_val)}"
+    if isinstance(key_val, int):
+        return f"{var_name}{_DICT_SLOT_SEP}i:{key_val}"
+    if isinstance(key_val, float):
+        if key_val.is_integer():
+            return f"{var_name}{_DICT_SLOT_SEP}i:{int(key_val)}"
+        return f"{var_name}{_DICT_SLOT_SEP}f:{key_val!r}"
+    return None
+
+
+def _composite_root(key: str) -> str | None:
+    if key.startswith("\0"):
+        return None
+    if _DICT_SLOT_SEP in key:
+        return key.split(_DICT_SLOT_SEP, 1)[0]
+    if "." in key:
+        return key.split(".", 1)[0]
+    return None
+
+
+def _missing_composite_fact(key: str, other_env: dict[str, VarFact]) -> VarFact:
+    root = _composite_root(key)
+    if root is None:
+        return FACT_CLEAN_UNKNOWN
+    rf = other_env.get(root)
+    if rf is None:
+        if root in _UNTRUSTED_REQUEST_ROOTS:
+            return FACT_TAINTED_ALL
+        return FACT_CLEAN_UNKNOWN
+    return VarFact(rf.taint, VAL_TOP, None, SAFE_NONE)
+
+
+def _slot_safe_fact(fact: VarFact) -> VarFact:
+    if fact.val_kind in _CONTAINER_KINDS:
+        return VarFact(fact.taint, VAL_TOP, None, SAFE_NONE)
+    return fact
+
+
+def _aug_assign_fact(cur: VarFact, rhs: VarFact) -> VarFact:
+    taint = cur.taint | rhs.taint
+    safe = SAFE_NONE
+    if (
+        taint == TAINT_NONE
+        and (cur.safe_flags & SAFE_SCALAR)
+        and (rhs.safe_flags & (SAFE_SCALAR | SAFE_CONST))
+    ):
+        safe = SAFE_SCALAR
+    return VarFact(taint, VAL_TOP, None, safe)
+
+
+def _invalidate_composite_slots(name: str, env: dict[str, VarFact]) -> None:
+    attr_prefix = f"{name}."
+    dict_prefix = f"{name}{_DICT_SLOT_SEP}"
+    stale = [
+        k for k in env if k.startswith(attr_prefix) or k.startswith(dict_prefix)
+    ]
+    for k in stale:
+        env.pop(k, None)
+
+
+def _has_dict_slots(name: str, env: dict[str, VarFact]) -> bool:
+    prefix = f"{name}{_DICT_SLOT_SEP}"
+    return any(k.startswith(prefix) for k in env)
+
+
+def _demote_dict_slots(
+    name: str, env: dict[str, VarFact], extra_taint: int = TAINT_NONE
+) -> None:
+    prefix = f"{name}{_DICT_SLOT_SEP}"
+    for k in [key for key in env if key.startswith(prefix)]:
+        cur = env[k]
+        env[k] = VarFact(cur.taint | extra_taint, VAL_TOP, None, SAFE_NONE)
+
+
+def _demote_attr_slots(
+    name: str, env: dict[str, VarFact], extra_taint: int = TAINT_NONE
+) -> None:
+    prefix = f"{name}."
+    for k in [key for key in env if key.startswith(prefix)]:
+        cur = env[k]
+        env[k] = VarFact(cur.taint | extra_taint, VAL_TOP, None, SAFE_NONE)
+
+
 def join_env(a: dict[str, VarFact] | None, b: dict[str, VarFact] | None) -> dict[str, VarFact] | None:
     """Pointwise lattice join of two abstract environments (None = bottom/unreachable)."""
     if a is None:
@@ -481,9 +609,9 @@ def join_env(a: dict[str, VarFact] | None, b: dict[str, VarFact] | None) -> dict
                 out[k] = fa
             continue
         if fa is None:
-            out[k] = join_fact(FACT_CLEAN_UNKNOWN, fb)
+            out[k] = join_fact(_missing_composite_fact(k, a), fb)
         elif fb is None:
-            out[k] = join_fact(fa, FACT_CLEAN_UNKNOWN)
+            out[k] = join_fact(fa, _missing_composite_fact(k, b))
         else:
             out[k] = join_fact(fa, fb)
     return out
@@ -493,8 +621,14 @@ def _widen_env(old: dict[str, VarFact], new: dict[str, VarFact]) -> dict[str, Va
     """Widening operator for loop headers to guarantee rapid convergence."""
     out: dict[str, VarFact] = {}
     for k in old.keys() | new.keys():
-        fo = old.get(k, FACT_CLEAN_UNKNOWN)
-        fn = new.get(k, FACT_CLEAN_UNKNOWN)
+        if k.startswith("\0"):
+            fo = old.get(k)
+            fn = new.get(k)
+            if fo is not None and fn is not None and fo == fn:
+                out[k] = fo
+            continue
+        fo = old[k] if k in old else _missing_composite_fact(k, old)
+        fn = new[k] if k in new else _missing_composite_fact(k, new)
         if fo == fn:
             out[k] = fo
         else:
@@ -1576,13 +1710,16 @@ class ModuleCFGTaintEngine:
         self, fnode: ast.FunctionDef | ast.AsyncFunctionDef
     ) -> FuncSummary:
         param_names, pos_param_count = _function_param_spec(fnode, keep_self=True)
+        marked_params = self._fastapi_marked_params(fnode)
+        inherently_tainted = _UNTRUSTED_REQUEST_ROOTS | marked_params
+
         # Generator / async-generator functions yield values across iteration;
         # never summarize them as returning ``None`` (``SAFE_CONST``).
         if self._is_generator_function(fnode):
             clean_init = {
                 p: (
                     FACT_TAINTED_ALL
-                    if p in _UNTRUSTED_REQUEST_ROOTS
+                    if p in inherently_tainted
                     else FACT_CLEAN_UNKNOWN
                 )
                 for p in param_names
@@ -1603,10 +1740,10 @@ class ModuleCFGTaintEngine:
             param_names and self._function_returns_passthrough_param(fnode)
         )
 
-        # Run 1: all params clean (except request-named params) -> detects fresh
-        # untrusted sources & constant returns.
+        # Run 1: all params clean (except request-named / FastAPI-marked params)
+        # -> detects fresh untrusted sources & constant returns.
         clean_init = {
-            p: (FACT_TAINTED_ALL if p in _UNTRUSTED_REQUEST_ROOTS else FACT_CLEAN_UNKNOWN)
+            p: (FACT_TAINTED_ALL if p in inherently_tainted else FACT_CLEAN_UNKNOWN)
             for p in param_names
         }
         clean_res = self._solve_cfg(fnode, clean_init)
@@ -1706,7 +1843,7 @@ class ModuleCFGTaintEngine:
                 p_init = {
                     q: (
                         FACT_TAINTED_ALL
-                        if (q == p or q in _UNTRUSTED_REQUEST_ROOTS)
+                        if (q == p or q in inherently_tainted)
                         else FACT_CLEAN_UNKNOWN
                     )
                     for q in param_names
@@ -1867,13 +2004,75 @@ class ModuleCFGTaintEngine:
         finally:
             self._active_func = prev_active
 
+    def _fastapi_marker_call(self, expr: ast.AST | None) -> bool:
+        if not isinstance(expr, ast.Call):
+            return False
+        raw = _dotted_name(expr.func)
+        if not raw or raw.split(".", 1)[0] not in self._imports:
+            return False
+        resolved = self._resolve_call_name(expr)
+        if not resolved:
+            return False
+        pkg, _, marker = resolved.rpartition(".")
+        return marker in _FASTAPI_PARAM_MARKERS and pkg in _FASTAPI_PARAM_MODULES
+
+    def _annotated_has_fastapi_marker(self, ann: ast.AST | None) -> bool:
+        if not isinstance(ann, ast.Subscript):
+            return False
+        ann_name = _dotted_name(ann.value)
+        ann_root = ann_name.split(".", 1)[0] if ann_name else ""
+        if not ann_name or ann_root not in self._imports:
+            return False
+        imported = self._imports[ann_root]
+        rest = ann_name[len(ann_root) :]
+        if f"{imported}{rest}" not in _TYPING_ANNOTATED_QUALIFIED:
+            return False
+        items = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+        return any(self._fastapi_marker_call(meta) for meta in items[1:])
+
+    def _fastapi_marked_params(
+        self, fnode: ast.FunctionDef | ast.AsyncFunctionDef
+    ) -> frozenset[str]:
+        if not self._imports:
+            return frozenset()
+        positional = [*fnode.args.posonlyargs, *fnode.args.args]
+        defaults = list(fnode.args.defaults)
+        default_map = dict(
+            zip(
+                (a.arg for a in positional[len(positional) - len(defaults) :]),
+                defaults,
+            )
+        )
+        default_map.update(
+            {
+                arg.arg: val
+                for arg, val in zip(fnode.args.kwonlyargs, fnode.args.kw_defaults)
+                if val is not None
+            }
+        )
+        return frozenset(
+            arg.arg
+            for arg in (*positional, *fnode.args.kwonlyargs)
+            if arg.arg not in ("self", "cls")
+            and (
+                self._fastapi_marker_call(default_map.get(arg.arg))
+                or self._annotated_has_fastapi_marker(arg.annotation)
+            )
+        )
+
     def analyze_function_inputs(
         self, function: ast.FunctionDef | ast.AsyncFunctionDef, tainted_params: set[str]
     ) -> FunctionTaintResult | None:
         """Analyze a particular call with taint on only its proven inputs."""
         initial = dict(self._const_scalars)
+        marked = self._fastapi_marked_params(function)
         initial.update(
-            (name, FACT_TAINTED_ALL if name in tainted_params else FACT_CLEAN_UNKNOWN)
+            (
+                name,
+                FACT_TAINTED_ALL
+                if (name in tainted_params or name in marked)
+                else FACT_CLEAN_UNKNOWN,
+            )
             for name in _function_param_names(function)
         )
         try:
@@ -2025,68 +2224,106 @@ class ModuleCFGTaintEngine:
         lose their claim. A generator reads its input when it is consumed, after
         any change made to that input in between, so it makes no claim either."""
         fact = self._eval_expr(value, env)
+        has_slots = isinstance(value, ast.Name) and _has_dict_slots(value.id, env)
         aliased = (
             isinstance(value, ast.Name)
             and value.id in env
-            and env[value.id].val_kind in _CONTAINER_KINDS
+            and (env[value.id].val_kind in _CONTAINER_KINDS or has_slots)
         )
         if not aliased and not isinstance(value, ast.GeneratorExp):
             return fact
         unproven = VarFact(fact.taint, VAL_TOP, None, SAFE_NONE)
         if aliased:
             env[value.id] = unproven
+            if has_slots:
+                _demote_dict_slots(value.id, env, extra_taint=fact.taint)
         return unproven
+
+    def _bind_dict_literal_slots(
+        self, name: str, dict_node: ast.Dict, env: dict[str, VarFact]
+    ) -> None:
+        if (
+            name in _UNTRUSTED_REQUEST_ROOTS
+            or len(dict_node.keys) > _MAX_DICT_SLOTS
+            or self._inner_function_changes(name)
+        ):
+            return
+        for key_node, val_node in zip(dict_node.keys, dict_node.values):
+            val_fact = self._eval_expr(val_node, env)
+            if key_node is None:
+                _demote_dict_slots(name, env, extra_taint=val_fact.taint)
+                continue
+            ok_k, key_val = _literal_value(key_node)
+            slot = _dict_slot_key(name, key_val) if ok_k else None
+            if slot is not None:
+                env[slot] = _slot_safe_fact(val_fact)
+            else:
+                _demote_dict_slots(name, env, extra_taint=val_fact.taint)
+
+    def _apply_aug_assign(self, stmt: ast.AugAssign, env: dict[str, VarFact]) -> None:
+        rhs = self._eval_expr(stmt.value, env)
+        if isinstance(stmt.target, ast.Name):
+            cur = env.get(stmt.target.id, FACT_CLEAN_UNKNOWN)
+            self._invalidate_url_sentinels(stmt.target.id, env)
+            _invalidate_composite_slots(stmt.target.id, env)
+            env[stmt.target.id] = _aug_assign_fact(cur, rhs)
+        elif isinstance(stmt.target, (ast.Attribute, ast.Subscript)):
+            cur = self._eval_expr(stmt.target, env)
+            self._bind_target(stmt.target, _aug_assign_fact(cur, rhs), env)
+
+    def _apply_delete_stmt(self, stmt: ast.Delete, env: dict[str, VarFact]) -> None:
+        for tgt in stmt.targets:
+            if isinstance(tgt, ast.Name):
+                self._invalidate_url_sentinels(tgt.id, env)
+                _invalidate_composite_slots(tgt.id, env)
+                env.pop(tgt.id, None)
+            elif isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name):
+                env.pop(f"{tgt.value.id}.{tgt.attr}", None)
+            elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+                ok_k, key_val = _literal_value(tgt.slice)
+                slot = _dict_slot_key(tgt.value.id, key_val) if ok_k else None
+                if slot is not None:
+                    env.pop(slot, None)
+
+    def _apply_assign(
+        self, targets: list[ast.AST], value: ast.AST, env: dict[str, VarFact]
+    ) -> None:
+        val_fact = self._assigned_fact(value, env)
+        url_src = self._extract_urlparse_source(value)
+        for target in targets:
+            self._bind_target(target, val_fact, env)
+            if isinstance(target, ast.Name):
+                if isinstance(value, ast.Dict):
+                    self._bind_dict_literal_slots(target.id, value, env)
+                if url_src is not None:
+                    env[f"\0url:{target.id}"] = _const_fact(url_src)
 
     def _apply_stmt(self, stmt: ast.AST, env: dict[str, VarFact]) -> None:
         if isinstance(stmt, ast.Assign):
-            val_fact = self._assigned_fact(stmt.value, env)
-            url_src = self._extract_urlparse_source(stmt.value)
-            for tgt in stmt.targets:
-                self._bind_target(tgt, val_fact, env)
-                if url_src is not None and isinstance(tgt, ast.Name):
-                    env[f"\0url:{tgt.id}"] = _const_fact(url_src)
-        elif isinstance(stmt, ast.AnnAssign):
-            if stmt.value is not None:
-                val_fact = self._assigned_fact(stmt.value, env)
-                url_src = self._extract_urlparse_source(stmt.value)
-                self._bind_target(stmt.target, val_fact, env)
-                if url_src is not None and isinstance(stmt.target, ast.Name):
-                    env[f"\0url:{stmt.target.id}"] = _const_fact(url_src)
+            self._apply_assign(stmt.targets, stmt.value, env)
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            self._apply_assign([stmt.target], stmt.value, env)
         elif isinstance(stmt, ast.AugAssign):
-            if isinstance(stmt.target, ast.Name):
-                cur = env.get(stmt.target.id, FACT_CLEAN_UNKNOWN)
-                rhs = self._eval_expr(stmt.value, env)
-                taint = cur.taint | rhs.taint
-                safe = SAFE_NONE
-                if taint == TAINT_NONE and (cur.safe_flags & SAFE_SCALAR) and (
-                    rhs.safe_flags & (SAFE_SCALAR | SAFE_CONST)
-                ):
-                    safe = SAFE_SCALAR
-                self._invalidate_url_sentinels(stmt.target.id, env)
-                env[stmt.target.id] = VarFact(taint, VAL_TOP, None, safe)
+            self._apply_aug_assign(stmt, env)
         elif isinstance(stmt, ast.Delete):
-            for tgt in stmt.targets:
-                if isinstance(tgt, ast.Name):
-                    self._invalidate_url_sentinels(tgt.id, env)
-                    env.pop(tgt.id, None)
+            self._apply_delete_stmt(stmt, env)
         elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
             names = [alias.asname or alias.name.split(".", 1)[0] for alias in stmt.names]
             if "*" in names:
                 names = list(env)
             for name in names:
                 self._invalidate_url_sentinels(name, env)
+                _invalidate_composite_slots(name, env)
                 if name in env:
                     env[name] = join_fact(env[name], FACT_CLEAN_UNKNOWN)
-        elif isinstance(stmt, ast.Expr):
-            # Track in-place container mutations like ``parts.append(tainted)``
-            if isinstance(stmt.value, ast.Call):
-                self._apply_inplace_call(stmt.value, env)
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            self._apply_inplace_call(stmt.value, env)
         if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            # ``old = pages.setdefault(key, tainted)`` changes ``pages`` too.
             if isinstance(stmt.value, ast.Call):
                 self._apply_receiver_change(stmt.value, env)
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             self._invalidate_url_sentinels(stmt.name, env)
+            _invalidate_composite_slots(stmt.name, env)
             env[stmt.name] = FACT_CLEAN_UNKNOWN
 
     def _invalidate_url_sentinels(self, name: str, env: dict[str, VarFact]) -> None:
@@ -2127,17 +2364,19 @@ class ModuleCFGTaintEngine:
             and self._builtin_node_is_stable(call.func)
         ):
             return
-        for arg in call.args:
-            target = arg.value if isinstance(arg, ast.Starred) else arg
-            if isinstance(target, ast.Name) and target.id in env:
-                cur = env[target.id]
-                if cur.val_kind in _CONTAINER_KINDS:
-                    env[target.id] = VarFact(cur.taint, VAL_TOP, None, SAFE_NONE)
-        for kw in call.keywords:
-            if isinstance(kw.value, ast.Name) and kw.value.id in env:
-                cur = env[kw.value.id]
-                if cur.val_kind in _CONTAINER_KINDS:
-                    env[kw.value.id] = VarFact(cur.taint, VAL_TOP, None, SAFE_NONE)
+        targets = [
+            arg.value if isinstance(arg, ast.Starred) else arg for arg in call.args
+        ]
+        targets.extend(kw.value for kw in call.keywords)
+        for target in targets:
+            if not isinstance(target, ast.Name):
+                continue
+            cur = env.get(target.id)
+            if cur is not None and cur.val_kind in _CONTAINER_KINDS:
+                env[target.id] = VarFact(cur.taint, VAL_TOP, None, SAFE_NONE)
+            base_taint = cur.taint if cur is not None else TAINT_NONE
+            _demote_dict_slots(target.id, env, extra_taint=base_taint)
+            _demote_attr_slots(target.id, env, extra_taint=base_taint)
 
     def _apply_inplace_call(self, call: ast.Call, env: dict[str, VarFact]) -> None:
         self._demote_escaped_containers(call, env)
@@ -2146,11 +2385,14 @@ class ModuleCFGTaintEngine:
     def _apply_receiver_change(self, call: ast.Call, env: dict[str, VarFact]) -> None:
         if not isinstance(call.func, ast.Attribute):
             return
-        if call.func.attr not in _CHANGING_METHODS:
-            return
         if not isinstance(call.func.value, ast.Name):
             return
         recv = call.func.value.id
+        if call.func.attr not in _CHANGING_METHODS:
+            if call.func.attr not in _PURE_OBJECT_METHODS:
+                base_taint = env.get(recv, FACT_CLEAN_UNKNOWN).taint
+                _demote_attr_slots(recv, env, extra_taint=base_taint)
+            return
         cur = env.get(recv, FACT_CLEAN_UNKNOWN)
         added = [self._eval_expr(arg, env) for arg in call.args]
         added += [self._eval_expr(kw.value, env) for kw in call.keywords]
@@ -2163,6 +2405,7 @@ class ModuleCFGTaintEngine:
             or not all(fact.safe_flags & _UNIVERSAL_SAFE for fact in added)
         ):
             env[recv] = VarFact(added_taint, VAL_TOP, None, SAFE_NONE)
+        _demote_dict_slots(recv, env, extra_taint=added_taint)
 
     def _bind_loop_target(
         self, target: ast.AST, iterable: ast.AST, env: dict[str, VarFact]
@@ -2209,28 +2452,155 @@ class ModuleCFGTaintEngine:
             self._changed_by_inner[id(outer)] = changed
         return name in changed
 
+    def _bind_subscript_target(
+        self, target: ast.Subscript, fact: VarFact, env: dict[str, VarFact]
+    ) -> None:
+        if not isinstance(target.value, ast.Name):
+            return
+        recv = target.value.id
+        cur = env.get(recv, FACT_CLEAN_UNKNOWN)
+        env[recv] = VarFact(cur.taint | fact.taint, VAL_TOP, None, SAFE_NONE)
+        if recv in _UNTRUSTED_REQUEST_ROOTS or self._inner_function_changes(recv):
+            return
+        ok_k, key_val = _literal_value(target.slice)
+        slot = _dict_slot_key(recv, key_val) if ok_k else None
+        if slot is not None:
+            env[slot] = _slot_safe_fact(fact)
+        else:
+            _demote_dict_slots(recv, env, extra_taint=fact.taint)
+
+    def _bind_name_target(
+        self, name: str, fact: VarFact, env: dict[str, VarFact]
+    ) -> None:
+        self._invalidate_url_sentinels(name, env)
+        _invalidate_composite_slots(name, env)
+        if fact.val_kind in _CONTAINER_KINDS and self._inner_function_changes(name):
+            fact = VarFact(fact.taint, VAL_TOP, None, SAFE_NONE)
+        env[name] = fact
+
     def _bind_target(
         self, target: ast.AST, fact: VarFact, env: dict[str, VarFact]
     ) -> None:
         if isinstance(target, ast.Name):
-            self._invalidate_url_sentinels(target.id, env)
-            if fact.val_kind in _CONTAINER_KINDS and self._inner_function_changes(
-                target.id
-            ):
-                fact = VarFact(fact.taint, VAL_TOP, None, SAFE_NONE)
-            env[target.id] = fact
+            self._bind_name_target(target.id, fact, env)
+        elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+            if target.value.id not in _UNTRUSTED_REQUEST_ROOTS:
+                env[f"{target.value.id}.{target.attr}"] = _slot_safe_fact(fact)
         elif isinstance(target, (ast.Tuple, ast.List)):
-            # Unpacking loses single-element constant identity unless literal tuple
             elem = VarFact(fact.taint, VAL_TOP, None, fact.safe_flags & ~SAFE_CONST)
             for elt in target.elts:
-                if isinstance(elt, ast.Starred):
-                    self._bind_target(elt.value, elem, env)
-                else:
-                    self._bind_target(elt, elem, env)
-        elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
-            recv = target.value.id
-            cur = env.get(recv, FACT_CLEAN_UNKNOWN)
-            env[recv] = VarFact(cur.taint | fact.taint, VAL_TOP, None, SAFE_NONE)
+                inner = elt.value if isinstance(elt, ast.Starred) else elt
+                self._bind_target(inner, elem, env)
+        elif isinstance(target, ast.Subscript):
+            self._bind_subscript_target(target, fact, env)
+
+    def _is_aliased_request_proxy(self, name: str, env: dict[str, VarFact]) -> bool:
+        if name in self._local_bindings_for(self._active_func):
+            return False
+        imported = self._imports.get(name)
+        if imported not in _REQUEST_PROXY_QUALIFIED:
+            return False
+        existing = env.get(name)
+        return existing is None or existing.taint != TAINT_NONE
+
+    @staticmethod
+    def _chain_root_and_parts(node: ast.AST) -> tuple[str | None, list[str | None]]:
+        parts: list[str | None] = []
+        current = node
+        while isinstance(current, (ast.Attribute, ast.Subscript)):
+            parts.append(current.attr if isinstance(current, ast.Attribute) else None)
+            current = current.value
+        if not isinstance(current, ast.Name):
+            return None, []
+        parts.reverse()
+        return current.id, parts
+
+    def _is_imported_request_proxy(
+        self, root: str, parts: list[str | None], node: ast.AST
+    ) -> bool:
+        if root in self._local_bindings_for(self._active_func):
+            return False
+        imported = self._imports.get(root)
+        is_mod_proxy = (
+            imported in REQUEST_PROXY_MODULES and bool(parts) and parts[0] == "request"
+        )
+        if not (is_mod_proxy or imported in _REQUEST_PROXY_QUALIFIED):
+            return False
+        return not _reads_server_defined_request_field(node)
+
+    def _is_untrusted_request_expr(
+        self, node: ast.AST, env: dict[str, VarFact]
+    ) -> bool:
+        root, parts = self._chain_root_and_parts(node)
+        if root is None:
+            return False
+        if root == "self":
+            return (
+                len(parts) >= 2
+                and parts[0] == "request"
+                and parts[1] in _CBV_REQUEST_FIELDS
+            )
+        if root in _UNTRUSTED_REQUEST_ROOTS:
+            req_fact = env.get(root)
+            if req_fact is not None and req_fact.taint == TAINT_NONE:
+                return False
+            return not _reads_server_defined_request_field(node)
+        return self._is_imported_request_proxy(root, parts, node)
+
+    def _eval_inline_dict_key(
+        self, dict_node: ast.Dict, key_val: object, env: dict[str, VarFact]
+    ) -> VarFact | None:
+        target_slot = _dict_slot_key("", key_val)
+        if target_slot is None:
+            return None
+        matched: VarFact | None = None
+        for key_node, val_node in zip(dict_node.keys, dict_node.values):
+            val_fact = self._eval_expr(val_node, env)
+            if key_node is None:
+                if matched is not None:
+                    matched = VarFact(
+                        matched.taint | val_fact.taint, VAL_TOP, None, SAFE_NONE
+                    )
+                continue
+            ok_k, item_key = _literal_value(key_node)
+            if ok_k and _dict_slot_key("", item_key) == target_slot:
+                matched = val_fact
+            elif not ok_k and matched is not None:
+                matched = VarFact(
+                    matched.taint | val_fact.taint, VAL_TOP, None, SAFE_NONE
+                )
+        return matched
+
+    def _eval_dict_slot_read(
+        self, container: ast.AST, key_node: ast.AST, env: dict[str, VarFact]
+    ) -> VarFact | None:
+        if isinstance(key_node, ast.Slice):
+            return None
+        ok_k, key_val = _literal_value(key_node)
+        if not ok_k:
+            return None
+        if isinstance(container, ast.Dict):
+            return self._eval_inline_dict_key(container, key_val, env)
+        if isinstance(container, ast.Name) and container.id not in _UNTRUSTED_REQUEST_ROOTS:
+            slot = _dict_slot_key(container.id, key_val)
+            if slot is not None:
+                return env.get(slot)
+        return None
+
+    def _eval_dict_get_slot(
+        self, call: ast.Call, env: dict[str, VarFact]
+    ) -> VarFact | None:
+        if not call.args:
+            return None
+        slot_fact = self._eval_dict_slot_read(call.func.value, call.args[0], env)
+        if slot_fact is None:
+            return None
+        if len(call.args) >= 2:
+            return join_fact(slot_fact, self._eval_expr(call.args[1], env))
+        for kw in call.keywords:
+            if kw.arg == "default":
+                return join_fact(slot_fact, self._eval_expr(kw.value, env))
+        return join_fact(slot_fact, _const_fact(None))
 
     # -----------------------------------------------------------------------
     # Abstract Expression Evaluation
@@ -2247,7 +2617,9 @@ class ModuleCFGTaintEngine:
             fact = env.get(node.id)
             if fact is not None:
                 return fact
-            if node.id in _UNTRUSTED_REQUEST_ROOTS:
+            if node.id in _UNTRUSTED_REQUEST_ROOTS or self._is_aliased_request_proxy(
+                node.id, env
+            ):
                 return FACT_TAINTED_ALL
             const = self._const_scalars.get(node.id)
             if const is not None:
@@ -2373,15 +2745,15 @@ class ModuleCFGTaintEngine:
             read_fact = self._checked_request_read(node, env)
             if read_fact is not None:
                 return read_fact
+            slot_fact = self._eval_dict_slot_read(node.value, node.slice, env)
+            if slot_fact is not None:
+                return slot_fact
             # Constant dict lookup: SORT_MAP[user_key] or constants.SORT_MAP[user_key] -> SAFE_ALLOWLIST!
             lookup = self._lookup_fact(node.value, env)
             if lookup is not None:
                 return lookup
-            base_root = _root_name(node.value)
-            if base_root in _UNTRUSTED_REQUEST_ROOTS:
-                req_fact = env.get(base_root)
-                if req_fact is None or req_fact.taint != TAINT_NONE:
-                    return FACT_TAINTED_ALL
+            if self._is_untrusted_request_expr(node, env):
+                return FACT_TAINTED_ALL
             vf = self._eval_expr(node.value, env)
             item = None if isinstance(node.slice, ast.Slice) else _item_of(vf)
             if item is not None:
@@ -2393,11 +2765,8 @@ class ModuleCFGTaintEngine:
             return VarFact(vf.taint | sf.taint, VAL_TOP, None, SAFE_NONE)
 
         if isinstance(node, ast.Attribute):
-            base_root = _root_name(node.value)
-            if base_root in _UNTRUSTED_REQUEST_ROOTS:
-                req_fact = env.get(base_root)
-                if req_fact is None or req_fact.taint != TAINT_NONE:
-                    return FACT_TAINTED_ALL
+            if self._is_untrusted_request_expr(node, env):
+                return FACT_TAINTED_ALL
             # Path(...).name is always a single filename component (path-safe)
             if node.attr == "name":
                 vf = self._eval_expr(node.value, env)
@@ -2411,6 +2780,10 @@ class ModuleCFGTaintEngine:
             field = self._route_types.field(self._active_func, node)
             if field is not None:
                 return _ENFORCED_FACTS[field]
+            if isinstance(node.value, ast.Name):
+                attr_fact = env.get(f"{node.value.id}.{node.attr}")
+                if attr_fact is not None:
+                    return attr_fact
             vf = self._eval_expr(node.value, env)
             return VarFact(vf.taint, VAL_TOP, None, SAFE_NONE)
 
@@ -2588,20 +2961,26 @@ class ModuleCFGTaintEngine:
             if resolved in ("os.getenv", "os.environ.get", "os.environ.__getitem__"):
                 return VarFact(TAINT_ALL & ~TAINT_XSS, VAL_TOP, None, SAFE_NONE)
             return FACT_TAINTED_ALL
-        req_root = _root_name(call.func)
-        if req_root in _UNTRUSTED_REQUEST_ROOTS:
-            # Only treat as untrusted request if not locally bound to a clean value
-            req_fact = env.get(req_root)
-            if req_fact is None or req_fact.taint != TAINT_NONE:
-                return FACT_TAINTED_ALL
+        if self._is_untrusted_request_expr(call.func, env):
+            return FACT_TAINTED_ALL
+        if (
+            isinstance(call.func, ast.Attribute)
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "self"
+            and call.func.attr in _TORNADO_REQUEST_METHODS
+        ):
+            return FACT_TAINTED_ALL
 
-        # 2. Constant dict .get(user_key, default)
+        # 2. Literal dict-slot .get(const_key, default) and constant dict .get(user_key, default)
         if (
             isinstance(call.func, ast.Attribute)
             and call.func.attr == "get"
             and not any(isinstance(a, ast.Starred) for a in call.args)
             and not any(kw.arg is None for kw in call.keywords)
         ):
+            slot_get = self._eval_dict_get_slot(call, env)
+            if slot_get is not None:
+                return slot_get
             base_fact = self._lookup_fact(call.func.value, env)
             if base_fact is not None:
                 if len(call.args) >= 2:

@@ -68,10 +68,12 @@ _SECRET_SUFFIXES = (
     "digest",
     "hash",
 )
-# Environment and config keys: API_KEY, ADMIN_KEY and SECRET_KEY are
-# credentials even though "key" alone is too common for local names.
+# Environment and config keys: API_KEY, ADMIN_KEY, authKeys and signingKey are
+# credentials, while bare "key" and non-secret keys (cacheKey, publicKey, ...) stay quiet.
 _CONFIG_KEY_RE = re.compile(
-    r"secret|token|passw|pwd|apikey|signature|hmac|digest|credential|(?:^|[^a-z])key$",
+    r"secret|token|passw|pwd|apikey|signature|hmac|digest|credential"
+    r"|(?:api|auth|signing|secret|access|admin|master|private|client|webhook|"
+    r"shared|bearer|service|encryption|session)[_-]?keys?$",
     re.IGNORECASE,
 )
 _DIGEST_CALL_RE = re.compile(
@@ -109,6 +111,8 @@ _PASSTHROUGH_METHODS = frozenset(
     }
 )
 _PASSTHROUGH_FUNCTIONS = frozenset({"String", "decodeURIComponent", "decodeURI"})
+_ARRAY_ITERATION_METHODS = frozenset({"some", "every", "find", "filter", "findIndex"})
+_WRAPPED_CONFIG_TYPES = frozenset({"Readonly", "Partial", "Required", "NonNullable"})
 _CONFIG_ROOT_RE = re.compile(r"(?:^|_)(?:config|settings|conf)$|Config$|Settings$")
 _MAX_DEPTH = 8
 
@@ -300,26 +304,37 @@ class _TimingAnalysis:
                 current = stack.pop()
                 if _skip_nested(current, body):
                     continue
-                if current.type == "variable_declarator":
-                    name = current.child_by_field_name("name")
-                    value = current.child_by_field_name("value")
-                    if name is not None:
-                        for bound, field in self._pattern_names(name):
-                            found.setdefault(bound, []).append(
-                                ("var", current, (field, value, name))
-                            )
-                elif current.type in {
-                    "assignment_expression",
-                    "augmented_assignment_expression",
-                }:
-                    left = _unwrap(current.child_by_field_name("left"))
-                    if left is not None and left.type == "identifier":
-                        found.setdefault(_text(self.source, left), []).append(
-                            ("assign", current, current.child_by_field_name("right"))
-                        )
+                self._record_declaration(current, found)
                 stack.extend(current.children)
         self._scope_cache[scope.id] = found
         return found
+
+    def _record_forof(self, current, found: dict[str, list]) -> None:
+        op = current.child_by_field_name("operator")
+        if op is None or _text(self.source, op) != "of":
+            return
+        left = current.child_by_field_name("left")
+        right = current.child_by_field_name("right")
+        if left is None or right is None:
+            return
+        for bound, field in self._pattern_names(left):
+            found.setdefault(bound, []).append(("forof", current, (field, right, left)))
+
+    def _record_declaration(self, current, found: dict[str, list]) -> None:
+        if current.type == "variable_declarator":
+            name = current.child_by_field_name("name")
+            value = current.child_by_field_name("value")
+            if name is not None:
+                for bound, field in self._pattern_names(name):
+                    found.setdefault(bound, []).append(("var", current, (field, value, name)))
+        elif current.type in {"assignment_expression", "augmented_assignment_expression"}:
+            left = _unwrap(current.child_by_field_name("left"))
+            if left is not None and left.type == "identifier":
+                found.setdefault(_text(self.source, left), []).append(
+                    ("assign", current, current.child_by_field_name("right"))
+                )
+        elif current.type == "for_in_statement":
+            self._record_forof(current, found)
 
     def _parameters(self, function):
         single = function.child_by_field_name("parameter")
@@ -701,6 +716,17 @@ class _TimingAnalysis:
                     tags |= self._destructured_tags(value, field, depth)
             elif kind == "assign":
                 tags |= self.classify(extra, depth + 1)
+            elif kind == "forof":
+                if not (decl.start_byte <= node.start_byte <= decl.end_byte):
+                    continue
+                field, value, pattern = extra
+                if value is None:
+                    continue
+                if pattern.type == "identifier":
+                    tags |= self.classify(value, depth + 1) - {"literal"}
+                else:
+                    source_field = field[0] if isinstance(field, tuple) else field
+                    tags |= self._destructured_tags(value, source_field, depth)
         if "literal" in tags and len(tags) > 1:
             tags.discard("literal")
         if not tags & {"request", "param", "strong", "digest", "literal"} and (
@@ -709,19 +735,64 @@ class _TimingAnalysis:
             tags.add("named")
         return frozenset(tags)
 
-    def _parameter_tags(self, name: str, extra, depth: int) -> set[str]:
-        _index, (field, pattern_default), param_default, function = extra
-        if (
+    def _climb_wrappers(self, node):
+        cur = node
+        parent = cur.parent
+        while parent is not None and parent.type in _WRAPPERS:
+            cur = parent
+            parent = cur.parent
+        return cur, parent
+
+    def _enclosing_first_arg_call(self, function):
+        cur, parent = self._climb_wrappers(function)
+        if parent is None or parent.type != "arguments":
+            return None
+        first = next((c for c in parent.named_children if c.type != "comment"), None)
+        if first is None or first.id != cur.id:
+            return None
+        call = parent.parent
+        return call if call is not None and call.type == "call_expression" else None
+
+    def _array_callback_receiver(self, function):
+        call = self._enclosing_first_arg_call(function)
+        if call is None:
+            return None
+        callee = _unwrap(call.child_by_field_name("function"))
+        if callee is None or callee.type != "member_expression":
+            return None
+        prop = callee.child_by_field_name("property")
+        if prop is None or _text(self.source, prop) not in _ARRAY_ITERATION_METHODS:
+            return None
+        return _unwrap(callee.child_by_field_name("object"))
+
+    def _callback_receiver_tags(self, function, index: int, depth: int) -> frozenset[str]:
+        if index != 0:
+            return frozenset()
+        receiver = self._array_callback_receiver(function)
+        if receiver is None:
+            return frozenset()
+        return self.classify(receiver, depth + 1) - {"literal"}
+
+    def _is_destructured_request_param(self, name: str, field, function) -> bool:
+        return (
             field is not None
             and field == name
-            and name in (_DESTRUCTURED_REQUEST_FIELDS)
+            and name in _DESTRUCTURED_REQUEST_FIELDS
             and self._is_handler(function)
-        ):
+        )
+
+    def _parameter_tags(self, name: str, extra, depth: int) -> set[str]:
+        index, (field, pattern_default), param_default, function = extra
+        if self._is_destructured_request_param(name, field, function):
             return {"request"}
+        cb_tags = self._callback_receiver_tags(function, index, depth)
+        if cb_tags:
+            tags = set(cb_tags)
+            if _credential_name(name) and not tags & {"request", "strong", "digest"}:
+                tags.add("named")
+            return tags
         tags = {"param"}
         if _credential_name(name):
-            # A caller can pass the expected secret in (``verify(req,
-            # expectedToken)``); it still needs request data on the other side.
             tags.add("named")
         for default in (pattern_default, param_default):
             if default is not None and "strong" in self.classify(default, depth + 1):
@@ -867,7 +938,7 @@ class _TimingAnalysis:
         tags: set[str] = set()
         if root.type == "identifier":
             root_name = _text(self.source, root)
-            if self._config_root(root_name) and any(
+            if self._is_config_root(root, root_name) and any(
                 _credential_key(segment) for segment in segments
             ):
                 return frozenset({"strong"})
@@ -902,6 +973,71 @@ class _TimingAnalysis:
 
     def _config_root(self, name: str) -> bool:
         return bool(_CONFIG_ROOT_RE.search(name))
+
+    def _entry_type_annotation(self, kind: str, decl, extra):
+        if kind == "param":
+            parent = decl.parent
+            return parent.child_by_field_name("type") if parent is not None else None
+        if kind == "var":
+            _field, _value, pattern = extra
+            return decl.child_by_field_name("type") if pattern.type == "identifier" else None
+        return None
+
+    def _type_annotations(self, node) -> list:
+        entries = self._resolve(node, _text(self.source, node))
+        if not entries:
+            return []
+        anns = [self._entry_type_annotation(k, d, e) for k, d, e in entries]
+        return [ann for ann in anns if ann is not None]
+
+    def _nested_type_has_config_name(self, node) -> bool:
+        last = next(
+            (c for c in reversed(node.named_children) if c.type != "comment"),
+            None,
+        )
+        return last is not None and self._config_root(_text(self.source, last))
+
+    def _type_has_config_name(self, node, depth: int = 0) -> bool:
+        if node is None or depth > 6:
+            return False
+        kind = node.type
+        if kind in {"type_annotation", "parenthesized_type", "union_type", "intersection_type"}:
+            return any(
+                self._type_has_config_name(c, depth + 1)
+                for c in node.named_children
+                if c.type != "comment"
+            )
+        if kind == "type_identifier":
+            return self._config_root(_text(self.source, node))
+        if kind == "nested_type_identifier":
+            return self._nested_type_has_config_name(node)
+        if kind == "generic_type":
+            return self._generic_has_config_name(node, depth)
+        return False
+
+    def _generic_has_config_name(self, node, depth: int) -> bool:
+        name_node = node.child_by_field_name("name")
+        if name_node is None:
+            return False
+        name = _text(self.source, name_node)
+        if self._config_root(name):
+            return True
+        if name not in _WRAPPED_CONFIG_TYPES:
+            return False
+        type_args = node.child_by_field_name("type_arguments")
+        first = (
+            next((c for c in type_args.named_children if c.type != "comment"), None)
+            if type_args is not None
+            else None
+        )
+        return self._type_has_config_name(first, depth + 1)
+
+    def _is_config_root(self, node, name: str) -> bool:
+        if self._config_root(name):
+            return True
+        return any(
+            self._type_has_config_name(ann) for ann in self._type_annotations(node)
+        )
 
     def _is_request_value(self, node, depth: int) -> bool:
         if self._is_request_object(node, depth):
@@ -1014,7 +1150,7 @@ class _TimingAnalysis:
 
     def _config_receiver(self, receiver) -> bool:
         if receiver.type == "identifier":
-            return self._config_root(_text(self.source, receiver))
+            return self._is_config_root(receiver, _text(self.source, receiver))
         if receiver.type == "member_expression":
             prop = receiver.child_by_field_name("property")
             return prop is not None and self._config_root(_text(self.source, prop))

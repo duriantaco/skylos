@@ -90,6 +90,15 @@ _EXTRA_POSITIONS = {0: "select", 1: "where", 3: "tables", 4: "order_by"}
 _EXTRA_SQL_ARGUMENTS = frozenset(_EXTRA_POSITIONS.values())
 
 
+def _sql_argument(node: ast.Call, kw_names: tuple[str, ...]) -> ast.AST | None:
+    if node.args:
+        return node.args[0]
+    for kw in node.keywords:
+        if kw.arg in kw_names:
+            return kw.value
+    return None
+
+
 class _SQLRawFlowChecker(TaintVisitor):
     cfg_sink_mask = 1  # TAINT_SQL
 
@@ -149,18 +158,18 @@ class _SQLRawFlowChecker(TaintVisitor):
             self.generic_visit(node)
             return
 
-        if qn.endswith(".objects.raw") and node.args:
-            sql = node.args[0]
-            if self._is_unsafe_sql(sql, node):
+        if qn.endswith(".objects.raw"):
+            sql = _sql_argument(node, ("raw_query",))
+            if sql is not None and self._is_unsafe_sql(sql, node):
                 self._raw_sql_finding(
                     node,
                     sql,
                     "Possible SQL injection: tainted SQL passed to Django .raw().",
                     "SQL text passed to Django .raw()",
                 )
-        elif qn.endswith(".raw") and node.args and self._imports("peewee"):
-            sql = node.args[0]
-            if self._is_unsafe_sql(sql, node):
+        elif qn.endswith(".raw") and self._imports("peewee"):
+            sql = _sql_argument(node, ("sql", "raw_query"))
+            if sql is not None and self._is_unsafe_sql(sql, node):
                 self._raw_sql_finding(
                     node,
                     sql,
@@ -168,9 +177,9 @@ class _SQLRawFlowChecker(TaintVisitor):
                     "SQL text passed to peewee Model.raw()",
                 )
 
-        if self._is_django_raw_sql(qn) and node.args:
-            sql = node.args[0]
-            if self._is_unsafe_sql(sql, node):
+        if self._is_django_raw_sql(qn):
+            sql = _sql_argument(node, ("sql",))
+            if sql is not None and self._is_unsafe_sql(sql, node):
                 self._raw_sql_finding(
                     node,
                     sql,

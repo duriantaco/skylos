@@ -95,9 +95,19 @@ class _EntityResolvingParser:
 
 
 @dataclass(frozen=True)
+class _SafeXmlParser:
+    line: int
+
+
+@dataclass(frozen=True)
 class _SaxParser:
     factory: ast.Call
     external_entities_line: int | None = None
+
+
+@dataclass(frozen=True)
+class _HmacObject:
+    line: int
 
 
 @dataclass(frozen=True)
@@ -110,7 +120,15 @@ class _Checker(ast.NodeVisitor):
         self.file_path = str(file_path)
         self.findings = findings
         self.bindings: dict[
-            str, str | ast.AST | _EntityResolvingParser | _SaxParser | _HmacDigest | None
+            str,
+            str
+            | ast.AST
+            | _EntityResolvingParser
+            | _SafeXmlParser
+            | _SaxParser
+            | _HmacObject
+            | _HmacDigest
+            | None,
         ] = {}
         self.has_sax_parser = False
         self.container_values: dict[str, ast.AST] = {}
@@ -587,6 +605,71 @@ class _Checker(ast.NodeVisitor):
                 return _EntityResolvingParser(node.lineno)
         return None
 
+    def _safe_xml_parser(self, node):
+        if isinstance(node, ast.Name):
+            value = self.bindings.get(node.id)
+            return value if isinstance(value, _SafeXmlParser) else None
+        if isinstance(node, ast.Call) and self._name(node.func) == "lxml.etree.XMLParser":
+            options, _ = self._keywords(node)
+            if self._literal(options.get("resolve_entities")) is False:
+                return _SafeXmlParser(node.lineno)
+        return None
+
+    def _explicit_lxml_entity_line(self, node, is_iterparse, parser, kwargs):
+        config = self._entity_resolving_parser(parser)
+        if config is not None:
+            return config.line
+        if is_iterparse and self._literal(kwargs.get("resolve_entities")) is True:
+            return node.lineno
+        return None
+
+    def _has_safe_lxml_proof(self, is_iterparse, parser, kwargs) -> bool:
+        return self._safe_xml_parser(parser) is not None or (
+            is_iterparse and self._literal(kwargs.get("resolve_entities")) is False
+        )
+
+    @staticmethod
+    def _lxml_parser_argument(node, is_iterparse: bool, kwargs):
+        if is_iterparse:
+            return kwargs.get("parser")
+        return kwargs.get("parser", node.args[1] if len(node.args) > 1 else None)
+
+    @staticmethod
+    def _lxml_doc_argument(node, kwargs):
+        if node.args:
+            return node.args[0]
+        return kwargs.get("source") or kwargs.get("text")
+
+    def _check_lxml_parse(self, node, name, kwargs):
+        if not provider_is_unshadowed("lxml", self.file_path, self.project_root):
+            return
+        is_iterparse = name == "lxml.etree.iterparse"
+        parser = self._lxml_parser_argument(node, is_iterparse, kwargs)
+        explicit_line = self._explicit_lxml_entity_line(node, is_iterparse, parser, kwargs)
+        if explicit_line is not None:
+            self._emit(
+                node,
+                "SKY-D236",
+                "HIGH",
+                f"XML parsed with external entity resolution enabled on line {explicit_line}. "
+                "Disable entity resolution when parsing untrusted XML.",
+            )
+            return
+        if self._has_safe_lxml_proof(is_iterparse, parser, kwargs):
+            return
+        doc_arg = self._lxml_doc_argument(node, kwargs)
+        if doc_arg is None or self._literal(doc_arg) is not _UNKNOWN:
+            return
+        func = self.functions[-1] if self.functions else None
+        if parser is None or self.provider_sources.for_function(func).sources_in(doc_arg):
+            self._emit(
+                node,
+                "SKY-D236",
+                "HIGH",
+                "lxml.etree parses XML with entity resolution enabled by default. "
+                "Pass XMLParser(resolve_entities=False) when parsing untrusted XML.",
+            )
+
     def _sax_parser(self, node):
         if isinstance(node, ast.Name):
             value = self.bindings.get(node.id)
@@ -656,19 +739,81 @@ class _Checker(ast.NodeVisitor):
                 if existing is not None:
                     self._update_sax_parser(existing, None)
 
+    def _hmac_object(self, node):
+        if isinstance(node, ast.Name):
+            bound = self.bindings.get(node.id)
+            return bound if isinstance(bound, _HmacObject) else None
+        if not isinstance(node, ast.Call):
+            return None
+        if self._name(node.func) in {"hmac.new", "hmac.HMAC"}:
+            return _HmacObject(node.lineno)
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "copy"
+            and self._hmac_object(node.func.value) is not None
+        ):
+            return _HmacObject(node.lineno)
+        return None
+
+    def _joined_hmac_digest(self, node: ast.JoinedStr):
+        digest = None
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                continue
+            if not isinstance(part, ast.FormattedValue):
+                return None
+            found = self._hmac_digest(part.value)
+            if found is not None:
+                digest = found
+            elif self._literal(part.value) is _UNKNOWN:
+                return None
+        return digest
+
+    def _add_hmac_digest(self, node: ast.BinOp):
+        if isinstance(self._literal(node.left), str):
+            return self._hmac_digest(node.right)
+        if isinstance(self._literal(node.right), str):
+            return self._hmac_digest(node.left)
+        return None
+
+    def _format_hmac_digest(self, node: ast.Call):
+        digest = None
+        for val in (*node.args, *(kw.value for kw in node.keywords)):
+            found = self._hmac_digest(val)
+            if found is not None:
+                digest = found
+            elif self._literal(val) is _UNKNOWN:
+                return None
+        return digest
+
+    def _prefixed_hmac_digest(self, node):
+        if isinstance(node, ast.JoinedStr):
+            return self._joined_hmac_digest(node)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return self._add_hmac_digest(node)
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "format"
+            and isinstance(self._literal(node.func.value), str)
+        ):
+            return self._format_hmac_digest(node)
+        return None
+
     def _hmac_digest(self, node):
         if isinstance(node, ast.Name):
             bound = self.bindings.get(node.id)
             return bound if isinstance(bound, _HmacDigest) else None
-        if not isinstance(node, ast.Call):
-            return None
-        if self._name(node.func) == "hmac.digest":
-            return _HmacDigest(node.lineno)
-        if isinstance(node.func, ast.Attribute) and node.func.attr in {"digest", "hexdigest"}:
-            constructor = node.func.value
-            if isinstance(constructor, ast.Call) and self._name(constructor.func) in {"hmac.new", "hmac.HMAC"}:
+        if isinstance(node, ast.Call):
+            if self._name(node.func) == "hmac.digest":
                 return _HmacDigest(node.lineno)
-        return None
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {
+                "digest",
+                "hexdigest",
+            }:
+                if self._hmac_object(node.func.value) is not None:
+                    return _HmacDigest(node.lineno)
+        return self._prefixed_hmac_digest(node)
 
     def visit_Compare(self, node):
         operands = [node.left, *node.comparators]
@@ -698,7 +843,9 @@ class _Checker(ast.NodeVisitor):
                 self._mapping(value)
                 or self._name(value)
                 or self._entity_resolving_parser(value)
+                or self._safe_xml_parser(value)
                 or self._sax_parser(value)
+                or self._hmac_object(value)
                 or self._hmac_digest(value)
                 or value
             )
@@ -1115,17 +1262,13 @@ class _Checker(ast.NodeVisitor):
             and not unpacked
         ):
             self._check_cipher_mode(node, name, kwargs)
-        if name in {"lxml.etree.parse", "lxml.etree.fromstring", "lxml.etree.XML"}:
-            parser = kwargs.get("parser", node.args[1] if len(node.args) > 1 else None)
-            config = self._entity_resolving_parser(parser)
-            if config and provider_is_unshadowed("lxml", self.file_path, self.project_root):
-                self._emit(
-                    node,
-                    "SKY-D236",
-                    "HIGH",
-                    f"XML parsed with external entity resolution enabled on line {config.line}. "
-                    "Disable entity resolution when parsing untrusted XML.",
-                )
+        if name in {
+            "lxml.etree.parse",
+            "lxml.etree.fromstring",
+            "lxml.etree.XML",
+            "lxml.etree.iterparse",
+        }:
+            self._check_lxml_parse(node, name, kwargs)
         if (
             name
             in {
@@ -1372,7 +1515,11 @@ class _Checker(ast.NodeVisitor):
             in {"update", "setdefault", "pop", "popitem", "clear", "__setitem__"}
         ):
             self._invalidate_mapping(node.func.value)
-            self.bindings[node.func.value.id] = None
+            if not (
+                node.func.attr == "update"
+                and isinstance(self.bindings.get(node.func.value.id), _HmacObject)
+            ):
+                self.bindings[node.func.value.id] = None
 
     def _chooses_fixed_module(self, expression):
         """Outside data can only pick one of the names written in the file."""

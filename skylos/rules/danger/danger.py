@@ -383,6 +383,7 @@ _SQL_TOKENS = (
     ".execute",
     ".executemany",
     ".executescript",
+    "exec_driver_sql",
     "execute(",
     "executemany(",
     "executescript(",
@@ -404,6 +405,7 @@ _SQL_RAW_TOKENS = (
 _CMD_TOKENS = (
     "system",
     "subprocess",
+    "create_subprocess_exec",
     "popen",
     "getoutput",
     "getstatusoutput",
@@ -411,6 +413,7 @@ _CMD_TOKENS = (
     "execv",
     "spawn",
     "exec_command",
+    "shlex.split",
     "shell=true",
     "shell = true",
 )
@@ -423,12 +426,16 @@ _SSRF_TOKENS = (
     "urlopen",
     "urljoin",
     "grequests",
+    "httpconnection",
+    "httpsconnection",
+    "http.client",
     ".get(",
     ".post(",
     ".put(",
     ".patch(",
     ".delete(",
     ".request(",
+    ".stream(",
 )
 _PATH_TOKENS = (
     "open(",

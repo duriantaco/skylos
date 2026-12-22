@@ -51,6 +51,26 @@ SOURCE_ATTRS = frozenset({"sys.argv", "os.environ", "sys.stdin"})
 
 _MAX_PROPAGATION_ROUNDS = 4
 _MAX_SOURCES = 4
+_REQUEST_PROXY_QUALIFIED = frozenset({"flask.request", "quart.request", "bottle.request"})
+_SERVER_DEFINED_REQUEST_FIELDS = frozenset(
+    {"endpoint", "blueprint", "blueprints", "url_rule"}
+)
+_TORNADO_REQUEST_METHODS = frozenset(
+    {
+        "get_argument",
+        "get_query_argument",
+        "get_body_argument",
+        "get_arguments",
+        "get_query_arguments",
+        "get_body_arguments",
+        "get_cookie",
+    }
+)
+_FASTAPI_PARAM_MARKERS = frozenset(
+    {"Query", "Path", "Header", "Cookie", "Body", "Form", "File"}
+)
+_FASTAPI_PARAM_MODULES = frozenset({"fastapi", "fastapi.params"})
+_TYPING_ANNOTATED_QUALIFIED = frozenset({"typing.Annotated", "typing_extensions.Annotated"})
 
 
 def _dotted(node: ast.AST) -> str:
@@ -140,13 +160,81 @@ def _annotation_is_request(annotation: ast.AST | None) -> bool:
     return False
 
 
+def _collect_target_names(target: ast.AST, out: list[str]) -> None:
+    if isinstance(target, ast.Name):
+        out.append(target.id)
+    elif isinstance(target, ast.Attribute):
+        dotted = _dotted(target)
+        if dotted:
+            out.append(dotted)
+    elif isinstance(target, ast.Subscript):
+        _collect_target_names(target.value, out)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _collect_target_names(elt, out)
+    elif isinstance(target, ast.Starred):
+        _collect_target_names(target.value, out)
+
+
 def _target_names(targets: list[ast.AST]) -> list[str]:
-    names = []
+    names: list[str] = []
     for target in targets:
-        for node in ast.walk(target):
-            if isinstance(node, ast.Name):
-                names.append(node.id)
+        _collect_target_names(target, names)
     return names
+
+
+def _param_defaults(func: ast.AST) -> dict[str, ast.AST]:
+    args = func.args  # type: ignore[attr-defined]
+    positional = [*args.posonlyargs, *args.args]
+    defaults = list(args.defaults)
+    pairs = list(zip(positional[len(positional) - len(defaults) :], defaults))
+    pairs.extend(zip(args.kwonlyargs, args.kw_defaults))
+    return {arg.arg: val for arg, val in pairs if val is not None}
+
+
+def _resolve_binding(dotted: str, import_bindings: dict[str, str | None]) -> str | None:
+    if not dotted or not import_bindings:
+        return None
+    head, sep, tail = dotted.partition(".")
+    imported = import_bindings.get(head)
+    if not imported:
+        return None
+    return f"{imported}.{tail}" if sep else imported
+
+
+def _fastapi_marker_call(
+    node: ast.AST | None, import_bindings: dict[str, str | None]
+) -> str | None:
+    if not isinstance(node, ast.Call):
+        return None
+    qualified = _resolve_binding(_dotted(node.func), import_bindings)
+    if not qualified:
+        return None
+    pkg, _, marker = qualified.rpartition(".")
+    if marker in _FASTAPI_PARAM_MARKERS and pkg in _FASTAPI_PARAM_MODULES:
+        return marker
+    return None
+
+
+def _fastapi_param_marker(
+    param: ast.arg,
+    default: ast.AST | None,
+    import_bindings: dict[str, str | None],
+) -> str | None:
+    marker = _fastapi_marker_call(default, import_bindings)
+    if marker:
+        return marker
+    ann = param.annotation
+    if not isinstance(ann, ast.Subscript):
+        return None
+    if _resolve_binding(_dotted(ann.value), import_bindings) not in _TYPING_ANNOTATED_QUALIFIED:
+        return None
+    items = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+    for meta in items[1:]:
+        marker = _fastapi_marker_call(meta, import_bindings)
+        if marker:
+            return marker
+    return None
 
 
 def _assign_parts(node: ast.AST) -> tuple[ast.AST | None, list[str]]:
@@ -402,8 +490,11 @@ def _attribute_source(
                 "urllib.request.urlopen",
             }:
                 return None
-    if any(seg in request_names for seg in segments[:-1]):
-        return f"request data `{dotted}`"
+    for idx, seg in enumerate(segments[:-1]):
+        if seg in request_names:
+            if segments[idx + 1] in _SERVER_DEFINED_REQUEST_FIELDS:
+                return None
+            return f"request data `{dotted}`"
     if dotted in SOURCE_ATTRS or any(
         dotted.startswith(src + ".") for src in SOURCE_ATTRS
     ):
@@ -582,6 +673,13 @@ def is_negotiated_choice(node: ast.AST) -> bool:
 
 
 def _call_source(node: ast.Call, cli_parser_names=frozenset()) -> str | None:
+    if (
+        isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "self"
+        and node.func.attr in _TORNADO_REQUEST_METHODS
+    ):
+        return f"request data `self.{node.func.attr}()`"
     name = _dotted(node.func)
     if name in SOURCE_CALLS:
         return f"`{name}()`"
@@ -590,6 +688,23 @@ def _call_source(node: ast.Call, cli_parser_names=frozenset()) -> str | None:
         if receiver in cli_parser_names:
             return f"CLI arguments `{name}()`"
         return f"parser arguments `{name}()`"
+    return None
+
+
+def _attribute_origin_labels(
+    node: ast.Attribute, origins: dict[str, list[str]], request_names: set[str]
+) -> list[str] | None:
+    dotted = _dotted(node)
+    if not dotted:
+        return None
+    parts = dotted.split(".")
+    for end in range(len(parts), 1, -1):
+        prefix = ".".join(parts[:end])
+        if prefix in origins:
+            return origins[prefix]
+    root = parts[0]
+    if root in origins and root not in request_names:
+        return origins[root]
     return None
 
 
@@ -603,10 +718,9 @@ def _node_sources(
     if isinstance(node, ast.Name):
         return origins.get(node.id, [])
     if isinstance(node, ast.Attribute):
-        dotted = _dotted(node)
-        root = dotted.split(".", 1)[0] if dotted else ""
-        if root in origins and root not in request_names:
-            return origins[root]
+        inherited = _attribute_origin_labels(node, origins, request_names)
+        if inherited is not None:
+            return inherited
         label = _attribute_source(node, request_names, import_bindings)
         return [label] if label else []
     if isinstance(node, ast.Call):
@@ -707,22 +821,15 @@ class _FunctionSources:
         self.func = func
         self.request_names: set[str] = set(REQUEST_NAMES)
         self.import_bindings = import_bindings or {}
+        for local_name, qualified in self.import_bindings.items():
+            if qualified in _REQUEST_PROXY_QUALIFIED:
+                self.request_names.add(local_name)
         # name -> human label of the original untrusted source
         self.origins: dict[str, list[str]] = {}
         self.traversal_origins: dict[str, list[str]] = {}
         body: list[ast.AST] = []
         if func is not None:
-            decorator = entrypoint_decorator(func, self.import_bindings)
-            fname = getattr(func, "name", "<lambda>")
-            for param in _params(func):
-                if _annotation_is_request(param.annotation):
-                    self.request_names.add(param.arg)
-                if decorator and param.arg not in {"self", "cls"}:
-                    kind = _entrypoint_kind(decorator)
-                    self.origins[param.arg] = [
-                        f"{kind} `{param.arg}` of `{fname}` (@{decorator})"
-                    ]
-                    self.traversal_origins[param.arg] = list(self.origins[param.arg])
+            self._seed_function_params(func)
             body = list(_module_level_nodes(func))
         elif module is not None:
             body = list(_module_level_nodes(module))
@@ -734,6 +841,37 @@ class _FunctionSources:
         for name, labels in (traversal_incoming or {}).items():
             self._merge_origin(self.traversal_origins, name, labels)
         self._propagate(body)
+
+    def _seed_function_params(self, func: ast.AST) -> None:
+        decorator = entrypoint_decorator(func, self.import_bindings)
+        fname = getattr(func, "name", "<lambda>")
+        defaults = _param_defaults(func)
+        for param in _params(func):
+            if _annotation_is_request(param.annotation):
+                self.request_names.add(param.arg)
+            if param.arg in {"self", "cls"}:
+                continue
+            label = self._param_origin_label(param, decorator, fname, defaults)
+            if label:
+                self.origins[param.arg] = [label]
+                self.traversal_origins[param.arg] = [label]
+
+    def _param_origin_label(
+        self,
+        param: ast.arg,
+        decorator: str | None,
+        fname: str,
+        defaults: dict[str, ast.AST],
+    ) -> str | None:
+        if decorator:
+            kind = _entrypoint_kind(decorator)
+            return f"{kind} `{param.arg}` of `{fname}` (@{decorator})"
+        marker = _fastapi_param_marker(
+            param, defaults.get(param.arg), self.import_bindings
+        )
+        if marker:
+            return f"FastAPI {marker} parameter `{param.arg}` of `{fname}`"
+        return None
 
     @staticmethod
     def _merge_origin(origins: dict[str, list[str]], name: str, labels: list[str]) -> bool:
@@ -819,6 +957,10 @@ class _FunctionSources:
             if isinstance(sub, ast.Name) and sub.id in self.origins:
                 if sub.id not in names:
                     names.append(sub.id)
+            elif isinstance(sub, ast.Attribute):
+                dotted = _dotted(sub)
+                if dotted and dotted in self.origins and dotted not in names:
+                    names.append(dotted)
         return names
 
 

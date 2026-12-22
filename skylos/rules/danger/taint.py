@@ -71,11 +71,68 @@ PATH_SANITIZERS = {
 
 # Web frameworks whose module exports a context-local request object.
 REQUEST_PROXY_MODULES = frozenset({"flask", "quart", "bottle"})
+_REQUEST_PROXY_QUALIFIED = frozenset(
+    f"{module}.request" for module in REQUEST_PROXY_MODULES
+)
+# Request fields on Django CBV / DRF ``self.request.*``.
+_CBV_REQUEST_FIELDS = frozenset(
+    {
+        "GET",
+        "POST",
+        "COOKIES",
+        "META",
+        "FILES",
+        "headers",
+        "body",
+        "data",
+        "query_params",
+    }
+)
+# Tornado RequestHandler untrusted input accessors on ``self``.
+_TORNADO_REQUEST_METHODS = frozenset(
+    {
+        "get_argument",
+        "get_query_argument",
+        "get_body_argument",
+        "get_arguments",
+        "get_query_arguments",
+        "get_body_arguments",
+        "get_cookie",
+    }
+)
 # Request fields the server fills from its own routing table, not from text
 # the client sends: the matched endpoint and blueprint names and URL rule.
 _SERVER_DEFINED_REQUEST_FIELDS = frozenset(
     {"endpoint", "blueprint", "blueprints", "url_rule"}
 )
+
+
+def _is_cbv_request_member(node: ast.AST) -> bool:
+    """``self.request.GET[...]`` / ``self.request.data`` in Django CBV / DRF."""
+    parts: list[str | None] = []
+    current = node
+    while isinstance(current, (ast.Attribute, ast.Subscript)):
+        parts.append(current.attr if isinstance(current, ast.Attribute) else None)
+        current = current.value
+    if not isinstance(current, ast.Name) or current.id != "self":
+        return False
+    parts.reverse()
+    return (
+        len(parts) >= 2
+        and parts[0] == "request"
+        and parts[1] in _CBV_REQUEST_FIELDS
+    )
+
+
+def _is_tornado_request_call(node: ast.AST) -> bool:
+    """``self.get_argument(...)`` and related Tornado request getters."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "self"
+        and node.func.attr in _TORNADO_REQUEST_METHODS
+    )
 
 
 def _reads_server_defined_request_field(node) -> bool:
@@ -345,26 +402,34 @@ class TaintVisitor(ast.NodeVisitor):
             kw.arg == keyword or kw.arg is None for kw in node.keywords
         )
 
+    def _is_request_proxy_link(
+        self, current: ast.AST, inner: ast.Name, sources
+    ) -> bool:
+        module = sources.resolved_import(self._current_function(), inner.id)
+        if isinstance(current, ast.Attribute) and current.attr == "request":
+            return (
+                module in REQUEST_PROXY_MODULES
+                and self._import_names_are_stable(f"{inner.id}.request")
+            )
+        return (
+            module in _REQUEST_PROXY_QUALIFIED
+            and self._import_names_are_stable(inner.id)
+        )
+
     def _is_module_request_proxy(self, node) -> bool:
-        """``flask.request.form[...]``: the request proxy read through its
-        module (``import flask`` or ``import flask as f``) is the same source
+        """``flask.request.form[...]`` or ``from flask import request as r; r.args[...]``:
+        the request proxy read through its module or an alias is the same source
         as ``from flask import request``. Only a proven import of a module
         that exports a request-local proxy counts; ``urllib.request`` and a
         local object that happens to have a ``request`` attribute do not."""
+        sources = self.untrusted_sources
+        if sources is None:
+            return False
         current = node
         while isinstance(current, (ast.Attribute, ast.Subscript)):
             inner = current.value
-            if isinstance(current, ast.Attribute) and isinstance(inner, ast.Name):
-                if current.attr != "request":
-                    return False
-                sources = self.untrusted_sources
-                if sources is None:
-                    return False
-                module = sources.resolved_import(self._current_function(), inner.id)
-                return (
-                    module in REQUEST_PROXY_MODULES
-                    and self._import_names_are_stable(f"{inner.id}.request")
-                )
+            if isinstance(inner, ast.Name):
+                return self._is_request_proxy_link(current, inner, sources)
             current = inner
         return False
 
@@ -412,6 +477,8 @@ class TaintVisitor(ast.NodeVisitor):
     def _member_is_tainted(self, node):
         if isinstance(node, ast.Attribute) and self._is_enforced_field(node):
             return False
+        if _is_cbv_request_member(node):
+            return True
         base = node.value
         while isinstance(base, (ast.Attribute, ast.Subscript)):
             base = base.value
@@ -460,6 +527,8 @@ class TaintVisitor(ast.NodeVisitor):
             return self._get(node.id)
 
         if isinstance(node, ast.Call):
+            if _is_tornado_request_call(node):
+                return True
             if self.sanitizers and self._is_sanitizer_call(node):
                 return False
 

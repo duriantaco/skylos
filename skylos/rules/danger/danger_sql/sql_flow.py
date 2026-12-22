@@ -75,7 +75,9 @@ DB_CHAIN_METHODS = frozenset(
     }
 )
 DB_RECEIVER_HINTS = ("cursor", "conn", "session", "engine", "db")
-SQL_EXECUTE_METHODS = frozenset({"execute", "executemany", "executescript"})
+SQL_EXECUTE_METHODS = frozenset(
+    {"execute", "executemany", "executescript", "exec_driver_sql"}
+)
 SQL_FETCH_METHODS = frozenset(
     {
         "fetch",
@@ -529,7 +531,12 @@ class _SQLFlowChecker(TaintVisitor):
     RULE_ID_SQLI = "SKY-D211"
     SEVERITY_CRITICAL = "CRITICAL"
     SEVERITY_HIGH = "HIGH"
-    DBAPI_SQL_SINK_SUFFIXES = (".execute", ".executemany", ".executescript")
+    DBAPI_SQL_SINK_SUFFIXES = (
+        ".execute",
+        ".executemany",
+        ".executescript",
+        ".exec_driver_sql",
+    )
 
     def __init__(self, tree: ast.AST, file_path, findings, project_root=None):
         super().__init__(file_path, findings)
@@ -1327,10 +1334,11 @@ class _SQLFlowChecker(TaintVisitor):
         if (
             isinstance(node, ast.Call)
             and self.sqlalchemy_text.is_text_call(node)
-            and len(node.args) == 1
-            and not node.keywords
+            and len(node.args) + len(node.keywords) == 1
         ):
-            return self._is_static_query_expr(node.args[0])
+            text_arg = get_query_expression(node, names=("text",))
+            if text_arg is not None:
+                return self._is_static_query_expr(text_arg)
         return False
 
     def _is_sql_construct(self, node: ast.AST) -> bool:
@@ -1437,9 +1445,11 @@ class _SQLFlowChecker(TaintVisitor):
         if self._is_sql_construct(node):
             return True
         text_call = self._text_call_root(node)
-        if text_call is None or not text_call.args:
+        if text_call is None:
             return False
-        sql = text_call.args[0]
+        sql = get_query_expression(text_call, names=("text",))
+        if sql is None:
+            return False
         return (
             self._is_static_query_expr(sql)
             or _is_interpolated_string(sql)
@@ -2219,7 +2229,10 @@ class _SQLFlowChecker(TaintVisitor):
             self.generic_visit(node)
             return
 
-        if isinstance(node.func, ast.Attribute) and node.func.attr == "execute":
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {
+            "execute",
+            "exec_driver_sql",
+        }:
             if not self._is_likely_db_receiver(node):
                 self._check_deferred_execute(node)
                 self.generic_visit(node)
@@ -2239,27 +2252,28 @@ class _SQLFlowChecker(TaintVisitor):
                     self._sqli_finding(
                         node,
                         self.SEVERITY_CRITICAL,
-                        "Possible SQL injection: tainted statement passed to execute().",
+                        f"Possible SQL injection: tainted statement passed to {node.func.attr}().",
                         statement_expression,
-                        "SQL statement passed to .execute()",
+                        f"SQL statement passed to .{node.func.attr}()",
                     )
 
             self.generic_visit(node)
             return
 
         if self.sqlalchemy_text.is_text_call(node):
-            for argument in node.args:
-                if self._is_safe_query(argument):
-                    continue
-                if _is_interpolated_string(argument) or self.is_tainted(argument):
-                    self._sqli_finding(
-                        node,
-                        self.SEVERITY_CRITICAL,
-                        "Possible SQL injection: tainted string used in sqlalchemy.text().",
-                        argument,
-                        "SQL text passed to sqlalchemy.text()",
-                    )
-                    break
+            argument = get_query_expression(node, names=("text",))
+            if (
+                argument is not None
+                and not self._is_safe_query(argument)
+                and (_is_interpolated_string(argument) or self.is_tainted(argument))
+            ):
+                self._sqli_finding(
+                    node,
+                    self.SEVERITY_CRITICAL,
+                    "Possible SQL injection: tainted string used in sqlalchemy.text().",
+                    argument,
+                    "SQL text passed to sqlalchemy.text()",
+                )
 
         self.generic_visit(node)
 

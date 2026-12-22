@@ -10,11 +10,12 @@ from .member_lookup import (
     FUNCTION_TYPES,
     MAY_BE_REPLACED,
     find_class_method,
-    find_object_method,
     literal_property,
 )
 
 _OWN_THIS = CALLED_TYPES - {"arrow_function"}
+_MAX_FACTORY_DEPTH = 4
+_NULLISH_NODE_TYPES = frozenset({"null", "undefined"})
 
 
 def declared_value(names, ident):
@@ -59,24 +60,175 @@ def _own_export(ctx, owner, name: str):
     return exported.node if exported.node.type in CALLED_TYPES else None
 
 
-def _method(names, owner, callee, method: str):
+def unwrap_await(node):
+    """Unwrap parentheses, TypeScript assertions, and ``await`` expressions."""
+    for _ in range(8):
+        node = unwrap(node)
+        if node is None or node.type != "await_expression":
+            return node
+        inner = next(
+            (child for child in node.named_children if child.type != "comment"),
+            None,
+        )
+        if inner is None:
+            return node
+        node = inner
+    return unwrap(node)
+
+
+def resolve_object_method_binding(names, obj_node, method: str):
+    """Find ``method`` on an object literal, including shorthand/identifier refs."""
+    prop = literal_property(names, obj_node, method)
+    if prop is None or prop is MAY_BE_REPLACED:
+        return None
+    prop = unwrap(prop)
+    if prop is None:
+        return None
+    if prop.type in CALLED_TYPES:
+        return prop
+    if prop.type in {"identifier", "shorthand_property_identifier"}:
+        bound = declared_value(names, prop)
+        return bound if bound is not None and bound.type in CALLED_TYPES else None
+    return None
+
+
+def direct_return_expressions(fn_node) -> list:
+    """Return expressions belonging directly to ``fn_node`` (skipping nested functions)."""
+    body = fn_node.child_by_field_name("body")
+    if body is None:
+        return []
+    if body.type != "statement_block":
+        return [body]
+    returns = []
+    stack = [body]
+    while stack:
+        node = stack.pop()
+        if node is not body and node.type in CALLED_TYPES:
+            continue
+        if node.type == "return_statement":
+            expr = next((c for c in node.named_children if c.type != "comment"), None)
+            if expr is not None:
+                returns.append(expr)
+        stack.extend(reversed(node.named_children))
+    return returns
+
+
+def non_nullish_returns(fn_node) -> list:
+    out = []
+    for expr in direct_return_expressions(fn_node):
+        inner = unwrap(expr)
+        if inner is not None and inner.type not in _NULLISH_NODE_TYPES:
+            out.append(expr)
+    return out
+
+
+def _follow_local_value(names, node, limit: int = _MAX_FACTORY_DEPTH):
+    seen: set[int] = set()
+    cur = unwrap_await(node)
+    for _ in range(limit):
+        if cur is None or cur.type != "identifier" or cur.id in seen:
+            return cur
+        seen.add(cur.id)
+        cur = unwrap_await(declared_value(names, cur))
+    return cur
+
+
+def _resolve_returned_method(names, expr, method: str, depth: int, seen: set[int]):
+    if depth >= _MAX_FACTORY_DEPTH:
+        return None
+    val = _follow_local_value(names, expr)
+    if val is None:
+        return None
+    if val.type == "object":
+        return resolve_object_method_binding(names, val, method)
+    created = created_class(names, val)
+    if created is not None:
+        return find_class_method(created, method, names.source, instance=True)
+    if val.type == "call_expression":
+        return resolve_local_call_method(names, val, method, depth + 1, seen)
+    return None
+
+
+def _unique_returned_method(names, returns, method: str, depth: int, active: set[int]):
+    resolved = None
+    for expr in returns:
+        hit = _resolve_returned_method(names, expr, method, depth + 1, active)
+        if hit is None:
+            return None
+        if resolved is not None and hit.id != resolved.id:
+            return None
+        resolved = hit
+    return resolved
+
+
+def resolve_factory_method(
+    names, fn_node, method: str, depth: int = 0, seen: set[int] | None = None
+):
+    """Resolve ``method`` on the object/instance returned by local factory ``fn_node``."""
+    if depth >= _MAX_FACTORY_DEPTH or fn_node is None or fn_node.type not in CALLED_TYPES:
+        return None
+    active = set() if seen is None else set(seen)
+    if fn_node.id in active:
+        return None
+    active.add(fn_node.id)
+    returns = non_nullish_returns(fn_node)
+    return _unique_returned_method(names, returns, method, depth, active) if returns else None
+
+
+def _callee_local_function(names, callee, depth: int, seen: set[int] | None):
+    if callee.type == "identifier":
+        return declared_value(names, callee)
+    if callee.type != "member_expression":
+        return None
+    owner = unwrap(callee.child_by_field_name("object"))
+    prop = callee.child_by_field_name("property")
+    if owner is None or prop is None:
+        return None
+    return _method(names, owner, callee, names.text(prop), depth + 1, seen)
+
+
+def resolve_local_call_method(
+    names, call_node, method: str, depth: int = 0, seen: set[int] | None = None
+):
+    """Resolve ``createSvc(...).method`` when ``createSvc`` is a same-file factory."""
+    if depth >= _MAX_FACTORY_DEPTH:
+        return None
+    call = unwrap_await(call_node)
+    if call is None or call.type != "call_expression":
+        return None
+    callee = unwrap(call.child_by_field_name("function"))
+    if callee is None:
+        return None
+    fn = _callee_local_function(names, callee, depth, seen)
+    if fn is None or fn.type not in CALLED_TYPES:
+        return None
+    return resolve_factory_method(names, fn, method, depth, seen)
+
+
+def _method(
+    names, owner, callee, method: str, depth: int = 0, seen: set[int] | None = None
+):
+    if depth >= _MAX_FACTORY_DEPTH:
+        return None
     if owner.type == "this":
         body = _enclosing_class_body(callee)
         if body is None:
             literal = _enclosing_object(callee)
-            return literal and find_object_method(literal, method, names.source)
+            return literal and resolve_object_method_binding(names, literal, method)
         return find_class_method(body.parent, method, names.source, instance=True)
-    value = declared_value(names, owner) if owner.type == "identifier" else owner
+    value = _follow_local_value(names, owner)
     if value is None:
         return None
     if value.type == "object":
-        return find_object_method(value, method, names.source)
+        return resolve_object_method_binding(names, value, method)
     if value.type in CLASS_TYPES:
         return find_class_method(value, method, names.source, instance=False)
     created = created_class(names, value)
-    if created is None:
-        return None
-    return find_class_method(created, method, names.source, instance=True)
+    if created is not None:
+        return find_class_method(created, method, names.source, instance=True)
+    if value.type == "call_expression":
+        return resolve_local_call_method(names, value, method, depth + 1, seen)
+    return None
 
 
 def _enclosing_object(node):

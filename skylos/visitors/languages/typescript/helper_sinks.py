@@ -15,11 +15,17 @@ from pathlib import Path
 
 from skylos.core.source_encoding import read_ecmascript_source_no_symlink
 
-from ._helper_declarations import ProjectCallable, resolve_callable
+from ._helper_declarations import ProjectCallable, resolve_callable_with_ctx
 from ._helper_targets import export_route, resolve_this_field_binding
 from .core import TypeScriptCore
 from .js_module_names import unwrap
-from .local_helpers import local_callable, passed_value
+from .local_helpers import (
+    declared_value,
+    local_callable,
+    non_nullish_returns,
+    passed_value,
+    unwrap_await,
+)
 from .member_lookup import node_text
 from .parameter_labels import PARAMETER, field_label, field_of, is_parameter
 from .parameter_seeds import ParameterSeed, parameter_seeds
@@ -123,7 +129,14 @@ class HelperSinkAnalysis:
         path = self.resolve(importer, target.module)
         if path is None:
             return ()
-        identity = (path, target.exported, target.method, target.instance, handed)
+        identity = (
+            path,
+            target.exported,
+            target.method,
+            target.instance,
+            target.factory,
+            handed,
+        )
         if identity in ancestry:
             return ()
         chain = (*ancestry, identity)
@@ -207,9 +220,16 @@ class HelperSinkAnalysis:
             self.exports.popitem(last=False)
         return self.exports[key]
 
-    def _resolve_across_barrels(self, path: str, target: ProjectCallable):
+    def _resolve_across_barrels(
+        self, path: str, target: ProjectCallable, depth: int = 0
+    ):
         binding = self._cached_export(path, target.exported)
-        if binding is not None and binding.local is None and target.method is not None:
+        if (
+            binding is not None
+            and binding.local is None
+            and target.method is not None
+            and not target.factory
+        ):
             binding = self._cached_export(binding.path, target.method, binding.depth)
             target = ProjectCallable(target.module, target.method)
         if binding is None or binding.exported is None:
@@ -218,18 +238,25 @@ class HelperSinkAnalysis:
         if ctx is None:
             return None, None
         resolved = ProjectCallable(
-            target.module, binding.exported, target.method, target.instance
+            target.module,
+            binding.exported,
+            target.method,
+            target.instance,
+            target.factory,
         )
-        return ctx, resolve_callable(ctx, resolved)
+        return resolve_callable_with_ctx(ctx, resolved, depth)
 
-    def function(self, importer: str, target: ProjectCallable):
-        """``(file context, function node)`` of an imported project function."""
-        if not _is_project_module(target.module):
+    def resolve_target(self, importer: str, target: ProjectCallable, depth: int = 0):
+        if depth >= _MAX_DEPTH or not _is_project_module(target.module):
             return None, None
         path = self.resolve(importer, target.module)
         if path is None:
             return None, None
-        return self._resolve_across_barrels(path, target)
+        return self._resolve_across_barrels(path, target, depth)
+
+    def function(self, importer: str, target: ProjectCallable):
+        """``(file context, function node)`` of an imported project function."""
+        return self.resolve_target(importer, target, 0)
 
     def _summaries(self, path: str, target: ProjectCallable, ancestry: tuple, handed):
         ctx, fn = self._resolve_across_barrels(path, target)
@@ -357,6 +384,55 @@ def _resolve_ctor_member(names, obj, method: str) -> ProjectCallable | None:
     return ProjectCallable(*imported, method, instance=True) if imported is not None else None
 
 
+def _follow_bound_expr(names, node):
+    seen: set[int] = set()
+    cur = unwrap_await(node)
+    for _ in range(_MAX_DEPTH):
+        if cur is None or cur.type != _IDENT or cur.id in seen:
+            return cur
+        seen.add(cur.id)
+        nxt = names.bound_value(cur)
+        if nxt is None:
+            return cur
+        cur = unwrap_await(nxt)
+    return cur
+
+
+def _imported_call_target(names, call_node, depth: int = 0) -> tuple[str, str] | None:
+    if depth >= _MAX_DEPTH:
+        return None
+    call = unwrap_await(call_node)
+    if call is None or call.type != "call_expression":
+        return None
+    callee = unwrap(call.child_by_field_name("function"))
+    if callee is None:
+        return None
+    imported = (
+        names.import_binding(callee)
+        if callee.type == _IDENT
+        else names.invoked_member(callee)
+    )
+    if imported is not None:
+        return imported
+    if callee.type != _IDENT:
+        return None
+    local_fn = declared_value(names, callee)
+    if local_fn is None:
+        return None
+    returns = non_nullish_returns(local_fn)
+    if len(returns) != 1:
+        return None
+    return _imported_call_target(names, _follow_bound_expr(names, returns[0]), depth + 1)
+
+
+def _resolve_factory_member(names, obj, method: str) -> ProjectCallable | None:
+    bound = _follow_bound_expr(names, obj)
+    if bound is None or bound.type != "call_expression":
+        return None
+    imported = _imported_call_target(names, bound)
+    return ProjectCallable(*imported, method, factory=True) if imported is not None else None
+
+
 def _resolve_member_callee(checker, names, callee) -> ProjectCallable | None:
     obj = unwrap(callee.child_by_field_name("object"))
     prop = callee.child_by_field_name("property")
@@ -373,7 +449,9 @@ def _resolve_member_callee(checker, names, callee) -> ProjectCallable | None:
     di_binding = resolve_this_field_binding(names, obj, checker.source)
     if di_binding is not None:
         return ProjectCallable(*di_binding, method, instance=True)
-    return _resolve_ctor_member(names, obj, method)
+    return _resolve_ctor_member(names, obj, method) or _resolve_factory_member(
+        names, obj, method
+    )
 
 
 def _resolve_callee_target(checker, callee) -> ProjectCallable | None:
@@ -392,6 +470,8 @@ def _tainted_arguments(checker, args) -> dict[int, object]:
     for index, arg in enumerate(args):
         if arg.type == "spread_element":
             break
+        if checker.taint._request_object(arg) is not None:
+            continue
         if checker.taint.taint(arg, "raw") is not None:
             tainted[index] = arg
     return tainted
@@ -433,7 +513,8 @@ def check_project_helper_sink(checker, node, callee, args) -> None:
     summaries = checker.ctx.helper_sinks.summaries(
         checker.file_path, resolved, checker.helper_ancestry, handed
     )
-    for reach in _reached(checker, node, summaries, passed):
+    handed_req_indices = frozenset(index for index, _ in handed.requests)
+    for reach in _reached(checker, node, summaries, passed, handed_req_indices):
         item = reach.item
         place = f"{Path(item.helper_file).name}:{item.helper_name}()"
         message = (
@@ -448,7 +529,8 @@ def _check_local_helper(checker, node, local, passed, handed) -> None:
     summaries = checker.ctx.helper_sinks.local_summaries(
         checker.ctx, function, name, checker.helper_ancestry, handed
     )
-    for reach in _reached(checker, node, summaries, passed):
+    handed_req_indices = frozenset(index for index, _ in handed.requests)
+    for reach in _reached(checker, node, summaries, passed, handed_req_indices):
         message = (
             f"Request data reaches {reach.item.sink} through {name}(), "
             f"called on line {node.start_point[0] + 1}."
@@ -465,10 +547,12 @@ class _Reach:
     label: str
 
 
-def _reached(checker, node, summaries, passed):
+def _reached(checker, node, summaries, passed, handed_requests=frozenset()):
     for item in summaries:
         arg = passed.get(item.param_idx)
         if arg is None:
+            continue
+        if item.request_label is None and item.param_idx in handed_requests:
             continue
         reach = (
             _argument_reach(checker, node, item, arg)

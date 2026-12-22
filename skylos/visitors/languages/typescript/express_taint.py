@@ -45,6 +45,7 @@ from skylos.visitors.languages.typescript._helper_targets import runtime_invocat
 from skylos.visitors.languages.typescript.child_process_shell import ShellProcessCalls
 from skylos.visitors.languages.typescript.commonjs_exports import CommonJsExports
 from skylos.visitors.languages.typescript.execa_shell import ExecaShellCalls
+from skylos.visitors.languages.typescript.fetch_types import is_typeof_fetch_callee
 from skylos.visitors.languages.typescript.server_actions import server_action_spec
 from skylos.visitors.languages.typescript.js_module_names import JsModuleNames
 from skylos.visitors.languages.typescript.local_helpers import declared_value
@@ -361,9 +362,16 @@ _CONTEXT_TYPE_RE = re.compile(
 _NEXT_ROUTE_FILE_RE = re.compile(
     r"(?:^|/)app/(?:.+/)?route\.(?:[cm]?[jt]sx?)$", re.IGNORECASE
 )
+_NEXT_APP_PAGE_FILE_RE = re.compile(
+    r"(?:^|/)app/(?:.+/)?(?:page|layout)\.(?:[cm]?[jt]sx?)$", re.IGNORECASE
+)
 _NEXT_ROUTE_METHODS = frozenset(
     {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 )
+_NEXT_PAGE_METADATA_EXPORTS = frozenset({"generateMetadata", "generateViewport"})
+_NEXT_PAGE_FIELDS = frozenset({"params", "searchParams"})
+_HONO_REQ_FIELDS = frozenset({"path", "url", "routePath", "raw"})
+_GLOBAL_FETCH_HOSTS = frozenset({"globalThis", "window"})
 _REMIX_HANDLERS = frozenset({"loader", "action"})
 
 _STRING_METHODS = frozenset(
@@ -532,7 +540,11 @@ _GQL_SCHEMA_FACTORIES = frozenset(
 )
 _GQL_ROOT_KEYS = frozenset({"Query", "Mutation", "Subscription"})
 _WS_EVENT_FRAMEWORK = "websocket-event"
-_SOURCE_ONLY_FIELDS = {_WS_EVENT_FRAMEWORK: {"data"}, "trpc": {"input"}}
+_SOURCE_ONLY_FIELDS = {
+    _WS_EVENT_FRAMEWORK: {"data"},
+    "trpc": {"input"},
+    "next-page": _NEXT_PAGE_FIELDS,
+}
 _EXTRA_SOURCE_FIELDS = {
     "svelte-event": {"url", "params", "cookies", "request"},
     "fetch": _FETCH_FIELDS,
@@ -909,6 +921,7 @@ class _FileContext:
         self.mongo_sanitized = False
         self.nest = False
         self.next_route_file = bool(_NEXT_ROUTE_FILE_RE.search(self.file_path))
+        self.next_page_file = bool(_NEXT_APP_PAGE_FILE_RE.search(self.file_path))
         self.cp_names = _ChildProcessNames()
         self.function_nodes: list = []
         self.summary_memo: dict[tuple, str | None] = {}
@@ -948,6 +961,10 @@ class _FileContext:
     @cached_property
     def graphql_resolver_maps(self) -> set[int]:
         return _graphql_registrations(self)
+
+    @cached_property
+    def next_page_exported_locals(self) -> set[str]:
+        return _next_page_exported_locals(self.root, self.source)
 
     def _declare(self, name: str) -> None:
         self.declarations[name] = self.declarations.get(name, 0) + 1
@@ -1698,6 +1715,159 @@ def _next_route_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
     return spec
 
 
+_EXPORT_WRAPPER_TYPES = frozenset(
+    {
+        "parenthesized_expression",
+        "as_expression",
+        "satisfies_expression",
+        "type_assertion",
+    }
+)
+
+
+def _export_clause_wanted_locals(clause, source: bytes, wanted: set[str]) -> list[str]:
+    found: list[str] = []
+    for spec in clause.named_children:
+        if spec.type != "export_specifier":
+            continue
+        orig = spec.child_by_field_name("name")
+        alias = spec.child_by_field_name("alias") or orig
+        if orig is not None and alias is not None and _text(source, alias) in wanted:
+            found.append(_text(source, orig))
+    return found
+
+
+def _default_export_ident(stmt, source: bytes) -> str | None:
+    if not any(c.type == "default" for c in stmt.children):
+        return None
+    val = _unwrap(stmt.child_by_field_name("value"))
+    return _text(source, val) if val is not None and val.type == "identifier" else None
+
+
+def _next_page_exported_locals(root, source: bytes) -> set[str]:
+    names: set[str] = set()
+    wanted = {"default", *_NEXT_PAGE_METADATA_EXPORTS}
+    for stmt in root.named_children:
+        if stmt.type != "export_statement" or stmt.child_by_field_name("source") is not None:
+            continue
+        default_name = _default_export_ident(stmt, source)
+        if default_name is not None:
+            names.add(default_name)
+        clause = next((c for c in stmt.named_children if c.type == "export_clause"), None)
+        if clause is not None:
+            names.update(_export_clause_wanted_locals(clause, source, wanted))
+    return names
+
+
+def _is_top_level_function(root, func) -> bool:
+    cur = func.parent
+    while cur is not None and cur.type in _EXPORT_WRAPPER_TYPES:
+        cur = cur.parent
+    if cur is None:
+        return False
+    if cur.id == root.id:
+        return func.type in {"function_declaration", "generator_function_declaration"}
+    if cur.type == "variable_declarator":
+        decl = cur.parent
+        return (
+            decl is not None
+            and decl.type in {"lexical_declaration", "variable_declaration"}
+            and decl.parent is not None
+            and decl.parent.id == root.id
+        )
+    return False
+
+
+def _is_direct_default_export(root, func) -> bool:
+    cur = func.parent
+    while cur is not None and cur.type in _EXPORT_WRAPPER_TYPES:
+        cur = cur.parent
+    return (
+        cur is not None
+        and cur.type == "export_statement"
+        and cur.parent is not None
+        and cur.parent.id == root.id
+        and any(c.type == "default" for c in cur.children)
+    )
+
+
+def _is_next_page_entry(ctx: _FileContext, func) -> bool:
+    if _is_direct_default_export(ctx.root, func):
+        return True
+    name = _function_name(ctx.source, func)
+    if name in _NEXT_PAGE_METADATA_EXPORTS and _is_exported(func):
+        return True
+    return (
+        name is not None
+        and name in ctx.next_page_exported_locals
+        and _is_top_level_function(ctx.root, func)
+    )
+
+
+def _seed_next_page_pair(source: bytes, child, spec: _HandlerSpec) -> None:
+    key = child.child_by_field_name("key")
+    value = child.child_by_field_name("value")
+    field_name = _text(source, key).strip("'\"`") if key is not None else ""
+    if value is None or field_name not in _NEXT_PAGE_FIELDS:
+        return
+    for bound in _pattern_names(source, value):
+        spec.seeded[bound] = _Taint(_label(source, child, f"Next.js {field_name}"), TEXT)
+
+
+def _seed_next_page_entry(source: bytes, child, spec: _HandlerSpec) -> None:
+    if child.type == "shorthand_property_identifier_pattern":
+        field_name = _text(source, child)
+        if field_name in _NEXT_PAGE_FIELDS:
+            spec.seeded[field_name] = _Taint(_label(source, child, f"Next.js {field_name}"), TEXT)
+        return
+    if child.type == "object_assignment_pattern":
+        left = child.child_by_field_name("left")
+        if left is not None and _text(source, left) in _NEXT_PAGE_FIELDS:
+            field_name = _text(source, left)
+            spec.seeded[field_name] = _Taint(_label(source, left, f"Next.js {field_name}"), TEXT)
+        return
+    if child.type == "pair_pattern":
+        _seed_next_page_pair(source, child, spec)
+
+
+def _seed_next_page_object_pattern(source: bytes, pattern, spec: _HandlerSpec) -> None:
+    for child in pattern.named_children:
+        _seed_next_page_entry(source, child, spec)
+
+
+def _next_page_param_pattern(func):
+    params = _param_nodes(func)
+    if not params:
+        return None
+    pattern = _param_pattern(params[0])
+    if pattern is not None and pattern.type == "assignment_pattern":
+        return pattern.child_by_field_name("left")
+    return pattern
+
+
+def _next_page_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
+    if not ctx.next_page_file or func.type not in {
+        "function_declaration",
+        "arrow_function",
+        "function_expression",
+        "function",
+    }:
+        return None
+    if not _is_next_page_entry(ctx, func):
+        return None
+    pattern = _next_page_param_pattern(func)
+    if pattern is None:
+        return None
+    spec = _HandlerSpec(func=func, framework="next-page")
+    if pattern.type == "identifier":
+        spec.request_names[_text(ctx.source, pattern)] = "next-page"
+        return spec
+    if pattern.type == "object_pattern":
+        _seed_next_page_object_pattern(ctx.source, pattern, spec)
+        return spec if spec.seeded else None
+    return None
+
+
 def _remix_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
     name = _function_name(ctx.source, func)
     if name not in _REMIX_HANDLERS or not _is_exported(func):
@@ -2362,6 +2532,7 @@ def _handler_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
     for builder in (
         _nest_spec,
         _next_route_spec,
+        _next_page_spec,
         _sveltekit_astro_spec,
         _remix_spec,
         _trpc_spec,
@@ -2404,9 +2575,19 @@ def _express_source_shape(framework: str, field: str) -> str | None:
     return _EXPRESS_FIELDS.get(field)
 
 
+def _hono_source_shape(path) -> str | None:
+    if len(path) < 3 or path[1] != "req" or path[2] not in _HONO_REQ_FIELDS:
+        return None
+    if path[2] == "raw" and len(path) >= 4:
+        return TEXT if path[3] in _FETCH_FIELDS else None
+    return TEXT
+
+
 def _request_source_shape(framework: str, path) -> str | None:
     if framework == "koa":
         return _koa_source_shape(path)
+    if framework == "hono":
+        return _hono_source_shape(path)
     field = path[1]
     if framework in _SOURCE_ONLY_FIELDS:
         return TEXT if field in _SOURCE_ONLY_FIELDS[framework] else None
@@ -2589,6 +2770,18 @@ class _HandlerTaint:
             return _as_text(taint)
         return taint
 
+    def _destructured_request_field(self, event: _Event, name: str) -> _Taint | None:
+        framework = self._request_object(event.value)
+        if framework is None:
+            return None
+        bound = destructured_field(self.source, event.node, name)
+        if bound is None:
+            return None
+        shape = _request_source_shape(framework, ["_", bound])
+        if shape is None:
+            return None
+        return _Taint(_label(self.source, event.value, f"request data {bound}"), shape)
+
     def _identifier_taint(self, node, kind: str) -> _Taint | None:
         name = _text(self.source, node)
         if self._shadowed(node, name):
@@ -2599,7 +2792,9 @@ class _HandlerTaint:
             result = self.spec.seeded[name]
         for event in selected:
             taint = self._event_taint(event, kind)
-            if taint is not None and event.mode == "destructure":
+            if taint is None and event.mode == "destructure":
+                taint = self._destructured_request_field(event, name)
+            elif taint is not None and event.mode == "destructure":
                 bound = destructured_field(self.source, event.node, name)
                 part = _Taint(field_label(taint.label, bound), taint.shape)
                 taint = _upload_part(part, bound, kind)
@@ -2650,11 +2845,15 @@ class _HandlerTaint:
                 return _Taint(label, _FETCH_BODY_METHODS[method])
             return None
         if framework == "hono" and len(path) >= 2 and path[1] == "req":
-            shape = _HONO_REQ_METHODS.get(method)
-            if shape is not None:
-                if not args and method in {"query", "param", "header"}:
-                    return _Taint(label, OBJECT)
-                return _Taint(label, shape)
+            if len(path) == 3 and path[2] == "raw":
+                shape = _FETCH_BODY_METHODS.get(method)
+                return _Taint(label, shape) if shape is not None else None
+            if len(path) == 2:
+                shape = _HONO_REQ_METHODS.get(method)
+                if shape is not None:
+                    if not args and method in {"query", "param", "header"}:
+                        return _Taint(label, OBJECT)
+                    return _Taint(label, shape)
             return None
         if framework == "svelte-event" and len(path) >= 2:
             if path[1] == "request" and method in _FETCH_BODY_METHODS:
@@ -2694,6 +2893,8 @@ class _HandlerTaint:
             if source is not None:
                 return _upload_part(source, _member_name(self.source, node), kind)
             obj = node.child_by_field_name("object")
+            if self._request_object(obj) is not None:
+                return None
             inner = self.taint(obj, kind)
             if inner is None:
                 return None
@@ -2794,10 +2995,14 @@ class _HandlerTaint:
     def _is_self_url(self, node) -> bool:
         node = _unwrap(node)
         path = _member_path(self.source, node)
-        if not path or len(path) != 2:
+        if not path or len(path) < 2:
             return False
         framework = self.spec.request_names.get(path[0])
-        return framework is not None and path[1] in {"url", "nextUrl", "href", "origin"}
+        if framework is None:
+            return False
+        if len(path) == 2:
+            return path[1] in {"url", "nextUrl", "href", "origin"}
+        return framework == "hono" and path[1:] in (["req", "url"], ["req", "raw", "url"])
 
     def _hono_html_tag_taint(self, call_node, kind: str) -> _Taint | None:
         """Hono's `html` tagged template auto-escapes interpolations unless wrapped in `raw()`."""
@@ -3031,13 +3236,25 @@ class _HandlerTaint:
             return None
         return _Taint(first_label, shape)
 
+    def _hono_raw_request_object(self, node) -> str | None:
+        path = _member_path(self.source, node)
+        if path is None or len(path) != 3 or path[1:] != ["req", "raw"]:
+            return None
+        if self._shadowed(node, path[0]):
+            return None
+        return "fetch" if self.spec.request_names.get(path[0]) == "hono" else None
+
     def _request_object(self, node) -> str | None:
         """The framework of a request object that is passed on as a whole."""
         node = _unwrap(node)
-        if node is None or node.type != "identifier":
+        if node is None:
             return None
-        name = _text(self.source, node)
-        return None if self._shadowed(node, name) else self.spec.request_names.get(name)
+        if node.type == "identifier":
+            name = _text(self.source, node)
+            return None if self._shadowed(node, name) else self.spec.request_names.get(name)
+        if node.type == "member_expression":
+            return self._hono_raw_request_object(node)
+        return None
 
     def return_values(self) -> list:
         body = self.body
@@ -3605,7 +3822,15 @@ class _HandlerTaint:
             return True
         if leaf.type == "identifier" and depth < _MAX_LEAF_DEPTH:
             selected, _ = self._selected_events(subject, leaf)
-            values = [e.value for e in selected if e.value is not None]
+            values = [
+                e.value
+                for e in selected
+                if e.value is not None
+                and not (
+                    e.mode == "destructure"
+                    and self._destructured_request_field(e, subject) is not None
+                )
+            ]
             if values and all(
                 self._value_safe(
                     value, kind, sink, sink_expr, depth + 1, proof_only, outer=place
@@ -4834,6 +5059,8 @@ class _SinkChecker:
                 return "fetch()", args[0]
             if name in self.ctx.axios_instances:
                 return f"{name}()", self._config_url(args[0])
+            if is_typeof_fetch_callee(self.ctx, callee):
+                return f"{name}()", args[0]
             binding = self.ctx.named_import(callee)
             if binding is None:
                 return None
@@ -4856,6 +5083,17 @@ class _SinkChecker:
         if prop is None or obj is None:
             return None
         method = _text(self.source, prop)
+        if (
+            method == "fetch"
+            and obj.type == "identifier"
+            and _text(self.source, obj) in _GLOBAL_FETCH_HOSTS
+            and self.ctx.is_global(obj)
+        ):
+            return f"{_text(self.source, obj)}.fetch()", args[0]
+        if is_typeof_fetch_callee(self.ctx, callee):
+            path = _member_path(self.source, obj)
+            label = f"{'.'.join(path)}.{method}()" if path else f"{method}()"
+            return label, args[0]
         if method not in _HTTP_VERBS and method not in {"stream", "fetch"}:
             return None
         path = _member_path(self.source, obj)
@@ -5811,13 +6049,15 @@ def _scan(
     return findings, safe_lines
 
 
-def _has_request_source_hint(source: bytes) -> bool:
+def _has_request_source_hint(source: bytes, file_path: str = "") -> bool:
+    normalized = os.fspath(file_path).replace("\\", "/") if file_path else ""
     return bool(
         _SOURCE_HINT_RE.search(source)
         or b"use server" in source
         or (b"input" in source and _TRPC_HANDLER_HINT.search(source))
         or (b"message" in source and _WS_HANDLER_HINT.search(source))
         or _GQL_RESOLVER_HINT.search(source)
+        or (normalized and _NEXT_APP_PAGE_FILE_RE.search(normalized))
     )
 
 
@@ -5830,7 +6070,7 @@ def scan_request_taint(
         findings.extend(_check_tls_env(source, root_node, file_path))
     if not is_test_file and _REJECT_UNAUTHORIZED.encode() in source:
         findings.extend(_check_reject_unauthorized(source, root_node, file_path))
-    if _has_request_source_hint(source):
+    if _has_request_source_hint(source, file_path):
         taint_findings, safe_lines = _scan(root_node, source, file_path)
         if is_test_file or is_test_source_file(file_path):
             taint_findings = without_test_findings(taint_findings)

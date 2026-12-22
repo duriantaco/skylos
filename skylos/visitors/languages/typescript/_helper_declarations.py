@@ -7,17 +7,24 @@ from dataclasses import dataclass
 from ._helper_targets import export_alias, runtime_export
 from .commonjs_exports import WHOLE
 from .js_module_names import unwrap
-from .local_helpers import created_class
+from .local_helpers import (
+    created_class,
+    non_nullish_returns,
+    resolve_factory_method,
+    resolve_local_call_method,
+    resolve_object_method_binding,
+    unwrap_await,
+)
 from .member_lookup import (
     CALLED_TYPES,
     CLASS_TYPES,
     find_class_method,
-    find_object_method,
     node_text,
 )
 
 _DEFAULT_EXPORT = "default"
 _IDENT = "identifier"
+_MAX_FACTORY_DEPTH = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +33,7 @@ class ProjectCallable:
     exported: str
     method: str | None = None
     instance: bool = False
+    factory: bool = False
 
 
 def _var_decl_value(decl_node, source: bytes, export_name: str):
@@ -107,21 +115,88 @@ def _commonjs_decl_node(ctx, target: ProjectCallable):
     return (found.node if found is not None else None), target.method
 
 
-def resolve_callable(ctx, target: ProjectCallable):
+def _imported_factory_call(names, call_node) -> tuple[str, str] | None:
+    call = unwrap_await(call_node)
+    if call is None or call.type != "call_expression":
+        return None
+    callee = unwrap(call.child_by_field_name("function"))
+    if callee is None:
+        return None
+    if callee.type == _IDENT:
+        return names.import_binding(callee)
+    return names.invoked_member(callee)
+
+
+def _single_returned_imported_factory(names, fn_node) -> tuple[str, str] | None:
+    returns = non_nullish_returns(fn_node)
+    if len(returns) != 1:
+        return None
+    return _imported_factory_call(names, returns[0])
+
+
+def _resolve_imported_factory(ctx, imported: tuple[str, str], method: str, depth: int):
+    if depth >= _MAX_FACTORY_DEPTH or not ctx.file_path:
+        return None, None
+    next_target = ProjectCallable(*imported, method, factory=True)
+    return ctx.helper_sinks.resolve_target(ctx.file_path, next_target, depth + 1)
+
+
+def _resolve_factory_decl(ctx, decl, method: str | None, depth: int):
+    if method is None or decl.type not in CALLED_TYPES:
+        return None, None
+    local_hit = resolve_factory_method(ctx.module_names, decl, method)
+    if local_hit is not None:
+        return ctx, local_hit
+    imported = _single_returned_imported_factory(ctx.module_names, decl)
+    if imported is not None:
+        return _resolve_imported_factory(ctx, imported, method, depth)
+    return None, None
+
+
+def _resolve_decl_member(ctx, decl, target: ProjectCallable, depth: int):
+    source = ctx.source
+    made = created_class(ctx.module_names, decl)
+    if made is not None:
+        return ctx, find_class_method(made, target.method, source, instance=True)
+    if decl.type in CLASS_TYPES:
+        return ctx, find_class_method(
+            decl, target.method, source, instance=target.instance
+        )
+    if target.instance:
+        return None, None
+    if decl.type == "object":
+        return ctx, resolve_object_method_binding(ctx.module_names, decl, target.method)
+    unwrapped = unwrap_await(decl)
+    if unwrapped is not None and unwrapped.type == "call_expression":
+        local_hit = resolve_local_call_method(ctx.module_names, unwrapped, target.method)
+        if local_hit is not None:
+            return ctx, local_hit
+        imported = _imported_factory_call(ctx.module_names, unwrapped)
+        if imported is not None:
+            return _resolve_imported_factory(ctx, imported, target.method, depth)
+    return None, None
+
+
+def resolve_callable_with_ctx(ctx, target: ProjectCallable, depth: int = 0):
+    """Resolve ``target`` inside ``ctx``, following bounded factory hops."""
+    if depth >= _MAX_FACTORY_DEPTH:
+        return None, None
     source = ctx.source
     decl = unwrap(exported_declaration(ctx.root, source, target.exported))
     if decl is None:
         decl, method = _commonjs_decl_node(ctx, target)
-        target = ProjectCallable(target.module, target.exported, method, target.instance)
+        target = ProjectCallable(
+            target.module, target.exported, method, target.instance, target.factory
+        )
     if decl is None:
-        return None
-    made = None if target.method is None else created_class(ctx.module_names, decl)
-    if made is not None:
-        return find_class_method(made, target.method, source, instance=True)
+        return None, None
+    if target.factory:
+        return _resolve_factory_decl(ctx, decl, target.method, depth)
     if target.method is None:
-        return decl if decl.type in CALLED_TYPES else None
-    if decl.type in CLASS_TYPES:
-        return find_class_method(decl, target.method, source, instance=target.instance)
-    if decl.type == "object" and not target.instance:
-        return find_object_method(decl, target.method, source)
-    return None
+        return (ctx, decl) if decl.type in CALLED_TYPES else (None, None)
+    return _resolve_decl_member(ctx, decl, target, depth)
+
+
+def resolve_callable(ctx, target: ProjectCallable):
+    _target_ctx, fn = resolve_callable_with_ctx(ctx, target)
+    return fn

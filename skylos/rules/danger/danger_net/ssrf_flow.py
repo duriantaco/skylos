@@ -197,6 +197,12 @@ def _qualified_name_from_call(node):
 
 
 _HTTP_CLIENT_CONNECTIONS = frozenset({"HTTPConnection", "HTTPSConnection"})
+_HTTP_CLIENT_CONNECTION_QUALIFIED = frozenset(
+    {"http.client.HTTPConnection", "http.client.HTTPSConnection"}
+)
+_HTTP_METHOD_VERBS = frozenset(
+    {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT"}
+)
 
 
 def _request_url_argument(node: ast.Call, method: str) -> ast.AST | None:
@@ -204,11 +210,12 @@ def _request_url_argument(node: ast.Call, method: str) -> ast.AST | None:
 
     ``requests``, ``httpx``, ``aiohttp`` and ``urllib3`` all take the URL as
     the ``url`` keyword, as the first positional argument of a verb method
-    (``get(url)``) and as the second of ``request(method, url)``."""
+    (``get(url)``) and as the second of ``request(method, url)`` or
+    ``stream(method, url)``."""
     for keyword in node.keywords:
         if keyword.arg == "url":
             return keyword.value
-    if method == "request" and len(node.args) >= 2:
+    if method in {"request", "stream"} and len(node.args) >= 2:
         return node.args[1]
     if node.args:
         return node.args[0]
@@ -929,7 +936,17 @@ def _import_names_project_definition(
 
 class _SSRFFlowChecker(TaintVisitor):
     cfg_sink_mask = 8  # TAINT_SSRF
-    HTTP_METHODS = {"get", "post", "put", "delete", "head", "options", "request"}
+    HTTP_METHODS = {
+        "get",
+        "post",
+        "put",
+        "patch",
+        "delete",
+        "head",
+        "options",
+        "request",
+        "stream",
+    }
 
     def __init__(self, file_path, findings, sanitizers=None, tree=None):
         super().__init__(file_path, findings, sanitizers=sanitizers)
@@ -1125,11 +1142,24 @@ class _SSRFFlowChecker(TaintVisitor):
 
     @staticmethod
     def _urlopen_argument(node: ast.Call) -> ast.AST | None:
-        if node.args:
-            return node.args[0]
         for keyword in node.keywords:
             if keyword.arg == "url":
                 return keyword.value
+        if len(node.args) >= 2:
+            first = _constant_string(node.args[0])
+            if first is not None and first.strip().upper() in _HTTP_METHOD_VERBS:
+                return node.args[1]
+        if node.args:
+            return node.args[0]
+        return None
+
+    @staticmethod
+    def _http_connection_host_argument(node: ast.Call) -> ast.AST | None:
+        for keyword in node.keywords:
+            if keyword.arg == "host":
+                return keyword.value
+        if node.args:
+            return node.args[0]
         return None
 
     def _record_assignment(self, targets, value) -> None:
@@ -2682,6 +2712,38 @@ class _SSRFFlowChecker(TaintVisitor):
             }
         )
 
+    def _check_urlopen_call(self, node: ast.Call, qn: str | None) -> None:
+        if not qn or not (
+            qn.endswith((".urlopen", ".urlretrieve"))
+            or self.untrusted_sources.resolved_import(self._current_function(), qn)
+            in URLLIB_OPENERS
+        ):
+            return
+        raw_arg = self._urlopen_argument(node)
+        if raw_arg is None:
+            return
+        for url_arg in self._urlopen_url_candidates(raw_arg):
+            if _is_interpolated_string(url_arg) or _tainted_url_is_ssrf_relevant(
+                self, url_arg
+            ):
+                before = len(self.findings)
+                self._append_finding(node, url_arg, qn)
+                if len(self.findings) > before:
+                    break
+
+    def _check_http_connection_call(self, node: ast.Call, qn: str | None) -> None:
+        if not qn:
+            return
+        resolved = self.untrusted_sources.resolved_import(self._current_function(), qn)
+        if resolved not in _HTTP_CLIENT_CONNECTION_QUALIFIED:
+            return
+        host_arg = self._http_connection_host_argument(node)
+        if host_arg is not None and (
+            _is_interpolated_string(host_arg)
+            or _tainted_url_is_ssrf_relevant(self, host_arg)
+        ):
+            self._append_finding(node, host_arg, qn)
+
     def visit_Call(self, node):
         qn = _qualified_name_from_call(node)
         audit_urlopen(self, node)
@@ -2718,22 +2780,8 @@ class _SSRFFlowChecker(TaintVisitor):
                     ) or _tainted_url_is_ssrf_relevant(self, url_arg):
                         self._append_finding(node, url_arg, sink)
 
-        if qn and (
-            qn.endswith((".urlopen", ".urlretrieve"))
-            or self.untrusted_sources.resolved_import(self._current_function(), qn)
-            in URLLIB_OPENERS
-        ):
-            raw_arg = self._urlopen_argument(node)
-            if raw_arg is not None:
-                for url_arg in self._urlopen_url_candidates(raw_arg):
-                    if _is_interpolated_string(url_arg) or _tainted_url_is_ssrf_relevant(
-                        self, url_arg
-                    ):
-                        before = len(self.findings)
-                        self._append_finding(node, url_arg, qn)
-                        if len(self.findings) > before:
-                            break
-
+        self._check_urlopen_call(node, qn)
+        self._check_http_connection_call(node, qn)
         self.generic_visit(node)
 
 
