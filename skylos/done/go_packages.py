@@ -8,14 +8,14 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 
 from skylos.done.feature_removal import _is_test_path
-from skylos.done.go_inventory import (
+from skylos.done.go_inventory import is_skipped_path
+from skylos.done.go_stdlib_fields import FIELDLESS_STRUCTS
+from skylos.done.go_syntax import (
     _descendants,
     _parse,
     _string_value,
     _text,
-    is_skipped_path,
 )
-from skylos.done.go_stdlib_fields import FIELDLESS_STRUCTS
 
 _MODULE_LINE = re.compile(r'^\s*module\s+"?([^\s"]+)"?', re.MULTILINE)
 

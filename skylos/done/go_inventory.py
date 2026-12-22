@@ -28,19 +28,39 @@ calls in it can fail the test. Test names are unique per package and
 of its directory under the same name is the same test, edited or not
 (``follow_package_moves``).
 
-Not inventoried yet: subtests (``t.Run``), table-driven cases, conditional
-skips, build constraints, testify suites.
+Each test also records its subtests (``t.Run`` with the function written in
+place) and the rows of the literal tables it ranges over, which
+``go_cases.py`` compares.
+
+Not inventoried yet: conditional skips, build constraints, testify suites.
 """
 
 from __future__ import annotations
 
-import functools
-import hashlib
 import posixpath
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 
+from skylos.done.go_subtests import _SKIP_METHODS, GoSubtest, _skip_markers, _subtests
+from skylos.done.go_syntax import (
+    _STRING_NODES,
+    _arguments,
+    _body_tokens,
+    _descendants,
+    _digest,
+    _literals,
+    _method_on,
+    _param_name,
+    _parameters,
+    _parse,
+    _pointer_type_name,
+    _range_source,
+    _single_pointer_param,
+    _string_value,
+    _text,
+    _type_name,
+)
 from skylos.done.inventory import TestItem
 
 # Folders whose test files are not this project's own tests: the go tool's
@@ -48,8 +68,6 @@ from skylos.done.inventory import TestItem
 _SKIPPED_DIRS = frozenset({"vendor", "testdata", "node_modules", "third_party"})
 # Calls on a testing parameter that mark the test failed.
 _FAIL_METHODS = frozenset({"Error", "Errorf", "Fatal", "Fatalf", "Fail", "FailNow"})
-# Calls on a testing parameter that skip the rest of the test.
-_SKIP_METHODS = frozenset({"Skip", "Skipf", "SkipNow"})
 # Calls on a testing parameter that neither fail the test nor hand it to
 # code that could.
 _NEUTRAL_METHODS = frozenset(
@@ -79,11 +97,26 @@ _TESTIFY_PACKAGES = {
     "github.com/stretchr/testify/require": "require",
 }
 _OUTPUT_COMMENT = re.compile(r"(?i)^\s*(?:unordered )?output:")
-_STRING_NODES = frozenset({"interpreted_string_literal", "raw_string_literal"})
+_MAX_LABEL = 40  # characters of a table row's name in a report
+
+
+@dataclass(frozen=True)
+class GoRow:
+    """One row of a literal table that a test ranges over."""
+
+    label: str
+    line: int
+    body_hash: str
+    checked: bool = True  # the loop over its table holds a check
 
 
 @dataclass(frozen=True)
 class GoTestItem(TestItem):
+    subtests: tuple[GoSubtest, ...] = field(default=(), compare=False, repr=False)
+    rows: tuple[GoRow, ...] = field(default=(), compare=False, repr=False)
+    # Loops with checks in them that range over anything but a literal table.
+    computed_loops: int = field(default=0, compare=False)
+
     def marker_key(self, marker: str) -> str:
         # Skip, Skipf and SkipNow all skip the test regardless of the parameter name.
         return "skip"
@@ -140,39 +173,37 @@ def follow_package_moves(
     return tuple(moved)
 
 
-def collect_go_tests(path: str, source: str | None) -> GoTestFile:
-    """Tests in one Go test file (empty when it is not one)."""
+def collect_go_tests(
+    path: str, source: str | None, *, with_cases: bool = True
+) -> GoTestFile:
+    """Tests in one Go test file (empty when it is not one). ``with_cases``:
+    record the subtests and table rows of each test."""
     if source is None or not is_go_test_file(path):
         return GoTestFile()
     root = _parse(source)
     if root is None or root.has_error:
         return GoTestFile(clean=False)
     testify = _testify_names(root)
+    tables = _literals(root.named_children) if with_cases else None
     tests = []
     for node in root.named_children:
         if node.type != "function_declaration":
             continue
-        item = _test_item(path, node, testify)
+        item = _test_item(path, node, testify, tables)
         if item is not None:
             tests.append(item)
     return GoTestFile(tests=tuple(tests))
 
 
-def _test_item(path: str, node, testify: frozenset[str]) -> TestItem | None:
+def _test_item(
+    path: str, node, testify: frozenset[str], tables: dict[str, object] | None
+) -> TestItem | None:
     name = _text(node.child_by_field_name("name"))
     body = node.child_by_field_name("body")
     if body is None or node.child_by_field_name("result") is not None:
         return None
     params = _parameters(node)
-    if _is_test(name, "Test"):
-        runs = _single_pointer_param(params, "T")
-    elif _is_test(name, "Fuzz"):
-        runs = _single_pointer_param(params, "F")
-    elif _is_test(name, "Example"):
-        runs = not params and _has_output_comment(body)
-    else:
-        runs = False
-    if not runs:
+    if not _runs(name, params, body):
         return None
     tokens = _body_tokens(body)
     dump = " ".join(tokens)
@@ -181,17 +212,83 @@ def _test_item(path: str, node, testify: frozenset[str]) -> TestItem | None:
         assertions = _assertion_count(body, receiver, testify)
     else:
         assertions = 1  # an example checks its printed output
+    skips = _skip_markers(body, receiver)
+    subtests, rows, computed_loops = [], [], 0
+    if tables is not None:
+        subtests = _subtests(body, receiver, skips)
+        rows, computed_loops = _table_rows(body, receiver, testify, tables)
     return GoTestItem(
         path=path,
         classes=(),
         name=name,
         line=node.start_point[0] + 1,
-        body_hash=hashlib.sha256(dump.encode("utf-8", "surrogatepass")).hexdigest(),
+        body_hash=_digest(dump),
         body_dump=dump,
-        markers=frozenset(_skip_markers(body, receiver)),
+        markers=frozenset(skips.values()),
         end_line=node.end_point[0] + 1,
         assertions=assertions,
+        subtests=tuple(subtests),
+        rows=tuple(rows),
+        computed_loops=computed_loops,
     )
+
+
+def _table_rows(
+    body, receiver: str | None, testify: frozenset[str], tables: dict[str, object]
+) -> tuple[list[GoRow], int]:
+    """Rows of the literal tables the test ranges over, and the number of
+    loops with a check over anything else."""
+    rows: list[GoRow] = []
+    computed = 0
+    if receiver is None or b"range" not in body.text:
+        return rows, computed
+    bindings = tables | _literals([body])
+    testing = {receiver, *_testing_names(body)}
+    for loop in _descendants(body):
+        table = _range_source(loop)
+        if table is None:
+            continue
+        block = loop.child_by_field_name("body")
+        checked = any(_assertion_count(block, name, testify) for name in testing)
+        if table.type == "identifier":
+            table = bindings.get(_text(table))
+        if table is None or table.type != "composite_literal":
+            computed += checked
+            continue
+        rows += [_row(n, checked) for n in _elements(table)]
+    return rows, computed
+
+
+def _elements(table) -> list:
+    return [
+        node
+        for node in table.child_by_field_name("body").named_children
+        if node.type in {"literal_element", "keyed_element"}
+    ]
+
+
+def _row(node, checked: bool) -> GoRow:
+    """Named after its first string, which is its name in most tables, or
+    shown as it is written."""
+    strings = (n for n in _descendants(node) if n.type in _STRING_NODES)
+    string = next((text for n in strings if (text := _string_value(n).strip())), None)
+    label = " ".join((string or _text(node)).split())
+    if len(label) > _MAX_LABEL:
+        label = f"{label[:_MAX_LABEL]}..."
+    return GoRow(
+        label=f'"{label}"' if string else label,
+        line=node.start_point[0] + 1,
+        body_hash=_digest(" ".join(_body_tokens(node))),
+        checked=checked,
+    )
+
+
+def _runs(name: str, params: list, body) -> bool:
+    if _is_test(name, "Test"):
+        return _single_pointer_param(params, "T")
+    if _is_test(name, "Fuzz"):
+        return _single_pointer_param(params, "F")
+    return _is_test(name, "Example") and not params and _has_output_comment(body)
 
 
 def _is_test(name: str, prefix: str) -> bool:
@@ -201,51 +298,6 @@ def _is_test(name: str, prefix: str) -> bool:
         return False
     rest = name[len(prefix) :]
     return not rest or not rest[0].islower()
-
-
-def _parameters(function) -> list:
-    params = function.child_by_field_name("parameters")
-    if params is None:
-        return []
-    return [
-        child
-        for child in params.named_children
-        if child.type in {"parameter_declaration", "variadic_parameter_declaration"}
-    ]
-
-
-def _single_pointer_param(params: list, type_name: str) -> bool:
-    """One parameter of type ``*T`` or ``*pkg.T`` (``cmd/go`` does not
-    resolve how ``testing`` was imported either)."""
-    if len(params) != 1 or params[0].type != "parameter_declaration":
-        return False
-    if len(params[0].children_by_field_name("name")) > 1:
-        return False
-    return _pointer_type_name(params[0].child_by_field_name("type")) == type_name
-
-
-def _pointer_type_name(node) -> str | None:
-    if node is None or node.type != "pointer_type" or not node.named_children:
-        return None
-    return _type_name(node.named_children[0])
-
-
-def _type_name(node) -> str | None:
-    if node is None:
-        return None
-    if node.type == "type_identifier":
-        return _text(node)
-    if node.type == "qualified_type":
-        return _text(node.child_by_field_name("name"))
-    return None
-
-
-def _param_name(param) -> str | None:
-    names = param.children_by_field_name("name")
-    if len(names) != 1:
-        return None
-    name = _text(names[0])
-    return None if name == "_" else name
 
 
 def _has_output_comment(body) -> bool:
@@ -279,49 +331,6 @@ def _comment_text(comment) -> str:
     if text.startswith("/*") and text.endswith("*/"):
         return text[2:-2]
     return text
-
-
-def _statements(body) -> list:
-    """The statements directly in a block (newer grammars wrap them in a
-    ``statement_list``)."""
-    statements = []
-    for child in body.named_children:
-        if child.type == "statement_list":
-            statements.extend(c for c in child.named_children if c.type != "comment")
-        elif child.type != "comment":
-            statements.append(child)
-    return statements
-
-
-def _skip_markers(body, receiver: str | None) -> set[str]:
-    """Skip calls on the test's own parameter that run whatever happens:
-    statements of the body itself, not under a condition, loop or closure."""
-    if receiver is None:
-        return set()
-    markers = set()
-    for statement in _statements(body):
-        if statement.type != "expression_statement" or not statement.named_children:
-            continue
-        call = statement.named_children[0]
-        method = _method_on(call, {receiver})
-        if method in _SKIP_METHODS:
-            markers.add(f"{receiver}.{method}()")
-    return markers
-
-
-def _method_on(call, receivers: set[str] | frozenset[str]) -> str | None:
-    """``m`` for a call ``x.m(...)`` where ``x`` is one of ``receivers``."""
-    if call.type != "call_expression":
-        return None
-    function = call.child_by_field_name("function")
-    if function is None or function.type != "selector_expression":
-        return None
-    operand = function.child_by_field_name("operand")
-    if operand is None or operand.type != "identifier":
-        return None
-    if _text(operand) not in receivers:
-        return None
-    return _text(function.child_by_field_name("field"))
 
 
 def _testify_binding(node, names: set[str]) -> None:
@@ -430,13 +439,6 @@ def _testing_names(body) -> set[str]:
     return names
 
 
-def _arguments(call) -> list:
-    arguments = call.child_by_field_name("arguments")
-    if arguments is None:
-        return []
-    return [child for child in arguments.named_children if child.type != "comment"]
-
-
 def _testify_names(root) -> frozenset[str]:
     """Names the file gives testify's ``assert`` and ``require`` packages."""
     names = set()
@@ -452,59 +454,3 @@ def _testify_names(root) -> frozenset[str]:
         if name not in {"_", "."}:
             names.add(name)
     return frozenset(names)
-
-
-def _body_tokens(body) -> list[str]:
-    """Tokens of a function body without comments; a string literal is one
-    token."""
-    tokens: list[str] = []
-    stack = [body]
-    while stack:
-        node = stack.pop()
-        if node.type == "comment":
-            continue
-        if node.type in _STRING_NODES or node.child_count == 0:
-            text = _text(node)
-            if text and text != "\n":
-                tokens.append(text)
-            continue
-        stack.extend(reversed(node.children))
-    return tokens
-
-
-def _descendants(node):
-    stack = [node]
-    while stack:
-        current = stack.pop()
-        yield current
-        stack.extend(reversed(current.children))
-
-
-def _string_value(node) -> str:
-    text = _text(node)
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "`"}:
-        return text[1:-1]
-    return text
-
-
-def _text(node) -> str:
-    return node.text.decode("utf-8", errors="replace") if node is not None else ""
-
-
-def _parse(source: str):
-    """Root node of a Go file, or None when the grammar is unavailable."""
-    parser = _parser()
-    if parser is None:
-        return None
-    return parser.parse(source.encode("utf-8", errors="surrogatepass")).root_node
-
-
-@functools.cache
-def _parser():
-    try:
-        from tree_sitter import Parser
-
-        from skylos.visitors.languages.go.quality import GO_LANG
-    except ImportError:  # pragma: no cover - tree-sitter is a core dependency
-        return None
-    return Parser(GO_LANG) if GO_LANG is not None else None

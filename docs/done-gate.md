@@ -248,15 +248,34 @@ name is unique there on both sides.
   (SKY-A110). The count includes calls such as `t.Fatal`, Testify assertions
   and calls to helpers that receive the test parameter.
 - A new unconditional call to `Skip`, `Skipf` or `SkipNow` on the parameter
-  of an existing test or fuzz test blocks by default (SKY-A111).
+  of an existing test, fuzz test or subtest blocks by default (SKY-A111).
+  This includes the subtest that a loop runs for each row of a table.
+- A test that is still there but has fewer cases is advice (SKY-A110). Cases
+  are subtests written in place (`t.Run("empty", func(t *testing.T) {...})`)
+  and rows of a literal table that the test loops over. Commenting a row out
+  counts as removing it.
 
 If Skylos cannot read or parse either version of a file, it leaves both
 versions out of the comparison. It skips the Go inventory if either side
 has more than 10,000 Go test files. The static check does not track
-individual subtests, table cases, conditional skips, build constraints or
-Testify suites. When configured, the separate tests check still compares
-JUnit results for edited or deleted Go test files, even if the static
-check already read them.
+conditional skips, build constraints or Testify suites. When configured, the
+separate tests check still compares JUnit results for edited or deleted Go
+test files, even if the static check already read them.
+
+**Skipped subtests.** Skylos matches subtests within their parent. For
+repeated names it pairs unchanged bodies first. For computed names it uses
+the name expression and the inputs of enclosing `range` loops. If the number
+of matching calls changes, Skylos leaves that group out of the skip check.
+A parent skip only covers calls that follow it. When the parent starts
+running again, a skip on a previously unreachable child does not count as new.
+
+**Fewer cases.** Skylos counts the cases that are gone and subtracts the new
+ones, so a renamed or edited case is not reported. If only the total is
+clear, the advice gives the count without naming cases. It leaves out a case
+that another test gained, and a subtest whose assertions now stand in the
+test itself. It reports nothing when it cannot count: the test now loops over
+something that is not a literal table in the same file, or the whole test was
+rewritten (which is advice of its own).
 
 **Feature removal.** Skylos checks what the deleted test used. It also
 follows deleted helpers, including the methods the test selected on a

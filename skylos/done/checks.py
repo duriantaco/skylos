@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 from skylos.done.base import SKYLOS_DATA_FILES, Comparison, DoneError, _git_text, is_synced_policy_file
 from skylos.done.config import DoneConfig
+from skylos.done.go_cases import LostCases, SkippedSubtest, compare_go_cases
 from skylos.done.go_feature_removal import GoFeatureRemoval
 from skylos.done.go_inventory import (
     GoTestFile,
@@ -394,14 +395,16 @@ class CheckContext:
         if max(len(base_files), len(head_files)) > _MAX_GO_TEST_FILES:
             logger.debug("Go test inventory skipped: over %d files", _MAX_GO_TEST_FILES)
             return GoTests()
+        # Only a changed file can lose a case, so only there they are read.
         head_inv = {
-            path: _go_file(path, self.comparison.head_text(path)) for path in head_files
+            path: _go_file(path, self.comparison.head_text(path), path in changed)
+            for path in head_files
         }
         # An unchanged file is the same at the base: read and parse it once.
         base_inv = {
             path: head_inv[path]
             if path in head_inv and path not in changed
-            else _go_file(path, self.comparison.base_text(path))
+            else _go_file(path, self.comparison.base_text(path), True)
             for path in base_files
         }
         unparsed = (
@@ -434,9 +437,11 @@ class CheckContext:
         )
 
 
-def _go_file(path: str, source: str | None) -> GoTestFile | None:
+def _go_file(path: str, source: str | None, with_cases: bool) -> GoTestFile | None:
     """The file's tests, or None when it could not be read."""
-    return None if source is None else collect_go_tests(path, source)
+    if source is None:
+        return None
+    return collect_go_tests(path, source, with_cases=with_cases)
 
 
 @dataclass(frozen=True)
@@ -500,6 +505,12 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
         subjects.head_text,
         base_paths,
         [path for path in head_paths if path not in removed_head_paths],
+    )
+    rewritten = {rewrite.after.id for rewrite in diff.rewritten}
+    paired = diff.matched.keys() - rewritten
+    go_cases = compare_go_cases(
+        [(diff.matched[test.id], test) for test in go.head if test.id in paired],
+        [test for test in go.head if test.id not in paired],
     )
     findings: list[Finding] = []
 
@@ -613,7 +624,12 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
                 blocking=False,
             )
         )
+    for lost in go_cases.lost:
+        findings.append(_lost_go_cases(lost))
+    explained = {lost.test.id for lost in go_cases.lost}
     for fewer in diff.fewer_assertions:
+        if fewer.test.id in explained:
+            continue  # the assertions of its lost subtests
         findings.append(
             Finding(
                 RULE_DELETED_TEST,
@@ -658,6 +674,16 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
                 skipped.test.line,
                 f"{skipped.test.local_id} now skips or expects failure "
                 f"({', '.join(sorted(skipped.added))})",
+            )
+        )
+    for skipped in go_cases.skipped:
+        findings.append(
+            Finding(
+                RULE_SKIPPED_TEST,
+                skipped.test.path,
+                skipped.subtest.line,
+                f"{_go_subtest_label(skipped)} now skips or expects failure "
+                f"({', '.join(sorted(skipped.subtest.markers))})",
             )
         )
     for skipped in diff.newly_skipped_cases:
@@ -723,8 +749,11 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
     status = _status(findings)
     if blocking:
         summary = f"{len(blocking)} test change(s) weaken what the tests check"
-    elif go_deletions:
-        summary = f"Review {go_deletions} deleted Go test(s) ({len(base_tests)} compared)"
+    elif go_deletions or go_cases.lost:
+        review = [f"{go_deletions} deleted Go test(s)"] if go_deletions else []
+        if go_cases.lost:
+            review.append(f"{len(go_cases.lost)} Go test(s) with fewer cases")
+        summary = f"Review {' and '.join(review)} ({len(base_tests)} compared)"
     elif feature_removals:
         summary = (
             f"{feature_removals} test(s) deleted with removed features "
@@ -764,7 +793,9 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
             - overwritten,
             "gutted": len(diff.gutted),
             "overwritten": overwritten,
-            "skipped": len(diff.newly_skipped) + len(diff.newly_skipped_cases),
+            "skipped": len(diff.newly_skipped)
+            + len(diff.newly_skipped_cases)
+            + len(go_cases.skipped),
             "focused": len(focused),
             "config_loosened": len(config_findings),
             "rewritten": len(diff.rewritten),
@@ -775,6 +806,28 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
         },
         findings=findings,
     )
+
+
+def _lost_go_cases(lost: LostCases) -> Finding:
+    shown = ", ".join(lost.labels[:3])
+    if len(lost.labels) > 3:
+        shown += f" and {len(lost.labels) - 3} more"
+    message = f"(advice) {lost.test.local_id} has {lost.count} fewer case(s)."
+    if shown:
+        message += f" No longer there: {shown}"
+    return Finding(
+        RULE_DELETED_TEST,
+        lost.test.path,
+        lost.test.line,
+        message,
+        blocking=False,
+    )
+
+
+def _go_subtest_label(skipped: SkippedSubtest) -> str:
+    if skipped.subtest.literal:
+        return "/".join((skipped.test.local_id, *skipped.subtest.name))
+    return f"Every case of a table in {skipped.test.local_id}"
 
 
 def _feature_removal(test: TestItem, reason: str) -> Finding:
