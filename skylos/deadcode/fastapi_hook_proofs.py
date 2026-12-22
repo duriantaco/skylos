@@ -25,6 +25,9 @@ def _keyword(call, name):
 
 
 def _argument(call, index, name):
+    if not isinstance(call, ast.Call):
+        # ``@hub.middleware`` without parentheses passes no arguments.
+        return None
     keyword = _keyword(call, name)
     if keyword is not None:
         return keyword
