@@ -5,6 +5,7 @@
 ### Features
 
 * **done:** `skylos done` now checks top-level Go tests, fuzz tests and runnable examples in `*_test.go` files. It reports deleted Go tests as advice. An existing test that loses all countable assertions (SKY-A110) or gains an unconditional skip (SKY-A111) blocks by default. The separate JUnit comparison still checks for tests that stopped running.
+* **done:** `skylos done` now recognizes when a Go test was deleted together with the code it tested. It names the function, type, method or field that the change removed, and leaves the test out of the count of deleted Go tests to review.
 
 ### Bug Fixes
 

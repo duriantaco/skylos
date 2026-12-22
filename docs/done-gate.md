@@ -240,8 +240,10 @@ It also checks `ExampleXxx()` functions with an `// Output:` or
 can follow a test moved to another file in the same directory if its
 name is unique there on both sides.
 
-- A deleted Go test is advice (SKY-A110). Skylos cannot yet tell whether
-  the change also removed the feature.
+- A deleted Go test is advice (SKY-A110). When the change also removed what
+  it tested, the advice says so (see below) and the summary does not count
+  it among the deleted tests to review. If that explains every deletion,
+  the summary reports how many tests went away with their features.
 - An existing test that loses all countable assertions blocks by default
   (SKY-A110). The count includes calls such as `t.Fatal`, Testify assertions
   and calls to helpers that receive the test parameter.
@@ -255,6 +257,29 @@ individual subtests, table cases, conditional skips, build constraints or
 Testify suites. When configured, the separate tests check still compares
 JUnit results for edited or deleted Go test files, even if the static
 check already read them.
+
+**Feature removal.** Skylos checks what the deleted test used. It also
+follows deleted helpers, including the methods the test selected on a
+helper type. Any of these can explain a deletion.
+
+- A function, type, constant or variable that its package no longer
+  declares. Skylos resolves `pkg.Name` through the test file's imports
+  and the repository's `go.mod` files.
+- A method or field such as `cart.Total()`. Skylos follows the declaration
+  visible at that point in the test. A variable in a nested block can
+  hide another variable with the same name. Every possible type that
+  provided the member must have lost it.
+- Text of 12 or more characters in a string literal, under the same rule
+  as for Python and JS/TS.
+
+Code that was renamed, moved to another type or package, or exported or
+hidden is still there, so its deleted test stays on the list to review. The
+same goes for a name that another file of the package still declares (for
+example under another build constraint), a file that does not parse and still
+mentions the name, and a method or field that an embedded type from another
+package could provide. Skylos uses the Go standard library's published API
+to identify structs with no exported fields. A changed function signature
+does not by itself explain a deletion.
 
 ## JavaScript and TypeScript tests
 

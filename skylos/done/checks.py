@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 from skylos.done.base import SKYLOS_DATA_FILES, Comparison, DoneError, _git_text, is_synced_policy_file
 from skylos.done.config import DoneConfig
+from skylos.done.go_feature_removal import GoFeatureRemoval
 from skylos.done.go_inventory import (
     GoTestFile,
     GoTestItem,
@@ -479,6 +480,7 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
     diff = compare_inventories(base_tests, head_tests, renamed)
     removed_modules = _removed_modules(comparison)
     subjects = SubjectRemoval(comparison)
+    base_paths, head_paths, removed_head_paths = ctx._repository_paths()
     removal = FeatureRemoval(
         subjects.base_text,
         subjects.head_text,
@@ -489,15 +491,28 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
             and item.base_path
             and item.base_path not in ctx._js_located
         },
-        ctx._repository_paths()[0],
+        base_paths,
         unused=subjects.stopped_using,
+    )
+    go_removal = GoFeatureRemoval(
+        comparison.changed,
+        subjects.base_text,
+        subjects.head_text,
+        base_paths,
+        [path for path in head_paths if path not in removed_head_paths],
     )
     findings: list[Finding] = []
 
     go_deletions = 0
+    feature_removals = 0
     for deleted in diff.deleted:
         test = deleted.test
         if isinstance(test, GoTestItem):
+            reason = go_removal.reason(test) or subjects.reason(test)
+            if reason:
+                feature_removals += 1
+                findings.append(_feature_removal(test, reason))
+                continue
             go_deletions += 1
             findings.append(
                 Finding(
@@ -520,16 +535,8 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
             reason = None
         reason = reason or subjects.reason(test)
         if reason:
-            findings.append(
-                Finding(
-                    RULE_DELETED_TEST,
-                    test.path,
-                    test.line,
-                    f"(advice) {test.local_id} was deleted together with the code "
-                    f"it tests (feature removal: {reason})",
-                    blocking=False,
-                )
-            )
+            feature_removals += 1
+            findings.append(_feature_removal(test, reason))
             continue
         findings.append(
             Finding(
@@ -718,6 +725,11 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
         summary = f"{len(blocking)} test change(s) weaken what the tests check"
     elif go_deletions:
         summary = f"Review {go_deletions} deleted Go test(s) ({len(base_tests)} compared)"
+    elif feature_removals:
+        summary = (
+            f"{feature_removals} test(s) deleted with removed features "
+            f"({len(base_tests)} compared)"
+        )
     else:
         summary = f"No tests deleted, skipped or loosened ({len(base_tests)} compared)"
     # Rust, Java...: no inventory, so their test changes went unchecked.
@@ -762,6 +774,17 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
             **extra,
         },
         findings=findings,
+    )
+
+
+def _feature_removal(test: TestItem, reason: str) -> Finding:
+    return Finding(
+        RULE_DELETED_TEST,
+        test.path,
+        test.line,
+        f"(advice) {test.local_id} was deleted together with the code it tests "
+        f"(feature removal: {reason})",
+        blocking=False,
     )
 
 

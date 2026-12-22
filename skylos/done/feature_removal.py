@@ -7,7 +7,8 @@ export, a deleted route) is read elsewhere; this module reads the rest:
 * (Python) a function, method or class the test uses that the change
   removed from non-test code and that nothing at head defines or names, and
   that was not renamed (a similar definition added under another name);
-  JavaScript names are resolved through imports in ``js_inventory``; or
+  JavaScript names are resolved through imports in ``js_inventory`` and Go
+  names through packages in ``go_feature_removal``; or
 * text the test asserts (UI copy, an error code, a prompt section) that the
   change deleted from non-test code and that no non-test file at head still
   contains, where the line holding it was removed rather than reworded.
@@ -26,6 +27,7 @@ from collections import Counter
 from pathlib import PurePosixPath
 
 from skylos.done.base import _GIT_TIMEOUT_SECONDS, Comparison, _command
+from skylos.done.go_inventory import GoTestItem
 from skylos.done.inventory import RewrittenTest, TestItem, _dump_tokens, _tokens
 from skylos.done.js_inventory import (
     JS_SUFFIXES,
@@ -49,6 +51,8 @@ TITLE_OVERLAP = 0.5
 _MAX_LITERALS = 30
 _MAX_GREPS = 40
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_$][\w$]*$")
+# A rune such as '"' is matched first, so its quote opens no string.
+_GO_LITERAL = re.compile(r"""'(?:[^'\\]|\\.)+'|"((?:[^"\\]|\\.)*)"|`([^`]*)`""")
 _DOC_SUFFIXES = (".md", ".mdx", ".rst", ".txt", ".adoc")
 _JS_DEFINITION_FIELDS = {
     "function_declaration": "name",
@@ -96,7 +100,8 @@ _COMMON_WORDS = frozenset(
 def _is_test_path(path: str) -> bool:
     from skylos.done.answer_sites import _is_test_code
 
-    return _is_test_code(path, set())
+    # Only ``go test`` compiles a _test.go file.
+    return path.endswith("_test.go") or _is_test_code(path, set())
 
 
 def _is_source(path: str) -> bool:
@@ -170,6 +175,9 @@ class SubjectRemoval:
             # Names are resolved through imports in js_inventory (exports and
             # members of imported objects); only asserted text is read here.
             return set(), _unique(self._js_literals(test))
+        if isinstance(test, GoTestItem):
+            # Names are resolved through packages in go_feature_removal.
+            return set(), _unique(_go_literals(test))
         function = self._python_function(test)
         if function is None:
             return set(), []
@@ -346,15 +354,7 @@ class SubjectRemoval:
         body = self._base_bodies.get(name)
         if not body or len(body) < 8:
             return False
-        for tokens in self._added().values():
-            matcher = difflib.SequenceMatcher(None, body, tokens, autojunk=False)
-            if (
-                matcher.real_quick_ratio() >= RENAME_SIMILARITY
-                and matcher.quick_ratio() >= RENAME_SIMILARITY
-                and matcher.ratio() >= RENAME_SIMILARITY
-            ):
-                return True
-        return False
+        return any(similar_bodies(body, tokens) for tokens in self._added().values())
 
     # -- removed text ---------------------------------------------------------
 
@@ -573,10 +573,33 @@ def _distinctive(word: str) -> bool:
     )
 
 
+def similar_bodies(first: list[str], second: list[str]) -> bool:
+    """Similar enough that one is the other renamed or moved."""
+    total = len(first) + len(second)
+    if not total or 2 * min(len(first), len(second)) / total < RENAME_SIMILARITY:
+        return False
+    matcher = difflib.SequenceMatcher(None, first, second, autojunk=False)
+    return (
+        matcher.quick_ratio() >= RENAME_SIMILARITY
+        and matcher.ratio() >= RENAME_SIMILARITY
+    )
+
+
 def _tokens_of_js(test: JsTestItem) -> list[str]:
     """JS bodies are stored as space-joined tokens; a string token keeps its
     quotes and may hold spaces."""
     return re.findall(r'"(?:[^"\\]|\\.)*"|\S+', test.body_dump)
+
+
+def _go_literals(test: GoTestItem) -> list[str]:
+    """String literals in a Go test's body, as the source spells them (at
+    least ``MIN_LITERAL`` characters)."""
+    found = _GO_LITERAL.findall(test.body_dump)
+    return [
+        text.strip()
+        for double, raw in found
+        if len((text := double or raw).strip()) >= MIN_LITERAL
+    ]
 
 
 def _unique(values: list[str]) -> list[str]:
