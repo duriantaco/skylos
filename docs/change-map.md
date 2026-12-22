@@ -174,12 +174,12 @@ For JSON, run `skylos done map --format json` separately.
 
 ## On the pull request
 
-The workflow from `skylos cicd init` saves the map as JSON in the Skylos Done
-job and hands it to the Skylos PR summary job, which puts the **Read first**
-entries (`file:line · symbol · why`) and one line of counts (more to read,
-proven unchanged, files not mapped) into the one Skylos comment on the pull
-request, and lists the files it could not map under **Not checked by tests**.
-The full map stays in the Done job's step summary, linked from the comment.
+The workflow from `skylos cicd init` saves the map in the Skylos Done job.
+The PR comment shows up to three **Read first** entries as
+`file:line · symbol · why`. It omits the section when the map has no entries
+to prioritize. The full map in the Done job summary lists files it could
+not map or parse. Only test evidence can put a line under **Not checked by
+tests**.
 
 ## Not yet
 

@@ -14,6 +14,7 @@ def test_risk_passport_passes_without_findings_or_ai_provenance():
 
     assert passport["recommendation"] == "PASS"
     assert passport["provenance_confidence"] == "unavailable"
+    assert format_risk_passport_markdown(passport) == []
 
 
 def test_risk_passport_blocks_ai_authored_high_security_finding():
@@ -83,6 +84,7 @@ def test_risk_passport_warns_for_high_speculative_finding():
 
     assert passport["recommendation"] == "WARN"
     assert passport["changed_line_evidence"]["speculative"] == 1
+    assert "**Merge recommendation: WARN**" in format_risk_passport_markdown(passport)
 
 
 def test_risk_passport_warns_for_medium_ai_quality_finding():

@@ -13,6 +13,7 @@ import pytest
 
 from skylos.cicd import review
 from skylos.cicd.pr_summary import (
+    DiffStats,
     MAX_BLOCKING_FINDINGS,
     MAX_READ_FIRST,
     MAX_UNCHECKED,
@@ -232,11 +233,9 @@ FULL = SummaryInputs(
 )
 
 EXPECTED = """<!-- skylos-review -->
-## Skylos Analysis Summary
+**Skylos** · **Gate:** failed · **Done:** failed · **Risk review:** needs a person
 
-**Gate:** failed · **Done:** failed · **Risk review:** needs a person
-
-**0** issue(s) on changed lines | **0** total
+**0** issues on changed lines
 
 **Blocking**
 - 1 critical security issue
@@ -247,12 +246,11 @@ EXPECTED = """<!-- skylos-review -->
 
 **Read first**
 - `app/refund.py:10` · `refund` · Flagged: removed auth check require_admin.
-- 1 more to read, 1 proven unchanged, 1 file(s) not mapped
+- 1 more to read, 1 proven unchanged
 
 **Not checked by tests**
 - `app/refund.py:12` · No test fails if app/refund.py:12 returns early
 - `app/refund.py:30` · no test checks this line
-- not traced: `config/refund.yaml`
 
 **Needs a person**
 - `auth_removed` (1) · `app/refund.py:14` · the require_admin check was removed
@@ -260,16 +258,6 @@ EXPECTED = """<!-- skylos-review -->
 A person with write access approving the head commit turns this check green; bot approvals and approvals of older commits do not.
 
 <a href="https://github.com/acme/app/actions/runs/123"><img src="https://raw.githubusercontent.com/duriantaco/skylos/main/assets/pr-review/view-report-v1.svg" alt="View Skylos report" width="192" height="40"></a>
-
-<details><summary>Details</summary>
-
-| Severity | Count |
-|----------|-------|
-
-</details>
-
----
-_Skylos edits this comment on each push instead of adding a new one. Inline comments from earlier runs stay on the PR._
 <!-- skylos-review-state: changed=0 max=0 -->"""
 
 
@@ -289,7 +277,57 @@ def _visible(body):
 
 def test_full_brief_is_exactly_the_expected_comment():
     assert _post(FULL) == EXPECTED
-    assert len(_visible(EXPECTED)) == 29
+    assert len(_visible(EXPECTED)) == 27
+
+
+def test_pass_shows_test_evidence_without_turning_map_gaps_into_untested_files():
+    check = _check("tests_pass", "pass", "Tests completed")
+    check["evidence"].update(run=42, passed=39, failed=0, skipped=2, flaky=1)
+    inputs = SummaryInputs(
+        gate_result="success",
+        done_requested=True,
+        done_receipt={"verdict": "pass", "checks": [check]},
+        change_map={"coverage": {"not_mapped": ["manual.pdf"], "unparsed": ["ui.ts"]}},
+        diff_stats=DiffStats(files=2, added=21, deleted=4),
+    )
+    passport = review.build_risk_passport(all_findings=[], diff_findings=[])
+    assert _post(inputs, risk_passport=passport) == """<!-- skylos-review -->
+**Skylos** · **Gate:** passed · **Done:** passed
+
+2 files changed · +21 / −4 · **0** issues on changed lines
+
+**Tests** · 39 passed · 2 skipped · 1 flaky
+<!-- skylos-review-state: changed=0 max=0 -->"""
+
+
+def test_exit_only_and_inconsistent_receipts_never_claim_test_counts():
+    check = _check("tests_pass", "pass", "Test command exited successfully")
+    inputs = SummaryInputs(done_requested=True, done_receipt={"verdict": "pass", "checks": [check]})
+    check["evidence"].update(run=0, passed=0, failed=0, skipped=0)
+    assert "**Tests**" not in _post(inputs)
+    check["evidence"].update(run=10, passed=5)
+    assert "**Tests**" not in _post(inputs)
+    check["evidence"].update(run=1, passed=True)
+    assert "**Tests**" not in _post(inputs)
+    check["status"] = "skipped"
+    assert "**Tests** · Skipped" in _post(inputs)
+
+
+def test_advice_is_collapsed_bounded_and_separate_from_gate_and_review_counts():
+    rows = tuple(
+        {"file": "app.py", "line": n, "message": "Long function @owner </details>",
+         "code_health_change": "unverified"}
+        for n in range(1, 5)
+    )
+    body = _post(SummaryInputs(gate_result="success", suggestions=rows))
+    head, advice = body.split("<details><summary>4 maintenance suggestions</summary>")
+    assert "**Gate:** passed" in head and "**0** issues on changed lines" in head
+    assert "Long function" not in head
+    assert advice.count("Long function") == 3
+    assert "@owner" not in body and advice.count("</details>") == 1
+    assert "1 more in the report" in advice
+    assert "could not be compared" in advice
+    assert review._previous_summary_counts({"body": body}) == (0, 0)
 
 
 def test_absent_inputs_drop_their_sections(monkeypatch):
@@ -305,10 +343,11 @@ def test_absent_inputs_drop_their_sections(monkeypatch):
         "View Skylos report",
     ):
         assert marker not in body
-    assert "<details><summary>Details</summary>" in body
+    assert "<details>" not in body
+    assert "| Severity |" not in body
 
     body = _post(SummaryInputs(gate_result="success"))
-    assert "\n**Gate:** passed\n" in body
+    assert "\n**Skylos** · **Gate:** passed\n" in body
     assert "**Blocking**" not in body
 
     for status, label in (
@@ -319,7 +358,7 @@ def test_absent_inputs_drop_their_sections(monkeypatch):
         ("unavailable", "policy result unavailable"),
     ):
         body = _post(SummaryInputs(gate_result=status))
-        assert f"\n**Gate:** {label}\n" in body
+        assert f"\n**Skylos** · **Gate:** {label}\n" in body
         assert "**Blocking**" not in body
 
     body = _post(SummaryInputs(gate_result="cancelled", done_requested=True, risk_requested=True))
@@ -373,12 +412,22 @@ def test_passport_and_tables_sit_under_details_after_the_brief():
     head, details = body.split("<details><summary>Details</summary>", 1)
     assert "**Gate:** failed" in head
     assert "**Read first**" in head
-    assert "**1** issue(s) on changed lines | **1** total" in head
+    assert "\n**1** issue on changed lines\n" in head
+    assert "**1** total" not in head
     assert "### AI PR Risk Passport" in details
     assert "| HIGH | 1 |" in details
     assert "| danger | 1 |" in details
     assert "### Top Issues" in details
     assert details.index("</details>") < details.index("<!-- skylos-review-state:")
+
+
+def test_distinct_scan_total_is_preserved():
+    gh = FakeGitHub()
+    with patch("skylos.cicd.review.subprocess.run", side_effect=gh):
+        _post_summary_comment([_finding(1), _finding(2)], [_finding(1)], 7, "acme/app")
+    body = gh.issue_comments[0]["body"]
+    assert "\n**1** issue on changed lines | **2** total\n" in body
+    assert "<!-- skylos-review-state: changed=1 max=1 -->" in body
 
 
 def test_blocking_findings_are_capped_at_ten_across_checks():
@@ -422,8 +471,9 @@ def test_read_first_and_unchecked_lines_are_capped_with_counts():
         SummaryInputs(done_requested=True, done_receipt=receipt, change_map=change_map)
     )
     assert body.count("- `app/m.py:") == MAX_READ_FIRST + MAX_UNCHECKED
-    assert "- 5 more to read, 1 to skim, 4 proven unchanged, 0 file(s) not mapped" in body
-    assert "- … and 3 more lines" in body
+    assert MAX_READ_FIRST == MAX_UNCHECKED == 3
+    assert "- 10 more to read, 1 to skim, 4 proven unchanged\n" in body
+    assert "- … and 10 more lines" in body
     assert "not traced" not in body
 
 

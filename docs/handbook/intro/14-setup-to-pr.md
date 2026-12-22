@@ -60,21 +60,19 @@ does not.
 
 ## The comment
 
-The comment starts with one verdict line: the result of the gate, and of
-Done and the risk review when those jobs exist. Then a count of issues on
-changed lines (and how many there were before), and short sections:
+The first line shows the gate verdict and the results of Done and risk
+review when enabled. The comment includes the change size, the count of
+issues on changed lines and any test counts recorded by Done.
 
-- **Blocking:** the gate's reasons and Done's blocking checks;
-- **Read first:** the changed code to review first, from the change map
-  (needs the Done job);
-- **Not checked by tests:** changed lines no test runs (needs the Done job);
-- **Needs a person:** risks a human must approve (needs the risk-review
-  job);
-- a link to the full receipt and change map.
+- **Blocking** explains which checks failed and how to fix them.
+- **Read first** points to up to three changes the map prioritized.
+- **Not checked by tests** lists changed lines flagged by Done. Files
+  outside the change map's language support stay in the full map.
+- **Needs a person** lists risks that need human approval.
 
-A details block below has the findings by severity and category, any
-removed security controls, the evidence for top issues (with a "View fix"
-link when the fix has code), and code the change left unused.
+Expand maintenance suggestions to see examples on changed lines. Expand
+**Details** for finding counts and supporting evidence. Empty sections
+are omitted. The report button opens the workflow run.
 
 ## `skylos open`
 
