@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import time
 
+from skylos.core.safe_cache_io import strip_utf8_bom
 from skylos.done.config import DoneConfig
 from skylos.done import runner
 
@@ -30,7 +31,9 @@ def validate_junit_path(value: str | None) -> None:
 def changed_lines(before: str, after: str) -> list[int]:
     lines = set()
     for operation, _a, _b, start, end in difflib.SequenceMatcher(
-        a=before.splitlines(), b=after.splitlines(), autojunk=False
+        a=strip_utf8_bom(before).splitlines(),
+        b=strip_utf8_bom(after).splitlines(),
+        autojunk=False,
     ).get_opcodes():
         if operation in {"insert", "replace"}:
             lines.update(range(start + 1, end + 1))
@@ -164,6 +167,7 @@ def compare_cleanup_behavior(file, before, after):
         )
         return result
     try:
+        before, after = strip_utf8_bom(before), strip_utf8_bom(after)
         trees = [ast.parse(source) for source in (before, after)]
         functions = [
             {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}

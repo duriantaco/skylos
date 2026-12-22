@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from skylos.analysis.errors import analysis_result_incomplete
 from skylos.cleanup_identity import source_anchor_digest, source_anchor_from_text
+from skylos.core.safe_cache_io import UTF8_BOM, strip_utf8_bom
 from skylos.reporting.finding_types import get_finding_type, iter_result_findings
 from skylos.reporting.rollups import FINDING_SECTIONS
 
@@ -300,6 +301,7 @@ def plan_cleanup_edit(task: dict[str, Any], root: str | Path) -> dict[str, Any]:
     if task.get("source_sha256") != _hash(original):
         raise ValueError("cleanup task is stale or has no source hash; scan again")
     source = original.decode("utf-8")
+    has_bom = source.startswith(UTF8_BOM)
     baseline = task.get("_baseline_report", task.get("baseline_report"))
     if not isinstance(baseline, dict):
         raise ValueError("cleanup edits require their originating analyzer report")
@@ -333,7 +335,7 @@ def plan_cleanup_edit(task: dict[str, Any], root: str | Path) -> dict[str, Any]:
         changed = typescript_proof["replacement"]
         anchor = typescript_proof["target_anchor"]
     elif relative.suffix == ".py":
-        tree = ast.parse(source)
+        tree = ast.parse(original if has_bom else source)
         expected_anchor = task.get("source_anchor")
         if (
             not expected_anchor
@@ -343,7 +345,9 @@ def plan_cleanup_edit(task: dict[str, Any], root: str | Path) -> dict[str, Any]:
         target = _target_node(tree, task)
         anchor = _unique_anchor(tree, target)
         if rule == "SKY-L038":
-            changed = _l038_edit(source, task, root, relative, target)
+            changed = _l038_edit(strip_utf8_bom(source), task, root, relative, target)
+            if has_bom:
+                changed = UTF8_BOM + changed
         else:
             from skylos.remediation.codemods import (
                 remove_unused_function_cst,
@@ -421,9 +425,10 @@ def plan_cleanup_edit(task: dict[str, Any], root: str | Path) -> dict[str, Any]:
         )
     if changed == source:
         raise ValueError("cleanup edit would not change this source")
-    if relative.suffix == ".py":
-        ast.parse(changed)
     replacement = changed.encode("utf-8")
+    if relative.suffix == ".py":
+        # A deletion can promote a comment to a coding declaration on line 1 or 2.
+        ast.parse(replacement if has_bom else changed)
     return {
         "version": 1,
         "status": "planned",
@@ -639,7 +644,7 @@ def compare_cleanup_reports(
                 source, anchor, file_path=target_file.as_posix()
             )
         else:
-            tree = ast.parse(source)
+            tree = ast.parse(strip_utf8_bom(source))
             original_present = any(
                 _anchor(tree, node) == anchor for node in ast.walk(tree)
             )

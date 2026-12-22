@@ -59,6 +59,7 @@ jobs:
           test/test_fixgen.py
           test/test_fixgen_ordering.py
           test/test_fixgen_multilang.py
+          test/test_cleanup_bom.py
 
       - name: Verify the CLI and agent hooks on the runner's own code page
         shell: bash
