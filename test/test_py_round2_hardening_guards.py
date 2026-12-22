@@ -299,14 +299,19 @@ def test_cmd_tainted_argv0_windows_shells_shlex_split_and_safe_argv(tmp_path):
         tmp_path,
         """
         import asyncio
+        import os
         import shlex
+        import shutil
         import subprocess
         from flask import request
 
-        async def bad_cases(user_bin, user_arg):
+        async def bad_cases(user_arg):
+            user_bin = request.args["bin"]
             subprocess.run([user_bin, "--version"])
             subprocess.Popen([user_bin, "status"])
             await asyncio.create_subprocess_exec(user_bin, "--help")
+            bad_list = [user_bin, "-v"]
+            subprocess.run(bad_list)
             subprocess.run(request.args["cmd"])
             subprocess.run(["cmd.exe", "/c", user_arg])
             subprocess.run(["powershell", "-Command", user_arg])
@@ -314,18 +319,32 @@ def test_cmd_tainted_argv0_windows_shells_shlex_split_and_safe_argv(tmp_path):
             subprocess.run(shlex.split(user_arg))
             subprocess.run(["git", *shlex.split(user_arg)])
             subprocess.run(["git"] + shlex.split(user_arg))
+            sh_prefix = ["sh", "-c"]
+            subprocess.run(sh_prefix + [user_arg])
+            sh_var = ["sh", "-c", user_arg]
+            subprocess.run(sh_var)
 
-        def safe_cases(user_arg):
+        def safe_cases(repo, user_arg, tool):
             subprocess.run(["git", "status", user_arg])
             fixed = ["git", "status", user_arg]
             subprocess.run(fixed)
+            prefix = ["git", "-C", str(repo)]
+            subprocess.run(prefix + ["diff", user_arg])
+            subprocess.run([tool, "-C", "999", str(repo)])
+            ffmpeg = os.environ.get("FFMPEG_BIN") or shutil.which("ffmpeg") or "ffmpeg"
+            cmd = [ffmpeg, "-i", request.args["out"]]
+            subprocess.run(cmd)
+            safe_sh = ["sh", "-c", "echo hi"]
+            subprocess.run(safe_sh)
+            script_cmd = ["bash", "/opt/build.sh", user_arg]
+            subprocess.run(script_cmd)
             subprocess.run(["git", *shlex.split("status -s")])
             subprocess.run(["git", *shlex.split(shlex.quote(user_arg))])
             subprocess.run(["cmd.exe", "/c", "dir"])
         """,
     )
     lines = sorted(f["line"] for f in _rules(findings, "SKY-D212"))
-    assert lines == [8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    assert lines == [11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 24, 26]
 
 
 # ---------------------------------------------------------------------------

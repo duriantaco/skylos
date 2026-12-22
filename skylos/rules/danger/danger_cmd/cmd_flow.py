@@ -100,6 +100,7 @@ _SHELL_PROGRAMS = frozenset({"sh", "bash", "dash", "ksh", "zsh", "ash", "csh", "
 _WIN_CMD_PROGRAMS = frozenset({"cmd", "cmd.exe"})
 _POWERSHELL_PROGRAMS = frozenset({"powershell", "powershell.exe", "pwsh", "pwsh.exe"})
 _PATH_SEP_RE = re.compile(r"[/\\]")
+_OPERATOR_ENV_SOURCES = ("`os.environ", "`os.getenv")
 
 _FALSY_SHELL_VALUES = (False, None, 0)
 
@@ -378,6 +379,7 @@ class _CmdFlowChecker(TaintVisitor):
         self.import_aliases = _module_import_aliases(tree)
         self._shell_values = [{}]
         self._fixed_argv_vars: list[dict[str, bool]] = [{}]
+        self._shell_prefix_vars: list[dict[str, bool]] = [{}]
         self._shlex_split_vars: list[dict[str, bool]] = [{}]
 
     def _resolved_name(self, node: ast.Call) -> str | None:
@@ -499,14 +501,15 @@ class _CmdFlowChecker(TaintVisitor):
     def _expr_is_tainted_argv0(self, expr: ast.AST) -> bool:
         if self._cfg_expr_proven_safe(expr, universal_only=True):
             return False
-        return self.is_tainted(expr)
+        return self.is_tainted(expr) and self._has_untrusted_source(expr)
 
     def _has_untrusted_source(self, expr: ast.AST) -> bool:
         if self.untrusted_sources is None:
             return False
-        return bool(
-            self.untrusted_sources.for_function(self._current_function()).sources_in(expr)
-        )
+        sources = self.untrusted_sources.for_function(
+            self._current_function()
+        ).sources_in(expr)
+        return any(not s.startswith(_OPERATOR_ENV_SOURCES) for s in sources)
 
     def _term_has_shlex_split(self, term: ast.AST) -> bool:
         if self._is_shlex_split_call(term) is not None:
@@ -518,14 +521,49 @@ class _CmdFlowChecker(TaintVisitor):
             for elt in term.elts
         )
 
+    def _is_shell_prefix_expr(self, node: ast.AST) -> bool:
+        terms = _flatten_add_terms(node)
+        if not terms:
+            return False
+        head = terms[0]
+        if isinstance(head, ast.Name):
+            return self._get_var_flag(self._shell_prefix_vars, head.id)
+        if not isinstance(head, (ast.List, ast.Tuple)) or not head.elts:
+            return False
+        if isinstance(head.elts[0], ast.Starred):
+            return False
+        kind = _shell_program_kind(head.elts[0])
+        if kind is None:
+            return False
+        all_elts: list[ast.AST] = []
+        for term in terms:
+            if isinstance(term, (ast.List, ast.Tuple)):
+                all_elts.extend(term.elts)
+        return any(_is_shell_script_flag(kind, elt) for elt in all_elts[1:])
+
+    def _list_head_is_fixed_argv(
+        self, head: ast.List | ast.Tuple, node: ast.AST
+    ) -> bool:
+        if not head.elts or isinstance(head.elts[0], ast.Starred):
+            return False
+        if self._is_shell_prefix_expr(node):
+            return False
+        if self._expr_is_tainted_argv0(head.elts[0]):
+            return False
+        return not self._shell_script_is_tainted(list(head.elts))
+
     def _is_fixed_argv_expr(self, node: ast.AST) -> bool:
         terms = _flatten_add_terms(node)
-        if not terms or not isinstance(terms[0], (ast.List, ast.Tuple)):
+        if not terms:
             return False
-        first_elts = terms[0].elts
-        if not first_elts or isinstance(first_elts[0], ast.Starred):
-            return False
-        if not _constant_text(first_elts[0]) or _shell_program_kind(first_elts[0]):
+        head = terms[0]
+        if isinstance(head, ast.Name):
+            head_ok = self._get_var_flag(self._fixed_argv_vars, head.id)
+        elif isinstance(head, (ast.List, ast.Tuple)):
+            head_ok = self._list_head_is_fixed_argv(head, node)
+        else:
+            head_ok = False
+        if not head_ok:
             return False
         return not any(self._term_has_shlex_split(term) for term in terms)
 
@@ -622,20 +660,49 @@ class _CmdFlowChecker(TaintVisitor):
             and expr.func.attr == "format"
         )
 
+    def _check_list_headed_binop(
+        self, node: ast.Call, name: str, head: ast.List | ast.Tuple, terms: list[ast.AST]
+    ) -> bool:
+        if all(isinstance(t, (ast.List, ast.Tuple)) for t in terms):
+            combined = [elt for t in terms for elt in t.elts]
+            return self._check_argv_elements(node, name, combined)
+        if self._check_argv_elements(node, name, list(head.elts)):
+            return True
+        first_fixed = self._list_term_has_fixed_head(head)
+        return self._check_binop_shlex_terms(
+            node, name, terms[1:], allow_quoted=first_fixed
+        )
+
+    def _check_shell_prefix_binop(
+        self, node: ast.Call, name: str, tail_terms: list[ast.AST]
+    ) -> bool:
+        for term in tail_terms:
+            if self.is_tainted(term) and not self._cfg_expr_proven_safe(
+                term, universal_only=True
+            ):
+                self._report(
+                    node,
+                    f"Possible command injection ({name}): tainted script passed to a shell.",
+                )
+                return True
+        return self._check_binop_shlex_terms(node, name, tail_terms, allow_quoted=False)
+
     def _check_argv_binop(self, node: ast.Call, name: str, command: ast.BinOp) -> bool:
         terms = _flatten_add_terms(command)
-        if isinstance(terms[0], (ast.List, ast.Tuple)):
-            if all(isinstance(t, (ast.List, ast.Tuple)) for t in terms):
-                combined = [elt for t in terms for elt in t.elts]
-                return self._check_argv_elements(node, name, combined)
-            if self._check_argv_elements(node, name, list(terms[0].elts)):
-                return True
-            first_fixed = self._list_term_has_fixed_head(terms[0])
-            return self._check_binop_shlex_terms(
-                node, name, terms[1:], allow_quoted=first_fixed
-            )
+        head = terms[0]
+        if isinstance(head, ast.Name):
+            if self._get_var_flag(self._shell_prefix_vars, head.id):
+                return self._check_shell_prefix_binop(node, name, terms[1:])
+            if self._get_var_flag(self._fixed_argv_vars, head.id):
+                return self._check_binop_shlex_terms(
+                    node, name, terms[1:], allow_quoted=True
+                )
+        if isinstance(head, (ast.List, ast.Tuple)):
+            return self._check_list_headed_binop(node, name, head, terms)
         if self._check_binop_shlex_terms(node, name, terms, allow_quoted=False):
             return True
+        if any(isinstance(t, (ast.List, ast.Tuple)) for t in terms):
+            return self._check_argv0_expr(node, name, head)
         if self._expr_is_tainted_argv0(command):
             self._report(
                 node, f"Possible command injection ({name}): tainted command string."
@@ -643,18 +710,36 @@ class _CmdFlowChecker(TaintVisitor):
             return True
         return False
 
+    def _check_named_argv(
+        self, node: ast.Call, name: str, command: ast.Name
+    ) -> bool | None:
+        if self._get_var_flag(self._shlex_split_vars, command.id):
+            self._report(
+                node,
+                f"Possible command injection ({name}): tainted input passed through shlex.split().",
+            )
+            return True
+        if self._get_var_flag(self._fixed_argv_vars, command.id):
+            return False
+        if (
+            self._get_var_flag(self._shell_prefix_vars, command.id)
+            and not self._cfg_expr_proven_safe(command, universal_only=True)
+            and self.is_tainted(command)
+        ):
+            self._report(
+                node,
+                f"Possible command injection ({name}): tainted script passed to a shell.",
+            )
+            return True
+        return None
+
     def _check_nonliteral_argv(
         self, node: ast.Call, name: str, command: ast.AST
     ) -> bool:
         if isinstance(command, ast.Name):
-            if self._get_var_flag(self._shlex_split_vars, command.id):
-                self._report(
-                    node,
-                    f"Possible command injection ({name}): tainted input passed through shlex.split().",
-                )
-                return True
-            if self._get_var_flag(self._fixed_argv_vars, command.id):
-                return False
+            named_result = self._check_named_argv(node, name, command)
+            if named_result is not None:
+                return named_result
         if self._cfg_expr_proven_safe(command, universal_only=True):
             return False
         if not self.is_tainted(command):
@@ -696,10 +781,12 @@ class _CmdFlowChecker(TaintVisitor):
         super()._push()
         self._shell_values.append({})
         self._fixed_argv_vars.append({})
+        self._shell_prefix_vars.append({})
         self._shlex_split_vars.append({})
 
     def _pop(self):
         self._shlex_split_vars.pop()
+        self._shell_prefix_vars.pop()
         self._fixed_argv_vars.pop()
         self._shell_values.pop()
         super()._pop()
@@ -1091,6 +1178,10 @@ class _CmdFlowChecker(TaintVisitor):
         if not is_split and isinstance(value, ast.Name):
             is_split = self._get_var_flag(self._shlex_split_vars, value.id)
         self._shlex_split_vars[-1][name] = is_split
+        is_shell_prefix = self._is_shell_prefix_expr(value)
+        if not is_shell_prefix and isinstance(value, ast.Name):
+            is_shell_prefix = self._get_var_flag(self._shell_prefix_vars, value.id)
+        self._shell_prefix_vars[-1][name] = is_shell_prefix
         is_fixed = self._is_fixed_argv_expr(value)
         if not is_fixed and isinstance(value, ast.Name):
             is_fixed = self._get_var_flag(self._fixed_argv_vars, value.id)
@@ -1138,6 +1229,7 @@ class _CmdFlowChecker(TaintVisitor):
             [dict(values) for values in self._shell_values],
             [dict(values) for values in self._fixed_argv_vars],
             [dict(values) for values in self._shlex_split_vars],
+            [dict(values) for values in self._shell_prefix_vars],
         )
 
     def _restore(self, state):
@@ -1145,6 +1237,7 @@ class _CmdFlowChecker(TaintVisitor):
         self._shell_values = [dict(values) for values in state[1]]
         self._fixed_argv_vars = [dict(values) for values in state[2]]
         self._shlex_split_vars = [dict(values) for values in state[3]]
+        self._shell_prefix_vars = [dict(values) for values in state[4]]
 
     @staticmethod
     def _merge_flag_frame(states, index: int, depth: int, reducer) -> dict[str, bool]:
@@ -1159,10 +1252,12 @@ class _CmdFlowChecker(TaintVisitor):
         shell = []
         fixed_argv = []
         shlex_split = []
+        shell_prefix = []
         for depth in range(len(states[0][0])):
             env.append(self._merge_flag_frame(states, 0, depth, any))
             fixed_argv.append(self._merge_flag_frame(states, 2, depth, all))
             shlex_split.append(self._merge_flag_frame(states, 3, depth, any))
+            shell_prefix.append(self._merge_flag_frame(states, 4, depth, any))
             names = set(env[-1]).union(*(state[1][depth] for state in states))
             values = {}
             for name in names:
@@ -1188,6 +1283,7 @@ class _CmdFlowChecker(TaintVisitor):
         self._shell_values = shell
         self._fixed_argv_vars = fixed_argv
         self._shlex_split_vars = shlex_split
+        self._shell_prefix_vars = shell_prefix
 
     def visit_If(self, node):
         self.visit(node.test)
