@@ -253,6 +253,19 @@ def _cache_search_scope(finding_file: str) -> str:
     return "file_local" if _is_file_local_ts_js_file(finding_file) else "repo"
 
 
+_CACHED_FACTS = (
+    "attribute_reads_resolved",
+    "module_scoped_name",
+    "private_method_stays_in_project",
+    "closed_module_function",
+)
+
+
+def _cached_facts_suffix(finding: dict) -> str:
+    facts = (fact for fact in _CACHED_FACTS if finding.get(fact))
+    return "".join(f":{fact.replace('_', '-')}" for fact in facts)
+
+
 def _cache_key(cache: Any, group_name: str, finding: dict) -> str | None:
     if cache is None or not group_name:
         return None
@@ -280,15 +293,7 @@ def _cache_key(cache: Any, group_name: str, finding: dict) -> str | None:
         f"file:{_json.dumps(file_key)}:line:{line_num}:scope:{search_scope}:"
         f"repo:{repository_fingerprint}"
     )
-    if finding.get("attribute_reads_resolved"):
-        key += ":attribute-reads-resolved"
-    if finding.get("module_scoped_name"):
-        key += ":module-scoped-name"
-    if finding.get("private_method_stays_in_project"):
-        key += ":private-method-stays-in-project"
-    if finding.get("closed_module_function"):
-        key += ":closed-module-function"
-    return key
+    return key + _cached_facts_suffix(finding)
 
 
 def _load_cached_group_results(

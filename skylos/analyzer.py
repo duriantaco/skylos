@@ -3001,7 +3001,8 @@ def _is_withheld_python_method(defn) -> bool:
     no such pass: a hook name alone does not show that anything loads the module.
     """
     return (
-        defn.type == "method"
+        defn is not None
+        and defn.type == "method"
         and _is_python_source_file(defn.filename)
         and defn.confidence <= 0
     )
@@ -3011,9 +3012,10 @@ def _is_killable_transitive_def(defn, all_defs: dict) -> bool:
     if _is_protected_transitive_def(defn):
         return False
     if defn.type in ("function", "method", "class", "type"):
-        if _is_withheld_python_method(defn):
-            return False
-        return not (defn.type == "method" and defn.simple_name in IMPLICIT_DUNDERS)
+        return not (
+            _is_withheld_python_method(defn)
+            or (defn.type == "method" and defn.simple_name in IMPLICIT_DUNDERS)
+        )
     if (
         not _is_python_source_file(defn.filename)
         or getattr(defn, "confidence", 0) <= 0
@@ -4907,15 +4909,16 @@ class Skylos:
                 changed = True
         return restored, changed
 
+    def _may_run(self, key: str, is_live) -> bool:
+        return is_live(key) or _is_withheld_python_method(self.defs.get(key))
+
     def _restore_transitive_dead_callees(self) -> int:
         """Undo transitive deadness whose caller was later found to be used."""
-        killed = getattr(self, "_transitive_dead_kills", None)
+        killed = getattr(self, "_transitive_dead_kills", None) or {}
         import_to_original = getattr(self, "_import_to_original", None) or {}
         key_for_caller = getattr(self, "_transitive_dead_caller_key", None)
         if key_for_caller is None or (not killed and not import_to_original):
             return 0
-        if killed is None:
-            killed = {}
         owner_class_for = getattr(self, "_transitive_dead_owner_class", None)
 
         def is_live(key):
@@ -4928,13 +4931,7 @@ class Skylos:
 
         def is_live_caller(caller, callee_defn):
             caller_key = key_for_caller(caller, callee_defn)
-            if caller_key is None:
-                return False
-            caller_defn = self.defs.get(caller_key)
-            withheld = caller_defn is not None and _is_withheld_python_method(
-                caller_defn
-            )
-            if not withheld and not is_live(caller_key):
+            if caller_key is None or not self._may_run(caller_key, is_live):
                 return False
             owner_key = owner_class_for(caller, caller_key) if owner_class_for else None
             return owner_key is None or is_live(owner_key)

@@ -1378,25 +1378,29 @@ def _get_abstract_override_indexes(analyzer, all_defs) -> _AbstractOverrideIndex
     return indexes
 
 
-def _is_builtin_object(base_name, class_def, indexes, family) -> bool:
+def _builtin_object_names(class_def, indexes, family) -> set[str]:
     """``class X(object)`` and ``class X`` declare the same bases in Python."""
+    if family != "python" or (family, "object") in indexes.classes_by_name:
+        return set()
     module = class_def.name.rpartition(".")[0]
-    return (
-        family == "python"
-        and base_name in {"object", "builtins.object", f"{module}.object"}
-        and (family, "object") not in indexes.classes_by_name
-    )
+    return {"object", "builtins.object", f"{module}.object"}
+
+
+def _external_base_penalty(class_def, analyzer, external_bases):
+    if not external_bases:
+        return None
+    closed = external_bases_statically_closed(class_def, analyzer, external_bases)
+    return None if closed else -40
 
 
 def _check_base_class_override_or_penalty(
     def_obj, class_def, method_name, indexes, analyzer, protocol_classes, family
 ):
     external_bases = []
+    object_names = _builtin_object_names(class_def, indexes, family)
     for base_name in class_def.base_classes:
         base_simple = base_name.split(".")[-1]
-        if base_simple in protocol_classes or _is_builtin_object(
-            base_name, class_def, indexes, family
-        ):
+        if base_simple in protocol_classes or base_name in object_names:
             continue
         for dobj in indexes.methods_by_owner_and_name.get(
             (family, base_simple, method_name), ()
@@ -1409,13 +1413,9 @@ def _check_base_class_override_or_penalty(
                 )
         if (family, base_simple) not in indexes.classes_by_name and "." in base_name:
             external_bases.append(base_name)
-    if (
-        external_bases
-        and not method_name.startswith("__")
-        and not external_bases_statically_closed(class_def, analyzer, external_bases)
-    ):
-        return -40
-    return None
+    if method_name.startswith("__"):
+        return None
+    return _external_base_penalty(class_def, analyzer, external_bases)
 
 
 def _check_python_abstract_and_protocol(def_obj, parts, method_name, analyzer, framework):

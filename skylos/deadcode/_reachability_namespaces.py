@@ -25,9 +25,7 @@ def selected_names(visitor: SourceVisitor, node: ast.AST) -> tuple[str, ...]:
     A literal key names one member, which counts as an ordinary reference.
     """
     if isinstance(node, ast.Subscript):
-        if isinstance(node.ctx, ast.Load) and _own_namespace(visitor, node.value):
-            return _computed_patterns(visitor, node, node.slice)
-        return ()
+        return _item_patterns(visitor, node)
     if isinstance(node, ast.Assign):
         stored = _own_namespace(visitor, node.value)
         return ANY_NAME if stored and not _tracked(visitor, node) else ()
@@ -36,18 +34,31 @@ def selected_names(visitor: SourceVisitor, node: ast.AST) -> tuple[str, ...]:
     if isinstance(node.func, ast.Attribute) and _own_namespace(
         visitor, node.func.value
     ):
-        if node.func.attr in _WHOLE_NAMESPACE_READS and not node.args:
-            return ANY_NAME
-        if node.func.attr == "get" and node.args:
-            return _computed_patterns(visitor, node, node.args[0])
-        return ()
-    callee = _outside_name(visitor, node.func)
-    if callee == "inspect.getmembers" and node.args:
-        return ANY_NAME if _own_module(visitor, node.args[0]) else ()
-    if callee in _FIRE_ENTRYPOINTS and not _names_component(node):
-        # Without a component, Fire exposes everything in the calling module.
-        return ANY_NAME
+        return _namespace_method_patterns(visitor, node)
+    return ANY_NAME if _walks_own_module(visitor, node) else ()
+
+
+def _item_patterns(visitor: SourceVisitor, item: ast.Subscript) -> tuple[str, ...]:
+    if isinstance(item.ctx, ast.Load) and _own_namespace(visitor, item.value):
+        return _computed_patterns(visitor, item, item.slice)
     return ()
+
+
+def _namespace_method_patterns(
+    visitor: SourceVisitor, call: ast.Call
+) -> tuple[str, ...]:
+    if call.func.attr == "get" and call.args:
+        return _computed_patterns(visitor, call, call.args[0])
+    whole = call.func.attr in _WHOLE_NAMESPACE_READS and not call.args
+    return ANY_NAME if whole else ()
+
+
+def _walks_own_module(visitor: SourceVisitor, call: ast.Call) -> bool:
+    callee = _outside_name(visitor, call.func)
+    if callee == "inspect.getmembers" and call.args:
+        return _own_module(visitor, call.args[0])
+    # Without a component, Fire exposes everything in the calling module.
+    return callee in _FIRE_ENTRYPOINTS and not _names_component(call)
 
 
 def _tracked(visitor: SourceVisitor, node: ast.Assign) -> bool:
@@ -84,16 +95,20 @@ def _own_namespace(visitor: SourceVisitor, node: ast.AST) -> bool:
     node = visitor._attribute_expression(node)
     if isinstance(node, ast.Attribute) and node.attr == "__dict__":
         return _own_module(visitor, node.value)
-    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+    name = _builtin_name(visitor, node)
+    if name not in {"globals", "locals", "vars"} or node.keywords:
         return False
-    name = node.func.id
-    if name in visitor.local or name in visitor.module.bindings or node.keywords:
-        return False
-    if name == "globals":
-        return not node.args
-    if name in {"locals", "vars"} and not node.args:
-        return visitor.owner is None
+    if not node.args:
+        return name == "globals" or visitor.owner is None
     return name == "vars" and len(node.args) == 1 and _own_module(visitor, node.args[0])
+
+
+def _builtin_name(visitor: SourceVisitor, node: ast.AST) -> str | None:
+    """The name ``node`` calls, unless the project binds that name itself."""
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+        return None
+    name = node.func.id
+    return None if name in visitor.local or name in visitor.module.bindings else name
 
 
 def _outside_name(visitor: SourceVisitor, node: ast.AST) -> str | None:

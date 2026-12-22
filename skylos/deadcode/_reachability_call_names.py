@@ -41,28 +41,18 @@ class CallerNames:
                 self._scopes[id(node)] = scope
             self._note(node, called)
             inner = node if isinstance(node, _SCOPES) else scope
-            for child in ast.iter_child_nodes(node):
-                callee = isinstance(node, ast.Call) and child is node.func
-                if callee and isinstance(child, (ast.Name, ast.Attribute)):
-                    name = child.id if isinstance(child, ast.Name) else child.attr
-                    self._calls[name].append(node)
-                pending.append((child, inner, callee))
+            callee = node.func if isinstance(node, ast.Call) else None
+            if isinstance(callee, (ast.Name, ast.Attribute)):
+                self._calls[_last_name(callee)].append(node)
+            pending.extend(
+                (child, inner, child is callee) for child in ast.iter_child_nodes(node)
+            )
 
     def _note(self, node: ast.AST, called: bool) -> None:
         if isinstance(node, _FUNCTIONS):
             self._defined[node.name] += 1
-        elif isinstance(node, ast.ClassDef):
-            self._unknown.add(node.name)
-        elif isinstance(node, ast.Name) and not called:
-            self._unknown.add(node.id)
-        elif isinstance(node, ast.Attribute) and not called:
-            self._unknown.add(node.attr)
-        elif isinstance(node, ast.alias) and node.asname not in {None, node.name}:
-            self._unknown.add(node.name.rpartition(".")[2])
-        elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            self._unknown.update(node.names)
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            self._unknown.update(re.findall(r"\w+", node.value))
+        elif not called:
+            self._unknown.update(_other_uses(node))
 
     def passed_to(self, lookup: ast.AST, name: ast.AST) -> frozenset[str] | None:
         """All texts that ``name`` can hold at ``lookup``, or None if unknown."""
@@ -79,23 +69,23 @@ class CallerNames:
         if position is None:
             return None
         calls = self._calls.get(function.name, ())
-        if not calls:
-            return None
         texts: set[str] = set()
         for call in calls:
             value = _argument(call, parameter, position)
-            if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                texts.add(value.value)
-                continue
-            if not isinstance(value, ast.Name):
-                return None
-            passed = self._parameter_texts(
-                self._scopes.get(id(call)), value.id, depth + 1
-            )
+            passed = self._value_texts(call, value, depth)
             if passed is None:
                 return None
             texts |= passed
-        return frozenset(texts)
+        return frozenset(texts) if calls else None
+
+    def _value_texts(
+        self, call: ast.Call, value: ast.AST | None, depth: int
+    ) -> frozenset[str] | None:
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            return frozenset({value.value})
+        if not isinstance(value, ast.Name):
+            return None
+        return self._parameter_texts(self._scopes.get(id(call)), value.id, depth + 1)
 
     def _callers_are_known(self, function: ast.AST | None) -> bool:
         if not isinstance(function, _FUNCTIONS) or function.decorator_list:
@@ -113,6 +103,24 @@ class CallerNames:
             and key not in self._index.nested_parents
             and not getattr(definition, "is_exported", False)
         )
+
+
+def _last_name(node: ast.Name | ast.Attribute) -> str:
+    return node.id if isinstance(node, ast.Name) else node.attr
+
+
+def _other_uses(node: ast.AST) -> list[str]:
+    """Names that ``node`` mentions without calling them."""
+    if isinstance(node, (ast.Name, ast.Attribute)):
+        return [_last_name(node)]
+    if isinstance(node, ast.alias):
+        renamed = node.asname not in {None, node.name}
+        return [node.name.rpartition(".")[2]] if renamed else []
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return node.names
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return re.findall(r"\w+", node.value)
+    return [node.name] if isinstance(node, ast.ClassDef) else []
 
 
 def _parameter_position(function: ast.AST, parameter: str) -> int | None:

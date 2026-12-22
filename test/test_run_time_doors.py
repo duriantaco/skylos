@@ -69,6 +69,7 @@ def test_fixed_lookup_alone_leaves_other_functions_reported(tmp_path, extra):
         "from operator import attrgetter\nattrgetter('_'.join(sys.argv[1:]))(tool)()",
         "read = getattr\nread(tool, '_'.join(sys.argv[1:]))()",
         "getattr(*[tool, '_'.join(sys.argv[1:])])()",
+        "getattr.__call__(tool, '_'.join(sys.argv[1:]))()",
         "exec(compile(open(sys.argv[1]).read(), 'x', 'exec'))",
         "__builtins__['vars'](tool)['_'.join(sys.argv[1:])]()",
         (

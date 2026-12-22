@@ -66,6 +66,7 @@ _OPEN_MODULES = frozenset(
         "runpy",
     }
 )
+_GETATTR = "getattr"
 _PATH_CALLS = frozenset(
     {
         "Path",
@@ -121,7 +122,7 @@ class RunTimeDoors:
             self._read_name(node, parent, path)
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             self._read_text(node, parent)
-        elif isinstance(node, ast.Call) and _callee(node) == "getattr":
+        elif isinstance(node, ast.Call) and _callee(node) == _GETATTR:
             self._read_getattr(node)
 
     def _read_getattr(self, node: ast.Call) -> None:
@@ -135,16 +136,10 @@ class RunTimeDoors:
             self._computes_attribute_names = True
 
     def _read_import(self, node: ast.Import | ast.ImportFrom) -> None:
-        source = getattr(node, "module", None) or ""
-        if source.partition(".")[0] in _OPEN_MODULES:
-            self.open = True
+        source = node.module or "" if isinstance(node, ast.ImportFrom) else ""
         for alias in node.names:
             last = alias.name.rpartition(".")[2]
-            if isinstance(node, ast.Import):
-                root = alias.name.partition(".")[0]
-                if root in _OPEN_MODULES or (root == "sys" and alias.asname):
-                    self.open = True
-            elif last in _OPEN_NAMES or (source, last) == ("sys", "modules"):
+            if _imports_a_door(node, source, alias):
                 self.open = True
             if last == "*":
                 self._handed_out.update(source.split("."))
@@ -159,12 +154,10 @@ class RunTimeDoors:
             self.open = True
         if not isinstance(node.ctx, ast.Load):
             return
-        if name == "getattr" and not (
-            isinstance(parent, ast.Call) and parent.func is node
-        ):
-            self.open = True
+        if name == _GETATTR:
+            self.open = self.open or getattr(parent, "func", None) is not node
         elif name == "__file__":
-            if not (isinstance(parent, ast.Call) and _callee(parent) in _PATH_CALLS):
+            if _callee(parent) not in _PATH_CALLS:
                 self._files_handed_out.add(path)
         elif not _stays_put(node, parent):
             self._handed_out.add(name)
@@ -176,21 +169,35 @@ class RunTimeDoors:
             elif not _is_compile_mode(node, parent):
                 self.open = True
         elif node.value == "__main__":
-            sides = (
-                [parent.left, *parent.comparators]
-                if isinstance(parent, ast.Compare)
-                else []
-            )
-            if not any(isinstance(n, ast.Name) and n.id == "__name__" for n in sides):
+            if not _is_main_guard(parent):
                 self.open = True
-        elif isinstance(parent, ast.Call) and _callee(parent) == "getattr":
+        elif _callee(parent) == _GETATTR:
             self._handed_out.add(node.value)
 
 
-def _callee(call: ast.Call) -> str:
-    if isinstance(call.func, ast.Name):
-        return call.func.id
-    return call.func.attr if isinstance(call.func, ast.Attribute) else ""
+def _callee(node: ast.AST | None) -> str:
+    function = node.func if isinstance(node, ast.Call) else None
+    if isinstance(function, ast.Name):
+        return function.id
+    return function.attr if isinstance(function, ast.Attribute) else ""
+
+
+def _imports_a_door(
+    node: ast.Import | ast.ImportFrom, source: str, alias: ast.alias
+) -> bool:
+    if isinstance(node, ast.Import):
+        root = alias.name.partition(".")[0]
+        return root in _OPEN_MODULES or (root == "sys" and alias.asname is not None)
+    return (
+        source.partition(".")[0] in _OPEN_MODULES
+        or alias.name in _OPEN_NAMES
+        or (source, alias.name) == ("sys", "modules")
+    )
+
+
+def _is_main_guard(node: ast.AST | None) -> bool:
+    sides = [node.left, *node.comparators] if isinstance(node, ast.Compare) else []
+    return any(isinstance(side, ast.Name) and side.id == "__name__" for side in sides)
 
 
 def _is_lookup_key(node: ast.Constant, parent: ast.AST | None) -> bool:
@@ -226,20 +233,16 @@ def _is_module_table(node: ast.Name | ast.Attribute) -> bool:
 
 def _stays_put(node: ast.AST, parent: ast.AST | None) -> bool:
     """The value is only read from or tested, never stored or passed on."""
-    if isinstance(parent, ast.Attribute):
-        return True
     if isinstance(parent, ast.Call):
-        if parent.func is node:
-            return True
-        return (
+        return parent.func is node or (
             isinstance(parent.func, ast.Name)
-            and parent.func.id in {"getattr", "hasattr"}
+            and parent.func.id in {_GETATTR, "hasattr"}
             and parent.args[0] is node
         )
     if isinstance(parent, (ast.If, ast.IfExp, ast.While)):
         return parent.test is node
-    if isinstance(parent, ast.UnaryOp):
-        return isinstance(parent.op, ast.Not)
-    return isinstance(parent, ast.Compare) and all(
-        isinstance(operator, (ast.Is, ast.IsNot)) for operator in parent.ops
+    if isinstance(parent, ast.Compare):
+        return all(isinstance(test, (ast.Is, ast.IsNot)) for test in parent.ops)
+    return isinstance(parent, ast.Attribute) or (
+        isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not)
     )
