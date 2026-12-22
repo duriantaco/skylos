@@ -27,10 +27,10 @@ def parallel_multi_strategy_search_impl(
     cache: Any = None,
 ) -> dict[str, list[str]]:
     simple_name = finding.get("simple_name", finding.get("name", ""))
-    if not simple_name or len(simple_name) <= 1:
+    lang = detect_language(finding.get("file", ""))
+    if not simple_name or (len(simple_name) == 1 and lang != "python"):
         return {}
 
-    lang = detect_language(finding.get("file", ""))
     results: dict[str, list[str]] = {}
     results_lock = threading.Lock()
     early_exit_event = threading.Event()

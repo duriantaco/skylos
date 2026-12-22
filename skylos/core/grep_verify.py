@@ -284,6 +284,8 @@ def _cache_key(cache: Any, group_name: str, finding: dict) -> str | None:
         key += ":attribute-reads-resolved"
     if finding.get("module_scoped_name"):
         key += ":module-scoped-name"
+    if finding.get("private_method_stays_in_project"):
+        key += ":private-method-stays-in-project"
     return key
 
 

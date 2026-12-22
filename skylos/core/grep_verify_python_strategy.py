@@ -43,6 +43,36 @@ def _strategy_search(strategy, *args, **kwargs):
         return _run_grep(*args, **kwargs)
 
 
+def _method_call_search(
+    finding: dict, project_root: str, simple_name: str, max_per_strategy: int
+) -> dict[str, list[str]]:
+    """Collect ``receiver.NAME(...)`` calls whose receiver is still unresolved."""
+    if finding.get("type", "") not in ("method", "function") or finding.get(
+        "attribute_reads_resolved"
+    ):
+        return {}
+    call_refs = _strategy_search(
+        "method_calls",
+        rf"\.{re.escape(simple_name)}[[:space:]]*\(",
+        project_root,
+        use_regex=True,
+        include_globs=_PYTHON_REFERENCE_GLOBS,
+        max_results=max_per_strategy,
+    )
+    call_refs = [
+        ref for ref in call_refs if _is_python_source_reference(ref, simple_name)
+    ]
+    call_refs = _filter_other_owner_same_method_calls(call_refs, finding)
+    _defs, usages = filter_grep_results(call_refs, finding)
+    if not usages:
+        return {}
+    return {
+        "method_calls": limit_grep_evidence(
+            usages, max_per_strategy, strategy="method_calls"
+        )
+    }
+
+
 def _parameter_contract_search(
     finding: dict,
     project_root: str,
@@ -768,8 +798,11 @@ def multi_strategy_search(
 
     results: dict[str, list[str]] = {}
 
-    if not simple_name or len(simple_name) <= 1:
+    if not simple_name:
         return results
+    if len(simple_name) == 1:
+        # A bare letter matches unrelated text; ``.x(`` only matches a call.
+        return _method_call_search(finding, project_root, simple_name, max_per_strategy)
 
     if kind == "parameter":
         return _parameter_contract_search(
@@ -901,28 +934,9 @@ def multi_strategy_search(
                 )
                 break
 
-    if kind in ("method", "function") and not finding.get("attribute_reads_resolved"):
-        call_pattern = rf"\.{re.escape(simple_name)}[[:space:]]*\("
-        call_refs = _strategy_search(
-            "method_calls",
-            call_pattern,
-            project_root,
-            use_regex=True,
-            include_globs=_PYTHON_REFERENCE_GLOBS,
-            max_results=max_per_strategy,
-        )
-        if call_refs:
-            call_refs = [
-                ref
-                for ref in call_refs
-                if _is_python_source_reference(ref, simple_name)
-            ]
-            call_refs = _filter_other_owner_same_method_calls(call_refs, finding)
-            _defs, usages = filter_grep_results(call_refs, finding)
-            if usages:
-                results["method_calls"] = limit_grep_evidence(
-                    usages, max_per_strategy, strategy="method_calls"
-                )
+    results.update(
+        _method_call_search(finding, project_root, simple_name, max_per_strategy)
+    )
 
     if module_reads is not None:
         usages = _module_scoped_imports(
@@ -1105,9 +1119,11 @@ def multi_strategy_search(
 
         config_refs = None
         if kind != "import":
+            # A setting that only names the file cannot select a private method.
+            private = finding.get("private_method_stays_in_project")
             config_refs = _strategy_search(
                 "config_references",
-                rel_file,
+                simple_name if private else rel_file,
                 project_root,
                 fixed_string=True,
                 include_globs=["*.toml", "*.cfg", "*.ini", "*.yaml", "*.yml"],

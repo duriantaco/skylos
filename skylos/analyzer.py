@@ -2007,6 +2007,7 @@ def _collect_grep_verify_candidates(
     candidate_keys: frozenset | None = None,
     attribute_reads_resolved=None,
     module_scoped_name=None,
+    private_method_stays_in_project=None,
 ) -> tuple[list[dict], dict]:
     candidates: list[dict] = []
     entries: dict = {}
@@ -2026,6 +2027,10 @@ def _collect_grep_verify_candidates(
             payload["attribute_reads_resolved"] = True
         if module_scoped_name is not None and module_scoped_name(defn):
             payload["module_scoped_name"] = True
+        if private_method_stays_in_project is not None and (
+            private_method_stays_in_project(defn)
+        ):
+            payload["private_method_stays_in_project"] = True
         candidates.append(payload)
         entries[key] = (defn, payload)
     candidates.sort(key=_grep_verify_rescue_priority)
@@ -5345,6 +5350,7 @@ class Skylos:
             getattr(self, "_dead_code_scope_keys", None),
             getattr(receiver_evidence, "rules_out", None),
             getattr(receiver_evidence, "bare_reads_stay_local", None),
+            getattr(receiver_evidence, "private_method_stays_in_project", None),
         )
         if not candidates:
             return 0

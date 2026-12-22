@@ -27,6 +27,7 @@ from skylos.deadcode._reachability_bindings import (
     ModuleInfo,
     bound_names,
     import_bindings,
+    optional_import_bindings,
 )
 from skylos.deadcode._reachability_graph import (
     ReferenceGraph,
@@ -693,6 +694,7 @@ def _bind_module(
     for name in counts:
         module.bindings.setdefault(name, None)
     _bind_module_imports(module, counts)
+    module.optional_imports = optional_import_bindings(module, counts)
     for name in module.names:
         if name:
             report.index.module_names[name].append(module)

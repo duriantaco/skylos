@@ -1099,9 +1099,19 @@ class SourceVisitor(ast.NodeVisitor):
             binding = self._current_module_receiver(node.args[0])
         if binding is None:
             binding = self._module_returned_by_call(node.args[0])
+        if binding is None:
+            binding = self._optional_import(node.args[0])
         if binding and binding[0] in {MODULE_BINDING, *RECEIVER_BINDINGS}:
             return binding
         return None
+
+    def _optional_import(self, node: ast.AST) -> Binding | None:
+        if not isinstance(node, ast.Name) or node.id in self.local:
+            return None
+        binding = self.module.optional_imports.get(node.id)
+        if binding and binding[0] == QUALIFIED_BINDING:
+            binding = self.index.qualified(binding[1])
+        return binding
 
     def _module_returned_by_call(self, node: ast.AST) -> Binding | None:
         if not (
@@ -1211,7 +1221,11 @@ class SourceVisitor(ast.NodeVisitor):
         binding = self._getattr_receiver(node)
         if binding is None:
             return False
-        targets = self._getattr_targets(node, binding)
+        attribute = _literal_str_value(node.args[1])
+        if binding[0] == MODULE_BINDING and attribute is not None:
+            targets = self._module_attribute_targets(node, binding[1], attribute)
+        else:
+            targets = self._getattr_targets(node, binding)
         self.graph.protect(targets, self.owner)
         self.graph.spelled_targets.update(targets)
         destination = (
@@ -1230,15 +1244,30 @@ class SourceVisitor(ast.NodeVisitor):
             self.visit(argument)
         return True
 
+    def _module_attribute_targets(
+        self, node: ast.Call, module_name: str, attribute: str
+    ) -> set[str]:
+        """``getattr(module, "name")`` reads what ``module.name`` reads."""
+        member = self.index.qualified(f"{module_name}.{attribute}")
+        if member is None:
+            return set(self.index.by_simple_name.get(attribute, ()))
+        if member[0] == "symbol":
+            self._credit_symbol_member(node, attribute, member)
+            return {member[1]}
+        return self._escaped_targets(member)
+
+    def _escaped_targets(self, binding: Binding) -> set[str]:
+        targets = self.index.escaped_symbols(binding)
+        for key in targets:
+            if key in self.index.method_classes:
+                self._unknown_method_receiver(key)
+        return targets
+
     def _getattr_targets(self, node: ast.Call, binding: Binding) -> set[str]:
         if binding[0] not in RECEIVER_BINDINGS:
             # Modules can re-export objects under arbitrary names. Retaining
             # known exports avoids keeping the entire project for reflection.
-            targets = self.index.escaped_symbols(binding)
-            for key in targets:
-                if key in self.index.method_classes:
-                    self._unknown_method_receiver(key)
-            return targets
+            return self._escaped_targets(binding)
         # fnmatch compiles wildcard runs using bounded matching rather
         # than repeated arbitrary regex groups that can backtrack badly.
         attribute_name = self._attribute_expression(node.args[1])

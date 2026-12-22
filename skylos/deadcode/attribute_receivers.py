@@ -179,6 +179,27 @@ class AttributeReceiverEvidence:
             return False
         return owner not in self._star_imported_modules()
 
+    def private_method_stays_in_project(self, definition):
+        """True when only project code can spell this ``_private`` method.
+
+        A tool that imports the defining file can look up public hooks or call
+        methods through a base class it owns. A single project-only class
+        family has no such base, so ``_name`` needs a caller that names it.
+        """
+        name = definition.simple_name
+        if (
+            definition.type != "method"
+            or "." not in definition.name
+            or not name.startswith("_")
+            or name.endswith("__")
+            or not _is_python(definition)
+        ):
+            return False
+        owner = definition.name.rsplit(".", 1)[0]
+        return owner in self._classes and all(
+            self._is_closed(member) for member in self._family(owner)
+        )
+
     def _star_imported_modules(self):
         cache = self._memo["star_imported"]
         if "modules" not in cache:

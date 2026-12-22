@@ -14,6 +14,8 @@ import textwrap
 from pathlib import Path
 from unittest.mock import Mock
 
+import pytest
+
 from skylos.analysis.external_bases import (
     ExternalClassIndex,
     external_bases_statically_closed,
@@ -1310,3 +1312,31 @@ def test_same_file_getattr_does_not_leak_other_module_bare_reads_to_module_var(
     unused = _unused_pairs(result, "unused_variables")
     assert ("a.py", "LOGGER") in unused
     assert ("b.py", "LOGGER") not in unused
+
+
+@pytest.mark.parametrize(
+    ("use", "reported"), [("kind(1).q(2)", False), ("kind(1).total", True)]
+)
+def test_one_letter_method_call_counts_as_use(tmp_path, use, reported):
+    (tmp_path / "curves.py").write_text(
+        "class Base:\n"
+        "    def __init__(self, total):\n"
+        "        self.total = total\n"
+        "class Left(Base):\n"
+        "    def q(self, p):\n"
+        "        return p + self.total\n"
+        "class Right(Base):\n"
+        "    def q(self, p):\n"
+        "        return p - self.total\n"
+        "def fit():\n"
+        "    results = []\n"
+        "    for kind in (Left, Right):\n"
+        f"        results.append({use})\n"
+        "    return results\n"
+        "print(fit())\n",
+        encoding="utf-8",
+    )
+    result = json.loads(analyze(str(tmp_path), grep_verify=True))
+    unused = {item["name"] for item in result["unused_functions"]}
+    assert ({"Left.q", "Right.q"} <= unused) is reported
+    assert reported or not unused
