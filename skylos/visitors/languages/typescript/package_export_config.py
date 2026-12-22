@@ -72,12 +72,17 @@ def _apply_selection_fields(
         raw = data[key]
         if not isinstance(raw, list) or any(not isinstance(value, str) for value in raw):
             return False
-        selection[key] = [
+        resolved = [
             os.path.normpath(
                 str(config_parent / _expand_config_dir(value, effective_config_dir))
             )
             for value in raw
         ]
+        selection[key] = (
+            resolved
+            if key == "files"
+            else [pattern.replace(os.sep, "/") for pattern in resolved]
+        )
     return True
 
 
