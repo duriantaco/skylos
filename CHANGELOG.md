@@ -8,6 +8,7 @@
 
 ### Bug Fixes
 
+* **init:** Keep an existing `pyproject.toml`'s line endings and a leading UTF-8 byte-order mark when `skylos init` appends or resets `[tool.skylos]`, instead of rewriting the file to the host platform's default line endings or mixing endings in the appended block.
 * **whitelist:** Preserve existing line endings and a leading UTF-8 byte-order mark when adding entries to `pyproject.toml`. Skylos now reads local TOML settings with that mark, so `skylos whitelist --show` lists the saved entries.
 * **cleanup:** Preserve a leading UTF-8 byte-order mark in Python previews and edits. Cleanup now builds anchors and context, checks changed lines and rescans these files. It refuses edits that would introduce a conflicting encoding declaration.
 * **clean:** Keep a leading UTF-8 byte-order mark when removing or commenting out Python dead code. `skylos clean` and `skylos -i` now refuse edits that would turn a comment into a conflicting encoding declaration.

@@ -4,6 +4,16 @@ from rich.console import Console
 from rich.markup import escape
 
 
+def _detect_newline(content: str) -> str:
+    """The first line ending in *content*, defaulting to ``\\n``."""
+    for index, char in enumerate(content):
+        if char == "\r":
+            return "\r\n" if content[index : index + 2] == "\r\n" else "\r"
+        if char == "\n":
+            return "\n"
+    return "\n"
+
+
 def run_init_command() -> int:
     console = Console()
     path = Path("pyproject.toml")
@@ -88,17 +98,25 @@ strict = false
 """
 
     if path.exists():
-        content = path.read_text(encoding="utf-8")
+        # Read and write without newline translation so the file keeps its
+        # own line endings; inserted lines follow the first ending found.
+        # (Path.read_text takes no newline argument; open() does.)
+        with open(path, encoding="utf-8", newline="") as handle:
+            content = handle.read()
+        newline = _detect_newline(content)
         if "[tool.skylos" in content:
             import re
 
-            content = re.sub(r"\[tool\.skylos[^\]]*\](?:\n(?!\[).*)*\n*", "", content)
-            content = content.rstrip() + "\n"
-            path.write_text(content, encoding="utf-8")
+            content = re.sub(
+                r"\[tool\.skylos[^\]]*\](?:\r?\n(?!\[)[^\r\n]*)*(?:\r?\n)*",
+                "",
+                content,
+            )
+            content = content.rstrip() + newline
             console.print("[brand]Resetting Skylos configuration...[/brand]")
 
-        with open(path, "a", encoding="utf-8") as f:
-            f.write("\n" + template.strip() + "\n")
+        content += newline + template.strip().replace("\n", newline) + newline
+        path.write_text(content, encoding="utf-8", newline="")
     else:
         path.write_text(template.strip(), encoding="utf-8")
 
