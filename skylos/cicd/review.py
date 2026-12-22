@@ -24,6 +24,7 @@ from skylos.cicd.evidence import (
     sanitize_untrusted_text,
 )
 from skylos.cicd.pr_summary import (
+    DiffStats,
     SummaryInputs,
     brief_lines,
     report_button,
@@ -51,6 +52,7 @@ from skylos.reporting.listing import (
     UNPROVEN_SOURCE_KIND,
     github_feedback_result,
     is_gate_exempt_review,
+    is_listed,
 )
 from skylos.rules.quality.regression import detect_security_regressions
 
@@ -134,12 +136,14 @@ def run_pr_review(
 
     # A deletion-only hunk has no new lines to attach an ordinary finding to.
     # Validate the diff even in summary-only mode before posting any report.
+    stats = DiffStats()
     try:
         changed_ranges = get_changed_line_ranges(
             diff_base,
             cwd=review_root,
             raise_on_error=True,
             include_deletion_anchors=False,
+            stats=stats,
         )
         regression_findings = _detect_regressions_from_diff(
             diff_base, cwd=review_root, raise_on_error=True
@@ -192,6 +196,11 @@ def run_pr_review(
         all_findings, [f for f in findings if id(f) in shown_inline], review_root
     )
 
+    summary_inputs = replace(
+        summary_inputs or SummaryInputs(run_url=run_url_from_env()),
+        diff_stats=stats,
+        suggestions=_maintenance_suggestions(results, changed_ranges, review_root),
+    )
     summary_outcome = _post_summary_comment(
         all_findings,
         findings,
@@ -336,6 +345,7 @@ def get_changed_line_ranges(
     raise_on_error: bool = False,
     include_deletion_anchors: bool = True,
     include_working_tree: bool = False,
+    stats: DiffStats | None = None,
 ) -> list[dict]:
     """Changed line ranges since ``base_ref``.
 
@@ -395,7 +405,7 @@ def get_changed_line_ranges(
     if isinstance(diff_output, bytes):
         diff_output = diff_output.decode("utf-8", errors="replace")
     ranges = _parse_unified_diff(
-        diff_output, include_deletion_anchors=include_deletion_anchors
+        diff_output, include_deletion_anchors=include_deletion_anchors, stats=stats
     )
     if include_working_tree:
         for path in get_untracked_files(cwd):
@@ -404,7 +414,7 @@ def get_changed_line_ranges(
 
 
 def _parse_unified_diff(
-    diff_output: str, *, include_deletion_anchors: bool = True
+    diff_output: str, *, include_deletion_anchors: bool = True, stats: DiffStats | None = None
 ) -> list[dict]:
     entries = []
     current_file = None
@@ -412,9 +422,14 @@ def _parse_unified_diff(
 
     for line in diff_output.split("\n"):
         if line.startswith("diff --git "):
+            if stats is not None:
+                stats.files += 1
             current_file = None
             in_hunk = False
             continue
+        if stats is not None and in_hunk:
+            stats.added += line.startswith("+")
+            stats.deleted += line.startswith("-")
         if line.startswith("+++ ") and not in_hunk:
             current_file = _new_diff_header_path(line[4:])
             continue
@@ -706,6 +721,27 @@ def _project_relative_file(
     if normalized in (".", "..") or normalized.startswith("../"):
         return None
     return normalized
+
+
+def _maintenance_suggestions(results, changed_ranges, project_root) -> tuple[dict, ...]:
+    """Keep listed metrics on the diff separate from issues and inline reviews."""
+    rows = results.get("code_health")
+    if not isinstance(rows, list) or not rows:
+        return ()
+    ranges = {}
+    for change in changed_ranges:
+        ranges.setdefault(change["file"], []).append((change["start"], change["end"]))
+    return tuple(
+        {**row, "file": _project_relative_file(row["file"], project_root)}
+        for row in rows
+        if isinstance(row, dict)
+        and row.get("code_health_change") != "preexisting"
+        and (row.get("message") or row.get("rule_id"))
+        and _location_overlaps_diff(
+            row.get("file"), row.get("line"), row.get("line"), ranges, project_root=project_root
+        )
+        and is_listed(row, "quality")
+    )
 
 
 def _spans_overlap(
@@ -1737,6 +1773,34 @@ def _review_only_lines(groups: dict[tuple[str, str], list[dict]], *, saved=False
     return lines
 
 
+def _finding_headline(changed: int, total: int, previous: int | None, groups: dict) -> str:
+    show_previous = previous is not None and previous != changed
+    reviews = sum(len(rows) for rows in groups.values())
+    issues = changed - reviews
+    noun = "issue" if issues == 1 else "issues"
+    headline = f"**{issues}** {noun}"
+    if groups:
+        group_word = "group" if len(groups) == 1 else "groups"
+        review_word = "finding" if reviews == 1 else "findings"
+        headline += f" and **{len(groups)}** review-only {group_word} ({reviews} {review_word})"
+    headline += " on changed lines"
+    if show_previous:
+        headline += (
+            f" (previously {previous} findings on changed lines)" if groups
+            else f" (was {previous})"
+        )
+    if total != changed or groups:
+        headline += f" | **{total}** total"
+    return headline
+
+
+def _count_table(label: str, counts: dict, order: tuple[str, ...]) -> list[str]:
+    rows = [f"| {key} | {counts[key]} |" for key in order if counts.get(key)]
+    if not rows:
+        return []
+    return ["", f"| {label} | Count |", "|----------|-------|", *rows]
+
+
 def _post_summary_comment(
     all_findings: list[dict],
     diff_findings: list[dict] | None,
@@ -1827,16 +1891,10 @@ def _post_summary_comment(
         cat = f.get("category", "other")
         by_category[cat] = by_category.get(cat, 0) + 1
 
-    was = (
-        f" (was {previous_changed})"
-        if previous_changed is not None and previous_changed != changed_now
-        else ""
-    )
-    head = [SUMMARY_MARKER, _SUMMARY_HEADING, ""]
-    if summary_inputs is not None:
-        verdict = verdict_line(summary_inputs)
-        if verdict:
-            head.extend([verdict, ""])
+    verdict = verdict_line(summary_inputs) if summary_inputs else ""
+    head = [SUMMARY_MARKER, f"**Skylos** · {verdict}" if verdict else _SUMMARY_HEADING, ""]
+    stats = summary_inputs.diff_stats if summary_inputs else None
+    size = stats.describe() if stats else ""
     if partial_report:
         head.extend([coverage_notice or PARTIAL_SCAN_NOTICE, ""])
     elif changed_now == 0 and previous_max > 0 and not has_report_only_quality and not saved_groups:
@@ -1861,21 +1919,8 @@ def _post_summary_comment(
             f"**{len(all_findings)}** observed in the scan{left_unused_count}"
         )
     else:
-        if review_groups:
-            reviews = sum(len(rows) for rows in review_groups.values())
-            issues = changed_now - reviews
-            group_count = len(review_groups)
-            issue_word = "issue" if issues == 1 else "issues"
-            group_word = "group" if group_count == 1 else "groups"
-            review_word = "finding" if reviews == 1 else "findings"
-            previous_note = f" (previously {previous_changed} findings on changed lines)" if was else ""
-            headline = (
-                f"**{issues}** {issue_word} and **{group_count}** review-only {group_word} "
-                f"({reviews} {review_word}) on changed lines{previous_note}"
-            )
-        else:
-            headline = f"**{changed_now}** issue(s) on changed lines{was}"
-        head.append(f"{headline} | **{len(all_findings)}** total{left_unused_count}")
+        headline = _finding_headline(changed_now, len(all_findings), previous_changed, review_groups)
+        head.append(" · ".join(filter(None, (size, headline))) + left_unused_count)
         confirmed_state = (
             f"<!-- skylos-review-state: changed={changed_now} "
             f"max={max(previous_max, changed_now)} -->"
@@ -1896,40 +1941,11 @@ def _post_summary_comment(
     lines: list[str] = []
     if not partial_report:
         lines.extend(format_risk_passport_markdown(risk_passport))
-    lines.extend(
-        [
-            "",
-            "| Severity | Count |",
-            "|----------|-------|",
-        ]
-    )
-
-    for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
-        count = by_severity.get(sev, 0)
-        if count > 0:
-            lines.append(f"| {sev} | {count} |")
-
-    if by_category:
-        lines.extend(
-            [
-                "",
-                "| Category | Count |",
-                "|----------|-------|",
-            ]
-        )
-        for cat in (
-            "danger",
-            "reliability",
-            "ai_defects",
-            "quality",
-            "dead_code",
-            "secrets",
-            "custom_rules",
-            "security_regression",
-        ):
-            count = by_category.get(cat, 0)
-            if count > 0:
-                lines.append(f"| {cat} | {count} |")
+    lines.extend(_count_table("Severity", by_severity, ("CRITICAL", "HIGH", "MEDIUM", "LOW")))
+    lines.extend(_count_table("Category", by_category, (
+        "danger", "reliability", "ai_defects", "quality", "dead_code",
+        "secrets", "custom_rules", "security_regression",
+    )))
 
     regression_findings = [
         f for f in diff_findings if f.get("kind") == "security_regression"
@@ -2102,21 +2118,11 @@ def _post_summary_comment(
             )
         lines.extend(["", "Historical result; this score is not a current risk assessment."])
 
-    body = "\n".join(
-        [
-            *head,
-            "",
-            "<details><summary>Details</summary>",
-            *lines,
-            "",
-            "</details>",
-            "",
-            "---",
-            "_Skylos edits this comment on each push instead of adding a new "
-            "one. Inline comments from earlier runs stay on the PR._",
-            confirmed_state,
-        ]
-    )
+    if lines:
+        head.extend(["", "<details><summary>Details</summary>", *lines, "", "</details>"])
+    if confirmed_state:
+        head.append(confirmed_state)
+    body = "\n".join(head)
 
     return _publish_summary_comment(body, previous, list_error, pr_number, repo)
 

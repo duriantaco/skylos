@@ -60,7 +60,8 @@ def test_report_only_quality_never_posts_or_contributes_to_risk(
     gh = FakeGitHub()
     body = _review(result, gh, monkeypatch, tmp_path, summary_only)
     assert gh.review_comments == []
-    assert "**0** issue(s) on changed lines | **0** total" in body
+    assert "\n**0** issues on changed lines\n" in body
+    assert "| Severity | Count |" not in body
     assert "changed=0 max=0" in body
     assert "SKY-Q" not in body
     assert "| quality |" not in body

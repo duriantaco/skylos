@@ -167,6 +167,14 @@ def build_risk_passport(
 def format_risk_passport_markdown(passport: dict[str, Any] | None) -> list[str]:
     if not passport:
         return []
+    if passport.get("recommendation", "PASS") == "PASS" and not any(
+        passport.get(key) for key in (
+            "agent_associated_files", "ai_authored_files", "declared_agent_files",
+            "ai_agents", "security_controls_weakened", "missing_llm_guardrails",
+            "reasons", "warnings",
+        )
+    ):
+        return []
 
     counts = passport.get("changed_line_evidence") or {}
     evidence_text = (

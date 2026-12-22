@@ -18,9 +18,9 @@ from skylos.done.receipt import FIXES, LABELS, PROBLEMS, UNCHECKED
 
 MAX_GATE_REASONS = 5
 MAX_BLOCKING_FINDINGS = 10
-MAX_READ_FIRST = 8
-MAX_UNCHECKED = 10
-MAX_NOT_TRACED = 5
+MAX_READ_FIRST = 3
+MAX_UNCHECKED = 3
+MAX_SUGGESTIONS = 3
 MAX_API_SITES = 10
 MAX_API_NOTES = 5
 _TEXT = 300
@@ -62,6 +62,22 @@ REPORT_BUTTON_URL = (
 _DUNDER_RE = re.compile(r"＿＿(\w+)＿＿")
 
 
+@dataclass
+class DiffStats:
+    files: int = 0
+    added: int = 0
+    deleted: int = 0
+
+    def describe(self) -> str:
+        if not self.files:
+            return ""
+        noun = "file" if self.files == 1 else "files"
+        size = f"{self.files:,} {noun} changed"
+        if self.added or self.deleted:
+            size += f" · +{self.added:,} / −{self.deleted:,}"
+        return size
+
+
 @dataclass(frozen=True)
 class SummaryInputs:
     gate_result: str | None = None
@@ -73,6 +89,8 @@ class SummaryInputs:
     risk_review: dict | None = None
     run_url: str | None = None
     upgrade_api: dict | None = None
+    diff_stats: DiffStats | None = None
+    suggestions: tuple[dict, ...] = ()
 
 
 def upgrade_api_receipt(results: Any) -> dict | None:
@@ -132,13 +150,12 @@ def brief_lines(inputs: SummaryInputs) -> list[str]:
             "**Blocking**",
             _gate_lines(inputs) + _done_blocking_lines(inputs.done_receipt),
         ),
+        _test_lines(inputs.done_receipt),
         _section("**Dependency API changes**", _upgrade_api_lines(inputs.upgrade_api)),
         _read_first_lines(inputs.change_map),
-        _section(
-            "**Not checked by tests**",
-            _unverified_lines(inputs.done_receipt) + _not_traced_lines(inputs.change_map),
-        ),
+        _section("**Not checked by tests**", _unverified_lines(inputs.done_receipt)),
         _needs_person_lines(inputs.risk_review),
+        _suggestion_lines(inputs.suggestions),
     )
     for section in sections:
         if section:
@@ -272,18 +289,52 @@ def _done_blocking_lines(receipt: dict | None) -> list[str]:
     return lines
 
 
-def _not_traced(change_map: dict | None) -> list[str]:
-    if not isinstance(change_map, dict):
+def _test_lines(receipt: dict | None) -> list[str]:
+    if not isinstance(receipt, dict):
         return []
-    coverage = change_map.get("coverage")
-    if not isinstance(coverage, dict):
+    checks = _dicts(receipt.get("checks"))
+    check = next((c for c in checks if c.get("id") == "tests_pass"), None)
+    if not check or check.get("mode") == "off":
         return []
-    files = []
-    for key in ("not_mapped", "unparsed"):
-        value = coverage.get(key)
-        if isinstance(value, list):
-            files.extend(str(path) for path in value if path)
-    return files
+    if check.get("status") == "skipped":
+        return ["**Tests** · Skipped"]
+    evidence = check.get("evidence")
+    if check.get("status") not in ("pass", "fail") or not isinstance(evidence, dict):
+        return []
+    parts = _test_counts(evidence)
+    return ["**Tests** · " + " · ".join(parts)] if parts else []
+
+
+def _test_counts(evidence: dict) -> list[str]:
+    """Done counts skipped cases and tests that pass on retry in the run total."""
+    counts = {key: evidence.get(key) for key in ("passed", "failed", "skipped")}
+    counts["flaky"] = evidence.get("flaky", 0)
+    if any(type(n) is not int or n < 0 for n in counts.values()):
+        return []
+    run = _count(evidence.get("run"))
+    if not run or sum(counts.values()) != run:
+        return []
+    parts = [f"{n:,} {label}" for label, n in counts.items() if n]
+    if missing := _count(evidence.get("not_run")):
+        parts.append(f"{missing:,} not run")
+    return parts
+
+
+def _suggestion_lines(suggestions: tuple[dict, ...]) -> list[str]:
+    if not suggestions:
+        return []
+    count = len(suggestions)
+    noun = "suggestion" if count == 1 else "suggestions"
+    lines = [f"<details><summary>{count} maintenance {noun}</summary>", ""]
+    for row in suggestions[:MAX_SUGGESTIONS]:
+        location = _text(_where(row["file"], row["line"]), _SHORT)
+        message = _text(row.get("message") or row.get("rule_id"), _SHORT)
+        lines.append(f"- `{location}` · {message}")
+    if count > MAX_SUGGESTIONS:
+        lines.append(f"- … and {count - MAX_SUGGESTIONS} more in the report")
+    if any(row.get("code_health_change") == "unverified" for row in suggestions):
+        lines.extend(["", "Some metrics could not be compared with the base revision."])
+    return [*lines, "", "</details>"]
 
 
 def _entry_line(entry: dict) -> str:
@@ -304,28 +355,33 @@ def _counts_line(change_map: dict, cut: int) -> str:
     review = change_map.get("review")
     if isinstance(review, dict) and isinstance(review.get("counts"), dict):
         counts = review["counts"]
-    parts = [f"{_count(counts.get('read')) + cut} more to read"]
-    skim = _count(counts.get("skim"))
-    if skim:
-        parts.append(f"{skim} to skim")
-    parts.append(f"{_count(counts.get('skip'))} proven unchanged")
-    parts.append(f"{len(_not_traced(change_map))} file(s) not mapped")
-    return "- " + ", ".join(parts)
+    parts = (
+        (_count(counts.get("read")) + cut, "more to read"),
+        (_count(counts.get("skim")), "to skim"),
+        (_count(counts.get("skip")), "proven unchanged"),
+    )
+    labels = [f"{n} {label}" for n, label in parts if n]
+    return "- " + ", ".join(labels) if labels else ""
 
 
 def _read_first_lines(change_map: dict | None) -> list[str]:
     if not isinstance(change_map, dict):
         return []
-    symbols = {s["id"]: s for s in _dicts(change_map.get("symbols")) if "id" in s}
+    symbols = {
+        s["id"]: s for s in _dicts(change_map.get("symbols"))
+        if isinstance(s.get("id"), str)
+    }
     ids = change_map.get("read_first")
     if not isinstance(ids, list):
         ids = []
-    entries = [symbols[i] for i in ids if i in symbols]
+    entries = [symbols[i] for i in ids if isinstance(i, str) and i in symbols]
+    if not entries:
+        return []
     lines = ["**Read first**"]
     lines.extend(_entry_line(entry) for entry in entries[:MAX_READ_FIRST])
-    if not entries:
-        lines.append("- Nothing to read first.")
-    lines.append(_counts_line(change_map, max(0, len(entries) - MAX_READ_FIRST)))
+    counts = _counts_line(change_map, max(0, len(entries) - MAX_READ_FIRST))
+    if counts:
+        lines.append(counts)
     return lines
 
 
@@ -356,17 +412,6 @@ def _unverified_lines(receipt: dict | None) -> list[str]:
     if hidden > 0:
         lines.append(f"- … and {hidden} more lines")
     return lines
-
-
-def _not_traced_lines(change_map: dict | None) -> list[str]:
-    not_traced = _not_traced(change_map)
-    if not not_traced:
-        return []
-    shown = ", ".join(f"`{_text(path, _SHORT)}`" for path in not_traced[:MAX_NOT_TRACED])
-    extra = len(not_traced) - MAX_NOT_TRACED
-    if extra > 0:
-        shown += f" +{extra} more"
-    return [f"- not traced: {shown}"]
 
 
 def _api_site_line(site: dict) -> str:

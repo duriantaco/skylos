@@ -16,6 +16,7 @@ from skylos.cicd.review import (
     run_pr_review,
 )
 from skylos.cicd.evidence import build_evidence_card
+from skylos.cicd.pr_summary import DiffStats
 
 
 @pytest.fixture(autouse=True)
@@ -91,7 +92,9 @@ def sample_results():
 
 
 def test_parse_unified_diff():
-    ranges = _parse_unified_diff(SAMPLE_DIFF)
+    stats = DiffStats()
+    ranges = _parse_unified_diff(SAMPLE_DIFF, stats=stats)
+    assert stats == DiffStats(files=2, added=4, deleted=1)
     assert len(ranges) == 2
 
     assert ranges[0]["file"] == "app.py"
@@ -113,6 +116,50 @@ def test_parse_unified_diff_keeps_deletion_only_hunk_anchor():
 
     assert _parse_unified_diff(diff) == [{"file": "app/main.py", "start": 6, "end": 6}]
     assert _parse_unified_diff(diff, include_deletion_anchors=False) == []
+
+
+def test_diff_stats_count_binary_files_and_deleted_lines_without_review_anchors():
+    diff = """diff --git a/old.txt b/old.txt
+deleted file mode 100644
+--- a/old.txt
++++ /dev/null
+@@ -1,2 +0,0 @@
+-first
+-second
+diff --git a/banner.png b/banner.png
+Binary files a/banner.png and b/banner.png differ
+"""
+    stats = DiffStats()
+    assert _parse_unified_diff(diff, include_deletion_anchors=False, stats=stats) == []
+    assert stats == DiffStats(files=2, added=0, deleted=2)
+
+
+def test_review_lists_only_visible_advice_on_changed_lines(sample_results, tmp_path):
+    metric = sample_results["quality"][0]
+    hidden = {"version": 1, "listed": False, "reason": "combined"}
+    results = {"code_health": [
+        {**metric, "file": str(tmp_path / "utils.py"), "code_health_change": "unverified"},
+        {**metric, "listing": hidden},
+        {**metric, "code_health_change": "preexisting"},
+        {**metric, "line": 7},
+        {**metric, "file": "other/utils.py"},
+    ]}
+    with (
+        patch("skylos.cicd.review._gh_available", return_value=True),
+        patch("skylos.cicd.review._review_root_for_results", return_value=tmp_path),
+        patch("skylos.cicd.review._detect_regressions_from_diff", return_value=[]),
+        patch("skylos.cicd.review._resolve_review_provenance", return_value=None),
+        patch("skylos.cicd.review.subprocess.run", return_value=Mock(returncode=0, stdout=SAMPLE_DIFF)),
+        patch("skylos.cicd.review._post_pr_review") as post_review,
+        patch("skylos.cicd.review._post_summary_comment") as summary,
+    ):
+        run_pr_review(results, pr_number=1, repo="owner/repo")
+    post_review.assert_not_called()
+    assert summary.call_args.args[:2] == ([], [])
+    inputs = summary.call_args.kwargs["summary_inputs"]
+    assert inputs.diff_stats == DiffStats(files=2, added=4, deleted=1)
+    assert inputs.suggestions == ({**metric, "code_health_change": "unverified"},)
+    assert results["code_health"][0]["file"] == str(tmp_path / "utils.py")
 
 
 def test_filter_findings_to_diff(sample_results):
@@ -1247,7 +1294,9 @@ def test_summary_comment_counts_changed_dead_code_once():
 
     command = gh.call_args.args[0]
     body = command[command.index("--body") + 1]
-    assert "**1** issue(s) on changed lines | **1** total" in body
+    assert "\n**1** issue on changed lines\n" in body
+    assert "**1** total" not in body
+    assert "<!-- skylos-review-state: changed=1 max=1 -->" in body
     assert "| dead_code | 1 |" in body
 
 

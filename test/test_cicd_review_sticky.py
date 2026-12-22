@@ -162,7 +162,7 @@ def test_one_new_finding_gets_exactly_one_new_inline_comment():
     assert gh.reviews[1]["body"].startswith("Skylos found 1 new issue(s)")
     assert [c["line"] for c in gh.review_comments] == [3, 9, 12]
     assert len(gh.issue_comments) == 1 and summary.action == "updated"
-    assert "**3** issue(s) on changed lines (was 2)" in gh.issue_comments[0]["body"]
+    assert "**3** issues on changed lines (was 2)" in gh.issue_comments[0]["body"]
 
 
 def test_same_rule_same_line_but_different_dead_code_names_both_post():
@@ -219,7 +219,7 @@ def test_all_fixed_updates_summary_and_keeps_history():
     body = gh.issue_comments[0]["body"]
     assert "All issues Skylos reported on this PR's changed lines are fixed" in body
     assert "up to 2" in body
-    assert "**0** issue(s) on changed lines (was 2)" in body
+    assert "**0** issues on changed lines (was 2)" in body
     assert len(gh.review_comments) == 2  # earlier inline comments stay
     assert not any(method == "DELETE" for method, _ in gh.calls)
 
@@ -265,11 +265,13 @@ def test_missing_scan_updates_sticky_without_recording_a_clean_result(monkeypatc
     assert "are fixed" not in body
     assert "Merge recommendation:" not in body
     assert "**0** issue(s)" not in body
+    assert "**0** issues on changed lines" not in body
     assert review._previous_summary_counts(gh.issue_comments[0]) == (prior_count, prior_count or 0)
     _run(gh, [])
     assert len(gh.issue_comments) == 1
     body = gh.issue_comments[0]["body"]
-    assert "**0** issue(s) on changed lines" in body
+    assert "**0** issues on changed lines" in body
+    assert "**0** total" not in body
     assert ("(was 2)" in body) == bool(prior_count)
     assert ("are fixed" in body) == bool(prior_count)
 
