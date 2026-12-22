@@ -92,6 +92,31 @@ _VERIFIERS: dict[str, frozenset[str]] = {
 
 _facts_cache: OrderedDict[tuple[str, int, int], _ModuleFacts | None] = OrderedDict()
 _proof_cache: OrderedDict[tuple[str, int, str], bool] = OrderedDict()
+_provider_cache: OrderedDict[tuple[str, int, str], str | None] = OrderedDict()
+_safe_action_cache: OrderedDict[tuple[str, int, str], bool] = OrderedDict()
+_wrapper_param_cache: OrderedDict[tuple[str, int, str, int], frozenset[int]] = OrderedDict()
+_raw_body_cache: OrderedDict[tuple[str, int, str], bool] = OrderedDict()
+_tracing_wrapper_cache: OrderedDict[tuple[str, int, str], bool] = OrderedDict()
+
+_TRACING_SDK_MODULES = frozenset(
+    {
+        "cloudflare:workers",
+        "@opentelemetry/api",
+        "@sentry/nextjs",
+        "@sentry/node",
+        "@sentry/core",
+        "dd-trace",
+    }
+)
+_TRACING_ENTER_METHODS = frozenset(
+    {"enterSpan", "startActiveSpan", "startSpan", "startSpanManual", "trace"}
+)
+
+_WEBHOOK_PROVIDER_CTORS: dict[str, tuple[str, frozenset[str]]] = {
+    "stripe": ("stripe", frozenset({"default", "*", "Stripe"})),
+    "svix": ("svix", frozenset({"Webhook"})),
+    "@octokit/webhooks": ("octokit", frozenset({"Webhooks"})),
+}
 
 
 def _text(source: bytes, node) -> str:
@@ -137,6 +162,7 @@ class _ModuleFacts:
         self.exports: dict[str, str] = {}
         self.reexports: dict[str, tuple[str, str]] = {}
         self.constants: dict[str, str] = {}
+        self.values: dict[str, object] = {}
         self._collect(root)
 
     def _collect(self, root) -> None:
@@ -194,6 +220,7 @@ class _ModuleFacts:
                     bound = _text(source, name)
                     if exported:
                         self.exports[bound] = bound
+                    self.values[bound] = value
                     if value.type in _FUNCTION_TYPES:
                         self.functions[bound] = value
                     elif value.type == "call_expression":
@@ -705,3 +732,591 @@ def exported_constant_string(
     if local is None:
         return None
     return facts.constants.get(local)
+
+
+def _dynamic_imports_in(source: bytes, root) -> dict[str, tuple[str, str]]:
+    """Collect ``const { default: Sdk } = await import('stripe')`` and
+    ``const Sdk = (await import('stripe')).default`` inside a scope."""
+    found: dict[str, tuple[str, str]] = {}
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type == "variable_declarator":
+            pat = node.child_by_field_name("name")
+            val = _unwrap(node.child_by_field_name("value"))
+            if pat is not None and val is not None:
+                mod = _dynamic_import_module(source, val)
+                if mod is not None:
+                    _bind_import_pattern(source, pat, mod, found)
+                elif val.type == "member_expression":
+                    obj = _unwrap(val.child_by_field_name("object"))
+                    prop = val.child_by_field_name("property")
+                    inner_mod = _dynamic_import_module(source, obj)
+                    if (
+                        inner_mod is not None
+                        and prop is not None
+                        and pat.type == "identifier"
+                    ):
+                        found[_text(source, pat)] = (inner_mod, _text(source, prop))
+        stack.extend(reversed(node.named_children))
+    return found
+
+
+def _dynamic_import_module(source: bytes, node) -> str | None:
+    node = _unwrap(node)
+    if node is None or node.type != "call_expression":
+        return None
+    fn = _unwrap(node.child_by_field_name("function"))
+    if fn is None or fn.type != "import":
+        return None
+    args = node.child_by_field_name("arguments")
+    first = next(iter(args.named_children), None) if args else None
+    return _string_value(source, first)
+
+
+def _bind_import_pattern(
+    source: bytes, pat, mod: str, out: dict[str, tuple[str, str]]
+) -> None:
+    if pat.type == "identifier":
+        out[_text(source, pat)] = (mod, "*")
+    elif pat.type == "object_pattern":
+        for child in pat.named_children:
+            if child.type == "shorthand_property_identifier_pattern":
+                name = _text(source, child)
+                out[name] = (mod, name)
+            elif child.type == "pair_pattern":
+                key = child.child_by_field_name("key")
+                val = child.child_by_field_name("value")
+                if key is not None and val is not None and val.type == "identifier":
+                    out[_text(source, val)] = (mod, _text(source, key).strip("'\""))
+
+
+def _provider_from_new(
+    source: bytes,
+    new_expr,
+    imports: dict[str, tuple[str, str]],
+) -> str | None:
+    ctor = _unwrap(new_expr.child_by_field_name("constructor"))
+    root, segments = _callee_parts(source, ctor)
+    if root is None:
+        return None
+    binding = imports.get(root)
+    if binding is None:
+        return None
+    module, exported = binding
+    entry = _WEBHOOK_PROVIDER_CTORS.get(module)
+    if entry is None:
+        return None
+    provider, allowed = entry
+    if len(segments) == 1:
+        return provider if exported in allowed else None
+    return provider if segments[-1] in allowed else None
+
+
+def _function_returns_provider(
+    facts: _ModuleFacts,
+    fn_node,
+    project_root: str,
+    depth: int,
+    seen: set[tuple[str, str]],
+) -> str | None:
+    body = fn_node.child_by_field_name("body")
+    if body is None:
+        return None
+    local_imports = dict(facts.imports)
+    local_imports.update(_dynamic_imports_in(facts.source, body))
+    returns: list = []
+    if body.type != "statement_block":
+        returns.append(body)
+    else:
+        stack = [body]
+        while stack:
+            node = stack.pop()
+            if node is not body and node.type in _FUNCTION_TYPES:
+                continue
+            if node.type == "return_statement":
+                val = next(
+                    (c for c in node.named_children if c.type != "comment"), None
+                )
+                if val is not None:
+                    returns.append(val)
+            stack.extend(reversed(node.named_children))
+    for ret in returns:
+        expr = _unwrap(ret)
+        if expr is None:
+            continue
+        if expr.type == "new_expression":
+            kind = _provider_from_new(facts.source, expr, local_imports)
+            if kind is not None:
+                return kind
+        elif expr.type == "identifier":
+            kind = _local_provider_kind(
+                facts, _text(facts.source, expr), project_root, depth + 1, seen
+            )
+            if kind is not None:
+                return kind
+        elif expr.type == "call_expression":
+            kind = _call_returns_provider(
+                facts, expr, project_root, depth + 1, seen
+            )
+            if kind is not None:
+                return kind
+    return None
+
+
+def _call_returns_provider(
+    facts: _ModuleFacts,
+    call,
+    project_root: str,
+    depth: int,
+    seen: set[tuple[str, str]],
+) -> str | None:
+    if depth > _MAX_DEPTH:
+        return None
+    callee = _unwrap(call.child_by_field_name("function"))
+    root, segments = _callee_parts(facts.source, callee)
+    if root is None:
+        return None
+    if len(segments) == 1 and root in facts.functions:
+        return _function_returns_provider(
+            facts, facts.functions[root], project_root, depth + 1, seen
+        )
+    args = call.child_by_field_name("arguments")
+    if args is not None:
+        for arg in args.named_children:
+            inner = _unwrap(arg)
+            if inner is not None and inner.type in _FUNCTION_TYPES:
+                kind = _function_returns_provider(
+                    facts, inner, project_root, depth + 1, seen
+                )
+                if kind is not None:
+                    return kind
+    binding = facts.imports.get(root)
+    if binding is not None and _is_project_module(binding[0]):
+        target = _resolve(project_root, facts.path, binding[0])
+        if target is not None:
+            sub = _load_facts(project_root, target)
+            if sub is not None:
+                exp = segments[1] if binding[1] == "*" and len(segments) == 2 else binding[1]
+                return _exported_provider_kind(
+                    sub, exp, project_root, depth + 1, seen
+                )
+    return None
+
+
+def _local_provider_kind(
+    facts: _ModuleFacts,
+    name: str,
+    project_root: str,
+    depth: int,
+    seen: set[tuple[str, str]],
+) -> str | None:
+    key = (facts.path, name)
+    if key in seen or depth > _MAX_DEPTH:
+        return None
+    seen.add(key)
+    if name in facts.functions:
+        return _function_returns_provider(
+            facts, facts.functions[name], project_root, depth, seen
+        )
+    val = _unwrap(facts.values.get(name))
+    if val is not None:
+        if val.type == "new_expression":
+            return _provider_from_new(facts.source, val, facts.imports)
+        if val.type == "call_expression":
+            return _call_returns_provider(facts, val, project_root, depth, seen)
+        if val.type == "identifier":
+            return _local_provider_kind(
+                facts, _text(facts.source, val), project_root, depth + 1, seen
+            )
+    if name in facts.imports:
+        module, imported = facts.imports[name]
+        if _is_project_module(module):
+            target = _resolve(project_root, facts.path, module)
+            if target is not None:
+                sub = _load_facts(project_root, target)
+                if sub is not None:
+                    return _exported_provider_kind(
+                        sub, imported, project_root, depth + 1, seen
+                    )
+    return None
+
+
+def _exported_provider_kind(
+    facts: _ModuleFacts,
+    exported: str,
+    project_root: str,
+    depth: int,
+    seen: set[tuple[str, str]],
+) -> str | None:
+    if depth > _MAX_DEPTH:
+        return None
+    if exported in facts.reexports:
+        mod, inner_name = facts.reexports[exported]
+        target = _resolve(project_root, facts.path, mod)
+        sub = _load_facts(project_root, target) if target is not None else None
+        if sub is None:
+            return None
+        return _exported_provider_kind(sub, inner_name, project_root, depth + 1, seen)
+    local = facts.exports.get(exported, exported)
+    return _local_provider_kind(facts, local, project_root, depth, seen)
+
+
+def helper_provider_kind(
+    project_root: str, importer: str, module: str, exported: str
+) -> str | None:
+    """Return ``'stripe'``, ``'svix'``, or ``'octokit'`` when an imported
+    project singleton or factory function constructs that SDK client."""
+    if not _is_project_module(module):
+        return None
+    target = _resolve(project_root, importer, module)
+    if target is None:
+        return None
+    try:
+        stamp = os.stat(target).st_mtime_ns
+    except OSError:
+        return None
+    key = (target, stamp, exported)
+    if key in _provider_cache:
+        _provider_cache.move_to_end(key)
+        return _provider_cache[key]
+    facts = _load_facts(project_root, target)
+    result = (
+        _exported_provider_kind(facts, exported, project_root, 0, set())
+        if facts is not None
+        else None
+    )
+    _provider_cache[key] = result
+    while len(_provider_cache) > _CACHE_LIMIT:
+        _provider_cache.popitem(last=False)
+    return result
+
+
+def _is_safe_action_local(
+    facts: _ModuleFacts,
+    name: str,
+    project_root: str,
+    depth: int,
+    seen: set[tuple[str, str]],
+) -> bool:
+    key = (facts.path, name)
+    if key in seen or depth > _MAX_DEPTH:
+        return False
+    seen.add(key)
+    binding = facts.imports.get(name)
+    if binding is not None:
+        mod, exp = binding
+        if mod == "next-safe-action" and exp == "createSafeActionClient":
+            return True
+        if _is_project_module(mod):
+            target = _resolve(project_root, facts.path, mod)
+            sub = _load_facts(project_root, target) if target is not None else None
+            if sub is not None:
+                return _is_safe_action_exported(sub, exp, project_root, depth + 1, seen)
+        return False
+    val = _unwrap(facts.values.get(name))
+    if val is None:
+        return False
+    root, _segments = _callee_parts(facts.source, val)
+    if root is None:
+        return False
+    return _is_safe_action_local(facts, root, project_root, depth + 1, seen)
+
+
+def _is_safe_action_exported(
+    facts: _ModuleFacts,
+    exported: str,
+    project_root: str,
+    depth: int,
+    seen: set[tuple[str, str]],
+) -> bool:
+    if depth > _MAX_DEPTH:
+        return False
+    if exported in facts.reexports:
+        mod, inner_name = facts.reexports[exported]
+        target = _resolve(project_root, facts.path, mod)
+        sub = _load_facts(project_root, target) if target is not None else None
+        return sub is not None and _is_safe_action_exported(
+            sub, inner_name, project_root, depth + 1, seen
+        )
+    local = facts.exports.get(exported, exported)
+    return _is_safe_action_local(facts, local, project_root, depth, seen)
+
+
+def is_safe_action_client(
+    project_root: str, importer: str, module: str, exported: str
+) -> bool:
+    """Whether an imported project binding traces to ``createSafeActionClient``
+    from ``next-safe-action``."""
+    if not _is_project_module(module):
+        return False
+    target = _resolve(project_root, importer, module)
+    if target is None:
+        return False
+    try:
+        stamp = os.stat(target).st_mtime_ns
+    except OSError:
+        return False
+    key = (target, stamp, exported)
+    if key in _safe_action_cache:
+        _safe_action_cache.move_to_end(key)
+        return _safe_action_cache[key]
+    facts = _load_facts(project_root, target)
+    result = (
+        _is_safe_action_exported(facts, exported, project_root, 0, set())
+        if facts is not None
+        else False
+    )
+    _safe_action_cache[key] = result
+    while len(_safe_action_cache) > _CACHE_LIMIT:
+        _safe_action_cache.popitem(last=False)
+    return result
+
+
+def _expr_uses_names(source: bytes, expr, names: set[str], depth: int = 0) -> bool:
+    expr = _unwrap(expr)
+    if expr is None or depth > 12:
+        return False
+    if expr.type == "identifier":
+        return _text(source, expr) in names
+    if expr.type in {"member_expression", "subscript_expression"}:
+        return _expr_uses_names(
+            source, expr.child_by_field_name("object"), names, depth + 1
+        )
+    if expr.type == "call_expression":
+        callee = _unwrap(expr.child_by_field_name("function"))
+        args = expr.child_by_field_name("arguments")
+        if callee is not None and callee.type == "member_expression":
+            prop = callee.child_by_field_name("property")
+            method = _text(source, prop) if prop is not None else ""
+            if method in {"fromEntries", "parse", "safeParse", "get", "getAll"}:
+                if args is not None and any(
+                    _expr_uses_names(source, a, names, depth + 1)
+                    for a in args.named_children
+                ):
+                    return True
+            if _expr_uses_names(
+                source, callee.child_by_field_name("object"), names, depth + 1
+            ):
+                return True
+        return False
+    if expr.type in {"object", "array", "spread_element", "pair"}:
+        return any(
+            _expr_uses_names(source, c, names, depth + 1) for c in expr.named_children
+        )
+    return False
+
+
+def forwarded_callback_params_in_node(
+    source: bytes, wrapper_fn, callback_index: int
+) -> frozenset[int]:
+    """Given a higher-order wrapper function ``wrap(..., callback)`` that returns
+    ``async (...outerArgs) => { ... callback(a0, a1, ...) }``, return the
+    argument indices of ``callback`` derived from ``outerArgs``."""
+    outer_names = _parameter_names(wrapper_fn, source)
+    if callback_index >= len(outer_names) or outer_names[callback_index] is None:
+        return frozenset()
+    cb_name = outer_names[callback_index]
+    body = wrapper_fn.child_by_field_name("body")
+    if body is None:
+        return frozenset()
+
+    returned_fns: list = []
+    if body.type in _FUNCTION_TYPES:
+        returned_fns.append(body)
+    else:
+        stack = [body]
+        while stack:
+            node = stack.pop()
+            if node is not body and node.type in _FUNCTION_TYPES:
+                continue
+            if node.type == "return_statement":
+                val = _unwrap(
+                    next((c for c in node.named_children if c.type != "comment"), None)
+                )
+                if val is not None and val.type in _FUNCTION_TYPES:
+                    returned_fns.append(val)
+            stack.extend(reversed(node.named_children))
+
+    forwarded: set[int] = set()
+    for inner_fn in returned_fns:
+        tainted = {n for n in _parameter_names(inner_fn, source) if n}
+        if not tainted:
+            continue
+        inner_body = inner_fn.child_by_field_name("body")
+        if inner_body is None:
+            continue
+        # Walk statements in source order to track local derivations from outerArgs.
+        nodes: list = []
+        stack = [inner_body]
+        while stack:
+            n = stack.pop()
+            if n is not inner_body and n.type in _FUNCTION_TYPES:
+                continue
+            nodes.append(n)
+            stack.extend(reversed(n.named_children))
+        for n in nodes:
+            if n.type == "variable_declarator":
+                pat = n.child_by_field_name("name")
+                val = n.child_by_field_name("value")
+                if (
+                    pat is not None
+                    and pat.type == "identifier"
+                    and val is not None
+                    and _expr_uses_names(source, val, tainted)
+                ):
+                    tainted.add(_text(source, pat))
+            elif n.type == "call_expression":
+                callee = _unwrap(n.child_by_field_name("function"))
+                if callee is not None and callee.type == "identifier" and _text(source, callee) == cb_name:
+                    args_node = n.child_by_field_name("arguments")
+                    args = (
+                        [c for c in args_node.named_children if c.type != "comment"]
+                        if args_node is not None
+                        else []
+                    )
+                    for idx, arg in enumerate(args):
+                        if _expr_uses_names(source, arg, tainted):
+                            forwarded.add(idx)
+    return frozenset(forwarded)
+
+
+def wrapper_forwarded_callback_params(
+    project_root: str,
+    importer: str,
+    module: str,
+    exported: str,
+    callback_index: int,
+) -> frozenset[int]:
+    """Bounded cross-file version of ``forwarded_callback_params_in_node``."""
+    if not _is_project_module(module):
+        return frozenset()
+    target = _resolve(project_root, importer, module)
+    if target is None:
+        return frozenset()
+    try:
+        stamp = os.stat(target).st_mtime_ns
+    except OSError:
+        return frozenset()
+    key = (target, stamp, exported, callback_index)
+    if key in _wrapper_param_cache:
+        _wrapper_param_cache.move_to_end(key)
+        return _wrapper_param_cache[key]
+    facts = _load_facts(project_root, target)
+    result: frozenset[int] = frozenset()
+    if facts is not None:
+        local = facts.exports.get(exported, exported)
+        fn = facts.functions.get(local)
+        if fn is not None:
+            result = forwarded_callback_params_in_node(
+                facts.source, fn, callback_index
+            )
+    _wrapper_param_cache[key] = result
+    while len(_wrapper_param_cache) > _CACHE_LIMIT:
+        _wrapper_param_cache.popitem(last=False)
+    return result
+
+
+def _body_reads_raw_without_json(source: bytes, body) -> bool:
+    reads_raw = False
+    parses_json = False
+    stack = [body]
+    while stack:
+        node = stack.pop()
+        if node.type == "call_expression":
+            fn = _unwrap(node.child_by_field_name("function"))
+            if fn is not None and fn.type == "member_expression":
+                prop = fn.child_by_field_name("property")
+                method = _text(source, prop) if prop is not None else ""
+                if method in {"text", "arrayBuffer", "getReader"}:
+                    reads_raw = True
+                elif method == "json":
+                    parses_json = True
+                elif method == "parse":
+                    obj = _unwrap(fn.child_by_field_name("object"))
+                    if obj is not None and obj.type == "identifier" and _text(source, obj) == "JSON":
+                        parses_json = True
+        stack.extend(reversed(node.named_children))
+    return reads_raw and not parses_json
+
+
+def helper_reads_raw_body(
+    project_root: str, importer: str, module: str, exported: str
+) -> bool:
+    """Whether an imported project helper reads the raw HTTP request body
+    (``request.text()``, ``request.arrayBuffer()``, or ``request.body.getReader()``)
+    without calling ``JSON.parse()`` or ``.json()``."""
+    if not _is_project_module(module):
+        return False
+    target = _resolve(project_root, importer, module)
+    if target is None:
+        return False
+    try:
+        stamp = os.stat(target).st_mtime_ns
+    except OSError:
+        return False
+    key = (target, stamp, exported)
+    if key in _raw_body_cache:
+        _raw_body_cache.move_to_end(key)
+        return _raw_body_cache[key]
+    facts = _load_facts(project_root, target)
+    result = False
+    if facts is not None:
+        local = facts.exports.get(exported, exported)
+        fn = facts.functions.get(local)
+        if fn is not None:
+            body = fn.child_by_field_name("body")
+            if body is not None:
+                result = _body_reads_raw_without_json(facts.source, body)
+    _raw_body_cache[key] = result
+    while len(_raw_body_cache) > _CACHE_LIMIT:
+        _raw_body_cache.popitem(last=False)
+    return result
+
+
+def helper_is_tracing_wrapper(
+    project_root: str, importer: str, module: str, exported: str
+) -> bool:
+    """Whether an imported project helper wraps a recognised tracing SDK span
+    entry (Cloudflare Workers ``tracing.enterSpan``, OpenTelemetry
+    ``startActiveSpan``/``startSpan``, Sentry ``startSpan``, Datadog ``trace``)."""
+    if not _is_project_module(module):
+        return False
+    target = _resolve(project_root, importer, module)
+    if target is None:
+        return False
+    try:
+        stamp = os.stat(target).st_mtime_ns
+    except OSError:
+        return False
+    key = (target, stamp, exported)
+    if key in _tracing_wrapper_cache:
+        _tracing_wrapper_cache.move_to_end(key)
+        return _tracing_wrapper_cache[key]
+    facts = _load_facts(project_root, target)
+    result = False
+    if facts is not None:
+        local = facts.exports.get(exported, exported)
+        fn = facts.functions.get(local)
+        body = fn.child_by_field_name("body") if fn is not None else None
+        if body is not None:
+            stack = [body]
+            while stack and not result:
+                node = stack.pop()
+                if node.type == "call_expression":
+                    callee = node.child_by_field_name("function")
+                    root, segments = _callee_parts(facts.source, callee)
+                    if root is not None and segments:
+                        imp = facts.imports.get(root)
+                        if (
+                            imp is not None
+                            and imp[0] in _TRACING_SDK_MODULES
+                            and segments[-1] in _TRACING_ENTER_METHODS
+                        ):
+                            result = True
+                            break
+                stack.extend(reversed(node.named_children))
+    _tracing_wrapper_cache[key] = result
+    while len(_tracing_wrapper_cache) > _CACHE_LIMIT:
+        _tracing_wrapper_cache.popitem(last=False)
+    return result

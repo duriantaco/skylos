@@ -17,6 +17,19 @@ from skylos.visitors.languages.typescript.security_flow import (
     negative_guard_fallthrough,
     terminates,
 )
+from skylos.visitors.languages.typescript.webhook_helpers import (
+    collect_destructured_raw_aliases,
+    delegated_webhook_routes,
+    is_local_builtin_container_mutation,
+    is_project_provider_factory_call,
+    is_project_provider_receiver_stable,
+    is_raw_body_helper_call,
+    is_trusted_tracing_span_call,
+    is_verifier_candidate,
+    node_mentions_any_name,
+    project_provider_kind,
+    verifier_leaf_name,
+)
 
 
 AUTH_GUARD_PROOF = "route-local rejecting authentication guard before mutation"
@@ -502,12 +515,35 @@ def check_nextjs_missing_auth(flow: SecurityFlow, findings: list[dict]) -> None:
         has_trusted_provider_import=has_provider_import,
         has_trusted_crypto_import=has_crypto_import,
     )
-    routes = [
+    raw_routes = [
         route
         for route in flow.routes
         if route.kind in {RouteKind.NEXT_APP, RouteKind.NEXT_PAGES}
         and bool(route.methods & {"POST", "PUT", "PATCH", "DELETE"})
     ]
+    grouped: dict[tuple[int, int], RouteScope] = {}
+    for route in raw_routes:
+        key = (route.scope_id, route.registration.line)
+        prev = grouped.get(key)
+        if prev is None:
+            grouped[key] = route
+        else:
+            grouped[key] = RouteScope(
+                scope_id=prev.scope_id,
+                kind=prev.kind,
+                methods=prev.methods | route.methods,
+                path=prev.path,
+                request_symbols=prev.request_symbols,
+                request_body_symbols=prev.request_body_symbols,
+                request_raw_body_symbols=prev.request_raw_body_symbols,
+                request_header_symbols=prev.request_header_symbols,
+                response_symbols=prev.response_symbols,
+                registration=prev.registration,
+                handler_index=prev.handler_index,
+                handler_count=prev.handler_count,
+                _region=prev._region,
+            )
+    routes = list(grouped.values())
     for route in routes:
         if is_provider_webhook and "POST" in route.methods:
             # A real inbound body makes this a machine-to-machine webhook owned
@@ -1109,6 +1145,8 @@ def _is_route_side_effect(
         # Building a validation schema (`z.object({...})`) changes nothing.
         return False
     if _inside_schema_builder(flow, event) or _returns_response_helper(flow, event):
+        return False
+    if is_local_builtin_container_mutation(flow, event, route):
         return False
     if (
         identity is not None
@@ -2075,7 +2113,12 @@ def _find_subject_guard(flow: SecurityFlow, route: RouteScope, subject: str):
     return None
 
 
-def _assess_webhook_route(flow: SecurityFlow, route: RouteScope) -> dict[str, Any]:
+def _assess_webhook_route(
+    flow: SecurityFlow,
+    route: RouteScope,
+    _depth: int = 0,
+    tracing_span_names: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
     calls = tuple(sorted(flow.calls_in(route), key=_event_byte))
     request_names = _request_names(flow, route, route._region.end_byte)
     raw_names: set[str] = set()
@@ -2112,6 +2155,14 @@ def _assess_webhook_route(flow: SecurityFlow, route: RouteScope) -> dict[str, An
                 if assigned:
                     raw_names.add(assigned)
             continue
+        if is_raw_body_helper_call(flow, event, request_names):
+            raw_events.append(event)
+            raw_expressions.add(_compact(flow.node_text(event._node)))
+            body_bytes.append(event.span.start_byte)
+            assigned = _assigned_identifier(event._node, flow)
+            if assigned:
+                raw_names.add(assigned)
+            continue
         if len(path) < 2 or path[0] not in request_names:
             continue
         leaf = path[-1]
@@ -2125,6 +2176,8 @@ def _assess_webhook_route(flow: SecurityFlow, route: RouteScope) -> dict[str, An
         elif leaf in _PARSED_BODY_CALLS:
             parsed_events.append(event)
             body_bytes.append(event.span.start_byte)
+
+    raw_names |= collect_destructured_raw_aliases(flow, route, raw_names)
 
     for node in flow.iter_scope_nodes(route):
         if node.type not in {"member_expression", "subscript_expression"}:
@@ -2145,6 +2198,18 @@ def _assess_webhook_route(flow: SecurityFlow, route: RouteScope) -> dict[str, An
 
     body_seen = bool(body_bytes or raw_events or raw_expressions or parsed_events)
     if not body_seen:
+        if _depth < 2:
+            for delegated, span_names in delegated_webhook_routes(
+                flow, route, request_names
+            ):
+                sub = _assess_webhook_route(
+                    flow,
+                    delegated,
+                    _depth + 1,
+                    tracing_span_names=span_names,
+                )
+                if sub["body_seen"]:
+                    return sub
         return {
             "body_seen": False,
             "protected": False,
@@ -2160,6 +2225,7 @@ def _assess_webhook_route(flow: SecurityFlow, route: RouteScope) -> dict[str, An
         calls,
         raw_names,
         parsed_events,
+        tracing_span_names=tracing_span_names,
     )
     boundary = (
         boundary_event.span.start_byte
@@ -2174,10 +2240,10 @@ def _assess_webhook_route(flow: SecurityFlow, route: RouteScope) -> dict[str, An
     guards_seen: list[str] = []
 
     for event in calls:
-        if not _is_provider_verifier_candidate(event):
+        if not is_verifier_candidate(flow, event):
             continue
         args = flow.call_arguments(event)
-        provider = _trusted_provider_kind(event)
+        provider = _trusted_provider_kind(flow, event)
         payload_expression = _provider_payload_expression(flow, event, provider, args)
         matches = payload_expression is not None and _expression_is_raw_request_body(
             flow,
@@ -2196,11 +2262,7 @@ def _assess_webhook_route(flow: SecurityFlow, route: RouteScope) -> dict[str, An
         # remains a pre-verification side effect.
         before_use = event.span.end_byte <= boundary
         rejects_failure = False
-        verifier_leaf = (
-            event.callee.member_path[-1]
-            if event.callee is not None and event.callee.member_path
-            else ""
-        )
+        verifier_leaf = verifier_leaf_name(flow, event)
         if provider in {"stripe", "svix"} or verifier_leaf == "verifyAndReceive":
             rejects_failure = _throwing_verifier_rejects_failure(flow, event, route)
         elif provider == "octokit":
@@ -2537,6 +2599,8 @@ def _first_webhook_use(
     calls: tuple[FlowEvent, ...],
     raw_names: set[str],
     parsed_events: list[FlowEvent],
+    *,
+    tracing_span_names: frozenset[str] = frozenset(),
 ) -> FlowEvent | None:
     candidates = list(parsed_events)
     request_names = _request_names(flow, route, route._region.end_byte)
@@ -2557,6 +2621,8 @@ def _first_webhook_use(
             route=route,
             request_names=request_names,
             response_names=response_names,
+            raw_names=raw_names,
+            tracing_span_names=tracing_span_names,
         ):
             continue
         if event.kind in {EventKind.NEW, EventKind.UPDATE}:
@@ -2587,6 +2653,8 @@ def _first_webhook_use(
             route=route,
             request_names=request_names,
             response_names=response_names,
+            raw_names=raw_names,
+            tracing_span_names=tracing_span_names,
         ):
             continue
         candidates.append(event)
@@ -2602,7 +2670,20 @@ def _is_webhook_setup_call(
     route: RouteScope,
     request_names: set[str],
     response_names: set[str],
+    raw_names: set[str] | None = None,
+    tracing_span_names: frozenset[str] = frozenset(),
 ) -> bool:
+    raw = raw_names if raw_names is not None else set()
+    if _trusted_provider_kind(flow, event) is not None:
+        return True
+    if is_project_provider_factory_call(flow, event):
+        return True
+    if is_raw_body_helper_call(flow, event, request_names):
+        return True
+    if is_trusted_tracing_span_call(
+        flow, event, request_names, raw, tracing_span_names
+    ):
+        return True
     if event.callee is None or not event.callee.member_path:
         return False
     path = event.callee.member_path
@@ -2625,11 +2706,32 @@ def _is_webhook_setup_call(
         return flow.is_unshadowed_global_name(
             "Buffer", event.span.start_byte, event.scope_id
         )
+    if path in {("Boolean",), ("String",), ("Number",)} and flow.is_unshadowed_global_name(
+        path[0], event.span.start_byte, event.scope_id
+    ):
+        args_node = event._node.child_by_field_name("arguments")
+        if not node_mentions_any_name(flow, args_node, request_names | raw):
+            return True
+    if (
+        len(path) == 2
+        and path[0] == "console"
+        and path[1] in {"log", "info", "warn", "error", "debug"}
+        and flow.is_unshadowed_global_name("console", event.span.start_byte, event.scope_id)
+    ):
+        args_node = event._node.child_by_field_name("arguments")
+        if not node_mentions_any_name(flow, args_node, request_names | raw):
+            return True
     identity = event.callee.import_id
     if (
         event.kind == EventKind.NEW
         and identity is not None
         and identity.module in _TRUSTED_WEBHOOK_MODULES
+    ):
+        return True
+    if (
+        identity is not None
+        and identity.module == "stripe"
+        and leaf in {"createSubtleCryptoProvider", "createNodeCryptoProvider"}
     ):
         return True
     if (
@@ -2642,8 +2744,6 @@ def _is_webhook_setup_call(
     if leaf == "get" and _header_call_receiver_is_trusted(
         flow, event._node, event, route
     ):
-        return True
-    if _trusted_provider_kind(event) is not None:
         return True
     if _is_trusted_crypto_call(
         flow, event, {"createHmac", "digest", "timingSafeEqual", "update"}
@@ -2800,32 +2900,30 @@ def _is_provider_verifier_candidate(event: FlowEvent) -> bool:
     }
 
 
-def _trusted_provider_kind(event: FlowEvent) -> str | None:
-    if event.callee is None:
-        return None
-    path = event.callee.member_path
-    identity = event.callee.import_id
-    leaf = path[-1] if path else ""
+def _trusted_provider_kind(flow: SecurityFlow, event: FlowEvent) -> str | None:
+    if event.callee is not None:
+        path = event.callee.member_path
+        identity = event.callee.import_id
+        leaf = path[-1] if path else ""
 
-    if leaf in {"constructEvent", "constructEventAsync", "construct_event"}:
-        return (
-            "stripe" if identity is not None and identity.module == "stripe" else None
-        )
+        if leaf in {"constructEvent", "constructEventAsync", "construct_event"}:
+            if identity is not None and identity.module == "stripe":
+                return "stripe"
 
-    if leaf in {"verify", "verifyAndReceive"}:
-        if (
-            identity is not None
-            and identity.module == "svix"
-            and identity.exported == "Webhook"
-        ):
-            return "svix"
-        if (
-            identity is not None
-            and identity.module == "@octokit/webhooks"
-            and identity.exported == "Webhooks"
-        ):
-            return "octokit"
-    return None
+        if leaf in {"verify", "verifyAndReceive"}:
+            if (
+                identity is not None
+                and identity.module == "svix"
+                and identity.exported == "Webhook"
+            ):
+                return "svix"
+            if (
+                identity is not None
+                and identity.module == "@octokit/webhooks"
+                and identity.exported == "Webhooks"
+            ):
+                return "octokit"
+    return project_provider_kind(flow, event)
 
 
 def _provider_arguments_are_valid(
@@ -2835,11 +2933,11 @@ def _provider_arguments_are_valid(
     provider: str,
     args: tuple,
 ) -> bool:
-    if event.callee is None or not event.callee.member_path:
+    leaf = verifier_leaf_name(flow, event)
+    if not leaf:
         return False
     if not _provider_receiver_is_stable(flow, event):
         return False
-    leaf = event.callee.member_path[-1]
     if provider == "stripe" and leaf in {
         "constructEvent",
         "constructEventAsync",
@@ -2880,6 +2978,8 @@ def _provider_arguments_are_valid(
 
 
 def _provider_receiver_is_stable(flow: SecurityFlow, event: FlowEvent) -> bool:
+    if is_project_provider_receiver_stable(flow, event):
+        return True
     if event.callee is None or event.callee.symbol is None:
         return False
     symbol = event.callee.symbol
@@ -3519,11 +3619,21 @@ def _expression_is_raw_request_body(
             flow, name, binding, event, stable_until
         ):
             return False
+        target_value = binding.value_node
+        if (
+            target_value is None
+            and name in raw_names
+            and binding.declaration_node is not None
+            and binding.declaration_node.type == "variable_declarator"
+        ):
+            pat = binding.declaration_node.child_by_field_name("name")
+            if pat is not None and pat.type == "object_pattern":
+                target_value = binding.declaration_node.child_by_field_name("value")
         return _resolved_name_is_stable(
             flow, name, binding, event, stable_until
         ) and _expression_is_raw_request_body(
             flow,
-            binding.value_node,
+            target_value,
             event,
             route,
             raw_names,
@@ -3534,10 +3644,13 @@ def _expression_is_raw_request_body(
         )
     if node.type == "call_expression":
         call_event = _event_for_call(flow, node, event.scope_id)
-        if call_event is not None and _is_next_pages_body_reader(
-            flow, call_event, route
-        ):
-            return _next_pages_body_parser_disabled(flow)
+        if call_event is not None:
+            if _is_next_pages_body_reader(flow, call_event, route):
+                return _next_pages_body_parser_disabled(flow)
+            if is_raw_body_helper_call(
+                flow, call_event, _request_names(flow, route, stable_until)
+            ):
+                return True
     path = flow._expression_path(node)
     request_names = _request_names(flow, route, stable_until)
     return bool(

@@ -472,9 +472,193 @@ class _TimingAnalysis:
 
     def _environment_tags(self, node) -> frozenset[str]:
         key = self._environment_key(node)
-        if key is None or _credential_key(key):
-            return frozenset({"strong"})
-        return frozenset()
+        if key is not None:
+            return frozenset({"strong"}) if _credential_key(key) else frozenset()
+        index = self._environment_index_node(node)
+        if index is not None:
+            resolved = self._resolve_env_key_strings(index, 0)
+            if resolved is not None:
+                return (
+                    frozenset({"strong"})
+                    if any(_credential_key(k) for k in resolved)
+                    else frozenset()
+                )
+        return frozenset({"strong"})
+
+    def _environment_index_node(self, node):
+        node = _unwrap(node)
+        if node is None:
+            return None
+        if node.type == "subscript_expression":
+            return _unwrap(node.child_by_field_name("index"))
+        if node.type == "call_expression":
+            args = node.child_by_field_name("arguments")
+            first = next(iter(args.named_children), None) if args else None
+            return _unwrap(first)
+        return None
+
+    def _resolve_env_key_strings(self, node, depth: int) -> set[str] | None:
+        """Resolve static string values or constant template skeletons for a
+        dynamic ``process.env[expr]`` key. Returns None when the key cannot be
+        bounded statically."""
+        node = _unwrap(node)
+        if node is None or depth > 6:
+            return None
+        if node.type == "string":
+            return {_text(self.source, node).strip("'\"`")}
+        if node.type == "template_string":
+            static_parts = [
+                _text(self.source, c)
+                for c in node.named_children
+                if c.type == "string_fragment"
+            ]
+            if not any(p.strip() for p in static_parts):
+                return None
+            return {"".join(static_parts)}
+        if node.type == "ternary_expression":
+            left = self._resolve_env_key_strings(
+                node.child_by_field_name("consequence"), depth + 1
+            )
+            right = self._resolve_env_key_strings(
+                node.child_by_field_name("alternative"), depth + 1
+            )
+            if left is not None and right is not None:
+                return left | right
+            return None
+        if node.type == "identifier":
+            entries = self._resolve(node, _text(self.source, node))
+            if not entries:
+                return None
+            out: set[str] = set()
+            for kind, _decl, extra in entries:
+                if kind == "var":
+                    _field, value, pattern = extra
+                    if pattern.type != "identifier" or value is None:
+                        return None
+                    resolved = self._resolve_env_key_strings(value, depth + 1)
+                    if resolved is None:
+                        return None
+                    out |= resolved
+                else:
+                    return None
+            return out or None
+        if node.type in {"subscript_expression", "member_expression"}:
+            return self._resolve_table_string_leaves(
+                node.child_by_field_name("object"), depth + 1
+            )
+        if node.type == "call_expression":
+            callee = _unwrap(node.child_by_field_name("function"))
+            if callee is not None and callee.type == "identifier":
+                return self._resolve_same_file_string_fn(
+                    callee, _text(self.source, callee), depth + 1
+                )
+        return None
+
+    def _resolve_table_string_leaves(self, node, depth: int) -> set[str] | None:
+        node = _unwrap(node)
+        if node is None or depth > 6:
+            return None
+        if node.type == "string":
+            return {_text(self.source, node).strip("'\"`")}
+        if node.type == "object":
+            out: set[str] = set()
+            for child in node.named_children:
+                if child.type == "pair":
+                    sub = self._resolve_table_string_leaves(
+                        child.child_by_field_name("value"), depth + 1
+                    )
+                    if sub is None:
+                        return None
+                    out |= sub
+                elif child.type != "comment":
+                    return None
+            return out or None
+        if node.type == "array":
+            out = set()
+            for child in node.named_children:
+                if child.type == "comment":
+                    continue
+                sub = self._resolve_table_string_leaves(child, depth + 1)
+                if sub is None:
+                    return None
+                out |= sub
+            return out or None
+        if node.type == "identifier":
+            entries = self._resolve(node, _text(self.source, node))
+            if not entries:
+                return None
+            out = set()
+            for kind, _decl, extra in entries:
+                if kind != "var":
+                    return None
+                _field, value, pattern = extra
+                if pattern.type != "identifier" or value is None:
+                    return None
+                sub = self._resolve_table_string_leaves(value, depth + 1)
+                if sub is None:
+                    return None
+                out |= sub
+            return out or None
+        if node.type in {"subscript_expression", "member_expression"}:
+            return self._resolve_table_string_leaves(
+                node.child_by_field_name("object"), depth + 1
+            )
+        return None
+
+    def _resolve_same_file_string_fn(
+        self, use_node, name: str, depth: int
+    ) -> set[str] | None:
+        if depth > 6:
+            return None
+        fn = self._find_function_decl(name)
+        if fn is None:
+            return None
+        body = fn.child_by_field_name("body")
+        if body is None:
+            return None
+        if body.type != "statement_block":
+            return self._resolve_env_key_strings(body, depth + 1)
+        out: set[str] = set()
+        stack = [body]
+        while stack:
+            cur = stack.pop()
+            if cur is not body and cur.type in _FUNCTION_TYPES:
+                continue
+            if cur.type == "return_statement":
+                val = next(
+                    (c for c in cur.named_children if c.type != "comment"), None
+                )
+                sub = self._resolve_env_key_strings(val, depth + 1)
+                if sub is None:
+                    return None
+                out |= sub
+            stack.extend(reversed(cur.named_children))
+        return out or None
+
+    def _find_function_decl(self, name: str):
+        stack = [self.root]
+        while stack:
+            node = stack.pop()
+            if node.type in {
+                "function_declaration",
+                "generator_function_declaration",
+            }:
+                n = node.child_by_field_name("name")
+                if n is not None and _text(self.source, n) == name:
+                    return node
+            elif node.type == "variable_declarator":
+                n = node.child_by_field_name("name")
+                val = _unwrap(node.child_by_field_name("value"))
+                if (
+                    n is not None
+                    and n.type == "identifier"
+                    and _text(self.source, n) == name
+                    and val is not None
+                    and val.type in _FUNCTION_TYPES
+                ):
+                    return val
+            stack.extend(reversed(node.named_children))
+        return None
 
     def _environment_key(self, node) -> str | None:
         node = _unwrap(node)
@@ -484,13 +668,14 @@ class _TimingAnalysis:
             prop = node.child_by_field_name("property")
             return _text(self.source, prop) if prop is not None else None
         if node.type == "subscript_expression":
-            index = node.child_by_field_name("index")
+            index = _unwrap(node.child_by_field_name("index"))
             if index is not None and index.type == "string":
                 return _text(self.source, index).strip("'\"`")
             return None
         if node.type == "call_expression":
             args = node.child_by_field_name("arguments")
             first = next(iter(args.named_children), None) if args else None
+            first = _unwrap(first)
             if first is not None and first.type == "string":
                 return _text(self.source, first).strip("'\"`")
         return None

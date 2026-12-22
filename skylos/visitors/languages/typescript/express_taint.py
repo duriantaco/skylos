@@ -44,6 +44,8 @@ from skylos.visitors.languages.typescript import cleaned_text, project_checks
 from skylos.visitors.languages.typescript._helper_targets import runtime_invocation
 from skylos.visitors.languages.typescript.child_process_shell import ShellProcessCalls
 from skylos.visitors.languages.typescript.commonjs_exports import CommonJsExports
+from skylos.visitors.languages.typescript.execa_shell import ExecaShellCalls
+from skylos.visitors.languages.typescript.server_actions import server_action_spec
 from skylos.visitors.languages.typescript.js_module_names import JsModuleNames
 from skylos.visitors.languages.typescript.local_helpers import declared_value
 from skylos.visitors.languages.typescript.parameter_labels import (
@@ -916,6 +918,11 @@ class _FileContext:
         self._collect()
         self.shell_process_calls = (
             ShellProcessCalls(source, root) if b"child_process" in source else None
+        )
+        self.execa_shell_calls = (
+            ExecaShellCalls(source, root)
+            if (b"execa" in source or b"cross-spawn" in source)
+            else None
         )
 
     @cached_property
@@ -2338,6 +2345,19 @@ def _graphql_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
     )
 
 
+def _server_action_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
+    return server_action_spec(
+        ctx,
+        func,
+        make_spec=_HandlerSpec,
+        make_taint=_Taint,
+        param_nodes=_param_nodes,
+        param_pattern=_param_pattern,
+        text_shape=TEXT,
+        obj_shape=OBJECT,
+    )
+
+
 def _handler_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
     for builder in (
         _nest_spec,
@@ -2348,6 +2368,7 @@ def _handler_spec(ctx: _FileContext, func) -> _HandlerSpec | None:
         _ws_spec,
         _graphql_spec,
         _hono_spec,
+        _server_action_spec,
         _express_spec,
     ):
         spec = builder(ctx, func)
@@ -4204,23 +4225,24 @@ class _SinkChecker:
             lines.add(args.start_point[0] + 1)
 
     def _report(self, node, rule_id, severity, message, expr, label, kind, sink, guard):
-        self.findings.append(
-            _finding(
-                self.file_path,
-                node,
-                rule_id,
-                severity,
-                message,
-                _evidence(
-                    self.taint,
-                    expr,
-                    label,
-                    kind,
-                    sink=sink,
-                    missing_guard=guard,
-                ),
-            )
+        item = _finding(
+            self.file_path,
+            node,
+            rule_id,
+            severity,
+            message,
+            _evidence(
+                self.taint,
+                expr,
+                label,
+                kind,
+                sink=sink,
+                missing_guard=guard,
+            ),
         )
+        if rule_id == "SKY-D211":
+            item["_ts_sql_sink_span"] = (node.start_byte, node.end_byte)
+        self.findings.append(item)
 
     def _unguarded(self, expr, kind: str, sink) -> _Taint | None:
         found = self.taint.taint(expr, kind)
@@ -4555,6 +4577,18 @@ class _SinkChecker:
                     self._command(node, part, method)
                     break
             return
+        extra_shell = (
+            self.ctx.execa_shell_calls.extra_command_parts(node)
+            if self.ctx.execa_shell_calls is not None
+            else None
+        )
+        if extra_shell is not None:
+            provider, method, parts = extra_shell
+            for part in parts:
+                if self._unguarded(part, "cmd", node) is not None:
+                    self._command(node, part, method, provider=provider)
+                    break
+            return
         if not args:
             return
         self._sql(node, callee, args)
@@ -4572,7 +4606,9 @@ class _SinkChecker:
 
         check_project_helper_sink(self, node, callee, args)
 
-    def _command(self, node, first, method: str = "exec") -> None:
+    def _command(
+        self, node, first, method: str = "exec", provider: str = "child_process"
+    ) -> None:
         found = self._unguarded(first, "cmd", node)
         if found is None:
             return
@@ -4580,12 +4616,12 @@ class _SinkChecker:
             node,
             "SKY-D212",
             "CRITICAL",
-            f"Command injection: request data reaches child_process.{method}() "
+            f"Command injection: request data reaches {provider}.{method}() "
             "shell command text. Use an argument array with the shell disabled.",
             first,
             found.label,
             "cmd",
-            f"child_process.{method}() command",
+            f"{provider}.{method}() command",
             "argument array (execFile/spawn) or shell quoting",
         )
 
@@ -5754,7 +5790,10 @@ def _scan(
         lines = safe_lines.get(finding["rule_id"])
         if lines is not None:
             lines.discard(finding["line"])
-    if ctx.shell_process_calls is not None and not ctx.shell_process_calls.complete:
+    if (
+        (ctx.shell_process_calls is not None and not ctx.shell_process_calls.complete)
+        or (ctx.execa_shell_calls is not None and not ctx.execa_shell_calls.complete)
+    ):
         findings.append(
             {
                 "rule_id": "SKY-ANALYSIS-INCOMPLETE",
@@ -5775,6 +5814,7 @@ def _scan(
 def _has_request_source_hint(source: bytes) -> bool:
     return bool(
         _SOURCE_HINT_RE.search(source)
+        or b"use server" in source
         or (b"input" in source and _TRPC_HANDLER_HINT.search(source))
         or (b"message" in source and _WS_HANDLER_HINT.search(source))
         or _GQL_RESOLVER_HINT.search(source)
@@ -5801,9 +5841,12 @@ def scan_request_taint(
 def scan_express_taint_sinks(
     root_node, source: bytes, file_path: str, *, is_test_file: bool = False
 ) -> list[dict[str, Any]]:
-    return scan_request_taint(
+    findings = scan_request_taint(
         root_node, source, file_path, is_test_file=is_test_file
     ).findings
+    for finding in findings:
+        finding.pop("_ts_sql_sink_span", None)
+    return findings
 
 
 def merge_express_taint_findings(
