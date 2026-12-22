@@ -147,6 +147,66 @@ def test_real_imports_and_module_access_still_keep_module_symbols_alive(tmp_path
     assert not _unused_pairs(result, "unused_classes")
 
 
+_JOB = """
+def build():
+    return 1
+
+
+def forgotten():
+    return 2
+
+
+class Leftover:
+    def run(self):
+        return 3
+
+
+if __name__ == "__main__":
+    print(build())
+"""
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python tools/job.py",
+        "python3 -u ./tools/job.py --fast",
+        ".venv/bin/python3.12 tools/job.py",
+        "uv run tools/job.py",
+        "uv run python tools/job.py",
+    ],
+)
+def test_running_a_file_does_not_keep_its_unused_functions(tmp_path, command):
+    _write(tmp_path, "tools/job.py", _JOB)
+    _write(
+        tmp_path,
+        ".github/workflows/ci.yml",
+        f"jobs:\n  a:\n    steps:\n      - run: {command}\n",
+    )
+    result = _scan(tmp_path)
+    assert _unused_pairs(result, "unused_functions") == {("job.py", "forgotten")}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "run: python tools/job.py forgotten Leftover",
+        "run: python -m compileall tools/job.py",
+        "run: python -c 'import runpy' tools/job.py",
+        "run: locust -f tools/job.py",
+        "run: python tools/job.py.bak && loader tools/job.py",
+        "hooks: [tools/job.py]",
+        "entrypoint: tools/job.py",
+    ],
+)
+def test_other_mentions_of_a_file_still_keep_its_functions(tmp_path, line):
+    _write(tmp_path, "tools/job.py", _JOB)
+    _write(tmp_path, "pipeline.yaml", line + "\n")
+    result = _scan(tmp_path)
+    assert not _unused_pairs(result, "unused_functions")
+    assert not _unused_pairs(result, "unused_classes")
+
+
 def test_module_scoped_keeps_notebook_and_config_refs_but_drops_self_recursion(
     tmp_path,
 ):

@@ -18,10 +18,12 @@ from skylos.deadcode._reachability_bindings import (
     argument_nodes,
     bound_names,
     default_expressions,
+    glob_literal,
     import_bindings,
     namespace_name,
     relative_parent,
 )
+from skylos.deadcode._reachability_namespaces import selected_names
 from skylos.deadcode._reachability_receivers import (
     CLASS_BINDING,
     INSTANCE_BINDING,
@@ -630,6 +632,7 @@ class SourceVisitor(ast.NodeVisitor):
         if self._visit_literal_attr_call(node):
             return
         self._protect_namespace_lookup(node)
+        self._expose_selected_members(node)
         self._mark_unknown_call_receivers(node)
         self.outside_consumer = self._hands_arguments_outside(node.func)
         # A later mutation is absent from the container's literal initializer.
@@ -655,6 +658,39 @@ class SourceVisitor(ast.NodeVisitor):
             for identity in self.module.names:
                 self._protect_binding((MODULE_BINDING, identity))
         self.generic_visit(node)
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        self._expose_selected_members(node)
+        self.generic_visit(node)
+
+    def _expose_selected_members(self, node: ast.AST) -> None:
+        patterns = selected_names(self, node)
+        if not patterns:
+            return
+        targets = {
+            key
+            for key in self._own_members()
+            if any(
+                fnmatch.fnmatchcase(self.index.candidates[key].simple_name, pattern)
+                for pattern in patterns
+            )
+        }
+        self.graph.protect(targets, self.owner)
+        destination = (
+            self.graph.receiver_roots
+            if self.owner is None
+            else self.graph.receiver_edges[self.owner]
+        )
+        destination.update(targets)
+
+    def _own_members(self) -> set[str]:
+        members = set(self.module.functions.values())
+        for binding in self.module.bindings.values():
+            if binding and binding[0] == QUALIFIED_BINDING:
+                binding = self.index.qualified(binding[1])
+            if binding and binding[0] == "symbol":
+                members.add(binding[1])
+        return members.intersection(self.index.candidates)
 
     def _hands_arguments_outside(self, func: ast.AST) -> bool:
         """The callee is not project code, a builtin or a container store.
@@ -1191,9 +1227,7 @@ class SourceVisitor(ast.NodeVisitor):
     def _attribute_pattern(self, node: ast.AST) -> str:
         """Constrain only literal portions; every unknown portion is arbitrary."""
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            return (
-                node.value.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
-            )
+            return glob_literal(node.value)
         if isinstance(node, ast.JoinedStr):
             return "".join(self._attribute_pattern(part) for part in node.values)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
@@ -1221,11 +1255,13 @@ class SourceVisitor(ast.NodeVisitor):
         binding = self._getattr_receiver(node)
         if binding is None:
             return False
-        attribute = _literal_str_value(node.args[1])
-        if binding[0] == MODULE_BINDING and attribute is not None:
-            targets = self._module_attribute_targets(node, binding[1], attribute)
-        else:
-            targets = self._getattr_targets(node, binding)
+        targets = self._getattr_targets(node, binding)
+        names = self._fixed_names(node, binding)
+        if names is not None:
+            # An object read from the module can still pick its own methods.
+            targets = set(self.index.method_classes).intersection(targets)
+            for name in names:
+                targets |= self._module_attribute_targets(node, binding[1], name)
         self.graph.protect(targets, self.owner)
         self.graph.spelled_targets.update(targets)
         destination = (
@@ -1243,6 +1279,22 @@ class SourceVisitor(ast.NodeVisitor):
             self._protect_value(argument)
             self.visit(argument)
         return True
+
+    def _fixed_names(self, node: ast.Call, binding: Binding) -> frozenset[str] | None:
+        if binding[0] != MODULE_BINDING:
+            return None
+        attribute = _literal_str_value(node.args[1])
+        if (
+            attribute is not None
+            and self.index.resolve(node.args[0], self.module, self.local) is None
+            and self._optional_import(node.args[0]) is not None
+        ):
+            return frozenset({attribute})
+        if not self.index.run_time_doors().closed(binding[1]):
+            return None
+        if attribute is not None:
+            return frozenset({attribute})
+        return self.index.caller_names().passed_to(node, node.args[1])
 
     def _module_attribute_targets(
         self, node: ast.Call, module_name: str, attribute: str
@@ -1363,6 +1415,7 @@ class SourceVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
+        self._expose_selected_members(node)
         if any(
             isinstance(target, ast.Name) and target.id == _EXPORT_LIST
             for target in node.targets

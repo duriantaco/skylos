@@ -253,6 +253,16 @@ class PythonReachabilityReport:
         }
         return self
 
+    def closed_module_function(self, definition: Definition) -> bool:
+        """Running the file is no use of this function by a run-time name."""
+        if definition.type != "function" or not self.complete:
+            return False
+        path = Path(definition.filename).resolve()
+        module = self.index.modules.get(path)
+        return module is not None and self.index.run_time_doors().closed_file(
+            path, module.names
+        )
+
     def unnamed_receiver_methods(self) -> set[str]:
         """Protected methods that no spelling in the project can select.
 

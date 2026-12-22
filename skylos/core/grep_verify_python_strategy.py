@@ -173,18 +173,19 @@ def _confirmed_qualified_references(
 def _runs_file_as_main(grep_line: str, rel_file: str, simple_name: str) -> bool:
     """A command line that runs ``rel_file`` with the Python interpreter.
 
-    Python executes the file as ``__main__``, so the command reads none of
-    its variables unless it names one.
+    Python executes the file as ``__main__``, so the command itself selects
+    nothing defined there unless it names it. ``uv run file.py`` does the same.
     """
     content = _grep_line_content(grep_line)
     if re.search(rf"\b{re.escape(simple_name)}\b", content):
         return False
-    pattern = (
-        r"(?:^|[\s\"'`(;&|=])(?:[\w.+-]*/)*python(?:\d+(?:\.\d+)*)?"
-        r"(?:\s+-[A-Za-z]\S*)*\s+[\"']?(?:\./)?"
-        rf"{re.escape(rel_file)}(?![\w./-])"
+    command = (
+        r"(?:^|[\s\"'`(;&|=])(?:(?:[\w.+-]*/)*python(?:\d+(?:\.\d+)*)?|uv\s+run)"
+        r"(?:\s+-(?![mc])[A-Za-z]\S*)*\s+[\"']?(?:\./)?"
     )
-    return re.search(pattern, content) is not None
+    target = re.escape(rel_file)
+    runs = re.findall(rf"{command}{target}(?![\w./-])", content)
+    return bool(runs) and len(runs) == len(re.findall(target, content))
 
 
 def _hit_file(grep_line: str, project_root: str) -> Path:
@@ -1131,7 +1132,7 @@ def multi_strategy_search(
             )
         if config_refs:
             _defs, usages = filter_grep_results(config_refs, finding)
-            if kind == "variable":
+            if kind == "variable" or finding.get("closed_module_function"):
                 usages = [
                     usage
                     for usage in usages

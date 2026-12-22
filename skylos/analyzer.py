@@ -2008,6 +2008,7 @@ def _collect_grep_verify_candidates(
     attribute_reads_resolved=None,
     module_scoped_name=None,
     private_method_stays_in_project=None,
+    closed_module_function=None,
 ) -> tuple[list[dict], dict]:
     candidates: list[dict] = []
     entries: dict = {}
@@ -2031,6 +2032,8 @@ def _collect_grep_verify_candidates(
             private_method_stays_in_project(defn)
         ):
             payload["private_method_stays_in_project"] = True
+        if closed_module_function is not None and closed_module_function(defn):
+            payload["closed_module_function"] = True
         candidates.append(payload)
         entries[key] = (defn, payload)
     candidates.sort(key=_grep_verify_rescue_priority)
@@ -2991,10 +2994,25 @@ def _is_protected_transitive_def(defn) -> bool:
     )
 
 
+def _is_withheld_python_method(defn) -> bool:
+    """A method Skylos will not call dead cannot prove its helpers dead.
+
+    Whoever holds an object of a used class can call it. A module function gets
+    no such pass: a hook name alone does not show that anything loads the module.
+    """
+    return (
+        defn.type == "method"
+        and _is_python_source_file(defn.filename)
+        and defn.confidence <= 0
+    )
+
+
 def _is_killable_transitive_def(defn, all_defs: dict) -> bool:
     if _is_protected_transitive_def(defn):
         return False
     if defn.type in ("function", "method", "class", "type"):
+        if _is_withheld_python_method(defn):
+            return False
         return not (defn.type == "method" and defn.simple_name in IMPLICIT_DUNDERS)
     if (
         not _is_python_source_file(defn.filename)
@@ -4910,7 +4928,13 @@ class Skylos:
 
         def is_live_caller(caller, callee_defn):
             caller_key = key_for_caller(caller, callee_defn)
-            if caller_key is None or not is_live(caller_key):
+            if caller_key is None:
+                return False
+            caller_defn = self.defs.get(caller_key)
+            withheld = caller_defn is not None and _is_withheld_python_method(
+                caller_defn
+            )
+            if not withheld and not is_live(caller_key):
                 return False
             owner_key = owner_class_for(caller, caller_key) if owner_class_for else None
             return owner_key is None or is_live(owner_key)
@@ -5345,12 +5369,14 @@ class Skylos:
             report.pop(key, None)
 
         receiver_evidence = getattr(self, "_attribute_receiver_evidence", None)
+        reachability = getattr(self, "_python_reachability_report", None)
         candidates, candidate_defs = _collect_grep_verify_candidates(
             self.defs,
             getattr(self, "_dead_code_scope_keys", None),
             getattr(receiver_evidence, "rules_out", None),
             getattr(receiver_evidence, "bare_reads_stay_local", None),
             getattr(receiver_evidence, "private_method_stays_in_project", None),
+            getattr(reachability, "closed_module_function", None),
         )
         if not candidates:
             return 0

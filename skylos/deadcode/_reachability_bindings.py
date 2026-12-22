@@ -274,3 +274,8 @@ def _stable_imports(
         if counts[namespace_name(class_name, name)] == 1
         and namespace_name(class_name, name) not in parameters
     }
+
+
+def glob_literal(text: str) -> str:
+    """``text`` as an fnmatch pattern that matches only itself."""
+    return text.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")

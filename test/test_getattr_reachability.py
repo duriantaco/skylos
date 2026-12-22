@@ -417,10 +417,11 @@ def test_literal_module_lookup_follows_star_exports(tmp_path):
 _LOOKUP = """
     def find(name):
         return getattr(ops, name, None) if ops else None
-    print(find("archive")("a"))
+    print(find({name})("a"))
 """
 
 
+@pytest.mark.parametrize("name", ['"archive"', "input()"])
 @pytest.mark.parametrize(
     "binding",
     [
@@ -429,18 +430,19 @@ _LOOKUP = """
         "try:\n    from plugins import operations as ops\nexcept ImportError:\n    ops = None\n",
     ],
 )
-def test_optional_import_keeps_names_looked_up_on_it(tmp_path, binding):
+def test_optional_import_keeps_names_looked_up_on_it(tmp_path, binding, name):
     package = "plugins/" if "plugins" in binding else ""
     files = {
         f"{package}operations.py": _OPERATIONS,
         "billing.py": "def legacy_invoice(amount):\n    return amount\n",
-        "main.py": binding + textwrap.dedent(_LOOKUP),
+        "main.py": binding + textwrap.dedent(_LOOKUP).format(name=name),
     }
     if package:
         (tmp_path / "plugins").mkdir()
         files["plugins/__init__.py"] = ""
     _, unused = _scan(tmp_path, files)
-    assert not {name for name in unused if "operations" in name}
+    found = {key.rpartition(".")[2] for key in unused if "operations" in key}
+    assert found == (set() if name == "input()" else {"restore"})
     assert "billing.legacy_invoice" in unused
 
 

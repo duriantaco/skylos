@@ -1378,13 +1378,25 @@ def _get_abstract_override_indexes(analyzer, all_defs) -> _AbstractOverrideIndex
     return indexes
 
 
+def _is_builtin_object(base_name, class_def, indexes, family) -> bool:
+    """``class X(object)`` and ``class X`` declare the same bases in Python."""
+    module = class_def.name.rpartition(".")[0]
+    return (
+        family == "python"
+        and base_name in {"object", "builtins.object", f"{module}.object"}
+        and (family, "object") not in indexes.classes_by_name
+    )
+
+
 def _check_base_class_override_or_penalty(
     def_obj, class_def, method_name, indexes, analyzer, protocol_classes, family
 ):
     external_bases = []
     for base_name in class_def.base_classes:
         base_simple = base_name.split(".")[-1]
-        if base_simple in protocol_classes:
+        if base_simple in protocol_classes or _is_builtin_object(
+            base_name, class_def, indexes, family
+        ):
             continue
         for dobj in indexes.methods_by_owner_and_name.get(
             (family, base_simple, method_name), ()

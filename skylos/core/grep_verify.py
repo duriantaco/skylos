@@ -153,7 +153,7 @@ class _PendingBatchFinding:
     requests: tuple[GrepRequest, ...]
 
 
-_GREP_VERIFY_CACHE_VERSION = "v16"
+_GREP_VERIFY_CACHE_VERSION = "v17"
 _GREP_FINDING_BATCH_SIZE = 32
 _GREP_CACHE_MAX_STRATEGIES = 64
 _GREP_CACHE_MAX_LINES_PER_STRATEGY = 256
@@ -286,6 +286,8 @@ def _cache_key(cache: Any, group_name: str, finding: dict) -> str | None:
         key += ":module-scoped-name"
     if finding.get("private_method_stays_in_project"):
         key += ":private-method-stays-in-project"
+    if finding.get("closed_module_function"):
+        key += ":closed-module-function"
     return key
 
 
