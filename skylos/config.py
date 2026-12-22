@@ -576,7 +576,7 @@ def _load_toml_data(root_config: Path) -> dict:
     source = root_config.read_bytes()
     _, data = run_memo(
         ("config_toml", root_config),
-        lambda: (source, tomllib.loads(source.decode("utf-8"))),
+        lambda: (source, tomllib.loads(source.decode("utf-8-sig"))),
         is_current=lambda cached: cached[0] == source,
     )
     return data
