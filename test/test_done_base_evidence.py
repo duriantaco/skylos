@@ -807,7 +807,7 @@ def test_node_test_moved_under_a_false_condition_blocks(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# Languages without a test inventory (Go here): honesty and JUnit evidence
+# Go tests: what the static inventory cannot read, and JUnit evidence
 # ---------------------------------------------------------------------------
 
 # A stand-in for gotestsum's JUnit: one result per `func TestX(t ...)`,
@@ -854,7 +854,9 @@ func TestSub(t *testing.T) {
 """
 
 
-def _go_repo(tmp_path: Path, *, verify: bool = True) -> Path:
+def _go_repo(
+    tmp_path: Path, *, verify: bool = True, static_check: bool = True
+) -> Path:
     command = json.dumps([sys.executable, "fake_gotestsum.py"])
     return _new_repo(
         tmp_path,
@@ -867,6 +869,7 @@ def _go_repo(tmp_path: Path, *, verify: bool = True) -> Path:
                 + ("" if verify else "verify_preexisting = false\n")
                 + "[tool.skylos.done.checks]\n"
                 'unknown_imports = "off"\n'
+                + ("" if static_check else 'test_tampering = "off"\n')
             ),
             "fake_gotestsum.py": _FAKE_GOTESTSUM,
             "calc/calc.go": "package calc\n\nfunc Add(a, b int) int { return a + b }\n",
@@ -879,11 +882,9 @@ def _check(result, check_id: str):
     return next(c for c in result.checks if c.result.id == check_id)
 
 
-def test_go_test_changes_are_not_called_checked_but_do_not_block(tmp_path: Path):
+def test_go_test_files_that_do_not_parse_are_not_called_checked(tmp_path: Path):
     root = _go_repo(tmp_path, verify=False)
-    _write(
-        root, "calc/calc_test.go", _GO_TEST.replace("func TestSub", "func TestSubtract")
-    )
+    _write(root, "calc/calc_test.go", _GO_TEST.replace("func TestSub", "func TestSub {"))
 
     result = run(root, base_ref="main")
 
@@ -892,10 +893,68 @@ def test_go_test_changes_are_not_called_checked_but_do_not_block(tmp_path: Path)
     assert tampering.result.summary == (
         "Skylos can't read Go tests yet, so deleted or skipped tests weren't checked"
     )
+    assert [f.message for f in tampering.result.findings] == [
+        "(advice) 1 Go test file(s) could not be read or parsed and were not compared"
+    ]
+
+
+def test_unreadable_go_test_after_rename_does_not_report_deletions(tmp_path: Path):
+    root = _go_repo(tmp_path, verify=False)
+    renamed = "calc/arithmetic_test.go"
+    _git(root, "mv", "calc/calc_test.go", renamed)
+    path = root / renamed
+    path.write_bytes(path.read_bytes() + b"// \xff\n")
+
+    result = run(root, base_ref="main", run_tests=False)
+
+    tampering = _check(result, "test_tampering")
+    assert tampering.result.status == "skipped" and not tampering.blocking
+    assert tampering.result.evidence["tests_compared"] == 0
+    assert tampering.result.evidence["not_checked_languages"] == "Go"
+    (advice,) = tampering.result.findings
+    assert advice.file == renamed and not advice.blocking
+    assert "could not be read or parsed" in advice.message
+
+
+def test_a_go_test_renamed_with_its_body_is_checked_and_passes(tmp_path: Path):
+    root = _go_repo(tmp_path, verify=False)
+    _write(
+        root, "calc/calc_test.go", _GO_TEST.replace("func TestSub", "func TestSubtract")
+    )
+
+    result = run(root, base_ref="main")
+
+    tampering = _check(result, "test_tampering")
+    assert tampering.result.status == "pass"
+    assert tampering.result.evidence["tests_compared"] == 2
     assert result.verdict == "pass"
 
 
-def test_a_go_test_skipped_here_that_passed_on_the_base_is_reported(tmp_path: Path):
+def test_a_conditional_go_skip_the_inventory_cannot_see_is_still_caught_by_junit(
+    tmp_path: Path,
+):
+    # The static inventory sees unconditional skips only. The JUnit
+    # comparison still runs for the Go file it read and catches this one.
+    root = _go_repo(tmp_path)
+    _write(
+        root,
+        "calc/calc_test.go",
+        _GO_TEST.replace(
+            "if Sub(3, 1)", 'if !testing.Verbose() {\n\t\tt.Skip("later")\n\t}\n\tif Sub(3, 1)'
+        ),
+    )
+
+    result = run(root, base_ref="main")
+
+    assert _check(result, "test_tampering").result.status == "pass"
+    check = _tests_check(result)
+    assert check.status == "incomplete"
+    assert [f.message for f in check.findings] == [
+        "example.com/calc > TestSub did not run although its file did"
+    ]
+
+
+def test_an_unconditional_go_skip_blocks_before_the_tests_run(tmp_path: Path):
     root = _go_repo(tmp_path)
     _write(
         root,
@@ -905,7 +964,27 @@ def test_a_go_test_skipped_here_that_passed_on_the_base_is_reported(tmp_path: Pa
 
     result = run(root, base_ref="main")
 
-    check = _tests_check(result)
+    tampering = _check(result, "test_tampering")
+    assert tampering.result.status == "fail"
+    assert [f.message for f in tampering.result.findings] == [
+        "TestSub now skips or expects failure (t.Skip())"
+    ]
+    assert _tests_check(result).status == "incomplete"
+    assert result.verdict == "fail"
+
+
+def test_a_go_test_skipped_here_that_passed_on_the_base_is_reported_by_junit(
+    tmp_path: Path,
+):
+    # With the static check off, the JUnit comparison alone still reports it.
+    root = _go_repo(tmp_path, static_check=False)
+    _write(
+        root,
+        "calc/calc_test.go",
+        _GO_TEST.replace("if Sub(3, 1)", 't.Skip("later")\n\tif Sub(3, 1)'),
+    )
+
+    check = _tests_check(run(root, base_ref="main"))
     assert check.status == "incomplete"
     assert [f.message for f in check.findings] == [
         "example.com/calc > TestSub did not run although its file did"
@@ -919,7 +998,16 @@ def test_a_go_test_deleted_here_is_reported_unless_one_could_be_its_rename(
     deleted = _GO_TEST[: _GO_TEST.index("func TestSub")]
     _write(root, "calc/calc_test.go", deleted)
 
-    check = _tests_check(run(root, base_ref="main"))
+    result = run(root, base_ref="main")
+    tampering = _check(result, "test_tampering").result
+    assert tampering.status == "pass"
+    (advice,) = tampering.findings
+    assert advice.rule == "SKY-A110" and not advice.blocking
+    assert advice.message == (
+        "(advice) TestSub was deleted. Check whether its coverage moved or the feature was removed."
+    )
+    check = _tests_check(result)
+    assert result.verdict == "incomplete" and check.status == "incomplete"
     assert [f.message for f in check.findings] == [
         "example.com/calc > TestSub did not run although its file did"
     ]
@@ -927,6 +1015,19 @@ def test_a_go_test_deleted_here_is_reported_unless_one_could_be_its_rename(
     # A new name in the same package may be TestSub renamed: stay silent.
     _write(root, "calc/calc_test.go", _GO_TEST.replace("TestSub", "TestSubtract"))
     assert run(root, base_ref="main").verdict == "pass"
+
+
+def test_a_go_test_deleted_here_is_reported_by_junit_without_the_static_check(
+    tmp_path: Path,
+):
+    root = _go_repo(tmp_path, static_check=False)
+    deleted = _GO_TEST[: _GO_TEST.index("func TestSub")]
+    _write(root, "calc/calc_test.go", deleted)
+
+    check = _tests_check(run(root, base_ref="main"))
+    assert [f.message for f in check.findings] == [
+        "example.com/calc > TestSub did not run although its file did"
+    ]
 
 
 def test_only_names_seen_exactly_once_on_the_base_are_compared():

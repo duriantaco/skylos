@@ -1,12 +1,17 @@
-"""Test files in languages Skylos has no test inventory for (``skylos done``).
+"""Test files in languages Skylos has no full test inventory for (``skylos done``).
 
 Python and JavaScript/TypeScript tests are inventoried and compared with the
-base (``inventory.py``, ``js_inventory.py``). For Go, Rust, Java and the
-other languages below there is no inventory yet, so a change that edits or
-deletes their test files cannot be checked for deleted or skipped tests
-statically. ``test_tampering`` says so instead of passing, and the tests
-check compares the base's and the working tree's JUnit results for them when
-the test command writes JUnit (``base_evidence.py``).
+base (``inventory.py``, ``js_inventory.py``). For Rust, Java and the other
+languages below there is no inventory yet, so a change that edits or deletes
+their test files cannot be checked for deleted or skipped tests statically.
+``test_tampering`` says so instead of passing. Go tests are inventoried at
+their top level (``go_inventory.py``): ``test_tampering`` leaves out the Go
+files it read, and keeps the ones it could not read.
+
+The tests check compares the base's and the working tree's JUnit results
+for all of these languages, Go included, when the test command writes JUnit
+(``base_evidence.py``): subtests, conditional skips and build constraints
+only show up in a run.
 """
 
 from __future__ import annotations
@@ -70,12 +75,25 @@ def test_language(path: str) -> str | None:
     return None
 
 
-def uninventoried_test_changes(comparison) -> dict[str, list[str]]:
+def uninventoried_test_changes(
+    comparison, inventoried: frozenset[str] = frozenset()
+) -> dict[str, list[str]]:
     """Language -> test files the change edits or deletes (not new files:
-    they cannot delete or skip a test that existed)."""
+    they cannot delete or skip a test that existed).
+
+    ``inventoried``: test files a static inventory read on every side where
+    they exist (``CheckContext.go_tests``). A change whose test paths are all
+    among them is left out."""
     found: dict[str, list[str]] = {}
     for item in comparison.changed:
         if item.status == "added" or not item.base_path:
+            continue
+        test_paths = [
+            path
+            for path in (item.base_path, item.head_path)
+            if path and test_language(path) is not None
+        ]
+        if test_paths and all(path in inventoried for path in test_paths):
             continue
         path = item.base_path
         language = test_language(path) or test_language(item.path)

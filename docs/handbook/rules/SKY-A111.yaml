@@ -2,7 +2,7 @@ id: SKY-A111
 title: Test newly skipped
 family: ai-defects
 severity: HIGH
-languages: [Python tests (pytest, unittest), JavaScript/TypeScript tests (Jest, Vitest, Mocha, node:test, Playwright)]
+languages: [Python tests (pytest, unittest), JavaScript/TypeScript tests (Jest, Vitest, Mocha, node:test, Playwright), Go tests (go test)]
 gate:
   full: not_run
   note: >-
@@ -237,6 +237,11 @@ how_skylos_decides:
     `.skip`, `.todo`, `.fixme` and `.failing`/`.fails`/`.fail` on a test or
     an enclosing `describe`.
   - >-
+    For Go, Skylos checks for an unconditional `Skip`, `Skipf` or `SkipNow`
+    call directly on the test or fuzz test parameter. An existing skip
+    stays the same if the parameter is renamed or the skip method changes.
+    The static check ignores calls inside conditions, loops or closures.
+  - >-
     Pairs each base test with its head version (same file, class and name,
     or the same body after a move or rename) and reports a head test that
     carries a marker its base version did not have.
@@ -260,6 +265,8 @@ source_refs:
     symbol: "_MEMBER_MARKERS = {"
   - path: skylos/done/js_inventory.py
     symbol: "def newly_focused("
+  - path: skylos/done/go_inventory.py
+    symbol: "def _skip_markers("
   - path: skylos/done/config.py
     symbol: '"test_tampering": "block"'
     note: the default mode.

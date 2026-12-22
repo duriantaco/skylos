@@ -3256,11 +3256,11 @@ def test_fixtures_named_like_tests_are_not_tests(repo: Path):
 
 
 @pytest.mark.parametrize("delete_python_test", [False, True])
-def test_go_test_changes_are_reported_as_not_checked(repo: Path, delete_python_test):
-    go_test = "package calc\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {}\n"
-    _write(repo, "calc/calc_test.go", go_test)
+def test_rust_test_changes_are_reported_as_not_checked(repo: Path, delete_python_test):
+    rust_test = "#[test]\nfn adds() {\n    assert_eq!(1 + 1, 2);\n}\n"
+    _write(repo, "crate/tests/calc.rs", rust_test)
     _make_current_base(repo)
-    _write(repo, "calc/calc_test.go", go_test.replace("TestAdd", "TestPlus"))
+    _write(repo, "crate/tests/calc.rs", rust_test.replace("fn adds", "fn plus"))
     if delete_python_test:
         _write(
             repo,
@@ -3273,7 +3273,7 @@ def test_go_test_changes_are_reported_as_not_checked(repo: Path, delete_python_t
     result = run(repo, base_ref="main")
 
     outcome = next(c for c in result.checks if c.result.id == "test_tampering")
-    line = "Skylos can't read Go tests yet, so deleted or skipped tests weren't checked"
+    line = "Skylos can't read Rust tests yet, so deleted or skipped tests weren't checked"
     if delete_python_test:
         assert outcome.result.status == "fail"
         assert f"(advice) {line}" in [f.message for f in outcome.result.findings]

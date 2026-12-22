@@ -152,6 +152,10 @@ class TestItem:
     def skipped(self) -> bool:
         return bool(self.markers)
 
+    def marker_key(self, marker: str) -> str:
+        """Compare equivalent skip markers while keeping the spelling for reports."""
+        return marker.removeprefix("module ")
+
 
 def is_pytest_file(path: str) -> bool:
     name = PurePosixPath(path).name
@@ -365,11 +369,11 @@ def compare_inventories(
         if index in how:
             result.rewritten.append(RewrittenTest(test, current, how[index]))
         result.matched.setdefault(current.id, test)
-        had = {marker.removeprefix("module ") for marker in test.markers}
+        had = {test.marker_key(marker) for marker in test.markers}
         added = {
             marker
             for marker in current.markers - test.markers
-            if marker.removeprefix("module ") not in had
+            if current.marker_key(marker) not in had
         }
         if added:
             result.newly_skipped.append(NewlySkipped(current, frozenset(added)))

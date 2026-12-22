@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Features
+
+* **done:** `skylos done` now checks top-level Go tests, fuzz tests and runnable examples in `*_test.go` files. It reports deleted Go tests as advice. An existing test that loses all countable assertions (SKY-A110) or gains an unconditional skip (SKY-A111) blocks by default. The separate JUnit comparison still checks for tests that stopped running.
+
 ### Bug Fixes
 
 * **whitelist:** Preserve existing line endings and a leading UTF-8 byte-order mark when adding entries to `pyproject.toml`. Skylos now reads local TOML settings with that mark, so `skylos whitelist --show` lists the saved entries.

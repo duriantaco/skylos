@@ -2,14 +2,15 @@ id: SKY-A110
 title: Test deleted
 family: ai-defects
 severity: HIGH
-languages: [Python tests (pytest, unittest), JavaScript/TypeScript tests (Jest, Vitest, Mocha, node:test, Playwright)]
+languages: [Python tests (pytest, unittest), JavaScript/TypeScript tests (Jest, Vitest, Mocha, node:test, Playwright), Go tests (go test)]
 gate:
   full: not_run
   note: >-
-    Only `skylos done` reports it, in its `test_tampering` check, which
-    blocks by default: one deleted test fails the verdict. A test deleted
-    together with the code it tested, a rewritten test, or one with fewer
-    assertions is listed as advice and does not block. `skylos cicd
+    The `test_tampering` check in `skylos done` blocks by default when a
+    Python or JS/TS test disappears or an existing test in any supported
+    language loses all countable assertions. A deleted Go test is advice.
+    Skylos also gives advice when it detects a feature removed with its
+    tests or a test that keeps only some of its assertions. `skylos cicd
     risk-review` counts a blocking finding as "tests weakened", which needs
     a human approval.
 run_with: >-
@@ -215,7 +216,13 @@ how_skylos_decides:
     and `*_test.py` files, `unittest.TestCase` methods in any Python file,
     and `it`, `test`, `specify` calls (inside `describe` blocks) in
     `*.test.*`, `*.spec.*` and `__tests__` JavaScript and TypeScript files.
-    Each test records a hash of its body and how many assertions it makes.
+    Each test records a hash of its body and a count of its assertions.
+  - >-
+    When a change touches a `*_test.go` file, Skylos also checks top-level
+    `TestXxx` and `FuzzXxx` functions and examples with an `// Output:` or
+    `// Unordered output:` comment. It counts `t.Error*`, `t.Fatal*`,
+    `t.Fail*` and Testify assertions. It also counts helpers that receive
+    the test parameter because they can fail the test.
   - >-
     Pairs each base test with a head test of the same file, class and name.
     A base test with no partner is then matched to a new test with the same
@@ -223,10 +230,11 @@ how_skylos_decides:
     title and body, to the same name under a renamed class or `describe`, or
     to a new test written where it stood. The later pairings are rewrites.
   - >-
-    A base test still unpaired is a deletion. It is advice instead of a
-    blocking finding when the test used a function, class or module the
-    change removed, or asserted text the change deleted from the code, so a
-    feature removed with its tests does not block.
+    A base test still unpaired is a deletion. For Go this is advice because
+    Skylos cannot yet tell whether the change also removed the feature.
+    For Python and JS/TS a deletion becomes advice when the test used a
+    function, class or module the change removed, or asserted text the
+    change deleted from the code.
   - >-
     Also reports, as blocking: a paired test left with no countable
     assertion, a test overwritten in place by one about a different
@@ -244,6 +252,8 @@ source_refs:
     symbol: "def is_pytest_file("
   - path: skylos/done/js_inventory.py
     symbol: "def is_js_test_file("
+  - path: skylos/done/go_inventory.py
+    symbol: "def is_go_test_file("
   - path: skylos/done/feature_removal.py
     symbol: "class SubjectRemoval"
     note: when a deleted test becomes advice.
@@ -275,6 +285,10 @@ false_alarms_and_suppression:
     - >-
       A test moved and heavily edited in the same change can look like a
       deletion plus a new test when its title and body both differ too much.
+    - >-
+      The static check does not track individual Go subtests (`t.Run`) or
+      table-driven cases. When the test command writes JUnit results, the
+      separate tests check can still report a missing or skipped test.
   suppress:
     - text: >-
         `skylos done` findings ignore `# skylos: ignore[...]` comments and the
