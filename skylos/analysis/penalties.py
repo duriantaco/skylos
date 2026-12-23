@@ -485,6 +485,11 @@ DEAD_CODE_RULE_BY_TYPE = {
 }
 
 
+# These methods can be omitted from the report on structural evidence alone.
+# Only a separate registration or an ordinary call can reach their helpers.
+HOOK_REQUIRES_REGISTRATION = "hook_requires_registration"
+
+
 def _suppress(def_obj, reason=None, code=None, folder_role=None):
     def_obj.confidence = 0
     if reason:
@@ -1109,6 +1114,10 @@ def _check_django_methods(def_obj, framework, analyzer=None):
         if family is not None:
             status = django_method_hook(def_obj, analyzer)
         if status is True:
+            if family == "command" and simple_name == "handle":
+                return _suppress(
+                    def_obj, "Django command handler", code=HOOK_REQUIRES_REGISTRATION
+                )
             return _suppress(def_obj, "Django framework hook")
         if status is False:
             continue
@@ -1283,15 +1292,10 @@ def _check_drf_methods(def_obj, framework):
     ):
         return _suppress(def_obj)
 
-    if simple_name.startswith("validate_") and has_base_class(
+    if simple_name.startswith(("validate_", "get_")) and has_base_class(
         def_obj, DRF_SERIALIZER_BASES, framework
     ):
-        return _suppress(def_obj)
-
-    if simple_name.startswith("get_") and has_base_class(
-        def_obj, DRF_SERIALIZER_BASES, framework
-    ):
-        return _suppress(def_obj)
+        return _suppress(def_obj, code=HOOK_REQUIRES_REGISTRATION)
 
     if simple_name in DRF_PERMISSION_METHODS and has_base_class(
         def_obj, DRF_PERMISSION_BASES, framework
@@ -1602,7 +1606,9 @@ def _check_drf_inherited_hooks(def_obj, analyzer):
     ):
         # Serializer.to_internal_value calls validate_<field_name>:
         # https://www.django-rest-framework.org/api-guide/serializers/#field-level-validation
-        return _suppress(def_obj, "DRF validate_<field> hook")
+        return _suppress(
+            def_obj, "DRF validate_<field> hook", code=HOOK_REQUIRES_REGISTRATION
+        )
     if is_error_table and any(
         base.endswith("Field") or base in DRF_SERIALIZER_BASES
         for base in framework_bases

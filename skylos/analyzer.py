@@ -167,7 +167,7 @@ from skylos.rules.quality.clones import (
     python_imports_outside_tests,
     without_test_only_groups,
 )
-from skylos.analysis.penalties import apply_penalties
+from skylos.analysis.penalties import HOOK_REQUIRES_REGISTRATION, apply_penalties
 from skylos.analysis.progress import counted_items, start_phase
 from skylos.analysis.file_worker import process_file
 
@@ -3005,16 +3005,13 @@ def _is_protected_transitive_def(defn) -> bool:
 
 
 def _is_withheld_python_method(defn) -> bool:
-    """A method Skylos will not call dead cannot prove its helpers dead.
-
-    Whoever holds an object of a used class can call it. A module function gets
-    no such pass: a hook name alone does not show that anything loads the module.
-    """
+    """Keep helpers of withheld methods unless dispatch needs separate proof."""
     return (
         defn is not None
         and defn.type == "method"
         and _is_python_source_file(defn.filename)
         and defn.confidence <= 0
+        and getattr(defn, "suppression_code", None) != HOOK_REQUIRES_REGISTRATION
     )
 
 
