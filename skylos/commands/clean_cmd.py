@@ -19,6 +19,7 @@ from skylos.remediation.codemods import (
 from skylos.remediation.safety import (
     python_rewrite_blocker,
     resolve_remediation_path,
+    review_only_blocker,
 )
 
 SUPPORTED_FINDING_TYPES = {"function", "import"}
@@ -58,6 +59,7 @@ def _collect_findings(items, finding_type):
             "file": item.get("file", ""),
             "line": item.get("line", 0),
             "confidence": item.get("confidence", 100),
+            "review_only": item.get("review_only", False),
         }
         for item in items
     ]
@@ -225,6 +227,9 @@ def _filter_findings(all_findings, selected_types, confidence, scan_root=None):
             continue
         if confidence is not None and finding["confidence"] < confidence:
             filtered_findings.append(finding)
+            continue
+        if reason := review_only_blocker(finding):
+            blocked_findings.append((finding, reason))
             continue
         file_key = str(finding["file"])
         if file_key not in blockers:

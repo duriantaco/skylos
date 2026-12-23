@@ -7,6 +7,10 @@ import fnmatch
 import operator
 import re
 from skylos.constants import is_test_path
+from skylos.deadcode._reachability_doors import (
+    global_membership_key,
+    only_literal_global_checks,
+)
 from skylos.deadcode._reachability_bindings import (
     MODULE_BINDING,
     QUALIFIED_BINDING,
@@ -80,6 +84,17 @@ def _own_nodes(function: ast.AST):
             node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
         ):
             pending.extend(ast.iter_child_nodes(node))
+
+
+def attribute_pattern(node: ast.AST | None) -> str:
+    """Constrain only literal portions. Every unknown portion is arbitrary."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return glob_literal(node.value)
+    if isinstance(node, ast.JoinedStr):
+        return "".join(attribute_pattern(part) for part in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return attribute_pattern(node.left) + attribute_pattern(node.right)
+    return "*"
 
 
 def _is_star_exported(name: str, exported: set[str] | None) -> bool:
@@ -332,6 +347,8 @@ def _bind_positional_or_kw(
 
 
 class SourceVisitor(ast.NodeVisitor):
+    _attribute_pattern = staticmethod(attribute_pattern)
+
     def __init__(
         self,
         index: SourceIndex,
@@ -343,6 +360,7 @@ class SourceVisitor(ast.NodeVisitor):
         self.index = index
         self.graph = graph
         self.module = module
+        self._literal_globals: bool | None = None
         self.local: Bindings = {}
         self.owner: str | None = None
         self.proven_context = True
@@ -512,7 +530,7 @@ class SourceVisitor(ast.NodeVisitor):
     ) -> None:
         if self.owner is not None and isinstance(node.ctx, ast.Load):
             self.graph.receiver_spellings[self.owner].add(
-                self._attribute_pattern(ast.Constant(node.attr))
+                attribute_pattern(ast.Constant(node.attr))
             )
         member_name = namespace_name(
             getattr(self.local, "class_name", ""), node.attr
@@ -625,6 +643,26 @@ class SourceVisitor(ast.NodeVisitor):
             self.graph.opaque_root = True
         else:
             self.graph.opaque_owners.add(self.owner)
+
+    def visit_Compare(self, node: ast.Compare) -> None:
+        """A literal membership test observes one global key, never the values."""
+        key = global_membership_key(node)
+        if key is not None and self._literal_globals is None:
+            self._literal_globals = only_literal_global_checks(self.module.tree)
+        if (
+            key is not None
+            and self._literal_globals
+            and not self._scope_binding("globals")[0]
+        ):
+            namespace = node.comparators[0]
+            self.visit(node.left)
+            self.visit(namespace.func)
+            # Imported aliases can have a different spelling from the definition.
+            binding = self.index.resolve(ast.Name(id=key), self.module, {})
+            if binding and binding[0] in {"symbol", CLASS_BINDING}:
+                self._protect_binding(binding)
+            return
+        self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
         if self._visit_getattr_lookup(node):
@@ -788,9 +826,7 @@ class SourceVisitor(ast.NodeVisitor):
                 # possible values we can identify (including conditionals).
                 # Keep that uncertainty on those receivers, not every class
                 # in the project merely because one lookup is opaque.
-                pattern = self._attribute_pattern(
-                    self._attribute_expression(node.args[1])
-                )
+                pattern = attribute_pattern(self._attribute_expression(node.args[1]))
                 if not pattern.strip("*"):
                     previous = self.outside_consumer
                     self.outside_consumer = True
@@ -813,7 +849,7 @@ class SourceVisitor(ast.NodeVisitor):
                 self._unknown_method_receiver(unbound_method)
 
     def _protect_spelled_targets(self, attribute: ast.AST) -> None:
-        pattern = self._attribute_pattern(self._attribute_expression(attribute))
+        pattern = attribute_pattern(self._attribute_expression(attribute))
         if not pattern.strip("*"):
             return
         matcher = re.compile(fnmatch.translate(pattern))
@@ -1045,7 +1081,7 @@ class SourceVisitor(ast.NodeVisitor):
             self._credit_symbol_member(node, attr_name, member)
         if self.owner is not None:
             self.graph.receiver_spellings[self.owner].add(
-                self._attribute_pattern(ast.Constant(attr_name))
+                attribute_pattern(ast.Constant(attr_name))
             )
         subclass_targets = self.index.subclass_methods(class_key, attr_name)
         if subclass_targets:
@@ -1224,18 +1260,6 @@ class SourceVisitor(ast.NodeVisitor):
             node = value
         return node
 
-    def _attribute_pattern(self, node: ast.AST) -> str:
-        """Constrain only literal portions; every unknown portion is arbitrary."""
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            return glob_literal(node.value)
-        if isinstance(node, ast.JoinedStr):
-            return "".join(self._attribute_pattern(part) for part in node.values)
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            return self._attribute_pattern(node.left) + self._attribute_pattern(
-                node.right
-            )
-        return "*"
-
     def _visit_attribute_name(self, node: ast.AST) -> None:
         # Literal attribute spelling is not a reference to a same-named
         # function elsewhere. Expressions that compute the spelling still run.
@@ -1323,7 +1347,7 @@ class SourceVisitor(ast.NodeVisitor):
         # fnmatch compiles wildcard runs using bounded matching rather
         # than repeated arbitrary regex groups that can backtrack badly.
         attribute_name = self._attribute_expression(node.args[1])
-        spelling = self._attribute_pattern(attribute_name)
+        spelling = attribute_pattern(attribute_name)
         if self.owner is not None:
             self.graph.receiver_spellings[self.owner].add(spelling)
         pattern = re.compile(fnmatch.translate(spelling))

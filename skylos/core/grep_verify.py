@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from skylos.core.grep_search_state import (
+    MAX_EVIDENCE_LINES_PER_STRATEGY,
     GrepSearchResults,
     UNCLASSIFIED_STRATEGY,
     track_grep_evidence_limits,
@@ -153,10 +154,9 @@ class _PendingBatchFinding:
     requests: tuple[GrepRequest, ...]
 
 
-_GREP_VERIFY_CACHE_VERSION = "v17"
+_GREP_VERIFY_CACHE_VERSION = "v18"
 _GREP_FINDING_BATCH_SIZE = 32
 _GREP_CACHE_MAX_STRATEGIES = 64
-_GREP_CACHE_MAX_LINES_PER_STRATEGY = 256
 _GREP_CACHE_MAX_EVIDENCE_CHARS = 1_000_000
 
 
@@ -339,7 +339,7 @@ def _normalize_cached_group_results(
         if (
             not isinstance(strategy, str)
             or not isinstance(lines, list)
-            or len(lines) > _GREP_CACHE_MAX_LINES_PER_STRATEGY
+            or len(lines) > MAX_EVIDENCE_LINES_PER_STRATEGY
             or not all(isinstance(line, str) for line in lines)
         ):
             logger.debug("Ignoring invalid grep verification cache strategy")

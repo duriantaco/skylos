@@ -74,8 +74,10 @@ def _computed_patterns(
     key = visitor._attribute_expression(key)
     if isinstance(key, ast.Constant):
         return ()
-    texts = visitor.index.caller_names().passed_to(lookup, key)
+    callers = visitor.index.caller_names()
+    texts = callers.passed_to(lookup, key)
     if texts is not None:
+        texts -= callers.replaced_before_calls(lookup, visitor.module.names)
         return tuple(glob_literal(text) for text in sorted(texts))
     return (visitor._attribute_pattern(key),)
 

@@ -712,6 +712,17 @@ def _check_non_library_path(def_obj, analyzer, cfg):
         return None
     if non_library_kind == "test" and _proven_go_test_helper(def_obj, analyzer, cfg):
         return None
+    if (
+        non_library_kind == "example"
+        and not extra_dirs
+        and def_obj.type == "function"
+        and getattr(analyzer, "_imported_example_modules", {}).get(str(def_obj.filename))
+        == def_obj.name.rpartition(".")[0]
+        and not def_obj.decorators
+        and not def_obj.is_exported
+        and not def_obj.in_init
+    ):
+        return None
     if non_library_kind and is_scope_binding(def_obj, getattr(analyzer, "defs", {})):
         return _check_test_namespace_import(def_obj, analyzer, non_library_kind)
     if non_library_kind and def_obj.type in (
@@ -2171,6 +2182,11 @@ def apply_penalties(
         return
     if isinstance(result, int):
         confidence += result
+
+    # Framework discovery sees the name left in the module after import.
+    if isinstance(getattr(def_obj, "python_rebound_at", None), int):
+        def_obj.confidence = max(confidence, 0)
+        return
 
     if _check_configured_entrypoint(def_obj, analyzer, cfg) is True:
         return

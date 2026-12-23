@@ -16,6 +16,16 @@ _UNITTEST_LIFECYCLE_NAMES = frozenset(
 _UNITTEST_DECORATORS = frozenset({"skip", "skipIf", "skipUnless", "expectedFailure"})
 
 
+def is_test_name(name: str) -> bool:
+    return (
+        name.startswith("test_")
+        or name.endswith("_test")
+        or name.startswith("setup")
+        or name.startswith("teardown")
+        or name in _UNITTEST_LIFECYCLE_NAMES
+    )
+
+
 class TestAwareVisitor:
     def __init__(self, filename: str | Path | None = None) -> None:
         self.filename = str(filename) if filename else ""
@@ -99,7 +109,7 @@ class TestAwareVisitor:
             or self.is_test_file
             or (bool(self._scope_stack) and self._scope_stack[-1] == "testcase")
         )
-        if allow_name_pattern and self._is_test_name(node.name):
+        if allow_name_pattern and is_test_name(node.name):
             self.test_decorated_lines.add(node.lineno)
 
         for deco in node.decorator_list:
@@ -127,15 +137,6 @@ class TestAwareVisitor:
             simple == "TestCase"
             or simple.endswith("TestCase")
             or simple in self._testcase_classes
-        )
-
-    def _is_test_name(self, name: str) -> bool:
-        return (
-            name.startswith("test_")
-            or name.endswith("_test")
-            or name.startswith("setup")
-            or name.startswith("teardown")
-            or name in _UNITTEST_LIFECYCLE_NAMES
         )
 
     def _is_test_decorator(self, name: str) -> bool:

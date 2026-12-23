@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import configparser
+from pathlib import Path
 
 from skylos.core.safe_cache_io import read_text_no_symlink
 
@@ -281,3 +282,34 @@ def entrypoint_qnames(references):
 
 def extract_entrypoints(project_root):
     return entrypoint_qnames(extract_entrypoint_references(project_root))
+
+
+def hatch_build_hooks(root):
+    """Local custom build hooks, including target-specific configuration."""
+    build = {}
+    for name in ("pyproject.toml", "hatch.toml"):
+        raw = _read(root / name)
+        if not raw:
+            continue
+        try:
+            table = _load_toml(raw)
+            if name == "pyproject.toml":
+                table = table.get("tool", {}).get("hatch", {})
+            if "build" in table:
+                build = table["build"]
+        except (AttributeError, TypeError, ValueError, RecursionError):
+            return
+    if not isinstance(build, dict):
+        return
+    targets = build.get("targets", {})
+    for section in [build, *(targets.values() if isinstance(targets, dict) else ())]:
+        hooks = section.get("hooks") if isinstance(section, dict) else None
+        custom = hooks.get("custom") if isinstance(hooks, dict) else None
+        if isinstance(custom, dict):
+            path = custom.get("path", "hatch_build.py")
+            if (
+                isinstance(path, str)
+                and not Path(path).is_absolute()
+                and ".." not in Path(path).parts
+            ):
+                yield root / path

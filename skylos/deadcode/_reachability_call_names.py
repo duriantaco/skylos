@@ -20,8 +20,8 @@ _MAX_DEPTH = 4
 class CallerNames:
     """Every use of a function name, read once for the whole project.
 
-    A use other than a direct call, such as an alias, a callback, a decorator,
-    a string or an import under a new name, means unknown callers.
+    A use other than a direct call, such as an alias, a callback, a decorator
+    or a string, means unknown callers. An import under a new name is followed.
     """
 
     def __init__(self, index: SourceIndex) -> None:
@@ -30,6 +30,8 @@ class CallerNames:
         self._unknown: set[str] = set()
         self._scopes: dict[int, ast.AST | None] = {}
         self._defined: dict[str, int] = defaultdict(int)
+        self._renamed: dict[str, set[str]] = defaultdict(set)
+        self._trees: dict[int, ast.Module] = {}
         for module in index.modules.values():
             self._read(module.tree)
 
@@ -44,6 +46,7 @@ class CallerNames:
             callee = node.func if isinstance(node, ast.Call) else None
             if isinstance(callee, (ast.Name, ast.Attribute)):
                 self._calls[_last_name(callee)].append(node)
+                self._trees[id(node)] = tree
             pending.extend(
                 (child, inner, child is callee) for child in ast.iter_child_nodes(node)
             )
@@ -51,6 +54,9 @@ class CallerNames:
     def _note(self, node: ast.AST, called: bool) -> None:
         if isinstance(node, _FUNCTIONS):
             self._defined[node.name] += 1
+        elif isinstance(node, ast.alias):
+            if node.asname not in {None, node.name}:
+                self._renamed[node.name.rpartition(".")[2]].add(node.asname)
         elif not called:
             self._unknown.update(_other_uses(node))
 
@@ -60,6 +66,46 @@ class CallerNames:
             return None
         return self._parameter_texts(self._scopes.get(id(lookup)), name.id, 0)
 
+    def replaced_before_calls(
+        self, lookup: ast.AST, module_names: set[str]
+    ) -> frozenset[str]:
+        """Members that the only calling module overwrites before its first call."""
+        function = self._scopes.get(id(lookup))
+        calls = self._calls_of(function.name) if function is not None else []
+        tree = self._only_calling_module(calls)
+        if tree is None:
+            return frozenset()
+        first = min(call.lineno for call in calls)
+        return frozenset(
+            target.attr
+            for target in _targets_above(tree, first)
+            if _is_member_of(target, tree, module_names)
+        )
+
+    def _only_calling_module(self, calls: list[ast.Call]) -> ast.Module | None:
+        """The one module that makes every call outside of its functions."""
+        trees = {id(self._trees[id(call)]): self._trees[id(call)] for call in calls}
+        if len(trees) != 1 or any(self._scopes[id(call)] for call in calls):
+            return None
+        return next(iter(trees.values()))
+
+    def _names_of(self, name: str) -> set[str]:
+        """The name itself and every name that an import gives to it."""
+        names, pending = set(), [name]
+        while pending:
+            current = pending.pop()
+            if current not in names:
+                names.add(current)
+                pending.extend(self._renamed.get(current, ()))
+        return names
+
+    def _calls_of(self, name: str) -> list[ast.Call]:
+        return [
+            call
+            for used in sorted(self._names_of(name))
+            for call in self._calls.get(used, ())
+        ]
+
     def _parameter_texts(
         self, function: ast.AST | None, parameter: str, depth: int
     ) -> frozenset[str] | None:
@@ -68,7 +114,7 @@ class CallerNames:
         position = _parameter_position(function, parameter)
         if position is None:
             return None
-        calls = self._calls.get(function.name, ())
+        calls = self._calls_of(function.name)
         texts: set[str] = set()
         for call in calls:
             value = _argument(call, parameter, position)
@@ -90,7 +136,10 @@ class CallerNames:
     def _callers_are_known(self, function: ast.AST | None) -> bool:
         if not isinstance(function, _FUNCTIONS) or function.decorator_list:
             return False
-        if self._defined[function.name] != 1 or function.name in self._unknown:
+        names = self._names_of(function.name)
+        if sum(self._defined[name] for name in names) != 1:
+            return False
+        if not names.isdisjoint(self._unknown):
             return False
         keys = self._index.by_simple_name.get(function.name, ())
         if len(keys) != 1:
@@ -105,6 +154,30 @@ class CallerNames:
         )
 
 
+def _targets_above(tree: ast.Module, line: int) -> list[ast.AST]:
+    return [
+        target
+        for statement in tree.body
+        if isinstance(statement, ast.Assign) and statement.end_lineno < line
+        for target in statement.targets
+    ]
+
+
+def _is_member_of(target: ast.AST, tree: ast.Module, module_names: set[str]) -> bool:
+    """``app.member`` where the file imports ``app`` as the named module."""
+    if not (isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)):
+        return False
+    bound = target.value.id
+    return bound_names(tree.body).counts[bound] == 1 and any(
+        isinstance(statement, ast.Import)
+        and any(
+            alias.name in module_names and (alias.asname or alias.name) == bound
+            for alias in statement.names
+        )
+        for statement in tree.body
+    )
+
+
 def _last_name(node: ast.Name | ast.Attribute) -> str:
     return node.id if isinstance(node, ast.Name) else node.attr
 
@@ -113,9 +186,6 @@ def _other_uses(node: ast.AST) -> list[str]:
     """Names that ``node`` mentions without calling them."""
     if isinstance(node, (ast.Name, ast.Attribute)):
         return [_last_name(node)]
-    if isinstance(node, ast.alias):
-        renamed = node.asname not in {None, node.name}
-        return [node.name.rpartition(".")[2]] if renamed else []
     if isinstance(node, (ast.Global, ast.Nonlocal)):
         return node.names
     if isinstance(node, ast.Constant) and isinstance(node.value, str):

@@ -6,7 +6,16 @@ import re
 import tokenize
 from pathlib import Path
 
-from skylos.core.grep_search_state import grep_evidence_strategy, limit_grep_evidence
+from skylos.analysis.pyproject_entrypoints import (
+    MAX_ENTRYPOINT_MANIFEST_BYTES,
+    _load_toml,
+)
+from skylos.core.grep_search_state import (
+    MAX_EVIDENCE_LINES_PER_STRATEGY,
+    grep_evidence_strategy,
+    limit_grep_evidence,
+)
+from skylos.core.safe_cache_io import read_project_text_no_symlink
 from skylos.core.python_name_mentions import name_mentions
 from skylos.core.python_local_bindings import (
     local_binding_reads,
@@ -168,6 +177,33 @@ def _confirmed_qualified_references(
         for path, index in _indexed_hit_files(hits, project_root)
         if qualified in index.dotted
     ]
+
+
+def _excluded_source_path(hit: str, root: str, filename: str) -> bool:
+    """Only discard a path when its sole occurrence is a checked tool exclusion."""
+    path = _hit_file(hit, root)
+    if path.name != "pyproject.toml" or not filename:
+        return False
+    text = read_project_text_no_symlink(
+        Path(root), path, max_bytes=MAX_ENTRYPOINT_MANIFEST_BYTES
+    )
+    if not text or text.count(filename) != 1:
+        return False
+    try:
+        manifest = _load_toml(text)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(manifest, dict):
+        return False
+    for table in ("tool.ruff", "tool.ty.src", "tool.pyright"):
+        settings = manifest
+        for key in table.split("."):
+            settings = settings.get(key) if isinstance(settings, dict) else None
+        if isinstance(settings, dict):
+            excluded = settings.get("exclude")
+            if isinstance(excluded, list) and filename in excluded:
+                return True
+    return False
 
 
 def _runs_file_as_main(grep_line: str, rel_file: str, simple_name: str) -> bool:
@@ -843,6 +879,13 @@ def multi_strategy_search(
     ):
         module_reads = module_binding_reads(file_path, simple_name)
 
+    # Ownership checks can discard all the early hits. Keep the bounded source
+    # evidence until those checks have run, even when few examples are shown.
+    reference_limit = (
+        max_per_strategy
+        if stop_after_strong_evidence
+        else MAX_EVIDENCE_LINES_PER_STRATEGY
+    )
     if module_reads is not None:
         usages = _module_scoped_references(
             finding,
@@ -850,19 +893,19 @@ def multi_strategy_search(
             simple_name=simple_name,
             file_path=file_path,
             own_reads=module_reads,
-            max_per_strategy=max_per_strategy,
+            max_per_strategy=reference_limit,
         )
         if usages:
             results["references"] = limit_grep_evidence(
-                usages, max_per_strategy, strategy="references"
+                usages, reference_limit, strategy="references"
             )
     elif kind != "import":
         only_defined, usages = _name_references(
-            finding, project_root, simple_name, max_per_strategy
+            finding, project_root, simple_name, reference_limit
         )
         if usages:
             results["references"] = limit_grep_evidence(
-                usages, max_per_strategy, strategy="references"
+                usages, reference_limit, strategy="references"
             )
         elif only_defined:
             results["references_definition_only"] = [
@@ -1132,6 +1175,12 @@ def multi_strategy_search(
             )
         if config_refs:
             _defs, usages = filter_grep_results(config_refs, finding)
+            if not finding.get("private_method_stays_in_project"):
+                usages = [
+                    hit
+                    for hit in usages
+                    if not _excluded_source_path(hit, project_root, rel_file)
+                ]
             if kind == "variable" or finding.get("closed_module_function"):
                 usages = [
                     usage

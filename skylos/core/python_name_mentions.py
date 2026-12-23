@@ -11,7 +11,9 @@ file that finds its functions by a name it gets while running.
 from __future__ import annotations
 
 import ast
+import io
 import re
+import tokenize
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
@@ -22,6 +24,7 @@ _MAX_SOURCE_BYTES = 2_000_000
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 _LINE_END = re.compile(r"\r\n|\r|\n")
 _WORD = re.compile(r"\w+")
+_TYPE_COMMENT = re.compile(r"#\s*type\s*:")
 _EXAMPLE = re.compile(r"\s*(?:[rRuU]?(?:\"\"\"|'''))?\s*(?:>>>|\.\.\.)")
 _OWNERS = frozenset({"function", "comprehension"})
 _NAMESPACE_READS = frozenset(
@@ -247,17 +250,45 @@ def _summarize_line_mentions(
     }
 
 
+def _comment_columns(
+    lines: list[str], by_line: dict[int, list[_Mention]]
+) -> dict[int, int]:
+    """Tokenize only if a possible trailing comment repeats a local name."""
+    candidates = set()
+    for line, mentions in by_line.items():
+        text = lines[line - 1]
+        if "#" in text:
+            words = set(_WORD.findall(text.partition("#")[2]))
+            if any(not m.keyword and m.name in words for m in mentions):
+                candidates.add(line)
+    if not candidates:
+        return {}
+
+    columns = {}
+    try:
+        for token in tokenize.generate_tokens(io.StringIO("\n".join(lines)).readline):
+            if token.type == tokenize.ERRORTOKEN:
+                return {}
+            if token.type == tokenize.COMMENT and not _TYPE_COMMENT.match(token.string):
+                line, column = token.start
+                if line in candidates:
+                    columns[line] = column
+    except (tokenize.TokenError, SyntaxError, UnicodeError):
+        return {}
+    return columns
+
+
 def _line_mentions(reader: _Reader) -> dict[tuple[str, int], _LineMentions]:
     by_line: dict[int, list[_Mention]] = defaultdict(list)
     for mention in reader.mentions:
         if mention.keyword or mention.scope.owns(mention.name):
             by_line[mention.line].append(mention)
 
+    comments = _comment_columns(reader.lines, by_line)
     found = {}
     for line, mentions in by_line.items():
-        for name, summary in _summarize_line_mentions(
-            reader.lines[line - 1], mentions
-        ).items():
+        text = reader.lines[line - 1][: comments.get(line)]
+        for name, summary in _summarize_line_mentions(text, mentions).items():
             found[name, line] = summary
     return found
 

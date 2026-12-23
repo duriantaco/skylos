@@ -97,8 +97,8 @@ _UNREACHABLE_REASON = (
     "within unreachable Python function groups."
 )
 _DYNAMIC_LOOKUP_REASON = (
-    "Nothing in the project names it; only an opaque dynamic lookup (a runtime "
-    "name, exec/eval, import *) could reach it."
+    "No reachable code was found that uses this name. A dynamic lookup, "
+    "exec, eval, or wildcard import could still reach it."
 )
 DefinitionLocations = dict[tuple[Path, int, str], list[tuple[str, "Definition"]]]
 

@@ -10,11 +10,13 @@ and unittest read from a test module's namespace without a visible read.
 from __future__ import annotations
 
 import ast
+import builtins
 import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from skylos.constants import get_non_library_dir_kind
 from skylos.core.safe_cache_io import read_project_text_no_symlink, strip_utf8_bom
 from skylos.deadcode._reachability_bindings import bound_names
 
@@ -30,11 +32,17 @@ class _TestNamespace(NamedTuple):
     imports: dict[tuple[int, str], tuple[ast.ImportFrom, str]]
 
 
+class _Provider(NamedTuple):
+    fixtures: dict[str, bool | None]
+    forwarded: dict[str, tuple[ast.ImportFrom, str]]
+    plain_bases: frozenset[str]
+
+
 class PytestImportLookup:
     def __init__(self, project_root: Path | str):
         self.root = Path(project_root).resolve()
         self.namespaces: dict[Path, _TestNamespace] = {}
-        self.providers: dict[Path, dict[str, bool | None] | None] = {}
+        self.providers: dict[Path, _Provider | None] = {}
 
     def _tree(self, path: Path) -> ast.Module | None:
         source = read_project_text_no_symlink(
@@ -56,27 +64,51 @@ class PytestImportLookup:
     def provider_fixture(
         self, path: Path, node: ast.ImportFrom, name: str
     ) -> bool | None:
-        statuses = {
-            bindings.get(name)
-            for path in self._provider_paths(path, node)
-            if (bindings := self._provider_bindings(path)) is not None
-        }
-        if len(statuses) == 1:
-            return statuses.pop()
-        if (
-            not statuses
-            and node.level == 0
-            and node.module
-            and node.module.split(".", 1)[0] in sys.stdlib_module_names
-        ):
-            return False
+        # Follow only uniquely resolved imports, including aliases in package
+        # initializers. A cycle or competing module is not a negative proof.
+        seen = set()
+        while len(seen) < _MAX_BASE_DEPTH:
+            paths = [p for p in self._provider_paths(path, node) if p.is_file()]
+            if (
+                not paths
+                and not node.level
+                and node.module
+                and node.module.partition(".")[0] in sys.stdlib_module_names
+            ):
+                return False
+            if len(paths) != 1 or (paths[0], name) in seen:
+                return None
+            path = paths[0]
+            seen.add((path, name))
+            provider = self._provider(path)
+            if provider is None:
+                return None
+            if name not in provider.forwarded:
+                return provider.fixtures.get(name)
+            node, name = provider.forwarded[name]
         return None
 
-    def _provider_bindings(self, path: Path) -> dict[str, bool | None] | None:
+    def _provider(self, path: Path, depth: int = 0) -> _Provider | None:
+        if depth >= _MAX_BASE_DEPTH:
+            return None
         if path not in self.providers:
+            # A cycle cannot establish a class's ancestry.
+            self.providers[path] = None
             tree = self._tree(path)
-            self.providers[path] = None if tree is None else _provider_bindings(tree)
+            if tree is not None:
+                self.providers[path] = _provider(tree, path, self, depth)
         return self.providers[path]
+
+    def plain_base(self, path, node, name, depth) -> bool:
+        choices = [
+            p for p in self._provider_paths(path, node) if p.exists() or p.is_symlink()
+        ]
+        if not choices:
+            return not node.level and node.module == "abc" and name == "ABC"
+        if len(choices) != 1:
+            return False
+        provider = self._provider(choices[0], depth + 1)
+        return provider is not None and name in provider.plain_bases
 
     def _provider_paths(self, path: Path, node: ast.ImportFrom):
         parts = node.module.split(".") if node.module else ()
@@ -95,6 +127,26 @@ class PytestImportLookup:
             if parts:
                 yield module_path.with_suffix(".py")
             yield module_path / "__init__.py"
+
+
+def imported_example_modules(definitions, module_by_file, root) -> dict[str, str]:
+    """A file used as a module by another example is not a standalone script."""
+    imported = {}
+    for binding in definitions.values():
+        if binding.type != "import" or not str(binding.filename).endswith(".py"):
+            continue
+        target = definitions.get(binding.name)
+        if target is None or target.type not in {"class", "function"}:
+            continue
+        source = str(target.filename)
+        if (
+            source != str(binding.filename)
+            and module_by_file.get(source) == binding.name.rpartition(".")[0]
+            and get_non_library_dir_kind(source, root) == "example"
+            and get_non_library_dir_kind(binding.filename, root) == "example"
+        ):
+            imported[source] = module_by_file[source]
+    return imported
 
 
 def function_local_owner(definition: Any, definitions: Mapping[str, Any]) -> Any:
@@ -235,6 +287,120 @@ def _possible_pytest_namespace(path: Path, tree: ast.Module) -> bool:
         and node.name.startswith(("test", "Test"))
         for node in tree.body
     )
+
+
+def _dataclass_decorators(tree, path, lookup, counts):
+    """A locally defined decorator can return a fixture in place of a class."""
+    result = {}
+    for stmt in tree.body:
+        if (
+            not isinstance(stmt, ast.ImportFrom)
+            or stmt.level
+            or stmt.module != "dataclasses"
+        ):
+            continue
+        if any(
+            p.exists() or p.is_symlink() for p in lookup._provider_paths(path, stmt)
+        ):
+            return {}
+        for alias in stmt.names:
+            local = alias.asname or alias.name
+            if alias.name == "dataclass" and counts[local] == 1:
+                result[local] = stmt.lineno
+    return result
+
+
+def _plain_dataclass(cls, decorators):
+    if len(cls.decorator_list) != 1 or cls.bases or cls.keywords:
+        return False
+    decorator = cls.decorator_list[0]
+    return (
+        isinstance(decorator, ast.Name)
+        and decorators.get(decorator.id, cls.lineno) < cls.lineno
+        and "__test__" not in bound_names(cls.body).counts
+    )
+
+
+def _provider(
+    tree: ast.Module, path: Path, lookup: PytestImportLookup, depth: int
+) -> _Provider | None:
+    counts = bound_names(tree.body).counts
+    if (
+        "*" in counts
+        or "__getattr__" in counts
+        or any(
+            isinstance(n, ast.Name) and n.id in {"globals", "exec", "eval"}
+            for n in ast.walk(tree)
+        )
+    ):
+        return None
+    forwarded = {
+        alias.asname or alias.name: (stmt, alias.name)
+        for stmt in tree.body
+        if isinstance(stmt, ast.ImportFrom)
+        for alias in stmt.names
+        if counts[alias.asname or alias.name] == 1
+    }
+    fixtures = _provider_bindings(tree)
+    dataclasses = _dataclass_decorators(tree, path, lookup, counts)
+    # Accept only known bases. A TestCase subclass can be discovered even
+    # when its imported name does not begin with Test.
+    plain = {
+        name
+        for name, obj in vars(builtins).items()
+        if isinstance(obj, type) and not counts[name]
+    }
+    local_bases = set()
+
+    def plain_base(base, line):
+        if not isinstance(base, ast.Name):
+            return False
+        if base.id in plain:
+            return True
+        if base.id not in forwarded:
+            return False
+        node, name = forwarded[base.id]
+        return node.lineno < line and lookup.plain_base(path, node, name, depth)
+
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        if _plain_dataclass(cls, dataclasses):
+            fixtures[cls.name] = False
+        elif (
+            cls.keywords
+            or cls.decorator_list
+            or "__test__" in bound_names(cls.body).counts
+            or not all(plain_base(base, cls.lineno) for base in cls.bases)
+        ):
+            if fixtures[cls.name] is False:
+                fixtures[cls.name] = None
+        elif (
+            counts[cls.name] == 1
+            and "__init_subclass__" not in bound_names(cls.body).counts
+        ):
+            plain.add(cls.name)
+            local_bases.add(cls.name)
+    for name, count in counts.items():
+        if count != 1:
+            fixtures[name] = None
+    # Loading a submodule binds it on the package even when only a
+    # member was imported. An explicit package binding takes precedence.
+    if path.name == "__init__.py":
+        for node in tree.body:
+            if not isinstance(node, ast.ImportFrom) or not node.module:
+                continue
+            parent, _, child = node.module.rpartition(".")
+            local = (node.level == 1 and not parent) or (
+                not node.level and parent == path.parent.name
+            )
+            if (
+                local
+                and child not in counts
+                and (path.parent / f"{child}.py").is_file()
+            ):
+                fixtures[child] = False
+    return _Provider(fixtures, forwarded, frozenset(local_bases))
 
 
 def _provider_bindings(tree: ast.Module) -> dict[str, bool | None]:

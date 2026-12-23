@@ -333,6 +333,8 @@ class _Hooks:
             )
 
     def decorator(self, event):
+        if not isinstance(event.node, ast.Call):
+            return
         self.uncertain_event = event.uncertain
         role = None
         valid = True

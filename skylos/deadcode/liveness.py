@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
+from skylos.deadcode.build_hooks import find_build_hooks
+from skylos.deadcode.plugin_methods import find_method_plugin_targets
 from skylos.deadcode.plugin_registry import (
     find_literal_plugin_registry_targets,
     find_nested_dict_getattr_targets,
@@ -23,6 +25,7 @@ from skylos.deadcode.decorated_classes import (
     find_kept_classes,
 )
 from skylos.deadcode.class_protocol_liveness import find_class_protocol_members
+from skylos.deadcode.mixin_dispatch import mixin_callbacks
 from skylos.deadcode.model_liveness import find_model_members
 from skylos.deadcode.exec_namespace_liveness import find_exec_namespace_targets
 from skylos.deadcode.string_references import (
@@ -180,6 +183,9 @@ def apply_dead_code_liveness(
         _mark(target, reason, report)
     _rescue_registration_methods(classes, class_methods, report)
     start_phase(progress_callback, "framework entry points")
+    for target, reason in find_build_hooks(definitions, parsed_files, root):
+        _mark(target, reason, report)
+        target.heuristic_refs["framework_root"] = 1.0
     for target, reason in find_framework_entrypoint_targets(
         definitions, parsed_files, root, exclude_folders=exclude_folders,
         progress_callback=progress_callback,
@@ -210,6 +216,8 @@ def apply_dead_code_liveness(
         _mark(target, reason, report)
     start_phase(progress_callback, "dynamic registrations")
     for target in find_literal_plugin_registry_targets(definitions, parsed_files):
+        _mark(target, "literal_plugin_registry", report)
+    for target in find_method_plugin_targets(definitions, parsed_files):
         _mark(target, "literal_plugin_registry", report)
     for target in find_nested_dict_getattr_targets(definitions, parsed_files):
         _mark(target, "nested_dict_getattr_registry", report)
@@ -260,6 +268,11 @@ def apply_external_protocol_liveness(definitions, project_root, files, report) -
     root = Path(project_root).resolve()
     parsed = parse_python_files(_python_files(root, files))
     callbacks = find_external_protocol_callbacks(definitions, parsed, root)
+    dynamic_calls = set()
+    for target, caller, dynamic in mixin_callbacks(definitions, root):
+        callbacks.append((target, caller))
+        if dynamic:
+            dynamic_calls.add((id(target), id(caller)))
     if not callbacks:
         return
     nodes = {
@@ -307,7 +320,7 @@ def apply_external_protocol_liveness(definitions, project_root, files, report) -
     proven = {
         id(target)
         for target, caller in callbacks
-        if caller is None or id(caller) in survivors & strong
+        if caller is None or (id(caller) in survivors and id(caller) in strong)
     }
     by_name = defaultdict(list)
     for key, defn in nodes.items():
@@ -369,7 +382,7 @@ def apply_external_protocol_liveness(definitions, project_root, files, report) -
         for target, caller in callbacks:
             if caller is None:
                 target.heuristic_refs["top_level_execution"] = 1.0
-            elif id(caller) in survivors | reached:
+            elif id(caller) in survivors or id(caller) in reached:
                 caller.calls.add(target.name)
                 target.called_by.add(caller.name)
         # Preserve the plugin finder's own root policy. Only newly proven
@@ -386,8 +399,10 @@ def apply_external_protocol_liveness(definitions, project_root, files, report) -
             _mark(target, "literal_plugin_registry", report)
     for target, caller in callbacks:
         if id(target) in reached and (
-            caller is None or id(caller) in survivors | reached
+            caller is None or id(caller) in survivors or id(caller) in reached
         ):
+            if (id(target), id(caller)) in dynamic_calls:
+                target.heuristic_refs["dynamic_pattern"] = 1.0
             target.heuristic_refs["dead_code_liveness:external_protocol"] = 1.0
             if not any(
                 item.name == target.name and item.reason == "external_protocol"

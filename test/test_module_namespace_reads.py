@@ -207,3 +207,79 @@ def test_a_project_class_called_object_is_still_a_parent(tmp_path):
         ).lstrip(),
     )
     assert _reported(tmp_path) == set()
+
+
+_PICKER = """
+def cmd_train():
+    return 1
+
+
+def cmd_eval():
+    return 2
+
+
+def pick(name):
+    return globals()[name]()
+"""
+
+
+def _scan_picker(root, caller: str) -> set[str]:
+    write_fixture(root, "job.py", _PICKER.lstrip())
+    write_fixture(root, "app.py", caller)
+    result = json.loads(
+        analyze(str(root), conf=60, grep_cache=False, grep_verify=False)
+    )
+    return {item["simple_name"] for item in result["unused_functions"]}
+
+
+@pytest.mark.parametrize(
+    ("caller", "unused"),
+    [
+        ("from job import pick as run\nprint(run('cmd_train'))\n", {"cmd_eval"}),
+        (
+            "from job import pick as run\nprint(run('cmd_train'), run('cmd_eval'))\n",
+            set(),
+        ),
+        (
+            "import sys\nfrom job import pick as run\nprint(run(sys.argv[1]))\n",
+            set(),
+        ),
+        (
+            "from job import pick as run\nchosen = run\n"
+            "print(run('cmd_train'), chosen('cmd_' + 'eval'))\n",
+            set(),
+        ),
+    ],
+    ids=["one name", "both names", "computed name", "passed on"],
+)
+def test_a_renamed_import_is_followed_to_its_calls(tmp_path, caller, unused):
+    assert _scan_picker(tmp_path, caller) == unused
+
+
+@pytest.mark.parametrize(
+    ("caller", "unused"),
+    [
+        (
+            "import job\njob.cmd_train = job.cmd_eval\nprint(job.pick('cmd_train'))\n",
+            {"cmd_train"},
+        ),
+        (
+            "import job\nprint(job.pick('cmd_train'))\njob.cmd_train = job.cmd_eval\n",
+            set(),
+        ),
+        (
+            "import job\nold = job.cmd_train\njob.cmd_train = lambda: old()\n"
+            "print(job.pick('cmd_train'), job.pick('cmd_eval'))\n",
+            set(),
+        ),
+        (
+            "import job\nimport other\nother.cmd_train = job.cmd_eval\n"
+            "print(job.pick('cmd_train'))\n",
+            set(),
+        ),
+    ],
+    ids=["before the call", "after the call", "wrapped", "another module"],
+)
+def test_a_member_replaced_before_every_call_never_runs(tmp_path, caller, unused):
+    write_fixture(tmp_path, "other.py", "")
+    assert _scan_picker(tmp_path, caller) == unused

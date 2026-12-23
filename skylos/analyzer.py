@@ -123,6 +123,12 @@ from skylos.core.git_safety import (
 from skylos.core.safe_cache_io import read_project_text_no_symlink
 from skylos.core.linter import LinterVisitor
 from skylos.core.review_context import build_analysis_review_context
+from skylos.deadcode.import_chains import (
+    ImportChains,
+    drop_stale_reasons,
+    restore_imports_of_live,
+    with_import_callers,
+)
 from skylos.deadcode.java_methods import PREFIX as JAVA_CALL_PREFIX, JavaMethods
 from skylos.deadcode.ruby_inheritance import (
     LINEAGE_PREFIX as RUBY_LINEAGE_PREFIX,
@@ -211,6 +217,7 @@ _OPTIONAL_RUN_STATE_ATTRIBUTES = (
     "_duck_typed_implementers",
     "_dotted_variable_simple_name_counts",
     "_module_variable_names",
+    "_imported_example_modules",
     "_entrypoint_target_qnames",
     "_global_type_map",
     "_all_used_attr_names",
@@ -224,6 +231,9 @@ _OPTIONAL_RUN_STATE_ATTRIBUTES = (
     "_python_reachability_report",
     "_import_to_original",
     "_refs_from_file",
+    "_refs_through_import",
+    "_import_chains",
+    "_dead_read_imports",
     "_transitive_dead_kills",
     "_dead_code_scope_keys",
     "_dead_code_liveness_report",
@@ -2267,7 +2277,7 @@ def _is_loaded_root(defn) -> bool:
 
 # Penalty codes for methods kept because their base class dispatches to them.
 _DISPATCHED_OVERRIDE_CODES = frozenset(
-    {"parent_override", "protocol_override", "drf_hook"}
+    {"parent_override", "protocol_override", "drf_hook", "external_override"}
 )
 
 
@@ -3208,6 +3218,15 @@ def _function_has_header_exprs(node: ast.FunctionDef | ast.AsyncFunctionDef) -> 
     return any(arg.annotation is not None for arg in args)
 
 
+def _has_multiple_function_sites(defn) -> bool:
+    # A merged record keeps the first declaration's line and the last body.
+    # It cannot identify which definition a read in between them reaches.
+    return (
+        defn.type in ("function", "method")
+        and len(getattr(defn, "suppression_lines", ())) > 1
+    )
+
+
 def _function_body_span(
     node: ast.AST | None,
 ) -> tuple[int, int] | None:
@@ -3226,12 +3245,12 @@ class _TransitiveDeadGrepFilter:
         project_root: Path,
         dead_callees: dict[tuple[Path, int, str], str],
         dead_caller_spans: dict[Path, list[tuple[int, int]]],
-        dead_import_lines: dict[str, dict[Path, list[tuple[int, int]]]],
+        dead_binding_lines: dict[str, dict[Path, list[tuple[int, int]]]],
     ) -> None:
         self._project_root = project_root
         self._dead_callees = dead_callees
         self._dead_caller_spans = dead_caller_spans
-        self._dead_import_lines = dead_import_lines
+        self._dead_binding_lines = dead_binding_lines
 
     def _resolve_path(self, value: str) -> Path | None:
         try:
@@ -3268,7 +3287,7 @@ class _TransitiveDeadGrepFilter:
         for start, end in self._dead_caller_spans.get(path, ()):
             if start <= line <= end:
                 return False
-        for start, end in self._dead_import_lines.get(target_key, {}).get(path, ()):
+        for start, end in self._dead_binding_lines.get(target_key, {}).get(path, ()):
             if start <= line <= end:
                 return False
         return True
@@ -4450,6 +4469,8 @@ class Skylos:
             return False
         if caller_key in dead_nodes:
             return True
+        if caller_defn is not None and caller_defn.type == "import":
+            return caller_key in self._dead_read_imports
         return (
             caller_defn is not None
             and caller_defn.type == "method"
@@ -4466,11 +4487,24 @@ class Skylos:
         owner_class_key_for,
         protected_defs: set[str],
     ) -> int:
+        def is_dead_reader(key: str) -> bool:
+            return self._is_dead_peeling_caller(
+                key,
+                dead_set,
+                dead_classes,
+                owner_class_key_for,
+                require_unsuppressed=True,
+            )
+
         iterations = 0
         changed = True
         while changed and iterations < 100:
             changed = False
             iterations += 1
+            if self._import_chains is not None:
+                self._dead_read_imports = self._import_chains.dead_imports(
+                    caller_keys_by_def, accounted_totals, is_dead_reader
+                )
             for key, defn in self.defs.items():
                 if not self._can_peel_definition(
                     key,
@@ -4488,6 +4522,10 @@ class Skylos:
                 defn.references = 0
                 if defn.type in ("class", "type"):
                     dead_classes.add(key)
+                if self._import_chains is not None:
+                    dead_set |= self._import_chains.follow(
+                        key, caller_keys_by_def, killed
+                    )
                 changed = True
         return iterations
 
@@ -4555,6 +4593,42 @@ class Skylos:
                 require_unsuppressed=require_unsuppressed,
             )
             for ck in caller_keys
+        )
+
+    def _python_import_chains(
+        self, files, threshold: int, owner_class_key_for, analysis_errors
+    ) -> ImportChains | None:
+        """Only a complete scan shows every reader of an import."""
+        if (
+            not files
+            or analysis_errors
+            or getattr(getattr(self, "_generated_file_scope", None), "excluded", False)
+            or not self._has_complete_python_reachability_scope()
+        ):
+            return None
+        from skylos.analysis.external_bases import project_class_graph
+
+        graph = project_class_graph(self)
+
+        def class_lineage(key: str) -> tuple[list, bool]:
+            owner = self.defs.get(owner_class_key_for(self.defs[key].name, key))
+            if owner is None:
+                return [], False
+            ancestors, outside_bases = graph.ancestry(owner)
+            return [owner, *ancestors], bool(outside_bases)
+
+        followed = {
+            key: original
+            for key, original in self._import_to_original.items()
+            if not _is_loaded_root(self.defs[key])
+        }
+        return ImportChains(
+            self.defs,
+            followed,
+            files=files,
+            root=Path(self._project_root),
+            threshold=threshold,
+            class_lineage=class_lineage,
         )
 
     def _add_called_by_forward_edges(
@@ -4821,20 +4895,32 @@ class Skylos:
                     protected.add(owner_key)
         return protected
 
-    def _propagate_transitive_dead(self, analysis_errors=()):
+    def _propagate_transitive_dead(
+        self, analysis_errors=(), *, files=(), threshold: int = 60
+    ):
         resolved_filename, class_keys, key_for_caller, owner_class_for = (
             self._build_transitive_lookup()
         )
         import_to_original = getattr(self, "_import_to_original", None) or {}
+        self._dead_read_imports: set[str] = set()
+        self._import_chains = self._python_import_chains(
+            files, threshold, owner_class_for, analysis_errors
+        )
         caller_ref_counts = self._compute_caller_ref_counts(
             key_for_caller, resolved_filename
+        )
+        peel_ref_counts = with_import_callers(
+            caller_ref_counts,
+            self.defs,
+            getattr(self, "_refs_through_import", None) or {},
+            getattr(self, "_refs_from_file", None) or {},
         )
         killed, dead_set, dead_classes = self._seed_forced_dead_sets(analysis_errors)
         protected_defs = self._classes_with_live_members(
             owner_class_for
         ) | self._defs_with_unresolved_callers(key_for_caller)
-        caller_keys = self._peeling_caller_keys(caller_ref_counts, key_for_caller)
-        accounted = {k: sum(caller_ref_counts.get(k, {}).values()) for k in self.defs}
+        caller_keys = self._peeling_caller_keys(peel_ref_counts, key_for_caller)
+        accounted = {k: sum(peel_ref_counts.get(k, {}).values()) for k in self.defs}
         peel_args = (
             dead_set,
             dead_classes,
@@ -4851,7 +4937,7 @@ class Skylos:
                 dead_classes,
                 killed,
                 caller_ref_counts,
-                accounted,
+                {k: sum(caller_ref_counts.get(k, {}).values()) for k in self.defs},
                 owner_class_for,
                 protected_defs,
                 key_for_caller,
@@ -4860,6 +4946,14 @@ class Skylos:
             if self._kill_closed_world_python_cycles(*cycle_args):
                 iterations += self._peel_acyclic_dead(*peel_args)
 
+        if self._import_chains is not None:
+            self._import_chains.unused_bindings(
+                caller_keys,
+                accounted,
+                getattr(self, "_refs_from_file", {}),
+                killed,
+                protected_defs,
+            )
         self._transitive_dead_kills = killed
         self._transitive_dead_caller_key = key_for_caller
         self._transitive_dead_class_keys = class_keys
@@ -4936,6 +5030,7 @@ class Skylos:
             owner_key = owner_class_for(caller, caller_key) if owner_class_for else None
             return owner_key is None or is_live(owner_key)
 
+        chains = getattr(self, "_import_chains", None)
         restored = 0
         changed = True
         while changed:
@@ -4945,8 +5040,16 @@ class Skylos:
             step_restored, step_changed = self._restore_live_caller_step(
                 killed, is_live_caller
             )
-            restored += imp_restored + step_restored
-            changed = bool(imp_restored) or step_changed
+            kept_imports = restore_imports_of_live(
+                import_to_original,
+                self.defs,
+                killed,
+                is_live,
+                chains.binding_only if chains else frozenset(),
+            )
+            restored += imp_restored + step_restored + kept_imports
+            changed = bool(imp_restored or kept_imports) or step_changed
+        drop_stale_reasons(import_to_original, self.defs)
         return restored
 
     def _collect_dead_grep_callees(self, keys) -> dict[tuple[Path, int, str], str]:
@@ -4958,6 +5061,7 @@ class Skylos:
                 or defn.references != 0
                 or defn.is_exported
                 or not _is_python_source_file(defn.filename)
+                or _has_multiple_function_sites(defn)
             ):
                 continue
             dead_callees[(Path(defn.filename).resolve(), defn.line, defn.simple_name)] = key
@@ -4993,7 +5097,7 @@ class Skylos:
         dead_callees: dict[tuple[Path, int, str], str],
         get_tree,
     ) -> dict[str, dict[Path, list[tuple[int, int]]]]:
-        dead_import_lines: dict[str, dict[Path, list[tuple[int, int]]]] = defaultdict(
+        dead_binding_lines: dict[str, dict[Path, list[tuple[int, int]]]] = defaultdict(
             lambda: defaultdict(list)
         )
         for imp_key, orig_key in import_to_original.items():
@@ -5009,8 +5113,8 @@ class Skylos:
             span = self._import_alias_span(
                 get_tree(imp_path), imp_defn.line, _definition_binding_name(imp_defn)
             )
-            dead_import_lines[orig_key][imp_path].append(span)
-        return dead_import_lines
+            dead_binding_lines[orig_key][imp_path].append(span)
+        return dead_binding_lines
 
     @staticmethod
     def _is_live_nonlocal_python_def(defn) -> bool:
@@ -5028,8 +5132,21 @@ class Skylos:
         )
 
     def _collect_live_nonlocal_def_lines(self) -> dict[Path, set[int]]:
+        from skylos.deadcode.folder_role_bindings import function_local_owner
+
         live_lines: dict[Path, set[int]] = defaultdict(set)
         for defn in self.defs.values():
+            if defn.type == "variable":
+                owner = function_local_owner(defn, self.defs)
+                if (
+                    owner is not None
+                    and owner.type == "function"
+                    and owner.filename == defn.filename
+                    and not owner.decorators
+                    and not owner.dynamic_signals
+                    and not owner.framework_signals
+                ):
+                    continue
             if self._is_live_nonlocal_python_def(defn):
                 live_lines[Path(defn.filename).resolve()].add(defn.line)
         return live_lines
@@ -5053,6 +5170,7 @@ class Skylos:
     ) -> bool:
         if (
             defn.type not in ("function", "method")
+            or _has_multiple_function_sites(defn)
             or not _is_python_source_file(defn.filename)
             or defn.is_exported
             or _is_loaded_root(defn)
@@ -5082,7 +5200,7 @@ class Skylos:
         return func_nodes_by_file[path].get((defn.line, defn.simple_name))
 
     def _collect_dead_caller_spans(
-        self, live_def_lines: dict[Path, set[int]], get_tree
+        self, live_def_lines: dict[Path, set[int]], get_tree, binding_lines
     ) -> dict[Path, list[tuple[int, int]]]:
         func_nodes_by_file: dict[Path, dict[tuple[int, str], ast.AST]] = {}
         dead_caller_spans: dict[Path, list[tuple[int, int]]] = defaultdict(list)
@@ -5100,6 +5218,9 @@ class Skylos:
             start, end = span
             if not any(start <= line <= end for line in live_def_lines.get(path, ())):
                 dead_caller_spans[path].append(span)
+            elif (chains := getattr(self, "_import_chains", None)) is not None:
+                for target, line in chains.local_value_reads(defn, node):
+                    binding_lines[target][path].append((line, line))
         return dead_caller_spans
 
     def _build_transitive_dead_grep_filter(self) -> _TransitiveDeadGrepFilter | None:
@@ -5124,17 +5245,19 @@ class Skylos:
             return ast_trees[path]
 
         dead_callees = self._collect_dead_grep_callees((*killed, *unreachable))
-        dead_import_lines = self._collect_dead_import_lines(
+        dead_binding_lines = self._collect_dead_import_lines(
             killed, import_to_original, dead_callees, _get_tree
         )
         if not dead_callees:
             return None
         live_def_lines = self._collect_live_nonlocal_def_lines()
-        dead_caller_spans = self._collect_dead_caller_spans(live_def_lines, _get_tree)
-        if not dead_caller_spans and not dead_import_lines:
+        dead_caller_spans = self._collect_dead_caller_spans(
+            live_def_lines, _get_tree, dead_binding_lines
+        )
+        if not dead_caller_spans and not dead_binding_lines:
             return None
         return _TransitiveDeadGrepFilter(
-            root, dead_callees, dead_caller_spans, dead_import_lines
+            root, dead_callees, dead_caller_spans, dead_binding_lines
         )
 
     @staticmethod
@@ -5671,11 +5794,19 @@ class Skylos:
         self._import_to_original = import_to_original
         refs_from_file: dict[int, Counter[str]] = defaultdict(Counter)
         self._refs_from_file = refs_from_file
+        refs_through_import: dict[str, Counter[str]] = defaultdict(Counter)
+        self._refs_through_import = refs_through_import
 
         def _credit_ref(defn_obj, source_file) -> None:
             defn_obj.references += 1
             if source_file:
                 refs_from_file[id(defn_obj)][str(source_file)] += 1
+
+        def _credit_import_original(import_key, source_file) -> None:
+            original = import_to_original.get(import_key)
+            if original in self.defs:
+                _credit_ref(self.defs[original], source_file)
+                refs_through_import[original][import_key] += 1
 
         simple_name_lookup = defaultdict(list)
         non_import_by_simple = defaultdict(list)
@@ -6012,10 +6143,7 @@ class Skylos:
                 # Preserve provider liveness independently of the guarded binding.
                 if not getattr(definition, "unread_type_checking_import", False):
                     _credit_ref(definition, ref_file)
-                if file_key in import_to_original:
-                    original = import_to_original[file_key]
-                    if original in self.defs:
-                        _credit_ref(self.defs[original], ref_file)
+                _credit_import_original(file_key, ref_file)
                 continue
 
             if ref in self.defs and _compatible_family(self.defs[ref], ref_family):
@@ -6040,9 +6168,7 @@ class Skylos:
                     ):
                         _credit_ref(definition, ref_file)
                 _credit_ref(self.defs[ref], ref_file)
-                if ref in import_to_original:
-                    original = import_to_original[ref]
-                    _credit_ref(self.defs[original], ref_file)
+                _credit_import_original(ref, ref_file)
                 continue
 
             if "." in ref:
@@ -8606,7 +8732,13 @@ class Skylos:
                 getattr(self, "_module_names_by_file", None),
             )
 
+            from skylos.deadcode.folder_role_bindings import imported_example_modules
             from skylos.deadcode.python_rebindings import split_repeated_bindings
+
+            if not analysis_errors and self._has_complete_python_reachability_scope():
+                self._imported_example_modules = imported_example_modules(
+                    self.defs, module_by_file, self._project_root
+                )
 
             project_modules = {
                 name
@@ -10128,7 +10260,9 @@ class Skylos:
 
             if progress_callback:
                 progress_callback(0, 1, Path("PHASE: transitive dead code"))
-            self._propagate_transitive_dead(analysis_errors=analysis_errors)
+            self._propagate_transitive_dead(
+                analysis_errors=analysis_errors, files=files, threshold=thr
+            )
             self._prepare_python_reachability(
                 files, analysis_errors, module_names=modmap
             )
@@ -10176,6 +10310,8 @@ class Skylos:
                             getattr(self, "_grep_verify_incomplete_candidates", ()),
                         )
                     )
+            elif self._import_chains is not None and self._import_chains.followed:
+                self._refresh_after_rescue()
 
             start_phase(progress_callback, "unused files and exports")
             dead_ts_files = self._find_dead_ts_files(

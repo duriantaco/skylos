@@ -325,13 +325,15 @@ class EvidenceLedger:
         threshold: int | None = None,
     ) -> dict[str, Any]:
         symbols = []
-        definitions_by_name = _definitions_by_qualified_name(definitions)
+        by_symbol = {
+            SymbolKey.from_definition(d): d for d in (definitions or {}).values()
+        }
         format_file = None if root is None else _repo_relative_file_formatter(root)
         for symbol in sorted(self.events_by_symbol):
             file_name = symbol.file if format_file is None else format_file(symbol.file)
             decision = self.decision(
                 symbol,
-                definition=definitions_by_name.get(symbol.qualified_name),
+                definition=by_symbol.get(symbol),
                 threshold=threshold,
             )
             symbols.append(
@@ -582,6 +584,8 @@ def _add_root_evidence(
     simple_name = str(getattr(definition, "simple_name", ""))
     filename = str(getattr(definition, "filename", ""))
 
+    if isinstance(getattr(definition, "python_rebound_at", None), int):
+        return
     if name in entrypoints:
         ledger.add(
             symbol,
@@ -959,19 +963,6 @@ def _safe_int(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
-
-
-def _definitions_by_qualified_name(
-    definitions: dict[str, Any] | None,
-) -> dict[str, Any]:
-    by_name: dict[str, Any] = {}
-    if not definitions:
-        return by_name
-    for definition in definitions.values():
-        name = str(getattr(definition, "name", ""))
-        if name:
-            by_name[name] = definition
-    return by_name
 
 
 def _event_role(kind: EvidenceKind) -> str:

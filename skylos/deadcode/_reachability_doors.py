@@ -195,6 +195,46 @@ def _imports_a_door(
     )
 
 
+def global_membership_key(node: ast.AST) -> str | None:
+    """Only a single comparison consumes the dictionary without exposing it."""
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1:
+        return None
+    namespace = node.comparators[0]
+    if (
+        isinstance(node.ops[0], (ast.In, ast.NotIn))
+        and isinstance(node.left, ast.Constant)
+        and isinstance(node.left.value, str)
+        and isinstance(namespace, ast.Call)
+        and isinstance(namespace.func, ast.Name)
+        and namespace.func.id == "globals"
+        and not namespace.args
+        and not namespace.keywords
+    ):
+        return node.left.value
+    return None
+
+
+def only_literal_global_checks(tree: ast.Module) -> bool:
+    """A second use can shadow the builtin or hand the dictionary to a reader."""
+    checks: set[ast.AST] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare) and global_membership_key(node) is not None:
+            checks.add(node.comparators[0].func)
+        elif isinstance(node, ast.Name):
+            if node.id == "globals" and node not in checks:
+                return False
+        elif isinstance(node, ast.alias):
+            if node.name == "globals" or node.asname == "globals":
+                return False
+        elif (
+            (isinstance(node, ast.Attribute) and node.attr == "globals")
+            or (isinstance(node, ast.arg) and node.arg == "globals")
+            or getattr(node, "name", None) == "globals"
+        ):
+            return False
+    return True
+
+
 def _is_main_guard(node: ast.AST | None) -> bool:
     sides = [node.left, *node.comparators] if isinstance(node, ast.Compare) else []
     return any(isinstance(side, ast.Name) and side.id == "__name__" for side in sides)

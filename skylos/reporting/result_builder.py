@@ -131,6 +131,23 @@ def build_analysis_result(
             search=search,
         )
         unused = _without_config_ignored_dead_code(unused, project_cfg)
+        chains = getattr(analyzer, "_import_chains", None)
+        if chains is not None:
+            unused = chains.reported(unused)
+        examples = getattr(analyzer, "_imported_example_modules", {})
+        for item in unused:
+            if item.get("type") == "function" and item.get("file") in examples:
+                item["review_only"] = True
+            elif (
+                item.get("type") in {"function", "method", "class", "variable"}
+                and str(item.get("file")).endswith(".py")
+                and any(
+                    caller != item.get("full_name")
+                    for caller in item.get("called_by") or ()
+                )
+            ):
+                # Removing a callee alone can break a caller retained by the user.
+                item["review_only"] = True
         # Definitions in generated files (Django migrations) are already outside
         # the dead-code scope; empty generated files are not reported either.
         empty_files = without_report_only_files(

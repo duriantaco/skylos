@@ -168,6 +168,8 @@ def _is_ts_private_field_definition(definition: Any, suffix: str, simple: str) -
 
 def _definition_factors(definition: Any, definitions: dict, demoted: set[int]):
     factors = _recorded_factors(definition)
+    if isinstance(getattr(definition, "python_rebound_at", None), int):
+        return factors
     suffix = Path(str(definition.filename)).suffix.lower()
     kind = definition.type if isinstance(definition.type, str) else ""
     simple = definition.simple_name if isinstance(definition.simple_name, str) else ""
