@@ -32,6 +32,7 @@ def docker(*args, timeout=60):
 
 
 EVICTED = set()
+STOPPING = threading.Event()
 
 
 def free_mb():
@@ -56,11 +57,15 @@ def result(p):
 
 
 def replay(pr, base, python):
+    if STOPPING.is_set():
+        time.sleep(60)
     url = f"https://github.com/{pr['baseRepository']['nameWithOwner']}"
     box = docker(
         "run", "-d", "--rm", "--label", "agent-prs", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-        "--memory=1800m", "--memory-swap=1800m", "--cpus=1", "--pids-limit=512", "-e", f"STUDY_PYTHONS={python}",
+        "--memory=1500m", "--memory-swap=1500m", "--cpus=1", "--pids-limit=512", "-e", f"STUDY_PYTHONS={python}",
         "-v", f"{HERE / 'replay_inside.py'}:/study/replay_inside.py:ro",
+        "-v", f"{HERE / 'lines_inside.py'}:/study/lines_inside.py:ro",
+        "-v", f"{HERE / 'delete_a_line.py'}:/study/delete_a_line.py:ro",
         "-v", f"{HERE / 'common.py'}:/study/common.py:ro", IMAGE, "sleep", "2400",
     ).stdout.strip()  # fmt: skip
     if not box:
@@ -79,6 +84,12 @@ def replay(pr, base, python):
             return {"verdict": "NOT_BUILT", "setup": setup}
         docker("network", "disconnect", "bridge", box)
         row = result(docker(*script, "test", base, pr["headRefOid"], timeout=1500))
+        if row.get("verdict") in ("CAUGHT", "SURVIVED"):
+            try:
+                lines = docker("exec", box, "python", "/study/lines_inside.py", base, pr["headRefOid"], timeout=1200)
+                row["lines"] = result(lines)
+            except subprocess.TimeoutExpired:
+                row["lines"] = {"verdict": "TIMEOUT"}
         return {"verdict": "EVICTED"} if box in EVICTED else row | {"setup": setup}
     except subprocess.TimeoutExpired:
         return {"verdict": "TIMEOUT"}
@@ -112,9 +123,12 @@ def run(pr, out, min_mb, python):
 
 def stop(*_):
     """Leave no container behind when the run is interrupted."""
-    ids = docker("ps", "-q", "--filter", "label=agent-prs").stdout.split()
-    if ids:
-        docker("rm", "-f", *ids)
+    STOPPING.set()
+    for _ in range(3):
+        ids = docker("ps", "-q", "--filter", "label=agent-prs").stdout.split()
+        if ids:
+            docker("rm", "-f", *ids)
+        time.sleep(3)
     os._exit(1)
 
 

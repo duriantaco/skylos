@@ -202,7 +202,7 @@ def functions(source):
     return out
 
 
-def pytest(files, label, mode):
+def pytest(files, label, mode, seconds=300, *extra):
     roots = project_roots(files)
     cwd = roots[1] if len(roots) == 2 and all((REPO / f).is_relative_to(roots[1]) for f in files) else REPO
     prefix = cwd.relative_to(REPO)
@@ -210,9 +210,9 @@ def pytest(files, label, mode):
     xml.unlink(missing_ok=True)
     options = ["-o", "addopts="] if mode == "plain" else []
     code, text = sh(
-        PY, "-m", "pytest", *[(REPO / f).relative_to(cwd) for f in files], "-q", "--tb=short", *options,
+        PY, "-m", "pytest", *[(REPO / f).relative_to(cwd) for f in files], "-q", "--tb=short", *options, *extra,
         "-p", "no:cacheprovider", "--timeout=60", f"--rootdir={cwd}", f"--junitxml={xml}",
-        "-o", "junit_family=xunit1", timeout=300, cwd=cwd,
+        "-o", "junit_family=xunit1", timeout=seconds, cwd=cwd,
         env={"PYTHONDONTWRITEBYTECODE": "1", "CI": "1", "PYTHONPATH": f"{cwd}:{cwd / 'src'}:{REPO}"},
     )  # fmt: skip
     results, errors = {}, []
@@ -343,4 +343,6 @@ if __name__ == "__main__":
             setup = {"stage": "too_big"}
         print("\nRESULT " + json.dumps(setup))
     else:
-        print("\nRESULT " + json.dumps(judge(sys.argv[2], sys.argv[3])))
+        answer = judge(sys.argv[2], sys.argv[3])
+        (HOME / "judged.json").write_text(json.dumps(answer))
+        print("\nRESULT " + json.dumps(answer))

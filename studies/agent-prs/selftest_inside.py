@@ -96,7 +96,68 @@ def check(name):
     return ok
 
 
+SHOP = """import logging
+
+log = logging.getLogger(__name__)
+
+
+def total(prices, code=None, audit=None):
+    amount = sum(prices)
+    log.info("adding up")
+    if code == "HALF":
+        amount = amount / 2
+    if audit is not None:
+        audit.append(amount)
+    label = f"{amount}"
+    try:
+        amount = float(amount)
+    except ValueError:
+        amount = 0.0
+    return amount
+"""
+LINES = {
+    # line: (this pull request's tests notice, its tests run the line, any test in the project notices)
+    7: (True, None, None),
+    10: (True, None, None),
+    12: (False, False, True),
+    13: (False, True, False),
+    15: (False, True, False),
+    17: (False, False, False),
+    18: (True, None, None),
+}
+
+
+def check_lines(_):
+    """Known answers for deleting one line at a time."""
+    origin = WORK / "lines" / "origin"
+    origin.mkdir(parents=True)
+    git(origin, "init", "-q")
+    git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+    base = write(origin, {"shop.py": "import logging\n\nlog = logging.getLogger(__name__)\n\n\ndef total(prices, code=None, audit=None):\n"
+                          "    if audit is not None:\n        audit.append(0)\n    return 0\n", "requirements.txt": "iniconfig\n",
+                          "test_audit.py": "from shop import total\n\n\ndef test_audit():\n    seen = []\n    total([1], audit=seen)\n    assert seen\n"})  # fmt: skip
+    head = write(origin, {"shop.py": SHOP, "test_shop.py": "from shop import total\n\n\ndef test_total():\n    assert total([2, 2]) == 4\n\n\n"
+                          "def test_half():\n    assert total([2, 2], code='HALF') == 2\n"})  # fmt: skip
+    env = {**os.environ, "HOME": str(origin.parent), "UV_CACHE_DIR": "/tmp/uv"}
+
+    def step(script, *args):
+        p = subprocess.run([sys.executable, f"/study/{script}.py", *args], capture_output=True, text=True, env=env)
+        found = [x for x in p.stdout.splitlines() if x.startswith("RESULT ")]
+        return json.loads(found[-1][7:]) if found else {"verdict": "CRASH", "stderr": p.stderr[-1500:]}
+
+    step("replay_inside", "install", f"file://{origin}", base, head, "2026-12-20T00:00:00Z")
+    first = step("replay_inside", "test", base, head)
+    row = step("lines_inside", base, head)
+    got = {
+        e["line"]: (e["own_tests_noticed"], e.get("own_tests_ran_it"), e.get("whole_suite_noticed"))
+        for e in row.get("tried", [])
+    }
+    ok = first["verdict"] == "CAUGHT" and got == LINES and row["eligible"] == len(LINES)
+    print("ok  " if ok else "BAD ", "one line at a time", "" if ok else json.dumps([got, row])[:2500], flush=True)
+    return ok
+
+
 shutil.rmtree(WORK, ignore_errors=True)
 with ThreadPoolExecutor(4) as pool:
-    results = list(pool.map(check, CASES))
+    results = [*pool.map(check_lines, [0]), *pool.map(check, CASES if len(sys.argv) == 1 else [])]
 sys.exit(0 if all(results) else 1)
