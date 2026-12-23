@@ -56,7 +56,7 @@ skylos cicd init --no-upload       # add a pull request check to your CI
 
 ## Real projects
 
-21 dead code cleanup pull requests made with Skylos had been merged into 19 open source projects by 16 November 2026, including [Black](https://github.com/psf/black/pull/5041), [NetworkX](https://github.com/networkx/networkx/pull/8572) and [mitmproxy](https://github.com/mitmproxy/mitmproxy/pull/8136). Those are accepted pull requests, not endorsements. [Full list](./REAL_WORLD_RESULTS.md).
+Dead code found with Skylos has been removed from [Black](https://github.com/psf/black/pull/5041), [NetworkX](https://github.com/networkx/networkx/pull/8572), [Optuna](https://github.com/optuna/optuna/pull/6547), [mitmproxy](https://github.com/mitmproxy/mitmproxy/pull/8136) and [pypdf](https://github.com/py-pdf/pypdf/pull/3685), in pull requests we sent and their maintainers merged. That is not an endorsement. [All of them, including the ones that were closed](./REAL_WORLD_RESULTS.md).
 
 Skylos runs next to Ruff, Semgrep, CodeQL and Vulture. It does not replace them.
 

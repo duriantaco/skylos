@@ -1,4 +1,4 @@
-"""Turn raw runs plus hand reviews into the study's numbers. See PLAN.md for the rules.
+"""Turn raw runs plus the reviews into the study's numbers. See PLAN.md for the rules.
 
     python analyze.py runs-dir reviews.jsonl [--json results.json]
     python analyze.py --public results.jsonl
@@ -7,7 +7,7 @@ A pull request is *judged* when at least one test it added or edited passes twic
 fix in place. It then has one of three outcomes with the fix taken out:
 
   CAUGHT    at least one of those tests stops passing, in both runs
-  SURVIVED  all of them still pass, in both runs. Every one of these is read by hand
+  SURVIVED  all of them still pass, in both runs. Every one of these diffs is read
   UNCLEAR   anything else (skips, disagreeing runs)
 
 A survivor only counts as MISSED after review: the pull request says it fixes behaviour, the

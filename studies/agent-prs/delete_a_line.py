@@ -10,6 +10,7 @@ permissions, so only use it on code you trust.
 
 import argparse
 import ast
+import os
 import random
 import re
 import subprocess
@@ -106,9 +107,12 @@ def main():
     if git("status", "--porcelain", "--untracked-files=no").strip():
         sys.exit("Commit or stash your changes first. This script edits files and puts them back.")
 
+    # Two edits within a second can share a size and a time stamp, which makes Python reuse stale bytecode.
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+
     def tests_pass():
         try:
-            return subprocess.run(a.command, capture_output=True, timeout=a.timeout, check=False).returncode == 0
+            return subprocess.run(a.command, capture_output=True, timeout=a.timeout, env=env, check=False).returncode == 0
         except subprocess.TimeoutExpired:
             return False
 

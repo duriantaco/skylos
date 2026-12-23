@@ -56,11 +56,14 @@ to notice, so B can only flatter the tests.
   read: averaging "nobody noticed" over all pull requests would have dropped only the ones with
   something to find.)
 - The share that never ran.
-- Outcome A per group. Every survivor is read by hand.
+- Outcome A per group. Every survivor's diff is read.
 - Everything that could not be judged, and why.
 
 A sample of unnoticed lines is read with the group hidden, to say how many matter and how many are
 harmless.
+
+**Who does the reading.** Claude, an AI model, wrote these scripts, ran them and does the reading. It is
+not a person, and the results say so wherever a reading is reported.
 
 The queue is walked in order, so the groups stay balanced. The run stops on time, not on results: at
 07:00 Singapore time on 24 December 2026, or when the queue ends.

@@ -5,6 +5,8 @@ The scripts and data behind <https://duriantaco.github.io/skylos/delete-a-line/>
 [PLAN.md](PLAN.md) has the question, the groups and the rules, written before the main run.
 `results.jsonl` has one row per pull request, `results.json` has the totals.
 
+Claude, an AI model, wrote the scripts, ran the study and read the lines.
+
 ## Try it on your own branch
 
 ```bash
