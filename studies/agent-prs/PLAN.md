@@ -52,7 +52,7 @@ to notice, so B can only flatter the tests.
   pull request so that a large one counts once, per group, with a 95% interval from resampling
   repositories.
 - Of the lines the pull request's own tests missed, the share the wider test folder caught, over the
-  pull requests where it could be run. (Reworded at 23:00 on 23 December, before any main result was
+  pull requests where it could be run. (Reworded at 22:44 on 23 December, before any main result was
   read: averaging "nobody noticed" over all pull requests would have dropped only the ones with
   something to find.)
 - The share that never ran.

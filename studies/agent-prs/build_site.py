@@ -1,0 +1,108 @@
+"""Build the one-page site from results.json and examples.json. No number is typed by hand.
+
+    python build_site.py results.json examples.json ../../docs/delete-a-line/index.html
+"""
+
+import html
+import json
+import sys
+from pathlib import Path
+
+GROUPS = [
+    ("agent", "AI agents", "Pull requests opened by coding agents, July to December 2026"),
+    ("human2026", "People, same projects", "Opened by people in the same projects and months, with no AI mark"),
+    ("human2022", "People in 2022", "Opened by people before ChatGPT existed"),
+]
+
+
+def pct(x):
+    return f"{x * 100:.0f}%"
+
+
+def bars(results):
+    top = max(results[g]["lines"]["unnoticed"]["ci95"][1] for g, *_ in GROUPS)
+    limit = min(1.0, (int(top * 10) + 1) / 10)
+    left, width, row = 0, 640, 78
+    scale = width / limit
+    out = [f'<svg viewBox="0 0 {width + 90} {row * len(GROUPS) + 34}" role="img" aria-labelledby="chart-title">']
+    ticks = [i / 10 for i in range(0, int(limit * 10) + 1, 1 if limit <= 0.5 else 2)]
+    for t in ticks:
+        x = left + t * scale
+        out.append(f'<line class="grid" x1="{x:.1f}" x2="{x:.1f}" y1="8" y2="{row * len(GROUPS) + 8}"/>')
+        out.append(f'<text class="tick" x="{x:.1f}" y="{row * len(GROUPS) + 28}" text-anchor="{"start" if t == 0 else "middle"}">{pct(t)}</text>')
+    for i, (g, name, about) in enumerate(GROUPS):
+        x = results[g]["lines"]
+        total, never = x["unnoticed"]["share"], x["never_ran"]["share"]
+        low, high = x["unnoticed"]["ci95"]
+        y = i * row + 40
+        a, b = never * scale, (total - never) * scale
+        tip = (f"{name}: {pct(total)} of deleted lines not noticed, 95% interval {pct(low)} to {pct(high)}. "
+               f"{pct(never)} never ran in the tests. {x['pull_requests']} pull requests, {x['lines']} lines.")  # fmt: skip
+        out.append(f'<g class="bar" tabindex="0" data-tip="{html.escape(tip)}">')
+        out.append(f'<rect class="hit" x="0" y="{y - 32}" width="{width + 90}" height="{row - 6}"/>')
+        out.append(f'<text class="name" x="0" y="{y - 10}">{name}</text>')
+        out.append(f'<rect class="s1" x="0" y="{y}" width="{max(a - 1, 0):.1f}" height="20"/>')
+        out.append(f'<path class="s2" d="M{a + 1:.1f},{y} h{max(b - 5, 0):.1f} a4,4 0 0 1 4,4 v12 a4,4 0 0 1 -4,4 h-{max(b - 5, 0):.1f} z"/>')
+        out.append(f'<line class="ci" x1="{low * scale:.1f}" x2="{high * scale:.1f}" y1="{y + 10}" y2="{y + 10}"/>')
+        for end in (low, high):
+            out.append(f'<line class="ci" x1="{end * scale:.1f}" x2="{end * scale:.1f}" y1="{y + 5}" y2="{y + 15}"/>')
+        out.append(f'<text class="value" x="{high * scale + 10:.1f}" y="{y + 15}">{pct(total)}</text></g>')
+    return "\n".join([*out, "</svg>"])
+
+
+def table(results):
+    rows = []
+    for g, name, about in GROUPS:
+        r, x = results[g], results[g]["lines"]
+        low, high = x["unnoticed"]["ci95"]
+        rows.append(
+            f"<tr><th>{name}</th><td>{x['pull_requests']}</td><td>{x['lines']}</td><td>{pct(x['unnoticed']['share'])} "
+            f"({pct(low)} to {pct(high)})</td><td>{pct(x['never_ran']['share'])}</td><td>{r['caught']} of {r['judged']}</td></tr>"
+        )
+    return "\n".join(rows)
+
+
+def example(e):
+    lines = []
+    for text in e["code"].splitlines():
+        gone = text.startswith("- ")
+        body = html.escape(text[2:] if text[:2] in ("- ", "  ") else text)
+        lines.append(f'<span class="{"gone" if gone else ""}">{body or " "}</span>')
+    return f'<figure><pre>{"".join(lines)}</pre><figcaption>{html.escape(e["caption"])}</figcaption></figure>'
+
+
+def main():
+    results, examples = json.loads(Path(sys.argv[1]).read_text()), json.loads(Path(sys.argv[2]).read_text())
+    page = (Path(__file__).parent / "site_template.html").read_text()
+    values = {"CHART": bars(results), "TABLE": table(results), "EXAMPLES": "\n".join(map(example, examples["examples"]))}
+    values |= {k: v.format(**facts(results)) for k, v in examples["text"].items()}
+    for k, v in values.items():
+        page = page.replace("{{" + k + "}}", v)
+    left = [w for w in page.split("{{")[1:]]
+    if left:
+        sys.exit("unfilled: " + ", ".join(w.split("}}")[0] for w in left))
+    Path(sys.argv[3]).write_text(page)
+
+
+def facts(results):
+    """Every number the words on the page may use."""
+    out = {}
+    for g, *_ in GROUPS:
+        r, x = results[g], results[g]["lines"]
+        out |= {
+            f"{g}_share": pct(x["unnoticed"]["share"]), f"{g}_low": pct(x["unnoticed"]["ci95"][0]),
+            f"{g}_high": pct(x["unnoticed"]["ci95"][1]), f"{g}_never": pct(x["never_ran"]["share"]),
+            f"{g}_prs": x["pull_requests"], f"{g}_lines": f"{x['lines']:,}", f"{g}_missed_lines": x["lines_unnoticed"],
+            f"{g}_judged": r["judged"], f"{g}_caught": r["caught"], f"{g}_missed": r["missed"], f"{g}_drawn": r["drawn"],
+            f"{g}_older": pct(x["older_tests_noticed"]["share"] or 0), f"{g}_older_prs": x["older_tests_noticed"]["pull_requests"],
+            f"{g}_with": x["pull_requests_with_an_unnoticed_line"],
+        }  # fmt: skip
+    out["all_prs"] = sum(results[g]["lines"]["pull_requests"] for g, *_ in GROUPS)
+    out["all_lines"] = f"{sum(results[g]['lines']['lines'] for g, *_ in GROUPS):,}"
+    out["all_drawn"] = f"{sum(results[g]['drawn'] for g, *_ in GROUPS):,}"
+    out["all_judged"] = sum(results[g]["judged"] for g, *_ in GROUPS)
+    return out
+
+
+if __name__ == "__main__":
+    main()

@@ -1,6 +1,7 @@
 """Turn raw runs plus hand reviews into the study's numbers. See PLAN.md for the rules.
 
     python analyze.py runs-dir reviews.jsonl [--json results.json]
+    python analyze.py --public results.jsonl
 
 A pull request is *judged* when at least one test it added or edited passes twice with the
 fix in place. It then has one of three outcomes with the fix taken out:
@@ -111,10 +112,20 @@ def how_caught(row):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("runs", type=Path)
-    ap.add_argument("reviews", type=Path)
+    ap.add_argument("runs", type=Path, nargs="?")
+    ap.add_argument("reviews", type=Path, nargs="?")
+    ap.add_argument("--public", type=Path, help="the published rows, in place of runs and reviews")
     ap.add_argument("--json", type=Path)
     a = ap.parse_args()
+    if a.public:
+        rows = [json.loads(line) for line in a.public.read_text().splitlines()]
+        for g in ("agent", "human2026", "human2022"):
+            mine = [
+                {"pr": f"{r['repo']}#{r['head']}", "lines": {"tried": r["lines"]} if "lines" in r else None}
+                for r in rows if r["group"] == g
+            ]  # fmt: skip
+            print(g, json.dumps(line_numbers(mine), indent=1))
+        return
     reviews = {}
     if a.reviews.exists():
         for line in a.reviews.read_text().splitlines():

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<meta name="description" content="{{DESCRIPTION}}">
+<meta property="og:title" content="{{TITLE}}">
+<meta property="og:description" content="{{DESCRIPTION}}">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://duriantaco.github.io/skylos/delete-a-line/">
+<meta property="og:image" content="https://duriantaco.github.io/skylos/delete-a-line/card.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://duriantaco.github.io/skylos/delete-a-line/">
+<style>
+:root { color-scheme: light; --bg:#fff; --panel:#f6f6f4; --ink:#191919; --soft:#5c5c5c; --line:#e3e3df; --s1:#257de0; --s2:#f47230; --gone:#fdeaea; --gone-ink:#8f1d1d; }
+@media (prefers-color-scheme: dark) { :root { color-scheme: dark; --bg:#191919; --panel:#232323; --ink:#efefef; --soft:#a6a6a6; --line:#3a3a3a; --s1:#338ced; --s2:#e76624; --gone:#3d2222; --gone-ink:#ffb9b9; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 56px 20px 80px; }
+h1 { font-size: clamp(28px, 5vw, 42px); line-height: 1.15; letter-spacing: -.02em; margin: 0 0 20px; }
+h2 { font-size: 23px; line-height: 1.3; margin: 56px 0 12px; }
+p { margin: 0 0 16px; } a { color: inherit; text-underline-offset: 3px; }
+.by { color: var(--soft); font-size: 15px; margin-bottom: 32px; }
+.hero { font-size: clamp(76px, 18vw, 148px); font-weight: 700; line-height: 1; letter-spacing: -.04em; margin: 8px 0; }
+.hero + p { font-size: 20px; line-height: 1.45; }
+.legend { display: flex; gap: 20px; flex-wrap: wrap; font-size: 15px; color: var(--soft); margin: 8px 0 14px; }
+.legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 7px; vertical-align: -1px; }
+svg { width: 100%; height: auto; display: block; overflow: visible; }
+.grid { stroke: var(--line); } .tick { fill: var(--soft); font-size: 13px; }
+.name { fill: var(--ink); font-size: 15px; font-weight: 600; } .value { fill: var(--ink); font-size: 17px; font-weight: 700; }
+.s1 { fill: var(--s1); } .s2 { fill: var(--s2); } .hit { fill: transparent; } .ci { stroke: var(--ink); stroke-width: 1.5; }
+.bar:focus { outline: none; } .bar:focus-visible .hit { stroke: var(--soft); }
+#tip { position: fixed; z-index: 2; max-width: 300px; padding: 9px 12px; border-radius: 8px; background: var(--ink); color: var(--bg); font-size: 14px; line-height: 1.4; pointer-events: none; opacity: 0; }
+.note { color: var(--soft); font-size: 15px; }
+.scroll { overflow-x: auto; } table { border-collapse: collapse; width: 100%; font-size: 15px; }
+th, td { text-align: left; padding: 8px 14px 8px 0; border-bottom: 1px solid var(--line); vertical-align: top; } thead th { color: var(--soft); font-weight: 500; }
+summary { cursor: pointer; margin: 16px 0; }
+pre { background: var(--panel); border-radius: 10px; padding: 14px 0; overflow-x: auto; font: 14px/1.55 ui-monospace, Menlo, Consolas, monospace; margin: 0; }
+pre span { display: block; padding: 0 16px; white-space: pre; min-width: max-content; } pre .gone { background: var(--gone); color: var(--gone-ink); text-decoration: line-through; }
+pre.cmd { padding: 14px 16px; white-space: pre; }
+figure { margin: 0 0 26px; } figcaption { margin-top: 8px; color: var(--soft); font-size: 15px; }
+code { font: .92em ui-monospace, Menlo, Consolas, monospace; } li { margin-bottom: 8px; }
+</style>
+</head>
+<body>
+<main>
+<h1>{{HEADING}}</h1>
+<p class="by">{{BYLINE}}</p>
+{{HERO}}
+
+<h2 id="chart-title">{{CHART_TITLE}}</h2>
+<div class="legend"><span><i style="background:var(--s1)"></i>the tests never ran the line</span><span><i style="background:var(--s2)"></i>the tests ran it and still passed</span></div>
+{{CHART}}
+<p class="note">{{CHART_NOTE}}</p>
+<details><summary>The same numbers as a table</summary><div class="scroll"><table><thead><tr><th>Who wrote it</th><th>Pull requests</th><th>Lines deleted</th><th>Not noticed (95% interval)</th><th>Never ran</th><th>Noticed when the whole fix was removed</th></tr></thead><tbody>
+{{TABLE}}
+</tbody></table></div></details>
+
+<h2>Lines you could delete</h2>
+<p>{{EXAMPLES_INTRO}}</p>
+{{EXAMPLES}}
+
+{{BODY}}
+
+<h2>Try it on your own branch</h2>
+<p>One file, no dependencies. It deletes the lines your branch added, one at a time, and runs your tests after each. Read it first, then run it in a clean checkout of code you trust.</p>
+<pre class="cmd">curl -O https://raw.githubusercontent.com/duriantaco/skylos/main/studies/agent-prs/delete_a_line.py
+python delete_a_line.py --base main -- pytest -q</pre>
+
+<h2>Why we looked</h2>
+<p>I make <a href="https://github.com/duriantaco/skylos">Skylos</a>, a free open source tool that checks what a coding agent did before you merge it. It does not run this experiment for you. It looks for deleted tests, functions nobody wrote, security bugs, secrets and dead code.</p>
+<pre class="cmd">pip install skylos && skylos . -a</pre>
+
+<h2>How it was done, and what is wrong with it</h2>
+{{METHOD}}
+</main>
+<div id="tip" role="status"></div>
+<script>
+const tip = document.getElementById("tip");
+const show = (el, x, y) => { tip.textContent = el.dataset.tip; tip.style.opacity = 1; tip.style.left = Math.min(x + 14, innerWidth - 316) + "px"; tip.style.top = y + 16 + "px"; };
+for (const el of document.querySelectorAll(".bar")) {
+  el.addEventListener("pointermove", e => show(el, e.clientX, e.clientY));
+  el.addEventListener("pointerleave", () => tip.style.opacity = 0);
+  el.addEventListener("focus", () => { const r = el.getBoundingClientRect(); show(el, r.left, r.top + 40); });
+  el.addEventListener("blur", () => tip.style.opacity = 0);
+}
+</script>
+</body>
+</html>
