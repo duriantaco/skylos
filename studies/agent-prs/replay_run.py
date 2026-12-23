@@ -97,6 +97,12 @@ def replay(pr, base, python):
         docker("rm", "-f", box)
 
 
+def docker_broke(row):
+    """True when Docker itself failed, which says nothing about the pull request."""
+    logs = [part.get("log") or "" for part in (row, row.get("lines") or {}, row.get("setup") or {}) if part.get("verdict") == "ERROR"]
+    return any(sign in log for log in logs for sign in ("OCI runtime", "Error response from daemon", "no container"))
+
+
 def run(pr, out, min_mb, python):
     target = out / (key(pr).replace("/", "__").replace("#", "__") + ".json")
     if target.exists():
@@ -142,8 +148,12 @@ def main():
     ap.add_argument("--min-free-mb", type=int, default=2200, help="start no container below this")
     ap.add_argument("--floor-mb", type=int, default=1200, help="stop the newest container below this")
     ap.add_argument("--python", default="3.13 3.12 3.14 3.10", help="versions to try, in order")
+    ap.add_argument("--again", action="store_true", help="first forget the rows where Docker itself failed")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
+    for file in a.out.glob("*.json") if a.again else []:
+        if docker_broke(json.loads(file.read_text())):
+            file.unlink()
     threading.Thread(target=guard_disk, args=(a.floor_mb,), daemon=True).start()
     with cf.ThreadPoolExecutor(a.jobs) as pool:
         jobs = [pool.submit(run, pr, a.out, a.min_free_mb, a.python) for pr in load(a.prs)]

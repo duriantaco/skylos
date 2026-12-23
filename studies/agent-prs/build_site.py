@@ -98,16 +98,25 @@ def facts(results):
         out |= {
             f"{g}_share": pct(x["unnoticed"]["share"]), f"{g}_low": pct(x["unnoticed"]["ci95"][0]),
             f"{g}_high": pct(x["unnoticed"]["ci95"][1]), f"{g}_never": pct(x["never_ran"]["share"]),
-            f"{g}_prs": x["pull_requests"], f"{g}_lines": f"{x['lines']:,}", f"{g}_missed_lines": x["lines_unnoticed"],
+            f"{g}_prs": x["pull_requests"], f"{g}_repos": x["repositories"], f"{g}_lines": f"{x['lines']:,}",
+            f"{g}_unnoticed_lines": x["lines_unnoticed"], f"{g}_never_lines": x["lines_never_ran"],
             f"{g}_judged": r["judged"], f"{g}_caught": r["caught"], f"{g}_missed": r["missed"], f"{g}_drawn": r["drawn"],
-            f"{g}_older": pct(x["older_tests_noticed"]["share"] or 0), f"{g}_older_prs": x["older_tests_noticed"]["pull_requests"],
-            f"{g}_with": x["pull_requests_with_an_unnoticed_line"],
+            f"{g}_with": x["pull_requests_with_an_unnoticed_line"], f"{g}_asked_older": x["lines_put_to_older_tests"],
+            f"{g}_older_lines": x["lines_older_tests_noticed"], f"{g}_first": pct(x["first_line_only"]["share"]),
         }  # fmt: skip
-    out["all_prs"] = sum(results[g]["lines"]["pull_requests"] for g, _ in GROUPS)
+    for g, d in results["agent_minus"].items():
+        out |= {f"minus_{g}": points(d["difference"]), f"minus_{g}_low": points(d["ci95"][0]), f"minus_{g}_high": points(d["ci95"][1])}
+    for name, r in results["each_agent"].items():
+        x = r["lines"]["unnoticed"]
+        out |= {f"{name}_share": pct(x["share"] or 0), f"{name}_prs": x["pull_requests"], f"{name}_drawn": r["drawn"]}
+    for name in ("prs", "drawn", "judged", "caught"):
+        out[f"all_{name}"] = f"{sum(int(out[f'{g}_{name}']) for g, _ in GROUPS):,}"
     out["all_lines"] = f"{sum(results[g]['lines']['lines'] for g, _ in GROUPS):,}"
-    out["all_drawn"] = f"{sum(results[g]['drawn'] for g, _ in GROUPS):,}"
-    out["all_judged"] = sum(results[g]["judged"] for g, _ in GROUPS)
     return out
+
+
+def points(x):
+    return f"{x * 100:+.0f}"
 
 
 if __name__ == "__main__":

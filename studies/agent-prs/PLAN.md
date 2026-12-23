@@ -80,3 +80,9 @@ not a person, and the results say so wherever a reading is reported.
 
 The queue is walked in order, so the groups stay balanced. The run stops on time, not on results: at
 09:00 Singapore time on 24 December 2026, or when the queue ends.
+
+## Added at 23:30, after 33 pull requests, before any line result was read
+
+When Docker itself fails (its message says "OCI runtime", "Error response from daemon", or no container
+was started), the pull request is run once more at the end with `--again`. If it fails the same way
+again it stays in the data as an error.
