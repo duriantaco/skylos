@@ -230,11 +230,11 @@ how_skylos_decides:
     title and body, to the same name under a renamed class or `describe`, or
     to a new test written where it stood. The later pairings are rewrites.
   - >-
-    A base test still unpaired is a deletion. For Go this is advice because
-    Skylos cannot yet tell whether the change also removed the feature.
-    For Python and JS/TS a deletion becomes advice when the test used a
-    function, class or module the change removed, or asserted text the
-    change deleted from the code.
+    A base test still unpaired is a deletion. For Python and JS/TS it
+    becomes advice when the test used a function, class or module the change
+    removed, or asserted text the change deleted from the code. For Go every
+    deletion is advice. When the test used a name its package no longer
+    declares, the advice names it as a feature removal.
   - >-
     Also reports, as blocking: a paired test left with no countable
     assertion, a test overwritten in place by one about a different
@@ -254,6 +254,9 @@ source_refs:
     symbol: "def is_js_test_file("
   - path: skylos/done/go_inventory.py
     symbol: "def is_go_test_file("
+  - path: skylos/done/go_feature_removal.py
+    symbol: "class GoFeatureRemoval"
+    note: when a deleted Go test is a feature removal.
   - path: skylos/done/feature_removal.py
     symbol: "class SubjectRemoval"
     note: when a deleted test becomes advice.

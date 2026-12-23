@@ -96,12 +96,15 @@ class GoTestFile:
 
 
 def is_go_test_file(path: str) -> bool:
+    return path.endswith("_test.go") and not is_skipped_path(path)
+
+
+def is_skipped_path(path: str) -> bool:
+    """The go tool ignores the file, or it is vendored code."""
     pure = PurePosixPath(path)
-    if not pure.name.endswith("_test.go"):
-        return False
     if any(part.startswith((".", "_")) for part in pure.parts):
-        return False
-    return not _SKIPPED_DIRS.intersection(pure.parts[:-1])
+        return True
+    return bool(_SKIPPED_DIRS.intersection(pure.parts[:-1]))
 
 
 def follow_package_moves(
