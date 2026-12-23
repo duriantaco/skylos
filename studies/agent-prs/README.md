@@ -67,6 +67,7 @@ It is still other people's code, so use a machine you can wipe if that worries y
 | `lines_inside.py`, `delete_a_line.py` | Delete one line at a time |
 | `selftest.sh`, `selftest_inside.py` | Small repositories with known answers |
 | `analyze.py` | Turn the rows into the numbers on the page |
+| `build_site.py`, `build_card.py` | Build the page and its picture from the numbers |
 | `blind_sheet.py`, `BLIND_RUBRIC.md` | Draw unnoticed lines for reading with the group hidden |
 | `resolve.py` | Find the pull request behind a commit hash |
 | `done_run.py`, `done_inside.sh`, `Dockerfile.skylos` | The first pilot, `skylos done` on 30 pull requests |
