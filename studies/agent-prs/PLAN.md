@@ -51,7 +51,10 @@ to notice, so B can only flatter the tests.
 - Main number: the share of deleted lines not noticed by the pull request's own tests, averaged per
   pull request so that a large one counts once, per group, with a 95% interval from resampling
   repositories.
-- The same number for the wider test folder, where it could be run.
+- Of the lines the pull request's own tests missed, the share the wider test folder caught, over the
+  pull requests where it could be run. (Reworded at 23:00 on 23 December, before any main result was
+  read: averaging "nobody noticed" over all pull requests would have dropped only the ones with
+  something to find.)
 - The share that never ran.
 - Outcome A per group. Every survivor is read by hand.
 - Everything that could not be judged, and why.

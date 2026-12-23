@@ -1,4 +1,4 @@
-"""Turn raw runs plus hand reviews into the study's numbers.
+"""Turn raw runs plus hand reviews into the study's numbers. See PLAN.md for the rules.
 
     python analyze.py runs-dir reviews.jsonl [--json results.json]
 
@@ -17,6 +17,7 @@ survivor stays in the total and is NOT counted against the author.
 import argparse
 import json
 import math
+import random
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -30,6 +31,67 @@ def wilson(k, n, z=1.96):
     mid = (p + z * z / (2 * n)) / d
     half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
     return (max(0.0, mid - half), min(1.0, mid + half))
+
+
+def per_repo(rows, value):
+    """{repository: [value per pull request]}, leaving out pull requests with no answer."""
+    out = defaultdict(list)
+    for r in rows:
+        v = value(r)
+        if v is not None:
+            out[r["pr"].split("#")[0]].append(v)
+    return out
+
+
+def mean(groups):
+    values = [v for vs in groups.values() for v in vs]
+    return sum(values) / len(values) if values else None
+
+
+def interval(groups, rounds=5000):
+    """95% interval from drawing repositories again with replacement."""
+    if len(groups) < 2:
+        return None
+    rng, repos = random.Random(1), sorted(groups)
+    means = sorted(mean({i: groups[rng.choice(repos)] for i in range(len(repos))}) for _ in range(rounds))
+    return [means[int(rounds * 0.025)], means[int(rounds * 0.975)]]
+
+
+def tried(row):
+    return (row.get("lines") or {}).get("tried") or []
+
+
+def unnoticed(row):
+    lines = tried(row)
+    return sum(not e["own_tests_noticed"] for e in lines) / len(lines) if lines else None
+
+
+def never_ran(row):
+    lines = tried(row)
+    return sum(e.get("own_tests_ran_it") is False for e in lines) / len(lines) if lines else None
+
+
+def older_tests_noticed(row):
+    """Of the lines this pull request's tests missed, the share the wider test folder caught."""
+    asked = [e["whole_suite_noticed"] for e in tried(row) if "whole_suite_noticed" in e]
+    return sum(asked) / len(asked) if asked else None
+
+
+def line_numbers(rows):
+    lines = [e for r in rows for e in tried(r)]
+    out = {
+        "pull_requests": sum(bool(tried(r)) for r in rows), "lines": len(lines),
+        "lines_unnoticed": sum(not e["own_tests_noticed"] for e in lines),
+        "lines_never_ran": sum(e.get("own_tests_ran_it") is False for e in lines),
+        "lines_put_to_older_tests": sum("whole_suite_noticed" in e for e in lines),
+        "lines_older_tests_noticed": sum(e.get("whole_suite_noticed") is True for e in lines),
+    }  # fmt: skip
+    for name, value in (("unnoticed", unnoticed), ("never_ran", never_ran), ("older_tests_noticed", older_tests_noticed)):
+        groups = per_repo(rows, value)
+        out[name] = {"pull_requests": sum(map(len, groups.values())), "share": mean(groups), "ci95": interval(groups)}
+    full = [r for r in rows if tried(r)]
+    out["pull_requests_with_an_unnoticed_line"] = sum(unnoticed(r) > 0 for r in full)
+    return out
 
 
 def how_caught(row):
@@ -82,6 +144,7 @@ def main():
             "missed_share": reviewed["MISSED"] / n if n else None, "missed_95": [low, high],
             "caught_how": dict(Counter(how_caught(r) for r in judged if r["verdict"] == "CAUGHT")),
             "tests": len(tests), "tests_passing_without_fix": tests.count("passed"),
+            "lines": line_numbers(rows),
             "not_judged": {k: v for k, v in verdicts.items() if k not in ("CAUGHT", "SURVIVED", "UNCLEAR")},
         }  # fmt: skip
     for name, r in out.items():
@@ -89,6 +152,15 @@ def main():
         print(f"{name:14} drawn {r['drawn']:4} judged {r['judged']:4} caught {r['caught']:4} survived "
               f"{r['survived']:3} {r['reviews']} missed {share}")  # fmt: skip
         print(f"{'':14} how {r['caught_how']} tests {r['tests_passing_without_fix']}/{r['tests']} pass without fix; not judged {r['not_judged']}")
+    def pct(x):
+        ci = f" [{x['ci95'][0]:.0%}, {x['ci95'][1]:.0%}]" if x["ci95"] else ""
+        return f"{x['share']:.1%}{ci} of {x['pull_requests']} PRs" if x["share"] is not None else "-"
+
+    print("\nOne line at a time, mean share per pull request")
+    for name, r in out.items():
+        x = r["lines"]
+        print(f"{name:14} {x['pull_requests']} PRs {x['lines']} lines, unnoticed {pct(x['unnoticed'])}, "
+              f"never ran {pct(x['never_ran'])}, older tests caught {pct(x['older_tests_noticed'])}")  # fmt: skip
     print(f"{len(open_reviews)} survivors still to read:", *open_reviews)
     if a.json:
         a.json.write_text(json.dumps(out, indent=1))
