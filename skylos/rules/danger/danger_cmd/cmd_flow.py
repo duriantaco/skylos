@@ -573,18 +573,27 @@ class _CmdFlowChecker(TaintVisitor):
                 return frame[name]
         return False
 
+    def _check_starred_argv0(
+        self, node: ast.Call, name: str, inner: ast.AST
+    ) -> bool:
+        split_call = self._is_shlex_split_call(inner)
+        if split_call is not None:
+            if self._shlex_split_is_tainted(split_call, allow_quoted=False):
+                self._report(
+                    node,
+                    f"Possible command injection ({name}): tainted input passed through shlex.split().",
+                )
+                return True
+            return False
+        if isinstance(inner, (ast.List, ast.Tuple)):
+            return self._check_argv_elements(node, name, list(inner.elts))
+        if isinstance(inner, ast.Name):
+            return bool(self._check_named_argv(node, name, inner))
+        return False
+
     def _check_argv0_expr(self, node: ast.Call, name: str, first: ast.AST) -> bool:
         if isinstance(first, ast.Starred):
-            split_call = self._is_shlex_split_call(first.value)
-            if split_call is not None:
-                if self._shlex_split_is_tainted(split_call, allow_quoted=False):
-                    self._report(
-                        node,
-                        f"Possible command injection ({name}): tainted input passed through shlex.split().",
-                    )
-                    return True
-                return False
-            first = first.value
+            return self._check_starred_argv0(node, name, first.value)
         if self._expr_is_tainted_argv0(first):
             self._report(
                 node,

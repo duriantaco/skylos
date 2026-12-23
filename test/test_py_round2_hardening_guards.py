@@ -323,8 +323,16 @@ def test_cmd_tainted_argv0_windows_shells_shlex_split_and_safe_argv(tmp_path):
             subprocess.run(sh_prefix + [user_arg])
             sh_var = ["sh", "-c", user_arg]
             subprocess.run(sh_var)
+            await asyncio.create_subprocess_exec(*sh_var)
+            split_var = shlex.split(user_arg)
+            await asyncio.create_subprocess_exec(*split_var)
+            await asyncio.create_subprocess_exec(*[user_bin, "--help"])
 
-        def safe_cases(repo, user_arg, tool):
+        async def _helper_exec(argv):
+            await asyncio.create_subprocess_exec(*argv)
+
+        async def safe_cases(repo, user_arg, tool):
+            await _helper_exec(["docker", "inspect", request.args["id"]])
             subprocess.run(["git", "status", user_arg])
             fixed = ["git", "status", user_arg]
             subprocess.run(fixed)
@@ -344,7 +352,7 @@ def test_cmd_tainted_argv0_windows_shells_shlex_split_and_safe_argv(tmp_path):
         """,
     )
     lines = sorted(f["line"] for f in _rules(findings, "SKY-D212"))
-    assert lines == [11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 24, 26]
+    assert lines == [11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 24, 26, 27, 29, 30]
 
 
 # ---------------------------------------------------------------------------
