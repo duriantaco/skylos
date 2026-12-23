@@ -79,6 +79,7 @@ def main():
     results, examples = json.loads(Path(sys.argv[1]).read_text()), json.loads(Path(sys.argv[2]).read_text())
     page = (Path(__file__).parent / "site_template.html").read_text()
     values = {"CHART": bars(results), "TABLE": table(results), "EXAMPLES": "\n".join(map(example, examples["examples"]))}
+    examples["text"]["METHOD"] = (Path(__file__).parent / "method.html").read_text()
     values |= {k: v.format(**facts(results)) for k, v in examples["text"].items()}
     for k, v in values.items():
         page = page.replace("{{" + k + "}}", v)

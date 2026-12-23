@@ -5,19 +5,24 @@ and tells you which lines you could lose without any test failing.
 
 ```bash
 curl -O https://raw.githubusercontent.com/duriantaco/skylos/main/benchmarks/delete_a_line/delete_a_line.py
-python delete_a_line.py --base main -- pytest -q
+python delete_a_line.py --base origin/main -- pytest -q
 ```
 
-Python 3.9 or newer and git, nothing to install. Everything after `--` is your own test command. It
-puts every line back, but run it in a clean checkout, and only on code you trust, because it runs your
-tests with your permissions.
+Python 3.9 or newer and git, nothing to install. Everything after `--` is your own test command.
 
-It is slow on purpose: one full run of your tests per line, 20 lines unless you say `--max`. A line
-nobody notices is not always a problem. Read it and decide.
+- It puts every line back, also when you stop it. Still, leave the checkout alone while it runs. If you
+  save a file in the middle of a run, it keeps your version and stops.
+- Your tests run with your permissions, so only use it on code you trust.
+- It is slow on purpose: one full run of your tests per line, 20 lines unless you say `--max`.
+- It first breaks every file you changed at once. If your tests still pass, they are not testing this
+  checkout, and it says so and stops.
+- If your tests are flaky, the answers are too.
+
+A line nobody notices is not always a problem. Read it and decide.
 
 What it skips: imports, docstrings, logging, printing, metrics, type hints, `assert`, `x = None`,
 `return None`, `return False`, tests, docs, examples, migrations and generated files. It also leaves
-`if`, `for` and `with` lines alone, and two statements on one line.
+`if`, `for` and `with` lines alone, and lines with two statements on them.
 
 This is the smallest form of mutation testing. [mutmut](https://github.com/boxed/mutmut) and
 [Cosmic Ray](https://github.com/sixty-north/cosmic-ray) make many more kinds of changes, so use one of

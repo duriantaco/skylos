@@ -66,7 +66,7 @@ code { font: .92em ui-monospace, Menlo, Consolas, monospace; } li { margin-botto
 <h2>Try it on your own branch</h2>
 <p>One file, no dependencies. It deletes the lines your branch added, one at a time, and runs your tests after each. Read it first, then run it in a clean checkout of code you trust.</p>
 <pre class="cmd">curl -O https://duriantaco.github.io/skylos/delete-a-line/delete_a_line.py
-python delete_a_line.py --base main -- pytest -q</pre>
+python delete_a_line.py --base origin/main -- pytest -q</pre>
 
 <h2>Why we looked</h2>
 <p>I make <a href="https://github.com/duriantaco/skylos">Skylos</a>, a free open source tool that checks what a coding agent did before you merge it. It does not run this experiment for you. It looks for deleted tests, functions nobody wrote, security bugs, secrets and dead code.</p>
