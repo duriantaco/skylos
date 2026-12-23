@@ -99,7 +99,7 @@ request is run once more at the end. If it fails again it stays in the data as a
 ## Added at 00:59 on 24 December, before any line result of this run was read
 
 At about 00:56 the disk of the Docker machine went read-only and no container could start. The runner
-kept going and wrote 266 rows that only say so. Those rows, and every result that finished in the two
+kept going and wrote 267 rows that only say so. Those rows, and every result that finished in the two
 minutes before the first of them, were set aside whatever they said, and those pull requests run
 again. The runner now stops when Docker cannot start containers. The run goes on until it has had the
 8 hours and 37 minutes it was planned to have, or the queue ends.
