@@ -1,0 +1,6 @@
+FROM agent-prs:latest
+USER root
+RUN python -m venv /opt/skylos \
+    && /opt/skylos/bin/pip install --no-cache-dir skylos==5.13.0 \
+    && ln -s /opt/skylos/bin/skylos /usr/local/bin/skylos
+USER study

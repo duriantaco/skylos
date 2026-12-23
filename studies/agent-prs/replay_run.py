@@ -1,0 +1,111 @@
+"""Take the fix out, keep the tests, and see if the tests notice. One container per pull request.
+
+    python replay_run.py sample.jsonl out-dir --jobs 2
+
+The container has the network while dependencies install. It is then disconnected
+from every network before any test runs. No token, no host files except two
+read-only scripts, no added capabilities. It is deleted afterwards. Resumable.
+"""
+
+import argparse
+import concurrent.futures as cf
+import json
+import os
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+from common import key, load
+from done_run import merge_base, wait_for_disk
+
+HERE = Path(__file__).resolve().parent
+IMAGE = "agent-prs:latest"
+
+
+def docker(*args, timeout=60):
+    return subprocess.run(
+        ["docker", *args], capture_output=True, text=True, errors="replace", timeout=timeout
+    )
+
+
+def result(p):
+    lines = [x for x in p.stdout.splitlines() if x.startswith("RESULT ")]
+    return json.loads(lines[-1][7:]) if lines else {"verdict": "ERROR", "log": (p.stdout + p.stderr)[-1500:]}
+
+
+def replay(pr, base, python):
+    url = f"https://github.com/{pr['baseRepository']['nameWithOwner']}"
+    box = docker(
+        "run", "-d", "--rm", "--label", "agent-prs", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--memory=1800m",
+        "--memory-swap=1800m", "--cpus=1", "--pids-limit=512", "-e", f"STUDY_PYTHONS={python}",
+        "-v", f"{HERE / 'replay_inside.py'}:/study/replay_inside.py:ro",
+        "-v", f"{HERE / 'common.py'}:/study/common.py:ro", IMAGE, "sleep", "2400",
+    ).stdout.strip()  # fmt: skip
+    if not box:
+        return {"verdict": "ERROR", "log": "no container"}
+    script = ["exec", box, "python", "/study/replay_inside.py"]
+    try:
+        cutoff = pr["mergedAt"]
+        setup = result(docker(*script, "install", url, base, pr["headRefOid"], cutoff, timeout=900))
+        if setup.get("stage") == "no_new_tests":
+            return {"verdict": "NO_NEW_TESTS"}
+        if setup.get("stage") != "ok":
+            return {"verdict": "NOT_BUILT", "setup": setup}
+        docker("network", "disconnect", "bridge", box)
+        row = result(docker(*script, "test", base, pr["headRefOid"], timeout=1500))
+        return row | {"setup": setup}
+    except subprocess.TimeoutExpired:
+        return {"verdict": "TIMEOUT"}
+    finally:
+        docker("rm", "-f", box)
+
+
+def run(pr, out, min_mb, python):
+    target = out / (key(pr).replace("/", "__").replace("#", "__") + ".json")
+    if target.exists():
+        return key(pr), "cached"
+    t = time.time()
+    row = {"pr": key(pr), "cohort": pr["cohort"], "group": pr.get("group"), "title": pr["title"], "head": pr["headRefOid"]}
+    row["merge_base"] = merge_base(pr)
+    if row["merge_base"]:
+        wait_for_disk(min_mb)
+        order = "3.10 3.12 3.13" if pr.get("group") == "human2022" else python
+        row |= replay(pr, row["merge_base"], order)
+    else:
+        row["verdict"] = "NO_BASE"
+    row["seconds"] = round(time.time() - t, 1)
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(row))
+    os.replace(tmp, target)
+    return key(pr), row["verdict"]
+
+
+def stop(*_):
+    """Leave no container behind when the run is interrupted."""
+    ids = docker("ps", "-q", "--filter", "label=agent-prs").stdout.split()
+    if ids:
+        docker("rm", "-f", *ids)
+    os._exit(1)
+
+
+def main():
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    ap = argparse.ArgumentParser()
+    ap.add_argument("prs")
+    ap.add_argument("out", type=Path)
+    ap.add_argument("--jobs", type=int, default=2)
+    ap.add_argument("--min-free-mb", type=int, default=3000)
+    ap.add_argument("--python", default="3.13 3.12 3.14 3.10", help="versions to try, in order")
+    a = ap.parse_args()
+    a.out.mkdir(parents=True, exist_ok=True)
+    with cf.ThreadPoolExecutor(a.jobs) as pool:
+        jobs = [pool.submit(run, pr, a.out, a.min_free_mb, a.python) for pr in load(a.prs)]
+        for job in cf.as_completed(jobs):
+            name, status = job.result()
+            print(status, name, flush=True)
+
+
+if __name__ == "__main__":
+    main()
