@@ -32,6 +32,7 @@ def docker(*args, timeout=60):
 
 
 EVICTED = set()
+FAILED = []
 STOPPING = threading.Event()
 
 
@@ -69,7 +70,12 @@ def replay(pr, base, python):
         "-v", f"{HERE / 'common.py'}:/study/common.py:ro", IMAGE, "sleep", "7200",
     ).stdout.strip()  # fmt: skip
     if not box:
+        FAILED.append(key(pr))
+        if len(FAILED) >= 5:
+            print("STOPPED: Docker cannot start containers any more", flush=True)
+            stop()
         return {"verdict": "ERROR", "log": "no container"}
+    FAILED.clear()
     script = ["exec", box, "python", "/study/replay_inside.py"]
     try:
         cutoff = pr["mergedAt"]
@@ -102,7 +108,7 @@ def replay(pr, base, python):
 def docker_broke(row):
     """True when Docker itself failed, which says nothing about the pull request."""
     logs = [part.get("log") or "" for part in (row, row.get("lines") or {}, row.get("setup") or {}) if part.get("verdict") == "ERROR"]
-    return any(sign in log for log in logs for sign in ("OCI runtime", "Error response from daemon", "no container"))
+    return any(sign in log for log in logs for sign in ("OCI runtime", "Error response from daemon", "no container", "Read-only file system"))
 
 
 def run(pr, out, min_mb, python):
