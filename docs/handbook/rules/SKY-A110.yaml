@@ -239,7 +239,8 @@ how_skylos_decides:
     Also reports, as blocking: a paired test left with no countable
     assertion, a test overwritten in place by one about a different
     subject, and a parametrize or `.each` table with fewer literal cases.
-    Fewer assertions, a new early `return` and other rewrites are advice.
+    Fewer assertions, a new early `return`, other rewrites and a Go test
+    with fewer subtests or table rows are advice.
   - >-
     A deleted test is reported at its line in the base version of the file.
 
@@ -254,6 +255,9 @@ source_refs:
     symbol: "def is_js_test_file("
   - path: skylos/done/go_inventory.py
     symbol: "def is_go_test_file("
+  - path: skylos/done/go_cases.py
+    symbol: "def compare_go_cases("
+    note: when a Go test has fewer cases.
   - path: skylos/done/go_feature_removal.py
     symbol: "class GoFeatureRemoval"
     note: when a deleted Go test is a feature removal.
@@ -289,9 +293,11 @@ false_alarms_and_suppression:
       A test moved and heavily edited in the same change can look like a
       deletion plus a new test when its title and body both differ too much.
     - >-
-      The static check does not track individual Go subtests (`t.Run`) or
-      table-driven cases. When the test command writes JUnit results, the
-      separate tests check can still report a missing or skipped test.
+      Go cases are counted only when they are written out: a `t.Run` with a
+      literal name, and a table that is a literal in the same file. A test
+      that was split or restructured can be listed as having fewer cases.
+      When Skylos can tell how many cases disappeared but cannot tell which
+      ones, it reports only the count.
   suppress:
     - text: >-
         `skylos done` findings ignore `# skylos: ignore[...]` comments and the

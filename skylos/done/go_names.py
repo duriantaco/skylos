@@ -10,8 +10,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from skylos.done.go_inventory import _descendants, _text
 from skylos.done.go_packages import struct_fields
+from skylos.done.go_syntax import _descendants, _text
 
 _BLOCKS = frozenset(
     {

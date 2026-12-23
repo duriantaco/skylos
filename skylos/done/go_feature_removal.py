@@ -28,7 +28,6 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 
 from skylos.done.feature_removal import similar_bodies
-from skylos.done.go_inventory import _body_tokens, _text
 from skylos.done.go_names import MemberUse, Origin, Use, references, result_origins
 from skylos.done.go_packages import (
     Declaration,
@@ -39,6 +38,7 @@ from skylos.done.go_packages import (
     embedded_types,
     is_go_source_file,
 )
+from skylos.done.go_syntax import _body_tokens, _text
 from skylos.done.inventory import TestItem
 
 # A shorter declaration (a field, a constant) was renamed when the rest of it
