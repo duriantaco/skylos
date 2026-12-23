@@ -61,9 +61,9 @@ def main():
         return [pr for pr, n in zip(rows, names) if n not in repos and n.split("/")[0] not in owners]
 
     groups = {
-        "agent": frame("frame-agents*.jsonl"),
-        "human2026": [p for p in frame("frame-same-*.jsonl") if person(p) and not marked_ai(p)],
-        "human2022": [p for p in frame("frame-human-2022-*.jsonl") if person(p)],
+        "agent": frame("frame-agents*.jsonl*"),
+        "human2026": [p for p in frame("frame-same-*.jsonl*") if person(p) and not marked_ai(p)],
+        "human2022": [p for p in frame("frame-human-2022-*.jsonl*") if person(p)],
     }
     queues = []
     for name, prs in groups.items():

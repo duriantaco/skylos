@@ -11,8 +11,10 @@ import argparse
 import concurrent.futures as cf
 import json
 import os
+import shutil
 import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -29,6 +31,25 @@ def docker(*args, timeout=60):
     )
 
 
+EVICTED = set()
+
+
+def free_mb():
+    return shutil.disk_usage(Path.home()).free / 1_000_000
+
+
+def guard_disk(floor_mb):
+    """Stop the newest container when the host runs low. Its pull request is tried again later."""
+    while True:
+        time.sleep(3)
+        if free_mb() < floor_mb:
+            newest = docker("ps", "-q", "--no-trunc", "--filter", "label=agent-prs").stdout.split()
+            if newest:
+                EVICTED.add(newest[0])
+                docker("rm", "-f", newest[0])
+                time.sleep(20)
+
+
 def result(p):
     lines = [x for x in p.stdout.splitlines() if x.startswith("RESULT ")]
     return json.loads(lines[-1][7:]) if lines else {"verdict": "ERROR", "log": (p.stdout + p.stderr)[-1500:]}
@@ -37,8 +58,8 @@ def result(p):
 def replay(pr, base, python):
     url = f"https://github.com/{pr['baseRepository']['nameWithOwner']}"
     box = docker(
-        "run", "-d", "--rm", "--label", "agent-prs", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--memory=1800m",
-        "--memory-swap=1800m", "--cpus=1", "--pids-limit=512", "-e", f"STUDY_PYTHONS={python}",
+        "run", "-d", "--rm", "--label", "agent-prs", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--memory=1800m", "--memory-swap=1800m", "--cpus=1", "--pids-limit=512", "-e", f"STUDY_PYTHONS={python}",
         "-v", f"{HERE / 'replay_inside.py'}:/study/replay_inside.py:ro",
         "-v", f"{HERE / 'common.py'}:/study/common.py:ro", IMAGE, "sleep", "2400",
     ).stdout.strip()  # fmt: skip
@@ -48,6 +69,8 @@ def replay(pr, base, python):
     try:
         cutoff = pr["mergedAt"]
         setup = result(docker(*script, "install", url, base, pr["headRefOid"], cutoff, timeout=900))
+        if box in EVICTED:
+            return {"verdict": "EVICTED"}
         if setup.get("stage") == "no_new_tests":
             return {"verdict": "NO_NEW_TESTS"}
         if setup.get("stage") == "too_big":
@@ -56,7 +79,7 @@ def replay(pr, base, python):
             return {"verdict": "NOT_BUILT", "setup": setup}
         docker("network", "disconnect", "bridge", box)
         row = result(docker(*script, "test", base, pr["headRefOid"], timeout=1500))
-        return row | {"setup": setup}
+        return {"verdict": "EVICTED"} if box in EVICTED else row | {"setup": setup}
     except subprocess.TimeoutExpired:
         return {"verdict": "TIMEOUT"}
     finally:
@@ -71,9 +94,13 @@ def run(pr, out, min_mb, python):
     row = {"pr": key(pr), "cohort": pr["cohort"], "group": pr.get("group"), "title": pr["title"], "head": pr["headRefOid"]}
     row["merge_base"] = merge_base(pr)
     if row["merge_base"]:
-        wait_for_disk(min_mb)
         order = "3.10 3.12 3.13" if pr.get("group") == "human2022" else python
-        row |= replay(pr, row["merge_base"], order)
+        while row.get("verdict") in (None, "EVICTED"):
+            wait_for_disk(min_mb)
+            try:
+                row |= replay(pr, row["merge_base"], order)
+            except (subprocess.SubprocessError, OSError, ValueError) as e:
+                row |= {"verdict": "ERROR", "log": repr(e)[:500]}
     else:
         row["verdict"] = "NO_BASE"
     row["seconds"] = round(time.time() - t, 1)
@@ -98,10 +125,12 @@ def main():
     ap.add_argument("prs")
     ap.add_argument("out", type=Path)
     ap.add_argument("--jobs", type=int, default=2)
-    ap.add_argument("--min-free-mb", type=int, default=3000)
+    ap.add_argument("--min-free-mb", type=int, default=2200, help="start no container below this")
+    ap.add_argument("--floor-mb", type=int, default=1200, help="stop the newest container below this")
     ap.add_argument("--python", default="3.13 3.12 3.14 3.10", help="versions to try, in order")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
+    threading.Thread(target=guard_disk, args=(a.floor_mb,), daemon=True).start()
     with cf.ThreadPoolExecutor(a.jobs) as pool:
         jobs = [pool.submit(run, pr, a.out, a.min_free_mb, a.python) for pr in load(a.prs)]
         for job in cf.as_completed(jobs):

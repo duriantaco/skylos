@@ -1,5 +1,6 @@
 """Shared rules: which files are tests, which pull requests are in, how to draw."""
 
+import gzip
 import hashlib
 import json
 import re
@@ -15,7 +16,8 @@ AI_MARKS = re.compile(
 
 
 def load(path):
-    with open(path) as f:
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rt") as f:
         return [json.loads(line) for line in f]
 
 
