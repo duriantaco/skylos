@@ -38,9 +38,14 @@ CASES = {
     "SURVIVED older test noticed": (
         {"test_calc.py": T + OLD_TEST + "\n\ndef test_a():\n    assert add(1, 0) == 1\n"}, {},
     ),
-    "SURVIVED installed copy": (
+    "SURVIVED code not loaded": (
         {"test_calc.py": "def test_add():\n    assert int('4') == 4\n"}, {},
     ),
+    "SURVIVED settings stay, code not loaded": (
+        {"test_calc.py": "async def test_add():\n    assert 1 + 1 == 2\n"},
+        {"pyproject.toml": "[tool.pytest.ini_options]\nasyncio_mode = 'auto'\n"},
+    ),
+    "CAUGHT edited test": ({"test_old.py": T + "def test_old():\n    assert add(3, 0) == 3\n    assert add(3, 1) == 4\n"}, {}),
     "NO_NEW_TESTS": ({"test_old.py": "from calc import add\n\n\n# note\ndef test_old():\n    assert add(3, 0) == 3\n"}, {}),
 }  # fmt: skip
 
@@ -88,7 +93,7 @@ def check(name):
     ok = row["verdict"] == name.split()[0]
     if "older test" in name:
         ok = ok and row["older_tests_that_noticed"] == ["test_calc.py::test_known_bug"]
-    if "installed copy" in name:
+    if "not loaded" in name:
         ok = ok and row["loads_changed_code"] == {"calc.py": []}
     elif row["verdict"] == "SURVIVED":
         ok = ok and all(row["loads_changed_code"].values())
@@ -115,30 +120,91 @@ def total(prices, code=None, audit=None):
         amount = 0.0
     return amount
 """
-LINES = {
-    # line: (this pull request's tests notice, its tests run the line, any test in the project notices)
-    7: (True, None, None),
-    10: (True, None, None),
-    12: (False, False, True),
-    13: (False, True, False),
-    15: (False, True, False),
-    17: (False, False, False),
-    18: (True, None, None),
-}
+OLD_SHOP = """import logging
+
+log = logging.getLogger(__name__)
 
 
-def check_lines(_):
-    """Known answers for deleting one line at a time."""
-    origin = WORK / "lines" / "origin"
+def total(prices, code=None, audit=None):
+    if audit is not None:
+        audit.append(0)
+    return 0
+"""
+SAVE = """import json
+from pathlib import Path
+
+
+def load():
+    cache = Path(__file__).with_name("cache.json")
+    if cache.exists():
+        raise RuntimeError("left over from another run")
+    cache.write_text(json.dumps([1]))
+    unused = "nobody reads this"
+    return 1
+"""
+QUIT = """import os
+
+
+def f():
+    seen = []
+    seen.append(1)
+    if not seen:
+        os._exit(3)
+    return 1
+"""
+READ = "def read(path):\n    text = open(path).read()\n    rows = text.splitlines()\n    return [r.strip() for r in rows]\n"
+SAFE = (
+    "def read(path):\n    try:\n        text = open(path).read()\n        rows = text.splitlines()\n"
+    "        return [r.strip() for r in rows]\n    except FileNotFoundError:\n        return []\n"
+)
+SHOP_TESTS = (
+    "from shop import total\n\n\ndef test_total():\n    assert total([2, 2]) == 4\n\n\n"
+    "def test_half():\n    assert total([2, 2], code='HALF') == 2\n"
+)
+AUDIT = "from shop import total\n\n\ndef test_audit():\n    seen = []\n    total([1], audit=seen)\n    assert seen\n"
+# name: files before, files after, then {line: (own tests notice, own tests run it, older tests notice)}
+LINE_CASES = {
+    "answers": (
+        {"shop.py": OLD_SHOP, "test_audit.py": AUDIT}, {"shop.py": SHOP, "test_shop.py": SHOP_TESTS},
+        {7: (True, None, None), 10: (True, None, None), 12: (False, False, True), 13: (False, True, False),
+         15: (False, True, False), 17: (False, False, False), 18: (True, None, None)},
+    ),
+    "a new test is skipped here": (
+        {"shop.py": OLD_SHOP},
+        {"shop.py": SHOP, "test_shop.py": "import pytest\n" + SHOP_TESTS + "\n\n@pytest.mark.skip\ndef test_net():\n    assert total([1])\n"},
+        "not every new or edited test passed here",
+    ),
+    "indented again": (
+        {"r.py": READ}, {"r.py": SAFE, "test_r.py": "from r import read\n\n\ndef test_r():\n    assert read('nope') == []\n"},
+        {7: (True, None, None)},
+    ),
+    "moved to another file": (
+        {"r.py": READ, "calc.py": OLD},
+        {"r.py": None, "io_r.py": READ, "calc.py": NEW, "test_calc.py": T + "def test_a():\n    assert add(1, 1) == 2\n"},
+        {2: (True, None, None)},
+    ),
+    "left over file": (
+        {"s.py": "def load():\n    return 0\n"}, {"s.py": SAVE, "test_s.py": "from s import load\n\n\ndef test_s():\n    assert load() == 1\n"},
+        {6: (True, None, None), 8: (False, False, None), 9: (False, True, None), 10: (False, True, None), 11: (True, None, None)},
+    ),
+    "cut off is no answer": (
+        {"q.py": "def f():\n    return 0\n"}, {"q.py": QUIT, "test_q.py": "from q import f\n\n\ndef test_q():\n    assert f() == 1\n"},
+        {5: (True, None, None), 6: (None, None, None), 8: (False, False, None), 9: (True, None, None)},
+    ),
+}  # fmt: skip
+
+
+def check_lines(name):
+    before, after, want = LINE_CASES[name]
+    origin = WORK / ("lines-" + name.replace(" ", "-")) / "origin"
     origin.mkdir(parents=True)
     git(origin, "init", "-q")
     git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
-    base = write(origin, {"shop.py": "import logging\n\nlog = logging.getLogger(__name__)\n\n\ndef total(prices, code=None, audit=None):\n"
-                          "    if audit is not None:\n        audit.append(0)\n    return 0\n", "requirements.txt": "iniconfig\n",
-                          "test_audit.py": "from shop import total\n\n\ndef test_audit():\n    seen = []\n    total([1], audit=seen)\n    assert seen\n"})  # fmt: skip
-    head = write(origin, {"shop.py": SHOP, "test_shop.py": "from shop import total\n\n\ndef test_total():\n    assert total([2, 2]) == 4\n\n\n"
-                          "def test_half():\n    assert total([2, 2], code='HALF') == 2\n"})  # fmt: skip
-    env = {**os.environ, "HOME": str(origin.parent), "UV_CACHE_DIR": "/tmp/uv"}
+    base = write(origin, {**before, "requirements.txt": "iniconfig\n"})
+    for gone in [f for f, text in after.items() if text is None]:
+        (origin / gone).unlink()
+    head = write(origin, {f: text for f, text in after.items() if text is not None})
+    env = {**os.environ, "HOME": str(origin.parent), "UV_CACHE_DIR": "/tmp/uv", "STUDY_MAX_LINES": "20"}
 
     def step(script, *args):
         p = subprocess.run([sys.executable, f"/study/{script}.py", *args], capture_output=True, text=True, env=env)
@@ -148,16 +214,13 @@ def check_lines(_):
     step("replay_inside", "install", f"file://{origin}", base, head, "2026-12-20T00:00:00Z")
     first = step("replay_inside", "test", base, head)
     row = step("lines_inside", base, head)
-    got = {
-        e["line"]: (e["own_tests_noticed"], e.get("own_tests_ran_it"), e.get("whole_suite_noticed"))
-        for e in row.get("tried", [])
-    }
-    ok = first["verdict"] == "CAUGHT" and got == LINES and row["eligible"] == len(LINES)
-    print("ok  " if ok else "BAD ", "one line at a time", "" if ok else json.dumps([got, row])[:2500], flush=True)
+    got = {e["line"]: (e["noticed"], e.get("ran"), e.get("older_tests_noticed")) for e in row.get("tried", [])}
+    ok = first["verdict"] == "CAUGHT" and (row.get("skipped") == want if isinstance(want, str) else got == want)
+    print("ok  " if ok else "BAD ", "lines:", name, "" if ok else json.dumps([first["verdict"], got, row])[:2500], flush=True)
     return ok
 
 
 shutil.rmtree(WORK, ignore_errors=True)
 with ThreadPoolExecutor(4) as pool:
-    results = [*pool.map(check_lines, [0]), *pool.map(check, CASES if len(sys.argv) == 1 else [])]
+    results = [*pool.map(check_lines, LINE_CASES), *pool.map(check, CASES if len(sys.argv) == 1 else [])]
 sys.exit(0 if all(results) else 1)

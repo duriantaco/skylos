@@ -24,7 +24,8 @@ rng = random.Random(SEED)
 pools = {}
 for f in sorted(a.runs.glob("*.json")):
     row = json.loads(f.read_text())
-    missed = [e for e in (row.get("lines") or {}).get("tried", []) if not e["own_tests_noticed"]]
+    lines = row.get("lines") or {}
+    missed = [e for e in ([] if lines.get("skipped") else lines.get("tried", [])) if e["noticed"] is False]
     if missed:
         pools.setdefault(row["group"], []).append((row["pr"], rng.choice(missed)))
 items, key = [], {}

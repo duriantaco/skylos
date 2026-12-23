@@ -3,8 +3,8 @@
     python replay_run.py sample.jsonl out-dir --jobs 2
 
 The container has the network while dependencies install. It is then disconnected
-from every network before any test runs. No token, no host files except two
-read-only scripts, no added capabilities. It is deleted afterwards. Resumable.
+from every network before any test runs. No token, no host files except
+these read-only scripts, no added capabilities. It is deleted afterwards. Resumable.
 """
 
 import argparse
@@ -66,7 +66,7 @@ def replay(pr, base, python):
         "-v", f"{HERE / 'replay_inside.py'}:/study/replay_inside.py:ro",
         "-v", f"{HERE / 'lines_inside.py'}:/study/lines_inside.py:ro",
         "-v", f"{HERE / 'delete_a_line.py'}:/study/delete_a_line.py:ro",
-        "-v", f"{HERE / 'common.py'}:/study/common.py:ro", IMAGE, "sleep", "2400",
+        "-v", f"{HERE / 'common.py'}:/study/common.py:ro", IMAGE, "sleep", "7200",
     ).stdout.strip()  # fmt: skip
     if not box:
         return {"verdict": "ERROR", "log": "no container"}
@@ -83,13 +83,13 @@ def replay(pr, base, python):
         if setup.get("stage") != "ok":
             return {"verdict": "NOT_BUILT", "setup": setup}
         docker("network", "disconnect", "bridge", box)
-        row = result(docker(*script, "test", base, pr["headRefOid"], timeout=1500))
+        row = result(docker(*script, "test", base, pr["headRefOid"], timeout=3000))
         if row.get("verdict") in ("CAUGHT", "SURVIVED"):
             try:
-                lines = docker("exec", box, "python", "/study/lines_inside.py", base, pr["headRefOid"], timeout=1200)
+                lines = docker("exec", box, "python", "/study/lines_inside.py", base, pr["headRefOid"], timeout=3000)
                 row["lines"] = result(lines)
             except subprocess.TimeoutExpired:
-                row["lines"] = {"verdict": "TIMEOUT"}
+                row["lines"] = {"skipped": "took too long"}
         return {"verdict": "EVICTED"} if box in EVICTED else row | {"setup": setup}
     except subprocess.TimeoutExpired:
         return {"verdict": "TIMEOUT"}

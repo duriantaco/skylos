@@ -6,6 +6,8 @@ import json
 import re
 from pathlib import PurePosixPath
 
+TOOL_CONFIG = {"pyproject.toml", "setup.cfg", "setup.py", "tox.ini", "pytest.ini", ".pytest.ini", "noxfile.py", ".coveragerc"}
+
 AI_MARKS = re.compile(
     r"generated with \[?claude|co-authored-by:.*\b(claude|copilot|cursor|codex|devin|jules|"
     r"gemini|aider|openhands|amp|windsurf|codeium|chatgpt|gpt-\d|openai|anthropic|roo|cline)\b|"
@@ -26,17 +28,10 @@ def is_py_test(path):
     return p.suffix == ".py" and (p.name.startswith("test_") or p.stem.endswith("_test"))
 
 
-def is_test_support(path):
-    parts = {x.lower() for x in PurePosixPath(path).parts[:-1]}
-    return (
-        is_py_test(path)
-        or PurePosixPath(path).name == "conftest.py"
-        or bool(parts & {"test", "tests", "testing", "__tests__", "fixtures", "testdata"})
-    )
-
-
-def is_py_source(path):
-    return path.endswith(".py") and not is_test_support(path)
+def is_tool_config(path):
+    """Settings the tests run under. Taking these back would break a run for the wrong reason."""
+    name = PurePosixPath(path).name
+    return name in TOOL_CONFIG or name.endswith(".lock") or name.startswith("requirements")
 
 
 def key(pr):

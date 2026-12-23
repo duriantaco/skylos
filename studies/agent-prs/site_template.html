@@ -37,7 +37,7 @@ svg { width: 100%; height: auto; display: block; overflow: visible; }
 th, td { text-align: left; padding: 8px 14px 8px 0; border-bottom: 1px solid var(--line); vertical-align: top; } thead th { color: var(--soft); font-weight: 500; }
 summary { cursor: pointer; margin: 16px 0; }
 pre { background: var(--panel); border-radius: 10px; padding: 14px 0; overflow-x: auto; font: 14px/1.55 ui-monospace, Menlo, Consolas, monospace; margin: 0; }
-pre span { display: block; padding: 0 16px; white-space: pre; min-width: max-content; } pre .gone { background: var(--gone); color: var(--gone-ink); text-decoration: line-through; }
+pre span { display: block; padding: 0 16px; white-space: pre; min-width: max-content; } pre .gone { background: var(--gone); color: var(--gone-ink); } pre del { text-decoration-thickness: 1.5px; }
 pre.cmd { padding: 14px 16px; white-space: pre; }
 figure { margin: 0 0 26px; } figcaption { margin-top: 8px; color: var(--soft); font-size: 15px; }
 code { font: .92em ui-monospace, Menlo, Consolas, monospace; } li { margin-bottom: 8px; }
@@ -65,7 +65,7 @@ code { font: .92em ui-monospace, Menlo, Consolas, monospace; } li { margin-botto
 
 <h2>Try it on your own branch</h2>
 <p>One file, no dependencies. It deletes the lines your branch added, one at a time, and runs your tests after each. Read it first, then run it in a clean checkout of code you trust.</p>
-<pre class="cmd">curl -O https://raw.githubusercontent.com/duriantaco/skylos/main/studies/agent-prs/delete_a_line.py
+<pre class="cmd">curl -O https://duriantaco.github.io/skylos/delete-a-line/delete_a_line.py
 python delete_a_line.py --base main -- pytest -q</pre>
 
 <h2>Why we looked</h2>

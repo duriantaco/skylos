@@ -13,6 +13,7 @@ import ast
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -25,12 +26,14 @@ from pathlib import Path
 from pip._vendor.packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 sys.path.insert(0, "/study")
-from common import is_py_test, is_test_support
+from common import is_py_test, is_tool_config
+from delete_a_line import is_test_support
 
 HOME = Path.home()
 REPO, VENV = HOME / "repo", HOME / "venv"
 PY = VENV / "bin/python"
 MAX_MB = 1500
+RUN_HOME, RUN_TMP = Path(f"/tmp/study-home-{HOME.name}"), Path(f"/tmp/study-tmp-{HOME.name}")
 EXTRAS = re.compile(r"^(test|tests|testing|dev|develop|development|ci|all|unittest|pytest)$", re.I)
 REQS = re.compile(r"(^|/)(requirements[\w.-]*|(test|dev)[\w-]*requirements)\.(txt|in)$", re.I)
 NOT_REQS = re.compile(r"doc|gpu|cuda|train|lint|deploy|benchmark|example", re.I)
@@ -135,7 +138,7 @@ def install(url, base, head, cutoff):
     if code != 0:
         return {"stage": "fetch", "log": text[-800:]}
     _, tests, touched = touched_tests(base, head)
-    if "added" not in touched.values():
+    if not touched:
         return {"stage": "no_new_tests"}
     git("checkout", "-q", head)
     roots, log = project_roots(tests), []
@@ -180,6 +183,7 @@ def install(url, base, head, cutoff):
                 lines = [x.split(" #")[0].strip() for x in r.read_text(errors="replace").splitlines()]
                 each([x for x in lines if x and x[0] not in "#-"], root)
     pip(*PLUGINS)
+    git("add", "-u")
     return {"stage": "ok", "python": python, "log": "\n".join(log)[-6000:]}
 
 
@@ -202,7 +206,39 @@ def functions(source):
     return out
 
 
+def untracked():
+    return set(git("ls-files", "-o")[1].splitlines())
+
+
+def tidy(before):
+    """Undo what a test run left in the repository, so that no run can influence the next."""
+    for path in untracked() - before:
+        target = REPO / path
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target, ignore_errors=True)
+        else:
+            target.unlink(missing_ok=True)
+    changed = git("diff", "--name-only")[1].splitlines()
+    if changed:
+        git("checkout", "-q", "--", *changed)
+
+
+def answered(run):
+    """False when pytest was cut off, or died before writing its report: that is not a test result."""
+    return run["answered"]
+
+
 def pytest(files, label, mode, seconds=300, *extra):
+    before, started = untracked(), time.time()
+    for folder in (RUN_HOME, RUN_TMP):
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+    run = pytest_once(files, label, mode, seconds, *extra)
+    tidy(before)
+    return run | {"seconds": round(time.time() - started, 1)}
+
+
+def pytest_once(files, label, mode, seconds, *extra):
     roots = project_roots(files)
     cwd = roots[1] if len(roots) == 2 and all((REPO / f).is_relative_to(roots[1]) for f in files) else REPO
     prefix = cwd.relative_to(REPO)
@@ -213,7 +249,7 @@ def pytest(files, label, mode, seconds=300, *extra):
         PY, "-m", "pytest", *[(REPO / f).relative_to(cwd) for f in files], "-q", "--tb=short", *options, *extra,
         "-p", "no:cacheprovider", "--timeout=60", f"--rootdir={cwd}", f"--junitxml={xml}",
         "-o", "junit_family=xunit1", timeout=seconds, cwd=cwd,
-        env={"PYTHONDONTWRITEBYTECODE": "1", "CI": "1", "PYTHONPATH": f"{cwd}:{cwd / 'src'}:{REPO}"},
+        env={"PYTHONDONTWRITEBYTECODE": "1", "CI": "1", "HOME": str(RUN_HOME), "TMPDIR": str(RUN_TMP), "PYTHONPATH": f"{cwd}:{cwd / 'src'}:{REPO}"},
     )  # fmt: skip
     results, errors = {}, []
     if xml.exists():
@@ -235,7 +271,7 @@ def pytest(files, label, mode, seconds=300, *extra):
             inner = inner[len(stem) :].strip(".") if inner.startswith(stem) else ""
             test = f"{prefix / file}::{inner.replace('.', '::') + '::' if inner else ''}{name}"
             results.setdefault(test, []).append([state, message])
-    return {"exit": code, "results": results, "collect_errors": errors, "tail": text[-2500:]}
+    return {"exit": code, "answered": xml.exists(), "results": results, "collect_errors": errors, "tail": text[-2500:]}
 
 
 def merge(cases):
@@ -260,48 +296,52 @@ def touched_tests(base, head):
     return changed, tests, touched
 
 
-def judge(base, head):
-    changed, tests, touched = touched_tests(base, head)
-    row = {"touched": touched, "test_files": tests}
-    first = {}
-    for mode in ("plain", "project options"):
-        first = pytest(tests, "fixed-1", mode)
-        if any(merge(first["results"].get(t, [["absent", ""]])) == "passed" for t in touched):
-            break
-    row["mode"] = mode
-    runs = {"fixed": [first, pytest(tests, "fixed-2", mode)]}
-    row["runs"] = runs
-    good = [
-        t for t in touched
-        if all(t in r["results"] and merge(r["results"][t]) == "passed" for r in runs["fixed"])
-    ]  # fmt: skip
-    row["passing_with_fix"] = good
-    if not good:
-        return row | {"verdict": "NOT_RUNNABLE"}
-    reverted = []
-    for status, path in changed:
-        if is_test_support(path):
-            continue
-        reverted.append(path)
+def state(run, test):
+    if not answered(run):
+        return "no answer"
+    return merge(run["results"][test]) if test in run["results"] else "absent"
+
+
+def take_back(changed, base):
+    """Put every changed file that is neither a test nor a test setting back to the merge base."""
+    reverted = [(s, p) for s, p in changed if not is_test_support(p) and not is_tool_config(p)]
+    for status, path in reverted:
         if status == "A":
-            (REPO / path).unlink(missing_ok=True)
+            git("rm", "-q", "-f", "--", path)
         else:
             git("checkout", "-q", base, "--", path)
-    row["reverted"] = reverted
+    return [p for _, p in reverted]
+
+
+def judge(base, head):
+    changed, tests, touched = touched_tests(base, head)
+    row = {"touched": touched, "test_files": tests, "new_test_files": [p for s, p in changed if s == "A" and p in tests]}
+    tries = {}
+    for mode in ("plain", "project options"):
+        tries[mode] = pytest(tests, "fixed-1", mode)
+        if all(state(tries[mode], t) == "passed" for t in touched):
+            break
+    mode = max(tries, key=lambda m: sum(state(tries[m], t) == "passed" for t in touched))
+    runs = {"fixed": [tries[mode], pytest(tests, "fixed-2", mode)]}
+    row |= {"mode": mode, "runs": runs}
+    good = [t for t in touched if all(state(r, t) == "passed" for r in runs["fixed"])]
+    row |= {"passing_with_fix": good, "all_touched_pass": len(good) == len(touched)}
+    if not good:
+        return row | {"verdict": "NOT_RUNNABLE"}
+    row["reverted"] = reverted = take_back(changed, base)
     runs["unfixed"] = [pytest(tests, "unfixed-1", mode), pytest(tests, "unfixed-2", mode)]
     outcome = {}
     for t in good:
-        states = [merge(r["results"][t]) if t in r["results"] else "absent" for r in runs["unfixed"]]
-        outcome[t] = states[0] if states[0] == states[1] else "flaky"
+        first, second = (state(r, t) for r in runs["unfixed"])
+        outcome[t] = first if first == second else "flaky"
     row["without_fix"] = outcome
     passed = {
         t for t in runs["fixed"][0]["results"]
-        if t not in touched and all(merge(r["results"].get(t, [["absent", ""]])) == "passed" for r in runs["fixed"])
+        if t not in touched and all(state(r, t) == "passed" for r in runs["fixed"])
     }  # fmt: skip
     row["older_tests_that_noticed"] = sorted(
-        t for t in passed
-        if all(merge(r["results"].get(t, [["error", ""]])) in ("failed", "error") for r in runs["unfixed"])
-    )  # fmt: skip
+        t for t in passed if all(state(r, t) in ("failed", "error", "absent") for r in runs["unfixed"])
+    )
     if any(s in ("failed", "error", "absent") for s in outcome.values()):
         verdict = "CAUGHT"
     elif all(s == "passed" for s in outcome.values()):
@@ -313,25 +353,23 @@ def judge(base, head):
     return row | {"verdict": verdict}
 
 
+def restore(head, paths):
+    for path in paths:
+        if git("checkout", "-q", head, "--", path)[0] != 0:
+            git("rm", "-q", "-f", "--ignore-unmatch", "--", path)
+
+
 def loads_changed_code(head, reverted, tests, good, mode):
     """Break each changed source file on purpose. A test that never notices never loaded it.
 
     Guards against judging an installed copy of the package instead of the repository's files.
     """
     seen = {}
-    for path in [p for p in reverted if p.endswith(".py")][:12]:
-        code, text = git("show", f"{head}:{path}")
-        if code != 0:
-            continue
-        for p in reverted:
-            restore = git("checkout", "-q", head, "--", p)[0]
-            if restore != 0:
-                (REPO / p).unlink(missing_ok=True)
+    restore(head, reverted)
+    for path in [p for p in reverted if p.endswith(".py") and (REPO / p).exists()][:4]:
         (REPO / path).write_text("raise RuntimeError('agent-prs: changed file loaded')\n")
         run = pytest(tests, "sabotage", mode)
-        seen[path] = sorted(
-            t for t in good if t not in run["results"] or merge(run["results"][t]) != "passed"
-        )
+        seen[path] = sorted(t for t in good if state(run, t) != "passed")
     return seen
 
 

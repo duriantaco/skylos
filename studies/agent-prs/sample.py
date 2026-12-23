@@ -3,7 +3,7 @@
     python sample.py frames-dir queue.jsonl [--exclude exclude.json]
 
 Groups:
-  agent      opened by a coding agent's own GitHub App (Copilot, Devin, Claude, Cursor, Jules)
+  agent      opened by a coding agent's own GitHub App (Copilot, Devin, Claude, Cursor or Jules)
   human2026  opened from a personal account in the same repositories and months, no AI mark
              in the title, description, commits or branch name
   human2022  opened from a personal account on 8 random days before ChatGPT (30 Nov 2022)
@@ -22,7 +22,8 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from common import AI_MARKS, draw, is_py_source, is_py_test, load
+from common import AI_MARKS, draw, is_py_test, load
+from delete_a_line import is_source
 
 SEED = "agent-pr-study-2026-12-23"
 BRANCH = re.compile(r"^(codex|claude|cursor|copilot|devin|jules|cline|openhands|agent|ai)[/-]", re.I)
@@ -32,7 +33,7 @@ def eligible(pr):
     files = pr["files"]
     return (
         pr["changedFiles"] < 50
-        and any(is_py_source(f["path"]) for f in files)
+        and any(is_source(f["path"]) for f in files)
         and any(is_py_test(f["path"]) and f["additions"] > 0 for f in files)
     )
 

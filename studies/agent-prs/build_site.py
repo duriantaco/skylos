@@ -5,13 +5,14 @@
 
 import html
 import json
+import shutil
 import sys
 from pathlib import Path
 
 GROUPS = [
-    ("agent", "AI agents", "Pull requests opened by coding agents, July to December 2026"),
-    ("human2026", "People, same projects", "Opened by people in the same projects and months, with no AI mark"),
-    ("human2022", "People in 2022", "Opened by people before ChatGPT existed"),
+    ("agent", "AI agents"),
+    ("human2026", "People, same projects"),
+    ("human2022", "People in 2022"),
 ]
 
 
@@ -20,7 +21,7 @@ def pct(x):
 
 
 def bars(results):
-    top = max(results[g]["lines"]["unnoticed"]["ci95"][1] for g, *_ in GROUPS)
+    top = max(results[g]["lines"]["unnoticed"]["ci95"][1] for g, _ in GROUPS)
     limit = min(1.0, (int(top * 10) + 1) / 10)
     left, width, row = 0, 640, 78
     scale = width / limit
@@ -30,7 +31,7 @@ def bars(results):
         x = left + t * scale
         out.append(f'<line class="grid" x1="{x:.1f}" x2="{x:.1f}" y1="8" y2="{row * len(GROUPS) + 8}"/>')
         out.append(f'<text class="tick" x="{x:.1f}" y="{row * len(GROUPS) + 28}" text-anchor="{"start" if t == 0 else "middle"}">{pct(t)}</text>')
-    for i, (g, name, about) in enumerate(GROUPS):
+    for i, (g, name) in enumerate(GROUPS):
         x = results[g]["lines"]
         total, never = x["unnoticed"]["share"], x["never_ran"]["share"]
         low, high = x["unnoticed"]["ci95"]
@@ -52,7 +53,7 @@ def bars(results):
 
 def table(results):
     rows = []
-    for g, name, about in GROUPS:
+    for g, name in GROUPS:
         r, x = results[g], results[g]["lines"]
         low, high = x["unnoticed"]["ci95"]
         rows.append(
@@ -67,6 +68,9 @@ def example(e):
     for text in e["code"].splitlines():
         gone = text.startswith("- ")
         body = html.escape(text[2:] if text[:2] in ("- ", "  ") else text)
+        if gone:
+            code = body.lstrip()
+            body = f"{body[: len(body) - len(code)]}<del>{code}</del>"
         lines.append(f'<span class="{"gone" if gone else ""}">{body or " "}</span>')
     return f'<figure><pre>{"".join(lines)}</pre><figcaption>{html.escape(e["caption"])}</figcaption></figure>'
 
@@ -81,13 +85,15 @@ def main():
     left = [w for w in page.split("{{")[1:]]
     if left:
         sys.exit("unfilled: " + ", ".join(w.split("}}")[0] for w in left))
-    Path(sys.argv[3]).write_text(page)
+    target = Path(sys.argv[3])
+    target.write_text(page)
+    shutil.copy(Path(__file__).parent / "delete_a_line.py", target.parent)
 
 
 def facts(results):
     """Every number the words on the page may use."""
     out = {}
-    for g, *_ in GROUPS:
+    for g, _ in GROUPS:
         r, x = results[g], results[g]["lines"]
         out |= {
             f"{g}_share": pct(x["unnoticed"]["share"]), f"{g}_low": pct(x["unnoticed"]["ci95"][0]),
@@ -97,10 +103,10 @@ def facts(results):
             f"{g}_older": pct(x["older_tests_noticed"]["share"] or 0), f"{g}_older_prs": x["older_tests_noticed"]["pull_requests"],
             f"{g}_with": x["pull_requests_with_an_unnoticed_line"],
         }  # fmt: skip
-    out["all_prs"] = sum(results[g]["lines"]["pull_requests"] for g, *_ in GROUPS)
-    out["all_lines"] = f"{sum(results[g]['lines']['lines'] for g, *_ in GROUPS):,}"
-    out["all_drawn"] = f"{sum(results[g]['drawn'] for g, *_ in GROUPS):,}"
-    out["all_judged"] = sum(results[g]["judged"] for g, *_ in GROUPS)
+    out["all_prs"] = sum(results[g]["lines"]["pull_requests"] for g, _ in GROUPS)
+    out["all_lines"] = f"{sum(results[g]['lines']['lines'] for g, _ in GROUPS):,}"
+    out["all_drawn"] = f"{sum(results[g]['drawn'] for g, _ in GROUPS):,}"
+    out["all_judged"] = sum(results[g]["judged"] for g, _ in GROUPS)
     return out
 
 
