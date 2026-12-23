@@ -41,7 +41,21 @@ def wilson(k, n, z=1.96):
 
 
 def answers(row):
+    if row.get("review") == "HARNESS":
+        return []
     return [e for e in row.get("lines") or [] if e["noticed"] is not None]
+
+
+def why_left_out(row):
+    if row.get("lines_skipped"):
+        return row["lines_skipped"]
+    if row.get("review") == "HARNESS":
+        return "the tests did not load the changed code here"
+    if row.get("lines") and not answers(row):
+        return "no line got an answer"
+    if row.get("lines") and not row["every_test_passes"]:
+        return "an older test in the same files did not run or pass here"
+    return None
 
 
 def unnoticed(row):
@@ -103,8 +117,12 @@ def difference(rows, other, value):
     }
 
 
+def counted(rows):
+    return [r for r in rows if answers(r) and r["every_test_passes"]]
+
+
 def line_numbers(rows):
-    used = [r for r in rows if answers(r)]
+    used = counted(rows)
     lines = [e for r in used for e in answers(r)]
     return {
         "pull_requests": len(used), "repositories": len({r["repo"] for r in used}), "lines": len(lines),
@@ -119,7 +137,8 @@ def line_numbers(rows):
         "new_test_file": share([r for r in used if r["test_files"] == "new"], unnoticed),
         "existing_test_file": share([r for r in used if r["test_files"] == "existing"], unnoticed),
         "pull_requests_with_an_unnoticed_line": sum(unnoticed(r) > 0 for r in used),
-        "left_out": dict(Counter(r["lines_skipped"] for r in rows if r.get("lines_skipped"))),
+        "with_older_tests_missing": share([r for r in rows if answers(r)], unnoticed),
+        "left_out": dict(Counter(filter(None, map(why_left_out, rows)))),
     }  # fmt: skip
 
 
@@ -142,10 +161,10 @@ def results(rows):
     out = {g: summary(mine) for g, mine in groups.items()}
     agents = sorted({r["agent"] for r in groups["agent"]})
     out["each_agent"] = {a: summary([r for r in groups["agent"] if r["agent"] == a]) for a in agents}
-    out["agent_minus"] = {g: difference(groups["agent"], groups[g], unnoticed) for g in GROUPS[1:]}
-    used = {g: {r["repo"] for r in groups[g] if answers(r)} for g in GROUPS}
+    out["agent_minus"] = {g: difference(counted(groups["agent"]), counted(groups[g]), unnoticed) for g in GROUPS[1:]}
+    used = {g: {r["repo"] for r in counted(groups[g])} for g in GROUPS}
     both = used["agent"] & used["human2026"]
-    same = {g: [r for r in groups[g] if r["repo"] in both] for g in GROUPS[:2]}
+    same = {g: [r for r in counted(groups[g]) if r["repo"] in both] for g in GROUPS[:2]}
     out["same_repositories"] = {
         "repositories": len(both), **{g: share(mine, unnoticed) for g, mine in same.items()},
         "agent_minus_human2026": difference(same["agent"], same["human2026"], unnoticed),
@@ -165,6 +184,7 @@ def show(name, r):
           f"survived {r['survived']} {r['reviews']}, unclear {r['unclear']}, not judged {r['not_judged']}")  # fmt: skip
     print(f"  {x['pull_requests']} PRs, {x['lines']} lines: not noticed {pct(x['unnoticed'])}, never ran {pct(x['never_ran'])}, "
           f"first line only {pct(x['first_line_only'])}")  # fmt: skip
+    print(f"  counting PRs with an older test missing too: {pct(x['with_older_tests_missing'])}")
     print(f"  older tests caught {pct(x['older_tests_noticed'])}, new test file {pct(x['new_test_file'])}, "
           f"existing test file {pct(x['existing_test_file'])}")  # fmt: skip
     print(f"  no answer for {x['lines_without_an_answer']} lines, left out {x['left_out']}")

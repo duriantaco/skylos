@@ -82,7 +82,9 @@ def replay(pr, base, python):
             return {"verdict": "TOO_BIG"}
         if setup.get("stage") != "ok":
             return {"verdict": "NOT_BUILT", "setup": setup}
-        docker("network", "disconnect", "bridge", box)
+        cut = docker("network", "disconnect", "bridge", box)
+        if cut.returncode:
+            return {"verdict": "ERROR", "log": cut.stderr[-1500:] or "the network could not be cut"}
         row = result(docker(*script, "test", base, pr["headRefOid"], timeout=3000))
         if row.get("verdict") in ("CAUGHT", "SURVIVED"):
             try:

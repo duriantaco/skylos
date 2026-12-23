@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Delete the lines your branch added, one at a time, and see if your tests notice.
 
-    python delete_a_line.py --base main -- pytest -q
+    python delete_a_line.py --base origin/main -- pytest -q
 
-Needs only git and Python. Everything after `--` is your own test command. Run it in a clean
-checkout: each line is put back before the next one goes, and your tests run with your
-permissions, so only use it on code you trust.
+Needs only git and Python. Everything after `--` is your own test command. Leave the checkout alone
+while it runs: each line is put back before the next one goes. Your tests run with your
+permissions, so only use it on code you trust. If your tests are flaky, so are the answers.
 """
 
 import argparse
@@ -13,6 +13,7 @@ import ast
 import os
 import random
 import re
+import signal
 import subprocess
 import sys
 from collections import Counter
@@ -20,8 +21,8 @@ from pathlib import Path, PurePosixPath
 
 KINDS = (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Return, ast.Expr, ast.Raise, ast.Delete)
 TEST_DIR = re.compile(r"^(testing|__tests__|fixtures|testdata|e2e|(.*[_-])?tests?([_-].*)?)$", re.IGNORECASE)
-SIDE_DIR = re.compile(r"^(docs?|examples?|samples?|benchmarks?|migrations|alembic)$", re.IGNORECASE)
-TEST_FILE = re.compile(r"^(test_.*|.*_test|tests|conftest)$")
+SIDE_DIR = re.compile(r"^(docs?|examples?|samples?|benchmarks?|migrations|alembic|_?generated)$", re.IGNORECASE)
+TEST_FILE = re.compile(r"^(test_.*|.*_tests?|tests|conftest)$")
 SIDE_FILE = re.compile(r"^(setup|noxfile|_?version|.*_pb2(_grpc)?)$")
 QUIET = re.compile(r"(^|_)(log|logs|logger|logging|console|warnings|stdout|stderr|metrics|statsd|telemetry)$", re.IGNORECASE)
 
@@ -66,7 +67,16 @@ def is_quiet_call(node):
         else:
             break
     names = names[1:] + ([func.id] if isinstance(func, ast.Name) and func is not node.func else [])
-    return last in {"print", "echo", "secho", "log"} or any(QUIET.search(n) for n in names)
+    return bool(re.fullmatch(r"p?print|s?echo|_*log(_(debug|info|warn|warning|error|exception))?", last)) or any(
+        QUIET.search(n) for n in names
+    )
+
+
+def is_set_up_for_quiet(value):
+    """`logger = logging.getLogger(__name__)` and `T = TypeVar("T")`: only logging or type hints use them."""
+    func = value.func if isinstance(value, ast.Call) else None
+    name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+    return name in {"getLogger", "get_logger", "TypeVar", "ParamSpec", "TypeVarTuple", "NewType"}
 
 
 def is_constant(node, *values):
@@ -80,7 +90,7 @@ def says_nothing(node):
     if isinstance(node, (ast.Assign, ast.AnnAssign)):
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
         dunder = all(isinstance(t, ast.Name) and re.fullmatch(r"__\w+__", t.id) for t in targets)
-        return node.value is None or is_constant(node.value, None) or dunder
+        return node.value is None or is_constant(node.value, None) or dunder or is_set_up_for_quiet(node.value)
     if isinstance(node, ast.Expr):
         value = node.value.value if isinstance(node.value, ast.Await) else node.value
         return isinstance(value, ast.Constant) or (isinstance(value, ast.Call) and is_quiet_call(value))
@@ -151,59 +161,115 @@ def replace(text, statement, new):
 
 
 def git(*args, missing=None):
-    p = subprocess.run(["git", "-c", "core.quotepath=false", *args], capture_output=True, text=True, check=False)
+    p = subprocess.run(["git", "-c", "core.quotepath=false", *args], capture_output=True, check=False)
     if p.returncode and missing is None:
-        sys.exit(f"git {args[0]} failed: {p.stderr.strip()}")
-    return missing if p.returncode else p.stdout
+        sys.exit(f"git {args[0]} failed: {p.stderr.decode(errors='replace').strip()}")
+    return missing if p.returncode else p.stdout.decode(errors="replace")
+
+
+def readable(path):
+    """The text of a source file, or None with a note when this Python cannot read it."""
+    try:
+        text = Path(path).read_bytes().decode()
+        ast.parse(text)
+        return text
+    except (SyntaxError, ValueError):
+        print(f"skipping {path}: not UTF-8, or not valid for this version of Python")
+        return None
 
 
 def your_lines(base):
     """Every statement the branch wrote, in the repository the script runs in."""
-    diff = git("diff", "-U0", "-w", "-M", "--no-color", base, "HEAD")
+    plain = ("--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/")
+    diff = git("diff", "-U0", "-w", "-M", *plain, base, "HEAD")
     paths = [p for p in git("diff", "--no-renames", "--name-only", base, "HEAD").splitlines() if is_source(p)]
-    now = {p: Path(p).read_text(encoding="utf-8") for p in paths if Path(p).exists()}
+    now = {p: text for p in paths if Path(p).exists() and (text := readable(p)) is not None}
     return candidates(diff, now, {p: git("show", f"{base}:{p}", missing="") for p in paths})
+
+
+def tests_pass(command, folder, seconds):
+    # Two edits within a second can share a size and a time stamp, which makes Python reuse stale bytecode.
+    env, quiet = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, subprocess.DEVNULL
+    p = subprocess.Popen(command, cwd=folder, env=env, stdout=quiet, stderr=quiet, start_new_session=True)
+    try:
+        return p.wait(seconds) == 0
+    except subprocess.TimeoutExpired:
+        return False
+    finally:
+        stop(p)
+
+
+def stop(process):
+    """End the test command and whatever it started."""
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    elif process.poll() is None:
+        process.kill()
+    process.wait()
+
+
+def with_changes(changes, check):
+    """Write {path: new bytes}, run check(), then put the old bytes back.
+
+    A file that somebody else saved in the meantime is left as it is.
+    """
+    before = {path: path.read_bytes() for path in changes}
+    try:
+        for path, new in changes.items():
+            path.write_bytes(new)
+        return check()
+    finally:
+        touched = [path for path, new in changes.items() if path.read_bytes() not in (new, before[path])]
+        for path in before.keys() - set(touched):
+            path.write_bytes(before[path])
+        if touched:
+            names = ", ".join(map(str, touched))
+            sys.exit(f"\nStopped: {names} was saved while a line was missing. Your version is kept. Run `git diff` and put the line back.")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--base", default="main", help="branch to compare with (default: main)")
+    ap.add_argument("--base", default="origin/main", help="branch to compare with (default: origin/main)")
     ap.add_argument("--max", type=int, default=20, help="lines to try, picked at random (default: 20)")
     ap.add_argument("--timeout", type=int, default=600, help="seconds per test run")
     ap.add_argument("command", nargs="+", help="your test command, after --")
     a = ap.parse_args()
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), lambda *_: sys.exit("Stopped. The line was put back."))
+    started_in = Path.cwd()
     os.chdir(git("rev-parse", "--show-toplevel").strip())
     if git("status", "--porcelain", "--untracked-files=no").strip():
         sys.exit("Commit or stash your changes first. This script edits files and puts them back.")
-    # Two edits within a second can share a size and a time stamp, which makes Python reuse stale bytecode.
-    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
 
-    def tests_pass():
-        try:
-            return subprocess.run(a.command, capture_output=True, timeout=a.timeout, env=env, check=False).returncode == 0
-        except subprocess.TimeoutExpired:
-            return False
+    def check():
+        return tests_pass(a.command, started_in, a.timeout)
 
     pool = your_lines(git("merge-base", a.base, "HEAD").strip())
     if not pool:
         sys.exit("No Python statements to try on this branch.")
-    if not tests_pass():
+    if not check():
         sys.exit("Your tests do not pass as they are, so nothing can be learned from deleting a line.")
+    broken = b"raise RuntimeError('delete_a_line.py broke this file on purpose')\n"
+    if with_changes({Path(s[0]): broken for s in pool}, check):
+        sys.exit(
+            "Your tests still pass when every file you changed is broken. Either they never load that code,\n"
+            "or they use an installed copy of it. In that case try `pip install -e .` first."
+        )
     random.shuffle(pool)
     tried = missed = 0
     for statement in sorted(pool[: a.max]):
         path = Path(statement[0])
-        original = path.read_bytes()
-        changed = replace(original.decode(), statement, "pass")
+        text = path.read_bytes().decode()
+        changed = replace(text, statement, "pass")
         if changed is None:
             continue
-        code = original.decode().split("\n")[statement[1] - 1].strip()
-        try:
-            path.write_bytes(changed.encode())
-            noticed = not tests_pass()
-        finally:
-            path.write_bytes(original)
+        noticed = not with_changes({path: changed.encode()}, check)
         tried, missed = tried + 1, missed + (not noticed)
+        code = text.split("\n")[statement[1] - 1].strip()
         print(f"{'noticed    ' if noticed else 'NOT NOTICED'}  {path}:{statement[1]}  {code[:90]}", flush=True)
     print(f"\n{missed} of {tried} lines can be deleted and your tests still pass.")
 

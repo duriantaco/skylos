@@ -30,6 +30,11 @@ def passing(run):
     return {t for t, cases in run["results"].items() if merge(cases) == "passed"}
 
 
+def not_broken(run):
+    """Tests that passed or skipped. A deleted line that only makes a test skip keeps the build green."""
+    return {t for t, cases in run["results"].items() if merge(cases) in ("passed", "skipped")}
+
+
 def also_installed(path):
     """True when site-packages holds a module with the same import path: the tests may use that one."""
     file = REPO / path
@@ -61,11 +66,11 @@ def without(statement, new, files, mode, label, seconds, *extra):
 
 
 def ask(statement, own, tests, mode):
-    """Two runs. A line is noticed when a test stops passing both times."""
+    """Two runs. A line is noticed when a test breaks both times."""
     path, first, last, _, kind, handler = statement
     entry = {"path": path, "line": first, "end": last, "kind": kind, "in_except": handler, "noticed": None}
     one = without(statement, "pass", tests, mode, "line", 300)
-    lost = own - passing(one)
+    lost = own - not_broken(one)
     if answered(one) and not lost:
         entry["noticed"] = False
         ran = without(statement, '__import__("os")._exit(77)', tests, mode, "ran", 300)
@@ -75,7 +80,7 @@ def ask(statement, own, tests, mode):
         entry["around"] = "\n".join(source[max(0, first - 26) : last + 12])[:5000]
         return entry
     two = without(statement, "pass", tests, mode, "line", 300)
-    if answered(one) and answered(two) and lost & (own - passing(two)):
+    if answered(one) and answered(two) and lost & (own - not_broken(two)):
         entry["noticed"] = True
     entry["exits"] = [one["exit"], two["exit"]]
     return entry
@@ -100,9 +105,9 @@ def ask_older_tests(row, by_place, tests, mode):
         runs = []
         for _ in range(2):
             runs.append(without(statement, "pass", files, mode, "older", limit, go_on))
-            if not answered(runs[-1]) or not base - passing(runs[-1]):
+            if not answered(runs[-1]) or not base - not_broken(runs[-1]):
                 break
-        lost = [base - passing(r) for r in runs]
+        lost = [base - not_broken(r) for r in runs]
         if all(map(answered, runs)):
             entry["older_tests_noticed"] = bool(lost[0]) and len(runs) == 2 and bool(lost[0] & lost[1])
 

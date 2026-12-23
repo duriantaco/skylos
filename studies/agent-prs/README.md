@@ -1,20 +1,36 @@
-# If you delete a line, do the tests notice?
+# Delete a line, do your tests notice?
 
-The scripts and data behind <https://duriantaco.github.io/skylos/delete-a-line/>.
-
-[PLAN.md](PLAN.md) has the question, the groups and the rules, written before the main run.
-`results.jsonl` has one row per pull request, `results.json` has the totals.
-
-Claude, an AI model, wrote the scripts, ran the study and read the lines.
-
-## Try it on your own branch
+One Python file. It deletes the lines your branch added, one at a time, runs your tests after each,
+and tells you which lines you could lose without any test failing.
 
 ```bash
+curl -O https://raw.githubusercontent.com/duriantaco/skylos/main/benchmarks/delete_a_line/delete_a_line.py
 python delete_a_line.py --base main -- pytest -q
 ```
 
-One file, no dependencies. It deletes the lines your branch added one at a time, runs your tests
-after each, and puts the line back. Python 3.9 or newer. Only run it on code you trust.
+Python 3.9 or newer and git, nothing to install. Everything after `--` is your own test command. It
+puts every line back, but run it in a clean checkout, and only on code you trust, because it runs your
+tests with your permissions.
+
+It is slow on purpose: one full run of your tests per line, 20 lines unless you say `--max`. A line
+nobody notices is not always a problem. Read it and decide.
+
+What it skips: imports, docstrings, logging, printing, metrics, type hints, `assert`, `x = None`,
+`return None`, `return False`, tests, docs, examples, migrations and generated files. It also leaves
+`if`, `for` and `with` lines alone, and two statements on one line.
+
+This is the smallest form of mutation testing. [mutmut](https://github.com/boxed/mutmut) and
+[Cosmic Ray](https://github.com/sixty-north/cosmic-ray) make many more kinds of changes, so use one of
+those if you want the real thing.
+
+## The study
+
+We ran the same thing on merged pull requests by AI coding agents and by people:
+<https://duriantaco.github.io/skylos/delete-a-line/>
+
+[PLAN.md](PLAN.md) has the question, the groups and the rules, written before the main run, and what
+went wrong before it. `results.jsonl` has one row per pull request, `results.json` has the totals.
+Claude, an AI model, wrote the scripts, ran the study and read the lines.
 
 ## Check our numbers
 

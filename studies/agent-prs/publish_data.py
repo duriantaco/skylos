@@ -28,6 +28,13 @@ def how_caught(row):
     return "name did not exist" if names else "a check failed"
 
 
+def every_test_passes(row):
+    """Did every test in the files this pull request touched pass here, older ones included?"""
+    runs = row["runs"]["fixed"]
+    fine = all(state in ("passed", "xfail") for r in runs for cases in r["results"].values() for state, _ in cases)
+    return fine and not any(r["collect_errors"] for r in runs)
+
+
 def public(row, reviews=None):
     out = {k: row.get(k) for k in ("group", "head", "merge_base", "verdict")}
     out["repo"] = hashlib.sha256(f"agent-prs|{row['pr'].split('#')[0]}".encode()).hexdigest()[:12]
@@ -40,6 +47,7 @@ def public(row, reviews=None):
     if "test_files" in row:
         new = len(row["new_test_files"])
         out["test_files"] = "new" if new == len(row["test_files"]) else "mixed" if new else "existing"
+        out["every_test_passes"] = every_test_passes(row)
     lines = row.get("lines") or {}
     if "eligible" in lines:
         out |= {"lines_eligible": lines["eligible"], "lines_planned": lines.get("planned", 0)}

@@ -1,0 +1,16 @@
+<p>We took merged Python pull requests with "fix" in the title that change code and add lines to a test file, from public projects with 10 stars or more, two per project at most. One group was opened by the GitHub apps of Copilot, Devin, Claude and Cursor. One was opened by people in the same projects and months, with no sign of AI. One was opened by people on 8 random days of 2022, before ChatGPT.</p>
+<p>Each project was built in its own container and the network was cut before any test ran. If all the new and edited tests passed, we picked up to 5 statements the pull request wrote, put <code>pass</code> in place of each one, and ran every test in the test files it touched. Noticed means a test failed twice out of two runs. Every pull request counts once, however many lines it has.</p>
+<p>Logging, printing, imports, type hints, <code>assert</code>, <code>x = None</code>, <code>return None</code> and code that was only moved were never picked, because nobody expects a test for those.</p>
+<ul>
+<li><b>Not noticed does not mean broken.</b> Some lines do not need a test. The right number is not 0%, which is why the people are in the chart.</li>
+<li><b>Only {all_prs} of the {all_drawn} pull requests we tried gave a number.</b> The rest did not build in a small container, had a test that could not run there, or had no line to pick. The full count is in the data.</li>
+<li><b>Most of the agent group is Copilot.</b> {copilot_prs} of {agent_prs}. Do not read this as a ranking of agents.</li>
+<li><b>Agents used from a personal account are not in the agent group.</b> And some people in the 2026 group will have used AI without saying so.</li>
+<li><b>Every pull request here was merged,</b> so a person may have reviewed it or added to it. This is what gets merged, not what the model typed first.</li>
+<li><b>The 2022 group comes from other projects.</b> The gap to 2022 can be the projects and not the years.</li>
+<li><b>Lines that start with <code>if</code>, <code>for</code> or <code>with</code> were never deleted.</b> Python only, bug fixes only.</li>
+<li><b>We changed the question.</b> First we checked 30 agent pull requests for deleted, skipped or weakened tests with <code>skylos done</code>. It blocked none of them. Then we took the whole fix out, and the tests noticed almost every time. Deleting one line was the third try.</li>
+<li><b>We threw a first run away.</b> A review found it counted moved code as new and made the number too high. We fixed the scripts and started again from zero.</li>
+<li><b>Claude did the work.</b> An AI model wrote the scripts, ran them and read the lines, so please check it. Every row has the commit hash, and one command runs any of them again.</li>
+</ul>
+<p>This is the smallest form of mutation testing, which was published in 1978. The closest study we know is <a href="https://arxiv.org/abs/2607.18057">Test Coverage Analysis of Agentic Pull Requests</a>, which measured how many changed lines the tests run. The <a href="https://github.com/duriantaco/skylos/tree/main/benchmarks/delete_a_line">scripts, the rules we wrote down before the run and the data</a> are all there. We left the project names out of the data so nobody gets blamed.</p>

@@ -78,7 +78,7 @@ def check(name):
     base = write(origin, {"calc.py": OLD, **broken, "requirements.txt": "iniconfig\n",
                           "test_old.py": "from calc import add\n\n\ndef test_old():\n    assert add(3, 0) == 3\n"})  # fmt: skip
     head = write(origin, {"calc.py": NEW, **tests, **extra})
-    env = {**os.environ, "HOME": str(origin.parent), "UV_CACHE_DIR": "/tmp/uv"}
+    env = {**os.environ, "HOME": str(origin.parent), "UV_CACHE_DIR": "/tmp/uv", "STUDY_SCRATCH": str(scratch(origin.parent))}
 
     def step(*args):
         p = subprocess.run([sys.executable, "/study/replay_inside.py", *args], capture_output=True, text=True, env=env)
@@ -149,7 +149,30 @@ def f():
     seen = []
     seen.append(1)
     if not seen:
-        os._exit(3)
+        os.kill(os.getpid(), 9)
+    return 1
+"""
+OUTSIDE = """import os
+from pathlib import Path
+
+
+def f():
+    cache = Path(os.environ["STUDY_SCRATCH"]) / "cache"
+    if cache.exists():
+        return 1
+    cache.write_text("x")
+    value = 1
+    return value
+"""
+API = """FLAGS = {"a": 1}
+UNUSED = {"b": 2}
+
+
+def f():
+    return FLAGS["a"]
+"""
+SKIPS = """def ready(seen):
+    seen.append(1)
     return 1
 """
 READ = "def read(path):\n    text = open(path).read()\n    rows = text.splitlines()\n    return [r.strip() for r in rows]\n"
@@ -191,7 +214,33 @@ LINE_CASES = {
         {"q.py": "def f():\n    return 0\n"}, {"q.py": QUIT, "test_q.py": "from q import f\n\n\ndef test_q():\n    assert f() == 1\n"},
         {5: (True, None, None), 6: (None, None, None), 8: (False, False, None), 9: (True, None, None)},
     ),
+    "left over outside the repository": (
+        {"o.py": "def f():\n    return 0\n"}, {"o.py": OUTSIDE, "test_o.py": "from o import f\n\n\ndef test_o():\n    assert f() == 1\n"},
+        {6: (True, None, None), 8: (False, False, None), 9: (False, True, None), 10: (True, None, None), 11: (True, None, None)},
+    ),
+    "pytest cannot start": (
+        {"api.py": "FLAGS = {}\n"},
+        {"api.py": API, "conftest.py": "from api import FLAGS\n\nassert FLAGS\n", "test_api.py": "from api import f\n\n\ndef test_f():\n    assert f() == 1\n"},
+        {1: (True, None, None), 2: (False, True, None), 6: (True, None, None)},
+    ),
+    "only makes a test skip": (
+        {"k.py": "def ready(seen):\n    return 0\n"},
+        {"k.py": SKIPS, "test_k.py": "import pytest\nfrom k import ready\n\n\ndef test_k():\n    seen = []\n    assert ready(seen)\n    if not seen:\n        pytest.skip()\n"},
+        {2: (False, True, None), 3: (True, None, None)},
+    ),
+    "never picked": (
+        {"n.py": "def f():\n    return 0\n"},
+        {"n.py": "import logging\nfrom typing import TypeVar\n\nlogger = logging.getLogger(__name__)\nT = TypeVar('T')\n__all__ = ['f']\n\n\ndef f():\n    logger.info('x')\n    print('y')\n    x = None\n    assert not x\n    return 1\n",
+         "test_n.py": "from n import f\n\n\ndef test_n():\n    assert f() == 1\n"},
+        {14: (True, None, None)},
+    ),
 }  # fmt: skip
+
+
+def scratch(folder):
+    """Every case runs next to others here, so each gets its own shared folder to clean."""
+    (folder / "scratch").mkdir(exist_ok=True)
+    return folder / "scratch"
 
 
 def check_lines(name):
@@ -204,7 +253,7 @@ def check_lines(name):
     for gone in [f for f, text in after.items() if text is None]:
         (origin / gone).unlink()
     head = write(origin, {f: text for f, text in after.items() if text is not None})
-    env = {**os.environ, "HOME": str(origin.parent), "UV_CACHE_DIR": "/tmp/uv", "STUDY_MAX_LINES": "20"}
+    env = {**os.environ, "HOME": str(origin.parent), "UV_CACHE_DIR": "/tmp/uv", "STUDY_MAX_LINES": "20", "STUDY_SCRATCH": str(scratch(origin.parent))}
 
     def step(script, *args):
         p = subprocess.run([sys.executable, f"/study/{script}.py", *args], capture_output=True, text=True, env=env)

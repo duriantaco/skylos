@@ -22,7 +22,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from common import AI_MARKS, draw, is_py_test, load
+from common import AI_MARKS, draw, is_py_test, key, load
 from delete_a_line import is_source
 
 SEED = "agent-pr-study-2026-12-23"
@@ -53,13 +53,16 @@ def main():
     ap.add_argument("out", type=Path)
     ap.add_argument("--exclude", type=Path)
     a = ap.parse_args()
-    skip = json.loads(a.exclude.read_text()) if a.exclude else {"repos": [], "owners": []}
-    repos, owners = set(skip["repos"]), set(skip["owners"])
+    skip = json.loads(a.exclude.read_text()) if a.exclude else {"repos": [], "owners": [], "prs": []}
+    repos, owners, seen = set(skip["repos"]), set(skip["owners"]), set(skip["prs"])
 
     def frame(pattern):
         rows = [pr for f in sorted(glob.glob(str(a.frames / pattern))) for pr in load(f)]
         names = [pr["baseRepository"]["nameWithOwner"].lower() for pr in rows]
-        return [pr for pr, n in zip(rows, names) if n not in repos and n.split("/")[0] not in owners]
+        return [
+            pr for pr, n in zip(rows, names)
+            if n not in repos and n.split("/")[0] not in owners and key(pr) not in seen
+        ]  # fmt: skip
 
     groups = {
         "agent": frame("frame-agents*.jsonl*"),

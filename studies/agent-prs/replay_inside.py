@@ -33,6 +33,12 @@ HOME = Path.home()
 REPO, VENV = HOME / "repo", HOME / "venv"
 PY = VENV / "bin/python"
 MAX_MB = 1500
+SCRATCH = [Path(x) for x in os.environ.get("STUDY_SCRATCH", "/tmp:/var/tmp:/dev/shm").split(":")]
+PACKAGE_OF = {
+    "yaml": "pyyaml", "PIL": "pillow", "cv2": "opencv-python-headless", "sklearn": "scikit-learn", "bs4": "beautifulsoup4",
+    "dateutil": "python-dateutil", "attr": "attrs", "dotenv": "python-dotenv", "jwt": "pyjwt", "Crypto": "pycryptodome",
+    "serial": "pyserial", "skimage": "scikit-image", "git": "gitpython", "pkg_resources": "setuptools<80",
+}  # fmt: skip
 RUN_HOME, RUN_TMP = Path(f"/tmp/study-home-{HOME.name}"), Path(f"/tmp/study-tmp-{HOME.name}")
 EXTRAS = re.compile(r"^(test|tests|testing|dev|develop|development|ci|all|unittest|pytest)$", re.I)
 REQS = re.compile(r"(^|/)(requirements[\w.-]*|(test|dev)[\w-]*requirements)\.(txt|in)$", re.I)
@@ -58,7 +64,8 @@ def sh(*cmd, timeout=600, env=None, cwd=REPO, watch=False):
         end = time.time() + timeout
         while True:
             try:
-                p.wait(4 if watch else timeout)
+                left = max(0.1, end - time.time())
+                p.wait(min(4, left) if watch else left)
                 break
             except subprocess.TimeoutExpired:
                 big = watch and used_mb() > MAX_MB
@@ -184,6 +191,15 @@ def install(url, base, head, cutoff):
                 each([x for x in lines if x and x[0] not in "#-"], root)
     pip(*PLUGINS)
     git("add", "-u")
+    tried = set()
+    while len(tried) < 15:
+        found = re.findall(r"No module named '([^'.]+)", pytest(tests, "collect", "plain", 90, "--collect-only")["tail"])
+        missing = [m for m in dict.fromkeys(found) if m not in tried]
+        if not missing:
+            break
+        tried.update(missing)
+        for module in missing:
+            pip(PACKAGE_OF.get(module, module))
     return {"stage": "ok", "python": python, "log": "\n".join(log)[-6000:]}
 
 
@@ -210,10 +226,14 @@ def untracked():
     return set(git("ls-files", "-o")[1].splitlines())
 
 
-def tidy(before):
-    """Undo what a test run left in the repository, so that no run can influence the next."""
-    for path in untracked() - before:
-        target = REPO / path
+def around():
+    """What is in the machine's shared temporary folders."""
+    return {path for folder in SCRATCH if folder.is_dir() for path in folder.iterdir()}
+
+
+def tidy(before, outside):
+    """Undo what a test run left behind, so that no run can influence the next."""
+    for target in [REPO / path for path in untracked() - before] + sorted(around() - outside):
         if target.is_dir() and not target.is_symlink():
             shutil.rmtree(target, ignore_errors=True)
         else:
@@ -224,17 +244,17 @@ def tidy(before):
 
 
 def answered(run):
-    """False when pytest was cut off, or died before writing its report: that is not a test result."""
+    """False when pytest ran out of time or was killed: that is not a test result."""
     return run["answered"]
 
 
 def pytest(files, label, mode, seconds=300, *extra):
-    before, started = untracked(), time.time()
+    before, outside, started = untracked(), around(), time.time()
     for folder in (RUN_HOME, RUN_TMP):
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True)
     run = pytest_once(files, label, mode, seconds, *extra)
-    tidy(before)
+    tidy(before, outside)
     return run | {"seconds": round(time.time() - started, 1)}
 
 
@@ -256,8 +276,9 @@ def pytest_once(files, label, mode, seconds, *extra):
         for case in ET.parse(xml).getroot().iter("testcase"):
             bad = case.find("failure") if case.find("failure") is not None else case.find("error")
             state = "passed"
-            if case.find("skipped") is not None:
-                state = "skipped"
+            skip = case.find("skipped")
+            if skip is not None:
+                state = "xfail" if skip.get("type") == "pytest.xfail" else "skipped"
             elif bad is not None:
                 state = "failed" if bad.tag == "failure" else "error"
             message = (bad.get("message") or "")[:300] if bad is not None else ""
@@ -271,7 +292,7 @@ def pytest_once(files, label, mode, seconds, *extra):
             inner = inner[len(stem) :].strip(".") if inner.startswith(stem) else ""
             test = f"{prefix / file}::{inner.replace('.', '::') + '::' if inner else ''}{name}"
             results.setdefault(test, []).append([state, message])
-    return {"exit": code, "answered": xml.exists(), "results": results, "collect_errors": errors, "tail": text[-2500:]}
+    return {"exit": code, "answered": xml.exists() or (isinstance(code, int) and code > 0), "results": results, "collect_errors": errors, "tail": text[-2500:]}
 
 
 def merge(cases):
