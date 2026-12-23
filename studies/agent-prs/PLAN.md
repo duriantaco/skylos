@@ -16,8 +16,8 @@ the tests the pull request added or edited, twice. It then puts every changed fi
 test back to the merge base and runs the same tests twice more.
 
 **Outcomes.** CAUGHT, SURVIVED or UNCLEAR as defined at the top of `analyze.py`. Pull requests
-that add no test function, or whose tests do not pass here even with the fix, are not judged and
-are counted openly.
+that add no test function, that need more than 1.5 GB to build, or whose tests do not pass here
+even with the fix, are not judged and are counted openly.
 
 **Review.** Every survivor is read by hand, by two readers who do not see each other's answer.
 It counts as MISSED only when both agree that the pull request claims to fix behaviour, the test

@@ -13,8 +13,10 @@ import ast
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import xml.etree.ElementTree as ET
@@ -28,21 +30,43 @@ from common import is_py_test, is_test_support
 HOME = Path.home()
 REPO, VENV = HOME / "repo", HOME / "venv"
 PY = VENV / "bin/python"
+MAX_MB = 1500
 EXTRAS = re.compile(r"^(test|tests|testing|dev|develop|development|ci|all|unittest|pytest)$", re.I)
 REQS = re.compile(r"(^|/)(requirements[\w.-]*|(test|dev)[\w-]*requirements)\.(txt|in)$", re.I)
 NOT_REQS = re.compile(r"doc|gpu|cuda|train|lint|deploy|benchmark|example", re.I)
 PLUGINS = ["pytest", "pytest-asyncio", "pytest-mock", "pytest-timeout", "anyio"]
 
 
-def sh(*cmd, timeout=600, env=None, cwd=REPO):
-    try:
-        p = subprocess.run(
-            [str(c) for c in cmd], cwd=cwd, capture_output=True, text=True, timeout=timeout,
-            env={**os.environ, "UV_NO_CONFIG": "1", **(env or {})}, errors="replace",
+class TooBig(Exception):
+    """The project and its packages need more disk than one container may use."""
+
+
+def used_mb():
+    p = subprocess.run(["du", "-sm", str(HOME)], capture_output=True, text=True)
+    return int(p.stdout.split()[0]) if p.stdout else 0
+
+
+def sh(*cmd, timeout=600, env=None, cwd=REPO, watch=False):
+    with tempfile.TemporaryFile("w+", errors="replace") as out:
+        p = subprocess.Popen(
+            [str(c) for c in cmd], cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
+            env={**os.environ, "UV_NO_CONFIG": "1", **(env or {})}, start_new_session=True,
         )  # fmt: skip
-        return p.returncode, p.stdout + p.stderr
-    except subprocess.TimeoutExpired:
-        return "timeout", ""
+        end = time.time() + timeout
+        while True:
+            try:
+                p.wait(4 if watch else timeout)
+                break
+            except subprocess.TimeoutExpired:
+                big = watch and used_mb() > MAX_MB
+                if big or time.time() >= end:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait()
+                    if big:
+                        raise TooBig from None
+                    return "timeout", ""
+        out.seek(0)
+        return p.returncode, out.read()
 
 
 def git(*args):
@@ -127,7 +151,7 @@ def install(url, base, head, cutoff):
             return False
         code, text = sh(
             "uv", "pip", "install", "--python", PY, "--exclude-newer", cutoff, "--torch-backend", "cpu",
-            *args, timeout=300, cwd=cwd,
+            *args, timeout=300, cwd=cwd, watch=True,
         )  # fmt: skip
         log.append(f"$ pip install {' '.join(map(str, args))[:200]} -> {code}\n{text[-400:] if code else ''}")
         return code == 0
@@ -313,6 +337,10 @@ def loads_changed_code(head, reverted, tests, good, mode):
 
 if __name__ == "__main__":
     if sys.argv[1] == "install":
-        print("\nRESULT " + json.dumps(install(*sys.argv[2:6])))
+        try:
+            setup = install(*sys.argv[2:6])
+        except TooBig:
+            setup = {"stage": "too_big"}
+        print("\nRESULT " + json.dumps(setup))
     else:
         print("\nRESULT " + json.dumps(judge(sys.argv[2], sys.argv[3])))

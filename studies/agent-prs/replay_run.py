@@ -50,6 +50,8 @@ def replay(pr, base, python):
         setup = result(docker(*script, "install", url, base, pr["headRefOid"], cutoff, timeout=900))
         if setup.get("stage") == "no_new_tests":
             return {"verdict": "NO_NEW_TESTS"}
+        if setup.get("stage") == "too_big":
+            return {"verdict": "TOO_BIG"}
         if setup.get("stage") != "ok":
             return {"verdict": "NOT_BUILT", "setup": setup}
         docker("network", "disconnect", "bridge", box)
