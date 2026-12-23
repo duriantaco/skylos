@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import difflib
 import logging
+import re
 import shutil
 import subprocess
 import tempfile
@@ -19,6 +20,7 @@ from skylos.constants import (
     SAFETY_VERY_HIGH,
     SUBPROCESS_TIMEOUT,
 )
+from skylos.remediation.safety import review_only_blocker
 
 logger = logging.getLogger(__name__)
 TEXT_ENCODING = "utf-8"
@@ -313,6 +315,23 @@ def _find_import_range(lines: list[str], start_idx: int) -> int:
     return end
 
 
+def _can_remove_python_import(lines: list[str], start: int, end: int) -> bool:
+    """A line patch removes every binding on the line, including other aliases."""
+    try:
+        body = ast.parse("\n".join(lines[start : end + 1]).lstrip()).body
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    if len(body) != 1 or not isinstance(body[0], (ast.Import, ast.ImportFrom)):
+        return False
+    names = body[0].names
+    if len(names) == 1:
+        return names[0].name != "*"
+    # Even a string lookup or an export elsewhere can need one of the names.
+    bindings = {alias.asname or alias.name.partition(".")[0] for alias in names}
+    remaining = "\n".join(lines[:start] + lines[end + 1 :])
+    return bindings.isdisjoint(re.findall(r"\w+", remaining))
+
+
 def _build_name_to_finding(verified_findings: list[dict]) -> dict[str, dict]:
     name_to_finding: dict[str, dict] = {}
     for finding in verified_findings:
@@ -369,7 +388,12 @@ def _resolve_patch_range(
         return _find_decorator_start(lines, start_idx), end_idx
 
     if kind == "import":
-        return start_idx, _find_import_range(lines, start_idx)
+        end_idx = _find_import_range(lines, start_idx)
+        if ext in PYTHON_EXTS and not _can_remove_python_import(
+            lines, start_idx, end_idx
+        ):
+            return None
+        return start_idx, end_idx
 
     if kind == "variable":
         end_idx = start_idx
@@ -403,6 +427,8 @@ def _build_patch_for_finding(
     mode: str,
     min_safety: float,
 ) -> RemovalPatch | None:
+    if review_only_blocker(finding):
+        return None
     safety = _compute_safety_score(finding)
     if safety < min_safety:
         return None

@@ -5,6 +5,12 @@ from pathlib import Path
 PYTHON_SOURCE_SUFFIXES = (".py", ".pyi", ".pyw")
 
 
+def review_only_blocker(finding: dict) -> str | None:
+    if finding.get("review_only"):
+        return "manual review is required before editing this finding"
+    return None
+
+
 def python_rewrite_blocker(
     file_path: str | Path, *, root_path: str | Path | None = None
 ) -> str | None:

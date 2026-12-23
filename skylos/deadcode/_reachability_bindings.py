@@ -58,6 +58,7 @@ class ModuleInfo:
     names: set[str] = field(default_factory=set)
     bindings: Bindings = field(default_factory=dict)
     functions: dict[int, str] = field(default_factory=dict)
+    optional_imports: Bindings = field(default_factory=dict)
 
 
 class BoundNames(ast.NodeVisitor):
@@ -163,6 +164,53 @@ def import_bindings(node: ast.Import | ast.ImportFrom, module: ModuleInfo) -> Bi
     return _from_imports(node, parent)
 
 
+def _module_level_statements(tree: ast.Module) -> Iterable[ast.stmt]:
+    pending: list[ast.AST] = list(tree.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (*FUNCTION_NODES, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.stmt):
+            yield node
+        pending.extend(ast.iter_child_nodes(node))
+
+
+def _none_assigned_names(node: ast.stmt) -> list[str]:
+    if isinstance(node, ast.Assign):
+        targets, value = node.targets, node.value
+    elif isinstance(node, ast.AnnAssign):
+        targets, value = [node.target], node.value
+    else:
+        return []
+    if not (isinstance(value, ast.Constant) and value.value is None):
+        return []
+    return [target.id for target in targets if isinstance(target, ast.Name)]
+
+
+def optional_import_bindings(module: ModuleInfo, counts: Counter[str]) -> Bindings:
+    """Module names that hold one imported object or None, and nothing else.
+
+    ``try: import x as name`` with ``except ImportError: name = None`` leaves
+    exactly those two values. None exposes no project definition, so a lookup
+    on the name can only reach the import.
+    """
+    imported: dict[str, list[Binding | None]] = {}
+    explained: Counter[str] = Counter()
+    for node in _module_level_statements(module.tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for name, binding in import_bindings(node, module).items():
+                imported.setdefault(name, []).append(binding)
+                explained[name] += 1
+        explained.update(_none_assigned_names(node))
+    return {
+        name: bindings[0]
+        for name, bindings in imported.items()
+        if bindings[0] is not None
+        and len(set(bindings)) == 1
+        and explained[name] == counts[name]
+    }
+
+
 def _from_imports(node: ast.ImportFrom, parent: str | None) -> Bindings:
     if parent is None:
         return {alias.asname or alias.name: None for alias in node.names}
@@ -226,3 +274,8 @@ def _stable_imports(
         if counts[namespace_name(class_name, name)] == 1
         and namespace_name(class_name, name) not in parameters
     }
+
+
+def glob_literal(text: str) -> str:
+    """``text`` as an fnmatch pattern that matches only itself."""
+    return text.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")

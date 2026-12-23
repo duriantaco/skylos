@@ -26,6 +26,7 @@ class _EvidenceLimits:
     truncated_strategies: set[str] = field(default_factory=set)
 
 
+MAX_EVIDENCE_LINES_PER_STRATEGY = 256
 UNCLASSIFIED_STRATEGY = "unclassified"
 _ACTIVE_STRATEGY: ContextVar[str] = ContextVar(
     "grep_evidence_strategy", default=UNCLASSIFIED_STRATEGY

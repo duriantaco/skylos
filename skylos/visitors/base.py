@@ -1270,6 +1270,7 @@ class Visitor(ast.NodeVisitor):
         self._used_attr_names = set()
         self._used_attr_names_with_context = set()
         self._attr_receivers = set()
+        self._attribute_writes: set[str] = set()
         self._module_object_refs = set()
         self._star_import_sources = set()
         self._module_name_strings = set()
@@ -3764,6 +3765,8 @@ class Visitor(ast.NodeVisitor):
             if not attr_name:
                 attr_name = extract_constant_string(node.args[1])
 
+            if node.func.id in {"setattr", "delattr"}:
+                self._attribute_writes.add(attr_name or "*")
             if attr_name:
                 self.add_ref(attr_name)
 
@@ -4771,6 +4774,7 @@ class Visitor(ast.NodeVisitor):
         self.generic_visit(node)
 
         if not isinstance(node.ctx, ast.Load):
+            self._attribute_writes.add(node.attr)
             return
 
         self._used_attr_names.add(node.attr)

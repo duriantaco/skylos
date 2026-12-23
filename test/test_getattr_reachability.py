@@ -349,3 +349,148 @@ def test_reassigned_attribute_name_is_conservative(tmp_path):
     )
     assert "dispatch.Dispatcher.do_refund" not in unused
     assert "dispatch.Dispatcher.other_method" not in unused
+
+
+_OPERATIONS = """
+    LIMIT = 3
+    def archive(record):
+        return record
+    def restore(record):
+        return record
+"""
+
+
+@pytest.mark.parametrize("grep_verify", [False, True])
+def test_literal_module_lookup_reads_only_the_named_attribute(tmp_path, grep_verify):
+    _, unused = _scan(
+        tmp_path,
+        {
+            "operations.py": _OPERATIONS,
+            "main.py": """
+                import operations as ops
+                def run(record):
+                    limit = getattr(ops, "LIMIT", 0)
+                    return getattr(ops, "archive")(record) if limit else None
+                print(run("a"))
+            """,
+        },
+        grep_verify,
+    )
+    assert "operations.archive" not in unused
+    assert "operations.restore" in unused
+
+
+def test_literal_module_lookup_keeps_methods_of_the_returned_class(tmp_path):
+    _, unused = _scan(
+        tmp_path,
+        {
+            "operations.py": """
+                class Archive:
+                    def store(self):
+                        return 1
+                def restore():
+                    return 2
+            """,
+            "main.py": """
+                import operations
+                archive = getattr(operations, "Archive")()
+                print(getattr(archive, input())())
+            """,
+        },
+    )
+    assert "operations.Archive.store" not in unused
+    assert "operations.restore" in unused
+
+
+def test_literal_module_lookup_follows_star_exports(tmp_path):
+    _, unused = _scan(
+        tmp_path,
+        {
+            "implementation.py": "def archive():\n    return 1\n",
+            "facade.py": "from implementation import *\n",
+            "main.py": 'import facade\nprint(getattr(facade, "archive")())\n',
+        },
+    )
+    assert "implementation.archive" not in unused
+
+
+_LOOKUP = """
+    def find(name):
+        return getattr(ops, name, None) if ops else None
+    print(find({name})("a"))
+"""
+
+
+@pytest.mark.parametrize("name", ['"archive"', "input()"])
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "try:\n    import operations as ops\nexcept ImportError:\n    ops = None\n",
+        "ops = None\ntry:\n    import operations as ops\nexcept ImportError:\n    pass\n",
+        "try:\n    from plugins import operations as ops\nexcept ImportError:\n    ops = None\n",
+    ],
+)
+def test_optional_import_keeps_names_looked_up_on_it(tmp_path, binding, name):
+    package = "plugins/" if "plugins" in binding else ""
+    files = {
+        f"{package}operations.py": _OPERATIONS,
+        "billing.py": "def legacy_invoice(amount):\n    return amount\n",
+        "main.py": binding + textwrap.dedent(_LOOKUP).format(name=name),
+    }
+    if package:
+        (tmp_path / "plugins").mkdir()
+        files["plugins/__init__.py"] = ""
+    _, unused = _scan(tmp_path, files)
+    found = {key.rpartition(".")[2] for key in unused if "operations" in key}
+    assert found == (set() if name == "input()" else {"restore"})
+    assert "billing.legacy_invoice" in unused
+
+
+@pytest.mark.parametrize(
+    ("method", "base", "reported"),
+    [
+        ("_eligible", "", True),
+        ("eligible", "", False),
+        ("_eligible", "(external.Router)", False),
+    ],
+)
+def test_tool_setting_for_a_file_does_not_call_its_private_methods(
+    tmp_path, method, base, reported
+):
+    _, unused = _scan(
+        tmp_path,
+        {
+            "pyproject.toml": '[tool.mypy]\nfiles = ["router.py"]\n',
+            "router.py": f"""
+                import external
+                class Router{base}:
+                    def route(self, task):
+                        return task
+                    def {method}(self, task):
+                        return bool(task)
+                print(Router().route(external.task))
+            """,
+        },
+        grep_verify=True,
+    )
+    assert (f"router.Router.{method}" in unused) is reported
+
+
+@pytest.mark.parametrize("hook", ["_eligible", "_unrelated"])
+def test_setting_that_names_a_private_method_keeps_it(tmp_path, hook):
+    _, unused = _scan(
+        tmp_path,
+        {
+            "hooks.yaml": f"files: [router.py]\nhooks: [router.Router.{hook}]\n",
+            "router.py": """
+                class Router:
+                    def route(self, task):
+                        return task
+                    def _eligible(self, task):
+                        return bool(task)
+                print(Router().route(1))
+            """,
+        },
+        grep_verify=True,
+    )
+    assert ("router.Router._eligible" in unused) is (hook != "_eligible")

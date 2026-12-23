@@ -14,6 +14,8 @@ import textwrap
 from pathlib import Path
 from unittest.mock import Mock
 
+import pytest
+
 from skylos.analysis.external_bases import (
     ExternalClassIndex,
     external_bases_statically_closed,
@@ -141,6 +143,66 @@ def test_real_imports_and_module_access_still_keep_module_symbols_alive(tmp_path
     )
 
     result = _scan(tmp_path, conf=60, grep_verify=True)
+    assert not _unused_pairs(result, "unused_functions")
+    assert not _unused_pairs(result, "unused_classes")
+
+
+_JOB = """
+def build():
+    return 1
+
+
+def forgotten():
+    return 2
+
+
+class Leftover:
+    def run(self):
+        return 3
+
+
+if __name__ == "__main__":
+    print(build())
+"""
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python tools/job.py",
+        "python3 -u ./tools/job.py --fast",
+        ".venv/bin/python3.12 tools/job.py",
+        "uv run tools/job.py",
+        "uv run python tools/job.py",
+    ],
+)
+def test_running_a_file_does_not_keep_its_unused_functions(tmp_path, command):
+    _write(tmp_path, "tools/job.py", _JOB)
+    _write(
+        tmp_path,
+        ".github/workflows/ci.yml",
+        f"jobs:\n  a:\n    steps:\n      - run: {command}\n",
+    )
+    result = _scan(tmp_path)
+    assert _unused_pairs(result, "unused_functions") == {("job.py", "forgotten")}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "run: python tools/job.py forgotten Leftover",
+        "run: python -m compileall tools/job.py",
+        "run: python -c 'import runpy' tools/job.py",
+        "run: locust -f tools/job.py",
+        "run: python tools/job.py.bak && loader tools/job.py",
+        "hooks: [tools/job.py]",
+        "entrypoint: tools/job.py",
+    ],
+)
+def test_other_mentions_of_a_file_still_keep_its_functions(tmp_path, line):
+    _write(tmp_path, "tools/job.py", _JOB)
+    _write(tmp_path, "pipeline.yaml", line + "\n")
+    result = _scan(tmp_path)
     assert not _unused_pairs(result, "unused_functions")
     assert not _unused_pairs(result, "unused_classes")
 
@@ -1310,3 +1372,31 @@ def test_same_file_getattr_does_not_leak_other_module_bare_reads_to_module_var(
     unused = _unused_pairs(result, "unused_variables")
     assert ("a.py", "LOGGER") in unused
     assert ("b.py", "LOGGER") not in unused
+
+
+@pytest.mark.parametrize(
+    ("use", "reported"), [("kind(1).q(2)", False), ("kind(1).total", True)]
+)
+def test_one_letter_method_call_counts_as_use(tmp_path, use, reported):
+    (tmp_path / "curves.py").write_text(
+        "class Base:\n"
+        "    def __init__(self, total):\n"
+        "        self.total = total\n"
+        "class Left(Base):\n"
+        "    def q(self, p):\n"
+        "        return p + self.total\n"
+        "class Right(Base):\n"
+        "    def q(self, p):\n"
+        "        return p - self.total\n"
+        "def fit():\n"
+        "    results = []\n"
+        "    for kind in (Left, Right):\n"
+        f"        results.append({use})\n"
+        "    return results\n"
+        "print(fit())\n",
+        encoding="utf-8",
+    )
+    result = json.loads(analyze(str(tmp_path), grep_verify=True))
+    unused = {item["name"] for item in result["unused_functions"]}
+    assert ({"Left.q", "Right.q"} <= unused) is reported
+    assert reported or not unused

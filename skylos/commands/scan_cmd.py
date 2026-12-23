@@ -100,12 +100,15 @@ def _ai_review_closing_line(result: dict) -> str | None:
 
 
 def _rewritable_dead_code(items, project_root):
-    from skylos.remediation.safety import python_rewrite_blocker
+    from skylos.remediation.safety import python_rewrite_blocker, review_only_blocker
 
     rewritable = []
     blocked = []
     blockers = {}
     for item in items or []:
+        if reason := review_only_blocker(item):
+            blocked.append((item, reason))
+            continue
         file_key = str(item.get("file") or "")
         if file_key not in blockers:
             blockers[file_key] = python_rewrite_blocker(

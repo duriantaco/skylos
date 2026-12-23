@@ -463,3 +463,23 @@ def test_source_owned_starlette_lookalike_does_not_prove_dispatch_execution(
         },
     )
     assert "framework_root" not in definitions["app.dispatch"].heuristic_refs
+
+
+@pytest.mark.parametrize("hook", ["middleware", "exception_handler", "on_event"])
+def test_hook_named_decorator_without_parentheses_is_analysed(tmp_path, hook):
+    result, _ = _scan(
+        tmp_path,
+        {
+            "app.py": "class Hub:\n"
+            f"    def {hook}(self, function):\n"
+            "        self.last = function\n"
+            "        return function\n"
+            "hub = Hub()\n"
+            f"@hub.{hook}\n"
+            "def guard(request):\n    return request\n"
+            "def forgotten():\n    return 1\n"
+            "print(hub.last(1))\n"
+        },
+        conf=60,
+    )
+    assert _unused(result) == {"app.forgotten"}

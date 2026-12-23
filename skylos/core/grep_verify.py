@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from skylos.core.grep_search_state import (
+    MAX_EVIDENCE_LINES_PER_STRATEGY,
     GrepSearchResults,
     UNCLASSIFIED_STRATEGY,
     track_grep_evidence_limits,
@@ -153,10 +154,9 @@ class _PendingBatchFinding:
     requests: tuple[GrepRequest, ...]
 
 
-_GREP_VERIFY_CACHE_VERSION = "v16"
+_GREP_VERIFY_CACHE_VERSION = "v18"
 _GREP_FINDING_BATCH_SIZE = 32
 _GREP_CACHE_MAX_STRATEGIES = 64
-_GREP_CACHE_MAX_LINES_PER_STRATEGY = 256
 _GREP_CACHE_MAX_EVIDENCE_CHARS = 1_000_000
 
 
@@ -253,6 +253,19 @@ def _cache_search_scope(finding_file: str) -> str:
     return "file_local" if _is_file_local_ts_js_file(finding_file) else "repo"
 
 
+_CACHED_FACTS = (
+    "attribute_reads_resolved",
+    "module_scoped_name",
+    "private_method_stays_in_project",
+    "closed_module_function",
+)
+
+
+def _cached_facts_suffix(finding: dict) -> str:
+    facts = (fact for fact in _CACHED_FACTS if finding.get(fact))
+    return "".join(f":{fact.replace('_', '-')}" for fact in facts)
+
+
 def _cache_key(cache: Any, group_name: str, finding: dict) -> str | None:
     if cache is None or not group_name:
         return None
@@ -280,11 +293,7 @@ def _cache_key(cache: Any, group_name: str, finding: dict) -> str | None:
         f"file:{_json.dumps(file_key)}:line:{line_num}:scope:{search_scope}:"
         f"repo:{repository_fingerprint}"
     )
-    if finding.get("attribute_reads_resolved"):
-        key += ":attribute-reads-resolved"
-    if finding.get("module_scoped_name"):
-        key += ":module-scoped-name"
-    return key
+    return key + _cached_facts_suffix(finding)
 
 
 def _load_cached_group_results(
@@ -330,7 +339,7 @@ def _normalize_cached_group_results(
         if (
             not isinstance(strategy, str)
             or not isinstance(lines, list)
-            or len(lines) > _GREP_CACHE_MAX_LINES_PER_STRATEGY
+            or len(lines) > MAX_EVIDENCE_LINES_PER_STRATEGY
             or not all(isinstance(line, str) for line in lines)
         ):
             logger.debug("Ignoring invalid grep verification cache strategy")

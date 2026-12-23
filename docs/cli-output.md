@@ -205,6 +205,28 @@ constants carry the same `dead_code_*` fields: an import records
 (`module_declares_all`); a parameter records its `owner`. These fields explain
 a finding; they never decide whether it is reported.
 
+In a full Python scan, Skylos can follow an import when only unused code
+reads it. Review the caller, the import, and the original definition together.
+Removing the definition alone can break the import even if the caller never
+runs. A decorator, an import-time call, or an unresolved runtime lookup can
+prevent Skylos from following the import.
+
+A project can also use a function through one import while a separate
+import of the same function has only dead readers. Skylos can report the
+unused binding when an earlier import in that module already loads the
+provider. Keep the original function and the other imports.
+
+In JSON, `dead_code_dependencies` links a finding to the related locations
+by `type`, `full_name`, `file`, and `line`. Links can point in both directions
+between an import and its definition. A finding with `review_only: true`
+requires manual review. Skylos excludes it from individual cleanup edits.
+An example that imports helpers from another example makes that second
+module part of the project. Skylos checks its ordinary top-level functions
+for unused code and marks those findings for manual review. Standalone
+examples keep their existing protection.
+Python functions, methods, classes, and variables with another recorded caller also
+require manual review before removal, even if that caller appears unused.
+
 Each reported candidate's confidence is capped by its weakest evidence, so
 findings can be sorted and the top trusted first. The finding lists the
 factor (`Confidence: 60% (default export ...)`) and JSON carries it in

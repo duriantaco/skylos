@@ -18,6 +18,8 @@ from skylos.deadcode._reachability_bindings import (
     ModuleInfo,
     namespace_name,
 )
+from skylos.deadcode._reachability_call_names import CallerNames
+from skylos.deadcode._reachability_doors import RunTimeDoors
 from skylos.deadcode._reachability_receivers import (
     CLASS_BINDING,
     INSTANCE_BINDING,
@@ -64,6 +66,18 @@ class SourceIndex:
     local_functions: dict[str, Bindings] = field(
         default_factory=lambda: defaultdict(dict)
     )
+    _caller_names: CallerNames | None = None
+    _run_time_doors: RunTimeDoors | None = None
+
+    def caller_names(self) -> CallerNames:
+        if self._caller_names is None:
+            self._caller_names = CallerNames(self)
+        return self._caller_names
+
+    def run_time_doors(self) -> RunTimeDoors:
+        if self._run_time_doors is None:
+            self._run_time_doors = RunTimeDoors(self)
+        return self._run_time_doors
 
     def subclass_methods(self, class_key: str, attr_name: str) -> set[str]:
         subclasses = self.class_subclasses.get(class_key)

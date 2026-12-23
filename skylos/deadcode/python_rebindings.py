@@ -5,11 +5,13 @@ from __future__ import annotations
 import ast
 import re
 import sys
+from itertools import pairwise
 from pathlib import Path
 
 from skylos.analysis.ast_cache import MODE_STRICT, load_python_module
 from skylos.analysis.python_imports import _initialization_nodes
 from skylos.deadcode._reachability_bindings import bound_names
+from skylos.deadcode.python_proofs import qualified_name, scope_bindings
 from skylos.deadcode.web_framework_ast import _main_guard
 from skylos.visitors.base import _IMPORT_EFFECT_STDLIB_MODULES, Definition
 
@@ -37,11 +39,37 @@ def _stdlib_import(stmt, project_modules):
     )
 
 
-def _header_reads(stmt, typing_names, primitives):
+def _literal_parametrization(stmt, bindings):
+    # pytest marks the function for later collection. An unknown decorator
+    # or a computed parameter value can instead capture the earlier binding.
+    if len(stmt.decorator_list) != 1:
+        return False
+    call = stmt.decorator_list[0]
+    return (
+        isinstance(call, ast.Call)
+        and len(call.args) == 2
+        and not call.keywords
+        and qualified_name(call.func, bindings) == "pytest.mark.parametrize"
+        and all(
+            isinstance(n, (ast.Constant, ast.List, ast.Tuple, ast.Load))
+            for arg in call.args
+            for n in ast.walk(arg)
+        )
+    )
+
+
+def _header_reads(stmt, typing_names, primitives, bindings):
     """Return explicit header reads or None when initialization can call out."""
-    if stmt.decorator_list or getattr(stmt, "type_params", ()):
+    if getattr(stmt, "type_params", ()) or (
+        stmt.decorator_list and not _literal_parametrization(stmt, bindings)
+    ):
         return None
-    reads = set()
+    reads = {
+        n.id
+        for dec in stmt.decorator_list
+        for n in ast.walk(dec)
+        if isinstance(n, ast.Name)
+    }
     for expr in (stmt.args, stmt.returns):
         if expr is None:
             continue
@@ -76,6 +104,13 @@ def _initialization_reads(body, project_modules):
     # Even typing subscriptions can call a user-defined argument's __hash__.
     primitives = {"bool", "bytes", "float", "int", "str"}
     typing_names = set()
+    imports = (
+        scope_bindings(body)
+        if any(isinstance(s, _FUNCTIONS) and s.decorator_list for s in body)
+        else {}
+    )
+    if "*" in imports or "pytest" in project_modules:
+        imports = {}
     for stmt in body:
         if _stdlib_import(stmt, project_modules):
             alias = stmt.names[0]
@@ -86,7 +121,7 @@ def _initialization_reads(body, project_modules):
                 typing_names.add(local)
             yield set()
         elif isinstance(stmt, _FUNCTIONS):
-            reads = _header_reads(stmt, typing_names, primitives)
+            reads = _header_reads(stmt, typing_names, primitives, imports)
             yield reads
             if reads is None:
                 primitives.clear()
@@ -107,12 +142,14 @@ def _matches(definition, first, last):
             isinstance(first, _FUNCTIONS)
             and isinstance(last, _FUNCTIONS)
             and first.name == last.name == definition.simple_name
-            and not first.decorator_list
             and not getattr(first, "type_params", ())
         )
     return (
         isinstance(first, _IMPORTS)
         and isinstance(last, _IMPORTS)
+        and len(first.names) == 1
+        and (first.names[0].asname or first.names[0].name.partition(".")[0])
+        == definition.binding_name
         and ast.dump(first) == ast.dump(last)
     )
 
@@ -197,11 +234,14 @@ def split_repeated_bindings(definitions, path, project_modules):
         if d.type in {"import", "function"}
         and not d.import_scope
         and not d.conditional_import
-        and len(d.suppression_lines) == 2
+        and len(d.suppression_lines) >= 2
     ]
     if not candidates:
         return []
-    _, tree = load_python_module(Path(path), MODE_STRICT)
+    try:
+        _, tree = load_python_module(Path(path), MODE_STRICT)
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return []
     if tree is None:
         return []
     positions = {}
@@ -214,29 +254,38 @@ def split_repeated_bindings(definitions, path, project_modules):
 
     unused = []
     for d in candidates:
-        first, last = sorted(d.suppression_lines)
-        start, end = positions.get(first), positions.get(last)
-        if start is None or first != d.line:
+        lines = sorted(d.suppression_lines)
+        if lines[0] != d.line or positions.get(d.line) is None:
             continue
-        if end is None:
-            extra = _unread_script_import(tree, d, tree.body[start], project_modules)
+        if len(lines) == 2 and positions.get(lines[-1]) is None:
+            extra = _unread_script_import(
+                tree, d, tree.body[positions[d.line]], project_modules
+            )
             if extra is not None:
                 unused.append(extra)
             continue
-        if not _matches(d, tree.body[start], tree.body[end]):
+        # Multiline imports also record their delimiters for suppressions.
+        # Split only whole, unambiguous module statements.
+        if any(positions.get(line) is None for line in lines):
             continue
-        name = d.binding_name if d.type == "import" else d.simple_name
-        if d.type == "import" and reads[start] is None:
+        statements = [tree.body[positions[line]] for line in lines]
+        if not all(_matches(d, a, b) for a, b in pairwise(statements)):
             continue
-        if any(row is None or name in row for row in reads[start + 1 : end + 1]):
-            continue
-        old = Definition(d.name, d.type, d.filename, first, node=tree.body[start])
-        old.binding_name = name
-        old.python_rebound_at = last
-        old.why_unused.append(
-            f"Replaced on line {last} before the binding can be read."
-        )
-        unused.append(old)
-        d.line = last
-        d.suppression_lines = {last}
+        for first, last in pairwise(lines):
+            start, end = positions[first], positions[last]
+            stmt = tree.body[start]
+            name = d.binding_name if d.type == "import" else d.simple_name
+            if reads[start] is None and (d.type == "import" or stmt.decorator_list):
+                continue
+            if any(row is None or name in row for row in reads[start + 1 : end + 1]):
+                continue
+            old = Definition(d.name, d.type, d.filename, first, node=stmt)
+            old.binding_name = name
+            old.python_rebound_at = last
+            old.why_unused.append(
+                f"Replaced on line {last} before the binding can be read."
+            )
+            unused.append(old)
+            d.suppression_lines.discard(first)
+            d.line = lines[-1]
     return unused

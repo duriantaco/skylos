@@ -13,6 +13,7 @@ from rich.table import Table
 
 from skylos.analysis.errors import analysis_result_incomplete
 from skylos.core.safe_cache_io import write_text_no_symlink
+from skylos.remediation.safety import review_only_blocker
 
 
 UploadAgentRun = Callable[..., None]
@@ -189,6 +190,10 @@ def run_agent_verify_command(
         static_result.get("definitions", {}),
         protected_definitions,
         project_root,
+    )
+    # A rediscovered definition can arrive without the original finding's flags.
+    protected_definitions.update(
+        _finding_keys([f for f in all_findings if review_only_blocker(f)], project_root)
     )
 
     if not all_findings:

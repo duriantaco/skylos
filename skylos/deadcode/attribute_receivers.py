@@ -32,6 +32,7 @@ _SETTINGS_READERS = ("django.conf.settings",)
 @dataclass
 class ReceiverFacts:
     receivers: dict = field(default_factory=lambda: defaultdict(set))
+    attribute_writes: set = field(default_factory=set)
     module_objects: set = field(default_factory=set)
     star_sources: dict = field(default_factory=lambda: defaultdict(set))
     module_strings: set = field(default_factory=set)
@@ -44,6 +45,7 @@ class ReceiverFacts:
             return
         for attr, kind, target in payload.get("receivers", ()):
             self.receivers[attr].add((kind, target))
+        self.attribute_writes.update(payload.get("attribute_writes", ()))
         self.module_objects.update(payload.get("module_objects", ()))
         if module:
             self.star_sources[module].update(payload.get("star_sources", ()))
@@ -172,12 +174,35 @@ class AttributeReceiverEvidence:
             return False
         if not _is_python(definition):
             return False
+        if definition.name in self.facts.nested_classes:
+            return False
         if Path(str(definition.filename)).name == "conftest.py":
             return False
         owner = definition.name.rsplit(".", 1)[0]
         if self.module_by_file.get(str(definition.filename)) != owner:
             return False
         return owner not in self._star_imported_modules()
+
+    def private_method_stays_in_project(self, definition):
+        """True when only project code can spell this ``_private`` method.
+
+        A tool that imports the defining file can look up public hooks or call
+        methods through a base class it owns. A single project-only class
+        family has no such base, so ``_name`` needs a caller that names it.
+        """
+        name = definition.simple_name
+        if (
+            definition.type != "method"
+            or "." not in definition.name
+            or not name.startswith("_")
+            or name.endswith("__")
+            or not _is_python(definition)
+        ):
+            return False
+        owner = definition.name.rsplit(".", 1)[0]
+        return owner in self._classes and all(
+            self._is_closed(member) for member in self._family(owner)
+        )
 
     def _star_imported_modules(self):
         cache = self._memo["star_imported"]
@@ -197,6 +222,8 @@ class AttributeReceiverEvidence:
             or not _is_python(definition)
         ):
             return False
+        if definition.name in self.facts.nested_classes:
+            return False
         owner, attr = definition.name.rsplit(".", 1)
         accesses = self.facts.receivers.get(attr)
         if not accesses:
@@ -206,7 +233,8 @@ class AttributeReceiverEvidence:
             # A callback can receive a project module from outside the scan.
             # Keep uncertain reads even when the module has no local imports.
             return module_member and not any(
-                self._reaches_module_member(kind, target) for kind, target in accesses
+                self._reaches_module_member(owner, attr, kind, target)
+                for kind, target in accesses
             )
         reach = self._variable_reach_checker(owner, module_member)
         if reach is None:
@@ -220,7 +248,7 @@ class AttributeReceiverEvidence:
             return self._reaches_class_variable
         return None
 
-    def _reaches_module_member(self, kind, target):
+    def _reaches_module_member(self, owner, attr, kind, target):
         if kind == "literal":
             return False
         if kind == "self":
@@ -228,6 +256,24 @@ class AttributeReceiverEvidence:
         if kind == "name":
             if target.startswith(_SETTINGS_READERS):
                 return True
+            module = self._module_named(target)
+            if module is not None:
+                # Resolve the actual declaration in the other module. A
+                # bare spelling, star re-export or unknown receiver cannot
+                # establish that two equal names denote distinct objects.
+                other = self.defs.get(f"{module}.{attr}")
+                return (
+                    module == owner
+                    or self.facts.dynamic
+                    or module in self._dynamic_modules
+                    or not self.facts.attribute_writes.isdisjoint(
+                        ("*", attr, *target.split("."))
+                    )
+                    or owner in self._star_closure(module)
+                    or getattr(other, "type", None) not in {"function", "class"}
+                    or other.name in self.facts.nested_classes
+                    or self.module_by_file.get(str(other.filename)) != module
+                )
             if target in self._classes:
                 return False
             if self.is_external_module(target):

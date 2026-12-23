@@ -23,6 +23,7 @@ from uuid import uuid4
 from skylos.analysis.errors import analysis_result_incomplete
 from skylos.cleanup_identity import source_anchor_digest, source_anchor_from_text
 from skylos.core.safe_cache_io import UTF8_BOM, strip_utf8_bom
+from skylos.remediation.safety import review_only_blocker
 from skylos.reporting.finding_types import get_finding_type, iter_result_findings
 from skylos.reporting.rollups import FINDING_SECTIONS
 
@@ -323,6 +324,8 @@ def plan_cleanup_edit(task: dict[str, Any], root: str | Path) -> dict[str, Any]:
         raise ValueError(
             "task finding is absent or ambiguous in the originating report"
         )
+    if reason := review_only_blocker(matched[0]) or review_only_blocker(_finding(task)):
+        raise ValueError(reason)
     typescript_proof = None
     if relative.suffix in {".ts", ".tsx"}:
         if rule != "SKY-U002":
