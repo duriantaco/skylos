@@ -383,9 +383,9 @@ class CheckContext:
             path
             for item in self.comparison.changed
             for path in (item.path, item.base_path)
-            if path
+            if path and is_go_test_file(path)
         }
-        if not any(is_go_test_file(path) for path in changed):
+        if not changed:
             return GoTests()
         base_paths, head_paths, removed_head_paths = self._repository_paths()
         head_files = sorted(
@@ -394,7 +394,7 @@ class CheckContext:
         base_files = sorted(p for p in base_paths if is_go_test_file(p))
         if max(len(base_files), len(head_files)) > _MAX_GO_TEST_FILES:
             logger.debug("Go test inventory skipped: over %d files", _MAX_GO_TEST_FILES)
-            return GoTests()
+            return GoTests(over_limit=tuple(sorted(changed)))
         # Only a changed file can lose a case, so only there they are read.
         head_inv = {
             path: _go_file(path, self.comparison.head_text(path), path in changed)
@@ -454,6 +454,16 @@ class GoTests:
     read: frozenset[str] = frozenset()
     # Go test files that could not be read or parsed: left out on both sides.
     unparsed: tuple[str, ...] = ()
+    over_limit: tuple[str, ...] = ()
+
+    def skip_reason(self, limit: int) -> str:
+        if self.over_limit:
+            return f"Go tests were not compared because the inventory exceeds {limit:,} files"
+        if self.unparsed:
+            return (
+                f"Could not read or parse {len(self.unparsed)} changed Go test file(s)"
+            )
+        return "Some Go test files were outside the test inventory"
 
 
 def _status(findings: list[Finding]) -> str:
@@ -761,25 +771,27 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
         )
     else:
         summary = f"No tests deleted, skipped or loosened ({len(base_tests)} compared)"
-    # Rust, Java...: no inventory, so their test changes went unchecked.
     extra: dict[str, str | int | float | bool] = {}
     unchecked = uninventoried_test_changes(comparison, inventoried=go.read)
-    if unchecked and blocking:
-        findings.append(
-            Finding(
-                RULE_DELETED_TEST,
-                sorted(path for paths in unchecked.values() for path in paths)[0],
-                None,
-                f"(advice) {not_checked_line(list(unchecked))}",
-                blocking=False,
+    # Even newly added Go tests can be missing from the inventory.
+    if omitted := go.unparsed or go.over_limit:
+        unchecked.setdefault("Go", list(omitted))
+    if unchecked:
+        reason = not_checked_line(list(unchecked), go.skip_reason(_MAX_GO_TEST_FILES))
+        if blocking:
+            findings.append(
+                Finding(
+                    RULE_DELETED_TEST,
+                    min(path for paths in unchecked.values() for path in paths),
+                    None,
+                    f"(advice) {reason}",
+                    blocking=False,
+                )
             )
-        )
-    elif unchecked:
-        # Not a pass: what Skylos cannot read was not checked. It does not
-        # block on its own (see engine.optional_skip).
-        status = "skipped"
-        summary = not_checked_line(list(unchecked))
-        extra["not_checked_languages"] = ", ".join(sorted(unchecked))
+        else:
+            status = "skipped"
+            summary = reason
+            extra["not_checked_languages"] = ", ".join(sorted(unchecked))
     return CheckResult(
         id="test_tampering",
         rule=next((f.rule for f in findings if f.blocking), RULE_DELETED_TEST),
@@ -1778,6 +1790,36 @@ def _check_changed_lines(ctx: CheckContext) -> CheckResult:
 # ---------------------------------------------------------------------------
 
 
+def _special_case_status(
+    outcome, findings: list[Finding], blocking: int
+) -> tuple[str, str, dict]:
+    status = _status(findings)
+    extra: dict[str, str | int | float | bool] = {}
+    if blocking:
+        summary = f"{blocking} place(s) in the code special-case the tests"
+    elif not outcome.files:
+        summary = "No added production lines to check"
+    elif outcome.unsupported:
+        summary = f"No test special-casing found in {outcome.files} checked file(s)"
+    else:
+        summary = (
+            f"No code special-cases the tests ({outcome.files} changed file(s) read)"
+        )
+    if outcome.unsupported:
+        languages = ", ".join(sorted(outcome.unsupported))
+        count = sum(outcome.unsupported.values())
+        files = "file" if count == 1 else "files"
+        extra = {"unsupported_files": count, "not_checked_languages": languages}
+        if not outcome.files and not findings:
+            status = "skipped"
+            summary = (
+                f"This check does not support {languages} ({count} changed {files})"
+            )
+        else:
+            summary += f". Skipped {count} unsupported {files} ({languages})"
+    return status, summary, extra
+
+
 def check_test_special_casing(ctx: CheckContext) -> CheckResult:
     from skylos.done.special_cases import (
         RULE_HARDCODED,
@@ -1792,15 +1834,11 @@ def check_test_special_casing(ctx: CheckContext) -> CheckResult:
         for rule, file, line, message, blocking in outcome.findings
     ]
     blocking = [f for f in findings if f.blocking]
-    summary = (
-        f"{len(blocking)} place(s) in the code special-case the tests"
-        if blocking
-        else f"No code special-cases the tests ({outcome.files} changed file(s) read)"
-    )
+    status, summary, extra = _special_case_status(outcome, findings, len(blocking))
     return CheckResult(
         id="test_special_casing",
         rule=next((f.rule for f in blocking), RULE_HARDCODED),
-        status=_status(findings),
+        status=status,
         summary=summary,
         evidence={
             "files_read": outcome.files,
@@ -1810,6 +1848,7 @@ def check_test_special_casing(ctx: CheckContext) -> CheckResult:
             "advice": len(findings) - len(blocking),
             "unparsed_files": len(outcome.unparsed),
             "summary": summary[:120],
+            **extra,
         },
         findings=findings,
     )

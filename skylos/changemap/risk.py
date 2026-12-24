@@ -83,6 +83,8 @@ def is_security_decorator(name: str) -> bool:
 
 
 def is_test_file(path: str) -> bool:
+    if path.endswith(".go"):
+        return path.endswith("_test.go")
     name = Path(path).name
     return is_test_path(path) or name.startswith("test_") or name == "conftest.py"
 
@@ -166,7 +168,11 @@ def _signature_reason(entry: dict) -> tuple[int, list[str]]:
     if change == "breaking":
         if stale:
             return 4, [f"breaking signature change, {stale} caller(s) not in this change"]
+        if entry["file"].endswith(".go"):
+            return 1, ["argument count changed"]
         return 1, ["incompatible signature change, but no caller outside this change breaks"]
+    if entry["file"].endswith(".go"):
+        return 1, ["signature changed (argument count compatible, types not checked)"]
     if stale and entry["new_optional_params"]:
         names = ", ".join(entry["new_optional_params"])
         return 2, [f"new optional parameter {names}; {stale} caller(s) not in this change use the default"]

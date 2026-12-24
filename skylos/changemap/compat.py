@@ -93,7 +93,7 @@ def _ts_breaks(graph: HeadGraph, caller: dict, after: Symbol) -> bool:
     if parsed is None:
         return False
     target = after.full_name
-    if after.kind == KIND_METHOD and after.qual.endswith(".constructor"):
+    if parsed.language == "ts" and after.kind == KIND_METHOD and after.qual.endswith(".constructor"):
         target = after.full_name.rsplit(".", 1)[0]
     shapes = parsed.call_shapes.get(caller["name"], {})
     found = [s for alias in graph._aliases(target) for s in shapes.get(alias, [])]

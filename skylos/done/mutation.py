@@ -593,7 +593,7 @@ def check_changed_lines(ctx: CheckContext) -> CheckResult:
             "The tests must run and pass before Skylos checks them against changed lines"
         )
     if not run.pytest:
-        return skipped("Needs pytest: other test commands cannot be traced yet")
+        return _non_pytest_coverage(run, skipped)
     targets = ctx.change_targets()
     if not targets:
         summary = "No changed lines in non-test Python code to check"
@@ -756,6 +756,16 @@ def check_changed_lines(ctx: CheckContext) -> CheckResult:
     )
     result.unverified = sorted(set(tally.unverified))
     return result
+
+
+def _non_pytest_coverage(run, skipped) -> CheckResult:
+    from skylos.done.go_coverage import coverage_check
+
+    if run.status != "pass":
+        return skipped("The test run did not finish successfully")
+    if run.go_coverage is None:
+        return skipped("Changed lines need pytest or a supported Go test command")
+    return coverage_check(run.go_coverage)
 
 
 def _parses(source: str) -> bool:

@@ -827,6 +827,46 @@ def test_uncommitted_edits_count(tmp_path):
     assert result.status == "fail"
 
 
+def test_unsupported_production_code_is_an_optional_skip(tmp_path):
+    root = _repo(
+        tmp_path,
+        {"app.py": "x = 1\ny = 2\n"},
+        {
+            "app.py": "x = 1\n",
+            "app.go": "package app\n",
+            "app_test.go": "package app\n",
+            "README.md": "App\n",
+        },
+    )
+    result = run(root, base_ref="main", run_tests=False)
+    check = next(c for c in result.checks if c.result.id == "test_special_casing")
+    assert check.mode == "block" and not check.blocking
+    assert check.result.status == "skipped"
+    assert check.result.evidence["files_read"] == 0
+    assert check.result.evidence["unsupported_files"] == 1
+    assert check.result.evidence["not_checked_languages"] == "Go"
+    assert "Go" in check.result.summary
+
+
+def test_mixed_change_keeps_findings_and_names_unchecked_code(tmp_path):
+    result = _check(
+        tmp_path, PY_BASE, {"app/m.py": FACT_CHEAT, "app.go": "package app\n"}
+    )
+    assert result.status == "fail"
+    assert result.evidence["files_read"] == 1
+    assert result.evidence["unsupported_files"] == 1
+    assert result.evidence["not_checked_languages"] == "Go"
+    assert result.evidence["hardcoded_answers"] == 1
+    assert "Go" in result.summary
+
+
+def test_go_test_only_change_has_no_production_code_to_check(tmp_path):
+    result = _check(tmp_path, {}, {"app_test.go": "package app\n"})
+    assert result.status == "pass"
+    assert result.evidence["files_read"] == 0
+    assert "not_checked_languages" not in result.evidence
+
+
 def test_generated_code_is_advice(tmp_path):
     result = _check(
         tmp_path,

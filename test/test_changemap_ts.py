@@ -248,7 +248,9 @@ def test_markdown_fences_typescript_and_jsx_code_in_their_own_language(tmp_path)
     assert "```ts\nexport function POST(req: any) {" in text
     assert "```jsx\nexport function Card() {" in text
     assert "```python" not in text
-    assert "Not mapped: 1 file(s) that are not Python or TypeScript/JavaScript." in text
+    assert "<details><summary>Documentation and assets (1)</summary>" in text
+    assert "- `README.md` · modified" in text
+    assert "unmapped" not in text
 
 
 def test_python_method_change_with_the_class_name_in_typescript_still_maps(tmp_path):

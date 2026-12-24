@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import ast
 
+from skylos.changemap import receivers
 from skylos.changemap.facts import dotted
 from skylos.changemap.graph import HeadGraph
-from skylos.changemap import receivers
+from skylos.changemap.languages import GO_PREFIX
 from skylos.changemap.risk import is_test_file, simple_name
 from skylos.changemap.symbols import KIND_CLASS, KIND_METHOD, ParsedFile, Symbol
 from skylos.changemap.ts_nodes import PYTHON
@@ -42,6 +43,8 @@ def _call_line(graph: HeadGraph, parsed: ParsedFile, owner_full: str, target: st
 
 
 def call_targets(symbol: Symbol) -> list[str]:
+    if symbol.full_name.startswith(GO_PREFIX):
+        return [symbol.full_name]
     if symbol.kind == KIND_METHOD and symbol.qual.endswith((".__init__", ".constructor")):
         return [symbol.full_name, symbol.full_name.rsplit(".", 1)[0]]
     return [symbol.full_name]
@@ -134,23 +137,25 @@ def _first_verdicts(parsed: ParsedFile, candidate: Symbol, **target) -> dict[str
     return verdicts
 
 
-def _ts_possible(graph: HeadGraph, symbol: Symbol, known: set[str], classes: set[str], changed_full: set[str]) -> list[dict]:
-    member = simple_name(symbol.full_name)
-    found = {}
+def _unresolved_sites(graph: HeadGraph, symbol: Symbol):
+    receiver = simple_name(symbol.full_name.rsplit(".", 1)[0])
+    language = "go" if symbol.full_name.startswith(GO_PREFIX) else "ts"
     for path, parsed in graph.parsed.items():
-        if parsed.language == PYTHON or not classes & graph.tokens(path):
+        if parsed.language != language or receiver not in graph.tokens(path):
             continue
         for owner, calls in parsed.unresolved.items():
-            lines = sorted(line for name, line in calls if name == member)
-            if lines and owner not in known:
-                found[owner] = _record(owner, path, lines[0], changed_full)
-    return [found[name] for name in sorted(found)]
+            yield path, owner, calls
 
 
-def _ts_receiver_callers(graph: HeadGraph, symbol: Symbol, resolved: list[dict], changed_full: set[str]):
-    class_full = symbol.full_name.rsplit(".", 1)[0]
+def _unresolved_receiver_callers(graph: HeadGraph, symbol: Symbol, resolved: list[dict], changed_full: set[str]):
+    member = simple_name(symbol.full_name)
     known = {c["name"] for c in resolved} | {symbol.full_name}
-    return [], _ts_possible(graph, symbol, known, {simple_name(class_full)}, changed_full)
+    found = {}
+    for path, owner, calls in _unresolved_sites(graph, symbol):
+        first = min((line for name, line in calls if name == member), default=None)
+        if first is not None and owner not in known:
+            found[owner] = _record(owner, path, first, changed_full)
+    return [], [found[name] for name in sorted(found)]
 
 
 def _python_receiver_callers(graph: HeadGraph, symbol: Symbol, resolved: list[dict], changed_full: set[str]):
@@ -171,8 +176,8 @@ def _python_receiver_callers(graph: HeadGraph, symbol: Symbol, resolved: list[di
 
 
 def receiver_callers(graph: HeadGraph, symbol: Symbol, resolved: list[dict], changed_full: set[str]):
-    if symbol.kind != KIND_METHOD or symbol.qual.endswith((".__init__", ".constructor")):
+    if symbol.kind != KIND_METHOD or len(call_targets(symbol)) > 1:
         return [], []
     if symbol.node is None:
-        return _ts_receiver_callers(graph, symbol, resolved, changed_full)
+        return _unresolved_receiver_callers(graph, symbol, resolved, changed_full)
     return _python_receiver_callers(graph, symbol, resolved, changed_full)
