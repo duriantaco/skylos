@@ -1,0 +1,948 @@
+{
+ "agent": {
+  "drawn": 233,
+  "judged": 132,
+  "caught": 126,
+  "survived": 6,
+  "unclear": 0,
+  "reviews": {
+   "NO_BEHAVIOUR": 4,
+   "MISSED": 1,
+   "TEST_IS_FOR_SOMETHING_ELSE": 1
+  },
+  "missed": 1,
+  "missed_95": [
+   0.0013385269033438958,
+   0.041664500151696676
+  ],
+  "caught_how": {
+   "a check failed": 99,
+   "name did not exist": 27
+  },
+  "not_judged": {
+   "TOO_BIG": 38,
+   "NOT_RUNNABLE": 55,
+   "NO_NEW_TESTS": 8
+  },
+  "lines": {
+   "pull_requests": 88,
+   "repositories": 73,
+   "lines": 338,
+   "lines_unnoticed": 84,
+   "lines_never_ran": 56,
+   "lines_put_to_older_tests": 51,
+   "lines_older_tests_noticed": 2,
+   "lines_without_an_answer": 2,
+   "unnoticed": {
+    "pull_requests": 88,
+    "share": 0.22821969696969696,
+    "ci95": [
+     0.16705426356589148,
+     0.29274509803921567
+    ]
+   },
+   "never_ran": {
+    "pull_requests": 88,
+    "share": 0.1475378787878788,
+    "ci95": [
+     0.09673913043478262,
+     0.2012345679012346
+    ]
+   },
+   "older_tests_noticed": {
+    "pull_requests": 26,
+    "share": 0.04807692307692308,
+    "ci95": [
+     0.0,
+     0.125
+    ]
+   },
+   "first_line_only": {
+    "pull_requests": 88,
+    "share": 0.2727272727272727,
+    "ci95": [
+     0.18478260869565216,
+     0.367816091954023
+    ]
+   },
+   "new_test_file": {
+    "pull_requests": 14,
+    "share": 0.35714285714285715,
+    "ci95": [
+     0.2,
+     0.5285714285714286
+    ]
+   },
+   "existing_test_file": {
+    "pull_requests": 67,
+    "share": 0.1883084577114428,
+    "ci95": [
+     0.123989898989899,
+     0.25648148148148153
+    ]
+   },
+   "pull_requests_with_an_unnoticed_line": 44,
+   "with_older_tests_missing": {
+    "pull_requests": 99,
+    "share": 0.23316498316498316,
+    "ci95": [
+     0.17628865979381445,
+     0.29158415841584157
+    ]
+   },
+   "left_out": {
+    "not every new or edited test passed here": 16,
+    "no statement to delete": 15,
+    "unchanged code failed the control run at the end": 1,
+    "an older test in the same files did not run or pass here": 11,
+    "the harness failed": 1
+   }
+  }
+ },
+ "human2026": {
+  "drawn": 232,
+  "judged": 113,
+  "caught": 107,
+  "survived": 5,
+  "unclear": 1,
+  "reviews": {
+   "TEST_IS_FOR_SOMETHING_ELSE": 4,
+   "MISSED": 1
+  },
+  "missed": 1,
+  "missed_95": [
+   0.0015638358136017966,
+   0.04843205606052523
+  ],
+  "caught_how": {
+   "a check failed": 80,
+   "name did not exist": 27
+  },
+  "not_judged": {
+   "NOT_RUNNABLE": 67,
+   "TOO_BIG": 47,
+   "NO_NEW_TESTS": 4,
+   "ERROR": 1
+  },
+  "lines": {
+   "pull_requests": 76,
+   "repositories": 62,
+   "lines": 292,
+   "lines_unnoticed": 67,
+   "lines_never_ran": 45,
+   "lines_put_to_older_tests": 32,
+   "lines_older_tests_noticed": 5,
+   "lines_without_an_answer": 0,
+   "unnoticed": {
+    "pull_requests": 76,
+    "share": 0.1892543859649123,
+    "ci95": [
+     0.12571428571428572,
+     0.2524096385542169
+    ]
+   },
+   "never_ran": {
+    "pull_requests": 76,
+    "share": 0.12609649122807018,
+    "ci95": [
+     0.07142857142857142,
+     0.18571428571428572
+    ]
+   },
+   "older_tests_noticed": {
+    "pull_requests": 16,
+    "share": 0.1625,
+    "ci95": [
+     0.0,
+     0.35
+    ]
+   },
+   "first_line_only": {
+    "pull_requests": 76,
+    "share": 0.21052631578947367,
+    "ci95": [
+     0.12162162162162163,
+     0.3026315789473684
+    ]
+   },
+   "new_test_file": {
+    "pull_requests": 12,
+    "share": 0.2111111111111111,
+    "ci95": [
+     0.061111111111111116,
+     0.4055555555555556
+    ]
+   },
+   "existing_test_file": {
+    "pull_requests": 56,
+    "share": 0.1669642857142857,
+    "ci95": [
+     0.10277777777777777,
+     0.23684210526315788
+    ]
+   },
+   "pull_requests_with_an_unnoticed_line": 32,
+   "with_older_tests_missing": {
+    "pull_requests": 81,
+    "share": 0.19794238683127574,
+    "ci95": [
+     0.13859649122807016,
+     0.2603658536585366
+    ]
+   },
+   "left_out": {
+    "no statement to delete": 16,
+    "an older test in the same files did not run or pass here": 5,
+    "not every new or edited test passed here": 14,
+    "unchanged code failed the control run": 1
+   }
+  }
+ },
+ "human2022": {
+  "drawn": 232,
+  "judged": 72,
+  "caught": 65,
+  "survived": 5,
+  "unclear": 2,
+  "reviews": {
+   "NO_BEHAVIOUR": 4,
+   "MISSED": 1
+  },
+  "missed": 1,
+  "missed_95": [
+   0.002455888640432169,
+   0.07456780284286987
+  ],
+  "caught_how": {
+   "name did not exist": 11,
+   "a check failed": 54
+  },
+  "not_judged": {
+   "NOT_RUNNABLE": 126,
+   "NO_NEW_TESTS": 21,
+   "TOO_BIG": 12,
+   "ERROR": 1
+  },
+  "lines": {
+   "pull_requests": 40,
+   "repositories": 35,
+   "lines": 137,
+   "lines_unnoticed": 34,
+   "lines_never_ran": 27,
+   "lines_put_to_older_tests": 19,
+   "lines_older_tests_noticed": 2,
+   "lines_without_an_answer": 1,
+   "unnoticed": {
+    "pull_requests": 40,
+    "share": 0.19624999999999998,
+    "ci95": [
+     0.12,
+     0.29017094017094014
+    ]
+   },
+   "never_ran": {
+    "pull_requests": 40,
+    "share": 0.15375,
+    "ci95": [
+     0.08089430894308942,
+     0.24523809523809526
+    ]
+   },
+   "older_tests_noticed": {
+    "pull_requests": 12,
+    "share": 0.1111111111111111,
+    "ci95": [
+     0.0,
+     0.3055555555555555
+    ]
+   },
+   "first_line_only": {
+    "pull_requests": 40,
+    "share": 0.125,
+    "ci95": [
+     0.02702702702702703,
+     0.23076923076923078
+    ]
+   },
+   "new_test_file": {
+    "pull_requests": 4,
+    "share": 0.05,
+    "ci95": [
+     0.0,
+     0.15000000000000002
+    ]
+   },
+   "existing_test_file": {
+    "pull_requests": 35,
+    "share": 0.19,
+    "ci95": [
+     0.11274509803921569,
+     0.28125
+    ]
+   },
+   "pull_requests_with_an_unnoticed_line": 18,
+   "with_older_tests_missing": {
+    "pull_requests": 45,
+    "share": 0.19,
+    "ci95": [
+     0.1143939393939394,
+     0.2751851851851852
+    ]
+   },
+   "left_out": {
+    "not every new or edited test passed here": 8,
+    "no statement to delete": 17,
+    "an older test in the same files did not run or pass here": 5
+   }
+  }
+ },
+ "each_agent": {
+  "claude": {
+   "drawn": 25,
+   "judged": 11,
+   "caught": 11,
+   "survived": 0,
+   "unclear": 0,
+   "reviews": {},
+   "missed": 0,
+   "missed_95": [
+    2.7755575615628914e-17,
+    0.2588400172488141
+   ],
+   "caught_how": {
+    "a check failed": 9,
+    "name did not exist": 2
+   },
+   "not_judged": {
+    "TOO_BIG": 3,
+    "NOT_RUNNABLE": 11
+   },
+   "lines": {
+    "pull_requests": 5,
+    "repositories": 4,
+    "lines": 21,
+    "lines_unnoticed": 3,
+    "lines_never_ran": 1,
+    "lines_put_to_older_tests": 0,
+    "lines_older_tests_noticed": 0,
+    "lines_without_an_answer": 0,
+    "unnoticed": {
+     "pull_requests": 5,
+     "share": 0.13,
+     "ci95": [
+      0.0,
+      0.21666666666666667
+     ]
+    },
+    "never_ran": {
+     "pull_requests": 5,
+     "share": 0.04,
+     "ci95": [
+      0.0,
+      0.15000000000000002
+     ]
+    },
+    "older_tests_noticed": {
+     "pull_requests": 0,
+     "share": null,
+     "ci95": null
+    },
+    "first_line_only": {
+     "pull_requests": 5,
+     "share": 0.2,
+     "ci95": [
+      0.0,
+      0.75
+     ]
+    },
+    "new_test_file": {
+     "pull_requests": 0,
+     "share": null,
+     "ci95": null
+    },
+    "existing_test_file": {
+     "pull_requests": 5,
+     "share": 0.13,
+     "ci95": [
+      0.0,
+      0.21666666666666667
+     ]
+    },
+    "pull_requests_with_an_unnoticed_line": 3,
+    "with_older_tests_missing": {
+     "pull_requests": 6,
+     "share": 0.10833333333333334,
+     "ci95": [
+      0.0,
+      0.19375
+     ]
+    },
+    "left_out": {
+     "unchanged code failed the control run at the end": 1,
+     "not every new or edited test passed here": 3,
+     "no statement to delete": 1,
+     "an older test in the same files did not run or pass here": 1
+    }
+   }
+  },
+  "copilot": {
+   "drawn": 146,
+   "judged": 82,
+   "caught": 76,
+   "survived": 6,
+   "unclear": 0,
+   "reviews": {
+    "NO_BEHAVIOUR": 4,
+    "MISSED": 1,
+    "TEST_IS_FOR_SOMETHING_ELSE": 1
+   },
+   "missed": 1,
+   "missed_95": [
+    0.0021559365709651473,
+    0.0658949851266733
+   ],
+   "caught_how": {
+    "a check failed": 61,
+    "name did not exist": 15
+   },
+   "not_judged": {
+    "TOO_BIG": 28,
+    "NOT_RUNNABLE": 31,
+    "NO_NEW_TESTS": 5
+   },
+   "lines": {
+    "pull_requests": 54,
+    "repositories": 48,
+    "lines": 198,
+    "lines_unnoticed": 62,
+    "lines_never_ran": 40,
+    "lines_put_to_older_tests": 43,
+    "lines_older_tests_noticed": 2,
+    "lines_without_an_answer": 1,
+    "unnoticed": {
+     "pull_requests": 54,
+     "share": 0.27222222222222225,
+     "ci95": [
+      0.19213836477987423,
+      0.36013071895424836
+     ]
+    },
+    "never_ran": {
+     "pull_requests": 54,
+     "share": 0.16635802469135805,
+     "ci95": [
+      0.10096153846153846,
+      0.24019607843137256
+     ]
+    },
+    "older_tests_noticed": {
+     "pull_requests": 20,
+     "share": 0.0625,
+     "ci95": [
+      0.0,
+      0.1590909090909091
+     ]
+    },
+    "first_line_only": {
+     "pull_requests": 54,
+     "share": 0.3333333333333333,
+     "ci95": [
+      0.20754716981132076,
+      0.46296296296296297
+     ]
+    },
+    "new_test_file": {
+     "pull_requests": 12,
+     "share": 0.3666666666666667,
+     "ci95": [
+      0.18333333333333335,
+      0.5666666666666667
+     ]
+    },
+    "existing_test_file": {
+     "pull_requests": 39,
+     "share": 0.24188034188034188,
+     "ci95": [
+      0.15427350427350428,
+      0.3388888888888889
+     ]
+    },
+    "pull_requests_with_an_unnoticed_line": 31,
+    "with_older_tests_missing": {
+     "pull_requests": 60,
+     "share": 0.27166666666666667,
+     "ci95": [
+      0.19941520467836257,
+      0.3532163742690058
+     ]
+    },
+    "left_out": {
+     "not every new or edited test passed here": 10,
+     "no statement to delete": 11,
+     "the harness failed": 1,
+     "an older test in the same files did not run or pass here": 6
+    }
+   }
+  },
+  "cursor": {
+   "drawn": 27,
+   "judged": 14,
+   "caught": 14,
+   "survived": 0,
+   "unclear": 0,
+   "reviews": {},
+   "missed": 0,
+   "missed_95": [
+    0.0,
+    0.21531701192718142
+   ],
+   "caught_how": {
+    "name did not exist": 4,
+    "a check failed": 10
+   },
+   "not_judged": {
+    "NOT_RUNNABLE": 8,
+    "TOO_BIG": 3,
+    "NO_NEW_TESTS": 2
+   },
+   "lines": {
+    "pull_requests": 11,
+    "repositories": 6,
+    "lines": 46,
+    "lines_unnoticed": 8,
+    "lines_never_ran": 7,
+    "lines_put_to_older_tests": 1,
+    "lines_older_tests_noticed": 0,
+    "lines_without_an_answer": 1,
+    "unnoticed": {
+     "pull_requests": 11,
+     "share": 0.14545454545454548,
+     "ci95": [
+      0.0,
+      0.29090909090909095
+     ]
+    },
+    "never_ran": {
+     "pull_requests": 11,
+     "share": 0.12727272727272726,
+     "ci95": [
+      0.0,
+      0.2727272727272727
+     ]
+    },
+    "older_tests_noticed": {
+     "pull_requests": 1,
+     "share": 0.0,
+     "ci95": null
+    },
+    "first_line_only": {
+     "pull_requests": 11,
+     "share": 0.09090909090909091,
+     "ci95": [
+      0.0,
+      0.2727272727272727
+     ]
+    },
+    "new_test_file": {
+     "pull_requests": 0,
+     "share": null,
+     "ci95": null
+    },
+    "existing_test_file": {
+     "pull_requests": 8,
+     "share": 0.0,
+     "ci95": [
+      0.0,
+      0.0
+     ]
+    },
+    "pull_requests_with_an_unnoticed_line": 3,
+    "with_older_tests_missing": {
+     "pull_requests": 12,
+     "share": 0.19999999999999998,
+     "ci95": [
+      0.05714285714285715,
+      0.4
+     ]
+    },
+    "left_out": {
+     "an older test in the same files did not run or pass here": 1,
+     "not every new or edited test passed here": 1,
+     "no statement to delete": 1
+    }
+   }
+  },
+  "devin": {
+   "drawn": 35,
+   "judged": 25,
+   "caught": 25,
+   "survived": 0,
+   "unclear": 0,
+   "reviews": {},
+   "missed": 0,
+   "missed_95": [
+    0.0,
+    0.13319649395317873
+   ],
+   "caught_how": {
+    "a check failed": 19,
+    "name did not exist": 6
+   },
+   "not_judged": {
+    "NOT_RUNNABLE": 5,
+    "TOO_BIG": 4,
+    "NO_NEW_TESTS": 1
+   },
+   "lines": {
+    "pull_requests": 18,
+    "repositories": 15,
+    "lines": 73,
+    "lines_unnoticed": 11,
+    "lines_never_ran": 8,
+    "lines_put_to_older_tests": 7,
+    "lines_older_tests_noticed": 0,
+    "lines_without_an_answer": 0,
+    "unnoticed": {
+     "pull_requests": 18,
+     "share": 0.17407407407407408,
+     "ci95": [
+      0.05333333333333334,
+      0.3142857142857143
+     ]
+    },
+    "never_ran": {
+     "pull_requests": 18,
+     "share": 0.13333333333333333,
+     "ci95": [
+      0.037500000000000006,
+      0.24210526315789477
+     ]
+    },
+    "older_tests_noticed": {
+     "pull_requests": 5,
+     "share": 0.0,
+     "ci95": [
+      0.0,
+      0.0
+     ]
+    },
+    "first_line_only": {
+     "pull_requests": 18,
+     "share": 0.2222222222222222,
+     "ci95": [
+      0.058823529411764705,
+      0.4
+     ]
+    },
+    "new_test_file": {
+     "pull_requests": 2,
+     "share": 0.30000000000000004,
+     "ci95": [
+      0.2,
+      0.4
+     ]
+    },
+    "existing_test_file": {
+     "pull_requests": 15,
+     "share": 0.1688888888888889,
+     "ci95": [
+      0.03076923076923077,
+      0.31764705882352945
+     ]
+    },
+    "pull_requests_with_an_unnoticed_line": 7,
+    "with_older_tests_missing": {
+     "pull_requests": 21,
+     "share": 0.17777777777777778,
+     "ci95": [
+      0.0736842105263158,
+      0.29523809523809524
+     ]
+    },
+    "left_out": {
+     "not every new or edited test passed here": 2,
+     "an older test in the same files did not run or pass here": 3,
+     "no statement to delete": 2
+    }
+   }
+  }
+ },
+ "agent_minus": {
+  "human2026": {
+   "difference": 0.038965311004784675,
+   "ci95": [
+    -0.04878364389233952,
+    0.13064285714285712
+   ]
+  },
+  "human2022": {
+   "difference": 0.03196969696969698,
+   "ci95": [
+    -0.08018092105263158,
+    0.13383078231292517
+   ]
+  }
+ },
+ "other_comparisons": {
+  "Only the first line tried in each pull request": {
+   "agent": {
+    "pull_requests": 88,
+    "share": 0.2727272727272727,
+    "ci95": [
+     0.18478260869565216,
+     0.367816091954023
+    ]
+   },
+   "human2026": {
+    "pull_requests": 76,
+    "share": 0.21052631578947367,
+    "ci95": [
+     0.12162162162162163,
+     0.3026315789473684
+    ]
+   },
+   "human2022": {
+    "pull_requests": 40,
+    "share": 0.125,
+    "ci95": [
+     0.02702702702702703,
+     0.23076923076923078
+    ]
+   },
+   "minus_human2026": {
+    "difference": 0.062200956937799035,
+    "ci95": [
+     -0.06681552731020268,
+     0.20002943773918164
+    ]
+   },
+   "minus_human2022": {
+    "difference": 0.1477272727272727,
+    "ci95": [
+     0.00950400950400948,
+     0.28095238095238095
+    ]
+   }
+  },
+  "Lines the tests never ran": {
+   "agent": {
+    "pull_requests": 88,
+    "share": 0.1475378787878788,
+    "ci95": [
+     0.09673913043478262,
+     0.2012345679012346
+    ]
+   },
+   "human2026": {
+    "pull_requests": 76,
+    "share": 0.12609649122807018,
+    "ci95": [
+     0.07142857142857142,
+     0.18571428571428572
+    ]
+   },
+   "human2022": {
+    "pull_requests": 40,
+    "share": 0.15375,
+    "ci95": [
+     0.08089430894308942,
+     0.24523809523809526
+    ]
+   },
+   "minus_human2026": {
+    "difference": 0.021441387559808622,
+    "ci95": [
+     -0.0555357957136343,
+     0.10137127371273712
+    ]
+   },
+   "minus_human2022": {
+    "difference": -0.006212121212121197,
+    "ci95": [
+     -0.10899999999999996,
+     0.08852941176470588
+    ]
+   }
+  },
+  "Pull requests with a new test file": {
+   "agent": {
+    "pull_requests": 14,
+    "share": 0.35714285714285715,
+    "ci95": [
+     0.2,
+     0.5285714285714286
+    ]
+   },
+   "human2026": {
+    "pull_requests": 12,
+    "share": 0.2111111111111111,
+    "ci95": [
+     0.061111111111111116,
+     0.4055555555555556
+    ]
+   },
+   "human2022": {
+    "pull_requests": 4,
+    "share": 0.05,
+    "ci95": [
+     0.0,
+     0.15000000000000002
+    ]
+   },
+   "minus_human2026": {
+    "difference": 0.14603174603174604,
+    "ci95": [
+     -0.0961538461538462,
+     0.391025641025641
+    ]
+   },
+   "minus_human2022": {
+    "difference": 0.30714285714285716,
+    "ci95": [
+     0.12000000000000002,
+     0.5066666666666666
+    ]
+   }
+  },
+  "Pull requests that add to an existing test file": {
+   "agent": {
+    "pull_requests": 67,
+    "share": 0.1883084577114428,
+    "ci95": [
+     0.123989898989899,
+     0.25648148148148153
+    ]
+   },
+   "human2026": {
+    "pull_requests": 56,
+    "share": 0.1669642857142857,
+    "ci95": [
+     0.10277777777777777,
+     0.23684210526315788
+    ]
+   },
+   "human2022": {
+    "pull_requests": 35,
+    "share": 0.19,
+    "ci95": [
+     0.11274509803921569,
+     0.28125
+    ]
+   },
+   "minus_human2026": {
+    "difference": 0.021344171997157102,
+    "ci95": [
+     -0.07603872318158031,
+     0.12069327731092439
+    ]
+   },
+   "minus_human2022": {
+    "difference": -0.0016915422885571962,
+    "ci95": [
+     -0.11581430745814308,
+     0.1077922077922078
+    ]
+   }
+  },
+  "Also counting pull requests where an older test could not run": {
+   "agent": {
+    "pull_requests": 99,
+    "share": 0.23316498316498316,
+    "ci95": [
+     0.17628865979381445,
+     0.29158415841584157
+    ]
+   },
+   "human2026": {
+    "pull_requests": 81,
+    "share": 0.19794238683127574,
+    "ci95": [
+     0.13859649122807016,
+     0.2603658536585366
+    ]
+   },
+   "human2022": {
+    "pull_requests": 45,
+    "share": 0.19,
+    "ci95": [
+     0.1143939393939394,
+     0.2751851851851852
+    ]
+   },
+   "minus_human2026": {
+    "difference": 0.03522259633370742,
+    "ci95": [
+     -0.04986052152819889,
+     0.12385109114249038
+    ]
+   },
+   "minus_human2022": {
+    "difference": 0.043164983164983156,
+    "ci95": [
+     -0.05480769230769231,
+     0.13880894308943087
+    ]
+   }
+  }
+ },
+ "same_repositories": {
+  "repositories": 22,
+  "agent": {
+   "pull_requests": 29,
+   "share": 0.2770114942528736,
+   "ci95": [
+    0.18676470588235294,
+    0.3779761904761905
+   ]
+  },
+  "human2026": {
+   "pull_requests": 29,
+   "share": 0.14655172413793102,
+   "ci95": [
+    0.06935483870967742,
+    0.2357142857142857
+   ]
+  },
+  "agent_minus_human2026": {
+   "difference": 0.13045977011494256,
+   "ci95": [
+    -0.003809523809523818,
+    0.26048850574712645
+   ]
+  }
+ },
+ "run_again": {
+  "pull_requests": 30,
+  "same_verdict": 30,
+  "lines": 112,
+  "same_lines": 112
+ },
+ "reading": {
+  "lines": 90,
+  "agreed": 82,
+  "all": {
+   "MATTERS": 66,
+   "NOTHING": 5,
+   "CANNOT_TELL": 6,
+   "MINOR": 13
+  },
+  "agent": {
+   "MATTERS": 30,
+   "NOTHING": 3,
+   "MINOR": 3,
+   "CANNOT_TELL": 4
+  },
+  "human2026": {
+   "MATTERS": 24,
+   "MINOR": 6,
+   "NOTHING": 1,
+   "CANNOT_TELL": 1
+  },
+  "human2022": {
+   "MATTERS": 12,
+   "CANNOT_TELL": 1,
+   "MINOR": 4,
+   "NOTHING": 1
+  }
+ }
+}

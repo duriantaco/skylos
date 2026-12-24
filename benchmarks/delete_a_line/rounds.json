@@ -1,0 +1,62 @@
+[
+ {
+  "by": "human2022",
+  "what": "A script that checks Python packages failed when a package had no top_level.txt inside.",
+  "code": "+ def top_import(wheel):\n+     with zipfile.ZipFile(wheel) as z:\n*         info = find_info(z.namelist())\n+         if \"top_level.txt\" in info:\n+             return read_names(z, info)\n*         found = {}\n+         for line in read_record(z, info):\n*             name = line.split(\",\")[0]\n+             if name.endswith(\"/__init__.py\"):\n+                 found[name.split(\"/\")[0]] = 1\n+         return \",\".join(found)\n  \n  def validate(python, wheel):\n      install(python, wheel)\n!     imports = top_import(wheel)\n      check_call([python, \"-c\", f\"import {imports}\"])",
+  "why": "The tests check the new function, but not the one place that uses it. Without this line the script crashes on every package."
+ },
+ {
+  "by": "agent",
+  "what": "A search pattern from a settings file could run forever, so this fix gives it a time limit.",
+  "code": "+ @contextmanager\n+ def time_limit(seconds):\n+     def stop(signum, frame):\n+         raise PatternTimeout(f\"took longer than {seconds} seconds\")\n*     previous = signal.signal(signal.SIGALRM, stop)\n+     signal.setitimer(signal.ITIMER_REAL, seconds)\n+     try:\n+         yield\n+     finally:\n!         signal.setitimer(signal.ITIMER_REAL, 0)\n+         signal.signal(signal.SIGALRM, previous)\n  \n  def check(self, files):\n*     custom = self.custom_patterns()\n      for f in files:\n*         found.extend(self.scan(f, self.builtin))\n+         with time_limit(2):\n+             found.extend(self.scan(f, custom))",
+  "why": "Without it the timer keeps running after the search is done. If the program is still going when the time is up, it gets killed. The test for this passes because it never waits."
+ },
+ {
+  "by": "agent",
+  "what": "A ceiling fan lamp ignored the colour you picked if the lamp was off.",
+  "code": "  def turn_on(self, **wanted):\n+     if not self.is_on:\n+         brightness = None\n+         if \"brightness\" in wanted:\n!             brightness = round(to_lamp_scale(self.scale, wanted[\"brightness\"]))\n+         self.fan.lamp_on(brightness, wanted.get(\"color\"))\n+         return\n  \n+ def lamp_on(self, brightness=None, color=None):\n+     params = {}\n+     if brightness is not None and self.brightness != brightness:\n*         low, high = self.brightness_range\n+         params[\"brightness\"] = max(low, min(high, brightness))\n+     if color is not None:\n*         value = self.pack(color)\n+         if self.color != value:\n*             params[\"color\"] = value\n*     params[\"on\"] = True\n+     self.send(params)",
+  "why": "Without it the lamp turns on but forgets the brightness you asked for. The tests give the lamp a brightness directly, but never through this function."
+ },
+ {
+  "by": "human2022",
+  "what": "A CSV reader broke on text with two double quotes in a row.",
+  "code": "  for line in first_lines:\n*     sample.append(line.rstrip())\n  \n+ sniffdata = \"\\n\".join(sample)[:1024]\n* dialect = \"excel\"  # default in csv module\n  try:\n      dialect = csv.Sniffer().sniff(sniffdata)\n+     if '\"\"' in sniffdata:\n!         dialect.doublequote = True\n  except Exception:\n      pass",
+  "why": "It looks like the whole fix, but no test runs it here. The code looks at the first 1024 characters and the test's double quotes come later. The expected answer in that test even has the bug in it, a stray quote at the end."
+ },
+ {
+  "by": "agent",
+  "what": "A report with a colour that does not exist crashed the web page, so bad colours are now dropped before saving.",
+  "code": "+ def is_valid_color(color):\n+     if not isinstance(color, str):\n+         return False\n!     color = color.strip()\n+     return bool(HEX.fullmatch(color) or RGB.fullmatch(color) or NAME.fullmatch(color))\n  \n+ def transparent(color):\n+     color = color.strip()\n+     if HEX.fullmatch(color):\n*         digits = color[1:]\n+         ...\n+     match = RGB.fullmatch(color)\n+     if match:\n*         channels = \",\".join(match.group(i).strip() for i in (2, 3, 4))\n  \n+ def drop_invalid(colors):\n*     valid = {}\n+     for key, color in colors.items():\n+         if is_valid_color(color):\n*             valid[key] = color\n+     return valid",
+  "why": "Without it a good colour with a space next to it, like \" #ff0000\", is thrown away. No test has a colour with a space before or after it."
+ },
+ {
+  "by": "human2022",
+  "what": "An SQL checker crashed when a template called a function that was not defined.",
+  "code": "  class Undefined:\n      \"\"\"Remembers what was missing, does not fail.\"\"\"\n*     unsafe_callable = False\n*     alters_data = False\n  \n      def __getattr__(self, item):\n          missing.add(self.name)\n          return Undefined(f\"{self.name}.{item}\")\n  \n+     def __call__(self, *args, **kwargs):\n!         return Undefined(f\"{self.name}()\")",
+  "why": "Without it the word None ends up in the SQL. The test checks that nothing crashes and that the missing function is reported. It does not look at the SQL that comes out."
+ },
+ {
+  "by": "human2022",
+  "what": "A program that builds a text corpus could overwrite its own files.",
+  "code": "  if not_found:\n!     name = safe_path(outfile + \".not_found\", \"{path}-{counter}\")\n      with open(name, \"wt\") as f:\n          f.writelines(not_found)\n  \n+ def safe_path(path, template):\n+     new = path = Path(path)\n*     counter = 0\n+     while new.exists():\n*         counter = counter + 1\n*         new = Path(template.format(path=path, counter=counter))\n+         if not str(new.resolve()).startswith(str(folder)):\n*             new = path.parent / new\n+     return new",
+  "why": "No test gets here, and nobody can. When a file is missing, an older bug crashes the program before it reaches this line. The new function around it is tested very well."
+ },
+ {
+  "by": "agent",
+  "what": "A command line tool crashed with a long error if the profile already existed, or if there were no profiles yet.",
+  "code": "  def init(name, kind):\n+     try:\n+         folder = create_profile(name, kind)\n+     except FileExistsError as exc:\n+         typer.echo(f\"Error: {exc}\", err=True)\n!         raise typer.Exit(code=1) from exc\n      typer.echo(f\"Created {folder}\")\n  \n  def check_all(root):\n      results = {}\n*     profiles = root / \"profiles\"\n+     if not profiles.is_dir():\n*         return results\n      for folder in sorted(profiles.iterdir()):\n          ...",
+  "why": "Without it the tool prints the error, carries on and crashes one line later. That also ends with exit code 1, which is what the test looks for."
+ },
+ {
+  "by": "human2022",
+  "what": "A scheduler could not turn its tasks into JSON.",
+  "code": "  class Param(Argument):\n+     def __repr__(self):\n!         return f\"session.parameters[{self.key!r}]\"\n  \n  class Session(Argument):\n+     def __repr__(self):\n*         return \"session\"\n  \n  class Task(Argument):\n+     def __repr__(self):\n*         return f\"Task({self.name!r})\"\n  \n+ def to_json(self):\n*     return {k: v if hasattr(v, \"to_json\") else repr(v) for k, v in self.params.items()}",
+  "why": "The test did try this one. But it wrote the same key twice in a dictionary, so Python dropped the first. Without the line, a task that uses it crashes on the way to JSON."
+ },
+ {
+  "by": "agent",
+  "what": "A script crashed when Docker Hub answered with an error instead of a list.",
+  "code": "* MAX_RETRIES = 3\n  \n+ def get_json(url):\n+     for attempt in range(1, MAX_RETRIES + 1):\n+         resp = requests.get(url)\n+         if resp.status_code == 200:\n*             return resp.json()\n*         excerpt = resp.text[:200]\n+         if resp.status_code in (429, 500, 502, 503, 504) and attempt < MAX_RETRIES:\n+             time.sleep(BACKOFF * attempt)\n+             continue\n+         raise RuntimeError(f\"HTTP {resp.status_code} for {url}: {excerpt}\")\n!     raise RuntimeError(f\"Exhausted retries for {url}\")\n  \n+ if \"results\" not in answer:\n*     raise RuntimeError(f\"Unexpected answer: {answer}\")",
+  "why": "This one is harmless. The loop always returns or raises first, so the line can never run, and the original has a comment that says so. Some lines do not need a test."
+ }
+]

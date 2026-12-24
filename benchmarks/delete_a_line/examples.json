@@ -1,0 +1,29 @@
+{
+ "text": {
+  "TITLE": "Which line can you delete without a test failing?",
+  "DESCRIPTION": "10 real bug fixes that got merged. In each one a line can go and the tests still pass. Find it, then guess if an AI agent or a person wrote it.",
+  "HEADING": "Which line can you delete without a test failing?",
+  "BYLINE": "10 real bug fixes that got merged. In each one there is a line that can go and the tests still pass. Find it, then guess if an AI agent or a person wrote it.",
+  "HERO": "<div class=\"hero\">1 in 5</div><p>We took {all_prs} merged bug fixes, put <code>pass</code> in place of one line at a time, and ran the test files each fix touched. In fixes opened by AI agents, {agent_share} of the lines went unnoticed. For people in 2026 it was {human2026_share}, and for people in 2022, before ChatGPT, {human2022_share}. That is the average per pull request. Of all {all_lines} lines together it is {all_unnoticed_lines}.</p><p><b>Do agents write worse tests than people?</b> We can not show it. The gap to people in 2026 is {minus_human2026} points, and with this many pull requests the real one could be anything from {minus_human2026_low} to {minus_human2026_high}. We can not show that they are equal either.</p><p>Some of the other comparisons we planned do lean against the agents. In the {same_repos} projects that have both, it is {same_agent} for agents and {same_human2026} for people, with a range from {same_low} to {same_high} points. If you only count the first line we tried in each pull request, it is {agent_first} for agents and {human2022_first} for people in 2022, with a range from {first_low} to {first_high}. The largest gap is for pull requests with a new test file, but that is {new_agent} pull requests against {new_human2022}. Copilot is {copilot_prs} of the {agent_prs} agent pull requests and has the highest share, {copilot_share}. All of it is in the tables below.</p>",
+  "CHART_TITLE": "Share of lines the tests did not notice",
+  "CHART_NOTE": "The thin line is the 95% interval. {agent_prs} pull requests opened by agents, {human2026_prs} by people in 2026, {human2022_prs} by people in 2022. {all_lines} lines in total. All projects in the two 2026 groups come from the same list.",
+  "EXAMPLES_INTRO": "This is the rare kind. Before the single lines we took out the whole fix and kept the new tests. They noticed {all_caught} of {all_judged} times. Three of the others are real misses, one from each group. The struck lines are what we took out.",
+  "BODY": "<h2>What to do with this</h2><p>When you review a fix, take out one line that looks important and run the tests. If they still pass, ask for one more test, or ask why the line is there. It works the same for an agent and for a colleague.</p>",
+  "GAME_NOTE": "Every round is a real pull request that got merged. We changed names, shortened the code and picked rounds you can read without knowing the project. To make a line go, we put <code>pass</code> in its place and ran every test in the test files the pull request touched. In 8 rounds we could run the project's other tests too, and they did not notice either.",
+  "READING": "<p>Most of them look like they do. We gave {read_lines} unnoticed lines, one per pull request, to two fresh Claude sessions. They saw the code but not who wrote it, and nothing about this study. They say {read_matters} of the {read_lines} matter, so without the line something crashes, gives a wrong result or loses data. {read_minor} are minor, {read_nothing} do nothing, and for {read_cannot_tell} they could not tell. That is {read_agent} for agents, {read_human2026} for people in 2026 and {read_human2022} for people in 2022.</p><p class=\"note\">The two gave the same answer for {read_agreed} of {read_lines}, and where they did not, the milder one counts. It is still the opinion of an AI that sees only the code around the line. In one case both say it matters, and we know the line can never run.</p>"
+ },
+ "examples": [
+  {
+   "code": "  ORDER = (NEW_ID, OLD_ID)\n  parts = list(message.data.values())\n  found = None\n  \n- for wanted in ORDER:\n-     if wanted in parts:\n-         found = parts[wanted]\n-         break\n  if not found:\n      found = parts[0]",
+   "caption": "Opened by a person, 2022. The fix should pick the right part of a message by its id. But parts is a list of the values and the ids are gone, so the search can not find one, with or without the fix. The new tests send a single part, so taking the first one is always right. A second pull request repaired it a day later."
+  },
+  {
+   "code": "  AND strftime('%s', last_alert) / 60 + pause * 60\n-     > strftime('%s', 'now') / 60                -- the fix\n+     > strftime('%s', 'now', 'localtime') / 60   -- the bug, back again",
+   "caption": "Opened by an AI agent, 2026. A pause between alerts was off by your timezone. The fix comes with a regression test for exactly this. Put the bug back and all four tests still pass on a computer set to UTC. Set the same computer to Singapore and two of them fail."
+  },
+  {
+   "code": "- exact = next((b for b in builds if b.version == wanted), None)\n- if exact is not None:\n-     return exact\n  return newest_match(wanted, builds)",
+   "caption": "Opened by a person, 2026. Two builds have the same version number and differ only after the plus sign. The fix looks for the exact build first. The test asks for the one that the old code picks anyway. Ask for the other one and the old code gets it wrong."
+  }
+ ]
+}

@@ -1,7 +1,7 @@
 # Delete a line, do your tests notice?
 
-One Python file. It deletes the lines your branch added, one at a time, runs your tests after each,
-and tells you which lines you could lose without any test failing.
+One Python file. It takes the lines your branch added, puts `pass` in place of one at a time, runs your
+tests after each, and tells you which lines you could lose without a test failing.
 
 ```bash
 curl -O https://raw.githubusercontent.com/duriantaco/skylos/main/benchmarks/delete_a_line/delete_a_line.py
@@ -10,10 +10,14 @@ python delete_a_line.py --base origin/main -- pytest -q
 
 Python 3.9 or newer and git, nothing to install. Everything after `--` is your own test command.
 
-- It puts every line back, also when you stop it. Still, leave the checkout alone while it runs. If you
-  save a file in the middle of a run, it keeps your version and stops.
+- It puts every line back, also when you stop it with Ctrl+C. If it is killed with `kill -9` or the power
+  goes, `git checkout .` brings the line back, because it only starts when everything is committed.
+- Leave the checkout alone while it runs. If you save a file in the middle of a run, it keeps your version
+  and stops.
 - Your tests run with your permissions, so only use it on code you trust.
-- It is slow on purpose: one full run of your tests per line, 20 lines unless you say `--max`.
+- It is slow: one full run of your tests per line and two before that. It picks 20 lines at random unless
+  you say `--max`. Use `--seed` to get the same lines again.
+- A noticed line only means that some test failed without it. The test can still miss a wrong value there.
 - It first breaks every file you changed at once. If your tests still pass, they are not testing this
   checkout, and it says so and stops.
 - If your tests are flaky, the answers are too.
@@ -24,7 +28,7 @@ What it skips: imports, docstrings, logging, printing, metrics, type hints, `ass
 `return None`, `return False`, tests, docs, examples, migrations and generated files. It also leaves
 `if`, `for` and `with` lines alone, and lines with two statements on them.
 
-This is the smallest form of mutation testing. [mutmut](https://github.com/boxed/mutmut) and
+This is a very small form of mutation testing. [mutmut](https://github.com/boxed/mutmut) and
 [Cosmic Ray](https://github.com/sixty-north/cosmic-ray) make many more kinds of changes, so use one of
 those if you want the real thing.
 
@@ -33,8 +37,9 @@ those if you want the real thing.
 We ran the same thing on merged pull requests by AI coding agents and by people:
 <https://duriantaco.github.io/skylos/delete-a-line/>
 
-[PLAN.md](PLAN.md) has the question, the groups and the rules, written before the main run, and what
-went wrong before it. `results.jsonl` has one row per pull request, `results.json` has the totals.
+[PLAN.md](PLAN.md) has the question, the groups and the rules, written before the main run, what went
+wrong before it, and the additions made after it, each with its time. `results.jsonl` has one row per pull
+request, `results.json` has the totals, and `again.jsonl` has the 30 that were run a second time as a check.
 Claude, an AI model, wrote the scripts, ran the study and read the lines.
 
 ## Check our numbers
@@ -66,11 +71,13 @@ It is still other people's code, so use a machine you can wipe if that worries y
 | `replay_run.py`, `replay_inside.py` | Build one pull request in a container, take the fix out, run its tests |
 | `lines_inside.py`, `delete_a_line.py` | Delete one line at a time |
 | `selftest.sh`, `selftest_inside.py` | Small repositories with known answers |
+| `publish_data.py` | Turn raw runs into the public rows, without names, paths or code |
 | `analyze.py` | Turn the rows into the numbers on the page |
+| `examples.json`, `rounds.json` | The words on the page and the rounds of the game, names changed |
 | `build_site.py`, `build_card.py`, `game.html` | Build the page, the game on it and its picture |
 | `blind_sheet.py`, `BLIND_RUBRIC.md` | Draw unnoticed lines for reading with the group hidden |
 | `resolve.py` | Find the pull request behind a commit hash |
 | `done_run.py`, `done_inside.sh`, `Dockerfile.skylos` | The first pilot, `skylos done` on 30 pull requests |
 
-No repository or person is named here. Every row carries the commit hashes, which is all you need to
-find the original.
+No repository or person is named here. Every row carries the commit hashes, and those lead to the
+original. Please do not go after anyone.

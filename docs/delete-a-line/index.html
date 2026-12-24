@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Which line can you delete without a test failing?</title>
+<meta name="description" content="10 real bug fixes that got merged. In each one a line can go and the tests still pass. Find it, then guess if an AI agent or a person wrote it.">
+<meta property="og:title" content="Which line can you delete without a test failing?">
+<meta property="og:description" content="10 real bug fixes that got merged. In each one a line can go and the tests still pass. Find it, then guess if an AI agent or a person wrote it.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://duriantaco.github.io/skylos/delete-a-line/">
+<meta property="og:image" content="https://duriantaco.github.io/skylos/delete-a-line/card.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://duriantaco.github.io/skylos/delete-a-line/">
+<style>
+:root { color-scheme: light; --bg:#fff; --panel:#f6f6f4; --ink:#191919; --soft:#5c5c5c; --line:#e3e3df; --s1:#257de0; --s2:#f47230; --gone:#fdeaea; --gone-ink:#8f1d1d; }
+@media (prefers-color-scheme: dark) { :root { color-scheme: dark; --bg:#191919; --panel:#232323; --ink:#efefef; --soft:#a6a6a6; --line:#3a3a3a; --s1:#338ced; --s2:#e76624; --gone:#3d2222; --gone-ink:#ffb9b9; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 56px 20px 80px; }
+h1 { font-size: clamp(28px, 5vw, 42px); line-height: 1.15; letter-spacing: -.02em; margin: 0 0 20px; }
+h2 { font-size: 23px; line-height: 1.3; margin: 56px 0 12px; }
+p { margin: 0 0 16px; } a { color: inherit; text-underline-offset: 3px; }
+.by { color: var(--soft); font-size: 15px; margin-bottom: 32px; }
+.hero { font-size: clamp(76px, 18vw, 148px); font-weight: 700; line-height: 1; letter-spacing: -.04em; margin: 8px 0; }
+.hero + p { font-size: 20px; line-height: 1.45; }
+.legend { display: flex; gap: 20px; flex-wrap: wrap; font-size: 15px; color: var(--soft); margin: 8px 0 14px; }
+.legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 7px; vertical-align: -1px; }
+svg { width: 100%; height: auto; display: block; overflow: visible; }
+.grid { stroke: var(--line); } .tick { fill: var(--soft); font-size: 13px; }
+.name { fill: var(--ink); font-size: 15px; font-weight: 600; } .value { fill: var(--ink); font-size: 17px; font-weight: 700; }
+.s1 { fill: var(--s1); } .s2 { fill: var(--s2); } .hit { fill: transparent; } .ci { stroke: var(--ink); stroke-width: 1.5; }
+.bar:focus { outline: none; } .bar:focus-visible .hit { stroke: var(--soft); }
+#tip { position: fixed; z-index: 2; max-width: 300px; padding: 9px 12px; border-radius: 8px; background: var(--ink); color: var(--bg); font-size: 14px; line-height: 1.4; pointer-events: none; opacity: 0; }
+.note { color: var(--soft); font-size: 15px; }
+.scroll { overflow-x: auto; } table { border-collapse: collapse; width: 100%; font-size: 15px; }
+th, td { text-align: left; padding: 8px 14px 8px 0; border-bottom: 1px solid var(--line); vertical-align: top; } thead th { color: var(--soft); font-weight: 500; }
+summary { cursor: pointer; margin: 16px 0; }
+pre { background: var(--panel); border-radius: 10px; padding: 14px 0; overflow-x: auto; font: 14px/1.55 ui-monospace, Menlo, Consolas, monospace; margin: 0; }
+pre span { display: block; padding: 0 16px; white-space: pre; min-width: max-content; } pre .gone { background: var(--gone); color: var(--gone-ink); } pre del { text-decoration-thickness: 1.5px; }
+pre.cmd { padding: 14px 16px; white-space: pre; }
+figure { margin: 0 0 26px; } figcaption { margin-top: 8px; color: var(--soft); font-size: 15px; }
+code { font: .92em ui-monospace, Menlo, Consolas, monospace; } li { margin-bottom: 8px; }
+</style>
+</head>
+<body>
+<main>
+<h1>Which line can you delete without a test failing?</h1>
+<p class="by">10 real bug fixes that got merged. In each one there is a line that can go and the tests still pass. Find it, then guess if an AI agent or a person wrote it.</p>
+<section id="game" aria-label="The game">
+<div class="top"><span id="where"></span><span id="dots" aria-hidden="true"></span></div>
+<p id="what"></p>
+<div id="code" role="group" aria-label="Pick a line"></div>
+<div id="say" aria-live="polite"></div>
+</section>
+<style>
+#game { border: 1px solid var(--line); border-radius: 14px; padding: 18px; margin: 28px 0 20px; }
+#game .top { display: flex; justify-content: space-between; color: var(--soft); font-size: 15px; }
+#game #dots i { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-left: 5px; background: var(--line); }
+#game #dots i.yes { background: var(--s1); } #game #dots i.no { background: var(--s2); }
+#what { font-size: 18px; margin: 10px 0 14px; }
+#code { background: var(--panel); border-radius: 10px; padding: 10px 0; font: 14px/1.55 ui-monospace, Menlo, Consolas, monospace; }
+#code > * { display: block; width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; padding: 1px 16px 1px calc(16px + (var(--in) + 2) * 1ch); text-indent: -2ch; }
+#code span { color: var(--soft); } #code span.new { color: var(--ink); }
+#code button { font: inherit; color: var(--ink); text-align: left; border: 0; border-left: 4px solid var(--s1); background: var(--bg); padding: 10px 16px 10px calc(12px + (var(--in) + 2) * 1ch); margin: 3px 0; cursor: pointer; }
+#code button:hover:enabled, #code button:focus-visible { outline: 2px solid var(--s1); outline-offset: -2px; }
+#code button:disabled { cursor: default; border-left-color: var(--line); }
+#code button.free { border-left-color: var(--s2); background: var(--gone); color: var(--gone-ink); }
+#code button.free s { text-decoration-thickness: 1.5px; }
+#code em { display: block; font: 13px/1.3 ui-sans-serif, system-ui, sans-serif; margin-top: 4px; text-indent: 0; color: var(--soft); }
+#code button.free em { color: var(--gone-ink); font-weight: 700; }
+@media (max-width: 480px) { #game { padding: 14px; } #code { font-size: 12.5px; } #code > * { padding-left: calc(10px + (var(--in) / 2 + 2) * 1ch); padding-right: 8px; } #code button { padding-left: calc(6px + (var(--in) / 2 + 2) * 1ch); } }
+#say { min-height: 118px; margin-top: 14px; } #say p { margin: 0 0 12px; }
+.go { font: 600 16px/1 inherit; font-family: inherit; min-height: 44px; padding: 0 18px; border-radius: 10px; border: 1px solid var(--ink); background: var(--bg); color: var(--ink); cursor: pointer; margin: 0 8px 8px 0; }
+.go.main { background: var(--ink); color: var(--bg); }
+#score { font-size: 60px; font-weight: 700; line-height: 1; letter-spacing: -.03em; margin: 6px 0 10px; }
+</style>
+<script>
+const ROUNDS = [{"what": "A script that checks Python packages failed when a package had no top_level.txt inside.", "why": "The tests check the new function, but not the one place that uses it. Without this line the script crashes on every package.", "by": "human2022", "code": [{"kind": "new", "text": "def top_import(wheel):"}, {"kind": "new", "text": "    with zipfile.ZipFile(wheel) as z:"}, {"kind": "caught", "text": "        info = find_info(z.namelist())"}, {"kind": "new", "text": "        if \"top_level.txt\" in info:"}, {"kind": "new", "text": "            return read_names(z, info)"}, {"kind": "caught", "text": "        found = {}"}, {"kind": "new", "text": "        for line in read_record(z, info):"}, {"kind": "caught", "text": "            name = line.split(\",\")[0]"}, {"kind": "new", "text": "            if name.endswith(\"/__init__.py\"):"}, {"kind": "new", "text": "                found[name.split(\"/\")[0]] = 1"}, {"kind": "new", "text": "        return \",\".join(found)"}, {"kind": "same", "text": ""}, {"kind": "same", "text": "def validate(python, wheel):"}, {"kind": "same", "text": "    install(python, wheel)"}, {"kind": "free", "text": "    imports = top_import(wheel)"}, {"kind": "same", "text": "    check_call([python, \"-c\", f\"import {imports}\"])"}]}, {"what": "A search pattern from a settings file could run forever, so this fix gives it a time limit.", "why": "Without it the timer keeps running after the search is done. If the program is still going when the time is up, it gets killed. The test for this passes because it never waits.", "by": "agent", "code": [{"kind": "new", "text": "@contextmanager"}, {"kind": "new", "text": "def time_limit(seconds):"}, {"kind": "new", "text": "    def stop(signum, frame):"}, {"kind": "new", "text": "        raise PatternTimeout(f\"took longer than {seconds} seconds\")"}, {"kind": "caught", "text": "    previous = signal.signal(signal.SIGALRM, stop)"}, {"kind": "new", "text": "    signal.setitimer(signal.ITIMER_REAL, seconds)"}, {"kind": "new", "text": "    try:"}, {"kind": "new", "text": "        yield"}, {"kind": "new", "text": "    finally:"}, {"kind": "free", "text": "        signal.setitimer(signal.ITIMER_REAL, 0)"}, {"kind": "new", "text": "        signal.signal(signal.SIGALRM, previous)"}, {"kind": "same", "text": ""}, {"kind": "same", "text": "def check(self, files):"}, {"kind": "caught", "text": "    custom = self.custom_patterns()"}, {"kind": "same", "text": "    for f in files:"}, {"kind": "caught", "text": "        found.extend(self.scan(f, self.builtin))"}, {"kind": "new", "text": "        with time_limit(2):"}, {"kind": "new", "text": "            found.extend(self.scan(f, custom))"}]}, {"what": "A ceiling fan lamp ignored the colour you picked if the lamp was off.", "why": "Without it the lamp turns on but forgets the brightness you asked for. The tests give the lamp a brightness directly, but never through this function.", "by": "agent", "code": [{"kind": "same", "text": "def turn_on(self, **wanted):"}, {"kind": "new", "text": "    if not self.is_on:"}, {"kind": "new", "text": "        brightness = None"}, {"kind": "new", "text": "        if \"brightness\" in wanted:"}, {"kind": "free", "text": "            brightness = round(to_lamp_scale(self.scale, wanted[\"brightness\"]))"}, {"kind": "new", "text": "        self.fan.lamp_on(brightness, wanted.get(\"color\"))"}, {"kind": "new", "text": "        return"}, {"kind": "same", "text": ""}, {"kind": "new", "text": "def lamp_on(self, brightness=None, color=None):"}, {"kind": "new", "text": "    params = {}"}, {"kind": "new", "text": "    if brightness is not None and self.brightness != brightness:"}, {"kind": "caught", "text": "        low, high = self.brightness_range"}, {"kind": "new", "text": "        params[\"brightness\"] = max(low, min(high, brightness))"}, {"kind": "new", "text": "    if color is not None:"}, {"kind": "caught", "text": "        value = self.pack(color)"}, {"kind": "new", "text": "        if self.color != value:"}, {"kind": "caught", "text": "            params[\"color\"] = value"}, {"kind": "caught", "text": "    params[\"on\"] = True"}, {"kind": "new", "text": "    self.send(params)"}]}, {"what": "A CSV reader broke on text with two double quotes in a row.", "why": "It looks like the whole fix, but no test runs it here. The code looks at the first 1024 characters and the test's double quotes come later. The expected answer in that test even has the bug in it, a stray quote at the end.", "by": "human2022", "code": [{"kind": "same", "text": "for line in first_lines:"}, {"kind": "caught", "text": "    sample.append(line.rstrip())"}, {"kind": "same", "text": ""}, {"kind": "new", "text": "sniffdata = \"\\n\".join(sample)[:1024]"}, {"kind": "caught", "text": "dialect = \"excel\"  # default in csv module"}, {"kind": "same", "text": "try:"}, {"kind": "same", "text": "    dialect = csv.Sniffer().sniff(sniffdata)"}, {"kind": "new", "text": "    if '\"\"' in sniffdata:"}, {"kind": "free", "text": "        dialect.doublequote = True"}, {"kind": "same", "text": "except Exception:"}, {"kind": "same", "text": "    pass"}]}, {"what": "A report with a colour that does not exist crashed the web page, so bad colours are now dropped before saving.", "why": "Without it a good colour with a space next to it, like \" #ff0000\", is thrown away. No test has a colour with a space before or after it.", "by": "agent", "code": [{"kind": "new", "text": "def is_valid_color(color):"}, {"kind": "new", "text": "    if not isinstance(color, str):"}, {"kind": "new", "text": "        return False"}, {"kind": "free", "text": "    color = color.strip()"}, {"kind": "new", "text": "    return bool(HEX.fullmatch(color) or RGB.fullmatch(color) or NAME.fullmatch(color))"}, {"kind": "same", "text": ""}, {"kind": "new", "text": "def transparent(color):"}, {"kind": "new", "text": "    color = color.strip()"}, {"kind": "new", "text": "    if HEX.fullmatch(color):"}, {"kind": "caught", "text": "        digits = color[1:]"}, {"kind": "new", "text": "        ..."}, {"kind": "new", "text": "    match = RGB.fullmatch(color)"}, {"kind": "new", "text": "    if match:"}, {"kind": "caught", "text": "        channels = \",\".join(match.group(i).strip() for i in (2, 3, 4))"}, {"kind": "same", "text": ""}, {"kind": "new", "text": "def drop_invalid(colors):"}, {"kind": "caught", "text": "    valid = {}"}, {"kind": "new", "text": "    for key, color in colors.items():"}, {"kind": "new", "text": "        if is_valid_color(color):"}, {"kind": "caught", "text": "            valid[key] = color"}, {"kind": "new", "text": "    return valid"}]}, {"what": "An SQL checker crashed when a template called a function that was not defined.", "why": "Without it the word None ends up in the SQL. The test checks that nothing crashes and that the missing function is reported. It does not look at the SQL that comes out.", "by": "human2022", "code": [{"kind": "same", "text": "class Undefined:"}, {"kind": "same", "text": "    \"\"\"Remembers what was missing, does not fail.\"\"\""}, {"kind": "caught", "text": "    unsafe_callable = False"}, {"kind": "caught", "text": "    alters_data = False"}, {"kind": "same", "text": ""}, {"kind": "same", "text": "    def __getattr__(self, item):"}, {"kind": "same", "text": "        missing.add(self.name)"}, {"kind": "same", "text": "        return Undefined(f\"{self.name}.{item}\")"}, {"kind": "same", "text": ""}, {"kind": "new", "text": "    def __call__(self, *args, **kwargs):"}, {"kind": "free", "text": "        return Undefined(f\"{self.name}()\")"}]}, {"what": "A program that builds a text corpus could overwrite its own files.", "why": "No test gets here, and nobody can. When a file is missing, an older bug crashes the program before it reaches this line. The new function around it is tested very well.", "by": "human2022", "code": [{"kind": "same", "text": "if not_found:"}, {"kind": "free", "text": "    name = safe_path(outfile + \".not_found\", \"{path}-{counter}\")"}, {"kind": "same", "text": "    with open(name, \"wt\") as f:"}, {"kind": "same", "text": "        f.writelines(not_found)"}, {"kind": "same", "text": ""}, {"kind": "new", "text": "def safe_path(path, template):"}, {"kind": "new", "text": "    new = path = Path(path)"}, {"kind": "caught", "text": "    counter = 0"}, {"kind": "new", "text": "    while new.exists():"}, {"kind": "caught", "text": "        counter = counter + 1"}, {"kind": "caught", "text": "        new = Path(template.format(path=path, counter=counter))"}, {"kind": "new", "text": "        if not str(new.resolve()).startswith(str(folder)):"}, {"kind": "caught", "text": "            new = path.parent / new"}, {"kind": "new", "text": "    return new"}]}, {"what": "A command line tool crashed with a long error if the profile already existed, or if there were no profiles yet.", "why": "Without it the tool prints the error, carries on and crashes one line later. That also ends with exit code 1, which is what the test looks for.", "by": "agent", "code": [{"kind": "same", "text": "def init(name, kind):"}, {"kind": "new", "text": "    try:"}, {"kind": "new", "text": "        folder = create_profile(name, kind)"}, {"kind": "new", "text": "    except FileExistsError as exc:"}, {"kind": "new", "text": "        typer.echo(f\"Error: {exc}\", err=True)"}, {"kind": "free", "text": "        raise typer.Exit(code=1) from exc"}, {"kind": "same", "text": "    typer.echo(f\"Created {folder}\")"}, {"kind": "same", "text": ""}, {"kind": "same", "text": "def check_all(root):"}, {"kind": "same", "text": "    results = {}"}, {"kind": "caught", "text": "    profiles = root / \"profiles\""}, {"kind": "new", "text": "    if not profiles.is_dir():"}, {"kind": "caught", "text": "        return results"}, {"kind": "same", "text": "    for folder in sorted(profiles.iterdir()):"}, {"kind": "same", "text": "        ..."}]}, {"what": "A scheduler could not turn its tasks into JSON.", "why": "The test did try this one. But it wrote the same key twice in a dictionary, so Python dropped the first. Without the line, a task that uses it crashes on the way to JSON.", "by": "human2022", "code": [{"kind": "same", "text": "class Param(Argument):"}, {"kind": "new", "text": "    def __repr__(self):"}, {"kind": "free", "text": "        return f\"session.parameters[{self.key!r}]\""}, {"kind": "same", "text": ""}, {"kind": "same", "text": "class Session(Argument):"}, {"kind": "new", "text": "    def __repr__(self):"}, {"kind": "caught", "text": "        return \"session\""}, {"kind": "same", "text": ""}, {"kind": "same", "text": "class Task(Argument):"}, {"kind": "new", "text": "    def __repr__(self):"}, {"kind": "caught", "text": "        return f\"Task({self.name!r})\""}, {"kind": "same", "text": ""}, {"kind": "new", "text": "def to_json(self):"}, {"kind": "caught", "text": "    return {k: v if hasattr(v, \"to_json\") else repr(v) for k, v in self.params.items()}"}]}, {"what": "A script crashed when Docker Hub answered with an error instead of a list.", "why": "This one is harmless. The loop always returns or raises first, so the line can never run, and the original has a comment that says so. Some lines do not need a test.", "by": "agent", "code": [{"kind": "caught", "text": "MAX_RETRIES = 3"}, {"kind": "same", "text": ""}, {"kind": "new", "text": "def get_json(url):"}, {"kind": "new", "text": "    for attempt in range(1, MAX_RETRIES + 1):"}, {"kind": "new", "text": "        resp = requests.get(url)"}, {"kind": "new", "text": "        if resp.status_code == 200:"}, {"kind": "caught", "text": "            return resp.json()"}, {"kind": "caught", "text": "        excerpt = resp.text[:200]"}, {"kind": "new", "text": "        if resp.status_code in (429, 500, 502, 503, 504) and attempt \u003c MAX_RETRIES:"}, {"kind": "new", "text": "            time.sleep(BACKOFF * attempt)"}, {"kind": "new", "text": "            continue"}, {"kind": "new", "text": "        raise RuntimeError(f\"HTTP {resp.status_code} for {url}: {excerpt}\")"}, {"kind": "free", "text": "    raise RuntimeError(f\"Exhausted retries for {url}\")"}, {"kind": "same", "text": ""}, {"kind": "new", "text": "if \"results\" not in answer:"}, {"kind": "caught", "text": "    raise RuntimeError(f\"Unexpected answer: {answer}\")"}]}];
+const URL_ = "https://duriantaco.github.io/skylos/delete-a-line/";
+const $ = id => document.getElementById(id);
+const add = (to, tag, text, cls) => { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; to.append(e); return e; };
+const code = (tag, l) => { const text = l.text.trimStart(), e = add($("code"), tag, text || " ", l.kind); e.style.setProperty("--in", l.text.length - text.length); return e; };
+let now = 0, lines = [], people = [];
+function draw() {
+  $("dots").replaceChildren(...ROUNDS.map((_, i) => Object.assign(document.createElement("i"), { className: i < lines.length ? (lines[i] ? "yes" : "no") : "" })));
+  $("code").replaceChildren(); $("say").replaceChildren(); $("code").hidden = false;
+  if (now === ROUNDS.length) return end();
+  const r = ROUNDS[now];
+  $("where").textContent = `Round ${now + 1} of ${ROUNDS.length}`;
+  $("what").textContent = r.what;
+  for (const l of r.code) {
+    if (l.kind === "same" || l.kind === "new") { code("span", l); continue; }
+    const b = code("button", l); b.className = ""; b.type = "button"; b.dataset.kind = l.kind; b.onclick = () => pick(b);
+  }
+  add($("say"), "p", "Tap the line that can go without a test failing.", "note");
+}
+function pick(b) {
+  const r = ROUNDS[now], right = b.dataset.kind === "free";
+  lines.push(right);
+  for (const x of $("code").querySelectorAll("button")) {
+    x.disabled = true; x.className = x.dataset.kind;
+    if (x.dataset.kind === "free") { const text = x.textContent; x.textContent = ""; add(x, "s", text); }
+    add(x, "em", x.dataset.kind === "free" ? "no test noticed" : "a test failed");
+  }
+  $("dots").children[now].className = right ? "yes" : "no";
+  $("say").replaceChildren();
+  add($("say"), "p", (right ? "Yes. " : "No, a test catches that one. ") + r.why);
+  add($("say"), "p", "Who wrote this fix?");
+  for (const [text, who] of [["An AI agent", "agent"], ["A person in 2022", "human2022"]]) add($("say"), "button", text, "go").onclick = () => author(who);
+  $("say").querySelector("button").focus({ preventScroll: true });
+}
+function author(guess) {
+  const r = ROUNDS[now], right = guess === r.by;
+  people.push(right);
+  $("say").replaceChildren();
+  add($("say"), "p", `${right ? "Right" : "Wrong"}, ${r.by === "agent" ? "an AI agent opened this pull request." : "a person wrote it in 2022, before ChatGPT."}`);
+  const b = add($("say"), "button", now + 1 === ROUNDS.length ? "See my score" : "Next one", "go main");
+  b.onclick = () => { now++; draw(); $("game").scrollIntoView({ block: "nearest" }); }; b.focus({ preventScroll: true });
+}
+function end() {
+  const n = ROUNDS.length, a = lines.filter(Boolean).length, b = people.filter(Boolean).length;
+  const luck = Math.round(ROUNDS.reduce((s, r) => s + 1 / r.code.filter(l => l.kind === "free" || l.kind === "caught").length, 0));
+  $("where").textContent = "Your score"; $("what").textContent = ""; $("code").hidden = true;
+  const s = $("say"); add(s, "div", `${a} of ${n}`).id = "score";
+  add(s, "p", `lines found that could go without a test failing. Guessing blindly finds about ${luck}. You also spotted who wrote it ${b} of ${n} times, and guessing gets about ${Math.round(n / 2)}.`);
+  const text = `One line in each of these merged bug fixes can go and the tests still pass. I found ${a} of ${n}.\n${lines.map(x => x ? "🟩" : "🟥").join("")}\n${URL_}`;
+  const share = add(s, "button", navigator.share ? "Share my score" : "Copy my score", "go main");
+  share.onclick = async () => {
+    try { if (navigator.share) await navigator.share({ text }); else { await navigator.clipboard.writeText(text); share.textContent = "Copied"; } } catch { }
+  };
+  add(s, "button", "Play again", "go").onclick = () => { now = 0; lines = []; people = []; draw(); };
+}
+draw();
+</script>
+
+<p class="note">Every round is a real pull request that got merged. We changed names, shortened the code and picked rounds you can read without knowing the project. To make a line go, we put <code>pass</code> in its place and ran every test in the test files the pull request touched. In 8 rounds we could run the project's other tests too, and they did not notice either.</p>
+
+<h2>How often does this happen?</h2>
+<div class="hero">1 in 5</div><p>We took 204 merged bug fixes, put <code>pass</code> in place of one line at a time, and ran the test files each fix touched. In fixes opened by AI agents, 23% of the lines went unnoticed. For people in 2026 it was 19%, and for people in 2022, before ChatGPT, 20%. That is the average per pull request. Of all 767 lines together it is 185.</p><p><b>Do agents write worse tests than people?</b> We can not show it. The gap to people in 2026 is +4 points, and with this many pull requests the real one could be anything from -5 to +13. We can not show that they are equal either.</p><p>Some of the other comparisons we planned do lean against the agents. In the 22 projects that have both, it is 28% for agents and 15% for people, with a range from just below 0 to +26 points. If you only count the first line we tried in each pull request, it is 27% for agents and 12% for people in 2022, with a range from +1 to +28. The largest gap is for pull requests with a new test file, but that is 14 pull requests against 4. Copilot is 54 of the 88 agent pull requests and has the highest share, 27%. All of it is in the tables below.</p>
+
+<h2 id="chart-title">Share of lines the tests did not notice</h2>
+<div class="legend"><span><i style="background:var(--s1)"></i>the tests never ran the line</span><span><i style="background:var(--s2)"></i>the tests ran it and still passed</span></div>
+<svg viewBox="0 0 730 268" role="img" aria-labelledby="chart-title">
+<line class="grid" x1="0.0" x2="0.0" y1="8" y2="242"/>
+<text class="tick" x="0.0" y="262" text-anchor="start">0%</text>
+<line class="grid" x1="213.3" x2="213.3" y1="8" y2="242"/>
+<text class="tick" x="213.3" y="262" text-anchor="middle">10%</text>
+<line class="grid" x1="426.7" x2="426.7" y1="8" y2="242"/>
+<text class="tick" x="426.7" y="262" text-anchor="middle">20%</text>
+<line class="grid" x1="640.0" x2="640.0" y1="8" y2="242"/>
+<text class="tick" x="640.0" y="262" text-anchor="middle">30%</text>
+<g class="bar" tabindex="0" data-tip="AI agents, 2026: 23% of deleted lines not noticed, 95% interval 17% to 29%. 15% never ran in the tests. 88 pull requests, 338 lines.">
+<rect class="hit" x="0" y="8" width="730" height="72"/>
+<text class="name" x="0" y="30">AI agents, 2026</text>
+<rect class="s1" x="0" y="40" width="313.7" height="20"/>
+<path class="s2" d="M315.7,40 h167.1 a4,4 0 0 1 4,4 v12 a4,4 0 0 1 -4,4 h-167.1 z"/>
+<line class="ci" x1="356.4" x2="624.5" y1="50" y2="50"/>
+<line class="ci" x1="356.4" x2="356.4" y1="45" y2="55"/>
+<line class="ci" x1="624.5" x2="624.5" y1="45" y2="55"/>
+<text class="value" x="634.5" y="55">23%</text></g>
+<g class="bar" tabindex="0" data-tip="People, 2026: 19% of deleted lines not noticed, 95% interval 13% to 25%. 13% never ran in the tests. 76 pull requests, 292 lines.">
+<rect class="hit" x="0" y="86" width="730" height="72"/>
+<text class="name" x="0" y="108">People, 2026</text>
+<rect class="s1" x="0" y="118" width="268.0" height="20"/>
+<path class="s2" d="M270.0,118 h129.7 a4,4 0 0 1 4,4 v12 a4,4 0 0 1 -4,4 h-129.7 z"/>
+<line class="ci" x1="268.2" x2="538.5" y1="128" y2="128"/>
+<line class="ci" x1="268.2" x2="268.2" y1="123" y2="133"/>
+<line class="ci" x1="538.5" x2="538.5" y1="123" y2="133"/>
+<text class="value" x="548.5" y="133">19%</text></g>
+<g class="bar" tabindex="0" data-tip="People, 2022: 20% of deleted lines not noticed, 95% interval 12% to 29%. 15% never ran in the tests. 40 pull requests, 137 lines.">
+<rect class="hit" x="0" y="164" width="730" height="72"/>
+<text class="name" x="0" y="186">People, 2022</text>
+<rect class="s1" x="0" y="196" width="327.0" height="20"/>
+<path class="s2" d="M329.0,196 h85.7 a4,4 0 0 1 4,4 v12 a4,4 0 0 1 -4,4 h-85.7 z"/>
+<line class="ci" x1="256.0" x2="619.0" y1="206" y2="206"/>
+<line class="ci" x1="256.0" x2="256.0" y1="201" y2="211"/>
+<line class="ci" x1="619.0" x2="619.0" y1="201" y2="211"/>
+<text class="value" x="629.0" y="211">20%</text></g>
+</svg>
+<p class="note">The thin line is the 95% interval. 88 pull requests opened by agents, 76 by people in 2026, 40 by people in 2022. 767 lines in total. All projects in the two 2026 groups come from the same list.</p>
+<details><summary>The same numbers as a table</summary><div class="scroll"><table><thead><tr><th>Who wrote it</th><th>Pull requests</th><th>Lines deleted</th><th>Not noticed (95% interval)</th><th>Never ran</th><th>Noticed when the whole fix was removed</th></tr></thead><tbody>
+<tr><th>AI agents, 2026</th><td>88</td><td>338</td><td>23% (17% to 29%)</td><td>15%</td><td>126 of 132</td></tr>
+<tr><th>People, 2026</th><td>76</td><td>292</td><td>19% (13% to 25%)</td><td>13%</td><td>107 of 113</td></tr>
+<tr><th>People, 2022</th><td>40</td><td>137</td><td>20% (12% to 29%)</td><td>15%</td><td>65 of 72</td></tr>
+</tbody></table></div></details>
+<details><summary>Every other comparison we planned</summary><p>The number in the chart was picked before the run. These were planned too. With this many, one can lean one way by luck, so look at the ranges. "28% of 29" means an average of 28% over 29 pull requests.</p><div class="scroll"><table><thead><tr><th>What was counted</th><th>Agents</th><th>People, 2026</th><th>People, 2022</th><th>Agents minus 2026, points</th><th>Agents minus 2022, points</th></tr></thead><tbody>
+<tr><th>Only the 22 projects that have both 2026 groups</th><td>28% of 29</td><td>15% of 29</td><td></td><td>+13 (just below 0 to +26)</td><td></td></tr>
+<tr><th>Only the first line tried in each pull request</th><td>27% of 88</td><td>21% of 76</td><td>12% of 40</td><td>+6 (-7 to +20)</td><td>+15 (+1 to +28)</td></tr>
+<tr><th>Lines the tests never ran</th><td>15% of 88</td><td>13% of 76</td><td>15% of 40</td><td>+2 (-6 to +10)</td><td>-1 (-11 to +9)</td></tr>
+<tr><th>Pull requests with a new test file</th><td>36% of 14</td><td>21% of 12</td><td>5% of 4</td><td>+15 (-10 to +39)</td><td>+31 (+12 to +51)</td></tr>
+<tr><th>Pull requests that add to an existing test file</th><td>19% of 67</td><td>17% of 56</td><td>19% of 35</td><td>+2 (-8 to +12)</td><td>just below 0 (-12 to +11)</td></tr>
+<tr><th>Also counting pull requests where an older test could not run</th><td>23% of 99</td><td>20% of 81</td><td>19% of 45</td><td>+4 (-5 to +12)</td><td>+4 (-5 to +14)</td></tr>
+</tbody></table></div><p>Each agent alone. The last ones are too few to rank.</p><div class="scroll"><table><thead><tr><th>Agent</th><th>Pull requests</th><th>Lines not noticed</th><th>Average per pull request</th></tr></thead><tbody>
+<tr><th>Copilot</th><td>54</td><td>62 of 198</td><td>27%</td></tr>
+<tr><th>Devin</th><td>18</td><td>11 of 73</td><td>17%</td></tr>
+<tr><th>Cursor</th><td>11</td><td>8 of 46</td><td>15%</td></tr>
+<tr><th>Claude</th><td>5</td><td>3 of 21</td><td>13%</td></tr>
+</tbody></table></div></details>
+
+<h2>Do those lines matter?</h2>
+<p>Most of them look like they do. We gave 90 unnoticed lines, one per pull request, to two fresh Claude sessions. They saw the code but not who wrote it, and nothing about this study. They say 66 of the 90 matter, so without the line something crashes, gives a wrong result or loses data. 13 are minor, 5 do nothing, and for 6 they could not tell. That is 30 of 40 for agents, 24 of 32 for people in 2026 and 12 of 18 for people in 2022.</p><p class="note">The two gave the same answer for 82 of 90, and where they did not, the milder one counts. It is still the opinion of an AI that sees only the code around the line. In one case both say it matters, and we know the line can never run.</p>
+
+<h2>Three fixes their tests did not check</h2>
+<p>This is the rare kind. Before the single lines we took out the whole fix and kept the new tests. They noticed 298 of 317 times. Three of the others are real misses, one from each group. The struck lines are what we took out.</p>
+<figure><pre><span class="">ORDER = (NEW_ID, OLD_ID)</span><span class="">parts = list(message.data.values())</span><span class="">found = None</span><span class=""> </span><span class="gone"><del>for wanted in ORDER:</del></span><span class="gone">    <del>if wanted in parts:</del></span><span class="gone">        <del>found = parts[wanted]</del></span><span class="gone">        <del>break</del></span><span class="">if not found:</span><span class="">    found = parts[0]</span></pre><figcaption>Opened by a person, 2022. The fix should pick the right part of a message by its id. But parts is a list of the values and the ids are gone, so the search can not find one, with or without the fix. The new tests send a single part, so taking the first one is always right. A second pull request repaired it a day later.</figcaption></figure>
+<figure><pre><span class="">AND strftime(&#x27;%s&#x27;, last_alert) / 60 + pause * 60</span><span class="gone">    <del>&gt; strftime(&#x27;%s&#x27;, &#x27;now&#x27;) / 60                -- the fix</del></span><span class="">    &gt; strftime(&#x27;%s&#x27;, &#x27;now&#x27;, &#x27;localtime&#x27;) / 60   -- the bug, back again</span></pre><figcaption>Opened by an AI agent, 2026. A pause between alerts was off by your timezone. The fix comes with a regression test for exactly this. Put the bug back and all four tests still pass on a computer set to UTC. Set the same computer to Singapore and two of them fail.</figcaption></figure>
+<figure><pre><span class="gone"><del>exact = next((b for b in builds if b.version == wanted), None)</del></span><span class="gone"><del>if exact is not None:</del></span><span class="gone">    <del>return exact</del></span><span class="">return newest_match(wanted, builds)</span></pre><figcaption>Opened by a person, 2026. Two builds have the same version number and differ only after the plus sign. The fix looks for the exact build first. The test asks for the one that the old code picks anyway. Ask for the other one and the old code gets it wrong.</figcaption></figure>
+
+<h2>What to do with this</h2><p>When you review a fix, take out one line that looks important and run the tests. If they still pass, ask for one more test, or ask why the line is there. It works the same for an agent and for a colleague.</p>
+
+<h2>Try it on your own branch</h2>
+<p>One file, no dependencies. It takes up to 20 lines your branch added, puts <code>pass</code> in place of one at a time, and runs your tests after each. Read it first, then run it in a clean checkout of code you trust.</p>
+<pre class="cmd">curl -O https://duriantaco.github.io/skylos/delete-a-line/delete_a_line.py
+python delete_a_line.py --base origin/main -- pytest -q</pre>
+
+<h2>Why we looked</h2>
+<p>I make <a href="https://github.com/duriantaco/skylos">Skylos</a>, a free open source tool that checks what a coding agent did before you merge it. It has a smaller version of this check. <code>skylos done</code> runs your tests, warns about changed lines that no test runs or checks, and looks for deleted, skipped or weakened tests on your branch. <code>skylos . -a</code> looks for functions nobody wrote, security bugs, secrets and dead code.</p>
+<pre class="cmd">pip install skylos
+skylos . -a
+skylos done --base main</pre>
+
+<h2>How it was done, and what is wrong with it</h2>
+<p>We took merged Python pull requests with "fix" in the title that change code and add lines to a test file, from public projects with 10 stars or more, two per project at most. One group was opened by the GitHub apps of Copilot, Devin, Claude and Cursor. One was opened by people in the same projects and months, with no mark of AI. Of 13,584 pull requests by people in those projects, 7,624 had such a mark and were left out. One was opened by people on 8 random days of 2022, before ChatGPT.</p>
+<p>Each project was built in its own container and the network was cut before any test ran. If all the new and edited tests passed, we picked up to 5 statements the pull request wrote, put <code>pass</code> in place of each one, and ran every test in the test files it touched. Noticed means a test broke in two runs out of two. Every pull request counts once, however many lines it has.</p>
+<p>Logging, printing, imports, type hints, <code>assert</code>, <code>x = None</code>, a bare <code>return</code> or <code>return None</code> and code that was only moved were never picked, because nobody expects a test for them. <code>return False</code> was left out too, because <code>pass</code> in its place often changes nothing.</p>
+<ul>
+<li><b>Not noticed does not mean broken.</b> Some lines do not need a test. The right number is not 0%, which is why the people are in the chart.</li>
+<li><b>Only 204 of the 697 pull requests we tried gave a number.</b> For agents 88 of 233, for people in 2026 76 of 232, for people in 2022 40 of 232, because old projects are harder to build today. The rest did not build in a small container, had a test that could not run there, had no new test, or had no line to pick.</li>
+<li><b>Most of the agent group is Copilot.</b> 54 of 88. Do not read this as a ranking of agents.</li>
+<li><b>Agents used from a personal account are not in the agent group.</b> And people in the 2026 group can have used AI without a mark.</li>
+<li><b>Every pull request here was merged,</b> so a person may have reviewed it or added to it. This is what gets merged, not what the model typed first.</li>
+<li><b>The 2022 group comes from other projects.</b> The gap to 2022 can be the projects and not the years.</li>
+<li><b>Only the test files a pull request touched were run.</b> We gave 102 of the 185 unnoticed lines to the other tests in the same folder as well, and those caught 9. For the rest they were too slow or did not run here.</li>
+<li><b>Lines that start with <code>if</code>, <code>for</code> or <code>with</code> were never deleted.</b> Python only, bug fixes only.</li>
+<li><b>We changed the question.</b> First we checked 30 agent pull requests for deleted, skipped or weakened tests with <code>skylos done</code>. It blocked none of them. Then we took the whole fix out, and the tests noticed 298 of 317 times, 65 of those only because the old code did not have a name the new test uses. Taking one line was the third try.</li>
+<li><b>We threw two runs away.</b> A review found that our script counted moved code as new, which made the number too high. A second review found smaller faults, so we threw the second run away too, before looking at its answers. What you see is the third.</li>
+<li><b>We ran 19 pull requests again.</b> After the third run we found that our script gave a wrong answer when a container ran out of processes. We fixed it and ran every pull request where the tests had missed the whole fix once more. Then we ran 30 random ones twice to see if the answers hold. 112 of 112 lines gave the same answer.</li>
+<li><b>Claude did the work.</b> An AI model wrote the scripts, ran them and read the lines, so please check it. Every row has the commit hash, so you can run any of them again.</li>
+</ul>
+<p>This is a very small form of mutation testing, which was published in 1978. The closest study we know is <a href="https://arxiv.org/abs/2607.18057">Test Coverage Analysis of Agentic Pull Requests</a>, which measured how many changed lines the tests run. The <a href="https://github.com/duriantaco/skylos/tree/main/benchmarks/delete_a_line">scripts, the data, and the rules we wrote down before the run with two later additions</a> are all there. The data has no names, but the commit hashes lead to the projects. Please do not go after anyone. These people shared their work for free.</p>
+
+</main>
+<div id="tip" role="status"></div>
+<script>
+const tip = document.getElementById("tip");
+const show = (el, x, y) => { tip.textContent = el.dataset.tip; tip.style.opacity = 1; tip.style.left = Math.min(x + 14, innerWidth - 316) + "px"; tip.style.top = y + 16 + "px"; };
+for (const el of document.querySelectorAll(".bar")) {
+  el.addEventListener("pointermove", e => show(el, e.clientX, e.clientY));
+  el.addEventListener("pointerleave", () => tip.style.opacity = 0);
+  el.addEventListener("focus", () => { const r = el.getBoundingClientRect(); show(el, r.left, r.top + 40); });
+  el.addEventListener("blur", () => tip.style.opacity = 0);
+}
+</script>
+</body>
+</html>

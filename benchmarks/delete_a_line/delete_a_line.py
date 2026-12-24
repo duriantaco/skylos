@@ -174,7 +174,7 @@ def readable(path):
         ast.parse(text)
         return text
     except (SyntaxError, ValueError):
-        print(f"skipping {path}: not UTF-8, or not valid for this version of Python")
+        print(f"skipping {path}: not plain UTF-8, or not valid for this version of Python")
         return None
 
 
@@ -183,18 +183,22 @@ def your_lines(base):
     plain = ("--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/")
     diff = git("diff", "-U0", "-w", "-M", *plain, base, "HEAD")
     paths = [p for p in git("diff", "--no-renames", "--name-only", base, "HEAD").splitlines() if is_source(p)]
-    now = {p: text for p in paths if Path(p).exists() and (text := readable(p)) is not None}
+    now = {p: text for p in paths if Path(p).is_file() and not Path(p).is_symlink() and (text := readable(p)) is not None}
     return candidates(diff, now, {p: git("show", f"{base}:{p}", missing="") for p in paths})
 
 
 def tests_pass(command, folder, seconds):
+    """True, False, or None when the time ran out."""
     # Two edits within a second can share a size and a time stamp, which makes Python reuse stale bytecode.
     env, quiet = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, subprocess.DEVNULL
-    p = subprocess.Popen(command, cwd=folder, env=env, stdout=quiet, stderr=quiet, start_new_session=True)
+    try:
+        p = subprocess.Popen(command, cwd=folder, env=env, stdout=quiet, stderr=quiet, start_new_session=True)
+    except OSError as e:
+        sys.exit(f"Could not run {command[0]!r}: {e.strerror}. Write the command after -- as you would type it, without quotes around all of it.")
     try:
         return p.wait(seconds) == 0
     except subprocess.TimeoutExpired:
-        return False
+        return None
     finally:
         stop(p)
 
@@ -222,24 +226,31 @@ def with_changes(changes, check):
             path.write_bytes(new)
         return check()
     finally:
-        touched = [path for path, new in changes.items() if path.read_bytes() not in (new, before[path])]
+        touched = [path for path, new in changes.items() if path.exists() and path.read_bytes() not in (new, before[path])]
         for path in before.keys() - set(touched):
             path.write_bytes(before[path])
         if touched:
             names = ", ".join(map(str, touched))
-            sys.exit(f"\nStopped: {names} was saved while a line was missing. Your version is kept. Run `git diff` and put the line back.")
+            sys.exit(f"\nStopped: {names} was saved by something else during a test run. That version is kept, and code can be missing from it. Compare it with `git diff`.")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base", default="origin/main", help="branch to compare with (default: origin/main)")
     ap.add_argument("--max", type=int, default=20, help="lines to try, picked at random (default: 20)")
-    ap.add_argument("--timeout", type=int, default=600, help="seconds per test run")
+    ap.add_argument("--seed", type=int, help="pick the same lines again")
+    ap.add_argument("--timeout", type=int, default=600, help="seconds per test run (default: 600)")
     ap.add_argument("command", nargs="+", help="your test command, after --")
     a = ap.parse_args()
-    for name in ("SIGTERM", "SIGHUP"):
-        if hasattr(signal, name):
-            signal.signal(getattr(signal, name), lambda *_: sys.exit("Stopped. The line was put back."))
+    signals = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT") if hasattr(signal, name)]
+
+    def leave(*_):
+        for s in signals:
+            signal.signal(s, signal.SIG_IGN)
+        sys.exit("\nStopped. Your files are as they were.")
+
+    for s in signals:
+        signal.signal(s, leave)
     started_in = Path.cwd()
     os.chdir(git("rev-parse", "--show-toplevel").strip())
     if git("status", "--porcelain", "--untracked-files=no").strip():
@@ -248,18 +259,28 @@ def main():
     def check():
         return tests_pass(a.command, started_in, a.timeout)
 
-    pool = your_lines(git("merge-base", a.base, "HEAD").strip())
+    base = git("merge-base", a.base, "HEAD", missing="").strip()
+    if not base:
+        sys.exit(f"git finds no common start for {a.base} and this branch. Name another branch, for example --base main")
+    pool = your_lines(base)
     if not pool:
-        sys.exit("No Python statements to try on this branch.")
-    if not check():
-        sys.exit("Your tests do not pass as they are, so nothing can be learned from deleting a line.")
+        sys.exit("No Python statements to try on this branch. Tests, docs, examples and folders named like them are left out.")
+    print("Running your tests as they are.", flush=True)
+    passed = check()
+    if passed is None:
+        sys.exit(f"Your tests did not finish within {a.timeout} seconds. Give them longer with --timeout, or name fewer tests.")
+    if not passed:
+        sys.exit("Your tests do not pass as they are, so nothing can be learned from taking a line out. Run this to see why:\n  " + " ".join(a.command))
     broken = b"raise RuntimeError('delete_a_line.py broke this file on purpose')\n"
+    print("Running them again with every file you changed broken. They should fail.", flush=True)
     if with_changes({Path(s[0]): broken for s in pool}, check):
         sys.exit(
             "Your tests still pass when every file you changed is broken. Either they never load that code,\n"
             "or they use an installed copy of it. In that case try `pip install -e .` first."
         )
-    random.shuffle(pool)
+    seed = random.randrange(10000) if a.seed is None else a.seed
+    random.Random(seed).shuffle(pool)
+    print(f"Trying {min(a.max, len(pool))} of {len(pool)} lines, one test run each. (--seed {seed})\n", flush=True)
     tried = missed = 0
     for statement in sorted(pool[: a.max]):
         path = Path(statement[0])
@@ -271,7 +292,7 @@ def main():
         tried, missed = tried + 1, missed + (not noticed)
         code = text.split("\n")[statement[1] - 1].strip()
         print(f"{'noticed    ' if noticed else 'NOT NOTICED'}  {path}:{statement[1]}  {code[:90]}", flush=True)
-    print(f"\n{missed} of {tried} lines can be deleted and your tests still pass.")
+    print(f"\nYour tests still pass without {missed} of the {tried} lines tried.")
 
 
 if __name__ == "__main__":
