@@ -124,3 +124,18 @@ itself, without git. To be sure, with the repaired harness:
   start a command. The new answer replaces the old one, whatever it is.
 - 30 pull requests drawn at random from those in the main number run again as a check. Their old answers
   stay, and how many of the answers were the same is reported.
+
+## Added at 19:48 on 24 December, before any line was read
+
+**The reruns.** All 19 ran again. 16 of the 18 SURVIVED pull requests gave the same answer. One ran out of
+time and one no longer fitted on the disk limit, so both are now without an answer. The pull request where
+Docker had failed now has one, CAUGHT. No line in the main number changed.
+
+**The reading.** 90 unnoticed lines are read: one per pull request, at most 40 per group, drawn by
+`blind_sheet.py` (40 agent, 32 people in 2026, 18 people in 2022, which is all there are for the last two).
+Two readers work apart from each other. Both are Claude, started fresh with no memory, no tools and no word
+about this study. They get `BLIND_RUBRIC.md` and the code, not the group. Where they disagree, the milder
+answer counts, in the order MATTERS, MINOR, NOTHING. If one says CANNOT_TELL, the line counts as CANNOT_TELL.
+How often they agreed is reported.
+SHA-256 of the sheet: `496ef9a04f0af4e67b1c5c619a2e6b90c9b9963210ceb6f054f6f5e4d926399a`
+SHA-256 of the key: `d0b95ebb12257969425d3fc8e92635b3d4985b3e836b58eaa6582790340f59a1`

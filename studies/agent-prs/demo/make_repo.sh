@@ -1,7 +1,10 @@
 #!/bin/sh
 # Build the small repository shown in the demo: `main`, then a branch with two problems.
-set -e
-mkdir -p "$1/tests" && cd "$1"
+#   sh make_repo.sh NEW_FOLDER
+set -eu
+mkdir "${1:?usage: sh make_repo.sh NEW_FOLDER}"
+cd "$1"
+mkdir tests
 git init -qb main .
 git config user.name demo && git config user.email demo@example.invalid
 cat > billing.py <<'PY'

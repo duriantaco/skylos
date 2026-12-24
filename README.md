@@ -13,16 +13,16 @@
 
 </div>
 
-The tests are green, one function does not exist and one test is gone. That is real output from Skylos 5.13.0 on a [small demo repository](./studies/agent-prs/demo/make_repo.sh), with the waiting cut short.
+The tests are green, one function does not exist and one test is gone. That is real output from Skylos 5.13.0 on a [small demo repository](./benchmarks/delete_a_line/demo/make_repo.sh), with the waiting cut short.
 
 ## Install
 
 ```bash
 pip install skylos
-skylos . -a                  # run every check on this folder
+skylos . -a                  # scan this folder
 ```
 
-Free, open source, no account and no LLM. Needs Python 3.11 or newer.
+Free, open source, no account and no LLM needed. Needs Python 3.11 or newer.
 
 ## We tested the tests AI agents write
 
@@ -31,7 +31,7 @@ RESULT_PLACEHOLDER
 ## What it checks
 
 - **Agent mistakes:** imports of functions nobody wrote, packages that do not exist, unfinished stubs
-- **Test tampering:** deleted, skipped or weakened tests, loosened CI and lint settings
+- **Test tampering:** deleted, skipped or weakened tests, loosened CI and lint settings (`skylos done`)
 - **Security:** SQL injection, command injection, path traversal, SSRF, XSS and more
 - **Secrets and dependencies:** hard-coded keys, known CVEs, risky packages
 - **Dead code:** unused functions, classes, imports, files and dependencies
@@ -52,7 +52,7 @@ skylos cicd init --no-upload       # add a pull request check to your CI
 
 `skylos done` runs your tests itself, looks for tampering, and reads its settings from `main`, so a branch cannot loosen its own check. pytest works out of the box. Other test runners need [one line of config](./docs/done-gate.md).
 
-`skylos setup` connects your agent and CI in one go. More: [agent hooks](./docs/agent-hooks.md), [first gated pull request](./docs/first-gated-pr.md), [CI platforms](./docs/ci-platforms.md), [all commands](./docs/commands.md), [VS Code](./editors/vscode/README.md), [MCP server](https://docs.skylos.dev/mcp-server).
+`skylos . -a --gate` exits with 1 when a finding should block. `skylos setup` connects your agent and CI in one go, and edits their config files in your project to do it. More: [agent hooks](./docs/agent-hooks.md), [first gated pull request](./docs/first-gated-pr.md), [CI platforms](./docs/ci-platforms.md), [all commands](./docs/commands.md), [VS Code](./editors/vscode/README.md), [MCP server](https://docs.skylos.dev/mcp-server).
 
 ## Real projects
 
@@ -83,7 +83,7 @@ Python has the deepest coverage. Dart needs `skylos[dart]` and PostgreSQL needs 
 
 ## What leaves your machine
 
-Your source code stays on your machine unless you turn on an optional LLM command or upload to Skylos Cloud. Dependency checks send package names and versions to OSV.dev and public package registries. [Every network call](./docs/privacy-and-network.md).
+Your source code stays on your machine unless you turn on an optional LLM command or upload to Skylos Cloud. Dependency checks send package names and versions to OSV.dev, public package registries and GitHub. [Every network call](./docs/privacy-and-network.md).
 
 <a id="skylos-cloud"></a>
 
