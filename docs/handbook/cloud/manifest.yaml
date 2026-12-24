@@ -34,6 +34,7 @@ features:
   - {id: page.repositories, source: page, label: Repositories, chapter: 10-integrations-settings.md, section: Project settings}
   - {id: page.compare-scans, source: page, label: Compare scans, chapter: 07-daily-work.md, section: Trends and the codebase views}
   - {id: page.scan, source: page, label: Scan, chapter: 03-read-a-scan.md, section: The issue list}
+  - {id: feature.pr-evaluation-deck, source: other, label: Pull request evaluation deck, chapter: 03-read-a-scan.md, section: The pull request evaluation deck}
   - {id: page.all-uploads, source: page, label: All uploads, chapter: 02-first-scan.md, section: Where to see the scan}
   - {id: page.issue, source: page, label: Issue, chapter: 07-daily-work.md, section: Issues}
   - {id: page.posture, source: page, label: Posture, chapter: 07-daily-work.md, section: Trends and the codebase views}

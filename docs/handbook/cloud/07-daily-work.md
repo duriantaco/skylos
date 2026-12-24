@@ -13,8 +13,11 @@ needs a role or a plan, the task says so.
 Open **Pull requests**. Three views show the same pull requests:
 
 - **List:** one row per pull request, grouped by repository, with the gate
-  result and the number of new issues.
-- **Board:** one column per state.
+  result, the number of new issues and a compact row of evaluation chips.
+  Select any chip to jump straight to that evaluation card on the pull
+  request scan.
+- **Board:** one column per state. Selecting a card opens the side drawer
+  with the pull request's evaluation summary grid and reasons.
 - **Pipeline:** each pull request's path from scan to merge.
 
 The filters **All**, **Failing** and **Needs my team's approval** narrow
@@ -40,8 +43,12 @@ example "Not uploaded: upload it with `--done-receipt`".
 
 ![The pipeline view.](img/cloud/work-prs-pipeline.png)
 
-Select a pull request to open its scan. The page is the same as any scan
-page, with "Pull request #45" in the header.
+Select a pull request to open its scan. Pull request scans open with the
+**Quality gate** result followed by the **Change evaluation** deck
+(Security, Test Integrity, Code Quality, Audit Trail, Verification Coverage,
+Change Impact, Merge Risk and AI Slop) and **Commit Flight Recorder** for
+comparing earlier commits on the pull request. See **The pull request
+evaluation deck** in "Read a scan".
 
 **Common problems**
 
@@ -143,12 +150,20 @@ weeks: how many agent pull requests were checked, how many were blocked,
 and which checks blocked them. **Agent checks** lists each check result.
 **Choose which checks block** opens the agent rules in Policy.
 
-Repositories that run Skylos in their own CI can send the same data:
+Repositories that run Skylos in their own CI can send the same data in one
+step on a branch checkout (or pass `--done-receipt` explicitly if running
+`skylos done` in a separate step):
 
 ```bash
 skylos done --base origin/main
-skylos cloud --done-receipt <path it prints>
+skylos cloud --done-receipt .skylos/receipts/latest.json
 ```
+
+When you run `skylos cloud` locally on a clean feature branch with a committed
+`[tool.skylos.done]` table, it runs `skylos done` and attaches the receipt
+(including base-branch failure origin attribution showing whether each failing
+test was introduced by the PR or already failing on the base branch) plus the
+static PR evaluation summaries automatically.
 
 For a repository with the preview workflow and a reviewed replay plan on the
 default branch, open the PR result in **Agent checks** to find **Regression
