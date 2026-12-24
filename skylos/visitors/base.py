@@ -4443,11 +4443,13 @@ class Visitor(ast.NodeVisitor):
     def _get_call_type(self, call_node: ast.Call) -> Optional[str]:
         if isinstance(call_node.func, ast.Name):
             name = call_node.func.id
-            if name and name[0].isupper():
+            # A leading underscore marks a private class (_Replayer()),
+            # which is still a constructor call.
+            if name and name.lstrip("_")[:1].isupper():
                 return self.alias.get(name, self.qual(name))
         elif isinstance(call_node.func, ast.Attribute):
             attr = call_node.func.attr
-            if attr and attr[0].isupper():
+            if attr and attr.lstrip("_")[:1].isupper():
                 return self._get_attr_chain(call_node.func)
         return None
 
