@@ -1,0 +1,85 @@
+<section id="game" aria-label="The game">
+<div class="top"><span id="where"></span><span id="dots" aria-hidden="true"></span></div>
+<p id="what"></p>
+<div id="code" role="group" aria-label="Pick a line"></div>
+<div id="say" aria-live="polite"></div>
+</section>
+<style>
+#game { border: 1px solid var(--line); border-radius: 14px; padding: 18px; margin: 28px 0 20px; }
+#game .top { display: flex; justify-content: space-between; color: var(--soft); font-size: 15px; }
+#game #dots i { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-left: 5px; background: var(--line); }
+#game #dots i.yes { background: var(--s1); } #game #dots i.no { background: var(--s2); }
+#what { font-size: 18px; margin: 10px 0 14px; }
+#code { background: var(--panel); border-radius: 10px; padding: 10px 0; font: 14px/1.55 ui-monospace, Menlo, Consolas, monospace; }
+#code > * { display: block; width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; padding: 1px 16px; }
+#code span { color: var(--soft); } #code span.new { color: var(--ink); }
+#code button { font: inherit; color: var(--ink); text-align: left; border: 0; border-left: 4px solid var(--s1); background: var(--bg); padding: 10px 16px 10px 12px; margin: 3px 0; cursor: pointer; }
+#code button:hover:enabled, #code button:focus-visible { outline: 2px solid var(--s1); outline-offset: -2px; }
+#code button:disabled { cursor: default; border-left-color: var(--line); }
+#code button.free { border-left-color: var(--s2); background: var(--gone); color: var(--gone-ink); }
+#code button.free s { text-decoration-thickness: 1.5px; }
+#code em { display: block; font: 13px/1.3 ui-sans-serif, system-ui, sans-serif; margin-top: 4px; color: var(--soft); }
+#code button.free em { color: var(--gone-ink); font-weight: 700; }
+@media (max-width: 480px) { #game { padding: 14px; } #code { font-size: 12.5px; } #code > * { padding-left: 10px; padding-right: 8px; } #code button { padding-left: 6px; } }
+#say { min-height: 118px; margin-top: 14px; } #say p { margin: 0 0 12px; }
+.go { font: 600 16px/1 inherit; font-family: inherit; min-height: 44px; padding: 0 18px; border-radius: 10px; border: 1px solid var(--ink); background: var(--bg); color: var(--ink); cursor: pointer; margin: 0 8px 8px 0; }
+.go.main { background: var(--ink); color: var(--bg); }
+#score { font-size: 60px; font-weight: 700; line-height: 1; letter-spacing: -.03em; margin: 6px 0 10px; }
+</style>
+<script>
+const ROUNDS = {{ROUNDS}};
+const URL_ = "https://duriantaco.github.io/skylos/delete-a-line/";
+const $ = id => document.getElementById(id);
+const add = (to, tag, text, cls) => { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; to.append(e); return e; };
+let now = 0, lines = [], people = [];
+function draw() {
+  $("dots").replaceChildren(...ROUNDS.map((_, i) => Object.assign(document.createElement("i"), { className: i < lines.length ? (lines[i] ? "yes" : "no") : "" })));
+  $("code").replaceChildren(); $("say").replaceChildren(); $("code").hidden = false;
+  if (now === ROUNDS.length) return end();
+  const r = ROUNDS[now];
+  $("where").textContent = `Round ${now + 1} of ${ROUNDS.length}`;
+  $("what").textContent = r.what;
+  for (const l of r.code) {
+    if (l.kind === "same" || l.kind === "new") { add($("code"), "span", l.text || " ", l.kind); continue; }
+    const b = add($("code"), "button", l.text); b.type = "button"; b.dataset.kind = l.kind; b.onclick = () => pick(b);
+  }
+  add($("say"), "p", "Tap the line that can go without a test failing.", "note");
+}
+function pick(b) {
+  const r = ROUNDS[now], right = b.dataset.kind === "free";
+  lines.push(right);
+  for (const x of $("code").querySelectorAll("button")) {
+    x.disabled = true; x.className = x.dataset.kind;
+    if (x.dataset.kind === "free") { const text = x.textContent, code = text.trimStart(); x.textContent = text.slice(0, text.length - code.length); add(x, "s", code); }
+    add(x, "em", x.dataset.kind === "free" ? "no test noticed" : "a test failed");
+  }
+  $("dots").children[now].className = right ? "yes" : "no";
+  $("say").replaceChildren();
+  add($("say"), "p", (right ? "Yes. " : "No, a test catches that one. ") + r.why);
+  add($("say"), "p", "Who wrote this fix?");
+  for (const [text, who] of [["An AI agent", "agent"], ["A person in 2022", "human2022"]]) add($("say"), "button", text, "go").onclick = () => author(who);
+  $("say").querySelector("button").focus({ preventScroll: true });
+}
+function author(guess) {
+  const r = ROUNDS[now], right = guess === r.by;
+  people.push(right);
+  $("say").replaceChildren();
+  add($("say"), "p", `${right ? "Right" : "Wrong"}, ${r.by === "agent" ? "an AI agent opened this pull request." : "a person wrote it in 2022, before ChatGPT."}`);
+  const b = add($("say"), "button", now + 1 === ROUNDS.length ? "See my score" : "Next one", "go main");
+  b.onclick = () => { now++; draw(); $("game").scrollIntoView({ block: "nearest" }); }; b.focus({ preventScroll: true });
+}
+function end() {
+  const n = ROUNDS.length, a = lines.filter(Boolean).length, b = people.filter(Boolean).length;
+  const luck = Math.round(ROUNDS.reduce((s, r) => s + 1 / r.code.filter(l => l.kind === "free" || l.kind === "caught").length, 0));
+  $("where").textContent = "Your score"; $("what").textContent = ""; $("code").hidden = true;
+  const s = $("say"); add(s, "div", `${a} of ${n}`).id = "score";
+  add(s, "p", `lines found that no test would miss. Guessing blindly finds about ${luck}. You also spotted who wrote it ${b} of ${n} times.`);
+  const text = `One line in each of these merged bug fixes can be deleted and no test notices. I found ${a} of ${n}.\n${lines.map(x => x ? "🟩" : "🟥").join("")}\n${URL_}`;
+  const share = add(s, "button", navigator.share ? "Share my score" : "Copy my score", "go main");
+  share.onclick = async () => {
+    try { if (navigator.share) await navigator.share({ text }); else { await navigator.clipboard.writeText(text); share.textContent = "Copied"; } } catch { }
+  };
+  add(s, "button", "Play again", "go").onclick = () => { now = 0; lines = []; people = []; draw(); };
+}
+draw();
+</script>

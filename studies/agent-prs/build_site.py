@@ -1,6 +1,9 @@
-"""Build the one-page site from results.json and examples.json. No number is typed by hand.
+"""Build the one-page site from results.json, examples.json and rounds.json. No number is typed by hand.
 
-    python build_site.py results.json examples.json ../../docs/delete-a-line/index.html
+    python build_site.py results.json examples.json rounds.json ../../docs/delete-a-line/index.html [--draft]
+
+A round is a real pull request with names changed. In its code, each line starts with one of:
+"  " was there before, "+ " is new, "* " is new and a test failed without it, "! " is new and no test noticed.
 """
 
 import html
@@ -75,18 +78,36 @@ def example(e):
     return f'<figure><pre>{"".join(lines)}</pre><figcaption>{html.escape(e["caption"])}</figcaption></figure>'
 
 
+KINDS = {" ": "same", "+": "new", "*": "caught", "!": "free"}
+
+
+def rounds(raw, draft):
+    out = []
+    for r in raw:
+        code = [{"kind": KINDS[x[0]], "text": x[2:]} for x in r["code"].splitlines()]
+        kinds = [x["kind"] for x in code]
+        if kinds.count("free") != 1 or kinds.count("caught") < 2 or r["by"] not in ("agent", "human2022"):
+            sys.exit(f"a round needs one free line, two caught ones and a known author: {r['what']}")
+        if r.get("placeholder") and not draft:
+            sys.exit(f"not a real pull request: {r['what']}")
+        out.append({"what": r["what"], "why": r["why"], "by": r["by"], "code": code})
+    return json.dumps(out).replace("<", "\\u003c")
+
+
 def main():
-    results, examples = json.loads(Path(sys.argv[1]).read_text()), json.loads(Path(sys.argv[2]).read_text())
+    draft = "--draft" in sys.argv
+    results, examples, raw = (json.loads(Path(p).read_text()) for p in sys.argv[1:4])
     page = (Path(__file__).parent / "site_template.html").read_text()
     values = {"CHART": bars(results), "TABLE": table(results), "EXAMPLES": "\n".join(map(example, examples["examples"]))}
     examples["text"]["METHOD"] = (Path(__file__).parent / "method.html").read_text()
     values |= {k: v.format(**facts(results)) for k, v in examples["text"].items()}
+    values = {"GAME": (Path(__file__).parent / "game.html").read_text(), **values, "ROUNDS": rounds(raw, draft)}
     for k, v in values.items():
         page = page.replace("{{" + k + "}}", v)
     left = [w for w in page.split("{{")[1:]]
     if left:
         sys.exit("unfilled: " + ", ".join(w.split("}}")[0] for w in left))
-    target = Path(sys.argv[3])
+    target = Path(sys.argv[4])
     target.write_text(page)
     shutil.copy(Path(__file__).parent / "delete_a_line.py", target.parent)
 
