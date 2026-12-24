@@ -133,7 +133,7 @@ def line_numbers(rows):
         "lines_without_an_answer": sum(e["noticed"] is None for r in rows for e in r.get("lines") or []),
         "unnoticed": share(used, unnoticed), "never_ran": share(used, never_ran),
         "older_tests_noticed": share(used, older_tests_noticed),
-        "first_line_only": share(used, lambda r: float(not answers(r)[0]["noticed"])),
+        "first_line_only": share(used, first_line),
         "new_test_file": share([r for r in used if r["test_files"] == "new"], unnoticed),
         "existing_test_file": share([r for r in used if r["test_files"] == "existing"], unnoticed),
         "pull_requests_with_an_unnoticed_line": sum(unnoticed(r) > 0 for r in used),
@@ -156,12 +156,33 @@ def summary(rows):
     }  # fmt: skip
 
 
+def first_line(row):
+    return float(not answers(row)[0]["noticed"])
+
+
+def other_comparisons(groups):
+    """Every other share the plan promised, for all three groups, with the gap from agents to each group of people."""
+    used = {g: counted(rows) for g, rows in groups.items()}
+    cuts = {
+        "Only the first line tried in each pull request": (used, first_line),
+        "Lines the tests never ran": (used, never_ran),
+        "Pull requests with a new test file": ({g: [r for r in rows if r["test_files"] == "new"] for g, rows in used.items()}, unnoticed),
+        "Pull requests that add to an existing test file": ({g: [r for r in rows if r["test_files"] == "existing"] for g, rows in used.items()}, unnoticed),
+        "Also counting pull requests where an older test could not run": ({g: [r for r in rows if answers(r)] for g, rows in groups.items()}, unnoticed),
+    }  # fmt: skip
+    return {
+        name: {g: share(rows[g], value) for g in GROUPS} | {f"minus_{g}": difference(rows["agent"], rows[g], value) for g in GROUPS[1:]}
+        for name, (rows, value) in cuts.items()
+    }
+
+
 def results(rows):
     groups = {g: [r for r in rows if r["group"] == g] for g in GROUPS}
     out = {g: summary(mine) for g, mine in groups.items()}
     agents = sorted({r["agent"] for r in groups["agent"]})
     out["each_agent"] = {a: summary([r for r in groups["agent"] if r["agent"] == a]) for a in agents}
     out["agent_minus"] = {g: difference(counted(groups["agent"]), counted(groups[g]), unnoticed) for g in GROUPS[1:]}
+    out["other_comparisons"] = other_comparisons(groups)
     used = {g: {r["repo"] for r in counted(groups[g])} for g in GROUPS}
     both = used["agent"] & used["human2026"]
     same = {g: [r for r in counted(groups[g]) if r["repo"] in both] for g in GROUPS[:2]}
@@ -228,6 +249,8 @@ def main():
     for name, r in out["each_agent"].items():
         show(name, r)
     print("\nagent minus others:", out["agent_minus"], "\nsame repositories:", out["same_repositories"])
+    for name, cut in out["other_comparisons"].items():
+        print(f"{name}: " + ", ".join(f"{g} {cut[g]['share']:.1%}" for g in GROUPS), cut["minus_human2026"], cut["minus_human2022"])
     waiting = sum(r["verdict"] == "SURVIVED" and not r.get("review") for r in rows)
     print(f"{waiting} survivors still to read")
     if a.json and waiting:

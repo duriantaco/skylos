@@ -48,7 +48,7 @@ code { font: .92em ui-monospace, Menlo, Consolas, monospace; } li { margin-botto
 <h1>{{HEADING}}</h1>
 <p class="by">{{BYLINE}}</p>
 {{GAME}}
-<p class="note">Every round is a real pull request that got merged. We changed names and shortened the code. For each marked line we deleted that one line and ran every test in the test files the pull request touched.</p>
+<p class="note">{{GAME_NOTE}}</p>
 
 <h2>How often does this happen?</h2>
 {{HERO}}
@@ -60,21 +60,28 @@ code { font: .92em ui-monospace, Menlo, Consolas, monospace; } li { margin-botto
 <details><summary>The same numbers as a table</summary><div class="scroll"><table><thead><tr><th>Who wrote it</th><th>Pull requests</th><th>Lines deleted</th><th>Not noticed (95% interval)</th><th>Never ran</th><th>Noticed when the whole fix was removed</th></tr></thead><tbody>
 {{TABLE}}
 </tbody></table></div></details>
+<details><summary>Every other comparison we planned</summary><p>The number in the chart was picked before the run. These were planned too. With this many, one can lean one way by luck, so look at the ranges. "28% of 29" means an average of 28% over 29 pull requests.</p><div class="scroll"><table><thead><tr><th>What was counted</th><th>Agents</th><th>People, 2026</th><th>People, 2022</th><th>Agents minus 2026, points</th><th>Agents minus 2022, points</th></tr></thead><tbody>
+{{OTHERS}}
+</tbody></table></div><p>Each agent alone. The last ones are too few to rank.</p><div class="scroll"><table><thead><tr><th>Agent</th><th>Pull requests</th><th>Lines not noticed</th><th>Average per pull request</th></tr></thead><tbody>
+{{EACH_AGENT}}
+</tbody></table></div></details>
 
-<h2>Lines you could delete</h2>
+<h2>Three fixes their tests did not check</h2>
 <p>{{EXAMPLES_INTRO}}</p>
 {{EXAMPLES}}
 
 {{BODY}}
 
 <h2>Try it on your own branch</h2>
-<p>One file, no dependencies. It deletes the lines your branch added, one at a time, and runs your tests after each. Read it first, then run it in a clean checkout of code you trust.</p>
+<p>One file, no dependencies. It takes up to 20 lines your branch added, puts <code>pass</code> in place of one at a time, and runs your tests after each. Read it first, then run it in a clean checkout of code you trust.</p>
 <pre class="cmd">curl -O https://duriantaco.github.io/skylos/delete-a-line/delete_a_line.py
 python delete_a_line.py --base origin/main -- pytest -q</pre>
 
 <h2>Why we looked</h2>
-<p>I make <a href="https://github.com/duriantaco/skylos">Skylos</a>, a free open source tool that checks what a coding agent did before you merge it. It does not run this experiment for you. It looks for deleted tests, functions nobody wrote, security bugs, secrets and dead code.</p>
-<pre class="cmd">pip install skylos && skylos . -a</pre>
+<p>I make <a href="https://github.com/duriantaco/skylos">Skylos</a>, a free open source tool that checks what a coding agent did before you merge it. It does not run this experiment for you. The first command looks for functions nobody wrote, security bugs, secrets and dead code. The second one runs your tests and looks for deleted, skipped or weakened ones on your branch.</p>
+<pre class="cmd">pip install skylos
+skylos . -a
+skylos done --base main</pre>
 
 <h2>How it was done, and what is wrong with it</h2>
 {{METHOD}}

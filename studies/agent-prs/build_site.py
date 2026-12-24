@@ -13,9 +13,9 @@ import sys
 from pathlib import Path
 
 GROUPS = [
-    ("agent", "AI agents"),
-    ("human2026", "People, same projects"),
-    ("human2022", "People in 2022"),
+    ("agent", "AI agents, 2026"),
+    ("human2026", "People, 2026"),
+    ("human2022", "People, 2022"),
 ]
 
 
@@ -66,6 +66,30 @@ def table(results):
     return "\n".join(rows)
 
 
+def gap(d):
+    return f"{points(d['difference'])} ({points(d['ci95'][0])} to {points(d['ci95'][1])})"
+
+
+def others(results):
+    """Every other comparison the plan promised, then each agent on its own."""
+    same = results["same_repositories"]
+    cuts = {f"Only the {same['repositories']} projects that have both 2026 groups": same | {"minus_human2026": same["agent_minus_human2026"]}}
+    rows = []
+    for name, cut in (cuts | results["other_comparisons"]).items():
+        cells = [f"{pct(cut[g]['share'])} of {cut[g]['pull_requests']}" if g in cut else "" for g, _ in GROUPS]
+        cells += [gap(cut[f"minus_{g}"]) if f"minus_{g}" in cut else "" for g, _ in GROUPS[1:]]
+        rows.append(f"<tr><th>{name}</th>" + "".join(f"<td>{c}</td>" for c in cells) + "</tr>")
+    return "\n".join(rows)
+
+
+def each_agent(results):
+    rows = []
+    for name, r in sorted(results["each_agent"].items(), key=lambda kv: -kv[1]["lines"]["pull_requests"]):
+        x = r["lines"]
+        rows.append(f"<tr><th>{name.capitalize()}</th><td>{x['pull_requests']}</td><td>{x['lines_unnoticed']} of {x['lines']}</td><td>{pct(x['unnoticed']['share'])}</td></tr>")
+    return "\n".join(rows)
+
+
 def example(e):
     lines = []
     for text in e["code"].splitlines():
@@ -98,7 +122,7 @@ def main():
     draft = "--draft" in sys.argv
     results, examples, raw = (json.loads(Path(p).read_text()) for p in sys.argv[1:4])
     page = (Path(__file__).parent / "site_template.html").read_text()
-    values = {"CHART": bars(results), "TABLE": table(results), "EXAMPLES": "\n".join(map(example, examples["examples"]))}
+    values = {"CHART": bars(results), "TABLE": table(results), "OTHERS": others(results), "EACH_AGENT": each_agent(results), "EXAMPLES": "\n".join(map(example, examples["examples"]))}
     examples["text"]["METHOD"] = (Path(__file__).parent / "method.html").read_text()
     values |= {k: v.format(**facts(results)) for k, v in examples["text"].items()}
     values = {"GAME": (Path(__file__).parent / "game.html").read_text(), **values, "ROUNDS": rounds(raw, draft)}
@@ -123,7 +147,7 @@ def facts(results):
             f"{g}_prs": x["pull_requests"], f"{g}_repos": x["repositories"], f"{g}_lines": f"{x['lines']:,}",
             f"{g}_unnoticed_lines": x["lines_unnoticed"], f"{g}_never_lines": x["lines_never_ran"],
             f"{g}_judged": r["judged"], f"{g}_caught": r["caught"], f"{g}_missed": r["missed"], f"{g}_drawn": r["drawn"],
-            f"{g}_with": x["pull_requests_with_an_unnoticed_line"], f"{g}_asked_older": x["lines_put_to_older_tests"],
+            f"{g}_names": r["caught_how"].get("name did not exist", 0), f"{g}_with": x["pull_requests_with_an_unnoticed_line"], f"{g}_asked_older": x["lines_put_to_older_tests"],
             f"{g}_older_lines": x["lines_older_tests_noticed"], f"{g}_first": pct(x["first_line_only"]["share"]),
         }  # fmt: skip
     for g, d in results["agent_minus"].items():
@@ -131,7 +155,10 @@ def facts(results):
     for name, r in results["each_agent"].items():
         x = r["lines"]["unnoticed"]
         out |= {f"{name}_share": pct(x["share"] or 0), f"{name}_prs": x["pull_requests"], f"{name}_drawn": r["drawn"]}
-    for name in ("prs", "drawn", "judged", "caught"):
+    first = results["other_comparisons"]["Only the first line tried in each pull request"]["minus_human2022"]["ci95"]
+    out |= {f"new_{g}": results["other_comparisons"]["Pull requests with a new test file"][g]["pull_requests"] for g, _ in GROUPS}
+    out |= {"first_low": points(first[0]), "first_high": points(first[1])}
+    for name in ("prs", "drawn", "judged", "caught", "names", "unnoticed_lines", "asked_older", "older_lines"):
         out[f"all_{name}"] = f"{sum(int(out[f'{g}_{name}']) for g, _ in GROUPS):,}"
     same = results["same_repositories"]
     out["same_repos"] = same["repositories"]

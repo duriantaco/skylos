@@ -74,8 +74,8 @@ function end() {
   const luck = Math.round(ROUNDS.reduce((s, r) => s + 1 / r.code.filter(l => l.kind === "free" || l.kind === "caught").length, 0));
   $("where").textContent = "Your score"; $("what").textContent = ""; $("code").hidden = true;
   const s = $("say"); add(s, "div", `${a} of ${n}`).id = "score";
-  add(s, "p", `lines found that no test would miss. Guessing blindly finds about ${luck}. You also spotted who wrote it ${b} of ${n} times.`);
-  const text = `One line in each of these merged bug fixes can be deleted and no test notices. I found ${a} of ${n}.\n${lines.map(x => x ? "🟩" : "🟥").join("")}\n${URL_}`;
+  add(s, "p", `lines found that could go without a test failing. Guessing blindly finds about ${luck}. You also spotted who wrote it ${b} of ${n} times, and guessing gets about ${Math.round(n / 2)}.`);
+  const text = `One line in each of these merged bug fixes can go and the tests still pass. I found ${a} of ${n}.\n${lines.map(x => x ? "🟩" : "🟥").join("")}\n${URL_}`;
   const share = add(s, "button", navigator.share ? "Share my score" : "Copy my score", "go main");
   share.onclick = async () => {
     try { if (navigator.share) await navigator.share({ text }); else { await navigator.clipboard.writeText(text); share.textContent = "Copied"; } } catch { }

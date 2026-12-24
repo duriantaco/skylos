@@ -21,6 +21,7 @@ p { font-size: 24px; line-height: 1.35; color: #5c5c5c; margin: 10px 0 18px; }
 .code { background: #f6f6f4; border-radius: 12px; padding: 12px 0; font: 21px/1.42 ui-monospace, Menlo, Consolas, monospace; }
 .code div { white-space: pre; padding: 0 20px; color: #5c5c5c; display: flex; }
 .code .pick { color: #191919; background: #fff; border-left: 6px solid #257de0; padding: 5px 20px 5px 14px; margin: 3px 0; }
+p b { font-family: ui-monospace, Menlo, monospace; font-size: 22px; color: #191919; }
 .code b { margin-left: auto; font: 700 21px/1.42 ui-sans-serif, system-ui, sans-serif; color: #257de0; }
 """
 
@@ -33,8 +34,8 @@ def card(r):
         rows.append(f'<div class="{"pick" if pick else ""}">{html.escape(line[2:]) or "&nbsp;"}{mark}</div>')
     return (
         f'<!doctype html><meta charset="utf-8"><style>{STYLE}</style>'
-        "<h1>One of these lines can be deleted and no test fails. Which one?</h1>"
-        f'<p>A real bug fix that got merged. {html.escape(r["what"])}</p><div class="code">{"".join(rows)}</div>'
+        "<h1>One of these lines can go and the tests still pass. Which one?</h1>"
+        f'<p>A real bug fix that got merged. {html.escape(r["what"])} To make a line go, put <b>pass</b> there.</p><div class="code">{"".join(rows)}</div>'
     )
 
 
