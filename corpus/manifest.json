@@ -237,6 +237,31 @@
       }
     },
     {
+      "id": "django-middleware-hooks",
+      "path": "fixtures/django_middleware_hooks",
+      "description": "Hooks that Django calls on plain classes listed in MIDDLEWARE should stay alive.",
+      "source": {
+        "repo": "https://github.com/django/django",
+        "license": "BSD-3-Clause",
+        "notes": "Distilled from the official Django middleware documentation and issue #1402."
+      },
+      "expect": {
+        "absent": {
+          "unused_functions": [
+            "ErrorMiddleware.process_exception"
+          ]
+        },
+        "present": {
+          "unused_functions": [
+            "ErrorMiddleware.process_request"
+          ],
+          "unused_classes": [
+            "UnregisteredMiddleware"
+          ]
+        }
+      }
+    },
+    {
       "id": "django-path-converter",
       "path": "fixtures/django_path_converter",
       "description": "Django custom path converter protocol members should stay alive when the converter class is registered in URLconf.",

@@ -103,6 +103,13 @@ _STORAGE_BACKEND_METHODS = {
     "get_created_time",
     "get_modified_time",
 }
+# Django calls these hooks on any class in MIDDLEWARE. ``process_request`` and
+# ``process_response`` are left out: only ``MiddlewareMixin`` calls those.
+_MIDDLEWARE_METHODS = {
+    "process_view",
+    "process_exception",
+    "process_template_response",
+}
 # Classes constructed from LOGGING \"()\" / \"class\" paths.
 _LOGGING_FACTORY_METHODS = {
     "filter",
@@ -504,6 +511,32 @@ def _storage_backend_targets(activation, scanners, classes):
     )
 
 
+def _middleware_names(scanner):
+    """Literal middleware class paths from MIDDLEWARE."""
+    names = set()
+    for value in _effective_setting_values(scanner, "MIDDLEWARE"):
+        for node in ast.walk(value):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                names.add(node.value)
+    return {name for name in names if len(name) <= 300 and _DOTTED_PATH.fullmatch(name)}
+
+
+def _middleware_targets(activation, scanners, classes):
+    configured = {
+        middleware
+        for scanner in activation.setting_views
+        for middleware in _middleware_names(scanner)
+    }
+    return _protocol_method_targets(
+        configured,
+        scanners,
+        classes,
+        _MIDDLEWARE_METHODS,
+        "django_web_middleware",
+        activation.loaded,
+    )
+
+
 def _logging_factory_names(scanner):
     """Dotted class paths from LOGGING dict ``()`` / ``class`` entries."""
     names = set()
@@ -883,6 +916,7 @@ def find_django_targets(
     )
     targets.extend(_auth_backend_targets(activation, scanners, classes))
     targets.extend(_storage_backend_targets(activation, scanners, classes))
+    targets.extend(_middleware_targets(activation, scanners, classes))
     targets.extend(_logging_factory_targets(activation, scanners, classes))
     targets.extend(_admin_targets(activation, scanners, classes))
     targets.extend(_function_view_targets(activation, scanners, index))
