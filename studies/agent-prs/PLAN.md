@@ -104,7 +104,7 @@ minutes before the first of them, were set aside whatever they said, and those p
 again. The runner now stops when Docker cannot start containers. The run goes on until it has had the
 8 hours and 37 minutes it was planned to have, or the queue ends.
 
-## Added at 19:20 on 24 December, after the first look at the numbers
+## Added at 18:50 on 24 December, after the first look at the numbers
 
 **A pause.** At 13:07 the run was stopped by hand because the Mac was running out of disk, and it went on
 from 15:42 until the planned time was used up. The 7 pull requests that were cut off by the two stops
