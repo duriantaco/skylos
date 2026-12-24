@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _SCOPES = (*_FUNCTIONS, ast.Lambda, ast.ClassDef)
 _MAX_DEPTH = 4
+_KEYWORD_ONLY = -1
 
 
 class CallerNames:
@@ -42,13 +43,19 @@ class CallerNames:
             if isinstance(node, (ast.Call, ast.Subscript)):
                 self._scopes[id(node)] = scope
             self._note(node, called)
+            body = set(node.body) if isinstance(node, _FUNCTIONS) else None
             inner = node if isinstance(node, _SCOPES) else scope
             callee = node.func if isinstance(node, ast.Call) else None
             if isinstance(callee, (ast.Name, ast.Attribute)):
                 self._calls[_last_name(callee)].append(node)
                 self._trees[id(node)] = tree
             pending.extend(
-                (child, inner, child is callee) for child in ast.iter_child_nodes(node)
+                (
+                    child,
+                    inner if body is None or child in body else None,
+                    child is callee,
+                )
+                for child in ast.iter_child_nodes(node)
             )
 
     def _note(self, node: ast.AST, called: bool) -> None:
@@ -207,7 +214,10 @@ def _parameter_position(function: ast.AST, parameter: str) -> int | None:
         if isinstance(node, ast.Call) and _reads_locals(node):
             return None
     position = names.index(parameter)
-    return position if position < len(positional) else len(positional) + position
+    # A keyword matching a positional-only parameter can instead enter **kwargs.
+    if position < len(function.args.posonlyargs) and function.args.kwarg is not None:
+        return None
+    return position if position < len(positional) else _KEYWORD_ONLY
 
 
 def _reads_locals(call: ast.Call) -> bool:
@@ -218,7 +228,7 @@ def _argument(call: ast.Call, parameter: str, position: int) -> ast.AST | None:
     """The value a call passes, or None when it is missing or unpacked."""
     if any(isinstance(argument, ast.Starred) for argument in call.args[: position + 1]):
         return None
-    if position < len(call.args):
+    if position != _KEYWORD_ONLY and position < len(call.args):
         return call.args[position]
     for keyword in call.keywords:
         if keyword.arg == parameter:

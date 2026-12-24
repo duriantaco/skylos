@@ -2,7 +2,7 @@ id: SKY-A120
 title: Changed line not checked by tests
 family: ai-defects
 severity: MEDIUM
-languages: [Python (pytest)]
+languages: [Python (pytest), Go]
 gate:
   full: not_run
   note: >-
@@ -18,16 +18,17 @@ run_with: >-
 verify:
   mode: manual
   reason: >-
-    Only `skylos done` runs this rule, and it needs the tests to run under
-    pytest and to be rerun against changed code; the handbook build runs
-    `skylos .` scans, which never report it.
+    Only `skylos done` runs this rule. It needs a pytest run or a Go
+    coverage profile from the test run. The handbook uses static scans.
 
 what_it_is: >-
   A changed line in non-test Python code that no test runs, or that tests
   run without noticing when it is wrong. Skylos traces the test run to see
   which tests execute each changed line, then changes the line on purpose
   (a mutation, such as `>=` to `>`) and reruns those tests: if they all
-  still pass, no test checks that line.
+  still pass, no test checks that line. For Go, Skylos reports changed
+  lines containing uncovered statements in the run's `-coverprofile`.
+  Go results measure execution only. No Go mutations run.
 
 why_it_matters: >-
   Coverage alone says a line ran, not that a test would catch a mistake in
@@ -147,9 +148,12 @@ not_flagged_example:
 how_skylos_decides:
   - >-
     Runs in `skylos done`, after the blocking checks and the `tests_pass`
-    check. It needs pytest, and every test must have run and passed; with
-    `--no-tests`, another test command or failing tests the check is
-    skipped.
+    check. It needs a successful test run with pytest or a supported
+    Go test command.
+  - >-
+    For Go, compares changed statements outside `*_test.go` with the
+    coverage blocks from the same `go test` or `gotestsum` invocation.
+    Missing or stale reports leave the check incomplete.
   - >-
     Picks the changed lines in non-test Python files (not `test_*.py`,
     `*_test.py`, `conftest.py` or files under `test`, `tests` or `testing`
@@ -172,6 +176,8 @@ how_skylos_decides:
     passing.
 
 source_refs:
+  - path: skylos/done/go_coverage.py
+    symbol: "def coverage_check("
   - path: skylos/done/mutation.py
     symbol: "def check_changed_lines("
   - path: skylos/done/mutation.py
@@ -205,9 +211,8 @@ false_alarms_and_suppression:
       A mutation that does not change behaviour (an equivalent mutant) is
       reported even though no test could catch it.
     - >-
-      Only Python run under pytest is checked. Changed lines in other
-      languages, or in projects whose `test_command` is not pytest, are not
-      checked.
+      Mutation checks require pytest. Go coverage measures statement
+      blocks and cannot show whether a test would fail on a mistake.
   suppress:
     - text: >-
         `skylos done` findings ignore `# skylos: ignore[...]` comments and the

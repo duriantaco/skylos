@@ -110,12 +110,14 @@ def uninventoried_test_changes(
     return found
 
 
-def not_checked_line(languages: list[str]) -> str:
-    """ "Skylos can't read Go tests yet, so deleted or skipped tests weren't
-    checked"."""
-    names = sorted(languages)
+def not_checked_line(languages: list[str], go_reason: str) -> str:
+    """Explain incomplete Go inventories separately from unsupported languages."""
+    names = sorted(set(languages) - {"Go"})
+    if not names:
+        return go_reason
     listed = f"{', '.join(names[:-1])} and {names[-1]}" if len(names) > 1 else names[0]
-    return (
+    unsupported = (
         f"Skylos can't read {listed} tests yet, so deleted or skipped tests "
         "weren't checked"
     )
+    return f"{go_reason}. {unsupported}" if "Go" in languages else unsupported

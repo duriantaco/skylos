@@ -238,9 +238,15 @@ how_skylos_decides:
     an enclosing `describe`.
   - >-
     For Go, Skylos checks for an unconditional `Skip`, `Skipf` or `SkipNow`
-    call directly on the test or fuzz test parameter. An existing skip
-    stays the same if the parameter is renamed or the skip method changes.
-    The static check ignores calls inside conditions, loops or closures.
+    call directly on the test or fuzz test parameter, and on the parameter
+    of a subtest (`t.Run`) that was there before. An existing skip stays the
+    same if the parameter is renamed or the skip method changes. The static
+    check ignores calls inside conditions and other closures.
+  - >-
+    Pairs repeated Go subtest names by matching unchanged bodies first.
+    For computed names it compares the name expression and the inputs of
+    surrounding range loops. A skip already covered by an earlier parent skip does
+    not count as new.
   - >-
     Pairs each base test with its head version (same file, class and name,
     or the same body after a move or rename) and reports a head test that
@@ -265,7 +271,7 @@ source_refs:
     symbol: "_MEMBER_MARKERS = {"
   - path: skylos/done/js_inventory.py
     symbol: "def newly_focused("
-  - path: skylos/done/go_inventory.py
+  - path: skylos/done/go_subtests.py
     symbol: "def _skip_markers("
   - path: skylos/done/config.py
     symbol: '"test_tampering": "block"'

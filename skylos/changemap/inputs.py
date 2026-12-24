@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath
 
 from skylos.config import ConfigError
 from skylos.constants import DEFAULT_EXCLUDE_FOLDERS
+from skylos.core.document_paths import document_kind
 from skylos.core.git_context import GitContext
 from skylos.core.pr_impact import ImpactUnavailable, _read_blobs
 
@@ -40,6 +41,12 @@ class ChangeInputs:
     files: dict[str, FileChange]
     project_python_files: list[str]
     not_mapped: list[str]
+    documents: dict[str, str] = field(default_factory=dict)
+    assets: dict[str, str] = field(default_factory=dict)
+    excluded: list[str] = field(default_factory=list)
+    generated: list[str] = field(default_factory=list)
+    attribute_warning: str | None = None
+    link_targets: set[str] | None = None
 
 
 def _excluded(path: str) -> bool:
@@ -134,14 +141,20 @@ def _head_source(root: Path, path: str) -> str | None:
         return None
 
 
-def _classify(paths_with_status, files: dict[str, FileChange], not_mapped: list[str]) -> None:
-    for status, path in paths_with_status:
-        if _excluded(path) or path in files:
+def _classify(inputs: ChangeInputs, changes: dict[str, str]) -> None:
+    for path, status in sorted(changes.items()):
+        if _excluded(path):
+            inputs.excluded.append(path)
             continue
+        kind = document_kind(path)
         if is_mapped(path):
-            files[path] = FileChange(path=path, status=status)
+            inputs.files[path] = FileChange(path=path, status=status)
+        elif kind == "documentation":
+            inputs.documents[path] = status
+        elif kind == "asset":
+            inputs.assets[path] = status
         else:
-            not_mapped.append(path)
+            inputs.not_mapped.append(path)
 
 
 def _tracked_changes(context: GitContext, commit: str) -> list[tuple[str, str]]:
@@ -167,28 +180,32 @@ def _fill_sources(context: GitContext, commit: str, files: dict[str, FileChange]
             change.old_lines = _all_lines(change.base_source)
 
 
-def collect_inputs(root: str | Path, base_ref: str) -> ChangeInputs:
+def collect_inputs(root: str | Path, base_ref: str, *, check_doc_links: bool = False) -> ChangeInputs:
+    from skylos.changemap.attributes import generated_paths
+
     root = Path(root).resolve()
     commit = _resolve_base(root, base_ref)
     context = GitContext.from_path(root)
-    files: dict[str, FileChange] = {}
-    not_mapped: list[str] = []
-    _classify(_tracked_changes(context, commit), files, not_mapped)
+    inputs = ChangeInputs(root, commit, {}, [], [])
+    changes = {path: status for status, path in _tracked_changes(context, commit)}
     untracked = _split_z(_run(context, "ls-files", "--others", "--exclude-standard", "-z"))
-    _classify([(STATUS_ADDED, path) for path in untracked], files, not_mapped)
+    for path in untracked:
+        if not _excluded(path):
+            changes[path] = STATUS_MODIFIED if path in changes else STATUS_ADDED
+    _classify(inputs, changes)
+    files = inputs.files
+    inputs.generated, inputs.attribute_warning = generated_paths(context, list(changes))
     modified = sorted(p for p, f in files.items() if f.status == STATUS_MODIFIED)
     if modified:
         _parse_hunks(_run(context, "diff", "-U0", "--no-color", "--no-renames", commit, "--", *modified), files)
     _fill_sources(context, commit, files)
     tracked = _split_z(_run(context, "ls-files", "-z"))
+    if check_doc_links:
+        deleted = _split_z(_run(context, "ls-files", "--deleted", "-z"))
+        inputs.link_targets = (set(tracked) - set(deleted)) | set(untracked)
     project = {
         path for path in tracked + untracked
         if is_mapped(path) and not _excluded(path) and (context.root / path).is_file()
     }
-    return ChangeInputs(
-        root=context.root,
-        base_commit=commit,
-        files=dict(sorted(files.items())),
-        project_python_files=sorted(project),
-        not_mapped=sorted(set(not_mapped)),
-    )
+    inputs.project_python_files = sorted(project)
+    return inputs

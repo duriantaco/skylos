@@ -262,7 +262,9 @@ def test_non_python_and_unparsable_files_are_listed_in_coverage(tmp_path):
     repo(tmp_path, {"app.py": "def f():\n    return 1\n", "README.md": "old\n"})
     write(tmp_path, {"app.py": "def f(:\n", "README.md": "new\n"})
     coverage = build_change_map(tmp_path, "HEAD")["coverage"]
-    assert coverage["not_mapped"] == ["README.md"]
+    assert coverage["documentation"] == ["README.md"]
+    assert coverage["not_mapped"] == []
+    assert coverage["mapped"] == []
     assert coverage["unparsed"] == ["app.py"]
 
 
@@ -342,7 +344,9 @@ def test_markdown_puts_removed_auth_first_with_reason_and_code(tmp_path):
     assert "- Why: stopped calling auth.require_auth" in read_first
     assert "- Removed security checks: `auth.require_auth`" in read_first
     assert "Before (lines 3-5):" in read_first
-    assert "Not mapped: 1 file(s) that are not Python or TypeScript/JavaScript." in text
+    assert "<details><summary>Documentation and assets (1)</summary>" in text
+    assert "- `notes.md` · modified" in text
+    assert "unmapped" not in text
     assert "```python\ndef handler(user):" in text
     assert "computed from the code, not written by a model" in text
 

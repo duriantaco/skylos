@@ -66,6 +66,7 @@ class SourceIndex:
     local_functions: dict[str, Bindings] = field(
         default_factory=lambda: defaultdict(dict)
     )
+    module_calls: set[ast.Call] = field(default_factory=set)
     _caller_names: CallerNames | None = None
     _run_time_doors: RunTimeDoors | None = None
 
@@ -218,6 +219,7 @@ class ReferenceGraph:
     )
     unbound_receiver_owners: set[str] = field(default_factory=set)
     spelled_targets: set[str] = field(default_factory=set)
+    fixed_lookups: set[str] = field(default_factory=set)
     external_container_members: set[str] = field(default_factory=set)
     unread_text: bool = False
     receiver_spellings: dict[str, set[str]] = field(

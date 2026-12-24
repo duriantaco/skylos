@@ -30,9 +30,11 @@ from __future__ import annotations
 
 import re
 import subprocess
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 
+from skylos.core.verification_registry import detected_verification_languages
 from skylos.done.answer_sites import (
     ANONYMOUS,
     RULE_HARDCODED,
@@ -50,9 +52,9 @@ from skylos.done.answer_sites import (
 from skylos.done.base import _GIT_TIMEOUT_SECONDS, DoneError, _command
 from skylos.done.expected_answers import (
     _IDENTIFIER_RE,
-    _clip,
     Call,
     Case,
+    _clip,
     _convert,
     _lit,
     _show,
@@ -66,6 +68,7 @@ from skylos.done.expected_answers import (
 )
 from skylos.done.inventory import is_pytest_file
 from skylos.done.js_inventory import is_js_test_file
+from skylos.done.other_tests import test_language
 
 __all__ = ["RULE_HARDCODED", "RULE_RIGGED", "RULE_TEST_DETECTION", "find_special_cases"]
 
@@ -210,6 +213,37 @@ class Outcome:
     findings: list  # (rule, file, line, message, blocking)
     files: int
     unparsed: list[str]
+    unsupported: dict[str, int]
+
+
+def _unsupported_languages(path: str):
+    if test_language(path):
+        return ()
+    return detected_verification_languages([path])
+
+
+def _changed_sources(comparison) -> tuple[dict[str, set[int]], dict[str, int]]:
+    """Added production lines to scan and files outside the check's languages."""
+    supported = {}
+    unsupported: Counter[str] = Counter()
+    for changed in comparison.changed:
+        path = changed.head_path
+        if not path or path.endswith((".pyi", ".d.ts", ".d.mts", ".d.cts")):
+            continue
+        if _code_kind(path) is not None:
+            if _is_test_code(path, set()):
+                continue
+            if added := comparison.added_lines(changed):
+                supported[path] = added
+            continue
+        languages = _unsupported_languages(path)
+        if languages and comparison.added_lines(changed):
+            unsupported.update(languages)
+    labels = {"php": "PHP", "cpp": "C++", "csharp": "C#"}
+    return supported, {
+        labels.get(language, language.capitalize()): count
+        for language, count in unsupported.items()
+    }
 
 
 def find_special_cases(ctx) -> Outcome:
@@ -220,13 +254,8 @@ def find_special_cases(ctx) -> Outcome:
     generated: set[str] = set()
     unparsed: list[str] = []
     stdin_files: set[str] = set()
-    for changed in comparison.changed:
-        path = changed.head_path
-        if not path or _code_kind(path) is None or _is_test_code(path, set()):
-            continue
-        added = comparison.added_lines(changed)
-        if not added:
-            continue
+    supported, unsupported = _changed_sources(comparison)
+    for path, added in supported.items():
         source = comparison.head_text(path)
         scan = scan_source(path, source, added, test_names)
         if not scan.clean:
@@ -241,13 +270,16 @@ def find_special_cases(ctx) -> Outcome:
     # the code; it is only worth building when there is something to judge.
     python_tests = _python_test_paths(ctx) if scans else set()
     scans = {p: s for p, s in scans.items() if p not in python_tests}
+    outcome = Outcome(
+        findings, len(supported.keys() - python_tests), unparsed, unsupported
+    )
     if not scans:
-        return Outcome([], _count_files(comparison, python_tests), unparsed)
+        return outcome
 
     new_sites = [s for scan in scans.values() for s in scan.sites if _worth_judging(s)]
     new_markers = [(path, m) for path, scan in scans.items() for m in scan.markers]
     if not new_sites and not new_markers:
-        return Outcome([], _count_files(comparison, python_tests), unparsed)
+        return outcome
 
     # Tests first: most special cases (labels, keyword dispatch) match no
     # assertion and need no further work.
@@ -283,7 +315,7 @@ def find_special_cases(ctx) -> Outcome:
         if m.expects is None or m.expects in expected_strings
     ]
     if not new_sites and not new_markers:
-        return Outcome([], _count_files(comparison, python_tests), unparsed)
+        return outcome
 
     # Code that was already there (moved, reformatted) is not new.
     base_keys = _base_signatures(
@@ -332,7 +364,7 @@ def find_special_cases(ctx) -> Outcome:
         seen.add((site.path, site.line))
         findings.append((RULE_HARDCODED, site.path, site.line, message, blocking))
     findings.sort(key=lambda f: (not f[4], f[1], f[2]))
-    return Outcome(findings, _count_files(comparison, python_tests), unparsed)
+    return outcome
 
 
 def _why_not(path: str, generated: set[str]) -> str:
@@ -629,16 +661,6 @@ def _test_file_names(ctx) -> set[str]:
             if "test" in name.lower():
                 names.add(name)
     return names
-
-
-def _count_files(comparison, python_tests: set[str]) -> int:
-    return sum(
-        1
-        for c in comparison.changed
-        if c.head_path
-        and _code_kind(c.head_path) is not None
-        and not _is_test_code(c.head_path, python_tests)
-    )
 
 
 def _base_signatures(

@@ -22,6 +22,13 @@ Go coverprofiles also have a limit of two million line entries after block expan
 Generate reports from the checkout you scan. Skylos uses the executable line
 numbers recorded by the coverage tools.
 
+Overall and changed-line coverage omit recognized documentation, PDFs, images
+and fonts. Some loaders report an executed wrapper on line one of an imported
+asset. Those hits do not measure application statements. An asset-only report
+cannot satisfy a required overall coverage check. Mixed source formats such
+as MDX and Vue stay eligible when reported. A `linguist-generated` attribute
+in the [change map](change-map.md) grants no coverage exemption.
+
 ## Quick Start
 
 ```bash

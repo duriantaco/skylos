@@ -3,16 +3,23 @@ from __future__ import annotations
 import collections
 import re
 
-from skylos.changemap.inputs import ChangeInputs
+from skylos.changemap.inputs import ChangeInputs, _head_source
+from skylos.changemap.languages import GO_PREFIX, GO_SUFFIX, parse_any, same_language
 from skylos.changemap.risk import is_test_file
-from skylos.changemap.languages import parse_any, same_language
-from skylos.changemap.symbols import KIND_FUNCTION, KIND_METHOD, ParsedFile, Symbol, owner_of
+from skylos.changemap.symbols import (
+    KIND_FUNCTION,
+    KIND_METHOD,
+    ParsedFile,
+    Symbol,
+    owner_of,
+)
 from skylos.changemap.ts_imports import Resolver, is_ts_path
 
 CALLER_DEPTH = 3
 FRONTIER_CAP = 40
 REACH_PARSE_BUDGET = 120
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_GO_IDENTIFIER = re.compile(r"[^\W\d]\w*")
 
 
 class HeadGraph:
@@ -22,7 +29,9 @@ class HeadGraph:
         self.alias_index: dict[str, set[str]] = collections.defaultdict(set)
         self.star_index: dict[str, set[str]] = collections.defaultdict(set)
         self.modules = modules
-        self.by_module = {module: path for path, module in modules.items()}
+        self.by_module: dict[str, list[str]] = collections.defaultdict(list)
+        for path, module in modules.items():
+            self.by_module[module].append(path)
         self.parsed: dict[str, ParsedFile] = {}
         self.texts: dict[str, str] = {}
         self.token_cache: dict[str, set[str]] = {}
@@ -58,15 +67,13 @@ class HeadGraph:
             if change is not None:
                 self.texts[path] = change.head_source or ""
             else:
-                try:
-                    self.texts[path] = (self.inputs.root / path).read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    self.texts[path] = ""
+                self.texts[path] = _head_source(self.inputs.root, path) or ""
         return self.texts[path]
 
     def tokens(self, path: str) -> set[str]:
         if path not in self.token_cache:
-            self.token_cache[path] = set(_IDENTIFIER.findall(self.text(path)))
+            identifier = _GO_IDENTIFIER if path.endswith(GO_SUFFIX) else _IDENTIFIER
+            self.token_cache[path] = set(identifier.findall(self.text(path)))
         return self.token_cache[path]
 
     def ensure(self, path: str) -> None:
@@ -93,6 +100,8 @@ class HeadGraph:
         return self.owner_files.get(full_name, "")
 
     def _could_call(self, path: str, full_name: str, kind: str) -> bool:
+        if path.endswith(GO_SUFFIX) != full_name.startswith(GO_PREFIX):
+            return False
         tokens = self.tokens(path)
         parts = full_name.split(".")
         owner = self.language_path(full_name)
@@ -100,7 +109,7 @@ class HeadGraph:
             return False
         if kind == KIND_METHOD and len(parts) >= 2:
             return parts[-2] in tokens
-        return is_ts_path(path) or self._module_anchored(path, full_name, tokens)
+        return path.endswith(GO_SUFFIX) or is_ts_path(path) or self._module_anchored(path, full_name, tokens)
 
     def _module_anchored(self, path: str, full_name: str, tokens: set[str]) -> bool:
         module = full_name.rsplit(".", 1)[0]
@@ -128,10 +137,13 @@ class HeadGraph:
     def ensure_callee(self, name: str) -> None:
         parts = name.split(".")
         for size in range(len(parts) - 1, 0, -1):
-            path = self.by_module.get(".".join(parts[:size]))
-            if path is not None:
-                self.ensure(path)
-                return
+            paths = self.by_module.get(".".join(parts[:size]))
+            if not paths:
+                continue
+            for path in paths:
+                if not path.endswith(GO_SUFFIX) or parts[-1] in self.tokens(path):
+                    self.ensure(path)
+            return
 
     def _ts_aliases(self, full_name: str) -> set[str]:
         found = set(self.alias_index.get(full_name, ()))
@@ -143,6 +155,8 @@ class HeadGraph:
         return found
 
     def _aliases(self, full_name: str) -> list[str]:
+        if full_name.startswith(GO_PREFIX):
+            return [full_name]
         parts = full_name.split(".")
         suffixes = [".".join(parts[i:]) for i in range(1, len(parts) - 2)]
         return [full_name] + sorted(self._ts_aliases(full_name)) + suffixes

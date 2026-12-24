@@ -153,8 +153,10 @@ def brief_lines(inputs: SummaryInputs) -> list[str]:
         _test_lines(inputs.done_receipt),
         _section("**Dependency API changes**", _upgrade_api_lines(inputs.upgrade_api)),
         _read_first_lines(inputs.change_map),
-        _section("**Not checked by tests**", _unverified_lines(inputs.done_receipt)),
+        _map_lines(inputs.change_map),
+        _changed_line_section(inputs.done_receipt),
         _needs_person_lines(inputs.risk_review),
+        _map_lines(inputs.change_map, files=True),
         _suggestion_lines(inputs.suggestions),
     )
     for section in sections:
@@ -167,6 +169,16 @@ def brief_lines(inputs: SummaryInputs) -> list[str]:
     if lines:
         lines.pop()
     return lines
+
+
+def _map_lines(change_map: dict | None, *, files: bool = False) -> list[str]:
+    if not isinstance(change_map, dict):
+        return []
+    from skylos.changemap.file_summary import file_summary, source_summary
+
+    if files:
+        return file_summary(change_map, markdown=True)
+    return source_summary(change_map, markdown=True)
 
 
 def _section(title: str, lines: list[str]) -> list[str]:
@@ -398,7 +410,24 @@ def _unchecked_reasons(receipt: dict) -> dict[tuple[str, Any], str]:
     return reasons
 
 
-def _unverified_lines(receipt: dict | None) -> list[str]:
+def _changed_line_section(receipt: dict | None) -> list[str]:
+    if not isinstance(receipt, dict):
+        return []
+    for check in _dicts(receipt.get("checks")):
+        if check.get("id") != "changed_lines_checked":
+            continue
+        if check.get("mode") in {"off", "shadow"}:
+            return []
+        evidence = check.get("evidence")
+        if isinstance(evidence, dict) and evidence.get("backend") == "go-coverprofile":
+            if not _count(evidence.get("changed_lines")) or check in _blocking_checks(receipt):
+                return []
+            lines = [f"**Go coverage** · {_text(_summary_of(check))}"]
+            return lines + _unverified_lines(receipt, go=True)
+    return _section("**Not checked by tests**", _unverified_lines(receipt))
+
+
+def _unverified_lines(receipt: dict | None, *, go: bool = False) -> list[str]:
     if not isinstance(receipt, dict):
         return []
     unverified = [item for item in _dicts(receipt.get("unverified")) if item.get("file")]
@@ -407,7 +436,8 @@ def _unverified_lines(receipt: dict | None) -> list[str]:
     for item in unverified[:MAX_UNCHECKED]:
         key = (str(item["file"]), item.get("line"))
         where = _where(item["file"], item.get("line"))
-        lines.append(f"- `{_text(where, _SHORT)}` · {_text(reasons.get(key, _UNCHECKED_REASON))}")
+        reason = "uncovered Go statements" if go else reasons.get(key, _UNCHECKED_REASON)
+        lines.append(f"- `{_text(where, _SHORT)}` · {_text(reason)}")
     hidden = len(unverified) - MAX_UNCHECKED
     if hidden > 0:
         lines.append(f"- … and {hidden} more lines")

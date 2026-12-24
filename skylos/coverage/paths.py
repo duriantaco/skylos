@@ -7,6 +7,7 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from skylos.constants import DEFAULT_EXCLUDE_FOLDERS
+from skylos.core.go_modules import read_go_module
 
 _MAX_INDEX_FILES = 50_000
 
@@ -16,25 +17,6 @@ def _posix(raw: str) -> str:
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
     return cleaned
-
-
-def read_go_module(project_root: Path) -> str | None:
-    """Read the declared Go module path from go.mod if present."""
-    go_mod = project_root / "go.mod"
-    if not go_mod.is_file() or go_mod.is_symlink():
-        return None
-    try:
-        lines = go_mod.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return None
-    for line in lines:
-        stripped = line.strip()
-        if not stripped.startswith("module "):
-            continue
-        parts = stripped.split()
-        if len(parts) >= 2:
-            return parts[1].strip("\"'")
-    return None
 
 
 def _register_file_suffixes(index: dict[str, str | None], rel: str) -> None:

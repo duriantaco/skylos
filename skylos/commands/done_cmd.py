@@ -112,13 +112,19 @@ def build_map_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="skylos done map",
         description=(
-            "Show what a change touches: every changed Python or TypeScript/JavaScript function "
-            "with its old and new code, calls added and removed, who calls it, removed security "
-            "checks, and what to read first. Computed from the code, not by a model. "
+            "Show changed functions and methods in Python, TypeScript/JavaScript and Go. "
+            "List documentation, Markdown sections, assets and files marked generated. "
+            "Compare old and new code, calls and callers, and see what to read first. "
+            "The map uses static analysis. "
             "Exit 0 shown, 2 could not run."
         ),
     )
     parser.add_argument("path", nargs="?", default=".", help="Repository (default: .)")
+    parser.add_argument(
+        "--check-doc-links",
+        action="store_true",
+        help="Check relative document and asset links in changed Markdown against Git paths, offline",
+    )
     parser.add_argument(
         "--base",
         metavar="REF",
@@ -295,7 +301,7 @@ def _run_map_command(argv: list[str], *, console: Console | None) -> int:
     out = console or Console(highlight=False)
     err = Console(stderr=True, highlight=False)
     try:
-        change_map = changemap.build_change_map(args.path, args.base)
+        change_map = changemap.build_change_map(args.path, args.base, check_doc_links=args.check_doc_links)
     except ValueError as exc:
         err.print(Text(f"skylos done map: {exc}", style="red"))
         return EXIT_ERROR

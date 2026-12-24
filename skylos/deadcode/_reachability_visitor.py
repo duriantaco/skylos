@@ -680,9 +680,17 @@ class SourceVisitor(ast.NodeVisitor):
         for argument in [*node.args, *(kw.value for kw in node.keywords)]:
             self._protect_value(argument, stored=stored)
         self.outside_consumer = False
-        constructor = self.index.resolve(node.func, self.module, self.local)
-        if constructor and constructor[0] == CLASS_BINDING:
-            self._visit_constructor(node, constructor[1])
+        callee = self.index.resolve(node.func, self.module, self.local)
+        if (
+            callee
+            and callee[0] == "symbol"
+            and isinstance(node.func, ast.Name)
+            and node.func.id not in self.local
+            and self.module.bindings.get(node.func.id) == callee
+        ):
+            self.index.module_calls.add(node)
+        if callee and callee[0] == CLASS_BINDING:
+            self._visit_constructor(node, callee[1])
             return
         if (
             isinstance(node.func, ast.Attribute)
@@ -1282,6 +1290,7 @@ class SourceVisitor(ast.NodeVisitor):
         targets = self._getattr_targets(node, binding)
         names = self._fixed_names(node, binding)
         if names is not None:
+            self.graph.fixed_lookups.add(binding[1])
             # An object read from the module can still pick its own methods.
             targets = set(self.index.method_classes).intersection(targets)
             for name in names:

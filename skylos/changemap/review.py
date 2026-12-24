@@ -117,8 +117,10 @@ def _cases(path: str, source: str | None) -> list[dict]:
     try:
         if path.endswith(".py"):
             found = python_cases(path, source)
-        else:
+        elif is_ts_path(path):
             found = js_cases(path, source)
+        else:
+            return []
     except (RecursionError, ValueError, SyntaxError):
         return []
     return [case_record(case, is_ts_path(path)) for case in found]
@@ -372,29 +374,40 @@ def _origin_target(entry: dict, by_id: dict) -> dict | None:
     return target
 
 
-def build_review(inputs, symbols: list[dict], flagged: list[str], groups: list[dict]) -> dict:
-    edits = test_edits(inputs)
+def _review_entries(inputs, symbols: list[dict], flagged: list[str], leads: dict, edits: dict) -> list[dict]:
     sources = _Sources(inputs)
-    leads = _group_leads(groups)
     names = {s["id"]: s["name"] for s in symbols}
     flagged_set = set(flagged)
     production = []
     _set_verdicts(symbols, sources)
     for entry in symbols:
-        entry["test_evidence"] = test_edit_lines(entry["name"], edits)
+        matching_edits = {} if entry["file"].endswith(".go") else edits
+        entry["test_evidence"] = test_edit_lines(entry["name"], matching_edits)
         if entry["is_test"]:
             entry["review"] = None
             entry["review_why"] = None
             continue
-        entry["review"], entry["review_why"] = _bucket(entry, flagged_set, leads, names, edits, sources)
+        entry["review"], entry["review_why"] = _bucket(entry, flagged_set, leads, names, matching_edits, sources)
         production.append(entry)
     _classes_with_changed_methods(production)
-    by_id = {s["id"]: s for s in production}
+    return production
+
+
+def _move_origins(by_id: dict[str, dict]) -> dict[str, dict]:
     origins = {}
-    for entry in production:
+    for entry in by_id.values():
         target = _origin_target(entry, by_id)
         if target is not None:
             origins[entry["id"]] = target
+    return origins
+
+
+def build_review(inputs, symbols: list[dict], flagged: list[str], groups: list[dict]) -> dict:
+    edits = test_edits(inputs)
+    leads = _group_leads(groups)
+    production = _review_entries(inputs, symbols, flagged, leads, edits)
+    by_id = {s["id"]: s for s in production}
+    origins = _move_origins(by_id)
     listed = [entry for entry in production if entry["id"] not in origins]
     grouped = set(leads)
     read_first = _read_first(listed, grouped, flagged)

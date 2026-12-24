@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+from skylos.changemap.file_summary import file_summary, source_summary
 from skylos.changemap.render import (
     MAX_SKIM,
     _constant_line,
     _coverage_line,
+    _extra_why,
     _fact_lines,
     _flag,
     _header,
     _location,
     _partition,
-    _extra_why,
     _tests_line,
     evidence_lines,
     read_line,
@@ -57,8 +58,13 @@ def render_text(change_map: dict) -> str:
     summary = review_line(change_map)
     if summary:
         out.append(summary)
-    out.extend([_coverage_line(change_map), ""])
-    out.extend(_text_read_first(parts["read_first"], set(change_map["flagged"])))
+    out.extend([_coverage_line(change_map), *source_summary(change_map, markdown=False), ""])
+    if change_map["symbols"] or not change_map.get("file_review"):
+        out.extend(_text_read_first(parts["read_first"], set(change_map["flagged"])))
+    if files := file_summary(change_map, markdown=False):
+        if out[-1]:
+            out.append("")
+        out.extend(files)
     if change_map["module_changes"]:
         out.extend(["", "MODULE VALUES CHANGED", *(f"  {_plain(_constant_line(i))}" for i in change_map["module_changes"])])
     out.extend(_text_list("READ", parts["read"], read_line))

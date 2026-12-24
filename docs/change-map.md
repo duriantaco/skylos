@@ -15,6 +15,13 @@ lists:
 - changed class settings and module values, and the code that reads them
 - functions moved to another file or class, so a move doesn't look like new code
 
+For Go, the map shows changes to functions, receiver methods, structs and
+interfaces. It follows direct calls in the package and uses `go.mod` for
+imports. Callers in `*_test.go` appear separately from production callers.
+Signature checks use argument counts. Build constraints, type checking,
+interface dispatch and changes to expected answers in Go tests are outside
+the map's scope.
+
 Then it sorts every change into four sections: read first, read, skim, and
 skip. Skip holds only changes whose logic Skylos can prove is the same.
 
@@ -27,12 +34,55 @@ skylos done map                          # uncommitted changes, compared with HE
 skylos done map --base origin/main       # a pull request, compared with its merge base
 skylos done map --format markdown        # for a PR comment or job summary
 skylos done map --format json            # for a review agent or script
+skylos done map --check-doc-links        # check relative document and asset links offline
 skylos done --base origin/main --map     # the done verdict, then the map
 ```
 
 Exit codes: `0` the map was shown, `2` it could not be built (for example,
 the base ref does not exist or the path is not a Git repository). A map never
 fails a build: it has no verdict.
+
+## Documentation and assets
+
+Tracked changes in directories excluded by the change map still appear in
+`coverage.excluded`. The summary shows the count and sample paths. These
+files do not enter the symbol graph. Untracked files in excluded directories
+stay outside the inventory.
+
+The map lists Markdown, reStructuredText and AsciiDoc separately from source
+files. PDFs, images and fonts appear as assets. The terminal, Markdown report
+and PR comment identify the files and whether each was added, modified or
+deleted. The comment folds the list. A PDF entry records a file change only.
+It says nothing about the PDF's contents or whether it matches another file.
+
+For Markdown, Skylos maps changed lines on both sides of the Git diff to the
+nearest preceding top-level CommonMark heading. Both ATX and setext headings
+work. Headings inside examples, quotes or lists do not start sections. Edits
+above the first heading have level zero. This includes an opening YAML mapping
+between `---` lines, as used by [MyST](https://mystmd.org/guide/frontmatter)
+and [Jekyll](https://jekyllrb.com/docs/front-matter/). Base line numbers identify sections
+visible only on the old side. Matching titles are folded for display. The JSON
+keeps both sets of coordinates. A new title does not prove a rename.
+
+Section mapping reads up to 100 changed Markdown files in path order, up to
+1,000,000 bytes per side. An unavailable section map has a warning. Each side
+lists up to 200 touched sections and the record indicates truncation. Compact
+views show up to ten files and five section entries per file.
+
+Use `--check-doc-links` to check relative CommonMark links and images in the
+current version of each changed Markdown file, including unchanged paragraphs.
+The check compares distinct document and asset targets with the Git inventory,
+including untracked, non-ignored paths. It resolves relative paths and URL
+escapes locally. It does not fetch URLs, follow links, check fragments, parse
+HTML or resolve site routes. A missing path can be a build output. JSON includes
+the number checked and up to 50 missing targets per file with the start of the
+containing block. This check has no gate verdict.
+
+Git's current `linguist-generated` attribute adds a label, including for
+deleted paths. An unset attribute or a value of `false` or `0` removes the
+label. A lookup failure produces a warning. The label can overlap any category
+and never removes a file from analysis or test coverage. A generated source file
+that fails to parse still appears under `unparsed`.
 
 ## Example
 
@@ -134,7 +184,8 @@ Moved code and test code are never flagged.
 | `flagged` | Symbol ids that are flagged. |
 | `groups` | Same-shape changes: `status`, `calls_added`, `calls_removed`, `members`. |
 | `module_changes` | Changed module values with `file`, `line` and `used_by`. |
-| `coverage` | `languages`, `not_mapped` (changed files in other languages), `unparsed`, `caller_depth`, `reach_is_lower_bound` and `notes`. |
+| `coverage` | Each tracked change appears once in `mapped`, `unparsed`, `documentation`, `assets`, `excluded` or `not_mapped` (other paths, including unsupported source and configuration). `generated` is a separate annotation. Also includes `attribute_warning`, `languages`, `caller_depth`, `reach_is_lower_bound` and `notes`. |
+| `file_review` | Documentation and asset records with `file`, `kind`, `status`, optional `sections.before` and `sections.after` with heading line, level and title, optional `links`, and any `warning`. |
 
 Each symbol has:
 
@@ -183,9 +234,9 @@ tests**.
 
 ## Not yet
 
-- Languages: Python and TypeScript/JavaScript (`.ts`, `.tsx`, `.js`, `.jsx`,
-  `.mjs`, `.cjs`, `.mts`, `.cts`). Other changed files are listed under
-  `coverage.not_mapped`.
+- Languages: Python, Go and TypeScript/JavaScript (`.ts`, `.tsx`, `.js`, `.jsx`,
+  `.mjs`, `.cjs`, `.mts`, `.cts`). The map lists Markdown and assets separately.
+  Unsupported file types appear under `coverage.not_mapped`.
 - Callers are searched in files that mention a changed name, up to 3 levels.
   Dynamic calls, callbacks, registries and injected dependencies are not
   followed.

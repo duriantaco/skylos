@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from skylos.core.document_paths import document_kind
 from skylos.core.file_discovery import find_git_root
 from skylos.core.inline_directives import comment_family, source_comments
 from skylos.core.safe_cache_io import read_project_text_no_symlink
@@ -31,6 +32,8 @@ class CoverageScope:
     exclude: tuple[str, ...]
 
     def includes(self, rel: str) -> bool:
+        if document_kind(rel) is not None:
+            return False
         path = self.root / rel
         return any(path.is_relative_to(item) for item in self.scan_paths)
 

@@ -115,6 +115,11 @@ class RunTimeDoors:
             self.closed(name) for name in module_names
         )
 
+    def fixed_lookups_only(self, path: Path, module_names: set[str]) -> bool:
+        return not self._computes_attribute_names and self.closed_file(
+            path, module_names
+        )
+
     def _read(self, node: ast.AST, parent: ast.AST | None, path: Path) -> None:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             self._read_import(node)
