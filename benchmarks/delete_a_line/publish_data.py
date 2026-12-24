@@ -1,9 +1,10 @@
 """Write the public data file: machine results only, no repository, person, path or source code.
 
-    python publish_data.py RUNS_DIR reviews.jsonl results.jsonl
+    python publish_data.py RUNS_DIR results.jsonl
 
 Each pull request is identified by its two commit hashes, which is enough to rebuild it with
 `resolve.py` and `replay_run.py`. `repo` is a code that is equal for two rows from one repository.
+What a review said about one pull request is not published, because the hashes lead to a person.
 """
 
 import hashlib
@@ -59,10 +60,9 @@ def public(row, reviews=None):
 
 
 def main():
-    reviews = {r["pr"]: r["review"] for r in map(json.loads, Path(sys.argv[2]).read_text().splitlines())}
-    rows = [public(json.loads(f.read_text()), reviews) for f in Path(sys.argv[1]).glob("*.json")]
+    rows = [public(json.loads(f.read_text())) for f in Path(sys.argv[1]).glob("*.json")]
     rows.sort(key=lambda r: r["head"])
-    Path(sys.argv[3]).write_text("".join(json.dumps(r) + "\n" for r in rows))
+    Path(sys.argv[2]).write_text("".join(json.dumps(r) + "\n" for r in rows))
     print(len(rows), "pull requests")
 
 

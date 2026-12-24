@@ -166,6 +166,7 @@ def other_comparisons(groups):
     cuts = {
         "Only the first line tried in each pull request": (used, first_line),
         "Lines the tests never ran": (used, never_ran),
+        "Missed lines that the project's other tests caught": (used, older_tests_noticed),
         "Pull requests with a new test file": ({g: [r for r in rows if r["test_files"] == "new"] for g, rows in used.items()}, unnoticed),
         "Pull requests that add to an existing test file": ({g: [r for r in rows if r["test_files"] == "existing"] for g, rows in used.items()}, unnoticed),
         "Also counting pull requests where an older test could not run": ({g: [r for r in rows if answers(r)] for g, rows in groups.items()}, unnoticed),
@@ -252,8 +253,8 @@ def main():
     for name, cut in out["other_comparisons"].items():
         print(f"{name}: " + ", ".join(f"{g} {cut[g]['share']:.1%}" for g in GROUPS), cut["minus_human2026"], cut["minus_human2022"])
     waiting = sum(r["verdict"] == "SURVIVED" and not r.get("review") for r in rows)
-    print(f"{waiting} survivors still to read")
-    if a.json and waiting:
+    print(f"{waiting} survivors " + ("without the review, which is not in the public rows" if a.public else "still to read"))
+    if a.json and waiting and not a.public:
         raise SystemExit("not writing results while survivors are unread")
     if a.json:
         a.json.write_text(json.dumps(out, indent=1))

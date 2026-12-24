@@ -34,7 +34,7 @@ We took merged Python bug fixes, put `pass` in place of one line at a time, and 
 | People, 2026 | 19% | 13% to 25% | 76 |
 | People in 2022, before ChatGPT | 20% | 12% to 29% | 40 |
 
-The gap between agents and people is too small to call. We tried 697 pull requests and 204 gave a number. [Play 10 real ones](https://duriantaco.github.io/skylos/delete-a-line/), or read [how it was done and what is wrong with it](./benchmarks/delete_a_line/README.md). The experiment is a separate script. `skylos done` does a smaller version: it warns about changed lines that no test runs or checks.
+The gap between agents and people is too small to call. We tried 697 pull requests and 204 gave a number. [Play 10 real ones](https://duriantaco.github.io/skylos/delete-a-line/), or read [how it was done and what is wrong with it](./benchmarks/delete_a_line/README.md). The experiment is a separate script. `skylos done` has a related check: it warns about changed lines that no test runs or checks.
 
 ## What it checks
 

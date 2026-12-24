@@ -73,7 +73,8 @@ def gap(d):
 def others(results):
     """Every other comparison the plan promised, then each agent on its own."""
     same = results["same_repositories"]
-    cuts = {f"Only the {same['repositories']} projects that have both 2026 groups": same | {"minus_human2026": same["agent_minus_human2026"]}}
+    main = {g: results[g]["lines"]["unnoticed"] for g, _ in GROUPS} | {f"minus_{g}": d for g, d in results["agent_minus"].items()}
+    cuts = {"The number in the chart": main, f"Only the {same['repositories']} projects that have both 2026 groups": same | {"minus_human2026": same["agent_minus_human2026"]}}
     rows = []
     for name, cut in (cuts | results["other_comparisons"]).items():
         cells = [f"{pct(cut[g]['share'])} of {cut[g]['pull_requests']}" if g in cut else "" for g, _ in GROUPS]
@@ -157,7 +158,8 @@ def facts(results):
         out |= {f"{name}_share": pct(x["share"] or 0), f"{name}_prs": x["pull_requests"], f"{name}_drawn": r["drawn"]}
     first = results["other_comparisons"]["Only the first line tried in each pull request"]["minus_human2022"]["ci95"]
     out |= {f"new_{g}": results["other_comparisons"]["Pull requests with a new test file"][g]["pull_requests"] for g, _ in GROUPS}
-    out |= {"first_low": points(first[0]), "first_high": points(first[1])}
+    new = results["other_comparisons"]["Pull requests with a new test file"]["minus_human2022"]["ci95"]
+    out |= {"first_low": points(first[0]), "first_high": points(first[1]), "new_low": points(new[0]), "new_high": points(new[1])}
     for name in ("prs", "drawn", "judged", "caught", "names", "unnoticed_lines", "asked_older", "older_lines"):
         out[f"all_{name}"] = f"{sum(int(out[f'{g}_{name}']) for g, _ in GROUPS):,}"
     same = results["same_repositories"]

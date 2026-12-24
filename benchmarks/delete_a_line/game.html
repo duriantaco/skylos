@@ -1,6 +1,7 @@
 <section id="game" aria-label="The game">
 <div class="top"><span id="where"></span><span id="dots" aria-hidden="true"></span></div>
 <p id="what"></p>
+<p id="how">Tap the line that can go. We put <code>pass</code> in its place and the tests still passed.</p>
 <div id="code" role="group" aria-label="Pick a line"></div>
 <div id="say" aria-live="polite"></div>
 </section>
@@ -9,7 +10,7 @@
 #game .top { display: flex; justify-content: space-between; color: var(--soft); font-size: 15px; }
 #game #dots i { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-left: 5px; background: var(--line); }
 #game #dots i.yes { background: var(--s1); } #game #dots i.no { background: var(--s2); }
-#what { font-size: 18px; margin: 10px 0 14px; }
+#what { font-size: 18px; margin: 10px 0 8px; } #how { color: var(--soft); font-size: 15px; margin: 0 0 14px; }
 #code { background: var(--panel); border-radius: 10px; padding: 10px 0; font: 14px/1.55 ui-monospace, Menlo, Consolas, monospace; }
 #code > * { display: block; width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; padding: 1px 16px 1px calc(16px + (var(--in) + 2) * 1ch); text-indent: -2ch; }
 #code span { color: var(--soft); } #code span.new { color: var(--ink); }
@@ -35,7 +36,7 @@ const code = (tag, l) => { const text = l.text.trimStart(), e = add($("code"), t
 let now = 0, lines = [], people = [];
 function draw() {
   $("dots").replaceChildren(...ROUNDS.map((_, i) => Object.assign(document.createElement("i"), { className: i < lines.length ? (lines[i] ? "yes" : "no") : "" })));
-  $("code").replaceChildren(); $("say").replaceChildren(); $("code").hidden = false;
+  $("code").replaceChildren(); $("say").replaceChildren(); $("code").hidden = $("how").hidden = false;
   if (now === ROUNDS.length) return end();
   const r = ROUNDS[now];
   $("where").textContent = `Round ${now + 1} of ${ROUNDS.length}`;
@@ -44,7 +45,6 @@ function draw() {
     if (l.kind === "same" || l.kind === "new") { code("span", l); continue; }
     const b = code("button", l); b.className = ""; b.type = "button"; b.dataset.kind = l.kind; b.onclick = () => pick(b);
   }
-  add($("say"), "p", "Tap the line that can go without a test failing.", "note");
 }
 function pick(b) {
   const r = ROUNDS[now], right = b.dataset.kind === "free";
@@ -56,10 +56,10 @@ function pick(b) {
   }
   $("dots").children[now].className = right ? "yes" : "no";
   $("say").replaceChildren();
-  add($("say"), "p", (right ? "Yes. " : "No, a test catches that one. ") + r.why);
+  add($("say"), "p", (right ? "Yes. " : "No, a test catches that one. The answer is the red line. ") + r.why);
   add($("say"), "p", "Who wrote this fix?");
   for (const [text, who] of [["An AI agent", "agent"], ["A person in 2022", "human2022"]]) add($("say"), "button", text, "go").onclick = () => author(who);
-  $("say").querySelector("button").focus({ preventScroll: true });
+  $("say").querySelector("button").focus({ preventScroll: true }); $("say").scrollIntoView({ block: "nearest" });
 }
 function author(guess) {
   const r = ROUNDS[now], right = guess === r.by;
@@ -72,7 +72,7 @@ function author(guess) {
 function end() {
   const n = ROUNDS.length, a = lines.filter(Boolean).length, b = people.filter(Boolean).length;
   const luck = Math.round(ROUNDS.reduce((s, r) => s + 1 / r.code.filter(l => l.kind === "free" || l.kind === "caught").length, 0));
-  $("where").textContent = "Your score"; $("what").textContent = ""; $("code").hidden = true;
+  $("where").textContent = "Your score"; $("what").textContent = ""; $("code").hidden = $("how").hidden = true;
   const s = $("say"); add(s, "div", `${a} of ${n}`).id = "score";
   add(s, "p", `lines found that could go without a test failing. Guessing blindly finds about ${luck}. You also spotted who wrote it ${b} of ${n} times, and guessing gets about ${Math.round(n / 2)}.`);
   const text = `One line in each of these merged bug fixes can go and the tests still pass. I found ${a} of ${n}.\n${lines.map(x => x ? "🟩" : "🟥").join("")}\n${URL_}`;

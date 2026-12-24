@@ -764,6 +764,46 @@
     ]
    }
   },
+  "Missed lines that the project's other tests caught": {
+   "agent": {
+    "pull_requests": 26,
+    "share": 0.04807692307692308,
+    "ci95": [
+     0.0,
+     0.125
+    ]
+   },
+   "human2026": {
+    "pull_requests": 16,
+    "share": 0.1625,
+    "ci95": [
+     0.0,
+     0.35
+    ]
+   },
+   "human2022": {
+    "pull_requests": 12,
+    "share": 0.1111111111111111,
+    "ci95": [
+     0.0,
+     0.3055555555555555
+    ]
+   },
+   "minus_human2026": {
+    "difference": -0.11442307692307693,
+    "ci95": [
+     -0.26988505747126434,
+     0.009259259259259259
+    ]
+   },
+   "minus_human2022": {
+    "difference": -0.06303418803418803,
+    "ci95": [
+     -0.2685185185185185,
+     0.09
+    ]
+   }
+  },
   "Pull requests with a new test file": {
    "agent": {
     "pull_requests": 14,

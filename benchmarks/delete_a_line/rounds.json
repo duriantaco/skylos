@@ -33,7 +33,7 @@
   "by": "human2022",
   "what": "An SQL checker crashed when a template called a function that was not defined.",
   "code": "  class Undefined:\n      \"\"\"Remembers what was missing, does not fail.\"\"\"\n*     unsafe_callable = False\n*     alters_data = False\n  \n      def __getattr__(self, item):\n          missing.add(self.name)\n          return Undefined(f\"{self.name}.{item}\")\n  \n+     def __call__(self, *args, **kwargs):\n!         return Undefined(f\"{self.name}()\")",
-  "why": "Without it the word None ends up in the SQL. The test checks that nothing crashes and that the missing function is reported. It does not look at the SQL that comes out."
+  "why": "Without it the word None ends up in the SQL. The test checks that nothing crashes and that the missing function is reported. It does not look at the SQL that comes out. We also ran the project's older tests. The same 5,356 pass with it and without it."
  },
  {
   "by": "human2022",

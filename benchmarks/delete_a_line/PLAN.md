@@ -108,8 +108,8 @@ again. The runner now stops when Docker cannot start containers. The run goes on
 
 **A pause.** At 13:07 the run was stopped by hand because the Mac was running out of disk, and it went on
 from 15:42 until the planned time was used up. The 7 pull requests that were cut off by the two stops
-were set aside. The first 3 ran again. The other 4 came last in the queue and are not in the data. The
-queue got to 699 of 1,131, and 697 have a row.
+were set aside. The first 3 ran again. The other 4 are not in the data, numbers 693, 698, 700 and 701 of
+the queue. The last row is number 699 of 1,131, so 697 have a row.
 
 **A fault, found by reading the survivors.** One pull request was marked SURVIVED, but its tests do fail
 when the fix is taken out by hand. Its tests leave so many dead processes behind that the container
@@ -125,7 +125,10 @@ itself, without git. To be sure, with the repaired harness:
 - 30 pull requests drawn at random from those in the main number run again as a check. Their old answers
   stay, and how many of the answers were the same is reported.
 
-## Added at 19:48 on 24 December, before any line was read
+## Added at 19:48 on 24 December, before any line went to the two readers
+
+(This heading said "before any line was read" until 20:17. That was wrong. The ten lines of the game had
+already been read and explained by then.)
 
 **The reruns.** All 19 ran again. 16 of the 18 SURVIVED pull requests gave the same answer. One ran out of
 time and one no longer fitted on the disk limit, so both are now without an answer. The pull request where
@@ -141,4 +144,12 @@ SHA-256 of the sheet: `496ef9a04f0af4e67b1c5c619a2e6b90c9b9963210ceb6f054f6f5e4d
 SHA-256 of the key: `d0b95ebb12257969425d3fc8e92635b3d4985b3e836b58eaa6582790340f59a1`
 
 **What happened.** The first try at the reading was started without the rubric, because of a wrong path. Its
-answers had no usable form and were not looked at. The second try is the one that counts.
+answers had no usable form and were not looked at. The second try is the one that counts. Each reader was
+five fresh sessions of 18 lines each, so a line was read by two sessions and not all lines by the same two.
+"No word about this study" is too strong: the rubric tells them that `pass` was put in place of the line and
+that the tests still passed. It does not say that there are groups.
+
+**The game.** For 7 of the 10 rounds the data has an answer from the project's other tests. For two more they
+were run by hand on 24 December, with and without the line, because they are too slow for the 90 seconds a
+line gets in the run. 1,950 older tests pass both ways in one and 5,356 in the other. In the tenth round
+there are none to run.

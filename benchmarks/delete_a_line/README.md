@@ -17,7 +17,8 @@ Python 3.9 or newer and git, nothing to install. Everything after `--` is your o
 - Your tests run with your permissions, so only use it on code you trust.
 - It is slow: one full run of your tests per line and two before that. It picks 20 lines at random unless
   you say `--max`. Use `--seed` to get the same lines again.
-- A noticed line only means that some test failed without it. The test can still miss a wrong value there.
+- "noticed" only means that your test command failed without the line. The tests can still miss a wrong value
+  there. "timed out" is no answer, for example when the line was what ended a loop.
 - It first breaks every file you changed at once. If your tests still pass, they are not testing this
   checkout, and it says so and stops.
 - If your tests are flaky, the answers are too.
@@ -34,7 +35,8 @@ those if you want the real thing.
 
 ## The study
 
-We ran the same thing on merged pull requests by AI coding agents and by people:
+We used the same code to pick and replace lines in merged pull requests by AI coding agents and by people.
+The study runs only the test files a pull request touched, twice for every line, inside a container:
 <https://duriantaco.github.io/skylos/delete-a-line/>
 
 [PLAN.md](PLAN.md) has the question, the groups and the rules, written before the main run, what went
@@ -74,7 +76,9 @@ It is still other people's code, so use a machine you can wipe if that worries y
 | `publish_data.py` | Turn raw runs into the public rows, without names, paths or code |
 | `analyze.py` | Turn the rows into the numbers on the page |
 | `examples.json`, `rounds.json` | The words on the page and the rounds of the game, names changed |
-| `build_site.py`, `build_card.py`, `game.html` | Build the page, the game on it and its picture |
+| `build_site.py`, `build_card.py`, `site_template.html`, `game.html`, `method.html` | Build the page, the game on it and its picture |
+| `common.py` | Rules the scripts share: which files are tests, which pull requests are in |
+| `demo/` | The small repository and the recorder behind the GIF in the main README |
 | `blind_sheet.py`, `BLIND_RUBRIC.md` | Draw unnoticed lines for reading with the group hidden |
 | `resolve.py` | Find the pull request behind a commit hash |
 | `done_run.py`, `done_inside.sh`, `Dockerfile.skylos` | The first pilot, `skylos done` on 30 pull requests |

@@ -13,6 +13,7 @@ import ast
 import os
 import random
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -196,11 +197,32 @@ def tests_pass(command, folder, seconds):
     except OSError as e:
         sys.exit(f"Could not run {command[0]!r}: {e.strerror}. Write the command after -- as you would type it, without quotes around all of it.")
     try:
+        STOP.waiting = True
+        if STOP.asked:
+            STOP.now()
         return p.wait(seconds) == 0
     except subprocess.TimeoutExpired:
         return None
     finally:
+        STOP.waiting = False
         stop(p)
+
+
+class STOP:
+    """Ctrl+C ends a test run at once. While a file is being written it waits, so no file is left half written."""
+
+    asked = waiting = False
+
+    @classmethod
+    def now(cls):
+        cls.waiting = False
+        sys.exit("\nStopped. Your files are as they were.")
+
+    @classmethod
+    def on_signal(cls, *_):
+        cls.asked = True
+        if cls.waiting:
+            cls.now()
 
 
 def stop(process):
@@ -242,15 +264,11 @@ def main():
     ap.add_argument("--timeout", type=int, default=600, help="seconds per test run (default: 600)")
     ap.add_argument("command", nargs="+", help="your test command, after --")
     a = ap.parse_args()
-    signals = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT") if hasattr(signal, name)]
-
-    def leave(*_):
-        for s in signals:
-            signal.signal(s, signal.SIG_IGN)
-        sys.exit("\nStopped. Your files are as they were.")
-
-    for s in signals:
-        signal.signal(s, leave)
+    if a.max < 1:
+        ap.error("--max needs to be 1 or more")
+    for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), STOP.on_signal)
     started_in = Path.cwd()
     os.chdir(git("rev-parse", "--show-toplevel").strip())
     if git("status", "--porcelain", "--untracked-files=no").strip():
@@ -270,7 +288,7 @@ def main():
     if passed is None:
         sys.exit(f"Your tests did not finish within {a.timeout} seconds. Give them longer with --timeout, or name fewer tests.")
     if not passed:
-        sys.exit("Your tests do not pass as they are, so nothing can be learned from taking a line out. Run this to see why:\n  " + " ".join(a.command))
+        sys.exit("Your tests do not pass as they are, so nothing can be learned from taking a line out. Run this to see why:\n  " + shlex.join(a.command))
     broken = b"raise RuntimeError('delete_a_line.py broke this file on purpose')\n"
     print("Running them again with every file you changed broken. They should fail.", flush=True)
     if with_changes({Path(s[0]): broken for s in pool}, check):
@@ -281,18 +299,21 @@ def main():
     seed = random.randrange(10000) if a.seed is None else a.seed
     random.Random(seed).shuffle(pool)
     print(f"Trying {min(a.max, len(pool))} of {len(pool)} lines, one test run each. (--seed {seed})\n", flush=True)
-    tried = missed = 0
+    tried = missed = late = 0
     for statement in sorted(pool[: a.max]):
         path = Path(statement[0])
         text = path.read_bytes().decode()
         changed = replace(text, statement, "pass")
         if changed is None:
             continue
-        noticed = not with_changes({path: changed.encode()}, check)
-        tried, missed = tried + 1, missed + (not noticed)
+        passed = with_changes({path: changed.encode()}, check)
+        tried, missed, late = tried + 1, missed + (passed is True), late + (passed is None)
+        answer = {True: "NOT NOTICED", False: "noticed", None: "timed out"}[passed]
         code = text.split("\n")[statement[1] - 1].strip()
-        print(f"{'noticed    ' if noticed else 'NOT NOTICED'}  {path}:{statement[1]}  {code[:90]}", flush=True)
+        print(f"{answer:<11}  {path}:{statement[1]}  {code[:90]}", flush=True)
     print(f"\nYour tests still pass without {missed} of the {tried} lines tried.")
+    if late:
+        print(f"{late} ran longer than {a.timeout} seconds, so there is no answer for those.")
 
 
 if __name__ == "__main__":
