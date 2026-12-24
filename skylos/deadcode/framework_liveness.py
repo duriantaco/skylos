@@ -324,6 +324,19 @@ class _DefinitionIndex:
                         if item is not definition
                     ]
         self.module_names = set(self.modules.values())
+        # (path, simple name) -> module-level variable definitions.
+        self.module_variables: dict[tuple[Path, str], list[Any]] = defaultdict(list)
+        for definition in definitions.values():
+            if getattr(definition, "type", "") != "variable":
+                continue
+            path = self._resolve_path(Path(definition.filename))
+            module = self.modules.get(path)
+            name = str(getattr(definition, "name", ""))
+            if module is None:
+                continue
+            prefix = f"{module}."
+            if name.startswith(prefix) and "." not in name[len(prefix) :]:
+                self.module_variables[(path, name[len(prefix) :])].append(definition)
         self.has_celery = "celery" not in self.shadowed and any(
             name.split(".", 1)[0] == "celery" for _, name in self.imports
         )
@@ -524,6 +537,23 @@ class _FrameworkScanner:
             definition = self.index.class_or_function(path)
             if definition is not None:
                 self.targets.append((definition, "possible_celery_result_backend"))
+        # celery -A module loads the app from the module itself: it uses the
+        # module's app (then celery) attribute, or any Celery instance in the
+        # module. A module-level variable that still holds a Celery app at the
+        # end of the module is therefore an entry point, even when nothing in
+        # the project reads it.
+        if self.index.has_celery:
+            module = self.index.modules[self.path]
+            for local, binding in self.bindings.items():
+                if not binding or not binding.startswith("@celery:"):
+                    continue
+                if "." in binding:
+                    continue
+                for definition in self.index.module_variables.get(
+                    (self.path, local), ()
+                ):
+                    if definition.name == f"{module}.{local}":
+                        self.targets.append((definition, "celery_app"))
         return self.targets
 
     def _record_backend_path(self, app, value):
