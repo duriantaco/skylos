@@ -133,6 +133,10 @@ def facts(results):
         out |= {f"{name}_share": pct(x["share"] or 0), f"{name}_prs": x["pull_requests"], f"{name}_drawn": r["drawn"]}
     for name in ("prs", "drawn", "judged", "caught"):
         out[f"all_{name}"] = f"{sum(int(out[f'{g}_{name}']) for g, _ in GROUPS):,}"
+    same = results["same_repositories"]
+    out["same_repos"] = same["repositories"]
+    out |= {f"same_{g}": pct(same[g]["share"]) for g in ("agent", "human2026")}
+    out |= {"same_low": points(same["agent_minus_human2026"]["ci95"][0]), "same_high": points(same["agent_minus_human2026"]["ci95"][1])}
     again = results["run_again"]
     out |= {"again_prs": again["pull_requests"], "again_lines": again["lines"], "again_same": again["same_lines"]}
     out["all_lines"] = f"{sum(results[g]['lines']['lines'] for g, _ in GROUPS):,}"
@@ -140,7 +144,7 @@ def facts(results):
 
 
 def points(x):
-    return f"{x * 100:+.0f}"
+    return f"{x * 100:+.0f}" if abs(x) >= 0.005 else "just below 0" if x < 0 else "just above 0"
 
 
 if __name__ == "__main__":
