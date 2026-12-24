@@ -11,7 +11,7 @@ python delete_a_line.py --base origin/main -- pytest -q
 Python 3.9 or newer and git, nothing to install. Everything after `--` is your own test command.
 
 - It puts every line back, also when you stop it with Ctrl+C. If it is killed with `kill -9` or the power
-  goes, `git checkout .` brings the line back, because it only starts when everything is committed.
+  goes, `git checkout -- :/` brings the line back, because it only starts when everything is committed.
 - Leave the checkout alone while it runs. If you save a file in the middle of a run, it keeps your version
   and stops.
 - Your tests run with your permissions, so only use it on code you trust.

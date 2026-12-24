@@ -1,6 +1,8 @@
 # If you delete a line an AI agent wrote, do the tests notice?
 
-Final version, 00:22 Singapore time, 24 December 2026, before the run it describes. What came before:
+Final version, 00:22 Singapore time, 24 December 2026, before the run it describes. That version is commit
+`c9d51e2a`. The pull request that added this folder has all commits. Their times come from our own computer.
+What came before:
 
 1. **Pilot A, 30 agent pull requests.** Did they delete, skip or weaken tests? `skylos done` 5.13.0
    blocked none of them. Not a story, so it was dropped.
@@ -153,3 +155,11 @@ that the tests still passed. It does not say that there are groups.
 were run by hand on 24 December, with and without the line, because they are too slow for the 90 seconds a
 line gets in the run. 1,950 older tests pass both ways in one and 5,356 in the other. In the tenth round
 there are none to run.
+
+## Added at 20:42 on 24 December, after a review of the finished page
+
+**One more check, not planned.** Two of the planned comparisons with 2022 have a range that leaves out zero:
+the first line only, and pull requests with a new test file. A reviewer pointed out that the second one has
+only 4 pull requests from 2022, and that a stricter test does not agree. So `analyze.py` now also deals the
+same pull requests out to the two groups at random, 50,000 times, and counts how often the gap is at least as
+large. The answers are on the page. They make the gap to 2022 less certain, not more.

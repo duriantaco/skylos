@@ -722,7 +722,9 @@
      0.00950400950400948,
      0.28095238095238095
     ]
-   }
+   },
+   "shuffled_human2026": 0.36864,
+   "shuffled_human2022": 0.07198
   },
   "Lines the tests never ran": {
    "agent": {
@@ -762,7 +764,9 @@
      -0.10899999999999996,
      0.08852941176470588
     ]
-   }
+   },
+   "shuffled_human2026": 0.58004,
+   "shuffled_human2022": 0.90618
   },
   "Missed lines that the project's other tests caught": {
    "agent": {
@@ -802,7 +806,9 @@
      -0.2685185185185185,
      0.09
     ]
-   }
+   },
+   "shuffled_human2026": 0.2779,
+   "shuffled_human2022": 0.53804
   },
   "Pull requests with a new test file": {
    "agent": {
@@ -842,7 +848,9 @@
      0.12000000000000002,
      0.5066666666666666
     ]
-   }
+   },
+   "shuffled_human2026": 0.25684,
+   "shuffled_human2022": 0.09286
   },
   "Pull requests that add to an existing test file": {
    "agent": {
@@ -882,7 +890,9 @@
      -0.11581430745814308,
      0.1077922077922078
     ]
-   }
+   },
+   "shuffled_human2026": 0.67332,
+   "shuffled_human2022": 0.9814
   },
   "Also counting pull requests where an older test could not run": {
    "agent": {
@@ -922,7 +932,9 @@
      -0.05480769230769231,
      0.13880894308943087
     ]
-   }
+   },
+   "shuffled_human2026": 0.423,
+   "shuffled_human2022": 0.41294
   }
  },
  "same_repositories": {

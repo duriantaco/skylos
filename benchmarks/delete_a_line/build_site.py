@@ -160,6 +160,12 @@ def facts(results):
     out |= {f"new_{g}": results["other_comparisons"]["Pull requests with a new test file"][g]["pull_requests"] for g, _ in GROUPS}
     new = results["other_comparisons"]["Pull requests with a new test file"]["minus_human2022"]["ci95"]
     out |= {"first_low": points(first[0]), "first_high": points(first[1]), "new_low": points(new[0]), "new_high": points(new[1])}
+    cuts = results["other_comparisons"]
+    out["first_luck"] = f"{cuts['Only the first line tried in each pull request']['shuffled_human2022'] * 100:.0f}"
+    out["new_luck"] = f"{cuts['Pull requests with a new test file']['shuffled_human2022'] * 100:.0f}"
+    for key, name in (("nothing", "NO_BEHAVIOUR"), ("other", "TEST_IS_FOR_SOMETHING_ELSE")):
+        out[f"review_{key}"] = sum(results[g]["reviews"].get(name, 0) for g, _ in GROUPS)
+    out["review_unclear"] = sum(results[g]["unclear"] for g, _ in GROUPS)
     for name in ("prs", "drawn", "judged", "caught", "names", "unnoticed_lines", "asked_older", "older_lines"):
         out[f"all_{name}"] = f"{sum(int(out[f'{g}_{name}']) for g, _ in GROUPS):,}"
     same = results["same_repositories"]

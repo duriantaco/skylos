@@ -34,7 +34,7 @@ We took merged Python bug fixes, put `pass` in place of one line at a time, and 
 | People, 2026 | 19% | 13% to 25% | 76 |
 | People in 2022, before ChatGPT | 20% | 12% to 29% | 40 |
 
-The gap between agents and people is too small to call. We tried 697 pull requests and 204 gave a number. [Play 10 real ones](https://duriantaco.github.io/skylos/delete-a-line/), or read [how it was done and what is wrong with it](./benchmarks/delete_a_line/README.md). The experiment is a separate script. `skylos done` has a related check: it warns about changed lines that no test runs or checks.
+The gap between agents and people is too small to call. We tried 697 pull requests and 204 gave a number. [Play 10 real ones](https://duriantaco.github.io/skylos/delete-a-line/), or read [how it was done and what is wrong with it](https://duriantaco.github.io/skylos/delete-a-line/#how). [Data and scripts](./benchmarks/delete_a_line/README.md). The experiment is a separate script. `skylos done` has a related check: it warns about changed lines that no test runs or checks.
 
 ## What it checks
 
@@ -60,7 +60,7 @@ skylos cicd init --no-upload       # add a pull request check to your CI
 
 `skylos done` runs your tests itself, looks for tampering, and reads its settings from `main`, so a branch cannot loosen its own check. pytest works out of the box. Other test runners need [one line of config](./docs/done-gate.md).
 
-`skylos . -a --gate` exits with 1 when a finding should block. `skylos setup` connects your agent and CI in one go, and edits their config files in your project to do it. More: [agent hooks](./docs/agent-hooks.md), [first gated pull request](./docs/first-gated-pr.md), [CI platforms](./docs/ci-platforms.md), [all commands](./docs/commands.md), [VS Code](./editors/vscode/README.md), [MCP server](https://docs.skylos.dev/mcp-server).
+`skylos . -a --gate` exits with 1 when a finding should block. `skylos setup` does it all in one go: it edits config files in your project, adds Skylos to your Codex settings if you use Codex, and once the workflow is merged it uses your `gh` login to make the checks required on GitHub. `--no-codex` and `--no-ci` turn those two off. More: [agent hooks](./docs/agent-hooks.md), [first gated pull request](./docs/first-gated-pr.md), [CI platforms](./docs/ci-platforms.md), [all commands](./docs/commands.md), [VS Code](./editors/vscode/README.md), [MCP server](https://docs.skylos.dev/mcp-server).
 
 ## Real projects
 

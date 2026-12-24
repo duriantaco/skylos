@@ -29,6 +29,7 @@ REVIEWS = ("MISSED", "NO_BEHAVIOUR", "TEST_IS_FOR_SOMETHING_ELSE", "HARNESS")
 JUDGED = ("CAUGHT", "SURVIVED", "UNCLEAR")
 GROUPS = ("agent", "human2026", "human2022")
 ROUNDS = 5000
+DEALS = 50_000
 
 
 def wilson(k, n, z=1.96):
@@ -117,6 +118,21 @@ def difference(rows, other, value):
     }
 
 
+def shuffled(rows, other, value):
+    """How often a gap at least this large shows up when the same pull requests are dealt out to the two groups at random."""
+    a, b = ([v for r in part if (v := value(r)) is not None] for part in (rows, other))
+    if not a or not b:
+        return None
+
+    rng, both = random.Random(1), a + b
+
+    def gap(hand):
+        return abs(sum(hand) / len(b) - (sum(both) - sum(hand)) / len(a))
+
+    seen = gap(b) - 1e-12
+    return sum(gap(rng.sample(both, len(b))) >= seen for _ in range(DEALS)) / DEALS
+
+
 def counted(rows):
     return [r for r in rows if answers(r) and r["every_test_passes"]]
 
@@ -173,6 +189,7 @@ def other_comparisons(groups):
     }  # fmt: skip
     return {
         name: {g: share(rows[g], value) for g in GROUPS} | {f"minus_{g}": difference(rows["agent"], rows[g], value) for g in GROUPS[1:]}
+        | {f"shuffled_{g}": shuffled(rows["agent"], rows[g], value) for g in GROUPS[1:]}
         for name, (rows, value) in cuts.items()
     }
 

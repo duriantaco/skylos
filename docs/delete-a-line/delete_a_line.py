@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 from collections import Counter
+from itertools import islice
 from pathlib import Path, PurePosixPath
 
 KINDS = (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Return, ast.Expr, ast.Raise, ast.Delete)
@@ -256,6 +257,11 @@ def with_changes(changes, check):
             sys.exit(f"\nStopped: {names} was saved by something else during a test run. That version is kept, and code can be missing from it. Compare it with `git diff`.")
 
 
+def without(statement):
+    """The file with `pass` in place of the statement, or None where that is not possible."""
+    return replace(Path(statement[0]).read_bytes().decode(), statement, "pass")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base", default="origin/main", help="branch to compare with (default: origin/main)")
@@ -298,15 +304,13 @@ def main():
         )
     seed = random.randrange(10000) if a.seed is None else a.seed
     random.Random(seed).shuffle(pool)
-    print(f"Trying {min(a.max, len(pool))} of {len(pool)} lines, one test run each. (--seed {seed})\n", flush=True)
+    picked = list(islice((s for s in pool if without(s)), a.max))
+    print(f"Trying {len(picked)} of {len(pool)} lines, one test run each. (--seed {seed})\n", flush=True)
     tried = missed = late = 0
-    for statement in sorted(pool[: a.max]):
+    for statement in sorted(picked):
         path = Path(statement[0])
         text = path.read_bytes().decode()
-        changed = replace(text, statement, "pass")
-        if changed is None:
-            continue
-        passed = with_changes({path: changed.encode()}, check)
+        passed = with_changes({path: without(statement).encode()}, check)
         tried, missed, late = tried + 1, missed + (passed is True), late + (passed is None)
         answer = {True: "NOT NOTICED", False: "noticed", None: "timed out"}[passed]
         code = text.split("\n")[statement[1] - 1].strip()
@@ -317,4 +321,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.stdout.reconfigure(errors="replace")
+    try:
+        main()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
