@@ -81,7 +81,7 @@ code { font: .92em ui-monospace, Menlo, Consolas, monospace; } li { margin-botto
 python delete_a_line.py --base origin/main -- pytest -q</pre>
 
 <h2>Why we looked</h2>
-<p>I make <a href="https://github.com/duriantaco/skylos">Skylos</a>, a free open source tool that checks what a coding agent did before you merge it. It does not run this experiment for you. The first command looks for functions nobody wrote, security bugs, secrets and dead code. The second one runs your tests and looks for deleted, skipped or weakened ones on your branch.</p>
+<p>I make <a href="https://github.com/duriantaco/skylos">Skylos</a>, a free open source tool that checks what a coding agent did before you merge it. It has a smaller version of this check. <code>skylos done</code> runs your tests, warns about changed lines that no test runs or checks, and looks for deleted, skipped or weakened tests on your branch. <code>skylos . -a</code> looks for functions nobody wrote, security bugs, secrets and dead code.</p>
 <pre class="cmd">pip install skylos
 skylos . -a
 skylos done --base main</pre>
