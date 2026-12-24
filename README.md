@@ -1,7 +1,7 @@
 <div align="center">
     <img src="assets/DOG_1.png" alt="Skylos" width="120">
     <h1>Skylos</h1>
-    <p><strong>Check what your coding agent did before you merge it.</strong></p>
+    <p><strong>Your repo has a graveyard. Dig it up.</strong></p>
 
 [![PyPI version](https://img.shields.io/pypi/v/skylos)](https://pypi.org/project/skylos/)
 ![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)
@@ -9,32 +9,37 @@
 
 **English** | [Deutsch](./docs/i18n/README.de.md) | [简体中文](./docs/i18n/README.zh-CN.md)
 
-<img src="assets/skylos-demo.gif" alt="pytest passes, then Skylos reports a function that does not exist and a deleted test" width="800">
+<a href="https://duriantaco.github.io/skylos/graveyard/"><img src="assets/graveyard.gif" alt="Three tombstones for dead code in Locust. One class was last used in 2011 and stayed 15 years." width="800"></a>
 
 </div>
 
-The tests are green, one function does not exist and one test is gone. That is real output from Skylos 5.13.0 on a [small demo repository](./benchmarks/delete_a_line/demo/make_repo.sh), with the waiting cut short.
+```bash
+uv run --no-config https://duriantaco.github.io/skylos/graveyard/graveyard.py
+```
+
+Run it inside any Git repository. Skylos finds the functions and classes that nothing uses, and your Git history says when each one died. It reads your code, it does not run or change it, and nothing is uploaded. It needs [uv](https://docs.astral.sh/uv/). [Not your repository?](./benchmarks/graveyard/README.md#a-repository-you-do-not-trust)
+
+**Locust last used that error class in 2011. It was still in the code 15 years later.** The GIF is real output on Locust before our clean up, with the waiting cut short. See [all 53 stones from 18 projects](https://duriantaco.github.io/skylos/graveyard/), all from clean ups that maintainers merged. That is not an endorsement, and [two others went badly](https://duriantaco.github.io/skylos/graveyard/#wrong).
+
+It gets some wrong. In our last test on popular Python projects it had not seen, [46 of the 48 stones Claude read were right](./benchmarks/graveyard/README.md).
 
 ## Install
 
 ```bash
 pip install skylos
-skylos . -a                  # scan this folder
+skylos .                     # dead code in this folder
+skylos . -a                  # security, secrets, dependencies and quality too
 ```
 
 Free, open source, no account and no LLM needed. Needs Python 3.11 or newer.
 
-## We tested the tests AI agents write
+## It checks your coding agent too
 
-We took merged Python bug fixes, put `pass` in place of one line at a time, and ran the test files each pull request touched. **On average about 1 line in 5 could go and those tests still passed.**
+<img src="assets/skylos-demo.gif" alt="pytest passes, then Skylos reports a function that does not exist and a deleted test" width="800">
 
-| Who opened the fix | Lines not noticed | 95% interval | Pull requests |
-|---|---|---|---|
-| AI agents | 23% | 17% to 29% | 88 |
-| People, 2026 | 19% | 13% to 25% | 76 |
-| People in 2022, before ChatGPT | 20% | 12% to 29% | 40 |
+The tests are green, one function does not exist and one test is gone. Real output from Skylos 5.13.0 on a [demo repository](./benchmarks/delete_a_line/demo/make_repo.sh).
 
-The gap between agents and people is too small to call. We tried 697 pull requests and 204 gave a number. [Play 10 real ones](https://duriantaco.github.io/skylos/delete-a-line/), or read [how it was done and what is wrong with it](https://duriantaco.github.io/skylos/delete-a-line/#method). [Data and scripts](./benchmarks/delete_a_line/README.md). The experiment is a separate script. `skylos done` has a related check: it warns about changed lines that no test runs or checks.
+We also took 204 merged Python bug fixes and put `pass` in place of one line at a time. On average about 1 line in 5 could go and the tests in that pull request still passed, for agents and for people. The gap between them is too small to call. [Play 10 real ones](https://duriantaco.github.io/skylos/delete-a-line/), or see [the numbers and what is wrong with them](https://duriantaco.github.io/skylos/delete-a-line/#method).
 
 ## What it checks
 
@@ -64,9 +69,7 @@ skylos cicd init --no-upload       # add a pull request check to your CI
 
 ## Real projects
 
-Dead code found with Skylos has been removed from [Black](https://github.com/psf/black/pull/5041), [NetworkX](https://github.com/networkx/networkx/pull/8572), [Optuna](https://github.com/optuna/optuna/pull/6547), [mitmproxy](https://github.com/mitmproxy/mitmproxy/pull/8136) and [pypdf](https://github.com/py-pdf/pypdf/pull/3685), in pull requests we sent and their maintainers merged. That is not an endorsement. [All of them, including the ones that were closed](./REAL_WORLD_RESULTS.md).
-
-Skylos runs next to Ruff, Semgrep, CodeQL and Vulture. It does not replace them.
+[Every clean up we sent](./REAL_WORLD_RESULTS.md), closed ones too. Skylos runs next to Ruff, Semgrep, CodeQL and Vulture. It does not replace them.
 
 ## Language Support
 
