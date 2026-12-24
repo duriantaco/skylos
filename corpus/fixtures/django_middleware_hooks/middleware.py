@@ -15,6 +15,16 @@ class ErrorMiddleware:
         return None
 
 
+class FilteredMiddleware(ErrorMiddleware):
+    def process_view(self, request, view_func, view_args, view_kwargs):
+        return None
+
+
+class RemovedMiddleware(ErrorMiddleware):
+    def process_template_response(self, request, response):
+        return response
+
+
 class UnregisteredMiddleware:
     def process_view(self, request, view_func, view_args, view_kwargs):
         return None

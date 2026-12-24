@@ -253,7 +253,9 @@
         },
         "present": {
           "unused_functions": [
-            "ErrorMiddleware.process_request"
+            "ErrorMiddleware.process_request",
+            "FilteredMiddleware.process_view",
+            "RemovedMiddleware.process_template_response"
           ],
           "unused_classes": [
             "UnregisteredMiddleware"

@@ -163,6 +163,8 @@ class _ModuleEvidence:
     index: Any
     path: Path
     module: str
+    tree: ast.Module
+    module_function_calls: dict
     targets: list = field(default_factory=list)
     blueprint_registrations: set[tuple[str, str]] = field(default_factory=set)
     blueprint_callbacks: list = field(default_factory=list)
@@ -204,6 +206,17 @@ class _ModuleEvidence:
     authentication_backend_invalidations: list = field(default_factory=list)
     protocol_methods: set = field(default_factory=set)
 
+    def setting_helpers(self, name):
+        """Bodies that can mutate this module's setting, indexed by call site."""
+        return {
+            position: function.body
+            for function in self.tree.body
+            if isinstance(function, ast.FunctionDef)
+            and function.lineno in self.module_function_calls
+            and _uses_global_setting(function, name)
+            for position in self.module_function_calls[function.lineno]
+        }
+
     def definition(self, name: str, *, line=None, kind=None):
         candidates = [
             item
@@ -242,14 +255,16 @@ class _WebScanner:
     ):
         path = index._resolve_path(module.path)
         self.index = index
-        self.evidence = _ModuleEvidence(index, path, index.modules[path])
         self.tree = module.tree
+        self.module_function_calls = defaultdict(list)
+        self.evidence = _ModuleEvidence(
+            index, path, index.modules[path], self.tree, self.module_function_calls
+        )
         self.callback_bindings = callback_bindings
         self.track_uncertain_blueprints = track_uncertain_blueprints
         self.path_values = {}
         self.settings_module = None
         self.executed_definitions = executed_definitions
-        self.module_function_calls = defaultdict(list)
         self._imports = _FrameworkScanner(module, index)._imports
 
     def collect(self):

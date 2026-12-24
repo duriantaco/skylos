@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
+from skylos.deadcode.django_middleware import middleware_paths
 from skylos.deadcode.django_setting_bindings import selected_setting_views
 from skylos.deadcode.django_template_liveness import (
     _configured_template_directories,
@@ -511,21 +512,12 @@ def _storage_backend_targets(activation, scanners, classes):
     )
 
 
-def _middleware_names(scanner):
-    """Literal middleware class paths from MIDDLEWARE."""
-    names = set()
-    for value in _effective_setting_values(scanner, "MIDDLEWARE"):
-        for node in ast.walk(value):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                names.add(node.value)
-    return {name for name in names if len(name) <= 300 and _DOTTED_PATH.fullmatch(name)}
-
-
 def _middleware_targets(activation, scanners, classes):
     configured = {
-        middleware
+        path
         for scanner in activation.setting_views
-        for middleware in _middleware_names(scanner)
+        for path in middleware_paths(scanner)
+        if len(path) <= 300 and _DOTTED_PATH.fullmatch(path)
     }
     return _protocol_method_targets(
         configured,
