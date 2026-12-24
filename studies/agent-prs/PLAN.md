@@ -103,3 +103,24 @@ kept going and wrote 267 rows that only say so. Those rows, and every result tha
 minutes before the first of them, were set aside whatever they said, and those pull requests run
 again. The runner now stops when Docker cannot start containers. The run goes on until it has had the
 8 hours and 37 minutes it was planned to have, or the queue ends.
+
+## Added at 19:20 on 24 December, after the first look at the numbers
+
+**A pause.** At 13:07 the run was stopped by hand because the Mac was running out of disk, and it went on
+from 15:42 until the planned time was used up. The 7 pull requests that were cut off by the two stops
+were set aside. The first 3 ran again. The other 4 came last in the queue and are not in the data. The
+queue got to 699 of 1,131, and 697 have a row.
+
+**A fault, found by reading the survivors.** One pull request was marked SURVIVED, but its tests do fail
+when the fix is taken out by hand. Its tests leave so many dead processes behind that the container
+could not start new ones, a git command of the harness failed, and the harness did not check that. So
+the fix was never taken out. The harness now gives no answer when git fails, containers clean up dead
+processes, and `selftest_inside.py` has a case for it: the old harness gets it wrong, the new one does not.
+
+This fault can only turn CAUGHT into SURVIVED in part A. Part B writes the changed line to the file
+itself, without git. To be sure, with the repaired harness:
+
+- every SURVIVED pull request runs again, and so does the one other pull request where Docker could not
+  start a command. The new answer replaces the old one, whatever it is.
+- 30 pull requests drawn at random from those in the main number run again as a check. Their old answers
+  stay, and how many of the answers were the same is reported.

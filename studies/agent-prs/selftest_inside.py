@@ -46,6 +46,9 @@ CASES = {
         {"pyproject.toml": "[tool.pytest.ini_options]\nasyncio_mode = 'auto'\n"},
     ),
     "CAUGHT edited test": ({"test_old.py": T + "def test_old():\n    assert add(3, 0) == 3\n    assert add(3, 1) == 4\n"}, {}),
+    "CRASH git is locked": (
+        {"test_calc.py": T + "def test_add():\n    open('.git/index.lock', 'w').close()\n    assert add(2, 2) == 4\n"}, {},
+    ),
     "NO_NEW_TESTS": ({"test_old.py": "from calc import add\n\n\n# note\ndef test_old():\n    assert add(3, 0) == 3\n"}, {}),
 }  # fmt: skip
 

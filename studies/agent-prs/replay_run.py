@@ -62,7 +62,7 @@ def replay(pr, base, python):
         time.sleep(60)
     url = f"https://github.com/{pr['baseRepository']['nameWithOwner']}"
     box = docker(
-        "run", "-d", "--rm", "--label", "agent-prs", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "run", "-d", "--rm", "--init", "--label", "agent-prs", "--cap-drop=ALL", "--security-opt=no-new-privileges",
         "--memory=1500m", "--memory-swap=1500m", "--cpus=1", "--pids-limit=512", "-e", f"STUDY_PYTHONS={python}",
         "-v", f"{HERE / 'replay_inside.py'}:/study/replay_inside.py:ro",
         "-v", f"{HERE / 'lines_inside.py'}:/study/lines_inside.py:ro",

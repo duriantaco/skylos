@@ -83,6 +83,13 @@ def git(*args):
     return sh("git", "-c", "core.quotepath=false", *args)
 
 
+def must_git(*args):
+    """For a step the answer depends on. If it fails there is no answer, instead of a wrong one."""
+    code, text = git(*args)
+    if code != 0:
+        raise RuntimeError(f"git {args[0]} failed: {text[-300:]}")
+
+
 def changes(base, head):
     _, text = git("diff", "--no-renames", "--name-status", base, head)
     return [line.split("\t") for line in text.splitlines() if "\t" in line]
@@ -238,9 +245,12 @@ def tidy(before, outside):
             shutil.rmtree(target, ignore_errors=True)
         else:
             target.unlink(missing_ok=True)
-    changed = git("diff", "--name-only")[1].splitlines()
+    code, text = git("diff", "--name-only")
+    if code != 0:
+        raise RuntimeError(f"git diff failed: {text[-300:]}")
+    changed = text.splitlines()
     if changed:
-        git("checkout", "-q", "--", *changed)
+        must_git("checkout", "-q", "--", *changed)
 
 
 def answered(run):
@@ -328,9 +338,9 @@ def take_back(changed, base):
     reverted = [(s, p) for s, p in changed if not is_test_support(p) and not is_tool_config(p)]
     for status, path in reverted:
         if status == "A":
-            git("rm", "-q", "-f", "--", path)
+            must_git("rm", "-q", "-f", "--", path)
         else:
-            git("checkout", "-q", base, "--", path)
+            must_git("checkout", "-q", base, "--", path)
     return [p for _, p in reverted]
 
 
@@ -377,7 +387,7 @@ def judge(base, head):
 def restore(head, paths):
     for path in paths:
         if git("checkout", "-q", head, "--", path)[0] != 0:
-            git("rm", "-q", "-f", "--ignore-unmatch", "--", path)
+            must_git("rm", "-q", "-f", "--ignore-unmatch", "--", path)
 
 
 def loads_changed_code(head, reverted, tests, good, mode):
