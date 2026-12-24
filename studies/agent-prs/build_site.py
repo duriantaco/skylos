@@ -164,6 +164,9 @@ def facts(results):
     out["same_repos"] = same["repositories"]
     out |= {f"same_{g}": pct(same[g]["share"]) for g in ("agent", "human2026")}
     out |= {"same_low": points(same["agent_minus_human2026"]["ci95"][0]), "same_high": points(same["agent_minus_human2026"]["ci95"][1])}
+    read = results["reading"]
+    out |= {"read_lines": read["lines"], "read_agreed": read["agreed"]} | {f"read_{k.lower()}": v for k, v in read["all"].items()}
+    out |= {f"read_{g}": f"{read[g]['MATTERS']} of {sum(read[g].values())}" for g, _ in GROUPS}
     again = results["run_again"]
     out |= {"again_prs": again["pull_requests"], "again_lines": again["lines"], "again_same": again["same_lines"]}
     out["all_lines"] = f"{sum(results[g]['lines']['lines'] for g, _ in GROUPS):,}"

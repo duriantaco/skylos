@@ -139,3 +139,6 @@ answer counts, in the order MATTERS, MINOR, NOTHING. If one says CANNOT_TELL, th
 How often they agreed is reported.
 SHA-256 of the sheet: `496ef9a04f0af4e67b1c5c619a2e6b90c9b9963210ceb6f054f6f5e4d926399a`
 SHA-256 of the key: `d0b95ebb12257969425d3fc8e92635b3d4985b3e836b58eaa6582790340f59a1`
+
+**What happened.** The first try at the reading was started without the rubric, because of a wrong path. Its
+answers had no usable form and were not looked at. The second try is the one that counts.
