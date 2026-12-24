@@ -50,6 +50,9 @@ Claude, an AI model, wrote the scripts, ran the study and read the lines.
 python analyze.py --public results.jsonl
 ```
 
+This gives every number in the chart and in the comparison tables. Three things in `results.json` need files
+that are not public: the second run, the blind reading, and what the review said about single pull requests.
+
 ## Rerun some of it
 
 You need Docker, the `gh` command signed in, and Python 3.11 or newer.
