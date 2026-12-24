@@ -268,6 +268,8 @@ def dead_code_candidate_decisions(
         if definition.type in ("class", "type") and dispositions.get(key) == "reported"
     }
     class_keys = _class_key_by_name_file(analyzer)
+    reachability = getattr(analyzer, "_python_reachability_report", None)
+    data_sites = getattr(reachability, "literal_data_sites", None) or {}
     for key, definition in analyzer.defs.items():
         disposition = dispositions.get(key)
         if disposition is None:
@@ -277,6 +279,11 @@ def dead_code_candidate_decisions(
             continue
         item = definition.to_dict()
         if disposition == "reported":
+            if key in data_sites:
+                item["review_only"] = True
+                item.setdefault("why_unused", []).append(
+                    "No module lookup selects this function. Its name also occurs as data."
+                )
             review_file_configs = getattr(analyzer, "_review_file_configs", None)
             if isinstance(review_file_configs, dict):
                 try:

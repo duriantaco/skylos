@@ -5365,6 +5365,11 @@ class Skylos:
             )
             if not report.complete:
                 return
+            generated = getattr(self, "_generated_file_scope", None)
+            if not (generated and generated.excluded) and not any(
+                Path(file).suffix.lower() == ".pyw" for file in files
+            ):
+                report.identify_data_spellings()
         except Exception:
             logger.debug("Python reachability unavailable", exc_info=True)
             return
@@ -5373,6 +5378,7 @@ class Skylos:
 
     def _retain_reachability_uncertainty(self, report):
         unnamed = report.unnamed_receiver_methods()
+        unnamed.update(report.literal_data_sites.keys() - report.name_exposed_keys)
         for key in report.protected_keys:
             defn = self.defs.get(key)
             if defn is not None and key not in unnamed:

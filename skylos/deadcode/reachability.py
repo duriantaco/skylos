@@ -36,7 +36,7 @@ from skylos.deadcode._reachability_graph import (
 )
 from skylos.deadcode._reachability_receivers import bind_classes, stable_receivers
 from skylos.deadcode._reachability_scopes import bind_nested_functions
-from skylos.deadcode._reachability_spellings import NameSpellings
+from skylos.deadcode._reachability_spellings import NameSpellings, data_spellings
 from skylos.deadcode._reachability_visitor import SourceVisitor
 from skylos.deadcode.data_names import names_in_data
 from skylos.deadcode.python_ast import ParsedPythonFile, parse_python_files
@@ -134,6 +134,7 @@ class PythonReachabilityReport:
         # them: code whose body cannot run.
         self.silent_keys: set[str] = set()
         self._spellings: NameSpellings | None = None
+        self.literal_data_sites: dict[str, set[tuple[Path, int]]] = {}
         self.reasons: dict[str, str] = {}
         self._data_names: frozenset[str] | None = None
         self._cog_imports: frozenset[tuple[str, str]] | None = None
@@ -261,6 +262,26 @@ class PythonReachabilityReport:
         module = self.index.modules.get(path)
         return module is not None and self.index.run_time_doors().closed_file(
             path, module.names
+        )
+
+    def identify_data_spellings(self) -> None:
+        """Record data keys only after the analyzer confirms full source coverage."""
+        if not self.complete or not self.graph.fixed_lookups:
+            return
+        keys = {
+            key
+            for key in self.protected_keys - self.name_exposed_keys
+            if (d := self.index.candidates[key]).type == "function"
+            and key not in self.index.nested_parents
+            and not self.graph.observed[key]
+            and not d.references
+            and not d.called_by
+            and d.simple_name not in self._names_held_as_data()
+            and not self._is_pytest_hook(key, d)
+            and not self._needs_conservative_root(key, d, d.heuristic_refs)
+        }
+        self.literal_data_sites = data_spellings(
+            self.index, self.graph.fixed_lookups, keys
         )
 
     def unnamed_receiver_methods(self) -> set[str]:
@@ -504,6 +525,14 @@ class PythonReachabilityReport:
         target = self._finding_target(finding)
         if target is None:
             return raw_results
+        if target in self.literal_data_sites:
+            sites = self.literal_data_sites[target]
+            return {
+                kind: [hit for hit in hits if not self._is_data_hit(hit, sites)]
+                if kind in {"references", "string_dispatch"} and isinstance(hits, list)
+                else hits
+                for kind, hits in raw_results.items()
+            }
         name = self.index.candidates[target].simple_name
         return {
             strategy: [
@@ -514,13 +543,25 @@ class PythonReachabilityReport:
             for strategy, values in raw_results.items()
         }
 
+    def _is_data_hit(self, hit, sites) -> bool:
+        if not isinstance(hit, str) or not (source := _grep_line_path(hit)):
+            return False
+        try:
+            return (_path(source, self.project_root), _grep_line_number(hit)) in sites
+        except (ValueError, OSError, RuntimeError):
+            return False
+
     def _finding_target(self, finding: Mapping[str, Any]) -> str | None:
         try:
             file = _path(finding.get("file", ""), self.project_root)
         except (ValueError, OSError, RuntimeError):
             return None
         target = self.index.by_location.get((file, finding.get("line")))
-        if target in self.unreachable_keys or target in self.silent_keys:
+        if (
+            target in self.unreachable_keys
+            or target in self.silent_keys
+            or target in self.literal_data_sites
+        ):
             return target
         return None
 
