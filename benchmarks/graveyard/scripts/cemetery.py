@@ -6,8 +6,8 @@ NAMES={"black":"Black","pipenv":"Pipenv","networkx":"NetworkX","mitmproxy":"mitm
 graves=[]; MISSED=0; NOSCAN=set()
 # The history of these names belongs partly to something else with the same name: a function that exec_opts replaced, several files with their own MIGRATION_MODULES
 MIXED={("pdm-project/pdm","exec_opts"),("piccolo-orm/piccolo","MIGRATION_MODULES")}
-# Code that came from another project, so the day it was written is not in this history: lib2to3 of CPython in Black, requirementslib in Pipenv, audio.py of Whisper in Buzz
-COPIED={("chidiwilliams/buzz",n) for n in ("N_SAMPLES","N_FFT","HOP_LENGTH")}|{("psf/black",n) for n in ("dump_nfa","dump_dfa")}|{("pypa/pipenv",n) for n in ("fix_version_tuple","get_contained_extras","get_without_extra","contains_pyversion","contains_extra","requirements_list")}
+# Code that came from another project, so the day it was written is not in this history: lib2to3 of CPython in Black, requirementslib in Pipenv, audio.py of Whisper in Buzz, converters.py of PyMySQL in Tortoise ORM
+COPIED={("tortoise/tortoise-orm","_convert_second_fraction")}|{("chidiwilliams/buzz",n) for n in ("N_SAMPLES","N_FFT","HOP_LENGTH")}|{("psf/black",n) for n in ("dump_nfa","dump_dfa")}|{("pypa/pipenv",n) for n in ("fix_version_tuple","get_contained_extras","get_without_extra","contains_pyversion","contains_extra","requirements_list")}
 def listed(x):
     f=f"scan/{x['repo'].replace('/','__')}"+("__"+str(x["pr"]) if x["dir"].endswith("_"+str(x["pr"])) else "")+".json"
     try: d=json.loads(open(f).read())

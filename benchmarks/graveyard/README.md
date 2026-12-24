@@ -26,11 +26,12 @@ uv run --no-config https://duriantaco.github.io/skylos/graveyard/graveyard.py pa
 
 - Skylos lists it as unused, it is a function, method or class, and it is defined once.
 - No line of code outside tests names it. Comments do not count as use. A string or a docstring does.
-- Nothing else in the repository names it either: docs, C sources, notebooks, shell scripts.
+- Nothing else in the repository names it either: docs, C sources, notebooks. In shell scripts, Makefiles and config files even
+  a comment counts.
 - It is not in a folder with a name such as `tests`, `examples` or `vendor`. Copied code in any other folder can get a stone.
 - It has no decorator, and its class has no parent other than a plain built-in one.
 - No test uses it, unless its name starts with an underscore.
-- Its own comment or docstring does not talk about tests, old versions or old callers.
+- Its own comment or docstring does not say, in English, that it is there for tests, old versions, plugins or old callers.
 - Nothing in the repository builds its name while it runs, such as `getattr(app, "load_" + word)`.
 - It is not in the build backend that `pyproject.toml` names or in a file such as `vite.config.js`.
 - No platform looks it up: pytest hooks, `_repr_html_`, AWS Lambda, WSGI servers, Ansible, Google Apps Script, GDB printers.
@@ -62,15 +63,22 @@ project were picked by the seed and looked up in the whole repository. The bar, 
 The rest of each 30 had fewer than 20 Python files and were skipped. Test 1 stopped after 13 projects. Test 5 was stopped
 after 13 too, to add two rules that can only remove stones, and started again on the same projects before any stone had been
 read. Test 6 was first counted as 60 of 66. A review found that one of the 60 is kept only for a test, which test 5 had counted
-as wrong, so it is 59. Test 7 is not used, and test 8 took 30 new projects. Only an error message has changed in the script since test 8.
+as wrong, so it is 59. Test 7 is not used, and test 8 took 30 new projects. After test 8 more rules that
+can only remove stones were added: comments inside the code, more words, shell and config files, `fire.Fire`
+and `__dict__`. 47 of the 48 stones that were read still get one.
 
-"Right" means that nothing in the repository uses it, no tool calls it by name, and it is not plainly kept for people
-outside. An undocumented public function that nothing in the repository uses counts as right, because that is all the
-stone says. **Claude did the reading, no person did.** In test 8 two separate Claude
-sessions read each stone with the same written rules, and it only counts as right when both said so. They differed on one.
+"Right" means that nothing in the repository uses it, no tool calls it by name, and nothing next to it says that it is kept
+for people outside. It does **not** mean that nobody uses it. 26 of the 46 right ones in test 8 are public functions, methods
+or classes with a docstring, and 18 of those are in projects that people install, so somebody outside could be calling them.
+The plan before test 1 counted documented or exported public API as wrong. That was narrowed after the first tests, because
+the stone only speaks about the repository. With the old rule the number would be much lower.
+
+**Claude did the reading, no person did.** In test 8 every stone was read twice with the same written rules, once by the Claude
+session that built this and once by a fresh one that saw only the rules. It counts as right when both said so. They differed on one.
 [verdicts.csv](verdicts.csv) has every verdict of tests 6 and 8. The earlier tests only have their totals.
 
-What it still gets wrong: code that a framework calls by its name, and code kept only for old or outside callers.
+What it still gets wrong: code that a framework calls by its name, such as a Google Cloud function, code kept only for old or
+outside callers, comments in other languages than English, and code that was copied in from another project.
 
 A stone is a guess until somebody who knows the code has looked, so the projects are numbered here and not named. That
 also means you cannot check our reading. You can run the script on a project you know. `scripts/frame.py` asks GitHub
@@ -78,13 +86,13 @@ live, so a new run gives a slightly different list.
 
 ## The cemetery page
 
-[The page](https://duriantaco.github.io/skylos/graveyard/) has 53 stones from 18 merged pull requests in 18 projects. They
+[The page](https://duriantaco.github.io/skylos/graveyard/) has 52 stones from 18 merged pull requests in 18 projects. They
 come from [every clean up we sent](../../REAL_WORLD_RESULTS.md). [cemetery.json](cemetery.json) has the dates, the commit
 that ended each one and the pull request that removed it.
 
 Each one is listed by Skylos 5.13.0 on the commit before the clean up, and no code outside tests named it at that commit.
 10 more were left out because an older version found them and 5.13.0 does not, 2 because their name also
-belonged to something else in the history, and 11 because the code was copied in from another project. The page includes constants. The command
+belonged to something else in the history, and 12 because the code was copied in from another project. The page includes constants. The command
 does not, and it is stricter about the rest, so it shows fewer than the page for the same commit.
 
 ## Files

@@ -289,6 +289,31 @@ def test_a_folder_with_a_space_in_its_name(repo, monkeypatch):
     assert (grave["born"], grave["never"]) == ("2015-01-01", True)
 
 
+@pytest.mark.parametrize("path, before", [("run.sh", ""), (".github/workflows/ci.yml", "run: |\n  ")])
+def test_a_call_after_a_hash_in_a_shell_command_counts(repo, monkeypatch, path, before):
+    call = "if [ ${#1} -gt 0 ]; then python -c 'import app; app.old(1)'; fi\n"
+    put(repo, "2024-01-01", "start", {"app.py": DEF, path: before + call})
+    assert repo.dig(monkeypatch, ("old", "app.py", "function")) == ({}, 1)
+
+
+def test_an_old_page_that_was_deleted_is_no_use(repo, monkeypatch):
+    put(repo, "2020-01-01", "start", {"app.py": DEF})
+    grave = repo.dig(monkeypatch, ("old", "app.py", "function"))[0]["old"]
+    put(repo, "2021-01-01", "share", {"dead.html": graveyard.page_html("x", [grave], TODAY)})
+    (repo.root / "dead.html").unlink()
+    repo.commit("2022-01-01", "unshare")
+    assert repo.dig(monkeypatch, ("old", "app.py", "function"))[0]["old"]["never"] is True
+
+
+def test_stops_when_files_are_not_checked_out(repo, monkeypatch):
+    put(repo, "2024-01-01", "start", {"app.py": DEF, "use.py": "from app import old\n"})
+    repo.git("update-index", "--skip-worktree", "use.py")
+    monkeypatch.chdir(repo.root)
+    monkeypatch.setattr("sys.argv", ["graveyard.py"])
+    with pytest.raises(SystemExit, match="not checked out"):
+        graveyard.main()
+
+
 @pytest.mark.parametrize("path", ["run.sh", "tools/Makefile"])
 def test_a_script_that_used_it_counts(repo, monkeypatch, path):
     put(repo, "2015-01-01", "start", {"app.py": DEF, path: "python -c 'import app; app.old(1)'\n"})
@@ -330,6 +355,10 @@ def test_no_stone_for_a_name_that_a_platform_looks_up(repo, monkeypatch, name):
         ("app.py", "def old(environ, start_response):\n    pass\n"),
         ("app.py", "# for backwards compatibility\ndef old(a):\n    pass\n"),
         ("app.py", 'def old(a):\n    """Should only be used for unit tests."""\n'),
+        ("app.py", "def old(a):  # kept for the mobile app\n    pass\n"),
+        ("app.py", "def old(a):\n    # do not remove, the vendor calls this\n    pass\n"),
+        ("app.py", "# deprecated\n\ndef old(a):\n    pass\n"),
+        ("app.py", "import fire\ndef old(a):\n    pass\nfire.Fire()\n"),
         ("page.tsx", "export default function old() {\n}\n"),
         ("src/pages/old.tsx", "export default function old() {\n}\n"),
         ("old.ts", "export function old() {\n}\n"),
@@ -365,6 +394,11 @@ def test_built_names_stay_quick_and_never_crash(repo):
     built = graveyard.built_names(repo.root)
     fits = [n for n in ("a" * 60 + "_log", "do_it_now", "do_now", "do_it_later", "a_" * 40) if any(graveyard.fits(n, t) for t in built)]
     assert fits == ["a" * 60 + "_log", "do_it_now"]
+
+
+def test_a_name_put_together_from_two_plain_pieces(repo, monkeypatch):
+    put(repo, "2024-01-01", "start", {"app.py": DEF, "main.py": "import app\napp.__dict__['o' + 'ld'](1)\n"})
+    assert repo.dig(monkeypatch, ("old", "app.py", "function")) == ({}, 1)
 
 
 def test_a_page_saved_under_another_name_is_no_use(repo, monkeypatch):

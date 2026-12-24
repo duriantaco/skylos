@@ -36,7 +36,10 @@ import tempfile
 import time
 import tokenize
 import tomllib
+import warnings
 from pathlib import Path
+
+warnings.simplefilter("ignore", SyntaxWarning)  # Python has opinions about the code it reads for us
 
 CODE = (
     "py pyi pyx js jsx ts tsx mjs cjs vue svelte go java kt rs php rb cs swift dart scala "
@@ -49,8 +52,9 @@ VENDORED = re.compile(rf"(^|/)({THIRD})/", re.I)
 SAMPLE = re.compile(rf"(^|/)({SAMPLES})/", re.I)
 WORD = re.compile(r"\w+")
 ASIDE = re.compile(rf"tests?|testing|__tests__|docs?|{THIRD}|{SAMPLES}", re.I)
-HASH = "py pyi pyx rb toml cfg ini yml yaml sh bash ps1 mk".split()
+HASH = "py pyi pyx rb".split()
 MARKUP = "html vue svelte j2 jinja jinja2".split()
+SHELL = "sh bash ps1 bat mk yml yaml toml cfg ini".split()  # config files have shell commands in them
 MADE_BY = '<meta name="generator" content="Skylos graveyard">'
 DEFINES = r"(?:\b(?:def|class|function|func|fn|const|let|var|interface|type|enum|struct|trait)\s+(?:\([^)]*\)\s*)?{n}\b)|(?:^\s*{n}\s*(?::[^=]+)?=[^=])"
 
@@ -62,7 +66,7 @@ PLATFORM = re.compile(
 )
 SIGNATURES = (["event", "context"], ["environ", "start_response"])  # AWS Lambda and WSGI, whatever the function is called
 ROUTED = re.compile(r"(^|/)(pages|routes|app|screens|functions|api)/")
-KEPT = re.compile(r"\btests?\b|compat|deprecat|legacy|\bkept (only )?(for|so|to)\b", re.I)
+KEPT = re.compile(r"\btests?\b|compat|deprecat|legacy|\bold\b|\bexternal|\bplugins?\b|\bkept (only )?(for|so|to)\b|\b(do not|don.t|never) (remove|delete)\b", re.I)
 
 
 def program(name):
@@ -128,6 +132,8 @@ def language(path):
 def without_comment(line, path):
     """The line up to its comment. A # or // inside quotes stays."""
     kind, text = language(path), line.lstrip()
+    if kind in SHELL:
+        return line  # ${#name} is no comment, and only a shell can tell. So any mention counts as use
     hashes = kind in HASH
     if text.startswith("#" if hashes else ("//", "/*", "*", "<!--")):
         return ""
@@ -225,7 +231,7 @@ def lives(root, graves, pages=()):
            "-c", "core.quotePath=false", "-c", "log.showSignature=false", "log", "--src-prefix=a/", "--dst-prefix=b/", "--first-parent", "-m", "-p", "-U0", "--no-renames", "--no-color",
            "--no-ext-diff", "--no-textconv", "--reverse", "--format=%x01%h|%cs|%s", "--", *(f"*.{ext}" for ext in CODE), "*akefile", ":(exclude,glob)**/graveyard.html",
            *(f":(exclude,literal){page}" for page in pages)]  # fmt: skip
-    commit, path, touched = None, {"-": "", "+": ""}, {}
+    commit, path, touched, ours = None, {"-": "", "+": ""}, {}, set()
 
     def close():
         for name, before in touched.items():
@@ -246,7 +252,9 @@ def lives(root, graves, pages=()):
                 commit = line[1:].split("|", 2)
             elif line[:4] in ("--- ", "+++ ") and (line[4:6] in ("a/", "b/") or line[4:] == "/dev/null"):
                 path[line[0]] = line[6:].rstrip("\t")  # Git ends a path that has a space with a tab
-            elif line[:1] in "+-" and line and names.inside(line):
+            elif MADE_BY in line:
+                ours.add(path.get(line[0]))  # an old page like the one we make: its names come after this line
+            elif line[:1] in "+-" and line and path[line[0]] not in ours and names.inside(line):
                 for name, what in names.read(line[1:], path[line[0]]):
                     touched.setdefault(name, dict(count[name]))
                     story[name]["copied"] |= what == "vendored"
@@ -275,10 +283,10 @@ def looks_up_names(tree):
     to that thing, so it can reach a method, and a plain function only if the thing is a module."""
     anything = methods = False
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr in ("modules", "import_module"):
+        if isinstance(node, ast.Attribute) and node.attr in ("modules", "import_module", "Fire"):  # fire.Fire() makes a command of everything
             anything = True
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id in ("globals", "locals", "vars", "eval", "exec", "import_module", "__import__"):
+            if node.func.id in ("globals", "locals", "vars", "eval", "exec", "import_module", "__import__", "Fire"):
                 anything = True
             if node.func.id == "getattr" and len(node.args) > 1 and not isinstance(node.args[1], ast.Constant):
                 methods = True
@@ -305,6 +313,8 @@ def pattern(node):
 
 
 def fits(name, text):
+    if ANY not in text:
+        return name == text
     first, *middle, last = text.split(ANY)
     at, end = len(first), len(name) - len(last)
     if at > end or not name.startswith(first) or not name.endswith(last):
@@ -337,7 +347,7 @@ def built_names(root):
         if not path or file.is_symlink() or not file.is_file():
             continue
         source = file.read_bytes()
-        if not re.search(rb"\bgetattr\(|\bglobals\(|\bimport_module\b|\bhasattr\(", source):
+        if not re.search(rb"\bgetattr\(|\bglobals\(|\bimport_module\b|\bhasattr\(|\b__dict__\b|\bvars\(", source):
             continue
         try:
             nodes = list(ast.walk(ast.parse(source)))
@@ -350,18 +360,22 @@ def built_names(root):
                 except RecursionError:
                     continue
                 fixed = text.replace(ANY, "")
-                if fixed != text and re.fullmatch(r"\w+", fixed) and re.search(r"[A-Za-z_]{3}", fixed):
+                if re.fullmatch(r"\w+", fixed) and re.search(r"[A-Za-z_]{3}", fixed):
                     found.add(text)
     return found
 
 
 def remark(root, grave):
-    """The comment right above a definition, and its first line."""
-    lines = (Path(root) / grave["path"]).read_text("utf8", "replace").splitlines()[: grave["line"]]
-    first = above = len(lines) - 1
-    while above > 0 and lines[above - 1].lstrip().startswith(("#", "//", "/*", "*")):
+    """The comments above a definition, next to it and inside it, and its first line."""
+    path = grave["path"]
+    lines = (Path(root) / path).read_text("utf8", "replace").splitlines()
+    first = above = grave["line"] - 1
+    if first >= len(lines):
+        return "", ""
+    while above > 0 and (not lines[above - 1].strip() or lines[above - 1].lstrip().startswith(("#", "//", "/*", "*"))):
         above -= 1
-    return "\n".join(lines[above:first]), lines[first] if lines else ""
+    body = lines[first : first + size(root, grave)]
+    return "\n".join(lines[above:first] + [line[len(without_comment(line, path)) :] for line in body]), lines[first]
 
 
 def reachable_some_other_way(root, grave, trees):
@@ -597,6 +611,13 @@ def main():
     root = Path(git(a.path, "rev-parse", "--show-toplevel").strip() or sys.exit("This is not a Git repository."))
     if half_a_history(root):
         print("Only part of the history is here, so there will be no dates. They need a full clone.", file=sys.stderr)
+    hidden = [entry[2:] for entry in git(root, "ls-files", "-v", "-z").split("\0") if entry[:1] in ("S", "s")]
+    if hidden:
+        sys.exit(f"{len(hidden):,} files of this repository are not checked out, and they may use the code. Run `git sparse-checkout disable` first.")
+    inner = [entry.split("\t")[1] for entry in git(root, "ls-files", "-s", "-z").split("\0") if entry.startswith("160000 ")]
+    empty = [path for path in inner if not (Path(root) / path / ".git").exists()]
+    if empty:
+        print(f"Not checked out, so what they use is not counted: {plain_text(', '.join(empty)[:300])}", file=sys.stderr)
     out = Path(a.out)
     if not a.json and (out.is_symlink() or (out.exists() and not is_ours(out))):
         sys.exit(f"{plain_text(a.out)} is already there and is not a page this made. Pick another name with --out.")

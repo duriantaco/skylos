@@ -162,23 +162,6 @@
   "epitaph": "Waited 6 years to be used."
  },
  {
-  "name": "_convert_second_fraction",
-  "path": "tortoise/converters.py",
-  "line": 131,
-  "visitors": 0,
-  "born": "2020-05-16",
-  "never": true,
-  "died": null,
-  "by": null,
-  "buried": "2026-11-09",
-  "dead_for": "6 years",
-  "days": 2368,
-  "place": "Tortoise ORM",
-  "url": "https://github.com/tortoise/tortoise-orm/pull/2397",
-  "lines": 6,
-  "epitaph": "Waited 6 years to be used."
- },
- {
   "name": "_ENCODING_PATTERN",
   "path": "isort/io.py",
   "line": 14,

@@ -17,11 +17,11 @@
 uv run --no-config https://duriantaco.github.io/skylos/graveyard/graveyard.py
 ```
 
-Run it inside any Git repository. Skylos finds the functions and classes that nothing uses, and your Git history says when each one died. It reads your code, it does not run or change it, and nothing is uploaded. It needs [uv](https://docs.astral.sh/uv/). [Not your repository?](./benchmarks/graveyard/README.md#a-repository-you-do-not-trust)
+Run it inside any Git repository. Skylos finds the functions and classes that nothing uses, and your Git history says when each one died. It only reads your code, and nothing is uploaded. It needs [uv](https://docs.astral.sh/uv/). [Not your repository?](./benchmarks/graveyard/README.md#a-repository-you-do-not-trust)
 
-**Locust last used that error class in 2011. It was still in the code 15 years later.** The GIF is real output on Locust before our clean up, with the waiting cut short. See [all 53 stones from 18 projects](https://duriantaco.github.io/skylos/graveyard/), all from clean ups that maintainers merged. That is not an endorsement, and [two others went badly](https://duriantaco.github.io/skylos/graveyard/#wrong).
+**Locust last used that error class in 2011. It was still in the code 15 years later.** The GIF is real output on Locust before our clean up, with the waiting cut short. See [all 52 stones from 18 projects](https://duriantaco.github.io/skylos/graveyard/), all from clean ups that maintainers merged. That is not an endorsement, and [two others went badly](https://duriantaco.github.io/skylos/graveyard/#wrong).
 
-It gets some wrong. In our last test on popular Python projects it had not seen, [46 of the 48 stones Claude read were right](./benchmarks/graveyard/README.md).
+It gets some wrong. In our last test on popular Python projects it had not seen, [46 of the 48 stones Claude read held up](./benchmarks/graveyard/README.md#how-often-it-is-right). Code outside the repository may still call them.
 
 ## Install
 
@@ -50,7 +50,7 @@ We also took 204 merged Python bug fixes and put `pass` in place of one line at 
 - **Dead code:** unused functions, classes, imports, files and dependencies
 - **Quality:** complexity, duplication, import cycles
 
-Every finding has a file, a line and a rule you can [look up](./dictionary.md). It makes mistakes too, so a finding is a place to look, not a verdict. Silence one with a reason: `# skylos: ignore[SKY-D211] user_id is an int`.
+Every finding has a file, a line and a rule you can [look up](./dictionary.md). It makes mistakes, so a finding is a place to look, not a verdict. Silence one with a reason: `# skylos: ignore[SKY-D211] user_id is an int`.
 
 <a id="cicd"></a>
 
@@ -69,7 +69,7 @@ skylos cicd init --no-upload       # add a pull request check to your CI
 
 ## Real projects
 
-[Every clean up we sent](./REAL_WORLD_RESULTS.md), closed ones too. Skylos runs next to Ruff, Semgrep, CodeQL and Vulture. It does not replace them.
+[Every clean up we sent](./REAL_WORLD_RESULTS.md), closed ones too. Skylos runs next to Ruff, Semgrep, CodeQL and Vulture, not instead.
 
 ## Language Support
 
