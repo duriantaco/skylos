@@ -175,6 +175,8 @@ def facts(results):
     read = results["reading"]
     out |= {"read_lines": read["lines"], "read_agreed": read["agreed"]} | {f"read_{k.lower()}": v for k, v in read["all"].items()}
     out |= {f"read_{g}": f"{read[g]['MATTERS']} of {sum(read[g].values())}" for g, _ in GROUPS}
+    own = results["skylos"]
+    out |= {f"own_{k}": own[k] for k in ("drawn", "caught", "pull_requests", "lines", "lines_unnoticed")} | {"own_share": pct(own["share"])}
     again = results["run_again"]
     out |= {"again_prs": again["pull_requests"], "again_lines": again["lines"], "again_same": again["same_lines"]}
     out["all_lines"] = f"{sum(results[g]['lines']['lines'] for g, _ in GROUPS):,}"

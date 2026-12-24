@@ -996,5 +996,21 @@
    "MINOR": 4,
    "NOTHING": 1
   }
+ },
+ "skylos": {
+  "drawn": 40,
+  "caught": 40,
+  "share": 0.1823529411764706,
+  "pull_requests": 34,
+  "lines": 135,
+  "lines_unnoticed": 29,
+  "lines_never_ran": 12,
+  "lines_put_to_older_tests": 0,
+  "pull_requests_with_an_unnoticed_line": 17,
+  "left_out": {
+   "no statement to delete": 2,
+   "not every new or edited test passed here": 2,
+   "an older test in the same files did not run or pass here": 2
+  }
  }
 }

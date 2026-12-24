@@ -269,6 +269,7 @@ def main():
     print("\nagent minus others:", out["agent_minus"], "\nsame repositories:", out["same_repositories"])
     for name, cut in out["other_comparisons"].items():
         print(f"{name}: " + ", ".join(f"{g} {cut[g]['share']:.1%}" for g in GROUPS), cut["minus_human2026"], cut["minus_human2022"])
+        print("  a gap that large when dealt out at random: " + ", ".join(f"{g} {cut[f'shuffled_{g}']:.1%}" for g in GROUPS[1:]))
     waiting = sum(r["verdict"] == "SURVIVED" and not r.get("review") for r in rows)
     print(f"{waiting} survivors " + ("without the review, which is not in the public rows" if a.public else "still to read"))
     if a.json and waiting and not a.public:

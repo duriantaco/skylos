@@ -52,6 +52,8 @@ python analyze.py --public results.jsonl
 
 This gives every number in the chart and in the comparison tables. Three things in `results.json` need files
 that are not public: the second run, the blind reading, and what the review said about single pull requests.
+The total for Skylos itself is the average over the rows of `skylos.jsonl` where `every_test_passes` is true
+and `lines` is not empty.
 
 ## Rerun some of it
 
@@ -78,6 +80,7 @@ It is still other people's code, so use a machine you can wipe if that worries y
 | `selftest.sh`, `selftest_inside.py` | Small repositories with known answers |
 | `publish_data.py` | Turn raw runs into the public rows, without names, paths or code |
 | `analyze.py` | Turn the rows into the numbers on the page |
+| `skylos.jsonl` | The same test on 40 random merged fixes of Skylos itself, not part of the comparison |
 | `examples.json`, `rounds.json` | The words on the page and the rounds of the game, names changed |
 | `build_site.py`, `build_card.py`, `site_template.html`, `game.html`, `method.html` | Build the page, the game on it and its picture |
 | `common.py` | Rules the scripts share: which files are tests, which pull requests are in |

@@ -305,6 +305,8 @@ def main():
     seed = random.randrange(10000) if a.seed is None else a.seed
     random.Random(seed).shuffle(pool)
     picked = list(islice((s for s in pool if without(s)), a.max))
+    if not picked:
+        sys.exit("None of your lines can be taken out alone. Each one shares its line with other code.")
     print(f"Trying {len(picked)} of {len(pool)} lines, one test run each. (--seed {seed})\n", flush=True)
     tried = missed = late = 0
     for statement in sorted(picked):
