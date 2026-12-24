@@ -4,15 +4,149 @@ from __future__ import annotations
 
 import ast
 import re
+import symtable
 from collections import Counter, defaultdict
+from pathlib import Path
 
+from skylos.core.safe_cache_io import read_text_no_symlink
 from skylos.deadcode._reachability_bindings import (
     FUNCTION_NODES,
     FunctionNode,
     ModuleInfo,
     bound_names,
 )
+from skylos.deadcode._reachability_doors import _is_lookup_key
 from skylos.deadcode._reachability_graph import SourceIndex
+
+_NAMESPACE_OPERATIONS = frozenset({"dir", "hasattr", "setattr", "delattr"})
+
+
+def _module_reads(path: Path) -> set[str] | None:
+    """Ask Python which loads can read a global, including deferred bodies."""
+    source = read_text_no_symlink(path, max_bytes=2_000_000)
+    if source is None:
+        return None
+    try:
+        pending = [symtable.symtable(source, str(path), "exec")]
+        names = set()
+        while pending:
+            scope = pending.pop()
+            pending.extend(scope.get_children())
+            for symbol in scope.get_symbols():
+                if symbol.is_referenced() and (
+                    symbol.is_global() or not scope.is_optimized()
+                ):
+                    names.add(symbol.get_name())
+        return names
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+
+def _data_source(index, module, node, parent):
+    """Require a literal mapping key or an argument passed to project code."""
+    if isinstance(parent, ast.Dict) and node in parent.keys:
+        return True
+    if parent not in index.module_calls:
+        return False
+    key = module.bindings[parent.func.id][1]
+    if key not in module.functions.values():
+        return False
+    callee = index.candidates[key]
+    return node in parent.args and not callee.decorators and not callee.is_exported
+
+
+def _key_test(node, parent):
+    """A key read or prefix check alone cannot prove where a name came from."""
+    if _is_lookup_key(node, parent):
+        return True
+    return (
+        isinstance(parent, ast.Call)
+        and isinstance(parent.func, ast.Attribute)
+        and parent.func.attr in {"startswith", "endswith"}
+        and parent.args[:1] == [node]
+    )
+
+
+def _may_observe_members(node):
+    if isinstance(node, ast.Name):
+        return node.id in _NAMESPACE_OPERATIONS
+    if isinstance(node, ast.Attribute):
+        return node.attr in _NAMESPACE_OPERATIONS
+    if isinstance(node, ast.alias):
+        return node.name == "*" or node.name in _NAMESPACE_OPERATIONS
+    return False
+
+
+def _literal_sites(index, names):
+    sites = defaultdict(set)
+    sources = set()
+    accessors = defaultdict(set)
+    declared = set()
+    for module in index.modules.values():
+        pending = [(module.tree, None)]
+        while pending and names:
+            node, parent = pending.pop()
+            if _may_observe_members(node):
+                return {}
+            if isinstance(node, FUNCTION_NODES):
+                declared.add(node.name)
+            elif isinstance(node, ast.Attribute):
+                names.pop(node.attr, None)
+            elif isinstance(node, ast.alias):
+                names.pop(node.name.rpartition(".")[2], None)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                text = node.value
+                if text in names and _data_source(index, module, node, parent):
+                    sources.add(text)
+                    sites[text].add((module.path, node.lineno))
+                elif text in names and _key_test(node, parent):
+                    accessor = (
+                        parent.func.attr
+                        if isinstance(parent, ast.Call)
+                        else "__getitem__"
+                    )
+                    accessors[text].add(accessor)
+                    sites[text].add((module.path, node.lineno))
+                else:
+                    for word in re.finditer(r"\w+", text):
+                        names.pop(word.group(), None)
+            pending.extend((child, node) for child in ast.iter_child_nodes(node))
+    return {
+        key: sites[name]
+        for name, key in names.items()
+        if name in sources and declared.isdisjoint(accessors[name])
+    }
+
+
+def data_spellings(index: SourceIndex, modules: set[str], candidates: set[str]):
+    """Keep only unselected module members whose other spellings are data.
+
+    A bounded lookup is useful only when the module cannot escape. Imports,
+    attributes, qualified paths and unknown lookup names still take priority.
+    """
+    names = {}
+    for module_name in modules:
+        sources = index.module_names.get(module_name, ())
+        if len(sources) != 1:
+            continue
+        module = sources[0]
+        if not index.run_time_doors().fixed_lookups_only(module.path, module.names) or {
+            "__getattr__",
+            "__dir__",
+            "__all__",
+        }.intersection(module.bindings):
+            continue
+        keys = candidates.intersection(module.functions.values())
+        if not keys:
+            continue
+        reads = _module_reads(module.path)
+        if reads is None:
+            continue
+        for key in keys:
+            name = index.candidates[key].simple_name
+            if name not in reads and index.by_simple_name[name] == {key}:
+                names[name] = key
+    return _literal_sites(index, names) if names else {}
 
 
 class NameSpellings:

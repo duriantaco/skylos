@@ -1038,7 +1038,7 @@ def multi_strategy_search(
             project_root,
             use_regex=True,
             include_globs=dispatch_globs,
-            max_results=max_per_strategy,
+            max_results=reference_limit,
         )
         if dp_refs and own_module_only and index:
             dp_refs = _own_import_dispatch(dp_refs, file_path, project_root)
@@ -1054,7 +1054,7 @@ def multi_strategy_search(
                     {"string_dispatch": results.get("string_dispatch", []) + usages}
                 )["string_dispatch"]
                 results["string_dispatch"] = limit_grep_evidence(
-                    combined, max_per_strategy, strategy="string_dispatch"
+                    combined, reference_limit, strategy="string_dispatch"
                 )
                 if stop_after_strong_evidence:
                     break
