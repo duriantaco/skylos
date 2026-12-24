@@ -11,16 +11,16 @@
 #game #dots i.yes { background: var(--s1); } #game #dots i.no { background: var(--s2); }
 #what { font-size: 18px; margin: 10px 0 14px; }
 #code { background: var(--panel); border-radius: 10px; padding: 10px 0; font: 14px/1.55 ui-monospace, Menlo, Consolas, monospace; }
-#code > * { display: block; width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; padding: 1px 16px; }
+#code > * { display: block; width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; padding: 1px 16px 1px calc(16px + (var(--in) + 2) * 1ch); text-indent: -2ch; }
 #code span { color: var(--soft); } #code span.new { color: var(--ink); }
-#code button { font: inherit; color: var(--ink); text-align: left; border: 0; border-left: 4px solid var(--s1); background: var(--bg); padding: 10px 16px 10px 12px; margin: 3px 0; cursor: pointer; }
+#code button { font: inherit; color: var(--ink); text-align: left; border: 0; border-left: 4px solid var(--s1); background: var(--bg); padding: 10px 16px 10px calc(12px + (var(--in) + 2) * 1ch); margin: 3px 0; cursor: pointer; }
 #code button:hover:enabled, #code button:focus-visible { outline: 2px solid var(--s1); outline-offset: -2px; }
 #code button:disabled { cursor: default; border-left-color: var(--line); }
 #code button.free { border-left-color: var(--s2); background: var(--gone); color: var(--gone-ink); }
 #code button.free s { text-decoration-thickness: 1.5px; }
-#code em { display: block; font: 13px/1.3 ui-sans-serif, system-ui, sans-serif; margin-top: 4px; color: var(--soft); }
+#code em { display: block; font: 13px/1.3 ui-sans-serif, system-ui, sans-serif; margin-top: 4px; text-indent: 0; color: var(--soft); }
 #code button.free em { color: var(--gone-ink); font-weight: 700; }
-@media (max-width: 480px) { #game { padding: 14px; } #code { font-size: 12.5px; } #code > * { padding-left: 10px; padding-right: 8px; } #code button { padding-left: 6px; } }
+@media (max-width: 480px) { #game { padding: 14px; } #code { font-size: 12.5px; } #code > * { padding-left: calc(10px + (var(--in) / 2 + 2) * 1ch); padding-right: 8px; } #code button { padding-left: calc(6px + (var(--in) / 2 + 2) * 1ch); } }
 #say { min-height: 118px; margin-top: 14px; } #say p { margin: 0 0 12px; }
 .go { font: 600 16px/1 inherit; font-family: inherit; min-height: 44px; padding: 0 18px; border-radius: 10px; border: 1px solid var(--ink); background: var(--bg); color: var(--ink); cursor: pointer; margin: 0 8px 8px 0; }
 .go.main { background: var(--ink); color: var(--bg); }
@@ -31,6 +31,7 @@ const ROUNDS = {{ROUNDS}};
 const URL_ = "https://duriantaco.github.io/skylos/delete-a-line/";
 const $ = id => document.getElementById(id);
 const add = (to, tag, text, cls) => { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; to.append(e); return e; };
+const code = (tag, l) => { const text = l.text.trimStart(), e = add($("code"), tag, text || " ", l.kind); e.style.setProperty("--in", l.text.length - text.length); return e; };
 let now = 0, lines = [], people = [];
 function draw() {
   $("dots").replaceChildren(...ROUNDS.map((_, i) => Object.assign(document.createElement("i"), { className: i < lines.length ? (lines[i] ? "yes" : "no") : "" })));
@@ -40,8 +41,8 @@ function draw() {
   $("where").textContent = `Round ${now + 1} of ${ROUNDS.length}`;
   $("what").textContent = r.what;
   for (const l of r.code) {
-    if (l.kind === "same" || l.kind === "new") { add($("code"), "span", l.text || " ", l.kind); continue; }
-    const b = add($("code"), "button", l.text); b.type = "button"; b.dataset.kind = l.kind; b.onclick = () => pick(b);
+    if (l.kind === "same" || l.kind === "new") { code("span", l); continue; }
+    const b = code("button", l); b.className = ""; b.type = "button"; b.dataset.kind = l.kind; b.onclick = () => pick(b);
   }
   add($("say"), "p", "Tap the line that can go without a test failing.", "note");
 }
@@ -50,7 +51,7 @@ function pick(b) {
   lines.push(right);
   for (const x of $("code").querySelectorAll("button")) {
     x.disabled = true; x.className = x.dataset.kind;
-    if (x.dataset.kind === "free") { const text = x.textContent, code = text.trimStart(); x.textContent = text.slice(0, text.length - code.length); add(x, "s", code); }
+    if (x.dataset.kind === "free") { const text = x.textContent; x.textContent = ""; add(x, "s", text); }
     add(x, "em", x.dataset.kind === "free" ? "no test noticed" : "a test failed");
   }
   $("dots").children[now].className = right ? "yes" : "no";

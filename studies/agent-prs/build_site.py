@@ -70,7 +70,7 @@ def example(e):
     lines = []
     for text in e["code"].splitlines():
         gone = text.startswith("- ")
-        body = html.escape(text[2:] if text[:2] in ("- ", "  ") else text)
+        body = html.escape(text[2:] if text[:2] in ("- ", "+ ", "  ") else text)
         if gone:
             code = body.lstrip()
             body = f"{body[: len(body) - len(code)]}<del>{code}</del>"
@@ -133,6 +133,8 @@ def facts(results):
         out |= {f"{name}_share": pct(x["share"] or 0), f"{name}_prs": x["pull_requests"], f"{name}_drawn": r["drawn"]}
     for name in ("prs", "drawn", "judged", "caught"):
         out[f"all_{name}"] = f"{sum(int(out[f'{g}_{name}']) for g, _ in GROUPS):,}"
+    again = results["run_again"]
+    out |= {"again_prs": again["pull_requests"], "again_lines": again["lines"], "again_same": again["same_lines"]}
     out["all_lines"] = f"{sum(results[g]['lines']['lines'] for g, _ in GROUPS):,}"
     return out
 

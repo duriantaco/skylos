@@ -1,6 +1,6 @@
 """Turn raw runs plus the reviews into the study's numbers. See PLAN.md for the rules.
 
-    python analyze.py runs-dir reviews.jsonl [--json results.json]
+    python analyze.py runs-dir reviews.jsonl [--check second-runs-dir] [--json results.json]
     python analyze.py --public results.jsonl [--json results.json]
 
 A. The whole fix taken out:
@@ -172,6 +172,19 @@ def results(rows):
     return out
 
 
+def same_answers(runs, check):
+    """Compare a second run of the same pull requests with the first, line by line."""
+    prs = same_prs = lines = same_lines = 0
+    for f in sorted(check.glob("*.json")):
+        new, old = (json.loads((d / f.name).read_text()) for d in (check, runs))
+        prs += 1
+        same_prs += new["verdict"] == old["verdict"]
+        first, second = ({(e["path"], e["line"]): e["noticed"] for e in (r.get("lines") or {}).get("tried", [])} for r in (old, new))
+        lines += len(first)
+        same_lines += sum(place in second and second[place] == noticed for place, noticed in first.items())
+    return {"pull_requests": prs, "same_verdict": same_prs, "lines": lines, "same_lines": same_lines}
+
+
 def show(name, r):
     def pct(x):
         if x["share"] is None:
@@ -195,6 +208,7 @@ def main():
     ap.add_argument("runs", type=Path, nargs="?")
     ap.add_argument("reviews", type=Path, nargs="?")
     ap.add_argument("--public", type=Path, help="the published rows, in place of runs and reviews")
+    ap.add_argument("--check", type=Path, help="a second run of some of the same pull requests")
     ap.add_argument("--json", type=Path)
     a = ap.parse_args()
     if a.public:
@@ -206,6 +220,9 @@ def main():
         rows = [public(json.loads(f.read_text()), reviews) for f in sorted(a.runs.glob("*.json"))]
     rows.sort(key=lambda r: r["head"])
     out = results(rows)
+    if a.check:
+        out["run_again"] = same_answers(a.runs, a.check)
+        print("run again:", out["run_again"])
     for name in GROUPS:
         show(name, out[name])
     for name, r in out["each_agent"].items():
