@@ -633,9 +633,8 @@ class _LocalImportTimeline(NamedTuple):
         return index
 
 
-def _local_import_timelines(function_node):
+def _local_import_timelines(function_node, nodes):
     unconditional = set(function_node.body)
-    nodes = list(_scope_nodes(function_node.body))
     imports, ordinary, definite = _index_local_imports(nodes, unconditional)
     overwrites = _index_local_overwrites(nodes, imports, unconditional, definite)
     return {
@@ -1196,6 +1195,7 @@ class Visitor(ast.NodeVisitor):
         self._direct_module_imports: set[str] = set()
         self._filtered_reflection_owners: set[str] = set()
         self._local_import_timelines = []
+        self._function_scope_nodes: list[list[ast.AST]] = []
         self._local_import_fallback_reads = []
         self._local_import_collisions = set()
         self.in_cst_class = 0
@@ -1749,12 +1749,14 @@ class Visitor(ast.NodeVisitor):
         bindings = self._local_import_maps[index].get(node.id)
         if not bindings:
             return
-        if index != len(self._local_import_maps) - 1:
+        if index != len(self._local_import_maps) - 1 or self._lambda_scope_stack:
             self._credit_import_targets(bindings.values(), node.lineno)
             return
         timelines = self._local_import_timelines[index]
         if timelines is None:
-            timelines = _local_import_timelines(self._function_node_stack[index])
+            timelines = _local_import_timelines(
+                self._function_node_stack[index], self._function_scope_nodes[index]
+            )
             self._local_import_timelines[index] = timelines
         pair = timelines.get(node.id)
         if pair is not None:
@@ -1814,6 +1816,33 @@ class Visitor(ast.NodeVisitor):
                 self._module_dotted_roots.setdefault(name, target)
         elif self.cls is None:
             self._module_direct_bindings.add(name)
+
+    def _predeclare_local_imports(self, nodes: list[ast.AST]) -> None:
+        """Record a function's imports before its body is walked.
+
+        A nested function reads them when it is called, so it may be written
+        above the import it uses.
+        """
+        global_names = {
+            name for n in nodes if isinstance(n, ast.Global) for name in n.names
+        }
+        for node in nodes:
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            base = ""
+            if isinstance(node, ast.ImportFrom):
+                base = self._resolve_import_from_base(node, record_direct=False)
+            for alias, name in zip(node.names, _import_binding_names(node)):
+                if name in global_names:
+                    continue
+                target = f"{base}.{alias.name}" if base else alias.name
+                dotted = isinstance(node, ast.Import) and _unaliased_dotted_import(
+                    alias
+                )
+                self._track_import_binding(name, target, alias, dotted=dotted)
+                if dotted:
+                    # Lets ``a.b.c`` above the import resolve to ``a.b``.
+                    self.alias[name] = name
 
     def visit_Import(self, node: ast.Import) -> None:
         for a in node.names:
@@ -2497,6 +2526,9 @@ class Visitor(ast.NodeVisitor):
         self._nonlocal_names = set()
         prev_globals = self._global_names
         self._global_names = set()
+        scope_nodes = list(_scope_nodes(node.body))
+        self._function_scope_nodes.append(scope_nodes)
+        self._predeclare_local_imports(scope_nodes)
 
         all_args = []
         all_args.extend(node.args.posonlyargs)
@@ -2604,6 +2636,7 @@ class Visitor(ast.NodeVisitor):
         self.local_var_maps.pop()
         self._local_import_maps.pop()
         self._local_import_timelines.pop()
+        self._function_scope_nodes.pop()
         self._local_dotted_imports.pop()
         self._local_import_fallback_reads.pop()
         self.local_type_maps.pop()
