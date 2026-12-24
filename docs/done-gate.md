@@ -44,6 +44,15 @@ To make a pull request with any of these findings wait for a human approval
 before it merges, use the [risk review](./risk-review.md). It reuses these
 checks without running the tests, and review-bot approvals do not count.
 
+**Viewing results in Skylos Cloud.** On GitHub, the Skylos GitHub App workflow
+runs `skylos done`, replays failing tests against the base branch to separate
+agent-introduced regressions from pre-existing failures, and pairs the receipt
+with static PR evaluation summaries so all eight cards in Skylos Cloud's
+**Change evaluation** deck populate automatically on every pull request commit.
+Locally on a feature branch, run `skylos cloud` — it automatically runs
+`skylos done` (when `[tool.skylos.done]` is committed), collects the static PR
+summaries and uploads one combined bundle.
+
 ## Checks
 
 | Check | Rules | Blocks by default | What it checks |

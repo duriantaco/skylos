@@ -1016,6 +1016,17 @@ def _run_scan_command(
         )
         if receipt_error:
             parser.error(receipt_error)
+    regression_replay = None
+    if getattr(args, "regression_replay", None):
+        if not args.upload:
+            parser.error("--regression-replay is sent with an upload; add --upload")
+        from skylos.api._pr_eval_receipts import load_regression_replay_for_upload
+
+        regression_replay, replay_error = load_regression_replay_for_upload(
+            args.regression_replay
+        )
+        if replay_error:
+            parser.error(replay_error)
     gitlab_output = getattr(args, "format", "rich") == "gitlab"
     if getattr(args, "baseline_ref", None) is not None:
         args.baseline = True
@@ -1961,6 +1972,8 @@ def _run_scan_command(
             _attach_upload_project_context(result, project_root)
             if done_receipt is not None:
                 result["done_receipt"] = done_receipt
+            if regression_replay is not None:
+                result["regression_replay"] = regression_replay
             try:
                 upload_resp = upload_report(
                     result,
@@ -2436,6 +2449,13 @@ def _run_scan_command(
             _attach_upload_project_context(result, project_root)
             if done_receipt is not None:
                 result["done_receipt"] = done_receipt
+            if regression_replay is not None:
+                result["regression_replay"] = regression_replay
+            from skylos.api._pr_eval_collect import attach_branch_pr_eval_receipts
+
+            attach_branch_pr_eval_receipts(
+                result, project_root, done_receipt=done_receipt
+            )
             upload_resp = upload_report(
                 result,
                 is_forced=args.force,
@@ -2852,6 +2872,13 @@ def _run_scan_command(
         _attach_upload_project_context(result, project_root)
         if done_receipt is not None:
             result["done_receipt"] = done_receipt
+        if regression_replay is not None:
+            result["regression_replay"] = regression_replay
+        from skylos.api._pr_eval_collect import attach_branch_pr_eval_receipts
+
+        attach_branch_pr_eval_receipts(
+            result, project_root, done_receipt=done_receipt
+        )
         cloud_command = getattr(args, "_cloud_command", False)
         if cloud_command:
             with command_project_context(project_root):
