@@ -3357,6 +3357,23 @@ def _class_ancestors(
     return visited
 
 
+def _is_python_function_local_binding(definition, defs) -> bool:
+    """True for a variable or parameter bound inside a Python function."""
+    if getattr(definition, "type", None) not in ("variable", "parameter"):
+        return False
+    name = str(getattr(definition, "name", ""))
+    parent_name, dot, _ = name.rpartition(".")
+    if not dot:
+        return False
+    parent = defs.get(parent_name)
+    if parent is None:
+        parent = defs.get(f"{definition.filename}:{parent_name}")
+    return parent is not None and getattr(parent, "type", None) in (
+        "function",
+        "method",
+    )
+
+
 class Skylos:
     def __init__(self):
         self._has_analyzed = False
@@ -6286,6 +6303,16 @@ class Skylos:
             non_import_defs_fallback = _candidates_in_family(
                 non_import_by_simple.get(simple, []), ref_family
             )
+            if ref_mod and ref_family in {None, "python"}:
+                # obj.name reads an attribute of obj. A variable or
+                # parameter bound inside a function is only visible to that
+                # function, so it cannot be the target and must not make the
+                # simple-name fallback ambiguous.
+                non_import_defs_fallback = [
+                    d
+                    for d in non_import_defs_fallback
+                    if not _is_python_function_local_binding(d, self.defs)
+                ]
             if ref_family == "typescript":
                 non_import_defs_fallback = [
                     d
