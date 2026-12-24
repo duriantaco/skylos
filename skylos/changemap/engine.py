@@ -7,8 +7,18 @@ from skylos.changemap.callers import call_targets, callers_of_symbol, receiver_c
 from skylos.changemap.changes import call_changes, classify_signature, move_index
 from skylos.changemap.class_values import values_changed
 from skylos.changemap.compat import affected_callers
+from skylos.changemap.documents import file_review
 from skylos.changemap.graph import CALLER_DEPTH, HeadGraph, reach
-from skylos.changemap.inputs import ChangeInputs, FileChange, collect_inputs
+from skylos.changemap.inputs import STATUS_ADDED as FILE_ADDED
+from skylos.changemap.inputs import STATUS_DELETED as FILE_DELETED
+from skylos.changemap.inputs import (
+    ChangeInputs,
+    FileChange,
+    collect_inputs,
+)
+from skylos.changemap.languages import language, module_names, parse_any
+from skylos.changemap.module_values import module_changes
+from skylos.changemap.review import build_review
 from skylos.changemap.risk import (
     STATUS_ADDED,
     STATUS_DELETED,
@@ -17,11 +27,8 @@ from skylos.changemap.risk import (
     is_test_file,
     reasons_and_risk,
 )
-from skylos.changemap.module_values import module_changes
-from skylos.changemap.languages import any_module_name, parse_any
-from skylos.changemap.review import build_review
 from skylos.changemap.symbols import KIND_CLASS, ParsedFile, Symbol
-from skylos.changemap.ts_imports import Resolver, is_ts_path
+from skylos.changemap.ts_imports import Resolver
 
 SCHEMA_VERSION = 1
 CODE_LINE_CAP = 400
@@ -29,7 +36,7 @@ GROUP_MIN = 3
 _NOTES = (
     "Callers are searched in files that mention a changed name, up to the caller depth.",
     "Dynamic calls, callbacks and registries are not modeled.",
-    "Tests are not run; tests' expected answers are compared by function name.",
+    "Tests are not run. Expected answers in Python and JavaScript/TypeScript tests are compared by function name.",
     "Skip means proven same logic in Python: docstring only or local names only. Moved code is skimmed, never skipped: its import path changed. A docstring read by code in another file is not detected.",
 )
 
@@ -47,9 +54,9 @@ def _code(source: str | None, symbol: Symbol | None) -> dict | None:
     }
 
 
-def _parse_side(modules: dict[str, str], path: str, source: str | None, resolver: Resolver):
+def _parse_side(modules: dict[str, str], path: str, source: str | None, resolver: Resolver, *, required: bool):
     if source is None:
-        return None, False
+        return None, required
     parsed = parse_any(modules[path], path, source, resolver)
     return parsed, parsed is None
 
@@ -59,8 +66,12 @@ def _parse_changed(inputs: ChangeInputs, modules: dict[str, str], resolver: Reso
     head_parsed: dict[str, ParsedFile] = {}
     unparsed = []
     for path, change in inputs.files.items():
-        before, before_broken = _parse_side(modules, path, change.base_source, resolver)
-        after, after_broken = _parse_side(modules, path, change.head_source, resolver)
+        before, before_broken = _parse_side(
+            modules, path, change.base_source, resolver, required=change.status != FILE_ADDED
+        )
+        after, after_broken = _parse_side(
+            modules, path, change.head_source, resolver, required=change.status != FILE_DELETED
+        )
         if before_broken or after_broken:
             unparsed.append(path)
             continue
@@ -226,31 +237,34 @@ def _flagged(production: list[dict]) -> list[str]:
     return [s["id"] for s in production if is_alarm(s)]
 
 
-def _languages(inputs: ChangeInputs) -> list[str]:
-    names = set()
-    for path in inputs.files:
-        if is_ts_path(path):
-            names.add("TypeScript/JavaScript")
-        else:
-            names.add("Python")
-    return sorted(names) or ["Python"]
-
-
 def _coverage(inputs: ChangeInputs, unparsed: list[str], graph: HeadGraph) -> dict:
+    languages = sorted({language(path) for path in inputs.files})
+    notes = list(_NOTES)
+    if "Go" in languages:
+        notes.append(
+            "Go callers use package and receiver names. Argument counts are checked "
+            "without type checking, build constraints or interface dispatch."
+        )
     return {
-        "languages": _languages(inputs),
+        "languages": languages,
+        "mapped": sorted(inputs.files.keys() - set(unparsed)),
+        "documentation": sorted(inputs.documents),
+        "assets": sorted(inputs.assets),
+        "excluded": inputs.excluded,
+        "generated": inputs.generated,
+        "attribute_warning": inputs.attribute_warning,
         "not_mapped": inputs.not_mapped,
         "unparsed": sorted(unparsed),
         "caller_depth": CALLER_DEPTH,
         "reach_is_lower_bound": graph.reach_capped,
-        "notes": list(_NOTES),
+        "notes": notes,
     }
 
 
-def build_change_map(root: str | Path, base_ref: str) -> dict:
-    inputs = collect_inputs(root, base_ref)
+def build_change_map(root: str | Path, base_ref: str, *, check_doc_links: bool = False) -> dict:
+    inputs = collect_inputs(root, base_ref, check_doc_links=check_doc_links)
     paths = set(inputs.project_python_files) | set(inputs.files)
-    modules = {path: any_module_name(inputs.root, path) for path in sorted(paths)}
+    modules = module_names(inputs.root, paths)
     resolver = Resolver(inputs.root)
     base_parsed, head_parsed, unparsed = _parse_changed(inputs, modules, resolver)
     graph = HeadGraph(inputs, modules, resolver)
@@ -277,5 +291,6 @@ def build_change_map(root: str | Path, base_ref: str) -> dict:
         "groups": groups,
         "review": review,
         "module_changes": module_changes(inputs, base_parsed, head_parsed),
+        "file_review": file_review(inputs),
         "coverage": _coverage(inputs, unparsed, graph),
     }

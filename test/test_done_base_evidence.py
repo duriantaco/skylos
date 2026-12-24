@@ -891,7 +891,7 @@ def test_go_test_files_that_do_not_parse_are_not_called_checked(tmp_path: Path):
     tampering = _check(result, "test_tampering")
     assert tampering.result.status == "skipped" and not tampering.blocking
     assert tampering.result.summary == (
-        "Skylos can't read Go tests yet, so deleted or skipped tests weren't checked"
+        "Could not read or parse 1 changed Go test file(s)"
     )
     assert [f.message for f in tampering.result.findings] == [
         "(advice) 1 Go test file(s) could not be read or parsed and were not compared"

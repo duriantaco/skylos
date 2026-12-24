@@ -37,6 +37,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 from xml.etree import ElementTree
 
 from skylos.core.safe_cache_io import (
@@ -46,6 +47,9 @@ from skylos.core.safe_cache_io import (
 from skylos.done.base import Comparison
 from skylos.done.config import DoneConfig
 from skylos.done.inventory import TestItem
+
+if TYPE_CHECKING:
+    from skylos.done.go_coverage import GoCoverage
 
 RULE_ID = "SKY-A113"
 
@@ -176,8 +180,8 @@ class TestRunResult:
     # Ids of missing_cases tests whose total the base's own collection gave.
     base_case_totals: set[str] = field(default_factory=set)
     silent_files: list[str] = field(default_factory=list)
-    # Base results of tests in languages without an inventory (Go, Rust,
-    # Java...) that passed there and did not run here (base_evidence.py).
+    # JUnit results that passed on the base and did not run here. These
+    # include Go subtests outside the static inventory (base_evidence.py).
     stopped: list[CaseResult] = field(default_factory=list)
     output_tail: str = ""
     auto_command: bool = False
@@ -197,6 +201,7 @@ class TestRunResult:
     argv: tuple[str, ...] = ()
     # Status and reason before escalate_missing made a pass unfinished.
     unescalated: tuple[str, str] | None = None
+    go_coverage: GoCoverage | None = None
 
 
 @dataclass(frozen=True)
@@ -252,29 +257,18 @@ def run_tests(
         else {}
     )
     budget_end = deadline or (time.monotonic() + config.test_budget_seconds)
-    shown = _shown_command(invocation)
     workdir = Path(tempfile.mkdtemp(prefix="skylos-done-")).resolve()
     try:
-        trace_env, trace_out = _trace_environment(
-            root, workdir, trace_targets if invocation.pytest else None
-        )
-        first = _run_once(
-            root,
+        first, result = _initial_run(
+            comparison,
             config,
             invocation,
-            (),
-            workdir / "run.xml",
+            workdir,
             budget_end,
-            extra_env=trace_env,
-            environment=environment,
-            strict_evidence=strict_evidence,
+            trace_targets,
+            environment,
+            strict_evidence,
         )
-        result = _assess(first, invocation, shown, strict_evidence=strict_evidence)
-        result.pytest = invocation.pytest
-        result.node_seconds = {c.node_id: c.seconds for c in first.cases if c.node_id}
-        result.cases = list(first.cases)
-        if trace_out is not None:
-            _read_trace(result, trace_out, root)
         if result.status != "fail" or not invocation.pytest:
             return _with_missing(
                 result, first, changed_tests, invocation, excluded, case_changes
@@ -320,6 +314,51 @@ def run_tests(
 # ---------------------------------------------------------------------------
 # Changed-lines check support: line tracing and mutant runs
 # ---------------------------------------------------------------------------
+
+
+def _initial_run(
+    comparison: Comparison,
+    config: DoneConfig,
+    invocation: _Invocation,
+    workdir: Path,
+    budget_end: float,
+    trace_targets: dict[str, list[int]] | None,
+    environment: Mapping[str, str] | None,
+    strict_evidence: bool,
+) -> tuple[_RunOutcome, TestRunResult]:
+    """Collect test outcomes and any execution evidence before selective reruns."""
+    root = comparison.root
+    shown = _shown_command(invocation)
+    trace_env, trace_out = _trace_environment(
+        root, workdir, trace_targets if invocation.pytest else None
+    )
+    profile = None
+    if trace_targets is not None and not invocation.pytest:
+        from skylos.done.go_coverage import prepare_profile, read_profile
+
+        profile = prepare_profile(comparison, invocation.argv, workdir, environment)
+        if profile is not None:
+            invocation = replace(invocation, argv=profile.argv)
+    first = _run_once(
+        root,
+        config,
+        invocation,
+        (),
+        workdir / "run.xml",
+        budget_end,
+        extra_env=trace_env,
+        environment=environment,
+        strict_evidence=strict_evidence,
+    )
+    result = _assess(first, invocation, shown, strict_evidence=strict_evidence)
+    result.pytest = invocation.pytest
+    result.node_seconds = {c.node_id: c.seconds for c in first.cases if c.node_id}
+    result.cases = list(first.cases)
+    if trace_out is not None:
+        _read_trace(result, trace_out, root)
+    if profile is not None and result.status == "pass":
+        result.go_coverage = read_profile(profile)
+    return first, result
 
 
 def _trace_environment(

@@ -682,6 +682,31 @@ def test_a_new_go_test_file_passes(go_repo: Path):
     assert result.status == "pass", _rules(result)
 
 
+def test_unreadable_new_go_test_file_is_not_a_pass(go_repo: Path):
+    _write(go_repo, "calc/more_test.go", "package calc\n\nfunc TestMore( {\n")
+
+    result = _tampering(go_repo)
+
+    assert result.status == "skipped"
+    assert result.summary == "Could not read or parse 1 changed Go test file(s)"
+    assert result.evidence["not_checked_languages"] == "Go"
+
+
+def test_go_inventory_limit_is_reported(go_repo: Path, monkeypatch):
+    monkeypatch.setattr(done_checks, "_MAX_GO_TEST_FILES", 2)
+    _write(go_repo, "calc/more_test.go", "package calc\n")
+
+    result = _tampering(go_repo)
+
+    assert result.status == "skipped"
+    assert (
+        result.summary
+        == "Go tests were not compared because the inventory exceeds 2 files"
+    )
+    assert result.evidence["not_checked_languages"] == "Go"
+    assert result.evidence["tests_compared"] == 0
+
+
 def test_a_go_test_moved_to_another_file_of_its_package_and_edited_passes(
     go_repo: Path,
 ):

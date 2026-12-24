@@ -261,6 +261,14 @@ def _aligned_symbol_origin(
     return path, before["start"] + line - after["start"]
 
 
+def _refactor_symbols(root: Path, commit: str) -> list[dict]:
+    from skylos.changemap.engine import build_change_map
+    from skylos.changemap.languages import supports_refactor_proof
+
+    symbols = build_change_map(root, commit)["symbols"]
+    return [entry for entry in symbols if supports_refactor_proof(entry["file"])]
+
+
 def _apply_changemap_exemptions(
     root: Path,
     commit: str,
@@ -268,10 +276,8 @@ def _apply_changemap_exemptions(
     changed_lines: dict[str, set[int]],
     exemptions: RefactorExemptions,
 ) -> None:
-    from skylos.changemap.engine import build_change_map
-
     try:
-        symbols = build_change_map(root, commit)["symbols"]
+        symbols = _refactor_symbols(root, commit)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return
 
@@ -319,7 +325,7 @@ def _apply_moved_block_exemptions(
     changed_lines: dict[str, set[int]],
     exemptions: RefactorExemptions,
 ) -> None:
-    from skylos.changemap.languages import is_mapped
+    from skylos.changemap.languages import supports_refactor_proof
 
     deleted: dict[tuple[str, tuple[bytes, ...]], list[_DiffRun]] = (
         collections.defaultdict(list)
@@ -331,7 +337,7 @@ def _apply_moved_block_exemptions(
         changed = changed_lines.get(run.path)
         # In structured languages, raw lines alone say nothing about bindings
         # in the destination scope. Keep those decisions with the changemap.
-        if not changed or is_mapped(run.path.lower()):
+        if not changed or supports_refactor_proof(run.path.lower()):
             continue
         key = _block_key(run)
         if added[key] != 1 or len(deleted[key]) != 1:
@@ -381,11 +387,11 @@ class RefactorComparison:
         return self._patch.original_line(path, line)
 
     def exemptions_for(self, changed_lines: dict[str, set[int]]) -> RefactorExemptions:
-        from skylos.changemap.languages import is_mapped
+        from skylos.changemap.languages import supports_refactor_proof
 
         exemptions = RefactorExemptions()
         _apply_file_rename_exemptions(self._patch, changed_lines, exemptions)
-        if any(is_mapped(path) for path in changed_lines):
+        if any(supports_refactor_proof(path) for path in changed_lines):
             _apply_changemap_exemptions(
                 self.context.root,
                 self.base_commit,

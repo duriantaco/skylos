@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from skylos.changemap.file_summary import file_summary, source_summary
+
 MAX_CALLERS = 5
 MAX_CALLS = 6
 MAX_CODE_LINES = 40
@@ -48,6 +50,8 @@ def _local_calls(entry: dict, key: str) -> list[str]:
     for name in names:
         if name.startswith(prefix) and len(name) > len(prefix):
             shown.append(name[len(prefix):])
+        elif (entry.get("file") or "").endswith(".go"):
+            shown.append(name.removeprefix("go:"))
         else:
             shown.append(name)
     return shown
@@ -103,6 +107,13 @@ def _value_lines(entry: dict) -> list[str]:
     return lines
 
 
+def _signature_line(entry: dict) -> str:
+    old, new = entry["before"]["signature"], entry["after"]["signature"]
+    if not entry["file"].endswith(".go"):
+        old, new = f"({old})", f"({new})"
+    return f"Signature: `{old}` → `{new}`"
+
+
 def _fact_lines(entry: dict) -> list[str]:
     lines = []
     if entry["reasons"]:
@@ -110,7 +121,7 @@ def _fact_lines(entry: dict) -> list[str]:
     if entry["security_removed"]:
         lines.append("Removed security checks: " + _calls(entry["security_removed"]))
     if entry["signature_changed"]:
-        lines.append(f"Signature: `({entry['before']['signature']})` → `({entry['after']['signature']})`")
+        lines.append(_signature_line(entry))
     if entry["calls_removed"]:
         lines.append("Stopped calling: " + _calls(_local_calls(entry, "calls_removed")))
     if entry["calls_added"]:
@@ -169,20 +180,26 @@ def _header(change_map: dict) -> list[str]:
     symbols = change_map["symbols"]
     production = [s for s in symbols if not s["is_test"]]
     return [
-        f"base {change_map['base_commit'][:8]} → working tree · {len(production)} production symbol(s) changed · "
-        f"{len(symbols) - len(production)} test symbol(s) · {len(change_map['flagged'])} flagged",
+        (
+            f"base {change_map['base_commit'][:8]} → working tree · {len(production)} production symbol(s) changed · "
+            f"{len(symbols) - len(production)} test symbol(s) · {len(change_map['flagged'])} flagged"
+        ),
     ]
 
 
 def _coverage_line(change_map: dict) -> str:
     coverage = change_map["coverage"]
+    if not coverage["languages"]:
+        return "No source files in map scope. Tests were not run."
     parts = [f"Coverage: {', '.join(coverage['languages'])} only; callers up to {coverage['caller_depth']} levels"]
     if coverage["reach_is_lower_bound"]:
         parts.append("caller counts are a lower bound")
     parts.append("dynamic calls not modeled; tests not run")
     text = "; ".join(parts) + "."
+    if "mapped" in coverage:
+        return text
     if coverage["not_mapped"]:
-        text += f" Not mapped: {len(coverage['not_mapped'])} file(s) that are not Python or TypeScript/JavaScript."
+        text += f" Not mapped: {len(coverage['not_mapped'])} file(s) that are not Python, TypeScript/JavaScript or Go."
     if coverage["unparsed"]:
         text += " Could not parse: " + ", ".join(coverage["unparsed"]) + "."
     return text
@@ -348,8 +365,11 @@ def render_markdown(change_map: dict, *, repo_url: str | None = None, head_sha: 
     summary = review_line(change_map)
     if summary:
         out.extend([f"**{summary}**", ""])
-    out.extend([_coverage_line(change_map), ""])
-    out.extend(_markdown_read_first(parts["read_first"], links, set(change_map["flagged"])))
+    out.extend([_coverage_line(change_map), *source_summary(change_map, markdown=True), ""])
+    if change_map["symbols"] or not change_map.get("file_review"):
+        out.extend(_markdown_read_first(parts["read_first"], links, set(change_map["flagged"])))
+    if files := file_summary(change_map, markdown=True):
+        out.extend([*files, ""])
     out.extend(_markdown_constants(change_map["module_changes"]))
     out.extend(_markdown_list("#### Read", parts["read"], links, read_markdown))
     out.extend(_markdown_list("#### Skim", parts["skim"], links, why_markdown))

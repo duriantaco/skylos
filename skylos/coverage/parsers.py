@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from xml.parsers import expat
 
@@ -18,8 +20,8 @@ MAX_REPORT_BYTES = 100 * 1024 * 1024
 _MAX_GO_EXPANDED_LINES = 2_000_000
 _JACOCO_DOCTYPE = ("report", "report.dtd", "-//JACOCO//DTD Report 1.1//EN")
 _GO_LINE_RE = re.compile(
-    r"(?P<file>.+):(?P<start_line>[0-9]+)\.[0-9]+,"
-    r"(?P<end_line>[0-9]+)\.[0-9]+\s+[0-9]+\s+(?P<count>[0-9]+)"
+    r"(?P<file>.+):(?P<start_line>[0-9]+)\.(?P<start_col>[0-9]+),"
+    r"(?P<end_line>[0-9]+)\.(?P<end_col>[0-9]+)\s+(?P<statements>[0-9]+)\s+(?P<count>[0-9]+)"
 )
 
 
@@ -232,14 +234,21 @@ def _parse_opencover(
             _record_line(parsed, resolver, raw_path, line, hits)
 
 
-def _parse_go_coverprofile(
-    lines: list[str], resolver: RepoPathResolver, parsed: ParsedCoverage
-) -> None:
+@dataclass(frozen=True)
+class GoBlock:
+    path: str
+    start: tuple[int, int]
+    end: tuple[int, int]
+    statements: int
+    hits: int
+
+
+def go_coverprofile_blocks(lines: Iterable[str]) -> Iterator[GoBlock]:
+    """Keep byte columns so consumers can distinguish blocks on the same line."""
     records = iter(lines)
-    if next(records).strip() not in {"mode: set", "mode: count", "mode: atomic"}:
+    if next(records, "").strip() not in {"mode: set", "mode: count", "mode: atomic"}:
         raise ValueError("Invalid Go coverprofile mode")
     expanded_lines = 0
-    block_hits: dict[str, dict[int, int]] = {}
     for report_line, raw_line in enumerate(records, start=2):
         line = raw_line.strip()
         if not line:
@@ -247,16 +256,28 @@ def _parse_go_coverprofile(
         match = _GO_LINE_RE.fullmatch(line)
         if not match:
             raise ValueError(f"Invalid Go coverprofile record at line {report_line}")
-        raw_file = match.group("file")
         start = _parse_int(match.group("start_line"), "Go block start line", minimum=1)
         end = _parse_int(match.group("end_line"), "Go block end line", minimum=start)
-        count = int(match.group("count"))
+        first = (start, int(match["start_col"]))
+        last = (end, int(match["end_col"]))
+        if not first[1] or not last[1] or last < first:
+            raise ValueError(f"Invalid Go coverprofile span at line {report_line}")
         expanded_lines += end - start + 1
         if expanded_lines > _MAX_GO_EXPANDED_LINES:
             raise ValueError("Too many line entries in Go coverprofile blocks")
-        hits_by_line = block_hits.setdefault(raw_file, {})
-        for line_no in range(start, end + 1):
-            hits_by_line[line_no] = max(hits_by_line.get(line_no, 0), count)
+        yield GoBlock(
+            match["file"], first, last, int(match["statements"]), int(match["count"])
+        )
+
+
+def _parse_go_coverprofile(
+    lines: list[str], resolver: RepoPathResolver, parsed: ParsedCoverage
+) -> None:
+    block_hits: dict[str, dict[int, int]] = {}
+    for block in go_coverprofile_blocks(lines):
+        hits_by_line = block_hits.setdefault(block.path, {})
+        for line_no in range(block.start[0], block.end[0] + 1):
+            hits_by_line[line_no] = max(hits_by_line.get(line_no, 0), block.hits)
     for raw_file, hits_by_line in block_hits.items():
         for line_no, hits in hits_by_line.items():
             _record_line(parsed, resolver, raw_file, line_no, hits)

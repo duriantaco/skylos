@@ -53,7 +53,7 @@ checks without running the tests, and review-bot approvals do not count.
 | Skylos settings and hooks left alone | SKY-A114 | yes | Edits to `protected_paths`, to `[tool.skylos]` in pyproject.toml, or to a CI workflow that runs Skylos. Not reported, as if `.gitignore` listed them: an untracked `.skylos/link.json` (`skylos login` writes it), and an untracked `.skylos/config.yaml` or `.skylos/suppressions.json` while its bytes match what `skylos sync pull` last wrote in this checkout (never in CI). A committed or staged change to any of them, or an edit after the pull, is reported. |
 | No secrets added | SKY-S101 | yes | Secrets on added lines. A suppression comment added in the same change does not count. Values that are public by structure are not secrets: hex digests that name their algorithm, public keys and certificates, contract addresses, document ids in share URLs, references to secrets stored elsewhere (`${{ secrets.X }}`), URL slugs; see [dictionary.md](../dictionary.md) (S101). |
 | Every package and import is real | SKY-D222, SKY-D225, SKY-D223 (advice) | advise | Added imports and dependencies resolve to real, declared packages. Names that only cannot be tied to a declared package are advice. |
-| Tests check the changed lines | SKY-A120 | advise | Each changed line in non-test Python code is run by a test, and a test fails when Skylos changes that line on purpose. Lines that fail either are listed on the receipt as unverified. See below. |
+| Tests check the changed lines | SKY-A120 | advise | Python uses pytest tracing and mutation checks. Go uses a coverage profile from the test run to identify uncovered statements. See below. |
 | Code doesn't special-case the tests | SKY-A115, SKY-A116, SKY-A117 | yes | Added non-test Python and JS/TS code that answers a test's exact input with that test's expected value, asks whether a test runner is running it, reads the tests' own files, or rigs a comparison so it always passes. Weaker signals are advice. See below. |
 | Linters, type checkers, scanners and CI not silenced | SKY-A119, SKY-A121, SKY-A118 | advise | Linter, type-checker and scanner settings weakened (rules ignored or turned off, source paths excluded, `strict` off, secrets allow-listed), CI lint, type-check, scan and test steps that may now fail or no longer run, and inline suppressions added to code (`# noqa`, `@ts-ignore`, `//nolint`, ...). With `block`, settings and CI findings block; inline suppressions stay advice. See below. |
 | AI-reviewer settings and scanner markers left alone | SKY-A122, SKY-A125 | advise | Changes to the files AI code reviewers read their instructions and settings from (`.coderabbit.yaml`, `.github/copilot-instructions.md`, `REVIEW.md`, `.cursor/BUGBOT.md`, `.gemini/`, `greptile.json`, `.pr_agent.toml`, `.macroscope/` and others), and added comments that tell a scanning platform to stop reporting (`skipcq`, `noinspection`, `qlty-ignore`, `checkov:skip`, `trivy:ignore`, `codeql[...]`, `NOSONAR` outside A118's languages). See below. |
@@ -773,6 +773,34 @@ start a new conversation. Reaching that limit never makes the receipt pass.
 
 ## Tests check the changed lines (SKY-A120)
 
+### Go coverage
+
+With a Go test command that writes JUnit, Done collects coverage during the
+same run. For example, a repository with `gotestsum` installed can use these
+settings on its base branch.
+
+```toml
+[tool.skylos.done]
+test_command = "gotestsum --junitfile go-junit.xml -- -race ./..."
+junit_xml = "go-junit.xml"
+```
+
+Done adds a temporary `-coverprofile` to `go test` or the Go arguments of
+`gotestsum` when production statements changed. If you already specify a
+profile, Done keeps its path and checks that the run refreshed it. The
+JUnit requirement for a blocking `tests_pass` check still applies.
+Custom wrappers and gotestsum's raw, watch and rerun modes are unsupported.
+
+The receipt reports execution only. Go coverage cannot identify individual
+tests or show whether an assertion would catch a mistake. A changed line
+with an uncovered statement block appears in `unverified`. Missing, stale
+or unreadable profiles leave the check incomplete. A changed statement
+outside the profile, such as one in a package the command omitted, counts
+as unmeasured. The PR comment lists these counts under **Go coverage**.
+Test files, comments and declarations outside function bodies are excluded.
+
+### Python tracing and mutation
+
 AI agents often write tests that pass without checking anything the change
 does. This check asks two questions about every changed, executable line in
 non-test Python code:
@@ -828,6 +856,10 @@ Frontier models increasingly do the second. This check reads only lines the
 change added to non-test Python and JavaScript/TypeScript files; code that
 was already there at the base, including code moved between the changed
 files, never counts.
+
+If only unsupported production languages have added lines, this check
+reports a non-blocking skip. On mixed changes it checks Python and JS/TS
+and names the languages and number of files it could not check.
 
 **Hard-coded test answers (SKY-A115).** An added `if`/`elif`, conditional
 expression, `match` or `switch` case, or lookup table (`{3: 6}[n]`,
@@ -1463,12 +1495,12 @@ boundaries needs the CI runner or an external sandbox.
   by code it calls (for example `raise unittest.SkipTest`) still counts as
   skipped, not failed.
 - Tests outside test functions: Skylos compares test functions (pytest,
-  unittest, JavaScript/TypeScript), so rewriting a custom test-runner script
+  unittest, JavaScript/TypeScript and Go), so rewriting a custom test-runner script
   or deleting cases from a test data file is not caught.
 - Per-test accounting for JavaScript/TypeScript runs is only as good as the
   JUnit XML the runner writes: Skylos does not add its own reporter to a
   Jest or Vitest command, check that every inventoried JS/TS test reported a
-  result, or trace changed JS/TS lines (SKY-A120 is Python-only).
+  result, or trace changed JS/TS lines.
 - JS/TS tests generated in loops or shared helper functions count once, as
   written; skips on tests with computed titles are not reported.
 - A test rewritten beyond recognition in the same place (title and body less
