@@ -1,6 +1,7 @@
 """A nested function reads names its enclosing function imports later (#1400)."""
 
 import json
+import sys
 import textwrap
 
 import pytest
@@ -197,3 +198,147 @@ def test_module_import_of_the_same_name_is_still_reported(tmp_path):
     """
 
     assert _unused_imports(tmp_path, source) == ["loader.warm_up"]
+
+
+def _source(body):
+    body = body.replace("IMPORT", "from loader import Loader")
+    return "def load():\n" + textwrap.indent(body, "    ") + "\n\n\nload()\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "made = (Loader() for _ in range(2))\nIMPORT\nreturn list(made)",
+        "made = (x for x in range(2) if Loader)\nIMPORT\nreturn made",
+        "made = (y for x in range(2) for y in Loader)\nIMPORT\nreturn made",
+        "made = (Loader for _ in range(2))\nLoader = 1\nIMPORT\nreturn made",
+    ],
+    ids=["element", "condition", "second-iterable", "overwritten-between"],
+)
+def test_generator_expression_above_the_import_is_a_read(tmp_path, body):
+    assert _unused_imports(tmp_path, _source(body)) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "made = (x for x in Loader)\nIMPORT\nreturn made",
+        "made = [Loader() for _ in range(2)]\nIMPORT\nreturn made",
+        "made = (Loader for Loader in range(2))\nIMPORT\nreturn made",
+        "IMPORT\nLoader = 1\nreturn list(Loader for _ in range(2))",
+        "IMPORT\nLoader = 1\nreturn lambda: Loader",
+    ],
+    ids=[
+        "first-iterable",
+        "list",
+        "own-target",
+        "overwritten-generator",
+        "overwritten-lambda",
+    ],
+)
+def test_expression_that_cannot_see_the_import_is_reported(tmp_path, body):
+    assert _unused_imports(tmp_path, _source(body)) == ["loader.Loader"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def inner():\n    nonlocal Loader\n    return Loader()\nIMPORT\nreturn inner()",
+        "IMPORT\ndef inner():\n    nonlocal Loader\n    return Loader()\nreturn inner()",
+        "def inner():\n    nonlocal Loader\n    old = Loader\n    Loader = 1\n    return old\n"
+        "IMPORT\nreturn inner()",
+        "def middle():\n    nonlocal Loader\n    def inner():\n        return Loader\n"
+        "    Loader = inner()\nIMPORT\nreturn middle()",
+        "def middle():\n    def inner():\n        nonlocal Loader\n        return Loader\n"
+        "    return inner()\nIMPORT\nreturn middle()",
+    ],
+    ids=["import-below", "import-above", "read-then-write", "through-middle", "deep"],
+)
+def test_nonlocal_read_is_used(tmp_path, body):
+    assert _unused_imports(tmp_path, _source(body)) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def inner():\n    nonlocal Loader\n    Loader = 1\nIMPORT\nreturn inner()",
+        "def middle():\n    def inner():\n        nonlocal Loader\n        return Loader\n"
+        "    Loader = 1\n    return inner\nIMPORT\nreturn middle()",
+        "def middle():\n    def inner():\n        return Loader\n"
+        "    Loader = 1\n    return inner\nIMPORT\nreturn middle()",
+    ],
+    ids=["write-only", "nonlocal-of-middle", "closure-over-middle"],
+)
+def test_read_of_another_binding_is_reported(tmp_path, body):
+    assert _unused_imports(tmp_path, _source(body)) == ["loader.Loader"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "f = lambda: (Loader := 1) + Loader\nIMPORT\nreturn f",
+        "IMPORT\nreturn lambda: (Loader := 1) + Loader",
+        "f = lambda: [(Loader := i) for i in range(2)] and Loader\nIMPORT\nreturn f",
+    ],
+    ids=["import-below", "import-above", "inside-comprehension"],
+)
+def test_lambda_that_binds_the_name_is_not_a_read(tmp_path, body):
+    assert _unused_imports(tmp_path, _source(body)) == ["loader.Loader"]
+
+
+def test_walrus_in_an_inner_lambda_does_not_hide_the_import(tmp_path):
+    body = "f = lambda: (lambda: (Loader := 1)) and Loader\nIMPORT\nreturn f"
+
+    assert _unused_imports(tmp_path, _source(body)) == []
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="needs type parameter syntax")
+@pytest.mark.parametrize(
+    "body, unused",
+    [
+        ("def inner[Loader](x: Loader = 1):\n    return x\nIMPORT", ["loader.Loader"]),
+        ("def inner[Loader]():\n    return Loader\nIMPORT", ["loader.Loader"]),
+        (
+            "def inner():\n    class Box[Loader](list[Loader]):\n"
+            "        def m(self): return Loader\nIMPORT",
+            ["loader.Loader"],
+        ),
+        ("def inner():\n    class Box[T]:\n        x = Loader\nIMPORT", []),
+        ("def inner[Loader]():\n    IMPORT\n    return Loader", []),
+    ],
+    ids=["annotation", "body", "class", "other-name", "own-import"],
+)
+def test_type_parameter_hides_only_outer_imports(tmp_path, body, unused):
+    assert _unused_imports(tmp_path, _source(body)) == unused
+
+
+@pytest.mark.parametrize(
+    "signature",
+    ["def load() -> Loader:", "def load(value: Loader = None):", "def load(value=Loader):"],
+    ids=["return", "parameter", "default"],
+)
+def test_signature_reads_the_module_import(tmp_path, signature):
+    source = f"""
+    from __future__ import annotations
+    from loader import Loader
+
+
+    {signature}
+        from loader import warm_up as Loader
+
+        return Loader()
+
+
+    load()
+    """
+
+    assert _unused_imports(tmp_path, source) == []
+
+
+def test_signature_reads_the_enclosing_function_import(tmp_path):
+    body = (
+        "IMPORT\ndef inner(value: Loader):\n    Loader = value\n    return Loader\n"
+        "return inner"
+    )
+
+    assert _unused_imports(tmp_path, _source(body)) == []
