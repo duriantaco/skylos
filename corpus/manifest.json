@@ -395,6 +395,43 @@
       }
     },
     {
+      "id": "drf-inherited-serializer",
+      "path": "fixtures/drf_inherited_serializer",
+      "description": "Nested serializer fields on serializers that inherit DRF through project classes are declared fields.",
+      "source": {
+        "repo": "https://github.com/encode/django-rest-framework",
+        "license": "BSD-3-Clause",
+        "notes": "Distilled from the DRF nested serializer and serializer inheritance documentation."
+      },
+      "expect": {
+        "absent": {
+          "unused_variables": [
+            "comments",
+            "item_type",
+            "latest",
+            "first",
+            "author",
+            "caption",
+            "PUBLISHED",
+            "child",
+            "CommentSerializer"
+          ]
+        },
+        "present": {
+          "unused_variables": [
+            "leftover_limit",
+            "UNUSED_LIMIT",
+            "pinned",
+            "sentinel",
+            "fallback",
+            "options",
+            "extra",
+            "unused_comments"
+          ]
+        }
+      }
+    },
+    {
       "id": "drf-serializer",
       "path": "fixtures/drf_serializer.py",
       "description": "DRF serializer classes, fields, and validator methods are framework-owned.",

@@ -39,6 +39,7 @@ from skylos.analysis.known_patterns import (
     DRF_VIEWSET_BASES,
     DRF_SERIALIZER_METHODS,
     DRF_SERIALIZER_BASES,
+    DRF_FIELD_CLASSES,
     DRF_PERMISSION_METHODS,
     DRF_PERMISSION_BASES,
     DOCUTILS_DIRECTIVE_ATTRS,
@@ -64,6 +65,7 @@ from skylos.analysis.known_patterns import (
 )
 from skylos.analysis.ast_cache import run_memo
 from skylos.analysis.documented_conventions import documented_convention_reason
+from skylos.analysis.drf_fields import enclosing_module, serializer_attribute_reason
 from skylos.analysis.external_bases import (
     external_bases_statically_closed,
     external_member_owner,
@@ -1220,20 +1222,12 @@ def _drf_validation_field_is_declared(def_obj, graph, owner):
             root = reference.split(".", 1)[0]
             if root in bound_names(node.body[: node.body.index(statement)]).counts:
                 return False
-            module = candidate.name.rsplit(".", 1)[0]
-            while getattr(graph.defs.get(module), "type", None) == "class":
-                module = module.rsplit(".", 1)[0]
+            module = enclosing_module(graph, candidate)
             binding = graph.defs.get(f"{module}.{root}")
             if binding is not None and binding.type != "import":
                 return False
             provider = graph.resolve_reference(candidate.filename, reference)
-            return provider.startswith(
-                (
-                    "rest_framework.serializers.",
-                    "rest_framework.fields.",
-                    "rest_framework.relations.",
-                )
-            ) and provider.rsplit(".", 1)[-1].endswith("Field")
+            return provider in DRF_FIELD_CLASSES and provider.endswith("Field")
     return False
 
 
@@ -1845,6 +1839,21 @@ def _is_cross_file_enum_owner(def_obj, analyzer) -> bool:
     return bool(graph.ancestor_base_names(owner) & _ENUM_BASE_NAMES)
 
 
+def _is_uppercase_member(def_obj) -> bool:
+    if def_obj.type != "variable" or "." not in def_obj.name:
+        return False
+    name = def_obj.name.rsplit(".", 1)[-1]
+    return len(name) > 1 and name.isupper()
+
+
+def _declarative_field_reason(def_obj, analyzer, framework):
+    if def_obj.type != "variable":
+        return None
+    declarative = def_obj.name in getattr(framework, "orm_declarative_fields", ())
+    fallback = "ORM declarative field" if declarative else None
+    return serializer_attribute_reason(def_obj, analyzer, fallback)
+
+
 def _check_data_model_fields(def_obj, analyzer, framework):
     simple_name = def_obj.simple_name
     _is_ts = _is_ts_js_file(def_obj.filename)
@@ -1852,11 +1861,10 @@ def _check_data_model_fields(def_obj, analyzer, framework):
     if def_obj.type == "variable" and simple_name == "_" and not _is_ts:
         return _suppress(def_obj)
 
+    cap_upper = not _is_ts and _is_uppercase_member(def_obj)
     if not _is_python_file(def_obj.filename):
-        if def_obj.type == "variable" and "." in def_obj.name and not _is_ts:
-            var_name = def_obj.name.rsplit(".", 1)[-1]
-            if var_name.isupper() and len(var_name) > 1:
-                return "cap_upper"
+        if cap_upper:
+            return "cap_upper"
         if _suppress_colliding_class_attr(def_obj, analyzer):
             return _suppress(def_obj)
         return None
@@ -1892,20 +1900,18 @@ def _check_data_model_fields(def_obj, analyzer, framework):
         if _class_base_names(parent_simple, framework) & SQLALCHEMY_TYPE_BASES:
             return _suppress(def_obj, "SQLAlchemy column type option")
 
-    if def_obj.type == "variable" and "." in def_obj.name and not _is_ts:
-        parts = def_obj.name.split(".")
-        var_name = parts[-1]
-        if var_name.isupper() and len(var_name) > 1:
-            return "cap_upper"
+    if cap_upper:
+        # SerializerMetaclass collects Field instances regardless of spelling.
+        reason = serializer_attribute_reason(def_obj, analyzer, fallback=None)
+        return _suppress(def_obj, reason) if reason else "cap_upper"
 
     if def_obj.type == "variable" and getattr(framework, "dataclass_fields", None):
         if def_obj.name in framework.dataclass_fields:
             return _suppress(def_obj)
 
-    if def_obj.type == "variable" and def_obj.name in getattr(
-        framework, "orm_declarative_fields", ()
-    ):
-        return _suppress(def_obj, "ORM declarative field")
+    field_reason = _declarative_field_reason(def_obj, analyzer, framework)
+    if field_reason:
+        return _suppress(def_obj, field_reason)
 
     if def_obj.type == "variable" and "." in def_obj.name:
         prefix = def_obj.name.rsplit(".", 1)[0]
