@@ -6,6 +6,8 @@ import re
 import shlex
 from collections import Counter
 from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -423,12 +425,37 @@ def _cookiecutter_variables_are_display_only(data: dict[str, Any]) -> bool:
     return True
 
 
+_WORKFLOW_YAML_SESSION: ContextVar[dict[str, dict] | None] = ContextVar(
+    "skylos_workflow_yaml_session", default=None
+)
+
+
+@contextmanager
+def workflow_yaml_session() -> Iterator[dict[str, dict]]:
+    """Share parsed workflow YAML documents across sibling checks in one scan."""
+    existing = _WORKFLOW_YAML_SESSION.get()
+    if existing is not None:
+        yield existing
+        return
+    state: dict[str, dict] = {"yaml": {}, "outsider": {}}
+    token = _WORKFLOW_YAML_SESSION.set(state)
+    try:
+        yield state
+    finally:
+        _WORKFLOW_YAML_SESSION.reset(token)
+
+
 def _load_yaml(
     path: Path,
     *,
     root: Path | None = None,
     analysis_errors: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], _WorkflowLines] | None:
+    session = _WORKFLOW_YAML_SESSION.get()
+    cache_key = (str(path), str(root) if root is not None else "")
+    if session is not None and cache_key in session["yaml"]:
+        return session["yaml"][cache_key]
+
     def incomplete(kind: str, message: str) -> None:
         if analysis_errors is not None:
             analysis_errors.append(_config_analysis_error(path, kind, message))
@@ -490,7 +517,10 @@ def _load_yaml(
             "GitHub Actions analysis incomplete: unsupported dynamic workflow template",
         )
         return None
-    return raw, _WorkflowLines(text, source, parse_text)
+    result = (raw, _WorkflowLines(text, source, parse_text))
+    if session is not None:
+        session["yaml"][cache_key] = result
+    return result
 
 
 def _yaml_graph_is_safe(value: Any) -> bool:
@@ -3395,12 +3425,16 @@ def scan_github_actions(
 ) -> list[dict[str, Any]]:
     root_path = Path(root).resolve()
     findings: list[dict[str, Any]] = []
-    for file_path in _discover_action_files(root_path, changed_files):
-        findings.extend(
-            scan_github_actions_file(
-                file_path, root=root_path, ignore=ignore, analysis_errors=analysis_errors
+    with workflow_yaml_session():
+        for file_path in _discover_action_files(root_path, changed_files):
+            findings.extend(
+                scan_github_actions_file(
+                    file_path,
+                    root=root_path,
+                    ignore=ignore,
+                    analysis_errors=analysis_errors,
+                )
             )
-        )
     from skylos.rules.config.cicd.workflow_audits import scan_dependabot
 
     findings.extend(
