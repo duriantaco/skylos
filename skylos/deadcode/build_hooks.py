@@ -204,8 +204,17 @@ def _accepts_positional_arity(args: ast.arguments, count: int) -> bool:
     return args.vararg is not None or positional >= count
 
 
-def _sphinx_local_extensions(path, tree, names, modules):
-    folders = _search_dirs(path, tree)
+def _project_extension_dirs(root) -> set[Path]:
+    root_path = Path(root).resolve()
+    dirs = {root_path}
+    src_dir = root_path / "src"
+    if src_dir.is_dir():
+        dirs.add(src_dir)
+    return dirs
+
+
+def _sphinx_local_extensions(path, tree, names, modules, root):
+    folders = _search_dirs(path, tree) | _project_extension_dirs(root)
     for name in names:
         parts = name.split(".")
         if not all(part.isidentifier() for part in parts):
@@ -245,7 +254,7 @@ def _mark_sphinx_linkcode(path, tree, targets):
             targets[path, node.lineno] = "sphinx_linkcode"
 
 
-def _collect_sphinx_hooks(modules, targets):
+def _collect_sphinx_hooks(modules, targets, root):
     for path, tree in modules.items():
         names = _extension_names(tree)
         if names is None or not _is_sphinx_conf(path, tree, names):
@@ -253,7 +262,7 @@ def _collect_sphinx_hooks(modules, targets):
         _mark_sphinx_setup(path, tree, targets)
         if "sphinx.ext.linkcode" in names:
             _mark_sphinx_linkcode(path, tree, targets)
-        for ext_path in _sphinx_local_extensions(path, tree, names, modules):
+        for ext_path in _sphinx_local_extensions(path, tree, names, modules, root):
             _mark_sphinx_setup(ext_path, modules[ext_path], targets)
 
 
@@ -276,7 +285,7 @@ def _hatch_class(tree):
 def find_build_hooks(definitions, parsed, root):
     modules = {file.path: file.tree for file in parsed}
     targets = {}
-    _collect_sphinx_hooks(modules, targets)
+    _collect_sphinx_hooks(modules, targets, root)
     for path in hatch_build_hooks(root):
         if path not in modules:
             continue
