@@ -394,3 +394,42 @@ def test_sphinx_linkcode_negative_controls_stay_reported(
     assert not result.get("analysis_errors"), result.get("analysis_errors")
     unused_fns = _simple_names(result, "unused_functions")
     assert "linkcode_resolve" in unused_fns
+
+
+def test_sphinx_package_extension_resolves_from_project_src_root(tmp_path):
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": "[project]\nname = 'theme'\n",
+            "docs/conf.py": """
+                html_theme = "alabaster"
+                extensions = ["sphinx.ext.autodoc", "theme.sphinxext"]
+            """,
+            "src/theme/__init__.py": "",
+            "src/theme/sphinxext.py": """
+                class _DemoDirective:
+                    pass
+
+
+                def setup(app):
+                    app.add_directive("demo", _DemoDirective)
+
+
+                def dead_extension_helper():
+                    return 1
+            """,
+            "src/theme/unlisted_ext.py": """
+                def setup(app):
+                    return app
+            """,
+        },
+    )
+
+    result = _scan(tmp_path)
+    assert not result.get("analysis_errors"), result.get("analysis_errors")
+    unused_fns = _names(result, "unused_functions")
+    unused_cls = _names(result, "unused_classes")
+    assert "theme.sphinxext.setup" not in unused_fns
+    assert "theme.sphinxext._DemoDirective" not in unused_cls
+    assert "theme.sphinxext.dead_extension_helper" in unused_fns
+    assert "theme.unlisted_ext.setup" in unused_fns
