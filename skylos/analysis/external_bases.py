@@ -857,6 +857,74 @@ def external_bases_statically_closed(
     )
 
 
+def _iter_assigned_names(target: ast.AST):
+    if isinstance(target, ast.Name):
+        yield target
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            yield from _iter_assigned_names(elt)
+    elif isinstance(target, ast.Starred):
+        yield from _iter_assigned_names(target.value)
+
+
+def _statement_assigns_name_on_line(
+    statement: ast.stmt, attr_name: str, line: int
+) -> bool:
+    if isinstance(statement, ast.Assign):
+        return any(
+            node.id == attr_name and node.lineno == line
+            for target in statement.targets
+            for node in _iter_assigned_names(target)
+        )
+    if isinstance(statement, ast.AnnAssign) and statement.value is not None:
+        return (
+            isinstance(statement.target, ast.Name)
+            and statement.target.id == attr_name
+            and statement.target.lineno == line
+        )
+    return False
+
+
+def _matches_class_declaration(owner, def_obj, owner_line: int) -> bool:
+    return (
+        owner is not None
+        and owner.type == "class"
+        and str(owner.filename) == str(def_obj.filename)
+        and isinstance(owner.node, ast.ClassDef)
+        and owner.node.lineno == owner_line
+    )
+
+
+def _declares_direct_class_attribute(
+    class_node: ast.ClassDef, attr_name: str, line: int
+) -> bool:
+    statements = tuple(_iter_flat(class_node.body))
+    has_scope_escape = any(
+        isinstance(statement, (ast.Global, ast.Nonlocal))
+        and attr_name in statement.names
+        for statement in statements
+    )
+    if has_scope_escape:
+        return False
+    return any(
+        _statement_assigns_name_on_line(statement, attr_name, line)
+        for statement in statements
+    )
+
+
+def _local_class_attribute_owner(def_obj, graph: ProjectClassGraph):
+    declaration = getattr(def_obj, "python_class_owner", None)
+    if def_obj.type != "variable" or declaration is None:
+        return None
+    owner_name, owner_line = declaration
+    owner = graph.defs.get(owner_name)
+    if not _matches_class_declaration(owner, def_obj, owner_line):
+        return None
+    if not _declares_direct_class_attribute(owner.node, def_obj.simple_name, def_obj.line):
+        return None
+    return owner
+
+
 def external_override_owner(def_obj, analyzer) -> Optional[str]:
     """The external class (``module.Class``) whose member ``def_obj``
     overrides, or None when no resolvable external ancestor defines it."""
@@ -864,47 +932,8 @@ def external_override_owner(def_obj, analyzer) -> Optional[str]:
         return None
     graph = project_class_graph(analyzer)
     owner = graph.owner_class(def_obj)
-    if owner is not None:
-        return external_member_owner(owner, def_obj.simple_name, analyzer)
-    if def_obj.type != "variable" or def_obj.simple_name != "_fields_":
+    if owner is None:
+        owner = _local_class_attribute_owner(def_obj, graph)
+    if owner is None:
         return None
-    declaration = getattr(def_obj, "python_class_owner", None)
-    if declaration is None:
-        return None
-    owner_name, owner_line = declaration
-    owner = graph.defs.get(owner_name)
-    if (
-        owner is None
-        or owner.type != "class"
-        or str(owner.filename) != str(def_obj.filename)
-        or not isinstance(owner.node, ast.ClassDef)
-        or owner.node.lineno != owner_line
-    ):
-        return None
-    statements = tuple(_iter_flat(owner.node.body))
-    if any(
-        isinstance(statement, (ast.Global, ast.Nonlocal))
-        and "_fields_" in statement.names
-        for statement in statements
-    ):
-        return None
-    if not any(
-        statement.lineno == def_obj.line
-        and (
-            isinstance(statement, ast.Assign)
-            and any(
-                isinstance(target, ast.Name) and target.id == "_fields_"
-                for target in statement.targets
-            )
-            or isinstance(statement, ast.AnnAssign)
-            and statement.value is not None
-            and isinstance(statement.target, ast.Name)
-            and statement.target.id == "_fields_"
-        )
-        for statement in statements
-    ):
-        return None
-    native_owner = external_member_owner(owner, "_fields_", analyzer)
-    if native_owner in {"_ctypes.Structure", "_ctypes.Union"}:
-        return native_owner
-    return None
+    return external_member_owner(owner, def_obj.simple_name, analyzer)

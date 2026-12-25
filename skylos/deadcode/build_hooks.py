@@ -10,22 +10,118 @@ from skylos.deadcode._reachability_bindings import bound_names
 from skylos.deadcode.python_proofs import qualified_name, scope_bindings
 
 
-def _extension_names(tree):
-    # A single literal binding with no other access rules out aliases and mutations.
-    uses = [
-        n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "extensions"
-    ]
-    if len(uses) != 1 or bound_names(tree.body).counts["extensions"] != 1:
-        return None
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Assign) and stmt.targets == uses:
-            seq = stmt.value
-            if isinstance(seq, (ast.List, ast.Tuple)) and all(
-                isinstance(e, ast.Constant) and isinstance(e.value, str)
-                for e in seq.elts
-            ):
-                return [e.value for e in seq.elts]
+_EXTENSIONS_VAR = "extensions"
+
+
+def _literal_string_sequence(expr):
+    if isinstance(expr, (ast.List, ast.Tuple)) and all(
+        isinstance(e, ast.Constant) and isinstance(e.value, str) for e in expr.elts
+    ):
+        return [e.value for e in expr.elts]
     return None
+
+
+def _parent_map(tree):
+    return {
+        child: parent
+        for parent in ast.walk(tree)
+        for child in ast.iter_child_nodes(parent)
+    }
+
+
+def _extensions_stmt_binding(stmt):
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+        target = stmt.targets[0]
+        if isinstance(target, ast.Name) and target.id == _EXTENSIONS_VAR:
+            return target, stmt.value
+    elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        target = stmt.target
+        if isinstance(target, ast.Name) and target.id == _EXTENSIONS_VAR:
+            return target, stmt.value
+    return None
+
+
+def _initial_extensions_binding(tree):
+    matches = [
+        binding
+        for stmt in tree.body
+        if (binding := _extensions_stmt_binding(stmt)) is not None
+    ]
+    if len(matches) != 1:
+        return None
+    target, value = matches[0]
+    names = _literal_string_sequence(value)
+    return (target, names) if names is not None else None
+
+
+def _in_nested_scope(node, parents) -> bool:
+    current = parents.get(node)
+    while current is not None:
+        if isinstance(
+            current,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+        ):
+            return True
+        current = parents.get(current)
+    return False
+
+
+def _call_added_extensions(call, attr: str):
+    if attr == "append":
+        arg = call.args[0]
+        return [arg.value] if isinstance(arg, ast.Constant) and isinstance(arg.value, str) else None
+    if attr == "extend":
+        return _literal_string_sequence(call.args[0])
+    return None
+
+
+def _is_single_arg_stmt_call(call, func_node, parents) -> bool:
+    return (
+        isinstance(call, ast.Call)
+        and call.func is func_node
+        and not call.keywords
+        and len(call.args) == 1
+        and isinstance(parents.get(call), ast.Expr)
+    )
+
+
+def _additive_extension_names(name_node, parents):
+    if _in_nested_scope(name_node, parents):
+        return None
+    parent = parents.get(name_node)
+    if (
+        isinstance(parent, ast.AugAssign)
+        and parent.target is name_node
+        and isinstance(parent.op, ast.Add)
+    ):
+        return _literal_string_sequence(parent.value)
+    if isinstance(parent, ast.Attribute) and parent.value is name_node:
+        call = parents.get(parent)
+        if _is_single_arg_stmt_call(call, parent, parents):
+            return _call_added_extensions(call, parent.attr)
+    return None
+
+
+def _extension_names(tree):
+    # Accept one literal binding plus purely additive literal mutations so no
+    # extension entry can be aliased away or removed statically.
+    binding = _initial_extensions_binding(tree)
+    if binding is None:
+        return None
+    target, names = binding
+    uses = [
+        n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == _EXTENSIONS_VAR
+    ]
+    parents = _parent_map(tree)
+    collected = list(names)
+    for use in uses:
+        if use is target:
+            continue
+        added = _additive_extension_names(use, parents)
+        if added is None:
+            return None
+        collected.extend(added)
+    return collected
 
 
 def _config_dir(expr, path, bindings):
@@ -90,31 +186,75 @@ def _search_dirs(path, tree):
     return set() if paths else dirs
 
 
-def _sphinx_modules(modules):
-    for path, tree in modules.items():
-        if path.name != "conf.py" or not (
-            {"master_doc", "root_doc", "html_theme"}
-            & bound_names(tree.body).counts.keys()
+def _is_sphinx_conf(path, tree, names):
+    if path.name != "conf.py":
+        return False
+    if {"master_doc", "root_doc", "html_theme"} & bound_names(tree.body).counts.keys():
+        return True
+    return any(name.startswith("sphinx.ext.") for name in names)
+
+
+def _accepts_positional_arity(args: ast.arguments, count: int) -> bool:
+    positional = len(args.posonlyargs) + len(args.args)
+    required_positional = positional - len(args.defaults)
+    if required_positional > count:
+        return False
+    if any(default is None for default in args.kw_defaults):
+        return False
+    return args.vararg is not None or positional >= count
+
+
+def _sphinx_local_extensions(path, tree, names, modules):
+    folders = _search_dirs(path, tree)
+    for name in names:
+        parts = name.split(".")
+        if not all(part.isidentifier() for part in parts):
+            continue
+        matches = {
+            candidate
+            for folder in folders
+            for module in [folder.joinpath(*parts)]
+            for candidate in (module.with_suffix(".py"), module / "__init__.py")
+            if candidate in modules
+        }
+        if len(matches) == 1:
+            yield matches.pop()
+
+
+def _mark_sphinx_setup(path, tree, targets):
+    if bound_names(tree.body).counts["setup"] != 1:
+        return
+    for node in tree.body:
+        if (
+            isinstance(node, ast.FunctionDef)
+            and node.name == "setup"
+            and (node.args.args or node.args.posonlyargs)
         ):
-            continue
+            targets[path, node.lineno] = "sphinx_extension"
+
+
+def _mark_sphinx_linkcode(path, tree, targets):
+    if bound_names(tree.body).counts["linkcode_resolve"] != 1:
+        return
+    for node in tree.body:
+        if (
+            isinstance(node, ast.FunctionDef)
+            and node.name == "linkcode_resolve"
+            and _accepts_positional_arity(node.args, 2)
+        ):
+            targets[path, node.lineno] = "sphinx_linkcode"
+
+
+def _collect_sphinx_hooks(modules, targets):
+    for path, tree in modules.items():
         names = _extension_names(tree)
-        if names is None:
+        if names is None or not _is_sphinx_conf(path, tree, names):
             continue
-        yield path
-        folders = _search_dirs(path, tree)
-        for name in names:
-            parts = name.split(".")
-            if not all(part.isidentifier() for part in parts):
-                continue
-            matches = {
-                candidate
-                for folder in folders
-                for module in [folder.joinpath(*parts)]
-                for candidate in (module.with_suffix(".py"), module / "__init__.py")
-                if candidate in modules
-            }
-            if len(matches) == 1:
-                yield matches.pop()
+        _mark_sphinx_setup(path, tree, targets)
+        if "sphinx.ext.linkcode" in names:
+            _mark_sphinx_linkcode(path, tree, targets)
+        for ext_path in _sphinx_local_extensions(path, tree, names, modules):
+            _mark_sphinx_setup(ext_path, modules[ext_path], targets)
 
 
 def _hatch_class(tree):
@@ -136,16 +276,7 @@ def _hatch_class(tree):
 def find_build_hooks(definitions, parsed, root):
     modules = {file.path: file.tree for file in parsed}
     targets = {}
-    for path in _sphinx_modules(modules):
-        tree = modules[path]
-        if bound_names(tree.body).counts["setup"] == 1:
-            for node in tree.body:
-                if (
-                    isinstance(node, ast.FunctionDef)
-                    and node.name == "setup"
-                    and (node.args.args or node.args.posonlyargs)
-                ):
-                    targets[path, node.lineno] = "sphinx_extension"
+    _collect_sphinx_hooks(modules, targets)
     for path in hatch_build_hooks(root):
         if path not in modules:
             continue
