@@ -29,7 +29,11 @@ decorators = []
 bases = []
 
 [tool.skylos.dead_code]
+# Entrypoints are reachability roots: helpers they call stay live too.
 entrypoints = []
+# Mark whole plugin/demo/script paths or modules as entrypoints (unused imports are still caught):
+entrypoint_paths = []
+entrypoint_modules = []
 
 # [[tool.skylos.dead_code.entrypoints]]
 # type = "class"
@@ -43,6 +47,20 @@ entrypoints = []
 # name = ["create", "pre_hook", "post_hook"]
 # parent = { name = "Main", base_classes = ["Application"] }
 # reason = "framework lifecycle method"
+#
+# [[tool.skylos.dead_code.entrypoints]]
+# decorators = ["my_app.task"]
+# reason = "custom decorator registry"
+
+# Map custom non-library directories (e.g., examples, scripts, demos):
+# [tool.skylos.non_library_dirs]
+# demos = "example"
+
+# Scope rule ignores or symbol whitelists to one directory instead of inline ignores:
+# [tool.skylos.overrides."tools/cli/**"]
+# ignore = ["SKY-D212"]
+# whitelist = ["helper_*"]
+# reason = "local developer CLI tools"
 
 [tool.skylos.vibe]
 extra_phantom_names = []
@@ -182,6 +200,11 @@ def run_init_command() -> int:
         return 1
 
     console.print("[good]✓ Configuration initialized![/good]")
+    console.print(
+        "[muted]Tip: if a scan flags custom hooks or folders, run "
+        "[bold]skylos whitelist --suggest[/bold] to generate 1 config rule instead of inline ignores.[/muted]",
+        soft_wrap=True,
+    )
     console.print(
         "Next: run [bold]skylos cicd init[/bold] to gate pull requests. "
         + escape(

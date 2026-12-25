@@ -167,6 +167,8 @@ DEFAULTS = {
     },
     "dead_code": {
         "entrypoints": [],
+        "entrypoint_paths": [],
+        "entrypoint_modules": [],
     },
     "test_coverage": {
         "reports": [],
@@ -554,13 +556,52 @@ def _restore_synced_policy_precedence(final_cfg: dict, synced_cfg: dict) -> dict
         restored["ignore"] = [
             rule_id for rule_id in restored.get("ignore", []) if rule_id != "SKY-SC001"
         ]
+        restored["overrides"] = _strip_override_ignored_rules(
+            restored.get("overrides"), {"SKY-SC001"}
+        )
     if synced_license_policy:
         restored["ignore"] = [
             rule_id
             for rule_id in restored.get("ignore", [])
             if str(rule_id).upper() != "SKY-SCA-LIC001"
         ]
+        restored["overrides"] = _strip_override_ignored_rules(
+            restored.get("overrides"), {"SKY-SCA-LIC001"}
+        )
+    if "ignore" in synced_cfg and not synced_security_policy:
+        restored["overrides"] = copy.deepcopy(
+            cloud_cfg.get("overrides", DEFAULTS["overrides"])
+        )
     return _sanitize_config(restored)
+
+
+def _clean_override_rules(rules: dict, blocked_rules: set[str]) -> dict | None:
+    updated = copy.deepcopy(rules)
+    raw_ignore = updated.get("ignore")
+    if isinstance(raw_ignore, list):
+        remaining = [
+            rule_id
+            for rule_id in raw_ignore
+            if str(rule_id).strip().upper() not in blocked_rules
+        ]
+        if remaining:
+            updated["ignore"] = remaining
+        else:
+            updated.pop("ignore", None)
+    return updated if (updated.get("whitelist") or updated.get("ignore")) else None
+
+
+def _strip_override_ignored_rules(overrides, blocked_rules: set[str]) -> dict:
+    if not isinstance(overrides, dict):
+        return {}
+    cleaned = {}
+    for path_pattern, rules in overrides.items():
+        if not isinstance(rules, dict):
+            continue
+        updated = _clean_override_rules(rules, blocked_rules)
+        if updated is not None:
+            cleaned[path_pattern] = updated
+    return cleaned
 
 
 def _has_synced_security_policy(synced_cfg: dict) -> bool:
@@ -1062,6 +1103,24 @@ def _safe_temporary_whitelist(value):
     return safe
 
 
+def _sanitize_override_entry(rules: dict) -> dict:
+    safe_rules = {}
+    whitelist = _safe_string_list(rules.get("whitelist"), [])
+    if whitelist:
+        safe_rules["whitelist"] = whitelist
+    ignore = [
+        item.strip().upper()
+        for item in _safe_string_list(rules.get("ignore"), [])
+        if item.strip()
+    ]
+    if ignore:
+        safe_rules["ignore"] = ignore
+    reason = rules.get("reason")
+    if isinstance(reason, str) and reason.strip() and safe_rules:
+        safe_rules["reason"] = reason.strip()
+    return safe_rules
+
+
 def _safe_overrides(value):
     if not isinstance(value, dict):
         return {}
@@ -1070,11 +1129,7 @@ def _safe_overrides(value):
     for path_pattern, rules in value.items():
         if not isinstance(path_pattern, str) or not isinstance(rules, dict):
             continue
-
-        safe_rules = {}
-        whitelist = _safe_string_list(rules.get("whitelist"), [])
-        if whitelist:
-            safe_rules["whitelist"] = whitelist
+        safe_rules = _sanitize_override_entry(rules)
         if safe_rules:
             safe[path_pattern] = safe_rules
     return safe
@@ -1121,6 +1176,8 @@ def _sanitize_dead_code_section(value):
         raw = {}
     return {
         "entrypoints": _safe_dead_code_entrypoints(raw.get("entrypoints")),
+        "entrypoint_paths": _safe_string_list(raw.get("entrypoint_paths"), []),
+        "entrypoint_modules": _safe_string_list(raw.get("entrypoint_modules"), []),
     }
 
 
@@ -1326,40 +1383,147 @@ def temporary_whitelist_state(config, today=None) -> str:
     return "active"
 
 
-def is_whitelisted(name, filepath, cfg) -> tuple[bool, str | None, int]:
+def _path_candidates_for_match(filepath, project_root=None) -> list[str]:
+    if not filepath:
+        return []
+    raw = str(filepath).replace("\\", "/")
+    candidates = [raw]
+    if project_root:
+        try:
+            rel = (
+                Path(filepath)
+                .resolve()
+                .relative_to(Path(project_root).resolve())
+                .as_posix()
+            )
+            if rel and rel not in candidates:
+                candidates.append(rel)
+        except (OSError, ValueError):
+            pass
+    return candidates
+
+
+def _expanded_path_patterns(path_pattern: str) -> list[str]:
+    normalized = path_pattern.replace("\\", "/").lstrip("./")
+    if not normalized:
+        return []
+    variants = [normalized]
+    if "/**/" in normalized:
+        variants.append(normalized.replace("/**/", "/"))
+    if normalized.startswith("**/"):
+        variants.append(normalized[3:])
+    if normalized.endswith("/**"):
+        prefix = normalized[:-3]
+        if prefix:
+            variants.append(f"{prefix}/*")
+    expanded = []
+    for variant in variants:
+        for candidate in (variant, f"*{variant}", f"*/{variant}"):
+            if candidate not in expanded:
+                expanded.append(candidate)
+    return expanded
+
+
+def matches_path_pattern(filepath, path_pattern: str, project_root=None) -> bool:
+    if not filepath or not isinstance(path_pattern, str) or not path_pattern.strip():
+        return False
+    candidates = _path_candidates_for_match(filepath, project_root=project_root)
+    patterns = _expanded_path_patterns(path_pattern)
+    for candidate in candidates:
+        for pattern in patterns:
+            if fnmatch.fnmatch(candidate, pattern):
+                return True
+    return False
+
+
+def _format_override_reason(
+    prefix: str, path_pattern: str, rules: dict
+) -> str:
+    reason = rules.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        return f"{prefix} ({path_pattern}): {reason.strip()}"
+    return f"{prefix}: {path_pattern}"
+
+
+def path_override_ignore_reason(
+    filepath, rule_id: str | None, cfg: dict | None, project_root=None
+) -> str | None:
+    target_rule = str(rule_id).strip().upper() if rule_id else ""
+    overrides = cfg.get("overrides") if isinstance(cfg, dict) else None
+    if not filepath or not target_rule or not isinstance(overrides, dict):
+        return None
+    for path_pattern, rules in overrides.items():
+        if (
+            isinstance(rules, dict)
+            and target_rule in (rules.get("ignore") or ())
+            and matches_path_pattern(filepath, path_pattern, project_root=project_root)
+        ):
+            return _format_override_reason("per-path override", path_pattern, rules)
+    return None
+
+
+def _whitelist_name_candidates(name: str, full_name: str | None = None) -> list[str]:
+    candidates = []
+    for value in (name, full_name):
+        if isinstance(value, str) and value and value not in candidates:
+            candidates.append(value)
+    if isinstance(full_name, str) and "." in full_name:
+        parts = full_name.split(".")
+        if len(parts) >= 2:
+            short_qualified = ".".join(parts[-2:])
+            if short_qualified not in candidates:
+                candidates.append(short_qualified)
+    return candidates
+
+
+def _matches_any_candidate(candidates: list[str], pattern: str) -> bool:
+    return any(fnmatch.fnmatch(cand, pattern) for cand in candidates)
+
+
+def _match_override_whitelist(
+    candidates: list[str], filepath, cfg: dict, project_root=None
+) -> str | None:
+    if not filepath:
+        return None
+    for path_pattern, rules in cfg.get("overrides", {}).items():
+        if not matches_path_pattern(filepath, path_pattern, project_root=project_root):
+            continue
+        if any(
+            _matches_any_candidate(candidates, pattern)
+            for pattern in rules.get("whitelist", [])
+        ):
+            return _format_override_reason("per-file", path_pattern, rules)
+    return None
+
+
+def _match_global_whitelist(candidates: list[str], cfg: dict) -> str | None:
     for pattern, config in cfg.get("whitelist_temporary", {}).items():
-        if fnmatch.fnmatch(name, pattern):
-            expires = config.get("expires")
+        if _matches_any_candidate(candidates, pattern) and (
+            temporary_whitelist_state(config) == "active"
+        ):
             reason = config.get("reason", "temporary whitelist")
-
-            if temporary_whitelist_state(config) != "active":
-                continue
-
-            return True, f"{reason} (expires: {expires})", 0
-
+            return f"{reason} (expires: {config.get('expires')})"
     for pattern, reason in cfg.get("whitelist_documented", {}).items():
-        if fnmatch.fnmatch(name, pattern):
-            return True, reason, 0
-
+        if _matches_any_candidate(candidates, pattern):
+            return reason
     for pattern in cfg.get("whitelist", []):
-        if fnmatch.fnmatch(name, pattern):
-            return True, f"matches '{pattern}'", 0
+        if _matches_any_candidate(candidates, pattern):
+            return f"matches '{pattern}'"
+    return None
 
-    if filepath:
-        filepath_str = str(filepath).replace("\\", "/")
-        for path_pattern, rules in cfg.get("overrides", {}).items():
-            path_pattern = path_pattern.replace("\\", "/")
-            if fnmatch.fnmatch(filepath_str, f"*{path_pattern}") or fnmatch.fnmatch(
-                filepath_str, path_pattern
-            ):
-                for pattern in rules.get("whitelist", []):
-                    if fnmatch.fnmatch(name, pattern):
-                        return True, f"per-file: {path_pattern}", 0
 
+def is_whitelisted(
+    name, filepath, cfg, *, full_name=None, project_root=None
+) -> tuple[bool, str | None, int]:
+    candidates = _whitelist_name_candidates(name, full_name)
+    reason = _match_global_whitelist(candidates, cfg) or _match_override_whitelist(
+        candidates, filepath, cfg, project_root=project_root
+    )
+    if reason is not None:
+        return True, reason, 0
     for pattern in cfg.get("lower_confidence", []):
-        if fnmatch.fnmatch(name, pattern):
+        if _matches_any_candidate(candidates, pattern):
             return False, f"lower_confidence '{pattern}'", 30
-
     return False, None, 0
 
 

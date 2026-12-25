@@ -105,7 +105,7 @@ skylos clean . --dry-run         # preview Python dead-code removal (--apply wri
 skylos cleanup . --top 5         # prioritized fix queue for you or a coding agent
 ```
 
-Step through saved security traces with `skylos explain REPORT.json --interactive`, explore call graphs with `skylos graph`, or record local triage decisions with `skylos review`. See [CLI Output Modes](./docs/cli-output.md) and [All Commands — Group 2](./docs/commands.md#2-code-scanning-cleanup--reports).
+Step through saved security traces with `skylos explain REPORT.json --interactive`, explore call graphs with `skylos graph`, or record local triage decisions with `skylos review`. Have custom decorators, plugin folders, or repo-specific conventions? See [Configuration & Repo Conventions](./docs/configuration.md) or run `skylos whitelist --suggest`. See [CLI Output Modes](./docs/cli-output.md) and [All Commands — Group 2](./docs/commands.md#2-code-scanning-cleanup--reports).
 
 ### What Skylos catches
 
@@ -248,8 +248,20 @@ See [Verify a Signed Verdict](./docs/verify-verdict.md), [Container Image Report
 `skylos init` creates a starter config in `pyproject.toml`. Projects without one can use `skylos.toml`:
 
 ```toml
-# skylos.toml
+# skylos.toml (use [tool.skylos.*] in pyproject.toml)
 exclude = ["generated", "dist"]
+
+[dead_code]
+# Entrypoints are reachability roots: helpers they call stay live too.
+entrypoint_paths = ["plugins/**/*.py"]
+
+[[dead_code.entrypoints]]
+decorators = ["my_app.task"]
+reason = "registered by internal task runner"
+
+[overrides."tools/cli/**"]
+ignore = ["SKY-D212"]
+reason = "local developer CLI intentionally runs user-selected tools"
 
 [gate]
 max_high = 5
@@ -260,9 +272,19 @@ max_ai_defects = 10
 test_command = "npm test"
 ```
 
-- **Silence one line with a reason:** `query = build_query(user_id)  # skylos: ignore[SKY-D211] user_id is an int from the router`
-- **Freeze existing findings:** `skylos baseline .` then scan with `--baseline` so only new issues fail.
-- **Other utilities:** `skylos whitelist`, `skylos rules`, `skylos cache stats|clear`, `skylos badge`, `skylos sonar import` (exclusions, coverage paths, `--quality-gate`, `--issues`), and `skylos feedback`.
+### Handling repo-specific false positives (without tons of inline ignores)
+
+| Situation | Recommended fix |
+|---|---|
+| Burst of findings from one folder, decorator, or class | Run `skylos whitelist --suggest` (or `-a`) to generate 1 config rule |
+| Custom decorators, base classes, or plugin/demo modules | Declare `dead_code.entrypoints`, `entrypoint_paths`, `entrypoint_modules`, or `non_library_dirs` |
+| One folder exempt from a specific rule (e.g. a local CLI) | Add `[tool.skylos.overrides."path/**"]` with `ignore` / `whitelist` and `reason` |
+| Legacy findings on an existing codebase | Run `skylos baseline .` then scan with `--baseline` (or `--diff origin/main`) |
+| 1–3 one-off symbols or lines | `skylos whitelist <name> --reason "..."` or `# skylos: ignore[SKY-D211] why it is safe` |
+
+Full guide with copy-paste examples: **[Configuration & Repo Conventions](./docs/configuration.md)**.
+
+- **Other utilities:** `skylos whitelist --show|--suggest`, `skylos rules`, `skylos cache stats|clear`, `skylos badge`, `skylos sonar import` (exclusions, coverage paths, `--quality-gate`, `--issues`), and `skylos feedback`.
 
 ---
 

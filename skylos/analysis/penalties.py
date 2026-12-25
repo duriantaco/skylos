@@ -676,11 +676,15 @@ def _check_conditional_import(def_obj):
     return None
 
 
-def _check_config_whitelist(def_obj, cfg):
+def _check_config_whitelist(def_obj, cfg, *, project_root=None):
     if not cfg:
         return None
     is_wl, reason, conf_reduction = is_whitelisted(
-        def_obj.simple_name, str(def_obj.filename), cfg
+        def_obj.simple_name,
+        str(def_obj.filename),
+        cfg,
+        full_name=getattr(def_obj, "name", None),
+        project_root=project_root,
     )
     if is_wl:
         return _suppress(def_obj, reason)
@@ -692,6 +696,9 @@ def _check_config_whitelist(def_obj, cfg):
 def _check_configured_entrypoint(def_obj, analyzer, cfg):
     reason = configured_entrypoint_reason(def_obj, analyzer, cfg)
     if reason:
+        heuristic_refs = getattr(def_obj, "heuristic_refs", None)
+        if isinstance(heuristic_refs, dict):
+            heuristic_refs["configured_entrypoint"] = 1.0
         return _suppress(def_obj, reason, code="configured_entrypoint")
     return None
 
@@ -2189,7 +2196,9 @@ def apply_penalties(
     if result == "cap_40":
         confidence = min(confidence, 40)
 
-    result = _check_config_whitelist(def_obj, cfg)
+    result = _check_config_whitelist(
+        def_obj, cfg, project_root=getattr(analyzer, "_project_root", None)
+    )
     if result is True:
         return
     if isinstance(result, int):

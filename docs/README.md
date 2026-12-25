@@ -96,6 +96,7 @@ Everything in Skylos is organized into **8 groups** so you can jump straight to 
 
 | Guide | What it covers |
 |---|---|
+| [Configuration & Repo Conventions](./configuration.md) | Handling custom hooks, plugin folders, per-path rule overrides, baselines, and `skylos whitelist --suggest` without spamming inline ignores |
 | [Rule Dictionary](../dictionary.md) | Rule ID prefixes (`SKY-*`) and product terminology |
 | [VulnHunter Rules](./vulnhunter-rules.md) | Security rule reference and detection patterns |
 | [Privacy & Network](./privacy-and-network.md) | Every network request the CLI can make, what it sends, and how to turn it off |
