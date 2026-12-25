@@ -154,7 +154,7 @@ class _PendingBatchFinding:
     requests: tuple[GrepRequest, ...]
 
 
-_GREP_VERIFY_CACHE_VERSION = "v19"
+_GREP_VERIFY_CACHE_VERSION = "v20"
 _GREP_FINDING_BATCH_SIZE = 32
 _GREP_CACHE_MAX_STRATEGIES = 64
 _GREP_CACHE_MAX_EVIDENCE_CHARS = 1_000_000
@@ -398,6 +398,16 @@ def _finding_language(finding: dict) -> str:
     return detect_language(finding.get("file", ""))
 
 
+_LANGUAGE_SEARCH_STRATEGIES: dict[
+    str, Callable[[dict, str, int], dict[str, list[str]]]
+] = {
+    "typescript": _run_ts_strategies,
+    "go": _run_go_strategies,
+    "java": _run_java_strategies,
+    "rust": _run_rust_strategies,
+}
+
+
 def multi_strategy_search(
     finding: dict,
     project_root: str,
@@ -406,8 +416,12 @@ def multi_strategy_search(
     early_exit_threshold: int = 5,
     stop_after_strong_evidence: bool = True,
 ) -> dict[str, list[str]]:
-    if _finding_language(finding) == "typescript":
-        return _run_ts_strategies(finding, project_root, max_per_strategy)
+    lang = _finding_language(finding)
+    strategy = _LANGUAGE_SEARCH_STRATEGIES.get(lang)
+    if strategy is not None:
+        return strategy(finding, project_root, max_per_strategy)
+    if lang != "python":
+        return {}
     return _multi_strategy_search_impl(
         finding,
         project_root,
@@ -492,12 +506,42 @@ def _apply_deterministic_rules(
     return None
 
 
+def _filter_language_evidence(
+    finding: dict, results: dict[str, list[str]]
+) -> dict[str, list[str]]:
+    lang = _finding_language(finding)
+    if lang in {"python", "typescript"}:
+        return results
+    allowed_suffixes = frozenset(
+        glob[1:].lower()
+        for glob in source_globs_for_language(lang)
+        if glob.startswith("*.")
+    )
+    if not allowed_suffixes:
+        return results
+    filtered: dict[str, list[str]] = {}
+    for strategy, evidence in results.items():
+        matched = [
+            line
+            for line in evidence
+            if (path := _grep_line_path(line))
+            and Path(path).suffix.lower() in allowed_suffixes
+        ]
+        if matched:
+            filtered[strategy] = matched
+    return GrepSearchResults(
+        filtered,
+        truncated_strategies=getattr(results, "truncated_strategies", frozenset()),
+    )
+
+
 def _filter_evidence(finding, results, evidence_filter):
     # These adapters resolve private declarations in their source scopes.
     # A text match cannot establish the receiver or lexical binding.
     if _finding_language(finding) in {"ruby", "swift", "csharp"}:
         return GrepSearchResults({})
-    filtered = _filter_typescript_binding_evidence(finding, results)
+    filtered = _filter_language_evidence(finding, results)
+    filtered = _filter_typescript_binding_evidence(finding, filtered)
     filtered = _filter_python_local_binding_evidence(finding, filtered)
     if evidence_filter is None:
         return filtered
@@ -657,7 +701,8 @@ def _filter_typescript_binding_evidence(
 def _search_verification_evidence(
     finding, project_root, *, search_all_strategies=False
 ):
-    if _finding_language(finding) in {"ruby", "swift", "csharp"}:
+    lang = _finding_language(finding)
+    if lang not in {"python", "typescript"}:
         return GrepSearchResults({})
     finding_file = str(finding.get("file", ""))
     if Path(finding_file).suffix.lower() in _TYPESCRIPT_BINDING_EXTENSIONS:
@@ -671,7 +716,7 @@ def _search_verification_evidence(
             else project_root
         )
         return multi_strategy_search(finding, search_root)
-    if search_all_strategies and _finding_language(finding) == "python":
+    if search_all_strategies and lang == "python":
         # Search every strategy; retained evidence is still bounded. A lost
         # match must not silently become a negative ownership conclusion.
         with track_grep_evidence_limits() as limits:

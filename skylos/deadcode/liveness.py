@@ -763,6 +763,24 @@ def _qualified_documented_method_keys(
     return referenced
 
 
+def _sphinx_role_method_name(raw_target: str) -> str | None:
+    target = raw_target.strip()
+    if not target:
+        return None
+    if target.endswith(">") and "<" in target:
+        target = target.rsplit("<", 1)[-1][:-1].strip()
+    target = target.lstrip("~!")
+    if target.endswith("()"):
+        target = target[:-2]
+    target = target.lstrip(".")
+    if not target or any(char.isspace() for char in target):
+        return None
+    segments = target.split(".")
+    if any(not segment for segment in segments):
+        return None
+    return segments[-1]
+
+
 def _sphinx_documented_method_keys(
     text: str,
     by_method: dict[str, set[tuple[str, str]]],
@@ -770,14 +788,10 @@ def _sphinx_documented_method_keys(
     referenced: set[tuple[str, str]] = set()
     if ":meth:`" not in text:
         return referenced
-    role_targets = {
-        match.group(1) for match in re.finditer(r"(?=:meth:`([^`]*)`)", text)
-    }
-    if not role_targets:
-        return referenced
-    for method_name, keys in by_method.items():
-        if any(target.endswith(method_name) for target in role_targets):
-            referenced.update(keys)
+    for match in re.finditer(r"(?=:meth:`([^`]*)`)", text):
+        method_name = _sphinx_role_method_name(match.group(1))
+        if method_name is not None:
+            referenced.update(by_method.get(method_name, ()))
     return referenced
 
 

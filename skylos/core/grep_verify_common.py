@@ -107,7 +107,7 @@ _LANG_GLOBS: dict[str, list[str]] = {
     "java": ["*.java"],
     # Ambiguous .h files are not parsed as C++, but can still refer to C++ symbols.
     "cpp": ["*.cpp", "*.cc", "*.cxx", "*.hpp", "*.hh", "*.hxx", "*.h"],
-    "php": ["*.php"],
+    "php": ["*.php", "*.module", "*.install", "*.inc", "*.theme", "*.profile", "*.engine"],
     "rust": ["*.rs"],
     "ruby": ["*.rb"],
     "swift": ["*.swift"],
