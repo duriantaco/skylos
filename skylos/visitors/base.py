@@ -1210,6 +1210,7 @@ class Visitor(ast.NodeVisitor):
         self._typed_dict_stack = []
         # Function depth at which each enclosing class body is visited.
         self._class_body_depths: list[int] = []
+        self._class_body_names: list[set[str]] = []
         self._shadowed_module_aliases = {}
         self._alternative_import_names: set[str] = set()
         self._lazy_modules: dict[ast.AST, frozenset[str]] = {}
@@ -2349,6 +2350,13 @@ class Visitor(ast.NodeVisitor):
             self.visit_annotation(getattr(type_param, "bound", None))
             self.visit_annotation(getattr(type_param, "default_value", None))
 
+    def _in_class_body(self) -> bool:
+        return bool(
+            self.cls
+            and self._class_body_depths
+            and self._class_body_depths[-1] == len(self.current_function_scope)
+        )
+
     def _function_name(self, name: str) -> str:
         parts = (self.mod, self.cls, *self.current_function_scope, name)
         return ".".join(filter(None, parts))
@@ -2387,6 +2395,8 @@ class Visitor(ast.NodeVisitor):
             decorators=decorator_names,
             is_descriptor=is_descriptor,
         )
+        if self._in_class_body() and self._class_body_names:
+            self._class_body_names[-1].add(node.name)
         for d in node.decorator_list:
             self.visit(d)
             self._analyze_decorator_args(d)
@@ -2953,6 +2963,7 @@ class Visitor(ast.NodeVisitor):
 
         self._typed_dict_stack.append(is_typed_dict)
         self._class_body_depths.append(len(self.current_function_scope))
+        self._class_body_names.append(set())
 
         is_cst = False
         is_dc = False
@@ -3020,6 +3031,7 @@ class Visitor(ast.NodeVisitor):
         self._dataclass_stack.pop()
         self._typed_dict_stack.pop()
         self._class_body_depths.pop()
+        self._class_body_names.pop()
 
         if is_cst:
             self.in_cst_class -= 1
@@ -3109,6 +3121,7 @@ class Visitor(ast.NodeVisitor):
             self.visit(target)
 
     def _compute_variable_name(self, name_simple: str) -> str:
+        in_class_body = self._in_class_body()
         scope_parts = [self.mod]
         if self.cls:
             scope_parts.append(self.cls)
@@ -3116,7 +3129,8 @@ class Visitor(ast.NodeVisitor):
             scope_parts.extend(self.current_function_scope)
 
         if (
-            self.current_function_scope
+            not in_class_body
+            and self.current_function_scope
             and self.local_var_maps
             and name_simple in self.local_var_maps[-1]
         ):
@@ -3174,6 +3188,9 @@ class Visitor(ast.NodeVisitor):
         self._process_textual_bindings(node)
         self._extract_string_refs(node.value)
         self.generic_visit(node)
+        if self._in_class_body() and self._class_body_names:
+            for target in node.targets:
+                self._record_class_body_target_names(target)
         callable_target = None
         if (
             self._alternative_import_names
@@ -3193,7 +3210,7 @@ class Visitor(ast.NodeVisitor):
         self._track_instance_attr_types(node)
 
     def _record_orm_declarative_fields(self, targets, value) -> None:
-        if not (self.cls and not self.current_function_scope):
+        if not self._in_class_body():
             return
         if not isinstance(value, ast.Call):
             return
@@ -3286,11 +3303,7 @@ class Visitor(ast.NodeVisitor):
                 )
                 # A TypedDict declared inside a function still has a class
                 # body: its annotations are dict keys, not local variables.
-                in_typeddict_body = bool(
-                    self.cls
-                    and self._class_body_depths
-                    and self._class_body_depths[-1] == len(self.current_function_scope)
-                )
+                in_typeddict_body = self._in_class_body()
                 is_annotation_only = node.value is None
 
                 if in_typeddict and in_typeddict_body and is_annotation_only:
@@ -3305,15 +3318,21 @@ class Visitor(ast.NodeVisitor):
                 else:
                     self.add_def(var_name, "variable", t.lineno)
 
+                if in_typeddict_body and self._class_body_names:
+                    self._class_body_names[-1].add(name_simple)
+
                 if (
                     self._dataclass_stack
                     and self._dataclass_stack[-1]
-                    and self.cls
-                    and not self.current_function_scope
+                    and in_typeddict_body
                 ):
                     self.dataclass_fields.add(var_name)
 
-                if self.current_function_scope and self.local_var_maps:
+                if (
+                    not in_typeddict_body
+                    and self.current_function_scope
+                    and self.local_var_maps
+                ):
                     self.local_var_maps[-1][name_simple] = var_name
 
                 type_str = self._annotation_to_string(node.annotation)
@@ -3340,8 +3359,10 @@ class Visitor(ast.NodeVisitor):
 
         if isinstance(node.target, ast.Name):
             nm = node.target.id
+            in_class_body = self._in_class_body()
             if (
-                self.current_function_scope
+                not in_class_body
+                and self.current_function_scope
                 and self.local_var_maps
                 and nm in self.local_var_maps[-1]
             ):
@@ -3350,12 +3371,23 @@ class Visitor(ast.NodeVisitor):
                     self.add_ref(fq)
                 var_name = fq
             else:
-                self.add_ref(self.qual(nm))
                 var_name = self._compute_variable_name(nm)
+                if in_class_body:
+                    self.add_ref(var_name)
+                else:
+                    self.add_ref(self.qual(nm))
 
             self.add_def(var_name, "variable", node.lineno)
-            if self.current_function_scope and self.local_var_maps:
+            if (
+                not in_class_body
+                and self.current_function_scope
+                and self.local_var_maps
+            ):
                 self.local_var_maps[-1][nm] = var_name
+            self.visit(node.value)
+            if in_class_body and self._class_body_names:
+                self._class_body_names[-1].add(nm)
+            return
         else:
             self.visit(node.target)
         self.visit(node.value)
@@ -3367,6 +3399,15 @@ class Visitor(ast.NodeVisitor):
             and name_simple in self.alias
             and name_simple not in self._alternative_import_names
         )
+
+    def _record_class_body_target_names(self, target_node: ast.expr) -> None:
+        if isinstance(target_node, ast.Name):
+            self._class_body_names[-1].add(target_node.id)
+        elif isinstance(target_node, (ast.Tuple, ast.List)):
+            for elt in target_node.elts:
+                self._record_class_body_target_names(elt)
+        elif isinstance(target_node, ast.Starred):
+            self._record_class_body_target_names(target_node.value)
 
     def _define_target_name(
         self,
@@ -3384,12 +3425,13 @@ class Visitor(ast.NodeVisitor):
             self._record_skipped_local_binding(name_simple, var_name)
             return
 
+        in_class_body = self._in_class_body()
         if declaration_only:
             self._stub_binding_lines[var_name] = target_node.lineno
         else:
             self.add_def(var_name, "variable", target_node.lineno)
 
-        if self.current_function_scope and self.local_var_maps:
+        if not in_class_body and self.current_function_scope and self.local_var_maps:
             self.local_var_maps[-1][name_simple] = var_name
 
         if self._should_record_shadowed_alias(name_simple):
@@ -4601,6 +4643,16 @@ class Visitor(ast.NodeVisitor):
                     return
 
         if self._is_lambda_param(node.id):
+            return
+
+        if (
+            self._in_class_body()
+            and self._class_body_names
+            and node.id in self._class_body_names[-1]
+        ):
+            qualified = self._compute_variable_name(node.id)
+            self.first_read_lineno.setdefault(qualified, node.lineno)
+            self.add_ref(qualified)
             return
 
         if self.current_function_params:
