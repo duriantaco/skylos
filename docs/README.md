@@ -25,7 +25,12 @@ Everything in Skylos is organized into **8 groups** so you can jump straight to 
 | [Setup-to-PR Tutorial](./workflow.md) | End-to-end walkthrough from `skylos setup` and `skylos open` to a checked pull request |
 | [Code Map & Graph](./graph.md) | Mapping functions, classes, call relationships, and plain-English descriptions |
 | [Change Map](./change-map.md) | How Skylos sorts branch changes into `Read first`, `Read`, `Skim`, and `Skip` |
-| [Skylos Repo Map](./repo-map/index.html) | Generated contributor codebase navigator (also at [GitHub Pages](https://duriantaco.github.io/skylos/repo-map/)) |
+| [Skylos Repo Map](https://duriantaco.github.io/skylos/repo-map/) | Browse the source tree, symbols and contributor guides. |
+
+GitHub Pages builds the repo map from `main`. To preview your branch, run
+`python scripts/build_repo_map.py` from the repository root and open
+`docs/repo-map/index.html`. Git ignores the generated page. Run
+`python scripts/build_repo_map.py --check` to check whether your local copy is current.
 
 ## 2. Code Scanning, Cleanup & Reports
 

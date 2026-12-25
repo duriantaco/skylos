@@ -51,7 +51,6 @@ render_html = _load_renderer()
 
 
 SOURCE_ROOTS = ("skylos", "test", "scripts", "benchmarks")
-GENERATED_PATHS = {"docs/repo-map/index.html"}
 MAX_SOURCE_BYTES = 1_000_000
 SHARED_ENTRYPOINTS = {"skylos/cli.py", "skylos/analyzer.py", "skylos/pipeline.py", "skylos/config.py"}
 PRIVATE_SYMBOL_ENTRYPOINTS = {"skylos/cli.py", "skylos/analyzer.py", "skylos/pipeline.py"}
@@ -326,10 +325,10 @@ FIRST_STEPS = [
         "personas": "user contributor",
         "steps": [
             "Open README.md to understand what Skylos does.",
-            "Open this map and pick exactly one route card.",
+            "Pick one route card on this page.",
             "Read only the first two files in that route before browsing deeper.",
         ],
-        "paths": ["README.md", "docs/repo-map/index.html"],
+        "paths": ["README.md", "docs/README.md"],
     },
     {
         "title": "I need to make a small change",
@@ -837,8 +836,7 @@ def collect_repo_map(root: Path) -> dict[str, Any]:
         folder cards, hot modules, symbol index, and repo-level counts.
 
     Invariants:
-        Generated data must be deterministic for the same tree. This keeps
-        `scripts/build_repo_map.py --check` useful in CI and avoids noisy PRs.
+        The same source tree must produce the same page on repeated builds.
 
     Performance shape:
         Walks selected repository roots once, then parses Python files with
@@ -973,8 +971,6 @@ def _sanitize_workflows(root: Path) -> list[dict[str, Any]]:
 
 
 def _path_exists_or_directory(root: Path, relpath: str) -> bool:
-    if relpath in GENERATED_PATHS:
-        return True
     if relpath.endswith("/"):
         return (root / relpath.rstrip("/")).is_dir()
     return (root / relpath).exists()
@@ -1152,7 +1148,7 @@ def main(argv: list[str] | None = None) -> int:
 
     Behavior:
         Without `--check`, writes `docs/repo-map/index.html`. With `--check`,
-        renders in memory and compares against the checked-in generated file.
+        renders in memory and compares against the local output file.
 
     Calls: scripts/build_repo_map.py collect_repo_map;
         scripts.repo_map_renderer.render_html;
@@ -1189,6 +1185,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         if not _safe_source_file(output):
             print(f"Repo map is missing: {output}", file=sys.stderr)
+            print("Run: python scripts/build_repo_map.py", file=sys.stderr)
             return 1
         current = _read_text(output)
         if current != page:

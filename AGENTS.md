@@ -118,6 +118,7 @@ skylos . -a --format json
 skylos . --diff origin/main --format json
 pytest -q test/test_file_you_changed.py
 python scripts/corpus_ci.py --manifest corpus/manifest.json
+python scripts/build_repo_map.py
 python scripts/build_repo_map.py --check
 ```
 
