@@ -766,10 +766,44 @@ def _arm_bindings(statements: list) -> tuple[set[str], set[str]]:
     return imported, assigned
 
 
+_TRY_STMT_NODES = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+_IMPORT_RAISING_NODES = (ast.Import, ast.ImportFrom, ast.Call, ast.Raise)
+_GENERAL_RAISING_NODES = (
+    ast.Import,
+    ast.ImportFrom,
+    ast.Call,
+    ast.Raise,
+    ast.Attribute,
+    ast.Subscript,
+)
+
+
+def _try_body_can_reach_handler(statement: ast.stmt) -> bool:
+    if not isinstance(statement, _TRY_STMT_NODES):
+        return False
+    handler_types: set[str] = set()
+    for handler in statement.handlers:
+        if handler.type is None:
+            return True
+        handler_types.update(_exception_type_leaf_names(handler.type))
+    raising_nodes = (
+        _IMPORT_RAISING_NODES
+        if handler_types and handler_types.issubset(IMPORT_FALLBACK_EXCEPTIONS)
+        else _GENERAL_RAISING_NODES
+    )
+    return any(
+        isinstance(child, raising_nodes) for child in _scope_nodes(statement.body)
+    )
+
+
 def _crossed_arm_import_names(
     statement: ast.stmt, *, include_imports: bool
 ) -> set[str]:
     names = set()
+    allow_handler_imports = (
+        not isinstance(statement, _TRY_STMT_NODES)
+        or _try_body_can_reach_handler(statement)
+    )
     for first, second in _binding_arms(statement):
         first_imports, first_assigns = _arm_bindings(first)
         second_imports, second_assigns = _arm_bindings(second)
@@ -777,32 +811,59 @@ def _crossed_arm_import_names(
             first_assigns |= first_imports
             second_assigns |= second_imports
         names |= first_imports & second_assigns
-        # A handler-only import needs separate proof that the body can raise.
-        if not isinstance(statement, ast.Try):
+        if allow_handler_imports:
             names |= second_imports & first_assigns
     return names
 
 
+def _iter_module_binding_children(statement: ast.AST):
+    if isinstance(statement, _TRY_STMT_NODES) and not _try_body_can_reach_handler(
+        statement
+    ):
+        for block in (statement.body, statement.orelse, statement.finalbody):
+            yield from block
+        return
+    for child in ast.iter_child_nodes(statement):
+        if isinstance(child, (ast.stmt, ast.ExceptHandler)):
+            yield child
+
+
 def _module_alternative_import_names(node: ast.Module) -> set[str]:
     """Select names for the existing reaching-state import resolver."""
-    imports = set()
-    definitions = set()
-    crossed = set()
-    pending = list(node.body)
+    top_imports: set[str] = set()
+    cond_imports: set[str] = set()
+    cond_import_counts: Counter[str] = Counter()
+    definitions: set[str] = set()
+    assigned: set[str] = set()
+    crossed: set[str] = set()
+    pending: list[tuple[ast.AST, bool]] = [(stmt, False) for stmt in node.body]
     while pending:
-        statement = pending.pop()
+        statement, is_nested = pending.pop()
         if isinstance(statement, (ast.Import, ast.ImportFrom)):
-            imports.update(_import_binding_names(statement))
+            names = _import_binding_names(statement)
+            if is_nested:
+                cond_imports.update(names)
+                cond_import_counts.update(names)
+            else:
+                top_imports.update(names)
         elif isinstance(
             statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
         ):
             definitions.add(statement.name)
         else:
-            crossed.update(_crossed_arm_import_names(statement, include_imports=True))
-            for child in ast.iter_child_nodes(statement):
-                if isinstance(child, (ast.stmt, ast.ExceptHandler)):
-                    pending.append(child)
-    return (imports & definitions) | crossed
+            if isinstance(statement, ast.stmt):
+                assigned.update(_assigned_names(statement))
+                crossed.update(_crossed_arm_import_names(statement, include_imports=True))
+            for child in _iter_module_binding_children(statement):
+                pending.append((child, True))
+    all_imports = top_imports | cond_imports
+    multi_cond = {name for name, count in cond_import_counts.items() if count > 1}
+    return (
+        (all_imports & definitions)
+        | (cond_imports & (top_imports | assigned))
+        | multi_cond
+        | crossed
+    )
 
 
 def _function_import_fallback_reads(node: ast.AST) -> set[int]:

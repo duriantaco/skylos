@@ -3376,6 +3376,7 @@ class Skylos:
         self.dynamic = set()
         self.exports = defaultdict(set)
         self._explicit_all_exports_by_file = {}
+        self._observed_all_exports_by_file = {}
         self._module_alias_prefix_values = ()
         for attribute in _OPTIONAL_RUN_STATE_ATTRIBUTES:
             self.__dict__.pop(attribute, None)
@@ -3629,6 +3630,7 @@ class Skylos:
 
     def _mark_exports(self):
         explicit_exports_by_file = getattr(self, "_explicit_all_exports_by_file", {})
+        observed_exports_by_file = getattr(self, "_observed_all_exports_by_file", {})
         source_keys = {}
         non_import_by_name = defaultdict(list)
         non_import_by_simple = defaultdict(list)
@@ -3651,6 +3653,8 @@ class Skylos:
                 definition.is_exported = True
             if _is_python_export_def(definition):
                 export_names = explicit_exports_by_file.get(source_key)
+                if export_names is None:
+                    export_names = observed_exports_by_file.get(source_key)
                 if (
                     export_names is not None
                     and _definition_binding_name(definition) in export_names
@@ -8253,10 +8257,13 @@ class Skylos:
                 self.refs.extend(refs)
                 self.dynamic.update(dyn)
                 self.exports[mod].update(exports)
-                if file_has_explicit_all:
-                    source_key = _source_file_key(file)
-                    if source_key is not None:
-                        self._explicit_all_exports_by_file[source_key] = set(exports)
+                source_key = _source_file_key(file)
+                if source_key is not None and exports and _is_python_source_file(file):
+                    self._observed_all_exports_by_file.setdefault(
+                        source_key, set()
+                    ).update(exports)
+                if file_has_explicit_all and source_key is not None:
+                    self._explicit_all_exports_by_file[source_key] = set(exports)
 
                 file_contexts.append(
                     (defs, test_flags, framework_flags, file, mod, cfg)
