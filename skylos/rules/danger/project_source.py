@@ -131,7 +131,7 @@ def _snapshot_inventory(root: Path):
             if not _record_child_directories(root, folder, dirs, directories):
                 return tuple(directories), tuple(inventory), False
             for name in sorted(files):
-                if not name.endswith((".py", ".pyw", ".pyi")):
+                if not name.lower().endswith((".py", ".pyw", ".pyi")):
                     continue
                 path = folder / name
                 st = path.stat(follow_symlinks=False)

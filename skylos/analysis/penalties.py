@@ -2042,7 +2042,7 @@ def _suppress_colliding_class_attr(def_obj, analyzer) -> bool:
     _, attr = def_obj.name.rsplit(".", 1)
     if not _has_dotted_attr_collision(def_obj, attr, analyzer):
         return False
-    if not str(def_obj.filename).endswith((".py", ".pyi", ".pyw")):
+    if not _is_python_file(def_obj.filename):
         return True
     if _owner_has_open_external_base(def_obj, analyzer):
         return True

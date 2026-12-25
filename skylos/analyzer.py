@@ -9040,7 +9040,7 @@ class Skylos:
                     )
 
                     py_files = [
-                        f for f in files if str(f).endswith((".py", ".pyi", ".pyw"))
+                        f for f in files if str(f).lower().endswith((".py", ".pyi", ".pyw"))
                     ]
                     if py_files:
                         dep_findings = scan_python_dependency_hallucinations(
@@ -9145,7 +9145,7 @@ class Skylos:
                         logger.error(traceback.format_exc())
 
             _ai_py_files = [
-                f for f in files if str(f).endswith((".py", ".pyi", ".pyw"))
+                f for f in files if str(f).lower().endswith((".py", ".pyi", ".pyw"))
             ]
             if _ai_py_files:
                 from skylos.rules.ai_defect.python_api_hallucination import (
@@ -9493,7 +9493,7 @@ class Skylos:
                 from skylos.rules.quality.unused_deps import scan_unused_dependencies
 
                 _ud_py_files = [
-                    f for f in files if str(f).endswith((".py", ".pyi", ".pyw"))
+                    f for f in files if str(f).lower().endswith((".py", ".pyi", ".pyw"))
                 ]
                 if isinstance(path, (list, tuple)):
                     _scan_targets = [Path(p).resolve() for p in path]
