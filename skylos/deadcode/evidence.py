@@ -865,6 +865,14 @@ def _event_from_heuristic_ref(key: str, confidence: Any) -> EvidenceEvent | None
             confidence=value,
         )
 
+    if key == "configured_entrypoint":
+        return EvidenceEvent(
+            kind=EvidenceKind.PACKAGE_ENTRYPOINT,
+            reason="configured dead-code entrypoint",
+            source="skylos config",
+            confidence=value,
+        )
+
     if key == "framework_root":
         return EvidenceEvent(
             kind=EvidenceKind.FRAMEWORK_ROOT,

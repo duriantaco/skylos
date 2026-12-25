@@ -307,7 +307,11 @@ def _resolution_scope_limited(project_cfg, threshold: int) -> bool:
     if masking.get("keep_docstring") is not True:
         return True
     dead_code = project_cfg.get("dead_code")
-    return not isinstance(dead_code, dict) or bool(dead_code.get("entrypoints"))
+    return not isinstance(dead_code, dict) or bool(
+        dead_code.get("entrypoints")
+        or dead_code.get("entrypoint_paths")
+        or dead_code.get("entrypoint_modules")
+    )
 
 
 def _merge_ordered_lists(left, right):
@@ -2220,6 +2224,7 @@ def _has_evidence_marker(defn, markers) -> bool:
 _ROOT_EVIDENCE_MARKERS = (
     "framework_root",
     "package_entrypoint",
+    "configured_entrypoint",
     "test_entrypoint",
     "top_level_execution",
 )
@@ -2267,6 +2272,8 @@ def _is_loaded_root(defn) -> bool:
     JS/TS framework marks include name-only rules, so there the file itself
     must be one a framework or tool loads.
     """
+    if _has_evidence_marker(defn, ("configured_entrypoint",)):
+        return True
     if not _has_evidence_marker(defn, _ROOT_EVIDENCE_MARKERS):
         return False
     filename = str(getattr(defn, "filename", ""))
@@ -2357,6 +2364,7 @@ _EXPLICIT_LIVENESS_MARKERS = frozenset(
         "unresolved_receiver",
         "unresolved_callback",
         "reachable_from_root",
+        "configured_entrypoint",
     }
 )
 _VISITOR_BASE_LEAVES = frozenset(
@@ -6938,6 +6946,10 @@ class Skylos:
         return self._is_python_test_case_method(defn)
 
     def _is_entry_reachability_root(self, defn) -> bool:
+        if getattr(defn, "suppression_code", None) == "configured_entrypoint":
+            return True
+        if _has_evidence_marker(defn, ("configured_entrypoint",)):
+            return True
         if str(defn.filename).endswith("__main__.py"):
             return True
         if defn.type == "function" and defn.is_exported:
@@ -10256,8 +10268,11 @@ class Skylos:
             evidence_root_names = {
                 name
                 for name, defn in self.defs.items()
-                if getattr(defn, "type", None) in ("function", "method")
-                and _has_evidence_marker(defn, _ROOT_EVIDENCE_MARKERS)
+                if (
+                    getattr(defn, "type", None) in ("function", "method")
+                    and _has_evidence_marker(defn, _ROOT_EVIDENCE_MARKERS)
+                )
+                or _has_evidence_marker(defn, ("configured_entrypoint",))
             }
             self._apply_entry_reachability(evidence_root_names=evidence_root_names)
 
