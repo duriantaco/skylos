@@ -46,9 +46,12 @@ jobs:
         shell: bash
         run: .venv/Scripts/python.exe -m pytest -q test/test_precommit_non_ascii.py
 
-      - name: Verify whitelist edits preserve line endings on Windows
+      - name: Verify init and whitelist edits preserve line endings on Windows
         shell: bash
-        run: .venv/Scripts/python.exe -m pytest -q test/test_whitelist_line_endings.py
+        run: >-
+          .venv/Scripts/python.exe -m pytest -q
+          test/test_init_line_endings.py
+          test/test_whitelist_line_endings.py
 
       - name: Verify TypeScript module resolution on Windows
         shell: bash
