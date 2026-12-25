@@ -1,5 +1,5 @@
 name: "Skylos - Python SAST, Dead Code Detection & PR Gate"
-description: "SAST, dead code, secrets, PR gates, and digest-pinned container image vulnerability scans."
+description: "Pull request check for security bugs, secrets, vulnerable dependencies, packages that don't exist and dead code. Also scans container images."
 author: "Skylos (founder@skylos.dev)"
 
 branding:
