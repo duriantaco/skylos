@@ -27,6 +27,12 @@ class _ProviderCalls(_RegistrationReceivers):
         if self.steps > 50_000:
             raise _ProofLimit
 
+    def definition_at(self, node):
+        matches = self.definitions_by_location.get(
+            (self.file_for_node[node], node.lineno), ()
+        )
+        return matches[0] if len(matches) == 1 else None
+
     def possible(self, expression, context, seen=frozenset()):
         """Finite class/instance choices; unrelated module calls yield none."""
         self.step()
@@ -228,19 +234,88 @@ class _ProviderCalls(_RegistrationReceivers):
         return targets
 
 
+def _immediate_calls(source):
+    for call in source.parents:
+        match call:
+            case ast.Call(func=ast.Attribute(value=ast.Call())):
+                yield call
+
+
+def _call_scope(source, call):
+    """Skip expressions with their own bindings outside the source index."""
+    scope = source.context(call)
+    node = call
+    while node is not scope:
+        if isinstance(
+            node,
+            (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.DictComp, ast.SetComp),
+        ):
+            return None
+        node = source.parents[node]
+    return scope
+
+
+def _constructed_method(source, attribute, scope):
+    receiver = source.resolve(attribute.value, scope)
+    if not receiver or receiver[1] != "instance" or not source.plain_class(receiver[0]):
+        return None
+    # Resolving the full attribute also checks for instance and class writes.
+    method = source.resolve(attribute, scope)
+    if method and method[1] == "function":
+        return source.definition_at(method[0])
+    return None
+
+
+def _constructor_edges(source):
+    for call in _immediate_calls(source):
+        source.step()
+        scope = _call_scope(source, call)
+        if isinstance(scope, ast.Module):
+            caller = None
+        elif isinstance(scope, _FUNCTION_NODES):
+            caller = source.definition_at(scope)
+            if caller is None:
+                continue
+        else:
+            continue
+        method = _constructed_method(source, call.func, scope)
+        if method is not None and source.possible_site(call):
+            yield caller, method
+
+
+def _record_constructor_calls(source):
+    """Tie direct calls to their owners so dead callers can still be pruned."""
+    try:
+        for caller, method in _constructor_edges(source):
+            if caller is None:
+                method.references = max(1, method.references)
+            elif caller.name not in method.called_by:
+                caller.calls.add(method.name)
+                method.called_by.add(caller.name)
+                method.references += 1
+    except (_ProofLimit, RecursionError):
+        # Each completed lookup stands alone. Leave unresolved calls uncredited.
+        return
+
+
 def find_provider_method_targets(
     definitions, parsed_files, candidates, *, proxy_names, common_proxy_methods
 ):
-    """Find methods consumed by reachable calls with a source-owned receiver.
+    """Record direct method references, then find reachable provider calls.
 
     A finite factory can return several providers. That permits its returned
     classes' methods, without crediting another class with the same spelling.
     The longstanding current_app proxy contract remains a narrow fallback.
     """
-    if not candidates:
-        return []
+    from skylos.deadcode.provider_source_dispatch import _SourceDispatch
+
     try:
-        source = _ProviderCalls(definitions, parsed_files)
+        source = _SourceDispatch(definitions, parsed_files)
+        _record_constructor_calls(source)
+        if not candidates:
+            return []
+        # Budget the provider search independently of direct references.
+        source.steps = 0
         by_location = defaultdict(list)
         by_name = defaultdict(list)
         for candidate in candidates:
@@ -259,17 +334,14 @@ def find_provider_method_targets(
             "trace_hit",
             "reachable_from_root",
         }
-        for file_key, parsed in source.files.items():
+        for parsed in source.files.values():
             for node in ast.walk(parsed.tree):
                 source.step()
                 if not isinstance(node, _FUNCTION_NODES):
                     continue
-                matches = source.definitions_by_location.get(
-                    (file_key, node.lineno), ()
-                )
-                if len(matches) != 1:
+                definition = source.definition_at(node)
+                if definition is None:
                     continue
-                definition = matches[0]
                 owners[node] = definition
                 evidence = getattr(definition, "heuristic_refs", {})
                 if "framework_root" in evidence:
@@ -348,8 +420,6 @@ def find_provider_method_targets(
                         id(definition), (definition, owners.get(owner), None)
                     )
         try:
-            from skylos.deadcode.provider_source_dispatch import _SourceDispatch
-
             dispatch = _SourceDispatch(
                 definitions, parsed_files, framework_owners=framework_owners
             )
