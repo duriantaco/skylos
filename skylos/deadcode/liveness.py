@@ -830,6 +830,8 @@ def _rescue_unique_external_attr_calls(
     parsed_files: list[ParsedPythonFile],
     report: LivenessReport,
 ) -> None:
+    if not class_methods:
+        return
     candidates = []
     for owner, methods in class_methods.items():
         if not _owner_live(classes, owner):
