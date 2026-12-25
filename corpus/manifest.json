@@ -3029,6 +3029,32 @@
           ]
         }
       }
+    },
+    {
+      "id": "single-file-same-named-methods",
+      "path": "fixtures/single_file_same_named_methods.py",
+      "description": "A scan of one file keeps methods that two classes share and a parameter calls, and still reports a method that nothing names.",
+      "source": {
+        "repo": "https://github.com/daveisfera/skylos-repro",
+        "license": "Unlicense",
+        "notes": "Distilled from issue #1405's same-named methods repro."
+      },
+      "scan": {
+        "grep_verify": false
+      },
+      "expect": {
+        "absent": {
+          "unused_functions": [
+            "CsvReport.rows",
+            "XlsReport.rows"
+          ]
+        },
+        "present": {
+          "unused_functions": [
+            "XlsReport.never_called"
+          ]
+        }
+      }
     }
   ]
 }

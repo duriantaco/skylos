@@ -219,6 +219,7 @@ class ReferenceGraph:
     )
     unbound_receiver_owners: set[str] = field(default_factory=set)
     spelled_targets: set[str] = field(default_factory=set)
+    pattern_targets: set[str] = field(default_factory=set)
     fixed_lookups: set[str] = field(default_factory=set)
     external_container_members: set[str] = field(default_factory=set)
     unread_text: bool = False
@@ -338,6 +339,25 @@ class ReferenceGraph:
             (self.roots if proven else self.uncertain_roots).add(target)
         else:
             self.edges[owner].add(target)
+
+    @property
+    def root_names(self) -> frozenset[str]:
+        """Unresolved names that module level code uses."""
+        return frozenset(self._protected_root_names)
+
+    def traverse_named(self, roots: Iterable[str]) -> set[str]:
+        """Keys that bodies reachable from ``roots`` name, resolved or not."""
+        reached: set[str] = set()
+        todo = list(roots)
+        while todo:
+            key = todo.pop()
+            if key in reached:
+                continue
+            reached.add(key)
+            todo.extend(self.edges.get(key, ()))
+            for name in self.uncertain_name_edges.get(key, ()):
+                todo.extend(self.name_targets(name))
+        return reached
 
     def traverse(
         self,

@@ -5353,11 +5353,7 @@ class Skylos:
         self, files, analysis_errors, *, module_names=None
     ):
         self.__dict__.pop("_python_reachability_report", None)
-        if analysis_errors:
-            return
         try:
-            if not self._has_complete_python_reachability_scope():
-                return
             from skylos.deadcode.reachability import analyze_python_reachability
 
             report = analyze_python_reachability(
@@ -5370,8 +5366,14 @@ class Skylos:
                     "registration_argument_sites",
                     (),
                 ),
+                covers_project=not analysis_errors
+                and self._has_complete_python_reachability_scope(),
+                exclude_folders=getattr(self, "_analysis_scope", {}).get(
+                    "excluded_folders", ()
+                ),
             )
             if not report.complete:
+                self._retain_partial_scope_definitions(report)
                 return
             generated = getattr(self, "_generated_file_scope", None)
             if not (generated and generated.excluded) and not any(
@@ -5383,6 +5385,21 @@ class Skylos:
             return
         self._python_reachability_report = report
         self._apply_python_reachability(report)
+
+    def _retain_partial_scope_definitions(self, report):
+        """Keep what a partial source graph shows in use; it proves nothing dead."""
+        named = report.retained_with_a_named_use()
+        retained = (
+            (report.proven_reachable_keys, "reachable_from_root"),
+            (report.protected_keys & named, "unresolved_receiver"),
+            (report.protected_callback_keys & named, "unresolved_callback"),
+        )
+        for keys, marker in retained:
+            for key in keys:
+                defn = self.defs.get(key)
+                if defn is not None and defn.references <= 0:
+                    defn.references = 1
+                    defn.heuristic_refs[marker] = 1.0
 
     def _retain_reachability_uncertainty(self, report):
         unnamed = report.unnamed_receiver_methods()

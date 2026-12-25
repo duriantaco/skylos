@@ -14,6 +14,7 @@
 * **whitelist:** Preserve existing line endings and a leading UTF-8 byte-order mark when adding entries to `pyproject.toml`. Skylos now reads local TOML settings with that mark, so `skylos whitelist --show` lists the saved entries.
 * **cleanup:** Preserve a leading UTF-8 byte-order mark in Python previews and edits. Cleanup now builds anchors and context, checks changed lines and rescans these files. It refuses edits that would introduce a conflicting encoding declaration.
 * **clean:** Keep a leading UTF-8 byte-order mark when removing or commenting out Python dead code. `skylos clean` and `skylos -i` now refuse edits that would turn a comment into a conflicting encoding declaration.
+* **deadcode:** Keep methods that several Python classes share, and that an unresolved receiver calls, when a scan covers only part of a project: with `--exclude`, on a subdirectory or a single file, or beside a file that does not parse. A partial scan still proves nothing unused.
 * **deadcode:** Keep `process_view`, `process_exception` and `process_template_response` on plain classes listed in Django's `MIDDLEWARE` setting. `process_request` and `process_response` still need `MiddlewareMixin`, which is what calls them.
 * **deadcode:** Follow Python callbacks on function-local HTML parsers and HTTP handlers when the enclosing function feeds the parser or registers the handler with a server.
 * **deadcode:** Keep TypeScript exports referenced by optional tuple elements, mapped types and JavaScript namespace imports in top-level JSDoc annotations.

@@ -119,8 +119,14 @@ def _source_reference_count(definition: Definition) -> int:
 
 
 class PythonReachabilityReport:
-    def __init__(self, definitions: Mapping[str, Definition], root: Path) -> None:
+    def __init__(
+        self,
+        definitions: Mapping[str, Definition],
+        root: Path,
+        exclude_folders: Iterable[str] = (),
+    ) -> None:
         self.project_root = root
+        self.exclude_folders = sorted({*DEFAULT_EXCLUDE_FOLDERS, *exclude_folders})
         self.complete = True
         self.incomplete_reasons: list[str] = []
         self.unreachable_keys: set[str] = set()
@@ -318,6 +324,31 @@ class PythonReachabilityReport:
                 if getattr(definition, "references", 0) <= 0:
                     spellings.silence(key, live, self.silent_keys)
 
+    def retained_with_a_named_use(self) -> set[str]:
+        """Protected keys without the functions that only an open module exposes.
+
+        ``getattr(module, name)`` protects every function of ``module``. In a
+        partial scan that alone keeps nothing: code that runs, a lookup pattern
+        or a data file has to name the function. Methods and nested callbacks
+        need no such name, because their receiver is what is unresolved.
+        """
+        retained = self.protected_keys | self.protected_callback_keys
+        retained -= self.unnamed_receiver_methods()
+        exempt = self.index.method_classes.keys() | self.index.nested_parents.keys()
+        names = self.graph.root_names | (self._data_names or frozenset())
+        in_use = {
+            key
+            for key, original in self.index.candidates.items()
+            if self._definitions.get(key, original).references > 0
+            or original.simple_name in names
+        }
+        return retained & self.graph.traverse_named(
+            (retained & exempt)
+            | self.proven_reachable_keys
+            | self.graph.pattern_targets
+            | in_use
+        )
+
     def _only_delegates(
         self, key: str, spellings: NameSpellings, live: Counter[str]
     ) -> bool:
@@ -433,7 +464,9 @@ class PythonReachabilityReport:
 
     def _names_held_as_data(self) -> frozenset[str]:
         if self._data_names is None:
-            self._data_names = _collect_data_names(self.project_root)
+            self._data_names = _collect_data_names(
+                self.project_root, self.exclude_folders
+            )
         return self._data_names
 
     def _current_roots(self, additional: Iterable[str]) -> tuple[set[str], set[str]]:
@@ -468,8 +501,13 @@ class PythonReachabilityReport:
         return self._pytest_modules[module.path]
 
     def _is_cog_import(self, definition: Definition) -> bool:
+        if not self.complete:
+            # A scan of one file must not read every document of its project.
+            return False
         if self._cog_imports is None:
-            self._cog_imports = _cog_block_imports(self.project_root)
+            self._cog_imports = _cog_block_imports(
+                self.project_root, self.exclude_folders
+            )
         if not self._cog_imports:
             return False
         stem = Path(str(getattr(definition, "filename", ""))).stem
@@ -764,17 +802,22 @@ def analyze_python_reachability(
     *,
     module_names: Mapping[str | Path, str] | None = None,
     ignored_load_sites: Iterable[tuple[Path, int, int]] = (),
+    covers_project: bool = True,
+    exclude_folders: Iterable[str] = (),
 ) -> PythonReachabilityReport:
     """Resolve function groups using analyzer identities or Definition metadata.
 
-    Missing module identities disable negative conclusions. This pass does not
-    independently infer source roots from directory names.
+    Missing module identities disable negative conclusions, and so do ``files``
+    that leave out part of the project. This pass does not independently infer
+    source roots from directory names.
     """
     root = Path(project_root).resolve()
     if root.is_file():
         root = root.parent
-    report = PythonReachabilityReport(definitions, root)
+    report = PythonReachabilityReport(definitions, root, exclude_folders)
     selected, report.complete = _source_paths(files, root)
+    if not covers_project:
+        _incomplete(report, "Python reachability does not cover the whole project")
     if len(selected) > _MAX_FILES:
         _incomplete(report, "Python reachability source limit exceeded")
         return report
@@ -846,12 +889,14 @@ _COG_SUFFIXES = (
 )
 
 
-def _collect_data_names(project_root: Path) -> frozenset[str]:
+def _collect_data_names(
+    project_root: Path, exclude_folders: list[str]
+) -> frozenset[str]:
     names: set[str] = set()
     files = discover_source_files(
         project_root,
         _DATA_NAME_SUFFIXES,
-        exclude_folders=sorted(DEFAULT_EXCLUDE_FOLDERS),
+        exclude_folders=exclude_folders,
     )
     for path in files[:_MAX_DATA_FILES]:
         text = read_text_no_symlink(
@@ -865,11 +910,11 @@ def _collect_data_names(project_root: Path) -> frozenset[str]:
     return frozenset(names)
 
 
-def _cog_block_imports(root: Path) -> frozenset[tuple[str, str]]:
+def _cog_block_imports(
+    root: Path, exclude_folders: list[str]
+) -> frozenset[tuple[str, str]]:
     found: set[tuple[str, str]] = set()
-    files = discover_source_files(
-        root, _COG_SUFFIXES, exclude_folders=sorted(DEFAULT_EXCLUDE_FOLDERS)
-    )
+    files = discover_source_files(root, _COG_SUFFIXES, exclude_folders=exclude_folders)
     for path in files[:_MAX_DATA_FILES]:
         text = read_text_no_symlink(
             path, max_bytes=_MAX_DATA_FILE_BYTES, encoding="utf-8", errors="ignore"
