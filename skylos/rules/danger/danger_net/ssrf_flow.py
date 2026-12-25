@@ -6,6 +6,7 @@ from collections import Counter
 from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import NamedTuple
+from weakref import WeakKeyDictionary
 from skylos.core.test_paths import is_test_source_file
 from skylos.rules.danger.checked_arguments import CheckedArguments
 from skylos.rules.danger.module_namespace import module_name_for, module_rebinding
@@ -597,23 +598,42 @@ def _is_generic_annotation(node: ast.AST) -> bool:
     return dotted.rsplit(".", 1)[-1] in {"Any", "object"}
 
 
-def _calls_orm_unit_of_work(scope: ast.AST, receiver: str) -> bool:
-    """``scope`` calls an ORM-only session method (``commit``, ``add``...) on
-    ``receiver``. A class is searched whole, for ``self.session`` receivers."""
+_LOCAL_BINDING_VALUES_CACHE: WeakKeyDictionary[
+    ast.AST, dict[str, tuple[ast.AST | None, ...]]
+] = WeakKeyDictionary()
+_ORM_UNIT_OF_WORK_RECEIVERS_CACHE: WeakKeyDictionary[ast.AST, frozenset[str]] = (
+    WeakKeyDictionary()
+)
+
+
+def _orm_unit_of_work_receivers(scope: ast.AST) -> frozenset[str]:
+    cached = _ORM_UNIT_OF_WORK_RECEIVERS_CACHE.get(scope)
+    if cached is not None:
+        return cached
     nodes = (
         ast.walk(scope)
         if isinstance(scope, ast.ClassDef)
         else _walk_function_body(scope)
     )
+    receivers: set[str] = set()
     for node in nodes:
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and node.func.attr in _ORM_ONLY_SESSION_METHODS
-            and _qualified_name_from_expr(node.func.value) == receiver
         ):
-            return True
-    return False
+            qname = _qualified_name_from_expr(node.func.value)
+            if qname is not None:
+                receivers.add(qname)
+    result = frozenset(receivers)
+    _ORM_UNIT_OF_WORK_RECEIVERS_CACHE[scope] = result
+    return result
+
+
+def _calls_orm_unit_of_work(scope: ast.AST, receiver: str) -> bool:
+    """``scope`` calls an ORM-only session method (``commit``, ``add``...) on
+    ``receiver``. A class is searched whole, for ``self.session`` receivers."""
+    return receiver in _orm_unit_of_work_receivers(scope)
 
 
 def _parameter(func: ast.AST, name: str) -> ast.arg | None:
@@ -638,22 +658,35 @@ def _simple_bindings(node: ast.AST):
     return []
 
 
-def _local_binding_values(scope: ast.AST, name: str) -> list[ast.AST | None]:
-    """What each binding of ``name`` in ``scope``'s own body is bound to: the
-    assigned value or ``with`` context expression, ``None`` for any other
-    binding (``for``/``except``/import/tuple target/pattern...)."""
-    values: list[ast.AST | None] = []
+def _all_local_binding_values(
+    scope: ast.AST,
+) -> dict[str, tuple[ast.AST | None, ...]]:
+    cached = _LOCAL_BINDING_VALUES_CACHE.get(scope)
+    if cached is not None:
+        return cached
+    values_by_name: dict[str, list[ast.AST | None]] = {}
     simple: set[int] = set()
     nodes = list(_walk_function_body(scope))
     for node in nodes:
         for target, value in _simple_bindings(node):
-            if isinstance(target, ast.Name) and target.id == name:
-                values.append(value)
+            if isinstance(target, ast.Name):
+                values_by_name.setdefault(target.id, []).append(value)
                 simple.add(id(target))
     for node in nodes:
-        if id(node) not in simple and name in _bound_names(node, scope):
-            values.append(None)
-    return values
+        if id(node) in simple:
+            continue
+        for bound in dict.fromkeys(_bound_names(node, scope)):
+            values_by_name.setdefault(bound, []).append(None)
+    result = {name: tuple(vals) for name, vals in values_by_name.items()}
+    _LOCAL_BINDING_VALUES_CACHE[scope] = result
+    return result
+
+
+def _local_binding_values(scope: ast.AST, name: str) -> list[ast.AST | None]:
+    """What each binding of ``name`` in ``scope``'s own body is bound to: the
+    assigned value or ``with`` context expression, ``None`` for any other
+    binding (``for``/``except``/import/tuple target/pattern...)."""
+    return list(_all_local_binding_values(scope).get(name, ()))
 
 
 _FUNCTION_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
@@ -1957,15 +1990,19 @@ class _SSRFFlowChecker(TaintVisitor):
         for func in ast.walk(self.tree):
             if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
+            uow_receivers = _orm_unit_of_work_receivers(func)
+            if not uow_receivers:
+                continue
             args = func.args
             for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                if arg.arg not in uow_receivers:
+                    continue
                 if arg.annotation is None or _is_generic_annotation(arg.annotation):
                     continue
                 key = ast.dump(arg.annotation)
                 if key in found or _local_binding_values(func, arg.arg):
                     continue
-                if _calls_orm_unit_of_work(func, arg.arg):
-                    found.add(key)
+                found.add(key)
         return frozenset(found)
 
     def _annotation_used_as_orm_session(self, annotation_key: str) -> bool:

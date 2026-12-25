@@ -1058,8 +1058,11 @@ def _scope(path, node, bindings=None, classes=None):
 class _Providers:
     def __init__(self, definitions, parsed, root):
         self.root = root
-        self.modules = {}
-        self.definitions = defaultdict(list)
+        self._raw_definitions = definitions
+        self._definitions_cache = None
+        self._parsed_by_path = {}
+        self._scopes_by_path = {}
+        self._all_modules = None
         self.class_scopes = {}
         self.lineages = {}
         self.variable_exports = {}
@@ -1070,18 +1073,48 @@ class _Providers:
         for module in parsed:
             path = module.path.resolve()
             if path.is_relative_to(root):
-                self.modules[path] = _scope(path, module.tree)
-        for module in self.modules.values():
-            for node in ast.walk(module.node):
-                if isinstance(node, _FUNCTIONS):
-                    # Function globals are looked up when called, after any
-                    # later module-level rebinding has taken place.
-                    _visible_writes(module, node)
-        for definition in definitions.values():
-            path = Path(definition.filename).resolve()
-            if path in self.modules:
-                self.definitions[path, definition.line].append(definition)
+                self._parsed_by_path[path] = module
         self.source_roots = [root, root / "src", root / "lib", root / "python"]
+
+    def _module_scope(self, path):
+        scope = self._scopes_by_path.get(path)
+        if scope is not None:
+            return scope
+        parsed = self._parsed_by_path.get(path)
+        if parsed is None:
+            return None
+        scope = _scope(path, parsed.tree)
+        for node in ast.walk(scope.node):
+            if isinstance(node, _FUNCTIONS):
+                # Function globals are looked up when called, after any
+                # later module-level rebinding has taken place.
+                _visible_writes(scope, node)
+        self._scopes_by_path[path] = scope
+        return scope
+
+    @property
+    def modules(self):
+        if self._all_modules is None:
+            self._all_modules = {
+                path: self._module_scope(path) for path in self._parsed_by_path
+            }
+        return self._all_modules
+
+    @property
+    def definitions(self):
+        if self._definitions_cache is None:
+            indexed = defaultdict(list)
+            resolved_files = {}
+            for definition in self._raw_definitions.values():
+                filename = definition.filename
+                path = resolved_files.get(filename)
+                if path is None:
+                    path = Path(filename).resolve()
+                    resolved_files[filename] = path
+                if path in self._parsed_by_path:
+                    indexed[path, definition.line].append(definition)
+            self._definitions_cache = indexed
+        return self._definitions_cache
 
     def module(self, name, parent):
         key = name, parent
@@ -1091,9 +1124,13 @@ class _Providers:
         for base in [parent, *self.source_roots]:
             for relative in (name + ".py", name + "/__init__.py"):
                 path = (base / relative).resolve()
-                if path in self.modules:
+                if path in self._parsed_by_path:
                     candidates.add(path)
-        result = self.modules[next(iter(candidates))] if len(candidates) == 1 else None
+        result = (
+            self._module_scope(next(iter(candidates)))
+            if len(candidates) == 1
+            else None
+        )
         self._module_cache[key] = result
         return result
 
@@ -1106,7 +1143,7 @@ class _Providers:
     def _resolve(self, name, parent):
         if name.endswith(".py") or "/" in name or "\\" in name:
             path = (parent / name.replace("\\", "/")).resolve()
-            scope = self.modules.get(path) or self.modules.get(path / "__init__.py")
+            scope = self._module_scope(path) or self._module_scope(path / "__init__.py")
             return (scope, None) if scope else (None, None)
         if name.startswith("."):
             level = len(name) - len(name.lstrip("."))
@@ -1144,8 +1181,8 @@ class _Providers:
                 for offset in range(1, len(parts) + 1):
                     path = base.joinpath(*parts[:offset])
                     if (
-                        path.with_suffix(".py") in self.modules
-                        or path / "__init__.py" in self.modules
+                        path.with_suffix(".py") in self._parsed_by_path
+                        or path / "__init__.py" in self._parsed_by_path
                     ):
                         result = True
                         break

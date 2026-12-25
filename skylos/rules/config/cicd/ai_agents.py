@@ -1278,8 +1278,17 @@ def outsider_job_events(
     ``needs`` and recognized permission checks do not shut out. An
     environment name does not prove required approval. Jobs no such event
     reaches are omitted."""
+    from skylos.rules.config.cicd.github_actions import _WORKFLOW_YAML_SESSION
+
+    session = _WORKFLOW_YAML_SESSION.get()
+    cache_key = (id(data), str(path), str(root) if root is not None else "")
+    if session is not None and cache_key in session["outsider"]:
+        return {k: list(v) for k, v in session["outsider"][cache_key].items()}
+
     events = _untrusted_events(data, path, root, {})
     if not events:
+        if session is not None:
+            session["outsider"][cache_key] = {}
         return {}
     reach = _Reach(data)
     reachable = {}
@@ -1287,6 +1296,8 @@ def outsider_job_events(
         job_events = [event for event in events if reach.job_runs(job_id, event, True)]
         if job_events:
             reachable[job_id] = job_events
+    if session is not None:
+        session["outsider"][cache_key] = {k: list(v) for k, v in reachable.items()}
     return reachable
 
 

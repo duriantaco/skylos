@@ -103,39 +103,84 @@ def _tagging_keys(
     return keys
 
 
+def _target_names(target: ast.AST) -> frozenset[str]:
+    names: set[str] = set()
+    for node in ast.walk(target):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+    return frozenset(names)
+
+
+def _walk_comprehension_generators(
+    generators: Sequence[ast.comprehension],
+    active: frozenset[str],
+    walk,
+) -> frozenset[str]:
+    elt_active = active
+    for generator in generators:
+        walk(generator.target, active)
+        walk(generator.iter, active)
+        gen_names = _target_names(generator.target)
+        if gen_names:
+            elt_active = elt_active | gen_names
+            if_active = active | gen_names
+        else:
+            if_active = active
+        for cond in generator.ifs:
+            walk(cond, if_active)
+    return elt_active
+
+
+def _record_collected_call(
+    node: ast.Call, active: frozenset[str], constants: dict[str, str], keys: set[str]
+) -> None:
+    if (
+        isinstance(node.func, ast.Name)
+        and node.func.id in {"getattr", "hasattr"}
+        and len(node.args) >= 2
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id in active
+    ):
+        key = _key_value(node.args[1], constants)
+        if key:
+            keys.add(key)
+
+
+def _walk_for_collected_keys(
+    node: ast.For | ast.AsyncFor,
+    active: frozenset[str],
+    walk_fn,
+) -> None:
+    walk_fn(node.target, active)
+    walk_fn(node.iter, active)
+    body_active = active | _target_names(node.target)
+    for stmt in node.body:
+        walk_fn(stmt, body_active)
+    for stmt in node.orelse:
+        walk_fn(stmt, active)
+
+
 def _collected_keys(tree: ast.Module, constants: dict[str, str]) -> set[str]:
     keys: set[str] = set()
 
-    def scan(target: ast.AST, nodes) -> None:
-        names = set()
-        for node in ast.walk(target):
-            if isinstance(node, ast.Name):
-                names.add(node.id)
-        if not names:
-            return
-        for root in nodes:
-            for child in ast.walk(root):
-                if (
-                    isinstance(child, ast.Call)
-                    and isinstance(child.func, ast.Name)
-                    and child.func.id in {"getattr", "hasattr"}
-                    and len(child.args) >= 2
-                    and isinstance(child.args[0], ast.Name)
-                    and child.args[0].id in names
-                ):
-                    key = _key_value(child.args[1], constants)
-                    if key:
-                        keys.add(key)
-
-    for node in ast.walk(tree):
+    def walk(node: ast.AST, active: frozenset[str]) -> None:
+        if active and isinstance(node, ast.Call):
+            _record_collected_call(node, active, constants, keys)
         if isinstance(node, (ast.For, ast.AsyncFor)):
-            scan(node.target, node.body)
-        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
-            for generator in node.generators:
-                scan(generator.target, [node.elt, *generator.ifs])
-        elif isinstance(node, ast.DictComp):
-            for generator in node.generators:
-                scan(generator.target, [node.key, node.value, *generator.ifs])
+            _walk_for_collected_keys(node, active, walk)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            walk(node.elt, _walk_comprehension_generators(node.generators, active, walk))
+            return
+        if isinstance(node, ast.DictComp):
+            elt_active = _walk_comprehension_generators(node.generators, active, walk)
+            walk(node.key, elt_active)
+            walk(node.value, elt_active)
+            return
+        for child in ast.iter_child_nodes(node):
+            walk(child, active)
+
+    walk(tree, frozenset())
     return keys
 
 

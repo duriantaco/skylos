@@ -3067,17 +3067,26 @@ def _unique_module_function(tree, name, file_path=None):
         for statement in tree.body:
             if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 defs.setdefault(statement.name, []).append(statement)
-        bindings = scope_bindings(tree)
-        unique = {
-            key: nodes[0]
-            for key, nodes in defs.items()
-            if len(nodes) == 1 and len(bindings.get(key, ())) == 1
-            and not nodes[0].decorator_list
-            and _helper_namespace_is_stable(tree, key, file_path)
-        }
-        index = (tree, unique)
+        index = (tree, defs, None, {})
         _bounded(_UNIQUE_FUNCTIONS)[id(tree)] = index
-    return index[1].get(name)
+    tree_ref, defs, bindings, resolved = index
+    if name in resolved:
+        return resolved[name]
+    nodes = defs.get(name)
+    if not nodes or len(nodes) != 1 or nodes[0].decorator_list:
+        resolved[name] = None
+        return None
+    if bindings is None:
+        bindings = scope_bindings(tree_ref)
+        _UNIQUE_FUNCTIONS[id(tree)] = (tree_ref, defs, bindings, resolved)
+    result = (
+        nodes[0]
+        if len(bindings.get(name, ())) == 1
+        and _helper_namespace_is_stable(tree_ref, name, file_path)
+        else None
+    )
+    resolved[name] = result
+    return result
 
 
 def _module_file(project_root, dotted):

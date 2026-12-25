@@ -29,8 +29,8 @@ from skylos.core.notebook_sources import is_notebook, notebook_code_names
 
 from skylos.core.file_discovery import (
     _exclude_candidates,
+    exclusion_matcher,
     list_git_visible_files,
-    should_exclude_path,
 )
 from skylos.core.grep_search_state import grep_probe_limit, retain_grep_probe
 
@@ -571,24 +571,50 @@ class _GrepScope:
     visible_files: frozenset[str] | None
     prune_names: tuple[str, ...] = ()
     verdicts: dict[str, bool] = field(default_factory=dict)
+    root_prefix: str = field(init=False)
+    _exclude_matcher: object = field(init=False)
+
+    def __post_init__(self) -> None:
+        root_str = str(self.root)
+        self.root_prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
+        self._exclude_matcher = (
+            exclusion_matcher(self.root, self.exclude_folders)
+            if self.exclude_folders
+            else None
+        )
+
+    def relative_text(self, path: str) -> str | None:
+        if (
+            path.startswith(self.root_prefix)
+            and "\\" not in path
+            and "//" not in path
+            and "/./" not in path
+            and "/../" not in path
+            and not path.endswith(("/", "/.", "/.."))
+        ):
+            return path[len(self.root_prefix) :]
+        try:
+            return str(Path(path).relative_to(self.root))
+        except ValueError:
+            return None
 
     def excludes(self, path: str) -> bool:
         excluded = self.verdicts.get(path)
         if excluded is None:
-            excluded = self._excludes(Path(path))
+            excluded = self._excludes(path)
             self.verdicts[path] = excluded
         return excluded
 
-    def _excludes(self, path: Path) -> bool:
-        if should_exclude_path(path, self.root, self.exclude_folders):
+    def _excludes(self, path: str) -> bool:
+        if self.visible_files is not None:
+            rel = self.relative_text(path)
+            if rel is not None:
+                rel_posix = rel.replace("\\", "/") if "\\" in rel else rel
+                if rel_posix not in self.visible_files:
+                    return True
+        if self._exclude_matcher is not None and self._exclude_matcher(Path(path)):
             return True
-        if self.visible_files is None:
-            return False
-        try:
-            relative = path.relative_to(self.root)
-        except ValueError:
-            return False
-        return relative.as_posix() not in self.visible_files
+        return False
 
 
 _GREP_SCOPE: ContextVar[_GrepScope | None] = ContextVar("grep_scope", default=None)
@@ -742,20 +768,8 @@ def grep_verification_scope(
         _GREP_SCOPE.reset(token)
 
 
-def _is_ignored_grep_path(path: str) -> bool:
-    scope = _GREP_SCOPE.get()
-    ignored_path = path
-    if scope is not None:
-        try:
-            ignored_path = str(Path(path).relative_to(scope.root))
-        except ValueError:
-            pass
-    components = [
-        component
-        for component in ignored_path.replace("\\", "/").split("/")
-        if component
-    ]
-    ignored_names = {
+_IGNORED_GREP_PATH_NAMES = frozenset(
+    {
         ".git",
         ".mypy_cache",
         ".pytest_cache",
@@ -766,11 +780,22 @@ def _is_ignored_grep_path(path: str) -> bool:
         "__pycache__",
         "node_modules",
     }
-    if any(
-        component in ignored_names or component.endswith(".egg-info")
-        for component in components
-    ):
-        return True
+)
+
+
+def _is_ignored_grep_path(path: str) -> bool:
+    scope = _GREP_SCOPE.get()
+    ignored_path = path
+    if scope is not None:
+        rel = scope.relative_text(path)
+        if rel is not None:
+            ignored_path = rel
+    normalized = ignored_path.replace("\\", "/") if "\\" in ignored_path else ignored_path
+    for component in normalized.split("/"):
+        if component and (
+            component in _IGNORED_GREP_PATH_NAMES or component.endswith(".egg-info")
+        ):
+            return True
     return scope is not None and scope.excludes(path)
 
 
@@ -2160,6 +2185,10 @@ def _env_byte_limit(name: str, default: int) -> int:
 _PY_BACKEND_MAX_TOTAL_BYTES = _env_byte_limit(
     "SKYLOS_GREP_MAX_BYTES", _PY_BACKEND_DEFAULT_MAX_BYTES
 )
+_PY_WORD_INDEX_MIN_BYTES = 256 * 1024
+_PY_WORD_INDEX_THRESHOLD = 4
+_ASCII_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
+_ASCII_WORD_BYTES_RE = re.compile(rb"[A-Za-z0-9_]+")
 
 
 class _PythonCorpusTooLarge(RuntimeError):
@@ -2174,137 +2203,477 @@ _VERBOSE_FLAG_PATTERN = re.compile(r"\(\?[a-z-]*x")
 _COUNTED_QUANTIFIER_PATTERN = re.compile(r"\{(?:[0-9]+(?:,[0-9]*)?|,[0-9]*)\}")
 
 
+def _is_ascii_word_char(char: str) -> bool:
+    return char.isascii() and (char.isalnum() or char == "_")
+
+
+def _char_class_escape_is_nonword(body: str, index: int) -> tuple[int, bool]:
+    length = len(body)
+    if index + 1 >= length:
+        return length, False
+    esc = body[index + 1]
+    next_index = index + 2
+    if esc in "sWtnrfv":
+        return next_index, True
+    if esc == "x" and next_index + 2 <= length:
+        try:
+            decoded = chr(int(body[next_index : next_index + 2], 16))
+        except ValueError:
+            return next_index, False
+        return next_index + 2, not _is_ascii_word_char(decoded)
+    ok = esc in _REGEX_ESCAPED_METACHARS and not _is_ascii_word_char(esc)
+    return next_index, ok
+
+
+def _char_class_posix_is_nonword(body: str, index: int) -> tuple[int, bool]:
+    close = body.find(":]", index + 2)
+    if close == -1:
+        return len(body), False
+    ok = body[index + 2 : close] in {"space", "blank", "punct"}
+    return close + 2, ok
+
+
+def _step_char_class_atom(body: str, index: int) -> tuple[int, bool]:
+    ch = body[index]
+    if ch == "[" and body.startswith("[:", index):
+        return _char_class_posix_is_nonword(body, index)
+    if ch == "\\":
+        return _char_class_escape_is_nonword(body, index)
+    if ch == "-" and 0 < index < len(body) - 1:
+        return index + 1, False
+    return index + 1, not _is_ascii_word_char(ch)
+
+
+def _char_class_is_nonword(body: str) -> bool:
+    """True only when every character the bracket body can match is non-word."""
+    if not body or body.startswith("^"):
+        return False
+    if body == "[:space:]":
+        return True
+    index = 0
+    length = len(body)
+    while index < length:
+        index, ok = _step_char_class_atom(body, index)
+        if not ok:
+            return False
+    return True
+
+
+def _skip_bracket_body(pattern: str, pos: int) -> int:
+    length = len(pattern)
+    while pos < length and pattern[pos] != "]":
+        if pattern[pos] == "[" and pattern.startswith("[:", pos):
+            close = pattern.find(":]", pos + 2)
+            pos = close + 2 if close != -1 else length
+            continue
+        pos += 2 if pattern[pos] == "\\" else 1
+    return pos
+
+
+def _scan_char_class(pattern: str, index: int) -> tuple[int, bool]:
+    """Skip a bracket expression starting at ``index``; report if non-word-only."""
+    length = len(pattern)
+    start = index + 1
+    pos = start
+    if pos < length and pattern[pos] == "^":
+        pos += 1
+    if pos < length and pattern[pos] == "]":
+        pos += 1
+    pos = _skip_bracket_body(pattern, pos)
+    end = min(pos + 1, length)
+    return end, _char_class_is_nonword(pattern[start:pos])
+
+
+def _outer_group_prefix(pattern: str) -> int:
+    if len(pattern) < 2 or pattern[0] != "(" or pattern[-1] != ")":
+        return 0
+    if pattern.startswith("(?:"):
+        return 3
+    return 0 if pattern.startswith("(?") else 1
+
+
+def _group_closes_at_end(pattern: str) -> bool:
+    depth = 0
+    index = 0
+    length = len(pattern)
+    while index < length:
+        char = pattern[index]
+        if char == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if char == "[":
+            index, _ = _scan_char_class(pattern, index)
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index == length - 1
+        index += 1
+    return False
+
+
+def _unwrap_outer_group(pattern: str) -> str:
+    """Strip a single non-quantified outer ``(...)`` or ``(?:...)`` group."""
+    while True:
+        prefix = _outer_group_prefix(pattern)
+        if not prefix or not _group_closes_at_end(pattern):
+            return pattern
+        pattern = pattern[prefix:-1]
+
+
+def _split_top_level_alternation(pattern: str) -> list[str] | None:
+    branches: list[str] = []
+    start = 0
+    depth = 0
+    index = 0
+    length = len(pattern)
+    while index < length:
+        char = pattern[index]
+        if char == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if char == "[":
+            index, _ = _scan_char_class(pattern, index)
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth = max(0, depth - 1)
+        elif char == "|" and depth == 0:
+            branches.append(pattern[start:index])
+            start = index + 1
+        index += 1
+    if not branches:
+        return None
+    branches.append(pattern[start:])
+    return branches
+
+
+def _consume_optional_quantifier(pattern: str, index: int) -> tuple[int, bool, bool]:
+    """Return ``(next_index, is_optional, is_repeated)`` for a trailing quantifier."""
+    if index >= len(pattern):
+        return index, False, False
+    ch = pattern[index]
+    if ch in "?*":
+        return index + 1, True, ch == "*"
+    if ch == "+":
+        return index + 1, False, True
+    if ch == "{":
+        match = _COUNTED_QUANTIFIER_PATTERN.match(pattern, index)
+        if match is not None:
+            return match.end(), True, True
+    return index, False, False
+
+
+class _BranchAnchorState:
+    """Tracks literal runs and word-bounded ASCII tokens along one regex branch."""
+
+    __slots__ = (
+        "runs",
+        "words",
+        "current",
+        "word_chars",
+        "word_start_bounded",
+        "pending_word",
+        "at_nonword",
+    )
+
+    def __init__(self) -> None:
+        self.runs: list[str] = []
+        self.words: set[str] = set()
+        self.current: list[str] = []
+        self.word_chars: list[str] = []
+        self.word_start_bounded = False
+        self.pending_word: str | None = None
+        self.at_nonword = False
+
+    def end_run(self) -> None:
+        if self.current:
+            self.runs.append("".join(self.current))
+            self.current.clear()
+
+    def close_word(self, *, bounded_end: bool) -> None:
+        if bounded_end and self.pending_word is not None:
+            self.words.add(self.pending_word)
+        self.pending_word = None
+        if self.word_chars and self.word_start_bounded and bounded_end:
+            self.words.add("".join(self.word_chars))
+        self.word_chars.clear()
+        self.word_start_bounded = False
+
+    def note_optional_nonword(self) -> None:
+        self.end_run()
+        if self.word_chars:
+            self.pending_word = (
+                "".join(self.word_chars) if self.word_start_bounded else None
+            )
+            self.word_chars.clear()
+            self.word_start_bounded = False
+
+    def note_mandatory_nonword(self) -> None:
+        self.end_run()
+        self.close_word(bounded_end=True)
+        self.at_nonword = True
+
+    def note_unknown(self) -> None:
+        self.end_run()
+        self.close_word(bounded_end=False)
+        self.at_nonword = False
+
+    def push_literal(self, literal: str, next_ch: str) -> None:
+        is_word = _is_ascii_word_char(literal)
+        if next_ch and next_ch in "?*{":
+            if is_word:
+                self.note_unknown()
+            else:
+                self.note_optional_nonword()
+            return
+        self.current.append(literal)
+        is_plus = next_ch == "+"
+        if is_plus:
+            self.end_run()
+        if is_word:
+            self.pending_word = None
+            if not self.word_chars:
+                self.word_start_bounded = self.at_nonword
+            self.word_chars.append(literal)
+            self.at_nonword = False
+            if is_plus:
+                self.close_word(bounded_end=False)
+        else:
+            self.close_word(bounded_end=True)
+            self.at_nonword = True
+
+
+def _skip_hex_or_property_escape(pattern: str, index: int, escaped: str) -> int:
+    length = len(pattern)
+    if index < length and pattern[index] == "{":
+        close = pattern.find("}", index)
+        return close + 1 if close != -1 else length
+    if escaped in "pP":
+        return index + 1
+    width = {"x": 2, "u": 4, "U": 8}[escaped]
+    while (
+        width
+        and index < length
+        and pattern[index] in "0123456789abcdefABCDEF"
+    ):
+        index += 1
+        width -= 1
+    return index
+
+
+def _apply_nonword_quantifier(
+    state: _BranchAnchorState,
+    pattern: str,
+    index: int,
+    *,
+    is_nonword: bool,
+) -> int:
+    next_index, is_optional, _ = _consume_optional_quantifier(pattern, index)
+    if not is_nonword:
+        state.note_unknown()
+    elif is_optional:
+        state.note_optional_nonword()
+    else:
+        state.note_mandatory_nonword()
+    return next_index
+
+
+def _step_escape_anchor(
+    pattern: str, index: int, depth: int, state: _BranchAnchorState
+) -> int | None:
+    escaped = pattern[index + 1]
+    next_index = index + 2
+    if escaped in "0123456789":
+        return None
+    if escaped in "xuUpP":
+        next_index = _skip_hex_or_property_escape(pattern, next_index, escaped)
+        if depth == 0:
+            state.note_unknown()
+        return next_index
+    if depth > 0:
+        return next_index
+    if escaped == "b":
+        state.note_mandatory_nonword()
+    elif escaped in {"s", "W"}:
+        return _apply_nonword_quantifier(
+            state, pattern, next_index, is_nonword=True
+        )
+    elif escaped in _REGEX_ESCAPED_METACHARS:
+        next_ch = pattern[next_index] if next_index < len(pattern) else ""
+        state.push_literal(escaped, next_ch)
+    else:
+        state.note_unknown()
+    return next_index
+
+
+def _step_top_level_char(
+    pattern: str, index: int, char: str, state: _BranchAnchorState
+) -> int | None:
+    if char == "{":
+        state.note_unknown()
+        quantifier = _COUNTED_QUANTIFIER_PATTERN.match(pattern, index)
+        return quantifier.end() if quantifier is not None else None
+    if char == "^":
+        state.end_run()
+        state.close_word(bounded_end=False)
+        state.at_nonword = True
+        return index + 1
+    if char == "$":
+        state.note_mandatory_nonword()
+        return index + 1
+    if (
+        char.isalnum()
+        or char == "_"
+        or (char in _REGEX_ESCAPED_LITERALS and char != ".")
+    ):
+        next_index = index + 1
+        next_ch = pattern[next_index] if next_index < len(pattern) else ""
+        state.push_literal(char, next_ch)
+        return next_index
+    state.note_unknown()
+    return index + 1
+
+
+def _step_group_paren(
+    char: str, index: int, depth: int, state: _BranchAnchorState
+) -> tuple[int, int]:
+    if char == "(":
+        if depth == 0:
+            state.note_unknown()
+        return index + 1, depth + 1
+    next_depth = max(0, depth - 1)
+    if next_depth == 0:
+        state.note_unknown()
+    return index + 1, next_depth
+
+
+def _step_branch_token(
+    pattern: str, index: int, depth: int, state: _BranchAnchorState
+) -> tuple[int | None, int]:
+    char = pattern[index]
+    if char == "\\" and index + 1 < len(pattern):
+        return _step_escape_anchor(pattern, index, depth, state), depth
+    if char == "[":
+        next_index, nonword_class = _scan_char_class(pattern, index)
+        if depth == 0:
+            next_index = _apply_nonword_quantifier(
+                state, pattern, next_index, is_nonword=nonword_class
+            )
+        return next_index, depth
+    if char in "()":
+        return _step_group_paren(char, index, depth, state)
+    if depth > 0:
+        return index + 1, depth
+    next_index = (
+        None if char == "|" else _step_top_level_char(pattern, index, char, state)
+    )
+    return next_index, depth
+
+
+def _extract_branch_anchors(pattern: str) -> tuple[list[str], set[str]] | None:
+    state = _BranchAnchorState()
+    depth = 0
+    index = 0
+    length = len(pattern)
+    while index < length:
+        next_index, depth = _step_branch_token(pattern, index, depth, state)
+        if next_index is None:
+            return None
+        index = next_index
+    state.end_run()
+    state.close_word(bounded_end=False)
+    return state.runs, state.words
+
+
+def _intersect_branch_anchors(
+    parsed_branches: Sequence[tuple[list[str], set[str]]],
+) -> tuple[list[str], set[str]]:
+    common_words = set(parsed_branches[0][1])
+    for _runs, words in parsed_branches[1:]:
+        common_words &= words
+    candidates = list(dict.fromkeys(r for runs, _ in parsed_branches for r in runs))
+    common_runs = [
+        candidate
+        for candidate in candidates
+        if all(any(candidate in run for run in runs) for runs, _ in parsed_branches)
+    ]
+    return common_runs, common_words
+
+
+def _pattern_anchors(
+    pattern: str, _depth: int = 0
+) -> tuple[list[str], set[str]] | None:
+    if _depth > 4:
+        return None
+    unwrapped = _unwrap_outer_group(pattern)
+    branches = _split_top_level_alternation(unwrapped)
+    if branches is None:
+        return _extract_branch_anchors(unwrapped)
+    parsed_branches: list[tuple[list[str], set[str]]] = []
+    for branch in branches:
+        if not branch:
+            return [], set()
+        parsed = _pattern_anchors(branch, _depth + 1)
+        if parsed is None:
+            return None
+        parsed_branches.append(parsed)
+    return _intersect_branch_anchors(parsed_branches)
+
+
 def _required_literal(request: GrepRequest) -> str | None:
     """A substring every line matching the request must contain, or None.
 
-    Fixed strings are their own literal. For a regex, only top-level runs of
-    mandatory literal atoms count: anything inside a group, a character
-    class, an escape class or before a `?`/`*`/`{` quantifier ends a run, and
-    a top-level alternation means no literal is required.
+    Fixed strings are their own literal. For a regex, top-level runs of
+    mandatory literal atoms count (including substrings required by every branch
+    of a top-level alternation): anything inside an optional or repeated atom
+    or an unanalyzed construct cannot establish a mandatory substring.
     """
     pattern = request.pattern
     if request.fixed_string:
         return pattern if pattern else None
-    # Case-insensitive or verbose (whitespace-insignificant) patterns have no
-    # byte-exact literal.
     if _UNICODE_CASE_INSENSITIVE_PATTERN.search(
         pattern
     ) or _VERBOSE_FLAG_PATTERN.search(pattern):
         return None
-    runs: list[str] = []
-    current: list[str] = []
-    depth = 0
-    index = 0
-    length = len(pattern)
-
-    def end_run() -> None:
-        if current:
-            runs.append("".join(current))
-            current.clear()
-
-    while index < length:
-        char = pattern[index]
-        if char == "\\" and index + 1 < length:
-            escaped = pattern[index + 1]
-            index += 2
-            if escaped in "0123456789":
-                # Numeric escapes may consume several octal digits or name a
-                # capture group. Their remaining digits are not literal text.
-                return None
-            if escaped in "xuUpP":
-                # \x27, \x{1F600}, \u00e9, \U0001F600, \pL, \p{Greek}: never
-                # part of a literal run, and their payload is not literal text.
-                if index < length and pattern[index] == "{":
-                    close = pattern.find("}", index)
-                    index = close + 1 if close != -1 else length
-                elif escaped in "pP":
-                    index += 1
-                else:
-                    width = {"x": 2, "u": 4, "U": 8}[escaped]
-                    while (
-                        width
-                        and index < length
-                        and pattern[index] in "0123456789abcdefABCDEF"
-                    ):
-                        index += 1
-                        width -= 1
-                end_run()
-                continue
-            literal = (
-                escaped if depth == 0 and escaped in _REGEX_ESCAPED_METACHARS else None
-            )
-            if literal is None:
-                end_run()
-                continue
-            if depth == 0:
-                current.append(literal)
-                if index < length and pattern[index] in "?*{":
-                    current.pop()
-                    end_run()
-                elif index < length and pattern[index] == "+":
-                    end_run()
-            continue
-        if char == "[":
-            # Skip the whole class, including POSIX classes like [[:space:]].
-            end_run()
-            index += 1
-            if index < length and pattern[index] == "^":
-                index += 1
-            if index < length and pattern[index] == "]":
-                index += 1
-            while index < length and pattern[index] != "]":
-                if pattern[index] == "[" and pattern.startswith("[:", index):
-                    close = pattern.find(":]", index + 2)
-                    index = close + 2 if close != -1 else length
-                    continue
-                if pattern[index] == "\\":
-                    index += 1
-                index += 1
-            index += 1
-            continue
-        if char == "(":
-            end_run()
-            depth += 1
-            index += 1
-            continue
-        if char == ")":
-            end_run()
-            depth = max(0, depth - 1)
-            index += 1
-            continue
-        if char == "|" and depth == 0:
-            return None
-        if depth > 0:
-            index += 1
-            continue
-        if char == "{":
-            end_run()
-            quantifier = _COUNTED_QUANTIFIER_PATTERN.match(pattern, index)
-            if quantifier is None:
-                # Unrecognized braces may contain literal text or alternation.
-                # Their contents cannot establish a mandatory substring.
-                return None
-            index = quantifier.end()
-            continue
-        if (
-            char.isalnum()
-            or char == "_"
-            or (char in _REGEX_ESCAPED_LITERALS and char != ".")
-        ):
-            current.append(char)
-            index += 1
-            if index < length and pattern[index] in "?*{":
-                current.pop()
-                end_run()
-            elif index < length and pattern[index] == "+":
-                end_run()
-            continue
-        # `.`, `^`, `$`, quantifiers and anything else end a literal run.
-        end_run()
-        index += 1
-    end_run()
+    parsed = _pattern_anchors(pattern)
+    if parsed is None:
+        return None
+    runs, _words = parsed
     best = max(runs, key=len, default="")
     return best if len(best) >= _PY_BACKEND_MIN_ANCHOR else None
+
+
+def _fixed_string_interior_words(text: str) -> tuple[str, ...]:
+    """Maximal ASCII word tokens bounded on both sides by non-word chars."""
+    length = len(text)
+    if length < 3:
+        return ()
+    words: list[str] = []
+    for match in _ASCII_WORD_RE.finditer(text):
+        start, end = match.span()
+        if start > 0 and end < length:
+            words.append(match.group(0))
+    return tuple(dict.fromkeys(words))
+
+
+def _required_words(request: GrepRequest) -> tuple[str, ...]:
+    """ASCII word tokens every line matching ``request`` must contain whole."""
+    pattern = request.pattern
+    if request.fixed_string:
+        return _fixed_string_interior_words(pattern)
+    if _UNICODE_CASE_INSENSITIVE_PATTERN.search(
+        pattern
+    ) or _VERBOSE_FLAG_PATTERN.search(pattern):
+        return ()
+    parsed = _pattern_anchors(pattern)
+    if parsed is None:
+        return ()
+    _runs, words = parsed
+    return tuple(words)
 
 
 @dataclass(slots=True)
@@ -2313,13 +2682,37 @@ class _PythonGrepCorpus:
 
     paths: list[str]
     blob: bytes
-    line_starts: list[int]
-    line_paths: list[int]
-    line_numbers: list[int]
+    file_starts: list[int]
+    file_ends: list[int]
     non_utf8: list[bytes] = field(default_factory=list)
     non_utf8_hits: dict[str, bool] = field(default_factory=dict)
-    anchor_hits: dict[str, list[int]] = field(default_factory=dict)
-    engine_sensitive_lines: frozenset[int] | None = None
+    anchor_hits: dict[str, list[tuple[int, int, int]]] = field(default_factory=dict)
+    engine_sensitive_line_starts: frozenset[int] | None = None
+    word_files: dict[bytes, list[int]] | None = None
+    word_queries: int = 0
+
+
+class _AllCorpusLines:
+    """Reusable lazy view of every (file_idx, line_start, line_end) in a corpus."""
+
+    __slots__ = ("_corpus",)
+
+    def __init__(self, corpus: _PythonGrepCorpus) -> None:
+        self._corpus = corpus
+
+    def __iter__(self) -> Iterator[tuple[int, int, int]]:
+        blob = self._corpus.blob
+        for file_idx, (fstart, fend) in enumerate(
+            zip(self._corpus.file_starts, self._corpus.file_ends)
+        ):
+            pos = fstart
+            while True:
+                nl = blob.find(b"\n", pos, fend)
+                if nl == -1:
+                    yield (file_idx, pos, fend)
+                    break
+                yield (file_idx, pos, nl)
+                pos = nl + 1
 
 
 _PYTHON_GREP_CACHE_LOCK = threading.Lock()
@@ -2337,12 +2730,18 @@ class _PythonGrepCache:
     disabled: bool = False
     incomplete: bool = False
     file_text: dict[str, str | None] = field(default_factory=dict)
+    normalized_bytes: dict[str, bytes | None] = field(default_factory=dict)
+    file_words: dict[str, frozenset[bytes]] = field(default_factory=dict)
+    walked_files: list[tuple[str, str, str]] | None = None
+    resolved_base: str | None = None
     # Files that are not valid UTF-8. ripgrep reports their lines as raw bytes,
     # which the batch path never trusts as evidence; requests matching there
     # keep the one-pattern subprocess path so both backends agree.
     non_utf8: dict[str, bytes] = field(default_factory=dict)
     corpora: dict[tuple[str, ...], _PythonGrepCorpus] = field(default_factory=dict)
-    tree: list[tuple[str, str, list[str]]] | None = None
+    corpora_by_files: dict[tuple[str, ...], _PythonGrepCorpus] = field(
+        default_factory=dict
+    )
 
 
 # One cache per verification scope, carried in the context (worker threads
@@ -2394,6 +2793,86 @@ def _python_grep_globs_supported(globs: tuple[str, ...]) -> bool:
     )
 
 
+def _split_suffix_globs(
+    globs: tuple[str, ...],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    suffixes: list[str] = []
+    other: list[str] = []
+    for glob in globs:
+        if (
+            glob.startswith("*")
+            and len(glob) > 1
+            and not any(ch in glob[1:] for ch in "*?[]/\\")
+        ):
+            suffixes.append(glob[1:])
+        else:
+            other.append(glob)
+    return tuple(suffixes), tuple(other)
+
+
+def _scan_grep_directory(
+    directory: str,
+    relative_dir: str,
+    prune_names: Sequence[str],
+    entries: list[tuple[str, str, str]],
+) -> list[tuple[str, str, str]]:
+    subdirs: list[tuple[str, str, str]] = []
+    with os.scandir(directory) as scan_iter:
+        for entry in scan_iter:
+            name = entry.name
+            try:
+                if entry.is_symlink():
+                    continue
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                is_dir = False
+            child = f"{relative_dir}/{name}" if relative_dir else name
+            if not is_dir:
+                entries.append((name, child, entry.path))
+            elif not _excluded_walk_directory(name, child, prune_names):
+                subdirs.append((name, entry.path, child))
+    subdirs.sort(key=lambda item: item[0], reverse=True)
+    return subdirs
+
+
+def _walk_python_grep_entries(
+    target: str, deadline: float | None
+) -> list[tuple[str, str, str]]:
+    prune_names = _scope_prune_names()
+    entries: list[tuple[str, str, str]] = []
+    stack: list[tuple[str, str]] = [(target, "")]
+    while stack:
+        directory, relative_dir = stack.pop()
+        if _deadline_expired(deadline):
+            raise _GrepDeadlineExceeded("deadline exceeded while listing files")
+        for _name, subpath, child in _scan_grep_directory(
+            directory, relative_dir, prune_names, entries
+        ):
+            stack.append((subpath, child))
+    entries.sort(key=lambda item: item[2].replace("\\", "/"))
+    return entries
+
+
+def _cached_walked_entries(
+    target: str, deadline: float | None
+) -> list[tuple[str, str, str]]:
+    cache = _python_grep_cache(target)
+    if cache.walked_files is None:
+        cache.walked_files = _walk_python_grep_entries(target, deadline)
+    return cache.walked_files
+
+
+def _entry_matches_globs(
+    name: str,
+    relative: str,
+    suffixes: tuple[str, ...],
+    other_globs: tuple[str, ...],
+) -> bool:
+    if suffixes and name.endswith(suffixes):
+        return True
+    return bool(other_globs and _matches_any_glob(name, relative, other_globs))
+
+
 def _python_grep_files(
     target: str, globs: tuple[str, ...], deadline: float | None
 ) -> list[str]:
@@ -2404,60 +2883,32 @@ def _python_grep_files(
     if not os.path.isdir(target):
         # ripgrep exits with an error for a missing root: never "no matches".
         raise OSError(f"search root is not a directory: {target}")
-    files: list[str] = []
-    for directory, relative_dir, filenames in _python_grep_tree(target, deadline):
-        for name in filenames:
-            relative = f"{relative_dir}/{name}" if relative_dir else name
-            if not _matches_any_glob(name, relative, globs):
-                continue
-            path = os.path.join(directory, name)
-            if os.path.islink(path) or _is_ignored_grep_path(path):
-                continue
-            files.append(path)
-    return sorted(files, key=lambda path: path.replace("\\", "/"))
-
-
-def _python_grep_tree(
-    target: str, deadline: float | None
-) -> list[tuple[str, str, list[str]]]:
-    """(directory, relative directory, file names), listed once per scan."""
-    cache = _python_grep_cache(target)
-    if cache.tree is not None:
-        return cache.tree
-    prune_names = _scope_prune_names()
-    tree: list[tuple[str, str, list[str]]] = []
-
-    def unreadable(error: OSError) -> None:
-        # A directory ripgrep would report as an error makes the search incomplete.
-        raise error
-
-    for directory, dirnames, filenames in os.walk(target, onerror=unreadable):
-        if _deadline_expired(deadline):
-            raise _GrepDeadlineExceeded("deadline exceeded while listing files")
-        relative_dir = os.path.relpath(directory, target).replace("\\", "/")
-        relative_dir = "" if relative_dir == "." else relative_dir
-        kept = []
-        for name in dirnames:
-            child = f"{relative_dir}/{name}" if relative_dir else name
-            if os.path.islink(os.path.join(directory, name)):
-                continue
-            if not _excluded_walk_directory(name, child, prune_names):
-                kept.append(name)
-        dirnames[:] = sorted(kept)
-        tree.append((directory, relative_dir, filenames))
-    cache.tree = tree
-    return tree
+    walked = _cached_walked_entries(target, deadline)
+    suffixes, other_globs = _split_suffix_globs(globs)
+    return [
+        path
+        for name, relative, path in walked
+        if _entry_matches_globs(name, relative, suffixes, other_globs)
+        and not _is_ignored_grep_path(path)
+    ]
 
 
 def _read_python_grep_bytes(
-    target: str, path: str, max_bytes: int, deadline: float | None
+    target: str,
+    path: str,
+    max_bytes: int,
+    deadline: float | None,
+    *,
+    logical_base: str | None = None,
+    resolved_base: str | None = None,
 ) -> bytes:
     """Read a regular file beneath the target without following repository links."""
     if not _python_grep_secure_reads_available():
         raise OSError("secure directory-relative reads are unavailable")
-    logical_base = target if os.path.isdir(target) else os.path.dirname(target)
+    if logical_base is None:
+        logical_base = target if os.path.isdir(target) else os.path.dirname(target)
     relative = os.path.relpath(path, logical_base)
-    base = os.path.realpath(logical_base)
+    base = resolved_base if resolved_base is not None else os.path.realpath(logical_base)
     parts = relative.split(os.sep)
     if not parts or any(part in {"", ".", ".."} for part in parts):
         raise OSError("grep file is outside the search root")
@@ -2506,6 +2957,19 @@ def _python_grep_secure_reads_available() -> bool:
     return os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
 
 
+def _normalize_corpus_bytes(text: str) -> bytes | None:
+    """Normalize file text to match line-by-line newline/CR stripping."""
+    if not text:
+        return None
+    if text.endswith("\n"):
+        text = text[:-1]
+    if "\r" in text:
+        text = text.replace("\r\n", "\n")
+        if text.endswith("\r"):
+            text = text[:-1]
+    return text.encode("utf-8")
+
+
 def _read_python_grep_text(
     cache: _PythonGrepCache, path: str, deadline: float | None
 ) -> str | None:
@@ -2515,7 +2979,19 @@ def _read_python_grep_text(
         remaining = _PY_BACKEND_MAX_TOTAL_BYTES - cache.loaded_bytes
         if remaining <= 0:
             raise _PythonCorpusTooLarge("in-process grep corpus exceeds its byte cap")
-        data = _read_python_grep_bytes(cache.target, path, remaining, deadline)
+        logical_base = (
+            cache.target if os.path.isdir(cache.target) else os.path.dirname(cache.target)
+        )
+        if cache.resolved_base is None:
+            cache.resolved_base = os.path.realpath(logical_base)
+        data = _read_python_grep_bytes(
+            cache.target,
+            path,
+            remaining,
+            deadline,
+            logical_base=logical_base,
+            resolved_base=cache.resolved_base,
+        )
         cache.loaded_bytes += len(data)
     except OSError as exc:
         raise _GrepExecutionIncomplete(f"could not safely read {path}") from exc
@@ -2542,9 +3018,15 @@ def _python_grep_corpus(
 ) -> _PythonGrepCorpus:
     with cache.lock:
         corpus = cache.corpora.get(globs)
+        if corpus is not None:
+            return corpus
+        selected = _python_grep_files(cache.target, globs, deadline)
+        file_key = tuple(selected)
+        corpus = cache.corpora_by_files.get(file_key)
         if corpus is None:
-            corpus = _build_python_grep_corpus(cache, globs, deadline)
-            cache.corpora[globs] = corpus
+            corpus = _build_python_grep_corpus_for_files(cache, selected, deadline)
+            cache.corpora_by_files[file_key] = corpus
+        cache.corpora[globs] = corpus
         return corpus
 
 
@@ -2553,14 +3035,22 @@ def _build_python_grep_corpus(
     globs: tuple[str, ...],
     deadline: float | None,
 ) -> _PythonGrepCorpus:
+    selected = _python_grep_files(cache.target, globs, deadline)
+    return _build_python_grep_corpus_for_files(cache, selected, deadline)
+
+
+def _build_python_grep_corpus_for_files(
+    cache: _PythonGrepCache,
+    selected: Sequence[str],
+    deadline: float | None,
+) -> _PythonGrepCorpus:
     paths: list[str] = []
-    pieces: list[bytes] = []
-    line_starts: list[int] = []
-    line_paths: list[int] = []
-    line_numbers: list[int] = []
+    file_blobs: list[bytes] = []
+    file_starts: list[int] = []
+    file_ends: list[int] = []
     offset = 0
     non_utf8: list[bytes] = []
-    for path in _python_grep_files(cache.target, globs, deadline):
+    for path in selected:
         if _deadline_expired(deadline):
             raise _GrepDeadlineExceeded("deadline exceeded while building grep corpus")
         text = _read_python_grep_text(cache, path, deadline)
@@ -2568,72 +3058,181 @@ def _build_python_grep_corpus(
             if path in cache.non_utf8:
                 non_utf8.append(cache.non_utf8[path])
             continue
-        path_index = len(paths)
+        if path in cache.normalized_bytes:
+            norm = cache.normalized_bytes[path]
+        else:
+            norm = _normalize_corpus_bytes(text)
+            cache.normalized_bytes[path] = norm
+        if norm is None:
+            continue
+        end = offset + len(norm)
+        new_offset = end + 1
+        if (
+            cache.loaded_bytes + cache.materialized_bytes + new_offset
+            > _PY_BACKEND_MAX_TOTAL_BYTES
+        ):
+            raise _PythonCorpusTooLarge(
+                "in-process grep corpus exceeds its byte cap"
+            )
         paths.append(path)
-        lines = text.split("\n")
-        if lines and lines[-1] == "":
-            lines.pop()
-        for number, line in enumerate(lines, start=1):
-            if number % 1024 == 0 and _deadline_expired(deadline):
-                raise _GrepDeadlineExceeded(
-                    "deadline exceeded while building grep corpus"
-                )
-            encoded = line.removesuffix("\r").encode("utf-8")
-            line_starts.append(offset)
-            line_paths.append(path_index)
-            line_numbers.append(number)
-            pieces.append(encoded)
-            offset += len(encoded) + 1
-            if (
-                cache.loaded_bytes + cache.materialized_bytes + offset
-                > _PY_BACKEND_MAX_TOTAL_BYTES
-            ):
-                raise _PythonCorpusTooLarge(
-                    "in-process grep corpus exceeds its byte cap"
-                )
-    blob = b"\n".join(pieces)
+        file_blobs.append(norm)
+        file_starts.append(offset)
+        file_ends.append(end)
+        offset = new_offset
+    blob = b"\n".join(file_blobs)
     cache.materialized_bytes += offset
     return _PythonGrepCorpus(
         paths=paths,
         blob=blob,
-        line_starts=line_starts,
-        line_paths=line_paths,
-        line_numbers=line_numbers,
+        file_starts=file_starts,
+        file_ends=file_ends,
         non_utf8=non_utf8,
     )
 
 
-def _python_grep_candidate_lines(
-    corpus: _PythonGrepCorpus, anchor: str | None, deadline: float | None
-) -> Sequence[int]:
-    if anchor is None:
-        return range(len(corpus.line_starts))
-    hits = corpus.anchor_hits.get(anchor)
-    if hits is not None:
-        return hits
-    found: list[int] = []
-    # Computed outside the lock (pure function of immutable text); the
-    # last writer wins with an identical list.
+def _build_corpus_word_index(
+    cache: _PythonGrepCache,
+    corpus: _PythonGrepCorpus,
+    deadline: float | None,
+) -> dict[bytes, list[int]]:
+    inverted: dict[bytes, list[int]] = {}
+    file_words = cache.file_words
     blob = corpus.blob
-    needle = anchor.encode("utf-8")
+    file_starts = corpus.file_starts
+    file_ends = corpus.file_ends
+    findall = _ASCII_WORD_BYTES_RE.findall
+    for file_idx, path in enumerate(corpus.paths):
+        if file_idx % 256 == 0 and _deadline_expired(deadline):
+            raise _GrepDeadlineExceeded("deadline exceeded indexing grep corpus")
+        words = file_words.get(path)
+        if words is None:
+            words = frozenset(findall(blob, file_starts[file_idx], file_ends[file_idx]))
+            file_words[path] = words
+        for token in words:
+            inverted.setdefault(token, []).append(file_idx)
+    return inverted
+
+
+def _ensure_corpus_word_index(
+    cache: _PythonGrepCache,
+    corpus: _PythonGrepCorpus,
+    deadline: float | None,
+) -> dict[bytes, list[int]] | None:
+    if corpus.word_files is not None:
+        return corpus.word_files
+    if len(corpus.blob) < _PY_WORD_INDEX_MIN_BYTES:
+        return None
+    corpus.word_queries += 1
+    if corpus.word_queries < _PY_WORD_INDEX_THRESHOLD:
+        return None
+    with cache.lock:
+        if corpus.word_files is None:
+            corpus.word_files = _build_corpus_word_index(cache, corpus, deadline)
+        return corpus.word_files
+
+
+def _line_span_at(blob: bytes, fstart: int, fend: int, position: int) -> tuple[int, int]:
+    nl_before = blob.rfind(b"\n", fstart, position)
+    line_start = fstart if nl_before == -1 else nl_before + 1
+    nl_after = blob.find(b"\n", position, fend)
+    line_end = fend if nl_after == -1 else nl_after
+    return line_start, line_end
+
+
+def _iter_file_needle_lines(
+    corpus: _PythonGrepCorpus,
+    file_idx: int,
+    needle: bytes,
+    deadline: float | None,
+) -> Iterator[tuple[int, int, int]]:
+    blob = corpus.blob
+    fstart = corpus.file_starts[file_idx]
+    fend = corpus.file_ends[file_idx]
+    position = blob.find(needle, fstart, fend)
+    examined = 0
+    while position != -1:
+        if examined % 256 == 0 and _deadline_expired(deadline):
+            raise _GrepDeadlineExceeded("deadline exceeded while locating grep lines")
+        examined += 1
+        line_start, line_end = _line_span_at(blob, fstart, fend, position)
+        yield (file_idx, line_start, line_end)
+        if line_end >= fend:
+            break
+        position = blob.find(needle, line_end + 1, fend)
+
+
+def _iter_word_indexed_lines(
+    corpus: _PythonGrepCorpus,
+    file_indices: Sequence[int],
+    needle: bytes,
+    deadline: float | None,
+) -> Iterator[tuple[int, int, int]]:
+    for file_idx in file_indices:
+        yield from _iter_file_needle_lines(corpus, file_idx, needle, deadline)
+
+
+def _iter_anchor_lines(
+    corpus: _PythonGrepCorpus,
+    needle: bytes,
+    deadline: float | None,
+) -> Iterator[tuple[int, int, int]]:
+    blob = corpus.blob
+    file_starts = corpus.file_starts
+    file_ends = corpus.file_ends
     position = blob.find(needle)
     examined = 0
     while position != -1:
         if examined % 256 == 0 and _deadline_expired(deadline):
             raise _GrepDeadlineExceeded("deadline exceeded while locating grep lines")
         examined += 1
-        line_index = bisect_right(corpus.line_starts, position) - 1
-        if not found or found[-1] != line_index:
-            found.append(line_index)
-        # Continue after this line: one hit per line is enough.
-        next_start = (
-            corpus.line_starts[line_index + 1]
-            if line_index + 1 < len(corpus.line_starts)
-            else len(blob)
+        file_idx = bisect_right(file_starts, position) - 1
+        line_start, line_end = _line_span_at(
+            blob, file_starts[file_idx], file_ends[file_idx], position
         )
-        position = blob.find(needle, next_start)
-    corpus.anchor_hits[anchor] = found
-    return found
+        yield (file_idx, line_start, line_end)
+        position = blob.find(needle, line_end + 1)
+
+
+def _rarest_word_files(
+    word_index: dict[bytes, list[int]], words: Sequence[str]
+) -> tuple[bytes, list[int]] | None:
+    rarest_word = b""
+    rarest_files: list[int] | None = None
+    for word in words:
+        encoded = word.encode("ascii")
+        posting = word_index.get(encoded)
+        if not posting:
+            return None
+        if rarest_files is None or len(posting) < len(rarest_files):
+            rarest_files = posting
+            rarest_word = encoded
+    return None if rarest_files is None else (rarest_word, rarest_files)
+
+
+def _stream_python_grep_candidates(
+    cache: _PythonGrepCache,
+    corpus: _PythonGrepCorpus,
+    request: GrepRequest,
+    anchor: str | None,
+    deadline: float | None,
+) -> Iterable[tuple[int, int, int]]:
+    if (anchor is not None and "\n" in anchor) or not corpus.paths:
+        return ()
+    words = _required_words(request)
+    word_index = (
+        _ensure_corpus_word_index(cache, corpus, deadline) if words else None
+    )
+    if word_index is not None:
+        rarest = _rarest_word_files(word_index, words)
+        if rarest is None:
+            return ()
+        rarest_word, rarest_files = rarest
+        needle = anchor.encode("utf-8") if anchor is not None else rarest_word
+        return _iter_word_indexed_lines(corpus, rarest_files, needle, deadline)
+    if anchor is None:
+        return _AllCorpusLines(corpus)
+    hits = corpus.anchor_hits.get(anchor)
+    return hits if hits is not None else _iter_anchor_lines(corpus, anchor.encode("utf-8"), deadline)
 
 
 def _may_match_non_utf8(corpus: _PythonGrepCorpus, anchor: str | None) -> bool:
@@ -2646,35 +3245,28 @@ def _may_match_non_utf8(corpus: _PythonGrepCorpus, anchor: str | None) -> bool:
         return bool(corpus.non_utf8)
     found = corpus.non_utf8_hits.get(anchor)
     if found is None:
-        raw = anchor.encode("ascii")
+        raw = anchor.encode("utf-8")
         found = any(raw in data for data in corpus.non_utf8)
         corpus.non_utf8_hits[anchor] = found
     return found
 
 
-def _python_grep_line(corpus: _PythonGrepCorpus, line_index: int) -> str:
-    end = (
-        corpus.line_starts[line_index + 1] - 1
-        if line_index + 1 < len(corpus.line_starts)
-        else len(corpus.blob)
-    )
-    return corpus.blob[corpus.line_starts[line_index] : end].decode("utf-8")
-
-
-def _engine_sensitive_lines(corpus: _PythonGrepCorpus) -> frozenset[int]:
-    """Lines with a character ripgrep and Python may classify differently."""
-    if corpus.engine_sensitive_lines is None:
-        corpus.engine_sensitive_lines = frozenset(
-            bisect_right(corpus.line_starts, found.start()) - 1
-            for found in _ENGINE_SENSITIVE_BYTES.finditer(corpus.blob)
-        )
-    return corpus.engine_sensitive_lines
+def _engine_sensitive_line_starts(corpus: _PythonGrepCorpus) -> frozenset[int]:
+    """Byte offsets of line starts containing characters engines may classify differently."""
+    if corpus.engine_sensitive_line_starts is None:
+        blob = corpus.blob
+        starts: set[int] = set()
+        for found in _ENGINE_SENSITIVE_BYTES.finditer(blob):
+            nl = blob.rfind(b"\n", 0, found.start())
+            starts.add(0 if nl == -1 else nl + 1)
+        corpus.engine_sensitive_line_starts = frozenset(starts)
+    return corpus.engine_sensitive_line_starts
 
 
 def _python_grep_needs_exact_search(
     request: GrepRequest,
     corpus: _PythonGrepCorpus,
-    candidates: Sequence[int],
+    candidates: Iterable[tuple[int, int, int]],
 ) -> bool:
     """Case folding of other alphabets is the one difference not modelled."""
     if request.fixed_string:
@@ -2683,8 +3275,12 @@ def _python_grep_needs_exact_search(
         return True
     if not _UNICODE_CASE_INSENSITIVE_PATTERN.search(request.pattern):
         return False
-    sensitive_lines = _engine_sensitive_lines(corpus)
-    return any(line_index in sensitive_lines for line_index in candidates)
+    sensitive_starts = _engine_sensitive_line_starts(corpus)
+    if not sensitive_starts:
+        return False
+    return isinstance(candidates, _AllCorpusLines) or any(
+        line_start in sensitive_starts for _file_idx, line_start, _line_end in candidates
+    )
 
 
 def _as_ripgrep_reads(content: str) -> str:
@@ -2710,29 +3306,50 @@ def _ripgrep_equivalent(character: str) -> str:
     return "\u00e9" if rust_word else "\u00a7"
 
 
+def _next_corpus_line_number(
+    corpus: _PythonGrepCorpus,
+    file_idx: int,
+    line_start: int,
+    prev: tuple[int, int, int],
+) -> tuple[int, tuple[int, int, int]]:
+    prev_file, prev_start, prev_line_no = prev
+    if file_idx == prev_file:
+        line_no = prev_line_no + corpus.blob.count(b"\n", prev_start, line_start)
+    else:
+        line_no = corpus.blob.count(b"\n", corpus.file_starts[file_idx], line_start) + 1
+    return line_no, (file_idx, line_start, line_no)
+
+
 def _python_grep_evidence(
     request: GrepRequest,
     corpus: _PythonGrepCorpus,
-    candidates: Sequence[int],
+    candidates: Iterable[tuple[int, int, int]],
     deadline: float | None,
 ) -> tuple[str, ...]:
     if request.max_results <= 0:
         return ()
     regex = None if request.fixed_string else _python_regex(request.pattern)
     limit = max(request.max_results, _GREP_BATCH_RESULT_FLOOR)
-    sensitive_lines = _engine_sensitive_lines(corpus)
+    sensitive_starts = (
+        _engine_sensitive_line_starts(corpus) if regex is not None else frozenset()
+    )
+    blob = corpus.blob
+    paths = corpus.paths
+    prev = (-1, 0, 0)
     found: list[str] = []
-    for index, line_index in enumerate(candidates):
+    for index, (file_idx, line_start, line_end) in enumerate(candidates):
         if index % 256 == 0 and _deadline_expired(deadline):
             raise _GrepDeadlineExceeded("deadline exceeded while classifying grep")
-        content = _python_grep_line(corpus, line_index)
-        searched = content
-        if line_index in sensitive_lines and regex is not None:
-            searched = _as_ripgrep_reads(content)
+        content = blob[line_start:line_end].decode("utf-8")
+        searched = (
+            _as_ripgrep_reads(content)
+            if line_start in sensitive_starts
+            else content
+        )
         if not _request_matches_line(request, regex, searched):
             continue
-        path = corpus.paths[corpus.line_paths[line_index]]
-        found.append(_GrepEvidence(path, corpus.line_numbers[line_index], content))
+        line_no, prev = _next_corpus_line_number(corpus, file_idx, line_start, prev)
+        found.append(_GrepEvidence(paths[file_idx], line_no, content))
         if len(found) >= limit:
             break
     return tuple(found)
@@ -2767,7 +3384,9 @@ def _run_python_grep_batch(
             if _may_match_non_utf8(corpus, anchor):
                 direct.append(request)
                 continue
-            candidates = _python_grep_candidate_lines(corpus, anchor, deadline)
+            candidates = _stream_python_grep_candidates(
+                cache, corpus, request, anchor, deadline
+            )
             if _python_grep_needs_exact_search(request, corpus, candidates):
                 direct.append(request)
                 continue
