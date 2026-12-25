@@ -379,13 +379,23 @@
       "expect": {
         "absent": {
           "unused_variables": [
-            "comments"
+            "comments",
+            "item_type",
+            "latest",
+            "first",
+            "child",
+            "CommentSerializer"
           ]
         },
         "present": {
           "unused_variables": [
             "leftover_limit",
-            "pinned"
+            "pinned",
+            "sentinel",
+            "fallback",
+            "options",
+            "extra",
+            "unused_comments"
           ]
         }
       }

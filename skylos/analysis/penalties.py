@@ -39,6 +39,7 @@ from skylos.analysis.known_patterns import (
     DRF_VIEWSET_BASES,
     DRF_SERIALIZER_METHODS,
     DRF_SERIALIZER_BASES,
+    DRF_FIELD_CLASSES,
     DRF_PERMISSION_METHODS,
     DRF_PERMISSION_BASES,
     DOCUTILS_DIRECTIVE_ATTRS,
@@ -64,6 +65,7 @@ from skylos.analysis.known_patterns import (
 )
 from skylos.analysis.ast_cache import run_memo
 from skylos.analysis.documented_conventions import documented_convention_reason
+from skylos.analysis.drf_fields import enclosing_module, serializer_attribute_reason
 from skylos.analysis.external_bases import (
     external_bases_statically_closed,
     external_member_owner,
@@ -1220,99 +1222,13 @@ def _drf_validation_field_is_declared(def_obj, graph, owner):
             root = reference.split(".", 1)[0]
             if root in bound_names(node.body[: node.body.index(statement)]).counts:
                 return False
-            module = _enclosing_module(graph, candidate)
+            module = enclosing_module(graph, candidate)
             binding = graph.defs.get(f"{module}.{root}")
             if binding is not None and binding.type != "import":
                 return False
             provider = graph.resolve_reference(candidate.filename, reference)
-            return provider.startswith(_DRF_FIELD_MODULES) and provider.rsplit(
-                ".", 1
-            )[-1].endswith("Field")
+            return provider in DRF_FIELD_CLASSES and provider.endswith("Field")
     return False
-
-
-def _enclosing_module(graph, class_def):
-    module = class_def.name.rsplit(".", 1)[0]
-    while getattr(graph.defs.get(module), "type", None) == "class":
-        module = module.rsplit(".", 1)[0]
-    return module
-
-
-_DRF_FIELD_MODULES = (
-    "rest_framework.serializers.",
-    "rest_framework.fields.",
-    "rest_framework.relations.",
-)
-
-
-def _is_drf_field_class_name(qname):
-    """Serializers are fields too: DRF collects either kind as a declared field."""
-    return qname.startswith(_DRF_FIELD_MODULES) and qname.endswith(
-        ("Field", "Serializer")
-    )
-
-
-def _constructs_drf_field(graph, owner, reference):
-    """Whether ``reference(...)``, written in ``owner``'s body, builds a DRF field."""
-    module = _enclosing_module(graph, owner)
-    root = reference.split(".", 1)[0]
-    for scope in (owner.name, module):
-        binding = graph.defs.get(f"{scope}.{root}")
-        if binding is not None and binding.type == "class":
-            qname = f"{scope}.{reference}"
-            break
-    else:
-        imported = graph.import_target(owner.filename, root)
-        if imported is None:
-            qname = f"{module}.{reference}"
-        elif reference.startswith(f"{imported}."):
-            # ``import pkg.mod`` already spells the full name at the call.
-            qname = reference
-        else:
-            qname = graph.resolve_reference(owner.filename, reference)
-    target = graph.defs.get(qname)
-    if target is None or target.type != "class":
-        resolved = graph._project_class(qname)
-        if resolved is None:
-            return False
-        kind, target = resolved
-        if kind == "external":
-            return _is_drf_field_class_name(target)
-    _, external = graph.ancestry(target)
-    return any(_is_drf_field_class_name(base) for base in external)
-
-
-def _check_drf_inherited_field(def_obj, analyzer):
-    """``history = ReviewSerializer(many=True)`` on a serializer that reaches its
-    DRF base through project classes. DRF's metaclass collects the attribute, so
-    it is read without any reference in the project."""
-    if def_obj.type != "variable" or not _is_python_file(def_obj.filename):
-        return None
-    graph = project_class_graph(analyzer)
-    owner = graph.owner_class(def_obj)
-    node = getattr(owner, "node", None)
-    if not isinstance(node, ast.ClassDef):
-        return None
-    _, external = graph.ancestry(owner)
-    if not any(
-        qname.startswith("rest_framework.")
-        and qname.rsplit(".", 1)[-1] in DRF_SERIALIZER_BASES
-        for qname in external
-    ):
-        return None
-    for statement in reversed(node.body):
-        if def_obj.simple_name not in bound_names([statement]).counts:
-            continue
-        value = getattr(statement, "value", None)
-        if (
-            isinstance(statement, (ast.Assign, ast.AnnAssign))
-            and isinstance(value, ast.Call)
-            and isinstance(value.func, (ast.Name, ast.Attribute))
-            and _constructs_drf_field(graph, owner, ast.unparse(value.func))
-        ):
-            return _suppress(def_obj, "DRF serializer field")
-        return None
-    return None
 
 
 def _drf_dispatch_hook_reason(def_obj, analyzer):
@@ -1923,6 +1839,14 @@ def _is_cross_file_enum_owner(def_obj, analyzer) -> bool:
     return bool(graph.ancestor_base_names(owner) & _ENUM_BASE_NAMES)
 
 
+def _declarative_field_reason(def_obj, analyzer, framework):
+    if def_obj.type != "variable":
+        return None
+    declarative = def_obj.name in getattr(framework, "orm_declarative_fields", ())
+    fallback = "ORM declarative field" if declarative else None
+    return serializer_attribute_reason(def_obj, analyzer, fallback)
+
+
 def _check_data_model_fields(def_obj, analyzer, framework):
     simple_name = def_obj.simple_name
     _is_ts = _is_ts_js_file(def_obj.filename)
@@ -1980,10 +1904,9 @@ def _check_data_model_fields(def_obj, analyzer, framework):
         if def_obj.name in framework.dataclass_fields:
             return _suppress(def_obj)
 
-    if def_obj.type == "variable" and def_obj.name in getattr(
-        framework, "orm_declarative_fields", ()
-    ):
-        return _suppress(def_obj, "ORM declarative field")
+    field_reason = _declarative_field_reason(def_obj, analyzer, framework)
+    if field_reason:
+        return _suppress(def_obj, field_reason)
 
     if def_obj.type == "variable" and "." in def_obj.name:
         prefix = def_obj.name.rsplit(".", 1)[0]
@@ -2311,9 +2234,6 @@ def apply_penalties(
         return
 
     if _check_drf_inherited_hooks(def_obj, analyzer) is True:
-        return
-
-    if _check_drf_inherited_field(def_obj, analyzer) is True:
         return
 
     if _check_traitlets_hooks(def_obj, analyzer) is True:
