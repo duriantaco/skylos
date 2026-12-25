@@ -18,7 +18,11 @@ from skylos.rules.danger._tito_guards import SAFE_BUILTINS
 from skylos.rules.danger.builtin_bindings import builtin_references
 from skylos.rules.danger.danger_cmd.cmd_flow import shell_data_calls
 from skylos.rules.danger.import_proof import provider_binding_is_stable
-from skylos.rules.danger.module_namespace import module_name_for, module_rebinding
+from skylos.rules.danger.module_namespace import (
+    _tree_facts as _module_tree_facts,
+    module_name_for,
+    module_rebinding,
+)
 from skylos.rules.danger.untrusted_sources import UntrustedSourceIndex
 
 _BUILTINS = SAFE_BUILTINS | {"str", "repr", "bytes", "open", "frozenset"}
@@ -65,6 +69,8 @@ class PythonGuardBindings:
         self.tables = LiteralTables(tree)
         self.sources = UntrustedSourceIndex(tree)
         self.provider_cache = {}
+        self._locals_cache = {}
+        self._resolve_cache = {}
 
     @cached_property
     def builtin_loads(self):
@@ -80,12 +86,7 @@ class PythonGuardBindings:
 
     @cached_property
     def declared_globals(self):
-        return frozenset(
-            name
-            for node in ast.walk(self.tree)
-            if isinstance(node, ast.Global)
-            for name in node.names
-        )
+        return _module_tree_facts(self.tree).global_names
 
     @cached_property
     def shell_data_calls(self):
@@ -95,23 +96,41 @@ class PythonGuardBindings:
         return imports_in_scope(self.module_imports, func, self.tables)
 
     def locals_for(self, func):
-        return _module_bindings(func)
+        key = id(func)
+        cached = self._locals_cache.get(key)
+        if cached is None:
+            cached = _module_bindings(func)
+            self._locals_cache[key] = cached
+        return cached
 
-    def resolve(self, func, node, local_modules=(), *, candidates=None):
+    def _resolve_raw(self, func, node, local_modules):
         if isinstance(node, ast.Name) and id(node) in self.builtin_loads:
-            return node.id if candidates is None or node.id in candidates else ""
+            return node.id, ""
         name = dotted_name(node)
         provider = self.sources.resolved_import(func, name) if name else None
         root = provider.split(".", 1)[0] if provider else ""
         if root not in _NATIVE_ROOTS or root in local_modules:
-            return ""
+            return "", ""
         resolved = provider
         if root == "builtins":
             resolved = provider.partition(".")[2]
             if resolved not in _BUILTINS:
-                return ""
+                return "", ""
+        return resolved, provider
+
+    def resolve(self, func, node, local_modules=(), *, candidates=None):
+        cache_key = (id(func), id(node), local_modules)
+        entry = self._resolve_cache.get(cache_key)
+        if entry is None:
+            entry = self._resolve_raw(func, node, local_modules)
+            self._resolve_cache[cache_key] = entry
+        resolved, provider = entry
+        if not resolved:
+            return ""
         if candidates is not None and resolved not in candidates:
             return ""
+        if not provider:
+            return resolved
         if provider not in self.provider_cache:
             self.provider_cache[provider] = provider_binding_is_stable(
                 provider, self.tree, self.path, self.project_root
