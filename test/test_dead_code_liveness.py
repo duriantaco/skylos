@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 import textwrap
 
+import pytest
+
 from skylos.analyzer import analyze
 from skylos.deadcode import liveness
 from skylos.deadcode.plugin_registry import find_literal_plugin_registry_targets
@@ -853,3 +855,51 @@ def test_protocol_override_parameters_are_part_of_the_hook_signature(tmp_path):
     assert "record" not in {
         name.rsplit(".", 1)[-1] for name in _unused_names(result, "unused_parameters")
     }
+
+
+@pytest.mark.parametrize(
+    ("docs", "expected"),
+    [
+        (":meth:`foo_bar`", {("Widget", "foo_bar")}),
+        (":meth:`Widget.foo_bar`", {("Widget", "foo_bar")}),
+        (":meth:`~package.Widget.foo_bar()`", {("Widget", "foo_bar")}),
+        (":meth:`!Widget.foo_bar`", {("Widget", "foo_bar")}),
+        (":meth:`use bar <~package.Widget.foo_bar()>`", {("Widget", "foo_bar")}),
+        (":meth:`use bar <~package.Widget.bar>`", {("Widget", "bar")}),
+        (":meth:`.bar()`", {("Widget", "bar")}),
+        (":meth:`prose mentioning bar`", set()),
+        (":meth:`Widget..bar`", set()),
+    ],
+)
+def test_sphinx_meth_role_requires_exact_method_segment(docs, expected):
+    candidates = {("Widget", "foo_bar"), ("Widget", "bar")}
+
+    assert liveness._documented_method_keys(docs, candidates) == expected
+
+
+def test_sphinx_meth_role_suffix_does_not_rescue_dead_sibling_method(tmp_path):
+    _write(
+        tmp_path / "README.rst",
+        """
+        Use :meth:`~pkg.Service.foo_bar()` to format payloads.
+        """,
+    )
+    _write(
+        tmp_path / "service.py",
+        """
+        class Service:
+            def foo_bar(self):
+                return 1
+
+            def bar(self):
+                return 2
+
+        Service()
+        """,
+    )
+
+    result = json.loads(analyze(str(tmp_path), conf=60, grep_verify=False))
+    unused = _unused_names(result, "unused_functions")
+
+    assert "service.Service.bar" in unused
+    assert "service.Service.foo_bar" not in unused
