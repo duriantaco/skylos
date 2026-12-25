@@ -163,6 +163,8 @@ skylos done --base main
 - code that special-cases tests to fake a pass
 - code left without callers (advisory)
 
+To run this check alone on every pull request, use the [Skylos Done action](https://github.com/duriantaco/skylos-done).
+
 Settings are read from `main` so a branch cannot weaken its own check. pytest runs automatically; other runners need one line in `pyproject.toml` or `skylos.toml`:
 
 ```toml
