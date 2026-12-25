@@ -4662,15 +4662,22 @@ class Skylos:
                 forward_edges[imp_key].add(orig_key)
         return forward_edges
 
-    def _is_python_cycle_root(self, defn, accounted: int, dynamic_mods) -> bool:
+    def _is_python_cycle_root(
+        self, defn, accounted: int, dynamic_mods, *, threshold: int = 60
+    ) -> bool:
         has_active_decorator = bool(
             getattr(defn, "decorators", None)
             and not getattr(defn, "_registration_decorator_inactive", False)
+        )
+        is_suppressed_caller = (
+            defn.type in ("function", "method", "class", "type")
+            and getattr(defn, "confidence", 0) < threshold
         )
         if (
             _is_protected_transitive_def(defn)
             or _has_explicit_liveness_evidence(defn)
             or has_active_decorator
+            or is_suppressed_caller
             or defn.name.split(".", 1)[0] in dynamic_mods
         ):
             return True
@@ -4678,10 +4685,16 @@ class Skylos:
             return True
         return defn.references > 0 and not _is_killable_transitive_def(defn, self.defs)
 
-    def _gated_method_owner(self, key: str, defn, owner_class_key_for) -> str | None:
+    def _gated_method_owner(
+        self, key: str, defn, owner_class_key_for, *, threshold: int = 60
+    ) -> str | None:
         if defn.type != "method":
             return None
-        if _is_protected_transitive_def(defn) or _has_explicit_liveness_evidence(defn):
+        if (
+            _is_protected_transitive_def(defn)
+            or _has_explicit_liveness_evidence(defn)
+            or getattr(defn, "confidence", 0) < threshold
+        ):
             return None
         return owner_class_key_for(defn.name, key)
 
@@ -4693,15 +4706,24 @@ class Skylos:
         dynamic_mods,
         owner_class_key_for,
         protected_classes: set[str],
+        *,
+        threshold: int = 60,
     ) -> tuple[bool, str | None]:
         if key in protected_classes:
             return True, None
         if not _is_python_source_file(defn.filename):
             return (defn.references > 0 or _is_protected_transitive_def(defn)), None
-        owner_key = self._gated_method_owner(key, defn, owner_class_key_for)
+        owner_key = self._gated_method_owner(
+            key, defn, owner_class_key_for, threshold=threshold
+        )
         if owner_key is not None:
             return False, owner_key
-        return self._is_python_cycle_root(defn, accounted, dynamic_mods), None
+        return (
+            self._is_python_cycle_root(
+                defn, accounted, dynamic_mods, threshold=threshold
+            ),
+            None,
+        )
 
     def _collect_python_cycle_roots(
         self,
@@ -4709,6 +4731,8 @@ class Skylos:
         accounted_totals: dict[str, int],
         owner_class_key_for,
         protected_classes: set[str],
+        *,
+        threshold: int = 60,
     ) -> tuple[set[str], dict[str, set[str]]]:
         dynamic_mods = getattr(self, "dynamic", ()) or ()
         live_roots: set[str] = set()
@@ -4723,6 +4747,7 @@ class Skylos:
                 dynamic_mods,
                 owner_class_key_for,
                 protected_classes,
+                threshold=threshold,
             )
             if owner_key is not None:
                 gated_by_class[owner_key].add(key)
@@ -4771,12 +4796,18 @@ class Skylos:
         protected_classes: set[str],
         key_for_caller,
         import_to_original: dict[str, str],
+        *,
+        threshold: int = 60,
     ) -> bool:
         forward_edges = self._build_cycle_forward_edges(
             caller_ref_counts, key_for_caller, import_to_original
         )
         live_roots, gated_by_class = self._collect_python_cycle_roots(
-            dead_set, accounted_totals, owner_class_key_for, protected_classes
+            dead_set,
+            accounted_totals,
+            owner_class_key_for,
+            protected_classes,
+            threshold=threshold,
         )
         reached = self._walk_cycle_reachability(
             live_roots, dead_set, forward_edges, gated_by_class
@@ -4869,7 +4900,7 @@ class Skylos:
         return killed, forced_dead
 
     def _seed_forced_dead_sets(
-        self, analysis_errors
+        self, analysis_errors, *, threshold: int = 60
     ) -> tuple[dict[str, int], set[str], set[str]]:
         killed, forced_dead = self._collect_rust_and_go_forced_dead(analysis_errors)
         dead_set = set(forced_dead)
@@ -4881,6 +4912,10 @@ class Skylos:
                 key not in forced_dead
                 and defn.references == 0
                 and _is_killable_transitive_def(defn, self.defs)
+                and not (
+                    defn.type in ("function", "method", "class", "type")
+                    and getattr(defn, "confidence", 0) < threshold
+                )
             ):
                 dead_set.add(key)
                 if defn.type in ("class", "type"):
@@ -4920,7 +4955,9 @@ class Skylos:
             getattr(self, "_refs_through_import", None) or {},
             getattr(self, "_refs_from_file", None) or {},
         )
-        killed, dead_set, dead_classes = self._seed_forced_dead_sets(analysis_errors)
+        killed, dead_set, dead_classes = self._seed_forced_dead_sets(
+            analysis_errors, threshold=threshold
+        )
         protected_defs = self._classes_with_live_members(
             owner_class_for
         ) | self._defs_with_unresolved_callers(key_for_caller)
@@ -4948,7 +4985,7 @@ class Skylos:
                 key_for_caller,
                 import_to_original,
             )
-            if self._kill_closed_world_python_cycles(*cycle_args):
+            if self._kill_closed_world_python_cycles(*cycle_args, threshold=threshold):
                 iterations += self._peel_acyclic_dead(*peel_args)
 
         if self._import_chains is not None:

@@ -499,9 +499,11 @@ class PythonReachabilityReport:
                 "__"
             ) and definition.simple_name.endswith("__")
         callback = any(name.startswith("dead_code_liveness:") for name in markers)
+        suppressed = getattr(definition, "confidence", 100) <= 0
         return (
             external
             or callback
+            or suppressed
             or key in self.index.uncertain_nested_keys
             or self._unaccounted_reference(key, definition)
         )
