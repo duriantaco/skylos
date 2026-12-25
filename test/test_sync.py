@@ -1363,3 +1363,14 @@ def test_whoami_shows_the_workspace_plan_name(monkeypatch, capsys):
 
     assert "Plan:     Workspace" in out
     assert "Plan:     pro" not in out
+
+
+def test_write_text_no_symlink_without_fchmod(monkeypatch, tmp_path):
+    # os.fchmod is Unix-only. Windows used to raise AttributeError after
+    # writing the file, so `skylos sync setup` and `skylos upgrade` crashed.
+    from skylos.cloud import sync_setup
+
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    target = tmp_path / "pre-push"
+    sync_setup._write_text_no_symlink(target, "#!/bin/bash\n", allowed_dir=tmp_path)
+    assert target.read_text(encoding="utf-8") == "#!/bin/bash\n"

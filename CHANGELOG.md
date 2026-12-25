@@ -10,6 +10,7 @@
 
 ### Bug Fixes
 
+* **cloud:** keep `skylos sync setup` and `skylos upgrade` from crashing on Windows while writing the pre-push hook or workflow, where `os.fchmod` is not available.
 * **init:** `skylos init` preserves line endings and a leading UTF-8 byte-order mark in `pyproject.toml`. It appends new settings without rewriting the file. Resetting handles arrays of tables and leaves other tools’ settings intact.
 * **whitelist:** Preserve existing line endings and a leading UTF-8 byte-order mark when adding entries to `pyproject.toml`. Skylos now reads local TOML settings with that mark, so `skylos whitelist --show` lists the saved entries.
 * **cleanup:** Preserve a leading UTF-8 byte-order mark in Python previews and edits. Cleanup now builds anchors and context, checks changed lines and rescans these files. It refuses edits that would introduce a conflicting encoding declaration.

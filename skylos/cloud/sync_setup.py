@@ -247,7 +247,8 @@ def _write_text_no_symlink(
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             fd = None
             handle.write(content)
-            os.fchmod(handle.fileno(), mode)
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), mode)
     finally:
         if fd is not None:
             os.close(fd)
