@@ -129,3 +129,115 @@ def analysis_error_payload(
                 "If it accepts the file, report the syntax Skylos could not parse."
             )
     return payload
+
+
+_NON_PYTHON_ENGINE_LANGUAGES = frozenset(
+    {
+        "c",
+        "cpp",
+        "csharp",
+        "dart",
+        "go",
+        "java",
+        "javascript",
+        "kotlin",
+        "php",
+        "ruby",
+        "rust",
+        "shell",
+        "sql",
+        "swift",
+        "typescript",
+    }
+)
+_NON_PYTHON_PER_FILE_PARSE_KINDS = frozenset(
+    {
+        "cpp_parse_error",
+        "parser_unavailable",
+        "processing_error",
+        "quality_scan_error",
+        "security_scan_error",
+        "source_complexity",
+        "syntax_error",
+        "worker_crash",
+        "worker_error",
+        "worker_timeout",
+    }
+)
+_PYTHON_DATA_FILE_SUFFIXES = frozenset(
+    {
+        ".cfg",
+        ".cjs",
+        ".conf",
+        ".csv",
+        ".htm",
+        ".html",
+        ".ini",
+        ".j2",
+        ".jinja",
+        ".jinja2",
+        ".js",
+        ".json",
+        ".json5",
+        ".jsonc",
+        ".jsx",
+        ".mjs",
+        ".svelte",
+        ".toml",
+        ".ts",
+        ".tsx",
+        ".vue",
+        ".xml",
+        ".yaml",
+        ".yml",
+    }
+)
+
+
+def _non_python_error_suffix(
+    error: Mapping[str, Any],
+    non_python_source_suffixes: frozenset[str],
+) -> str | None:
+    file_value = error.get("file")
+    if not isinstance(file_value, (str, Path)):
+        return None
+    text = str(file_value).strip()
+    if not text:
+        return None
+    suffix = Path(text).suffix.lower()
+    return suffix if suffix in non_python_source_suffixes else None
+
+
+def _error_blocks_python_closed_world(
+    error: object,
+    non_python_source_suffixes: frozenset[str],
+) -> bool:
+    if not isinstance(error, Mapping):
+        return True
+    kind = str(error.get("kind") or "").strip().lower()
+    if kind == "language_engine_unavailable":
+        language = str(error.get("language") or "").strip().lower()
+        return language not in _NON_PYTHON_ENGINE_LANGUAGES
+    suffix = _non_python_error_suffix(error, non_python_source_suffixes)
+    if suffix is None:
+        return True
+    if kind in _NON_PYTHON_PER_FILE_PARSE_KINDS:
+        return False
+    return not (kind == "source_read_error" and suffix not in _PYTHON_DATA_FILE_SUFFIXES)
+
+
+def python_blocking_analysis_errors(
+    errors: object,
+    *,
+    non_python_source_suffixes: frozenset[str],
+) -> list[Any]:
+    """Return errors that can compromise closed-world Python dead-code proofs."""
+    if not errors:
+        return []
+    if not isinstance(errors, (list, tuple)):
+        return [errors]
+    return [
+        error
+        for error in errors
+        if _error_blocks_python_closed_world(error, non_python_source_suffixes)
+    ]

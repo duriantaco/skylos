@@ -104,6 +104,7 @@ from skylos.analysis.errors import analysis_error_payload as _analysis_error_pay
 from skylos.analysis.errors import (
     collect_check_diagnostics,
     dedupe_source_analysis_errors,
+    python_blocking_analysis_errors as _filter_python_blocking_analysis_errors,
 )
 from skylos.analysis.finding_filter import (
     finding_is_inline_ignored as _finding_is_inline_ignored,
@@ -859,6 +860,18 @@ ANALYZED_SOURCE_SUFFIXES = frozenset(
         ".sql",
     }
 )
+_NON_PYTHON_SOURCE_SUFFIXES = frozenset(
+    ANALYZED_SOURCE_SUFFIXES - set(PYTHON_SIGNATURE_SUFFIXES)
+)
+
+
+def _python_blocking_analysis_errors(analysis_errors):
+    return _filter_python_blocking_analysis_errors(
+        analysis_errors,
+        non_python_source_suffixes=_NON_PYTHON_SOURCE_SUFFIXES,
+    )
+
+
 _PYTHON_SOURCE_ROOT_NAMES = {"src", "lib", "python"}
 _REFERENCE_LANGUAGE_FAMILIES = {
     **dict.fromkeys(PYTHON_SIGNATURE_SUFFIXES, "python"),
@@ -4606,7 +4619,7 @@ class Skylos:
         """Only a complete scan shows every reader of an import."""
         if (
             not files
-            or analysis_errors
+            or _python_blocking_analysis_errors(analysis_errors)
             or getattr(getattr(self, "_generated_file_scope", None), "excluded", False)
             or not self._has_complete_python_reachability_scope()
         ):
@@ -4936,7 +4949,10 @@ class Skylos:
             protected_defs,
         )
         iterations = self._peel_acyclic_dead(*peel_args)
-        if not analysis_errors and self._has_complete_python_reachability_scope():
+        if (
+            not _python_blocking_analysis_errors(analysis_errors)
+            and self._has_complete_python_reachability_scope()
+        ):
             cycle_args = (
                 dead_set,
                 dead_classes,
@@ -5353,7 +5369,7 @@ class Skylos:
         self, files, analysis_errors, *, module_names=None
     ):
         self.__dict__.pop("_python_reachability_report", None)
-        if analysis_errors:
+        if _python_blocking_analysis_errors(analysis_errors):
             return
         try:
             if not self._has_complete_python_reachability_scope():
@@ -8610,22 +8626,24 @@ class Skylos:
 
             from skylos.deadcode.fastapi_evidence import reconcile_fastapi_evidence
 
+            python_closed_world = (
+                not _python_blocking_analysis_errors(analysis_errors)
+                and self._has_complete_python_reachability_scope()
+            )
             self._fastapi_liveness_report = reconcile_fastapi_evidence(
                 self.defs,
                 file_contexts,
                 self.refs,
                 files,
                 root,
-                closed_world=(
-                    not analysis_errors and self._has_complete_python_reachability_scope()
-                ),
+                closed_world=python_closed_world,
             )
 
             from skylos.deadcode.web_framework_liveness import (
                 reconcile_flask_blueprint_decorators,
             )
 
-            if not analysis_errors and self._has_complete_python_reachability_scope():
+            if python_closed_world:
                 reconcile_flask_blueprint_decorators(
                     self.defs, file_contexts, self.refs, files, root
                 )
@@ -8750,7 +8768,10 @@ class Skylos:
             from skylos.deadcode.folder_role_bindings import imported_example_modules
             from skylos.deadcode.python_rebindings import split_repeated_bindings
 
-            if not analysis_errors and self._has_complete_python_reachability_scope():
+            if (
+                not _python_blocking_analysis_errors(analysis_errors)
+                and self._has_complete_python_reachability_scope()
+            ):
                 self._imported_example_modules = imported_example_modules(
                     self.defs, module_by_file, self._project_root
                 )
@@ -10671,7 +10692,7 @@ class Skylos:
             py_unused_attrs = find_unused_private_attributes(
                 files,
                 project_root,
-                analysis_errors,
+                _python_blocking_analysis_errors(analysis_errors),
                 receivers.subclassed_class_sites(),
             )
             if py_unused_attrs:
