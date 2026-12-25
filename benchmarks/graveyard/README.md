@@ -67,6 +67,9 @@ as wrong, so it is 59. Test 7 is not used, and test 8 took 30 new projects. Afte
 can only remove stones were added: comments inside the code, more words, shell and config files, `fire.Fire`
 and `__dict__`. 47 of the 48 stones that were read still get one.
 
+Later we ran it on 16 well known projects, not as a test. All 4 stones in structlog were wrong. They were
+checks for the type checker in a folder called `typing_tests`. Folders like that get no stone now.
+
 "Right" means that nothing in the repository uses it, no tool calls it by name, and nothing next to it says that it is kept
 for people outside. It does **not** mean that nobody uses it. 26 of the 46 right ones in test 8 are public functions, methods
 or classes with a docstring, and 18 of those are in projects that people install, so somebody outside could be calling them.

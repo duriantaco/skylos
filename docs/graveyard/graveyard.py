@@ -46,6 +46,7 @@ CODE = (
     "html j2 jinja jinja2 toml cfg ini yml yaml sh bash ps1 bat mk mts cts"
 ).split()
 TEST = re.compile(r"(^|/)(tests?|testing|__tests__|spec)/|(^|/)(test_[^/]*|conftest)\.py$|_test\.\w+$|\.(test|spec)\.\w+$")
+TESTLIKE = re.compile(r"(^|/)[\w-]+[_-]tests?/", re.I)  # typing_tests/, integration-tests/
 SAMPLES = r"examples?|samples?|snippets?|demos?|fixtures?|testdata|evals?"
 THIRD = r"_?vendor(ed)?|third[_-]?party|3rdparty|node_modules|site-packages"
 VENDORED = re.compile(rf"(^|/)({THIRD})/", re.I)
@@ -118,7 +119,7 @@ def scan(root, folder="."):
         for item in found.get(kind) or []:
             path = os.path.relpath(os.path.realpath(os.path.join(root, item["file"])), root)
             name = (item.get("simple_name") or item["name"]).split(".")[-1]
-            if path.startswith("..") or any(rx.search(path) for rx in (TEST, VENDORED, SAMPLE)) or not re.fullmatch(r"\w+", name):
+            if path.startswith("..") or any(rx.search(path) for rx in (TEST, TESTLIKE, VENDORED, SAMPLE)) or not re.fullmatch(r"\w+", name):
                 continue
             out.append({"name": name, "path": path, "line": item["line"], "kind": item.get("type", "function")})
     return out

@@ -439,3 +439,15 @@ def test_a_command_in_the_git_settings_is_not_run(repo):
     repo.git("config", "core.fsmonitor", str(hook))
     graveyard.count_now(repo.root, [{"name": "old"}])
     assert not (repo.root / "ran").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stand-in for Skylos is a shell script")
+def test_no_stone_for_code_in_a_folder_of_tests(repo, monkeypatch, tmp_path):
+    folders = ["typing_tests", "integration-tests", "contests"]
+    repo.commit("2024-01-01", "start", app_py=DEF)
+    found = [{"file": f"{n}/api.py", "name": "old", "line": 1, "type": "function"} for n in folders]
+    stand_in = tmp_path / "skylos"
+    stand_in.write_text("#!/bin/sh\ncat <<'END'\n" + json.dumps({"unused_functions": found}) + "\nEND\n")
+    stand_in.chmod(0o755)
+    monkeypatch.setattr(graveyard.sys, "executable", str(tmp_path / "python"))
+    assert [x["path"] for x in graveyard.scan(str(repo.root))] == ["contests/api.py"]
