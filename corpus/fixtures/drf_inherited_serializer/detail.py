@@ -21,6 +21,36 @@ class TicketPreview(TicketSerializer):
     options = CommentSerializer(read_only=True)
 
 
+SerializerBase = serializers.Serializer
+
+
+class AuthorField(SerializerBase):
+    name = serializers.CharField()
+
+
+class DisplayField:
+    pass
+
+
+class DisplayMixin:
+    def get_fields(self):
+        fields = super().get_fields()
+        for name, marker in vars(type(self)).items():
+            if isinstance(marker, DisplayField):
+                fields[name] = serializers.CharField(read_only=True)
+        return fields
+
+
+class TicketExport(DisplayMixin, TicketSerializer):
+    author = AuthorField()
+    caption = DisplayField()
+
+
+class TicketFlags(serializers.Serializer):
+    PUBLISHED = serializers.BooleanField()
+    UNUSED_LIMIT = 10
+
+
 class Summary(serializers.BaseSerializer):
     def to_representation(self, instance):
         return instance["title"]
@@ -46,6 +76,8 @@ class TicketDigest:
 print(
     TicketDetailSerializer().data,
     TicketPreview,
+    TicketExport().data,
+    TicketFlags().data,
     TicketSummary,
     TicketBatch,
     TicketDigest,

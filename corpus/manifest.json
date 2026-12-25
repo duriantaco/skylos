@@ -383,6 +383,9 @@
             "item_type",
             "latest",
             "first",
+            "author",
+            "caption",
+            "PUBLISHED",
             "child",
             "CommentSerializer"
           ]
@@ -390,6 +393,7 @@
         "present": {
           "unused_variables": [
             "leftover_limit",
+            "UNUSED_LIMIT",
             "pinned",
             "sentinel",
             "fallback",

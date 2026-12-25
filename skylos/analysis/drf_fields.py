@@ -26,18 +26,19 @@ def enclosing_module(graph, class_def):
 
 
 def _field_type(graph, qname: str | None) -> bool | None:
-    """Unknown dependencies retain the scanner's existing field heuristics."""
+    """Only rule out field use for constructors with a known external contract."""
     resolved = graph._project_class(qname) if qname else None
     if resolved is None:
         return None
     kind, target = resolved
-    if kind == "external":
-        bases = [target]
-    else:
+    if kind == "project":
         _, bases = graph.ancestry(target)
-    if DRF_FIELD_CLASSES.intersection(bases):
+        # Bases may be unresolved, and mixins can collect their own field markers.
+        # A missing DRF ancestor cannot invalidate independent field evidence.
+        return True if DRF_FIELD_CLASSES.intersection(bases) else None
+    if target in DRF_FIELD_CLASSES:
         return True
-    if all(base.startswith(("rest_framework.", "builtins.")) for base in bases):
+    if target.startswith(("rest_framework.", "builtins.")):
         return False
     return None
 

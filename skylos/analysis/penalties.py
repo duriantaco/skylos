@@ -1839,6 +1839,13 @@ def _is_cross_file_enum_owner(def_obj, analyzer) -> bool:
     return bool(graph.ancestor_base_names(owner) & _ENUM_BASE_NAMES)
 
 
+def _is_uppercase_member(def_obj) -> bool:
+    if def_obj.type != "variable" or "." not in def_obj.name:
+        return False
+    name = def_obj.name.rsplit(".", 1)[-1]
+    return len(name) > 1 and name.isupper()
+
+
 def _declarative_field_reason(def_obj, analyzer, framework):
     if def_obj.type != "variable":
         return None
@@ -1854,11 +1861,10 @@ def _check_data_model_fields(def_obj, analyzer, framework):
     if def_obj.type == "variable" and simple_name == "_" and not _is_ts:
         return _suppress(def_obj)
 
+    cap_upper = not _is_ts and _is_uppercase_member(def_obj)
     if not _is_python_file(def_obj.filename):
-        if def_obj.type == "variable" and "." in def_obj.name and not _is_ts:
-            var_name = def_obj.name.rsplit(".", 1)[-1]
-            if var_name.isupper() and len(var_name) > 1:
-                return "cap_upper"
+        if cap_upper:
+            return "cap_upper"
         if _suppress_colliding_class_attr(def_obj, analyzer):
             return _suppress(def_obj)
         return None
@@ -1894,11 +1900,10 @@ def _check_data_model_fields(def_obj, analyzer, framework):
         if _class_base_names(parent_simple, framework) & SQLALCHEMY_TYPE_BASES:
             return _suppress(def_obj, "SQLAlchemy column type option")
 
-    if def_obj.type == "variable" and "." in def_obj.name and not _is_ts:
-        parts = def_obj.name.split(".")
-        var_name = parts[-1]
-        if var_name.isupper() and len(var_name) > 1:
-            return "cap_upper"
+    if cap_upper:
+        # SerializerMetaclass collects Field instances regardless of spelling.
+        reason = serializer_attribute_reason(def_obj, analyzer, fallback=None)
+        return _suppress(def_obj, reason) if reason else "cap_upper"
 
     if def_obj.type == "variable" and getattr(framework, "dataclass_fields", None):
         if def_obj.name in framework.dataclass_fields:
