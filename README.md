@@ -1,7 +1,7 @@
 <div align="center">
     <img src="assets/DOG_1.png" alt="Skylos" width="160">
     <h1>Skylos</h1>
-    <p><strong>Code checks that show their work.</strong></p>
+    <p><strong>Checks what your coding agent did before you merge.</strong></p>
 
 [![PyPI version](https://img.shields.io/pypi/v/skylos)](https://pypi.org/project/skylos/)
 ![PyPI - Python Version](https://img.shields.io/pypi/pyversions/skylos)
@@ -18,15 +18,19 @@
 
 ## What is Skylos?
 
-Skylos is a free, open-source (Apache-2.0) code checker for code written by humans and coding agents (Claude Code, Codex, Cursor). It runs locally on your machine, inside your coding agent's loop, and as a pull-request gate in CI — with no account, no API key, and no LLM required.
+Skylos is a free, open-source (Apache-2.0) checker for projects where coding agents such as Claude Code, Codex and Cursor write some of the code. It does three jobs:
 
-Coding agents write code fast, and they repeat the same mistakes: deleting or skipping failing tests, installing packages that don't exist, importing functions nobody wrote, leaving injection bugs or hard-coded secrets behind, and abandoning dead code. Skylos catches all of this in one tool.
+- **Is the agent really done?** `skylos done` runs your tests itself and fails the branch if tests were deleted or skipped, or if code was written only to pass them.
+- **Dead code.** `skylos .` finds functions, classes, imports and variables that nothing uses. It knows most of what frameworks such as Django, FastAPI, Flask and pytest call on their own.
+- **Security.** `skylos . -a` also looks for injection bugs, hard-coded secrets, vulnerable dependencies and packages that don't exist.
+
+It runs on your machine, inside your agent's loop and as a pull request check. You don't need an account, an API key or an LLM.
 
 ## Quick start
 
 ```bash
 pip install skylos
-skylos . -a          # run every check locally; nothing leaves your machine
+skylos . -a          # run every check; your code stays on your machine
 ```
 
 ---
@@ -154,9 +158,8 @@ skylos done --base main
 
 `skylos done` compares your branch against `main`, runs your test suite itself, writes a receipt to `.skylos/receipts/`, and blocks:
 
-- deleted, skipped, or weakened tests
+- deleted or skipped tests, and tests left with no asserts
 - loosened test configs or CI steps
-- silenced lint or type checks
 - code that special-cases tests to fake a pass
 - code left without callers (advisory)
 
