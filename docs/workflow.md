@@ -98,6 +98,11 @@ Commit the files it lists. Running `skylos setup` again only changes what is
 missing or out of date. After the workflow is merged, run it once more: that
 run makes the checks required.
 
+> **Repo-specific hooks, plugin folders, or legacy findings?** Do not add
+> dozens of inline `# skylos: ignore` comments — run `skylos whitelist --suggest`
+> to generate 1 entrypoint or per-path override rule, or run `skylos baseline .`
+> to freeze legacy findings. See [Configuration & Repo Conventions](./configuration.md).
+
 ## 2. Let your agent describe the code
 
 Ask your coding agent:

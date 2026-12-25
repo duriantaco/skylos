@@ -218,9 +218,12 @@ false_alarms_and_suppression:
         documented = { "plugin_*" = "loaded through entry points" }
     - check: baseline
       text: >-
-        `[[tool.skylos.dead_code.entrypoints]]` declares extra entry points. A
-        baseline accepts the unused functions you already have; it matches
-        the bare name in any file, so a new unused function with the same
-        name elsewhere is hidden too.
+        Declare custom decorators, base classes, or plugin paths under
+        `[tool.skylos.dead_code]` (`entrypoints`, `entrypoint_paths`,
+        `entrypoint_modules`) — they act as reachability roots so helpers they
+        call stay live too — or run `skylos whitelist --suggest` to generate
+        one rule for repeated findings. A baseline accepts the unused functions
+        you already have; it matches the bare name in any file, so a new unused
+        function with the same name elsewhere is hidden too.
 
 related: [SKY-U002, SKY-U004, SKY-U006, SKY-A135]

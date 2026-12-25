@@ -167,7 +167,7 @@ A few commands have similar names. Keep these straight:
 |---|---|
 | `skylos init` | Adds a starter `[tool.skylos]` configuration section to `pyproject.toml`. |
 | `skylos baseline [path]` | Saves current findings to a baseline file so future `--baseline` scans only flag new issues. |
-| `skylos whitelist [pattern\|--show]` | Adds or lists whitelisted symbols that dead-code checks should ignore. |
+| `skylos whitelist [pattern\|--show\|--suggest [path]]` | Adds or lists whitelisted symbols, or clusters repeated findings (`--suggest`, add `-a` for security/quality) into ready-to-paste `entrypoints`/`overrides` config rules. |
 | `skylos rules <command>` | Installs and manages community rule packs. |
 | `skylos cache stats [path]` | Shows local cache size. |
 | `skylos cache clear [path]` | Clears cached run data. |
@@ -175,7 +175,7 @@ A few commands have similar names. Keep these straight:
 | `skylos sonar import [properties_file] [--quality-gate FILE] [--issues FILE] [--write-config]` | Builds a Skylos migration plan (and optional `skylos.toml` plus Cloud policy JSON) from `sonar-project.properties`, Sonar quality gate exports, and reviewed issues. |
 | `skylos feedback [--github] [--print] [--type bug\|wrong-finding\|idea\|question]` | Opens a prefilled bug/feedback form you review before sending (never attaches code or secrets). |
 
-**Guides:** [Rule Dictionary](../dictionary.md) · [Privacy & Network](./privacy-and-network.md) · [VulnHunter Rules](./vulnhunter-rules.md)
+**Guides:** [Configuration & Repo Conventions](./configuration.md) · [Rule Dictionary](../dictionary.md) · [Privacy & Network](./privacy-and-network.md) · [VulnHunter Rules](./vulnhunter-rules.md)
 
 ---
 
