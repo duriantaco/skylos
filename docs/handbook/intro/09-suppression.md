@@ -34,6 +34,24 @@ with it; the same text inside a string does not count. Dead-code findings
 take their rule ID too: SKY-U001 for functions, SKY-U002 for imports,
 SKY-U003 for variables, SKY-U004 for classes and SKY-U006 for parameters.
 
+### When a plugin calls a function
+
+An inline ignore hides a finding on the function definition. Skylos can
+still report a helper called only by that function. If a plugin host calls
+`plugin_hook` in `plugin.py` from outside the project, declare that entrypoint
+in `pyproject.toml`.
+
+```toml
+[[tool.skylos.dead_code.entrypoints]]
+type = "function"
+full_name = "plugin.plugin_hook"
+reason = "Called by the plugin host"
+```
+
+Skylos follows calls from the configured function even if its definition
+also has an inline ignore. Use the full module and function name to keep
+unrelated functions with the same name in other modules visible.
+
 ### Other tools' markers
 
 - In Python, a bare `# noqa` still hides dead-code, quality, AI-code and LOW
@@ -86,8 +104,8 @@ imports (SKY-CIRC) ignore the list and baselines too; set
 `check_circular = false` under `[tool.skylos]` to turn them off. A gate policy
 pulled from Skylos Cloud can set this list instead of `pyproject.toml`.
 
-For dead code, a whitelist keeps matching names alive instead of turning
-the rule off. Patterns use shell-style wildcards:
+For dead code, a whitelist hides findings for matching names. Patterns
+use shell-style wildcards.
 
 ```toml
 [tool.skylos.whitelist]

@@ -693,14 +693,13 @@ def _check_config_whitelist(def_obj, cfg, *, project_root=None):
     return None
 
 
-def _check_configured_entrypoint(def_obj, analyzer, cfg):
+def _record_configured_entrypoint(def_obj, analyzer, cfg):
     reason = configured_entrypoint_reason(def_obj, analyzer, cfg)
     if reason:
         heuristic_refs = getattr(def_obj, "heuristic_refs", None)
         if isinstance(heuristic_refs, dict):
             heuristic_refs["configured_entrypoint"] = 1.0
-        return _suppress(def_obj, reason, code="configured_entrypoint")
-    return None
+    return reason
 
 
 def _check_hard_entrypoint(def_obj):
@@ -2180,6 +2179,13 @@ def apply_penalties(
 
     confidence = 100
 
+    # A line suppression can hide the finding while an explicit entrypoint
+    # still reaches its callees. Only the final module binding is importable.
+    rebound = isinstance(getattr(def_obj, "python_rebound_at", None), int)
+    entrypoint_reason = (
+        None if rebound else _record_configured_entrypoint(def_obj, analyzer, cfg)
+    )
+
     early_checks = [
         _check_inline_ignore(def_obj, visitor),
         _check_docs_path(def_obj, getattr(analyzer, "_project_root", None)),
@@ -2204,12 +2210,12 @@ def apply_penalties(
     if isinstance(result, int):
         confidence += result
 
-    # Framework discovery sees the name left in the module after import.
-    if isinstance(getattr(def_obj, "python_rebound_at", None), int):
+    if rebound:
         def_obj.confidence = max(confidence, 0)
         return
 
-    if _check_configured_entrypoint(def_obj, analyzer, cfg) is True:
+    if entrypoint_reason:
+        _suppress(def_obj, entrypoint_reason, code="configured_entrypoint")
         return
 
     if _check_hard_entrypoint(def_obj) is True:

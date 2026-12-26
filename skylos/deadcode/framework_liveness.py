@@ -283,7 +283,7 @@ class _DefinitionIndex:
                 if relative[0] in _SOURCE_ROOTS and len(relative) > 1
                 else relative[0]
             )
-            for framework in ("django", "celery", "flask"):
+            for framework in ("django", "celery", "flask", "rest_framework"):
                 if first in {framework, f"{framework}.py"} or (
                     root.name == framework and relative[0] == "__init__.py"
                 ):
