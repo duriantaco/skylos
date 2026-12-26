@@ -1364,7 +1364,7 @@ class Visitor(ast.NodeVisitor):
         self.descriptor_classes = set()
         self._string_ref_patterns = []
         self._deferred_global_loads = []
-        self._explicit_global_loads = []
+        self._explicit_global_loads: list[tuple[str, str | None, int]] = []
         self._complexity_stack = [0]
         self.class_bases = {}
         self._mro_cache = {}
@@ -2918,7 +2918,7 @@ class Visitor(ast.NodeVisitor):
     ) -> None:
         self._comprehension_scope_stack.append({})
         # Only the first iterable of a generator expression is read right away.
-        deferred = isinstance(node, ast.GeneratorExp)
+        deferred = node if isinstance(node, ast.GeneratorExp) else None
 
         for position, generator in enumerate(node.generators):
             self._note_attribute_reflection(
@@ -2933,8 +2933,8 @@ class Visitor(ast.NodeVisitor):
             )
             self._note_loop_element_type(generator.iter, generator.target)
             self.visit(generator.iter)
-            if deferred and position == 0:
-                self._deferred_expressions.append(node)
+            if deferred is not None and position == 0:
+                self._deferred_expressions.append(deferred)
 
             self._bind_comprehension_target(generator.target, node.lineno)
 
@@ -2947,7 +2947,7 @@ class Visitor(ast.NodeVisitor):
             self.visit(node.key)
             self.visit(node.value)
 
-        if deferred:
+        if deferred is not None:
             self._deferred_expressions.pop()
         self._comprehension_scope_stack.pop()
 
@@ -5264,9 +5264,9 @@ class Visitor(ast.NodeVisitor):
     def visit_argument_defaults(self, args: ast.arguments) -> None:
         for default in args.defaults:
             self.visit(default)
-        for default in args.kw_defaults:
-            if default is not None:
-                self.visit(default)
+        for kw_default in args.kw_defaults:
+            if kw_default is not None:
+                self.visit(kw_default)
 
     def visit_arguments(self, args: ast.arguments) -> None:
         self.visit_argument_annotations(args)
