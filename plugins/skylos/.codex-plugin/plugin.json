@@ -1,6 +1,6 @@
 {
   "name": "skylos",
-  "version": "5.13.0",
+  "version": "5.14.0",
   "description": "Scan a codebase, verify changed lines and check test results with the local Skylos CLI.",
   "author": {
     "name": "Aaron Oh",
