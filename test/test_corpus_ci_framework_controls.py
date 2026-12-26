@@ -112,6 +112,36 @@ def test_celery_launch_in_nested_service(tmp_path):
     }
 
 
+def test_named_dockerfile_needs_a_build_and_respects_overrides(tmp_path):
+    fixture = MANIFEST.parent / "fixtures" / "celery_app_launch"
+    shutil.copy2(fixture / "clock.py", tmp_path)
+    shutil.copy2(fixture / "Dockerfile", tmp_path / "Dockerfile.jobs")
+
+    def unused():
+        report = corpus_ci._scan_case(tmp_path, {"grep_verify": False})
+        assert not report.get("analysis_errors")
+        return {item["full_name"] for item in report["unused_variables"]}
+
+    assert unused() == {"clock.app", "clock.scheduler"}
+    workflows = tmp_path / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    workflow = workflows / "build.yml"
+    shutil.copy2(fixture / "build.yml", workflow)
+    assert unused() == {"clock.app"}
+    workflow.unlink()
+    shutil.copy2(fixture / "compose.jobs.yaml", tmp_path / "compose.yaml")
+    assert unused() == {"clock.scheduler"}
+
+
+def test_procfile_environment_prefix_selects_only_the_worker(tmp_path):
+    fixture = MANIFEST.parent / "fixtures" / "celery_app_launch"
+    shutil.copy2(fixture / "clock.py", tmp_path)
+    shutil.copy2(fixture / "Procfile.jobs", tmp_path / "Procfile")
+    report = corpus_ci._scan_case(tmp_path, {"grep_verify": False})
+    assert not report.get("analysis_errors")
+    assert {v["full_name"] for v in report["unused_variables"]} == {"clock.scheduler"}
+
+
 @pytest.mark.parametrize("filename", ["pyproject.toml", "skylos.toml", ".skylos.toml"])
 def test_external_celery_app_hint_round_trip(tmp_path, monkeypatch, capsys, filename):
     fixture = MANIFEST.parent / "fixtures" / "celery_app_launch"

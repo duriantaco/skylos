@@ -86,6 +86,13 @@ Skylos reads literal `celery -A` and `celery --app` commands in a `Procfile`,
 the final stage of a `Dockerfile`, and Compose services built from local
 source. It also recognizes `python -m celery`. It never starts the worker.
 
+Procfile commands can start with literal environment assignments and `exec`.
+For local Compose builds, Skylos reads the selected Dockerfile and applies
+the service's `entrypoint` and `command` overrides. It also checks named
+Dockerfiles selected by a direct `docker build --file` command in GitHub
+Actions when the build runs at the project root. The file can come from
+a literal matrix value. Shell wrappers and dynamic paths can prevent lookup.
+
 For example, `celery -A proj worker` can select `proj.celery.app`.
 An explicit target such as `celery -A proj.jobs:queue worker` selects only
 `queue`. Skylos checks the final assignment against a Celery constructor.

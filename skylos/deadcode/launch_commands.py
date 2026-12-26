@@ -6,14 +6,19 @@ import re
 import shlex
 from pathlib import Path
 
-from skylos.core.safe_cache_io import read_text_no_symlink
+from skylos.core.safe_cache_io import read_project_text_no_symlink, read_text_no_symlink
 from skylos.rules.ai_defect.environment_dependencies import (
+    MAX_ENVIRONMENT_FILES_PER_DIRECTORY,
     _dockerfile_instructions,
+    _entries,
     _exec_form,
+    _file_kind,
     _yaml,
 )
 
 _MAX_CONFIG_BYTES = 1_000_000
+_DOCKERFILE = "Dockerfile"
+_ASSIGNMENT = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*=[a-zA-Z0-9_.:/+-]*\s+")
 
 
 def _shell_argv(body):
@@ -24,6 +29,17 @@ def _shell_argv(body):
     except ValueError:
         return []
     return words
+
+
+def _process_argv(body):
+    """Strip literal shell assignments, never tokens from an exec-form array."""
+    body = body.lstrip()
+    while match := _ASSIGNMENT.match(body):
+        if match[0].partition("=")[0] in {"PATH", "PYTHONHOME", "PYTHONPATH"}:
+            return []
+        body = body[match.end() :]
+    words = _shell_argv(body)
+    return words[1:] if words[:1] == ["exec"] else words
 
 
 def _docker_command(body, default_shell):
@@ -54,11 +70,17 @@ def _docker_defaults(raw):
     return cmd, cmd_shell, entrypoint, entrypoint_shell
 
 
-def docker_argv(directory, *, command=None):
+def docker_argv(directory, *, command=None, dockerfile=_DOCKERFILE):
     """Resolve the final stage, including a Compose command override."""
-    raw = read_text_no_symlink(directory / "Dockerfile", max_bytes=_MAX_CONFIG_BYTES)
+    raw = read_project_text_no_symlink(
+        directory, directory / dockerfile, max_bytes=_MAX_CONFIG_BYTES
+    )
     if not raw:
-        return command or []
+        return (command or []) if dockerfile == _DOCKERFILE else []
+    return _image_argv(raw, command)
+
+
+def _image_argv(raw, command):
     cmd, cmd_shell, entrypoint, entrypoint_shell = _docker_defaults(raw)
     if not entrypoint or entrypoint == "[]":
         if command is not None:
@@ -72,13 +94,114 @@ def docker_argv(directory, *, command=None):
     return [*argv, *(args or ())]
 
 
+def _build_file(line):
+    """Only final-stage builds using the repository as the context."""
+    line = re.sub(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}", r"${{matrix.\1}}", line)
+    words = _shell_argv(line)
+    if words[:2] != ["docker", "build"] or words[-1] not in {".", "./"}:
+        return None
+    selected = None
+    args = iter(words[2:-1])
+    for word in args:
+        key, sep, value = word.partition("=")
+        if key == "--target":
+            return None
+        if key in {"--file", "-f"}:
+            if selected is not None:
+                return None
+            selected = value if sep else next(args, None)
+    return selected
+
+
+def _matrix_files(job, name):
+    from skylos.rules.config.cicd.runner_labels import matrix_values
+
+    strategy = job.get("strategy")
+    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+    if not isinstance(matrix, dict) or "exclude" in matrix:
+        return ()
+    return matrix_values(job, name) or ()
+
+
+def _build_names(job, run):
+    for line in run.replace("\\\n", " ").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line.lstrip().startswith("docker build "):
+            return
+        selected = _build_file(line)
+        if not selected:
+            continue
+        name = selected.removeprefix("./")
+        match = re.fullmatch(r"\$\{\{matrix\.([\w-]+)\}\}", name)
+        if match:
+            yield from _matrix_files(job, match[1])
+        else:
+            yield name
+
+
+def _run_steps(job):
+    steps = job.get("steps") if isinstance(job, dict) else None
+    if not isinstance(steps, list) or "if" in job:
+        return
+    for step in steps:
+        if (
+            isinstance(step, dict)
+            and "if" not in step
+            and isinstance(step.get("run"), str)
+        ):
+            yield step
+
+
+def _workflow_builds(document):
+    from skylos.analysis.typing_policy import _workflow_runs_at_root
+
+    jobs = document.get("jobs") if isinstance(document, dict) else None
+    if not isinstance(jobs, dict):
+        return
+    for job in jobs.values():
+        for step in _run_steps(job):
+            if _workflow_runs_at_root(document, job, step):
+                yield from _build_names(job, step["run"])
+
+
+def _selected_dockerfiles(root, folder):
+    if (root / ".github").is_symlink() or folder.is_symlink():
+        return
+    workflows = [n for n in _entries(folder)[0] if n.endswith((".yml", ".yaml"))]
+    for filename in workflows[:MAX_ENVIRONMENT_FILES_PER_DIRECTORY]:
+        text = read_project_text_no_symlink(
+            root, folder / filename, max_bytes=_MAX_CONFIG_BYTES
+        )
+        if not text or "docker build" not in text:
+            continue
+        yield from _workflow_builds(_yaml(text))
+
+
+def workflow_docker_commands(root):
+    """Named Dockerfiles need an actual build, even if they contain a CMD."""
+    folder = root / ".github" / "workflows"
+    if not folder.is_dir():
+        return
+    candidates = {
+        name
+        for name in _entries(root)[0]
+        if name != _DOCKERFILE and _file_kind(name) == _DOCKERFILE
+    }
+    if not candidates:
+        return
+    for name in _selected_dockerfiles(root, folder):
+        if isinstance(name, str) and name in candidates:
+            candidates.remove(name)
+            yield docker_argv(root, dockerfile=name)
+
+
 def procfile_commands(directory):
     text = read_text_no_symlink(directory / "Procfile", max_bytes=_MAX_CONFIG_BYTES)
     for line in (text or "").splitlines():
         process, sep, body = line.partition(":")
         if sep and re.fullmatch(r"[a-zA-Z0-9_-]+", process):
-            words = _shell_argv(body)
-            yield words[1:] if words[:1] == ["exec"] else words
+            yield _process_argv(body)
 
 
 def _words(value):
@@ -110,31 +233,47 @@ def _services(directory):
     return ()
 
 
+def _local_path(value):
+    if not isinstance(value, str) or not value or "$" in value or "\x00" in value:
+        return None
+    path = Path(value)
+    return None if path.is_absolute() or ".." in path.parts else path
+
+
 def _build_context(service):
     if not isinstance(service, dict) or "extends" in service:
         return None
     build = service.get("build")
+    dockerfile = _DOCKERFILE
     if isinstance(build, dict):
-        if build.keys() & {"dockerfile", "dockerfile_inline", "target"}:
+        if build.keys() & {"dockerfile_inline", "target"}:
             return None
+        dockerfile = build.get("dockerfile", dockerfile)
         build = build.get("context", ".")
-    if not isinstance(build, str) or not build or "$" in build:
+    path = _local_path(build)
+    if path is None or _local_path(dockerfile) is None:
         return None
-    path = Path(build)
-    return None if path.is_absolute() or ".." in path.parts else path
+    return path, dockerfile
+
+
+def _service_argv(service, root, dockerfile):
+    command = service.get("command")
+    if command is not None and (command := _words(command)) is None:
+        return []
+    if service.get("entrypoint") is None:
+        return docker_argv(root, command=command, dockerfile=dockerfile)
+    # An explicit Compose entrypoint also discards the image's default CMD.
+    entrypoint = _words(service["entrypoint"])
+    return [] if entrypoint is None else entrypoint + (command or [])
 
 
 def compose_commands(directory, project_dirs):
     """Only read Dockerfiles in known source directories of this scan."""
     for service in _services(directory):
-        context = _build_context(service)
-        if context is None or (root := directory / context) not in project_dirs:
+        build = _build_context(service)
+        if build is None:
             continue
-        command = _words(service.get("command", []))
-        if command is None:
-            continue
-        if service.get("entrypoint") is None:
-            if command:
-                yield root, docker_argv(root, command=command)
-        elif (entrypoint := _words(service["entrypoint"])) is not None:
-            yield root, entrypoint + command
+        context, dockerfile = build
+        root = directory / context
+        if root in project_dirs:
+            yield root, _service_argv(service, root, dockerfile)

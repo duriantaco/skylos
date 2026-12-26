@@ -8,6 +8,7 @@ from skylos.deadcode.launch_commands import (
     compose_commands,
     docker_argv,
     procfile_commands,
+    workflow_docker_commands,
 )
 
 _CELERY = "celery"
@@ -88,6 +89,8 @@ def _launches(index, root):
         while directory not in directories:
             directories.add(directory)
             directory = directory.parent
+    for argv in workflow_docker_commands(root):
+        yield _launch(root, argv)
     for directory in sorted(directories):
         yield _launch(directory, docker_argv(directory))
         for argv in procfile_commands(directory):
