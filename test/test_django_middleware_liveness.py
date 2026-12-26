@@ -1,4 +1,6 @@
-"""Django calls some hooks on any class named in MIDDLEWARE, without a base class."""
+"""Django's handler and MiddlewareMixin dispatch different middleware hooks."""
+
+from pathlib import Path
 
 import pytest
 
@@ -53,3 +55,40 @@ def test_middleware_named_in_another_setting_is_not_registered(tmp_path):
         item["reason"] == "django_web_middleware"
         for item in result["analysis_summary"]["dead_code_liveness"]["rescued"]
     )
+
+
+def _mixin_sources():
+    sources = _sources(
+        "MIDDLEWARE = ['app.middleware.Active', 'app.middleware.Bypass', "
+        "'app.middleware.Deferred']\n"
+    )
+    fixture = Path(__file__).parents[1] / "corpus/fixtures/django_registered_mixin"
+    sources["app/middleware.py"] = (fixture / "middleware.py").read_text()
+    return sources
+
+
+def test_only_registered_mixin_dispatch_reaches_request_and_response(tmp_path):
+    result = _scan(tmp_path, _mixin_sources())
+    assert {
+        item["name"]
+        for item in result["analysis_summary"]["dead_code_liveness"]["rescued"]
+        if item["reason"] == "django_web_middleware"
+    } == {
+        "app.middleware.Active.process_request",
+        "app.middleware.Active.process_response",
+    }
+    unused = _unused(result)
+    assert "app.middleware.request_value" not in unused
+    assert "app.middleware.Bypass.process_request" in unused
+    assert "app.middleware.Deferred.process_request" in unused
+    assert "app.middleware.Deferred.process_response" in unused
+    assert "app.middleware.Unlisted" in _unused(result, "unused_classes")
+
+
+def test_replacing_the_inherited_dispatcher_leaves_the_hook_unused(tmp_path):
+    sources = _mixin_sources()
+    sources["app/middleware.py"] += "\nBase.__call__ = Bypass.__call__\n"
+    unused = _unused(_scan(tmp_path, sources))
+    assert "app.middleware.Active.process_request" in unused
+    assert "app.middleware.Active.process_response" in unused
+    assert "app.middleware.request_value" in unused

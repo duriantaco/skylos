@@ -455,7 +455,8 @@ def _protocol_method_targets(configured, scanners, classes, methods, reason, loa
         mro = _auth_class_mro(name, scanners, classes, cache=mros)
         if mro is None:
             continue
-        for method in methods:
+        active = methods(mro, classes, overrides) if callable(methods) else methods
+        for method in active:
             for owner in mro:
                 if owner == "builtins.object":
                     continue
@@ -512,6 +513,39 @@ def _storage_backend_targets(activation, scanners, classes):
     )
 
 
+def _synchronous_mixin_hook(node):
+    # MiddlewareMixin never awaits or iterates the hook's return value.
+    from skylos.deadcode.framework_liveness import _eager_nodes
+
+    return isinstance(node, ast.FunctionDef) and not any(
+        isinstance(child, (ast.Yield, ast.YieldFrom))
+        for statement in node.body
+        for child in _eager_nodes(statement)
+    )
+
+
+def _middleware_methods(mro, classes, overrides):
+    """Only the inherited MiddlewareMixin dispatcher invokes the two extra hooks."""
+    dispatch = {"__new__", "__init__", "__call__", "__acall__", "__getattribute__"}
+    hooks = {}
+    for owner in mro:
+        if owner in overrides or any(
+            owner + "." + key in overrides for key in dispatch
+        ):
+            break
+        if owner == "django.utils.deprecation.MiddlewareMixin":
+            return _MIDDLEWARE_METHODS | {
+                name for name, node in hooks.items() if _synchronous_mixin_hook(node)
+            }
+        if owner not in classes or dispatch.intersection(classes[owner][2]):
+            break
+        members = classes[owner][2]
+        for name in ("process_request", "process_response"):
+            if name in members:
+                hooks.setdefault(name, members[name])
+    return _MIDDLEWARE_METHODS
+
+
 def _middleware_targets(activation, scanners, classes):
     configured = {
         path
@@ -523,7 +557,7 @@ def _middleware_targets(activation, scanners, classes):
         configured,
         scanners,
         classes,
-        _MIDDLEWARE_METHODS,
+        _middleware_methods,
         "django_web_middleware",
         activation.loaded,
     )
@@ -749,17 +783,25 @@ def _view_targets(name, project):
     return targets
 
 
-def _function_view_targets(activation, scanners, index):
+def _function_view_targets(activation, scanners, index, classes):
     """Read only the active source URL tables and their captured callbacks."""
     if not activation.url_roots:
         return []
+    from skylos.deadcode.django_rest_framework import (
+        _DjangoURLDispatch,
+        registered_actions,
+    )
     from skylos.deadcode.provider_method_liveness import _ProofLimit
     from skylos.deadcode.provider_source_dispatch import _DispatchValue, _SourceDispatch
 
     definitions = {
         id(item): item for items in index.all_by_name.values() for item in items
     }
-    source = _SourceDispatch(definitions, index._backend_modules)
+    has_actions = "rest_framework" not in index.shadowed and any(
+        scanner.drf_actions for scanner in scanners.values()
+    )
+    dispatch = _DjangoURLDispatch if has_actions else _SourceDispatch
+    source = dispatch(definitions, index._backend_modules)
     changed = {
         name
         for module in activation.loaded
@@ -784,6 +826,10 @@ def _function_view_targets(activation, scanners, index):
     found = {}
     visited = set()
 
+    def visit_router(urls):
+        for action in registered_actions(urls, source, scanners, classes, intact):
+            found[id(action)] = (action, "django_web_drf_action")
+
     def visit_table(tree):
         if (
             tree in visited
@@ -793,7 +839,10 @@ def _function_view_targets(activation, scanners, index):
             return
         visited.add(tree)
         for value in source.environments.get(tree, {}).get("urlpatterns", []):
-            visit_value(value)
+            if isinstance(value, _DispatchValue) and value.kind == "drf_urls":
+                visit_router(value)
+            else:
+                visit_value(value)
 
     def visit_value(value):
         if not isinstance(value, _DispatchValue) or not source.usable(value):
@@ -804,6 +853,8 @@ def _function_view_targets(activation, scanners, index):
                     visit_value(item)
         elif value.kind == "urlinclude":
             visit_table(value.node)
+        elif value.kind == "drf_mount":
+            visit_router(value.receiver)
         elif value.kind == "urlpattern":
             if not all(
                 intact(guard.node)
@@ -819,6 +870,9 @@ def _function_view_targets(activation, scanners, index):
                     continue
                 if callback.kind == "urlinclude":
                     visit_table(callback.node)
+                    continue
+                if callback.kind == "drf_include" and intact("django.urls.include"):
+                    visit_router(callback.receiver)
                     continue
                 if callback.kind != "function":
                     continue
@@ -868,7 +922,7 @@ def _function_view_targets(activation, scanners, index):
                         intact(definition.name)
                         and index.class_or_function(definition.name) is definition
                     ):
-                        found[id(definition)] = definition
+                        found[id(definition)] = (definition, "django_web_function_view")
 
     try:
         roots = [
@@ -889,7 +943,7 @@ def _function_view_targets(activation, scanners, index):
             visit_table(tree)
     except (_ProofLimit, RecursionError):
         return []
-    return [(item, "django_web_function_view") for item in found.values()]
+    return list(found.values())
 
 
 def find_django_targets(
@@ -911,7 +965,7 @@ def find_django_targets(
     targets.extend(_middleware_targets(activation, scanners, classes))
     targets.extend(_logging_factory_targets(activation, scanners, classes))
     targets.extend(_admin_targets(activation, scanners, classes))
-    targets.extend(_function_view_targets(activation, scanners, index))
+    targets.extend(_function_view_targets(activation, scanners, index, classes))
     project = _DjangoProject(
         index,
         scanners,

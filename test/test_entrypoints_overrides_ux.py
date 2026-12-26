@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import textwrap
+from pathlib import Path
 
 from skylos.analyzer import analyze
 from skylos.commands.whitelist_cmd import run_whitelist_command
@@ -80,6 +81,38 @@ def test_configured_entrypoint_keeps_transitive_helpers_and_cycles_alive(tmp_pat
     assert "orphan_helper" in unused
     assert "dead_cycle_a" in unused
     assert "dead_cycle_b" in unused
+
+
+def test_inline_ignore_preserves_only_configured_entrypoint_helpers(tmp_path):
+    # Keep the config outside the scan so a dotted string cannot count as a use.
+    config = tmp_path / "policy" / "pyproject.toml"
+    config.parent.mkdir()
+    config.write_text(
+        '[[tool.skylos.dead_code.entrypoints]]\n'
+        'type = "function"\n'
+        'full_name = "hooks.on_ready"\n',
+        encoding="utf-8",
+    )
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / ".git").mkdir()
+    fixture = Path(__file__).parents[1] / "corpus/fixtures/ignored_hook/hooks.py"
+    (root / "hooks.py").write_bytes(fixture.read_bytes())
+
+    result = json.loads(
+        analyze(str(root), conf=80, grep_verify=False, config_file=str(config))
+    )
+    assert not result.get("analysis_errors")
+    unused = {(item["full_name"], item["line"]) for item in result["unused_functions"]}
+    assert unused == {("hooks.orphan", 2), ("hooks.on_ready", 3)}
+    hook = next(
+        symbol
+        for symbol in result["dead_code_evidence"]["symbols"]
+        if symbol["qualified_name"] == "hooks.on_ready" and symbol["line"] == 4
+    )
+    assert {"skylos config", "suppression"} <= {
+        event["source"] for event in hook["evidence"]
+    }
 
 
 def test_entrypoint_paths_and_modules_keep_helpers_alive_but_still_catch_unused_imports(

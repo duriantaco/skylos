@@ -188,7 +188,16 @@ class _SourceDispatch(_ProviderCalls):
                     guards=(_DispatchValue("native", "django.urls"),),
                 )
             ]
+        return self.external_import(dotted)
+
+    def external_import(self, dotted):
         return []
+
+    def framework_attribute(self, receiver, name):
+        return []
+
+    def extend_registration(self, node, context, env, caller):
+        return False
 
     def guarded(self, value, guard):
         if not isinstance(value, _DispatchValue):
@@ -291,6 +300,7 @@ class _SourceDispatch(_ProviderCalls):
             return [
                 _DispatchValue(
                     "sequence",
+                    node,
                     fields={
                         i: self.value(item, context, env, caller, seen)
                         for i, item in enumerate(node.elts)
@@ -421,6 +431,7 @@ class _SourceDispatch(_ProviderCalls):
                     )
                     continue
                 if receiver.kind not in {"class", "instance"}:
+                    result.extend(self.framework_attribute(receiver, node.attr))
                     continue
                 if not self.plain_class(receiver.node):
                     # A non-plain class cannot prove dispatch, but its exact
@@ -990,6 +1001,10 @@ class _SourceDispatch(_ProviderCalls):
                     node.targets if isinstance(node, ast.Assign) else [node.target]
                 ):
                     self.assign(target, values, context, env, caller)
+            elif isinstance(node, ast.AugAssign) and self.extend_registration(
+                node, context, env, caller
+            ):
+                continue
             elif isinstance(node, ast.Expr):
                 self.value(node.value, context, env, caller)
                 if self.call_raises(node.value, frozenset()):

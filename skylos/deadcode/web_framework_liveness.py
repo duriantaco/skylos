@@ -205,6 +205,7 @@ class _ModuleEvidence:
     authentication_backend_mutations: list = field(default_factory=list)
     authentication_backend_invalidations: list = field(default_factory=list)
     protocol_methods: set = field(default_factory=set)
+    drf_actions: dict = field(default_factory=dict)
 
     def setting_helpers(self, name):
         """Bodies that can mutate this module's setting, indexed by call site."""
@@ -628,6 +629,14 @@ class _WebScanner:
         for member in statement.body:
             if isinstance(member, ast.AnnAssign) and member.value is None:
                 continue
+            if isinstance(member, ast.FunctionDef) and len(member.decorator_list) == 1:
+                decorator = member.decorator_list[0]
+                if (
+                    isinstance(decorator, ast.Call)
+                    and _qualified(decorator.func, class_bindings)
+                    == "rest_framework.decorators.action"
+                ):
+                    self.evidence.drf_actions[member] = decorator
             if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and all(
                 _protocol_method_decorator(decorator, class_bindings)
                 for decorator in member.decorator_list
@@ -1572,7 +1581,8 @@ def find_web_framework_targets(
 
     executed = _executed_definitions(index)
     callback_bindings = any(
-        name.split(".", 1)[0] in {"django", "flask", "flask_login"} - index.shadowed
+        name.split(".", 1)[0]
+        in {"django", "flask", "flask_login", "rest_framework"} - index.shadowed
         for _, name in index.imports
     )
     modules = [
