@@ -196,6 +196,7 @@ def build_analysis_result(
     _attach_empty_files(result, empty_files)
     _enrich_danger(result, enable_danger)
     _bucket_unused_definitions(result, unused)
+    _attach_entrypoint_hints(analyzer, result["unused_variables"])
     result["unused_variables"].extend(getattr(analyzer, "_enum_member_findings", ()))
     result["unused_variables"].extend(
         getattr(analyzer, "_namespace_member_findings", ())
@@ -623,6 +624,18 @@ def _bucket_unused_definitions(result, unused):
         bucket = buckets.get(item["type"])
         if bucket:
             result[bucket].append(item)
+
+
+def _attach_entrypoint_hints(analyzer, variables):
+    """Add guidance only after reachability and confidence have been decided."""
+    report = getattr(analyzer, "_dead_code_liveness_report", None)
+    hints = getattr(report, "entrypoint_hints", None)
+    if not hints:
+        return
+    for item in variables:
+        key = (item.get("file"), item.get("line"), item.get("full_name"))
+        if key in hints:
+            item["entrypoint_hint"] = hints[key]
 
 
 def _attach_unused_ts_exports(result, unused_ts_exports, project_cfg):

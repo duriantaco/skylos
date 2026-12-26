@@ -38,6 +38,7 @@ def find_framework_entrypoint_targets(
     root: Path,
     *,
     exclude_folders=None,
+    entrypoint_hints=None,
     progress_callback=None,
 ) -> list[tuple[Any, str]]:
     """Return definitions used by proven imports, without executing target code."""
@@ -62,6 +63,14 @@ def find_framework_entrypoint_targets(
             found[(id(definition), reason)] = (definition, reason)
     for definition, reason in index.celery_task_targets():
         found[(id(definition), reason)] = (definition, reason)
+    if index.celery_app_sites:
+        from skylos.deadcode.celery_launch_liveness import find_celery_launch_targets
+
+        for definition in find_celery_launch_targets(index, root, entrypoint_hints):
+            reason = (
+                "celery_app_import" if definition.type == "import" else "celery_app_launch"
+            )
+            found[(id(definition), reason)] = (definition, reason)
     from skylos.deadcode.web_framework_liveness import find_web_framework_targets
 
     routes = counted_items(
@@ -262,6 +271,8 @@ class _DefinitionIndex:
         self._backend_modules = list(parsed)
         self._backend_exports = None
         self.celery_scanners = {}
+        self.celery_by_path = {}
+        self.celery_app_sites = {}
         self.celery_task_registrations = []
         for module in parsed:
             path = self._resolve_path(module.path)
@@ -485,6 +496,7 @@ class _FrameworkScanner:
         self.loaded_backend_paths: dict[str, str | None] = {}
         self.possible_backend_paths: set[str] = set()
         self.bindings: dict[str, str | None] = {}
+        self.celery_imports: dict[str, tuple[ast.Import | ast.ImportFrom, int]] = {}
         self.task_classes = {}
         self.task_instances = {}
         self.task_member_overrides = set()
@@ -494,6 +506,7 @@ class _FrameworkScanner:
         self._suite(self.parsed.tree.body, self.bindings)
         if self.index.has_celery:
             self.index.celery_scanners[self.index.modules[self.path]] = self
+            self.index.celery_by_path[self.path] = self
         for app, (value, bindings) in self.routes.items():
             if app not in self.bindings.values():
                 continue
@@ -678,10 +691,14 @@ class _FrameworkScanner:
                 target = f"{module}.{alias.name}" if module else alias.name
             self._invalidate(local, bindings)
             bindings[local] = target
+            if self.index.has_celery and bindings is self.bindings:
+                self.celery_imports[local] = node, alias.lineno
 
     def _invalidate(self, name, bindings):
         previous = bindings.get(name)
         bindings[name] = None
+        if bindings is self.bindings:
+            self.celery_imports.pop(name, None)
         if (
             bindings is self.bindings
             and previous
@@ -755,6 +772,13 @@ class _FrameworkScanner:
             resolved = f"@celery_task:{self.path}:{value.lineno}:{value.col_offset}"
             self.task_instances[resolved] = constructor
         bindings[target.id] = resolved
+        self._record_app_site(bindings, target, resolved)
+
+    def _record_app_site(self, bindings, target, resolved):
+        if bindings is not self.bindings or not self.index.has_celery:
+            return
+        if resolved and resolved.startswith("@celery:") and "." not in resolved:
+            self.index.celery_app_sites[self.path, target.id] = (resolved, target.lineno)
 
     def _project_export(self, name):
         return name is not None and name.rpartition(".")[0] in self.index.module_names

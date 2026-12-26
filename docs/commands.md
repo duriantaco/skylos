@@ -167,7 +167,7 @@ A few commands have similar names. Keep these straight:
 |---|---|
 | `skylos init` | Adds a starter `[tool.skylos]` configuration section to `pyproject.toml`. |
 | `skylos baseline [path]` | Saves current findings to a baseline file so future `--baseline` scans only flag new issues. |
-| `skylos whitelist [pattern\|--show\|--suggest [path]]` | Adds or lists whitelisted symbols, or clusters repeated findings (`--suggest`, add `-a` for security/quality) into ready-to-paste `entrypoints`/`overrides` config rules. |
+| `skylos whitelist [pattern\|--show\|--suggest [path]]` | Adds a pattern or shows current rules. `--suggest .` prints TOML for [external Celery apps](./configuration.md#celery-workers-and-schedulers) and repeated findings without editing files. Add `-a` for security and quality suggestions. |
 | `skylos rules <command>` | Installs and manages community rule packs. |
 | `skylos cache stats [path]` | Shows local cache size. |
 | `skylos cache clear [path]` | Clears cached run data. |

@@ -1,4 +1,4 @@
-"""Group repeated scan findings into concise config suggestions."""
+"""Suggest exact external entrypoints and group repeated scan findings."""
 
 from __future__ import annotations
 
@@ -62,6 +62,45 @@ def _is_top_level_source_root(rel_dir: str, project_root: Path | None) -> bool:
 
 def _table_prefix(standalone: bool) -> str:
     return "" if standalone else "tool.skylos."
+
+
+def suggestion_file(project_root: Path | None, *, default: str = "pyproject.toml") -> str:
+    from skylos.config import CONFIG_FILE_NAMES
+
+    if project_root:
+        root = Path(project_root)
+        if root.is_file():
+            root = root.parent
+        for name in CONFIG_FILE_NAMES:
+            if (root / name).is_file():
+                return name
+    return default
+
+
+def entrypoint_suggestion(
+    item: dict[str, Any], *, standalone: bool = False
+) -> dict[str, Any] | None:
+    if item.get("entrypoint_hint") != "celery":
+        return None
+    name = item.get("full_name")
+    kind = item.get("type")
+    if kind not in ("variable", "constant") or not isinstance(name, str):
+        return None
+    # Entry selectors accept globs. Only emit an exact dotted Python name.
+    if not all(part.isidentifier() for part in name.split(".")):
+        return None
+    return {
+        "kind": "entrypoint_variable",
+        "count": 1,
+        "summary": f"If celery -A loads {name} externally, declare it as an entrypoint.",
+        "toml": (
+            f"[[{_table_prefix(standalone)}dead_code.entrypoints]]\n"
+            f"type = {_toml_str(kind)}\n"
+            f'full_name = "{name}"\n'
+            'reason = "Loaded by an external celery -A command"'
+        ),
+        "samples": [],
+    }
 
 
 def _sample_names(items: list[dict[str, Any]], limit: int = 4) -> list[str]:
@@ -250,12 +289,19 @@ def suggest_config_rules(
     min_cluster: int = 3,
     standalone: bool = False,
     limit: int = 8,
+    include_singletons: bool = True,
 ) -> list[dict[str, Any]]:
-    """Suggest concise config blocks when findings cluster by convention or folder."""
+    """Prefer exact entrypoints before broader convention and folder rules."""
     if not isinstance(result, dict):
         return []
     prefix = _table_prefix(standalone)
     dead_items = _dead_code_items(result)
+    exact = [
+        entry
+        for item in dead_items
+        if include_singletons
+        and (entry := entrypoint_suggestion(item, standalone=standalone))
+    ]
     suggestions = [
         *_decorator_clusters(dead_items, min_cluster=min_cluster, prefix=prefix),
         *_parent_class_clusters(dead_items, min_cluster=min_cluster, prefix=prefix),
@@ -267,7 +313,7 @@ def suggest_config_rules(
         ),
     ]
     suggestions.sort(key=lambda entry: (-entry["count"], entry["kind"]))
-    return suggestions[:limit]
+    return (exact + suggestions)[:limit]
 
 
 def terminal_config_tip(
@@ -276,7 +322,10 @@ def terminal_config_tip(
     """Return a concise terminal hint when clustered findings look repo-specific."""
     if not isinstance(result, dict):
         return None
-    suggestions = suggest_config_rules(result, project_root=project_root, limit=1)
+    # The finding already shows single-symbol guidance. Keep this tip for groups.
+    suggestions = suggest_config_rules(
+        result, project_root=project_root, limit=1, include_singletons=False
+    )
     if suggestions:
         top = suggestions[0]
         return (

@@ -276,6 +276,7 @@ test_command = "npm test"
 
 | Situation | Recommended fix |
 |---|---|
+| A worker or external tool loads a symbol that looks unused | Confirm the launch target. Run `skylos whitelist --suggest .` and add the [exact entrypoint](./docs/configuration.md#celery-workers-and-schedulers) to the project config. A single Celery app can get a suggestion. |
 | Burst of findings from one folder, decorator, or class | Run `skylos whitelist --suggest` (or `-a`) to generate 1 config rule |
 | Custom decorators, base classes, or plugin/demo modules | Declare `dead_code.entrypoints`, `entrypoint_paths`, `entrypoint_modules`, or `non_library_dirs` |
 | One folder exempt from a specific rule (e.g. a local CLI) | Add `[tool.skylos.overrides."path/**"]` with `ignore` / `whitelist` and `reason` |

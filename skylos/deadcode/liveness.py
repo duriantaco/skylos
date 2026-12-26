@@ -112,6 +112,7 @@ class LivenessRescue:
 @dataclass
 class LivenessReport:
     rescued: list[LivenessRescue] = field(default_factory=list)
+    entrypoint_hints: dict[tuple[str, int, str], str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         rescued_items: list[dict[str, Any]] = []
@@ -188,6 +189,7 @@ def apply_dead_code_liveness(
         target.heuristic_refs["framework_root"] = 1.0
     for target, reason in find_framework_entrypoint_targets(
         definitions, parsed_files, root, exclude_folders=exclude_folders,
+        entrypoint_hints=report.entrypoint_hints,
         progress_callback=progress_callback,
     ):
         _mark(target, reason, report)
