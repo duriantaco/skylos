@@ -1,0 +1,5 @@
+services:
+  outbox:
+    build: .
+    entrypoint: ["celery"]
+    command: ["--app", "outbox", "worker"]

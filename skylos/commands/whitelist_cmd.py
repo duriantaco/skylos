@@ -32,20 +32,13 @@ def _find_editable_config_path() -> Path | None:
     return None
 
 
-def _uses_standalone_config(root: Path) -> bool:
-    for name in (_DOT_SKYLOS_TOML_NAME, _SKYLOS_TOML_NAME):
-        if (root / name).is_file():
-            return True
-    return not (root / _PYPROJECT_NAME).is_file()
-
-
 def _print_whitelist_usage(console: Console) -> None:
     console.print(
         "[warn]Usage: skylos whitelist <pattern> [--reason 'why'] | --show | --suggest [path][/warn]"
     )
     console.print("\nExamples:")
     console.print(
-        "  skylos whitelist --suggest                # turn grouped findings into 1 config rule"
+        "  skylos whitelist --suggest                # suggest entrypoints and grouped rules"
     )
     console.print(
         "  skylos whitelist --suggest . -a           # include security/quality folder overrides"
@@ -209,7 +202,7 @@ def _render_suggestions(
         if entry.get("samples"):
             console.print(f"   [dim]Examples: {escape(', '.join(entry['samples']))}[/dim]")
         for line in entry["toml"].splitlines():
-            console.print(f"   [cyan]{escape(line)}[/cyan]")
+            console.print(f"   [cyan]{escape(line)}[/cyan]", soft_wrap=True)
         console.print()
     console.print(
         "[muted]Need to adopt Skylos on legacy code without editing config yet? "
@@ -218,17 +211,25 @@ def _render_suggestions(
 
 
 def run_whitelist_suggest(path: str = ".", *, all_checks: bool = False) -> int:
-    from skylos.ui.config_hints import suggest_config_rules
+    from skylos.ui.config_hints import suggest_config_rules, suggestion_file
 
     console = Console()
     target = Path(path).expanduser().resolve()
     project_root = target.parent if target.is_file() else target
-    console.print(f"[bold]Scanning {escape(path)} for repeated finding patterns...[/bold]")
+    console.print(
+        f"[bold]Scanning {escape(path)} for entrypoints and repeated findings...[/bold]"
+    )
     result = _scan_for_suggestions(target, project_root, all_checks=all_checks)
-    standalone = _uses_standalone_config(project_root)
-    target_file = _SKYLOS_TOML_NAME if standalone else _PYPROJECT_NAME
+    has_hint = any(
+        item.get("entrypoint_hint") for item in result.get("unused_variables", ())
+    )
+    target_file = suggestion_file(
+        project_root, default=_PYPROJECT_NAME if has_hint else _SKYLOS_TOML_NAME
+    )
     suggestions = suggest_config_rules(
-        result, project_root=project_root, standalone=standalone
+        result,
+        project_root=project_root,
+        standalone=is_standalone_config_name(target_file),
     )
     _render_suggestions(console, suggestions, target_file)
     return 0

@@ -80,6 +80,38 @@ parent = { base_classes = ["InternalPlugin"] }
 reason = "plugin lifecycle hooks"
 ```
 
+### Celery workers and schedulers
+
+Skylos reads literal `celery -A` and `celery --app` commands in a `Procfile`,
+the final stage of a `Dockerfile`, and Compose services built from local
+source. It also recognizes `python -m celery`. It never starts the worker.
+
+For example, `celery -A proj worker` can select `proj.celery.app`.
+An explicit target such as `celery -A proj.jobs:queue worker` selects only
+`queue`. Skylos checks the final assignment against a Celery constructor.
+Other instances in the same module can still be reported.
+
+If a deployment runs outside the repository, Skylos may still report
+`SKY-U003`. For a verified Celery instance without a known launch, the
+warning includes an entrypoint example. Run `skylos whitelist --suggest .`
+to print the same rule, even for a single finding. Neither command edits
+your configuration.
+
+Check which app your worker actually loads before adding the rule. For
+example, if `celery -A proj worker` loads `proj.celery.app`, add this to
+`pyproject.toml`.
+
+```toml
+[[tool.skylos.dead_code.entrypoints]]
+type = "variable"
+full_name = "proj.celery.app"
+reason = "Loaded by an external celery -A command"
+```
+
+In `skylos.toml` or `.skylos.toml`, use `[[dead_code.entrypoints]]`.
+For a factory or a dynamic lookup, you can declare the exact variable
+manually even if Skylos cannot identify the returned app.
+
 ### Custom non-library directories
 
 If your repo uses non-standard directory names for demos, scripts, or tests,

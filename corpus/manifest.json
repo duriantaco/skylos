@@ -69,6 +69,35 @@
       }
     },
     {
+      "id": "celery-app-launch",
+      "path": "fixtures/celery_app_launch",
+      "description": "Celery launch commands select one app per worker or scheduler.",
+      "source": {
+        "repo": "https://github.com/celery/celery",
+        "license": "BSD-3-Clause",
+        "notes": "Non-scored guard for celery.app.utils.find_app and issue #1410."
+      },
+      "expect": {
+        "absent": {
+          "unused_variables": [
+            "queueing.celery.app",
+            "clock.scheduler",
+            "outbox.primary"
+          ]
+        },
+        "present": {
+          "unused_variables": [
+            "queueing.celery.spare",
+            "clock.app",
+            "outbox.reserve",
+            "replaced.app",
+            "replaced.fallback",
+            "legacy.app"
+          ]
+        }
+      }
+    },
+    {
       "id": "pluggy-hookimpl",
       "path": "fixtures/pluggy_hookimpl",
       "description": "Pluggy hook implementations are invoked by the plugin manager.",

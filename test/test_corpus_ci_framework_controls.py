@@ -2,12 +2,19 @@
 
 import copy
 import json
+import shutil
+from io import StringIO
 from pathlib import Path
 
 import pytest
+import tomllib
+from rich.console import Console
+from rich.theme import Theme
 
 from skylos.benchmarks import corpus_ci
-
+from skylos.commands.whitelist_cmd import run_whitelist_command
+from skylos.ui.config_hints import suggest_config_rules, terminal_config_tip
+from skylos.ui.rich_report import _render_finding_table
 
 MANIFEST = Path(__file__).resolve().parents[1] / "corpus" / "manifest.json"
 
@@ -82,6 +89,63 @@ GROUPED_METHODS = {
     "fastapi-pydantic-model": ["DraftPayload.clean_contact"],
     "marshmallow-schema": ["PayloadParser.parse_item"],
 }
+
+
+def test_celery_launch_in_nested_service(tmp_path):
+    fixture = MANIFEST.parent / "fixtures" / "celery_app_launch"
+    shutil.copytree(fixture, tmp_path / "service")
+    report = corpus_ci._scan_case(tmp_path, {"grep_verify": False})
+    assert not report.get("analysis_errors")
+    unused = {item["full_name"] for item in report["unused_variables"]}
+    assert "service.queueing.celery.app" not in unused
+    assert "service.queueing.celery.spare" in unused
+    assert not any(item.get("entrypoint_hint") for item in report["unused_variables"])
+    selected = {
+        symbol["qualified_name"]
+        for symbol in report["dead_code_evidence"]["symbols"]
+        if any(e["reason"] == "celery_app_launch" for e in symbol["evidence"])
+    }
+    assert selected == {
+        "service.queueing.celery.app",
+        "service.clock.scheduler",
+        "service.outbox.primary",
+    }
+
+
+@pytest.mark.parametrize("filename", ["pyproject.toml", "skylos.toml", ".skylos.toml"])
+def test_external_celery_app_hint_round_trip(tmp_path, monkeypatch, capsys, filename):
+    fixture = MANIFEST.parent / "fixtures" / "celery_app_launch"
+    shutil.copy2(fixture / "legacy.py", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / filename
+    standalone = filename != "pyproject.toml"
+    if standalone:
+        config.touch()
+    report = corpus_ci._scan_case(tmp_path, {"grep_verify": False})
+    assert not report.get("analysis_errors")
+    (app,) = report["unused_variables"]
+    assert (app["full_name"], app["entrypoint_hint"]) == ("legacy.app", "celery")
+    assert terminal_config_tip(report, project_root=tmp_path) is None
+    (rule,) = suggest_config_rules(report, project_root=tmp_path, standalone=standalone)
+    block = rule["toml"]
+    parsed = tomllib.loads(block)
+    settings = parsed if standalone else parsed["tool"]["skylos"]
+    (entry,) = settings["dead_code"]["entrypoints"]
+    assert entry["type"] == "variable" and entry["full_name"] == "legacy.app"
+
+    output = StringIO()
+    console = Console(file=output, width=44, theme=Theme({"muted": "dim"}))
+    _render_finding_table(console, tmp_path, 10, "Variables", [app], "unused_variables")
+    assert run_whitelist_command(["--suggest", "."]) == 0
+    for text in (output.getvalue(), capsys.readouterr().out):
+        assert filename in text
+        assert block in "\n".join(line.strip() for line in text.splitlines())
+    assert not config.exists() or not config.read_text()
+    config.write_text(block, encoding="utf-8")
+    after = corpus_ci._scan_case(tmp_path, {"grep_verify": False})
+    assert not after.get("analysis_errors")
+    assert after["unused_variables"] == []
+    assert suggest_config_rules(after, project_root=tmp_path) == []
 
 
 def _with_controls(case):
