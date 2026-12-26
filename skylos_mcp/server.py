@@ -6,6 +6,7 @@ import inspect
 import logging
 import os
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
@@ -2311,6 +2312,35 @@ def _register_tools(mcp):
         return json.dumps(_list_runs(), indent=2)
 
 
+def _detach_stdin_from_children() -> None:
+    """Serve the stdio transport from a private duplicate of stdin.
+
+    On Windows, synchronous pipe I/O is serialized: while the transport has a
+    read pending on the client's stdin pipe, a child that inherits the pipe
+    blocks in its own startup the moment it looks at stdin (Python's stdio
+    setup and Git for Windows both do). Read the client pipe through a
+    duplicate and point fd 0 at the null device instead, so children -- Git,
+    process-pool workers -- inherit the null device. The MCP SDK does the
+    same inside ``stdio_server()`` from 2.0 on; skylos ships on the 1.x line.
+    """
+    if os.name != "nt" or sys.stdin is None:
+        return
+    try:
+        wire = os.dup(0)
+    except OSError:
+        return
+    try:
+        null = os.open(os.devnull, os.O_RDONLY)
+        try:
+            os.dup2(null, 0)
+        finally:
+            os.close(null)
+    except OSError:
+        os.close(wire)
+        return
+    sys.stdin = os.fdopen(wire, "r", encoding="utf-8", errors="replace")
+
+
 def main():
     global _REQUIRE_MCP_CLIENT_AUTH_CONTEXT
 
@@ -2334,6 +2364,8 @@ def main():
                 token_verifier=network_auth.token_verifier,
             )
         else:
+            if transport == "stdio":
+                _detach_stdin_from_children()
             mcp_server = FastMCP(name="skylos")
 
         _register_tools(mcp_server)

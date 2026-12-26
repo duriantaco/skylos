@@ -199,6 +199,7 @@ def _configured_driver_keys(
         result = subprocess.run(
             command,
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             timeout=timeout,
