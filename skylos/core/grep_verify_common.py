@@ -736,6 +736,26 @@ def grep_file_cache(*, maxsize: int):
     return decorate
 
 
+def _visible_relative_files(
+    git_files: Sequence[Path], resolved_root: Path
+) -> frozenset[str]:
+    root_str = str(resolved_root)
+    prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
+    prefix_len = len(prefix)
+    is_posix = os.sep == "/"
+    visible: set[str] = set()
+    for file_path in git_files:
+        raw = str(file_path)
+        if is_posix and raw.startswith(prefix) and "/../" not in raw and "/./" not in raw:
+            visible.add(raw[prefix_len:])
+            continue
+        try:
+            visible.add(file_path.relative_to(resolved_root).as_posix())
+        except ValueError:
+            continue
+    return frozenset(visible)
+
+
 @contextmanager
 def grep_verification_scope(
     project_root: str | Path,
@@ -746,12 +766,7 @@ def grep_verification_scope(
     visible_files: frozenset[str] | None = None
     git_files = list_git_visible_files(root) if root.is_dir() else None
     if git_files is not None:
-        resolved_root = root.resolve()
-        visible_files = frozenset(
-            file_path.relative_to(resolved_root).as_posix()
-            for file_path in git_files
-            if _path_is_within(file_path, resolved_root)
-        )
+        visible_files = _visible_relative_files(git_files, root.resolve())
     exclusions = tuple(exclude_folders or ())
     scope = _GrepScope(
         root, exclusions, visible_files, _prune_names(exclusions, root, visible_files)
@@ -2688,7 +2703,8 @@ class _PythonGrepCorpus:
     non_utf8_hits: dict[str, bool] = field(default_factory=dict)
     anchor_hits: dict[str, list[tuple[int, int, int]]] = field(default_factory=dict)
     engine_sensitive_line_starts: frozenset[int] | None = None
-    word_files: dict[bytes, list[int]] | None = None
+    path_to_idx: dict[str, int] | None = None
+    words_indexed: bool = False
     word_queries: int = 0
 
 
@@ -2731,7 +2747,8 @@ class _PythonGrepCache:
     incomplete: bool = False
     file_text: dict[str, str | None] = field(default_factory=dict)
     normalized_bytes: dict[str, bytes | None] = field(default_factory=dict)
-    file_words: dict[str, frozenset[bytes]] = field(default_factory=dict)
+    word_paths: dict[bytes, list[str]] = field(default_factory=dict)
+    indexed_word_paths: set[str] = field(default_factory=set)
     walked_files: list[tuple[str, str, str]] | None = None
     resolved_base: str | None = None
     # Files that are not valid UTF-8. ripgrep reports their lines as raw bytes,
@@ -3090,45 +3107,52 @@ def _build_python_grep_corpus_for_files(
     )
 
 
-def _build_corpus_word_index(
+def _index_corpus_words(
     cache: _PythonGrepCache,
     corpus: _PythonGrepCorpus,
     deadline: float | None,
-) -> dict[bytes, list[int]]:
-    inverted: dict[bytes, list[int]] = {}
-    file_words = cache.file_words
+) -> None:
+    word_paths = cache.word_paths
+    indexed = cache.indexed_word_paths
     blob = corpus.blob
     file_starts = corpus.file_starts
     file_ends = corpus.file_ends
     findall = _ASCII_WORD_BYTES_RE.findall
+    get_posting = word_paths.get
     for file_idx, path in enumerate(corpus.paths):
         if file_idx % 256 == 0 and _deadline_expired(deadline):
             raise _GrepDeadlineExceeded("deadline exceeded indexing grep corpus")
-        words = file_words.get(path)
-        if words is None:
-            words = frozenset(findall(blob, file_starts[file_idx], file_ends[file_idx]))
-            file_words[path] = words
+        if path in indexed:
+            continue
+        words = set(findall(blob, file_starts[file_idx], file_ends[file_idx]))
         for token in words:
-            inverted.setdefault(token, []).append(file_idx)
-    return inverted
+            posting = get_posting(token)
+            if posting is None:
+                word_paths[token] = [path]
+            else:
+                posting.append(path)
+        indexed.add(path)
+    if corpus.path_to_idx is None:
+        corpus.path_to_idx = {path: idx for idx, path in enumerate(corpus.paths)}
+    corpus.words_indexed = True
 
 
 def _ensure_corpus_word_index(
     cache: _PythonGrepCache,
     corpus: _PythonGrepCorpus,
     deadline: float | None,
-) -> dict[bytes, list[int]] | None:
-    if corpus.word_files is not None:
-        return corpus.word_files
+) -> dict[bytes, list[str]] | None:
+    if corpus.words_indexed:
+        return cache.word_paths
     if len(corpus.blob) < _PY_WORD_INDEX_MIN_BYTES:
         return None
     corpus.word_queries += 1
     if corpus.word_queries < _PY_WORD_INDEX_THRESHOLD:
         return None
     with cache.lock:
-        if corpus.word_files is None:
-            corpus.word_files = _build_corpus_word_index(cache, corpus, deadline)
-        return corpus.word_files
+        if not corpus.words_indexed:
+            _index_corpus_words(cache, corpus, deadline)
+        return cache.word_paths
 
 
 def _line_span_at(blob: bytes, fstart: int, fend: int, position: int) -> tuple[int, int]:
@@ -3194,19 +3218,129 @@ def _iter_anchor_lines(
 
 
 def _rarest_word_files(
-    word_index: dict[bytes, list[int]], words: Sequence[str]
+    word_index: dict[bytes, list[str]],
+    corpus: _PythonGrepCorpus,
+    words: Sequence[str],
 ) -> tuple[bytes, list[int]] | None:
     rarest_word = b""
-    rarest_files: list[int] | None = None
+    rarest_paths: list[str] | None = None
     for word in words:
         encoded = word.encode("ascii")
         posting = word_index.get(encoded)
         if not posting:
             return None
-        if rarest_files is None or len(posting) < len(rarest_files):
-            rarest_files = posting
+        if rarest_paths is None or len(posting) < len(rarest_paths):
+            rarest_paths = posting
             rarest_word = encoded
-    return None if rarest_files is None else (rarest_word, rarest_files)
+    if rarest_paths is None or corpus.path_to_idx is None:
+        return None
+    path_to_idx = corpus.path_to_idx
+    indices = [path_to_idx[p] for p in rarest_paths if p in path_to_idx]
+    if not indices:
+        return None
+    indices.sort()
+    return rarest_word, indices
+
+
+def _branch_anchor_spec(branch: str) -> tuple[str | None, tuple[str, ...]] | None:
+    if not branch:
+        return None
+    parsed = _pattern_anchors(branch)
+    if parsed is None:
+        return None
+    runs, words = parsed
+    best = max(runs, key=len, default="")
+    branch_anchor = best if len(best) >= _PY_BACKEND_MIN_ANCHOR else None
+    branch_words = tuple(words)
+    if branch_anchor is None and not branch_words:
+        return None
+    return branch_anchor, branch_words
+
+
+def _branch_union_anchors(
+    request: GrepRequest,
+) -> tuple[tuple[str | None, tuple[str, ...]], ...] | None:
+    """Per-branch required anchors when every top-level branch is constrained."""
+    pattern = request.pattern
+    if (
+        request.fixed_string
+        or _UNICODE_CASE_INSENSITIVE_PATTERN.search(pattern)
+        or _VERBOSE_FLAG_PATTERN.search(pattern)
+    ):
+        return None
+    branches = _split_top_level_alternation(_unwrap_outer_group(pattern))
+    if not branches:
+        return None
+    specs: list[tuple[str | None, tuple[str, ...]]] = []
+    for branch in branches:
+        spec = _branch_anchor_spec(branch)
+        if spec is None:
+            return None
+        specs.append(spec)
+    return tuple(specs)
+
+
+def _branch_candidate_lines(
+    cache: _PythonGrepCache,
+    corpus: _PythonGrepCorpus,
+    branch_anchor: str | None,
+    branch_words: tuple[str, ...],
+    deadline: float | None,
+) -> Iterable[tuple[int, int, int]]:
+    if branch_anchor is not None and "\n" in branch_anchor:
+        return ()
+    if branch_words:
+        word_index = _ensure_corpus_word_index(cache, corpus, deadline)
+        if word_index is not None:
+            rarest = _rarest_word_files(word_index, corpus, branch_words)
+            if rarest is None:
+                return ()
+            rarest_word, rarest_files = rarest
+            needle = (
+                branch_anchor.encode("utf-8")
+                if branch_anchor is not None
+                else rarest_word
+            )
+            return _iter_word_indexed_lines(corpus, rarest_files, needle, deadline)
+    needle_text = branch_anchor if branch_anchor is not None else branch_words[0]
+    return _iter_anchor_lines(corpus, needle_text.encode("utf-8"), deadline)
+
+
+def _union_branch_candidates(
+    cache: _PythonGrepCache,
+    corpus: _PythonGrepCorpus,
+    request: GrepRequest,
+    deadline: float | None,
+) -> list[tuple[int, int, int]] | None:
+    specs = _branch_union_anchors(request)
+    if specs is None:
+        return None
+    seen: set[tuple[int, int, int]] = set()
+    for branch_anchor, branch_words in specs:
+        seen.update(
+            _branch_candidate_lines(
+                cache, corpus, branch_anchor, branch_words, deadline
+            )
+        )
+    return sorted(seen)
+
+
+def _word_index_candidates(
+    cache: _PythonGrepCache,
+    corpus: _PythonGrepCorpus,
+    words: Sequence[str],
+    anchor: str | None,
+    deadline: float | None,
+) -> Iterable[tuple[int, int, int]] | None:
+    word_index = _ensure_corpus_word_index(cache, corpus, deadline)
+    if word_index is None:
+        return None
+    rarest = _rarest_word_files(word_index, corpus, words)
+    if rarest is None:
+        return ()
+    rarest_word, rarest_files = rarest
+    needle = anchor.encode("utf-8") if anchor is not None else rarest_word
+    return _iter_word_indexed_lines(corpus, rarest_files, needle, deadline)
 
 
 def _stream_python_grep_candidates(
@@ -3219,18 +3353,13 @@ def _stream_python_grep_candidates(
     if (anchor is not None and "\n" in anchor) or not corpus.paths:
         return ()
     words = _required_words(request)
-    word_index = (
-        _ensure_corpus_word_index(cache, corpus, deadline) if words else None
-    )
-    if word_index is not None:
-        rarest = _rarest_word_files(word_index, words)
-        if rarest is None:
-            return ()
-        rarest_word, rarest_files = rarest
-        needle = anchor.encode("utf-8") if anchor is not None else rarest_word
-        return _iter_word_indexed_lines(corpus, rarest_files, needle, deadline)
+    if words:
+        indexed = _word_index_candidates(cache, corpus, words, anchor, deadline)
+        if indexed is not None:
+            return indexed
     if anchor is None:
-        return _AllCorpusLines(corpus)
+        unioned = _union_branch_candidates(cache, corpus, request, deadline)
+        return unioned if unioned is not None else _AllCorpusLines(corpus)
     hits = corpus.anchor_hits.get(anchor)
     return hits if hits is not None else _iter_anchor_lines(corpus, anchor.encode("utf-8"), deadline)
 
@@ -3330,9 +3459,6 @@ def _python_grep_evidence(
         return ()
     regex = None if request.fixed_string else _python_regex(request.pattern)
     limit = max(request.max_results, _GREP_BATCH_RESULT_FLOOR)
-    sensitive_starts = (
-        _engine_sensitive_line_starts(corpus) if regex is not None else frozenset()
-    )
     blob = corpus.blob
     paths = corpus.paths
     prev = (-1, 0, 0)
@@ -3340,10 +3466,11 @@ def _python_grep_evidence(
     for index, (file_idx, line_start, line_end) in enumerate(candidates):
         if index % 256 == 0 and _deadline_expired(deadline):
             raise _GrepDeadlineExceeded("deadline exceeded while classifying grep")
-        content = blob[line_start:line_end].decode("utf-8")
+        line_bytes = blob[line_start:line_end]
+        content = line_bytes.decode("utf-8")
         searched = (
             _as_ripgrep_reads(content)
-            if line_start in sensitive_starts
+            if regex is not None and _ENGINE_SENSITIVE_BYTES.search(line_bytes) is not None
             else content
         )
         if not _request_matches_line(request, regex, searched):

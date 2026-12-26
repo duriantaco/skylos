@@ -472,4 +472,4 @@ class AttributeReceiverEvidence:
 
 
 def _is_python(definition):
-    return str(definition.filename).endswith((".py", ".pyi", ".pyw"))
+    return str(definition.filename).lower().endswith((".py", ".pyi", ".pyw"))

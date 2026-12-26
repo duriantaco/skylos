@@ -14,11 +14,43 @@ class _ProofLimit(Exception):
     pass
 
 
+def _eager_returns(function):
+    """Collect return sites or identify a body deferred until await/iteration."""
+    if isinstance(function, ast.AsyncFunctionDef):
+        return None
+    sites = []
+    for node in _executed_nodes(function.body):
+        if isinstance(node, (ast.Yield, ast.YieldFrom)):
+            return None
+        if isinstance(node, ast.Return):
+            sites.append(node)
+    return sites
+
+
+class _StatementBlock:
+    """A site can run only if every preceding statement can fall through."""
+
+    def __init__(self, statements):
+        self.statements = statements
+        self.positions = {node: i for i, node in enumerate(statements)}
+        self.checked = 0
+        self.exited = False
+
+    def exits_before(self, index, source):
+        # Later queries may be for an earlier sibling, even before the exit.
+        while not self.exited and self.checked < index:
+            statement = self.statements[self.checked]
+            self.exited = source.block_exits((statement,))
+            self.checked += 1
+        return self.exited and index >= self.checked
+
+
 class _ProviderCalls(_RegistrationReceivers):
     def __init__(self, definitions, parsed_files):
         super().__init__(definitions, parsed_files)
         self.steps = 0
-        self.deferred = {}
+        self.returns = {}
+        self.blocks = {}
         for parsed in parsed_files:
             self.prepare(parsed)
 
@@ -27,53 +59,74 @@ class _ProviderCalls(_RegistrationReceivers):
         if self.steps > 50_000:
             raise _ProofLimit
 
+    def definition_at(self, node):
+        matches = self.definitions_by_location.get(
+            (self.file_for_node[node], node.lineno), ()
+        )
+        return matches[0] if len(matches) == 1 else None
+
     def possible(self, expression, context, seen=frozenset()):
         """Finite class/instance choices; unrelated module calls yield none."""
         self.step()
         if expression is None or expression in seen or len(seen) >= 48:
             return set()
         seen = seen | {expression}
-        direct = self.resolve(expression, context)
-        if direct is not None:
-            return {direct}
+        if isinstance(expression, ast.Call):
+            return self._call_results(expression.func, context, seen)
         if isinstance(expression, ast.Name):
             value, scope = self._lookup(expression.id, context)
-            if value is not None and not isinstance(value, ast.arg):
+            if isinstance(value, (ast.Call, ast.Name, ast.IfExp)):
                 return self.possible(value, scope, seen)
         if isinstance(expression, ast.IfExp):
-            values = set()
-            choices = (expression.body, expression.orelse)
-            if isinstance(expression.test, ast.Constant):
-                choices = (
-                    expression.body if expression.test.value else expression.orelse,
-                )
-            for choice in choices:
-                values.update(self.possible(choice, context, seen))
+            return self._conditional_results(expression, context, seen)
+        direct = self.resolve(expression, context)
+        return {direct} if direct is not None else set()
+
+    def _conditional_results(self, expression, context, seen):
+        if isinstance(expression.test, ast.Constant):
+            branch = expression.body if expression.test.value else expression.orelse
+            return self.possible(branch, context, seen)
+        return self.possible(expression.body, context, seen) | self.possible(
+            expression.orelse, context, seen
+        )
+
+    def _call_results(self, callee, context, seen):
+        values = set()
+        for target, kind in self.possible(callee, context, seen):
+            if kind == "class":
+                values.update(self._constructed_instances(target, seen))
+            elif kind == "function":
+                values.update(self._factory_results(target, seen))
+        return values
+
+    def _constructed_instances(self, cls, seen):
+        # Only a resolved replacement from __new__ displaces the usual receiver.
+        # Delegation to an external base can still allocate an instance of cls.
+        ordinary = {(cls, "instance")}
+        scope = self.method_scope(cls)
+        constructors = scope.class_methods.get("__new__", ()) if scope else ()
+        if not constructors or constructors[0].decorator_list:
+            return ordinary
+        return self._factory_results(constructors[0], seen, fallback=ordinary)
+
+    def _factory_results(self, target, seen, *, fallback=()):
+        values = set()
+        if target in seen:
             return values
-        if isinstance(expression, ast.Call):
-            values = set()
-            for target, kind in self.possible(expression.func, context, seen):
-                if kind == "class":
-                    values.add((target, "instance"))
-                elif kind == "function" and target not in seen:
-                    if self.deferred_body(target):
-                        continue
-                    for node in _executed_nodes(target.body):
-                        self.step()
-                        if isinstance(node, ast.Return) and self.possible_site(node):
-                            values.update(
-                                self.possible(node.value, target, seen | {target})
-                            )
-            return values
-        return set()
+        for node in self.return_sites(target) or ():
+            self.step()
+            if self.possible_site(node):
+                choices = self.possible(node.value, target, seen | {target})
+                values.update(choices or fallback)
+        return values
+
+    def return_sites(self, function):
+        if function not in self.returns:
+            self.returns[function] = _eager_returns(function)
+        return self.returns[function]
 
     def deferred_body(self, function):
-        if function not in self.deferred:
-            self.deferred[function] = isinstance(function, ast.AsyncFunctionDef) or any(
-                isinstance(node, (ast.Yield, ast.YieldFrom))
-                for node in _executed_nodes(function.body)
-            )
-        return self.deferred[function]
+        return self.return_sites(function) is None
 
     def executes_body(self, function, call):
         if not self.deferred_body(function):
@@ -83,10 +136,13 @@ class _ProviderCalls(_RegistrationReceivers):
             return isinstance(parent, ast.Await)
         if isinstance(parent, ast.For) and parent.iter is call:
             return True
-        if isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name):
-            if parent.func.id in {"next", "list", "tuple", "set", "sum", "any", "all"}:
-                binding, scope = self._lookup(parent.func.id, self.context(parent))
-                return binding is None and scope is None
+        if (
+            isinstance(parent, ast.Call)
+            and isinstance(parent.func, ast.Name)
+            and parent.func.id in {"next", "list", "tuple", "set", "sum", "any", "all"}
+        ):
+            binding, scope = self._lookup(parent.func.id, self.context(parent))
+            return binding is None and scope is None
         return False
 
     def possible_site(self, node):
@@ -116,19 +172,33 @@ class _ProviderCalls(_RegistrationReceivers):
                         isinstance(parent.op, ast.Or) and truth is True
                     ):
                         return False
-            for field in ("body", "orelse", "finalbody"):
-                block = getattr(parent, field, ())
-                if isinstance(block, list) and child in block:
-                    if self.block_exits(block[: block.index(child)]):
-                        return False
-                    if (
-                        field == "body"
-                        and isinstance(parent, (ast.For, ast.AsyncFor))
-                        and isinstance(parent.iter, (ast.Tuple, ast.List, ast.Set))
-                        and not parent.iter.elts
-                    ):
-                        return False
+            if isinstance(child, ast.stmt) and not self._statement_reached(
+                parent, child
+            ):
+                return False
             child, parent = parent, self.parents.get(parent)
+        return True
+
+    def _statement_reached(self, parent, child):
+        for field in ("body", "orelse", "finalbody"):
+            statements = getattr(parent, field, None)
+            if not isinstance(statements, list) or not statements:
+                continue
+            first = statements[0]
+            if first not in self.blocks:
+                self.blocks[first] = _StatementBlock(statements)
+            block = self.blocks[first]
+            index = block.positions.get(child)
+            if index is None:
+                continue
+            if (
+                field == "body"
+                and isinstance(parent, (ast.For, ast.AsyncFor))
+                and isinstance(parent.iter, (ast.Tuple, ast.List, ast.Set))
+                and not parent.iter.elts
+            ):
+                return False
+            return not block.exits_before(index, self)
         return True
 
     def block_exits(self, statements):
@@ -228,147 +298,221 @@ class _ProviderCalls(_RegistrationReceivers):
         return targets
 
 
+def _immediate_calls(source):
+    for call in source.parents:
+        match call:
+            case ast.Call(func=ast.Attribute(value=ast.Call())):
+                yield call
+
+
+def _call_scope(source, call):
+    """Skip expressions with their own bindings outside the source index."""
+    scope = source.context(call)
+    node = call
+    while node is not scope:
+        if isinstance(
+            node,
+            (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.DictComp, ast.SetComp),
+        ):
+            return None
+        node = source.parents[node]
+    return scope
+
+
+def _constructed_method(source, attribute, scope):
+    receiver = source.resolve(attribute.value, scope)
+    if not receiver or receiver[1] != "instance" or not source.plain_class(receiver[0]):
+        return None
+    # Resolving the full attribute also checks for instance and class writes.
+    method = source.resolve(attribute, scope)
+    if method and method[1] == "function":
+        return source.definition_at(method[0])
+    return None
+
+
+def _constructor_edges(source):
+    for call in _immediate_calls(source):
+        source.step()
+        scope = _call_scope(source, call)
+        if isinstance(scope, ast.Module):
+            caller = None
+        elif isinstance(scope, _FUNCTION_NODES):
+            caller = source.definition_at(scope)
+            if caller is None:
+                continue
+        else:
+            continue
+        method = _constructed_method(source, call.func, scope)
+        if method is not None and source.possible_site(call):
+            yield caller, method
+
+
+def _record_constructor_calls(source):
+    """Tie direct calls to their owners so dead callers can still be pruned."""
+    try:
+        for caller, method in _constructor_edges(source):
+            if caller is None:
+                method.references = max(1, method.references)
+            elif caller.name not in method.called_by:
+                caller.calls.add(method.name)
+                method.called_by.add(caller.name)
+                method.references += 1
+    except (_ProofLimit, RecursionError):
+        # Each completed lookup stands alone. Leave unresolved calls uncredited.
+        return
+
+
+def _provider_roots(source):
+    """Use the lexical index, which already includes nested functions."""
+    owners = {}
+    framework_owners = []
+    pending = [parsed.tree for parsed in source.files.values()]
+    root_markers = {
+        "framework_root",
+        "package_entrypoint",
+        "test_entrypoint",
+        "top_level_execution",
+        "coverage_hit",
+        "trace_hit",
+        "reachable_from_root",
+    }
+    for node in source.function_modules:
+        definition = source.definition_at(node)
+        if definition is None:
+            continue
+        owners[node] = definition
+        evidence = getattr(definition, "heuristic_refs", {})
+        if "framework_root" in evidence:
+            framework_owners.append(
+                (
+                    node,
+                    "dead_code_liveness:django_web_management_command_handle"
+                    in evidence,
+                )
+            )
+        actual_callback = {
+            "framework_root",
+            "test_entrypoint",
+            "coverage_hit",
+            "trace_hit",
+        }.intersection(evidence)
+        ordinary_root = getattr(
+            definition, "is_exported", False
+        ) or root_markers.intersection(evidence)
+        if actual_callback or (ordinary_root and not source.deferred_body(node)):
+            pending.append(node)
+    return owners, pending, framework_owners
+
+
+def _reachable_calls(source, pending):
+    """Visit each owner once, spending the proof budget only on calls."""
+    reached = set()
+    while pending:
+        owner = pending.pop()
+        if owner in reached:
+            continue
+        reached.add(owner)
+        for node in _executed_nodes(owner.body):
+            if not isinstance(node, ast.Call):
+                continue
+            source.step()
+            if source.possible_site(node):
+                yield owner, node
+
+
+class _ProviderTargets:
+    def __init__(self, source, candidates, owners):
+        self.source = source
+        self.owners = owners
+        self.found = {}
+        self.by_location = defaultdict(list)
+        self.by_name = defaultdict(list)
+        for candidate in candidates:
+            key = (str(Path(candidate.filename).resolve()), candidate.line)
+            self.by_location[key].append(candidate)
+            self.by_name[candidate.simple_name].append(candidate)
+
+    def record(self, target, owner):
+        key = (self.source.file_for_node[target], target.lineno)
+        matches = self.by_location.get(key, ())
+        if len(matches) != 1:
+            return
+        method = matches[0]
+        reason = (
+            "top_level_execution"
+            if isinstance(owner, ast.Module)
+            else "reachable_from_root"
+        )
+        self.found[id(method)] = method, self.owners.get(owner), reason
+
+    def proxy(self, call, owner, proxy_names, common_proxy_methods):
+        attr = call.func
+        if not (
+            isinstance(attr, ast.Attribute)
+            and isinstance(attr.value, ast.Name)
+            and attr.value.id in proxy_names
+            and attr.attr not in common_proxy_methods
+        ):
+            return
+        matches = self.by_name.get(attr.attr, ())
+        if len(matches) != 1:
+            return
+        method = matches[0]
+        if Path(method.filename).resolve() != Path(self.source.file_for_node[call]):
+            self.found.setdefault(id(method), (method, self.owners.get(owner), None))
+
+    def follow(self, pending, proxy_names, common_proxy_methods):
+        for owner, call in _reachable_calls(self.source, pending):
+            targets = self.source.call_targets(call)
+            if not targets:
+                self.proxy(call, owner, proxy_names, common_proxy_methods)
+            for target, kind in targets:
+                if kind == "class":
+                    scope = self.source.method_scope(target)
+                    initializers = (
+                        scope.class_methods.get("__init__", ()) if scope else ()
+                    )
+                    pending.extend(initializers)
+                elif kind == "function" and self.source.executes_body(target, call):
+                    pending.append(target)
+                    self.record(target, owner)
+
+
 def find_provider_method_targets(
     definitions, parsed_files, candidates, *, proxy_names, common_proxy_methods
 ):
-    """Find methods consumed by reachable calls with a source-owned receiver.
+    """Record direct method references, then find reachable provider calls.
 
     A finite factory can return several providers. That permits its returned
     classes' methods, without crediting another class with the same spelling.
     The longstanding current_app proxy contract remains a narrow fallback.
     """
-    if not candidates:
-        return []
-    try:
-        source = _ProviderCalls(definitions, parsed_files)
-        by_location = defaultdict(list)
-        by_name = defaultdict(list)
-        for candidate in candidates:
-            key = (str(Path(candidate.filename).resolve()), candidate.line)
-            by_location[key].append(candidate)
-            by_name[candidate.simple_name].append(candidate)
-        owners = {}
-        framework_owners = []
-        pending = [parsed.tree for parsed in parsed_files]
-        root_markers = {
-            "framework_root",
-            "package_entrypoint",
-            "test_entrypoint",
-            "top_level_execution",
-            "coverage_hit",
-            "trace_hit",
-            "reachable_from_root",
-        }
-        for file_key, parsed in source.files.items():
-            for node in ast.walk(parsed.tree):
-                source.step()
-                if not isinstance(node, _FUNCTION_NODES):
-                    continue
-                matches = source.definitions_by_location.get(
-                    (file_key, node.lineno), ()
-                )
-                if len(matches) != 1:
-                    continue
-                definition = matches[0]
-                owners[node] = definition
-                evidence = getattr(definition, "heuristic_refs", {})
-                if "framework_root" in evidence:
-                    framework_owners.append(
-                        (
-                            node,
-                            "dead_code_liveness:django_web_management_command_handle"
-                            in evidence,
-                        )
-                    )
-                actual_callback = {
-                    "framework_root",
-                    "test_entrypoint",
-                    "coverage_hit",
-                    "trace_hit",
-                }.intersection(evidence)
-                ordinary_root = getattr(
-                    definition, "is_exported", False
-                ) or root_markers.intersection(evidence)
-                if actual_callback or (
-                    ordinary_root and not source.deferred_body(node)
-                ):
-                    pending.append(node)
-        reached = set()
-        found = {}
-        while pending:
-            owner = pending.pop()
-            if owner in reached:
-                continue
-            reached.add(owner)
-            for node in _executed_nodes(owner.body):
-                source.step()
-                if not isinstance(node, ast.Call) or not source.possible_site(node):
-                    continue
-                targets = source.call_targets(node)
-                for target, kind in targets:
-                    if kind == "class":
-                        scope = source.method_scope(target)
-                        if scope:
-                            pending.extend(scope.class_methods.get("__init__", ()))
-                        continue
-                    if kind != "function":
-                        continue
-                    if not source.executes_body(target, node):
-                        continue
-                    pending.append(target)
-                    key = (source.file_for_node[target], target.lineno)
-                    matches = by_location.get(key, ())
-                    if len(matches) == 1:
-                        definition = matches[0]
-                        found[id(definition)] = (
-                            definition,
-                            owners.get(owner),
-                            "top_level_execution"
-                            if isinstance(owner, ast.Module)
-                            else "reachable_from_root",
-                        )
-                if (
-                    not targets
-                    and isinstance(node.func, ast.Attribute)
-                    and isinstance(node.func.value, ast.Name)
-                    and node.func.value.id in proxy_names
-                    and node.func.attr not in common_proxy_methods
-                ):
-                    matches = by_name.get(node.func.attr, ())
-                    if len(matches) != 1:
-                        continue
-                    definition = matches[0]
-                    if Path(definition.filename).resolve() == Path(
-                        source.file_for_node[node]
-                    ):
-                        continue
-                    # The unresolved proxy preserves its historical uncertainty;
-                    # only source-resolved calls carry actual execution evidence.
-                    found.setdefault(
-                        id(definition), (definition, owners.get(owner), None)
-                    )
-        try:
-            from skylos.deadcode.provider_source_dispatch import _SourceDispatch
+    from skylos.deadcode.provider_source_dispatch import _SourceDispatch
 
-            dispatch = _SourceDispatch(
-                definitions, parsed_files, framework_owners=framework_owners
-            )
-            for target, caller in dispatch.targets():
-                key = (dispatch.file_for_node[target], target.lineno)
-                matches = by_location.get(key, ())
-                if len(matches) == 1:
-                    definition = matches[0]
-                    found[id(definition)] = (
-                        definition,
-                        owners.get(caller),
-                        "top_level_execution"
-                        if isinstance(caller, ast.Module)
-                        else "reachable_from_root",
-                    )
-        except (_ProofLimit, RecursionError):
-            # Preserve the established proofs when the supplemental domain ends.
-            pass
-        return list(found.values())
+    try:
+        source = _SourceDispatch(definitions, parsed_files)
+        _record_constructor_calls(source)
+        if not candidates:
+            return []
+        owners, pending, framework_owners = _provider_roots(source)
     except (_ProofLimit, RecursionError):
-        # No partial name-based rescue when source resolution exceeds its bound.
         return []
+
+    results = _ProviderTargets(source, candidates, owners)
+    # Reuse the lexical index, but keep independent limits for each search.
+    source.steps = 0
+    try:
+        results.follow(pending, proxy_names, common_proxy_methods)
+    except (_ProofLimit, RecursionError):
+        # Completed source calls stand on their own. A name-only proxy match
+        # stays unconfirmed when the remaining calls could not be checked.
+        return [proof for proof in results.found.values() if proof[2] is not None]
+
+    source.steps = 0
+    try:
+        for target, caller in source.targets(framework_owners):
+            results.record(target, caller)
+    except (_ProofLimit, RecursionError):
+        # Supplemental dispatch validates mutations across the entire project.
+        pass
+    return list(results.found.values())

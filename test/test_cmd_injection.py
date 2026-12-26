@@ -111,3 +111,51 @@ def test_new_shell_sinks_report_d203_or_d209_patterns(tmp_path):
     assert ("SKY-D203", 5, "LOW") in found
     assert ("SKY-D209", 7, "LOW") in found
     assert ("SKY-D209", 9, "HIGH") in found
+
+
+def test_subprocess_argv_exec_variable_and_interpreters(tmp_path):
+    code = (
+        "import asyncio, subprocess, sys\n"
+        "def a(u):\n"
+        "    subprocess.run([u, '--version'])\n"
+        "def b(u):\n"
+        "    cmd = ['sh', '-c', u]\n"
+        "    subprocess.run(cmd)\n"
+        "def c(u):\n"
+        "    cmd = ['sh', '-c']\n"
+        "    cmd.append(u)\n"
+        "    subprocess.Popen(cmd)\n"
+        "def d(u):\n"
+        "    subprocess.run(['python', '-c', u])\n"
+        "def e(u):\n"
+        "    subprocess.run([sys.executable, '-c', u])\n"
+        "def f(u):\n"
+        "    subprocess.run(['node', '-e', u])\n"
+        "def g(u):\n"
+        "    subprocess.run(['--version'], executable=u)\n"
+        "async def h(u):\n"
+        "    await asyncio.create_subprocess_exec(u, '--version')\n"
+        "async def i(u):\n"
+        "    await asyncio.create_subprocess_exec('python3', '-c', u)\n"
+    )
+    out = _scan_one(tmp_path, "cmd_argv_vuln.py", code)
+    assert _d212_lines(out) == [3, 6, 10, 12, 14, 16, 18, 20, 22]
+
+
+def test_subprocess_argv_safe_twins_stay_quiet(tmp_path):
+    code = (
+        "import subprocess, sys\n"
+        "def a(u):\n"
+        "    subprocess.run(['git', 'status', u])\n"
+        "def b(u):\n"
+        "    subprocess.run(['python', 'script.py', u])\n"
+        "def c(u):\n"
+        "    subprocess.run([sys.executable, '-c', 'import sys; print(sys.argv[1])', u])\n"
+        "def d(u):\n"
+        "    cmd = ['sh', '-c', 'echo \"$1\"', '--', u]\n"
+        "    subprocess.run(cmd)\n"
+        "def e(u):\n"
+        "    subprocess.run([u, '--version'], executable='/usr/bin/git')\n"
+    )
+    out = _scan_one(tmp_path, "cmd_argv_safe.py", code)
+    assert _d212_lines(out) == []

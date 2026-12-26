@@ -54,6 +54,7 @@ def test_render_html_prioritizes_start_routes_and_search(tmp_path):
     repo_map = _load_repo_map_module()
     _write(tmp_path / "skylos" / "config.py", "def load_config():\n    return {}\n")
     _write(tmp_path / "dictionary.md", "# Rules\n")
+    _write(tmp_path / "docs" / "README.md", "# Guides\n")
     _write(tmp_path / "test" / "test_config.py", "def test_config():\n    assert True\n")
     data = repo_map.collect_repo_map(tmp_path)
 
@@ -75,6 +76,8 @@ def test_render_html_prioritizes_start_routes_and_search(tmp_path):
     assert "load_config" in page
     assert 'href="../../' not in page
     assert "https://github.com/duriantaco/skylos/blob/main/dictionary.md" in page
+    assert "https://github.com/duriantaco/skylos/blob/main/docs/README.md" in page
+    assert "blob/main/docs/repo-map/index.html" not in page
     assert "https://github.com/duriantaco/skylos/tree/main/test" in page
 
 
@@ -83,6 +86,8 @@ def test_main_check_detects_stale_output(tmp_path):
     _write(tmp_path / "skylos" / "config.py", "def load_config():\n    return {}\n")
     output = tmp_path / "docs" / "repo-map" / "index.html"
 
+    assert repo_map.main(["--root", str(tmp_path), "--output", str(output), "--check"]) == 1
+    assert not output.exists()
     assert repo_map.main(["--root", str(tmp_path), "--output", str(output)]) == 0
     assert repo_map.main(["--root", str(tmp_path), "--output", str(output), "--check"]) == 0
 

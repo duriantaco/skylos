@@ -1,0 +1,10 @@
+on: push
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - file: Dockerfile.jobs
+    steps:
+      - run: docker build -f ${{ matrix.file }} .
