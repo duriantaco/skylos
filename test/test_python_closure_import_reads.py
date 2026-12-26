@@ -7,6 +7,7 @@ import textwrap
 import pytest
 
 from skylos.analyzer import analyze
+from test.fixture_paths import write_fixture
 
 PROVIDER = """
 class Loader:
@@ -342,3 +343,139 @@ def test_signature_reads_the_enclosing_function_import(tmp_path):
     )
 
     assert _unused_imports(tmp_path, _source(body)) == []
+
+
+def _check_binding(tmp_path, source, unused_import):
+    source = textwrap.dedent(source) + "\ndef never_called(): return 0\n\nrun()\n"
+    write_fixture(tmp_path, "main.py", source)
+    report = json.loads(analyze(str(tmp_path), grep_verify=False))
+    assert not report.get("analysis_errors")
+    expected = {
+        "unused_imports": [unused_import],
+        "unused_functions": ["main.never_called"],
+        "unused_variables": [],
+        "unused_classes": [],
+    }
+    assert {
+        key: [row["full_name"] for row in report.get(key, [])] for key in expected
+    } == expected
+
+
+@pytest.mark.parametrize(
+    "reader, unused",
+    [
+        ("def read(fn=op): return fn(2.5)", "math.ceil"),
+        ("def read(): return op(2.5)", "math.floor"),
+    ],
+    ids=["default", "closure"],
+)
+def test_default_and_closure_read_different_imports(tmp_path, reader, unused):
+    source = f"""
+        def run():
+            from math import floor as op
+            {reader}
+            from math import ceil as op
+            return read()
+    """
+    _check_binding(tmp_path, source, unused)
+
+
+@pytest.mark.parametrize(
+    "reader, consume",
+    [
+        ("def read(): return op(-1)", "read()"),
+        ("values = (op(x) for x in (-1,))", "next(values)"),
+    ],
+    ids=["closure", "generator"],
+)
+def test_overwrite_before_first_read_keeps_the_assignment(tmp_path, reader, consume):
+    source = f"""
+        def run():
+            {reader}
+            from math import sqrt as op
+            op = abs
+            return {consume}
+    """
+    _check_binding(tmp_path, source, "math.sqrt")
+
+
+def test_closure_reads_intervening_loop_target(tmp_path):
+    source = """
+        def run():
+            def middle():
+                def read():
+                    return op(-1)
+                for op in (abs,):
+                    return read()
+            from math import sqrt as op
+            return middle()
+    """
+    _check_binding(tmp_path, source, "math.sqrt")
+
+
+def test_nonlocal_import_replaces_the_outer_binding(tmp_path):
+    source = """
+        def run():
+            def read():
+                nonlocal lib
+                import cmath as lib
+                return lib.sqrt(-1)
+            import math as lib
+            return read()
+    """
+    _check_binding(tmp_path, source, "math")
+
+
+def test_method_default_obeys_class_global_declaration(tmp_path):
+    source = """
+        from math import floor as op
+        def run():
+            class Record:
+                global op
+                def read(self, value=op(2.5)):
+                    return value
+            from math import ceil as op
+            return Record().read()
+    """
+    _check_binding(tmp_path, source, "math.ceil")
+
+
+def test_import_after_the_only_synchronous_call_stays_unused(tmp_path):
+    source = """
+        def run():
+            def read():
+                return op(1.5)
+            from math import floor as op
+            result = read()
+            from math import ceil as op
+            return result
+    """
+    _check_binding(tmp_path, source, "math.ceil")
+
+
+def test_nonlocal_assignment_replaces_the_outer_import(tmp_path):
+    source = """
+        def run():
+            def read():
+                nonlocal op
+                op = abs
+                return op(-1)
+            from math import sqrt as op
+            return read()
+    """
+    _check_binding(tmp_path, source, "math.sqrt")
+
+
+def test_escaping_closure_can_read_a_later_import(tmp_path):
+    source = """
+        def run():
+            def read():
+                return op(1.5)
+            from math import floor as op
+            saved = read
+            value = saved()
+            from math import ceil as op
+            return value, saved
+        run()[1]()
+    """
+    assert _unused_imports(tmp_path, source) == []
