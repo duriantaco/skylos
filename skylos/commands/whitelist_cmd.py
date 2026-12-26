@@ -194,9 +194,15 @@ def _render_suggestions(
     console.print(
         f"\n[bold]Suggested rules to review and paste into {escape(target_file)}:[/bold]"
     )
-    console.print(
-        "[muted]Only add rules for code that is genuinely live or exempt by design.[/muted]\n"
-    )
+    if any(entry["kind"] == "entrypoint_variable" for entry in suggestions):
+        console.print(
+            "[muted]Check which app celery -A loads. Add only its block, "
+            "then rerun the scan and check unrelated findings.[/muted]\n"
+        )
+    else:
+        console.print(
+            "[muted]Only add rules for code that is genuinely live or exempt by design.[/muted]\n"
+        )
     for index, entry in enumerate(suggestions, start=1):
         console.print(f"[bold]{index}. {escape(entry['summary'])}[/bold]")
         if entry.get("samples"):

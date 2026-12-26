@@ -18,6 +18,18 @@ from skylos.rules.ai_defect.environment_dependencies import (
 
 _MAX_CONFIG_BYTES = 1_000_000
 _DOCKERFILE = "Dockerfile"
+_COMPOSE_FILES = (
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+)
+_OVERRIDE_FILES = (
+    "compose.override.yml",
+    "compose.override.yaml",
+    "docker-compose.override.yml",
+    "docker-compose.override.yaml",
+)
 _ASSIGNMENT = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*=[a-zA-Z0-9_.:/+-]*\s+")
 
 
@@ -215,22 +227,57 @@ def _words(value):
     return None
 
 
-def _services(directory):
-    for name in (
-        "compose.yaml",
-        "compose.yml",
-        "docker-compose.yaml",
-        "docker-compose.yml",
-    ):
-        text = read_text_no_symlink(directory / name, max_bytes=_MAX_CONFIG_BYTES)
-        if not text:
+def _services(directory, names, *, optional=False):
+    """Return None for an unreadable layer so its predecessor cannot prove a launch."""
+    for name in names:
+        path = directory / name
+        try:
+            path.lstat()
+        except FileNotFoundError:
             continue
+        except OSError:
+            return None
+        text = read_text_no_symlink(path, max_bytes=_MAX_CONFIG_BYTES)
+        if text is None:
+            return None
         document = _yaml(text)
-        services = document.get("services") if isinstance(document, dict) else None
-        if isinstance(services, dict):
-            return services.values()
-        break
-    return ()
+        services = document.get("services", {}) if isinstance(document, dict) else None
+        return services if isinstance(services, dict) else None
+    return {} if optional else None
+
+
+def _build_fields(build):
+    if isinstance(build, str):
+        return {"context": build}
+    return build if isinstance(build, dict) else {}
+
+
+def _merge_service(base, override):
+    """Compose replaces command and entrypoint, but merges build fields by key."""
+    if not isinstance(base, dict) or not isinstance(override, dict):
+        return None
+    merged = base | override
+    if "build" in base and "build" in override:
+        merged["build"] = _build_fields(base["build"]) | _build_fields(
+            override["build"]
+        )
+    return merged
+
+
+def _service_builds(directory):
+    base = _services(directory, _COMPOSE_FILES)
+    if base is None:
+        return
+    overrides = _services(directory, _OVERRIDE_FILES, optional=True)
+    for name in base | (overrides or {}):
+        original = base.get(name, {})
+        service = None
+        if overrides is not None:
+            service = _merge_service(original, overrides.get(name, {}))
+        build = _build_context(original if service is None else service)
+        if build is not None:
+            context, dockerfile = build
+            yield context, dockerfile, service
 
 
 def _local_path(value):
@@ -251,9 +298,17 @@ def _build_context(service):
         dockerfile = build.get("dockerfile", dockerfile)
         build = build.get("context", ".")
     path = _local_path(build)
-    if path is None or _local_path(dockerfile) is None:
+    file = _local_path(dockerfile)
+    if path is None or file is None:
         return None
-    return path, dockerfile
+    return path, str(file)
+
+
+def _entrypoint_words(value):
+    words = _words(value)
+    if words and "$" in words[0]:
+        return None
+    return words
 
 
 def _service_argv(service, root, dockerfile):
@@ -263,17 +318,33 @@ def _service_argv(service, root, dockerfile):
     if service.get("entrypoint") is None:
         return docker_argv(root, command=command, dockerfile=dockerfile)
     # An explicit Compose entrypoint also discards the image's default CMD.
-    entrypoint = _words(service["entrypoint"])
+    entrypoint = _entrypoint_words(service["entrypoint"])
     return [] if entrypoint is None else entrypoint + (command or [])
 
 
-def compose_commands(directory, project_dirs):
+def _replaces_default(service, root):
+    # A separate executable is an independent launch. An override on the
+    # image's own entrypoint replaces CMD unless another service inherits it.
+    if service is None:
+        return True
+    entrypoint = service.get("entrypoint")
+    if entrypoint is not None:
+        words = _entrypoint_words(entrypoint)
+        return not words or words == docker_argv(root, command=[])
+    return service.get("command") is not None
+
+
+def compose_commands(directory, project_dirs, *, overridden_defaults=None):
     """Only read Dockerfiles in known source directories of this scan."""
-    for service in _services(directory):
-        build = _build_context(service)
-        if build is None:
-            continue
-        context, dockerfile = build
+    for context, dockerfile, service in _service_builds(directory):
         root = directory / context
-        if root in project_dirs:
+        if root not in project_dirs:
+            continue
+        if (
+            overridden_defaults is not None
+            and dockerfile == _DOCKERFILE
+            and _replaces_default(service, root)
+        ):
+            overridden_defaults.add(root)
+        if service is not None:
             yield root, _service_argv(service, root, dockerfile)

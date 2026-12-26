@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
+from typing import Any, NamedTuple
 
 from skylos.deadcode.launch_commands import (
     compose_commands,
@@ -91,12 +93,16 @@ def _launches(index, root):
             directory = directory.parent
     for argv in workflow_docker_commands(root):
         yield _launch(root, argv)
+    overridden_defaults = set()
     for directory in sorted(directories):
-        yield _launch(directory, docker_argv(directory))
         for argv in procfile_commands(directory):
             yield _launch(directory, argv)
-        for context, argv in compose_commands(directory, directories):
+        for context, argv in compose_commands(
+            directory, directories, overridden_defaults=overridden_defaults
+        ):
             yield _launch(context, argv)
+    for directory in sorted(directories - overridden_defaults):
+        yield _launch(directory, docker_argv(directory))
 
 
 def _module(scanners, directory, name):
@@ -121,60 +127,110 @@ def _site(scanner, name):
     return None
 
 
-def _is_module(scanner, directory, value):
-    if not value or value.startswith("@"):
-        return False
-    if value == _CELERY:
-        return True
-    # Relative imports carry the scan's full prefix. Absolute imports in
-    # the same package can instead start at the worker's launch directory.
-    imported = scanner.index.celery_scanners.get(value)
-    if imported and imported.path.is_relative_to(directory):
-        return True
-    return _module(scanner.index.celery_by_path, directory, value) is not None
+class _Binding(NamedTuple):
+    site: Any = None
+    module: Any = None
+    imports: tuple = ()
+
+    def targets(self):
+        return (self.site, *self.imports) if self.site is not None else ()
 
 
-def _preferred_name(scanner, directory):
-    for name in ("app", _CELERY):
-        if name in scanner.bindings:
-            value = scanner.bindings[name]
-            if not _is_module(scanner, directory, value):
-                return name
+def _imported_module(scanner, directory, value, statement):
+    if not all(part.isidentifier() for part in value.split(".")):
+        return None
+    # Relative imports already carry the scan's full prefix. Absolute imports
+    # start at the worker's directory, which can be deeper than the scan root.
+    if isinstance(statement, ast.ImportFrom) and statement.level:
+        imported = scanner.index.celery_scanners.get(value)
+        if imported and imported.path.is_relative_to(directory):
+            return imported
+        return None
+    return _module(scanner.index.celery_by_path, directory, value)
+
+
+def _imports(scanner, name, line):
+    value = scanner.bindings.get(name)
+    return tuple(
+        definition
+        for definition in scanner.index.imports.get((scanner.path, value), ())
+        if definition.binding_name == name and definition.line == line
+    )
+
+
+def _export_owner(scanner, directory, value, statement):
+    # "import pkg.app" loads a module. "from pkg import app" first reads
+    # pkg.app as an attribute, even if pkg/app.py exists.
+    module, _, member = value.rpartition(".")
+    if not module or isinstance(statement, ast.Import):
+        return None
+    owner = _imported_module(scanner, directory, module, statement)
+    if owner is not None and member in owner.bindings:
+        return owner, member
     return None
 
 
-def _first_instance(scanner):
-    # Module dictionaries iterate in insertion order. An imported instance
-    # already selected by Celery must not make a later local app live.
-    for name, value in scanner.bindings.items():
+def _binding(scanner, directory, name):
+    """Follow re-exports to an app or module without executing project code."""
+    imports = []
+    seen = set()
+    while scanner is not None and (scanner.path, name) not in seen:
+        seen.add((scanner.path, name))
         site = _site(scanner, name)
         if site is not None:
-            return site
-        imported = scanner.index._celery_binding(value)
-        if imported and imported[1].startswith("@celery:") and "." not in imported[1]:
+            return _Binding(site=site, imports=tuple(imports))
+        value = scanner.bindings.get(name)
+        if not value or value.startswith("@") or "*" in scanner.bindings:
             break
-    return None
+        statement, line = scanner.celery_imports.get(name, (None, None))
+        imports.extend(_imports(scanner, name, line))
+        owner = _export_owner(scanner, directory, value, statement)
+        if owner is None or owner == (scanner, name):
+            module = _imported_module(scanner, directory, value, statement)
+            return _Binding(module=module, imports=tuple(imports))
+        scanner, name = owner
+    return _Binding()
 
 
-def _select(scanners, directory, module, member):
-    scanner = _module(scanners, directory, module)
-    if scanner is None and not member:
-        module += _APP_SUBMODULE
-        scanner = _module(scanners, directory, module)
-    while scanner is not None and "*" not in scanner.bindings:
-        name = member or _preferred_name(scanner, directory)
-        if name:
-            return _site(scanner, name)
-        # celery.app.utils.find_app tries a package's celery submodule
-        # before iterating the package namespace for a Celery instance.
-        child = None
-        if scanner.path.name == "__init__.py":
-            module += _APP_SUBMODULE
-            child = _module(scanners, directory, module)
-        if child is None:
-            return _first_instance(scanner)
-        scanner = child
-    return None
+def _first_instance(scanner, directory):
+    # Module dictionaries iterate in insertion order, including imports.
+    for name in scanner.bindings:
+        binding = _binding(scanner, directory, name)
+        if binding.site is not None:
+            return binding
+    return _Binding()
+
+
+def _module_target(scanner, directory):
+    """An unresolved non-module attribute stops find_app's fallback too."""
+    is_package = scanner.path.name == "__init__.py"
+    for name in ("app", _CELERY):
+        if name not in scanner.bindings or scanner.bindings[name] == _CELERY:
+            continue
+        binding = _binding(scanner, directory, name)
+        if binding.module is None:
+            return binding
+        if name == _CELERY and is_package:
+            return binding
+    if is_package and _CELERY not in scanner.bindings:
+        child = _module(scanner.index.celery_by_path, scanner.path.parent, _CELERY)
+        if child is not None:
+            return _Binding(module=child)
+    return _first_instance(scanner, directory)
+
+
+def _select(binding, directory):
+    """Credit the import chain only when find_app reaches a known instance."""
+    imports = []
+    seen = set()
+    while binding.module is not None:
+        scanner = binding.module
+        if scanner.path in seen or "*" in scanner.bindings:
+            return ()
+        seen.add(scanner.path)
+        imports.extend(binding.imports)
+        binding = _module_target(scanner, directory)
+    return (*binding.targets(), *imports) if binding.site is not None else ()
 
 
 def _source_root(scanners, directory, module):
@@ -186,32 +242,32 @@ def _source_root(scanners, directory, module):
     return directory / "src"
 
 
-def _dotted_attribute(scanners, directory, module):
+def _symbol(scanners, directory, module):
+    # Kombu's symbol_by_name tries an attribute before importing a dotted path.
     parent, _, name = module.rpartition(".")
-    owner = _module(scanners, directory, parent)
-    if owner is None or name not in owner.bindings:
-        return None
-    canonical = owner.index.modules[owner.path] + "." + name
-    if owner.bindings[name] in {module, canonical}:
-        return None
-    return owner, name
+    if parent:
+        owner = _module(scanners, directory, parent)
+        if owner is not None and name in owner.bindings:
+            return _binding(owner, directory, name)
+    scanner = _module(scanners, directory, module)
+    if scanner is None:
+        scanner = _module(scanners, directory, module + _APP_SUBMODULE)
+    return _Binding(module=scanner)
 
 
 def _resolve(scanners, directory, target):
     module, colon, member = target.partition(":")
     if not all(part.isidentifier() for part in module.split(".")):
-        return None
+        return ()
     if colon and not member.isidentifier():
-        return None
+        return ()
     directory = _source_root(scanners, directory, module)
     if _module(scanners, directory, _CELERY):
-        return None
-    if not colon and "." in module:
-        # symbol_by_name tries an attribute before importing the dotted module.
-        attribute = _dotted_attribute(scanners, directory, module)
-        if attribute:
-            return _site(*attribute)
-    return _select(scanners, directory, module, member)
+        return ()
+    if colon:
+        scanner = _module(scanners, directory, module)
+        return _binding(scanner, directory, member).targets()
+    return _select(_symbol(scanners, directory, module), directory)
 
 
 def _record_possible_apps(index, launched, hints):
@@ -237,9 +293,9 @@ def find_celery_launch_targets(index, root, entrypoint_hints=None):
         directory, target = launch
         if not directory.is_relative_to(root) or ".." in directory.parts:
             continue
-        definition = _resolve(scanners, directory, target)
-        if definition is not None:
+        selected = _resolve(scanners, directory, target)
+        if selected:
             launched.add(directory)
-            yield definition
+            yield from selected
     if entrypoint_hints is not None:
         _record_possible_apps(index, launched, entrypoint_hints)

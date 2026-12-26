@@ -527,7 +527,10 @@ def _finding_guidance(item, category, root_path):
             item, standalone=is_standalone_config_name(filename)
         )
         if entry:
-            return f"{entry['summary']}\n{filename}\n{entry['toml']}"
+            return (
+                f"{entry['summary']}\nAdd to {filename} and rerun skylos .\n"
+                f"{entry['toml']}"
+            )
     return finding_fix(item, category)
 
 

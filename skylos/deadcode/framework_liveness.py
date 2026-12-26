@@ -67,7 +67,9 @@ def find_framework_entrypoint_targets(
         from skylos.deadcode.celery_launch_liveness import find_celery_launch_targets
 
         for definition in find_celery_launch_targets(index, root, entrypoint_hints):
-            reason = "celery_app_launch"
+            reason = (
+                "celery_app_import" if definition.type == "import" else "celery_app_launch"
+            )
             found[(id(definition), reason)] = (definition, reason)
     from skylos.deadcode.web_framework_liveness import find_web_framework_targets
 
@@ -494,6 +496,7 @@ class _FrameworkScanner:
         self.loaded_backend_paths: dict[str, str | None] = {}
         self.possible_backend_paths: set[str] = set()
         self.bindings: dict[str, str | None] = {}
+        self.celery_imports: dict[str, tuple[ast.Import | ast.ImportFrom, int]] = {}
         self.task_classes = {}
         self.task_instances = {}
         self.task_member_overrides = set()
@@ -688,10 +691,14 @@ class _FrameworkScanner:
                 target = f"{module}.{alias.name}" if module else alias.name
             self._invalidate(local, bindings)
             bindings[local] = target
+            if self.index.has_celery and bindings is self.bindings:
+                self.celery_imports[local] = node, alias.lineno
 
     def _invalidate(self, name, bindings):
         previous = bindings.get(name)
         bindings[name] = None
+        if bindings is self.bindings:
+            self.celery_imports.pop(name, None)
         if (
             bindings is self.bindings
             and previous

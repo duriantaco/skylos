@@ -193,6 +193,13 @@ fix:
 false_alarms_and_suppression:
   misfires:
     - >-
+      A Celery worker started outside the repository can load an app
+      without a Python reference. Check the worker's `-A` target. If it
+      loads the reported variable, run `skylos whitelist --suggest .`
+      at the project root. Copy the exact entrypoint block into the
+      indicated config file and rerun `skylos .`. Other unused apps
+      should still be visible.
+    - >-
       Module-level settings read by a framework through `getattr` or a
       settings loader can be reported when the framework is not one Skylos
       knows.
