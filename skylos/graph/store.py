@@ -30,15 +30,29 @@ def ensure_dir(root: str | Path) -> Path:
     return directory
 
 
-def write_json(path: Path, data, *, indent: int | None = None) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def encode_json(data, *, indent: int | None = None) -> bytes:
+    """JSON bytes for the graph files.
+
+    The text is UTF-8, except when the data holds a lone surrogate (a source
+    literal such as ``"\\ud800"`` parses to that code point): JSON allows it
+    but UTF-8 cannot encode it, so the whole document falls back to \\u
+    escapes. Both forms read back to the same values.
+    """
     separators = (",", ":")
     if indent:
         separators = None
+    try:
+        return json.dumps(data, ensure_ascii=False, indent=indent, separators=separators).encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(data, ensure_ascii=True, indent=indent, separators=separators).encode("utf-8")
+
+
+def write_json(path: Path, data, *, indent: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     handle, temp = tempfile.mkstemp(prefix=path.name, suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(handle, "w", encoding="utf-8") as out:
-            json.dump(data, out, ensure_ascii=False, indent=indent, separators=separators)
+        with os.fdopen(handle, "wb") as out:
+            out.write(encode_json(data, indent=indent))
         os.chmod(temp, 0o644)
         os.replace(temp, path)
     except BaseException:

@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 from skylos.graph.describe import apply_summaries
 from skylos.graph.query import MATCH_NAME, GraphIndex
-from skylos.graph.store import CHANGES_FILE, GRAPH_FILE, NOTES_FILE, graph_dir
+from skylos.graph.store import CHANGES_FILE, GRAPH_FILE, NOTES_FILE, encode_json, graph_dir
 
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -212,7 +212,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _json(self, data, status: int = 200) -> None:
-        self._send(status, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+        self._send(status, encode_json(data), "application/json; charset=utf-8")
 
     def _error(self, status: int, message: str) -> None:
         self._json({"error": message}, status)

@@ -10,6 +10,7 @@
 
 ### Bug Fixes
 
+* **graph:** Build the codebase graph for repositories whose tests hold a lone surrogate literal such as `"\ud800"`. The expected-answer text keeps that character, which UTF-8 cannot encode; graph JSON files now fall back to `\u` escapes instead of failing to write, and so does the graph viewer's JSON response.
 * **cloud:** On Windows with Python 3.12 or earlier, `skylos sync setup` and `skylos sync upgrade` no longer crash when writing the pre-push hook or workflow. Python 3.13 added Windows support for `os.fchmod`.
 * **dead code:** Skylos no longer counts unrelated Python literals against the limit for tracing factory calls. This prevents false unused-method warnings in projects with large data tables. (#1407)
 * **init:** `skylos init` preserves line endings and a leading UTF-8 byte-order mark in `pyproject.toml`. It appends new settings without rewriting the file. Resetting handles arrays of tables and leaves other tools’ settings intact.
