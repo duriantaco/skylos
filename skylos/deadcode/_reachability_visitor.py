@@ -721,6 +721,8 @@ class SourceVisitor(ast.NodeVisitor):
                 for pattern in patterns
             )
         }
+        if all(pattern.strip("*") for pattern in patterns):
+            self.graph.pattern_targets.update(targets)
         self.graph.protect(targets, self.owner)
         destination = (
             self.graph.receiver_roots
@@ -856,16 +858,24 @@ class SourceVisitor(ast.NodeVisitor):
             ):
                 self._unknown_method_receiver(unbound_method)
 
-    def _protect_spelled_targets(self, attribute: ast.AST) -> None:
+    def _pattern_targets(self, attribute: ast.AST) -> set[str]:
+        """Definitions that fit the known part of a computed attribute name."""
         pattern = attribute_pattern(self._attribute_expression(attribute))
         if not pattern.strip("*"):
-            return
+            return set()
         matcher = re.compile(fnmatch.translate(pattern))
         targets = {
             key
             for key, definition in self.index.candidates.items()
             if matcher.fullmatch(definition.simple_name)
         }
+        self.graph.pattern_targets.update(targets)
+        return targets
+
+    def _protect_spelled_targets(self, attribute: ast.AST) -> None:
+        targets = self._pattern_targets(attribute)
+        if not targets:
+            return
         self.graph.protect(targets, self.owner)
         self.graph.spelled_targets.update(targets)
         destination = (
@@ -1289,6 +1299,8 @@ class SourceVisitor(ast.NodeVisitor):
             return False
         targets = self._getattr_targets(node, binding)
         names = self._fixed_names(node, binding)
+        if binding[0] == MODULE_BINDING:
+            self._pattern_targets(node.args[1])
         if names is not None:
             self.graph.fixed_lookups.add(binding[1])
             # An object read from the module can still pick its own methods.
