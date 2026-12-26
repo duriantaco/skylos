@@ -10,6 +10,7 @@
 
 ### Bug Fixes
 
+* **cicd:** Inline PR review comments name files relative to the scanned repository on every platform. On Windows, or when `skylos cicd review` ran outside that repository, a comment kept the absolute path and GitHub rejected the review.
 * **cloud:** On Windows with Python 3.12 or earlier, `skylos sync setup` and `skylos sync upgrade` no longer crash when writing the pre-push hook or workflow. Python 3.13 added Windows support for `os.fchmod`.
 * **dead code:** Skylos no longer counts unrelated Python literals against the limit for tracing factory calls. This prevents false unused-method warnings in projects with large data tables. (#1407)
 * **init:** `skylos init` preserves line endings and a leading UTF-8 byte-order mark in `pyproject.toml`. It appends new settings without rewriting the file. Resetting handles arrays of tables and leaves other tools’ settings intact.

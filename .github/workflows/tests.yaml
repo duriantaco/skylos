@@ -66,6 +66,12 @@ jobs:
           test/test_ts_package_export_patterns.py
           test/test_ts_dead_code_resolution_and_configs.py
 
+      - name: Verify PR review comment paths on Windows
+        shell: bash
+        run: >-
+          .venv/Scripts/python.exe -m pytest -q
+          test/test_cicd_review_comment_paths.py
+
       - name: Verify removal planning, validation and application on Windows
         shell: bash
         run: >-
