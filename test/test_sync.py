@@ -1366,8 +1366,8 @@ def test_whoami_shows_the_workspace_plan_name(monkeypatch, capsys):
 
 
 def test_write_text_no_symlink_without_fchmod(monkeypatch, tmp_path):
-    # os.fchmod is Unix-only. Windows used to raise AttributeError after
-    # writing the file, so `skylos sync setup` and `skylos upgrade` crashed.
+    # Before Python 3.13, Windows lacked os.fchmod. Calling it raised
+    # AttributeError in `skylos sync setup` and `skylos sync upgrade`.
     from skylos.cloud import sync_setup
 
     monkeypatch.delattr(os, "fchmod", raising=False)
