@@ -10,6 +10,7 @@
 
 ### Bug Fixes
 
+* **dead code:** Skylos no longer counts unrelated Python literals against the limit for tracing factory calls. This prevents false unused-method warnings in projects with large data tables. (#1407)
 * **init:** `skylos init` preserves line endings and a leading UTF-8 byte-order mark in `pyproject.toml`. It appends new settings without rewriting the file. Resetting handles arrays of tables and leaves other tools’ settings intact.
 * **whitelist:** Preserve existing line endings and a leading UTF-8 byte-order mark when adding entries to `pyproject.toml`. Skylos now reads local TOML settings with that mark, so `skylos whitelist --show` lists the saved entries.
 * **cleanup:** Preserve a leading UTF-8 byte-order mark in Python previews and edits. Cleanup now builds anchors and context, checks changed lines and rescans these files. It refuses edits that would introduce a conflicting encoding declaration.
