@@ -1009,7 +1009,13 @@ def _is_path_within(real_path: str, real_dir: str) -> bool:
 
 def _matches_abs_globs(real_path: str, patterns: tuple[str, ...]) -> bool:
     text = real_path.replace(os.sep, "/")
+    # TypeScript treats both directory prefixes and glob patterns as
+    # case-insensitive on Windows. Keep the original paths for file lookup.
+    if os.name == "nt":
+        text = text.lower()
     for pattern in patterns:
+        if os.name == "nt":
+            pattern = pattern.lower()
         norm = pattern.rstrip("/")
         if text == norm or text.startswith(norm + "/"):
             return True
