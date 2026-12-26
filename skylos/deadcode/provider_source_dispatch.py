@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import ast
 import re
-from dataclasses import dataclass, field as dataclass_field
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 
 from skylos.deadcode._registration_common import _FUNCTION_NODES, _import_aliases
 from skylos.deadcode.provider_method_liveness import _ProviderCalls
@@ -32,7 +33,7 @@ class _SourceDispatch(_ProviderCalls):
     spelling or a stored class into evidence that its body executes.
     """
 
-    def __init__(self, definitions, parsed_files, *, framework_owners=()):
+    def __init__(self, definitions, parsed_files):
         super().__init__(definitions, parsed_files)
         self.environments = {}
         self.active = set()
@@ -46,7 +47,6 @@ class _SourceDispatch(_ProviderCalls):
         self.default_values = {}
         self.module_states = {}
         self.invalid_native = set()
-        self.framework_owners = framework_owners
         self.audit_only = 0
         self.branch_depth = 0
 
@@ -1029,10 +1029,10 @@ class _SourceDispatch(_ProviderCalls):
                 return returns, False
         return returns, True
 
-    def targets(self):
+    def targets(self, framework_owners=()):
         for parsed in self.files.values():
             self.initialize(parsed.tree)
-        for owner, command_entry in self.framework_owners:
+        for owner, command_entry in framework_owners:
             tree = self.files[self.file_for_node[owner]].tree
             if (
                 not self.initialize(tree)
