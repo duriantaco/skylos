@@ -18,7 +18,10 @@ from skylos.core.test_paths import is_test_code_path
 from skylos.rules.danger._cross_file_target import _defined_symbol
 from skylos.rules.danger._path_refute_py_sinks import all_mutated_in_subtree
 from skylos.rules.danger.checked_arguments import CheckedArguments
-from skylos.rules.danger.module_namespace import attribute_write_names
+from skylos.rules.danger.module_namespace import (
+    _tree_facts as _module_tree_facts,
+    attribute_write_names,
+)
 from skylos.rules.danger._tito_bindings import python_guard_bindings
 from skylos.rules.danger._tito_eval import SinkSummary, run_body_probe
 from skylos.rules.danger.cross_file_sinks import _SQL_DESTINATIONS
@@ -180,6 +183,7 @@ class ProjectTITOIndex:
         self.summaries: dict[str, FuncSummary] = {}
         self.by_module_symbol: dict[tuple[str, str], str] = {}
         self.by_module_class_method: dict[tuple[str, str, str], str] = {}
+        self.module_classes: set[tuple[str, str]] = set()
         self.reexports: dict[tuple[str, str], tuple[str, str]] = {}
         self.file_to_mod: dict[Path, str] = {}
         self.mod_to_file: dict[str, Path] = {}
@@ -187,6 +191,9 @@ class ProjectTITOIndex:
         self.module_regexes_by_mod: dict[str, dict[str, str]] = {}
         self.parsed_trees: dict[Path, ast.Module] = {}
         self._checked_arguments: dict[Path, CheckedArguments] = {}
+        self._resolved_calls: dict[tuple[str, int], FuncSummary | None] = {}
+        self._callers_of: dict[str, set[str]] = {}
+        self._unmodeled_syntax: dict[str, bool] = {}
         self.mutated_names = lru_cache(maxsize=16_384)(_mutation_names)
         self._load(files)
 
@@ -277,7 +284,8 @@ class ProjectTITOIndex:
     def _potential_mutable_exports(self):
         names = set()
         for tree in self.parsed_trees.values():
-            for node in ast.walk(tree):
+            facts = _module_tree_facts(tree)
+            for node in facts.run_nodes:
                 if isinstance(node, ast.Attribute):
                     names.add(node.attr)
                 elif isinstance(node, ast.ImportFrom):
@@ -389,6 +397,7 @@ class ProjectTITOIndex:
         )
         if class_name:
             self.by_module_class_method[(mod, class_name, func.name)] = key
+            self.module_classes.add((mod, class_name))
         else:
             self.by_module_symbol[(mod, func.name)] = key
 
@@ -418,16 +427,31 @@ class ProjectTITOIndex:
         call: ast.Call,
         local_classes: dict[str, tuple[str, str]],
     ) -> FuncSummary | None:
+        if not local_classes:
+            cache_key = (caller.key, id(call))
+            if cache_key in self._resolved_calls:
+                target = self._resolved_calls[cache_key]
+                if target is not None:
+                    self._callers_of.setdefault(target.key, set()).add(caller.key)
+                return target
+        else:
+            cache_key = None
         if isinstance(
             call.func, ast.Name
         ) and call.func.id in caller.bindings.locals_for(caller.func):
-            return None
-        if isinstance(call.func, ast.Attribute):
-            return self._resolve_method(caller, call)
-        target = self.resolve_call_in_module(
-            caller.path, caller.imports, None, call, {}
-        )
-        return target if self._can_dispatch(target, call, caller.bindings) else None
+            target = None
+        elif isinstance(call.func, ast.Attribute):
+            target = self._resolve_method(caller, call)
+        else:
+            raw = self.resolve_call_in_module(
+                caller.path, caller.imports, None, call, {}
+            )
+            target = raw if self._can_dispatch(raw, call, caller.bindings) else None
+        if cache_key is not None:
+            self._resolved_calls[cache_key] = target
+        if target is not None:
+            self._callers_of.setdefault(target.key, set()).add(caller.key)
+        return target
 
     def _resolve_method(self, caller, call):
         call_owner = call.func.value
@@ -558,9 +582,7 @@ class ProjectTITOIndex:
         cur_mod = self.file_to_mod.get(path, "")
         is_pkg = path.name == _INIT_FILENAME
         if isinstance(expr, ast.Name):
-            if any(
-                m == cur_mod and c == expr.id for m, c, _ in self.by_module_class_method
-            ):
+            if (cur_mod, expr.id) in self.module_classes:
                 return (cur_mod, expr.id)
             if expr.id in imports and imports[expr.id][2]:
                 level, imp_mod, imp_sym = imports[expr.id]
@@ -615,37 +637,36 @@ class ProjectTITOIndex:
             return None
         return next((kw.value for kw in call.keywords if kw.arg == pname), None)
 
-    def _seed_source_envs(self) -> dict[str, dict[str, int]]:
-        source_envs: dict[str, dict[str, int]] = {}
-        for key, summary in self.summaries.items():
-            src_idx = summary.bindings.sources
-            fn_src = src_idx.for_function(summary.func)
-            s_env = {
-                name: TAINT_ALL
-                for name, origins in fn_src.origins.items()
-                if not any(any(m in o for m in _CLI_ORIGINS) for o in origins)
-            }
-            used_names = {
-                n.id for n in ast.walk(summary.func) if isinstance(n, ast.Name)
-            }
-            for rname in fn_src.request_names:
-                if rname in used_names:
-                    s_env[rname] = TAINT_ALL
-            source_envs[key] = s_env
-        return source_envs
+    @staticmethod
+    def _source_env_for_summary(summary: FuncSummary) -> dict[str, int]:
+        fn_src = summary.bindings.sources.for_function(summary.func)
+        s_env = {
+            name: TAINT_ALL
+            for name, origins in fn_src.origins.items()
+            if not any(any(m in o for m in _CLI_ORIGINS) for o in origins)
+        }
+        if not fn_src.request_names:
+            return s_env
+        used_names = {
+            n.id for n in ast.walk(summary.func) if isinstance(n, ast.Name)
+        }
+        for rname in fn_src.request_names:
+            if rname in used_names:
+                s_env[rname] = TAINT_ALL
+        return s_env
 
-    def _update_summary_round(
+    def _seed_source_envs(self) -> dict[str, dict[str, int]]:
+        return {
+            key: self._source_env_for_summary(summary)
+            for key, summary in self.summaries.items()
+        }
+
+    def _probe_summary_params(
         self,
         summary: FuncSummary,
-        s_env: dict[str, int],
         lc: dict[str, tuple[str, str]],
     ) -> bool:
         changed = False
-        if s_env:
-            r_src, _ = run_body_probe(self, summary, s_env, lc)
-            if (r_src | summary.ret_from_source) != summary.ret_from_source:
-                summary.ret_from_source |= r_src
-                changed = True
         existing_sinks = {
             (sk.param_idx, sk.rule_id, sk.sink_file, sk.sink_line, sk.sink_col)
             for sk in summary.param_sinks
@@ -670,13 +691,57 @@ class ProjectTITOIndex:
                     existing_sinks.add(skey)
                     summary.param_sinks.append(sk)
                     changed = True
-        old_guards = summary.param_sanitizes
-        summary.param_sanitizes = _parameter_validator(summary)
+        return changed
+
+    def _update_summary_round(
+        self,
+        summary: FuncSummary,
+        s_env: dict[str, int],
+        lc: dict[str, tuple[str, str]],
+        *,
+        first_round: bool = True,
+    ) -> bool:
+        changed = False
+        if s_env:
+            r_src, _ = run_body_probe(self, summary, s_env, lc)
+            if (r_src | summary.ret_from_source) != summary.ret_from_source:
+                summary.ret_from_source |= r_src
+                changed = True
+        if self._probe_summary_params(summary, lc):
+            changed = True
+        guards_changed = False
+        if first_round:
+            old_guards = summary.param_sanitizes
+            summary.param_sanitizes = _parameter_validator(summary)
+            guards_changed = old_guards != summary.param_sanitizes
+        old_unmodeled = summary.has_unmodeled_return
+        proven_changed = self._update_proven_cleared(summary, s_env, lc)
         return (
-            self._update_proven_cleared(summary, s_env, lc)
+            proven_changed
             or changed
-            or old_guards != summary.param_sanitizes
+            or guards_changed
+            or summary.has_unmodeled_return != old_unmodeled
         )
+
+    def _has_unmodeled_syntax(self, summary: FuncSummary) -> bool:
+        cached = self._unmodeled_syntax.get(summary.key)
+        if cached is None:
+            cached = any(
+                isinstance(
+                    n,
+                    (
+                        ast.Global,
+                        ast.Nonlocal,
+                        ast.NamedExpr,
+                        ast.Lambda,
+                        ast.Yield,
+                        ast.YieldFrom,
+                    ),
+                )
+                for n in ast.walk(summary.func)
+            )
+            self._unmodeled_syntax[summary.key] = cached
+        return cached
 
     def _update_proven_cleared(
         self,
@@ -693,20 +758,7 @@ class ProjectTITOIndex:
             for stmt in body[:-1]
         ):
             return False
-        if any(
-            isinstance(
-                n,
-                (
-                    ast.Global,
-                    ast.Nonlocal,
-                    ast.NamedExpr,
-                    ast.Lambda,
-                    ast.Yield,
-                    ast.YieldFrom,
-                ),
-            )
-            for n in ast.walk(summary.func)
-        ):
+        if self._has_unmodeled_syntax(summary):
             return False
         all_env = {**{p: TAINT_ALL for p in summary.params}, **s_env}
         all_ret, _ = run_body_probe(
@@ -720,6 +772,48 @@ class ProjectTITOIndex:
             return True
         return False
 
+    def _next_active_callers(self, changed_keys: set[str]) -> set[str]:
+        return {
+            caller_key
+            for callee_key in changed_keys
+            for caller_key in self._callers_of.get(callee_key, ())
+        }
+
+    def _run_fixed_point(
+        self,
+        all_keys: list[str],
+        source_envs: dict[str, dict[str, int]],
+        local_cls_cache: dict[str, dict[str, tuple[str, str]]],
+    ) -> None:
+        active: set[str] | None = None
+        for round_idx in range(_MAX_ROUNDS):
+            round_keys = (
+                all_keys if active is None else [k for k in all_keys if k in active]
+            )
+            changed_keys = {
+                key
+                for key in round_keys
+                if self._update_summary_round(
+                    self.summaries[key],
+                    source_envs[key],
+                    local_cls_cache[key],
+                    first_round=(round_idx == 0),
+                )
+            }
+            active = self._next_active_callers(changed_keys)
+            if not active:
+                break
+
+    @staticmethod
+    def _merge_emitted_hit(emitted: dict, hit: dict) -> None:
+        hit_key = (hit["rule_id"], hit["file"], hit["line"], hit["col"])
+        previous = emitted.setdefault(hit_key, hit)
+        endpoints = previous["metadata"].get(_SQL_DESTINATIONS)
+        if previous is not hit and endpoints is not None:
+            for target in hit["metadata"].get(_SQL_DESTINATIONS, []):
+                if target not in endpoints:
+                    endpoints.append(target)
+
     def solve(self) -> list[dict]:
         """Run bottom-up fixed-point TITO summary computation and emit multi-hop findings."""
         if not self.summaries:
@@ -731,17 +825,9 @@ class ProjectTITOIndex:
             k: self.collect_local_classes(s) for k, s in self.summaries.items()
         }
         source_envs = self._seed_source_envs()
-        for _ in range(_MAX_ROUNDS):
-            changed = False
-            for key, summary in self.summaries.items():
-                if self._update_summary_round(
-                    summary, source_envs[key], local_cls_cache[key]
-                ):
-                    changed = True
-            if not changed:
-                break
+        self._run_fixed_point(list(self.summaries), source_envs, local_cls_cache)
 
-        emitted = {}
+        emitted: dict = {}
         for key, summary in self.summaries.items():
             local_hits: list[dict] = []
             run_body_probe(
@@ -752,13 +838,7 @@ class ProjectTITOIndex:
                 emitted=local_hits,
             )
             for hit in local_hits:
-                key = (hit["rule_id"], hit["file"], hit["line"], hit["col"])
-                previous = emitted.setdefault(key, hit)
-                endpoints = previous["metadata"].get(_SQL_DESTINATIONS)
-                if previous is not hit and endpoints is not None:
-                    for target in hit["metadata"].get(_SQL_DESTINATIONS, []):
-                        if target not in endpoints:
-                            endpoints.append(target)
+                self._merge_emitted_hit(emitted, hit)
         return list(emitted.values())
 
 

@@ -16,6 +16,103 @@ from weakref import WeakKeyDictionary
 _MODULE_REBINDING_CACHE: WeakKeyDictionary[ast.AST, dict[str | None, tuple[bool, frozenset[str]]]] = WeakKeyDictionary()
 _ATTR_WRITE_CACHE: WeakKeyDictionary[ast.AST, tuple[frozenset[str], bool]] = WeakKeyDictionary()
 _MOCK_PATCHING_CACHE: WeakKeyDictionary[ast.AST, bool] = WeakKeyDictionary()
+_TREE_FACTS_CACHE: WeakKeyDictionary[ast.AST, "_TreeFacts"] = WeakKeyDictionary()
+
+
+_ATTR_MUTATORS = frozenset({"setattr", "delattr"})
+
+
+@dataclass(slots=True)
+class _TreeFacts:
+    parents: dict[int, ast.AST]
+    imports: tuple[ast.AST, ...]
+    assigns: tuple[ast.AST, ...]
+    run_nodes: tuple[ast.AST, ...]
+    attr_write_candidates: tuple[ast.AST, ...]
+    calls: tuple[ast.Call, ...]
+    global_names: frozenset[str]
+
+
+class _TreeFactsBuilder:
+    __slots__ = (
+        "parents",
+        "imports",
+        "assigns",
+        "run_nodes",
+        "attr_writes",
+        "calls",
+        "globals_set",
+    )
+
+    def __init__(self) -> None:
+        self.parents: dict[int, ast.AST] = {}
+        self.imports: list[ast.AST] = []
+        self.assigns: list[ast.AST] = []
+        self.run_nodes: list[ast.AST] = []
+        self.attr_writes: list[ast.AST] = []
+        self.calls: list[ast.Call] = []
+        self.globals_set: set[str] = set()
+
+    def _record_call(self, node: ast.Call) -> None:
+        self.calls.append(node)
+        self.run_nodes.append(node)
+        if _callee(node.func) in _ATTR_MUTATORS:
+            self.attr_writes.append(node)
+
+    def _record_attribute(self, node: ast.Attribute) -> None:
+        self.run_nodes.append(node)
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            self.attr_writes.append(node)
+
+    def record(self, node: ast.AST) -> None:
+        node_type = type(node)
+        if node_type in (ast.Import, ast.ImportFrom):
+            self.imports.append(node)
+            if node_type is ast.ImportFrom:
+                self.run_nodes.append(node)
+        elif node_type is ast.Call:
+            self._record_call(node)
+        elif node_type is ast.Attribute:
+            self._record_attribute(node)
+        elif node_type in (ast.Name, ast.Subscript):
+            self.run_nodes.append(node)
+        elif node_type in (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr):
+            if node.value is not None:
+                self.assigns.append(node)
+        elif node_type is ast.Global:
+            self.globals_set.update(node.names)
+
+    def build(self) -> _TreeFacts:
+        return _TreeFacts(
+            parents=self.parents,
+            imports=tuple(self.imports),
+            assigns=tuple(self.assigns),
+            run_nodes=tuple(self.run_nodes),
+            attr_write_candidates=tuple(self.attr_writes),
+            calls=tuple(self.calls),
+            global_names=frozenset(self.globals_set),
+        )
+
+
+def _tree_facts(tree: ast.AST) -> _TreeFacts:
+    cached = _TREE_FACTS_CACHE.get(tree)
+    if cached is not None:
+        return cached
+    builder = _TreeFactsBuilder()
+    from collections import deque
+
+    queue = deque([tree])
+    while queue:
+        node = queue.popleft()
+        builder.record(node)
+        not_root = node is not tree
+        for child in ast.iter_child_nodes(node):
+            if not_root:
+                builder.parents[id(child)] = node
+            queue.append(child)
+    facts = builder.build()
+    _TREE_FACTS_CACHE[tree] = facts
+    return facts
 
 # Reads of a namespace mapping that cannot rebind a global.
 _NAMESPACE_READ_METHODS = frozenset(
@@ -152,15 +249,8 @@ class _Analysis:
         self.module_reads = module_reads
         self.protected_modules = imports.protected if imports else frozenset()
         self.foreign_loads = imports.foreign_loads if imports else frozenset()
-        self.parents = (
-            parents
-            if parents is not None
-            else {
-                id(child): parent
-                for parent in ast.walk(tree)
-                for child in ast.iter_child_nodes(parent)
-            }
-        )
+        self._facts = _tree_facts(tree)
+        self.parents = parents if parents is not None else self._facts.parents
         self.aliases = self._module_aliases()
 
     def is_modules_mapping(self, node: ast.AST) -> bool:
@@ -211,15 +301,8 @@ class _Analysis:
         # ``from importlib import import_module as im``, ``im = __import__``.
         self.loaders = set(_MODULE_LOADERS)
         self.reloaders = {"reload"}
-        assignments = []
-        for node in ast.walk(self.tree):
-            if (
-                isinstance(
-                    node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr)
-                )
-                and node.value is not None
-            ):
-                assignments.append(node)
+        assignments = self._facts.assigns
+        for node in self._facts.imports:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     parts = alias.name.split(".")
@@ -232,7 +315,7 @@ class _Analysis:
                         or parts[0] in self.protected_modules
                     ):
                         aliases.add(alias.asname or parts[0])
-            elif isinstance(node, ast.ImportFrom):
+            else:
                 for alias in node.names:
                     bound = alias.asname or alias.name
                     if node.module == "sys" and alias.name == "modules":
@@ -247,7 +330,8 @@ class _Analysis:
                         or alias.name in self.protected_modules
                     ):
                         aliases.add(bound)
-            elif isinstance(node, ast.Assign) and isinstance(
+        for node in assignments:
+            if isinstance(node, ast.Assign) and isinstance(
                 node.value, (ast.Name, ast.Attribute)
             ):
                 referenced = _callee(node.value)
@@ -417,7 +501,7 @@ class _Analysis:
 
     def run(self) -> tuple[bool, frozenset[str]]:
         rebound: set[str] = set()
-        for node in ast.walk(self.tree):
+        for node in self._facts.run_nodes:
             if isinstance(node, ast.ImportFrom) and any(
                 alias.name == "*" for alias in node.names
             ):
@@ -579,7 +663,7 @@ def attribute_write_names(
         return _ATTR_WRITE_CACHE[tree]
     names: set[str] = set()
     computed = False
-    for node in ast.walk(tree):
+    for node in _tree_facts(tree).attr_write_candidates:
         if id(node) in isolated_writes:
             continue
         if isinstance(node, ast.Attribute) and isinstance(
@@ -618,9 +702,9 @@ def has_mock_api_patching(tree: ast.AST | None) -> bool:
         return False
     if tree in _MOCK_PATCHING_CACHE:
         return _MOCK_PATCHING_CACHE[tree]
-    nodes = list(ast.walk(tree))
+    facts = _tree_facts(tree)
     bindings: dict[str, set[str]] = {}
-    for node in nodes:
+    for node in facts.imports:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 name = alias.asname or alias.name.split(".")[0]
@@ -657,7 +741,7 @@ def has_mock_api_patching(tree: ast.AST | None) -> bool:
             for value in bindings.get(root, ())
         }
 
-    assignments = [node for node in nodes if isinstance(node, (ast.Assign, ast.AnnAssign))]
+    assignments = [node for node in facts.assigns if isinstance(node, (ast.Assign, ast.AnnAssign))]
     for _ in range(len(assignments) + 1):
         changed = False
         for node in assignments:
@@ -671,14 +755,13 @@ def has_mock_api_patching(tree: ast.AST | None) -> bool:
                     changed |= len(existing) != before
         if not changed:
             break
-    for node in nodes:
-        if isinstance(node, ast.Call):
-            if any(
-                name == prefix or name.startswith(prefix + ".")
-                for name in qualified(node.func)
-                for prefix in ("unittest.mock.patch", "mock.patch")
-            ):
-                _MOCK_PATCHING_CACHE[tree] = True
-                return True
+    for node in facts.calls:
+        if any(
+            name == prefix or name.startswith(prefix + ".")
+            for name in qualified(node.func)
+            for prefix in ("unittest.mock.patch", "mock.patch")
+        ):
+            _MOCK_PATCHING_CACHE[tree] = True
+            return True
     _MOCK_PATCHING_CACHE[tree] = False
     return False

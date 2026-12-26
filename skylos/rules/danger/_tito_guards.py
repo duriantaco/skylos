@@ -352,6 +352,57 @@ def _compare_guard_bits(
     return None
 
 
+_GUARD_TEST_TYPES = (ast.UnaryOp, ast.BoolOp, ast.Compare, ast.Name, ast.Call)
+_SIDE_EFFECT_EXPR_TYPES = (ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)
+
+
+def _has_side_effect_expr(node: ast.AST) -> bool:
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        cur_type = type(cur)
+        if cur_type in _SIDE_EFFECT_EXPR_TYPES:
+            return True
+        if cur_type in (ast.Name, ast.Constant, ast.Load, ast.Store, ast.Del):
+            continue
+        stack.extend(ast.iter_child_nodes(cur))
+    return False
+
+
+def _has_call_expr(node: ast.AST) -> bool:
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        cur_type = type(cur)
+        if cur_type is ast.Call:
+            return True
+        if cur_type in (ast.Name, ast.Constant, ast.Load, ast.Store, ast.Del):
+            continue
+        stack.extend(ast.iter_child_nodes(cur))
+    return False
+
+
+def _dispatch_guard_test(
+    test: ast.AST,
+    consts: dict[str, set[object]],
+    negated: bool,
+    options: dict[str, object],
+) -> tuple[str, int] | None:
+    test_type = type(test)
+    if test_type is ast.UnaryOp:
+        if not isinstance(test.op, ast.Not):
+            return None
+        return _guarded_var_and_bits(
+            test.operand, consts, negated=not negated, _effects_checked=True, **options
+        )
+    if test_type is ast.BoolOp:
+        return _bool_guard(test, consts, negated, options)
+    if test_type is ast.Compare:
+        return _compare_guard_bits(test, consts, negated=negated, **options)
+    guard = _deny_regex_call_guard if negated else _regex_call_guard
+    return guard(test, options["compiled_regexes"], options["resolve"])
+
+
 def _guarded_var_and_bits(
     test: ast.AST,
     consts: dict[str, set[object]],
@@ -362,12 +413,15 @@ def _guarded_var_and_bits(
     resolve=None,
     roots=None,
     canonical_paths=(),
+    _effects_checked: bool = False,
 ) -> tuple[str, int] | None:
     """A proof implied by the requested boolean edge."""
-    if any(
-        isinstance(node, (ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom))
-        for node in ast.walk(test)
-    ):
+    test_type = type(test)
+    if test_type not in _GUARD_TEST_TYPES:
+        return None
+    if test_type is ast.Name:
+        return None if negated or not match_vars else match_vars.get(test.id)
+    if not _effects_checked and _has_side_effect_expr(test):
         return None
     options = dict(
         compiled_regexes=compiled_regexes or {},
@@ -376,34 +430,10 @@ def _guarded_var_and_bits(
         roots=roots or {},
         canonical_paths=canonical_paths,
     )
-    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
-        return _guarded_var_and_bits(
-            test.operand, consts, negated=not negated, **options
-        )
-    if isinstance(test, ast.BoolOp):
-        return _bool_guard(test, consts, negated, options)
-    if isinstance(test, ast.Compare):
-        return _compare_guard_bits(test, consts, negated=negated, **options)
-    if isinstance(test, ast.Name) and not negated:
-        return options["match_vars"].get(test.id)
-    if isinstance(test, ast.Call):
-        guard = _deny_regex_call_guard if negated else _regex_call_guard
-        return guard(test, options["compiled_regexes"], resolve)
-    return None
+    return _dispatch_guard_test(test, consts, negated, options)
 
 
-def _bool_guard(test, consts, negated, options):
-    proofs = [
-        _guarded_var_and_bits(part, consts, negated=negated, **options)
-        for part in test.values
-    ]
-    if isinstance(test.op, ast.Or if negated else ast.And):
-        for part, proof in zip(test.values, proofs):
-            if proof is None and any(
-                isinstance(node, ast.Call) for node in ast.walk(part)
-            ):
-                return None
-        return next((proof for proof in proofs if proof is not None), None)
+def _intersect_bool_proofs(proofs):
     if not proofs or any(proof is None for proof in proofs):
         return None
     name, bits = proofs[0]
@@ -412,3 +442,18 @@ def _bool_guard(test, consts, negated, options):
             return None
         bits &= other_bits
     return (name, bits) if bits else None
+
+
+def _bool_guard(test, consts, negated, options):
+    proofs = [
+        _guarded_var_and_bits(
+            part, consts, negated=negated, _effects_checked=True, **options
+        )
+        for part in test.values
+    ]
+    if isinstance(test.op, ast.Or if negated else ast.And):
+        for part, proof in zip(test.values, proofs):
+            if proof is None and _has_call_expr(part):
+                return None
+        return next((proof for proof in proofs if proof is not None), None)
+    return _intersect_bool_proofs(proofs)

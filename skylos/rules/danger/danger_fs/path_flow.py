@@ -8,6 +8,7 @@ from string import Formatter
 from skylos.core.safe_cache_io import read_project_text_no_symlink
 from skylos.rules.danger.taint import TaintVisitor, PATH_SANITIZERS
 from skylos.rules.danger.module_namespace import (
+    _tree_facts as _module_tree_facts,
     attribute_write_names,
     has_mock_api_patching,
     module_name_for,
@@ -119,9 +120,10 @@ _PATH_PRODUCING_CALLS = frozenset(
         "pathlib.PosixPath",
     }
 )
+_FORMAT_METHOD = "format"
 _PATH_PRODUCING_METHODS = frozenset(
     {"joinpath", "resolve", "absolute", "expanduser", "with_name", "with_suffix",
-     "format"}
+     _FORMAT_METHOD}
 )  # fmt: skip
 # Calls that produce file objects / buffers rather than paths.
 _FILE_OBJECT_CALLEES = frozenset(
@@ -460,14 +462,42 @@ def _expr_name(node):
     return None
 
 
+_UNSET = object()
+_SAFETY_TOKEN_MAP = {
+    "O_NOFOLLOW": "nofollow",
+    "is_symlink": "symlink_guard",
+    "readlink": "symlink_guard",
+    "lstat": "symlink_guard",
+    "S_ISLNK": "symlink_guard",
+    "S_ISREG": "regular_file",
+    "is_file": "regular_file",
+    "fstat": "regular_file",
+    "st_size": "bounded_read",
+    "MAX_BYTES": "bounded_read",
+    "MAX_FILE": "bounded_read",
+    "MAX_SIDE": "bounded_read",
+    "resolve": "containment",
+    "relative_to": "containment",
+    "is_relative_to": "containment",
+}
+
+
 def _node_mentions(node, names):
-    for child in ast.walk(node):
-        if isinstance(child, ast.Name) and child.id in names:
+    stack = [node]
+    while stack:
+        child = stack.pop()
+        child_type = type(child)
+        if child_type is ast.Name:
+            if child.id in names:
+                return True
+            continue
+        if child_type is ast.Constant:
+            if child.value in names:
+                return True
+            continue
+        if child_type is ast.Attribute and child.attr in names:
             return True
-        if isinstance(child, ast.Attribute) and child.attr in names:
-            return True
-        if isinstance(child, ast.Constant) and child.value in names:
-            return True
+        stack.extend(ast.iter_child_nodes(child))
     return False
 
 
@@ -763,13 +793,14 @@ class _PathFlowChecker(TaintVisitor):
         # ids of open() calls whose ``with`` handle is only read in bounded chunks
         self._bounded_opens = set()
         self._constant_dicts_by_scope = {}
-        self._constant_sizes = {}
-        self.receiver_resolver = None
+        self._module_node = None
+        self._constant_sizes_cache = _UNSET
+        self._receiver_resolver_cache = _UNSET
         self._receiver_proofs = {}
-        self.path_open_modes = None
-        self.update_handle_reads = None
+        self._path_open_modes_cache = _UNSET
+        self._update_handle_reads_cache = _UNSET
         self._attribute_writes = (frozenset(), True)
-        self._class_methods = ()
+        self._class_methods_cache = _UNSET
         self._non_archive_imports_uncertain = True
         self._import_parents = {}
         self._builtin_string_refs = frozenset()
@@ -787,7 +818,76 @@ class _PathFlowChecker(TaintVisitor):
         # flow engine decides whether they still do at the point of use.
         self._possible_stack = [set()]
 
+    @property
+    def receiver_resolver(self):
+        if self._receiver_resolver_cache is _UNSET:
+            if self._module_node is None:
+                self._receiver_resolver_cache = None
+            else:
+                try:
+                    self._receiver_resolver_cache = ReceiverResolver(
+                        self._module_node, self.file_path
+                    )
+                except Exception:
+                    # Optional receiver evidence must never remove an existing warning.
+                    self._receiver_resolver_cache = None
+        return self._receiver_resolver_cache
+
+    @property
+    def path_open_modes(self):
+        if self._path_open_modes_cache is _UNSET:
+            if self._module_node is None:
+                self._path_open_modes_cache = None
+            else:
+                try:
+                    self._path_open_modes_cache = PathOpenModes(
+                        self._module_node, self.receiver_resolver
+                    )
+                except Exception:
+                    self._path_open_modes_cache = None
+        return self._path_open_modes_cache
+
+    @property
+    def update_handle_reads(self):
+        if self._update_handle_reads_cache is _UNSET:
+            if self._module_node is None:
+                self._update_handle_reads_cache = None
+            else:
+                try:
+                    self._update_handle_reads_cache = UpdateHandleReads(
+                        self._module_node, self.receiver_resolver
+                    )
+                except Exception:
+                    self._update_handle_reads_cache = None
+        return self._update_handle_reads_cache
+
+    @property
+    def _constant_sizes(self):
+        if self._constant_sizes_cache is _UNSET:
+            self._constant_sizes_cache = (
+                _module_constant_sizes(self._module_node)
+                if self._module_node is not None
+                else {}
+            )
+        return self._constant_sizes_cache
+
+    @property
+    def _class_methods(self):
+        if self._class_methods_cache is _UNSET:
+            self._class_methods_cache = (
+                _class_method_spans(self._module_node)
+                if self._module_node is not None
+                else ()
+            )
+        return self._class_methods_cache
+
     def visit_Module(self, node):
+        self._module_node = node
+        self._constant_sizes_cache = _UNSET
+        self._receiver_resolver_cache = _UNSET
+        self._path_open_modes_cache = _UNSET
+        self._update_handle_reads_cache = _UNSET
+        self._class_methods_cache = _UNSET
         self.untrusted_sources = UntrustedSourceIndex(node, follow_local_calls=True)
         self._builtin_string_refs = builtin_references(node, {"str"})
         self._module_rebound = frozenset(bound_names(node))
@@ -799,18 +899,10 @@ class _PathFlowChecker(TaintVisitor):
             if isinstance(statement, ast.FunctionDef)
         }
         self._filename_validators = {}
-        self._global_names = frozenset(
-            name
-            for item in ast.walk(node)
-            if isinstance(item, ast.Global)
-            for name in item.names
-        )
-        self._import_parents = {
-            id(child): parent
-            for parent in ast.walk(node)
-            for child in ast.iter_child_nodes(parent)
-        }
-        self._path_parents = self._import_parents
+        tree_facts = _module_tree_facts(node)
+        self._global_names = tree_facts.global_names
+        self._import_parents = tree_facts.parents
+        self._path_parents = tree_facts.parents
         self._non_archive_imports_uncertain = module_rebinding(
             node, module_name_for(self.file_path)
         )[0] or has_mock_api_patching(node)
@@ -818,24 +910,9 @@ class _PathFlowChecker(TaintVisitor):
             self._attribute_writes = attribute_write_names(node)
         except RecursionError:
             self._attribute_writes = (frozenset(), True)
-        try:
-            self.receiver_resolver = ReceiverResolver(node, self.file_path)
-        except Exception:
-            # Optional receiver evidence must never remove an existing warning.
-            self.receiver_resolver = None
-        try:
-            self.path_open_modes = PathOpenModes(node, self.receiver_resolver)
-        except Exception:
-            self.path_open_modes = None
-        self._constant_sizes = _module_constant_sizes(node)
-        self._class_methods = _class_method_spans(node)
         self._handler_methods = _http_handler_methods(
             node, self._prefix_module_canonical
         )
-        try:
-            self.update_handle_reads = UpdateHandleReads(node, self.receiver_resolver)
-        except Exception:
-            self.update_handle_reads = None
         if _is_probable_test_file(self.file_path):
             self._literal_pytest_paths = literal_path_parameters(node)
         self.generic_visit(node)
@@ -1170,9 +1247,9 @@ class _PathFlowChecker(TaintVisitor):
             return self._get_basename_sanitized(node.id)
         return False
 
-    def _is_sanitizer_call(self, node):
+    def _is_builtin_sanitizer_call(self, node):
         if not super()._is_sanitizer_call(node):
-            return self._is_project_containment_call(node)
+            return False
         name = self.untrusted_sources.resolved_import(
             self._current_function(), _qualified_name(node)
         )
@@ -1185,46 +1262,101 @@ class _PathFlowChecker(TaintVisitor):
             return base is not None and not self.is_tainted(base)
         return True
 
-    def _is_project_containment_call(self, node):
-        """A call to a project function whose body proves every path it
-        returns is contained (or does not carry the tainted arguments)."""
-        if not isinstance(node, ast.Call) or self.untrusted_sources is None:
-            return False
-        if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
+    def _is_sanitizer_call(self, node):
+        if self._is_builtin_sanitizer_call(node):
+            return True
+        return self._is_project_containment_call(node)
+
+    @staticmethod
+    def _has_unpacked_args(node):
+        return any(isinstance(arg, ast.Starred) for arg in node.args) or any(
             keyword.arg is None for keyword in node.keywords
-        ):
-            return False
-        if not any(self.is_tainted(arg) for arg in node.args) and not any(
-            self.is_tainted(keyword.value) for keyword in node.keywords
-        ):
-            return False
+        )
+
+    def _tainted_call_args(self, node):
+        tainted_pos = [
+            index for index, arg in enumerate(node.args) if self.is_tainted(arg)
+        ]
+        tainted_kw = [
+            keyword.arg
+            for keyword in node.keywords
+            if self.is_tainted(keyword.value)
+        ]
+        return tainted_pos, tainted_kw
+
+    def _cached_project_function(self, node):
         cache = self.__dict__.setdefault("_project_function_cache", {})
         key = (id(node), id(self._current_function()))
         if key not in cache:
             cache[key] = self._project_function(node)
-        located = cache[key]
-        if located is None:
-            return False
-        file_path, target = located
+        return cache[key]
+
+    def _target_positional_parameters(self, node, target):
         parameters = [
             argument.arg for argument in (*target.args.posonlyargs, *target.args.args)
         ]
         known = set(_function_arguments(target))
-        tainted = set()
-        for index, arg in enumerate(node.args):
-            if index >= len(parameters):
-                return False
-            if self.is_tainted(arg):
-                tainted.add(parameters[index])
-        for keyword in node.keywords:
-            if keyword.arg not in known:
-                return False
-            if self.is_tainted(keyword.value):
-                tainted.add(keyword.arg)
-        if not tainted:
+        if len(node.args) > len(parameters) or any(
+            keyword.arg not in known for keyword in node.keywords
+        ):
+            return None
+        return parameters
+
+    def _is_project_containment_call_for_tainted(self, node, tainted_pos, tainted_kw):
+        if (
+            (not tainted_pos and not tainted_kw)
+            or self.untrusted_sources is None
+            or self._has_unpacked_args(node)
+        ):
             return False
+        located = self._cached_project_function(node)
+        if located is None:
+            return False
+        file_path, target = located
+        parameters = self._target_positional_parameters(node, target)
+        if parameters is None:
+            return False
+        tainted = {parameters[index] for index in tainted_pos}
+        tainted.update(tainted_kw)
         return _prove_containment(
             file_path, target.name, frozenset(tainted), getattr(self, "project_root", None)
+        )
+
+    def _is_project_containment_call(self, node):
+        """A call to a project function whose body proves every path it
+        returns is contained (or does not carry the tainted arguments)."""
+        if (
+            not isinstance(node, ast.Call)
+            or self.untrusted_sources is None
+            or (not node.args and not node.keywords)
+            or self._has_unpacked_args(node)
+        ):
+            return False
+        tainted_pos, tainted_kw = self._tainted_call_args(node)
+        return self._is_project_containment_call_for_tainted(
+            node, tainted_pos, tainted_kw
+        )
+
+    def _is_special_taint_call(self, node):
+        if isinstance(node.func, ast.Attribute) and node.func.attr == _FORMAT_METHOD:
+            return True
+        return isinstance(node.func, ast.Name) and node.func.id in self.sources
+
+    def _ast_is_tainted(self, node):
+        if not isinstance(node, ast.Call) or self._is_special_taint_call(node):
+            return super()._ast_is_tainted(node)
+        if self.sanitizers and self._is_builtin_sanitizer_call(node):
+            return False
+        tainted_pos, tainted_kw = self._tainted_call_args(node)
+        if tainted_pos or tainted_kw:
+            return not (
+                self.sanitizers
+                and self._is_project_containment_call_for_tainted(
+                    node, tainted_pos, tainted_kw
+                )
+            )
+        return isinstance(node.func, ast.Attribute) and self.is_tainted(
+            node.func.value
         )
 
     def _project_function(self, node):
@@ -1276,17 +1408,32 @@ class _PathFlowChecker(TaintVisitor):
             self.handler_request_stack.append({})
         self.handler_request_stack[-1][name] = bool(derived)
 
-    def _mentions_handler_request(self, expr):
-        for node in ast.walk(expr):
-            if self._is_handler_request_read(node):
-                return True
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-                for env in reversed(self.handler_request_stack):
-                    if node.id in env:
-                        if env[node.id]:
-                            return True
-                        break
+    def _name_holds_handler_request(self, name: str) -> bool:
+        for env in reversed(self.handler_request_stack):
+            if name in env:
+                return bool(env[name])
         return False
+
+    def _node_mentions_handler_request(self, node, in_handler, has_derived):
+        if in_handler and self._is_handler_request_read(node):
+            return True
+        return (
+            has_derived
+            and isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and self._name_holds_handler_request(node.id)
+        )
+
+    def _mentions_handler_request(self, expr):
+        function = self._current_function()
+        in_handler = function is not None and id(function) in self._handler_methods
+        has_derived = any(any(env.values()) for env in self.handler_request_stack)
+        if not in_handler and not has_derived:
+            return False
+        return any(
+            self._node_mentions_handler_request(node, in_handler, has_derived)
+            for node in ast.walk(expr)
+        )
 
     def is_tainted(self, node):
         return self._value_is_tainted(node) and not self._is_fixed_choice(node)
@@ -1508,32 +1655,28 @@ class _PathFlowChecker(TaintVisitor):
     def visit_Assign(self, node):
         self._record_safety_tokens(node)
         t = self.is_tainted(node.value)
+        name_targets = [tgt.id for tgt in node.targets if isinstance(tgt, ast.Name)]
+        for name in name_targets:
+            self._track_possible(name, node.value, t)
+        if name_targets:
+            path_like = self._is_path_like_expr(node.value)
+            archive_kind = self._archive_kind(node.value)
+            basename_san = self._is_basename_sanitized_expr(node.value)
+            symlink_sens = self._is_symlink_sensitive_expr(node.value)
+            handler_req = self._mentions_handler_request(node.value)
+            write_flags = _node_mentions(node.value, OS_OPEN_WRITE_FLAGS)
+            excl_flags = self._exclusive_create_flags(node.value)
+            for name in name_targets:
+                self._set(name, t)
+                self._set_path_like(name, path_like)
+                self._set_archive_kind(name, archive_kind)
+                self._set_basename_sanitized(name, basename_san)
+                self._set_symlink_sensitive(name, symlink_sens)
+                self._set_handler_request(name, handler_req)
+                self._set_os_open_write_flags(name, write_flags)
+                self._set_os_open_exclusive(name, excl_flags)
         for tgt in node.targets:
-            if isinstance(tgt, ast.Name):
-                self._track_possible(tgt.id, node.value, t)
-        path_like = self._is_path_like_expr(node.value)
-        archive_kind = self._archive_kind(node.value)
-        for tgt in node.targets:
-            if isinstance(tgt, ast.Name):
-                self._set(tgt.id, t)
-                self._set_path_like(tgt.id, path_like)
-                self._set_archive_kind(tgt.id, archive_kind)
-                self._set_basename_sanitized(
-                    tgt.id, self._is_basename_sanitized_expr(node.value)
-                )
-                self._set_symlink_sensitive(
-                    tgt.id, self._is_symlink_sensitive_expr(node.value)
-                )
-                self._set_handler_request(
-                    tgt.id, self._mentions_handler_request(node.value)
-                )
-                self._set_os_open_write_flags(
-                    tgt.id, _node_mentions(node.value, OS_OPEN_WRITE_FLAGS)
-                )
-                self._set_os_open_exclusive(
-                    tgt.id, self._exclusive_create_flags(node.value)
-                )
-            else:
+            if not isinstance(tgt, ast.Name):
                 self._note_possible(tgt, node.value)
         self.generic_visit(node)
         for tgt in node.targets:
@@ -1542,7 +1685,10 @@ class _PathFlowChecker(TaintVisitor):
     def _track_possible(self, name, value, tainted):
         if tainted and self._is_the_data(value):
             self._possible_stack[-1].add(name)
-        elif self._flow_fact_is_tainted(value):
+        elif (
+            any(name in possible for possible in self._possible_stack)
+            and self._flow_fact_is_tainted(value)
+        ):
             # A check only this rule knows made the value safe, or it is the
             # result of a lookup. Either way the name lost the data itself.
             self._forget_possible(name)
@@ -2075,17 +2221,30 @@ class _PathFlowChecker(TaintVisitor):
     def _mark_safety(self, key):
         self._current_safety()[key] = True
 
+    @staticmethod
+    def _safety_token_for_node(child) -> tuple[str | None, bool]:
+        child_type = type(child)
+        if child_type is ast.Name:
+            return _SAFETY_TOKEN_MAP.get(child.id), True
+        if child_type is ast.Constant:
+            token = child.value if isinstance(child.value, str) else None
+            return (_SAFETY_TOKEN_MAP.get(token) if token is not None else None), True
+        if child_type is ast.Attribute:
+            return _SAFETY_TOKEN_MAP.get(child.attr), False
+        return None, False
+
     def _record_safety_tokens(self, node):
-        if _node_mentions(node, {"O_NOFOLLOW"}):
-            self._mark_safety("nofollow")
-        if _node_mentions(node, {"is_symlink", "readlink", "lstat", "S_ISLNK"}):
-            self._mark_safety("symlink_guard")
-        if _node_mentions(node, {"S_ISREG", "is_file", "fstat"}):
-            self._mark_safety("regular_file")
-        if _node_mentions(node, {"st_size", "MAX_BYTES", "MAX_FILE", "MAX_SIDE"}):
-            self._mark_safety("bounded_read")
-        if _node_mentions(node, {"resolve", "relative_to", "is_relative_to"}):
-            self._mark_safety("containment")
+        safety = self._current_safety()
+        if all(safety.values()):
+            return
+        stack = [node]
+        while stack:
+            child = stack.pop()
+            flag, is_leaf = self._safety_token_for_node(child)
+            if flag is not None:
+                safety[flag] = True
+            if not is_leaf:
+                stack.extend(ast.iter_child_nodes(child))
 
     def _has_symlink_write_guard(self):
         safety = self._current_safety()
@@ -3040,10 +3199,7 @@ def _helper_namespace_is_stable(tree, dotted, file_path=None):
     if entry is None or entry[0] is not tree:
         dynamic, rebound = module_rebinding(tree, module_name_for(file_path) if file_path else None)
         attributes, computed = attribute_write_names(tree)
-        global_names = {
-            name for node in ast.walk(tree) if isinstance(node, ast.Global)
-            for name in node.names
-        }
+        global_names = _module_tree_facts(tree).global_names
         entry = (
             tree,
             dynamic or computed or has_mock_api_patching(tree),
