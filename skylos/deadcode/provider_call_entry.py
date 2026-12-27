@@ -21,23 +21,26 @@ def _private(name):
     return name.startswith("__") and not name.endswith("__")
 
 
-class _CallEntry(_SourceDispatch):
+class _Replay(_SourceDispatch):
+    """Reuse syntax only. Every replay owns its environments and call log."""
+
+    def __init__(self, source, *, recovery=False):
+        super().__init__({}, (), compact_constants=recovery)
+        self.recovery = recovery
+        self.files = source.files
+        self.file_for_node = source.file_for_node
+        self.parents = source.parents
+        self.modules = source.modules
+        self.module_paths = source.module_paths
+
+
+class _CallEntry(_Replay):
     """Follow only the deterministic prefix of module execution.
 
     Ordinary dispatch explores alternative paths and can invalidate a whole
     chain of guards when a value escapes. A call entered before the first
     uncertain operation remains a use even if its result escapes later.
     """
-
-    def __init__(self, source):
-        # Share the prepared syntax index. Values, mutations, call events and
-        # the work budget belong to this traversal alone.
-        super().__init__({}, ())
-        self.files = source.files
-        self.file_for_node = source.file_for_node
-        self.parents = source.parents
-        self.modules = source.modules
-        self.module_paths = source.module_paths
 
     def block(self, statements, context, env, caller):
         for statement in statements:
@@ -114,7 +117,10 @@ class _CallEntry(_SourceDispatch):
         matches = self.module_paths.get(tuple(dotted.split(".")), ())
         if len(matches) != 1 or self.module_states.get(matches[0].tree) != "complete":
             raise _AbruptDispatch
-        return matches[0].tree
+        tree = matches[0].tree
+        if self.recovery and self.modules[self.file_for_node[tree]] != dotted:
+            raise _AbruptDispatch
+        return tree
 
     def _name(self, node, context, env):
         if node.id in env:
@@ -195,7 +201,29 @@ class _CallEntry(_SourceDispatch):
                 return bool(value.fields)
         return super().value_truth(values)
 
+    def _membership(self, node, context, env, caller):
+        item = self.value(node.left, context, env, caller)[0]
+        sequence = self.value(node.comparators[0], context, env, caller)[0]
+        if not isinstance(sequence, _DispatchValue) or sequence.kind != "sequence":
+            raise _AbruptDispatch
+        scalars = (str, bytes, int, bool, type(None))
+        if type(item) not in scalars:
+            raise _AbruptDispatch
+        for members in sequence.fields.values():
+            self.step()
+            if len(members) != 1 or type(members[0]) not in scalars:
+                raise _AbruptDispatch
+            if item == members[0]:
+                return isinstance(node.ops[0], ast.In)
+        return isinstance(node.ops[0], ast.NotIn)
+
     def truth(self, node, context, env, caller):
+        if (
+            isinstance(node, ast.Compare)
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], (ast.In, ast.NotIn))
+        ):
+            return self._membership(node, context, env, caller)
         result = super().truth(node, context, env, caller)
         if result is None:
             raise _AbruptDispatch
@@ -208,7 +236,16 @@ def _bound_calls(events):
     )
 
 
-def confirmed_entries(source, retained):
+def recover_entries(source):
+    """A timed-out search supplies no evidence. Rediscover and verify pairs
+    within the same work allowance normally used for confirming calls.
+    """
+    discovery = _Replay(source, recovery=True)
+    discovery.targets()
+    return confirmed_entries(discovery, (), recovery=True)
+
+
+def confirmed_entries(source, retained, *, recovery=False):
     """Only reconsider bound methods that the normal traversal discarded."""
     live = {node for node, _ in retained}
     discarded = {pair for pair in _bound_calls(source.events) if pair[0] not in live}
@@ -217,9 +254,23 @@ def confirmed_entries(source, retained):
     roots = dict.fromkeys(
         caller for _, caller, _ in source.events if isinstance(caller, ast.Module)
     )
-    replay = _CallEntry(source)
+    replay = _CallEntry(source, recovery=recovery)
+    if recovery:
+        replay.steps = source.steps
     for tree in roots:
+        if recovery and not _package_ready(replay, tree):
+            continue
         replay.initialize(tree)
     return list(
         dict.fromkeys(pair for pair in _bound_calls(replay.events) if pair in discarded)
     )
+
+
+def _package_ready(replay, tree):
+    """An import may first run an initializer that rebinds the receiver."""
+    path = replay.files[replay.file_for_node[tree]].path
+    for parent in reversed(path.parents):
+        package = replay.files.get(str(parent / "__init__.py"))
+        if package and package.tree is not tree and not replay.initialize(package.tree):
+            return False
+    return True

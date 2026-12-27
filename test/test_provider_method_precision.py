@@ -2,6 +2,7 @@
 
 import json
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -263,6 +264,34 @@ def test_large_data_module_preserves_factory_receivers(tmp_path, factory_sources
         assert caller in result["definitions"][method]["called_by"]
     assert "pkg.providers.Unrelated.schedule_dates" in unused
     assert "pkg.providers.Unrelated.schedule_dates" not in _rescued(result)
+
+
+def _scan_after_dispatch_limit(tmp_path, fixture):
+    root = Path(__file__).resolve().parents[1] / "corpus" / "fixtures" / fixture
+    return _scan(
+        tmp_path,
+        {
+            "main.py": (root / "main.py").read_text(encoding="utf-8"),
+            "data.py": "ROWS = [" + "0," * 60_000 + "]\nprint(len(ROWS))\n",
+        },
+        80,
+        False,
+        exclude_folders=["legacy"],
+    )
+
+
+def test_large_data_module_preserves_calls_through_a_parameter(tmp_path):
+    unused, result = _scan_after_dispatch_limit(tmp_path, "python_method_parameter")
+    assert unused == {"main.Xls.never_called"}
+    for method in ("main.Csv.rows", "main.Xls.rows"):
+        assert "main.export" in result["definitions"][method]["called_by"]
+
+
+def test_dispatch_recovery_keeps_skipped_method_when_results_are_discarded(tmp_path):
+    unused, result = _scan_after_dispatch_limit(tmp_path, "python_method_membership")
+    assert unused == {"main.Csv.rows", "main.Xls.never_called"}
+    assert "main.export" in result["definitions"]["main.Xls.rows"]["called_by"]
+    assert not result["definitions"]["main.Csv.rows"]["called_by"]
 
 
 def test_factory_constructor_can_delegate_allocation(tmp_path, factory_sources):

@@ -487,7 +487,7 @@ def find_provider_method_targets(
     classes' methods, without crediting another class with the same spelling.
     The longstanding current_app proxy contract remains a narrow fallback.
     """
-    from skylos.deadcode.provider_call_entry import confirmed_entries
+    from skylos.deadcode.provider_call_entry import confirmed_entries, recover_entries
     from skylos.deadcode.provider_source_dispatch import _SourceDispatch
 
     try:
@@ -511,10 +511,15 @@ def find_provider_method_targets(
 
     source.steps = 0
     try:
-        retained = source.targets(framework_owners)
-        for target, caller in retained:
-            results.record(target, caller)
-        for target, caller in confirmed_entries(source, retained):
+        try:
+            retained = source.targets(framework_owners)
+        except _ProofLimit:
+            entries = recover_entries(source)
+        else:
+            for target, caller in retained:
+                results.record(target, caller)
+            entries = confirmed_entries(source, retained)
+        for target, caller in entries:
             results.record(target, caller)
     except (_ProofLimit, RecursionError):
         # Supplemental dispatch validates mutations across the entire project.
