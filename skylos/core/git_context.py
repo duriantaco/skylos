@@ -44,6 +44,7 @@ def _git_paths(root: Path, env: dict[str, str]) -> tuple[Path, Path] | None:
                 ]
             ),
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             timeout=10,
@@ -157,6 +158,7 @@ class GitContext:
                 config_overrides=config_overrides,
             ),
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=text,
             encoding="utf-8" if text else None,
             check=False,

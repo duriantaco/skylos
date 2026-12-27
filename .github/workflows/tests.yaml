@@ -66,6 +66,10 @@ jobs:
           test/test_ts_package_export_patterns.py
           test/test_ts_dead_code_resolution_and_configs.py
 
+      - name: Verify the stdio MCP server keeps its stdin away from children
+        shell: bash
+        run: .venv/Scripts/python.exe -m pytest -q test/test_mcp_stdio_stdin.py
+
       - name: Verify removal planning, validation and application on Windows
         shell: bash
         run: >-
