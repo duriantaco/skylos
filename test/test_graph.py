@@ -471,7 +471,7 @@ def test_lookups_see_code_edited_after_the_last_build(tmp_path):
     assert index.note("pkg.calc.double")["stale"] is True
 
 
-def test_graph_survives_a_lone_surrogate_in_a_test_literal(tmp_path):
+def test_graph_survives_a_lone_surrogate_in_a_test_literal(tmp_path, capsys):
     write(
         tmp_path,
         {
@@ -501,6 +501,10 @@ def test_graph_survives_a_lone_surrogate_in_a_test_literal(tmp_path):
         server.server_close()
     assert status == 200
     assert json.loads(data)["expected_outputs"] == graph["expectations"]["pkg.text.decode"]
+
+    code, captured = run_cli(["show", "pkg.text.decode", "--path", str(tmp_path)], capsys)
+    assert code == 0
+    assert r'"\ud800"' in captured.out
 
 
 def test_cloud_without_graph_support_says_so_plainly(monkeypatch):

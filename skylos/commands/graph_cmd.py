@@ -10,8 +10,8 @@ import time
 import webbrowser
 from pathlib import Path
 
+from rich import markup
 from rich.console import Console
-from rich.markup import escape
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,12 @@ AGENT_CHANGE_INSTRUCTIONS = (
     "\"impact\": [{\"id\": \"<caller id>\", \"effect\": \"...\"}]}]} and run: "
     "skylos graph import <file>"
 )
+
+
+def escape(text: str) -> str:
+    """Display unpaired surrogates from source literals as printable escapes."""
+    printable = text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    return markup.escape(printable)
 
 
 def _add_path(parser: argparse.ArgumentParser) -> None:
