@@ -2312,6 +2312,21 @@ def _register_tools(mcp):
         return json.dumps(_list_runs(), indent=2)
 
 
+def _rebind_windows_stdin() -> None:
+    """Keep the Win32 standard input handle in sync with the CRT descriptor."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    from subprocess import STD_INPUT_HANDLE
+
+    set_std_handle = ctypes.WinDLL("kernel32", use_last_error=True).SetStdHandle
+    set_std_handle.argtypes = (wintypes.DWORD, wintypes.HANDLE)
+    set_std_handle.restype = wintypes.BOOL
+    if not set_std_handle(STD_INPUT_HANDLE, msvcrt.get_osfhandle(0)):
+        error = ctypes.WinError(ctypes.get_last_error())
+        logger.warning("Could not redirect the Windows standard input handle: %s", error)
+
+
 def _detach_stdin_from_children() -> None:
     """Serve the stdio transport from a private duplicate of stdin.
 
@@ -2326,19 +2341,37 @@ def _detach_stdin_from_children() -> None:
     if os.name != "nt" or sys.stdin is None:
         return
     try:
+        if sys.stdin.fileno() != 0:
+            return
         wire = os.dup(0)
+    except (OSError, ValueError):
+        return
+    try:
+        os.set_inheritable(wire, False)
+    except OSError:
+        os.close(wire)
+        return
+
+    try:
+        client = os.fdopen(wire, "r", encoding="utf-8", errors="replace")
     except OSError:
         return
     try:
         null = os.open(os.devnull, os.O_RDONLY)
-        try:
-            os.dup2(null, 0)
-        finally:
-            os.close(null)
     except OSError:
-        os.close(wire)
+        client.close()
         return
-    sys.stdin = os.fdopen(wire, "r", encoding="utf-8", errors="replace")
+    try:
+        os.dup2(null, 0)
+    except OSError:
+        # A failed Windows dup2 can close its destination before it fails.
+        with client:
+            os.dup2(client.fileno(), 0)
+    else:
+        sys.stdin = client
+    finally:
+        os.close(null)
+    _rebind_windows_stdin()
 
 
 def main():
