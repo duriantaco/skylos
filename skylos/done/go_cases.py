@@ -24,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from skylos.done.go_inventory import GoRow, GoTestItem
-from skylos.done.go_subtests import GoSubtest, SubtestKey
+from skylos.done.go_subtests import GoSubtest, SubtestKey, _new_guarded_skip
 
 Case = GoSubtest | GoRow
 _MIN_NAME = 12  # a shorter name ("ok") does not identify a case
@@ -43,10 +43,26 @@ class SkippedSubtest:
     subtest: GoSubtest
 
 
+@dataclass(frozen=True)
+class ConditionalSkip:
+    test: GoTestItem
+    line: int
+    subtest: GoSubtest | None = None
+
+    @property
+    def label(self) -> str:
+        if self.subtest is None:
+            return self.test.local_id
+        if not self.subtest.literal:
+            return f"A subtest of {self.test.local_id}"
+        return "/".join((self.test.local_id, *self.subtest.name))
+
+
 @dataclass
 class GoCaseChanges:
     lost: list[LostCases] = field(default_factory=list)
     skipped: list[SkippedSubtest] = field(default_factory=list)
+    conditional: list[ConditionalSkip] = field(default_factory=list)
 
 
 def compare_go_cases(
@@ -68,7 +84,7 @@ def compare_go_cases(
         lost = _lost_cases(old, new, moved=lambda mark, g=gain: total[mark] > g[mark])
         if lost is not None:
             changes.lost.append(lost)
-        changes.skipped += _newly_skipped(old, new)
+        _compare_skips(old, new, changes)
     return changes
 
 
@@ -180,13 +196,20 @@ def _skip_pairs(before: list[GoSubtest], after: list[GoSubtest]):
     yield from zip(earlier, edited, strict=True)
 
 
-def _newly_skipped(old: GoTestItem, new: GoTestItem) -> list[SkippedSubtest]:
+def _compare_skips(old: GoTestItem, new: GoTestItem, changes: GoCaseChanges) -> None:
+    line = _new_guarded_skip(old.conditional_skips, new.conditional_skips)
+    if line and not old.markers:
+        changes.conditional.append(ConditionalSkip(new, line))
     before = _siblings(old)
     found = []
     for key, cases in _siblings(new).items():
         for earlier, case in _skip_pairs(before.get(key, []), cases):
-            if not case.markers or case.parent_skipped:
+            if case.parent_skipped or earlier.markers or earlier.parent_skipped:
                 continue
-            if not earlier.markers and not earlier.parent_skipped:
+            if case.markers:
                 found.append(SkippedSubtest(new, case))
-    return sorted(found, key=lambda item: item.subtest.line)
+            elif line := _new_guarded_skip(
+                earlier.conditional_skips, case.conditional_skips
+            ):
+                changes.conditional.append(ConditionalSkip(new, line, case))
+    changes.skipped.extend(sorted(found, key=lambda item: item.subtest.line))

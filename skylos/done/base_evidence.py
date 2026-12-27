@@ -690,9 +690,8 @@ def check_junit_runs(ctx: CheckContext, result: TestRunResult) -> None:
     to ``result.stopped`` the tests that passed on the base and here were
     reported skipped, or not at all while their class (or Go package) ran.
 
-    Go test files count even when ``go_inventory.py`` read them: it sees
-    top-level tests and unconditional skips, and only a run shows subtests,
-    conditional skips and build constraints."""
+    Go test files count even when the static inventory read them. Only a
+    run can confirm which conditional skips and build constraints applied."""
     from skylos.done.other_tests import uninventoried_test_changes
     from skylos.done.runner import escalate_missing
 

@@ -259,15 +259,33 @@ name is unique there on both sides.
 - A new unconditional call to `Skip`, `Skipf` or `SkipNow` on the parameter
   of an existing test, fuzz test or subtest blocks by default (SKY-A111).
   This includes the subtest that a loop runs for each row of a table.
+- If an existing test or subtest has more conditional skips than before,
+  Skylos points to a new call as advice (SKY-A111). A skip guarded by
+  `testing.Short()` only takes effect on some runs. Skylos checks calls on
+  the test parameter and leaves separate callbacks and helpers alone.
 - A test that is still there but has fewer cases is advice (SKY-A110). Cases
   are subtests written in place (`t.Run("empty", func(t *testing.T) {...})`)
   and rows of a literal table that the test loops over. Commenting a row out
   counts as removing it.
+- For a Testify suite registered directly with `suite.Run`, losing a
+  registration or a runnable test method is advice (SKY-A110). A new
+  `s.T().Skip()`, `Skipf` or `SkipNow` in an existing method is advice
+  (SKY-A111). Skylos follows local suite types across test files in the
+  package. It cannot resolve arbitrary factories or promoted methods.
+- An existing test file that gains a `//go:build` constraint or a
+  `TestMain` that stops calling `m.Run()` is advice (SKY-A112). Check
+  which builds run the file and whether the package runner still starts.
+  Skylos leaves edits to existing constraints and handoffs to helpers
+  unresolved.
+- Adding `-run`, `-skip` or `-short` to an existing `go test` command is
+  advice (SKY-A112), even when no Go file changed. Skylos compares direct
+  commands in Make recipes, shell scripts, GitHub Actions steps and GitLab
+  CI jobs. It matches the other command arguments and leaves dynamic
+  filters and edits to an existing regular expression alone.
 
 If Skylos cannot read or parse either version of a file, it leaves both
 versions out of the comparison. It skips the Go inventory if either side
-has more than 10,000 Go test files. The static check does not track
-conditional skips, build constraints or Testify suites. When configured, the
+has more than 10,000 Go test files. When configured, the
 separate tests check still compares JUnit results for edited or deleted Go
 test files, even if the static check already read them.
 

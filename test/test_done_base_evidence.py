@@ -930,11 +930,10 @@ def test_a_go_test_renamed_with_its_body_is_checked_and_passes(tmp_path: Path):
     assert result.verdict == "pass"
 
 
-def test_a_conditional_go_skip_the_inventory_cannot_see_is_still_caught_by_junit(
+def test_a_conditional_go_skip_gets_advice_and_is_still_caught_by_junit(
     tmp_path: Path,
 ):
-    # The static inventory sees unconditional skips only. The JUnit
-    # comparison still runs for the Go file it read and catches this one.
+    # An advisory skip must not prevent a base run confirming the loss.
     root = _go_repo(tmp_path)
     _write(
         root,
@@ -946,7 +945,11 @@ def test_a_conditional_go_skip_the_inventory_cannot_see_is_still_caught_by_junit
 
     result = run(root, base_ref="main")
 
-    assert _check(result, "test_tampering").result.status == "pass"
+    tampering = _check(result, "test_tampering").result
+    assert tampering.status == "pass"
+    (advice,) = tampering.findings
+    assert advice.rule == "SKY-A111" and not advice.blocking
+    assert "TestSub gained a conditional skip" in advice.message
     check = _tests_check(result)
     assert check.status == "incomplete"
     assert [f.message for f in check.findings] == [
