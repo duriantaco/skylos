@@ -11,7 +11,7 @@ from skylos.graph.describe import apply_summaries, parse_summaries, pending
 from skylos.graph.query import GraphIndex
 from skylos.changemap.sameness import SAME_DOCS, SAME_RENAMED, same_logic
 from skylos.graph.server import GraphServer
-from skylos.graph.store import load_notes
+from skylos.graph.store import load_graph, load_notes
 
 
 def git(root, *args):
@@ -469,6 +469,42 @@ def test_lookups_see_code_edited_after_the_last_build(tmp_path):
 
     assert sorted(pending(index)) == ["pkg.calc.double", "pkg.calc.half"]
     assert index.note("pkg.calc.double")["stale"] is True
+
+
+def test_graph_survives_a_lone_surrogate_in_a_test_literal(tmp_path, capsys):
+    write(
+        tmp_path,
+        {
+            "pkg/__init__.py": "",
+            "pkg/text.py": "def decode(data):\n    return data.decode('utf-8')\n",
+            "tests/test_text.py": (
+                "from pkg.text import decode\n\n"
+                "def test_decode():\n"
+                "    assert decode(b'\\xd8\\x00') == '\\ud800'\n"
+            ),
+        },
+    )
+    graph = build_graph(tmp_path)
+    expected = graph["expectations"]["pkg.text.decode"][0]["expected"]
+    assert expected == ['"\ud800"']
+    assert load_graph(tmp_path)["expectations"] == graph["expectations"]
+
+    server = GraphServer(tmp_path, 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, data = _request(
+            server.server_address[1], "GET", "/api/node?id=pkg.text.decode", {"X-Skylos-Token": server.token}
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert status == 200
+    assert json.loads(data)["expected_outputs"] == graph["expectations"]["pkg.text.decode"]
+
+    code, captured = run_cli(["show", "pkg.text.decode", "--path", str(tmp_path)], capsys)
+    assert code == 0
+    assert r'"\ud800"' in captured.out
 
 
 def test_cloud_without_graph_support_says_so_plainly(monkeypatch):

@@ -12,6 +12,7 @@
 
 * **mcp:** On Windows, the stdio server no longer lets child processes inherit the client's stdin pipe. Git and the graph build's process-pool workers used to block in their startup while the transport had a read pending on that pipe, so tool calls such as `change_map` and `graph_find` never returned.
 * **cloud:** On Windows with Python 3.12 or earlier, `skylos sync setup` and `skylos sync upgrade` no longer crash when writing the pre-push hook or workflow. Python 3.13 added Windows support for `os.fchmod`.
+* **graph:** Graph builds, the viewer and `skylos graph show` now handle lone surrogates such as `\ud800` in source literals. (#1435)
 * **dead code:** Skylos no longer counts unrelated Python literals against the limit for tracing factory calls. This prevents false unused-method warnings in projects with large data tables. (#1407)
 * **init:** `skylos init` preserves line endings and a leading UTF-8 byte-order mark in `pyproject.toml`. It appends new settings without rewriting the file. Resetting handles arrays of tables and leaves other tools’ settings intact.
 * **typescript:** match tsconfig `include` and `exclude` patterns against source files on Windows, so package exports that publish only declarations (`types`) keep their proof and exported types are no longer reported as unused there.

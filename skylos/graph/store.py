@@ -37,7 +37,8 @@ def write_json(path: Path, data, *, indent: int | None = None) -> None:
         separators = None
     handle, temp = tempfile.mkstemp(prefix=path.name, suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(handle, "w", encoding="utf-8") as out:
+        # UTF-8 rejects lone surrogates. Its backslash replacement is a valid JSON escape.
+        with os.fdopen(handle, "w", encoding="utf-8", errors="backslashreplace") as out:
             json.dump(data, out, ensure_ascii=False, indent=indent, separators=separators)
         os.chmod(temp, 0o644)
         os.replace(temp, path)
