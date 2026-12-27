@@ -32,7 +32,7 @@ Each test also records its subtests (``t.Run`` with the function written in
 place) and the rows of the literal tables it ranges over, which
 ``go_cases.py`` compares.
 
-Not inventoried yet: conditional skips, build constraints, testify suites.
+Go build constraints, TestMain and Testify suites are compared separately.
 """
 
 from __future__ import annotations
@@ -42,7 +42,15 @@ import re
 from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 
-from skylos.done.go_subtests import _SKIP_METHODS, GoSubtest, _skip_markers, _subtests
+from skylos.done.go_execution import GoExecution, inspect_execution
+from skylos.done.go_subtests import (
+    _SKIP_METHODS,
+    GoSubtest,
+    GuardedSkips,
+    _conditional_skips,
+    _skip_markers,
+    _subtests,
+)
 from skylos.done.go_syntax import (
     _STRING_NODES,
     _arguments,
@@ -92,6 +100,7 @@ _NEUTRAL_METHODS = frozenset(
 # testing types whose values can fail a test: *T, *F, *B and testing.TB.
 _TESTING_POINTER_TYPES = frozenset({"T", "F", "B"})
 _TESTING_INTERFACE_TYPES = frozenset({"TB"})
+TESTIFY_SUITE = "github.com/stretchr/testify/suite"
 _TESTIFY_PACKAGES = {
     "github.com/stretchr/testify/assert": "assert",
     "github.com/stretchr/testify/require": "require",
@@ -116,6 +125,7 @@ class GoTestItem(TestItem):
     rows: tuple[GoRow, ...] = field(default=(), compare=False, repr=False)
     # Loops with checks in them that range over anything but a literal table.
     computed_loops: int = field(default=0, compare=False)
+    conditional_skips: GuardedSkips = field(default=(), compare=False, repr=False)
 
     def marker_key(self, marker: str) -> str:
         # Skip, Skipf and SkipNow all skip the test regardless of the parameter name.
@@ -126,6 +136,8 @@ class GoTestItem(TestItem):
 class GoTestFile:
     tests: tuple[TestItem, ...] = ()
     clean: bool = True  # parsed without syntax errors
+    execution: GoExecution = field(default_factory=GoExecution)
+    may_register_suite: bool = False
 
 
 def is_go_test_file(path: str) -> bool:
@@ -192,7 +204,11 @@ def collect_go_tests(
         item = _test_item(path, node, testify, tables)
         if item is not None:
             tests.append(item)
-    return GoTestFile(tests=tuple(tests))
+    return GoTestFile(
+        tests=tuple(tests),
+        execution=inspect_execution(root, source, bool(tests)),
+        may_register_suite=bool(tests) and TESTIFY_SUITE in source,
+    )
 
 
 def _test_item(
@@ -230,6 +246,11 @@ def _test_item(
         subtests=tuple(subtests),
         rows=tuple(rows),
         computed_loops=computed_loops,
+        conditional_skips=(
+            _conditional_skips(body, receiver)
+            if tables is not None and not skips
+            else ()
+        ),
     )
 
 

@@ -402,6 +402,45 @@ def test_a_skipped_subtest_and_a_skipped_table_block(text_repo: Path):
     ]
 
 
+def test_a_guarded_skip_is_advice_only_at_the_affected_subtest(text_repo: Path):
+    head = _skip(_SUBTESTS, '"tabs"', "if testing.Short() { t.SkipNow() }")
+    _write(text_repo, "trim_test.go", head)
+    result = _tampering(text_repo)
+    assert result.status == "pass"
+    assert result.evidence["skipped"] == 0
+    assert "Review" in result.summary
+    (advice,) = result.findings
+    assert advice.rule == "SKY-A111" and not advice.blocking
+    assert "TestTrim/tabs gained a conditional skip" in advice.message
+    assert head.splitlines()[advice.line - 1].strip().endswith("{ t.SkipNow() }")
+    assert not _compare(head, head.replace("SkipNow()", 'Skipf("later")')).conditional
+    assert not _compare(_skip(_SUBTESTS, '"tabs"'), head).conditional
+
+
+def test_guarded_skips_follow_the_testing_parameter_and_execution_scope():
+    added = _SUBTESTS.replace(
+        '    t.Run("spaces"',
+        "    if t := other(); t != nil { t.Skip() }\n"
+        "    later := func() { if testing.Short() { t.Skip() } }\n"
+        "    _ = later\n"
+        "    if false { t.SkipNow() }\n"
+        '    t.Run("spaces"',
+    )
+    assert not _compare(_SUBTESTS, added).conditional
+    guarded = added.replace("if false", 'if os.Getenv("CI") == ""')
+    (change,) = _compare(_SUBTESTS, guarded).conditional
+    assert change.test.name == "TestTrim"
+    assert "os.Getenv" in guarded.splitlines()[change.line - 1]
+
+
+def test_an_existing_guard_does_not_hide_an_additional_skip():
+    old = _skip(_SUBTESTS, '"tabs"', "if !testing.Verbose() { t.SkipNow() }")
+    new = _skip(old, '"tabs"', "if testing.Short() { t.SkipNow() }")
+    (change,) = _compare(old, new).conditional
+    assert "testing.Short()" in new.splitlines()[change.line - 1]
+    assert not _compare(new, old).conditional
+
+
 def test_a_test_rewritten_into_another_is_not_compared_case_by_case(text_repo: Path):
     split = _TABLE.replace("TestCount", "TestCountWords").replace(_EMPTY, "")
     split += '\nfunc Words(s string) int { return len(strings.Split(s, " ")) }\n'

@@ -38,6 +38,45 @@ def _descendants(node):
         stack.extend(reversed(current.children))
 
 
+def _body_calls(body):
+    """Yield calls and whether a branch or loop controls their execution.
+
+    A closure or goroutine has its own execution path. In an if statement
+    the initializer and condition run before the branch is selected.
+    """
+    stack = [(body, False)]
+    while stack:
+        node, guarded = stack.pop()
+        if node.type in {"func_literal", "go_statement"}:
+            continue
+        if node.type == "call_expression":
+            yield node, guarded
+        if node.type == "if_statement":
+            condition = node.child_by_field_name("condition")
+            for field, excluded in (("alternative", "true"), ("consequence", "false")):
+                branch = node.child_by_field_name(field)
+                if branch is not None and condition.type != excluded:
+                    stack.append((branch, True))
+            stack.append((condition, guarded))
+            if init := node.child_by_field_name("initializer"):
+                stack.append((init, guarded))
+            continue
+        children = node.named_children
+        if node.type in {"statement_list", "block"}:
+            for index, child in enumerate(children):
+                if child.type == "return_statement":
+                    children = children[: index + 1]
+                    break
+        guarded = guarded or node.type in {
+            "for_statement",
+            "expression_case",
+            "type_case",
+            "communication_case",
+            "default_case",
+        }
+        stack.extend((child, guarded) for child in reversed(children))
+
+
 def _string_value(node) -> str:
     text = _text(node)
     if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "`"}:

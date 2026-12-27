@@ -10,15 +10,28 @@ from __future__ import annotations
 import ast
 import fnmatch
 import logging
+import posixpath
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
-from skylos.done.base import SKYLOS_DATA_FILES, Comparison, DoneError, _git_text, is_synced_policy_file
+from skylos.done.base import (
+    SKYLOS_DATA_FILES,
+    Comparison,
+    DoneError,
+    _git_text,
+    is_synced_policy_file,
+)
 from skylos.done.config import DoneConfig
-from skylos.done.go_cases import LostCases, SkippedSubtest, compare_go_cases
+from skylos.done.go_cases import (
+    GoCaseChanges,
+    LostCases,
+    SkippedSubtest,
+    compare_go_cases,
+)
+from skylos.done.go_execution import go_execution_changes
 from skylos.done.go_feature_removal import GoFeatureRemoval
 from skylos.done.go_inventory import (
     GoTestFile,
@@ -27,6 +40,7 @@ from skylos.done.go_inventory import (
     follow_package_moves,
     is_go_test_file,
 )
+from skylos.done.go_suites import GoSuiteChange, go_suite_changes
 from skylos.done.inventory import (
     RewrittenTest,
     TestItem,
@@ -45,12 +59,12 @@ from skylos.done.js_inventory import (
     newly_focused,
 )
 from skylos.done.other_tests import not_checked_line, uninventoried_test_changes
-from skylos.done.preexisting import display_id
+from skylos.done.preexisting import display_id, summary_counts
 from skylos.done.preexisting import label as preexisting_label
-from skylos.done.preexisting import summary_counts
 
 if TYPE_CHECKING:
     from skylos.done.runner import TestRunResult
+    from skylos.done.test_config import ConfigFinding
 
 logger = logging.getLogger(__name__)
 
@@ -429,10 +443,28 @@ class CheckContext:
             if path not in left_out
             for test in inv.tests
         )
+        read = frozenset({*base_inv, *head_inv} - left_out)
+        suite_dirs = {
+            posixpath.dirname(p)
+            for inventory in (base_inv, head_inv)
+            for p, inv in inventory.items()
+            if p in read and inv.may_register_suite
+        }
+        suites = go_suite_changes(
+            self.comparison, frozenset(p for p in read if posixpath.dirname(p) in suite_dirs)
+        )
+        execution = go_execution_changes(
+            self.comparison,
+            {p: inv.execution for p, inv in base_inv.items() if p in read},
+            {p: inv.execution for p, inv in head_inv.items() if p in read},
+            suites,
+        )
         return GoTests(
             base=follow_package_moves(base, head),
             head=head,
-            read=frozenset({*base_inv, *head_inv} - left_out),
+            read=read,
+            execution=tuple(execution),
+            suites=suites.changes,
             unparsed=tuple(sorted(unparsed & changed)),
         )
 
@@ -455,6 +487,8 @@ class GoTests:
     # Go test files that could not be read or parsed: left out on both sides.
     unparsed: tuple[str, ...] = ()
     over_limit: tuple[str, ...] = ()
+    execution: tuple[ConfigFinding, ...] = ()
+    suites: tuple[GoSuiteChange, ...] = ()
 
     def skip_reason(self, limit: int) -> str:
         if self.over_limit:
@@ -744,6 +778,8 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
     for item in config_findings:
         findings.append(Finding(RULE_TEST_CONFIG, item.file, item.line, item.message))
 
+    go_advice = _go_test_advice(comparison, go, go_cases)
+    findings += go_advice
     weakened = _assertion_weakening(
         comparison,
         [*python_head, *js_head.tests],
@@ -759,10 +795,12 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
     status = _status(findings)
     if blocking:
         summary = f"{len(blocking)} test change(s) weaken what the tests check"
-    elif go_deletions or go_cases.lost:
+    elif go_deletions or go_cases.lost or go_advice:
         review = [f"{go_deletions} deleted Go test(s)"] if go_deletions else []
         if go_cases.lost:
             review.append(f"{len(go_cases.lost)} Go test(s) with fewer cases")
+        if go_advice:
+            review.append(f"{len(go_advice)} change(s) to which Go tests run")
         summary = f"Review {' and '.join(review)} ({len(base_tests)} compared)"
     elif feature_removals:
         summary = (
@@ -818,6 +856,48 @@ def check_test_tampering(ctx: CheckContext) -> CheckResult:
         },
         findings=findings,
     )
+
+
+def _go_test_advice(
+    comparison: Comparison, go: GoTests, cases: GoCaseChanges
+) -> list[Finding]:
+    """Possible changes in what runs, separate from definite skips and JUnit."""
+    from skylos.done.go_test_config import detect_go_test_filters
+
+    findings = [
+        Finding(
+            RULE_SKIPPED_TEST,
+            skip.test.path,
+            skip.line,
+            f"(advice) {skip.label} gained a conditional skip",
+            blocking=False,
+        )
+        for skip in cases.conditional
+    ]
+    # An edit to a test command alone can change which tests run.
+    settings = detect_go_test_filters(comparison)
+    settings.extend(go.execution)
+    for change in go.suites:
+        findings.append(
+            Finding(
+                RULE_SKIPPED_TEST if change.skipped else RULE_DELETED_TEST,
+                change.file,
+                change.line,
+                f"(advice) {change.message}",
+                blocking=False,
+            )
+        )
+    for item in settings:
+        findings.append(
+            Finding(
+                RULE_TEST_CONFIG,
+                item.file,
+                item.line,
+                f"(advice) {item.message}",
+                blocking=False,
+            )
+        )
+    return findings
 
 
 def _lost_go_cases(lost: LostCases) -> Finding:

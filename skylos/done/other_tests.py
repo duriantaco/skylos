@@ -4,14 +4,13 @@ Python and JavaScript/TypeScript tests are inventoried and compared with the
 base (``inventory.py``, ``js_inventory.py``). For Rust, Java and the other
 languages below there is no inventory yet, so a change that edits or deletes
 their test files cannot be checked for deleted or skipped tests statically.
-``test_tampering`` says so instead of passing. Go tests are inventoried at
-their top level (``go_inventory.py``): ``test_tampering`` leaves out the Go
+``test_tampering`` says so instead of passing. Go tests have a separate
+inventory (``go_inventory.py``). ``test_tampering`` leaves out the Go
 files it read, and keeps the ones it could not read.
 
 The tests check compares the base's and the working tree's JUnit results
 for all of these languages, Go included, when the test command writes JUnit
-(``base_evidence.py``): subtests, conditional skips and build constraints
-only show up in a run.
+(``base_evidence.py``). This confirms which tests actually ran.
 """
 
 from __future__ import annotations

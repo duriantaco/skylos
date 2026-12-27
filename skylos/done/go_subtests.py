@@ -1,4 +1,4 @@
-"""Go subtest names, enclosing range loops and direct skips on testing parameters."""
+"""Go subtest names, enclosing range loops and skips on testing parameters."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from skylos.done.go_syntax import (
     _STRING_NODES,
     _arguments,
+    _body_calls,
     _body_tokens,
     _digest,
     _method_on,
@@ -20,6 +21,36 @@ from skylos.done.go_syntax import (
 
 # Calls on a testing parameter that skip the rest of the test.
 _SKIP_METHODS = frozenset({"Skip", "Skipf", "SkipNow"})
+GuardedSkips = tuple[tuple[str, int], ...]
+
+
+def _skip_site(call) -> tuple[str, int]:
+    """Pair unchanged guarded calls even if their line numbers changed."""
+    node = call.parent
+    while node.type not in {
+        "if_statement",
+        "func_literal",
+        "function_declaration",
+        "method_declaration",
+    }:
+        node = node.parent
+    condition = node.child_by_field_name("condition")
+    tokens = _body_tokens(condition) if condition else []
+    tokens.extend(_body_tokens(call))
+    return _digest(" ".join(tokens)), call.start_point[0] + 1
+
+
+def _new_guarded_skip(before: GuardedSkips, after: GuardedSkips) -> int | None:
+    """Report one new site per test. Rewording or moving a skip is neutral."""
+    if len(after) <= len(before):
+        return None
+    known = Counter(key for key, _ in before)
+    for key, line in after:
+        if not known[key]:
+            return line
+        known[key] -= 1
+    return None
+
 
 # Literal names and computed expressions occupy different namespaces. A
 # printed position such as "#1" is never the identity of a computed case.
@@ -38,6 +69,7 @@ class GoSubtest:
     parent_skipped: bool
     # False when the name is computed (``tt.name``): ``name`` holds a position.
     literal: bool = True
+    conditional_skips: GuardedSkips = ()
 
     @property
     def label(self) -> str:
@@ -69,6 +101,27 @@ def _skip_markers(body, receiver: str | None) -> dict[int, str]:
         if method in _SKIP_METHODS:
             markers[call.start_byte] = f"{receiver}.{method}()"
     return markers
+
+
+def _conditional_skips(body, receiver: str | None) -> GuardedSkips:
+    """Guarded skips on this function's own testing parameter."""
+    if not receiver or b"Skip" not in body.text:
+        return ()
+    # go_names also uses the package inventory, which imports this module.
+    from skylos.done.go_names import _Scope
+
+    scope = None
+    sites = []
+    for call, guarded in _body_calls(body):
+        if not guarded or _method_on(call, {receiver}) not in _SKIP_METHODS:
+            continue
+        selector = call.child_by_field_name("function")
+        # The outer parameter is outside the body. Any binding in the
+        # body at the call site shadows it, including an if initializer.
+        scope = scope or _Scope(body)
+        if not scope.binds(selector.child_by_field_name("operand")):
+            sites.append(_skip_site(call))
+    return tuple(sites)
 
 
 class _SubtestNames:
@@ -127,7 +180,9 @@ def _subtests(body, receiver: str | None, skips: dict[int, str]) -> list[GoSubte
         inner = _param_name(_parameters(function)[0])
         block = function.child_by_field_name("body")
         markers = _skip_markers(block, inner)
-        case = _subtest(node, block, names, parent, markers, node.start_byte > stop)
+        case = _subtest(
+            node, block, names, parent, markers, node.start_byte > stop, inner
+        )
         found.append(case)
         nested = testing | {inner} if inner else testing
         # An earlier skip in any enclosing block also prevents this call.
@@ -144,6 +199,7 @@ def _subtest(
     parent: GoSubtest | None,
     markers: dict[int, str],
     parent_skipped: bool,
+    receiver: str | None,
 ) -> GoSubtest:
     title = _arguments(node)[0]
     literal = title.type in _STRING_NODES
@@ -157,6 +213,7 @@ def _subtest(
         markers=frozenset(markers.values()),
         parent_skipped=parent_skipped,
         literal=literal,
+        conditional_skips=() if markers else _conditional_skips(block, receiver),
     )
 
 
