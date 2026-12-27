@@ -1,0 +1,3 @@
+worker: celery -A queueing worker
+checks: celery -A replaced report
+# retired: celery -A legacy worker

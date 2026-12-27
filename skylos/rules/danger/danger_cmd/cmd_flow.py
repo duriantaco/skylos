@@ -96,6 +96,25 @@ _ARGV_LIST_CALLS = frozenset(
 )
 
 _SHELL_PROGRAMS = frozenset({"sh", "bash", "dash", "ksh", "zsh", "ash", "csh", "tcsh"})
+_WINDOWS_SHELL_FLAGS = {
+    "cmd": frozenset({"/c", "/k"}),
+    "cmd.exe": frozenset({"/c", "/k"}),
+    "powershell": frozenset({"-c", "-command", "-encodedcommand", "-enc"}),
+    "powershell.exe": frozenset({"-c", "-command", "-encodedcommand", "-enc"}),
+    "pwsh": frozenset({"-c", "-command", "-encodedcommand", "-enc"}),
+    "pwsh.exe": frozenset({"-c", "-command", "-encodedcommand", "-enc"}),
+}
+_INTERPRETER_CODE_FLAGS = {
+    "perl": frozenset({"-e", "-E"}),
+    "ruby": frozenset({"-e"}),
+    "node": frozenset({"-e", "--eval", "-p", "--print"}),
+    "nodejs": frozenset({"-e", "--eval", "-p", "--print"}),
+    "deno": frozenset({"-e", "--eval"}),
+    "bun": frozenset({"-e", "--eval", "-p", "--print"}),
+    "php": frozenset({"-r"}),
+}
+_MAX_ARGV_VARIANTS = 4
+_MAX_ARGV_LENGTH = 64
 
 _FALSY_SHELL_VALUES = (False, None, 0)
 
@@ -143,11 +162,134 @@ def _constant_text(node) -> str | None:
     return None
 
 
+def _program_basename(text: str) -> str:
+    return text.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+
+
 def _is_shell_program(node) -> bool:
     text = _constant_text(node)
     if text is None:
         return False
-    return text.rsplit("/", 1)[-1] in _SHELL_PROGRAMS
+    return _program_basename(text) in _SHELL_PROGRAMS
+
+
+def _shell_script_flags(text: str | None) -> tuple[frozenset[str], bool]:
+    if not text:
+        return frozenset(), False
+    base = _program_basename(text)
+    if base in _SHELL_PROGRAMS:
+        return frozenset({"-c"}), False
+    win_flags = _WINDOWS_SHELL_FLAGS.get(base.lower())
+    if win_flags is not None:
+        return win_flags, True
+    return frozenset(), False
+
+
+def _interpreter_inline_flags(text: str | None) -> frozenset[str]:
+    if not text:
+        return frozenset()
+    base = _program_basename(text).lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    if base in _INTERPRETER_CODE_FLAGS:
+        return _INTERPRETER_CODE_FLAGS[base]
+    if base in {"python", "python2", "python3", "pypy", "pypy3"} or (
+        base.startswith(("python2.", "python3."))
+        and base.split(".", 1)[1].isdigit()
+    ):
+        return frozenset({"-c"})
+    return frozenset()
+
+
+def _has_constant_executable_kwarg(node: ast.Call) -> bool:
+    return any(
+        kw.arg == "executable"
+        and isinstance(kw.value, ast.Constant)
+        and isinstance(kw.value.value, str)
+        and bool(kw.value.value)
+        for kw in node.keywords
+    )
+
+
+def _flag_matches(flag_text: str | None, flags: frozenset[str], *, ignore_case: bool) -> bool:
+    if not flag_text:
+        return False
+    return (flag_text.lower() if ignore_case else flag_text) in flags
+
+
+def _first_flagged_arg(
+    argv: tuple[tuple[str | None, bool, bool], ...],
+    flags: frozenset[str],
+    *,
+    ignore_case: bool,
+) -> tuple[str, tuple[str | None, bool, bool]] | None:
+    for index in range(1, len(argv) - 1):
+        flag_text = argv[index][0]
+        if _flag_matches(flag_text, flags, ignore_case=ignore_case):
+            return (flag_text or "", argv[index + 1])
+    return None
+
+
+def _combine_argv_variants(
+    left: list[tuple[tuple[str | None, bool, bool], ...]],
+    right: list[tuple[tuple[str | None, bool, bool], ...]],
+) -> list[tuple[tuple[str | None, bool, bool], ...]]:
+    combined: list[tuple[tuple[str | None, bool, bool], ...]] = []
+    for l_seq in left:
+        for r_seq in right:
+            merged = (l_seq + r_seq)[:_MAX_ARGV_LENGTH]
+            if merged not in combined:
+                combined.append(merged)
+            if len(combined) >= _MAX_ARGV_VARIANTS:
+                return combined
+    return combined
+
+
+def _shell_argv_message(
+    argv: tuple[tuple[str | None, bool, bool], ...], name: str, prog_text: str | None
+) -> str | None:
+    shell_flags, ignore_case = _shell_script_flags(prog_text)
+    if not shell_flags:
+        return None
+    hit = _first_flagged_arg(argv, shell_flags, ignore_case=ignore_case)
+    if hit and hit[1][2]:
+        return (
+            f"Possible command injection ({name}): "
+            f"tainted script passed to a shell with {hit[0]}."
+        )
+    return None
+
+
+def _interpreter_argv_message(
+    argv: tuple[tuple[str | None, bool, bool], ...], name: str, prog_text: str | None
+) -> str | None:
+    interp_flags = _interpreter_inline_flags(prog_text)
+    if not interp_flags:
+        return None
+    hit = _first_flagged_arg(argv, interp_flags, ignore_case=False)
+    if hit and hit[1][1]:
+        return (
+            f"Possible command injection ({name}): "
+            f"tainted code passed to {_program_basename(prog_text or '')} "
+            f"with {hit[0]}."
+        )
+    return None
+
+
+def _argv_injection_message(
+    argv: tuple[tuple[str | None, bool, bool], ...],
+    name: str,
+    *,
+    allow_argv0_taint: bool,
+) -> str | None:
+    if not argv:
+        return None
+    prog_text, prog_tainted, _ = argv[0]
+    if allow_argv0_taint and prog_tainted:
+        return f"Possible command injection ({name}): tainted executable in argv[0]."
+    return _shell_argv_message(argv, name, prog_text) or _interpreter_argv_message(
+        argv, name, prog_text
+    )
 
 
 def _shell_may_be_enabled(node: ast.Call) -> bool:
@@ -346,6 +488,7 @@ class _CmdFlowChecker(TaintVisitor):
         super().__init__(file_path, findings, sanitizers=sanitizers)
         self.import_aliases = _module_import_aliases(tree)
         self._shell_values = [{}]
+        self._argv_values: list[dict[str, list[tuple[tuple[str | None, bool, bool], ...]]]] = [{}]
 
     def _resolved_name(self, node: ast.Call) -> str | None:
         qn = _qualified_name(node)
@@ -434,27 +577,86 @@ class _CmdFlowChecker(TaintVisitor):
                 node, "Possible command injection (pty.spawn): tainted command."
             )
 
+    def _is_python_executable_expr(self, node: ast.AST) -> bool:
+        if not (
+            isinstance(node, ast.Attribute)
+            and node.attr == "executable"
+            and isinstance(node.value, ast.Name)
+        ):
+            return False
+        qn = f"{node.value.id}.executable"
+        resolved = self.untrusted_sources.resolved_import(self._current_function(), qn)
+        return resolved == "sys.executable" or self.import_aliases.get(node.value.id) == "sys"
+
+    def _eval_argv_item(self, node: ast.AST) -> tuple[str | None, bool, bool]:
+        if self._is_python_executable_expr(node):
+            return ("python", False, False)
+        return (_constant_text(node), self.is_tainted(node), self._shell_is_tainted(node))
+
+    def _lookup_argv_variants(self, name: str) -> list[tuple[tuple[str | None, bool, bool], ...]]:
+        for scope in reversed(self._argv_values):
+            if name in scope:
+                return scope[name]
+        return []
+
+    def _resolve_argv_variants(
+        self, node: ast.AST | None, _depth: int = 0
+    ) -> list[tuple[tuple[str | None, bool, bool], ...]]:
+        if node is None or _depth > 8:
+            return []
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return [tuple(self._eval_argv_item(elt) for elt in node.elts[:_MAX_ARGV_LENGTH])]
+        if isinstance(node, ast.Name):
+            return self._lookup_argv_variants(node.id)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left = self._resolve_argv_variants(node.left, _depth + 1)
+            right = self._resolve_argv_variants(node.right, _depth + 1)
+            return _combine_argv_variants(left, right)
+        return []
+
+    def _track_argv_mutation(self, node: ast.Call) -> None:
+        if not (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.attr in {"append", "extend"}
+            and len(node.args) == 1
+        ):
+            return
+        target_name = node.func.value.id
+        existing = self._lookup_argv_variants(target_name)
+        if not existing:
+            return
+        added = (
+            [(self._eval_argv_item(node.args[0]),)]
+            if node.func.attr == "append"
+            else self._resolve_argv_variants(node.args[0])
+        )
+        self._argv_values[-1][target_name] = (
+            _combine_argv_variants(existing, added) if added else []
+        )
+
     def _check_argv_shell_script(self, node: ast.Call, name: str) -> bool:
         if name.startswith("asyncio.") and "create_subprocess_exec" in name:
-            argv = list(node.args)
+            variants = [
+                tuple(self._eval_argv_item(arg) for arg in node.args[:_MAX_ARGV_LENGTH])
+            ]
         else:
-            command = _command_argument(node, ("args",))
-            if not isinstance(command, (ast.List, ast.Tuple)):
-                return False
-            argv = command.elts
-        if not self._shell_script_is_tainted(argv):
-            return False
-        self._report(
-            node,
-            f"Possible command injection ({name}): tainted script passed to a shell with -c.",
-        )
-        return True
+            variants = self._resolve_argv_variants(_command_argument(node, ("args",)))
+        allow_argv0 = not _has_constant_executable_kwarg(node)
+        for argv in variants:
+            message = _argv_injection_message(argv, name, allow_argv0_taint=allow_argv0)
+            if message is not None:
+                self._report(node, message)
+                return True
+        return False
 
     def _push(self):
         super()._push()
         self._shell_values.append({})
+        self._argv_values.append({})
 
     def _pop(self):
+        self._argv_values.pop()
         self._shell_values.pop()
         super()._pop()
 
@@ -839,9 +1041,11 @@ class _CmdFlowChecker(TaintVisitor):
 
     def visit_Assign(self, node):
         parts = self._bounded_parts(self._shell_parts(node.value))
+        argv_variants = self._resolve_argv_variants(node.value)
         for target in node.targets:
             if isinstance(target, ast.Name):
                 self._shell_values[-1][target.id] = parts
+                self._argv_values[-1][target.id] = argv_variants
         super().visit_Assign(node)
 
     def visit_AnnAssign(self, node):
@@ -849,34 +1053,55 @@ class _CmdFlowChecker(TaintVisitor):
             self._shell_values[-1][node.target.id] = self._bounded_parts(
                 self._shell_parts(node.value)
             )
+            self._argv_values[-1][node.target.id] = self._resolve_argv_variants(
+                node.value
+            )
         super().visit_AnnAssign(node)
 
     def visit_AugAssign(self, node):
         if isinstance(node.target, ast.Name):
             if isinstance(node.op, ast.Add):
                 parts = self._shell_parts(node.target) + self._shell_parts(node.value)
+                left_argv = self._lookup_argv_variants(node.target.id)
+                right_argv = self._resolve_argv_variants(node.value)
+                merged_argv = [
+                    (l_seq + r_seq)[:_MAX_ARGV_LENGTH]
+                    for l_seq in left_argv
+                    for r_seq in right_argv
+                ][:_MAX_ARGV_VARIANTS]
             else:
                 parts = self._unproved_parts(node.value)
+                merged_argv = []
             self._set(
                 node.target.id,
                 self.is_tainted(node.target) or self.is_tainted(node.value),
             )
             self._shell_values[-1][node.target.id] = self._bounded_parts(parts)
+            self._argv_values[-1][node.target.id] = merged_argv
         self.generic_visit(node)
 
     def _state(self):
         return (
             [dict(values) for values in self.env_stack],
             [dict(values) for values in self._shell_values],
+            [
+                {name: list(variants) for name, variants in values.items()}
+                for values in self._argv_values
+            ],
         )
 
     def _restore(self, state):
         self.env_stack = [dict(values) for values in state[0]]
         self._shell_values = [dict(values) for values in state[1]]
+        self._argv_values = [
+            {name: list(variants) for name, variants in values.items()}
+            for values in state[2]
+        ]
 
     def _merge_states(self, states):
         env = []
         shell = []
+        argv_scopes = []
         for depth in range(len(states[0][0])):
             names = set().union(*(state[0][depth] for state in states))
             env.append(
@@ -906,7 +1131,19 @@ class _CmdFlowChecker(TaintVisitor):
                     else [("choice", alternatives)]
                 )
             shell.append(values)
-        self.env_stack, self._shell_values = env, shell
+            argv_names = set().union(*(state[2][depth] for state in states))
+            merged_argv = {}
+            for name in argv_names:
+                combined = []
+                for state in states:
+                    for variant in state[2][depth].get(name, ()):
+                        if variant not in combined:
+                            combined.append(variant)
+                        if len(combined) >= _MAX_ARGV_VARIANTS:
+                            break
+                merged_argv[name] = combined
+            argv_scopes.append(merged_argv)
+        self.env_stack, self._shell_values, self._argv_values = env, shell, argv_scopes
 
     def visit_If(self, node):
         self.visit(node.test)
@@ -1040,6 +1277,7 @@ class _CmdFlowChecker(TaintVisitor):
         return False
 
     def visit_Call(self, node):
+        self._track_argv_mutation(node)
         legacy = self._resolved_name(node)
         for qn in callable_names(
             node,
@@ -1100,6 +1338,11 @@ class _CmdFlowChecker(TaintVisitor):
                         node,
                         "Possible command injection (subprocess with a non-constant shell= value): tainted input.",
                     )
+            elif executable_tainted:
+                self._report(
+                    node,
+                    f"Possible command injection ({qn}): tainted executable argument.",
+                )
             else:
                 self._check_argv_shell_script(node, qn)
 

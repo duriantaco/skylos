@@ -2,19 +2,26 @@
 
 import json
 import textwrap
+from pathlib import Path
 
 import pytest
 
 from skylos.analyzer import analyze
 
 
-def _scan(root, sources, confidence, grep_verify):
+def _scan(root, sources, confidence, grep_verify, *, exclude_folders=None):
     for relative, source in sources.items():
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source or "\n", encoding="utf-8")
     result = json.loads(
-        analyze(str(root), conf=confidence, grep_verify=grep_verify, grep_cache=False)
+        analyze(
+            str(root),
+            conf=confidence,
+            grep_verify=grep_verify,
+            grep_cache=False,
+            exclude_folders=exclude_folders,
+        )
     )
     assert not result.get("analysis_errors")
     return {row["full_name"] for row in result["unused_functions"]}, result
@@ -192,16 +199,11 @@ def retired():
     assert "app.retired" in unused
 
 
-@pytest.mark.parametrize("confidence", [0, 80])
-@pytest.mark.parametrize("grep_verify", [False, True])
-def test_factory_choices_consume_only_their_possible_provider_methods(
-    tmp_path, confidence, grep_verify
-):
-    unused, result = _scan(
-        tmp_path,
-        {
-            "pkg/__init__.py": "",
-            "pkg/providers.py": """
+@pytest.fixture
+def factory_sources():
+    return {
+        "pkg/__init__.py": "",
+        "pkg/providers.py": """
 class First:
     def schedule_dates(self):
         return 1
@@ -221,7 +223,7 @@ def build(kind):
         return First()
     return Second()
 """,
-            "pkg/pipeline.py": """
+        "pkg/pipeline.py": """
 from pkg.providers import build
 
 def run(kind):
@@ -230,10 +232,15 @@ def run(kind):
 
 RESULT = run("first")
 """,
-        },
-        confidence,
-        grep_verify,
-    )
+    }
+
+
+@pytest.mark.parametrize("confidence", [0, 80])
+@pytest.mark.parametrize("grep_verify", [False, True])
+def test_factory_choices_consume_only_their_possible_provider_methods(
+    tmp_path, factory_sources, confidence, grep_verify
+):
+    unused, result = _scan(tmp_path, factory_sources, confidence, grep_verify)
     assert "pkg.providers.First.schedule_dates" not in unused
     assert "pkg.providers.Second.schedule_dates" not in unused
     assert "pkg.providers.First.schedule_dates" in _rescued(result)
@@ -242,6 +249,85 @@ RESULT = run("first")
     # The existing grep fallback remains uncertain for a factory receiver.
     if not grep_verify:
         assert "pkg.providers.Unrelated.schedule_dates" in unused
+
+
+def test_large_data_module_preserves_factory_receivers(tmp_path, factory_sources):
+    factory_sources["data.py"] = "ROWS = [" + "0," * 60_000 + "]\nprint(len(ROWS))\n"
+    factory_sources["pkg/providers.py"] += "    return Unrelated()\n"
+    unused, result = _scan(
+        tmp_path, factory_sources, 60, False, exclude_folders=["legacy"]
+    )
+    caller = "pkg.pipeline.run"
+    for receiver in ("First", "Second"):
+        method = f"pkg.providers.{receiver}.schedule_dates"
+        assert method not in unused
+        assert caller in result["definitions"][method]["called_by"]
+    assert "pkg.providers.Unrelated.schedule_dates" in unused
+    assert "pkg.providers.Unrelated.schedule_dates" not in _rescued(result)
+
+
+def _scan_after_dispatch_limit(tmp_path, fixture):
+    root = Path(__file__).resolve().parents[1] / "corpus" / "fixtures" / fixture
+    return _scan(
+        tmp_path,
+        {
+            "main.py": (root / "main.py").read_text(encoding="utf-8"),
+            "data.py": "ROWS = [" + "0," * 60_000 + "]\nprint(len(ROWS))\n",
+        },
+        80,
+        False,
+        exclude_folders=["legacy"],
+    )
+
+
+def test_large_data_module_preserves_calls_through_a_parameter(tmp_path):
+    unused, result = _scan_after_dispatch_limit(tmp_path, "python_method_parameter")
+    assert unused == {"main.Xls.never_called"}
+    for method in ("main.Csv.rows", "main.Xls.rows"):
+        assert "main.export" in result["definitions"][method]["called_by"]
+
+
+def test_dispatch_recovery_keeps_skipped_method_when_results_are_discarded(tmp_path):
+    unused, result = _scan_after_dispatch_limit(tmp_path, "python_method_membership")
+    assert unused == {"main.Csv.rows", "main.Xls.never_called"}
+    assert "main.export" in result["definitions"]["main.Xls.rows"]["called_by"]
+    assert not result["definitions"]["main.Csv.rows"]["called_by"]
+
+
+def test_factory_constructor_can_delegate_allocation(tmp_path, factory_sources):
+    source = factory_sources["pkg/providers.py"]
+    factory_sources["pkg/providers.py"] = source.replace(
+        "class Second:\n",
+        "class Second:\n    def __new__(cls):\n        return super().__new__(cls)\n",
+    )
+    unused, result = _scan(
+        tmp_path, factory_sources, 60, False, exclude_folders=["legacy"]
+    )
+    assert "pkg.providers.Second.schedule_dates" in _rescued(result)
+    assert "pkg.providers.Unrelated.schedule_dates" in unused
+
+
+def test_factory_constructor_can_return_a_different_receiver(tmp_path, factory_sources):
+    factory_sources["pkg/providers.py"] = """
+class Actual:
+    def schedule_dates(self):
+        return 1
+
+class Requested:
+    def __new__(cls):
+        return Actual()
+
+    def schedule_dates(self):
+        return 2
+
+def build(kind):
+    return Requested()
+"""
+    unused, result = _scan(
+        tmp_path, factory_sources, 60, False, exclude_folders=["legacy"]
+    )
+    assert "pkg.providers.Actual.schedule_dates" in _rescued(result)
+    assert "pkg.providers.Requested.schedule_dates" in unused
 
 
 @pytest.mark.parametrize("confidence", [0, 80])

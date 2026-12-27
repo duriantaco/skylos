@@ -100,6 +100,14 @@ def build_main_parser(*, version: str) -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--regression-replay",
+        metavar="PATH",
+        help=(
+            "With --upload: attach an advisory regression replay receipt JSON "
+            "for this pull request commit"
+        ),
+    )
+    parser.add_argument(
         "--no-upload",
         action="store_true",
         help="Never upload this scan, even if --upload is also given",

@@ -1,11 +1,11 @@
 """Source-owned provider dispatch requires an executing, bounded consumer."""
 
 import json
+from pathlib import Path
 
 import pytest
 
 from skylos.analyzer import analyze
-
 
 PROVIDERS = """
 class Provider:
@@ -615,3 +615,33 @@ def test_abrupt_branch_cannot_mutate_an_instance_in_an_imported_module(tmp_path)
     )
     unused, evidence = _scan(tmp_path, pipeline)
     _dead(unused, evidence, "providers.NjcaaClient.schedule_dates")
+
+
+@pytest.mark.parametrize("exclude_folders", [None, ["legacy"]])
+def test_returned_values_do_not_credit_a_short_circuited_receiver(exclude_folders):
+    root = (
+        Path(__file__).resolve().parents[1]
+        / "corpus/fixtures/python_method_short_circuit"
+    )
+    result = json.loads(
+        analyze(
+            str(root),
+            conf=0,
+            grep_verify=False,
+            grep_cache=False,
+            exclude_folders=exclude_folders,
+        )
+    )
+    assert not result.get("analysis_errors")
+    evidence = {
+        row["qualified_name"]: row for row in result["dead_code_evidence"]["symbols"]
+    }
+    unused = {row["full_name"] for row in result["unused_functions"]}
+    _alive(evidence, "providers.Primary.rows")
+    assert "providers.Primary.rows" not in unused
+    definitions = result["definitions"]
+    assert "providers.collect" in definitions["providers.Primary.rows"]["called_by"]
+    assert not definitions["providers.Secondary.rows"]["called_by"]
+    assert evidence["providers.Secondary.rows"]["classification"] != "alive"
+    if exclude_folders:
+        _dead(unused, evidence, "providers.Secondary.rows")

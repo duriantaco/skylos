@@ -341,6 +341,67 @@ DRF_SERIALIZER_BASES = {
     "HyperlinkedModelSerializer",
 }
 
+# SerializerMetaclass collects Field instances. BaseSerializer and ListSerializer
+# are fields themselves, but do not install that metaclass on their subclasses.
+# https://github.com/encode/django-rest-framework/blob/3.16.1/rest_framework/serializers.py
+DRF_DECLARATIVE_SERIALIZERS = frozenset(
+    f"rest_framework.serializers.{name}"
+    for name in ("Serializer", "ModelSerializer", "HyperlinkedModelSerializer")
+)
+
+# Public field classes and their re-exports from rest_framework.serializers.
+# https://www.django-rest-framework.org/api-guide/fields/
+# https://www.django-rest-framework.org/api-guide/relations/
+_DRF_FIELDS = {
+    "Field",
+    "BooleanField",
+    "CharField",
+    "ChoiceField",
+    "DateField",
+    "DateTimeField",
+    "DecimalField",
+    "DictField",
+    "DurationField",
+    "EmailField",
+    "FileField",
+    "FilePathField",
+    "FloatField",
+    "HiddenField",
+    "HStoreField",
+    "IPAddressField",
+    "ImageField",
+    "IntegerField",
+    "JSONField",
+    "ListField",
+    "ModelField",
+    "MultipleChoiceField",
+    "ReadOnlyField",
+    "RegexField",
+    "SerializerMethodField",
+    "SlugField",
+    "TimeField",
+    "URLField",
+    "UUIDField",
+}
+_DRF_RELATIONS = {
+    "HyperlinkedIdentityField",
+    "HyperlinkedRelatedField",
+    "ManyRelatedField",
+    "PrimaryKeyRelatedField",
+    "RelatedField",
+    "SlugRelatedField",
+    "StringRelatedField",
+}
+DRF_FIELD_CLASSES = frozenset(
+    f"rest_framework.{module}.{name}"
+    for module, names in (
+        ("fields", _DRF_FIELDS),
+        ("relations", _DRF_RELATIONS | {"Field"}),
+        ("serializers", _DRF_FIELDS | _DRF_RELATIONS | DRF_SERIALIZER_BASES),
+    )
+    for name in names
+)
+
 DRF_PERMISSION_METHODS = {"has_permission", "has_object_permission"}
 DRF_PERMISSION_BASES = {"BasePermission"}
 

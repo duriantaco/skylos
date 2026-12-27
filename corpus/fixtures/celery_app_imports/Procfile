@@ -1,0 +1,3 @@
+worker: celery -A proj worker
+beat: celery -A timetable beat
+check: celery -A timetable.worker report

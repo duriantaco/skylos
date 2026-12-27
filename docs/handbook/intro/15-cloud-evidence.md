@@ -35,3 +35,26 @@ verdict, checks and findings, and the agent model and session it records.
 
 `skylos verify` has no upload; its type-check and profiling output stays
 local.
+
+## Pull request evaluation summaries
+
+When uploading a pull request from CI (the Skylos GitHub App workflow or
+`skylos cicd pr-scan`) or a feature branch from your machine with `skylos cloud`,
+Skylos also attaches bounded, source-code-free summaries that power the
+**Change evaluation** deck in Skylos Cloud:
+
+- **Change map:** changed production symbols, review priority (`read_first`,
+  `read`, `skim`, `skip`), breaking signature or caller counts, removed guards
+  and test-edit counts (no function source code).
+- **Risk review and passport:** merge-approval verdict, veto classes
+  (`auth_removed`, `tests_weakened`, `secret_added`, `ci_weakened`,
+  `migration_changed`, `large_diff`), diff line counts and agent provenance
+  totals.
+- **Behavior impact:** modeled declaration/body comparison counts and changed
+  symbol locations against the base commit.
+- **Failure origins and regression replay (from `skylos done`):** whether each
+  failing test was introduced by the PR or already failing on the base branch,
+  plus optional advisory replay verdicts.
+
+Plain `skylos .` uploads nothing, and default-branch scans with no base diff
+omit these PR-only fields cleanly.

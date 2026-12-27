@@ -105,11 +105,13 @@ Repo map generation lives in:
 - `scripts/build_repo_map.py`
 - `scripts/repo_map_renderer.py`
 - `.github/workflows/repo-map-pages.yml`
-- `docs/repo-map.html`
+- `docs/repo-map/app.js` and `docs/repo-map/styles.css`
 
-Validate with:
+Pages generates `docs/repo-map/index.html` from main. Build and verify the
+ignored local preview with the same commands.
 
 ```bash
+python scripts/build_repo_map.py
 python scripts/build_repo_map.py --check
 ```
 

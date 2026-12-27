@@ -8,6 +8,11 @@ resolved path proves containment only when the prefix ends with ``/`` or
 from __future__ import annotations
 
 import ast
+import weakref
+
+_SCOPE_BINDINGS_CACHE: weakref.WeakKeyDictionary[ast.AST, dict] = (
+    weakref.WeakKeyDictionary()
+)
 
 SEPARATORS = ("/", "\\")
 SEPARATOR_NAMES = frozenset({"os.sep", "os.path.sep", "posixpath.sep", "ntpath.sep"})
@@ -266,6 +271,9 @@ def scope_bindings(scope):
     body, without nested definitions. ``None`` marks a binding whose value is
     not one plain expression (a parameter, loop target, ``with``, augmented
     assignment or unpacking)."""
+    cached = _SCOPE_BINDINGS_CACHE.get(scope)
+    if cached is not None:
+        return cached
     bindings = {}
 
     def add(name, value):
@@ -313,4 +321,5 @@ def scope_bindings(scope):
         elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             add(node.id, None)
         pending.extend(ast.iter_child_nodes(node))
+    _SCOPE_BINDINGS_CACHE[scope] = bindings
     return bindings

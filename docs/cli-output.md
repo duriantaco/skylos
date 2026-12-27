@@ -194,6 +194,12 @@ outcome counts are available under
 Unverified same-name attribute matches are retained as contextual evidence;
 they do not rescue a symbol unless a stronger liveness signal confirms the use.
 
+An unused variable can carry `"entrypoint_hint": "celery"` when Skylos
+recognizes an app but cannot see the worker launch. This hint leaves the
+finding and its confidence unchanged. The terminal report and
+`skylos whitelist --suggest .` show an [exact config rule](./configuration.md#celery-workers-and-schedulers)
+to use after checking the worker's `-A` target.
+
 Evidence events for a reported symbol say what was searched. The
 `no_static_references` (or `no_reachable_callers`) event's `details` carry
 `searched_name`, `files_searched`, and, when other definitions share the name,

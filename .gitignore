@@ -36,6 +36,8 @@ coverage.xml
 /jev-dead-code-*-comparison.json
 # Local Git worktrees and manual validation artifacts (JSON/SARIF reports).
 /.worktrees/
+# GitHub Pages builds the repo map from the deployed source tree.
+/docs/repo-map/index.html
 # Private local research and planning notes; not public documentation.
 /docs/research/
 /docs/behavior-integration-plan.md

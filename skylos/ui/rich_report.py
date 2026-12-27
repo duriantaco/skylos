@@ -284,6 +284,8 @@ def _finding_table_cells(item, category, root_path=None, *, verbose=True):
         details.append(str(item.get("message") or f"Unused {kind}: {name or '<?>'}"))
         if name and name not in details[0]:
             details.append(name)
+        if item.get("entrypoint_hint") == "celery":
+            details.append("Celery can load this app through celery -A.")
         confidence = confidence_detail(item)
         if verbose:
             if confidence:
@@ -499,14 +501,37 @@ def _fix_legend(console, entries):
     console.print("[bold]How to fix[/bold]")
     for (rule, fix), name in entries.items():
         url = rule_docs_url(rule)
+        summary, _, example = fix.partition("\n")
         console.print(
             Padding(
                 f"[link={escape(url)}]{escape(rule or '-')}[/link] "
-                f"[bold]{escape(name)}[/bold]: {escape(fix)}\n"
-                f"[muted]{escape(url)}[/muted]",
+                f"[bold]{escape(name)}[/bold]: {escape(summary)}",
                 (0, 0, 0, 2),
             )
         )
+        # Rich's hard wrapping can split quoted TOML values when copied.
+        for line in example.splitlines():
+            console.print(f"  {escape(line)}", soft_wrap=True)
+        console.print(f"  [muted]{escape(url)}[/muted]")
+
+
+def _finding_guidance(item, category, root_path):
+    if category == "analysis_errors":
+        return ""
+    if category == "unused_variables" and item.get("entrypoint_hint"):
+        from skylos.config import is_standalone_config_name
+        from skylos.ui.config_hints import entrypoint_suggestion, suggestion_file
+
+        filename = suggestion_file(root_path)
+        entry = entrypoint_suggestion(
+            item, standalone=is_standalone_config_name(filename)
+        )
+        if entry:
+            return (
+                f"{entry['summary']}\nAdd to {filename} and rerun skylos .\n"
+                f"{entry['toml']}"
+            )
+    return finding_fix(item, category)
 
 
 def _render_finding_table(
@@ -549,12 +574,10 @@ def _render_finding_table(
         if row_info["kind"] != "single":
             detail = _group_detail(row_info, detail, root_path)
         rule_id = _item_rule(item, category)
-        fix = ""
-        if category != "analysis_errors":
-            fix = finding_fix(item, category)
+        fix = _finding_guidance(item, category, root_path)
         if fix:
             legend.setdefault((rule_id, fix), name)
-        if verbose and fix:
+        if verbose and fix and not item.get("entrypoint_hint"):
             detail += f"\nFix: {fix}"
         severity = _finding_severity(item, category)
         row = []

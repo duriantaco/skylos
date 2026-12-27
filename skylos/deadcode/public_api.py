@@ -250,16 +250,17 @@ def _modules(
         package = name
         if parsed.path.name != "__init__.py":
             package = name.rpartition(".")[0]
+        has_all, all_names = _all_info(parsed.tree)
         module = _Module(
             name=name,
             path=parsed.path,
             tree=parsed.tree,
             public=_is_public_module(parsed.path, root),
-            has_all=_defines_all(parsed.tree),
+            has_all=has_all,
             package=package,
             root=root,
+            all_names=all_names,
         )
-        _, module.all_names = _all_info(parsed.tree)
         for definition in members_by_path.get(key, ()):
             prefix = name + "."
             if definition.name.startswith(prefix):
@@ -545,12 +546,15 @@ def _following_docstring(body: list[ast.stmt], index: int) -> str | None:
     return None
 
 
-def _read_input_text(root: Path, path: Path, max_bytes: int) -> str | None:
+def _read_input_text(
+    root: Path, path: Path, max_bytes: int, *, resolved_root: Path | None = None
+) -> str | None:
     try:
-        relative = path.absolute().relative_to(root.resolve())
+        base = resolved_root if resolved_root is not None else root.resolve()
+        relative = path.absolute().relative_to(base)
         if any(part in {".", ".."} for part in relative.parts):
             return None
-        current = root.resolve()
+        current = base
         for part in relative.parts[:-1]:
             current /= part
             if not stat.S_ISDIR(current.lstat().st_mode):
@@ -560,7 +564,7 @@ def _read_input_text(root: Path, path: Path, max_bytes: int) -> str | None:
             return None
     except (OSError, RuntimeError, ValueError):
         return None
-    return read_project_text_no_symlink(root, path, max_bytes=max_bytes)
+    return read_project_text_no_symlink(base, path, max_bytes=max_bytes)
 
 
 def _source_lines(path: Path, root: Path) -> list[str]:
@@ -613,13 +617,17 @@ def _doc_files(root: Path) -> list[Path]:
             and not d.startswith(".")
             and not _is_changelog_name(d)
             and d.lower() not in TEST_DIRS
-            and not (Path(directory) / d).is_symlink()
+            and not os.path.islink(os.path.join(directory, d))
         )
         for name in sorted(names):
-            path = Path(directory) / name
-            if path.suffix.lower() not in DOC_SUFFIXES or _is_changelog_name(name):
+            dot = name.rfind(".")
+            if (
+                dot <= 0
+                or name[dot:].lower() not in DOC_SUFFIXES
+                or _is_changelog_name(name)
+            ):
                 continue
-            files.append(path)
+            files.append(Path(directory) / name)
             if len(files) >= MAX_DOC_FILES:
                 files.sort(key=lambda path: (not _under_docs(path, root), str(path)))
                 return files
@@ -641,12 +649,18 @@ def _is_changelog_name(name: str) -> bool:
 
 def _doc_references(root: Path) -> _DocReferences:
     references = _DocReferences()
+    resolved_root = root.resolve()
     total = 0
     for path in _doc_files(root):
         remaining = MAX_DOC_TOTAL_BYTES - total
         if remaining <= 0:
             break
-        text = _read_input_text(root, path, min(MAX_DOC_FILE_BYTES, remaining))
+        text = _read_input_text(
+            root,
+            path,
+            min(MAX_DOC_FILE_BYTES, remaining),
+            resolved_root=resolved_root,
+        )
         if text is None:
             continue
         total += len(text.encode("utf-8"))
@@ -657,6 +671,10 @@ def _doc_references(root: Path) -> _DocReferences:
 def _parse_doc(
     text: str, references: _DocReferences, *, doc_format: str = "rst"
 ) -> None:
+    if doc_format.lower().lstrip(".") in {"md", "markdown"} and not (
+        _markdown_may_contain_api_syntax(text)
+    ):
+        return
     _parse_doc_lines(text.splitlines(), references, doc_format=doc_format)
 
 
@@ -813,20 +831,40 @@ def _markdown_roles(tokens, context: str, references: _DocReferences) -> None:
             _add_object(target, context, references)
 
 
-def _parse_markdown(lines, references, context: str, depth: int) -> str:
-    from markdown_it import MarkdownIt
+_MARKDOWN_PARSER = None
 
-    parser = MarkdownIt("commonmark", {"html": True, "maxNesting": 32})
-    parser.inline.ruler.before("backticks", "skylos_api_role", _markdown_role_rule)
-    alternatives = {"alt": ["paragraph", "reference", "blockquote", "list"]}
-    parser.block.ruler.before(
-        "fence", "skylos_doc_directive", _markdown_directive_rule, alternatives
-    )
-    parser.block.ruler.before(
-        "fence", "skylos_mkdocstrings", _markdown_mkdocstrings_rule, alternatives
-    )
+
+def _markdown_may_contain_api_syntax(text: str) -> bool:
+    if "```{" in text or "~~~{" in text or ":::" in text:
+        return True
+    return "}`" in text and MYST_ROLE.search(text) is not None
+
+
+def _get_markdown_parser():
+    global _MARKDOWN_PARSER
+    if _MARKDOWN_PARSER is None:
+        from markdown_it import MarkdownIt
+
+        parser = MarkdownIt("commonmark", {"html": True, "maxNesting": 32})
+        parser.inline.ruler.before("backticks", "skylos_api_role", _markdown_role_rule)
+        alternatives = {"alt": ["paragraph", "reference", "blockquote", "list"]}
+        parser.block.ruler.before(
+            "fence", "skylos_doc_directive", _markdown_directive_rule, alternatives
+        )
+        parser.block.ruler.before(
+            "fence", "skylos_mkdocstrings", _markdown_mkdocstrings_rule, alternatives
+        )
+        _MARKDOWN_PARSER = parser
+    return _MARKDOWN_PARSER
+
+
+def _parse_markdown(lines, references, context: str, depth: int) -> str:
+    text = "\n".join(lines)
+    if not _markdown_may_contain_api_syntax(text):
+        return context
+    parser = _get_markdown_parser()
     try:
-        tokens = parser.parse("\n".join(lines))
+        tokens = parser.parse(text)
     except (ValueError, RecursionError):
         return context
     for token in tokens:
@@ -1501,13 +1539,16 @@ class _LazyExport:
 
 def _lazy_exports(modules: dict[str, _Module]) -> list[Any]:
     found = []
+    # A project file can shadow an otherwise canonical absolute import.
+    if any(name in modules for name in ("importlib", "lazy_loader", "builtins")):
+        return found
     for module in modules.values():
-        if not module.public or _lazy_module_replaced(module.tree):
+        if not module.public:
             continue
-        # A project file can shadow an otherwise canonical absolute import.
-        if any(name in modules for name in ("importlib", "lazy_loader", "builtins")):
+        exports = _lazy_table_strings(module.tree, module.name, module.package)
+        if not exports or _lazy_module_replaced(module.tree):
             continue
-        for export in _lazy_table_strings(module.tree, module.name, module.package):
+        for export in exports:
             if not _api_name_allowed(module, export.public_name):
                 continue
             for owner in _entry_owners({export.owner}, module, modules):

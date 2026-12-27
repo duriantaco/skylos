@@ -1363,3 +1363,14 @@ def test_whoami_shows_the_workspace_plan_name(monkeypatch, capsys):
 
     assert "Plan:     Workspace" in out
     assert "Plan:     pro" not in out
+
+
+def test_write_text_no_symlink_without_fchmod(monkeypatch, tmp_path):
+    # Before Python 3.13, Windows lacked os.fchmod. Calling it raised
+    # AttributeError in `skylos sync setup` and `skylos sync upgrade`.
+    from skylos.cloud import sync_setup
+
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    target = tmp_path / "pre-push"
+    sync_setup._write_text_no_symlink(target, "#!/bin/bash\n", allowed_dir=tmp_path)
+    assert target.read_text(encoding="utf-8") == "#!/bin/bash\n"

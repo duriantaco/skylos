@@ -7,12 +7,24 @@ is used. Unsupported assignments and control flow deliberately fail closed.
 from __future__ import annotations
 
 import ast
+import os
 import re
 from functools import lru_cache
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
-from skylos.analysis.ast_cache import MODE_STRICT, load_python_module
+from skylos.analysis.ast_cache import (
+    MODE_STRICT,
+    in_python_ast_cache_session,
+    load_python_module,
+    run_memo,
+)
 from skylos.deadcode._reachability_bindings import argument_nodes, bound_names
+
+_DEPRECATION_IMPORT_ROOTS = frozenset({"warnings", "typing_extensions"})
+_DEPRECATION_TREE_CACHE: WeakKeyDictionary[
+    ast.AST, dict[tuple[str, tuple[bool, bool]] | None, tuple[bool, frozenset[tuple[int, str]]]]
+] = WeakKeyDictionary()
 
 
 _WARNING_TYPES = {"DeprecationWarning", "PendingDeprecationWarning", "FutureWarning"}
@@ -89,12 +101,27 @@ def scope_bindings(body, inherited=(), arguments=None) -> dict[str, str | None]:
     return result
 
 
+def _provider_available_for_dir(root: str, parent_dir: str) -> bool:
+    for directory in (Path(parent_dir), *Path(parent_dir).parents):
+        if (directory / f"{root}.py").is_file() or (
+            directory / root / "__init__.py"
+        ).is_file():
+            return False
+    return True
+
+
 def _provider_available(provider: str, filename: str) -> bool:
     root = provider.split(".", 1)[0]
     if root == "builtins":
         return True
     # An absolute spelling need not be the standard provider: local modules
     # can shadow warnings or typing_extensions without running target code.
+    if in_python_ast_cache_session():
+        parent_dir = os.path.dirname(os.path.realpath(filename))
+        return run_memo(
+            ("python_proofs_provider_available", root, parent_dir),
+            lambda: _provider_available_for_dir(root, parent_dir),
+        )
     for directory in Path(filename).resolve().parents:
         if (directory / f"{root}.py").is_file() or (
             directory / root / "__init__.py"
@@ -159,12 +186,45 @@ def _leading_warning(body, bindings, filename, *, allow_metadata=False) -> bool:
     return False
 
 
-@lru_cache(maxsize=256)
-def _deprecation_facts(filename: str, source: str, provider_state):
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError, RecursionError):
-        return False, frozenset()
+def _node_imports_deprecation_root(node: ast.AST) -> bool:
+    if isinstance(node, ast.Import):
+        return any(
+            alias.name.split(".", 1)[0] in _DEPRECATION_IMPORT_ROOTS
+            for alias in node.names
+        )
+    if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+        return node.module.split(".", 1)[0] in _DEPRECATION_IMPORT_ROOTS
+    return False
+
+
+def _has_deprecation_import(tree: ast.AST) -> bool:
+    return any(_node_imports_deprecation_root(node) for node in ast.walk(tree))
+
+
+def _docstring_only_deprecated(tree: ast.Module) -> frozenset[tuple[int, str]]:
+    deprecated: set[tuple[int, str]] = set()
+
+    def visit(body):
+        for statement in body:
+            if not isinstance(
+                statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
+                continue
+            document = ast.get_docstring(statement, clean=False)
+            if document and (
+                _DEPRECATED_DOCSTRING.search(document)
+                or _RETIRED_COMPATIBILITY_DOCSTRING.search(document)
+            ):
+                deprecated.add((statement.lineno, statement.name))
+            visit(statement.body)
+
+    visit(tree.body)
+    return frozenset(deprecated)
+
+
+def _compute_deprecation_facts(
+    filename: str, tree: ast.Module
+) -> tuple[bool, frozenset[tuple[int, str]]]:
     module_bindings = scope_bindings(tree.body)
     deprecated = set()
 
@@ -217,15 +277,44 @@ def _deprecation_facts(filename: str, source: str, provider_state):
     ), frozenset(deprecated)
 
 
+@lru_cache(maxsize=256)
+def _deprecation_facts(filename: str, source: str, provider_state):
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return False, frozenset()
+    if not _has_deprecation_import(tree):
+        return False, _docstring_only_deprecated(tree)
+    return _compute_deprecation_facts(filename, tree)
+
+
 def deprecation_facts(filename: str):
     source, tree = load_python_module(Path(filename), MODE_STRICT)
     if tree is None or not source:
         return False, frozenset()
+    bucket = _DEPRECATION_TREE_CACHE.get(tree)
+    if bucket is not None and None in bucket:
+        return bucket[None]
+    if not _has_deprecation_import(tree):
+        result = (False, _docstring_only_deprecated(tree))
+        if bucket is None:
+            bucket = {}
+            _DEPRECATION_TREE_CACHE[tree] = bucket
+        bucket[None] = result
+        return result
     provider_state = (
         _provider_available("warnings", filename),
         _provider_available("typing_extensions", filename),
     )
-    return _deprecation_facts(filename, source, provider_state)
+    key = (filename, provider_state)
+    if bucket is not None and key in bucket:
+        return bucket[key]
+    result = _compute_deprecation_facts(filename, tree)
+    if bucket is None:
+        bucket = {}
+        _DEPRECATION_TREE_CACHE[tree] = bucket
+    bucket[key] = result
+    return result
 
 
 def _literal_strings(node) -> set[str] | None:

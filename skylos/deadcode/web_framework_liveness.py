@@ -163,6 +163,8 @@ class _ModuleEvidence:
     index: Any
     path: Path
     module: str
+    tree: ast.Module
+    module_function_calls: dict
     targets: list = field(default_factory=list)
     blueprint_registrations: set[tuple[str, str]] = field(default_factory=set)
     blueprint_callbacks: list = field(default_factory=list)
@@ -203,6 +205,18 @@ class _ModuleEvidence:
     authentication_backend_mutations: list = field(default_factory=list)
     authentication_backend_invalidations: list = field(default_factory=list)
     protocol_methods: set = field(default_factory=set)
+    drf_actions: dict = field(default_factory=dict)
+
+    def setting_helpers(self, name):
+        """Bodies that can mutate this module's setting, indexed by call site."""
+        return {
+            position: function.body
+            for function in self.tree.body
+            if isinstance(function, ast.FunctionDef)
+            and function.lineno in self.module_function_calls
+            and _uses_global_setting(function, name)
+            for position in self.module_function_calls[function.lineno]
+        }
 
     def definition(self, name: str, *, line=None, kind=None):
         candidates = [
@@ -242,14 +256,16 @@ class _WebScanner:
     ):
         path = index._resolve_path(module.path)
         self.index = index
-        self.evidence = _ModuleEvidence(index, path, index.modules[path])
         self.tree = module.tree
+        self.module_function_calls = defaultdict(list)
+        self.evidence = _ModuleEvidence(
+            index, path, index.modules[path], self.tree, self.module_function_calls
+        )
         self.callback_bindings = callback_bindings
         self.track_uncertain_blueprints = track_uncertain_blueprints
         self.path_values = {}
         self.settings_module = None
         self.executed_definitions = executed_definitions
-        self.module_function_calls = defaultdict(list)
         self._imports = _FrameworkScanner(module, index)._imports
 
     def collect(self):
@@ -613,6 +629,14 @@ class _WebScanner:
         for member in statement.body:
             if isinstance(member, ast.AnnAssign) and member.value is None:
                 continue
+            if isinstance(member, ast.FunctionDef) and len(member.decorator_list) == 1:
+                decorator = member.decorator_list[0]
+                if (
+                    isinstance(decorator, ast.Call)
+                    and _qualified(decorator.func, class_bindings)
+                    == "rest_framework.decorators.action"
+                ):
+                    self.evidence.drf_actions[member] = decorator
             if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and all(
                 _protocol_method_decorator(decorator, class_bindings)
                 for decorator in member.decorator_list
@@ -1557,7 +1581,8 @@ def find_web_framework_targets(
 
     executed = _executed_definitions(index)
     callback_bindings = any(
-        name.split(".", 1)[0] in {"django", "flask", "flask_login"} - index.shadowed
+        name.split(".", 1)[0]
+        in {"django", "flask", "flask_login", "rest_framework"} - index.shadowed
         for _, name in index.imports
     )
     modules = [

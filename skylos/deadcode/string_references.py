@@ -16,7 +16,7 @@ def _definitions_by_name(definitions: dict[str, Any]) -> dict[str, list[Any]]:
     for defn in definitions.values():
         if getattr(defn, "type", None) not in _TARGET_TYPES:
             continue
-        if not str(getattr(defn, "filename", "")).endswith((".py", ".pyw")):
+        if not str(getattr(defn, "filename", "")).lower().endswith((".py", ".pyw")):
             continue
         name = str(getattr(defn, "name", ""))
         if "." in name:

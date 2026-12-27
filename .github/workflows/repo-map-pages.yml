@@ -35,8 +35,10 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Build repo map
-        run: python scripts/build_repo_map.py
+      - name: Build and verify repo map
+        run: |
+          python scripts/build_repo_map.py
+          python scripts/build_repo_map.py --check
 
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:

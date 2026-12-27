@@ -69,6 +69,35 @@
       }
     },
     {
+      "id": "celery-app-launch",
+      "path": "fixtures/celery_app_launch",
+      "description": "Celery launch commands select one app per worker or scheduler.",
+      "source": {
+        "repo": "https://github.com/celery/celery",
+        "license": "BSD-3-Clause",
+        "notes": "Non-scored guard for celery.app.utils.find_app and issue #1410."
+      },
+      "expect": {
+        "absent": {
+          "unused_variables": [
+            "queueing.celery.app",
+            "clock.scheduler",
+            "outbox.primary"
+          ]
+        },
+        "present": {
+          "unused_variables": [
+            "queueing.celery.spare",
+            "clock.app",
+            "outbox.reserve",
+            "replaced.app",
+            "replaced.fallback",
+            "legacy.app"
+          ]
+        }
+      }
+    },
+    {
       "id": "pluggy-hookimpl",
       "path": "fixtures/pluggy_hookimpl",
       "description": "Pluggy hook implementations are invoked by the plugin manager.",
@@ -237,6 +266,33 @@
       }
     },
     {
+      "id": "django-middleware-hooks",
+      "path": "fixtures/django_middleware_hooks",
+      "description": "Hooks that Django calls on plain classes listed in MIDDLEWARE should stay alive.",
+      "source": {
+        "repo": "https://github.com/django/django",
+        "license": "BSD-3-Clause",
+        "notes": "Distilled from the official Django middleware documentation and issue #1402."
+      },
+      "expect": {
+        "absent": {
+          "unused_functions": [
+            "ErrorMiddleware.process_exception"
+          ]
+        },
+        "present": {
+          "unused_functions": [
+            "ErrorMiddleware.process_request",
+            "FilteredMiddleware.process_view",
+            "RemovedMiddleware.process_template_response"
+          ],
+          "unused_classes": [
+            "UnregisteredMiddleware"
+          ]
+        }
+      }
+    },
+    {
       "id": "django-path-converter",
       "path": "fixtures/django_path_converter",
       "description": "Django custom path converter protocol members should stay alive when the converter class is registered in URLconf.",
@@ -363,6 +419,43 @@
           ],
           "unused_classes": [
             "PreviewActions"
+          ]
+        }
+      }
+    },
+    {
+      "id": "drf-inherited-serializer",
+      "path": "fixtures/drf_inherited_serializer",
+      "description": "Nested serializer fields on serializers that inherit DRF through project classes are declared fields.",
+      "source": {
+        "repo": "https://github.com/encode/django-rest-framework",
+        "license": "BSD-3-Clause",
+        "notes": "Distilled from the DRF nested serializer and serializer inheritance documentation."
+      },
+      "expect": {
+        "absent": {
+          "unused_variables": [
+            "comments",
+            "item_type",
+            "latest",
+            "first",
+            "author",
+            "caption",
+            "PUBLISHED",
+            "child",
+            "CommentSerializer"
+          ]
+        },
+        "present": {
+          "unused_variables": [
+            "leftover_limit",
+            "UNUSED_LIMIT",
+            "pinned",
+            "sentinel",
+            "fallback",
+            "options",
+            "extra",
+            "unused_comments"
           ]
         }
       }
@@ -2141,6 +2234,29 @@
             "AlphaLeftover",
             "GammaModel",
             "DeltaModel"
+          ]
+        }
+      }
+    },
+    {
+      "id": "python-method-result",
+      "path": "fixtures/python_method_result",
+      "description": "Keep the called method when a local shares its name. A string operation cannot use a method on an unrelated class.",
+      "source": {
+        "repo": "https://github.com/duriantaco/skylos/issues/1403",
+        "license": "Apache-2.0",
+        "notes": "Non-scored regression guard for method calls through an unannotated parameter."
+      },
+      "expect": {
+        "absent": {
+          "unused_functions": [
+            "Client.dates"
+          ]
+        },
+        "present": {
+          "unused_functions": [
+            "Client.splitlines",
+            "Client.never_called"
           ]
         }
       }

@@ -2,12 +2,19 @@
 
 import copy
 import json
+import shutil
+from io import StringIO
 from pathlib import Path
 
 import pytest
+import tomllib
+from rich.console import Console
+from rich.theme import Theme
 
 from skylos.benchmarks import corpus_ci
-
+from skylos.commands.whitelist_cmd import run_whitelist_command
+from skylos.ui.config_hints import suggest_config_rules, terminal_config_tip
+from skylos.ui.rich_report import _render_finding_table
 
 MANIFEST = Path(__file__).resolve().parents[1] / "corpus" / "manifest.json"
 
@@ -84,6 +91,118 @@ GROUPED_METHODS = {
 }
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_celery_launch_follows_imports_in_lookup_order(tmp_path, nested):
+    fixture = MANIFEST.parent / "fixtures" / "celery_app_imports"
+    service = shutil.copytree(fixture, tmp_path / "service")
+    root, prefix = (tmp_path, "service.") if nested else (service, "")
+    report = corpus_ci._scan_case(root, {"grep_verify": False})
+    assert not report.get("analysis_errors")
+    assert {item["full_name"] for item in report["unused_variables"]} == {
+        f"{prefix}proj.backup",
+        f"{prefix}proj.celery.app",
+        f"{prefix}proj.jobs.celery",
+        f"{prefix}timetable.spare",
+    }
+    assert report["unused_imports"] == []
+    selected = {
+        symbol["qualified_name"]
+        for symbol in report["dead_code_evidence"]["symbols"]
+        if any(e["reason"] == "celery_app_launch" for e in symbol["evidence"])
+    }
+    assert selected == {f"{prefix}proj.jobs.app", f"{prefix}settings.active"}
+
+
+def test_celery_launch_in_nested_service(tmp_path):
+    fixture = MANIFEST.parent / "fixtures" / "celery_app_launch"
+    shutil.copytree(fixture, tmp_path / "service")
+    report = corpus_ci._scan_case(tmp_path, {"grep_verify": False})
+    assert not report.get("analysis_errors")
+    unused = {item["full_name"] for item in report["unused_variables"]}
+    assert "service.queueing.celery.app" not in unused
+    assert "service.queueing.celery.spare" in unused
+    assert not any(item.get("entrypoint_hint") for item in report["unused_variables"])
+    selected = {
+        symbol["qualified_name"]
+        for symbol in report["dead_code_evidence"]["symbols"]
+        if any(e["reason"] == "celery_app_launch" for e in symbol["evidence"])
+    }
+    assert selected == {
+        "service.queueing.celery.app",
+        "service.clock.scheduler",
+        "service.outbox.primary",
+    }
+
+
+def test_named_dockerfile_needs_a_build_and_respects_overrides(tmp_path):
+    fixture = MANIFEST.parent / "fixtures" / "celery_app_launch"
+    shutil.copy2(fixture / "clock.py", tmp_path)
+    shutil.copy2(fixture / "Dockerfile", tmp_path / "Dockerfile.jobs")
+
+    def unused():
+        report = corpus_ci._scan_case(tmp_path, {"grep_verify": False})
+        assert not report.get("analysis_errors")
+        return {item["full_name"] for item in report["unused_variables"]}
+
+    assert unused() == {"clock.app", "clock.scheduler"}
+    workflows = tmp_path / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    workflow = workflows / "build.yml"
+    shutil.copy2(fixture / "build.yml", workflow)
+    assert unused() == {"clock.app"}
+    workflow.unlink()
+    shutil.copy2(fixture / "compose.jobs.yaml", tmp_path / "compose.yaml")
+    assert unused() == {"clock.scheduler"}
+
+
+def test_procfile_environment_prefix_selects_only_the_worker(tmp_path):
+    fixture = MANIFEST.parent / "fixtures" / "celery_app_launch"
+    shutil.copy2(fixture / "clock.py", tmp_path)
+    shutil.copy2(fixture / "Procfile.jobs", tmp_path / "Procfile")
+    report = corpus_ci._scan_case(tmp_path, {"grep_verify": False})
+    assert not report.get("analysis_errors")
+    assert {v["full_name"] for v in report["unused_variables"]} == {"clock.scheduler"}
+
+
+@pytest.mark.parametrize("filename", ["pyproject.toml", "skylos.toml", ".skylos.toml"])
+def test_external_celery_app_hint_round_trip(tmp_path, monkeypatch, capsys, filename):
+    fixture = MANIFEST.parent / "fixtures" / "celery_app_launch"
+    shutil.copy2(fixture / "legacy.py", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / filename
+    standalone = filename != "pyproject.toml"
+    if standalone:
+        config.touch()
+    report = corpus_ci._scan_case(tmp_path, {"grep_verify": False})
+    assert not report.get("analysis_errors")
+    (app,) = report["unused_variables"]
+    assert (app["full_name"], app["entrypoint_hint"]) == ("legacy.app", "celery")
+    assert terminal_config_tip(report, project_root=tmp_path) is None
+    (rule,) = suggest_config_rules(report, project_root=tmp_path, standalone=standalone)
+    block = rule["toml"]
+    parsed = tomllib.loads(block)
+    settings = parsed if standalone else parsed["tool"]["skylos"]
+    (entry,) = settings["dead_code"]["entrypoints"]
+    assert entry["type"] == "variable" and entry["full_name"] == "legacy.app"
+
+    output = StringIO()
+    console = Console(file=output, width=44, theme=Theme({"muted": "dim"}))
+    _render_finding_table(console, tmp_path, 10, "Variables", [app], "unused_variables")
+    assert run_whitelist_command(["--suggest", "."]) == 0
+    scan, suggestions = output.getvalue(), capsys.readouterr().out
+    assert f"Add to {filename}" in scan
+    assert "Check which app celery -A loads" in suggestions
+    for text in (scan, suggestions):
+        assert filename in text
+        assert block in "\n".join(line.strip() for line in text.splitlines())
+    assert not config.exists() or not config.read_text()
+    config.write_text(block, encoding="utf-8")
+    after = corpus_ci._scan_case(tmp_path, {"grep_verify": False})
+    assert not after.get("analysis_errors")
+    assert after["unused_variables"] == []
+    assert suggest_config_rules(after, project_root=tmp_path) == []
+
+
 def _with_controls(case):
     case = copy.deepcopy(case)
     present = case["expect"].setdefault("present", {})
@@ -156,3 +275,24 @@ def test_framework_controls_are_part_of_checked_in_manifest():
     for case_id, symbols in GROUPED_METHODS.items():
         absent = cases[case_id]["expect"]["absent"]
         assert set(symbols) <= set(absent.get("unused_functions", [])), case_id
+
+
+def test_compose_command_replaces_standard_dockerfile_cmd(tmp_path):
+    fixture = MANIFEST.parent / "fixtures" / "celery_app_launch"
+    shutil.copy2(fixture / "clock.py", tmp_path)
+    shutil.copy2(fixture / "Dockerfile", tmp_path)
+    shutil.copy2(fixture / "compose.worker.yaml", tmp_path / "compose.yaml")
+    report = corpus_ci._scan_case(tmp_path, {"grep_verify": False})
+    assert not report.get("analysis_errors")
+    assert {v["full_name"] for v in report["unused_variables"]} == {"clock.scheduler"}
+
+
+def test_compose_override_replaces_service_command_and_keeps_build(tmp_path):
+    fixture = MANIFEST.parent / "fixtures" / "celery_app_launch"
+    shutil.copy2(fixture / "clock.py", tmp_path)
+    shutil.copy2(fixture / "Dockerfile", tmp_path / "Dockerfile.jobs")
+    shutil.copy2(fixture / "compose.jobs.yaml", tmp_path / "compose.yaml")
+    shutil.copy2(fixture / "compose.beat.yaml", tmp_path / "compose.override.yaml")
+    report = corpus_ci._scan_case(tmp_path, {"grep_verify": False})
+    assert not report.get("analysis_errors")
+    assert {v["full_name"] for v in report["unused_variables"]} == {"clock.app"}

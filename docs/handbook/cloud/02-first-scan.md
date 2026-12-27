@@ -79,7 +79,10 @@ repositories can be over the size limit of a Cloud scan; use CI for those.
    require the "Skylos Quality Gate" check.
 
 The workflow signs in to Cloud with GitHub's OIDC identity. There is no
-secret to store. Cloud shows these scans as verified CI uploads.
+secret to store. Cloud shows these scans as verified CI uploads, and pull
+request runs automatically populate all eight cards in the **Change evaluation**
+deck (Security, Test Integrity, Code Quality, Audit Trail, Verification
+Coverage, Change Impact, Merge Risk and AI Slop) with no extra flags.
 
 If you would rather write the workflow yourself, the page
 skylos.dev/tokenless-ci has the YAML and the checks to make before the
@@ -145,7 +148,11 @@ skylos . --upload
 2. Open the scan link printed in your terminal to review your findings.
 3. Run the command again after making changes. The CLI reuses the destination.
 
-For the full set of checks, use `skylos cloud`. A folder without a Git remote
+For the full set of checks in one command, use `skylos cloud`. On a feature
+branch with commits ahead of the default branch, `skylos cloud` also runs
+`skylos done` (when `[tool.skylos.done]` is committed) and attaches static
+pull request evaluation summaries automatically so you can preview the full
+**Change evaluation** deck before pushing. A folder without a Git remote
 can save reports to an unlinked project.
 
 ## Where to see the scan

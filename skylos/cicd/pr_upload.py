@@ -454,6 +454,18 @@ def _add_pr_supply_chain_findings(
         )
 
 
+def _add_pr_eval_receipts(
+    result: dict, target: str, *, root: Path, base_sha: str, commit: str, env: dict
+) -> None:
+    """Attach bounded, 100%-static PR eval signals without executing PR code."""
+    from skylos.api._pr_eval_collect import attach_static_pr_eval_receipts
+
+    with _scan_environment(env):
+        attach_static_pr_eval_receipts(
+            result, target, root=root, base_sha=base_sha, commit=commit
+        )
+
+
 def _load_scan_result(path: Path) -> dict:
     from skylos.core.safe_cache_io import read_text_no_symlink
 
@@ -548,6 +560,7 @@ def run_pr_scan(
         _add_pr_supply_chain_findings(result, target, flags, base_sha, scan_env)
 
     restored, ignored_dead_code = restore_inline_ignored_findings(result)
+    _add_pr_eval_receipts(result, target, root=root, base_sha=base_sha, commit=commit, env=scan_env)
     result["project_root"] = project_root
     summary = result.setdefault("analysis_summary", {})
     if isinstance(summary, dict):

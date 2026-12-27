@@ -23,6 +23,7 @@ from skylos.rules.danger.receiver_classes import receiver_classes
 from skylos.rules.danger.value_flow import list_addition
 
 _MODULE_SHARED_CACHE: WeakKeyDictionary[ast.AST, dict[str, Any]] = WeakKeyDictionary()
+_SCOPE_BINDINGS_KEY = "scope_bindings"
 
 ROUTE_DECORATOR_NAMES = frozenset(
     {
@@ -854,36 +855,51 @@ class UntrustedSourceIndex:
         cached = self._parser_factories_cache.get(key)
         if cached is not None:
             return cached
+        state = self._shared_module_state()
+        shared_factories = state.setdefault("parser_factories_for", {})
+        cached = shared_factories.get(key)
+        if cached is not None:
+            self._parser_factories_cache[key] = cached
+            return cached
         factories = set(self._module_parser_factories())
         if not factories:
-            self._parser_factories_cache[key] = frozenset()
-            return frozenset()
+            empty = frozenset()
+            shared_factories[key] = empty
+            self._parser_factories_cache[key] = empty
+            return empty
         if func is not None:
-            if self._parents is None:
-                self._parents = {
-                    id(child): parent for parent in ast.walk(self.module)
-                    for child in ast.iter_child_nodes(parent)
-                }
+            parents = self._module_parents()
+            shared_scope_bindings = state.setdefault(_SCOPE_BINDINGS_KEY, {})
             current = func
             while current is not None and current is not self.module:
                 if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    factories.difference_update(_scope_bindings(current))
-                current = self._parents.get(id(current))
+                    scope_bindings = shared_scope_bindings.get(id(current))
+                    if scope_bindings is None:
+                        scope_bindings = _scope_bindings(current)
+                        shared_scope_bindings[id(current)] = scope_bindings
+                    factories.difference_update(scope_bindings)
+                current = parents.get(id(current))
         result = frozenset(factories)
+        shared_factories[key] = result
         self._parser_factories_cache[key] = result
         return result
 
     def _module_parser_factories(self):
         if self._module_parser_factory_cache is not None:
             return self._module_parser_factory_cache
-        if self._unsafe_import_roots is None:
-            self._unsafe_import_roots = _unsafe_import_roots(self.module)
-        unsafe, computed = self._unsafe_import_roots
+        state = self._shared_module_state()
+        cached = state.get("module_parser_factories")
+        if cached is not None:
+            self._module_parser_factory_cache = cached
+            return cached
+        unsafe, computed = self._module_unsafe_roots()
         # Attribute/subscript mutation and dynamic namespace writes can alter
         # argv, constructors, callbacks or factory bindings. Decline the proof.
         if unsafe or computed:
-            self._module_parser_factory_cache = frozenset()
-            return frozenset()
+            empty = frozenset()
+            state["module_parser_factories"] = empty
+            self._module_parser_factory_cache = empty
+            return empty
         definitions = {}
         values = {}
         competing = set()
@@ -903,15 +919,19 @@ class UntrustedSourceIndex:
                     'globals', 'locals', 'vars',
                 }
             ):
-                self._module_parser_factory_cache = frozenset()
-                return frozenset()
+                empty = frozenset()
+                state["module_parser_factories"] = empty
+                self._module_parser_factory_cache = empty
+                return empty
             if isinstance(node, ast.Global):
                 competing.update(node.names)
         for statement in self.module.body:
             if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 if statement.decorator_list:
-                    self._module_parser_factory_cache = frozenset()
-                    return frozenset()
+                    empty = frozenset()
+                    state["module_parser_factories"] = empty
+                    self._module_parser_factory_cache = empty
+                    return empty
                 if statement.name in definitions or statement.name in values:
                     competing.add(statement.name)
                 definitions[statement.name] = statement
@@ -948,18 +968,19 @@ class UntrustedSourceIndex:
                 competing.add(node.rest)
         stable_values = {name: value for name, value in values.items() if name not in competing}
         factories = set()
+        shared_scope_bindings = state.setdefault(_SCOPE_BINDINGS_KEY, {})
         for name, factory in definitions.items():
             if name in competing:
                 continue
-            local = _scope_bindings(factory)
+            local = shared_scope_bindings.get(id(factory))
+            if local is None:
+                local = _scope_bindings(factory)
+                shared_scope_bindings[id(factory)] = local
             literals = {name: value for name, value in stable_values.items() if name not in local}
             if _plain_parser_factory(factory, self._import_bindings_for(factory), literals):
                 factories.add(name)
         if factories:
-            parents = {
-                id(child): parent for parent in ast.walk(self.module)
-                for child in ast.iter_child_nodes(parent)
-            }
+            parents = self._module_parents()
             imports = self._import_bindings_for(None)
             protected = {
                 name: imported for name, imported in imports.items()
@@ -992,8 +1013,10 @@ class UntrustedSourceIndex:
                     # constructor/module to code that replaces its behavior.
                     factories.clear()
                     break
-        self._module_parser_factory_cache = frozenset(factories)
-        return self._module_parser_factory_cache
+        result = frozenset(factories)
+        state["module_parser_factories"] = result
+        self._module_parser_factory_cache = result
+        return result
 
     def _shared_module_state(self) -> dict[str, Any]:
         state = _MODULE_SHARED_CACHE.get(self.module)
@@ -1011,6 +1034,7 @@ class UntrustedSourceIndex:
             parents = {
                 id(child): parent
                 for parent in ast.walk(self.module)
+                if parent is not self.module
                 for child in ast.iter_child_nodes(parent)
             }
             state["parents"] = parents
@@ -1045,12 +1069,17 @@ class UntrustedSourceIndex:
         if self.module is None:
             return {}
         key = id(func)
-        cached = self._import_bindings_cache.get(key)
+        state = self._shared_module_state()
+        shared_import_bindings = state.get("import_bindings")
+        if shared_import_bindings is None:
+            shared_import_bindings = {}
+            state["import_bindings"] = shared_import_bindings
+        cached = shared_import_bindings.get(key)
         if cached is not None:
             return cached
         base = self._sanitized_module_bindings()
         if func is None:
-            self._import_bindings_cache[key] = base
+            shared_import_bindings[key] = base
             return base
         parents = self._module_parents()
         chain: list[ast.AST] = []
@@ -1059,23 +1088,27 @@ class UntrustedSourceIndex:
             if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 chain.append(current)
             current = parents.get(id(current))
+        shared_scope_bindings = state.get(_SCOPE_BINDINGS_KEY)
+        if shared_scope_bindings is None:
+            shared_scope_bindings = {}
+            state[_SCOPE_BINDINGS_KEY] = shared_scope_bindings
         local_layers: list[dict[str, str | None]] = []
         for scope in reversed(chain):
-            scope_bindings = self._scope_bindings_cache.get(id(scope))
+            scope_bindings = shared_scope_bindings.get(id(scope))
             if scope_bindings is None:
                 scope_bindings = _scope_bindings(scope)
-                self._scope_bindings_cache[id(scope)] = scope_bindings
+                shared_scope_bindings[id(scope)] = scope_bindings
             if scope_bindings:
                 local_layers.append(scope_bindings)
         if not local_layers:
-            self._import_bindings_cache[key] = base
+            shared_import_bindings[key] = base
             return base
         bindings = dict(base)
         unsafe, unknown_global_write = self._module_unsafe_roots()
         for layer in local_layers:
             for name, val in layer.items():
                 bindings[name] = None if (name in unsafe or unknown_global_write) else val
-        self._import_bindings_cache[key] = bindings
+        shared_import_bindings[key] = bindings
         return bindings
 
     def entrypoint_decorator(self, func: ast.AST) -> str | None:
@@ -1090,11 +1123,24 @@ class UntrustedSourceIndex:
             return None
         return f"{imported}.{rest}" if separator else imported
 
+    def _effective_prove_parser_factories(self) -> bool:
+        return bool(self.prove_parser_factories and self._module_parser_factories())
+
     def _index_local_calls(self) -> None:
         """Carry entry-point sources through direct calls in the same module."""
         if self._calls_indexed or self.module is None or not self.follow_local_calls:
             return
         self._calls_indexed = True
+        shared_local_calls = None
+        prove_key = None
+        if self.argument_is_checked is None:
+            state = self._shared_module_state()
+            shared_local_calls = state.setdefault("local_call_facts", {})
+            prove_key = self._effective_prove_parser_factories()
+            cached_facts = shared_local_calls.get(prove_key)
+            if cached_facts is not None:
+                self._cache.update(cached_facts)
+                return
         functions: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
         globals_by_name: dict[str, ast.FunctionDef | ast.AsyncFunctionDef | None] = {}
         methods: dict[tuple[str, str], ast.FunctionDef | ast.AsyncFunctionDef] = {}
@@ -1278,20 +1324,41 @@ class UntrustedSourceIndex:
                         import_bindings=self._import_bindings_for(func),
                         parser_factories=self._parser_factories_for(func),
                     )
+        if shared_local_calls is not None:
+            shared_local_calls[prove_key] = facts
         self._cache.update(facts)
 
     def for_function(self, func: ast.AST | None) -> _FunctionSources:
         self._index_local_calls()
         key = id(func)
         facts = self._cache.get(key)
-        if facts is None:
-            facts = _FunctionSources(
-                func,
-                self.module if func is None else None,
-                import_bindings=self._import_bindings_for(func),
-                parser_factories=self._parser_factories_for(func),
+        if facts is not None:
+            return facts
+        shared: dict[int, _FunctionSources] | None = None
+        if (
+            self.module is not None
+            and func is not self.module
+            and self.argument_is_checked is None
+        ):
+            state = self._shared_module_state()
+            cache_key = (
+                self.follow_local_calls,
+                self._effective_prove_parser_factories(),
             )
-            self._cache[key] = facts
+            shared = state.setdefault("function_sources", {}).setdefault(cache_key, {})
+            cached = shared.get(key)
+            if cached is not None and cached.func is func:
+                self._cache[key] = cached
+                return cached
+        facts = _FunctionSources(
+            func,
+            self.module if func is None else None,
+            import_bindings=self._import_bindings_for(func),
+            parser_factories=self._parser_factories_for(func),
+        )
+        self._cache[key] = facts
+        if shared is not None:
+            shared[key] = facts
         return facts
 
     def evidence(

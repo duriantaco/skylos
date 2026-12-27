@@ -4,17 +4,37 @@ from __future__ import annotations
 
 import ast
 import re
-from dataclasses import dataclass, field as dataclass_field
+from collections.abc import Mapping
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 
 from skylos.deadcode._registration_common import _FUNCTION_NODES, _import_aliases
 from skylos.deadcode.provider_method_liveness import _ProviderCalls
+
+
+class _LiteralFields(Mapping):
+    """Constants have no call effects. Keep their AST and charge on access."""
+
+    def __init__(self, elements):
+        self.elements = elements
+
+    def __len__(self):
+        return len(self.elements)
+
+    def __iter__(self):
+        return iter(range(len(self.elements)))
+
+    def __getitem__(self, index):
+        if not isinstance(index, int) or not 0 <= index < len(self.elements):
+            raise KeyError(index)
+        return [self.elements[index].value]
 
 
 @dataclass(eq=False)
 class _DispatchValue:
     kind: str
     node: object = None
-    fields: dict = dataclass_field(default_factory=dict)
+    fields: dict | _LiteralFields = dataclass_field(default_factory=dict)
     receiver: object = None
     guards: tuple = ()
     valid: bool = True
@@ -32,8 +52,9 @@ class _SourceDispatch(_ProviderCalls):
     spelling or a stored class into evidence that its body executes.
     """
 
-    def __init__(self, definitions, parsed_files, *, framework_owners=()):
+    def __init__(self, definitions, parsed_files, *, compact_constants=False):
         super().__init__(definitions, parsed_files)
+        self.literal_sequences = {} if compact_constants else None
         self.environments = {}
         self.active = set()
         self.events = []
@@ -46,7 +67,6 @@ class _SourceDispatch(_ProviderCalls):
         self.default_values = {}
         self.module_states = {}
         self.invalid_native = set()
-        self.framework_owners = framework_owners
         self.audit_only = 0
         self.branch_depth = 0
 
@@ -188,7 +208,16 @@ class _SourceDispatch(_ProviderCalls):
                     guards=(_DispatchValue("native", "django.urls"),),
                 )
             ]
+        return self.external_import(dotted)
+
+    def external_import(self, dotted):
         return []
+
+    def framework_attribute(self, receiver, name):
+        return []
+
+    def extend_registration(self, node, context, env, caller):
+        return False
 
     def guarded(self, value, guard):
         if not isinstance(value, _DispatchValue):
@@ -227,6 +256,8 @@ class _SourceDispatch(_ProviderCalls):
             elif value.kind == "native":
                 self.invalid_native.add(value.node)
             self.invalidate(value.guards, seen)
+            if isinstance(value.fields, _LiteralFields):
+                continue
             for members in value.fields.values():
                 self.invalidate(members, seen)
 
@@ -250,6 +281,24 @@ class _SourceDispatch(_ProviderCalls):
             )
             and all(self.usable(guard, seen) for guard in value.guards)
         )
+
+    def _sequence_fields(self, node, context, env, caller, seen):
+        # Framework registries can append to lists. Only the provider passes
+        # opt in to sharing a read-only view of immutable elements.
+        cache = self.literal_sequences
+        if cache is not None and len(seen) < 40:
+            if node not in cache:
+                cache[node] = (
+                    _LiteralFields(node.elts)
+                    if all(isinstance(item, ast.Constant) for item in node.elts)
+                    else None
+                )
+            if cache[node] is not None:
+                return cache[node]
+        return {
+            i: self.value(item, context, env, caller, seen)
+            for i, item in enumerate(node.elts)
+        }
 
     def value(self, node, context, env, caller, seen=frozenset()):
         self.step()
@@ -291,10 +340,8 @@ class _SourceDispatch(_ProviderCalls):
             return [
                 _DispatchValue(
                     "sequence",
-                    fields={
-                        i: self.value(item, context, env, caller, seen)
-                        for i, item in enumerate(node.elts)
-                    },
+                    node,
+                    fields=self._sequence_fields(node, context, env, caller, seen),
                 )
             ]
         if isinstance(node, ast.Dict):
@@ -322,6 +369,8 @@ class _SourceDispatch(_ProviderCalls):
                     continue
                 selected = keys if keys else registry.fields
                 for key in selected:
+                    if isinstance(registry.fields, _LiteralFields):
+                        self.step()
                     if isinstance(key, (str, int)):
                         if keys and len(keys) == 1 and key not in registry.fields:
                             raise _AbruptDispatch
@@ -421,6 +470,7 @@ class _SourceDispatch(_ProviderCalls):
                     )
                     continue
                 if receiver.kind not in {"class", "instance"}:
+                    result.extend(self.framework_attribute(receiver, node.attr))
                     continue
                 if not self.plain_class(receiver.node):
                     # A non-plain class cannot prove dispatch, but its exact
@@ -727,6 +777,8 @@ class _SourceDispatch(_ProviderCalls):
                         and self.usable(mapped)
                     ):
                         for values in mapped.fields.values():
+                            if isinstance(mapped.fields, _LiteralFields):
+                                self.step()
                             for callback in mapped.receiver:
                                 callback = self.guarded(
                                     self.guarded(callback, mapped), function
@@ -990,6 +1042,10 @@ class _SourceDispatch(_ProviderCalls):
                     node.targets if isinstance(node, ast.Assign) else [node.target]
                 ):
                     self.assign(target, values, context, env, caller)
+            elif isinstance(node, ast.AugAssign) and self.extend_registration(
+                node, context, env, caller
+            ):
+                continue
             elif isinstance(node, ast.Expr):
                 self.value(node.value, context, env, caller)
                 if self.call_raises(node.value, frozenset()):
@@ -1029,10 +1085,10 @@ class _SourceDispatch(_ProviderCalls):
                 return returns, False
         return returns, True
 
-    def targets(self):
+    def targets(self, framework_owners=()):
         for parsed in self.files.values():
             self.initialize(parsed.tree)
-        for owner, command_entry in self.framework_owners:
+        for owner, command_entry in framework_owners:
             tree = self.files[self.file_for_node[owner]].tree
             if (
                 not self.initialize(tree)

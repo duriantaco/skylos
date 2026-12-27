@@ -39,6 +39,7 @@ from skylos.analysis.known_patterns import (
     DRF_VIEWSET_BASES,
     DRF_SERIALIZER_METHODS,
     DRF_SERIALIZER_BASES,
+    DRF_FIELD_CLASSES,
     DRF_PERMISSION_METHODS,
     DRF_PERMISSION_BASES,
     DOCUTILS_DIRECTIVE_ATTRS,
@@ -64,6 +65,7 @@ from skylos.analysis.known_patterns import (
 )
 from skylos.analysis.ast_cache import run_memo
 from skylos.analysis.documented_conventions import documented_convention_reason
+from skylos.analysis.drf_fields import enclosing_module, serializer_attribute_reason
 from skylos.analysis.external_bases import (
     external_bases_statically_closed,
     external_member_owner,
@@ -674,11 +676,15 @@ def _check_conditional_import(def_obj):
     return None
 
 
-def _check_config_whitelist(def_obj, cfg):
+def _check_config_whitelist(def_obj, cfg, *, project_root=None):
     if not cfg:
         return None
     is_wl, reason, conf_reduction = is_whitelisted(
-        def_obj.simple_name, str(def_obj.filename), cfg
+        def_obj.simple_name,
+        str(def_obj.filename),
+        cfg,
+        full_name=getattr(def_obj, "name", None),
+        project_root=project_root,
     )
     if is_wl:
         return _suppress(def_obj, reason)
@@ -687,11 +693,13 @@ def _check_config_whitelist(def_obj, cfg):
     return None
 
 
-def _check_configured_entrypoint(def_obj, analyzer, cfg):
+def _record_configured_entrypoint(def_obj, analyzer, cfg):
     reason = configured_entrypoint_reason(def_obj, analyzer, cfg)
     if reason:
-        return _suppress(def_obj, reason, code="configured_entrypoint")
-    return None
+        heuristic_refs = getattr(def_obj, "heuristic_refs", None)
+        if isinstance(heuristic_refs, dict):
+            heuristic_refs["configured_entrypoint"] = 1.0
+    return reason
 
 
 def _check_hard_entrypoint(def_obj):
@@ -1220,20 +1228,12 @@ def _drf_validation_field_is_declared(def_obj, graph, owner):
             root = reference.split(".", 1)[0]
             if root in bound_names(node.body[: node.body.index(statement)]).counts:
                 return False
-            module = candidate.name.rsplit(".", 1)[0]
-            while getattr(graph.defs.get(module), "type", None) == "class":
-                module = module.rsplit(".", 1)[0]
+            module = enclosing_module(graph, candidate)
             binding = graph.defs.get(f"{module}.{root}")
             if binding is not None and binding.type != "import":
                 return False
             provider = graph.resolve_reference(candidate.filename, reference)
-            return provider.startswith(
-                (
-                    "rest_framework.serializers.",
-                    "rest_framework.fields.",
-                    "rest_framework.relations.",
-                )
-            ) and provider.rsplit(".", 1)[-1].endswith("Field")
+            return provider in DRF_FIELD_CLASSES and provider.endswith("Field")
     return False
 
 
@@ -1845,6 +1845,21 @@ def _is_cross_file_enum_owner(def_obj, analyzer) -> bool:
     return bool(graph.ancestor_base_names(owner) & _ENUM_BASE_NAMES)
 
 
+def _is_uppercase_member(def_obj) -> bool:
+    if def_obj.type != "variable" or "." not in def_obj.name:
+        return False
+    name = def_obj.name.rsplit(".", 1)[-1]
+    return len(name) > 1 and name.isupper()
+
+
+def _declarative_field_reason(def_obj, analyzer, framework):
+    if def_obj.type != "variable":
+        return None
+    declarative = def_obj.name in getattr(framework, "orm_declarative_fields", ())
+    fallback = "ORM declarative field" if declarative else None
+    return serializer_attribute_reason(def_obj, analyzer, fallback)
+
+
 def _check_data_model_fields(def_obj, analyzer, framework):
     simple_name = def_obj.simple_name
     _is_ts = _is_ts_js_file(def_obj.filename)
@@ -1852,11 +1867,10 @@ def _check_data_model_fields(def_obj, analyzer, framework):
     if def_obj.type == "variable" and simple_name == "_" and not _is_ts:
         return _suppress(def_obj)
 
+    cap_upper = not _is_ts and _is_uppercase_member(def_obj)
     if not _is_python_file(def_obj.filename):
-        if def_obj.type == "variable" and "." in def_obj.name and not _is_ts:
-            var_name = def_obj.name.rsplit(".", 1)[-1]
-            if var_name.isupper() and len(var_name) > 1:
-                return "cap_upper"
+        if cap_upper:
+            return "cap_upper"
         if _suppress_colliding_class_attr(def_obj, analyzer):
             return _suppress(def_obj)
         return None
@@ -1892,20 +1906,18 @@ def _check_data_model_fields(def_obj, analyzer, framework):
         if _class_base_names(parent_simple, framework) & SQLALCHEMY_TYPE_BASES:
             return _suppress(def_obj, "SQLAlchemy column type option")
 
-    if def_obj.type == "variable" and "." in def_obj.name and not _is_ts:
-        parts = def_obj.name.split(".")
-        var_name = parts[-1]
-        if var_name.isupper() and len(var_name) > 1:
-            return "cap_upper"
+    if cap_upper:
+        # SerializerMetaclass collects Field instances regardless of spelling.
+        reason = serializer_attribute_reason(def_obj, analyzer, fallback=None)
+        return _suppress(def_obj, reason) if reason else "cap_upper"
 
     if def_obj.type == "variable" and getattr(framework, "dataclass_fields", None):
         if def_obj.name in framework.dataclass_fields:
             return _suppress(def_obj)
 
-    if def_obj.type == "variable" and def_obj.name in getattr(
-        framework, "orm_declarative_fields", ()
-    ):
-        return _suppress(def_obj, "ORM declarative field")
+    field_reason = _declarative_field_reason(def_obj, analyzer, framework)
+    if field_reason:
+        return _suppress(def_obj, field_reason)
 
     if def_obj.type == "variable" and "." in def_obj.name:
         prefix = def_obj.name.rsplit(".", 1)[0]
@@ -2036,7 +2048,7 @@ def _suppress_colliding_class_attr(def_obj, analyzer) -> bool:
     _, attr = def_obj.name.rsplit(".", 1)
     if not _has_dotted_attr_collision(def_obj, attr, analyzer):
         return False
-    if not str(def_obj.filename).endswith((".py", ".pyi", ".pyw")):
+    if not _is_python_file(def_obj.filename):
         return True
     if _owner_has_open_external_base(def_obj, analyzer):
         return True
@@ -2167,6 +2179,13 @@ def apply_penalties(
 
     confidence = 100
 
+    # A line suppression can hide the finding while an explicit entrypoint
+    # still reaches its callees. Only the final module binding is importable.
+    rebound = isinstance(getattr(def_obj, "python_rebound_at", None), int)
+    entrypoint_reason = (
+        None if rebound else _record_configured_entrypoint(def_obj, analyzer, cfg)
+    )
+
     early_checks = [
         _check_inline_ignore(def_obj, visitor),
         _check_docs_path(def_obj, getattr(analyzer, "_project_root", None)),
@@ -2183,18 +2202,20 @@ def apply_penalties(
     if result == "cap_40":
         confidence = min(confidence, 40)
 
-    result = _check_config_whitelist(def_obj, cfg)
+    result = _check_config_whitelist(
+        def_obj, cfg, project_root=getattr(analyzer, "_project_root", None)
+    )
     if result is True:
         return
     if isinstance(result, int):
         confidence += result
 
-    # Framework discovery sees the name left in the module after import.
-    if isinstance(getattr(def_obj, "python_rebound_at", None), int):
+    if rebound:
         def_obj.confidence = max(confidence, 0)
         return
 
-    if _check_configured_entrypoint(def_obj, analyzer, cfg) is True:
+    if entrypoint_reason:
+        _suppress(def_obj, entrypoint_reason, code="configured_entrypoint")
         return
 
     if _check_hard_entrypoint(def_obj) is True:

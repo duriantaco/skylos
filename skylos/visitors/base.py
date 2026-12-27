@@ -559,6 +559,27 @@ def _assigned_names(statement: ast.stmt) -> set[str]:
     return names
 
 
+def _function_bound_names(nodes: list[ast.AST]) -> set[str]:
+    """Names a function assigns or defines itself, in any order."""
+    names = set()
+    outer = set()
+    for node in nodes:
+        if isinstance(node, ast.Nonlocal):
+            outer.update(node.names)
+        elif isinstance(
+            node,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.MatchAs, ast.MatchStar),
+        ) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+        else:
+            names.update(_bound_names(node))
+    return names - outer
+
+
 def _binding_arms(statement: ast.stmt) -> list[tuple[list, list]]:
     if isinstance(statement, ast.If):
         return [(statement.body, statement.orelse)]
@@ -633,9 +654,80 @@ class _LocalImportTimeline(NamedTuple):
         return index
 
 
-def _local_import_timelines(function_node):
+def _reader_binding(statement, reader) -> str | None:
+    if statement is reader and not reader.decorator_list:
+        return reader.name
+    if (
+        isinstance(statement, ast.Assign)
+        and statement.value is reader
+        and len(statement.targets) == 1
+        and isinstance(statement.targets[0], ast.Name)
+    ):
+        return statement.targets[0].id
+    if (
+        isinstance(statement, ast.AnnAssign)
+        and statement.value is reader
+        and isinstance(statement.target, ast.Name)
+    ):
+        return statement.target.id
+    return None
+
+
+class _ReaderUse(NamedTuple):
+    position: tuple[int, int]
+    only_call: bool = False
+
+
+def _only_synchronous_call(reader, stmt, ref) -> bool:
+    """A single direct invocation can finish before another import executes."""
+    if not isinstance(reader, ast.FunctionDef):
+        return False
+    if not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.Expr, ast.Return)):
+        return False
+    if not isinstance(stmt.value, ast.Call) or stmt.value.func is not ref:
+        return False
+    # A generator function runs on iteration, not at the call.
+    return not any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(reader))
+
+
+def _first_possible_read(function, reader) -> _ReaderUse:
+    """A named closure can run or escape as soon as its value is referenced."""
+    creation = (reader.lineno, reader.col_offset)
+    for stmt in function.body:
+        name = _reader_binding(stmt, reader)
+        if name is None:
+            continue
+        loads = [
+            (other, n)
+            for other in function.body if other is not stmt
+            for n in ast.walk(other)
+            if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)
+        ]
+        if loads:
+            first, ref = loads[0]
+            position = (first.lineno, first.col_offset)
+            if position > creation:
+                only = len(loads) == 1 and _only_synchronous_call(reader, first, ref)
+                return _ReaderUse(position, only)
+        break
+    return _ReaderUse(creation)
+
+
+def _nonlocal_written_before(function, node: ast.Name) -> bool:
+    """Only a guaranteed write can replace the captured value on every path."""
+    for stmt in function.body:
+        if (stmt.end_lineno, stmt.end_col_offset) >= (node.lineno, node.col_offset):
+            break
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            if node.id in _import_binding_names(stmt):
+                return True
+        elif node.id in _bound_names(stmt):
+            return True
+    return False
+
+
+def _local_import_timelines(function_node, nodes):
     unconditional = set(function_node.body)
-    nodes = list(_scope_nodes(function_node.body))
     imports, ordinary, definite = _index_local_imports(nodes, unconditional)
     overwrites = _index_local_overwrites(nodes, imports, unconditional, definite)
     return {
@@ -1196,6 +1288,11 @@ class Visitor(ast.NodeVisitor):
         self._direct_module_imports: set[str] = set()
         self._filtered_reflection_owners: set[str] = set()
         self._local_import_timelines = []
+        self._closure_import_targets: dict[ast.Name, str] = {}
+        self._function_scope_nodes: list[list[ast.AST]] = []
+        self._function_bound_names: list[set[str]] = []
+        # Per function: ``nonlocal`` name -> index of the function importing it.
+        self._nonlocal_import_owners: list[dict[str, int]] = []
         self._local_import_fallback_reads = []
         self._local_import_collisions = set()
         self.in_cst_class = 0
@@ -1210,6 +1307,7 @@ class Visitor(ast.NodeVisitor):
         self._typed_dict_stack = []
         # Function depth at which each enclosing class body is visited.
         self._class_body_depths: list[int] = []
+        self._class_bindings: list[dict[str, str]] = []
         self._shadowed_module_aliases = {}
         self._alternative_import_names: set[str] = set()
         self._lazy_modules: dict[ast.AST, frozenset[str]] = {}
@@ -1254,13 +1352,20 @@ class Visitor(ast.NodeVisitor):
         self._free_vars = defaultdict(set)
         self._lambda_counter = 0
         self._lambda_scope_stack: list[set[str]] = []
+        self._lambda_walrus_stack: list[set[str]] = []
+        self._deferred_expressions: list[ast.Lambda | ast.GeneratorExp] = []
+        self._deferred_positions: dict[ast.AST, _ReaderUse] = {}
+        self._function_qnames: list[str] = []
         self._comprehension_scope_stack = []
         self._type_parameter_scope_stack = []
+        # Functions below this index are outside the type parameter's scope.
+        self._type_parameter_import_floors: list[int] = []
         self.inferred_types = {}
         self.metaclass_classes = set()
         self.descriptor_classes = set()
         self._string_ref_patterns = []
         self._deferred_global_loads = []
+        self._explicit_global_loads: list[tuple[str, str | None, int]] = []
         self._complexity_stack = [0]
         self.class_bases = {}
         self._mro_cache = {}
@@ -1605,7 +1710,31 @@ class Visitor(ast.NodeVisitor):
             if self.alias.get(name) == target:
                 self.add_ref(target)
 
+    def _record_explicit_global(self, node: ast.Name) -> None:
+        # Resolve the import after function-local aliases are gone.
+        name = f"{self.mod}.{node.id}" if self.mod else node.id
+        self.first_read_lineno.setdefault(name, node.lineno)
+        self.add_ref(name)
+        self._explicit_global_loads.append(
+            (node.id, self._current_function_qname, node.lineno)
+        )
+
     def _resolve_deferred_global_loads(self) -> None:
+        if self._explicit_global_loads:
+            # A second module import can run after the code reading the global.
+            imports = Counter(
+                d.binding_name
+                for d in self.defs
+                if d.type == "import" and d.import_scope is None
+            )
+            self._deferred_global_loads.extend(
+                load
+                for load in self._explicit_global_loads
+                if imports[load[0]] == 1
+                and load[0] not in self._global_import_targets
+                and load[0] not in self._shadowed_module_aliases
+            )
+            self._explicit_global_loads.clear()
         for name, owner, lineno in self._deferred_global_loads:
             target = self.alias.get(name)
             if target is None:
@@ -1725,10 +1854,12 @@ class Visitor(ast.NodeVisitor):
                 self._reverse_call_counts[target][reader] += 1
         self._dotted_root_loads.clear()
 
-    def _credit_local_import_read(self, node: ast.Name) -> bool:
+    def _credit_local_import_read(self, node: ast.Name, *, floor: int = 0) -> bool:
         if not self.current_function_scope:
             return False
-        for index in range(len(self._local_import_maps) - 1, -1, -1):
+        for index in range(len(self._local_import_maps) - 1, floor - 1, -1):
+            if self._import_scope_is_hidden(node.id, index):
+                return False
             if self._local_import_maps[index].get(node.id):
                 self._credit_rebinding_import_read(node, index, include_handlers=True)
                 return True
@@ -1736,36 +1867,114 @@ class Visitor(ast.NodeVisitor):
             if binding is not None:
                 self._remember_dotted_root_load(node, *binding)
                 return True
+            if node.id in self._function_bound_names[index]:
+                if index < len(self._local_import_maps) - 1:
+                    self._credit_enclosing_variable(node, index)
+                    return True
+                return False
         return False
+
+    def _import_scope_is_hidden(self, name: str, index: int) -> bool:
+        """Whether a scope nested in function ``index`` binds ``name`` itself."""
+        if any(name in names for names in self._lambda_walrus_stack):
+            return True
+        return any(
+            index < floor and name in names
+            for names, floor in zip(
+                self._type_parameter_scope_stack, self._type_parameter_import_floors
+            )
+        )
+
+    def _nonlocal_import_owner(self, name: str) -> int | None:
+        for index in range(len(self._local_import_maps) - 2, -1, -1):
+            owner = self._nonlocal_import_owners[index].get(name)
+            if owner is not None:
+                return owner
+            if self._local_import_maps[index].get(name):
+                return index
+            if name in self._function_bound_names[index]:
+                return None
+        return None
 
     def _credit_parameter_import_read(self, node: ast.Name) -> None:
         if not self._local_import_maps:
             return
         self._credit_rebinding_import_read(node, len(self._local_import_maps) - 1)
 
+    def _credit_enclosing_variable(self, node: ast.Name, index: int) -> None:
+        name = f"{self._function_qnames[index]}.{node.id}"
+        self.first_read_lineno.setdefault(name, node.lineno)
+        self.add_ref(name)
+
+    def _import_timeline(self, index, name, include_handlers=True):
+        timelines = self._local_import_timelines[index]
+        if timelines is None:
+            timelines = _local_import_timelines(
+                self._function_node_stack[index], self._function_scope_nodes[index]
+            )
+            self._local_import_timelines[index] = timelines
+        pair = timelines.get(name)
+        if pair is None:
+            return None
+        return pair[0] if include_handlers else pair[1]
+
+    def _deferred_import_targets(self, node, index, bindings):
+        if index < len(self._function_node_stack) - 1:
+            reader = self._function_node_stack[index + 1]
+        else:
+            reader = self._deferred_expressions[0]
+        if reader not in self._deferred_positions:
+            self._deferred_positions[reader] = _first_possible_read(
+                self._function_node_stack[index], reader
+            )
+        use = self._deferred_positions[reader]
+        timeline = self._import_timeline(index, node.id)
+        if timeline is None:
+            return list(bindings.values())
+        # A definite write before the reader can run kills older bindings.
+        before = bisect_right(timeline.definite_bindings, (use.position, True))
+        last = timeline.definite_bindings[before - 1][0] if before else (0, 0)
+        # A returned callback, nested reader or generator can execute later.
+        only_call = (
+            use.only_call
+            and index == len(self._function_node_stack) - 2
+            and not self._deferred_expressions
+        )
+        if any(
+            position >= last and (not only_call or position <= use.position)
+            for position in timeline.overwrites
+        ):
+            self._credit_enclosing_variable(node, index)
+        return [
+            target
+            for alias, target in bindings.items()
+            if (alias.lineno, alias.col_offset) >= last
+            and (not only_call or (alias.lineno, alias.col_offset) <= use.position)
+        ]
+
     def _credit_rebinding_import_read(
         self, node: ast.Name, index: int, *, include_handlers: bool = False
     ) -> None:
+        if self._import_scope_is_hidden(node.id, index):
+            return
+        owner = self._nonlocal_import_owners[index].get(node.id)
+        if owner is not None and not _nonlocal_written_before(
+            self._function_node_stack[index], node
+        ):
+            self._credit_rebinding_import_read(node, owner)
         bindings = self._local_import_maps[index].get(node.id)
         if not bindings:
             return
-        if index != len(self._local_import_maps) - 1:
-            self._credit_import_targets(bindings.values(), node.lineno)
+        if index < len(self._local_import_maps) - 1 or self._deferred_expressions:
+            targets = self._deferred_import_targets(node, index, bindings)
+            self._credit_import_targets(targets, node.lineno)
+            if len(targets) == 1:
+                self._closure_import_targets[node] = targets[0][0]
             return
-        timelines = self._local_import_timelines[index]
-        if timelines is None:
-            timelines = _local_import_timelines(self._function_node_stack[index])
-            self._local_import_timelines[index] = timelines
-        pair = timelines.get(node.id)
-        if pair is not None:
-            all_imports, ordinary = pair
-            timeline = all_imports if include_handlers else ordinary
+        timeline = self._import_timeline(index, node.id, include_handlers)
+        if timeline is not None:
             self._credit_import_targets(
-                (
-                    bindings[alias]
-                    for alias in timeline.reaching_aliases(node)
-                    if alias in bindings
-                ),
+                (bindings[a] for a in timeline.reaching_aliases(node) if a in bindings),
                 node.lineno,
             )
 
@@ -1814,6 +2023,33 @@ class Visitor(ast.NodeVisitor):
                 self._module_dotted_roots.setdefault(name, target)
         elif self.cls is None:
             self._module_direct_bindings.add(name)
+
+    def _predeclare_local_imports(self, nodes: list[ast.AST]) -> None:
+        """Record a function's imports before its body is walked.
+
+        A nested function reads them when it is called, so it may be written
+        above the import it uses.
+        """
+        global_names = {
+            name for n in nodes if isinstance(n, ast.Global) for name in n.names
+        }
+        for node in nodes:
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            base = ""
+            if isinstance(node, ast.ImportFrom):
+                base = self._resolve_import_from_base(node, record_direct=False)
+            for alias, name in zip(node.names, _import_binding_names(node)):
+                if name in global_names:
+                    continue
+                target = f"{base}.{alias.name}" if base else alias.name
+                dotted = isinstance(node, ast.Import) and _unaliased_dotted_import(
+                    alias
+                )
+                self._track_import_binding(name, target, alias, dotted=dotted)
+                if dotted:
+                    # Lets ``a.b.c`` above the import resolve to ``a.b``.
+                    self.alias[name] = name
 
     def visit_Import(self, node: ast.Import) -> None:
         for a in node.names:
@@ -2349,6 +2585,25 @@ class Visitor(ast.NodeVisitor):
             self.visit_annotation(getattr(type_param, "bound", None))
             self.visit_annotation(getattr(type_param, "default_value", None))
 
+    def _in_class_body(self) -> bool:
+        return bool(
+            self.cls
+            and self._class_body_depths
+            and self._class_body_depths[-1] == len(self.current_function_scope)
+        )
+
+    def _binding_map(self) -> dict[str, str] | None:
+        if self._in_class_body():
+            return self._class_bindings[-1]
+        if self.current_function_scope and self.local_var_maps:
+            return self.local_var_maps[-1]
+        return None
+
+    def _remember_binding(self, name: str, qualified: str) -> None:
+        bindings = self._binding_map()
+        if bindings is not None:
+            bindings[name] = qualified
+
     def _function_name(self, name: str) -> str:
         parts = (self.mod, self.cls, *self.current_function_scope, name)
         return ".".join(filter(None, parts))
@@ -2394,6 +2649,8 @@ class Visitor(ast.NodeVisitor):
                 decorator = self._resolve_callee_fqname(d)
                 if decorator:
                     self._credit_module_call_imports(decorator)
+        # Default expressions run in the defining scope, before the new name binds.
+        self.visit_argument_defaults(node.args)
         self._note_module_import_binding(node.name, None)
 
         is_abstract_or_overload = False
@@ -2469,8 +2726,7 @@ class Visitor(ast.NodeVisitor):
                 elif deco_name in self.local_registration_decorators:
                     self.add_ref(qualified_name)
 
-        if self.current_function_scope and self.local_var_maps:
-            self.local_var_maps[-1][node.name] = qualified_name
+        self._remember_binding(node.name, qualified_name)
 
         prev_function_qname = self._current_function_qname
         self._current_function_qname = qualified_name
@@ -2481,6 +2737,7 @@ class Visitor(ast.NodeVisitor):
         prev_alias_lines = dict(self._alias_binding_lines)
         self.current_function_scope.append(node.name)
         self._function_node_stack.append(node)
+        self._function_qnames.append(qualified_name)
         self.local_var_maps.append({})
         self._local_import_maps.append({})
         self._local_import_timelines.append(None)
@@ -2497,6 +2754,10 @@ class Visitor(ast.NodeVisitor):
         self._nonlocal_names = set()
         prev_globals = self._global_names
         self._global_names = set()
+        scope_nodes = list(_scope_nodes(node.body))
+        self._function_scope_nodes.append(scope_nodes)
+        self._function_bound_names.append(set())
+        self._nonlocal_import_owners.append({})
 
         all_args = []
         all_args.extend(node.args.posonlyargs)
@@ -2547,8 +2808,8 @@ class Visitor(ast.NodeVisitor):
 
         type_parameter_names = self._type_parameter_names(node)
         if type_parameter_names:
-            self.visit_argument_defaults(node.args)
             self._type_parameter_scope_stack.append(type_parameter_names)
+            self._type_parameter_import_floors.append(len(self._local_import_maps) - 1)
 
             current_params = self.current_function_params
             self.current_function_params = []
@@ -2557,9 +2818,7 @@ class Visitor(ast.NodeVisitor):
             finally:
                 self.current_function_params = current_params
 
-            self.visit_argument_annotations(node.args)
-        else:
-            self.visit_arguments(node.args)
+        self.visit_argument_annotations(node.args)
         current_params = self.current_function_params
         self.current_function_params = []
         try:
@@ -2579,6 +2838,9 @@ class Visitor(ast.NodeVisitor):
         previous_class_owner = self._binding_class_owner
         self._binding_scope_owner = qualified_name
         self._binding_class_owner = None
+        # After the signature, which is read in the enclosing scope.
+        self._function_bound_names[-1] = _function_bound_names(scope_nodes)
+        self._predeclare_local_imports(scope_nodes)
         self._visit_stmt_list(node.body)
         self._binding_scope_owner = previous_binding_owner
         self._binding_class_owner = previous_class_owner
@@ -2600,16 +2862,21 @@ class Visitor(ast.NodeVisitor):
 
         self.current_function_scope.pop()
         self._function_node_stack.pop()
+        self._function_qnames.pop()
         self.current_function_params = self._param_stack.pop()
         self.local_var_maps.pop()
         self._local_import_maps.pop()
         self._local_import_timelines.pop()
+        self._function_scope_nodes.pop()
+        self._function_bound_names.pop()
+        self._nonlocal_import_owners.pop()
         self._local_dotted_imports.pop()
         self._local_import_fallback_reads.pop()
         self.local_type_maps.pop()
         self.local_constants.pop()
         if type_parameter_names:
             self._type_parameter_scope_stack.pop()
+            self._type_parameter_import_floors.pop()
 
         self.alias = prev_alias
         self._alias_binding_lines = prev_alias_lines
@@ -2647,24 +2914,32 @@ class Visitor(ast.NodeVisitor):
         qualified_name = ".".join(filter(None, scope_parts + [lambda_name]))
 
         self.add_def(qualified_name, "lambda", node.lineno, node=node, is_lambda=True)
-        for default in node.args.defaults:
-            self.visit(default)
-        for default in node.args.kw_defaults:
-            if default is not None:
-                self.visit(default)
+        self.visit_argument_defaults(node.args)
+        self._deferred_expressions.append(node)
         self._lambda_scope_stack.append(self._lambda_param_names(node.args))
+        self._lambda_walrus_stack.append(
+            {
+                child.target.id
+                for child in _scope_nodes([node.body])
+                if isinstance(child, ast.NamedExpr)
+            }
+        )
         try:
             self.visit(node.body)
         finally:
             self._lambda_scope_stack.pop()
+            self._lambda_walrus_stack.pop()
+            self._deferred_expressions.pop()
 
     def _visit_comprehension_scope(
         self,
         node: Union[ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp],
     ) -> None:
         self._comprehension_scope_stack.append({})
+        # Only the first iterable of a generator expression is read right away.
+        deferred = node if isinstance(node, ast.GeneratorExp) else None
 
-        for generator in node.generators:
+        for position, generator in enumerate(node.generators):
             self._note_attribute_reflection(
                 generator.iter,
                 generator.target,
@@ -2677,6 +2952,8 @@ class Visitor(ast.NodeVisitor):
             )
             self._note_loop_element_type(generator.iter, generator.target)
             self.visit(generator.iter)
+            if deferred is not None and position == 0:
+                self._deferred_expressions.append(deferred)
 
             self._bind_comprehension_target(generator.target, node.lineno)
 
@@ -2689,6 +2966,8 @@ class Visitor(ast.NodeVisitor):
             self.visit(node.key)
             self.visit(node.value)
 
+        if deferred is not None:
+            self._deferred_expressions.pop()
         self._comprehension_scope_stack.pop()
 
     def _bind_comprehension_target(self, target: ast.expr, lineno: int) -> None:
@@ -2930,6 +3209,7 @@ class Visitor(ast.NodeVisitor):
         type_parameter_names = self._type_parameter_names(node)
         if type_parameter_names:
             self._type_parameter_scope_stack.append(type_parameter_names)
+            self._type_parameter_import_floors.append(len(self._local_import_maps))
             self._visit_type_parameter_annotations(node)
 
         for keyword in node.keywords:
@@ -2953,6 +3233,7 @@ class Visitor(ast.NodeVisitor):
 
         self._typed_dict_stack.append(is_typed_dict)
         self._class_body_depths.append(len(self.current_function_scope))
+        self._class_bindings.append({})
 
         is_cst = False
         is_dc = False
@@ -3020,28 +3301,38 @@ class Visitor(ast.NodeVisitor):
         self._dataclass_stack.pop()
         self._typed_dict_stack.pop()
         self._class_body_depths.pop()
+        self._class_bindings.pop()
 
         if is_cst:
             self.in_cst_class -= 1
 
         if type_parameter_names:
             self._type_parameter_scope_stack.pop()
+            self._type_parameter_import_floors.pop()
 
         self._in_protocol_class = prev_in_protocol
 
     def visit_Global(self, node: ast.Global) -> None:
-        if self.current_function_scope and self.local_var_maps:
+        bindings = self._binding_map()
+        if bindings is not None:
             self._global_names.update(node.names)
             for name in node.names:
-                self.local_var_maps[-1][name] = f"{self.mod}.{name}"
+                bindings[name] = f"{self.mod}.{name}" if self.mod else name
 
     def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
+        if self._in_class_body():
+            self._bind_class_nonlocals(node.names)
+            return
         self._nonlocal_names.update(node.names)
 
         if self._current_function_qname:
             self._free_vars[self._current_function_qname].update(node.names)
 
         for name in node.names:
+            if self._nonlocal_import_owners:
+                owner = self._nonlocal_import_owner(name)
+                if owner is not None:
+                    self._nonlocal_import_owners[-1][name] = owner
             outer_qname = None
             for outer_params in reversed(self._param_stack):
                 for param_name, param_full_name in outer_params:
@@ -3062,9 +3353,20 @@ class Visitor(ast.NodeVisitor):
             if self.current_function_scope and self.local_var_maps:
                 self.local_var_maps[-1][name] = outer_qname
 
+    def _bind_class_nonlocals(self, names: list[str]) -> None:
+        # Class bodies share the enclosing function's frame in the visitor.
+        params = [*self._param_stack, self.current_function_params]
+        for name in names:
+            for scope, args in zip(reversed(self.local_var_maps), reversed(params)):
+                target = scope.get(name) or dict(args).get(name)
+                if target:
+                    self._class_bindings[-1][name] = target
+                    break
+
     def _record_skipped_local_binding(self, name_simple: str, var_name: str) -> None:
-        if self.current_function_scope and self.local_var_maps:
-            self.local_var_maps[-1][name_simple] = var_name
+        bindings = self._binding_map()
+        if bindings is not None:
+            bindings[name_simple] = var_name
             if not any(d.name == var_name for d in self.defs):
                 self._skipped_local_defs.add(var_name)
 
@@ -3078,8 +3380,7 @@ class Visitor(ast.NodeVisitor):
         )
         if not skip_definition:
             self.add_def(var_name, "variable", lineno)
-        if self.current_function_scope and self.local_var_maps:
-            self.local_var_maps[-1][name_simple] = var_name
+        self._remember_binding(name_simple, var_name)
 
     def _bind_target(
         self,
@@ -3109,23 +3410,10 @@ class Visitor(ast.NodeVisitor):
             self.visit(target)
 
     def _compute_variable_name(self, name_simple: str) -> str:
-        scope_parts = [self.mod]
-        if self.cls:
-            scope_parts.append(self.cls)
-        if self.current_function_scope:
-            scope_parts.extend(self.current_function_scope)
-
-        if (
-            self.current_function_scope
-            and self.local_var_maps
-            and name_simple in self.local_var_maps[-1]
-        ):
-            return self.local_var_maps[-1][name_simple]
-
-        prefix = ".".join(filter(None, scope_parts))
-        if prefix:
-            return f"{prefix}.{name_simple}"
-        return name_simple
+        bindings = self._binding_map()
+        if bindings is not None and name_simple in bindings:
+            return bindings[name_simple]
+        return self._function_name(name_simple)
 
     def _should_skip_variable_def(self, name_simple: str) -> bool:
         if (
@@ -3174,6 +3462,10 @@ class Visitor(ast.NodeVisitor):
         self._process_textual_bindings(node)
         self._extract_string_refs(node.value)
         self.generic_visit(node)
+        if self._in_class_body():
+            # The RHS of a class assignment can read the previous binding.
+            for name in _target_names(list(node.targets)):
+                self._class_bindings[-1].setdefault(name, self._function_name(name))
         callable_target = None
         if (
             self._alternative_import_names
@@ -3193,7 +3485,7 @@ class Visitor(ast.NodeVisitor):
         self._track_instance_attr_types(node)
 
     def _record_orm_declarative_fields(self, targets, value) -> None:
-        if not (self.cls and not self.current_function_scope):
+        if not self._in_class_body():
             return
         if not isinstance(value, ast.Call):
             return
@@ -3239,12 +3531,14 @@ class Visitor(ast.NodeVisitor):
         type_parameter_names = self._type_parameter_names(node)
         if type_parameter_names:
             self._type_parameter_scope_stack.append(type_parameter_names)
+            self._type_parameter_import_floors.append(len(self._local_import_maps))
             self._visit_type_parameter_annotations(node)
 
         self.visit_annotation(getattr(node, "value", None))
 
         if type_parameter_names:
             self._type_parameter_scope_stack.pop()
+            self._type_parameter_import_floors.pop()
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         self.visit_annotation(node.annotation)
@@ -3286,11 +3580,7 @@ class Visitor(ast.NodeVisitor):
                 )
                 # A TypedDict declared inside a function still has a class
                 # body: its annotations are dict keys, not local variables.
-                in_typeddict_body = bool(
-                    self.cls
-                    and self._class_body_depths
-                    and self._class_body_depths[-1] == len(self.current_function_scope)
-                )
+                in_typeddict_body = self._in_class_body()
                 is_annotation_only = node.value is None
 
                 if in_typeddict and in_typeddict_body and is_annotation_only:
@@ -3308,13 +3598,11 @@ class Visitor(ast.NodeVisitor):
                 if (
                     self._dataclass_stack
                     and self._dataclass_stack[-1]
-                    and self.cls
-                    and not self.current_function_scope
+                    and in_typeddict_body
                 ):
                     self.dataclass_fields.add(var_name)
 
-                if self.current_function_scope and self.local_var_maps:
-                    self.local_var_maps[-1][name_simple] = var_name
+                self._remember_binding(name_simple, var_name)
 
                 type_str = self._annotation_to_string(node.annotation)
                 if type_str:
@@ -3340,22 +3628,22 @@ class Visitor(ast.NodeVisitor):
 
         if isinstance(node.target, ast.Name):
             nm = node.target.id
-            if (
-                self.current_function_scope
-                and self.local_var_maps
-                and nm in self.local_var_maps[-1]
-            ):
-                fq = self.local_var_maps[-1][nm]
-                if fq not in self._skipped_local_defs:
-                    self.add_ref(fq)
-                var_name = fq
+            in_class_body = self._in_class_body()
+            bindings = self._binding_map()
+            var_name = self._compute_variable_name(nm)
+            if bindings is not None and nm in bindings:
+                if var_name not in self._skipped_local_defs:
+                    self.add_ref(var_name)
             else:
                 self.add_ref(self.qual(nm))
-                var_name = self._compute_variable_name(nm)
 
             self.add_def(var_name, "variable", node.lineno)
-            if self.current_function_scope and self.local_var_maps:
-                self.local_var_maps[-1][nm] = var_name
+            if not in_class_body:
+                self._remember_binding(nm, var_name)
+            self.visit(node.value)
+            if in_class_body:
+                self._remember_binding(nm, var_name)
+            return
         else:
             self.visit(node.target)
         self.visit(node.value)
@@ -3384,12 +3672,13 @@ class Visitor(ast.NodeVisitor):
             self._record_skipped_local_binding(name_simple, var_name)
             return
 
+        in_class_body = self._in_class_body()
         if declaration_only:
             self._stub_binding_lines[var_name] = target_node.lineno
         else:
             self.add_def(var_name, "variable", target_node.lineno)
 
-        if self.current_function_scope and self.local_var_maps:
+        if not in_class_body and self.current_function_scope and self.local_var_maps:
             self.local_var_maps[-1][name_simple] = var_name
 
         if self._should_record_shadowed_alias(name_simple):
@@ -4444,7 +4733,9 @@ class Visitor(ast.NodeVisitor):
         if isinstance(call_node.func, ast.Name):
             name = call_node.func.id
             if name and name[0].isupper():
-                return self.alias.get(name, self.qual(name))
+                return self._closure_import_targets.get(call_node.func) or self.alias.get(
+                    name, self.qual(name)
+                )
         elif isinstance(call_node.func, ast.Attribute):
             attr = call_node.func.attr
             if attr and attr[0].isupper():
@@ -4502,7 +4793,9 @@ class Visitor(ast.NodeVisitor):
         if isinstance(callee, ast.Name):
             if self._is_lambda_param(callee.id):
                 return None
-            return self.alias.get(callee.id, self.qual(callee.id))
+            return self._closure_import_targets.get(callee) or self.alias.get(
+                callee.id, self.qual(callee.id)
+            )
         if isinstance(callee, ast.Attribute):
             return self._resolve_attribute_callee_fqname(callee)
         return None
@@ -4600,7 +4893,18 @@ class Visitor(ast.NodeVisitor):
                 if node.id in scope:
                     return
 
+        if self.current_function_scope and node.id in self._global_names:
+            if not self._is_lambda_param(node.id):
+                self._record_explicit_global(node)
+            return
+
         if self._is_lambda_param(node.id):
+            return
+
+        if self._in_class_body() and node.id in self._class_bindings[-1]:
+            qualified = self._class_bindings[-1][node.id]
+            self.first_read_lineno.setdefault(qualified, node.lineno)
+            self.add_ref(qualified)
             return
 
         if self.current_function_params:
@@ -4612,9 +4916,10 @@ class Visitor(ast.NodeVisitor):
                     return
 
         if self._param_stack:
-            for outer_params in reversed(self._param_stack):
-                for param_name, param_full_name in outer_params:
+            for owner in range(len(self._local_import_maps) - 2, -1, -1):
+                for param_name, param_full_name in self._param_stack[owner + 1]:
                     if node.id == param_name:
+                        self._credit_local_import_read(node, floor=owner)
                         self.first_read_lineno.setdefault(param_full_name, node.lineno)
                         self.add_ref(param_full_name)
 
@@ -4984,16 +5289,11 @@ class Visitor(ast.NodeVisitor):
             self.current_function_params = current_params
 
     def visit_argument_defaults(self, args: ast.arguments) -> None:
-        current_params = self.current_function_params
-        self.current_function_params = []
-        try:
-            for default in args.defaults:
-                self.visit(default)
-            for default in args.kw_defaults:
-                if default:
-                    self.visit(default)
-        finally:
-            self.current_function_params = current_params
+        for default in args.defaults:
+            self.visit(default)
+        for kw_default in args.kw_defaults:
+            if kw_default is not None:
+                self.visit(kw_default)
 
     def visit_arguments(self, args: ast.arguments) -> None:
         self.visit_argument_annotations(args)
@@ -5093,8 +5393,7 @@ class Visitor(ast.NodeVisitor):
                 self._record_skipped_local_binding(nm, var_name)
             else:
                 self.add_def(var_name, "variable", node.lineno)
-                if self.current_function_scope and self.local_var_maps:
-                    self.local_var_maps[-1][nm] = var_name
+                self._remember_binding(nm, var_name)
             self._note_module_import_binding(nm, None)
 
     def visit_keyword(self, node: ast.keyword) -> None:
@@ -5113,8 +5412,7 @@ class Visitor(ast.NodeVisitor):
             var_name = self._compute_variable_name(node.name)
             self.add_def(var_name, "variable", node.lineno)
             self._note_module_import_binding(node.name, None)
-            if self.current_function_scope and self.local_var_maps:
-                self.local_var_maps[-1][node.name] = var_name
+            self._remember_binding(node.name, var_name)
 
         self._visit_stmt_list(node.body)
 

@@ -1,0 +1,4 @@
+services:
+  worker:
+    build: .
+    command: ["-A", "clock:app", "worker"]

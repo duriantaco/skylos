@@ -177,3 +177,59 @@ def test_parser_that_replaces_dispatch_keeps_the_method_report(tmp_path):
         """,
     )
     assert "app.Reader.parse.handle_endtag" in unused
+
+
+def test_function_local_class_attributes_do_not_pollute_enclosing_locals():
+    visitor = Visitor("app", "app.py")
+    visitor.visit(
+        ast.parse(
+            "def outer(shared):\n"
+            "    x = 1\n"
+            "    class Inner:\n"
+            "        x = 2\n"
+            "        y = 3\n"
+            "        def helper(self):\n"
+            "            return shared\n"
+            "        alias = helper\n"
+            "    return Inner()\n"
+        )
+    )
+    def_names = {d.name for d in visitor.defs}
+    ref_names = {r for r, _ in visitor.refs}
+
+    assert "app.outer.x" in def_names
+    assert "app.Inner.outer.x" in def_names
+    assert "app.Inner.outer.y" in def_names
+    assert "app.Inner.outer.helper" in ref_names
+
+
+def test_function_local_dataclass_records_dataclass_fields():
+    visitor = Visitor("app", "app.py")
+    visitor.visit(
+        ast.parse(
+            "from dataclasses import dataclass\n"
+            "def build():\n"
+            "    @dataclass\n"
+            "    class Item:\n"
+            "        value: int = 1\n"
+            "    return Item()\n"
+        )
+    )
+    assert "app.Item.build.value" in visitor.dataclass_fields
+
+
+def test_class_body_self_referential_assign_keeps_imported_rhs_live(tmp_path):
+    assert write_text_no_symlink(
+        tmp_path / "ext.py",
+        "flag = True\n",
+        encoding="utf-8",
+    )
+    assert write_text_no_symlink(
+        tmp_path / "app.py",
+        "from ext import flag\n\nclass Box:\n    flag = flag\n\nBox()\n",
+        encoding="utf-8",
+    )
+    report = json.loads(analyze(str(tmp_path), grep_verify=False))
+    assert not report.get("analysis_errors")
+    unused_imports = {item["simple_name"] for item in report.get("unused_imports", [])}
+    assert "flag" not in unused_imports

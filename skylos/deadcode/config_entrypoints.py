@@ -4,8 +4,13 @@ import fnmatch
 from pathlib import Path
 from typing import Any
 
+from skylos.deadcode.folder_role_bindings import function_local_owner
+
 
 DEFAULT_REASON = "configured dead-code entrypoint"
+_MODULE_ENTRYPOINT_TYPES = frozenset(
+    {"function", "method", "class", "type", "variable", "constant"}
+)
 
 
 def configured_entrypoint_reason(
@@ -13,18 +18,46 @@ def configured_entrypoint_reason(
     analyzer: Any,
     cfg: dict | None,
 ) -> str | None:
-
-    rules = _entrypoint_rules(cfg)
-    if not rules:
+    if not isinstance(cfg, dict):
+        return None
+    dead_code = cfg.get("dead_code")
+    if not isinstance(dead_code, dict):
         return None
 
-    for rule in rules:
+    for rule in _entrypoint_rules(cfg):
         if _has_specific_selector(rule) and _matches_rule(def_obj, analyzer, rule):
             reason = rule.get("reason")
             matched_reason = DEFAULT_REASON
             if isinstance(reason, str) and reason:
                 matched_reason = reason
             return matched_reason
+
+    return _module_or_path_entrypoint_reason(def_obj, analyzer, dead_code)
+
+
+def _module_or_path_entrypoint_reason(
+    def_obj: Any,
+    analyzer: Any,
+    dead_code: dict[str, Any],
+) -> str | None:
+    path_patterns = _as_list(dead_code.get("entrypoint_paths"))
+    module_patterns = _as_list(dead_code.get("entrypoint_modules"))
+    if (
+        (not path_patterns and not module_patterns)
+        or str(getattr(def_obj, "type", "")) not in _MODULE_ENTRYPOINT_TYPES
+    ):
+        return None
+    defs = getattr(analyzer, "defs", None)
+    if isinstance(defs, dict) and function_local_owner(def_obj, defs) is not None:
+        return None
+    if path_patterns and _matches_path_patterns(
+        path_patterns, _path_candidates(def_obj, analyzer)
+    ):
+        return "configured entrypoint path"
+    if module_patterns and _matches_values(
+        module_patterns, _module_candidates(def_obj, analyzer)
+    ):
+        return "configured entrypoint module"
     return None
 
 
@@ -72,7 +105,7 @@ def _matches_rule(def_obj: Any, analyzer: Any, rule: dict) -> bool:
     if isinstance(parent, dict) and not _matches_parent(def_obj, analyzer, parent):
         return False
     path_patterns = _as_list(rule.get("path"))
-    if path_patterns and not _matches_values(
+    if path_patterns and not _matches_path_patterns(
         path_patterns, _path_candidates(def_obj, analyzer)
     ):
         return False
@@ -132,7 +165,7 @@ def _matches_parent(def_obj: Any, analyzer: Any, rule: dict) -> bool:
     ):
         return False
     path_patterns = _as_list(rule.get("path"))
-    if path_patterns and not _matches_values(
+    if path_patterns and not _matches_path_patterns(
         path_patterns, _path_candidates(parent, analyzer)
     ):
         return False
@@ -185,6 +218,30 @@ def _matches_values(patterns: Any, candidates: list[str]) -> bool:
             if fnmatch.fnmatchcase(candidate, pattern):
                 return True
     return False
+
+
+def _expand_path_pattern(raw_pattern: str) -> list[str]:
+    pattern = raw_pattern.replace("\\", "/")
+    expanded = [pattern]
+    if "/**/" in pattern:
+        expanded.append(pattern.replace("/**/", "/"))
+    if pattern.startswith("**/"):
+        expanded.append(pattern[3:])
+    return expanded
+
+
+def _matches_path_patterns(patterns: list[str], candidates: list[str]) -> bool:
+    normalized_candidates = [c.replace("\\", "/") for c in candidates if c]
+    if not normalized_candidates:
+        return False
+    expanded_patterns = [
+        pat for raw_pattern in patterns for pat in _expand_path_pattern(raw_pattern)
+    ]
+    return any(
+        fnmatch.fnmatchcase(candidate, pat)
+        for pat in expanded_patterns
+        for candidate in normalized_candidates
+    )
 
 
 def _as_list(value: Any) -> list[str]:

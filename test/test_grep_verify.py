@@ -4313,3 +4313,104 @@ def test_root_name_collision_keeps_visible_grep_evidence(
     # The child directory remains outside the scan boundary, but matching its
     # name must not prune the checkout itself and lose the legitimate caller.
     assert tuple(lines) == (f"{visible}:1:helper()",)
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_python_reference_does_not_rescue_dead_java_method(tmp_path, parallel):
+    _write(tmp_path / "helper.py", "def shared_name():\n    return 1\nshared_name()\n")
+    java_file = tmp_path / "App.java"
+    _write(
+        java_file,
+        "public class App {\n"
+        "    private int shared_name() { return 1; }\n"
+        "}\n",
+    )
+    finding = {
+        "name": "App.shared_name",
+        "full_name": "App.shared_name",
+        "simple_name": "shared_name",
+        "type": "method",
+        "file": str(java_file),
+        "line": 2,
+        "confidence": 80,
+    }
+
+    verdicts = grep_verify_findings([finding], str(tmp_path), parallel=parallel)
+
+    assert verdicts == {}
+
+
+def test_multi_strategy_search_dispatches_non_python_languages(tmp_path):
+    _write(tmp_path / "helper.py", "def shared_name():\n    return 1\nshared_name()\n")
+    java_file = tmp_path / "App.java"
+    _write(java_file, "public class App { private int shared_name() { return 1; } }\n")
+    java_finding = {
+        "name": "App.shared_name",
+        "full_name": "App.shared_name",
+        "simple_name": "shared_name",
+        "type": "method",
+        "file": str(java_file),
+        "line": 1,
+    }
+    php_file = tmp_path / "app.php"
+    _write(php_file, "<?php\nfunction shared_name() { return 1; }\n")
+    php_finding = {
+        "name": "shared_name",
+        "full_name": "shared_name",
+        "simple_name": "shared_name",
+        "type": "function",
+        "file": str(php_file),
+        "line": 2,
+    }
+
+    assert multi_strategy_search(java_finding, str(tmp_path)) == {}
+    assert multi_strategy_search(php_finding, str(tmp_path)) == {}
+
+
+def test_deterministic_rules_drop_cross_language_evidence_and_keep_same_language():
+    java_finding = {
+        "name": "App.shared_name",
+        "full_name": "App.shared_name",
+        "simple_name": "shared_name",
+        "type": "method",
+        "file": "/repo/App.java",
+        "line": 2,
+    }
+
+    cross_lang = grep_verify_module._apply_deterministic_rules(
+        {"references": ["/repo/helper.py:3:shared_name()"]},
+        java_finding,
+    )
+    same_lang = grep_verify_module._apply_deterministic_rules(
+        {"references": ["/repo/Caller.java:7:app.shared_name();"]},
+        java_finding,
+    )
+
+    assert cross_lang is None
+    assert same_lang is not None and same_lang.alive is True
+
+
+def test_polyglot_analyze_keeps_dead_java_method_when_python_shares_name(tmp_path):
+    from skylos.analyzer import analyze
+
+    _write(
+        tmp_path / "helper.py",
+        "def shared_name():\n    return 1\n\nshared_name()\n",
+    )
+    _write(
+        tmp_path / "App.java",
+        "public class App {\n"
+        "    public int entry() { return used_java(); }\n"
+        "    private int used_java() { return 1; }\n"
+        "    private int shared_name() { return 2; }\n"
+        "    private int unique_java_dead() { return 3; }\n"
+        "}\n",
+    )
+
+    result = json.loads(analyze(str(tmp_path), conf=60, grep_verify=True))
+    unused = {item["name"] for item in result["unused_functions"]}
+
+    assert "App.shared_name" in unused
+    assert "App.unique_java_dead" in unused
+    assert "App.used_java" not in unused
+    assert "shared_name" not in unused

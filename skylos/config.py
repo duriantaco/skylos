@@ -3,6 +3,7 @@ import datetime
 import fnmatch
 import os
 import re
+import stat
 from pathlib import Path
 
 CONFIG_FILE_ENV_VAR = "SKYLOS_CONFIG_FILE"
@@ -17,6 +18,58 @@ INHERITANCE_ROOT_SETTING = "root"
 
 class ConfigError(ValueError):
     """thrown when your selected config file cannot be loaded."""
+
+
+_PLAIN_SCALARS = (str, int, float, bool, type(None), bytes)
+_MAX_WATCHED_CONFIG_BYTES = 2 * 1024 * 1024
+
+
+def _clone_config_data(value):
+    if isinstance(value, _PLAIN_SCALARS):
+        return value
+    if isinstance(value, dict):
+        return {k: _clone_config_data(v) for k, v in value.items()}
+    if isinstance(value, (list, set, tuple)):
+        return type(value)(_clone_config_data(item) for item in value)
+    return copy.deepcopy(value)
+
+
+def _clone_loaded_config(cfg: dict) -> dict:
+    cloned = _clone_config_data(dict(cfg))
+    if isinstance(cfg, _LoadedConfig):
+        return _LoadedConfig(
+            cloned,
+            dependency_baseline_locked=cfg._dependency_baseline_locked,
+            synced_gate=cfg._synced_gate,
+            unused_synced_gate=cfg._unused_synced_gate,
+        )
+    return cloned
+
+
+def _watch_regular_file_token(path: Path, st: os.stat_result) -> tuple[str, object]:
+    if st.st_size > _MAX_WATCHED_CONFIG_BYTES:
+        return ("big", (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino))
+    try:
+        return ("file", path.read_bytes())
+    except OSError:
+        return ("unreadable", None)
+
+
+def _watch_token(path: Path) -> tuple[str, object]:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return ("missing", None)
+    if stat.S_ISREG(st.st_mode):
+        return _watch_regular_file_token(path, st)
+    if stat.S_ISLNK(st.st_mode):
+        return ("symlink", None)
+    kind = "dir" if stat.S_ISDIR(st.st_mode) else "other"
+    return (kind, None)
+
+
+def _config_watch_is_current(watched: tuple[tuple[Path, tuple[str, object]], ...]) -> bool:
+    return all(_watch_token(path) == token for path, token in watched)
 
 
 class _LoadedConfig(dict):
@@ -38,7 +91,7 @@ class _LoadedConfig(dict):
     ):
         super().__init__(config)
         self._dependency_baseline_locked = dependency_baseline_locked
-        self._synced_gate = copy.deepcopy(synced_gate)
+        self._synced_gate = _clone_config_data(synced_gate)
         self._unused_synced_gate = unused_synced_gate
 
     @property
@@ -47,7 +100,7 @@ class _LoadedConfig(dict):
 
     @property
     def synced_gate(self) -> dict | None:
-        return copy.deepcopy(self._synced_gate)
+        return _clone_config_data(self._synced_gate)
 
     @property
     def unused_synced_gate(self) -> bool:
@@ -114,6 +167,8 @@ DEFAULTS = {
     },
     "dead_code": {
         "entrypoints": [],
+        "entrypoint_paths": [],
+        "entrypoint_modules": [],
     },
     "test_coverage": {
         "reports": [],
@@ -270,7 +325,7 @@ def _load_base_policy_config(
     # from the base, or from an untracked file that sync pull wrote.
     if explicit_config is not None:
         user_layers = [_load_toml_user_config(explicit_config, explicit=True)]
-    final_cfg = _merge_user_config(copy.deepcopy(DEFAULTS), synced_cfg)
+    final_cfg = _merge_user_config(_clone_config_data(DEFAULTS), synced_cfg)
     # Root first, nearest last: the nearest file wins per key.
     for user_cfg in user_layers:
         user_cfg = dict(user_cfg)
@@ -284,12 +339,20 @@ def _load_base_policy_config(
 
 
 def _merge_config_file_layers(
-    final_cfg: dict, layers: list[Path], *, explicit: bool
+    final_cfg: dict,
+    layers_with_data: list[tuple[Path, dict | None]],
+    *,
+    explicit: bool,
 ) -> dict:
     # Root first, nearest last: the nearest file wins per key.
-    for config_path in reversed(layers):
+    for config_path, parsed_data in reversed(layers_with_data):
         try:
-            user_cfg = _load_toml_user_config(config_path, explicit=explicit)
+            if explicit or parsed_data is None:
+                user_cfg = _load_toml_user_config(config_path, explicit=explicit)
+            else:
+                user_cfg = _toml_user_config_from_data(
+                    parsed_data, explicit=False, file_name=config_path.name
+                )
         except ConfigError:
             raise
         except Exception:
@@ -301,23 +364,45 @@ def _merge_config_file_layers(
     return final_cfg
 
 
-def load_config(start_path, config_file=None) -> dict:
-    current = Path(start_path).resolve()
-    if current.is_file():
+def _collect_watched_config_paths(
+    start_dir: Path,
+    explicit_config: Path | None,
+    synced_policy_env: str,
+) -> tuple[tuple[Path, tuple[str, object]], ...]:
+    watched: list[Path] = []
+    if synced_policy_env:
+        watched.append(Path(synced_policy_env))
+    if explicit_config is not None:
+        watched.append(explicit_config)
+    current = start_dir
+    while True:
+        watched.append(current / ".skylos" / "config.yaml")
+        for name in CONFIG_FILE_NAMES:
+            watched.append(current / name)
+        git_marker = current / ".git"
+        watched.append(git_marker)
+        if git_marker.exists() or current.parent == current:
+            break
         current = current.parent
+    unique_paths = list(dict.fromkeys(watched))
+    return tuple((path, _watch_token(path)) for path in unique_paths)
 
-    explicit_config = resolve_config_file_path(config_file)
+
+def _load_config_uncached(
+    current: Path,
+    explicit_config: Path | None,
+    policy_base: str | None,
+) -> dict:
     operator_synced_cfg = load_operator_synced_policy()
-    policy_base = os.environ.get(POLICY_BASE_ENV_VAR)
     if policy_base:
         return _load_base_policy_config(
             current, policy_base, explicit_config, operator_synced_cfg
         )
-    layers, sync_config = _find_config_layers(current)
+    layers_with_data, sync_config = _find_config_layers_with_data(current)
     if explicit_config is not None:
-        layers = [explicit_config]
+        layers_with_data = [(explicit_config, None)]
 
-    final_cfg = copy.deepcopy(DEFAULTS)
+    final_cfg = _clone_config_data(DEFAULTS)
     synced_cfg = _load_synced_config(sync_config) if sync_config else {}
     if operator_synced_cfg is not None:
         synced_cfg = operator_synced_cfg
@@ -325,15 +410,53 @@ def load_config(start_path, config_file=None) -> dict:
     if synced_cfg:
         final_cfg = _merge_user_config(final_cfg, synced_cfg)
 
-    if not layers:
+    if not layers_with_data:
         return _finalize_loaded_config(final_cfg, synced_cfg)
 
     final_cfg = _merge_config_file_layers(
-        final_cfg, layers, explicit=explicit_config is not None
+        final_cfg, layers_with_data, explicit=explicit_config is not None
     )
     return _finalize_loaded_config(
         _restore_synced_policy_precedence(final_cfg, synced_cfg), synced_cfg
     )
+
+
+def load_config(start_path, config_file=None) -> dict:
+    current = Path(start_path).resolve()
+    if current.is_file():
+        current = current.parent
+
+    explicit_config = resolve_config_file_path(config_file)
+    policy_base = os.environ.get(POLICY_BASE_ENV_VAR)
+    if policy_base:
+        return _load_config_uncached(current, explicit_config, policy_base)
+
+    from skylos.analysis.ast_cache import in_python_ast_cache_session, run_memo
+
+    if in_python_ast_cache_session():
+        synced_policy_env = str(os.environ.get(SYNCED_POLICY_ENV_VAR) or "").strip()
+        memo_key = (
+            "load_config",
+            str(current),
+            str(explicit_config) if explicit_config is not None else "",
+            synced_policy_env,
+        )
+
+        def compute():
+            watched = _collect_watched_config_paths(
+                current, explicit_config, synced_policy_env
+            )
+            loaded = _load_config_uncached(current, explicit_config, None)
+            return watched, loaded
+
+        _watched, loaded = run_memo(
+            memo_key,
+            compute,
+            is_current=lambda cached: _config_watch_is_current(cached[0]),
+        )
+        return _clone_loaded_config(loaded)
+
+    return _load_config_uncached(current, explicit_config, None)
 
 
 def _finalize_loaded_config(
@@ -425,21 +548,60 @@ def _restore_synced_policy_precedence(final_cfg: dict, synced_cfg: dict) -> dict
     if not protected:
         return final_cfg
 
-    cloud_cfg = _merge_user_config(copy.deepcopy(DEFAULTS), synced_cfg)
-    restored = copy.deepcopy(final_cfg)
+    cloud_cfg = _merge_user_config(_clone_config_data(DEFAULTS), synced_cfg)
+    restored = _clone_config_data(final_cfg)
     for key in protected:
-        restored[key] = copy.deepcopy(cloud_cfg.get(key, DEFAULTS.get(key)))
+        restored[key] = _clone_config_data(cloud_cfg.get(key, DEFAULTS.get(key)))
     if synced_security_policy:
         restored["ignore"] = [
             rule_id for rule_id in restored.get("ignore", []) if rule_id != "SKY-SC001"
         ]
+        restored["overrides"] = _strip_override_ignored_rules(
+            restored.get("overrides"), {"SKY-SC001"}
+        )
     if synced_license_policy:
         restored["ignore"] = [
             rule_id
             for rule_id in restored.get("ignore", [])
             if str(rule_id).upper() != "SKY-SCA-LIC001"
         ]
+        restored["overrides"] = _strip_override_ignored_rules(
+            restored.get("overrides"), {"SKY-SCA-LIC001"}
+        )
+    if "ignore" in synced_cfg and not synced_security_policy:
+        restored["overrides"] = copy.deepcopy(
+            cloud_cfg.get("overrides", DEFAULTS["overrides"])
+        )
     return _sanitize_config(restored)
+
+
+def _clean_override_rules(rules: dict, blocked_rules: set[str]) -> dict | None:
+    updated = copy.deepcopy(rules)
+    raw_ignore = updated.get("ignore")
+    if isinstance(raw_ignore, list):
+        remaining = [
+            rule_id
+            for rule_id in raw_ignore
+            if str(rule_id).strip().upper() not in blocked_rules
+        ]
+        if remaining:
+            updated["ignore"] = remaining
+        else:
+            updated.pop("ignore", None)
+    return updated if (updated.get("whitelist") or updated.get("ignore")) else None
+
+
+def _strip_override_ignored_rules(overrides, blocked_rules: set[str]) -> dict:
+    if not isinstance(overrides, dict):
+        return {}
+    cleaned = {}
+    for path_pattern, rules in overrides.items():
+        if not isinstance(rules, dict):
+            continue
+        updated = _clean_override_rules(rules, blocked_rules)
+        if updated is not None:
+            cleaned[path_pattern] = updated
+    return cleaned
 
 
 def _has_synced_security_policy(synced_cfg: dict) -> bool:
@@ -466,6 +628,19 @@ def _find_config_paths(start_dir: Path) -> tuple[Path | None, Path | None]:
     return (layers[0] if layers else None), sync_config
 
 
+def _find_config_layers_with_data(
+    start_dir: Path,
+) -> tuple[list[tuple[Path, dict | None]], Path | None]:
+    layers = []
+    sync_config = None
+    for source, parsed_data in _discover_config_entries(start_dir):
+        if source["kind"] == "synced":
+            sync_config = source["path"]
+        elif source["used"]:
+            layers.append((source["path"], parsed_data))
+    return layers, sync_config
+
+
 def _find_config_layers(start_dir: Path) -> tuple[list[Path], Path | None]:
     """Config files from the nearest folder up to the repository root.
 
@@ -485,6 +660,72 @@ def _find_config_layers(start_dir: Path) -> tuple[list[Path], Path | None]:
     return layers, sync_config
 
 
+def _classify_dir_candidate(
+    candidate: Path, name: str, stopped: bool, chosen: dict | None
+) -> tuple[dict, dict | None] | None:
+    entry = {"path": candidate, "kind": name, "used": False}
+    if stopped:
+        entry["reason"] = "above a config file that sets root = true"
+        return entry, None
+    if chosen is not None:
+        entry["reason"] = f"{chosen['kind']} in the same folder takes precedence"
+        return entry, None
+    state, parsed_data = _inspect_discovered_config(candidate)
+    if state == "none":
+        return None
+    if state == "config":
+        entry["used"] = True
+        return entry, parsed_data
+    entry["reason"] = state
+    return entry, None
+
+
+def _discover_dir_config_entries(
+    current: Path, stopped: bool
+) -> tuple[list[tuple[dict, dict | None]], bool]:
+    dir_entries: list[tuple[dict, dict | None]] = []
+    chosen = None
+    chosen_data = None
+    for name in CONFIG_FILE_NAMES:
+        candidate = current / name
+        if not candidate.exists() and not candidate.is_symlink():
+            continue
+        classified = _classify_dir_candidate(candidate, name, stopped, chosen)
+        if classified is None:
+            continue
+        entry, parsed_data = classified
+        if entry["used"]:
+            chosen = entry
+            chosen_data = parsed_data
+        dir_entries.append((entry, parsed_data))
+    hit_root = chosen is not None and _sets_inheritance_root_from_data(
+        chosen["path"], chosen_data
+    )
+    return dir_entries, stopped or hit_root
+
+
+def _discover_config_entries(start_dir) -> list[tuple[dict, dict | None]]:
+    current = Path(start_dir).resolve()
+    if current.is_file():
+        current = current.parent
+    entries: list[tuple[dict, dict | None]] = []
+    synced_seen = False
+    stopped = False
+    while True:
+        sync_path = current / ".skylos" / "config.yaml"
+        if not synced_seen and sync_path.exists():
+            synced_seen = True
+            entries.append(
+                ({"path": sync_path, "kind": "synced", "used": True}, None)
+            )
+        dir_entries, stopped = _discover_dir_config_entries(current, stopped)
+        entries.extend(dir_entries)
+        if (current / ".git").exists() or current.parent == current:
+            break
+        current = current.parent
+    return entries
+
+
 def describe_config_sources(start_dir) -> list[dict]:
     """Every config file discovery looks at, nearest first, and whether it is used.
 
@@ -492,63 +733,40 @@ def describe_config_sources(start_dir) -> list[dict]:
     and ``reason`` when a file is present but not used. ``skylos doctor``
     prints this as the effective-config receipt.
     """
-    current = Path(start_dir).resolve()
-    if current.is_file():
-        current = current.parent
-    sources: list[dict] = []
-    synced_seen = False
-    stopped = False
-    while True:
-        sync_path = current / ".skylos" / "config.yaml"
-        if not synced_seen and sync_path.exists():
-            synced_seen = True
-            sources.append({"path": sync_path, "kind": "synced", "used": True})
+    return [entry for entry, _parsed_data in _discover_config_entries(start_dir)]
 
-        chosen = None
-        for name in CONFIG_FILE_NAMES:
-            candidate = current / name
-            if not candidate.exists() and not candidate.is_symlink():
-                continue
-            entry = {"path": candidate, "kind": name, "used": False}
-            if stopped:
-                entry["reason"] = "above a config file that sets root = true"
-            elif chosen is not None:
-                entry["reason"] = (
-                    f"{chosen['kind']} in the same folder takes precedence"
-                )
-            else:
-                state = _discovered_config_state(candidate)
-                if state == "config":
-                    entry["used"] = True
-                    chosen = entry
-                elif state == "none":
-                    continue  # a pyproject.toml without [tool.skylos]
-                else:
-                    entry["reason"] = state
-            sources.append(entry)
-        if chosen is not None and _sets_inheritance_root(chosen["path"]):
-            stopped = True
 
-        if (current / ".git").exists() or current.parent == current:
-            break
-        current = current.parent
-    return sources
+def _inspect_discovered_config(path: Path) -> tuple[str, dict | None]:
+    """Return ``(state, parsed_toml_data)`` reading ``path`` at most once."""
+    if not _is_safe_config_file(path, path.name):
+        return "not a regular file (symlinks are not followed)", None
+    try:
+        data = _load_toml_data(path)
+    except Exception:
+        return "could not be parsed as TOML", None
+    if path.name == "pyproject.toml":
+        tool_cfg = data.get("tool")
+        if not isinstance(tool_cfg, dict) or "skylos" not in tool_cfg:
+            return "none", None
+    return "config", data
 
 
 def _discovered_config_state(path: Path) -> str:
     """ "config", "none" (a pyproject.toml without Skylos settings), or why
     the file is not read."""
-    if not _is_safe_config_file(path, path.name):
-        return "not a regular file (symlinks are not followed)"
+    return _inspect_discovered_config(path)[0]
+
+
+def _sets_inheritance_root_from_data(path: Path, data: dict | None) -> bool:
+    if data is None:
+        return _sets_inheritance_root(path)
     try:
-        data = _load_toml_data(path)
+        user_cfg = _select_skylos_toml_config(
+            data, explicit=False, file_name=path.name
+        )
     except Exception:
-        return "could not be parsed as TOML"
-    if path.name == "pyproject.toml":
-        tool_cfg = data.get("tool")
-        if not isinstance(tool_cfg, dict) or "skylos" not in tool_cfg:
-            return "none"
-    return "config"
+        return False
+    return user_cfg.get(INHERITANCE_ROOT_SETTING) is True
 
 
 def _sets_inheritance_root(path: Path) -> bool:
@@ -616,6 +834,19 @@ def _select_skylos_toml_config(
     return {}
 
 
+def _toml_user_config_from_data(
+    data: dict, *, explicit: bool, file_name: str
+) -> dict:
+    skylos_cfg = _select_skylos_toml_config(
+        data, explicit=explicit, file_name=file_name
+    )
+    user_cfg = dict(skylos_cfg or {})
+    gate_cfg = skylos_cfg.get("gate", {})
+    if gate_cfg:
+        user_cfg["gate"] = gate_cfg
+    return user_cfg
+
+
 def _load_toml_user_config(root_config: Path, *, explicit: bool = False) -> dict:
     if not explicit and not (
         root_config.name in CONFIG_FILE_NAMES
@@ -624,14 +855,9 @@ def _load_toml_user_config(root_config: Path, *, explicit: bool = False) -> dict
         return {}
 
     data = _load_toml_data(root_config)
-    skylos_cfg = _select_skylos_toml_config(
+    return _toml_user_config_from_data(
         data, explicit=explicit, file_name=root_config.name
     )
-    user_cfg = dict(skylos_cfg or {})
-    gate_cfg = skylos_cfg.get("gate", {})
-    if gate_cfg:
-        user_cfg["gate"] = gate_cfg
-    return user_cfg
 
 
 def _load_synced_config(sync_config: Path) -> dict:
@@ -713,14 +939,14 @@ def _merge_user_config(base_cfg: dict, user_cfg: dict | None) -> dict:
     if not isinstance(user_cfg, dict):
         return _sanitize_config(base_cfg)
 
-    final_cfg = copy.deepcopy(base_cfg)
+    final_cfg = _clone_config_data(base_cfg)
 
     for key, value in user_cfg.items():
         if key == "whitelist":
             continue
         if key == "masking":
             if isinstance(value, dict):
-                merged_masking = copy.deepcopy(DEFAULTS["masking"])
+                merged_masking = _clone_config_data(DEFAULTS["masking"])
                 current_masking = final_cfg.get("masking")
                 if isinstance(current_masking, dict):
                     merged_masking.update(current_masking)
@@ -768,9 +994,9 @@ def _merge_user_config(base_cfg: dict, user_cfg: dict | None) -> dict:
 
 def _sanitize_config(cfg: dict) -> dict:
     if isinstance(cfg, dict):
-        safe = copy.deepcopy(cfg)
+        safe = _clone_config_data(cfg)
     else:
-        safe = copy.deepcopy(DEFAULTS)
+        safe = _clone_config_data(DEFAULTS)
 
     for key, minimum in _INT_CONFIG_KEYS.items():
         safe[key] = _safe_int(safe.get(key), DEFAULTS[key], minimum=minimum)
@@ -832,17 +1058,17 @@ def _safe_bool(value, default):
 
 def _safe_string_list(value, default):
     if not isinstance(value, list):
-        return copy.deepcopy(default)
+        return _clone_config_data(default)
     return [item for item in value if isinstance(item, str)]
 
 
 def _safe_dict(value, default):
-    return copy.deepcopy(value) if isinstance(value, dict) else copy.deepcopy(default)
+    return _clone_config_data(value) if isinstance(value, dict) else _clone_config_data(default)
 
 
 def _safe_string_map(value, default):
     if not isinstance(value, dict):
-        return copy.deepcopy(default)
+        return _clone_config_data(default)
 
     safe = {}
     for key, item in value.items():
@@ -877,6 +1103,24 @@ def _safe_temporary_whitelist(value):
     return safe
 
 
+def _sanitize_override_entry(rules: dict) -> dict:
+    safe_rules = {}
+    whitelist = _safe_string_list(rules.get("whitelist"), [])
+    if whitelist:
+        safe_rules["whitelist"] = whitelist
+    ignore = [
+        item.strip().upper()
+        for item in _safe_string_list(rules.get("ignore"), [])
+        if item.strip()
+    ]
+    if ignore:
+        safe_rules["ignore"] = ignore
+    reason = rules.get("reason")
+    if isinstance(reason, str) and reason.strip() and safe_rules:
+        safe_rules["reason"] = reason.strip()
+    return safe_rules
+
+
 def _safe_overrides(value):
     if not isinstance(value, dict):
         return {}
@@ -885,11 +1129,7 @@ def _safe_overrides(value):
     for path_pattern, rules in value.items():
         if not isinstance(path_pattern, str) or not isinstance(rules, dict):
             continue
-
-        safe_rules = {}
-        whitelist = _safe_string_list(rules.get("whitelist"), [])
-        if whitelist:
-            safe_rules["whitelist"] = whitelist
+        safe_rules = _sanitize_override_entry(rules)
         if safe_rules:
             safe[path_pattern] = safe_rules
     return safe
@@ -897,8 +1137,8 @@ def _safe_overrides(value):
 
 def _safe_dict_list(value, default):
     if not isinstance(value, list):
-        return copy.deepcopy(default)
-    return [copy.deepcopy(item) for item in value if isinstance(item, dict)]
+        return _clone_config_data(default)
+    return [_clone_config_data(item) for item in value if isinstance(item, dict)]
 
 
 def _sanitize_masking_section(value):
@@ -906,7 +1146,7 @@ def _sanitize_masking_section(value):
         raw = value
     else:
         raw = {}
-    safe = copy.deepcopy(DEFAULTS["masking"])
+    safe = _clone_config_data(DEFAULTS["masking"])
     safe["names"] = _safe_string_list(raw.get("names"), safe["names"])
     safe["decorators"] = _safe_string_list(raw.get("decorators"), safe["decorators"])
     safe["bases"] = _safe_string_list(raw.get("bases"), safe["bases"])
@@ -921,7 +1161,7 @@ def _sanitize_templates_section(value):
         raw = value
     else:
         raw = {}
-    safe = copy.deepcopy(DEFAULTS["templates"])
+    safe = _clone_config_data(DEFAULTS["templates"])
     for key in list(safe):
         candidate = raw.get(key)
         if candidate is None or isinstance(candidate, str):
@@ -936,12 +1176,14 @@ def _sanitize_dead_code_section(value):
         raw = {}
     return {
         "entrypoints": _safe_dead_code_entrypoints(raw.get("entrypoints")),
+        "entrypoint_paths": _safe_string_list(raw.get("entrypoint_paths"), []),
+        "entrypoint_modules": _safe_string_list(raw.get("entrypoint_modules"), []),
     }
 
 
 def _sanitize_test_coverage_section(value):
     raw = value if isinstance(value, dict) else {}
-    safe = copy.deepcopy(DEFAULTS["test_coverage"])
+    safe = _clone_config_data(DEFAULTS["test_coverage"])
     safe["reports"] = _safe_string_list(raw.get("reports"), safe["reports"])
     safe["exclude"] = _safe_string_list(raw.get("exclude"), safe["exclude"])
     safe["refactor_aware"] = _safe_bool(
@@ -955,7 +1197,7 @@ def _sanitize_test_coverage_section(value):
 
 def _sanitize_duplication_section(value):
     raw = value if isinstance(value, dict) else {}
-    safe = copy.deepcopy(DEFAULTS["duplication"])
+    safe = _clone_config_data(DEFAULTS["duplication"])
     safe["enabled"] = _safe_bool(raw.get("enabled"), safe["enabled"])
     safe["min_lines"] = _safe_int(raw.get("min_lines"), safe["min_lines"], minimum=1)
     safe["min_tokens"] = _safe_int(raw.get("min_tokens"), safe["min_tokens"], minimum=1)
@@ -1058,7 +1300,7 @@ def _sanitize_contribution_section(value):
     else:
         raw = {}
 
-    safe = copy.deepcopy(DEFAULTS["contribution"])
+    safe = _clone_config_data(DEFAULTS["contribution"])
     safe["collect_local_signals"] = _safe_bool(
         raw.get("collect_local_signals"),
         safe["collect_local_signals"],
@@ -1080,7 +1322,7 @@ def _sanitize_vibe_section(value):
         raw = value
     else:
         raw = {}
-    safe = copy.deepcopy(DEFAULTS["vibe"])
+    safe = _clone_config_data(DEFAULTS["vibe"])
     for key in list(safe):
         safe[key] = _safe_string_list(raw.get(key), safe[key])
     return safe
@@ -1091,7 +1333,7 @@ def _sanitize_architecture_section(value):
         raw = value
     else:
         raw = {}
-    safe = copy.deepcopy(DEFAULTS["architecture"])
+    safe = _clone_config_data(DEFAULTS["architecture"])
     for key in ("strict", "enforce_iad", "strict_iad", "check_package_cycles"):
         if key in raw:
             safe[key] = _safe_bool(raw.get(key), safe.get(key, False))
@@ -1141,40 +1383,147 @@ def temporary_whitelist_state(config, today=None) -> str:
     return "active"
 
 
-def is_whitelisted(name, filepath, cfg) -> tuple[bool, str | None, int]:
+def _path_candidates_for_match(filepath, project_root=None) -> list[str]:
+    if not filepath:
+        return []
+    raw = str(filepath).replace("\\", "/")
+    candidates = [raw]
+    if project_root:
+        try:
+            rel = (
+                Path(filepath)
+                .resolve()
+                .relative_to(Path(project_root).resolve())
+                .as_posix()
+            )
+            if rel and rel not in candidates:
+                candidates.append(rel)
+        except (OSError, ValueError):
+            pass
+    return candidates
+
+
+def _expanded_path_patterns(path_pattern: str) -> list[str]:
+    normalized = path_pattern.replace("\\", "/").lstrip("./")
+    if not normalized:
+        return []
+    variants = [normalized]
+    if "/**/" in normalized:
+        variants.append(normalized.replace("/**/", "/"))
+    if normalized.startswith("**/"):
+        variants.append(normalized[3:])
+    if normalized.endswith("/**"):
+        prefix = normalized[:-3]
+        if prefix:
+            variants.append(f"{prefix}/*")
+    expanded = []
+    for variant in variants:
+        for candidate in (variant, f"*{variant}", f"*/{variant}"):
+            if candidate not in expanded:
+                expanded.append(candidate)
+    return expanded
+
+
+def matches_path_pattern(filepath, path_pattern: str, project_root=None) -> bool:
+    if not filepath or not isinstance(path_pattern, str) or not path_pattern.strip():
+        return False
+    candidates = _path_candidates_for_match(filepath, project_root=project_root)
+    patterns = _expanded_path_patterns(path_pattern)
+    for candidate in candidates:
+        for pattern in patterns:
+            if fnmatch.fnmatch(candidate, pattern):
+                return True
+    return False
+
+
+def _format_override_reason(
+    prefix: str, path_pattern: str, rules: dict
+) -> str:
+    reason = rules.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        return f"{prefix} ({path_pattern}): {reason.strip()}"
+    return f"{prefix}: {path_pattern}"
+
+
+def path_override_ignore_reason(
+    filepath, rule_id: str | None, cfg: dict | None, project_root=None
+) -> str | None:
+    target_rule = str(rule_id).strip().upper() if rule_id else ""
+    overrides = cfg.get("overrides") if isinstance(cfg, dict) else None
+    if not filepath or not target_rule or not isinstance(overrides, dict):
+        return None
+    for path_pattern, rules in overrides.items():
+        if (
+            isinstance(rules, dict)
+            and target_rule in (rules.get("ignore") or ())
+            and matches_path_pattern(filepath, path_pattern, project_root=project_root)
+        ):
+            return _format_override_reason("per-path override", path_pattern, rules)
+    return None
+
+
+def _whitelist_name_candidates(name: str, full_name: str | None = None) -> list[str]:
+    candidates = []
+    for value in (name, full_name):
+        if isinstance(value, str) and value and value not in candidates:
+            candidates.append(value)
+    if isinstance(full_name, str) and "." in full_name:
+        parts = full_name.split(".")
+        if len(parts) >= 2:
+            short_qualified = ".".join(parts[-2:])
+            if short_qualified not in candidates:
+                candidates.append(short_qualified)
+    return candidates
+
+
+def _matches_any_candidate(candidates: list[str], pattern: str) -> bool:
+    return any(fnmatch.fnmatch(cand, pattern) for cand in candidates)
+
+
+def _match_override_whitelist(
+    candidates: list[str], filepath, cfg: dict, project_root=None
+) -> str | None:
+    if not filepath:
+        return None
+    for path_pattern, rules in cfg.get("overrides", {}).items():
+        if not matches_path_pattern(filepath, path_pattern, project_root=project_root):
+            continue
+        if any(
+            _matches_any_candidate(candidates, pattern)
+            for pattern in rules.get("whitelist", [])
+        ):
+            return _format_override_reason("per-file", path_pattern, rules)
+    return None
+
+
+def _match_global_whitelist(candidates: list[str], cfg: dict) -> str | None:
     for pattern, config in cfg.get("whitelist_temporary", {}).items():
-        if fnmatch.fnmatch(name, pattern):
-            expires = config.get("expires")
+        if _matches_any_candidate(candidates, pattern) and (
+            temporary_whitelist_state(config) == "active"
+        ):
             reason = config.get("reason", "temporary whitelist")
-
-            if temporary_whitelist_state(config) != "active":
-                continue
-
-            return True, f"{reason} (expires: {expires})", 0
-
+            return f"{reason} (expires: {config.get('expires')})"
     for pattern, reason in cfg.get("whitelist_documented", {}).items():
-        if fnmatch.fnmatch(name, pattern):
-            return True, reason, 0
-
+        if _matches_any_candidate(candidates, pattern):
+            return reason
     for pattern in cfg.get("whitelist", []):
-        if fnmatch.fnmatch(name, pattern):
-            return True, f"matches '{pattern}'", 0
+        if _matches_any_candidate(candidates, pattern):
+            return f"matches '{pattern}'"
+    return None
 
-    if filepath:
-        filepath_str = str(filepath).replace("\\", "/")
-        for path_pattern, rules in cfg.get("overrides", {}).items():
-            path_pattern = path_pattern.replace("\\", "/")
-            if fnmatch.fnmatch(filepath_str, f"*{path_pattern}") or fnmatch.fnmatch(
-                filepath_str, path_pattern
-            ):
-                for pattern in rules.get("whitelist", []):
-                    if fnmatch.fnmatch(name, pattern):
-                        return True, f"per-file: {path_pattern}", 0
 
+def is_whitelisted(
+    name, filepath, cfg, *, full_name=None, project_root=None
+) -> tuple[bool, str | None, int]:
+    candidates = _whitelist_name_candidates(name, full_name)
+    reason = _match_global_whitelist(candidates, cfg) or _match_override_whitelist(
+        candidates, filepath, cfg, project_root=project_root
+    )
+    if reason is not None:
+        return True, reason, 0
     for pattern in cfg.get("lower_confidence", []):
-        if fnmatch.fnmatch(name, pattern):
+        if _matches_any_candidate(candidates, pattern):
             return False, f"lower_confidence '{pattern}'", 30
-
     return False, None, 0
 
 

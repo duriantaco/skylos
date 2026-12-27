@@ -1,0 +1,6 @@
+services:
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.jobs
+    command: ["-A", "clock:app", "worker"]

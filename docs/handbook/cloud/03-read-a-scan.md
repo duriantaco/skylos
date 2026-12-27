@@ -39,6 +39,56 @@ overall and new-code percentages, refactor-exemption counts, uncovered lines,
 and duplicated blocks. Every plan can view it; enforcing coverage and
 duplication thresholds requires the Workspace plan.
 
+## The pull request evaluation deck
+
+On pull request scans (and feature-branch scans uploaded with `skylos cloud`),
+the **Change evaluation** deck sits directly below the quality gate result.
+It puts all eight pull request signals on one screen without repeating the
+header.
+
+When any gate fails, a **Fix first** shortcut at the top of the deck jumps
+straight to the highest-priority blocker. Each card also has a **?** button
+that explains what it checks in plain English.
+
+### Merge Gates
+
+| Gate | What it checks |
+|:--|:--|
+| **Security** | New vulnerabilities, exposed secrets, vulnerable dependencies and removed auth or security controls (`SKY-L021`). |
+| **Test Integrity** | Runs your tests, reruns failing tests on the base branch to separate agent-introduced regressions from pre-existing failures (`SKY-A113`), and catches deleted, skipped or weakened tests (`SKY-A110`, `SKY-A111`) and test-runner shortcuts (`SKY-A115`, `SKY-A116`, `SKY-A117`). |
+| **Code Quality** | New quality issues, AI-code defects, type errors, unknown imports and breaking callers. |
+| **Audit Trail** | Trusted CI upload identity, untouched Skylos and CI guardrails (`SKY-A114`, `SKY-A122`), agent attribution and required human approvals. |
+
+### Change Telemetry
+
+| Signal | What it measures |
+|:--|:--|
+| **Verification Coverage** | How much of the change Skylos actually parsed, executed and verified (higher is better). Capped at 65% without a test run and 70% when any check finished incomplete. |
+| **Change Impact** | How strongly the pull request shifts behavior: breaking signatures, removed validation guards, untouched callers and breaking database migrations (lower is calmer). |
+| **Merge Risk** | Combined blast radius from removed auth, weakened tests, protected paths, breaking migrations, critical findings and diff size (lower is safer). |
+| **AI Slop** | Unused or orphaned code (`SKY-A135`), bare `# noqa` or `@ts-ignore` suppressions (`SKY-A118`), duplicated blocks and silenced checks (`Low`, `Med`, `High`). |
+
+### Commit Flight Recorder and partial scans
+
+When a pull request has multiple commits scanned, the **Commit Flight Recorder**
+strip lets you hover or click any earlier run (`Run 1`, `Run 2`, ..., `Latest`)
+to scrub every gate ribbon and sparkline in lockstep and see what changed
+since the previous commit.
+
+Signals that did not run on a scan are never shown as empty dashed cards.
+Instead, only populated cards render, and any missing signals fold into one
+line at the bottom telling you how to enable them:
+
+- **Automatic on every pull request:** install the Skylos GitHub App workflow
+  (see **Route 2: scan in CI on GitHub**). All eight signals populate on every
+  push with no extra flags.
+- **From your laptop on a branch:** run `skylos cloud`. When `[tool.skylos.done]`
+  is committed, it runs `skylos done`, collects the static PR summaries and
+  uploads everything in one command.
+
+Default-branch (`main`) scans stay focused on the Overview's **Can we ship?**,
+**Quality gate** and **Gate history** cards without PR-only panels.
+
 ## The issue list
 
 Below the result, **All issues** lists what the scan found, grouped by

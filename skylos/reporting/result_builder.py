@@ -5,7 +5,7 @@ import traceback
 from pathlib import Path
 
 from skylos.analysis.penalties import DEAD_CODE_RULE_BY_TYPE
-from skylos.config import load_config
+from skylos.config import load_config, path_override_ignore_reason
 from skylos.core.evidence_contract import attach_evidence_contract
 from skylos.core.review_context import review_config_hash_for_category
 from skylos.reporting.architecture_result import attach_circular_and_architecture
@@ -196,11 +196,17 @@ def build_analysis_result(
     _attach_empty_files(result, empty_files)
     _enrich_danger(result, enable_danger)
     _bucket_unused_definitions(result, unused)
+    _attach_entrypoint_hints(analyzer, result["unused_variables"])
     result["unused_variables"].extend(getattr(analyzer, "_enum_member_findings", ()))
     result["unused_variables"].extend(
         getattr(analyzer, "_namespace_member_findings", ())
     )
     _attach_unused_ts_exports(result, unused_ts_exports, project_cfg)
+    _apply_path_override_ignores(
+        result,
+        project_cfg,
+        getattr(analyzer, "_project_root", None),
+    )
     fold_findings_into_unused_files(result)
     if enable_dead_code:
         hidden_parameters = _hidden_parameter_count(
@@ -620,6 +626,18 @@ def _bucket_unused_definitions(result, unused):
             result[bucket].append(item)
 
 
+def _attach_entrypoint_hints(analyzer, variables):
+    """Add guidance only after reachability and confidence have been decided."""
+    report = getattr(analyzer, "_dead_code_liveness_report", None)
+    hints = getattr(report, "entrypoint_hints", None)
+    if not hints:
+        return
+    for item in variables:
+        key = (item.get("file"), item.get("line"), item.get("full_name"))
+        if key in hints:
+            item["entrypoint_hint"] = hints[key]
+
+
 def _attach_unused_ts_exports(result, unused_ts_exports, project_cfg):
     ignored = set((project_cfg or {}).get("ignore") or ())
     if unused_ts_exports and ignored:
@@ -630,6 +648,86 @@ def _attach_unused_ts_exports(result, unused_ts_exports, project_cfg):
         return
     result.setdefault("unused_exports", []).extend(unused_ts_exports)
     result["analysis_summary"]["unused_exports_count"] = len(unused_ts_exports)
+
+
+_OVERRIDE_SECTION_COUNT_KEYS = {
+    "danger": "danger_count",
+    "reliability": "reliability_count",
+    "quality": "quality_count",
+    "ai_defects": "ai_defects_count",
+    "secrets": "secrets_count",
+    "custom_rules": "custom_rules_count",
+    "unused_files": "unused_files_count",
+    "unused_exports": "unused_exports_count",
+}
+_OVERRIDE_TARGET_SECTIONS = (
+    "danger",
+    "reliability",
+    "quality",
+    "ai_defects",
+    "secrets",
+    "custom_rules",
+    "unused_functions",
+    "unused_imports",
+    "unused_variables",
+    "unused_classes",
+    "unused_parameters",
+    "unused_files",
+    "unused_exports",
+)
+
+
+def _finding_rule_id_for_override(item: dict, section: str) -> str | None:
+    rule_id = item.get("rule_id") or item.get("id")
+    if isinstance(rule_id, str) and rule_id.strip():
+        return rule_id.strip().upper()
+    if section == "unused_files":
+        return "SKY-E002"
+    if section == "unused_exports":
+        return "SKY-U000"
+    item_type = item.get("type")
+    if isinstance(item_type, str):
+        return DEAD_CODE_RULE_BY_TYPE.get(item_type)
+    return None
+
+
+def _apply_path_override_ignores(result, project_cfg, project_root) -> None:
+    if not isinstance(project_cfg, dict) or not project_cfg.get("overrides"):
+        return
+    suppressed = result.setdefault("suppressed", [])
+    summary = result.get("analysis_summary")
+    for section in _OVERRIDE_TARGET_SECTIONS:
+        rows = result.get(section)
+        if not isinstance(rows, list) or not rows:
+            continue
+        kept = []
+        changed = False
+        for item in rows:
+            if not isinstance(item, dict):
+                kept.append(item)
+                continue
+            item_file = item.get("file") or item.get("file_path")
+            rule_id = _finding_rule_id_for_override(item, section)
+            reason = path_override_ignore_reason(
+                item_file, rule_id, project_cfg, project_root=project_root
+            )
+            if reason is not None:
+                suppressed.append(
+                    {
+                        **item,
+                        "category": section,
+                        "reason": reason,
+                        "suppression_code": "path_override",
+                    }
+                )
+                changed = True
+            else:
+                kept.append(item)
+        if changed:
+            result[section] = kept
+            count_key = _OVERRIDE_SECTION_COUNT_KEYS.get(section)
+            if count_key and isinstance(summary, dict) and count_key in summary:
+                summary[count_key] = len(kept)
 
 
 # Findings about the contents of a file: once the whole file is reported

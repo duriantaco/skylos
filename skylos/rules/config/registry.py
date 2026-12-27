@@ -11,6 +11,7 @@ from skylos.rules.config.agent_publish import scan_agent_publish
 from skylos.rules.config.cicd.github_actions import (
     scan_github_actions,
     scan_github_actions_file,
+    workflow_yaml_session,
 )
 from skylos.rules.config.cicd.gitlab_ci import scan_gitlab_ci, scan_gitlab_ci_file
 from skylos.rules.config.container.dockerfile import scan_dockerfiles
@@ -92,9 +93,11 @@ def _repository_ci_findings(
     ignore: set[str] | None,
     analysis_errors: list[dict[str, Any]] | None = None,
     scan_paths: list[str] | tuple[str, ...] | None = None,
+    repository: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Active worktree CI contracts also apply to a source-directory scan."""
-    repository = _subfolder_repository(root, scan_paths)
+    if repository is None:
+        repository = _subfolder_repository(root, scan_paths)
     if repository is None:
         return []
     scope = Path(root).resolve()
@@ -171,32 +174,35 @@ def scan_config_files(
             configuration_coverage=configuration_coverage,
         )
     )
-    findings.extend(
-        scan_github_actions(
-            root,
-            changed_files=changed_files,
-            ignore=ignore,
-            analysis_errors=analysis_errors,
+    subfolder_repo = _subfolder_repository(root, scan_paths)
+    with workflow_yaml_session():
+        findings.extend(
+            scan_github_actions(
+                root,
+                changed_files=changed_files,
+                ignore=ignore,
+                analysis_errors=analysis_errors,
+            )
         )
-    )
-    findings.extend(scan_gitlab_ci(root, changed_files=changed_files, ignore=ignore))
-    findings.extend(
-        scan_agent_publish(
-            root,
-            changed_files=changed_files,
-            ignore=ignore,
-            repository=_subfolder_repository(root, scan_paths),
+        findings.extend(scan_gitlab_ci(root, changed_files=changed_files, ignore=ignore))
+        findings.extend(
+            scan_agent_publish(
+                root,
+                changed_files=changed_files,
+                ignore=ignore,
+                repository=subfolder_repo,
+            )
         )
-    )
-    findings.extend(
-        _repository_ci_findings(
-            root,
-            changed_files=changed_files,
-            ignore=ignore,
-            analysis_errors=analysis_errors,
-            scan_paths=scan_paths,
+        findings.extend(
+            _repository_ci_findings(
+                root,
+                changed_files=changed_files,
+                ignore=ignore,
+                analysis_errors=analysis_errors,
+                scan_paths=scan_paths,
+                repository=subfolder_repo,
+            )
         )
-    )
     findings.extend(scan_dockerfiles(root, changed_files=changed_files, ignore=ignore))
     findings.extend(
         scan_docker_compose(root, changed_files=changed_files, ignore=ignore)

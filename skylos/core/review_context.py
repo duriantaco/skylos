@@ -52,6 +52,7 @@ _CONFIG_PROJECTIONS: dict[str, tuple[str, ...]] = {
         "exclude",
         "ignore",
         "masking",
+        "overrides",
         "security_contracts",
         "vibe",
     ),
@@ -60,6 +61,7 @@ _CONFIG_PROJECTIONS: dict[str, tuple[str, ...]] = {
         "exclude",
         "ignore",
         "masking",
+        "overrides",
         "security_contracts",
         "vibe",
     ),
@@ -79,13 +81,14 @@ _CONFIG_PROJECTIONS: dict[str, tuple[str, ...]] = {
         "max_lines",
         "nesting",
         "nudges",
+        "overrides",
         "vibe",
     ),
     # Custom rule bodies carry their own content-derived rule revision.  The
     # effective custom-rules bundle is bound separately in analyzer options.
-    "custom": ("exclude", "ignore", "masking"),
-    # Secret and dependency analyzers do not currently read project config.
-    "secret": (),
+    "custom": ("exclude", "ignore", "masking", "overrides"),
+    # Secret findings only consult path overrides when configured.
+    "secret": ("overrides",),
     "dependency": (),
 }
 _MAX_CONTEXT_BYTES = 128_000

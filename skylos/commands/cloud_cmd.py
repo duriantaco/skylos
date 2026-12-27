@@ -17,10 +17,15 @@ Scan PATH (default .) with every check, show the findings, upload them to
 Skylos Cloud, then show the quality gate for this branch and one link to it.
 
   Checks: every check (-a), unless you name some, e.g. --danger --secrets.
+          On a branch with commits ahead of main, skylos cloud also runs
+          skylos done (when [tool.skylos.done] is committed) and attaches
+          static PR evaluation summaries (change map, risk review, and
+          behavior impact) automatically so all 8 PR cards populate in Cloud.
   Sends:  findings with file paths and code snippets of up to 7 lines (none
           for secrets), the branch, the commit, the git author email of each
-          flagged line, and a map of your functions and classes (names,
-          files, lines, sizes, which calls which). Not your repository.
+          flagged line, bounded PR evaluation summaries (no source code), and
+          a map of your functions and classes (names, files, lines, sizes,
+          which calls which). Not your repository.
   Login:  opens your browser the first time to pick this repo's project;
           your sign-in is saved. No token to find or copy for local scans.
   Reports: saved developer scans are ready to review. Optional CI setup adds

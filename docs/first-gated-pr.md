@@ -434,8 +434,13 @@ before it shows the check. `pull_request_target` runs the workflow from the
 default branch with its token, so no job that reads PR files has an OIDC token,
 a write permission or a secret. `pr-scan` removes every `.skylos` folder from
 the checkout, takes `[tool.skylos]` and other Skylos settings from the PR's base
-commit and the Cloud policy from `pr-policy`, and keeps findings that the PR
-hides with inline ignore comments (except dead code). With uploads on
+commit and the Cloud policy from `pr-policy`, attaches static PR evaluation
+summaries (change map, risk review, risk passport and behavior impact), and
+keeps findings that the PR hides with inline ignore comments (except dead code).
+Paired with the `done` job, every PR push automatically populates all eight
+cards in Skylos Cloud's **Change evaluation** deck (Security, Test Integrity,
+Code Quality, Audit Trail, Verification Coverage, Change Impact, Merge Risk
+and AI Slop) and its **Commit Flight Recorder**. With uploads on
 (`--upload`, or the default when this machine is logged in to Skylos Cloud),
 `cicd init` writes them only when the output is
 `.github/workflows/skylos.yml`.

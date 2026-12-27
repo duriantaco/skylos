@@ -42,13 +42,25 @@ _TERRAFORM_FOLDER_RE = re.compile(
 _LOADS_EXPORTS_RE = re.compile(
     r"\b(?:[Hh]andler|bindings|code|entry|entrypoint|functions|main|manifest_version|server)\b"
 )
+_HANDLER_KEY_RE = re.compile(r"\b[Hh]andler\b")
+_MANIFEST_FILENAMES = frozenset(
+    {
+        "action.yaml",
+        "action.yml",
+        "bunfig.toml",
+        "function.json",
+        "netlify.toml",
+    }
+)
 _FILE_ENDS = ("", *_EXTENSIONS, *_HANDLER_EXTENSIONS, *(f"/index{end}" for end in _EXTENSIONS))
 ALL_EXPORTS = "*"
 _MAX_DOCUMENTS = 200
 _MAX_BYTES = 512_000
 
+_YAML_BASE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
-class _PlainLoader(yaml.SafeLoader):
+
+class _PlainLoader(_YAML_BASE_LOADER):
     """Reads ``!Ref name`` and other tags of a tool as the plain value."""
 
 
@@ -77,6 +89,19 @@ def deployed_files(
     return found
 
 
+def _source_may_load_exports(path: Path, source: str, *, has_js_ts: bool) -> bool:
+    if not source:
+        return False
+    if has_js_ts:
+        return bool(_LOADS_EXPORTS_RE.search(source))
+    if _HANDLER_KEY_RE.search(source) or "manifest_version" in source:
+        return True
+    name = path.name.lower()
+    if name in _MANIFEST_FILENAMES or name.startswith("wrangler."):
+        return bool(_LOADS_EXPORTS_RE.search(source))
+    return False
+
+
 def deployed_exports(project: Path, files, exclude_folders=None) -> set[tuple[str, str]]:
     """``(function, file)`` of everything that the settings load by name;
     ``(ALL_EXPORTS, file)`` when the tool reads what the file exports."""
@@ -88,6 +113,7 @@ def deployed_exports(project: Path, files, exclude_folders=None) -> set[tuple[st
     found: set[tuple[str, str]] = set()
     if not sources:
         return found
+    has_js_ts = any(file.endswith(_EXTENSIONS) for file in sources)
     root = os.path.realpath(project)
     paths = set(sources)
     for path in discover_source_files(
@@ -96,7 +122,7 @@ def deployed_exports(project: Path, files, exclude_folders=None) -> set[tuple[st
         source = read_text_no_symlink(
             path, max_bytes=_MAX_BYTES, encoding="utf-8", errors="ignore"
         )
-        if not source or not _LOADS_EXPORTS_RE.search(source):
+        if not _source_may_load_exports(path, source, has_js_ts=has_js_ts):
             continue
         folders = (os.path.dirname(os.path.realpath(path)), root)
         for name, export in _exports_in(path, source):
@@ -199,12 +225,15 @@ def _documents(path: Path, source: str) -> list:
         if path.suffix == ".toml":
             return [tomllib.loads(source)]
         if path.suffix in {".json", ".jsonc"}:
-            from skylos.visitors.languages.typescript.workspace import (
-                _strip_json_comments,
-                _strip_trailing_commas,
-            )
+            try:
+                return [json.loads(source)]
+            except ValueError:
+                from skylos.visitors.languages.typescript.workspace import (
+                    _strip_json_comments,
+                    _strip_trailing_commas,
+                )
 
-            return [json.loads(_strip_trailing_commas(_strip_json_comments(source)))]
+                return [json.loads(_strip_trailing_commas(_strip_json_comments(source)))]
         return _yaml_documents(source)
     except (ValueError, RecursionError, TypeError, yaml.YAMLError):
         return []

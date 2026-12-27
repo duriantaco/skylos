@@ -64,6 +64,7 @@ from skylos.api._code_health_receipts import (
     duplication_upload_receipt,
     test_coverage_upload_receipt,
 )
+from skylos.api._pr_eval_receipts import pr_eval_upload_receipts
 from skylos.api._scan_coverage import (
     architecture_advisory_summary,
     quality_rule_classification,
@@ -1032,6 +1033,7 @@ def _prepare_report_upload(
         cleanup_receipts=_cleanup_receipts_for_upload(base_dir, scan_root),
         test_coverage=test_coverage_upload_receipt(result_json),
         duplication=duplication_upload_receipt(result_json),
+        pr_eval_receipts=pr_eval_upload_receipts(result_json),
     )
     from skylos.api._scan_analysis import scan_analysis_metadata
 
@@ -1378,6 +1380,7 @@ def _build_report_metadata(
     cleanup_receipts=None,
     test_coverage=None,
     duplication=None,
+    pr_eval_receipts=None,
 ) -> dict[str, Any]:
     metadata = {
         "commit_hash": commit_hash,
@@ -1417,6 +1420,10 @@ def _build_report_metadata(
         metadata["test_coverage"] = test_coverage
     if isinstance(duplication, dict):
         metadata["duplication"] = duplication
+    if isinstance(pr_eval_receipts, dict):
+        for key, value in pr_eval_receipts.items():
+            if isinstance(value, dict):
+                metadata[key] = value
     if isinstance(cleanup_receipts, list) and cleanup_receipts:
         from skylos.cleanup_receipts import cleanup_receipt_batch
 

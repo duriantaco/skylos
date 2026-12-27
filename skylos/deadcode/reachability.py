@@ -47,6 +47,7 @@ if TYPE_CHECKING:
 _ROOT_MARKERS = {
     "framework_root",
     "package_entrypoint",
+    "configured_entrypoint",
     "test_entrypoint",
     "top_level_execution",
     "coverage_hit",

@@ -31,7 +31,7 @@ skylos .                     # dead code in this folder
 skylos . -a                  # security, secrets, dependencies and quality too
 ```
 
-Free, open source, no account and no LLM needed. Needs Python 3.11 or newer.
+Free, open source, no account, no LLM. Needs Python 3.11 or newer.
 
 ## It checks your coding agent too
 
@@ -44,7 +44,7 @@ We also took 204 merged Python bug fixes and put `pass` in place of one line at 
 ## What it checks
 
 - **Agent mistakes:** imports of functions nobody wrote, packages that do not exist, unfinished stubs
-- **Test tampering:** deleted, skipped or weakened tests, loosened CI and lint settings (`skylos done`)
+- **Test tampering:** deleted or skipped tests, tests left with no asserts, loosened test and CI settings (`skylos done`)
 - **Security:** SQL injection, command injection, path traversal, SSRF, XSS and more
 - **Secrets and dependencies:** hard-coded keys, known CVEs, risky packages
 - **Dead code:** unused functions, classes, imports, files and dependencies
@@ -63,9 +63,9 @@ skylos agent install-hooks         # check Claude Code while it works (--codex, 
 skylos cicd init --no-upload       # add a pull request check to your CI
 ```
 
-`skylos done` runs your tests itself, looks for tampering, and reads its settings from `main`, so a branch cannot loosen its own check. pytest works out of the box. Other test runners need [one line of config](./docs/done-gate.md).
+`skylos done` runs your tests itself, looks for tampering, and reads its settings from `main`, so a branch cannot loosen its own check. pytest works as is. Others need [one line of config](./docs/done-gate.md).
 
-`skylos . -a --gate` exits with 1 when a finding should block. `skylos setup` connects your agent and CI. It edits files in your project, `CLAUDE.md` and `AGENTS.md` too, and adds Skylos to your Codex settings if you use Codex. Run it again after the workflow is merged and it uses your `gh` login to make the checks required on GitHub. `--no-codex` and `--no-ci` skip those parts. More: [agent hooks](./docs/agent-hooks.md), [first gated pull request](./docs/first-gated-pr.md), [CI platforms](./docs/ci-platforms.md), [all commands](./docs/commands.md), [VS Code](./editors/vscode/README.md), [MCP server](https://docs.skylos.dev/mcp-server).
+`skylos . -a --gate` exits with 1 when a finding should block. `skylos setup` connects your agent and CI. It edits files in your project, `CLAUDE.md` and `AGENTS.md` too, and adds Skylos to your Codex settings if you use Codex. Run it again after the workflow is merged and it uses your `gh` login to make the checks required on GitHub. `--no-codex` and `--no-ci` skip those parts. More: [agent hooks](./docs/agent-hooks.md), [first gated pull request](./docs/first-gated-pr.md), [CI platforms](./docs/ci-platforms.md), [configuration](./docs/configuration.md), [all commands](./docs/commands.md), [VS Code](./editors/vscode/README.md), [MCP server](https://docs.skylos.dev/mcp-server).
 
 ## Real projects
 

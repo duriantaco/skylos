@@ -4,10 +4,11 @@ import re
 from typing import Callable
 
 from skylos.core.grep_verify_common import (
-    _ALL_SOURCE_GLOBS,
     _run_grep,
+    detect_language,
     filter_grep_results,
     is_substring_match,
+    source_globs_for_language,
 )
 from skylos.core.grep_verify_language_strategies import (
     _run_go_strategies,
@@ -42,12 +43,13 @@ def _run_general_reference_strategies(
     max_per_strategy: int,
 ) -> dict[str, list[str]]:
     results: dict[str, list[str]] = {}
+    lang = detect_language(finding.get("file", ""))
     boundary = rf"\b{re.escape(simple_name)}\b"
     refs = _run_grep(
         boundary,
         project_root,
         use_regex=True,
-        include_globs=_ALL_SOURCE_GLOBS,
+        include_globs=source_globs_for_language(lang),
         max_results=max_per_strategy * 2,
     )
     if refs:

@@ -36,7 +36,8 @@ Use these starting points:
 - Dead-code analysis: `pytest -q test/test_dead_code*.py test/test_framework_aware.py`
 - CI/gates: `pytest -q test/test_cicd_*.py test/test_gatekeeper.py`
 - Agent service/state: `pytest -q test/test_agent*.py`
-- Repo map: `python scripts/build_repo_map.py --check`
+- Build the local repo map with `python scripts/build_repo_map.py`, then run
+  `python scripts/build_repo_map.py --check`.
 - Rule docs parity:
   `python skylos/scripts/check_rule_docs_parity.py --docs dictionary.md --catalog skylos/rules/catalog.json`
 - Corpus guard:

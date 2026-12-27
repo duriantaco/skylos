@@ -10,9 +10,15 @@
 
 ### Bug Fixes
 
+* **mcp:** On Windows, the stdio server no longer lets child processes inherit the client's stdin pipe. Git and the graph build's process-pool workers used to block in their startup while the transport had a read pending on that pipe, so tool calls such as `change_map` and `graph_find` never returned.
+* **cloud:** On Windows with Python 3.12 or earlier, `skylos sync setup` and `skylos sync upgrade` no longer crash when writing the pre-push hook or workflow. Python 3.13 added Windows support for `os.fchmod`.
+* **dead code:** Skylos no longer counts unrelated Python literals against the limit for tracing factory calls. This prevents false unused-method warnings in projects with large data tables. (#1407)
+* **init:** `skylos init` preserves line endings and a leading UTF-8 byte-order mark in `pyproject.toml`. It appends new settings without rewriting the file. Resetting handles arrays of tables and leaves other tools’ settings intact.
+* **typescript:** match tsconfig `include` and `exclude` patterns against source files on Windows, so package exports that publish only declarations (`types`) keep their proof and exported types are no longer reported as unused there.
 * **whitelist:** Preserve existing line endings and a leading UTF-8 byte-order mark when adding entries to `pyproject.toml`. Skylos now reads local TOML settings with that mark, so `skylos whitelist --show` lists the saved entries.
 * **cleanup:** Preserve a leading UTF-8 byte-order mark in Python previews and edits. Cleanup now builds anchors and context, checks changed lines and rescans these files. It refuses edits that would introduce a conflicting encoding declaration.
 * **clean:** Keep a leading UTF-8 byte-order mark when removing or commenting out Python dead code. `skylos clean` and `skylos -i` now refuse edits that would turn a comment into a conflicting encoding declaration.
+* **deadcode:** Keep `process_view`, `process_exception` and `process_template_response` on plain classes listed in Django's `MIDDLEWARE` setting. `process_request` and `process_response` still need `MiddlewareMixin`, which is what calls them.
 * **deadcode:** Follow Python callbacks on function-local HTML parsers and HTTP handlers when the enclosing function feeds the parser or registers the handler with a server.
 * **deadcode:** Keep TypeScript exports referenced by optional tuple elements, mapped types and JavaScript namespace imports in top-level JSDoc annotations.
 * **deadcode:** Distinguish Rust field reads from calls to methods with the same name in opt-in dead-code scans.

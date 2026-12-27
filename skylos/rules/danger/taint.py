@@ -312,28 +312,53 @@ class TaintVisitor(ast.NodeVisitor):
         names, computed = cached[1]
         return not computed and qualified.rsplit(".", 1)[-1] not in names
 
+    def _provider_is_stable(self, call_name: str) -> bool:
+        module = self.untrusted_sources.module
+        project_root = getattr(self, "project_root", None)
+        cache = self.__dict__.setdefault("_provider_stability_cache", {})
+        key = (call_name, id(module), str(self.file_path), str(project_root))
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        stable = provider_binding_is_stable(
+            call_name,
+            module,
+            self.file_path,
+            project_root,
+        )
+        cache[key] = stable
+        return stable
+
     def _is_sanitizer_call(self, node: ast.Call) -> bool:
+        current_fn = self._current_function()
+        cache = self.__dict__.setdefault("_base_sanitizer_call_cache", {})
+        cache_key = (id(node), id(current_fn), id(self.untrusted_sources))
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
+        result = self._check_sanitizer_call(node, current_fn)
+        cache[cache_key] = result
+        return result
+
+    def _resolve_imported_sanitizer(self, call_name: str, current_fn) -> str | None:
+        if self.untrusted_sources is None or not self._import_names_are_stable(call_name):
+            return None
+        resolved = self.untrusted_sources.resolved_import(current_fn, call_name)
+        if (
+            resolved not in self.sanitizers
+            or not self._sanitizer_is_unpatched(resolved)
+            or not self._provider_is_stable(resolved)
+        ):
+            return None
+        return resolved
+
+    def _check_sanitizer_call(self, node: ast.Call, current_fn) -> bool:
         call_name = _resolve_call_name(node)
         if not call_name:
             return False
         if self.resolve_sanitizer_imports:
-            if self.untrusted_sources is None:
-                return False
-            if not self._import_names_are_stable(call_name):
-                return False
-            call_name = self.untrusted_sources.resolved_import(
-                self._current_function(), call_name
-            )
-            if call_name not in self.sanitizers:
-                return False
-            if not self._sanitizer_is_unpatched(call_name):
-                return False
-            if not provider_binding_is_stable(
-                call_name,
-                self.untrusted_sources.module,
-                self.file_path,
-                getattr(self, "project_root", None),
-            ):
+            call_name = self._resolve_imported_sanitizer(call_name, current_fn)
+            if call_name is None:
                 return False
         elif call_name not in self.sanitizers:
             return False

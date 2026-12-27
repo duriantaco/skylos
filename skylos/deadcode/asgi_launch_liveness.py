@@ -3,16 +3,12 @@
 from __future__ import annotations
 
 import ast
-import shlex
 from pathlib import Path
 
 import tomllib
 
 from skylos.core.safe_cache_io import read_text_no_symlink
-from skylos.rules.ai_defect.environment_dependencies import (
-    _dockerfile_instructions,
-    _exec_form,
-)
+from skylos.deadcode.launch_commands import docker_argv
 
 _MAX_CONFIG_BYTES = 1_000_000
 _UVICORN_VALUE_OPTIONS = {
@@ -93,48 +89,6 @@ def _tool_fastapi(directory):
     return fastapi.get("entrypoint") if isinstance(fastapi, dict) else None
 
 
-def _docker_command(body, *, default_shell):
-    parts = _exec_form(body)
-    if parts is not None:
-        return parts
-    if not default_shell or any(char in body for char in "$`;&|<>"):
-        return []
-    try:
-        return shlex.split(body, comments=True)
-    except ValueError:
-        return []
-
-
-def _docker_argv(directory):
-    raw = read_text_no_symlink(directory / "Dockerfile", max_bytes=_MAX_CONFIG_BYTES)
-    if not raw:
-        return []
-    cmd = entrypoint = ""
-    cmd_shell = entrypoint_shell = True
-    default_shell = True
-    for instruction, body in _dockerfile_instructions(raw):
-        if instruction == "FROM":
-            cmd = entrypoint = ""
-            default_shell = True
-        elif instruction == "CMD":
-            cmd = body
-            cmd_shell = default_shell
-        elif instruction == "ENTRYPOINT":
-            entrypoint = body
-            entrypoint_shell = default_shell
-        elif instruction == "SHELL":
-            default_shell = _exec_form(body) == ["/bin/sh", "-c"]
-    if not entrypoint or entrypoint == "[]":
-        return _docker_command(cmd, default_shell=cmd_shell) if cmd else []
-    argv = _docker_command(entrypoint, default_shell=entrypoint_shell)
-    # A shell-form ENTRYPOINT ignores CMD. With an exec-form entrypoint,
-    # only exec-form CMD supplies its literal argument vector.
-    if entrypoint.startswith("["):
-        cmd_args = _exec_form(cmd) if cmd else []
-        return [*argv, *(cmd_args or ())] if argv else []
-    return argv
-
-
 def _cli_arguments(args, value_options, switch_options):
     positionals = []
     options = {}
@@ -158,7 +112,7 @@ def _cli_arguments(args, value_options, switch_options):
 
 
 def _docker_launch(directory):
-    argv = _docker_argv(directory)
+    argv = docker_argv(directory)
     if not argv:
         return None
     program, *args = argv

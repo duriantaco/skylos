@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 Binding = tuple[str, str]
 Bindings = dict[str, Binding | None]
@@ -128,15 +129,144 @@ class BoundNames(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+_BOUND_NAMES_CACHE: WeakKeyDictionary[
+    ast.AST, dict[tuple[ast.AST, ...], tuple[dict[str, int], bool]]
+] = WeakKeyDictionary()
+
+
+_LEAF_AST_TYPES = frozenset({ast.Constant, ast.Load, ast.Store, ast.Del})
+
+
+def _collect_func_def(node, counts: Counter[str], stack: list[ast.AST]) -> bool:
+    counts[node.name] += 1
+    stack.extend(node.decorator_list)
+    stack.extend(default_expressions(node.args))
+    for arg in argument_nodes(node.args):
+        if arg.annotation is not None:
+            stack.append(arg.annotation)
+    if node.returns is not None:
+        stack.append(node.returns)
+    return False
+
+
+def _collect_class_def(node, counts: Counter[str], stack: list[ast.AST]) -> bool:
+    counts[node.name] += 1
+    stack.extend(node.decorator_list)
+    stack.extend(node.bases)
+    for keyword in node.keywords:
+        stack.append(keyword.value)
+    return False
+
+
+def _collect_lambda(node, _counts: Counter[str], stack: list[ast.AST]) -> bool:
+    stack.extend(default_expressions(node.args))
+    return False
+
+
+def _collect_import(node, counts: Counter[str], _stack: list[ast.AST]) -> bool:
+    for alias in node.names:
+        counts[alias.asname or alias.name.split(".", 1)[0]] += 1
+    return False
+
+
+def _collect_import_from(node, counts: Counter[str], _stack: list[ast.AST]) -> bool:
+    for alias in node.names:
+        counts[alias.asname or alias.name] += 1
+    return False
+
+
+def _collect_scope_decl(node, counts: Counter[str], _stack: list[ast.AST]) -> bool:
+    counts.update(node.names)
+    return True
+
+
+def _collect_named_binder(node, counts: Counter[str], stack: list[ast.AST]) -> bool:
+    if node.name:
+        counts[node.name] += 1
+    stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _collect_match_mapping(node, counts: Counter[str], stack: list[ast.AST]) -> bool:
+    if node.rest:
+        counts[node.rest] += 1
+    stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+_BOUND_NAME_HANDLERS = {
+    ast.FunctionDef: _collect_func_def,
+    ast.AsyncFunctionDef: _collect_func_def,
+    ast.ClassDef: _collect_class_def,
+    ast.Lambda: _collect_lambda,
+    ast.Import: _collect_import,
+    ast.ImportFrom: _collect_import_from,
+    ast.Global: _collect_scope_decl,
+    ast.Nonlocal: _collect_scope_decl,
+    ast.ExceptHandler: _collect_named_binder,
+    ast.MatchAs: _collect_named_binder,
+    ast.MatchStar: _collect_named_binder,
+    ast.MatchMapping: _collect_match_mapping,
+}
+
+
+def _collect_bound_names(nodes: Sequence[ast.AST]) -> tuple[dict[str, int], bool]:
+    counts: Counter[str] = Counter()
+    scope_writes = False
+    stack = list(nodes)
+    handlers = _BOUND_NAME_HANDLERS
+    leaf_types = _LEAF_AST_TYPES
+    while stack:
+        node = stack.pop()
+        node_type = type(node)
+        if node_type is ast.Name:
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                counts[node.id] += 1
+            continue
+        if node_type in leaf_types:
+            continue
+        handler = handlers.get(node_type)
+        if handler is not None:
+            if handler(node, counts, stack):
+                scope_writes = True
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+    return dict(counts), scope_writes
+
+
+def _cached_bound_names(
+    node_list: Sequence[ast.AST],
+) -> tuple[dict[str, int], bool]:
+    first = node_list[0]
+    rest = tuple(node_list[1:])
+    can_cache = isinstance(first, ast.AST) and not any(n is first for n in rest)
+    if not can_cache:
+        return _collect_bound_names(node_list)
+    bucket = _BOUND_NAMES_CACHE.get(first)
+    if bucket is not None and rest in bucket:
+        return bucket[rest]
+    result = _collect_bound_names(node_list)
+    if bucket is None:
+        bucket = {}
+        _BOUND_NAMES_CACHE[first] = bucket
+    bucket[rest] = result
+    return result
+
+
 def bound_names(nodes: Iterable[ast.AST], *, class_name: str = "") -> BoundNames:
+    node_list = nodes if isinstance(nodes, (list, tuple)) else list(nodes)
+    if not node_list:
+        return BoundNames()
+    raw_counts, scope_writes = _cached_bound_names(node_list)
     collector = BoundNames()
-    for node in nodes:
-        collector.visit(node)
+    collector.scope_writes = scope_writes
     if class_name:
         counts: Counter[str] = Counter()
-        for name, count in collector.counts.items():
+        for name, count in raw_counts.items():
             counts[namespace_name(class_name, name)] += count
         collector.counts = counts
+    else:
+        collector.counts = Counter(raw_counts)
     return collector
 
 

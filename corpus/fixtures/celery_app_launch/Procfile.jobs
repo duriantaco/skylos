@@ -1,0 +1,1 @@
+worker: REMAP_SIGTERM=SIGQUIT exec celery -A clock:app worker

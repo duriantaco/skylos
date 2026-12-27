@@ -496,8 +496,13 @@ COMMANDS = [
         "group": "Utility",
     },
     {
-        "name": "skylos whitelist [pattern|--show]",
-        "desc": "Manage whitelisted symbols",
+        "name": "skylos whitelist [pattern|--show|--suggest [path]]",
+        "desc": "Manage whitelisted symbols or suggest 1 config rule for grouped false positives",
+        "details": [
+            "--suggest [path]  Cluster repeated findings by decorator, class, or folder into ready-to-paste entrypoints/overrides TOML (add -a for security/quality rules)",
+            "--show            Show current whitelist, dead_code entrypoints, and per-path overrides",
+            "--reason TEXT     Record why a symbol is whitelisted under whitelist.documented",
+        ],
         "group": "Utility",
     },
     {
