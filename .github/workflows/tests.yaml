@@ -46,6 +46,12 @@ jobs:
         shell: bash
         run: .venv/Scripts/python.exe -m pytest -q test/test_precommit_non_ascii.py
 
+      - name: Verify PR review comment paths on Windows
+        shell: bash
+        run: >-
+          .venv/Scripts/python.exe -m pytest -q
+          test/test_cicd_review_comment_paths.py
+
       - name: Verify init and whitelist edits preserve line endings on Windows
         shell: bash
         run: >-

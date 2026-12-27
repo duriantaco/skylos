@@ -1370,6 +1370,21 @@ def _format_evidence_card_comment(
     return "\n".join(parts)
 
 
+def _review_comment_path(
+    filepath: str, project_root: str | os.PathLike[str] | None
+) -> str | None:
+    """Name a finding's file the way GitHub expects it in a review comment.
+
+    Scan reports keep native absolute paths, so a Windows finding carries
+    backslashes and a drive letter that GitHub rejects. Resolve it against
+    the scanned repository root like the diff filter does, and only fall
+    back to the Git toplevel when no project root is known.
+    """
+    if project_root is not None:
+        return _project_relative_file(filepath, project_root)
+    return _to_relative_path(filepath)
+
+
 def _to_relative_path(filepath: str) -> str:
     try:
         result = subprocess.run(
@@ -1381,8 +1396,10 @@ def _to_relative_path(filepath: str) -> str:
         )
         if result.returncode == 0:
             root = result.stdout.strip()
-            if filepath.startswith(root):
-                return filepath[len(root) :].lstrip("/")
+            if root:
+                relative = _project_relative_file(filepath, root)
+                if relative is not None:
+                    return relative
     except OSError as exc:
         logger.debug("Failed to resolve git root for review path: %s", exc)
     return filepath
@@ -1557,7 +1574,9 @@ def _post_pr_review(
         comment_file, comment_line = _review_comment_location(
             f, changed_ranges, project_root=project_root
         )
-        path = _to_relative_path(comment_file)
+        path = _review_comment_path(comment_file, project_root)
+        if path is None:
+            continue
         key = _inline_comment_key(path, comment_line, f)
         finding_keys.append((id(f), key))
         if key in seen_keys:
