@@ -2239,6 +2239,29 @@
       }
     },
     {
+      "id": "python-method-result",
+      "path": "fixtures/python_method_result",
+      "description": "Keep the called method when a local shares its name. A string operation cannot use a method on an unrelated class.",
+      "source": {
+        "repo": "https://github.com/duriantaco/skylos/issues/1403",
+        "license": "Apache-2.0",
+        "notes": "Non-scored regression guard for method calls through an unannotated parameter."
+      },
+      "expect": {
+        "absent": {
+          "unused_functions": [
+            "Client.dates"
+          ]
+        },
+        "present": {
+          "unused_functions": [
+            "Client.splitlines",
+            "Client.never_called"
+          ]
+        }
+      }
+    },
+    {
       "id": "python-local-import-binding",
       "path": "fixtures/python_local_import_binding",
       "description": "A function-local import that rebinds a parameter and is then read is used, and importing readline is an import for effect; unread, overwritten and ordinary unused imports are still reported.",

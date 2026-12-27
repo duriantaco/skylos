@@ -31,6 +31,28 @@ can get an exact suggestion. Skylos also groups three or more findings that
 share a decorator, parent class or directory. Use `skylos whitelist --suggest . -a`
 to include security and quality rules by folder.
 
+### A Python method is called through a parameter
+
+If Skylos reports a method as unused, check which object reaches the call.
+For example, in `dates = client.dates()`, the local variable and the method
+have different owners. Skylos can follow a call such as `run(Client())` when
+it can resolve the receiver and the path to the method.
+
+If a plugin supplies the object at runtime, add a type annotation such as
+`def run(client: Client):` when that describes the actual contract. If you
+have verified the call and the receiver stays dynamic, put a rule-specific
+exception on the **method definition** and explain who calls it.
+
+```python
+class Client:
+    def dates(self):  # skylos: ignore[SKY-U001] Called by the configured calendar plugin
+        return self.calendar.dates()
+```
+
+Rerun `skylos .` and check that unrelated unused methods are still reported.
+This exception applies to one line. If a tool starts execution at that method
+and you also need its helpers to stay live, [declare an entrypoint](#1-declare-custom-entrypoints-reachability-roots).
+
 ---
 
 ## Choose a rule for the finding
