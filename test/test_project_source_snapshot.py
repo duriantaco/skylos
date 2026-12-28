@@ -42,6 +42,18 @@ def test_snapshot_addition_exposes_a_new_reader_monkeypatch(tmp_path):
     )
 
 
+def test_source_changed_after_creation_still_gives_a_complete_snapshot(tmp_path):
+    path = _source(tmp_path, "module.py", "value = 1\n")
+    created = path.stat()
+    path.write_text("value = 2\n")
+    os.utime(path, ns=(created.st_atime_ns, created.st_mtime_ns + 1_000_000_000))
+
+    trees, complete = project_source.project_source_snapshot(tmp_path)
+
+    assert complete
+    assert trees[path].body[0].value.value == 2
+
+
 def test_same_size_rewrite_with_restored_mtime_invalidates_cached_ast(tmp_path):
     path = _source(tmp_path, "patcher.py", "reader = safe\n")
     before, complete = project_source.project_source_snapshot(tmp_path)

@@ -28,8 +28,28 @@ def _stat_stamp(st):
     return (st.st_mode, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+def _path_stat(path, base):
+    """Stat ``path`` under ``base`` without following links.
+
+    On Windows, CPython 3.12 and later report the creation time as the ctime
+    of a path and the change time as the ctime of an open file. A rewrite
+    leaves the creation time alone, so regular files are read through a handle.
+    """
+    st = os.stat(path, follow_symlinks=False)
+    if os.name != "nt" or not stat.S_ISREG(st.st_mode):
+        return st
+    contained = Path(path).resolve()
+    contained.relative_to(base)
+    fd = os.open(contained, os.O_RDONLY)
+    try:
+        return os.fstat(fd)
+    finally:
+        os.close(fd)
+
+
 @dataclass(frozen=True)
 class _Snapshot:
+    root: Path
     trees: dict[Path, ast.AST]
     complete: bool
     stamps: tuple[tuple[str, tuple[int, ...]], ...]
@@ -37,7 +57,7 @@ class _Snapshot:
     def is_current(self) -> bool:
         for path, stamp in self.stamps:
             try:
-                current = os.stat(path, follow_symlinks=False)
+                current = _path_stat(path, self.root)
             except (OSError, ValueError):
                 return False
             if _stat_stamp(current) != stamp:
@@ -81,7 +101,7 @@ def _parse_snapshot(root, inventory, limits):
                     source = stream.read(max_file_bytes + 1)
                 if len(source) != opened.st_size or len(source) > max_file_bytes:
                     return {}, False
-                for current in (os.fstat(fd), path.stat(follow_symlinks=False)):
+                for current in (os.fstat(fd), _path_stat(path, base)):
                     if _stat_stamp(current) != metadata:
                         return {}, False
             finally:
@@ -134,7 +154,7 @@ def _snapshot_inventory(root: Path):
                 if not name.lower().endswith((".py", ".pyw", ".pyi")):
                     continue
                 path = folder / name
-                st = path.stat(follow_symlinks=False)
+                st = _path_stat(path, root)
                 inventory.append((str(path.relative_to(root)), _stat_stamp(st)))
                 total += st.st_size
                 if not stat.S_ISREG(st.st_mode) or _source_budget_exceeded(
@@ -164,7 +184,7 @@ def _build_project_source_snapshot(root: Path):
     stamps = tuple(
         (str(root / relative), stamp) for relative, stamp in (*directories, *files)
     )
-    result = _Snapshot(trees, complete, stamps)
+    result = _Snapshot(root, trees, complete, stamps)
     if result.is_current():
         return result
     return None
