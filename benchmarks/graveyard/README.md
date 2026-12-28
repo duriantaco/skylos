@@ -5,9 +5,9 @@ then reads the Git history of the current branch once to find out when each one 
 line that used it went away.
 
 ```bash
-uv run --no-config https://duriantaco.github.io/skylos/graveyard/graveyard.py         # the whole repository
-uv run --no-config https://duriantaco.github.io/skylos/graveyard/graveyard.py src/    # one folder
-uv run --no-config https://duriantaco.github.io/skylos/graveyard/graveyard.py --json  # data, no page
+uv run --no-config https://raw.githubusercontent.com/duriantaco/skylos/launch/agent-pr-study/docs/graveyard/graveyard.py         # the whole repository
+uv run --no-config https://raw.githubusercontent.com/duriantaco/skylos/launch/agent-pr-study/docs/graveyard/graveyard.py src/    # one folder
+uv run --no-config https://raw.githubusercontent.com/duriantaco/skylos/launch/agent-pr-study/docs/graveyard/graveyard.py --json  # data, no page
 ```
 
 Without uv: `pip install skylos`, save the file and run `python graveyard.py`.
@@ -19,7 +19,7 @@ Python in there to see which version it is. A hostile repository can put its own
 give the path. `--no-config` also stops uv from reading its settings from the repository.
 
 ```bash
-uv run --no-config https://duriantaco.github.io/skylos/graveyard/graveyard.py path/to/repo
+uv run --no-config https://raw.githubusercontent.com/duriantaco/skylos/launch/agent-pr-study/docs/graveyard/graveyard.py path/to/repo
 ```
 
 ## When something gets a stone
@@ -89,7 +89,7 @@ live, so a new run gives a slightly different list.
 
 ## The cemetery page
 
-[The page](https://duriantaco.github.io/skylos/graveyard/) has 52 stones from 18 merged pull requests in 18 projects. They
+The page (it goes online after the merge) has 52 stones from 18 merged pull requests in 18 projects. They
 come from [every clean up we sent](../../REAL_WORLD_RESULTS.md). [cemetery.json](cemetery.json) has the dates, the commit
 that ended each one and the pull request that removed it.
 

@@ -9,17 +9,17 @@
 
 **English** | [Deutsch](./docs/i18n/README.de.md) | [简体中文](./docs/i18n/README.zh-CN.md)
 
-<a href="https://duriantaco.github.io/skylos/graveyard/"><img src="assets/graveyard.gif" alt="Three tombstones for dead code in Locust. One class was last used in 2011 and stayed 15 years." width="800"></a>
+<a href="./benchmarks/graveyard/README.md"><img src="assets/graveyard.gif" alt="Three tombstones for dead code in Locust. One class was last used in 2011 and stayed 15 years." width="800"></a>
 
 </div>
 
 ```bash
-uv run --no-config https://duriantaco.github.io/skylos/graveyard/graveyard.py
+uv run --no-config https://raw.githubusercontent.com/duriantaco/skylos/launch/agent-pr-study/docs/graveyard/graveyard.py
 ```
 
 Run it inside any Git repository. Skylos finds the functions and classes that nothing uses, and your Git history says when each one died. It only reads your code, and nothing is uploaded. It needs [uv](https://docs.astral.sh/uv/). [Not your repository?](./benchmarks/graveyard/README.md#a-repository-you-do-not-trust)
 
-**Locust last used that error class in 2011. It was still in the code 15 years later.** The GIF is real output on Locust before our clean up, with the waiting cut short. See [all 52 stones from 18 projects](https://duriantaco.github.io/skylos/graveyard/), all from clean ups that maintainers merged. That is not an endorsement, and [two others went badly](https://duriantaco.github.io/skylos/graveyard/#wrong).
+**Locust last used that error class in 2011. It was still in the code 15 years later.** The GIF is real output on Locust before our clean up, with the waiting cut short. See [all 52 stones from 18 projects](./benchmarks/graveyard/cemetery.json), all from clean ups that maintainers merged. That is not an endorsement, and [two others went badly](./REAL_WORLD_RESULTS.md).
 
 It gets some wrong. In our last test on popular Python projects it had not seen, [46 of the 48 stones Claude read held up](./benchmarks/graveyard/README.md#how-often-it-is-right). Code outside the repository may still call them.
 
@@ -39,7 +39,7 @@ Free, open source, no account, no LLM. Needs Python 3.11 or newer.
 
 The tests are green, one function does not exist and one test is gone. Real output from Skylos 5.13.0 on a [demo repository](./benchmarks/delete_a_line/demo/make_repo.sh).
 
-We also took 204 merged Python bug fixes and put `pass` in place of one line at a time. On average about 1 line in 5 could go and the tests in that pull request still passed, for agents and for people. The gap between them is too small to call. [Play 10 real ones](https://duriantaco.github.io/skylos/delete-a-line/), or see [the numbers and what is wrong with them](https://duriantaco.github.io/skylos/delete-a-line/#method).
+We also took 204 merged Python bug fixes and put `pass` in place of one line at a time. On average about 1 line in 5 could go and the tests in that pull request still passed, for agents and for people. The gap between them is too small to call. See [the numbers and what is wrong with them](./benchmarks/delete_a_line/README.md).
 
 ## What it checks
 

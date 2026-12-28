@@ -4,7 +4,7 @@
 # ///
 """A graveyard for the dead code in your repository.
 
-    uv run --no-config https://duriantaco.github.io/skylos/graveyard/graveyard.py
+    uv run --no-config https://raw.githubusercontent.com/duriantaco/skylos/launch/agent-pr-study/docs/graveyard/graveyard.py
 
 Skylos finds functions and classes that nothing uses. Your Git history says when each one
 was written and when the last line that used it went away. You get tombstones in the
@@ -14,7 +14,7 @@ This script reads your code. It does not run or change it, and nothing is upload
 only new file. uv itself starts the Python in a .venv folder when it finds one, so for a repository
 you do not trust, stay outside it and give the path:
 
-    uv run --no-config https://duriantaco.github.io/skylos/graveyard/graveyard.py path/to/repo
+    uv run --no-config https://raw.githubusercontent.com/duriantaco/skylos/launch/agent-pr-study/docs/graveyard/graveyard.py path/to/repo
 """
 
 import sys
@@ -743,14 +743,14 @@ open(document.querySelector(".yard button"),G[0]);
 let wide=innerWidth;addEventListener("resize",()=>{if(innerWidth==wide)return;wide=innerWidth;const i=[...document.querySelectorAll(".yard button")].findIndex(x=>x.getAttribute("aria-pressed")=="true");open(document.querySelectorAll(".yard button")[i],G[i])});
 const f=$("foot");
 if(!D.lead){f.append(el("p","Skylos found these by reading the code. The dates come from the Git history of this branch: the day the last line of code that used the name went away. Tests do not count as use. A tool can be wrong, so look before you delete."));}
-const line=el("p","Dig up your own: ");line.append(el("code","uv run --no-config https://duriantaco.github.io/skylos/graveyard/graveyard.py"));f.append(line);
-const who=el("p"),link=el("a","Skylos on GitHub");link.href="https://github.com/duriantaco/skylos";who.append(link);f.append(who);
+const line=el("p","Dig up your own: ");line.append(el("code","uv run --no-config https://raw.githubusercontent.com/duriantaco/skylos/launch/agent-pr-study/docs/graveyard/graveyard.py"));f.append(line);
+const who=el("p"),link=el("a","Skylos on GitHub");link.href="https://github.com/duriantaco/skylos/tree/launch/agent-pr-study";who.append(link);f.append(who);
 function picture(){
   const pick=(D.front||[0,1,2,3,4]).map(i=>G[i]).filter(Boolean),w=220,x0=(1200-pick.length*w)/2;
   let s=`<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630"><defs><linearGradient id="k" x2="0" y2="1"><stop stop-color="#0d1220"/><stop offset="1" stop-color="#2b3856"/></linearGradient></defs><rect width="1200" height="630" fill="url(#k)"/><circle cx="1075" cy="105" r="52" fill="#f4e9b8"/>`;
   s+=`<g font-family="Georgia,serif" fill="#e9e6da"><text x="60" y="100" font-size="${Math.min(52,1500/(D.title||"The graveyard of "+D.repo).length)}">${esc(D.title||"The graveyard of "+D.repo)}</text><text x="60" y="150" font-size="25" fill="#b9c0d0">${esc(fact)}</text></g><path d="M0 536q300-22 600-10t600-6v110H0z" fill="#26382d"/>`;
   pick.forEach((g,i)=>{s+=`<g transform="translate(${x0+i*w} 252) scale(1.04)">${stone(g,i)}</g>`});
-  return s+`<text x="60" y="600" font-family="Georgia,serif" font-size="21" fill="#e9e6da">Dig up yours: <tspan font-family="ui-monospace,Menlo,Consolas,monospace" font-size="18" fill="#f4e9b8">uv run --no-config https://duriantaco.github.io/skylos/graveyard/graveyard.py</tspan></text></svg>`}
+  return s+`<text x="60" y="600" font-family="Georgia,serif" font-size="21" fill="#e9e6da">Dig up yours: <tspan font-family="ui-monospace,Menlo,Consolas,monospace" font-size="18" fill="#f4e9b8">github.com/duriantaco/skylos/tree/launch/agent-pr-study</tspan></text></svg>`}
 $("save").onclick=()=>{const im=new Image();im.onload=()=>{const c=document.createElement("canvas");c.width=2400;c.height=1260;c.getContext("2d").drawImage(im,0,0,2400,1260);c.toBlob(b=>{const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="graveyard.png";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)})};im.src="data:image/svg+xml;charset=utf-8,"+encodeURIComponent(picture())};
 </script>
 </body>

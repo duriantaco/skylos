@@ -37,7 +37,7 @@ those if you want the real thing.
 
 We used the same code to pick and replace lines in merged pull requests by AI coding agents and by people.
 The study runs only the test files a pull request touched, twice for every line, inside a container:
-<https://duriantaco.github.io/skylos/delete-a-line/>
+<https://duriantaco.github.io/skylos/delete-a-line/> (online after the merge)
 
 [PLAN.md](PLAN.md) has the question, the groups and the rules, written before the main run, what went
 wrong before it, and the additions made after it, each with its time. `results.jsonl` has one row per pull
