@@ -3276,7 +3276,8 @@ class TypeScriptCore:
         while stack:
             node = stack.pop()
             yield node
-            stack.extend(reversed(node.children))
+            if node.child_count:
+                stack.extend(reversed(node.children))
 
     def _string_literal_value(self, node) -> str | None:
         if node is None or node.type != "string":
@@ -4011,6 +4012,8 @@ class TypeScriptCore:
         url_ctx = self._get_url_binding_context()
 
         for node in self._iter_nodes(self.root_node):
+            if node.type not in {"new_expression", "lookup_type", "call_expression"}:
+                continue
             if self._in_dead_branch(node) and not _inside_type_context(node):
                 continue
             if node.type == "new_expression":
@@ -4240,25 +4243,40 @@ class TypeScriptCore:
                         caller.calls.add(callee.name)
                         callee.called_by.add(caller.name)
 
+    def _member_call_targets(self, node, func) -> tuple[str, ...]:
+        prop = func.child_by_field_name("property")
+        if prop is None:
+            return ()
+        prop_text = self._get_text(prop)
+        obj = func.child_by_field_name("object")
+        if (
+            obj is not None
+            and obj.end_byte - obj.start_byte == len(b"this")
+            and self._get_text(obj) == "this"
+        ):
+            class_name = self._find_containing_class(node)
+            if class_name:
+                return (f"{class_name}.{prop_text}", prop_text)
+        return (prop_text,)
+
+    def _call_expression_targets(self, node) -> tuple[str, ...]:
+        func = node.child_by_field_name("function")
+        if func is None:
+            return ()
+        if func.type == "identifier":
+            return (self._get_text(func),)
+        if func.type == "member_expression":
+            return self._member_call_targets(node, func)
+        return ()
+
     def _calls_in_body(self, body_node):
+        dead_starts, _ = self._collect_dead_branch_spans()
         stack = [body_node]
         while stack:
             node = stack.pop()
-            if self._in_dead_branch(node):
+            if dead_starts and self._in_dead_branch(node):
                 continue
             if node.type == "call_expression":
-                func = node.child_by_field_name("function")
-                if func:
-                    if func.type == "identifier":
-                        yield self._get_text(func)
-                    elif func.type == "member_expression":
-                        prop = func.child_by_field_name("property")
-                        obj = func.child_by_field_name("object")
-                        if prop:
-                            if obj and self._get_text(obj) == "this":
-                                class_name = self._find_containing_class(node)
-                                if class_name:
-                                    yield f"{class_name}.{self._get_text(prop)}"
-                            yield self._get_text(prop)
-            for child in node.children:
-                stack.append(child)
+                yield from self._call_expression_targets(node)
+            if node.child_count:
+                stack.extend(node.children)

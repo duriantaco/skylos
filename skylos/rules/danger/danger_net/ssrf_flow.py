@@ -2,7 +2,7 @@ from __future__ import annotations
 import ast
 import re
 import sys
-from collections import Counter
+from collections import Counter, deque
 from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import NamedTuple
@@ -979,15 +979,11 @@ class _SSRFFlowChecker(TaintVisitor):
         )
         self.assigned_values: list[dict[str, ast.AST]] = [{}]
         self.request_url_mutations: list[dict[str, list[ast.AST]]] = [{}]
-        self.parents = (
-            {
-                id(child): parent
-                for parent in ast.walk(tree)
-                for child in ast.iter_child_nodes(parent)
-            }
-            if tree is not None
-            else {}
-        )
+        self.parents = {}
+        self._classes = []
+        self._class_writes = {}
+        if tree is not None:
+            self._index_tree(tree)
         # Per-file memos keyed by node id: every HTTP call would otherwise
         # re-walk the module, its functions or its classes.
         self._scope_infos: dict[int, _ScopeInfo] = {}
@@ -999,6 +995,23 @@ class _SSRFFlowChecker(TaintVisitor):
         self._fixed_host_locals: dict[tuple[int, str], bool] = {}
         self._orm_unit_of_work_memo: dict[tuple[int, str], bool] = {}
         self._mapping_receiver_memo: dict[tuple[int, str], bool] = {}
+
+    def _index_class(self, cls):
+        self._classes.append(cls)
+        for statement in cls.body:
+            for name in _bound_names_of_statement(statement):
+                self._class_writes.setdefault(name.id, []).append((cls, name))
+
+    def _index_tree(self, tree):
+        pending = deque([tree])
+        while pending:
+            parent = pending.popleft()
+            if isinstance(parent, ast.ClassDef):
+                self._index_class(parent)
+            for child in ast.iter_child_nodes(parent):
+                self.parents[id(child)] = parent
+                if child._fields:
+                    pending.append(child)
 
     @cached_property
     def dispatched_functions(self) -> set[str]:
@@ -1592,9 +1605,7 @@ class _SSRFFlowChecker(TaintVisitor):
 
     def _related_classes(self, klass: ast.ClassDef) -> set[int]:
         """``klass``, its same-module bases and its same-module subclasses."""
-        classes = [
-            node for node in ast.walk(self.tree) if isinstance(node, ast.ClassDef)
-        ]
+        classes = self._classes
         related = {id(klass)}
         names = {klass.name}
         grown = True
@@ -1655,12 +1666,9 @@ class _SSRFFlowChecker(TaintVisitor):
             for store, owner in stores_by_attr.get(attr, ())
             if owner is None or id(owner) in related
         ]
-        for node in ast.walk(self.tree):
-            if isinstance(node, ast.ClassDef) and id(node) in related:
-                for statement in node.body:
-                    for name in _bound_names_of_statement(statement):
-                        if name.id == attr:
-                            stores.append(name)
+        stores.extend(
+            name for cls, name in self._class_writes.get(attr, ()) if id(cls) in related
+        )
         if stores:
             return self._stores_are_test_clients(stores)
         return attr in _DJANGO_TEST_CASE_CLIENTS
@@ -1846,12 +1854,7 @@ class _SSRFFlowChecker(TaintVisitor):
             ):
                 return False
             stores = [store for store, _owner in stores_by_attr.get(receiver.attr, ())]
-            for klass in ast.walk(self.tree) if self.tree is not None else ():
-                if isinstance(klass, ast.ClassDef):
-                    for statement in klass.body:
-                        for name in _bound_names_of_statement(statement):
-                            if name.id == receiver.attr:
-                                stores.append(name)
+            stores.extend(name for _, name in self._class_writes.get(receiver.attr, ()))
             return self._stores_are_mappings(stores)
         if not isinstance(receiver, ast.Name):
             return False
@@ -1879,9 +1882,7 @@ class _SSRFFlowChecker(TaintVisitor):
         owner = self._enclosing_class(node)
         if owner is None:
             return False
-        classes = [
-            item for item in ast.walk(self.tree) if isinstance(item, ast.ClassDef)
-        ]
+        classes = self._classes
         relevant = {owner.name}
         changed = True
         while changed:

@@ -5,7 +5,7 @@ import textwrap
 
 import pytest
 
-from skylos.deadcode.python_project_sources import Choice, ProjectSourceIndex
+from skylos.deadcode.python_project_sources import Choice, ProjectSourceIndex, Symbol
 from skylos.deadcode.python_browser_effects import project_script_entry_files
 from test.fixture_paths import write_fixture
 
@@ -214,3 +214,33 @@ def test_dormant_provider_assignment_does_not_invalidate_live_listing(tmp_path):
 def test_reachable_provider_assignment_invalidates_live_listing(tmp_path):
     source = 'import os\ndef change():\n    os.listdir = lambda value: []\ndef listing():\n    change()\n    return os.listdir(".")\n'
     assert _listing(tmp_path, source) == set()
+
+
+def test_provider_mutation_matches_only_complete_path_components(tmp_path):
+    index = ProjectSourceIndex(tmp_path, [])
+    index.mutations.add("package.asset")
+    sibling = Symbol("package.assets.load")
+    assert index.symbol(Symbol("package.asset")) is None
+    assert index.symbol(Symbol("package.asset.directory.load")) is None
+    assert index.symbol(sibling) is sibling
+    index.mutations.add("package.other")
+    assert index.symbol(Symbol("package.asset.load")) is None
+    assert index.symbol(sibling) is sibling
+
+
+def test_nested_generator_does_not_turn_the_listing_into_a_generator(tmp_path):
+    source = """
+        def listing():
+            def ignored():
+                yield "other.js"
+            return ["live.js"]
+    """
+    assert _listing(tmp_path, source) == {"live.js"}
+
+
+def test_listing_generator_keeps_delegated_paths(tmp_path):
+    source = """
+        def listing():
+            yield from ["live.js"]
+    """
+    assert _listing(tmp_path, source) == {"live.js"}

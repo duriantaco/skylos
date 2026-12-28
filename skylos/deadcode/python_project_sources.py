@@ -89,6 +89,23 @@ def alternatives(value):
     return [value]
 
 
+def _matches_mutation(name: str, mutations: set[str]) -> bool:
+    if name in mutations:
+        return True
+    # A dynamic attribute name can contain arbitrarily many dots. Check the
+    # smaller set of candidates instead of copying every prefix in that case.
+    if name.count(".") > len(mutations):
+        for changed in mutations:
+            if name.startswith(changed + "."):
+                return True
+        return False
+    while "." in name:
+        name = name.rpartition(".")[0]
+        if name in mutations:
+            return True
+    return False
+
+
 def merge(values):
     found = []
     signatures = set()
@@ -280,10 +297,7 @@ class ProjectSourceIndex:
             and not value.name.startswith("builtins.")
         ):
             return None
-        if any(
-            value.name == name or value.name.startswith(name + ".")
-            for name in self.mutations
-        ):
+        if self.mutations and _matches_mutation(value.name, self.mutations):
             return None
         if value.name in self.modules:
             return value
@@ -483,12 +497,11 @@ class ProjectSourceIndex:
             for path, tree in self.trees.items():
                 self.owner_steps = 0
                 env = {}
-                for node in _scope_nodes(tree):
-                    if isinstance(node, ast.Call):
-                        if (path, id(node)) in self.completed_call_sites:
-                            continue
-                        self.budget = 0
-                        self.evaluate(node, path, env)
+                for node in _scope_nodes(tree, only=ast.Call):
+                    if (path, id(node)) in self.completed_call_sites:
+                        continue
+                    self.budget = 0
+                    self.evaluate(node, path, env)
             pending = list(self.executed_contexts)
             expanded = set()
             while pending and len(expanded) < 4096:
@@ -499,15 +512,14 @@ class ProjectSourceIndex:
                 expanded.add(key)
                 self.owner_steps = 0
                 previous = len(self.executed_contexts)
-                for node in _scope_nodes(scope):
-                    if isinstance(node, ast.Call):
-                        self.budget = 0
-                        callee = self.evaluate(node.func, path, bindings)
-                        if (
-                            isinstance(callee, Function)
-                            and (callee.path, id(callee.node)) not in self.completed
-                        ):
-                            self.evaluate(node, path, bindings)
+                for node in _scope_nodes(scope, only=ast.Call):
+                    self.budget = 0
+                    callee = self.evaluate(node.func, path, bindings)
+                    if (
+                        isinstance(callee, Function)
+                        and (callee.path, id(callee.node)) not in self.completed
+                    ):
+                        self.evaluate(node, path, bindings)
                 pending.extend(self.executed_contexts[previous:])
             self.context_cache = list(self.executed_contexts)
         return iter(self.context_cache)

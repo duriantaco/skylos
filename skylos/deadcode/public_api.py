@@ -1145,9 +1145,59 @@ def _add_mkdocstrings(
     )
 
 
+def _valid_doc_keys(pairs) -> bool:
+    from yaml.nodes import ScalarNode
+
+    seen = set()
+    for key, _ in pairs:
+        if (
+            not isinstance(key, ScalarNode)
+            or key.tag != "tag:yaml.org,2002:str"
+            or key.value in seen
+        ):
+            return False
+        seen.add(key.value)
+    return True
+
+
+def _bounded_doc_yaml(tree: Any) -> bool:
+    from yaml.nodes import MappingNode, SequenceNode
+
+    budget = [256]
+
+    def bounded(node: Any, depth: int = 0) -> bool:
+        budget[0] -= 1
+        if budget[0] < 0 or depth > 12:
+            return False
+        if isinstance(node, MappingNode):
+            return _valid_doc_keys(node.value) and all(
+                bounded(value, depth + 1) for _, value in node.value
+            )
+        if isinstance(node, SequenceNode):
+            return all(bounded(child, depth + 1) for child in node.value)
+        return True
+
+    return bounded(tree)
+
+
+def _construct_doc_yaml(text: str) -> Any:
+    import yaml
+
+    loader = yaml.SafeLoader(text)
+    try:
+        tree = loader.get_single_node()
+        if tree is None:
+            return {}
+        if not _bounded_doc_yaml(tree):
+            return None
+        value = loader.construct_document(tree)
+        return {} if value is None else value
+    finally:
+        loader.dispose()
+
+
 def _safe_doc_yaml(block: list[str]) -> dict[str, Any] | None:
     import yaml
-    from yaml.nodes import MappingNode, ScalarNode, SequenceNode
     from yaml.tokens import AliasToken, AnchorToken, TagToken
 
     text = "\n".join(_dedent(block))
@@ -1157,36 +1207,9 @@ def _safe_doc_yaml(block: list[str]) -> dict[str, Any] | None:
         for count, token in enumerate(yaml.scan(text)):
             if count >= 256 or isinstance(token, (AliasToken, AnchorToken, TagToken)):
                 return None
-        tree = yaml.compose(text, Loader=yaml.SafeLoader)
-        budget = [256]
-
-        def bounded(node: Any, depth: int = 0) -> bool:
-            budget[0] -= 1
-            if budget[0] < 0 or depth > 12:
-                return False
-            if isinstance(node, MappingNode):
-                seen = set()
-                for key, value in node.value:
-                    if (
-                        not isinstance(key, ScalarNode)
-                        or key.tag != "tag:yaml.org,2002:str"
-                        or key.value in seen
-                    ):
-                        return False
-                    seen.add(key.value)
-                    if not bounded(value, depth + 1):
-                        return False
-            elif isinstance(node, SequenceNode):
-                return all(bounded(child, depth + 1) for child in node.value)
-            return True
-
-        if tree is not None and not bounded(tree):
-            return None
-        value = yaml.safe_load(text)
+        value = _construct_doc_yaml(text)
     except (yaml.YAMLError, ValueError, TypeError, RecursionError):
         return None
-    if value is None:
-        return {}
     return value if isinstance(value, dict) else None
 
 

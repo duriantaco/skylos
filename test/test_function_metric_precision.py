@@ -87,6 +87,31 @@ def test_actual_quality_pipeline_initializes_lexical_parent_evidence(tmp_path):
     }
 
 
+def test_quality_pass_rechecks_collection_for_the_same_source(tmp_path):
+    source = _nested_source().replace("def factory", "def test_factory")
+    path = tmp_path / "case_service.py"
+    path.write_text(source)
+    config = tmp_path / "pyproject.toml"
+    cfg = {"ignore": [], "complexity": 2, "nesting": 3, "max_args": 5, "max_lines": 5}
+
+    def metrics():
+        findings = scan_python_quality(
+            ast.parse(source), source, path, cfg, project_root=tmp_path
+        )
+        return [
+            (row["rule_id"], row["line"])
+            for row in findings
+            if row["rule_id"] in {"SKY-Q301", "SKY-Q306", "SKY-Q302", "SKY-C304"}
+        ]
+
+    shipped = metrics()
+    assert {line for _, line in shipped} == {1, 3}
+    config.write_text('[tool.pytest.ini_options]\npython_files = ["case_*.py"]\n')
+    assert metrics() == []
+    config.write_text('[tool.pytest.ini_options]\npython_files = ["test_*.py"]\n')
+    assert metrics() == shipped
+
+
 def test_defaults_belong_to_parent_while_nested_body_belongs_to_child():
     rows = _findings("""def factory():
     marker = 0

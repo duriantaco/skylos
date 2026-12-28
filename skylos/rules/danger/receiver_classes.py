@@ -117,6 +117,7 @@ class ReceiverClasses:
         self._outer = {}
         self._owners = {}
         self._attributes = {}
+        self._instance_writes = {}
         self._place(module.body, None, None)
         self._shared = {}
         for function in self._outer:
@@ -131,6 +132,8 @@ class ReceiverClasses:
             if isinstance(node, _FUNCTIONS):
                 self._outer[node] = function
                 self._owners[node] = owner
+                if owner is not None:
+                    self._index_instance_writes(owner, node)
                 self._place(node.body, node, None)
             elif isinstance(node, ast.ClassDef):
                 self._place(node.body, function, node)
@@ -251,25 +254,25 @@ class ReceiverClasses:
             self._attributes[key] = self._stored_class(owner, attribute, depth)
         return self._attributes[key]
 
-    def _stored_class(self, owner, attribute, depth):
-        classes = {
-            None if value is None else self.name_for(function, value, depth + 1)
-            for function, holder in self._owners.items()
-            if holder is owner
-            for value in self._values_of_attribute(function, attribute)
-        }
-        return classes.pop() if len(classes) == 1 else None
-
-    def _values_of_attribute(self, function, attribute):
+    def _index_instance_writes(self, owner, function):
         own_name = self._self_name(function)
+        if own_name is None:
+            return
         for target, value in _attribute_stores(function):
             if (
-                target.attr == attribute
-                and isinstance(target.value, ast.Name)
+                isinstance(target.value, ast.Name)
                 and target.value.id == own_name
                 and not _is_none(value)
             ):
-                yield value
+                key = (owner, target.attr)
+                self._instance_writes.setdefault(key, []).append((function, value))
+
+    def _stored_class(self, owner, attribute, depth):
+        classes = {
+            None if value is None else self.name_for(function, value, depth + 1)
+            for function, value in self._instance_writes.get((owner, attribute), ())
+        }
+        return classes.pop() if len(classes) == 1 else None
 
 
 def _methods_named(owner, method):
@@ -284,6 +287,8 @@ def _attribute_stores(function):
     """Each ``x.name`` that ``function`` assigns and the value it gets, None
     when the value is not written out."""
     for node in ast.walk(function):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            continue
         for target, value in _assignments(node):
             if isinstance(target, ast.Attribute):
                 yield target, value

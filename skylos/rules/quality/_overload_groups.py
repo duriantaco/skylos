@@ -44,6 +44,19 @@ def _stub(node):
     )
 
 
+def _has_decorated_stub(module):
+    # Only statement lists can contain declarations. Include match cases and
+    # exception handlers, without walking expressions or annotations.
+    pending = [module]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, _FUNCTIONS) and node.decorator_list and _stub(node):
+            return True
+        for field in ("body", "orelse", "finalbody", "handlers", "cases"):
+            pending.extend(getattr(node, field, ()))
+    return False
+
+
 def _escaped_names(expression):
     """Names whose values escape, without treating a member lookup as its module."""
     if isinstance(expression, ast.Name):
@@ -220,6 +233,8 @@ def overload_groups(module, *, filename=""):
     A runtime module needs its implementation; a .pyi file may contain only the
     type declarations. Nested lexical scopes have independent alias bindings.
     """
+    if not _has_decorated_stub(module):
+        return ()
     groups = []
     mutated = _mutated_names(module)
     stub_file = str(filename).endswith(".pyi")

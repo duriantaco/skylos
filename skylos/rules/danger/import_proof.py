@@ -6,6 +6,7 @@ Never import a scanned provider to discover whether it is the native library.
 import ast
 import os
 import stat
+from collections import deque
 from pathlib import Path
 from .builtin_bindings import builtin_references
 from .project_imports import ProjectSourceChanged, project_import_context
@@ -1532,76 +1533,132 @@ def _stored_names(target):
             pending.append(current.value)
 
 
+def _bound_import_aliases(part):
+    for alias in part.names:
+        if alias.asname:
+            yield alias.asname, "module", alias.name
+        else:
+            head = alias.name.split(".", 1)[0]
+            yield head, "module", head
+
+
+def _bound_import_from_aliases(part):
+    for alias in part.names:
+        if alias.name == "*":
+            yield "*", "other", None
+        elif part.module and not part.level:
+            yield alias.asname or alias.name, "import", part.module + "." + alias.name
+        elif part.level:
+            yield (
+                alias.asname or alias.name,
+                "relative",
+                "." * part.level + (part.module or "") + "." + alias.name,
+            )
+        else:
+            yield alias.asname or alias.name, "other", None
+
+
+def _bound_assign_names(part):
+    if isinstance(part, ast.Assign):
+        for target in part.targets:
+            for name in _stored_names(target):
+                yield name.id, "assign", part.value if target is name else None
+        return
+    if isinstance(part, ast.NamedExpr):
+        yield part.target.id, "alias", part.value
+        return
+    for name in _stored_names(part.target):
+        value = (
+            part.value
+            if isinstance(part, ast.AnnAssign) and part.target is name
+            else None
+        )
+        yield name.id, "assign", value
+
+
+def _bound_target_exprs(part):
+    if isinstance(part, (ast.For, ast.AsyncFor, ast.comprehension)):
+        return (part.target,)
+    if isinstance(part, ast.withitem):
+        return (part.optional_vars,) if part.optional_vars is not None else ()
+    if isinstance(part, ast.Delete):
+        return tuple(part.targets)
+    return ()
+
+
+def _bound_target_names(part):
+    if isinstance(part, (ast.Global, ast.Nonlocal)):
+        for name in part.names:
+            yield name, "other", None
+        return
+    for target in _bound_target_exprs(part):
+        for name in _stored_names(target):
+            yield name.id, "other", None
+
+
+def _bound_simple_names(part):
+    if isinstance(part, ast.arg):
+        yield part.arg, "other", None
+    elif isinstance(
+        part,
+        (
+            ast.FunctionDef,
+            ast.AsyncFunctionDef,
+            ast.ClassDef,
+            ast.ExceptHandler,
+            ast.MatchAs,
+            ast.MatchStar,
+        ),
+    ) and part.name:
+        yield part.name, "other", None
+    elif isinstance(part, ast.MatchMapping) and part.rest:
+        yield part.rest, "other", None
+
+
+_BOUND_ASSIGN_TYPES = (ast.Assign, ast.NamedExpr, ast.AugAssign, ast.AnnAssign)
+_BOUND_TARGET_TYPES = (
+    ast.For,
+    ast.AsyncFor,
+    ast.comprehension,
+    ast.withitem,
+    ast.Delete,
+    ast.Global,
+    ast.Nonlocal,
+)
+_BOUND_SIMPLE_TYPES = (
+    ast.arg,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.ExceptHandler,
+    ast.MatchAs,
+    ast.MatchStar,
+    ast.MatchMapping,
+)
+
+
 def _bound_names(node):
     """Every ``(name, kind, value)`` binding in ``node``: assignments (with
     their value), augmented and annotated assignments, named expressions,
     loop, ``with`` and ``except`` targets, deletes, ``global``/``nonlocal``
     declarations, parameters, ``def``/``class`` names and imports (with the
     imported dotted name)."""
-    for part in ast.walk(node):
-        if isinstance(part, ast.Assign):
-            for target in part.targets:
-                for name in _stored_names(target):
-                    value = None
-                    if target is name:
-                        value = part.value
-                    yield name.id, "assign", value
-        elif isinstance(part, ast.NamedExpr):
-            yield part.target.id, "alias", part.value
-        elif isinstance(part, (ast.AugAssign, ast.AnnAssign)):
-            for name in _stored_names(part.target):
-                value = None
-                if isinstance(part, ast.AnnAssign) and part.target is name:
-                    value = part.value
-                yield name.id, "assign", value
-        elif isinstance(part, (ast.For, ast.AsyncFor, ast.comprehension)):
-            for name in _stored_names(part.target):
-                yield name.id, "other", None
-        elif isinstance(part, ast.withitem) and part.optional_vars is not None:
-            for name in _stored_names(part.optional_vars):
-                yield name.id, "other", None
-        elif isinstance(part, ast.ExceptHandler) and part.name:
-            yield part.name, "other", None
-        elif isinstance(part, (ast.MatchAs, ast.MatchStar)) and part.name:
-            yield part.name, "other", None
-        elif isinstance(part, ast.MatchMapping) and part.rest:
-            yield part.rest, "other", None
-        elif isinstance(part, ast.Delete):
-            for target in part.targets:
-                for name in _stored_names(target):
-                    yield name.id, "other", None
-        elif isinstance(part, (ast.Global, ast.Nonlocal)):
-            for name in part.names:
-                yield name, "other", None
-        elif isinstance(part, ast.arg):
-            yield part.arg, "other", None
-        elif isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            yield part.name, "other", None
+    pending = deque([node])
+    while pending:
+        part = pending.popleft()
+        if isinstance(part, (ast.Name, ast.Constant)) or not part._fields:
+            continue
+        pending.extend(ast.iter_child_nodes(part))
+        if isinstance(part, _BOUND_ASSIGN_TYPES):
+            yield from _bound_assign_names(part)
         elif isinstance(part, ast.Import):
-            for alias in part.names:
-                if alias.asname:
-                    yield alias.asname, "module", alias.name
-                else:
-                    head = alias.name.split(".", 1)[0]
-                    yield head, "module", head
+            yield from _bound_import_aliases(part)
         elif isinstance(part, ast.ImportFrom):
-            for alias in part.names:
-                if alias.name == "*":
-                    yield "*", "other", None
-                elif part.module and not part.level:
-                    yield (
-                        alias.asname or alias.name,
-                        "import",
-                        part.module + "." + alias.name,
-                    )
-                elif part.level:
-                    yield (
-                        alias.asname or alias.name,
-                        "relative",
-                        "." * part.level + (part.module or "") + "." + alias.name,
-                    )
-                else:
-                    yield alias.asname or alias.name, "other", None
+            yield from _bound_import_from_aliases(part)
+        elif isinstance(part, _BOUND_TARGET_TYPES):
+            yield from _bound_target_names(part)
+        elif isinstance(part, _BOUND_SIMPLE_TYPES):
+            yield from _bound_simple_names(part)
 
 
 class _ScanContext:

@@ -138,6 +138,22 @@ def test_local_variables_do_not_hide_unused_definitions(tmp_path):
     assert not {"summary", "Used"} & found
 
 
+def test_incomplete_sibling_walk_keeps_possible_method_reference(tmp_path):
+    library = tmp_path / "lib.py"
+    library.write_text(
+        "def settings():\n    return 1\n\n\ndef summary():\n    return 2\n\n\n"
+        "class Report:\n    pass\n\n\nclass Used:\n    def total(self):\n        return 3\n"
+    )
+    terms = "+".join(["v"] * 700)
+    (tmp_path / "app.py").write_text(
+        "import lib\n\n\ndef main(items):\n    settings = items\n"
+        "    total = [Report for Report in items]\n"
+        "    return settings, total, lib.summary(), lib.Used()\n\n\nprint(main([]))\n"
+        f"\nv = 1\nTOTAL = {terms}\n"
+    )
+    assert unused(library) == {"settings", "Report"}
+
+
 def test_comments_and_strings_do_not_use_up_the_search(tmp_path):
     (tmp_path / "a_lib.py").write_text(
         "def called_late():\n    return 1\n\n\ndef only_described():\n    return 2\n"

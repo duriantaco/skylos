@@ -65,9 +65,29 @@ def _supplied_arguments(function, arguments, keywords):
     return supplied
 
 
+def _module_execution(statement):
+    """Recognize the required spec.loader.exec_module(module) statement."""
+    if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
+        return None
+    call = statement.value
+    match call:
+        case ast.Call(
+            func=ast.Attribute(
+                value=ast.Attribute(value=ast.Name(id=spec), attr="loader"),
+                attr="exec_module",
+            ),
+            args=[ast.Name() as module],
+            keywords=[],
+        ):
+            return call, spec, module
+    return None
+
+
 def _loader_contract(function, tree):
     node = function.node
     if node.decorator_list or node.args.vararg or node.args.kwarg:
+        return None
+    if not any(_module_execution(statement) for statement in node.body):
         return None
     parameters = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
     parameter_names = {parameter.arg for parameter in parameters}
@@ -113,28 +133,10 @@ def _loader_contract(function, tree):
                 spec = value.args[0]
                 if isinstance(spec, ast.Name) and spec.id in specs:
                     modules[target] = spec.id
-        if not isinstance(statement, ast.Expr) or not isinstance(
-            statement.value, ast.Call
-        ):
+        execution = _module_execution(statement)
+        if execution is None:
             continue
-        call = statement.value
-        if not (
-            isinstance(call.func, ast.Attribute)
-            and call.func.attr == "exec_module"
-            and len(call.args) == 1
-            and not call.keywords
-        ):
-            continue
-        loader = call.func.value
-        module = call.args[0]
-        if not (
-            isinstance(loader, ast.Attribute)
-            and loader.attr == "loader"
-            and isinstance(loader.value, ast.Name)
-            and isinstance(module, ast.Name)
-        ):
-            continue
-        spec_name = loader.value.id
+        call, spec_name, module = execution
         if modules.get(module.id) != spec_name:
             continue
         protected = {spec_name, module.id}

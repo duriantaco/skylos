@@ -125,6 +125,11 @@ def test_mkdocstrings_selection_is_explicit_and_conservative(
     assert _scan(tmp_path, doc) == expected
 
 
+def test_compact_flow_mapping_preserves_selected_members(tmp_path):
+    doc = "::: lib.api\n    options: {members:[surface_api]}\n"
+    assert _scan(tmp_path, doc) == {"neighbor_api"}
+
+
 @pytest.mark.parametrize("value", ["[]", "false", '"unknown"'])
 def test_invalid_options_container_does_not_claim_a_rendered_module(tmp_path, value):
     assert _scan(tmp_path, "::: lib.api\n    options: " + value + "\n") == {

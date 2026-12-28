@@ -99,6 +99,8 @@ def is_non_production_function_scope(context) -> bool:
     filename = context.get("filename") if isinstance(context, dict) else None
     if not filename:
         return False
+    if "_non_production_function_scope" in context:
+        return context["_non_production_function_scope"]
     root = context.get("project_root")
     # Scope depends on current source, pytest configuration and package
     # declarations. A path-only cache survives changes to all of those.

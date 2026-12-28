@@ -20,51 +20,50 @@ class _ScopeBindings(dict):
         self.providers = dict(getattr(values, "providers", {}))
 
 
-def _scope_nodes(scope: ast.AST):
+def _selected_branch(node):
+    if isinstance(node, (ast.If, ast.While)) and isinstance(node.test, ast.Constant):
+        if not node.test.value:
+            return node.orelse
+        if isinstance(node, ast.If):
+            return node.body
+    if (
+        isinstance(node, ast.For)
+        and isinstance(node.iter, (ast.Tuple, ast.List, ast.Set))
+        and not node.iter.elts
+    ):
+        return node.orelse
+    return None
+
+
+def _scope_nodes(scope: ast.AST, *, only=None):
     """Executable nodes of one owner, excluding docstrings and nested bodies."""
-    pending = []
-    body = getattr(scope, "body", ())
-    for index, node in enumerate(body):
-        if (
-            index == 0
-            and isinstance(node, ast.Expr)
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-        ):
-            continue
-        pending.append(node)
+    # A name has only a context child, and constants have no AST children.
+    # Other consumers of this walk still need the names and contexts.
+    skip_leaves = only is ast.Call or only == (ast.Yield, ast.YieldFrom)
+    pending = list(getattr(scope, "body", ()))
     while pending:
         node = pending.pop()
-        if (
-            isinstance(node, ast.Expr)
-            and isinstance(node.value, (ast.Constant, ast.JoinedStr))
-            and (
-                isinstance(node.value, ast.JoinedStr)
-                or isinstance(node.value.value, str)
+        if skip_leaves and (not node._fields or type(node) in (ast.Name, ast.Constant)):
+            continue
+        if isinstance(node, ast.Expr) and (
+            isinstance(node.value, ast.JoinedStr)
+            or (
+                isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
             )
         ):
             continue
-        yield node
+        if only is None or isinstance(node, only):
+            yield node
         if isinstance(
             node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
         ):
             continue
-        if isinstance(node, (ast.If, ast.While)) and isinstance(
-            node.test, ast.Constant
-        ):
-            if not node.test.value:
-                pending.extend(node.orelse)
+        if isinstance(node, (ast.If, ast.While, ast.For)):
+            branch = _selected_branch(node)
+            if branch is not None:
+                pending.extend(branch)
                 continue
-            if isinstance(node, ast.If):
-                pending.extend(node.body)
-                continue
-        if (
-            isinstance(node, ast.For)
-            and isinstance(node.iter, (ast.Tuple, ast.List, ast.Set))
-            and not node.iter.elts
-        ):
-            pending.extend(node.orelse)
-            continue
         pending.extend(ast.iter_child_nodes(node))
 
 
