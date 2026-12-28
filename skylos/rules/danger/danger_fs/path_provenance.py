@@ -2353,9 +2353,25 @@ class _Project:
             self._store_cache[key] = cached
         return cached
 
+    def _method_writes(self, attr):
+        writes = {}
+        for unit, target, value, _, scope in self.attr_stores.get(attr, ()):
+            if value is None or not isinstance(target.value, ast.Name):
+                continue
+            owner = scope
+            while owner is not None and owner.kind not in {"function", "lambda"}:
+                owner = owner.parent
+            if owner is not None:
+                key = (unit, owner.node, target.value.id)
+                writes.setdefault(key, []).append((unit, scope, value))
+        return writes
+
     def _instance_stores(self, cls_node, attr):
         order, _ = self.mro(cls_node)
         classes = [*order, *self.subclasses(cls_node)]
+        writes = self._method_writes(attr)
+        if not writes:
+            return []
         stores = []
         for unit, cls in classes:
             for statement in cls.body:
@@ -2366,17 +2382,7 @@ class _Project:
                 params = [*statement.args.posonlyargs, *statement.args.args]
                 if not params:
                     continue
-                self_name = params[0].arg
-                for target, value, _, scope in unit.attribute_stores:
-                    if target.attr != attr or value is None:
-                        continue
-                    if not isinstance(target.value, ast.Name) or target.value.id != self_name:
-                        continue
-                    function = scope
-                    while function is not None and function.kind not in {"function", "lambda"}:
-                        function = function.parent
-                    if function is not None and function.node is statement:
-                        stores.append((unit, scope, value))
+                stores.extend(writes.get((unit, statement, params[0].arg), ()))
         return stores
 
     def init_of(self, cls_node):

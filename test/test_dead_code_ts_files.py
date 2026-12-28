@@ -107,6 +107,24 @@ def test_python_subprocess_path_is_a_root_but_comments_and_docstrings_are_not(
     assert "tools/old-index.js" in unused
 
 
+def test_python_imports_use_normalized_identifiers_for_script_roots(tmp_path):
+    result = _scan(
+        tmp_path,
+        {
+            **_ENTRY,
+            "tools/build.py": (
+                "from \uff53ubprocess import run as launch\n"
+                "launch(['node', 'prepare.js'])\n"
+            ),
+            "tools/prepare.js": "console.log('prepare');\n",
+            "tools/unused.js": "console.log('unused');\n",
+        },
+    )
+    unused = _unused_files(tmp_path, result)
+    assert "tools/prepare.js" not in unused
+    assert "tools/unused.js" in unused
+
+
 def test_yaml_path_under_another_base_directory_matches_by_unique_suffix(tmp_path):
     result = _scan(
         tmp_path,

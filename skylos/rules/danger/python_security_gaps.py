@@ -833,8 +833,12 @@ class _Checker(ast.NodeVisitor):
             for sequence in self._choices(expression)
             if isinstance(sequence, ast.List) and len(sequence.elts) < 16
         }
-        for name in list(self.bindings):
-            values = self._choices(ast.Name(id=name))
+        if not replacements:
+            return
+        for name, bound in list(self.bindings.items()):
+            if bound is None:
+                continue
+            values = self._choices(bound, 1)
             if any(id(item) in replacements for item in values):
                 self.bindings[name] = _Alternatives(
                     tuple(replacements.get(id(item), item) for item in values)
@@ -846,8 +850,12 @@ class _Checker(ast.NodeVisitor):
             for value in self._choices(expression)
             if isinstance(value, ast.List)
         }
-        for name in list(self.bindings):
-            if any(id(value) in ids for value in self._choices(ast.Name(id=name))):
+        if not ids:
+            return
+        for name, bound in list(self.bindings.items()):
+            if bound is None:
+                continue
+            if any(id(value) in ids for value in self._choices(bound, 1)):
                 self.bindings[name] = None
 
     def visit_FunctionDef(self, node):

@@ -3302,7 +3302,7 @@ class ModuleCFGTaintEngine:
                 return
 
         # 5. Strict regex allowlist: re.fullmatch(PAT, x) or PAT.fullmatch(x)
-        self._narrow_regex_allowlist(env, call)
+        self._narrow_regex_allowlist(env, call, raw_dotted, resolved)
 
     def _narrow_commonpath_eq(
         self, env: dict[str, VarFact], call_node: ast.AST, base_node: ast.AST
@@ -3365,11 +3365,13 @@ class ModuleCFGTaintEngine:
         return None, False
 
     def _narrow_regex_allowlist(
-        self, env: dict[str, VarFact], call: ast.Call
+        self,
+        env: dict[str, VarFact],
+        call: ast.Call,
+        raw_dotted: str | None,
+        resolved: str | None,
     ) -> None:
         if self._dynamic_rebind or self._computed_attr_writes:
-            return
-        if self._is_shadowed_stdlib("re"):
             return
         local_bindings = self._local_bindings_for(self._active_func)
         if "*" in local_bindings:
@@ -3378,14 +3380,13 @@ class ModuleCFGTaintEngine:
         target: ast.AST | None = None
         is_fullmatch = False
 
-        raw_dotted = _dotted_name(call.func)
-        resolved = self._resolve_call_name(call)
         if (
             resolved in ("re.fullmatch", "re.match")
             and raw_dotted
             and len(call.args) >= 2
             and not isinstance(call.args[0], ast.Starred)
             and not isinstance(call.args[1], ast.Starred)
+            and not self._is_shadowed_stdlib("re")
             and self._sanitizer_is_stable(resolved, raw_dotted)
             and self._provider_is_stable(resolved)
             and raw_dotted.split(".")[0] in self._imports
@@ -3402,6 +3403,7 @@ class ModuleCFGTaintEngine:
             and len(call.args) == 1
             and not call.keywords
             and not isinstance(call.args[0], ast.Starred)
+            and not self._is_shadowed_stdlib("re")
         ):
             regex_ref = _dotted_name(call.func.value)
             if (

@@ -735,6 +735,10 @@ def _arguments_key(env) -> tuple:
     )
 
 
+def _has_yield(scope):
+    return any(_scope_nodes(scope, only=(ast.Yield, ast.YieldFrom)))
+
+
 def call_function(index, function, arguments, keywords):
     active = getattr(index, "active_calls", set())
     index.active_calls = active
@@ -804,10 +808,7 @@ def call_function(index, function, arguments, keywords):
         index.completed.add((function.path, id(function.node)))
         if flow == "raise":
             return None
-        if any(
-            isinstance(node, (ast.Yield, ast.YieldFrom))
-            for node in _scope_nodes(function.node)
-        ):
+        if _has_yield(function.node):
             return env.yielded
         if not values:
             return NULL

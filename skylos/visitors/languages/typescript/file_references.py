@@ -208,6 +208,11 @@ _PYTHON_PROCESS_CALLS = frozenset(
         "os.popen",
     }
 )
+_PROCESS_IMPORT_ROOT = re.compile(
+    r"\b(?:"
+    + "|".join(sorted({re.escape(name.partition(".")[0]) for name in _PYTHON_PROCESS_CALLS}))
+    + r")\b"
+)
 
 
 class _ScriptSources(HTMLParser):
@@ -484,6 +489,10 @@ def _shell_load_paths(source: str):
 
 
 def _python_load_paths(source: str):
+    # The resolved process call must start at an imported module. Python
+    # normalizes non-ASCII identifiers, so only reject ASCII source here.
+    if source.isascii() and not _PROCESS_IMPORT_ROOT.search(source):
+        return
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError):
@@ -491,8 +500,11 @@ def _python_load_paths(source: str):
     imports = {}
     assignments = {}
     rebound = set()
+    calls = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
+        if isinstance(node, ast.Call):
+            calls.append(node)
+        elif isinstance(node, ast.Import):
             for alias in node.names:
                 imports[alias.asname or alias.name] = alias.name
         elif isinstance(node, ast.ImportFrom) and node.module:
@@ -540,11 +552,8 @@ def _python_load_paths(source: str):
             for child in ast.iter_child_nodes(node):
                 yield from literals(child, seen)
 
-    for node in ast.walk(tree):
-        if (
-            not isinstance(node, ast.Call)
-            or dotted(node.func) not in _PYTHON_PROCESS_CALLS
-        ):
+    for node in calls:
+        if dotted(node.func) not in _PYTHON_PROCESS_CALLS:
             continue
         command = (
             node.args[0]

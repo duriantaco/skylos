@@ -249,10 +249,10 @@ class _Reader(ast.NodeVisitor):
 
 def _matched_line_mentions(
     text: str, mentions: list[_Mention]
-) -> dict[str, dict[int, _Mention]]:
+) -> dict[str, _Mention | dict[int, _Mention]]:
     is_ascii = text.isascii()
     encoded = None if is_ascii else text.encode("utf-8")
-    by_name: dict[str, dict[int, _Mention]] = {}
+    by_name: dict[str, _Mention | dict[int, _Mention]] = {}
     for mention in mentions:
         # Older Pythons give names inside an f-string a position elsewhere.
         matches_pos = (
@@ -263,40 +263,59 @@ def _matched_line_mentions(
         if matches_pos:
             bucket = by_name.get(mention.name)
             if bucket is None:
-                by_name[mention.name] = {mention.column: mention}
+                by_name[mention.name] = mention
+            elif isinstance(bucket, _Mention):
+                by_name[mention.name] = {bucket.column: bucket, mention.column: mention}
             else:
                 bucket[mention.column] = mention
     return by_name
 
 
 def _build_line_summary(
-    columns: dict[int, _Mention], total: int
+    columns: _Mention | dict[int, _Mention], total: int
 ) -> _LineMentions:
-    vals = columns.values()
+    if isinstance(columns, _Mention):
+        mention = columns
+        return _LineMentions(
+            total=total,
+            own=int(not mention.keyword),
+            injectable=mention.injectable,
+            parameter=mention.parameter,
+            keywords=int(mention.keyword),
+        )
+    keywords = 0
+    injectable = False
+    parameter = False
+    for mention in columns.values():
+        keywords += mention.keyword
+        injectable = injectable or mention.injectable
+        parameter = parameter or mention.parameter
     return _LineMentions(
         total=total,
-        own=sum(not m.keyword for m in vals),
-        injectable=any(m.injectable for m in vals),
-        parameter=any(m.parameter for m in vals),
-        keywords=sum(m.keyword for m in vals),
+        own=len(columns) - keywords,
+        injectable=injectable,
+        parameter=parameter,
+        keywords=keywords,
     )
 
 
-def _summarize_line_mentions(
-    text: str, mentions: list[_Mention]
-) -> dict[str, _LineMentions]:
+def _add_line_mentions(
+    found: dict[tuple[str, int], _LineMentions],
+    line: int,
+    text: str,
+    mentions: list[_Mention],
+) -> None:
     by_name = _matched_line_mentions(text, mentions)
     if not by_name:
-        return {}
+        return
     found_words = _WORD.findall(text)
-    if len(by_name) == 1:
-        name, columns = next(iter(by_name.items()))
-        return {name: _build_line_summary(columns, found_words.count(name))}
+    if len(by_name) <= 2:
+        for name, columns in by_name.items():
+            found[name, line] = _build_line_summary(columns, found_words.count(name))
+        return
     words = Counter(found_words)
-    return {
-        name: _build_line_summary(columns, words[name])
-        for name, columns in by_name.items()
-    }
+    for name, columns in by_name.items():
+        found[name, line] = _build_line_summary(columns, words[name])
 
 
 def _comment_columns(
@@ -330,24 +349,28 @@ def _comment_columns(
 def _line_mentions(reader: _Reader) -> dict[tuple[str, int], _LineMentions]:
     by_line: dict[int, list[_Mention]] = defaultdict(list)
     owns_cache: dict[tuple[int, str], bool] = {}
+    owned: bool | None
     for mention in reader.mentions:
+        scope = mention.scope
+        name = mention.name
         if mention.keyword:
-            by_line[mention.line].append(mention)
-            continue
-        cache_key = (id(mention.scope), mention.name)
-        owned = owns_cache.get(cache_key)
-        if owned is None:
-            owned = mention.scope.owns(mention.name)
-            owns_cache[cache_key] = owned
+            owned = True
+        elif scope.kind in _OWNERS and name in scope.bound:
+            owned = name not in scope.outside
+        else:
+            cache_key = (id(scope), name)
+            owned = owns_cache.get(cache_key)
+            if owned is None:
+                owned = scope.owns(name)
+                owns_cache[cache_key] = owned
         if owned:
             by_line[mention.line].append(mention)
 
     comments = _comment_columns(reader.lines, by_line)
-    found = {}
+    found: dict[tuple[str, int], _LineMentions] = {}
     for line, mentions in by_line.items():
         text = reader.lines[line - 1][: comments.get(line)]
-        for name, summary in _summarize_line_mentions(text, mentions).items():
-            found[name, line] = summary
+        _add_line_mentions(found, line, text, mentions)
     return found
 
 

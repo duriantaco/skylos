@@ -15,6 +15,7 @@ from skylos.core.safe_cache_io import read_project_text_no_symlink, read_text_no
 from skylos.rules.custom import load_community_rules, load_custom_rules
 from skylos.rules.danger.calls import DangerousCallsRule
 from skylos.rules.quality._readability import OpaqueIdentifierRule
+from skylos.rules.quality._scope import is_non_production_python
 from skylos.rules.quality.async_blocking import AsyncBlockingRule
 from skylos.rules.quality.class_size import GodClassRule, GodFileRule
 from skylos.rules.quality.cohesion import LCOMRule
@@ -197,12 +198,33 @@ LINTER_RULE_NODE_TYPES = {
     DangerousCallsRule: (ast.Module, ast.Import, ast.ImportFrom, ast.Assign, ast.Call),
 }
 
+GENERIC_RULE_NODE_TYPES = {
+    MockPlaceholderDataRule: (
+        ast.Assign,
+        ast.AnnAssign,
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+    ),
+}
+
+_FUNCTION_METRICS = frozenset(
+    {
+        ComplexityRule,
+        CognitiveComplexityRule,
+        NestingRule,
+        FunctionLengthRule,
+        TooManyReturnsRule,
+    }
+)
+
 
 def set_linter_node_types(rules):
     for rule in rules:
         node_types = LINTER_RULE_NODE_TYPES.get(type(rule))
         if node_types:
             rule.node_types = node_types
+        elif type(rule) in GENERIC_RULE_NODE_TYPES:
+            rule.generic_node_types = GENERIC_RULE_NODE_TYPES[type(rule)]
 
 
 def _enabled(cfg: dict, rule_id: str) -> bool:
@@ -396,6 +418,12 @@ def scan_python_quality(
     linter_q = LinterVisitor(q_rules, str(file))
     linter_q.context["source"] = source
     linter_q.context["project_root"] = project_root
+    if any(type(rule) in _FUNCTION_METRICS for rule in q_rules):
+        # Production scope belongs to this file's quality pass. The next
+        # pass must check the source and project configuration again.
+        linter_q.context["_non_production_function_scope"] = is_non_production_python(
+            str(file), project_root
+        )
     if annotation_coverage is not None:
         linter_q.context["annotation_coverage"] = annotation_coverage
     if receiver_source_reader is not None:

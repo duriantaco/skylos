@@ -4,6 +4,8 @@ import ast
 import io
 import re
 import tokenize
+from bisect import bisect_right
+from collections.abc import Iterator
 from pathlib import Path
 
 from skylos.analysis.pyproject_entrypoints import (
@@ -282,6 +284,43 @@ def _has_fixture_decorator(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool
     return False
 
 
+def _blocks_covering_line(parent: ast.AST, line: int) -> Iterator[ast.AST]:
+    """Search ordered statement lists, including exception handlers and match arms."""
+    for _, items in ast.iter_fields(parent):
+        if not isinstance(items, list) or not items:
+            continue
+        if isinstance(items[0], ast.match_case):
+            # Match arms have no line span of their own.
+            yield from items
+            continue
+        if not isinstance(items[0], (ast.stmt, ast.ExceptHandler)):
+            continue
+        stop = bisect_right(items, line, key=lambda item: item.lineno)
+        if not stop:
+            continue
+        node = items[stop - 1]
+        if node.end_lineno is None or line <= node.end_lineno:
+            yield node
+
+
+def _definition_at_line(
+    file_path: str, line: int
+) -> ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | None:
+    tree = parsed_python_source(file_path)
+    if tree is None:
+        return None
+    pending: list[ast.AST] = [tree]
+    while pending:
+        for node in _blocks_covering_line(pending.pop(), line):
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and node.lineno == line
+            ):
+                return node
+            pending.append(node)
+    return None
+
+
 def _is_pytest_fixture_finding(finding: dict) -> bool:
     file_path = str(finding.get("file") or "")
     if not file_path:
@@ -291,15 +330,10 @@ def _is_pytest_fixture_finding(finding: dict) -> bool:
     line = finding.get("line")
     if finding.get("type") != "function" or not isinstance(line, int):
         return False
-    tree = parsed_python_source(file_path)
-    if tree is None:
-        return False
-    return any(
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and node.lineno == line
-        and _has_fixture_decorator(node)
-        for node in ast.walk(tree)
-    )
+    node = _definition_at_line(file_path, line)
+    return isinstance(
+        node, (ast.FunctionDef, ast.AsyncFunctionDef)
+    ) and _has_fixture_decorator(node)
 
 
 def _code_tokens(content: str) -> list[tokenize.TokenInfo] | None:
@@ -577,17 +611,14 @@ def _own_definition_span(
 ) -> tuple[int, int] | None:
     if kind not in {"function", "class"} or not isinstance(line, int):
         return None
-    tree = parsed_python_source(file_path)
-    if tree is None:
-        return None
+    node = _definition_at_line(file_path, line)
     node_types = (
         (ast.FunctionDef, ast.AsyncFunctionDef)
         if kind == "function"
         else (ast.ClassDef,)
     )
-    for node in ast.walk(tree):
-        if isinstance(node, node_types) and node.lineno == line:
-            return node.lineno, node.end_lineno or node.lineno
+    if isinstance(node, node_types):
+        return node.lineno, node.end_lineno or node.lineno
     return None
 
 

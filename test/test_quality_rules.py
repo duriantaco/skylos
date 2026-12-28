@@ -633,6 +633,45 @@ def connect(api_password: str = "mysecretpassword123", /) -> None:
 # --- SKY-L032: Mock Or Placeholder Data ---
 
 
+def test_placeholder_order_with_typed_and_custom_rules():
+    from skylos.analysis.file_processing import set_linter_node_types
+    from skylos.rules.custom import YAMLRule
+
+    custom = YAMLRule(
+        {
+            "rule_id": "CUSTOM-DECORATOR",
+            "name": "Check decorator",
+            "yaml_config": {
+                "pattern": {
+                    "type": "function",
+                    "decorators": {
+                        "has_any": ["route"],
+                        "must_also_have_any": ["documented"],
+                    },
+                }
+            },
+        }
+    )
+    rules = [HardcodedCredentialRule(), MockPlaceholderDataRule(), custom]
+    set_linter_node_types(rules)
+    visitor = LinterVisitor(rules, "app.py")
+    visitor.visit(
+        ast.parse(
+            'API_PASSWORD = "password123"\n'
+            "@route\n"
+            'def notify(password="password123"):\n'
+            "    return None\n"
+        )
+    )
+    assert [(f["line"], f["rule_id"]) for f in visitor.findings] == [
+        (1, "SKY-L032"),
+        (1, "SKY-L014"),
+        (3, "SKY-L032"),
+        (3, "CUSTOM-DECORATOR"),
+        (3, "SKY-L014"),
+    ]
+
+
 class TestMockPlaceholderData:
     def test_obvious_production_placeholders(self):
         code = """
