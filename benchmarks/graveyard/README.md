@@ -70,6 +70,9 @@ and `__dict__`. 47 of the 48 stones that were read still get one.
 Later we ran it on 16 well known projects, not as a test. All 4 stones in structlog were wrong. They were
 checks for the type checker in a folder called `typing_tests`. Folders like that get no stone now.
 
+On 29 December 2026 we ran it on Sentry's Python SDK. **All 21 stones were wrong.** Spark calls 20 of those methods from Java and
+Falcon calls the other one. Methods like that get no stone now. Code that plugs into many frameworks is where it does worst.
+
 "Right" means that nothing in the repository uses it, no tool calls it by name, and nothing next to it says that it is kept
 for people outside. It does **not** mean that nobody uses it. 26 of the 46 right ones in test 8 are public functions, methods
 or classes with a docstring, and 18 of those are in projects that people install, so somebody outside could be calling them.

@@ -336,6 +336,19 @@ def test_no_dates_when_git_would_download_every_old_file(repo, monkeypatch):
     assert repo.dig(monkeypatch, ("old", "app.py", "function"))[0]["old"]["born"] is None
 
 
+def test_no_stone_for_a_method_that_java_calls_through_py4j(repo, monkeypatch):
+    listener = "class Listener:\n    def onEnd(self, end):\n        pass\n"
+    put(repo, "2024-01-01", "start", {"app.py": listener + '\n    class Java:\n        implements = ["org.example.Listener"]\n', "plain.py": listener.replace("onEnd", "onStop")})
+    graves, skipped = repo.dig(monkeypatch, ("onEnd", "app.py", "method"), ("onStop", "plain.py", "method"))
+    assert (list(graves), skipped) == (["onStop"], 1)
+
+
+@pytest.mark.parametrize("name", ["process_request", "process_resource", "process_resource_ws", "process_response_async", "process_startup"])
+def test_no_stone_for_falcon_middleware(repo, monkeypatch, name):
+    put(repo, "2024-01-01", "start", {"app.py": f"class Timer:\n    def {name}(self, req, resp, resource):\n        pass\n"})
+    assert repo.dig(monkeypatch, (name, "app.py", "method")) == ({}, 1)
+
+
 def test_a_commit_from_the_future_gives_no_date(repo, monkeypatch):
     put(repo, "2090-01-01", "start", {"app.py": DEF})
     assert repo.dig(monkeypatch, ("old", "app.py", "function"))[0]["old"]["born"] is None

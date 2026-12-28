@@ -60,10 +60,11 @@ MADE_BY = '<meta name="generator" content="Skylos graveyard">'
 DEFINES = r"(?:\b(?:def|class|function|func|fn|const|let|var|interface|type|enum|struct|trait)\s+(?:\([^)]*\)\s*)?{n}\b)|(?:^\s*{n}\s*(?::[^=]+)?=[^=])"
 
 
-# Names that a platform looks up: pytest hooks, Jupyter's _repr_html_, AWS Lambda and WSGI servers, Ansible, Hugging Face, Google Apps Script, GDB printers
+# Names that a platform looks up: pytest hooks, Jupyter's _repr_html_, AWS Lambda and WSGI servers, Ansible, Hugging Face, Google Apps Script, GDB printers, Falcon, Django and Scrapy middleware
 PLATFORM = re.compile(
     r"pytest_\w+|_\w+_|(lambda_)?handler|application|(Filter|Test|Vars)Module|EndpointHandler|on(Open|Edit|Install|SelectionChange|FormSubmit)|do(Get|Post)"
     r"|to_string|children|display_hint"
+    r"|process_(request|resource|response|startup|shutdown|view|exception|template_response|item|spider_\w+)(_ws)?(_async)?"
 )
 SIGNATURES = (["event", "context"], ["environ", "start_response"])  # AWS Lambda and WSGI, whatever the function is called
 ROUTED = re.compile(r"(^|/)(pages|routes|app|screens|functions|api)/")
@@ -277,6 +278,14 @@ def has_parent(cls):
     return bool(cls.keywords)
 
 
+def called_from_java(cls):
+    """Py4J: a class with an inner class Java that names the interfaces it implements is called from Java."""
+    return any(
+        isinstance(n, ast.ClassDef) and n.name == "Java" and any(getattr(t, "id", "") == "implements" for x in n.body if isinstance(x, ast.Assign) for t in x.targets)
+        for n in cls.body
+    )
+
+
 def looks_up_names(tree):
     """What the file can reach by a name it builds while it runs: (functions and classes, methods).
 
@@ -413,7 +422,7 @@ def reachable_some_other_way(root, grave, trees):
                     return True
                 if has_parent(node) if isinstance(node, ast.ClassDef) else [a.arg for a in node.args.args[:2]] in SIGNATURES:
                     return True
-                return isinstance(parent, ast.ClassDef) and (methods or has_parent(parent) or bool(parent.decorator_list))
+                return isinstance(parent, ast.ClassDef) and (methods or has_parent(parent) or bool(parent.decorator_list) or called_from_java(parent))
     return True
 
 
