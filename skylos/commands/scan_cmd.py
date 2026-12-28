@@ -10,6 +10,7 @@ from skylos.core.cli_shared import quiet_analyzer_logs
 from skylos.core.diff_scope import DiffBaseUnavailable
 from skylos.core.safe_cache_io import write_text_no_symlink
 from skylos.constants import RIPGREP_INSTALL_URL
+from skylos.reporting.issue_summary import unresolved_path_status
 from skylos.typecheck.cli import scan_type_check_exit
 from skylos.ui.dead_code_evidence import dead_code_uncertainty_summary
 
@@ -1480,13 +1481,14 @@ def _run_scan_command(
             from skylos.core.file_discovery import find_git_root
 
             diff_root = find_git_root(project_root) or project_root
-            for category in _DIFF_FINDING_CATEGORIES:
+            for category in (*_DIFF_FINDING_CATEGORIES, "suppressed"):
                 items = result.get(category, [])
                 if items:
                     result[category] = [
                         item
                         for item in items
-                        if _precommit_finding_targets_report_file(
+                        if (category == "suppressed" and not unresolved_path_status(item))
+                        or _precommit_finding_targets_report_file(
                             item, project_root, changed_files
                         )
                         or (
@@ -1549,12 +1551,17 @@ def _run_scan_command(
             config_new = _config_findings_new_since_base(
                 result, diff_root, base_ref, changed_ranges, console, machine_output
             )
-            for category in _DIFF_FINDING_CATEGORIES:
+            for category in (*_DIFF_FINDING_CATEGORIES, "suppressed"):
                 items = result.get(category, [])
                 if items:
                     try:
+                        scoped = items
+                        if category == "suppressed":
+                            scoped = [row for row in items if unresolved_path_status(row)]
+                            if not scoped:
+                                continue
                         diff_findings = filter_findings_to_diff(
-                            items, changed_ranges, project_root=diff_root,
+                            scoped, changed_ranges, project_root=diff_root,
                             postgres_base_ref=base_ref if category == "danger" else None,
                             include_working_tree=True,
                         )
@@ -1568,7 +1575,8 @@ def _run_scan_command(
                     result[category] = [
                         item
                         for item in items
-                        if id(item) in diff_finding_ids
+                        if (category == "suppressed" and not unresolved_path_status(item))
+                        or id(item) in diff_finding_ids
                         or item.get("report_scope") == "dependency_impact"
                         # These findings describe removed controls; their
                         # deletion anchor need not be an added source line.

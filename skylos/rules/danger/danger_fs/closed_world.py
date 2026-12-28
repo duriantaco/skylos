@@ -138,6 +138,15 @@ _PATH_FUNCTIONS = frozenset(
 _PATH_METHODS = frozenset({"resolve", "absolute", "joinpath", "with_name", "with_suffix", "join"})
 _PATH_MODULES = frozenset({"os", "os.path", "posixpath", "pathlib"})
 
+def is_cli_path_candidate(finding: dict) -> bool:
+    metadata = finding.get("metadata")
+    return (
+        finding.get("rule_id") == "SKY-D215"
+        and isinstance(metadata, dict)
+        and metadata.get("path_source") == "cli_argument"
+    )
+
+
 def is_helper_parameter_finding(finding: dict) -> bool:
     metadata = finding.get("metadata")
     return (

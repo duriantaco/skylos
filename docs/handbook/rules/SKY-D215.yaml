@@ -185,7 +185,14 @@ how_skylos_decides:
     and also when a caller cannot be resolved (including a helper nobody
     calls). A chain cut off by a depth or size limit before it reaches
     untrusted data stays in the report as a review signal ("callers not
-    visible"): it is not listed by default and does not fail a gate.
+    visible"). Ordinary finding thresholds exclude these reviews.
+  - >-
+    For Python, scan the project root to include callers. A file scan can
+    leave a direct command-line argument or helper input unresolved. To
+    require review of HIGH or CRITICAL paths with unknown or incomplete
+    provenance, set `required = ["path_provenance"]` under
+    `[tool.skylos.gate.coverage]` and run with `--gate`. A check for a single
+    POSIX filename component does not prove who controls the directory.
   - >-
     Does not report paths whose only source is the person running the
     program: command-line arguments, environment variables and, in Python, a

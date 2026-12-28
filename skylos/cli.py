@@ -2065,6 +2065,13 @@ def _apply_rule_selection(result: dict, selectors) -> dict:
 
     allowed = set(selected_rules)
     filtered = copy.copy(result)
+    if result.get("suppressed"):
+        from skylos.reporting.issue_summary import unresolved_path_status
+
+        filtered["suppressed"] = [
+            row for row in result["suppressed"]
+            if not unresolved_path_status(row) or row["rule_id"] in allowed
+        ]
     for category in _RULE_SELECTION_FINDING_CATEGORIES:
         if category not in result:
             continue
@@ -3409,10 +3416,14 @@ def _apply_config_driven_analysis_flags(args, project_cfg, console):
         if not getattr(args, "quality", False):
             args.quality = True
             enabled_from_policy.append("quality")
+    path_provenance_required = (
+        isinstance(required_coverage, list) and "path_provenance" in required_coverage
+    )
     if not explicit_category_flags:
         if (
             bool(project_cfg.get("security_enabled", False))
             or security_contracts_configured
+            or path_provenance_required
         ):
             args.danger = True
             enabled_from_policy.append("danger")
@@ -3444,13 +3455,18 @@ def _apply_config_driven_analysis_flags(args, project_cfg, console):
                 "[brand]Secret policy configured:[/brand] enabling secrets analysis automatically."
             )
 
-    # Security contracts are explicit security policy. If they are configured,
-    # always run danger analysis so the contracts cannot be silently skipped.
-    if not getattr(args, "danger", False) and security_contracts_configured:
+    if not getattr(args, "danger", False) and (
+        security_contracts_configured or path_provenance_required
+    ):
         args.danger = True
         if not _is_main_machine_output(args):
+            policy = (
+                "Security contracts configured"
+                if security_contracts_configured
+                else "Path provenance required"
+            )
             console.print(
-                "[brand]Security contracts configured:[/brand] enabling danger analysis automatically."
+                f"[brand]{policy}:[/brand] enabling danger analysis automatically."
             )
 
 

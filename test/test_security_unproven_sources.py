@@ -9,7 +9,7 @@ import textwrap
 import pytest
 
 from skylos.analyzer import analyze
-from skylos.core.gatekeeper import _gate_findings
+from skylos.core.gatekeeper import _gate_findings, check_gate
 from skylos.core.safe_cache_io import write_text_no_symlink
 from skylos.reporting.listing import (
     UNPROVEN_SOURCE_REASON,
@@ -81,6 +81,11 @@ def test_incomplete_caller_provenance_is_an_unlisted_nonblocking_review(
         assert row["listing"]["reason"] == UNPROVEN_SOURCE_REASON
     gated = _gate_findings(result)["danger"]
     assert not any(row["rule_id"] == "SKY-D215" for row in gated)
+    policy = {"gate": {"coverage": {"required": ["path_provenance"]}}}
+    passed, reasons = check_gate(result, policy)
+    assert not passed
+    assert any("Unresolved path provenance" in reason for reason in reasons)
+    assert all(is_gate_exempt_review(row) for row in rows)
 
 
 FLASK_ROUTE = """import os

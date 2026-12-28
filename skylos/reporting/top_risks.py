@@ -232,9 +232,19 @@ def top_risks(
     return rows
 
 
+def _path_coverage_failed(gate):
+    if not isinstance(gate, Mapping) or gate.get("verdict") != "failed":
+        return False
+    return any(
+        isinstance(reason, Mapping) and reason.get("coverage_category") == "path_provenance"
+        for reason in gate.get("reason_details") or ()
+    )
+
+
 def scan_verdict(result, *, project_root=None, config=None, rows=None) -> dict:
     """A one-line answer: is anything blocking, and what is left to review."""
     from skylos.core.gatekeeper import _analysis_blocking_reasons
+    from skylos.reporting.issue_summary import unresolved_paths
 
     if rows is None:
         rows = rank_risks(result, project_root=project_root, config=config)
@@ -251,6 +261,9 @@ def scan_verdict(result, *, project_root=None, config=None, rows=None) -> dict:
         status = "not_ready"
         noun = _plural(blocking, "blocking issue", "blocking issues")
         text = f"Not ready: {blocking} {noun}"
+    elif _path_coverage_failed((result or {}).get("gate")):
+        status = "not_ready"
+        text = "Required path provenance is missing. See the gate reasons."
     elif high:
         status = "review"
         noun = _plural(high, "high-severity issue", "high-severity issues")
@@ -259,6 +272,10 @@ def scan_verdict(result, *, project_root=None, config=None, rows=None) -> dict:
         status = "review"
         noun = _plural(len(rows), "issue", "issues")
         text = f"Needs review: {len(rows)} {noun} (nothing blocks the gate)"
+    elif unresolved := sum(1 for _ in unresolved_paths(result)):
+        status = "review"
+        noun = _plural(unresolved, "path needs", "paths need")
+        text = f"No listed risk findings. {unresolved} {noun} review to confirm who controls the input."
     else:
         status = "ready"
         text = "No blocking issues or risk findings"

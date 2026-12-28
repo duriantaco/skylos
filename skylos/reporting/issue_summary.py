@@ -143,6 +143,28 @@ def issue_summary(result) -> dict:
 INLINE_IGNORE_REASON = "inline ignore comment"
 
 
+def unresolved_path_status(row):
+    """Path coverage is separate from listed risks and explicit ignores."""
+    row = _mapping(row)
+    if row.get("reason") == INLINE_IGNORE_REASON:
+        return None
+    if row.get("rule_id") not in ("SKY-D215", "SKY-D324", "SKY-D325"):
+        return None
+    if row.get("severity") not in ("HIGH", "CRITICAL"):
+        return None
+    provenance = _mapping(_mapping(row.get("metadata")).get("path_provenance"))
+    status = provenance.get("status")
+    return status if status in ("unknown", "incomplete") else None
+
+
+def unresolved_paths(result):
+    for section in ("danger", "suppressed"):
+        for row in _mapping(result).get(section) or ():
+            status = unresolved_path_status(row)
+            if status:
+                yield row, status
+
+
 def suppressed_breakdown(result) -> dict[str, int]:
     """``suppressed`` holds two kinds of records: findings a ``skylos: ignore``
     comment silenced, and candidates the detector held back as unproven."""

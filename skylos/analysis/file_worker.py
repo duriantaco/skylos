@@ -243,6 +243,7 @@ def _danger_findings(
     )
 
     taint_findings = []
+    cli_paths = []
     analysis_error = None
     scan_trojan_source_text(prepared.source, Path(file), taint_findings)
     try:
@@ -252,6 +253,7 @@ def _danger_findings(
             taint_findings,
             source=prepared.source,
             project_root=getattr(options, "project_root", None),
+            cli_paths=cli_paths,
         )
     except Exception as error:
         logger.debug("Taint analysis failed for %s", file, exc_info=True)
@@ -265,6 +267,8 @@ def _danger_findings(
         if cfg_taint is not None:
             cfg_taint.evict_cfg_taint_engine(prepared.tree)
     findings.extend(taint_findings)
+    # Existing reports must win if two passes reach the same location.
+    findings.extend(cli_paths)
     findings = drop_unreachable_sinks(findings, prepared.tree)
     return dedupe_findings(findings), analysis_error
 

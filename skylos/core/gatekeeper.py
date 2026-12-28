@@ -109,11 +109,12 @@ class GateReason(str):
     hint = None
     details = ()
 
-    def __new__(cls, text, issues=(), hint=None, details=()):
+    def __new__(cls, text, issues=(), hint=None, details=(), *, coverage_category=None):
         reason = super().__new__(cls, text)
         reason.issues = list(issues)
         reason.hint = hint
         reason.details = tuple(details)
+        reason.coverage_category = coverage_category
         return reason
 
 
@@ -1499,6 +1500,34 @@ def _sca_required_coverage_reasons(receipt, *, require_resolved):
     return reasons
 
 
+def _path_provenance_coverage_reasons(results):
+    from skylos.reporting.issue_summary import scanned_checks, unresolved_paths
+
+    if "security" not in (scanned_checks(results) or ()):
+        return [
+            GateReason(
+                "Required path provenance is missing because no security scan was recorded",
+                hint="Run the security scan with --danger.",
+                coverage_category="path_provenance",
+            )
+        ]
+    gaps = [
+        {**row, "message": f"{_issue_severity(row)} candidate with {status} path provenance"}
+        for row, status in unresolved_paths(results)
+    ]
+    if not gaps:
+        return []
+    return [
+        GateReason(
+            f"Unresolved path provenance for {_count_noun(len(gaps), 'candidate')} "
+            "rated HIGH or CRITICAL",
+            gaps,
+            hint="Scan the full project and verify which callers supply each path.",
+            coverage_category="path_provenance",
+        )
+    ]
+
+
 def _required_coverage_reasons(results, gate_config):
     """Policy rejections are distinct from operational analysis failures."""
     coverage = gate_config.get("coverage")
@@ -1517,7 +1546,7 @@ def _required_coverage_reasons(results, gate_config):
     if require_resolved:
         required.add("sca")
     reasons = []
-    unsupported = required - {"sca", "custom_rules"}
+    unsupported = required - {"sca", "custom_rules", "path_provenance"}
     if unsupported:
         reasons.append(
             GateReason(
@@ -1526,6 +1555,8 @@ def _required_coverage_reasons(results, gate_config):
             )
         )
     summary = results.get("analysis_summary")
+    if "path_provenance" in required:
+        reasons.extend(_path_provenance_coverage_reasons(results))
     if "custom_rules" in required:
         rules_receipt = (
             summary.get("custom_rules_coverage") if isinstance(summary, dict) else None

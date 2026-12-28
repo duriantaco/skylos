@@ -534,6 +534,13 @@ properties:
 | `coverage_warnings` | One plain string per coverage gap behind a `partial` status; empty otherwise. |
 | `coverage_warning_details` | Same shape as `reason_details`, one object per entry in `coverage_warnings`. |
 
+If the gate fails because it cannot verify a path's source, the matching
+`reason_details` entry includes `"coverage_category": "path_provenance"`.
+That failure sets `issue_summary.verdict.status` to `not_ready` even when
+there are no listed risks. A strict gate can also fail on dead code or
+quality findings while the risk summary stays `ready`. For CI, use
+`gate.verdict` and `gate.exit_code`.
+
 The object is decided on the full result, before `--severity`, `--category`,
 or `--file-filter` narrow the displayed findings. It appears with `--gate`,
 and with `--strict` unless `--force` is also given: `--strict --force`
@@ -936,8 +943,15 @@ starts "Review (not listed, not blocking)" and its listing reason is
 `unproven-source`. This covers Python path and symlink findings whose caller
 analysis stopped before reaching request data ("callers not visible"),
 TypeScript/JavaScript `fetch`/axios calls whose URL no request data reaches,
-and shell findings whose only source is the script's own arguments. Gates do
-not count these; `--all-advice` lists them.
+and shell findings whose only source is the script's own arguments.
+`--all-advice` lists these reviews. Finding thresholds exclude them.
+
+For Python paths, also check `suppressed[].metadata.path_provenance`.
+`unknown` means the scan left a source unresolved. A scan with no listed
+risks and unresolved HIGH or CRITICAL paths shows `review` in
+`issue_summary.verdict.status`. The [optional path coverage
+requirement](./required-scan-coverage.md#requiring-python-path-provenance)
+can fail the gate on those paths. Read `gate.verdict` for the CI decision.
 
 Gates enforce listed findings plus rules explicitly named in configuration or
 with `--select`. An explicit rule can be enforced without listing all Advice:

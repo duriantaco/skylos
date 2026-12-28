@@ -7901,8 +7901,11 @@ class Skylos:
             if trace_path.exists():
                 pattern_tracker.load_trace(str(trace_path))
 
+        from skylos.rules.danger.danger_fs.closed_world import is_cli_path_candidate
+
         all_secrets = []
         all_dangers = []
+        cli_paths = []
         all_quality = []
         self._maintainability_inventory = []
         self._annotation_coverage = []
@@ -8272,7 +8275,11 @@ class Skylos:
                     _ign = cfg.get("ignore", [])
                     if _ign:
                         d_finds = [f for f in d_finds if f.get("rule_id") not in _ign]
-                    all_dangers.extend(d_finds)
+                    for row in d_finds:
+                        if is_cli_path_candidate(row):
+                            cli_paths.append(row)
+                        else:
+                            all_dangers.append(row)
 
                 if pro_finds:
                     all_dangers.extend(pro_finds)
@@ -10490,6 +10497,17 @@ class Skylos:
                 per_file_ignore_rules=per_file_ignore_rules,
                 all_dangers=all_dangers,
                 all_suppressed=all_suppressed,
+            )
+        if cli_paths:
+            # A local CLI origin must never displace a cross-file request flow
+            # or consume a resolution budget before an existing finding.
+            occupied = {
+                (row.get("file"), row.get("line"), row.get("col"))
+                for row in all_dangers if row.get("rule_id") == "SKY-D215"
+            }
+            all_dangers.extend(
+                row for row in cli_paths
+                if (row["file"], row["line"], row["col"]) not in occupied
             )
         if enable_danger and all_dangers:
             if self._rust_project is not None:
