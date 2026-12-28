@@ -5,6 +5,7 @@ from pathlib import Path
 
 from skylos.analyzer import analyze
 from skylos.cli import _apply_rule_selection
+from skylos.core.gate_outcome import evaluate_gate, gate_record
 from skylos.core.gatekeeper import check_gate
 from skylos.reporting.top_risks import add_report_guidance
 from test import test_diff_default_exclusions as diff_scope
@@ -79,6 +80,19 @@ def test_complete_scan_keeps_operator_only_input_quiet(tmp_path):
     assert check_gate(report, POLICY)[0]
 
 
+def test_unrelated_gate_failure_keeps_unresolved_paths_in_review(tmp_path):
+    source = write_fixture(tmp_path, "reader.py", FIXTURE.read_text(encoding="utf-8"))
+    report = _scan(source)
+    policy = {"gate": {"coverage": {"required": ["custom_rules"]}}}
+    report["gate"] = gate_record(
+        evaluate_gate(report, policy), scope="local_configured_policy"
+    )
+    assert report["gate"]["verdict"] == "failed"
+    assert "custom rule coverage" in report["gate"]["reasons"][0]
+    summary = add_report_guidance(report, config=policy)["issue_summary"]
+    assert summary["verdict"]["status"] == "review"
+
+
 def test_dot_checks_alone_do_not_establish_a_component(tmp_path):
     source = FIXTURE.read_text(encoding="utf-8").replace(' or "/" in text', "")
     row = _reviews(_scan(write_fixture(tmp_path, "reader.py", source)))["read_checked"]
@@ -122,4 +136,5 @@ def test_path_coverage_gate_uses_the_selected_diff(tmp_path, cli_environment):
     assert report["issue_summary"]["verdict"]["status"] == "not_ready"
     assert report["issue_summary"]["total"] == 0
     assert set(_reviews(report)) == {"run"}
+    assert report["gate"]["reason_details"][0]["coverage_category"] == "path_provenance"
     assert "SKY-D215" in report["gate"]["reason_details"][0]["details"][0]

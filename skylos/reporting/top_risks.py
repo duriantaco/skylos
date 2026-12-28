@@ -232,6 +232,15 @@ def top_risks(
     return rows
 
 
+def _path_coverage_failed(gate):
+    if not isinstance(gate, Mapping) or gate.get("verdict") != "failed":
+        return False
+    return any(
+        isinstance(reason, Mapping) and reason.get("coverage_category") == "path_provenance"
+        for reason in gate.get("reason_details") or ()
+    )
+
+
 def scan_verdict(result, *, project_root=None, config=None, rows=None) -> dict:
     """A one-line answer: is anything blocking, and what is left to review."""
     from skylos.core.gatekeeper import _analysis_blocking_reasons
@@ -245,7 +254,6 @@ def scan_verdict(result, *, project_root=None, config=None, rows=None) -> dict:
         incomplete = bool(_analysis_blocking_reasons(result or {}, config=config or {}))
     except Exception:
         incomplete = False
-    gate = (result or {}).get("gate")
     if incomplete:
         status = "incomplete"
         text = "Incomplete: analysis did not finish, so these results are partial"
@@ -253,9 +261,9 @@ def scan_verdict(result, *, project_root=None, config=None, rows=None) -> dict:
         status = "not_ready"
         noun = _plural(blocking, "blocking issue", "blocking issues")
         text = f"Not ready: {blocking} {noun}"
-    elif isinstance(gate, Mapping) and gate.get("verdict") == "failed":
+    elif _path_coverage_failed((result or {}).get("gate")):
         status = "not_ready"
-        text = "Quality gate failed. See the gate reasons."
+        text = "Required path provenance is missing. See the gate reasons."
     elif high:
         status = "review"
         noun = _plural(high, "high-severity issue", "high-severity issues")

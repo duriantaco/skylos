@@ -109,11 +109,12 @@ class GateReason(str):
     hint = None
     details = ()
 
-    def __new__(cls, text, issues=(), hint=None, details=()):
+    def __new__(cls, text, issues=(), hint=None, details=(), *, coverage_category=None):
         reason = super().__new__(cls, text)
         reason.issues = list(issues)
         reason.hint = hint
         reason.details = tuple(details)
+        reason.coverage_category = coverage_category
         return reason
 
 
@@ -1507,6 +1508,7 @@ def _path_provenance_coverage_reasons(results):
             GateReason(
                 "Required path provenance is missing because no security scan was recorded",
                 hint="Run the security scan with --danger.",
+                coverage_category="path_provenance",
             )
         ]
     gaps = [
@@ -1521,6 +1523,7 @@ def _path_provenance_coverage_reasons(results):
             "rated HIGH or CRITICAL",
             gaps,
             hint="Scan the full project and verify which callers supply each path.",
+            coverage_category="path_provenance",
         )
     ]
 

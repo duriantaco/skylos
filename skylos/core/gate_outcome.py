@@ -160,7 +160,10 @@ def print_outcome(console, outcome, *, force=False, gate=True):
 
 def _reason_json(reason):
     details, hint = gatekeeper.gate_reason_lines(reason)
-    return {"message": str(reason), "details": details, "hint": hint}
+    record = {"message": str(reason), "details": details, "hint": hint}
+    if category := getattr(reason, "coverage_category", None):
+        record["coverage_category"] = category
+    return record
 
 
 def gate_record(outcome, *, scope, force=False):

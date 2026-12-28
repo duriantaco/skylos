@@ -534,6 +534,13 @@ properties:
 | `coverage_warnings` | One plain string per coverage gap behind a `partial` status; empty otherwise. |
 | `coverage_warning_details` | Same shape as `reason_details`, one object per entry in `coverage_warnings`. |
 
+If the gate fails because it cannot verify a path's source, the matching
+`reason_details` entry includes `"coverage_category": "path_provenance"`.
+That failure sets `issue_summary.verdict.status` to `not_ready` even when
+there are no listed risks. A strict gate can also fail on dead code or
+quality findings while the risk summary stays `ready`. For CI, use
+`gate.verdict` and `gate.exit_code`.
+
 The object is decided on the full result, before `--severity`, `--category`,
 or `--file-filter` narrow the displayed findings. It appears with `--gate`,
 and with `--strict` unless `--force` is also given: `--strict --force`
