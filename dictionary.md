@@ -449,7 +449,7 @@ the finding stays in `danger` as `incomplete` but is a review signal, not a
 vulnerability: `review_item` is `{"kind": "unproven_source", "blocking":
 false}`, the message starts "Review (not listed, not blocking)", it is left
 out of the default listing (`listing.reason` `unproven-source`;
-`--all-advice` or naming the rule lists it) and gates do not count it. Precise
+`--all-advice` or naming the rule lists it) and finding limits exclude it. Precise
 taint analysis reports a sink only when attacker input is shown to reach it;
 "callers not visible" in library or package code (a public function's
 parameter, a CLI or operator argument, configuration) shows no such input.
@@ -463,6 +463,14 @@ runtime assumptions remain unverified, D215 keeps the warning and describes
 that validation uncertainty instead of claiming that no check exists. The
 local provenance record includes `validation_uncertainty`; this does not
 change severity, source evidence or gate behavior.
+
+A local helper that rejects empty names, dot entries and slashes before
+returning the same value can leave a `posix_filename_component` observation
+on a held-back D215. Skylos cannot infer directory ownership from `dir_fd`.
+An unresolved direct CLI path also retains its source trace. To block on
+unknown or incomplete HIGH or CRITICAL paths, use the [path provenance
+coverage requirement](docs/required-scan-coverage.md#requiring-python-path-provenance).
+
 A path whose only proven source is the program operator (a CLI
 argument or environment variable) is suppressed, unless a project process
 launch passes untrusted arguments. `x.parse_args()` on a parser one file

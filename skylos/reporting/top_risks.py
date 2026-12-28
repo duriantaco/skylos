@@ -235,6 +235,7 @@ def top_risks(
 def scan_verdict(result, *, project_root=None, config=None, rows=None) -> dict:
     """A one-line answer: is anything blocking, and what is left to review."""
     from skylos.core.gatekeeper import _analysis_blocking_reasons
+    from skylos.reporting.issue_summary import unresolved_paths
 
     if rows is None:
         rows = rank_risks(result, project_root=project_root, config=config)
@@ -244,6 +245,7 @@ def scan_verdict(result, *, project_root=None, config=None, rows=None) -> dict:
         incomplete = bool(_analysis_blocking_reasons(result or {}, config=config or {}))
     except Exception:
         incomplete = False
+    gate = (result or {}).get("gate")
     if incomplete:
         status = "incomplete"
         text = "Incomplete: analysis did not finish, so these results are partial"
@@ -251,6 +253,9 @@ def scan_verdict(result, *, project_root=None, config=None, rows=None) -> dict:
         status = "not_ready"
         noun = _plural(blocking, "blocking issue", "blocking issues")
         text = f"Not ready: {blocking} {noun}"
+    elif isinstance(gate, Mapping) and gate.get("verdict") == "failed":
+        status = "not_ready"
+        text = "Quality gate failed. See the gate reasons."
     elif high:
         status = "review"
         noun = _plural(high, "high-severity issue", "high-severity issues")
@@ -259,6 +264,10 @@ def scan_verdict(result, *, project_root=None, config=None, rows=None) -> dict:
         status = "review"
         noun = _plural(len(rows), "issue", "issues")
         text = f"Needs review: {len(rows)} {noun} (nothing blocks the gate)"
+    elif unresolved := sum(1 for _ in unresolved_paths(result)):
+        status = "review"
+        noun = _plural(unresolved, "path needs", "paths need")
+        text = f"No listed risk findings. {unresolved} {noun} review to confirm who controls the input."
     else:
         status = "ready"
         text = "No blocking issues or risk findings"

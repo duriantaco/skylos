@@ -936,8 +936,15 @@ starts "Review (not listed, not blocking)" and its listing reason is
 `unproven-source`. This covers Python path and symlink findings whose caller
 analysis stopped before reaching request data ("callers not visible"),
 TypeScript/JavaScript `fetch`/axios calls whose URL no request data reaches,
-and shell findings whose only source is the script's own arguments. Gates do
-not count these; `--all-advice` lists them.
+and shell findings whose only source is the script's own arguments.
+`--all-advice` lists these reviews. Finding thresholds exclude them.
+
+For Python paths, also check `suppressed[].metadata.path_provenance`.
+`unknown` means the scan left a source unresolved. A scan with no listed
+risks and unresolved HIGH or CRITICAL paths shows `review` in
+`issue_summary.verdict.status`. The [optional path coverage
+requirement](./required-scan-coverage.md#requiring-python-path-provenance)
+can fail the gate on those paths. Read `gate.verdict` for the CI decision.
 
 Gates enforce listed findings plus rules explicitly named in configuration or
 with `--select`. An explicit rule can be enforced without listing all Advice:

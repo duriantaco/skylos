@@ -23,6 +23,48 @@ INCOMPLETE`) on any coverage gap, as `--strict` does, while keeping your
 configured limits. Without it, the gate passes or fails on the analysed code
 and prints the gap as a warning.
 
+## Requiring Python path provenance
+
+Run `skylos . --danger --gate --format json` from the Git root. For a project
+outside Git, scan the directory containing `pyproject.toml`, `setup.py` or
+`setup.cfg`. Include the modules that call your file helpers. A single file
+or subdirectory can leave callers outside the scan. Adding a dead-code
+entrypoint does not change how Skylos traces paths.
+
+To make unresolved HIGH or CRITICAL path candidates fail CI, add this to
+`pyproject.toml`. If you already require other categories, append
+`"path_provenance"` to the list.
+
+```toml
+[tool.skylos.gate.coverage]
+required = ["path_provenance"]
+```
+
+This enables security analysis. With `--gate`, Skylos checks the selected
+scope for SKY-D215, SKY-D324 and SKY-D325. It exits 1 if the security scan
+is missing or either of these conditions holds.
+
+- A candidate in `suppressed` has `metadata.path_provenance.status` set to
+  `unknown`. Skylos could not establish every source of the path.
+- A candidate in `danger` has status `incomplete`. The trace stopped before
+  it could finish.
+
+Look in `gate.reason_details` for the file and line. An explicit inline
+ignore stays separate. The policy leaves severity, listed counts and
+ordinary finding limits unchanged. Use `--gate --strict` to apply both this
+policy and strict finding limits. `--strict` alone checks findings without
+loading these gate requirements.
+
+A plain `argparse` command normally reads the operator's arguments.
+On an isolated file, check `path_provenance.operator` and `limits` for the
+observed input and missing context. A complete project can resolve the
+input as operator-controlled. That answers who chooses the path. It says
+nothing about directory ownership. Python ignores [`dir_fd` for an absolute
+path](https://docs.python.org/3.12/library/os.html#files-and-directories).
+A recorded `validation_uncertainty.check` of `posix_filename_component`
+means Skylos saw a helper reject empty names, dot entries and slashes.
+Verify the runtime type, root directory and permissions separately.
+
 ## Dependency coverage policy
 
 SCA remains optional by default. Its JSON receipt is retained under

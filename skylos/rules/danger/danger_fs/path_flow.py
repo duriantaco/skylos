@@ -783,6 +783,7 @@ class _PathFlowChecker(TaintVisitor):
             }
         ]
         self._emitted = set()
+        self.cli_paths = None
         self._literal_pytest_paths = {}
         self.import_aliases = {}
         self.untrusted_sources = UntrustedSourceIndex(None)
@@ -2668,6 +2669,37 @@ class _PathFlowChecker(TaintVisitor):
         self._attach_receiver_proof(node, finding)
         self.findings.append(finding)
 
+    def _record_cli_path(self, node, path_expr):
+        """Send direct operator arguments to caller resolution, never to raw alerts."""
+        if self.cli_paths is None:
+            return
+        if isinstance(path_expr, ast.Attribute) and isinstance(path_expr.value, ast.Name):
+            facts = self.untrusted_sources.for_function(self._current_function())
+            sources = facts.traversal_sources_in(path_expr)
+            if not sources or not all(label.startswith("CLI arguments `") for label in sources):
+                return
+        elif isinstance(path_expr, ast.Subscript) and _expr_name(path_expr.value) == "sys.argv":
+            facts = self.untrusted_sources.for_function(self._current_function())
+            if facts.traversal_sources_in(path_expr) != ["`sys.argv`"]:
+                return
+        else:
+            return
+        if self._only_fixed_choices(path_expr) or self._path_is_contained(path_expr):
+            return
+        self.cli_paths.append({
+            "rule_id": "SKY-D215",
+            "severity": "HIGH",
+            "message": "A command-line argument selects a filesystem path. Verify who controls the command line.",
+            "file": str(self.file_path),
+            "line": node.lineno,
+            "col": node.col_offset,
+            "symbol": self._current_symbol(),
+            "metadata": {
+                "path_operand": _path_operand_location(path_expr),
+                "path_source": "cli_argument",
+            },
+        })
+
     def _flag_if_tainted_path(self, node, path_expr, *, proven_only=False):
         """``proven_only``: the source must be known, a bare parameter is not enough."""
         if self._cfg_expr_proven_safe(path_expr, node):
@@ -2675,7 +2707,10 @@ class _PathFlowChecker(TaintVisitor):
         is_interp = _is_interpolated_string(path_expr)
         is_tainted = self.is_tainted(path_expr)
 
-        if not (is_interp or is_tainted) or self._only_fixed_choices(path_expr):
+        if not (is_interp or is_tainted):
+            self._record_cli_path(node, path_expr)
+            return
+        if self._only_fixed_choices(path_expr):
             return
         if self._path_is_contained(path_expr):
             return
@@ -2683,7 +2718,10 @@ class _PathFlowChecker(TaintVisitor):
             return
         sink = "filesystem path operation"
         evidence = self._untrusted_path_evidence(path_expr, sink, traversal=True)
-        if evidence is None or proven_only and not evidence:
+        if evidence is None:
+            self._record_cli_path(node, path_expr)
+            return
+        if proven_only and not evidence:
             return
         self._emit_path_traversal(
             node,
@@ -3443,10 +3481,11 @@ def _prove_containment(file_path, name, tainted, project_root):
     return verdict
 
 
-def scan(tree, file_path, findings, *, project_root=None):
+def scan(tree, file_path, findings, *, project_root=None, cli_paths=None):
     try:
         checker = _PathFlowChecker(file_path, findings, sanitizers=PATH_SANITIZERS)
         checker.project_root = project_root
+        checker.cli_paths = cli_paths
         checker.visit(tree)
     except Exception as e:
         print(f"Path traversal analysis failed for {file_path}: {e}", file=sys.stderr)

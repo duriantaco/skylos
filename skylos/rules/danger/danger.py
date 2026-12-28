@@ -690,7 +690,7 @@ def _scan_llm_consumption_of_services(
 
 
 def scan_file_with_tree(
-    tree, file_path, findings, *, source: str | None = None, project_root=None
+    tree, file_path, findings, *, source: str | None = None, project_root=None, cli_paths=None
 ):
     """Run taint-flow scanners on an already-parsed AST (no re-read/re-parse)."""
     if source is None or "set_missing_host_key_policy" in source:
@@ -754,7 +754,7 @@ def scan_file_with_tree(
         scan_cmd(tree, file_path, findings, project_root=project_root)
         scan_sql_raw(tree, file_path, findings, project_root=project_root)
         scan_ssrf(tree, file_path, findings, project_root=project_root)
-        scan_path(tree, file_path, findings, project_root=project_root)
+        scan_path(tree, file_path, findings, project_root=project_root, cli_paths=cli_paths)
         scan_xss(tree, file_path, findings, project_root=project_root)
         scan_redirect(tree, file_path, findings, project_root=project_root)
         scan_cors(tree, file_path, findings)
@@ -786,7 +786,7 @@ def scan_file_with_tree(
     if _has_any(source_lower, _SSRF_TOKENS):
         scan_ssrf(tree, file_path, findings, project_root=project_root)
     if _has_any(source_lower, _PATH_TOKENS) or _OS_MODULE.search(source):
-        scan_path(tree, file_path, findings, project_root=project_root)
+        scan_path(tree, file_path, findings, project_root=project_root, cli_paths=cli_paths)
     if _has_any(source_lower, _XSS_TOKENS):
         scan_xss(tree, file_path, findings, project_root=project_root)
     if _has_any(source_lower, _REDIRECT_TOKENS):
