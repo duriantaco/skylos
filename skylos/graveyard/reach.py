@@ -296,6 +296,9 @@ class ReachCheck:
     def _code_may_reach(self, name: str, path: str, line: int, kind: str) -> bool:
         if not path.endswith((".py", ".pyi")):
             return kind != "function" or self._export_may_be_loaded(name, path, line)
+        return self._python_may_reach(name, path)
+
+    def _python_may_reach(self, name: str, path: str) -> bool:
         if path not in self._files:
             self._files[path] = _PythonFile.read(self.root / path)
         file = self._files[path]
