@@ -72,10 +72,13 @@ jobs:
           test/test_ts_package_export_patterns.py
           test/test_ts_dead_code_resolution_and_configs.py
 
-      # CPython before 3.12 reports no change time on Windows, so these run on 3.12.
       - name: Verify project source snapshots on Windows
         shell: bash
         run: |
+          .venv/Scripts/python.exe -m pytest -q \
+            test/test_project_source_snapshot.py::test_unchanged_snapshot_avoids_unnecessary_opens
+
+          # Windows fstat reports metadata change time starting in CPython 3.12.
           uv venv --python 3.12 .venv-snapshot
           uv pip install --python .venv-snapshot/Scripts/python.exe -e . pytest
           .venv-snapshot/Scripts/python.exe -m pytest -q \

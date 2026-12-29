@@ -13,10 +13,15 @@ from functools import lru_cache
 import os
 from pathlib import Path
 import stat
+import sys
 
 from skylos.analysis.ast_cache import run_memo
 
 from .danger_fs.closed_world import _SKIP_DIRS
+
+_WINDOWS_CHANGE_TIME = os.name == "nt" and sys.version_info >= (3, 12)
+if _WINDOWS_CHANGE_TIME:
+    from ._windows_source_stamp import matches_file_stamp
 
 _MAX_FILES = 2048
 _MAX_FILE_BYTES = 2_000_000
@@ -36,7 +41,7 @@ def _path_stat(path, base):
     leaves the creation time alone, so regular files are read through a handle.
     """
     st = os.stat(path, follow_symlinks=False)
-    if os.name != "nt" or not stat.S_ISREG(st.st_mode):
+    if not _WINDOWS_CHANGE_TIME or not stat.S_ISREG(st.st_mode):
         return st
     contained = Path(path).resolve()
     contained.relative_to(base)
@@ -57,8 +62,14 @@ class _Snapshot:
     def is_current(self) -> bool:
         for path, stamp in self.stamps:
             try:
+                if (
+                    _WINDOWS_CHANGE_TIME
+                    and stat.S_ISREG(stamp[0])
+                    and matches_file_stamp(path, stamp)
+                ):
+                    continue
                 current = _path_stat(path, self.root)
-            except (OSError, ValueError):
+            except (OSError, RuntimeError, ValueError):
                 return False
             if _stat_stamp(current) != stamp:
                 return False
@@ -161,7 +172,7 @@ def _snapshot_inventory(root: Path):
                     len(inventory), st.st_size, total
                 ):
                     return tuple(directories), tuple(inventory), False
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return None
     if failed:
         return None
