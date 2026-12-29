@@ -114,6 +114,8 @@ def build_analysis_result(
         calibrate_dead_code_confidence(
             analyzer.defs, getattr(analyzer, "_ts_demoted_exports", ())
         )
+        if not (include_review_proofs or analyzer.keep_sources):
+            analyzer.release_parsed_sources()
         search = dead_code_search_facts(analyzer, path, files_searched=len(files or ()))
         ledger, evidence = dead_code_evidence(
             analyzer,

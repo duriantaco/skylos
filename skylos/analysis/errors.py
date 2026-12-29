@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from skylos.scale.memory import OUT_OF_MEMORY_HINT
+
 ANALYSIS_INCOMPLETE = "SKY-ANALYSIS-INCOMPLETE"
 
 
@@ -74,6 +76,34 @@ def analysis_result_incomplete(result: object) -> bool:
     )
 
 
+def _is_out_of_memory(error: BaseException) -> bool:
+    # The parser raises MemoryError with a message for source nested too deeply.
+    return isinstance(error, MemoryError) and not error.args
+
+
+def _suggestion(file: object, kind: str | None, is_syntax_error: bool) -> str | None:
+    if kind == "out_of_memory":
+        return OUT_OF_MEMORY_HINT
+    if not is_syntax_error:
+        return None
+    name = str(file).lower()
+    if name.endswith((".py", ".pyi", ".pyw")):
+        return (
+            "Fix the reported syntax, or use a Python runtime that supports "
+            "the project's syntax; official container images provide matching "
+            "-pythonX.Y tags."
+        )
+    if name.endswith(".rs"):
+        return (
+            "Check this location with cargo check for the affected target. "
+            "If the crate compiles, report the syntax Skylos could not parse."
+        )
+    return (
+        "Check this location with the project's compiler or parser. "
+        "If it accepts the file, report the syntax Skylos could not parse."
+    )
+
+
 def analysis_error_payload(
     file: object,
     error: BaseException,
@@ -81,6 +111,9 @@ def analysis_error_payload(
     kind: str | None = None,
 ) -> dict[str, Any]:
     """Build the stable payload used when static analysis cannot complete."""
+    if _is_out_of_memory(error):
+        kind = "out_of_memory"
+        error = MemoryError("memory ran out while analysing this file")
     is_syntax_error = isinstance(error, SyntaxError)
     message = getattr(error, "msg", None) if is_syntax_error else None
     message = str(message or error or type(error).__name__)
@@ -111,21 +144,7 @@ def analysis_error_payload(
             f"{sys.version_info.micro}"
         ),
     }
-    if is_syntax_error:
-        if str(file).lower().endswith((".py", ".pyi", ".pyw")):
-            payload["suggestion"] = (
-                "Fix the reported syntax, or use a Python runtime that supports "
-                "the project's syntax; official container images provide matching "
-                "-pythonX.Y tags."
-            )
-        elif str(file).lower().endswith(".rs"):
-            payload["suggestion"] = (
-                "Check this location with cargo check for the affected target. "
-                "If the crate compiles, report the syntax Skylos could not parse."
-            )
-        else:
-            payload["suggestion"] = (
-                "Check this location with the project's compiler or parser. "
-                "If it accepts the file, report the syntax Skylos could not parse."
-            )
+    suggestion = _suggestion(file, kind, is_syntax_error)
+    if suggestion:
+        payload["suggestion"] = suggestion
     return payload

@@ -13,6 +13,7 @@ import functools
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from skylos.analysis.ast_cache import parse_shared, register_dependent_clear
 from skylos.core.safe_cache_io import read_text_no_symlink
 
 _MAX_SOURCE_BYTES = 2_000_000
@@ -120,9 +121,12 @@ def _parse_cached(file_path: str, _mtime_ns: int, _size: int) -> _PythonSource |
     if source is None:
         return None
     try:
-        return _PythonSource(ast.parse(source))
+        return _PythonSource(parse_shared(file_path, source))
     except (SyntaxError, ValueError):
         return None
+
+
+register_dependent_clear(_parse_cached.cache_clear)
 
 
 def _local_binding(file_path: str, name: str, line: int):

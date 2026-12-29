@@ -322,11 +322,7 @@ def dead_code_candidate_decisions(
 
 
 def _definition_loc(definition):
-    node = getattr(definition, "node", None)
-    if node is None:
-        return 1
-    start = getattr(node, "lineno", None)
-    end = getattr(node, "end_lineno", None)
+    start, end = definition.node_lines
     if start is None or end is None:
         return 1
     return max(1, end - start + 1)

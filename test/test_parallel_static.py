@@ -1,6 +1,7 @@
 import ast
 import errno
 import pickle
+import signal
 
 import pytest
 
@@ -385,6 +386,7 @@ def test_worker_idle_timeout_preserves_other_file_results(monkeypatch, tmp_path)
     [
         (ps.WorkerCrash, "worker_crash", ps.WORKER_CRASH_MESSAGE),
         (ps.WorkerTimeout, "worker_timeout", ps.WORKER_TIMEOUT_MESSAGE),
+        (ps.WorkerOutOfMemory, "out_of_memory", ps.WORKER_OUT_OF_MEMORY_MESSAGE),
     ],
 )
 def test_analyzer_reports_stopped_worker_as_analysis_error(
@@ -740,3 +742,45 @@ def test_crashed_files_stay_out_of_the_parent_when_no_retry_pool_starts(
 
     assert scanned == []
     assert [type(out) for out in outs] == [ps.WorkerCrash] * 3
+
+
+def _killed_worker(file_path, mod, *args, **_kwargs):
+    """Real-process worker: killed the way Linux ends one when memory runs out."""
+    import os
+    import signal
+
+    if str(file_path).endswith("too_big.py"):
+        os.kill(os.getpid(), signal.SIGKILL)
+    return str(file_path), ("ok", str(file_path), mod)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="POSIX signals only")
+def test_worker_killed_for_memory_is_named_and_other_results_survive(tmp_path):
+    files = [tmp_path / name for name in ("a.py", "too_big.py", "b.py", "c.py")]
+    out = ps.run_proc_file_parallel(
+        files, {f: f.stem for f in files}, jobs=2, _worker_fn=_killed_worker
+    )
+
+    assert isinstance(out[1], ps.WorkerOutOfMemory)
+    assert [out[0], *out[2:]] == [
+        ("ok", str(f), f.stem) for f in (files[0], *files[2:])
+    ]
+
+
+def test_default_worker_count_fits_the_free_memory(monkeypatch, tmp_path):
+    counts = []
+
+    def run_pool(files, modmap, changed, jobs, *_args):
+        counts.append(jobs)
+        return {str(f): ("ok",) for f in files}, [], ps.WorkerCrash
+
+    monkeypatch.setattr(ps, "_run_pool", run_pool)
+    monkeypatch.setattr(ps.os, "cpu_count", lambda: 9)
+    monkeypatch.setattr(ps, "workers_that_fit", lambda workers: workers // 2)
+    files = [tmp_path / "a.py", tmp_path / "b.py"]
+    for jobs in (0, 6):
+        ps.run_proc_file_parallel(
+            files, {f: f.stem for f in files}, jobs=jobs, _worker_fn=_killed_worker
+        )
+
+    assert counts == [4, 6]

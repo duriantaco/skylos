@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from skylos.visitors.base import Definition
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SourceReference:
     name: str
     target: str | None

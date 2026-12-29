@@ -168,6 +168,12 @@ def load_python_module(path: Path, mode: str) -> tuple[str | None, ast.Module | 
     return source, tree
 
 
+def parse_shared(path, source: str) -> ast.Module:
+    """Parse ``source``, or return this session's tree of the same text."""
+    tree = _trees.get(str(path), {}).get(source)
+    return ast.parse(source) if tree is None else tree
+
+
 def run_memo(
     key: tuple,
     compute: Callable[[], object],
@@ -237,6 +243,18 @@ def releases_python_ast_cache(func):
             return func(*args, **kwargs)
 
     return wrapper
+
+
+def release_python_trees() -> None:
+    """Drop this session's parsed trees; a later read parses again.
+
+    An enclosing session shares its trees with the caller, so they stay.
+    """
+    if _session_depth > 1:
+        return
+    for callback in _dependent_clears:
+        callback()
+    _trees.clear()
 
 
 def clear_python_ast_cache() -> None:

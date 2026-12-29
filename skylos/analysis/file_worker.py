@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from skylos.analysis.ast_mask import apply_body_mask, default_mask_spec_from_config
 from skylos.analysis.errors import analysis_error_payload
 from skylos.analysis.file_processing import (
     collect_python_raw_imports,
@@ -19,6 +20,7 @@ from skylos.analysis.file_processing import (
     set_linter_node_types,
 )
 from skylos.analysis.finding_filter import partition_inline_ignored_findings
+from skylos.analysis.source_nodes import detach_source_nodes
 from skylos.config import (
     get_noqa_codes_by_line,
     get_skylos_ignore_lines,
@@ -53,6 +55,7 @@ class _WorkerOptions:
     enable_danger_rules: bool
     enable_dead_code: bool
     include_source_lines: bool
+    detach_nodes: bool
     project_root: str | Path | None
     credential_source_locations: tuple | list
     visitor_class: type
@@ -168,11 +171,6 @@ def _empty_file_finding(tree: ast.AST, file, cfg) -> dict | None:
 
 
 def _masked_tree(tree: ast.AST, file, cfg) -> tuple[ast.AST, int]:
-    from skylos.analysis.ast_mask import (
-        apply_body_mask,
-        default_mask_spec_from_config,
-    )
-
     tree, masked = apply_body_mask(tree, default_mask_spec_from_config(cfg))
     if masked and os.getenv("SKYLOS_DEBUG"):
         logger.info(f"{file}: masked {masked} bodies (skipped inner analysis)")
@@ -688,6 +686,14 @@ def _process_python_file(file, mod, cfg, source, options: _WorkerOptions) -> tup
             annotation_coverage=annotation_coverage,
             include_source_lines=options.include_source_lines,
         )
+    if options.detach_nodes:
+        detach_source_nodes(
+            prepared.tree,
+            file,
+            source,
+            default_mask_spec_from_config(cfg) if prepared.masked else None,
+            visitors,
+        )
     return _success_result(
         cfg,
         prepared,
@@ -729,6 +735,7 @@ def process_file(
     *,
     enable_dead_code: bool = True,
     include_source_lines: bool = True,
+    detach_nodes: bool = False,
     project_root: str | Path | None = None,
     credential_source_locations: tuple | list = (),
     go_scan_scope: tuple | None = None,
@@ -737,7 +744,11 @@ def process_file(
     test_aware_visitor_class: type = TestAwareVisitor,
     framework_aware_visitor_class: type = FrameworkAwareVisitor,
 ) -> tuple | None:
-    """Process one source file and return the analyzer worker result tuple."""
+    """Process one source file and return the analyzer worker result tuple.
+
+    With ``detach_nodes`` the definitions name their syntax nodes by position,
+    so the result does not hold the file's whole tree.
+    """
     file, mod = _file_and_module(file_or_args, mod)
     options = _WorkerOptions(
         extra_visitors=extra_visitors,
@@ -749,6 +760,7 @@ def process_file(
         enable_danger_rules=enable_danger_rules,
         enable_dead_code=enable_dead_code,
         include_source_lines=include_source_lines,
+        detach_nodes=detach_nodes,
         project_root=project_root,
         credential_source_locations=credential_source_locations,
         visitor_class=visitor_class,

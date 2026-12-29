@@ -672,7 +672,7 @@ def _analyze(root: Path) -> dict:
             exclude = parse_exclude_folders(
                 config_exclude_folders=config.get("exclude")
             )
-            raw = Skylos().analyze(
+            raw = Skylos(keep_sources=False).analyze(
                 str(root),
                 thr=CONFIDENCE,
                 exclude_folders=sorted(exclude),

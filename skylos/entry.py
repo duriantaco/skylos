@@ -34,9 +34,12 @@ def main() -> None:
         sys.exit(run_hook_command(argv[1:]))
 
     try:
-        from skylos.cli import main as cli_main
+        from skylos.scale.memory import explain_out_of_memory_kill
 
-        _run_recording_failures(cli_main, list(sys.argv))
+        with explain_out_of_memory_kill():
+            from skylos.cli import main as cli_main
+
+            _run_recording_failures(cli_main, list(sys.argv))
     except KeyboardInterrupt:
         _exit_interrupted()
 
@@ -148,6 +151,11 @@ def _print_crash_hint(
     # The exception message is never recorded: it can hold user paths.
     _record(argv, 1, error_type=error_type, skylos_frame=frame)
     if len(argv) > 1 and argv[1] == "feedback":
+        return
+    if issubclass(exc_type, MemoryError):
+        from skylos.scale.memory import OUT_OF_MEMORY_MESSAGE
+
+        print(OUT_OF_MEMORY_MESSAGE, file=sys.stderr)
         return
     where = error_type
     if frame:

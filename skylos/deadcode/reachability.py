@@ -144,6 +144,11 @@ class PythonReachabilityReport:
         self.index = SourceIndex()
         self.graph = ReferenceGraph()
 
+    def release_sources(self) -> None:
+        """Drop the parsed project and its graph once no root can change."""
+        self.index = SourceIndex()
+        self.graph = ReferenceGraph()
+
     def refresh(
         self,
         definitions: Mapping[str, Definition] | None = None,

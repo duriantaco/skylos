@@ -13,6 +13,7 @@ from skylos.analysis.ast_cache import (
 )
 from skylos.analysis.progress import active_file, forward_activity
 from skylos.analysis.worker_cache import SecurityUnitCache, security_units
+from skylos.scale.memory import offer_worker_to_oom_killer, workers_that_fit
 from skylos.scale.safe_spawn import no_cwd_imports_in_children
 
 
@@ -21,6 +22,10 @@ logger = logging.getLogger("Skylos")
 
 WORKER_CRASH_MESSAGE = "parser crashed on this file; skipped"
 WORKER_TIMEOUT_MESSAGE = "static analysis worker made no progress before its deadline"
+WORKER_OUT_OF_MEMORY_MESSAGE = (
+    "the system stopped the worker analysing this file, most likely because "
+    "memory ran out"
+)
 _DEFAULT_WORKER_IDLE_TIMEOUT = 300.0
 
 
@@ -28,6 +33,8 @@ class WorkerCrash:
     """Parent-side marker for a file whose analysis killed a worker process."""
 
     __slots__ = ("file",)
+    kind = "worker_crash"
+    message = WORKER_CRASH_MESSAGE
 
     def __init__(self, file):
         self.file = file
@@ -38,6 +45,16 @@ class WorkerCrash:
 
 class WorkerTimeout(WorkerCrash):
     """An isolated worker exceeded the pool's completion deadline."""
+
+    kind = "worker_timeout"
+    message = WORKER_TIMEOUT_MESSAGE
+
+
+class WorkerOutOfMemory(WorkerCrash):
+    """The system killed an isolated worker, as it does when memory runs out."""
+
+    kind = "out_of_memory"
+    message = WORKER_OUT_OF_MEMORY_MESSAGE
 
 
 class _WorkersUnavailable(Exception):
@@ -85,10 +102,8 @@ def _completed_futures(fut_to_file):
         yield future
 
 
-def _mark_worker_failure(results, file, timed_out, progress):
-    reason = WORKER_TIMEOUT_MESSAGE if timed_out else WORKER_CRASH_MESSAGE
-    logger.error("Static analysis stopped on %s: %s", file, reason)
-    failure = WorkerTimeout if timed_out else WorkerCrash
+def _mark_worker_failure(results, file, failure, progress):
+    logger.error("Static analysis stopped on %s: %s", file, failure.message)
     results[str(file)] = failure(str(file))
     progress(file)
 
@@ -158,10 +173,11 @@ def _run_observed_worker(*args, _activity_index, **kwargs):
 def _run_pool(files, modmap, changed_files, jobs, worker_fn, proc_kwargs, progress):
     """Run files in a fresh process pool.
 
-    Returns (results, broken, timed_out): results maps str(path) -> proc_file output for
+    Returns (results, broken, failure): results maps str(path) -> proc_file output for
     every file that finished (or whose ordinary Python exception was retried
     in the parent); broken lists files whose futures failed because the pool
     stopped, in submission order. Those must not be re-run in the parent.
+    failure is the marker class that says why the pool stopped.
     """
     with no_cwd_imports_in_children():
         return _run_pool_in_safe_env(
@@ -206,7 +222,7 @@ def _run_pool_in_safe_env(
     )
     ex = _create_pool(jobs, pool_options)
     stopped = False
-    timed_out = False
+    failure = WorkerCrash
     try:
         if flags is not None:
             activity_hook(lambda: _active_paths(flags, files))
@@ -223,7 +239,8 @@ def _run_pool_in_safe_env(
             flags,
         )
     except _PoolTimeout as exc:
-        stopped = timed_out = True
+        stopped = True
+        failure = WorkerTimeout
         broken.extend(exc.files)
         _abort_pool(ex, kill=True)
     except (KeyboardInterrupt, _WorkersUnavailable):
@@ -241,11 +258,22 @@ def _run_pool_in_safe_env(
                 activity_hook(None)
         finally:
             if not stopped:
+                processes = list((getattr(ex, "_processes", None) or {}).values())
                 ex.shutdown(wait=True)
+                if broken and _killed_by_system(processes):
+                    failure = WorkerOutOfMemory
 
     order = {id(f): i for i, f in enumerate(files)}
     broken.sort(key=lambda f: order.get(id(f), 0))
-    return results, broken, timed_out
+    return results, broken, failure
+
+
+def _killed_by_system(processes):
+    # The pool stops its other workers with SIGTERM, so SIGKILL came from outside.
+    killed = getattr(signal, "SIGKILL", None)
+    return killed is not None and any(
+        process.exitcode == -killed for process in processes
+    )
 
 
 def _ignore_sigint():
@@ -253,6 +281,7 @@ def _ignore_sigint():
     # A fork can inherit an enclosing serial scan's cache. Holding a separate
     # project index in every pool worker exceeds the large-scan memory budget.
     security_units.set(None)
+    offer_worker_to_oom_killer()
     try:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
     except (OSError, ValueError):
@@ -318,6 +347,8 @@ def _submission_options(file, index, proc_kwargs, activity_flags):
         options["enable_dead_code"] = False
     if not proc_kwargs.get("include_source_lines", True):
         options["include_source_lines"] = False
+    if proc_kwargs.get("detach_nodes"):
+        options["detach_nodes"] = True
     return options
 
 
@@ -409,6 +440,7 @@ def _worker(
     enable_dead_code=True,
     *,
     include_source_lines=True,
+    detach_nodes=False,
 ):
     import multiprocessing
 
@@ -431,6 +463,7 @@ def _worker(
         enable_danger_rules=enable_danger_rules,
         enable_dead_code=enable_dead_code,
         include_source_lines=include_source_lines,
+        detach_nodes=detach_nodes,
         config_file=config_file,
         project_root=project_root,
         credential_source_locations=credential_source_locations,
@@ -459,12 +492,13 @@ def run_proc_file_parallel(
     enable_dead_code=True,
     *,
     include_source_lines=True,
+    detach_nodes=False,
 ):
     if os.getenv("PYTEST_CURRENT_TEST") and _worker_fn is None:
         jobs = 1
 
     if jobs <= 0:
-        jobs = max(1, (os.cpu_count() or 4) - 1)
+        jobs = workers_that_fit(max(1, (os.cpu_count() or 4) - 1))
     if len(files) <= 1:
         jobs = 1
 
@@ -481,6 +515,7 @@ def run_proc_file_parallel(
         "credential_source_locations": credential_source_locations,
         "enable_dead_code": enable_dead_code,
         "include_source_lines": include_source_lines,
+        "detach_nodes": detach_nodes,
     }
     if jobs <= 1:
         return _run_in_one_process(files, modmap, progress_callback, options)
@@ -505,6 +540,7 @@ def run_proc_file_parallel(
         "enable_danger_rules": enable_danger_rules,
         "enable_dead_code": enable_dead_code,
         "include_source_lines": include_source_lines,
+        "detach_nodes": detach_nodes,
         "config_file": config_file,
         "project_root": project_root,
         "credential_source_locations": credential_source_locations,
@@ -528,10 +564,10 @@ def run_proc_file_parallel(
                 retried, modmap, changed_files, workers, worker_fn, proc_kwargs, _progress
             )
         except _WorkersUnavailable:
-            return {}, list(retried), False
+            return {}, list(retried), WorkerCrash
 
     try:
-        results, suspects, _timed_out = _run_pool(
+        results, suspects, _failure = _run_pool(
             files, modmap, changed_files, jobs, worker_fn, proc_kwargs, _progress
         )
     except _WorkersUnavailable as exc:
@@ -543,22 +579,22 @@ def run_proc_file_parallel(
         logger.warning(
             "Only some worker processes could start (%s); scanning with one", exc
         )
-        results, suspects, _timed_out = _retry_pool(files, 1)
+        results, suspects, _failure = _retry_pool(files, 1)
 
     # A stopped pool leaves unfinished work with ambiguous ownership. Retry
     # in fresh pools, then isolate any remaining files in single-worker pools.
     while suspects:
         chunk, suspects = suspects[:jobs], suspects[jobs:]
-        chunk_results, broken, chunk_timed_out = _retry_pool(chunk, jobs)
+        chunk_results, broken, chunk_failure = _retry_pool(chunk, jobs)
         results.update(chunk_results)
-        if chunk_timed_out and len(chunk) == 1:
-            _mark_worker_failure(results, chunk[0], True, _progress)
+        if chunk_failure is WorkerTimeout and len(chunk) == 1:
+            _mark_worker_failure(results, chunk[0], chunk_failure, _progress)
             continue
         for f in broken:
-            solo_results, solo_broken, solo_timed_out = _retry_pool([f], 1)
+            solo_results, solo_broken, solo_failure = _retry_pool([f], 1)
             results.update(solo_results)
             if solo_broken:
-                _mark_worker_failure(results, f, solo_timed_out, _progress)
+                _mark_worker_failure(results, f, solo_failure, _progress)
 
     ordered = []
     for f in files:
@@ -597,6 +633,7 @@ def _run_mixed_files_with_serial_go(
     enable_dead_code=True,
     *,
     include_source_lines=True,
+    detach_nodes=False,
 ):
     go_files = []
     other_files = []
@@ -637,6 +674,7 @@ def _run_mixed_files_with_serial_go(
             credential_source_locations=credential_source_locations,
             enable_dead_code=enable_dead_code,
             include_source_lines=include_source_lines,
+            detach_nodes=detach_nodes,
         )
         for f, out in zip(other_files, other_outs):
             results[str(f)] = out
@@ -658,6 +696,7 @@ def _run_mixed_files_with_serial_go(
             credential_source_locations=credential_source_locations,
             enable_dead_code=enable_dead_code,
             include_source_lines=include_source_lines,
+            detach_nodes=detach_nodes,
         )
         for f, out in zip(go_files, go_outs):
             results[str(f)] = out
@@ -682,6 +721,7 @@ def _run_proc_files_serial(
     enable_dead_code=True,
     *,
     include_source_lines=True,
+    detach_nodes=False,
 ):
     outs = []
     csharp_routes = _csharp_route_facts(files, project_root, enable_danger_rules)
@@ -714,6 +754,7 @@ def _run_proc_files_serial(
                 enable_danger_rules=enable_danger_rules,
                 enable_dead_code=enable_dead_code,
                 include_source_lines=include_source_lines,
+                detach_nodes=detach_nodes,
                 config_file=config_file,
                 project_root=project_root,
                 **file_options,

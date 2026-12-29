@@ -77,6 +77,7 @@ from skylos.visitors.languages.typescript.module_scope_config import (
 from skylos.analysis.ast_cache import (
     MODE_IGNORE,
     load_python_module,
+    release_python_trees,
     run_memo,
     releases_python_ast_cache,
 )
@@ -171,13 +172,8 @@ from skylos.analysis.penalties import HOOK_REQUIRES_REGISTRATION, apply_penaltie
 from skylos.analysis.progress import counted_items, start_phase
 from skylos.analysis.file_worker import process_file
 
-from skylos.scale.parallel_static import (
-    WORKER_CRASH_MESSAGE,
-    WORKER_TIMEOUT_MESSAGE,
-    WorkerCrash,
-    WorkerTimeout,
-    run_proc_file_parallel,
-)
+from skylos.scale.memory import return_freed_memory
+from skylos.scale.parallel_static import WorkerCrash, run_proc_file_parallel
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
@@ -3366,7 +3362,9 @@ def _class_ancestors(
 
 
 class Skylos:
-    def __init__(self):
+    def __init__(self, *, keep_sources=True):
+        """``keep_sources=False`` frees the parsed project before the report."""
+        self.keep_sources = keep_sources
         self._has_analyzed = False
         self._reset_run_state()
 
@@ -7083,6 +7081,24 @@ class Skylos:
 
         return files, root
 
+    def _release_propagation_state(self) -> None:
+        """Free what only the finished reference passes read."""
+        self._refs_from_file = None
+        self._refs_through_import = None
+        for definition in self.defs.values():
+            definition.drop_empty_containers()
+
+    def release_parsed_sources(self) -> None:
+        """Free the syntax trees and source graph, which the report does not need."""
+        self._fastapi_liveness_report = None
+        reachability = getattr(self, "_python_reachability_report", None)
+        if reachability is not None:
+            reachability.release_sources()
+        for definition in self.defs.values():
+            definition.release_node()
+        release_python_trees()
+        return_freed_memory()
+
     def _build_result(
         self,
         files,
@@ -8010,6 +8026,7 @@ class Skylos:
                 enable_danger_rules=enable_danger,
                 enable_dead_code=enable_dead_code,
                 include_source_lines=enable_secrets,
+                detach_nodes=True,
                 config_file=config_file,
                 project_root=project_root,
                 credential_source_locations=credential_source_locations,
@@ -8033,16 +8050,9 @@ class Skylos:
                 path_of=lambda item: item[0],
             ):
                 if isinstance(out, WorkerCrash):
-                    timed_out = isinstance(out, WorkerTimeout)
                     analysis_errors.append(
                         _analysis_error_payload(
-                            file,
-                            RuntimeError(
-                                WORKER_TIMEOUT_MESSAGE
-                                if timed_out
-                                else WORKER_CRASH_MESSAGE
-                            ),
-                            kind="worker_timeout" if timed_out else "worker_crash",
+                            file, RuntimeError(out.message), kind=out.kind
                         )
                     )
                     continue
@@ -8379,6 +8389,7 @@ class Skylos:
                                 exc_info=_redacted_secret_error(exc),
                             )
                             check_diagnostics.append(_secret_analysis_failure(file, exc))
+            del outs
 
             if enable_secrets and _secrets_scan_ctx is not None:
                 start_phase(progress_callback, "configuration secrets")
@@ -8776,6 +8787,9 @@ class Skylos:
                 _annotate_dead_code_evidence_sources(defs, test_flags, framework_flags)
                 for definition in defs:
                     apply_penalties(self, definition, test_flags, framework_flags, cfg)
+
+        file_configs = [(file, cfg) for _, _, _, file, _, cfg in file_contexts]
+        del file_contexts
 
         if enable_danger:
             start_phase(progress_callback, "configuration checks")
@@ -10320,6 +10334,7 @@ class Skylos:
                 project_root,
                 getattr(self, "_generated_file_scope", None),
             )
+            self._release_propagation_state()
             if grep_verify:
                 grep_verify_report["project_cache_enabled"] = bool(grep_cache)
                 if progress_callback:
@@ -10420,7 +10435,7 @@ class Skylos:
 
             rust_file_ignores = {
                 str(file): frozenset(cfg.get("ignore", ()))
-                for _, _, _, file, _, cfg in file_contexts
+                for file, cfg in file_configs
                 if str(file).endswith(".rs")
             }
             existing = {
@@ -10453,7 +10468,7 @@ class Skylos:
             flow_findings = request_flow_findings(
                 {
                     str(file): frozenset(cfg.get("ignore", ()))
-                    for _, _, _, file, _, cfg in file_contexts
+                    for file, cfg in file_configs
                 },
                 project_root,
             )
@@ -10724,6 +10739,16 @@ class Skylos:
             _add_check_diagnostics(check_diagnostics, changed_files, analysis_errors)
         )
         start_phase(progress_callback, "building report")
+        zombie_findings, zombie_summary = [], None
+        if enable_dead_code and "SKY-A137" not in project_ignore:
+            from skylos.deadcode.test_only_zombies import find_test_only_zombies
+
+            zombie_findings, zombie_summary = find_test_only_zombies(
+                files,
+                project_root,
+                complete_scope=complete_project_scope,
+                rust_project=self._rust_project,
+            )
         result = self._build_result(
             files,
             thr,
@@ -10763,17 +10788,8 @@ class Skylos:
         result["analysis_summary"]["namespace_member_analysis"] = (
             namespace_member_coverage
         )
-        result["test_only_dead_code"] = []
-        if enable_dead_code and "SKY-A137" not in project_ignore:
-            from skylos.deadcode.test_only_zombies import find_test_only_zombies
-
-            zombie_findings, zombie_summary = find_test_only_zombies(
-                files,
-                project_root,
-                complete_scope=complete_project_scope,
-                rust_project=self._rust_project,
-            )
-            result["test_only_dead_code"] = zombie_findings
+        result["test_only_dead_code"] = zombie_findings
+        if zombie_summary is not None:
             result["analysis_summary"]["test_only_zombie_analysis"] = zombie_summary
         result["analysis_summary"].update(npm_import_usage_summary)
         result["analysis_summary"]["component_import_graph"] = component_import_coverage
@@ -10838,7 +10854,27 @@ class Skylos:
             | normalize_rule_ids(required_config_rules),
         )
 
-        return json.dumps(result, indent=2)
+        return _report_text(result)
+
+
+def _report_text(result) -> str:
+    """The text of ``json.dumps(result, indent=2)``, held only once.
+
+    Python stores strings of up to 512 bytes in the space that freed objects
+    left, so short pieces do not add to the memory of a large report.
+    """
+    pieces: list[str] = []
+    tokens: list[str] = []
+    length = 0
+    for token in json.JSONEncoder(indent=2).iterencode(result):
+        tokens.append(token)
+        length += len(token)
+        if length >= 256:
+            pieces.append("".join(tokens))
+            tokens.clear()
+            length = 0
+    pieces.extend(tokens)
+    return "".join(pieces)
 
 
 def _skip_generated_files(path, files, root, keep_paths, *, changed_files=()):
@@ -10954,6 +10990,7 @@ def proc_file(
     *,
     enable_dead_code=True,
     include_source_lines=True,
+    detach_nodes=False,
 ) -> tuple | None:
     return process_file(
         file_or_args,
@@ -10967,6 +11004,7 @@ def proc_file(
         enable_danger_rules=enable_danger_rules,
         enable_dead_code=enable_dead_code,
         include_source_lines=include_source_lines,
+        detach_nodes=detach_nodes,
         config_file=config_file,
         project_root=project_root,
         credential_source_locations=credential_source_locations,
@@ -11023,7 +11061,7 @@ def analyze(
     config_exclude_folders=None,
     enable_dead_code=True,
 ) -> str:
-    return Skylos().analyze(
+    return Skylos(keep_sources=False).analyze(
         path,
         thr=conf,
         exclude_folders=exclude_folders,

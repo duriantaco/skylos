@@ -21,6 +21,7 @@ from skylos.analysis.implicit_refs import (
     pattern_tracker,
 )
 from skylos.analysis.python_imports import is_lazy_import, lazy_module_settings
+from skylos.analysis.source_nodes import SourceNode
 from skylos.visitors.registration_decorators import (
     collect_local_registration_decorators,
 )
@@ -1080,7 +1081,29 @@ def _import_regions_overlap(first: tuple, second: tuple) -> bool:
     return True
 
 
+_CONTAINER_SLOTS = {
+    "exported_names": set,
+    "calls": set,
+    "called_by": set,
+    "called_by_counts": dict,
+    "closes_over": set,
+    "decorators": list,
+    "base_classes": list,
+    "heuristic_refs": dict,
+    "dynamic_signals": list,
+    "framework_signals": list,
+    "why_unused": list,
+    "why_confidence_reduced": list,
+    # Evidence that lowers a dead-code candidate's confidence without
+    # making it uncertain (see skylos/deadcode/confidence.py).
+    "confidence_factors": list,
+}
+
+
 class Definition:
+    """A named symbol. Its containers are created when they are first used:
+    a scan holds one object per symbol and most of their containers stay empty."""
+
     __slots__ = (
         "name",
         "type",
@@ -1095,7 +1118,7 @@ class Definition:
         "python_rebound_at",
         "in_init",
         "binding_name",
-        "node",
+        "_node",
         "calls",
         "called_by",
         "called_by_counts",
@@ -1163,24 +1186,12 @@ class Definition:
         self.rust_reference_facts = None
         self.package_namespace_uncertain = False
         self.decl_span = None
-        self.exported_names = set()
-        self.calls = set()
-        self.called_by = set()
-        self.called_by_counts: dict[str, int] = {}
-        self.closes_over = set()
         self.return_type = None
         self.is_closure = False
         self.is_lambda = False
         self.is_descriptor = False
         self.is_dunder = False
-        self.decorators = []
         self.complexity = 1
-        self.base_classes = []
-        self.heuristic_refs = {}
-        self.dynamic_signals = []
-        self.framework_signals = []
-        self.why_unused = []
-        self.why_confidence_reduced = []
         self._attr_name_ref_count = 0
         self._framework_decorator_ref_count = 0
         self._registration_decorator_inactive = False
@@ -1189,11 +1200,55 @@ class Definition:
         self.folder_role = None
         self.suppression_lines = {line}
         self.module_shadows_getattr = False
-        # Evidence that lowers a dead-code candidate's confidence without
-        # making it uncertain (see skylos/deadcode/confidence.py).
-        self.confidence_factors = []
         self.unread_type_checking_import = False
         self.direct_call_owner = False
+
+    def __getattr__(self, name: str) -> Any:
+        container = _CONTAINER_SLOTS.get(name)
+        if container is None:
+            raise AttributeError(
+                f"{type(self).__name__!r} object has no attribute {name!r}"
+            )
+        value = container()
+        setattr(self, name, value)
+        return value
+
+    def __getstate__(self) -> tuple[Optional[dict], dict]:
+        attributes, slots = super().__getstate__()
+        return attributes, {
+            name: value
+            for name, value in slots.items()
+            if value or name not in _CONTAINER_SLOTS
+        }
+
+    def drop_empty_containers(self) -> None:
+        """Free the containers that nothing filled; the next use creates them."""
+        for name in _CONTAINER_SLOTS:
+            slot = getattr(Definition, name)
+            try:
+                if not slot.__get__(self):
+                    slot.__delete__(self)
+            except AttributeError:
+                continue
+
+    @property
+    def node(self) -> Optional[ast.AST]:
+        node = self._node
+        return node.resolve() if isinstance(node, SourceNode) else node
+
+    @node.setter
+    def node(self, node: Union[ast.AST, SourceNode, None]) -> None:
+        self._node = node
+
+    @property
+    def node_lines(self) -> tuple[Optional[int], Optional[int]]:
+        """First and last line of the node, without reading its tree."""
+        node = self._node
+        return getattr(node, "lineno", None), getattr(node, "end_lineno", None)
+
+    def release_node(self) -> None:
+        if isinstance(self._node, SourceNode):
+            self._node.release()
 
     def to_dict(self) -> dict[str, Any]:
         if self.type == "method" and "." in self.name:

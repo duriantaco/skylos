@@ -6,6 +6,7 @@ import ast
 from functools import lru_cache
 from pathlib import Path
 
+from skylos.analysis.ast_cache import register_dependent_clear
 from skylos.core.python_local_bindings import parsed_python_source
 from skylos.rules.danger.flow_env import ValueFlow, _scope_bindings, _scope_children
 from skylos.rules.danger.import_proof import provider_is_unshadowed
@@ -483,6 +484,9 @@ def _class_binding_facts(tree):
             frozenset(binding for binding in bindings if binding[0] not in external),
         )
     return result
+
+
+register_dependent_clear(_class_binding_facts.cache_clear)
 
 
 def protocol_attribute_binding(definition):

@@ -358,7 +358,7 @@ def annotate_dead_code_impact(
                     baseline_paths = (
                         targets if isinstance(paths, (list, tuple)) else targets[0]
                     )
-                    baseline = json.loads(Skylos().analyze(
+                    baseline = json.loads(Skylos(keep_sources=False).analyze(
                         baseline_paths, thr=confidence,
                         exclude_folders=sorted(exclude_folders) if exclude_folders else None,
                         grep_verify=grep_verify, grep_cache=False,

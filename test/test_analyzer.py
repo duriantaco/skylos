@@ -64,6 +64,7 @@ def mock_definition():
         mock.filename = Path("test.py")
         mock.skip_reason = None
         mock.node = None
+        mock.node_lines = (None, None)
         mock.calls = []
         mock.called_by = []
         mock.complexity = 1
@@ -1771,6 +1772,7 @@ def ignore_symlink_write(destination: str, filename: str) -> None:
         mock_def.in_init = False
         mock_def.skip_reason = None
         mock_def.node = None
+        mock_def.node_lines = (None, None)
         mock_def.calls = []
         mock_def.called_by = []
         mock_def.complexity = 1
