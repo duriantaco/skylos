@@ -2,7 +2,7 @@
 
 **24 dead-code cleanup PRs merged into the default branch in 22 open-source projects.**
 
-This page records 44 Skylos-assisted cleanup and quality-fix pull requests
+This page records 45 Skylos-assisted cleanup and quality-fix pull requests
 we opened in 39 open-source projects between March and November 2026, including
 the PRs that were closed, reverted, never reached the default branch or are
 still waiting. It covers these cleanup contributions, not our unrelated
@@ -12,12 +12,13 @@ These are maintainer decisions on cleanup PRs. These contributions do not
 establish that any listed project endorsed or adopted Skylos; a merged PR
 does not mean a project uses it.
 
-PR states and merge targets were checked again on GitHub on 25 December 2026.
-Closure actors and linked maintainer reviews were checked on 16 November 2026.
-The default-branch total excludes the known Glances revert and the Flagsmith
-merge outside its default branch below. The virtualenv PR was missing from
-earlier versions of this page. This records merge outcomes, not a fresh audit
-of whether every removed symbol remains absent from the current code.
+PR states, merge targets and closure actors were checked on GitHub on
+29 December 2026, and every merge counted below is in the history of its
+project's default branch. The default-branch total excludes the known Glances
+revert and the Flagsmith merge outside its default branch. The virtualenv PR
+was missing from earlier versions of this page. This records merge outcomes,
+not a fresh audit of whether every removed symbol remains absent from the
+current code.
 
 | Outcome | PRs |
 |:---|---:|
@@ -25,17 +26,18 @@ of whether every removed symbol remains absent from the current code.
 | Merged outside the default branch; the change has not reached `main` | 1 |
 | Merged: other fix (mutable default arguments) | 1 |
 | Merged, then reverted by the maintainer | 1 |
-| Closed by a maintainer | 4 |
+| Closed by a maintainer | 5 |
 | Closed by us | 8 |
 | Closed because the project deleted the target branch | 1 |
 | Still open | 4 |
-| **Total** | **44 (39 projects)** |
+| **Total** | **45 (39 projects)** |
 
 ## How the candidates were found
 
-- Every PR started from a Skylos static scan of the project. The one exception
-  is virtualenv, where we have no note of it. Skylos 5.13.0 lists both the
-  method and the record that PR removed.
+- The PRs started from a Skylos static scan of the project, with two
+  exceptions. We have no note of a scan for virtualenv, but Skylos 5.13.0
+  lists all four names that PR removed. The second Maigret PR (#3335) is a fix
+  the maintainer asked for after the first one.
 - For at least 9 of the original 26 PRs, including both Black PRs, pdm and
   isort, we also triaged the findings with `skylos agent verify`, which uses an LLM
   (we used Anthropic's) to review each static finding against the code. Our
@@ -65,7 +67,7 @@ of whether every removed symbol remains absent from the current code.
 | react-error-boundary | [bvaughn/react-error-boundary#243](https://github.com/bvaughn/react-error-boundary/pull/243) | 2026-06-20 | 7 files, +0, −102 | unused docs and Vite integration helpers (TypeScript) |
 | rembg | [danielgatis/rembg#863](https://github.com/danielgatis/rembg/pull/863) | 2026-11-02 | 2 files, +0, −7 | an unused `IO` import and embedding dictionary |
 | Buzz | [chidiwilliams/buzz#1691](https://github.com/chidiwilliams/buzz/pull/1691) | 2026-11-02 | 21 files, +2, −46 | unused imports, constants, class attributes and local variables |
-| virtualenv | [pypa/virtualenv#3500](https://github.com/pypa/virtualenv/pull/3500) | 2026-11-03 | 3 files, +1, −8 | an unused validation method, a rendering record and a state field; the PR text does not mention Skylos |
+| virtualenv | [pypa/virtualenv#3500](https://github.com/pypa/virtualenv/pull/3500) | 2026-11-03 | 3 files, +1, −8 | an empty validation method, an unused record class and two unused module variables; the PR text does not mention Skylos |
 | packaging | [pypa/packaging#1488](https://github.com/pypa/packaging/pull/1488) | 2026-11-04 | 1 file, +0, −7 | unused `_DICT_FIELDS` and `_NOT_FOUND` constants |
 | Supervision | [roboflow/supervision#2865](https://github.com/roboflow/supervision/pull/2865) | 2026-11-04 | 3 files, +0, −34 | two private metric helpers and an unloaded docs script; merged into `develop`, its default branch |
 | Altair | [vega/altair#4204](https://github.com/vega/altair/pull/4204) | 2026-11-05 | 4 files, +0, −37 | unused import-availability, Sphinx and tooling helpers/constants |
@@ -73,9 +75,9 @@ of whether every removed symbol remains absent from the current code.
 | Locust | [locustio/locust#3586](https://github.com/locustio/locust/pull/3586) | 2026-11-05 | 6 files, +2, −97 | unused exception/event classes, a docs helper and two web UI components |
 | Maigret | [soxoj/maigret#3315](https://github.com/soxoj/maigret/pull/3315) | 2026-11-06 | 10 files, +6, −50 | unused imports, functions and variables; also fixed the stale `QueryStatus` import that broke `site_check.py` |
 | tomlkit | [python-poetry/tomlkit#703](https://github.com/python-poetry/tomlkit/pull/703) | 2026-11-06 | 1 file, +0, −50 | unused `_NOT_SET` and `Container._insert_after` |
-| Tortoise ORM | [tortoise/tortoise-orm#2399](https://github.com/tortoise/tortoise-orm/pull/2399) | 2026-11-07 | 3 files, +29, −31 | unused unpacked bindings and dictionary keys; maintainer refactors included and `_RED` restored; merged into default branch `develop` |
-| Tortoise ORM | [tortoise/tortoise-orm#2397](https://github.com/tortoise/tortoise-orm/pull/2397) | 2026-11-09 | 5 files, +133, −122 | `_convert_second_fraction` and empty `BasePostgresPool`; docs formatting and Ruff configuration changes included; merged into default branch `develop` |
-| yfinance | [ranaroussi/yfinance#3032](https://github.com/ranaroussi/yfinance/pull/3032) | 2026-11-15 | 3 files, +0, −45 | unused cache dummy classes and holder URL constants; merged into `dev`, and in `main` when checked on 2026-12-25 |
+| Tortoise ORM | [tortoise/tortoise-orm#2399](https://github.com/tortoise/tortoise-orm/pull/2399) | 2026-11-07 | 3 files, +29, −31 | unused unpacked bindings and dictionary keys; maintainer refactors included and `_RED` restored; merged into default branch `develop`, shipped in 1.2.0 |
+| Tortoise ORM | [tortoise/tortoise-orm#2397](https://github.com/tortoise/tortoise-orm/pull/2397) | 2026-11-09 | 5 files, +133, −122 | `_convert_second_fraction` and empty `BasePostgresPool`; docs formatting and Ruff configuration changes included; merged into default branch `develop`, shipped in 1.2.0 |
+| yfinance | [ranaroussi/yfinance#3032](https://github.com/ranaroussi/yfinance/pull/3032) | 2026-11-15 | 3 files, +0, −45 | unused cache dummy classes and holder URL constants; merged into `dev`, reached `main` on 2026-12-17 and shipped in 1.9.0 |
 | Piccolo | [piccolo-orm/piccolo#1452](https://github.com/piccolo-orm/piccolo/pull/1452) | 2026-12-01 | 3 files, +0, −14 | unused trigger and migration helpers and a dataclass |
 
 Total final GitHub diff across these 24 PRs:
@@ -143,6 +145,13 @@ include maintainer refactors and
   CI checks on the submitted branch."
 - [crewAIInc/crewAI#5002](https://github.com/crewAIInc/crewAI/pull/5002)
   (12 files, +2, −682): closed by a maintainer without a comment.
+- [soxoj/maigret#3335](https://github.com/soxoj/maigret/pull/3335)
+  (2 files, +773, −125): a fix for the broken `check_engines.py`, which the
+  maintainer asked for after merging #3315. The maintainer asked for changes on
+  11 November and we did not update the PR. Another contributor's fix,
+  [#3868](https://github.com/soxoj/maigret/pull/3868), was merged on
+  24 December and lists us as a co-author, so the maintainer closed ours on
+  29 December.
 
 ## Closed by us
 
@@ -172,8 +181,9 @@ include maintainer refactors and
 
 - [NanmiCoder/MediaCrawler#997](https://github.com/NanmiCoder/MediaCrawler/pull/997)
   (41 files, +20, −446): unused imports and obsolete scraping/signing helpers.
-  It got no review. GitHub closed it on 2026-12-04, when the project deleted
-  the branch it was sent to.
+  It got no review. It was closed on 2026-12-04, when the project deleted
+  the branch it was sent to. The project has since been discontinued and
+  archived.
 
 ## Still open
 
@@ -189,9 +199,26 @@ include maintainer refactors and
   That question remains unresolved in the published discussion.
 - [fishaudio/fish-speech#1370](https://github.com/fishaudio/fish-speech/pull/1370)
   (10 files, +2, −65), open since 2026-11-01: unused imports, schema classes,
-  a conversation helper and constants.
+  a conversation helper and constants. A bot marked it as stale on 3 December.
 - [robotframework/robotframework#5851](https://github.com/robotframework/robotframework/pull/5851)
   (2 files, +0, −9), open since 2026-11-06: three unused private methods.
+
+## Findings posted in other projects' issues
+
+On 28 December 2026 we ran Skylos on four projects with an open issue about
+dead code or lint checks, and posted what we found there. Claude helped check
+each name. These are comments, not PRs, so none of them is in the counts above.
+**As of 29 December we know of no change made because of them.**
+
+| Project | What we posted | What happened |
+|:---|:---|:---|
+| [Shine Stacker #135](https://github.com/lucalista/shinestacker/issues/135) | 8 unused names. Skylos also listed Qt event methods that Qt calls, which is wrong. | No reply yet |
+| [Base #2884](https://github.com/basefoundry/base/issues/2884) | The same 10 functions the issue already listed as referenced nowhere, plus the commit where each one lost its last caller. | No reply yet |
+| [Area Occupancy #1208](https://github.com/Hankanman/Area-Occupancy-Detection/issues/1208) | 2 unused names. Skylos also listed 4 that are in use, which is wrong. | Both names are gone, but the maintainer had written those commits minutes before our comment. Skylos agreed with them, it did not cause the change. |
+| [ComfyUI #18649](https://github.com/Comfy-Org/ComfyUI/issues/18649) | Vulture and Ruff numbers for the two questions in the issue, and 9 definitions from Skylos that nothing in the repository calls. Skylos needed some folders left out, took about 6 minutes against under one for Vulture, and wrongly listed classes that are picked by a string. | No reply yet |
+
+We also commented on Hermes Agent, CausalPy and oMLX. Those findings came from
+Vulture, a plain search or reading the code, not from Skylos.
 
 ## What the misses taught us
 
@@ -209,6 +236,8 @@ include maintainer refactors and
 - Overrides of standard-library or third-party base classes can look unused
   to a static scan (celery).
 - Some maintainers do not want unsolicited AI-assisted cleanup PRs (csp).
+- Answer a review soon. A fix we left waiting was overtaken by someone else's
+  (Maigret #3335).
 
 ## What this does and does not show
 
