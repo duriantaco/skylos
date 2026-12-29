@@ -3770,12 +3770,42 @@ class Visitor(ast.NodeVisitor):
                 declaration_only=declaration_only,
             )
 
+    def _iter_dunder_all_active_children(self, node: ast.AST):
+        if isinstance(node, ast.If):
+            yield node.test
+            condition = self._eval_static_bool(node.test)
+            if condition is True:
+                yield from node.body
+            elif condition is False:
+                yield from node.orelse
+            else:
+                yield from node.body
+                yield from node.orelse
+            return
+        if isinstance(node, ast.While) and self._eval_static_bool(node.test) is False:
+            yield node.test
+            yield from node.orelse
+            return
+        yield from ast.iter_child_nodes(node)
+
+    def _iter_dunder_all_top_statements(self, statements: list[ast.stmt]):
+        for statement in statements:
+            if isinstance(statement, ast.If):
+                condition = self._eval_static_bool(statement.test)
+                if condition is not None and not self._contains_dunder_all_runtime_update(
+                    statement.test
+                ):
+                    branch = statement.body if condition else statement.orelse
+                    yield from self._iter_dunder_all_top_statements(branch)
+                    continue
+            yield statement
+
     def _finalize_dunder_all_exports(self, statements: list[ast.stmt]) -> None:
         export_names: set[str] | None = None
         observed_names: set[str] = set()
         saw_runtime_update = False
 
-        for statement in statements:
+        for statement in self._iter_dunder_all_top_statements(statements):
             observed_names.update(self._observed_dunder_all_names(statement))
             matched, replacement = self._dunder_all_assignment(statement)
             if matched:
@@ -3912,7 +3942,7 @@ class Visitor(ast.NodeVisitor):
                 elif node.func.attr == "extend" and len(node.args) == 1:
                     names.update(self._partial_static_dunder_all_names(node.args[0]))
 
-        for child in ast.iter_child_nodes(node):
+        for child in self._iter_dunder_all_active_children(node):
             names.update(self._observed_dunder_all_names(child))
         return names
 
@@ -3964,7 +3994,7 @@ class Visitor(ast.NodeVisitor):
 
         return any(
             self._contains_dunder_all_runtime_update(child)
-            for child in ast.iter_child_nodes(node)
+            for child in self._iter_dunder_all_active_children(node)
         )
 
     def _target_contains_dunder_all(self, target: ast.AST) -> bool:

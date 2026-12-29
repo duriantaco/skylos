@@ -193,3 +193,34 @@ def test_imports_in_conditionally_extended_dunder_all_stay_exported(tmp_path):
     assert all(name != "pickle.dumps" for name, _ in unused)
     assert all(name != "pickle.dump" for name, _ in unused)
     assert any(name == "pickle.HIGHEST_PROTOCOL" for name, _ in unused)
+
+
+def test_inactive_dunder_all_branches_do_not_export_imports(tmp_path):
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": "[project]\nname = 'app'\n",
+            "app/__init__.py": "",
+            "app/mod.py": """
+                import sys
+                from pickle import loads, dumps, dump, HIGHEST_PROTOCOL
+
+                __all__ = ["loads"]
+                if False:
+                    __all__ = ["dumps"]
+                if True:
+                    __all__ += ["dump"]
+                else:
+                    __all__ += ["HIGHEST_PROTOCOL"]
+                if sys.platform == "win32":
+                    if False:
+                        __all__.append("HIGHEST_PROTOCOL")
+            """,
+        },
+    )
+
+    unused = _unused_imports(_scan(tmp_path), "/app/mod.py")
+    assert all(name != "pickle.loads" for name, _ in unused)
+    assert all(name != "pickle.dump" for name, _ in unused)
+    assert any(name == "pickle.dumps" for name, _ in unused)
+    assert any(name == "pickle.HIGHEST_PROTOCOL" for name, _ in unused)
