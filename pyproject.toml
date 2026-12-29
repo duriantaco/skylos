@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skylos"
-version = "5.13.0"
+version = "5.14.0"
 requires-python = ">=3.11"
 description = "Checks what your coding agent changed before you merge: deleted or skipped tests, packages that don't exist, security bugs and secrets. Also finds dead code."
 authors = [{name = "Aaron Oh", email = "aaronoh2015@gmail.com"}]

@@ -1,6 +1,6 @@
 {
   "name": "skylos",
-  "version": "5.13.0",
+  "version": "5.14.0",
   "description": "Find dead code, security issues and exposed secrets. Check your edits and run the project's tests with the local Skylos CLI.",
   "author": {
     "name": "Aaron Oh",
